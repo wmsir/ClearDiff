@@ -14,5 +14,4 @@ globset.workspace = true
 crc32fast.workspace = true
 sha2.workspace = true
 zip.workspace = true
-filetime.workspace = true
 chrono.workspace = true

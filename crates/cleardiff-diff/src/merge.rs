@@ -51,7 +51,6 @@ pub struct ThreeWayMergeResult {
 struct EditRange {
     base_start: usize,
     base_end: usize,
-    side_start: usize,
     side_end: usize,
 }
 
@@ -70,7 +69,6 @@ fn collect_edits(base: &[String], side: &[String]) -> Vec<EditRange> {
             } => edits.push(EditRange {
                 base_start: old_index,
                 base_end: old_index + old_len,
-                side_start: new_index,
                 side_end: new_index,
             }),
             DiffOp::Insert {
@@ -80,7 +78,6 @@ fn collect_edits(base: &[String], side: &[String]) -> Vec<EditRange> {
             } => edits.push(EditRange {
                 base_start: old_index,
                 base_end: old_index,
-                side_start: new_index,
                 side_end: new_index + new_len,
             }),
             DiffOp::Replace {
@@ -91,7 +88,6 @@ fn collect_edits(base: &[String], side: &[String]) -> Vec<EditRange> {
             } => edits.push(EditRange {
                 base_start: old_index,
                 base_end: old_index + old_len,
-                side_start: new_index,
                 side_end: new_index + new_len,
             }),
         }

@@ -1,9 +1,9 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cleardiff_core::{validate_path, CoreError, CoreResult};
-use filetime::FileTime;
 
 /// Reads a single file entry from inside a `.zip` / `.jar` archive.
 pub fn read_archive_entry_bytes(archive_path: &Path, entry_rel: &str) -> CoreResult<Vec<u8>> {
@@ -17,6 +17,11 @@ pub fn read_archive_entry_bytes(archive_path: &Path, entry_rel: &str) -> CoreRes
     let mut buf = Vec::with_capacity(entry.size().min(64 * 1024 * 1024) as usize);
     entry.read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+fn set_modified_time(path: &Path, mtime: SystemTime) -> std::io::Result<()> {
+    let f = OpenOptions::new().write(true).open(path)?;
+    f.set_modified(mtime)
 }
 
 /// Recursively copies a file or directory from `src` to `dst`, preserving modified timestamp.
@@ -44,7 +49,7 @@ pub fn copy_path(src: &Path, dst: &Path) -> CoreResult<u64> {
     let meta = std::fs::metadata(src)?;
     let bytes = std::fs::copy(src, dst)?;
     if let Ok(mtime) = meta.modified() {
-        let _ = filetime::set_file_mtime(dst, FileTime::from_system_time(mtime));
+        let _ = set_modified_time(dst, mtime);
     }
     Ok(bytes)
 }
@@ -69,10 +74,13 @@ pub fn touch_path(target: &Path, timestamp_ms: Option<i64>) -> CoreResult<()> {
     if !target.exists() {
         return Err(CoreError::NotFound(target.display().to_string()));
     }
-    let ft = match timestamp_ms {
-        Some(ms) => FileTime::from_unix_time(ms / 1000, ((ms % 1000).max(0) as u32) * 1_000_000),
-        None => FileTime::now(),
+    let sys_time = match timestamp_ms {
+        Some(ms) if ms >= 0 => UNIX_EPOCH + Duration::from_millis(ms as u64),
+        Some(ms) => UNIX_EPOCH
+            .checked_sub(Duration::from_millis(ms.unsigned_abs()))
+            .unwrap_or(UNIX_EPOCH),
+        None => SystemTime::now(),
     };
-    filetime::set_file_mtime(target, ft)?;
+    set_modified_time(target, sys_time)?;
     Ok(())
 }

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use chardetng::EncodingDetector;
-use encoding_rs::{Encoding, GB18030, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
+use encoding_rs::{Encoding, GB18030, GBK, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use serde::{Deserialize, Serialize};
 
 use crate::{clean_display_path, detect_language_from_path, validate_path, CoreError, CoreResult};
@@ -160,7 +160,7 @@ pub fn decode_bytes(raw: &[u8], encoding_override: Option<&str>) -> (String, Str
         let mut detector = EncodingDetector::new();
         detector.feed(raw, true);
         let guessed = detector.guess(None, true);
-        let lbl = if guessed == GB18030 {
+        let lbl = if guessed == GB18030 || guessed == GBK {
             "GB18030"
         } else if guessed == WINDOWS_1252 {
             "Windows-1252"
