@@ -408,7 +408,6 @@ dependencies = [
 name = "cleardiff-app"
 version = "1.0.0"
 dependencies = [
- "chrono",
  "cleardiff-core",
  "cleardiff-diff",
  "cleardiff-fs",
@@ -416,14 +415,11 @@ dependencies = [
  "cleardiff-media",
  "cleardiff-table",
  "image",
- "log",
  "serde",
- "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -444,7 +440,6 @@ dependencies = [
 name = "cleardiff-diff"
 version = "1.0.0"
 dependencies = [
- "cleardiff-core",
  "regex",
  "serde",
  "similar",
@@ -4277,19 +4272,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
  "pin-project-lite",
- "tracing-attributes",
  "tracing-core",
-]
-
-[[package]]
-name = "tracing-attributes"
-version = "0.1.31"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -5111,16 +5094,18 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "2.6.1"
+version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dcb24d0152526ae49b9b96c1dcf71850ca1e0b882e4e28ed898a93c41334744"
+checksum = "b280484c454e74e5fff658bbf7df8fdbe7a07c6b2de4a53def232c15ef138f3a"
 dependencies = [
  "arbitrary",
  "crc32fast",
  "crossbeam-utils",
+ "displaydoc",
  "flate2",
  "indexmap 2.14.2",
  "memchr",
+ "thiserror 2.0.21",
  "zopfli",
 ]
 
