@@ -140,9 +140,9 @@ pub fn decode_bytes(raw: &[u8], encoding_override: Option<&str>) -> (String, Str
         let (e, lbl, wants_bom) = resolve_encoding(ov);
         let stripped = if e == UTF_8 && raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
             &raw[3..]
-        } else if e == UTF_16LE && raw.starts_with(&[0xFF, 0xFE]) {
-            &raw[2..]
-        } else if e == UTF_16BE && raw.starts_with(&[0xFE, 0xFF]) {
+        } else if (e == UTF_16LE && raw.starts_with(&[0xFF, 0xFE]))
+            || (e == UTF_16BE && raw.starts_with(&[0xFE, 0xFF]))
+        {
             &raw[2..]
         } else {
             raw
