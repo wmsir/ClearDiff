@@ -1,0 +1,289 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue';
+import Icon from './Icon.vue';
+import { t } from '../i18n';
+import type { AppInfoDto, AppPreferences, SessionKind } from '../api/types';
+
+export type ActiveModal =
+  | null
+  | 'palette'
+  | 'saveSession'
+  | 'preferences'
+  | 'shortcuts'
+  | 'about';
+
+const props = defineProps<{
+  modal: ActiveModal;
+  preferences: AppPreferences;
+  appInfo: AppInfoDto | null;
+  saveDraft: { kind: SessionKind; leftPath: string; rightPath: string; basePath?: string };
+}>();
+
+const emit = defineEmits<{
+  (e: 'close'): void;
+  (e: 'run-command', cmdId: string): void;
+  (e: 'save-session-confirm', name: string, folder: string, notes: string): void;
+  (e: 'save-preferences', prefs: AppPreferences): void;
+}>();
+
+const paletteQuery = ref('');
+const sessionName = ref('');
+const sessionFolder = ref('默认分组');
+const sessionNotes = ref('');
+const localPrefs = ref<AppPreferences>({ ...props.preferences });
+
+const COMMANDS = [
+  { id: 'new:folderCompare', label: '新建：文件夹比较 (Folder Compare)', icon: 'folderCompare' },
+  { id: 'new:folderSync', label: '新建：文件夹同步 (Folder Sync)', icon: 'folderSync' },
+  { id: 'new:textCompare', label: '新建：文本比较 (Text Compare)', icon: 'textCompare' },
+  { id: 'new:textMerge', label: '新建：三路文本合并 (3-Way Merge)', icon: 'textMerge' },
+  { id: 'new:tableCompare', label: '新建：表格比较 (Table / Excel Compare)', icon: 'tableCompare' },
+  { id: 'new:hexCompare', label: '新建：十六进制比较 (Hex Compare)', icon: 'hexCompare' },
+  { id: 'new:pictureCompare', label: '新建：图片比较 (Picture Compare)', icon: 'pictureCompare' },
+  { id: 'demo:folderCompare', label: '体验示例：文件夹对比与同步', icon: 'sparkle' },
+  { id: 'demo:textCompare', label: '体验示例：源码文本对比 (TypeScript)', icon: 'sparkle' },
+  { id: 'demo:textMerge', label: '体验示例：三路合并冲突裁决 (JSON)', icon: 'sparkle' },
+  { id: 'demo:tableCompare', label: '体验示例：表格主键对齐对比 (CSV)', icon: 'sparkle' },
+  { id: 'demo:hexCompare', label: '体验示例：固件十六进制二进制对比', icon: 'sparkle' },
+  { id: 'demo:pictureCompare', label: '体验示例：像素容差与卷帘图片对比', icon: 'sparkle' },
+  { id: 'theme:dark', label: '切换主题：深色极客 (Dark)', icon: 'sun' },
+  { id: 'theme:light', label: '切换主题：浅色商务 (Light)', icon: 'sun' },
+  { id: 'theme:eyecare', label: '切换主题：护眼豆沙绿 (Eyecare)', icon: 'sun' },
+  { id: 'lang:toggle', label: '切换界面语言 (简体中文 / English)', icon: 'globe' },
+];
+
+const filteredCommands = computed(() => {
+  const q = paletteQuery.value.trim().toLowerCase();
+  if (!q) return COMMANDS;
+  return COMMANDS.filter((c) => c.label.toLowerCase().includes(q));
+});
+
+function submitSaveSession() {
+  const finalName = sessionName.value.trim() || `${t(props.saveDraft.kind)} ${new Date().toLocaleTimeString()}`;
+  emit('save-session-confirm', finalName, sessionFolder.value.trim() || '默认分组', sessionNotes.value.trim());
+  sessionName.value = '';
+  sessionNotes.value = '';
+}
+</script>
+
+<template>
+  <div v-if="modal" class="modal-backdrop" @click.self="emit('close')">
+    <!-- Command Palette -->
+    <div v-if="modal === 'palette'" class="modal-card">
+      <div class="modal-header">
+        <span><Icon name="search" :size="15" /> {{ t('commandPalette') }} (Ctrl+K)</span>
+        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+      </div>
+      <div class="modal-body" style="padding: 12px">
+        <input
+          v-model="paletteQuery"
+          class="input"
+          style="width: 100%; height: 32px; margin-bottom: 10px"
+          :placeholder="t('searchPlaceholder')"
+          autofocus
+        />
+        <div class="cmd-list">
+          <button
+            v-for="c in filteredCommands"
+            :key="c.id"
+            class="cmd-item"
+            @click="emit('run-command', c.id); emit('close')"
+          >
+            <Icon :name="c.icon" :size="14" />
+            <span>{{ c.label }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Save Session Modal -->
+    <div v-else-if="modal === 'saveSession'" class="modal-card">
+      <div class="modal-header">
+        <span>{{ t('saveSession') }}</span>
+        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+      </div>
+      <div class="modal-body form-stack">
+        <label class="form-row">
+          <span>会话名称</span>
+          <input v-model="sessionName" class="input" placeholder="例如：生产配置对比" />
+        </label>
+        <label class="form-row">
+          <span>所属分组</span>
+          <input v-model="sessionFolder" class="input" />
+        </label>
+        <div class="form-meta mono">
+          <div>左: {{ saveDraft.leftPath || '-' }}</div>
+          <div>右: {{ saveDraft.rightPath || '-' }}</div>
+          <div v-if="saveDraft.basePath">基准: {{ saveDraft.basePath }}</div>
+        </div>
+        <label class="form-row">
+          <span>备注</span>
+          <input v-model="sessionNotes" class="input" placeholder="可选备注信息..." />
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" @click="emit('close')">{{ t('cancel') }}</button>
+        <button class="btn primary" @click="submitSaveSession">{{ t('save') }}</button>
+      </div>
+    </div>
+
+    <!-- Preferences Modal -->
+    <div v-else-if="modal === 'preferences'" class="modal-card">
+      <div class="modal-header">
+        <span>{{ t('preferences') }}</span>
+        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+      </div>
+      <div class="modal-body form-stack">
+        <label class="form-row">
+          <span>界面语言</span>
+          <select v-model="localPrefs.locale" class="select">
+            <option value="zh-CN">简体中文</option>
+            <option value="en-US">English</option>
+          </select>
+        </label>
+        <label class="form-row">
+          <span>外观主题</span>
+          <select v-model="localPrefs.theme" class="select">
+            <option value="dark">{{ t('themeDark') }}</option>
+            <option value="light">{{ t('themeLight') }}</option>
+            <option value="eyecare">{{ t('themeEyecare') }}</option>
+          </select>
+        </label>
+        <label class="form-row">
+          <span>代码对比字号 (px)</span>
+          <input v-model.number="localPrefs.fontSize" type="number" min="11" max="22" class="input" />
+        </label>
+        <label class="form-row">
+          <span>目录对比时间戳容差 (秒)</span>
+          <input v-model.number="localPrefs.timestampToleranceSecs" type="number" min="0" max="60" class="input" />
+        </label>
+        <label class="form-check">
+          <input v-model="localPrefs.showWhitespace" type="checkbox" /> 默认显示空白字符 (空格/制表符)
+        </label>
+        <label class="form-check">
+          <input v-model="localPrefs.confirmBeforeDelete" type="checkbox" /> 删除或镜像清理前弹窗确认
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" @click="emit('close')">{{ t('cancel') }}</button>
+        <button class="btn primary" @click="emit('save-preferences', localPrefs); emit('close')">{{ t('apply') }}</button>
+      </div>
+    </div>
+
+    <!-- Shortcuts Modal -->
+    <div v-else-if="modal === 'shortcuts'" class="modal-card">
+      <div class="modal-header">
+        <span>{{ t('shortcuts') }}</span>
+        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+      </div>
+      <div class="modal-body">
+        <table class="sc-table">
+          <tbody>
+            <tr><td><kbd>Ctrl/⌘ + K</kbd></td><td>打开命令面板（快速新建会话 / 加载示例 / 切换主题）</td></tr>
+            <tr><td><kbd>F7</kbd> / <kbd>Shift + F7</kbd></td><td>跳转到下一处 / 上一处差异块</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>在文本比较中打开查找与替换栏</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>保存已修改的左侧 / 右侧文件</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + W</kbd></td><td>关闭当前对比标签页（macOS 防止误关窗口）</td></tr>
+            <tr><td><kbd>F1</kbd></td><td>查看快捷键指南</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="modal-footer">
+        <button class="btn primary" @click="emit('close')">{{ t('close') }}</button>
+      </div>
+    </div>
+
+    <!-- About Modal -->
+    <div v-else-if="modal === 'about'" class="modal-card">
+      <div class="modal-header">
+        <span>{{ t('about') }}</span>
+        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+      </div>
+      <div class="modal-body" style="line-height: 1.7">
+        <h3 style="margin: 0 0 6px 0">明镜比对 ClearDiff v{{ appInfo?.version || '1.0.0' }}</h3>
+        <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
+          基于 Rust + Tauri v2 + Vue 3 + HarmonyOS ArkTS 构建的商业级跨平台文件与目录对比合并工具，
+          完整覆盖文件夹对比、文件夹同步、文本对比、三路文本合并、表格/Excel 对比、十六进制对比与图片对比。
+        </p>
+        <div class="form-meta mono">
+          <div>运行平台: {{ appInfo?.platform || 'desktop' }} ({{ appInfo?.arch || 'x64' }})</div>
+          <div>工作空间: {{ appInfo?.workspaceDir || '-' }}</div>
+          <div>命令行集成: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn primary" @click="emit('close')">{{ t('close') }}</button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.cmd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+.cmd-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: 6px;
+  text-align: left;
+  cursor: pointer;
+  font-size: 12.5px;
+}
+.cmd-item:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.form-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+}
+.form-meta {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+.sc-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.sc-table td {
+  padding: 7px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+kbd {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+</style>

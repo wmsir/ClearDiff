@@ -1,0 +1,33 @@
+[package]
+name = "cleardiff-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "cleardiff_app_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "ClearDiff"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+cleardiff-core = { path = "../crates/cleardiff-core" }
+cleardiff-diff = { path = "../crates/cleardiff-diff" }
+cleardiff-fs = { path = "../crates/cleardiff-fs" }
+cleardiff-table = { path = "../crates/cleardiff-table" }
+cleardiff-hex = { path = "../crates/cleardiff-hex" }
+cleardiff-media = { path = "../crates/cleardiff-media" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+image.workspace = true
+tracing.workspace = true
+log.workspace = true

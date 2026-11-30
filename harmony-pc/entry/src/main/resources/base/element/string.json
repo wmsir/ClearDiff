@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "ClearDiff HarmonyOS PC Entry Module" },
+    { "name": "EntryAbility_desc", "value": "明镜比对 ClearDiff 专业文件与目录对比合并工具" },
+    { "name": "EntryAbility_label", "value": "ClearDiff" }
+  ]
+}

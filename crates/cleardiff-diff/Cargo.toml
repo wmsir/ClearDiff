@@ -1,0 +1,11 @@
+[package]
+name = "cleardiff-diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cleardiff-core = { path = "../cleardiff-core" }
+serde.workspace = true
+similar.workspace = true
+regex.workspace = true

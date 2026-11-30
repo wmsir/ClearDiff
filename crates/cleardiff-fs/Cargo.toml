@@ -1,0 +1,18 @@
+[package]
+name = "cleardiff-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cleardiff-core = { path = "../cleardiff-core" }
+cleardiff-diff = { path = "../cleardiff-diff" }
+serde.workspace = true
+walkdir.workspace = true
+rayon.workspace = true
+globset.workspace = true
+crc32fast.workspace = true
+sha2.workspace = true
+zip.workspace = true
+filetime.workspace = true
+chrono.workspace = true

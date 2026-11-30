@@ -1,0 +1,322 @@
+use std::path::Path;
+
+use chardetng::EncodingDetector;
+use encoding_rs::{Encoding, GB18030, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
+use serde::{Deserialize, Serialize};
+
+use crate::{clean_display_path, detect_language_from_path, validate_path, CoreError, CoreResult};
+
+pub const MAX_TEXT_FILE_BYTES: u64 = 64 * 1024 * 1024; // 64 MB
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum LineEnding {
+    Lf,
+    CrLf,
+    Cr,
+    Mixed,
+}
+
+impl LineEnding {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LineEnding::Lf => "LF",
+            LineEnding::CrLf => "CRLF",
+            LineEnding::Cr => "CR",
+            LineEnding::Mixed => "MIXED",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label.trim().to_ascii_uppercase().as_str() {
+            "CRLF" | "WINDOWS" => LineEnding::CrLf,
+            "CR" | "MAC" => LineEnding::Cr,
+            _ => LineEnding::Lf,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextFileDocument {
+    pub path: String,
+    pub file_name: String,
+    pub content: String,
+    pub encoding: String,
+    pub has_bom: bool,
+    pub line_ending: String,
+    pub byte_size: u64,
+    pub line_count: usize,
+    pub language: String,
+    pub is_binary: bool,
+    pub read_only: bool,
+    pub modified_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextFileStats {
+    pub path: String,
+    pub byte_size: u64,
+    pub line_count: usize,
+    pub encoding: String,
+    pub has_bom: bool,
+    pub line_ending: String,
+}
+
+pub fn is_probably_binary(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    // Check UTF-16 BOM first — UTF-16 legitimately contains NUL bytes
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    let sample_len = bytes.len().min(8192);
+    let sample = &bytes[..sample_len];
+    let mut nul_count = 0usize;
+    let mut ctrl_count = 0usize;
+    for &b in sample {
+        if b == 0 {
+            nul_count += 1;
+        } else if b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B) {
+            ctrl_count += 1;
+        }
+    }
+    nul_count > 0 || (ctrl_count * 100 / sample_len) > 15
+}
+
+pub fn detect_line_ending(text: &str) -> LineEnding {
+    let mut crlf = 0usize;
+    let mut lf = 0usize;
+    let mut cr = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    crlf += 1;
+                    i += 2;
+                    continue;
+                } else {
+                    cr += 1;
+                }
+            }
+            b'\n' => {
+                lf += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let kinds = usize::from(crlf > 0) + usize::from(lf > 0) + usize::from(cr > 0);
+    if kinds > 1 {
+        LineEnding::Mixed
+    } else if crlf > 0 {
+        LineEnding::CrLf
+    } else if cr > 0 {
+        LineEnding::Cr
+    } else {
+        LineEnding::Lf
+    }
+}
+
+fn resolve_encoding(name: &str) -> (&'static Encoding, &'static str, bool) {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "UTF-8 BOM" | "UTF-8-BOM" | "UTF8-BOM" => (UTF_8, "UTF-8", true),
+        "UTF-8" | "UTF8" => (UTF_8, "UTF-8", false),
+        "GBK" | "GB18030" | "GB2312" => (GB18030, "GB18030", false),
+        "UTF-16LE" | "UTF-16 LE" => (UTF_16LE, "UTF-16 LE", true),
+        "UTF-16BE" | "UTF-16 BE" => (UTF_16BE, "UTF-16 BE", true),
+        "WINDOWS-1252" | "CP1252" | "ISO-8859-1" | "LATIN1" => (WINDOWS_1252, "Windows-1252", false),
+        _ => (UTF_8, "UTF-8", false),
+    }
+}
+
+/// Decodes raw bytes into normalized LF text along with detected encoding & BOM metadata.
+pub fn decode_bytes(raw: &[u8], encoding_override: Option<&str>) -> (String, String, bool, LineEnding) {
+    let (enc, label, has_bom, slice) = if let Some(ov) = encoding_override {
+        let (e, lbl, wants_bom) = resolve_encoding(ov);
+        let stripped = if e == UTF_8 && raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            &raw[3..]
+        } else if e == UTF_16LE && raw.starts_with(&[0xFF, 0xFE]) {
+            &raw[2..]
+        } else if e == UTF_16BE && raw.starts_with(&[0xFE, 0xFF]) {
+            &raw[2..]
+        } else {
+            raw
+        };
+        (e, lbl.to_string(), wants_bom || stripped.len() != raw.len(), stripped)
+    } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (UTF_8, "UTF-8".to_string(), true, &raw[3..])
+    } else if raw.starts_with(&[0xFF, 0xFE]) {
+        (UTF_16LE, "UTF-16 LE".to_string(), true, &raw[2..])
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        (UTF_16BE, "UTF-16 BE".to_string(), true, &raw[2..])
+    } else if std::str::from_utf8(raw).is_ok() {
+        (UTF_8, "UTF-8".to_string(), false, raw)
+    } else {
+        let mut detector = EncodingDetector::new();
+        detector.feed(raw, true);
+        let guessed = detector.guess(None, true);
+        let lbl = if guessed == GB18030 {
+            "GB18030"
+        } else if guessed == WINDOWS_1252 {
+            "Windows-1252"
+        } else {
+            guessed.name()
+        };
+        (guessed, lbl.to_string(), false, raw)
+    };
+
+    let (decoded, _, _) = enc.decode(slice);
+    let line_ending = detect_line_ending(&decoded);
+    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    (normalized, label, has_bom, line_ending)
+}
+
+/// Encodes text back to raw bytes with specified encoding, BOM, and line endings.
+pub fn encode_text(text: &str, encoding: &str, line_ending: &str, with_bom: bool) -> Vec<u8> {
+    let eol = LineEnding::from_label(line_ending);
+    let canonical_lf = text.replace("\r\n", "\n").replace('\r', "\n");
+    let formatted = match eol {
+        LineEnding::CrLf => canonical_lf.replace('\n', "\r\n"),
+        LineEnding::Cr => canonical_lf.replace('\n', "\r"),
+        LineEnding::Lf | LineEnding::Mixed => canonical_lf,
+    };
+
+    let (enc, _, _) = resolve_encoding(encoding);
+    let mut out = Vec::with_capacity(formatted.len() + 4);
+    if enc == UTF_16LE {
+        if with_bom {
+            out.extend_from_slice(&[0xFF, 0xFE]);
+        }
+        for u in formatted.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        return out;
+    }
+    if enc == UTF_16BE {
+        if with_bom {
+            out.extend_from_slice(&[0xFE, 0xFF]);
+        }
+        for u in formatted.encode_utf16() {
+            out.extend_from_slice(&u.to_be_bytes());
+        }
+        return out;
+    }
+
+    if enc == UTF_8 && with_bom {
+        out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    let (encoded, _, _) = enc.encode(&formatted);
+    out.extend_from_slice(&encoded);
+    out
+}
+
+pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResult<TextFileDocument> {
+    validate_path(path)?;
+    if !path.is_file() {
+        return Err(CoreError::NotFound(path.display().to_string()));
+    }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_TEXT_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过文本对比上限 64MB，请改用十六进制比较",
+            path.display()
+        )));
+    }
+    let raw = std::fs::read(path)?;
+    let is_binary = is_probably_binary(&raw);
+    let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, encoding_override);
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.split('\n').count()
+    };
+    let display = clean_display_path(path);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+
+    Ok(TextFileDocument {
+        language: detect_language_from_path(&display),
+        path: display,
+        file_name,
+        content,
+        encoding,
+        has_bom,
+        line_ending: line_ending.as_str().to_string(),
+        byte_size: meta.len(),
+        line_count,
+        is_binary,
+        read_only: meta.permissions().readonly(),
+        modified_ms,
+    })
+}
+
+pub fn write_text_file(
+    path: &Path,
+    content: &str,
+    encoding: &str,
+    line_ending: &str,
+    with_bom: bool,
+) -> CoreResult<TextFileStats> {
+    validate_path(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let bytes = encode_text(content, encoding, line_ending, with_bom);
+    std::fs::write(path, &bytes)?;
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.replace("\r\n", "\n").split('\n').count()
+    };
+    Ok(TextFileStats {
+        path: clean_display_path(path),
+        byte_size: bytes.len() as u64,
+        line_count,
+        encoding: encoding.to_string(),
+        has_bom: with_bom,
+        line_ending: LineEnding::from_label(line_ending).as_str().to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_gb18030_and_utf16() {
+        let sample = "第一行：明镜比对 ClearDiff\n第二行：专业对比工具";
+        let gbk = encode_text(sample, "GB18030", "CRLF", false);
+        let (decoded, enc, bom, eol) = decode_bytes(&gbk, None);
+        assert_eq!(decoded, sample);
+        assert_eq!(enc, "GB18030");
+        assert!(!bom);
+        assert_eq!(eol, LineEnding::CrLf);
+
+        let u16 = encode_text(sample, "UTF-16 LE", "LF", true);
+        let (decoded16, enc16, bom16, _) = decode_bytes(&u16, None);
+        assert_eq!(decoded16, sample);
+        assert_eq!(enc16, "UTF-16 LE");
+        assert!(bom16);
+    }
+
+    #[test]
+    fn detects_binary_properly() {
+        assert!(!is_probably_binary(b"Hello World\r\nLine 2\n"));
+        assert!(is_probably_binary(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00]));
+    }
+}

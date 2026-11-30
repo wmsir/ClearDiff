@@ -1,0 +1,11 @@
+[package]
+name = "cleardiff-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cleardiff-core = { path = "../cleardiff-core" }
+serde.workspace = true
+image.workspace = true
+base64.workspace = true
