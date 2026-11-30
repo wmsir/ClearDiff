@@ -273,7 +273,7 @@ pub fn execute_folder_sync(
     }
 
     // Delete deepest entries first so files are removed before parent directories
-    deletes.sort_by(|a, b| b.rel_path.len().cmp(&a.rel_path.len()));
+    deletes.sort_by_key(|a| std::cmp::Reverse(a.rel_path.len()));
     for item in deletes {
         let target = match item.action {
             SyncActionKind::DeleteLeft => left_root.join(&item.rel_path),
