@@ -255,8 +255,8 @@ mod tests {
         std::fs::write(&r, b"\x00\x01\x99\x03WORLD\xFF\xFE\xAA").unwrap();
 
         let summary = scan_hex_diff(&l, &r).unwrap();
-        assert_eq!(summary.diff_bytes, 7); // idx 2, idx 4..8 (5 bytes), idx 11
-        assert_eq!(summary.diff_ranges.len(), 3);
+        assert_eq!(summary.diff_bytes, 6); // idx 2, idx 4..6 ('HEL' vs 'WOR'), idx 8 ('O' vs 'D'), idx 11
+        assert_eq!(summary.diff_ranges.len(), 4);
 
         let hit = find_hex_pattern(&l, b"HELLO", 0).unwrap();
         assert_eq!(hit, Some(4));
