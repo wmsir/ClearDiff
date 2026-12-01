@@ -3,8 +3,9 @@ import { computed, nextTick, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
 import { deletePath, findDuplicateFiles, pickFolder, revealInExplorer } from '../api/ipc';
-import type { AppInfoDto, AppPreferences, DuplicateGroup, SessionKind } from '../api/types';
+import type { AppInfoDto, AppPreferences, DuplicateGroup, SessionKind, ShellMenuStatus } from '../api/types';
 import { formatBytes } from '../utils/format';
+import { appConfirm } from '../composables/useAppDialog';
 
 export type ActiveModal =
   | null
@@ -21,6 +22,8 @@ const props = defineProps<{
   appInfo: AppInfoDto | null;
   saveDraft: { kind: SessionKind; leftPath: string; rightPath: string; basePath?: string };
   checkingUpdates?: boolean;
+  shellMenuStatus?: ShellMenuStatus | null;
+  shellMenuBusy?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -30,6 +33,7 @@ const emit = defineEmits<{
   (e: 'save-preferences', prefs: AppPreferences): void;
   (e: 'reset-view-defaults'): void;
   (e: 'check-updates'): void;
+  (e: 'toggle-shell-menu'): void;
   (e: 'open-compare', leftPath: string, rightPath: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
 }>();
@@ -248,7 +252,10 @@ async function handleRevealPath(p: string) {
 
 async function removeDuplicateFile(groupSha: string, filePath: string) {
   if (props.preferences.confirmBeforeDelete !== false) {
-    const ok = window.confirm(`${t('dupDeleteConfirm')}\n${filePath}`);
+    const ok = await appConfirm(`${t('dupDeleteConfirm')}\n${filePath}`, {
+      title: activeLocale.value === 'en-US' ? 'Delete Duplicate File' : '删除重复文件',
+      danger: true,
+    });
     if (!ok) return;
   }
   try {
@@ -445,6 +452,37 @@ function applyPreferences() {
           </label>
         </div>
 
+        <div v-if="shellMenuStatus?.supported" class="pref-shell-card">
+          <div class="pref-shell-info">
+            <div class="pref-shell-title">
+              <span>{{ activeLocale === 'en-US' ? 'OS Right-Click Context Menu' : '系统右键直接对比菜单' }}</span>
+              <span class="stat-pill" :class="shellMenuStatus.registered ? 'green' : ''">
+                {{ shellMenuStatus.registered
+                  ? (activeLocale === 'en-US' ? 'Enabled' : '已启用')
+                  : (activeLocale === 'en-US' ? 'Not Enabled' : '未启用') }}
+              </span>
+            </div>
+            <div class="pref-shell-desc">
+              {{ activeLocale === 'en-US'
+                ? 'Select 2 files or 2 folders in Explorer/Finder/File Manager → Right-Click → "Compare with ClearDiff". Also supports 2-step cross-folder compare via "Select Left Side".'
+                : '在资源管理器中选中 2 个文件或 2 个文件夹 → 右键 →「使用 ClearDiff 对比」直接打开；也支持右键单选「设为左侧对比项」跨目录对比。' }}
+            </div>
+          </div>
+          <button
+            type="button"
+            class="btn sm"
+            :class="shellMenuStatus.registered ? '' : 'primary'"
+            :disabled="shellMenuBusy"
+            @click="emit('toggle-shell-menu')"
+          >
+            {{ shellMenuBusy
+              ? (activeLocale === 'en-US' ? 'Applying...' : '处理中...')
+              : shellMenuStatus.registered
+                ? (activeLocale === 'en-US' ? 'Remove Menu' : '移除右键菜单')
+                : (activeLocale === 'en-US' ? 'Enable Right-Click' : '一键启用右键菜单') }}
+          </button>
+        </div>
+
         <div v-if="savedViewDefaultsCount > 0" class="pref-reset-row">
           <button type="button" class="btn sm" @click="emit('reset-view-defaults')">
             <Icon name="refresh" :size="12" /> {{ t('prefViewDefaultsReset') }} ({{ savedViewDefaultsCount }})
@@ -584,7 +622,7 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.3' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.4' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ t('aboutDesc') }}
         </p>
@@ -800,5 +838,34 @@ kbd {
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+.pref-shell-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.pref-shell-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.pref-shell-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.pref-shell-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
 }
 </style>

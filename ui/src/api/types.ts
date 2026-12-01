@@ -73,6 +73,14 @@ export interface AppInfoDto {
   workspaceDir: string;
 }
 
+export interface ShellMenuStatus {
+  supported: boolean;
+  registered: boolean;
+  platform: string;
+  detail: string;
+  savedLeftPath?: string | null;
+}
+
 export interface CliLaunchArgs {
   kind: SessionKind;
   leftPath: string;
@@ -353,12 +361,15 @@ export interface FolderEntryNode {
   right?: SideFileMeta | null;
   detail?: string | null;
   pairedRelPath?: string | null;
+  contentDiff?: boolean;
+  diffChildCount?: number;
 }
 
 export interface FolderCompareStats {
   totalItems: number;
   sameFiles: number;
   diffFiles: number;
+  contentDiffFiles?: number;
   leftNewerFiles: number;
   rightNewerFiles: number;
   leftOrphanFiles: number;

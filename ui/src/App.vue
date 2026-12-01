@@ -14,6 +14,7 @@ import PictureCompareView from './components/PictureCompareView.vue';
 import GitCompareView, { type GitMergeConflictPayload } from './components/GitCompareView.vue';
 import DropZoneOverlay, { type DropOverlayMode, type DropSide } from './components/DropZoneOverlay.vue';
 import Modals, { type ActiveModal } from './components/Modals.vue';
+import AppDialogHost from './components/AppDialogHost.vue';
 import { activeLocale, t } from './i18n';
 import {
   deleteSession,
@@ -22,13 +23,17 @@ import {
   exportUnifiedPatch,
   getAppInfo,
   getCliLaunchArgs,
+  getShellIntegrationStatus,
   inspectGitRepo,
   isTauriRuntime,
   loadSessionStore,
   openExternalUrl,
+  readClipboardText,
   readTextFile,
   recordRecent,
+  registerShellIntegration,
   savePreferences,
+  unregisterShellIntegration,
   upsertSession,
   watchActivePaths,
 } from './api/ipc';
@@ -36,15 +41,17 @@ import { checkForUpdates, GITHUB_RELEASES_PAGE, type UpdateCheckResult } from '.
 import type {
   AppInfoDto,
   AppPreferences,
+  CliLaunchArgs,
   RecentComparison,
   SavedSession,
   SessionKind,
   SessionStoreData,
+  ShellMenuStatus,
   WorkbenchTab,
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.3';
+const FALLBACK_VERSION = '1.0.4';
 
 const appInfo = ref<AppInfoDto | null>(null);
 const store = ref<SessionStoreData>({
@@ -84,6 +91,8 @@ const saveDraft = ref<{ kind: SessionKind; leftPath: string; rightPath: string; 
 
 const updateBanner = ref<UpdateCheckResult | null>(null);
 const checkingUpdates = ref(false);
+const shellMenuStatus = ref<ShellMenuStatus | null>(null);
+const shellMenuBusy = ref(false);
 let startupUpdateTimer: number | null = null;
 
 const toasts = ref<Array<{ id: number; msg: string; level: 'info' | 'success' | 'error' }>>([]);
@@ -96,6 +105,8 @@ const dragPaths = ref<string[]>([]);
 const dragItemCount = ref(0);
 let unlistenDragDrop: (() => void) | null = null;
 let unlistenExternalChange: (() => void) | null = null;
+let unlistenOpenCompare: (() => void) | null = null;
+let unlistenShellNotice: (() => void) | null = null;
 let isUnmounted = false;
 let htmlDragDepth = 0;
 let lastDropSig = '';
@@ -307,11 +318,9 @@ function updateTabPaths(tab: WorkbenchTab, left: string, right: string, base?: s
 async function launchClipboardCompare() {
   let clipText = '';
   try {
-    if (navigator.clipboard?.readText) {
-      clipText = await navigator.clipboard.readText();
-    }
+    clipText = await readClipboardText();
   } catch {
-    // Clipboard permission denied or unavailable; open scratchpad ready for manual paste.
+    // Clipboard unavailable; open scratchpad ready for manual paste.
   }
   const isEn = activeLocale.value === 'en-US';
   openTab('textCompare', '', '', t('clipboardCompare'), undefined, undefined, {
@@ -1039,6 +1048,44 @@ onMounted(async () => {
       } else {
         unlistenExternalChange = unlistenExt;
       }
+
+      const unlistenOpen = await listen<CliLaunchArgs>('cleardiff://open-compare', (event) => {
+        const cli = event.payload;
+        if (!cli) return;
+        openTab(
+          cli.kind,
+          cli.leftPath,
+          cli.rightPath,
+          undefined,
+          cli.basePath ?? undefined,
+          cli.outputPath ?? undefined,
+        );
+        if (cli.leftPath && !cli.rightPath) {
+          const isEn = activeLocale.value === 'en-US';
+          notify(
+            isEn
+              ? `Loaded "${basename(cli.leftPath)}" on Left — select or drop a target on the Right`
+              : `已载入左侧「${basename(cli.leftPath)}」，请选择或拖入右侧对比目标`,
+            'info',
+          );
+        }
+      });
+      if (isUnmounted) {
+        unlistenOpen();
+      } else {
+        unlistenOpenCompare = unlistenOpen;
+      }
+
+      const unlistenNotice = await listen<string>('cleardiff://shell-notice', (event) => {
+        if (typeof event.payload === 'string' && event.payload.trim()) {
+          notify(event.payload, 'info');
+        }
+      });
+      if (isUnmounted) {
+        unlistenNotice();
+      } else {
+        unlistenShellNotice = unlistenNotice;
+      }
     } catch {
       // Non-fatal if event listener is unavailable
     }
@@ -1048,6 +1095,7 @@ onMounted(async () => {
     appInfo.value = await getAppInfo();
     store.value = await loadSessionStore();
     applyPreferencesToDom(store.value.preferences);
+    shellMenuStatus.value = await getShellIntegrationStatus().catch(() => null);
     const cli = await getCliLaunchArgs();
     if (cli) {
       openTab(cli.kind, cli.leftPath, cli.rightPath, undefined, cli.basePath ?? undefined, cli.outputPath ?? undefined);
@@ -1061,6 +1109,33 @@ onMounted(async () => {
     notify(String(err), 'error');
   }
 });
+
+async function toggleShellMenuIntegration() {
+  if (shellMenuBusy.value || !shellMenuStatus.value?.supported) return;
+  shellMenuBusy.value = true;
+  const isEn = activeLocale.value === 'en-US';
+  try {
+    if (shellMenuStatus.value.registered) {
+      shellMenuStatus.value = await unregisterShellIntegration();
+      notify(
+        isEn ? 'Removed ClearDiff from OS right-click menu' : '已移除系统右键对比菜单',
+        'info',
+      );
+    } else {
+      shellMenuStatus.value = await registerShellIntegration(store.value.preferences.locale || 'zh-CN');
+      notify(
+        isEn
+          ? 'Enabled OS right-click compare — select 2 files or folders and right-click "Compare with ClearDiff"'
+          : '已启用系统右键对比菜单：选中 2 个文件或文件夹 → 右键 →「使用 ClearDiff 对比」即可直接对比',
+        'success',
+      );
+    }
+  } catch (err) {
+    notify(String(err), 'error');
+  } finally {
+    shellMenuBusy.value = false;
+  }
+}
 
 onBeforeUnmount(() => {
   isUnmounted = true;
@@ -1082,6 +1157,14 @@ onBeforeUnmount(() => {
   if (unlistenExternalChange) {
     unlistenExternalChange();
     unlistenExternalChange = null;
+  }
+  if (unlistenOpenCompare) {
+    unlistenOpenCompare();
+    unlistenOpenCompare = null;
+  }
+  if (unlistenShellNotice) {
+    unlistenShellNotice();
+    unlistenShellNotice = null;
   }
   void watchActivePaths('', []);
 });
@@ -1260,6 +1343,8 @@ onBeforeUnmount(() => {
             :sessions="store.sessions"
             :recents="store.recents"
             :platform-label="platformLabel"
+            :shell-menu-status="shellMenuStatus"
+            :shell-menu-busy="shellMenuBusy"
             @new-session="(k) => openTab(k)"
             @launch-demo="launchDemo"
             @open-saved="openSavedSession"
@@ -1269,6 +1354,7 @@ onBeforeUnmount(() => {
             @save-recent="handleSaveRecentAsSession"
             @clipboard-compare="launchClipboardCompare"
             @open-duplicates="activeModal = 'duplicates'"
+            @toggle-shell-menu="toggleShellMenuIntegration"
           />
 
           <FolderCompareView
@@ -1473,15 +1559,21 @@ onBeforeUnmount(() => {
       :app-info="appInfo"
       :save-draft="saveDraft"
       :checking-updates="checkingUpdates"
+      :shell-menu-status="shellMenuStatus"
+      :shell-menu-busy="shellMenuBusy"
       @close="activeModal = null"
       @run-command="handleCommand"
       @save-session-confirm="handleSaveSessionConfirm"
       @save-preferences="(p) => updatePrefs(p)"
       @reset-view-defaults="handleResetViewDefaults"
       @check-updates="runUpdateCheck(true)"
+      @toggle-shell-menu="toggleShellMenuIntegration"
       @open-compare="handleOpenDuplicateCompare"
       @notify="notify"
     />
+
+    <!-- Branded ClearDiff Confirm / Prompt / Alert Dialog Host -->
+    <AppDialogHost />
 
     <!-- Split Left/Right OS & Web File Drag-and-Drop Overlay -->
     <DropZoneOverlay

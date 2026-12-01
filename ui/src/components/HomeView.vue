@@ -2,13 +2,15 @@
 import { computed, ref } from 'vue';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
-import type { RecentComparison, SavedSession, SessionKind } from '../api/types';
+import type { RecentComparison, SavedSession, SessionKind, ShellMenuStatus } from '../api/types';
 import { basename } from '../utils/format';
 
 const props = defineProps<{
   sessions: SavedSession[];
   recents: RecentComparison[];
   platformLabel: string;
+  shellMenuStatus?: ShellMenuStatus | null;
+  shellMenuBusy?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -21,6 +23,7 @@ const emit = defineEmits<{
   (e: 'save-recent', recent: RecentComparison): void;
   (e: 'clipboard-compare'): void;
   (e: 'open-duplicates'): void;
+  (e: 'toggle-shell-menu'): void;
 }>();
 
 const searchQuery = ref('');
@@ -322,6 +325,37 @@ function formatRelativeTime(iso: string): string {
           </div>
           <div class="sc-title">{{ t('duplicateFinder') }}</div>
           <div class="sc-desc">{{ t('duplicateFinderDesc') }}</div>
+        </div>
+
+        <div
+          v-if="shellMenuStatus?.supported"
+          class="session-card quick-card"
+          tabindex="0"
+          role="button"
+          @click="!shellMenuBusy && emit('toggle-shell-menu')"
+          @keydown.enter="!shellMenuBusy && emit('toggle-shell-menu')"
+          @keydown.space.prevent="!shellMenuBusy && emit('toggle-shell-menu')"
+        >
+          <div class="sc-top">
+            <div class="sc-icon-box" style="color: #2563eb; background: rgba(37, 99, 235, 0.14)">
+              <Icon name="folderCompare" :size="20" />
+            </div>
+            <span class="stat-pill" :class="shellMenuStatus.registered ? 'green' : 'blue'">
+              {{ shellMenuBusy
+                ? (activeLocale === 'en-US' ? 'Applying...' : '处理中...')
+                : shellMenuStatus.registered
+                  ? (activeLocale === 'en-US' ? 'Enabled' : '已启用')
+                  : (activeLocale === 'en-US' ? 'Click to Enable' : '一键启用') }}
+            </span>
+          </div>
+          <div class="sc-title">
+            {{ activeLocale === 'en-US' ? 'Right-Click Quick Compare' : '右键菜单直接对比' }}
+          </div>
+          <div class="sc-desc">
+            {{ activeLocale === 'en-US'
+              ? 'Select 2 files or 2 folders in file explorer and right-click "Compare with ClearDiff" directly'
+              : '在文件管理器中选中 2 个文件或 2 个文件夹，右键「使用 ClearDiff 对比」一键进入对比' }}
+          </div>
         </div>
       </div>
     </main>

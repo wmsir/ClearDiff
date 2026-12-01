@@ -105,6 +105,17 @@ ClearDiff --quiet --exit-code expected.json actual.json
 
 ## 更新日志 (Changelog)
 
+### v1.0.4
+- **零浏览器原生弹窗，全软件统一「明镜比对 ClearDiff」品牌提示**：
+  - 桌面端剪贴板全部迁移至 Rust 原生 `arboard` (`read_clipboard_text_cmd` / `write_clipboard_text_cmd`)，配合 Windows WebView2 `PermissionRequested` 权限拦截与鸿蒙 ArkWeb `onPermissionRequest` 拦截，彻底消除 `http://tauri.localhost 想要 查看复制到剪贴板的文本和图像` 弹窗。
+  - 构建统一品牌对话框宿主 (`AppDialogHost.vue` + `useAppDialog.ts`)，全面替换全仓 23 处 `window.confirm` / `window.prompt`，所有操作确认与输入提示均显示「明镜比对 ClearDiff」软件名与图标；原生系统文件/文件夹/保存对话框亦自动附加 `ClearDiff` 标题。
+- **系统右键菜单直接对比（Windows / macOS / Linux）**：
+  - 新增 `src-tauri/src/shell_integration.rs` 与 Windows NSIS 安装/卸载钩子 (`src-tauri/windows/hooks.nsh`)：选中 **2 个文件或 2 个文件夹** → 右键 → **「使用 ClearDiff 对比」** 即可直接进入对比（自动归并 Windows 多选并行进程，若 ClearDiff 已在运行则通过本机认证回环 IPC 置顶并在现有窗口新开对比标签页）。
+  - 同步提供经典两步跨目录右键工作流（「ClearDiff: 设为左侧对比项」→ 动态生成「ClearDiff: 与「xxx」对比」），并在主页快捷工具与偏好设置中提供一键启用/移除开关（支持便携版、macOS Finder 快速操作、Linux Nautilus / KDE Dolphin）。
+- **文件夹对比内容差异提示与体验大升级 (`cleardiff-fs` + `FolderCompareView`)**：
+  - 默认比对规则升级为多线程流式 **文件内容对比 (`CompareCriteria::Binary`)**，精准识别同大小文件的内容改动并消除纯时间戳差异误报；在 Rust 与 Web 引擎中新增 `contentDiff`、`contentDiffFiles` 与目录级 `diffChildCount` 冒泡统计。
+  - 状态栏「内容差异 / 左侧较新 / 右侧较新 / 仅左侧 / 仅右侧 / 相同」胶囊全部支持一键点击过滤；新增顶部差异告警横幅（支持「只看差异」、`F7`/`Shift+F7` 上/下一差异跳转、「打开差异对比」）、行内「对比」快捷按钮、大小差异高亮与单击即看的底部实时快速预览抽屉。
+
 ### v1.0.3
 - **无头 CLI 自动化与平台增强 (`src-tauri/cli.rs`, `watcher.rs`, `updater.ts`)**：
   - 新增无头 CI 命令行：`ClearDiff --report <out.(html|patch|csv)|-> [--kind text|folder|table|hex|picture|git] [--rules ...] [--include ...] [--exclude ...] [--quiet] [--exit-code] <left> <right>`（退出码 `0` 一致 / `1` 差异 / `2` 错误），无需图形环境。

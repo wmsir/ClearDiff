@@ -19,6 +19,7 @@ import type {
   SyncPreset,
 } from '../api/types';
 import { formatBytes } from '../utils/format';
+import { appConfirm } from '../composables/useAppDialog';
 
 const CRITERIA_VALUES: readonly CompareCriteria[] = ['timestampSize', 'binary', 'crc32', 'sha256', 'rulesBased'];
 const PRESET_VALUES: readonly SyncPreset[] = [
@@ -279,7 +280,10 @@ async function runSyncNow() {
           )
         : '',
     ].filter(Boolean);
-    if (!window.confirm(summaryLines.join('\n'))) return;
+    if (!(await appConfirm(summaryLines.join('\n'), {
+      title: tr('执行同步确认', 'Confirm Folder Sync'),
+      danger: hasDeletes && permanent,
+    }))) return;
   }
 
   executing.value = true;

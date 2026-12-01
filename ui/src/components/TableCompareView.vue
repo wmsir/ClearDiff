@@ -5,6 +5,7 @@ import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
 import { compareTableFiles, isTauriRuntime, pickFile, saveExportReport } from '../api/ipc';
 import type { TableAlignedRow, TableCompareOptions, TableCompareResult } from '../api/types';
+import { appConfirm } from '../composables/useAppDialog';
 
 // ---------------------------------------------------------------------------
 // v1.0.3 IPC contract (declared locally until @platform wires ipc.ts / types.ts)
@@ -125,16 +126,17 @@ watch(
 // External change auto-refresh (platform contract #54)
 watch(
   () => props.refreshNonce,
-  (n, o) => {
+  async (n, o) => {
     if (!n || n === o || !result.value) return;
     if (pendingCount.value > 0) {
-      if (!window.confirm(t('externalChangedConfirm'))) {
+      if (!(await appConfirm(t('externalChangedConfirm'), { title: tr('外部文件已更改', 'External File Changed'), danger: true }))) {
         emit('notify', t('externalChangedKept'), 'info');
         return;
       }
       clearEdits();
     }
-    void runCompare().then(() => emit('notify', t('externalReloaded'), 'info'));
+    await runCompare();
+    emit('notify', t('externalReloaded'), 'info');
   },
 );
 
@@ -142,7 +144,7 @@ async function runCompare() {
   const l = leftPathIn.value.trim();
   const r = rightPathIn.value.trim();
   if (!l || !r) return;
-  if (pendingCount.value > 0 && !window.confirm(tr('重新比较将丢弃未保存的单元格编辑，继续？', 'Re-comparing discards unsaved cell edits. Continue?'))) return;
+  if (pendingCount.value > 0 && !(await appConfirm(tr('重新比较将丢弃未保存的单元格编辑，继续？', 'Re-comparing discards unsaved cell edits. Continue?'), { title: tr('丢弃未保存编辑', 'Discard Unsaved Edits'), danger: true }))) return;
   clearEdits();
   emit('update-paths', l, r);
   const seq = ++compareSeq;
@@ -569,7 +571,7 @@ async function saveEdits() {
   if (rightEdits.value.size && loadedRightPath.value) jobs.push({ path: loadedRightPath.value, edits: buildEdits(rightEdits.value) });
   if (jobs.length === 0) return;
   const summary = jobs.map((j) => `• ${j.path} (${j.edits.length})`).join('\n');
-  if (!window.confirm(tr(`将单元格修改写回以下文件？\n${summary}`, `Write cell edits back to:\n${summary}`))) return;
+  if (!(await appConfirm(tr(`将单元格修改写回以下文件？\n${summary}`, `Write cell edits back to:\n${summary}`), { title: tr('保存表格修改', 'Save Table Edits') }))) return;
   try {
     let total = 0;
     for (const j of jobs) total += await saveTableCellEdits(j.path, delimiter.value || null, hasHeader.value, j.edits);
@@ -581,9 +583,9 @@ async function saveEdits() {
   }
 }
 
-function discardEdits() {
+async function discardEdits() {
   if (pendingCount.value === 0) return;
-  if (!window.confirm(tr('放弃所有未保存的单元格编辑？', 'Discard all unsaved cell edits?'))) return;
+  if (!(await appConfirm(tr('放弃所有未保存的单元格编辑？', 'Discard all unsaved cell edits?'), { title: tr('放弃修改', 'Discard Edits'), danger: true }))) return;
   clearEdits();
 }
 

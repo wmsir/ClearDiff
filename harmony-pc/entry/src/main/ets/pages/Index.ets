@@ -162,6 +162,9 @@ struct Index {
           }
           return this.buildStatusResponse(403, 'Forbidden', 'Blocked non-app origin');
         })
+        .onPermissionRequest((event) => {
+          event?.request?.deny();
+        })
         .onFirstContentfulPaint(() => this.markPageReady())
         .onPageEnd(() => this.markPageReady())
         .onErrorReceive(() => this.markPageReady())
@@ -179,6 +182,7 @@ struct Index {
             'deletePath',
             'saveFile',
             'openExternalUrl',
+            'writeClipboardText',
             'windowAction'
           ],
           controller: this.controller

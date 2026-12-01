@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod commands;
 pub mod demo;
+pub mod shell_integration;
 pub mod watcher;
 
 use std::path::{Path, PathBuf};
@@ -261,15 +262,71 @@ fn parse_cli_args() -> Option<CliLaunchArgs> {
     })
 }
 
+#[cfg(target_os = "windows")]
+fn install_webview2_permission_guard(app: &tauri::App) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    };
+    use webview2_com::{take_pwstr, PermissionRequestedEventHandler};
+    use windows_core::PWSTR;
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.with_webview(|webview| unsafe {
+            if let Ok(core) = webview.controller().CoreWebView2() {
+                let handler = PermissionRequestedEventHandler::create(Box::new(|_sender, args| {
+                    if let Some(args) = args {
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND(0);
+                        let mut uri_ptr = PWSTR::null();
+                        let kind_ok = args.PermissionKind(&mut kind).is_ok();
+                        let uri = if args.Uri(&mut uri_ptr).is_ok() {
+                            take_pwstr(uri_ptr)
+                        } else {
+                            String::new()
+                        };
+                        let lower = uri.to_ascii_lowercase();
+                        let is_local_app = lower.starts_with("http://tauri.localhost")
+                            || lower.starts_with("https://tauri.localhost")
+                            || lower.starts_with("http://localhost:1425");
+                        if kind_ok
+                            && kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+                            && is_local_app
+                        {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW);
+                        } else {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        }
+                    }
+                    Ok(())
+                }));
+                let mut token = 0i64;
+                let _ = core.add_PermissionRequested(&handler, &mut token);
+            }
+        });
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if let Some(exit_code) = cli::try_run_headless() {
         std::process::exit(exit_code);
     }
 
-    let cli_launch = parse_cli_args();
+    let cli_launch = match shell_integration::handle_shell_cli_early() {
+        shell_integration::ShellEarlyAction::Exit(code) => std::process::exit(code),
+        shell_integration::ShellEarlyAction::LaunchGui(args) => Some(args),
+        shell_integration::ShellEarlyAction::Normal => {
+            let parsed = parse_cli_args();
+            if let Some(ref args) = parsed {
+                if shell_integration::try_forward_compare_to_running_instance(args) {
+                    std::process::exit(0);
+                }
+            }
+            parsed
+        }
+    };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .enable_macos_default_menu(false)
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -279,6 +336,11 @@ pub fn run() {
                     let _ = app.set_menu(menu);
                 }
             }
+            #[cfg(target_os = "windows")]
+            install_webview2_permission_guard(app);
+
+            shell_integration::start_instance_ipc_server(app.handle().clone());
+
             let fallback_app_data = app
                 .path()
                 .app_data_dir()
@@ -291,6 +353,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info_cmd,
             commands::get_cli_launch_args_cmd,
+            commands::read_clipboard_text_cmd,
+            commands::write_clipboard_text_cmd,
+            commands::get_shell_integration_status_cmd,
+            commands::register_shell_integration_cmd,
+            commands::unregister_shell_integration_cmd,
             commands::pick_file_cmd,
             commands::pick_folder_cmd,
             commands::save_file_dialog_cmd,
@@ -361,6 +428,12 @@ pub fn run() {
             commands::stage_git_file_cmd,
             commands::unstage_git_file_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ClearDiff application");
+        .build(tauri::generate_context!())
+        .expect("error while building ClearDiff application");
+
+    app.run(|_app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            shell_integration::cleanup_instance_ipc_file();
+        }
+    });
 }

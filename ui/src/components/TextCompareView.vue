@@ -7,11 +7,13 @@ import {
   exportTextDiffHtml,
   exportUnifiedPatch,
   pickFile,
+  readClipboardText,
   readTextFile,
   saveExportReport,
   saveFileDialog,
   saveTextFile,
 } from '../api/ipc';
+import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import type { DiffRowKind, InlineSpan } from '../api/types';
 import { basename, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
 import {
@@ -404,7 +406,7 @@ watch(
 // Platform external-change auto-refresh contract (#54)
 watch(
   () => props.refreshNonce,
-  (n, o) => {
+  async (n, o) => {
     if (!n || n === o) return;
     const lp = leftPathInput.value.trim();
     const rp = rightPathInput.value.trim();
@@ -426,7 +428,7 @@ watch(
               '文件已在外部修改，是否放弃未保存的编辑并重新载入？',
               'File changed on disk. Discard unsaved edits and reload?',
             );
-      if (!window.confirm(confirmMsg)) {
+      if (!(await appConfirm(confirmMsg, { title: tr('外部文件已更改', 'External File Changed'), danger: true }))) {
         const keptMsg =
           t('externalChangedKept') !== 'externalChangedKept'
             ? t('externalChangedKept')
@@ -439,14 +441,13 @@ watch(
     const tasks: Promise<void>[] = [];
     if (reloadLeft) tasks.push(loadSide('left', null, true));
     if (reloadRight) tasks.push(loadSide('right', null, true));
-    void Promise.all(tasks).then(async () => {
-      await computeDiff();
-      const reloadedMsg =
-        t('externalReloaded') !== 'externalReloaded'
-          ? t('externalReloaded')
-          : tr('文件已在外部修改，已刷新', 'File changed on disk — reloaded');
-      emit('notify', reloadedMsg, 'info');
-    });
+    await Promise.all(tasks);
+    await computeDiff();
+    const reloadedMsg =
+      t('externalReloaded') !== 'externalReloaded'
+        ? t('externalReloaded')
+        : tr('文件已在外部修改，已刷新', 'File changed on disk — reloaded');
+    emit('notify', reloadedMsg, 'info');
   },
 );
 
@@ -957,19 +958,20 @@ async function browseSide(side: 'left' | 'right') {
 
 async function pasteFromClipboard(side: 'left' | 'right') {
   let clipText: string | null = null;
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
-    try {
-      clipText = await navigator.clipboard.readText();
-    } catch {
-      clipText = null;
-    }
+  try {
+    clipText = await readClipboardText();
+  } catch {
+    clipText = null;
   }
   if (clipText === null) {
-    const manual = window.prompt(
+    const manual = await appPrompt(
       side === 'left'
-        ? tr('当前环境限制自动读取剪贴板，请按 Ctrl+V 粘贴左侧文本：', 'Paste text for Left side:')
-        : tr('当前环境限制自动读取剪贴板，请按 Ctrl+V 粘贴右侧文本：', 'Paste text for Right side:'),
-      '',
+        ? tr('无法自动读取剪贴板，请按 Ctrl+V 粘贴左侧文本：', 'Unable to read clipboard automatically — paste Left text below:')
+        : tr('无法自动读取剪贴板，请按 Ctrl+V 粘贴右侧文本：', 'Unable to read clipboard automatically — paste Right text below:'),
+      {
+        title: tr('从剪贴板粘贴', 'Paste from Clipboard'),
+        multiline: true,
+      },
     );
     if (manual === null) return;
     clipText = manual;

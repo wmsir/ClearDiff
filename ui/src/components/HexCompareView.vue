@@ -3,9 +3,10 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
-import { findHexPattern, isTauriRuntime, patchHexFile, pickFile, readHexPage, scanHexDiff } from '../api/ipc';
+import { findHexPattern, isTauriRuntime, patchHexFile, pickFile, readHexPage, scanHexDiff, writeClipboardText } from '../api/ipc';
 import type { HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary } from '../api/types';
 import { formatBytes } from '../utils/format';
+import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
 // ---------------------------------------------------------------------------
 // v1.0.3 IPC contract (declared locally until @platform wires ipc.ts / types.ts)
@@ -391,12 +392,12 @@ function fileOffsetToVisual(side: 'left' | 'right', fileOff: number): number {
 // ---------------------------------------------------------------------------
 watch(
   () => [props.leftPath, props.rightPath],
-  ([l, r]) => {
+  async ([l, r]) => {
     const nextL = (l ?? '').trim();
     const nextR = (r ?? '').trim();
     const changed = (!!nextL && nextL !== leftPathIn.value.trim()) || (!!nextR && nextR !== rightPathIn.value.trim());
     if (!changed) return;
-    if (hasPendingPatches.value && !window.confirm(tr('切换文件将丢弃未保存的字节修改，继续？', 'Switching files discards unsaved byte patches. Continue?'))) {
+    if (hasPendingPatches.value && !(await appConfirm(tr('切换文件将丢弃未保存的字节修改，继续？', 'Switching files discards unsaved byte patches. Continue?'), { title: tr('丢弃未保存修改', 'Discard Unsaved Patches'), danger: true }))) {
       return;
     }
     if (nextL) leftPathIn.value = nextL;
@@ -410,15 +411,16 @@ watch(
 // External change auto-refresh (platform contract #54)
 watch(
   () => props.refreshNonce,
-  (n, o) => {
+  async (n, o) => {
     if (!n || n === o || (!summary.value && !alignedScan.value)) return;
     if (hasPendingPatches.value) {
-      if (!window.confirm(t('externalChangedConfirm'))) {
+      if (!(await appConfirm(t('externalChangedConfirm'), { title: tr('外部文件已更改', 'External File Changed'), danger: true }))) {
         emit('notify', t('externalChangedKept'), 'info');
         return;
       }
     }
-    void loadAll({ forceDiscard: true, keepOffset: true }).then(() => emit('notify', t('externalReloaded'), 'info'));
+    await loadAll({ forceDiscard: true, keepOffset: true });
+    emit('notify', t('externalReloaded'), 'info');
   },
 );
 
@@ -433,7 +435,7 @@ async function loadAll(opts: { forceDiscard?: boolean; keepOffset?: boolean; pre
     return;
   }
   if (!opts.forceDiscard && !opts.preserveSide && hasPendingPatches.value) {
-    if (!window.confirm(tr('重新扫描将丢弃未保存的字节修改，继续？', 'Re-comparing discards unsaved byte patches. Continue?'))) {
+    if (!(await appConfirm(tr('重新扫描将丢弃未保存的字节修改，继续？', 'Re-comparing discards unsaved byte patches. Continue?'), { title: tr('丢弃未保存修改', 'Discard Unsaved Patches'), danger: true }))) {
       return;
     }
   }
@@ -620,7 +622,7 @@ async function browseSide(side: 'left' | 'right') {
   try {
     const picked = await pickFile(side === 'left' ? tr('选择左侧二进制文件', 'Choose left binary file') : tr('选择右侧二进制文件', 'Choose right binary file'));
     if (!picked) return;
-    if (hasPendingPatches.value && !window.confirm(tr('切换文件将丢弃未保存的字节修改，继续？', 'Switching files discards unsaved byte patches. Continue?'))) {
+    if (hasPendingPatches.value && !(await appConfirm(tr('切换文件将丢弃未保存的字节修改，继续？', 'Switching files discards unsaved byte patches. Continue?'), { title: tr('丢弃未保存修改', 'Discard Unsaved Patches'), danger: true }))) {
       return;
     }
     if (side === 'left') leftPathIn.value = picked;
@@ -850,18 +852,7 @@ function formatBytesAs(bytes: number[], fmt: 'hex' | 'c' | 'base64'): string {
 }
 
 async function copyText(text: string) {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return;
-  }
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  document.execCommand('copy');
-  document.body.removeChild(ta);
+  await writeClipboardText(text);
 }
 
 async function copySelection(fmt: 'hex' | 'c' | 'base64' = copyFormat.value) {
@@ -1130,13 +1121,14 @@ function applyPatch(side: 'left' | 'right', fileOffset: number, value: number) {
   }
 }
 
-function editByte(side: 'left' | 'right', fileOffset: number | null) {
+async function editByte(side: 'left' | 'right', fileOffset: number | null) {
   if (fileOffset == null) return;
   const cur = getEffectiveByteByFileOffset(side, fileOffset);
   const sideLabel = side === 'left' ? tr('左侧', 'Left') : tr('右侧', 'Right');
-  const input = window.prompt(
+  const input = await appPrompt(
     tr(`修改${sideLabel} 偏移 0x${toOffsetHex(fileOffset)} 的字节值 (00-FF):`, `Edit ${sideLabel} byte at 0x${toOffsetHex(fileOffset)} (00-FF):`),
     cur != null ? toHex(cur) : '00',
+    { title: tr('修改字节', 'Edit Byte') },
   );
   if (input == null) return;
   const clean = input.trim().replace(/^0x/i, '');

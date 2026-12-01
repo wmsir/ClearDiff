@@ -1,4 +1,5 @@
 import { common, Want } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { util } from '@kit.ArkTS';
@@ -42,7 +43,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.3';
+  readonly appVersion: string = '1.0.4';
 
   getPlatform(): string {
     return 'harmonyos-pc';
@@ -407,6 +408,18 @@ export class HarmonyBridge {
       await ctx.startAbility(want);
       return true;
     } catch {
+      return false;
+    }
+  }
+
+  async writeClipboardText(text: string): Promise<boolean> {
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text ?? '');
+      const sysPasteboard = pasteboard.getSystemPasteboard();
+      await sysPasteboard.setData(data);
+      return true;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'writeClipboardText failed: %{public}s', String(err));
       return false;
     }
   }

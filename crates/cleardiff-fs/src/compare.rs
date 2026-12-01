@@ -22,8 +22,8 @@ use crate::archive::{read_archive_entry_bytes, scan_archive};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum CompareCriteria {
-    #[default]
     TimestampSize,
+    #[default]
     Binary,
     Crc32,
     Sha256,
@@ -62,7 +62,7 @@ fn default_ts_tol() -> i64 {
 impl Default for FolderCompareOptions {
     fn default() -> Self {
         Self {
-            criteria: CompareCriteria::TimestampSize,
+            criteria: CompareCriteria::Binary,
             timestamp_tolerance_secs: 2,
             include_masks: Vec::new(),
             exclude_masks: vec![
@@ -120,6 +120,13 @@ pub struct FolderEntryNode {
     /// on the opposite side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_rel_path: Option<String>,
+    /// True when both sides exist and file contents are confirmed different (or for a directory,
+    /// when any nested descendant has content differences).
+    #[serde(default)]
+    pub content_diff: bool,
+    /// For directories, total number of non-identical descendant files nested inside.
+    #[serde(default)]
+    pub diff_child_count: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,6 +135,8 @@ pub struct FolderCompareStats {
     pub total_items: usize,
     pub same_files: usize,
     pub diff_files: usize,
+    /// Total paired files whose contents differ (including LeftNewer / RightNewer with content changes).
+    pub content_diff_files: usize,
     pub left_newer_files: usize,
     pub right_newer_files: usize,
     pub left_orphan_files: usize,
@@ -395,9 +404,19 @@ pub(crate) fn compare_file_pair(
             if left.meta.size == right.meta.size && delta_ms.abs() <= tol_ms {
                 (FolderDiffStatus::Same, None)
             } else if delta_ms > tol_ms {
-                (FolderDiffStatus::LeftNewer, Some("左侧较新".into()))
+                let msg = if left.meta.size != right.meta.size {
+                    "大小不同 · 左侧较新"
+                } else {
+                    "左侧较新"
+                };
+                (FolderDiffStatus::LeftNewer, Some(msg.into()))
             } else if delta_ms < -tol_ms {
-                (FolderDiffStatus::RightNewer, Some("右侧较新".into()))
+                let msg = if left.meta.size != right.meta.size {
+                    "大小不同 · 右侧较新"
+                } else {
+                    "右侧较新"
+                };
+                (FolderDiffStatus::RightNewer, Some(msg.into()))
             } else {
                 (FolderDiffStatus::Diff, Some("文件大小不同".into()))
             }
@@ -676,18 +695,32 @@ pub fn compare_folders(
             let depth = rel.matches('/').count();
             let is_archive = !is_dir && archive_kind_from_name(&name).is_some();
 
-            let (status, detail) = match (l_opt, r_opt) {
+            let (status, detail, content_diff) = match (l_opt, r_opt) {
                 (Some(l), Some(r)) => {
                     if l.meta.is_dir && r.meta.is_dir {
-                        (FolderDiffStatus::Same, None)
+                        (FolderDiffStatus::Same, None, false)
                     } else if l.meta.is_dir != r.meta.is_dir {
-                        (FolderDiffStatus::Diff, Some("类型不同 (文件 vs 文件夹)".into()))
+                        (
+                            FolderDiffStatus::Diff,
+                            Some("类型不同 (文件 vs 文件夹)".into()),
+                            true,
+                        )
                     } else {
-                        compare_file_pair(l, r, opts)
+                        let (st, det) = compare_file_pair(l, r, opts);
+                        let is_content_diff = match opts.criteria {
+                            CompareCriteria::TimestampSize => l.meta.size != r.meta.size,
+                            CompareCriteria::Binary
+                            | CompareCriteria::Crc32
+                            | CompareCriteria::Sha256
+                            | CompareCriteria::RulesBased => {
+                                !matches!(st, FolderDiffStatus::Same | FolderDiffStatus::Error)
+                            }
+                        };
+                        (st, det, is_content_diff)
                     }
                 }
-                (Some(_), None) => (FolderDiffStatus::LeftOrphan, None),
-                (None, Some(_)) => (FolderDiffStatus::RightOrphan, None),
+                (Some(_), None) => (FolderDiffStatus::LeftOrphan, None, false),
+                (None, Some(_)) => (FolderDiffStatus::RightOrphan, None, false),
                 (None, None) => unreachable!(),
             };
 
@@ -703,6 +736,8 @@ pub fn compare_folders(
                 right: r_opt.map(|x| x.meta.clone()),
                 detail,
                 paired_rel_path: None,
+                content_diff,
+                diff_child_count: 0,
             }
         })
         .collect();
@@ -717,8 +752,11 @@ pub fn compare_folders(
         0
     };
 
-    // Bubble up child diff statuses to parent folders so collapsed folders clearly show differences
+    // Bubble up child diff statuses, content-diff flags, and changed child counts to parent folders
+    // so collapsed folders clearly show differences.
     let mut folder_status: BTreeMap<String, FolderDiffStatus> = BTreeMap::new();
+    let mut folder_content_diff: BTreeSet<String> = BTreeSet::new();
+    let mut folder_diff_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut folder_has_files: BTreeSet<String> = BTreeSet::new();
     for node in &nodes {
         let is_pure_dir = node.is_dir
@@ -732,6 +770,12 @@ pub fn compare_folders(
                     .entry(cur.to_string())
                     .or_insert(FolderDiffStatus::Same);
                 *entry = merge_folder_status(*entry, node.status);
+                if node.content_diff {
+                    folder_content_diff.insert(cur.to_string());
+                }
+                if node.status != FolderDiffStatus::Same {
+                    *folder_diff_counts.entry(cur.to_string()).or_insert(0) += 1;
+                }
                 cur = cur.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             }
         }
@@ -743,6 +787,12 @@ pub fn compare_folders(
         if both_dirs {
             if let Some(&agg) = folder_status.get(&node.rel_path) {
                 node.status = agg;
+            }
+            if folder_content_diff.contains(&node.rel_path) {
+                node.content_diff = true;
+            }
+            if let Some(&cnt) = folder_diff_counts.get(&node.rel_path) {
+                node.diff_child_count = cnt;
             }
         }
     }
@@ -777,6 +827,9 @@ pub fn compare_folders(
             if !r.is_dir {
                 stats.total_right_bytes += r.size;
             }
+        }
+        if node.content_diff {
+            stats.content_diff_files += 1;
         }
         match node.status {
             FolderDiffStatus::Same => stats.same_files += 1,
@@ -1153,6 +1206,8 @@ mod tests {
                     }),
                     detail: None,
                     paired_rel_path: None,
+                    content_diff: true,
+                    diff_child_count: 1,
                 },
                 FolderEntryNode {
                     rel_path: "docs/report, \"v1\".txt".into(),
@@ -1180,6 +1235,8 @@ mod tests {
                     }),
                     detail: Some("大小, \"不同\"".into()),
                     paired_rel_path: None,
+                    content_diff: true,
+                    diff_child_count: 0,
                 },
                 FolderEntryNode {
                     rel_path: "=CMD()|evil.txt".into(),
@@ -1200,6 +1257,8 @@ mod tests {
                     }),
                     detail: Some("+SUM(A1:A2)".into()),
                     paired_rel_path: None,
+                    content_diff: false,
+                    diff_child_count: 0,
                 },
             ],
             stats: FolderCompareStats::default(),
@@ -1415,6 +1474,40 @@ mod tests {
         // Validation checks
         assert!(find_duplicate_files(&tmp.join("nonexistent_dir")).is_err());
         assert!(find_duplicate_files(&tmp.join("unique.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn default_compare_flags_same_size_content_diff_and_bubbles_parent_counts() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_content_diff_{}", std::process::id()));
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(left.join("plugins")).unwrap();
+        std::fs::create_dir_all(right.join("plugins")).unwrap();
+
+        // Identical files
+        std::fs::write(left.join("same.json"), b"{\"ok\":true}").unwrap();
+        std::fs::write(right.join("same.json"), b"{\"ok\":true}").unwrap();
+        // Same-size 1-byte content edit inside nested folder!
+        std::fs::write(left.join("plugins/config.json"), b"{\"mode\":\"A\"}").unwrap();
+        std::fs::write(right.join("plugins/config.json"), b"{\"mode\":\"B\"}").unwrap();
+        // Different-size edit at root
+        std::fs::write(left.join("identity.json"), b"{\"name\":\"alice-new\"}").unwrap();
+        std::fs::write(right.join("identity.json"), b"{\"name\":\"alice\"}").unwrap();
+
+        let res = compare_folders(&left, &right, &FolderCompareOptions::default()).unwrap();
+        assert_eq!(res.stats.same_files, 1);
+        assert_eq!(res.stats.content_diff_files, 2);
+
+        let cfg = res.entries.iter().find(|e| e.rel_path == "plugins/config.json").unwrap();
+        assert!(cfg.content_diff);
+        assert_ne!(cfg.status, FolderDiffStatus::Same);
+
+        let dir = res.entries.iter().find(|e| e.rel_path == "plugins").unwrap();
+        assert!(dir.content_diff);
+        assert_eq!(dir.diff_child_count, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -30,6 +30,7 @@ import type {
   SavedSession,
   SessionKind,
   SessionStoreData,
+  ShellMenuStatus,
   SyncActionItem,
   SyncExecutionReport,
   SyncPlan,
@@ -135,14 +136,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.3',
+      version: harmony.getAppVersion() || '1.0.4',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: 'HarmonyOS Sandbox',
     };
   }
   return {
-    version: '1.0.3',
+    version: '1.0.4',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -152,6 +153,89 @@ export async function getAppInfo(): Promise<AppInfoDto> {
 export async function getCliLaunchArgs(): Promise<CliLaunchArgs | null> {
   if (!isTauriRuntime()) return null;
   return invoke<CliLaunchArgs | null>('get_cli_launch_args_cmd');
+}
+
+/**
+ * Reads plain text from the OS clipboard natively on desktop (Tauri `arboard`)
+ * so Chromium/WebView2 never pops up a `http://tauri.localhost` permission prompt.
+ */
+export async function readClipboardText(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('read_clipboard_text_cmd');
+  }
+  const harmony = getHarmonyBridge();
+  if (harmony && typeof harmony.readClipboardText === 'function') {
+    const res = await harmony.readClipboardText();
+    return typeof res === 'string' ? res : '';
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+    return navigator.clipboard.readText();
+  }
+  throw new Error('Clipboard read unavailable');
+}
+
+/**
+ * Writes plain text to the OS clipboard natively on desktop (Tauri `arboard`)
+ * and HarmonyOS Pasteboard, falling back cleanly on web previews.
+ */
+export async function writeClipboardText(text: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('write_clipboard_text_cmd', { text });
+    return;
+  }
+  const harmony = getHarmonyBridge();
+  if (harmony && typeof harmony.writeClipboardText === 'function') {
+    const ok = await harmony.writeClipboardText(text);
+    if (ok) return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // fall through to textarea fallback
+    }
+  }
+  if (typeof document !== 'undefined') {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    return;
+  }
+  throw new Error('Clipboard write unavailable');
+}
+
+export async function getShellIntegrationStatus(): Promise<ShellMenuStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      registered: false,
+      platform: isHarmonyRuntime() ? 'harmonyos-pc' : 'web',
+      detail: '',
+      savedLeftPath: null,
+    };
+  }
+  return invoke<ShellMenuStatus>('get_shell_integration_status_cmd');
+}
+
+export async function registerShellIntegration(locale: string): Promise<ShellMenuStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error('OS context menu integration requires the desktop client');
+  }
+  return invoke<ShellMenuStatus>('register_shell_integration_cmd', { locale });
+}
+
+export async function unregisterShellIntegration(): Promise<ShellMenuStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error('OS context menu integration requires the desktop client');
+  }
+  return invoke<ShellMenuStatus>('unregister_shell_integration_cmd');
 }
 
 export async function pickFile(

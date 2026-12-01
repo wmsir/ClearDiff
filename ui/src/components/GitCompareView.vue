@@ -21,7 +21,9 @@ import {
   revealInExplorer,
   saveExportReport,
   saveTextFile,
+  writeClipboardText,
 } from '../api/ipc';
+import { appConfirm } from '../composables/useAppDialog';
 import type {
   GitBlameLine,
   GitChangedFile,
@@ -834,10 +836,10 @@ watch(
 // Platform Contract #54/#57: external disk-change refresh watcher
 watch(
   () => props.refreshNonce,
-  (nextNonce, prevNonce) => {
+  async (nextNonce, prevNonce) => {
     if (!nextNonce || nextNonce === prevNonce || !repoInfo.value) return;
     if (rightDirty.value) {
-      if (!window.confirm(gt('externalChangedConfirm'))) {
+      if (!(await appConfirm(gt('externalChangedConfirm'), { title: tr('外部文件已更改', 'External File Changed'), danger: true }))) {
         emit('notify', gt('externalChangedKept'), 'info');
         return;
       }
@@ -890,13 +892,14 @@ function pickDefaultRefs(info: GitRepoInfo): [string, string] {
   return ['HEAD', REF_WORKING_TREE];
 }
 
-function confirmDiscardUnsaved(): boolean {
+async function confirmDiscardUnsaved(): Promise<boolean> {
   if (!rightDirty.value) return true;
-  return window.confirm(
+  return appConfirm(
     tr(
       '当前工作区文件有未保存的修改，是否放弃修改并继续？',
       'You have unsaved edits in the working tree file. Discard changes and continue?',
     ),
+    { title: tr('放弃未保存修改', 'Discard Unsaved Edits'), danger: true },
   );
 }
 
@@ -954,7 +957,7 @@ function statusMeta(
 async function loadRepo(autoCompare = true) {
   const target = repoInput.value.trim();
   if (!target) return;
-  if (!confirmDiscardUnsaved()) return;
+  if (!(await confirmDiscardUnsaved())) return;
 
   loadingRepo.value = true;
   emit('status', tr('正在读取 Git 仓库信息...', 'Inspecting Git repository...'));
@@ -1077,7 +1080,7 @@ async function runCompare(opts?: RunCompareOptions): Promise<boolean> {
   const nextLeft = (opts?.left ?? leftRef.value).trim();
   const nextRight = (opts?.right ?? rightRef.value).trim();
   if (!root || !nextLeft || !nextRight) return false;
-  if (!opts?.skipDirtyCheck && !confirmDiscardUnsaved()) return false;
+  if (!opts?.skipDirtyCheck && !(await confirmDiscardUnsaved())) return false;
 
   // Apply mutations ONLY after the user confirms discarding unsaved edits
   leftRef.value = nextLeft;
@@ -1124,7 +1127,7 @@ async function runCompare(opts?: RunCompareOptions): Promise<boolean> {
 async function inspectSingleCommit(commit: GitCommitInfo) {
   const root = (repoInfo.value?.repoRoot || repoInput.value).trim();
   if (!root) return;
-  if (!confirmDiscardUnsaved()) return;
+  if (!(await confirmDiscardUnsaved())) return;
 
   const seq = ++compareSeq;
   loadingDiff.value = true;
@@ -1188,7 +1191,7 @@ async function copyMergeBaseSha() {
   const mb = result.value?.mergeBase;
   if (!mb) return;
   try {
-    await navigator.clipboard.writeText(mb);
+    await writeClipboardText(mb);
     emit(
       'notify',
       tr(`已复制 merge-base SHA: ${mb.slice(0, 12)}`, `Copied merge-base SHA: ${mb.slice(0, 12)}`),
@@ -1703,7 +1706,7 @@ async function selectFile(
 ) {
   if (!result.value) return;
   ctxMenu.value = null;
-  if (!opts?.skipDirtyCheck && activeFile.value?.path !== file.path && !confirmDiscardUnsaved()) {
+  if (!opts?.skipDirtyCheck && activeFile.value?.path !== file.path && !(await confirmDiscardUnsaved())) {
     return;
   }
 
@@ -1883,7 +1886,7 @@ async function openFileHistoryFor(file: GitChangedFile) {
 
 async function previewFileAtHistoryCommit(commit: GitCommitInfo) {
   if (!activeFile.value || !result.value) return;
-  if (!confirmDiscardUnsaved()) return;
+  if (!(await confirmDiscardUnsaved())) return;
   historySnapshot.value = commit;
   await loadBlobsForActiveFile(
     activeFile.value,
@@ -2022,7 +2025,7 @@ async function copyRevisionContent() {
   const text = revisionViewer.value?.doc?.content;
   if (text == null) return;
   try {
-    await navigator.clipboard.writeText(text);
+    await writeClipboardText(text);
     emit(
       'notify',
       tr('已复制该历史版本全文到剪贴板', 'Copied revision content to clipboard'),
@@ -2053,11 +2056,12 @@ async function restoreRevisionToWorkingTree() {
   const rv = revisionViewer.value;
   const root = (result.value?.repoRoot || repoInfo.value?.repoRoot || repoInput.value).trim();
   if (!rv || !root) return;
-  const ok = window.confirm(
+  const ok = await appConfirm(
     tr(
       `确定将工作区文件 "${rv.resolvedPath}" 恢复为提交 ${rv.commit.shortHash} 版本吗？\n当前工作区未提交的改动将被覆盖。`,
       `Restore working-tree file "${rv.resolvedPath}" to commit ${rv.commit.shortHash}?\nUncommitted changes in the working tree will be overwritten.`,
     ),
+    { title: tr('恢复工作区文件', 'Restore Working-Tree File'), danger: true },
   );
   if (!ok) return;
   try {
@@ -2315,11 +2319,12 @@ async function checkoutSide(file: GitChangedFile, side: 'left' | 'right') {
     );
     return;
   }
-  const ok = window.confirm(
+  const ok = await appConfirm(
     tr(
       `确定将工作区文件 "${targetRel}" 恢复为 ${formatRefBadge(sourceRef)} 版本吗？\n当前工作区未提交的改动将被覆盖。`,
       `Restore working-tree file "${targetRel}" to ${formatRefBadge(sourceRef)}?\nUncommitted working-tree changes will be overwritten.`,
     ),
+    { title: tr('检出覆盖确认', 'Confirm Checkout Overwrite'), danger: true },
   );
   if (!ok) return;
 
@@ -2353,7 +2358,7 @@ function openContextMenu(file: GitChangedFile, ev: MouseEvent) {
 
 async function copyFilePath(relPath: string) {
   try {
-    await navigator.clipboard.writeText(relPath);
+    await writeClipboardText(relPath);
     emit('notify', tr(`已复制路径: ${relPath}`, `Copied path: ${relPath}`), 'info');
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -2462,7 +2467,7 @@ async function applyGitDifftool() {
 
 async function copyDifftoolCommands() {
   try {
-    await navigator.clipboard.writeText(difftoolOutput.value || manualDifftoolCommands.value);
+    await writeClipboardText(difftoolOutput.value || manualDifftoolCommands.value);
     emit(
       'notify',
       tr('已复制 Git 配置命令到剪贴板', 'Copied Git config commands to clipboard'),

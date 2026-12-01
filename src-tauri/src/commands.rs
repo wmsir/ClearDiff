@@ -46,6 +46,9 @@ use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::demo::{ensure_demo_workspace, DemoPathsDto};
+use crate::shell_integration::{
+    get_context_menu_status, register_context_menu, unregister_context_menu, ShellMenuStatus,
+};
 use crate::watcher::WatcherManager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +75,7 @@ pub struct AppState {
     pub store: RwLock<SessionStoreData>,
     pub cli_launch: RwLock<Option<CliLaunchArgs>>,
     pub watcher: WatcherManager,
+    pub clipboard: Mutex<Option<arboard::Clipboard>>,
 }
 
 impl AppState {
@@ -82,8 +86,84 @@ impl AppState {
             store: RwLock::new(store),
             cli_launch: RwLock::new(cli_launch),
             watcher: WatcherManager::new(),
+            clipboard: Mutex::new(None),
         }
     }
+}
+
+fn brand_dialog_title(title: Option<String>) -> String {
+    match title.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() => {
+            if t.contains("ClearDiff") || t.contains("明镜比对") {
+                t.to_string()
+            } else {
+                format!("ClearDiff — {t}")
+            }
+        }
+        _ => "ClearDiff".into(),
+    }
+}
+
+#[tauri::command]
+pub fn read_clipboard_text_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let mut guard = state.clipboard.lock().map_err(map_err)?;
+    if guard.is_none() {
+        *guard = Some(arboard::Clipboard::new().map_err(map_err)?);
+    }
+    if let Some(cb) = guard.as_mut() {
+        match cb.get_text() {
+            Ok(text) => return Ok(text),
+            Err(arboard::Error::ContentNotAvailable) => return Ok(String::new()),
+            Err(_) => {
+                // Re-open handle once in case the display/clipboard session reset
+                *guard = None;
+            }
+        }
+    }
+    let mut fresh = arboard::Clipboard::new().map_err(map_err)?;
+    let res = match fresh.get_text() {
+        Ok(text) => Ok(text),
+        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+        Err(e) => Err(e.to_string()),
+    };
+    *guard = Some(fresh);
+    res
+}
+
+#[tauri::command]
+pub fn write_clipboard_text_cmd(
+    state: State<'_, AppState>,
+    text: String,
+) -> Result<(), String> {
+    let mut guard = state.clipboard.lock().map_err(map_err)?;
+    if guard.is_none() {
+        *guard = Some(arboard::Clipboard::new().map_err(map_err)?);
+    }
+    if let Some(cb) = guard.as_mut() {
+        if cb.set_text(text.clone()).is_ok() {
+            return Ok(());
+        }
+        *guard = None;
+    }
+    let mut fresh = arboard::Clipboard::new().map_err(map_err)?;
+    fresh.set_text(text).map_err(map_err)?;
+    *guard = Some(fresh);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_shell_integration_status_cmd() -> ShellMenuStatus {
+    get_context_menu_status()
+}
+
+#[tauri::command]
+pub fn register_shell_integration_cmd(locale: Option<String>) -> Result<ShellMenuStatus, String> {
+    register_context_menu(locale.as_deref().unwrap_or("zh-CN"))
+}
+
+#[tauri::command]
+pub fn unregister_shell_integration_cmd() -> Result<ShellMenuStatus, String> {
+    unregister_context_menu()
 }
 
 /// Validates that `raw` is a clean, shell-safe `https://` URL before handing it to the OS launcher.
@@ -472,10 +552,7 @@ pub async fn pick_file_cmd(
     filter_name: Option<String>,
     extensions: Option<Vec<String>>,
 ) -> Result<Option<String>, String> {
-    let mut builder = app.dialog().file();
-    if let Some(t) = title {
-        builder = builder.set_title(t);
-    }
+    let mut builder = app.dialog().file().set_title(brand_dialog_title(title));
     if let (Some(name), Some(exts)) = (filter_name, extensions) {
         if !exts.is_empty() {
             let refs: Vec<&str> = exts.iter().map(String::as_str).collect();
@@ -495,10 +572,7 @@ pub async fn pick_folder_cmd(
     app: tauri::AppHandle,
     title: Option<String>,
 ) -> Result<Option<String>, String> {
-    let mut builder = app.dialog().file();
-    if let Some(t) = title {
-        builder = builder.set_title(t);
-    }
+    let builder = app.dialog().file().set_title(brand_dialog_title(title));
     let (tx, rx) = tokio::sync::oneshot::channel();
     builder.pick_folder(move |p| {
         let _ = tx.send(p.and_then(|fp| fp.into_path().ok()));
@@ -515,10 +589,7 @@ pub async fn save_file_dialog_cmd(
     filter_name: Option<String>,
     extensions: Option<Vec<String>>,
 ) -> Result<Option<String>, String> {
-    let mut builder = app.dialog().file();
-    if let Some(t) = title {
-        builder = builder.set_title(t);
-    }
+    let mut builder = app.dialog().file().set_title(brand_dialog_title(title));
     if let Some(name) = default_name {
         builder = builder.set_file_name(name);
     }

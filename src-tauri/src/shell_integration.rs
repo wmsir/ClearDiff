@@ -1,0 +1,930 @@
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cleardiff_core::{clean_display_path, detect_session_kind, is_archive_path, SessionKind};
+use serde::{Deserialize, Serialize};
+use tauri::{Emitter, Manager};
+
+use crate::commands::CliLaunchArgs;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellMenuStatus {
+    pub supported: bool,
+    pub registered: bool,
+    pub platform: String,
+    pub detail: String,
+    pub saved_left_path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ShellEarlyAction {
+    /// Proceed with normal GUI startup (no special shell-integration flag).
+    Normal,
+    /// Proceed with GUI startup pre-populated with resolved comparison paths.
+    LaunchGui(CliLaunchArgs),
+    /// Handled silently (e.g. merged into peer process, forwarded to running instance, or reg op).
+    Exit(i32),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstanceInfo {
+    port: u16,
+    token: String,
+    pid: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum InstanceMessage {
+    OpenCompare {
+        token: String,
+        args: CliLaunchArgs,
+    },
+    ShellNotice {
+        token: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellBatchFile {
+    started_ms: u128,
+    paths: Vec<String>,
+}
+
+fn now_epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+pub fn shell_ipc_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cn.fwpt.cleardiff")
+        .join("shell-ipc");
+
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Library")
+        .join("Application Support")
+        .join("cn.fwpt.cleardiff")
+        .join("shell-ipc");
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+        })
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cn.fwpt.cleardiff")
+        .join("shell-ipc");
+
+    let _ = std::fs::create_dir_all(&base);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+    }
+    base
+}
+
+fn instance_info_path() -> PathBuf {
+    shell_ipc_dir().join("instance.json")
+}
+
+fn saved_left_path_file() -> PathBuf {
+    shell_ipc_dir().join("shell_left.txt")
+}
+
+fn batch_file_path() -> PathBuf {
+    shell_ipc_dir().join("shell_batch.json")
+}
+
+fn batch_lock_path() -> PathBuf {
+    shell_ipc_dir().join("shell_batch.lock")
+}
+
+fn read_saved_left_path() -> Option<String> {
+    let raw = std::fs::read_to_string(saved_left_path_file()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn write_saved_left_path(path: &str) {
+    let _ = std::fs::write(saved_left_path_file(), path);
+}
+
+fn normalize_shell_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let p = Path::new(trimmed);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+    clean_display_path(&resolved)
+}
+
+fn basename_for_menu(path: &str) -> String {
+    let p = Path::new(path);
+    let name = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path);
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() > 36 {
+        let head: String = chars[..33].iter().collect();
+        format!("{head}...")
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn build_launch_args_from_paths(paths: &[String]) -> Option<CliLaunchArgs> {
+    if paths.is_empty() {
+        return None;
+    }
+    if paths.len() == 1 {
+        let left_path = paths[0].clone();
+        let lp = Path::new(&left_path);
+        let kind = if lp.is_dir() || is_archive_path(lp) {
+            SessionKind::FolderCompare
+        } else {
+            detect_session_kind(lp, lp, None)
+        };
+        return Some(CliLaunchArgs {
+            kind,
+            left_path,
+            right_path: String::new(),
+            base_path: None,
+            output_path: None,
+        });
+    }
+    let left_path = paths[0].clone();
+    let right_path = paths[1].clone();
+    let base_path = paths.get(2).cloned();
+    let lp = Path::new(&left_path);
+    let rp = Path::new(&right_path);
+    let bp = base_path.as_deref().map(Path::new);
+    let kind = if bp.is_some() && lp.is_dir() && rp.is_dir() {
+        SessionKind::FolderMerge
+    } else {
+        detect_session_kind(lp, rp, bp)
+    };
+    Some(CliLaunchArgs {
+        kind,
+        left_path,
+        right_path,
+        base_path,
+        output_path: None,
+    })
+}
+
+/// Acquires an exclusive advisory lock file for multi-select Explorer batching.
+struct LockFileGuard(PathBuf);
+
+impl Drop for LockFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn acquire_batch_lock() -> Option<LockFileGuard> {
+    let lock_path = batch_lock_path();
+    for _ in 0..120 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = write!(f, "{}", std::process::id());
+                return Some(LockFileGuard(lock_path));
+            }
+            Err(_) => {
+                // Reclaim stale lock older than 4 seconds
+                if let Ok(meta) = std::fs::metadata(&lock_path) {
+                    if let Ok(mod_time) = meta.modified() {
+                        if mod_time.elapsed().unwrap_or_default() > Duration::from_secs(4) {
+                            let _ = std::fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    None
+}
+
+/// Collects simultaneously launched Explorer `--shell-compare <path>` invocations into one pair.
+fn collect_batched_shell_paths(initial: Vec<String>) -> Option<Vec<String>> {
+    if initial.len() >= 2 {
+        return Some(initial);
+    }
+    let single = initial.into_iter().next()?;
+    let bf_path = batch_file_path();
+
+    let is_leader = {
+        let _guard = acquire_batch_lock()?;
+        let now = now_epoch_ms();
+        let existing: Option<ShellBatchFile> = std::fs::read_to_string(&bf_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let (mut batch, leader) = match existing {
+            Some(mut b) if now.saturating_sub(b.started_ms) < 1200 && b.paths.len() < 4 => {
+                if !b.paths.iter().any(|p| p == &single) {
+                    b.paths.push(single.clone());
+                }
+                (b, false)
+            }
+            _ => (
+                ShellBatchFile {
+                    started_ms: now,
+                    paths: vec![single.clone()],
+                },
+                true,
+            ),
+        };
+        if batch.paths.is_empty() {
+            batch.paths.push(single.clone());
+        }
+        if let Ok(json) = serde_json::to_string(&batch) {
+            let _ = std::fs::write(&bf_path, json);
+        }
+        leader
+    };
+
+    if !is_leader {
+        // Peer leader process will open the combined comparison; exit silently.
+        return None;
+    }
+
+    // Leader waits briefly for sibling Explorer-spawned processes (usually 15-80ms on Windows).
+    let start = std::time::Instant::now();
+    let mut saw_two_at: Option<std::time::Instant> = None;
+    while start.elapsed() < Duration::from_millis(420) {
+        std::thread::sleep(Duration::from_millis(20));
+        let count = std::fs::read_to_string(&bf_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<ShellBatchFile>(&s).ok())
+            .map(|b| b.paths.len())
+            .unwrap_or(1);
+        if count >= 3 {
+            break;
+        }
+        if count >= 2 {
+            let t2 = saw_two_at.get_or_insert_with(std::time::Instant::now);
+            if t2.elapsed() >= Duration::from_millis(90) {
+                break;
+            }
+        }
+    }
+
+    let final_paths = {
+        let _guard = acquire_batch_lock();
+        let parsed = std::fs::read_to_string(&bf_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<ShellBatchFile>(&s).ok())
+            .map(|b| b.paths)
+            .unwrap_or_else(|| vec![single.clone()]);
+        let _ = std::fs::remove_file(&bf_path);
+        parsed
+    };
+    Some(final_paths)
+}
+
+fn try_send_instance_message(msg_builder: impl FnOnce(String) -> InstanceMessage) -> bool {
+    let Ok(raw) = std::fs::read_to_string(instance_info_path()) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<InstanceInfo>(&raw) else {
+        return false;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let msg = msg_builder(info.token);
+    let Ok(payload) = serde_json::to_string(&msg) else {
+        return false;
+    };
+    if stream
+        .write_all(format!("{payload}\n").as_bytes())
+        .is_err()
+    {
+        return false;
+    }
+    let mut reader = BufReader::new(stream);
+    let mut ack = String::new();
+    reader.read_line(&mut ack).is_ok() && ack.trim() == "OK"
+}
+
+pub fn try_forward_compare_to_running_instance(args: &CliLaunchArgs) -> bool {
+    let cloned = args.clone();
+    try_send_instance_message(|token| InstanceMessage::OpenCompare {
+        token,
+        args: cloned,
+    })
+}
+
+fn try_notify_running_instance(message: String) -> bool {
+    try_send_instance_message(|token| InstanceMessage::ShellNotice { token, message })
+}
+
+/// Starts a lightweight localhost IPC listener so right-click shell invocations open tabs
+/// directly inside an already-running ClearDiff window instead of spawning duplicate windows.
+pub fn start_instance_ipc_server(app: tauri::AppHandle) {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        return;
+    };
+    let Ok(local_addr) = listener.local_addr() else {
+        return;
+    };
+    let token = uuid::Uuid::new_v4().to_string();
+    let info = InstanceInfo {
+        port: local_addr.port(),
+        token: token.clone(),
+        pid: std::process::id(),
+    };
+    let info_path = instance_info_path();
+    if let Ok(json) = serde_json::to_string(&info) {
+        let _ = std::fs::write(&info_path, json);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&info_path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+            let Ok(mut writer) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.len() > 65_536 {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<InstanceMessage>(line.trim()) else {
+                continue;
+            };
+            match msg {
+                InstanceMessage::OpenCompare {
+                    token: req_token,
+                    args,
+                } => {
+                    if req_token != token {
+                        let _ = writer.write_all(b"DENIED\n");
+                        continue;
+                    }
+                    let _ = writer.write_all(b"OK\n");
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    let _ = app.emit("cleardiff://open-compare", &args);
+                }
+                InstanceMessage::ShellNotice {
+                    token: req_token,
+                    message,
+                } => {
+                    if req_token != token {
+                        let _ = writer.write_all(b"DENIED\n");
+                        continue;
+                    }
+                    let _ = writer.write_all(b"OK\n");
+                    let _ = app.emit("cleardiff://shell-notice", &message);
+                }
+            }
+        }
+    });
+}
+
+pub fn cleanup_instance_ipc_file() {
+    let path = instance_info_path();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(info) = serde_json::from_str::<InstanceInfo>(&raw) {
+            if info.pid == std::process::id() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Early CLI handler for OS right-click context menu verbs & installer hooks.
+pub fn handle_shell_cli_early() -> ShellEarlyAction {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        return ShellEarlyAction::Normal;
+    }
+
+    let first = args[0].as_str();
+    match first {
+        "--register-context-menu" => {
+            let locale = args.get(1).map(String::as_str).unwrap_or("zh-CN");
+            let code = match register_context_menu(locale) {
+                Ok(_) => 0,
+                Err(_) => 1,
+            };
+            ShellEarlyAction::Exit(code)
+        }
+        "--unregister-context-menu" => {
+            let code = match unregister_context_menu() {
+                Ok(_) => 0,
+                Err(_) => 1,
+            };
+            ShellEarlyAction::Exit(code)
+        }
+        "--shell-select-left" => {
+            if let Some(raw_path) = args.get(1) {
+                let norm = normalize_shell_path(raw_path);
+                write_saved_left_path(&norm);
+                let _ = update_compare_with_left_menu(&norm);
+                let name = basename_for_menu(&norm);
+                let _ = try_notify_running_instance(format!(
+                    "已设为左侧对比项：{name}（右键另一个文件或文件夹选择「与「{name}」对比」）"
+                ));
+            }
+            ShellEarlyAction::Exit(0)
+        }
+        "--shell-compare-with-left" => {
+            if let Some(raw_right) = args.get(1) {
+                let right = normalize_shell_path(raw_right);
+                let paths = match read_saved_left_path() {
+                    Some(left) if !left.is_empty() => vec![left, right],
+                    _ => vec![right],
+                };
+                if let Some(launch) = build_launch_args_from_paths(&paths) {
+                    if try_forward_compare_to_running_instance(&launch) {
+                        return ShellEarlyAction::Exit(0);
+                    }
+                    return ShellEarlyAction::LaunchGui(launch);
+                }
+            }
+            ShellEarlyAction::Exit(0)
+        }
+        "--shell-compare" => {
+            let raw_paths: Vec<String> = args
+                .iter()
+                .skip(1)
+                .filter(|a| !a.trim().is_empty())
+                .map(|a| normalize_shell_path(a))
+                .collect();
+            if raw_paths.is_empty() {
+                return ShellEarlyAction::Normal;
+            }
+            let Some(collected) = collect_batched_shell_paths(raw_paths) else {
+                return ShellEarlyAction::Exit(0);
+            };
+            if collected.len() == 1 {
+                write_saved_left_path(&collected[0]);
+                let _ = update_compare_with_left_menu(&collected[0]);
+            }
+            if let Some(launch) = build_launch_args_from_paths(&collected) {
+                if try_forward_compare_to_running_instance(&launch) {
+                    return ShellEarlyAction::Exit(0);
+                }
+                return ShellEarlyAction::LaunchGui(launch);
+            }
+            ShellEarlyAction::Normal
+        }
+        _ => ShellEarlyAction::Normal,
+    }
+}
+
+// ============================================================================
+// Platform-specific OS Right-Click Context Menu Registration
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+mod platform_menu {
+    use super::*;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+
+    const KEY_COMPARE: &str = r"Software\Classes\AllFilesystemObjects\shell\ClearDiffCompare";
+    const KEY_SELECT_LEFT: &str = r"Software\Classes\AllFilesystemObjects\shell\ClearDiffSelectLeft";
+    const KEY_COMPARE_WITH_LEFT: &str =
+        r"Software\Classes\AllFilesystemObjects\shell\ClearDiffCompareWithLeft";
+
+    fn current_exe_str() -> Result<String, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        Ok(clean_display_path(&exe))
+    }
+
+    pub fn register(locale: &str) -> Result<ShellMenuStatus, String> {
+        let exe = current_exe_str()?;
+        let is_en = locale.to_ascii_lowercase().starts_with("en");
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let icon_val = format!("\"{exe}\",0");
+
+        // Verb 1: Direct compare (works on 2+ selected files/folders AND single item)
+        {
+            let (key, _) = hkcu.create_subkey(KEY_COMPARE).map_err(|e| e.to_string())?;
+            let label = if is_en {
+                "Compare with ClearDiff"
+            } else {
+                "使用 ClearDiff 对比"
+            };
+            key.set_value("", &label).map_err(|e| e.to_string())?;
+            key.set_value("Icon", &icon_val).map_err(|e| e.to_string())?;
+            key.set_value("MultiSelectModel", &"Player")
+                .map_err(|e| e.to_string())?;
+            let (cmd, _) = key.create_subkey("command").map_err(|e| e.to_string())?;
+            cmd.set_value("", &format!("\"{exe}\" --shell-compare \"%1\""))
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Verb 2: Select Left Side (Beyond Compare 2-step cross-folder workflow)
+        {
+            let (key, _) = hkcu
+                .create_subkey(KEY_SELECT_LEFT)
+                .map_err(|e| e.to_string())?;
+            let label = if is_en {
+                "ClearDiff: Select Left Side"
+            } else {
+                "ClearDiff: 设为左侧对比项"
+            };
+            key.set_value("", &label).map_err(|e| e.to_string())?;
+            key.set_value("Icon", &icon_val).map_err(|e| e.to_string())?;
+            key.set_value("MultiSelectModel", &"Single")
+                .map_err(|e| e.to_string())?;
+            let (cmd, _) = key.create_subkey("command").map_err(|e| e.to_string())?;
+            cmd.set_value("", &format!("\"{exe}\" --shell-select-left \"%1\""))
+                .map_err(|e| e.to_string())?;
+        }
+
+        // Refresh Verb 3 if a saved left item already exists
+        if let Some(left) = read_saved_left_path() {
+            let _ = update_compare_with_left(&left, is_en);
+        }
+
+        Ok(status())
+    }
+
+    pub fn update_compare_with_left(left_path: &str, is_en: bool) -> Result<(), String> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        // Only write dynamic verb if ClearDiff context menu is registered
+        if hkcu.open_subkey_with_flags(KEY_COMPARE, KEY_READ).is_err() {
+            return Ok(());
+        }
+        let exe = current_exe_str()?;
+        let icon_val = format!("\"{exe}\",0");
+        let short_name = basename_for_menu(left_path);
+        let label = if is_en {
+            format!("ClearDiff: Compare to \"{short_name}\"")
+        } else {
+            format!("ClearDiff: 与「{short_name}」对比")
+        };
+        let (key, _) = hkcu
+            .create_subkey(KEY_COMPARE_WITH_LEFT)
+            .map_err(|e| e.to_string())?;
+        key.set_value("", &label).map_err(|e| e.to_string())?;
+        key.set_value("Icon", &icon_val).map_err(|e| e.to_string())?;
+        key.set_value("MultiSelectModel", &"Single")
+            .map_err(|e| e.to_string())?;
+        let (cmd, _) = key.create_subkey("command").map_err(|e| e.to_string())?;
+        cmd.set_value("", &format!("\"{exe}\" --shell-compare-with-left \"%1\""))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn unregister() -> Result<ShellMenuStatus, String> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        for sub in [KEY_COMPARE, KEY_SELECT_LEFT, KEY_COMPARE_WITH_LEFT] {
+            let _ = hkcu.delete_subkey_all(sub);
+        }
+        Ok(status())
+    }
+
+    pub fn status() -> ShellMenuStatus {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let registered = hkcu.open_subkey_with_flags(KEY_COMPARE, KEY_READ).is_ok();
+        ShellMenuStatus {
+            supported: true,
+            registered,
+            platform: "windows".into(),
+            detail: "HKCU\\Software\\Classes\\AllFilesystemObjects\\shell\\ClearDiffCompare"
+                .into(),
+            saved_left_path: read_saved_left_path(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform_menu {
+    use super::*;
+
+    fn workflow_dir() -> Result<PathBuf, String> {
+        let home = std::env::var_os("HOME").ok_or_else(|| "HOME not set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Services")
+            .join("Compare with ClearDiff.workflow"))
+    }
+
+    fn escape_xml(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
+    pub fn register(_locale: &str) -> Result<ShellMenuStatus, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_str = clean_display_path(&exe).replace('\'', "'\\''");
+        let wf = workflow_dir()?;
+        let contents = wf.join("Contents");
+        std::fs::create_dir_all(&contents).map_err(|e| e.to_string())?;
+
+        let info_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key>
+        <string>Compare with ClearDiff</string>
+      </dict>
+      <key>NSMessage</key>
+      <string>runWorkflowAsService</string>
+      <key>NSSendFileTypes</key>
+      <array>
+        <string>public.item</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>
+"#;
+        let script = format!("'{exe_str}' --shell-compare \"$@\" >/dev/null 2>&1 &");
+        let doc_wflow = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>AMApplicationBuild</key><string>523</string>
+  <key>AMApplicationVersion</key><string>2.10</string>
+  <key>AMDocumentVersion</key><string>2</string>
+  <key>actions</key>
+  <array>
+    <dict>
+      <key>action</key>
+      <dict>
+        <key>AMAccepts</key><dict><key>Container</key><string>List</string><key>Optional</key><true/><key>Types</key><array><string>com.apple.cocoa.string</string></array></dict>
+        <key>AMActionVersion</key><string>2.0.3</string>
+        <key>AMApplication</key><array><string>Automator</string></array>
+        <key>AMParameterProperties</key><dict><key>COMMAND_STRING</key><dict/><key>CheckedForUserDefaultShell</key><dict/><key>inputMethod</key><dict/><key>shell</key><dict/><key>source</key><dict/></dict>
+        <key>AMProvides</key><dict><key>Container</key><string>List</string><key>Types</key><array><string>com.apple.cocoa.string</string></array></dict>
+        <key>ActionBundlePath</key><string>/System/Library/Automator/Run Shell Script.action</string>
+        <key>ActionName</key><string>Run Shell Script</string>
+        <key>ActionParameters</key>
+        <dict>
+          <key>COMMAND_STRING</key><string>{}</string>
+          <key>CheckedForUserDefaultShell</key><true/>
+          <key>inputMethod</key><integer>1</integer>
+          <key>shell</key><string>/bin/zsh</string>
+          <key>source</key><string></string>
+        </dict>
+        <key>BundleIdentifier</key><string>com.apple.RunShellScript</string>
+        <key>CFBundleVersion</key><string>2.0.3</string>
+        <key>Class Name</key><string>RunShellScriptAction</string>
+        <key>InputUUID</key><string>A1B2C3D4-0001-4000-8000-000000000001</string>
+        <key>OutputUUID</key><string>A1B2C3D4-0002-4000-8000-000000000002</string>
+        <key>UUID</key><string>A1B2C3D4-0003-4000-8000-000000000003</string>
+      </dict>
+    </dict>
+  </array>
+  <key>workflowMetaData</key>
+  <dict>
+    <key>applicationBundleIDsByPath</key><dict/>
+    <key>applicationPaths</key><array/>
+    <key>inputTypeIdentifier</key><string>com.apple.Automator.fileSystemObject</string>
+    <key>outputTypeIdentifier</key><string>com.apple.Automator.nothing</string>
+    <key>presentationMode</key><integer>15</integer>
+    <key>processesInput</key><integer>0</integer>
+    <key>serviceInputTypeIdentifier</key><string>com.apple.Automator.fileSystemObject</string>
+    <key>serviceOutputTypeIdentifier</key><string>com.apple.Automator.nothing</string>
+    <key>workflowTypeIdentifier</key><string>com.apple.Automator.servicesMenu</string>
+  </dict>
+</dict>
+</plist>
+"#,
+            escape_xml(&script)
+        );
+        std::fs::write(contents.join("Info.plist"), info_plist).map_err(|e| e.to_string())?;
+        std::fs::write(contents.join("document.wflow"), doc_wflow).map_err(|e| e.to_string())?;
+        Ok(status())
+    }
+
+    pub fn update_compare_with_left(_left_path: &str, _is_en: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn unregister() -> Result<ShellMenuStatus, String> {
+        if let Ok(wf) = workflow_dir() {
+            let _ = std::fs::remove_dir_all(wf);
+        }
+        Ok(status())
+    }
+
+    pub fn status() -> ShellMenuStatus {
+        let wf = workflow_dir().ok();
+        let registered = wf.as_ref().is_some_and(|p| p.join("Contents/Info.plist").is_file());
+        ShellMenuStatus {
+            supported: true,
+            registered,
+            platform: "macos".into(),
+            detail: wf
+                .map(|p| clean_display_path(&p))
+                .unwrap_or_else(|| "~/Library/Services/Compare with ClearDiff.workflow".into()),
+            saved_left_path: read_saved_left_path(),
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+mod platform_menu {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn nautilus_script_path() -> Result<PathBuf, String> {
+        let home = std::env::var_os("HOME").ok_or_else(|| "HOME not set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join(".local/share/nautilus/scripts/Compare with ClearDiff"))
+    }
+
+    fn kde_servicemenu_path() -> Result<PathBuf, String> {
+        let home = std::env::var_os("HOME").ok_or_else(|| "HOME not set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join(".local/share/kio/servicemenus/cleardiff-compare.desktop"))
+    }
+
+    pub fn register(locale: &str) -> Result<ShellMenuStatus, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_str = clean_display_path(&exe).replace('\'', "'\\''");
+        let is_en = locale.to_ascii_lowercase().starts_with("en");
+
+        // 1. GNOME Nautilus / Nemo script
+        let nautilus = nautilus_script_path()?;
+        if let Some(p) = nautilus.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let script = format!(
+            "#!/usr/bin/env bash\nmapfile -t paths <<< \"$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\"\nargs=()\nfor p in \"${{paths[@]}}\"; do\n  [ -n \"$p\" ] && args+=(\"$p\")\ndone\nif [ ${{#args[@]}} -gt 0 ]; then\n  '{exe_str}' --shell-compare \"${{args[@]}}\" >/dev/null 2>&1 &\nfi\n"
+        );
+        std::fs::write(&nautilus, script).map_err(|e| e.to_string())?;
+        let _ = std::fs::set_permissions(&nautilus, std::fs::Permissions::from_mode(0o755));
+
+        // 2. KDE Dolphin / UOS / Kylin service menu
+        let kde = kde_servicemenu_path()?;
+        if let Some(p) = kde.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let label = if is_en {
+            "Compare with ClearDiff"
+        } else {
+            "使用 ClearDiff 对比"
+        };
+        let desktop = format!(
+            "[Desktop Entry]\nType=Service\nMimeType=all/all;\nActions=ClearDiffCompare;\n\n[Desktop Action ClearDiffCompare]\nName={label}\nName[zh_CN]=使用 ClearDiff 对比\nName[en]=Compare with ClearDiff\nIcon=cleardiff\nExec=\"{}\" --shell-compare %F\n",
+            clean_display_path(&exe)
+        );
+        std::fs::write(&kde, desktop).map_err(|e| e.to_string())?;
+        let _ = std::fs::set_permissions(&kde, std::fs::Permissions::from_mode(0o755));
+
+        Ok(status())
+    }
+
+    pub fn update_compare_with_left(_left_path: &str, _is_en: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn unregister() -> Result<ShellMenuStatus, String> {
+        if let Ok(p) = nautilus_script_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Ok(p) = kde_servicemenu_path() {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(status())
+    }
+
+    pub fn status() -> ShellMenuStatus {
+        let registered = nautilus_script_path().is_ok_and(|p| p.is_file())
+            || kde_servicemenu_path().is_ok_and(|p| p.is_file());
+        ShellMenuStatus {
+            supported: true,
+            registered,
+            platform: "linux".into(),
+            detail: "~/.local/share/nautilus/scripts & ~/.local/share/kio/servicemenus".into(),
+            saved_left_path: read_saved_left_path(),
+        }
+    }
+}
+
+pub fn register_context_menu(locale: &str) -> Result<ShellMenuStatus, String> {
+    platform_menu::register(locale)
+}
+
+pub fn unregister_context_menu() -> Result<ShellMenuStatus, String> {
+    platform_menu::unregister()
+}
+
+pub fn get_context_menu_status() -> ShellMenuStatus {
+    platform_menu::status()
+}
+
+fn update_compare_with_left_menu(left_path: &str) -> Result<(), String> {
+    platform_menu::update_compare_with_left(left_path, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_launch_args_detects_folders_files_and_three_way() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_shell_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let d1 = tmp.join("dir_a");
+        let d2 = tmp.join("dir_b");
+        let d3 = tmp.join("dir_base");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        std::fs::create_dir_all(&d3).unwrap();
+        let f1 = tmp.join("a.ts");
+        let f2 = tmp.join("b.ts");
+        std::fs::write(&f1, "const a = 1;").unwrap();
+        std::fs::write(&f2, "const a = 2;").unwrap();
+
+        let two_dirs = build_launch_args_from_paths(&[
+            clean_display_path(&d1),
+            clean_display_path(&d2),
+        ])
+        .unwrap();
+        assert_eq!(two_dirs.kind, SessionKind::FolderCompare);
+
+        let three_dirs = build_launch_args_from_paths(&[
+            clean_display_path(&d1),
+            clean_display_path(&d2),
+            clean_display_path(&d3),
+        ])
+        .unwrap();
+        assert_eq!(three_dirs.kind, SessionKind::FolderMerge);
+        assert!(three_dirs.base_path.is_some());
+
+        let two_files = build_launch_args_from_paths(&[
+            clean_display_path(&f1),
+            clean_display_path(&f2),
+        ])
+        .unwrap();
+        assert_eq!(two_files.kind, SessionKind::TextCompare);
+
+        let one_dir = build_launch_args_from_paths(&[clean_display_path(&d1)]).unwrap();
+        assert_eq!(one_dir.kind, SessionKind::FolderCompare);
+        assert!(one_dir.right_path.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn basename_for_menu_truncates_long_names_cleanly() {
+        let short = basename_for_menu("C:\\work\\RockVault-data");
+        assert_eq!(short, "RockVault-data");
+        let long = basename_for_menu("/tmp/a_very_very_long_folder_name_that_exceeds_thirty_six_characters_total");
+        assert!(long.ends_with("..."));
+        assert!(long.chars().count() <= 36);
+    }
+}

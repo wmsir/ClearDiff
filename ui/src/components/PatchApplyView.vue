@@ -3,7 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
 import { activeLocale, t } from '../i18n';
-import { pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
+import { pickFile, readClipboardText, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
+import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import { basename, detectLanguage } from '../utils/format';
 import {
   invokeApplyPatchText,
@@ -312,19 +313,20 @@ async function browsePatch() {
 
 async function pasteInto(which: 'target' | 'patch') {
   let clip: string | null = null;
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
-    try {
-      clip = await navigator.clipboard.readText();
-    } catch {
-      clip = null;
-    }
+  try {
+    clip = await readClipboardText();
+  } catch {
+    clip = null;
   }
   if (clip === null) {
-    const manual = window.prompt(
+    const manual = await appPrompt(
       which === 'target'
         ? tr('请粘贴目标原文内容：', 'Paste target original text:')
         : tr('请粘贴 Unified Patch 内容：', 'Paste unified patch text:'),
-      '',
+      {
+        title: tr('从剪贴板粘贴', 'Paste from Clipboard'),
+        multiline: true,
+      },
     );
     if (manual === null) return;
     clip = manual;
@@ -432,11 +434,12 @@ async function savePatchedOutput(saveAs: boolean) {
     return;
   }
   if (applyResult.value && applyResult.value.rejectedHunks.length > 0) {
-    const ok = window.confirm(
+    const ok = await appConfirm(
       tr(
         `仍有 ${applyResult.value.rejectedHunks.length} 处补丁块被拒绝，确定仍要保存当前部分应用的结果吗？`,
         `${applyResult.value.rejectedHunks.length} hunk(s) were rejected. Save the partially patched output anyway?`,
       ),
+      { title: tr('部分补丁被拒绝', 'Rejected Patch Hunks'), danger: true },
     );
     if (!ok) return;
   }
@@ -522,14 +525,14 @@ watch(
 
 watch(
   () => props.refreshNonce,
-  (n, o) => {
+  async (n, o) => {
     if (!n || n === o) return;
     if (outputEditedManually.value) {
       const confirmMsg =
         t('externalChangedConfirm') !== 'externalChangedConfirm'
           ? t('externalChangedConfirm')
           : tr('文件已在外部修改，是否放弃未保存的编辑并重新载入？', 'File changed on disk. Discard unsaved edits and reload?');
-      if (!window.confirm(confirmMsg)) {
+      if (!(await appConfirm(confirmMsg, { title: tr('外部文件已更改', 'External File Changed'), danger: true }))) {
         const keptMsg =
           t('externalChangedKept') !== 'externalChangedKept'
             ? t('externalChangedKept')
@@ -538,13 +541,12 @@ watch(
         return;
       }
     }
-    void loadBothFiles().then(() => {
-      const reloadedMsg =
-        t('externalReloaded') !== 'externalReloaded'
-          ? t('externalReloaded')
-          : tr('文件已在外部修改，已刷新', 'File changed on disk — reloaded');
-      emit('notify', reloadedMsg, 'info');
-    });
+    await loadBothFiles();
+    const reloadedMsg =
+      t('externalReloaded') !== 'externalReloaded'
+        ? t('externalReloaded')
+        : tr('文件已在外部修改，已刷新', 'File changed on disk — reloaded');
+    emit('notify', reloadedMsg, 'info');
   },
 );
 

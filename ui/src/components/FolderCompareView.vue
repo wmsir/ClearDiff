@@ -8,18 +8,22 @@ import {
   copyPath,
   deletePath,
   detectSessionKind,
+  diffTexts,
   exportFolderDiffCsv,
   exportFolderDiffHtml,
   isTauriRuntime,
   loadSessionStore,
   pickFile,
   pickFolder,
+  readTextFile,
   renamePath,
   revealInExplorer,
   saveExportReport,
   touchPath,
+  writeClipboardText,
 } from '../api/ipc';
 import type {
+  AlignedDiffRow,
   CompareCriteria,
   FolderCompareOptions,
   FolderCompareResult,
@@ -30,6 +34,7 @@ import type {
   SideFileMeta,
 } from '../api/types';
 import { basename, formatBytes, formatTime } from '../utils/format';
+import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
 // ---------------------------------------------------------------------------
 // Local extended types (for fields wired by @platform in v1.0.3)
@@ -43,10 +48,13 @@ interface ExtFolderCompareOptions extends FolderCompareOptions {
 interface ExtFolderEntryNode extends Omit<FolderEntryNode, 'status'> {
   status: ExtFolderDiffStatus;
   pairedRelPath?: string | null;
+  contentDiff?: boolean;
+  diffChildCount?: number;
 }
 
 interface ExtFolderCompareStats extends FolderCompareStats {
   renamedFiles?: number;
+  contentDiffFiles?: number;
 }
 
 interface ExtFolderCompareResult extends Omit<FolderCompareResult, 'entries' | 'stats'> {
@@ -61,7 +69,7 @@ interface FolderFilterPreset {
   updatedAt?: string;
 }
 
-type FilterMode = 'all' | 'diffs' | 'same' | 'leftOrphan' | 'rightOrphan' | 'newer' | 'renamed';
+type FilterMode = 'all' | 'diffs' | 'contentDiff' | 'same' | 'leftOrphan' | 'rightOrphan' | 'newer' | 'renamed';
 type SortKey =
   | 'default'
   | 'leftName'
@@ -155,7 +163,7 @@ function readBoolOpt(key: string, fallback: boolean): boolean {
 
 function readCriteriaOpt(): CompareCriteria {
   const v = props.defaultOptions?.['folderCompare.criteria'];
-  return CRITERIA_VALUES.includes(v as CompareCriteria) ? (v as CompareCriteria) : 'timestampSize';
+  return CRITERIA_VALUES.includes(v as CompareCriteria) ? (v as CompareCriteria) : 'binary';
 }
 
 const leftInput = ref(props.leftPath);
@@ -197,6 +205,22 @@ const effectiveToleranceSecs = computed(() => props.timestampToleranceSecs ?? st
 const tableWrapRef = ref<HTMLElement | null>(null);
 const scrollTop = ref(0);
 const viewportHeight = ref(640);
+
+// Inline Quick-Diff Preview Drawer (auto-shows changed file diff on click)
+interface QuickPreviewState {
+  relPath: string;
+  loading: boolean;
+  error: string | null;
+  kind: 'text' | 'binary' | 'orphan' | 'same' | 'archive';
+  changedCount: number;
+  leftOnlyCount: number;
+  rightOnlyCount: number;
+  rows: AlignedDiffRow[];
+  summary: string;
+}
+const quickPreviewEnabled = ref(true);
+const quickPreview = ref<QuickPreviewState | null>(null);
+let previewSeq = 0;
 
 let compareSeq = 0;
 
@@ -450,18 +474,62 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
     result.value = nextRes;
     if (!runOpts.silent) {
       selectedRels.value = new Set();
+      activeRel.value = null;
+      quickPreview.value = null;
     }
     const s = nextRes.stats;
+    const contentDiffCnt = computeContentDiffCount(nextRes);
+    const totalChanged = Math.max(0, s.totalItems - s.sameFiles);
     const renamedPart = s.renamedFiles
       ? tr(` · 重命名 ${s.renamedFiles}`, ` · Renamed ${s.renamedFiles}`)
       : '';
     emit(
       'status',
       tr(
-        `对比完成 (${s.elapsedMs}ms) · 共 ${s.totalItems} 文件 · 差异 ${s.diffFiles + s.leftNewerFiles + s.rightNewerFiles} · 仅左 ${s.leftOrphanFiles} · 仅右 ${s.rightOrphanFiles}${renamedPart}`,
-        `Compared (${s.elapsedMs}ms) · ${s.totalItems} files · ${s.diffFiles + s.leftNewerFiles + s.rightNewerFiles} diff · ${s.leftOrphanFiles} left-only · ${s.rightOrphanFiles} right-only${renamedPart}`,
+        `对比完成 (${s.elapsedMs}ms) · 共 ${s.totalItems} 文件 · 内容差异 ${contentDiffCnt} · 仅左 ${s.leftOrphanFiles} · 仅右 ${s.rightOrphanFiles}${renamedPart}`,
+        `Compared (${s.elapsedMs}ms) · ${s.totalItems} files · ${contentDiffCnt} content diff · ${s.leftOrphanFiles} left-only · ${s.rightOrphanFiles} right-only${renamedPart}`,
       ),
     );
+    if (!runOpts.silent && s.totalItems > 0) {
+      if (contentDiffCnt > 0) {
+        const orphanTotal = s.leftOrphanFiles + s.rightOrphanFiles;
+        emit(
+          'notify',
+          tr(
+            `发现 ${contentDiffCnt} 个文件内容存在差异${orphanTotal > 0 ? `，另有 ${orphanTotal} 项仅单侧存在` : ''} — 单击可快速预览，双击或点击「对比」查看详情`,
+            `Found ${contentDiffCnt} file(s) with content differences${orphanTotal > 0 ? ` and ${orphanTotal} orphan item(s)` : ''} — click to quick-preview or open diff`,
+          ),
+          'info',
+        );
+      } else if (totalChanged > 0) {
+        emit(
+          'notify',
+          tr(
+            `发现 ${totalChanged} 项目录差异（仅单侧存在或时间不同）`,
+            `Found ${totalChanged} folder difference(s) (orphans or timestamp changes)`,
+          ),
+          'info',
+        );
+      } else {
+        emit(
+          'notify',
+          tr(
+            `两侧文件夹内容完全一致（共 ${s.totalItems} 个文件）`,
+            `Both folders are identical (${s.totalItems} files)`,
+          ),
+          'success',
+        );
+      }
+    }
+    // Auto-select & preview the first content-different file if quick preview is enabled and few diffs exist
+    if (!runOpts.silent && quickPreviewEnabled.value && contentDiffCnt > 0) {
+      const firstDiff = nextRes.entries.find((e) => !isPureDir(e) && isEntryContentDiff(e));
+      if (firstDiff) {
+        activeRel.value = firstDiff.relPath;
+        selectedRels.value = new Set([firstDiff.relPath]);
+        void loadQuickPreview(firstDiff);
+      }
+    }
     return true;
   } catch (err) {
     if (seq === compareSeq) {
@@ -681,9 +749,77 @@ function isPureDir(e: ExtFolderEntryNode): boolean {
   return e.isDir && (e.left ? e.left.isDir : true) && (e.right ? e.right.isDir : true);
 }
 
+function isEntryContentDiff(e: ExtFolderEntryNode): boolean {
+  if (e.contentDiff) return true;
+  if (e.status === 'diff') return true;
+  if (
+    (e.status === 'leftNewer' || e.status === 'rightNewer') &&
+    e.left &&
+    e.right &&
+    !e.left.isDir &&
+    !e.right.isDir &&
+    e.left.size !== e.right.size
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function computeContentDiffCount(res: ExtFolderCompareResult | null): number {
+  if (!res) return 0;
+  if (typeof res.stats.contentDiffFiles === 'number') {
+    return res.stats.contentDiffFiles;
+  }
+  let cnt = 0;
+  for (const e of res.entries) {
+    if (!isPureDir(e) && isEntryContentDiff(e)) cnt++;
+  }
+  return cnt;
+}
+
+const contentDiffCount = computed(() => computeContentDiffCount(result.value));
+const totalDiffCount = computed(() => {
+  if (!result.value) return 0;
+  return Math.max(0, result.value.stats.totalItems - result.value.stats.sameFiles);
+});
+
+const diffFileEntries = computed<ExtFolderEntryNode[]>(() => {
+  if (!result.value) return [];
+  return result.value.entries.filter((e) => !isPureDir(e) && e.status !== 'same');
+});
+
+const activeEntry = computed<ExtFolderEntryNode | null>(() => {
+  if (!activeRel.value) return null;
+  return entryByRel.value.get(activeRel.value) ?? null;
+});
+
+function isSizeDifferent(e: ExtFolderEntryNode): boolean {
+  return Boolean(e.left && e.right && !e.left.isDir && !e.right.isDir && e.left.size !== e.right.size);
+}
+
+function formatEntryBadge(e: ExtFolderEntryNode): string {
+  if (isPureDir(e)) {
+    if (e.status === 'same') return t('identical');
+    const cnt = e.diffChildCount ?? 0;
+    if (cnt > 0) {
+      return e.contentDiff
+        ? tr(`含 ${cnt} 处内容差异`, `${cnt} diff(s)`)
+        : tr(`含 ${cnt} 处差异`, `${cnt} change(s)`);
+    }
+    return statusLabel(e.status);
+  }
+  if (isEntryContentDiff(e)) {
+    if (e.status === 'leftNewer') return tr('内容差异 · 左新', 'Diff · L Newer');
+    if (e.status === 'rightNewer') return tr('内容差异 · 右新', 'Diff · R Newer');
+    return tr('内容差异', 'Content Diff');
+  }
+  return statusLabel(e.status);
+}
+
 function matchesLeafFilterMode(e: ExtFolderEntryNode, fm: FilterMode): boolean {
   if (fm === 'all') return true;
   if (fm === 'diffs') return e.status !== 'same';
+  if (fm === 'contentDiff') return isEntryContentDiff(e);
   if (fm === 'same') return e.status === 'same';
   if (fm === 'leftOrphan') return e.status === 'leftOrphan';
   if (fm === 'rightOrphan') return e.status === 'rightOrphan';
@@ -902,6 +1038,213 @@ function selectRow(entry: ExtFolderEntryNode, ev: MouseEvent) {
     next.add(entry.relPath);
   }
   selectedRels.value = next;
+  if (quickPreviewEnabled.value && !isPureDir(entry)) {
+    void loadQuickPreview(entry);
+  }
+}
+
+async function loadQuickPreview(entry: ExtFolderEntryNode) {
+  const seq = ++previewSeq;
+  if (isPureDir(entry)) {
+    quickPreview.value = null;
+    return;
+  }
+  if (entry.isArchive) {
+    quickPreview.value = {
+      relPath: entry.relPath,
+      loading: false,
+      error: null,
+      kind: 'archive',
+      changedCount: 0,
+      leftOnlyCount: 0,
+      rightOnlyCount: 0,
+      rows: [],
+      summary: tr('压缩包文件 — 点击「展开完整对比」可当文件夹展开逐项对比', 'Archive file — click "Open Full Diff" to compare inside as folders'),
+    };
+    return;
+  }
+  if (!entry.left || !entry.right) {
+    const onlySide = entry.left ? tr('仅存在于左侧目录', 'Exists only in Left folder') : tr('仅存在于右侧目录', 'Exists only in Right folder');
+    const meta = entry.left || entry.right;
+    quickPreview.value = {
+      relPath: entry.relPath,
+      loading: false,
+      error: null,
+      kind: 'orphan',
+      changedCount: 0,
+      leftOnlyCount: 0,
+      rightOnlyCount: 0,
+      rows: [],
+      summary: `${onlySide} · ${meta ? formatBytes(meta.size) : ''}`,
+    };
+    return;
+  }
+  if (entry.status === 'same') {
+    quickPreview.value = {
+      relPath: entry.relPath,
+      loading: false,
+      error: null,
+      kind: 'same',
+      changedCount: 0,
+      leftOnlyCount: 0,
+      rightOnlyCount: 0,
+      rows: [],
+      summary: tr(`两侧文件内容完全一致 (${formatBytes(entry.left.size)})`, `Both files are identical (${formatBytes(entry.left.size)})`),
+    };
+    return;
+  }
+  const MAX_PREVIEW_BYTES = 512 * 1024;
+  if (entry.left.size > MAX_PREVIEW_BYTES || entry.right.size > MAX_PREVIEW_BYTES) {
+    quickPreview.value = {
+      relPath: entry.relPath,
+      loading: false,
+      error: null,
+      kind: 'binary',
+      changedCount: 0,
+      leftOnlyCount: 0,
+      rightOnlyCount: 0,
+      rows: [],
+      summary: tr(
+        `文件较大（左 ${formatBytes(entry.left.size)} / 右 ${formatBytes(entry.right.size)}），请点击「展开完整对比」查看全部差异`,
+        `Large file (L ${formatBytes(entry.left.size)} / R ${formatBytes(entry.right.size)}) — click "Open Full Diff" to inspect`,
+      ),
+    };
+    return;
+  }
+
+  quickPreview.value = {
+    relPath: entry.relPath,
+    loading: true,
+    error: null,
+    kind: 'text',
+    changedCount: 0,
+    leftOnlyCount: 0,
+    rightOnlyCount: 0,
+    rows: [],
+    summary: tr('正在加载差异预览...', 'Loading quick diff preview...'),
+  };
+
+  try {
+    const [docL, docR] = await Promise.all([
+      readTextFile(entry.left.fullPath),
+      readTextFile(entry.right.fullPath),
+    ]);
+    if (seq !== previewSeq) return;
+    if (docL.isBinary || docR.isBinary) {
+      quickPreview.value = {
+        relPath: entry.relPath,
+        loading: false,
+        error: null,
+        kind: 'binary',
+        changedCount: 0,
+        leftOnlyCount: 0,
+        rightOnlyCount: 0,
+        rows: [],
+        summary: tr(
+          `二进制/图片文件存在差异（左 ${formatBytes(entry.left.size)} / 右 ${formatBytes(entry.right.size)}）— 点击「展开完整对比」查看`,
+          `Binary/media file differs (L ${formatBytes(entry.left.size)} / R ${formatBytes(entry.right.size)}) — click "Open Full Diff"`,
+        ),
+      };
+      return;
+    }
+    const diffRes = await diffTexts(docL.content, docR.content, {
+      ignoreCase: false,
+      whitespace: 'exact',
+      ignoreBlankLines: false,
+      ignoreLineEndings: false,
+      ignoreComments: false,
+      unimportantRegexes: [],
+      algorithm: 'myers',
+      computeInline: false,
+    });
+    if (seq !== previewSeq) return;
+    // Keep changed rows + 2 lines of surrounding context (capped at 120 preview rows)
+    const allRows = diffRes.rows;
+    const keepIdx = new Set<number>();
+    for (let i = 0; i < allRows.length; i++) {
+      if (allRows[i].kind !== 'equal') {
+        for (let k = Math.max(0, i - 2); k <= Math.min(allRows.length - 1, i + 2); k++) {
+          keepIdx.add(k);
+        }
+      }
+    }
+    const previewRows: AlignedDiffRow[] = [];
+    for (let i = 0; i < allRows.length && previewRows.length < 120; i++) {
+      if (keepIdx.has(i)) previewRows.push(allRows[i]);
+    }
+    const st = diffRes.stats;
+    quickPreview.value = {
+      relPath: entry.relPath,
+      loading: false,
+      error: null,
+      kind: 'text',
+      changedCount: st.changedLines,
+      leftOnlyCount: st.leftOnlyLines,
+      rightOnlyCount: st.rightOnlyLines,
+      rows: previewRows,
+      summary: tr(
+        `共 ${st.totalHunks} 处差异块 · 修改 ${st.changedLines} 行 · 仅左 ${st.leftOnlyLines} 行 · 仅右 ${st.rightOnlyLines} 行`,
+        `${st.totalHunks} hunk(s) · ${st.changedLines} changed · ${st.leftOnlyLines} left-only · ${st.rightOnlyLines} right-only`,
+      ),
+    };
+  } catch (err) {
+    if (seq !== previewSeq) return;
+    quickPreview.value = {
+      relPath: entry.relPath,
+      loading: false,
+      error: String(err),
+      kind: 'text',
+      changedCount: 0,
+      leftOnlyCount: 0,
+      rightOnlyCount: 0,
+      rows: [],
+      summary: String(err),
+    };
+  }
+}
+
+function toggleQuickPreview() {
+  quickPreviewEnabled.value = !quickPreviewEnabled.value;
+  if (quickPreviewEnabled.value) {
+    const target =
+      (activeEntry.value && !isPureDir(activeEntry.value) ? activeEntry.value : null) ??
+      diffFileEntries.value[0] ??
+      null;
+    if (target) {
+      activeRel.value = target.relPath;
+      selectedRels.value = new Set([target.relPath]);
+      void loadQuickPreview(target);
+    }
+  } else {
+    quickPreview.value = null;
+  }
+}
+
+async function jumpDiffFile(step: 1 | -1) {
+  const list = diffFileEntries.value;
+  if (list.length === 0) {
+    emit('notify', tr('当前目录没有差异文件', 'No differing files in current comparison'), 'info');
+    return;
+  }
+  const curIdx = activeRel.value ? list.findIndex((e) => e.relPath === activeRel.value) : -1;
+  const nextIdx = curIdx < 0
+    ? (step > 0 ? 0 : list.length - 1)
+    : (curIdx + step + list.length) % list.length;
+  const target = list[nextIdx];
+  await jumpToRel(target.relPath);
+  if (quickPreviewEnabled.value) {
+    void loadQuickPreview(target);
+  }
+}
+
+async function openActiveOrFirstDiff() {
+  const candidate =
+    (activeEntry.value && !isPureDir(activeEntry.value) ? activeEntry.value : null) ??
+    diffFileEntries.value.find((e) => isEntryContentDiff(e)) ??
+    diffFileEntries.value[0] ??
+    null;
+  if (!candidate) return;
+  await openEntryDiff(candidate);
 }
 
 function onRowKeyDown(entry: ExtFolderEntryNode, ev: KeyboardEvent) {
@@ -1110,7 +1453,10 @@ async function deleteSelected(side: 'left' | 'right') {
           `确定要将${sideName}选中的 ${targets.length} 项移至回收站吗？\n${targets.slice(0, 5).join('\n')}`,
           `Move ${targets.length} selected ${sideName} item(s) to the Recycle Bin / Trash?\n${targets.slice(0, 5).join('\n')}`,
         );
-    if (!window.confirm(promptMsg)) return;
+    if (!(await appConfirm(promptMsg, {
+      title: permanent ? tr('永久删除确认', 'Confirm Permanent Delete') : tr('移至回收站确认', 'Move to Recycle Bin'),
+      danger: permanent,
+    }))) return;
   }
 
   let count = 0;
@@ -1170,18 +1516,7 @@ async function revealEntrySide(meta: SideFileMeta) {
 
 async function copyFullPathToClipboard(path: string, sideLabel: string) {
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(path);
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = path;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    }
+    await writeClipboardText(path);
     emit('notify', tr(`已复制${sideLabel}完整路径: ${path}`, `Copied ${sideLabel} path: ${path}`), 'success');
   } catch (err) {
     emit('notify', tr(`复制路径失败: ${String(err)}`, `Copy path failed: ${String(err)}`), 'error');
@@ -1196,9 +1531,10 @@ async function renameSideEntry(entry: ExtFolderEntryNode, side: 'left' | 'right'
     return;
   }
   const sideLabel = side === 'left' ? t('leftSide') : t('rightSide');
-  const nextRaw = window.prompt(
+  const nextRaw = await appPrompt(
     tr(`重命名${sideLabel}项目 "${entry.name}" 为：`, `Rename ${sideLabel} item "${entry.name}" to:`),
     entry.name,
+    { title: tr('重命名', 'Rename') },
   );
   if (nextRaw === null) return;
   const newName = nextRaw.trim();
@@ -1275,6 +1611,9 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
     ctxMenu.value = null;
     presetsOpen.value = false;
+  } else if (ev.key === 'F7' && result.value) {
+    ev.preventDefault();
+    void jumpDiffFile(ev.shiftKey ? -1 : 1);
   }
 }
 
@@ -1325,11 +1664,11 @@ onBeforeUnmount(() => {
 
       <!-- Criteria & Mask + Saved Filter Presets -->
       <select v-model="criteria" class="select" @change="onCriteriaChange">
+        <option value="binary">{{ tr('文件内容对比 (推荐)', 'File Content (Recommended)') }}</option>
+        <option value="rulesBased">{{ t('criteriaRules') }}</option>
         <option value="timestampSize">{{ t('criteriaTimeSize') }}</option>
-        <option value="binary">{{ t('criteriaBinary') }}</option>
         <option value="crc32">{{ t('criteriaCrc') }}</option>
         <option value="sha256">{{ t('criteriaSha256') }}</option>
-        <option value="rulesBased">{{ t('criteriaRules') }}</option>
       </select>
 
       <div class="fc-mask-group" @click.stop>
@@ -1540,18 +1879,80 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Stats & Batch Quick-Select Strip -->
+    <!-- Stats & Batch Quick-Select Strip (Clickable Filter Pills) -->
     <div v-if="result" class="fc-stats-bar">
-      <span class="stat-pill">{{ tr('总文件', 'Files') }}: {{ result.stats.totalItems }}</span>
-      <span class="stat-pill green">{{ tr('相同', 'Same') }}: {{ result.stats.sameFiles }}</span>
-      <span class="stat-pill red">{{ tr('差异', 'Diff') }}: {{ result.stats.diffFiles }}</span>
-      <span class="stat-pill amber">{{ tr('左侧较新', 'Left Newer') }}: {{ result.stats.leftNewerFiles }}</span>
-      <span class="stat-pill blue">{{ tr('右侧较新', 'Right Newer') }}: {{ result.stats.rightNewerFiles }}</span>
-      <span class="stat-pill purple">{{ tr('仅左侧', 'Left Only') }}: {{ result.stats.leftOrphanFiles }}</span>
-      <span class="stat-pill blue">{{ tr('仅右侧', 'Right Only') }}: {{ result.stats.rightOrphanFiles }}</span>
-      <span v-if="result.stats.renamedFiles" class="stat-pill fc-stat-renamed">
+      <button
+        type="button"
+        class="stat-pill fc-stat-btn"
+        :class="{ 'is-active': filterMode === 'all' }"
+        :title="tr('点击显示全部文件', 'Click to show all files')"
+        @click="filterMode = 'all'"
+      >
+        {{ tr('总文件', 'Files') }}: {{ result.stats.totalItems }}
+      </button>
+      <button
+        type="button"
+        class="stat-pill green fc-stat-btn"
+        :class="{ 'is-active': filterMode === 'same' }"
+        :title="tr('点击仅看相同文件', 'Click to show identical files')"
+        @click="filterMode = filterMode === 'same' ? 'all' : 'same'"
+      >
+        {{ tr('相同', 'Same') }}: {{ result.stats.sameFiles }}
+      </button>
+      <button
+        type="button"
+        class="stat-pill red fc-stat-btn"
+        :class="{ 'is-active': filterMode === 'contentDiff', 'has-alert': contentDiffCount > 0 }"
+        :title="tr('点击仅看内容存在差异的文件', 'Click to filter files with content differences')"
+        @click="filterMode = filterMode === 'contentDiff' ? 'all' : 'contentDiff'"
+      >
+        {{ tr('内容差异', 'Content Diff') }}: {{ contentDiffCount }}
+      </button>
+      <button
+        type="button"
+        class="stat-pill amber fc-stat-btn"
+        :class="{ 'is-active': filterMode === 'newer' }"
+        :title="tr('点击筛选较新/差异文件', 'Click to filter newer/changed files')"
+        @click="filterMode = filterMode === 'newer' ? 'all' : 'newer'"
+      >
+        {{ tr('左侧较新', 'Left Newer') }}: {{ result.stats.leftNewerFiles }}
+      </button>
+      <button
+        type="button"
+        class="stat-pill blue fc-stat-btn"
+        :class="{ 'is-active': filterMode === 'newer' }"
+        :title="tr('点击筛选较新/差异文件', 'Click to filter newer/changed files')"
+        @click="filterMode = filterMode === 'newer' ? 'all' : 'newer'"
+      >
+        {{ tr('右侧较新', 'Right Newer') }}: {{ result.stats.rightNewerFiles }}
+      </button>
+      <button
+        type="button"
+        class="stat-pill purple fc-stat-btn"
+        :class="{ 'is-active': filterMode === 'leftOrphan' }"
+        :title="tr('点击仅看左侧独有文件', 'Click to filter left-only files')"
+        @click="filterMode = filterMode === 'leftOrphan' ? 'all' : 'leftOrphan'"
+      >
+        {{ tr('仅左侧', 'Left Only') }}: {{ result.stats.leftOrphanFiles }}
+      </button>
+      <button
+        type="button"
+        class="stat-pill blue fc-stat-btn"
+        :class="{ 'is-active': filterMode === 'rightOrphan' }"
+        :title="tr('点击仅看右侧独有文件', 'Click to filter right-only files')"
+        @click="filterMode = filterMode === 'rightOrphan' ? 'all' : 'rightOrphan'"
+      >
+        {{ tr('仅右侧', 'Right Only') }}: {{ result.stats.rightOrphanFiles }}
+      </button>
+      <button
+        v-if="result.stats.renamedFiles"
+        type="button"
+        class="stat-pill fc-stat-renamed fc-stat-btn"
+        :class="{ 'is-active': filterMode === 'renamed' }"
+        @click="filterMode = filterMode === 'renamed' ? 'all' : 'renamed'"
+      >
         {{ tr('重命名/移动', 'Renamed') }}: {{ result.stats.renamedFiles }}
-      </span>
+      </button>
 
       <div class="toolbar-sep" />
 
@@ -1582,6 +1983,56 @@ onBeforeUnmount(() => {
       </span>
     </div>
 
+    <!-- Prominent Content-Diff Alert / Quick Navigation Banner -->
+    <div v-if="result" class="fc-diff-banner" :class="contentDiffCount > 0 ? 'has-content-diff' : totalDiffCount > 0 ? 'has-other-diff' : 'all-same'">
+      <div class="fc-diff-banner-left">
+        <span class="fc-diff-dot" />
+        <template v-if="contentDiffCount > 0">
+          <strong>{{ tr(`发现 ${contentDiffCount} 个文件内容存在差异`, `${contentDiffCount} file(s) have content differences`) }}</strong>
+          <span v-if="result.stats.leftOrphanFiles + result.stats.rightOrphanFiles > 0" class="fc-diff-sub">
+            {{ tr(`（另有 ${result.stats.leftOrphanFiles + result.stats.rightOrphanFiles} 项单侧独有文件）`, `(+ ${result.stats.leftOrphanFiles + result.stats.rightOrphanFiles} orphan item(s))`) }}
+          </span>
+          <span class="fc-diff-hint">
+            {{ tr('· 单击行快速预览，双击或点击「对比」展开完整视图', '· Click row for quick preview, double-click or click Compare for full view') }}
+          </span>
+        </template>
+        <template v-else-if="totalDiffCount > 0">
+          <strong>{{ tr(`发现 ${totalDiffCount} 项目录差异（单侧独有或修改时间不同）`, `${totalDiffCount} folder difference(s) (orphans or timestamps)`) }}</strong>
+        </template>
+        <template v-else>
+          <strong>{{ tr(`两侧文件夹内容完全一致（共 ${result.stats.totalItems} 个文件）`, `Folders are completely identical (${result.stats.totalItems} files)`) }}</strong>
+        </template>
+      </div>
+      <div class="fc-diff-banner-actions">
+        <template v-if="totalDiffCount > 0">
+          <button
+            class="btn sm"
+            :class="{ active: filterMode === 'diffs' || filterMode === 'contentDiff' }"
+            @click="filterMode = (filterMode === 'diffs' || filterMode === 'contentDiff') ? 'all' : (contentDiffCount > 0 ? 'contentDiff' : 'diffs')"
+          >
+            {{ (filterMode === 'diffs' || filterMode === 'contentDiff') ? tr('显示全部', 'Show All') : tr('只看差异', 'Diffs Only') }}
+          </button>
+          <button class="btn sm" :title="tr('跳转到上一处差异 (Shift+F7)', 'Previous differing file (Shift+F7)')" @click="jumpDiffFile(-1)">
+            <Icon name="arrowUp" :size="12" /> {{ tr('上一差异', 'Prev') }}
+          </button>
+          <button class="btn sm" :title="tr('跳转到下一处差异 (F7)', 'Next differing file (F7)')" @click="jumpDiffFile(1)">
+            <Icon name="arrowDown" :size="12" /> {{ tr('下一差异', 'Next') }}
+          </button>
+          <button class="btn sm primary" @click="openActiveOrFirstDiff">
+            <Icon name="textCompare" :size="12" /> {{ tr('打开差异对比', 'Compare File') }}
+          </button>
+        </template>
+        <button
+          class="btn sm"
+          :class="{ active: quickPreviewEnabled }"
+          :title="tr('在底部实时预览选中文件的行级差异', 'Toggle bottom quick-diff preview pane')"
+          @click="toggleQuickPreview"
+        >
+          <Icon name="sliders" :size="12" /> {{ tr('底部预览', 'Quick Preview') }}
+        </button>
+      </div>
+    </div>
+
     <!-- Main Split Tree Table (virtualized for > 250 rows) -->
     <div v-if="result" ref="tableWrapRef" class="fc-table-wrap" @scroll="onTableScroll">
       <table class="fc-table">
@@ -1590,7 +2041,7 @@ onBeforeUnmount(() => {
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'leftName' }"
-              style="width: 30%"
+              style="width: 25%"
               tabindex="0"
               :title="tr('点击按左侧名称排序', 'Sort by left name')"
               @click="toggleSort('leftName')"
@@ -1601,7 +2052,7 @@ onBeforeUnmount(() => {
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'leftSize' }"
-              style="width: 8%; text-align: right"
+              style="width: 7.5%; text-align: right"
               tabindex="0"
               :title="tr('点击按左侧大小排序', 'Sort by left size')"
               @click="toggleSort('leftSize')"
@@ -1612,7 +2063,7 @@ onBeforeUnmount(() => {
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'leftTime' }"
-              style="width: 12%"
+              style="width: 11%"
               tabindex="0"
               :title="tr('点击按左侧修改时间排序', 'Sort by left modified time')"
               @click="toggleSort('leftTime')"
@@ -1623,7 +2074,7 @@ onBeforeUnmount(() => {
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'status' }"
-              style="width: 9%; text-align: center"
+              style="width: 14.5%; text-align: center"
               tabindex="0"
               :title="tr('点击按对比状态排序', 'Sort by diff status')"
               @click="toggleSort('status')"
@@ -1634,7 +2085,7 @@ onBeforeUnmount(() => {
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'rightName' }"
-              style="width: 21%"
+              style="width: 23.5%"
               tabindex="0"
               :title="tr('点击按右侧名称排序', 'Sort by right name')"
               @click="toggleSort('rightName')"
@@ -1645,7 +2096,7 @@ onBeforeUnmount(() => {
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'rightSize' }"
-              style="width: 8%; text-align: right"
+              style="width: 7.5%; text-align: right"
               tabindex="0"
               :title="tr('点击按右侧大小排序', 'Sort by right size')"
               @click="toggleSort('rightSize')"
@@ -1656,7 +2107,7 @@ onBeforeUnmount(() => {
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'rightTime' }"
-              style="width: 12%"
+              style="width: 11%"
               tabindex="0"
               :title="tr('点击按右侧修改时间排序', 'Sort by right modified time')"
               @click="toggleSort('rightTime')"
@@ -1679,6 +2130,7 @@ onBeforeUnmount(() => {
               {
                 selected: selectedRels.has(entry.relPath),
                 'linked-pair': isLinkedHighlight(entry),
+                'is-content-diff': isEntryContentDiff(entry),
               },
             ]"
             tabindex="0"
@@ -1732,14 +2184,33 @@ onBeforeUnmount(() => {
                 </span>
               </div>
             </td>
-            <td class="fc-num">{{ entry.left && !entry.left.isDir ? formatBytes(entry.left.size) : '' }}</td>
-            <td class="fc-time">{{ entry.left && !entry.left.isDir ? formatTime(entry.left.modifiedMs) : '' }}</td>
+            <td class="fc-num" :class="{ 'fc-size-diff': isSizeDifferent(entry) }">
+              {{ entry.left && !entry.left.isDir ? formatBytes(entry.left.size) : '' }}
+            </td>
+            <td class="fc-time" :class="{ 'fc-time-newer': entry.status === 'leftNewer' }">
+              {{ entry.left && !entry.left.isDir ? formatTime(entry.left.modifiedMs) : '' }}
+            </td>
 
-            <!-- Center Status -->
+            <!-- Center Status + Inline Compare Quick Action -->
             <td class="fc-status-cell">
-              <span class="fc-badge" :class="`st-${entry.status}`" :title="entry.detail || ''">
-                {{ statusLabel(entry.status) }}
-              </span>
+              <div class="fc-status-wrap">
+                <span
+                  class="fc-badge"
+                  :class="[`st-${entry.status}`, { 'is-content-diff': isEntryContentDiff(entry) }]"
+                  :title="entry.detail || formatEntryBadge(entry)"
+                >
+                  {{ formatEntryBadge(entry) }}
+                </span>
+                <button
+                  v-if="!isPureDir(entry) && entry.left && entry.right && entry.status !== 'same'"
+                  type="button"
+                  class="fc-inline-compare-btn"
+                  :title="tr('打开文件内容对比', 'Compare file contents')"
+                  @click.stop="openEntryDiff(entry)"
+                >
+                  {{ tr('对比', 'Diff') }}
+                </button>
+              </div>
             </td>
 
             <!-- Right Side -->
@@ -1774,14 +2245,79 @@ onBeforeUnmount(() => {
                 </span>
               </div>
             </td>
-            <td class="fc-num">{{ entry.right && !entry.right.isDir ? formatBytes(entry.right.size) : '' }}</td>
-            <td class="fc-time">{{ entry.right && !entry.right.isDir ? formatTime(entry.right.modifiedMs) : '' }}</td>
+            <td class="fc-num" :class="{ 'fc-size-diff': isSizeDifferent(entry) }">
+              {{ entry.right && !entry.right.isDir ? formatBytes(entry.right.size) : '' }}
+            </td>
+            <td class="fc-time" :class="{ 'fc-time-newer': entry.status === 'rightNewer' }">
+              {{ entry.right && !entry.right.isDir ? formatTime(entry.right.modifiedMs) : '' }}
+            </td>
           </tr>
           <tr v-if="bottomSpacerHeight > 0" class="fc-spacer-row" aria-hidden="true">
             <td colspan="7" :style="{ height: `${bottomSpacerHeight}px`, padding: 0, border: 'none' }" />
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <!-- Embedded Live Bottom Quick-Diff Preview Drawer -->
+    <div v-if="result && quickPreviewEnabled && quickPreview" class="fc-quick-preview">
+      <div class="fc-qp-header">
+        <div class="fc-qp-title">
+          <Icon name="textCompare" :size="13" />
+          <span class="mono fc-qp-path">{{ quickPreview.relPath }}</span>
+          <span class="fc-qp-summary">{{ quickPreview.summary }}</span>
+        </div>
+        <div class="fc-qp-actions">
+          <button
+            v-if="activeEntry && activeEntry.left && !result.rightIsArchive"
+            class="btn sm ghost"
+            @click="selectedRels = new Set([activeEntry.relPath]); copySelected('lr')"
+          >
+            {{ t('copyLeftToRight') }}
+          </button>
+          <button
+            v-if="activeEntry && activeEntry.right && !result.leftIsArchive"
+            class="btn sm ghost"
+            @click="selectedRels = new Set([activeEntry.relPath]); copySelected('rl')"
+          >
+            {{ t('copyRightToLeft') }}
+          </button>
+          <button
+            v-if="activeEntry && !isPureDir(activeEntry)"
+            class="btn sm primary"
+            @click="openEntryDiff(activeEntry)"
+          >
+            {{ tr('在新标签页展开完整对比', 'Open Full Diff Tab') }}
+          </button>
+          <button class="btn sm ghost icon-only" :title="tr('收起预览', 'Close Preview')" @click="toggleQuickPreview">
+            <Icon name="close" :size="12" />
+          </button>
+        </div>
+      </div>
+
+      <div v-if="quickPreview.loading" class="fc-qp-empty">
+        {{ tr('正在分析文件内容差异...', 'Analyzing file content diff...') }}
+      </div>
+      <div v-else-if="quickPreview.rows.length === 0" class="fc-qp-empty">
+        {{ quickPreview.summary }}
+      </div>
+      <div v-else class="fc-qp-body mono">
+        <div
+          v-for="row in quickPreview.rows"
+          :key="row.rowIndex"
+          class="fc-qp-row"
+          :class="`qp-${row.kind}`"
+        >
+          <div class="fc-qp-side">
+            <span class="fc-qp-ln">{{ row.leftLineNo ?? '' }}</span>
+            <span class="fc-qp-code">{{ row.leftText ?? '' }}</span>
+          </div>
+          <div class="fc-qp-side">
+            <span class="fc-qp-ln">{{ row.rightLineNo ?? '' }}</span>
+            <span class="fc-qp-code">{{ row.rightText ?? '' }}</span>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div v-else class="empty-state">
@@ -2294,5 +2830,224 @@ onBeforeUnmount(() => {
   height: 1px;
   background: var(--border);
   margin: 3px 4px;
+}
+
+/* v1.0.4 Content-Diff Alerting, Clickable Stats, Inline Actions & Quick-Diff Drawer */
+.fc-stat-btn {
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: transform 0.1s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+.fc-stat-btn:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-0.5px);
+}
+.fc-stat-btn.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+  font-weight: 700;
+}
+.fc-stat-btn.has-alert {
+  font-weight: 700;
+  border-color: var(--diff-red);
+}
+
+.fc-diff-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.fc-diff-banner.has-content-diff {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+}
+.fc-diff-banner.has-other-diff {
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+}
+.fc-diff-banner.all-same {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+.fc-diff-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.fc-diff-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.fc-diff-sub {
+  font-weight: 500;
+  opacity: 0.9;
+}
+.fc-diff-hint {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+.fc-diff-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.fc-row.is-content-diff td:first-child {
+  box-shadow: inset 3px 0 0 var(--diff-red);
+}
+.fc-size-diff {
+  color: var(--diff-red);
+  font-weight: 700;
+}
+.fc-time-newer {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.fc-status-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  max-width: 100%;
+}
+.fc-badge.is-content-diff {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+  border: 1px solid rgba(220, 38, 38, 0.25);
+}
+.fc-inline-compare-btn {
+  display: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.fc-row:hover .fc-inline-compare-btn,
+.fc-row.selected .fc-inline-compare-btn {
+  display: inline-flex;
+  align-items: center;
+}
+.fc-inline-compare-btn:hover {
+  filter: brightness(1.08);
+}
+
+.fc-quick-preview {
+  height: 215px;
+  min-height: 150px;
+  max-height: 40vh;
+  border-top: 2px solid var(--border-strong);
+  background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+.fc-qp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.fc-qp-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+.fc-qp-path {
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-qp-summary {
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.fc-qp-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.fc-qp-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  padding: 12px;
+}
+.fc-qp-body {
+  flex: 1;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.fc-qp-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.fc-qp-side {
+  display: flex;
+  min-width: 0;
+  border-right: 1px solid var(--border-subtle);
+}
+.fc-qp-side:last-child {
+  border-right: none;
+}
+.fc-qp-ln {
+  width: 42px;
+  padding: 0 6px;
+  text-align: right;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  user-select: none;
+  flex-shrink: 0;
+}
+.fc-qp-code {
+  padding: 0 8px;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary);
+}
+.fc-qp-row.qp-changed .fc-qp-side:first-child {
+  background: var(--diff-red-bg);
+}
+.fc-qp-row.qp-changed .fc-qp-side:last-child {
+  background: var(--diff-green-bg);
+}
+.fc-qp-row.qp-leftOnly .fc-qp-side:first-child {
+  background: var(--diff-red-bg);
+}
+.fc-qp-row.qp-rightOnly .fc-qp-side:last-child {
+  background: var(--diff-green-bg);
 }
 </style>

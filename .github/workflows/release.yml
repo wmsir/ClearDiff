@@ -333,6 +333,11 @@ jobs:
             | **鸿蒙 PC (HarmonyOS 5 / API 12+)** | `ClearDiff-*-harmonyos-pc-project.zip` | 内置已编译前端与 ArkTS `@kit.CoreFileKit` 原生工程，DevEco Studio / hvigor 一键签出 `.hap` / `.app` |
             | **完整性校验** | `SHA256SUMS.txt` | 全平台安装包 SHA-256 校验清单 |
 
+            ### v1.0.4 版本亮点 / Highlights
+            - **彻底消除 `http://tauri.localhost` 浏览器风格弹窗，全软件统一品牌提示**：桌面端剪贴板全面切换至 Rust 原生系统剪贴板 (`arboard`) 并加装 Windows WebView2 `PermissionRequested` 权限拦截层；将全软件 23 处 `window.confirm` / `window.prompt` 全部升级为带「明镜比对 ClearDiff」徽标与软件名标题栏的定制对话框，系统文件选择器亦统一带 `ClearDiff` 窗口标题。
+            - **系统文件管理器右键直接对比（Windows / macOS / Linux）**：支持在资源管理器 / Finder / Nautilus / Dolphin 中直接选中 **2 个文件夹或 2 个文件** → 右键 → **「使用 ClearDiff 对比」** 一键对比（自动合并 Windows 多选并行启动进程，若软件已打开则自动置顶并在当前窗口新开标签页）；同时支持 Beyond Compare 经典两步跨目录对比（「设为左侧对比项」→「与「xxx」对比」）。Windows NSIS 安装包自动注册/卸载，便携版与 macOS / Linux 亦可在主页或设置中一键开关。
+            - **文件夹对比内容差异清晰告警与操作体验全面升级**：默认比对标准升级为高速多线程「文件内容对比」（精准捕获同大小单字节改动，避免复制文件时间戳假差异）；新增醒目「发现 N 个文件内容存在差异」顶部提示条、可点击过滤统计胶囊（「内容差异」不再误显示 0）、目录行「含 N 处内容差异」角标、行内一键「对比」按钮、`F7`/`Shift+F7` 差异跳转，以及单击即看的底部实时行级快速预览抽屉。
+
             ### v1.0.3 版本亮点 / Highlights
             - **无头 CLI 自动化 (BC Scripting Parity)**：支持 `ClearDiff --report <out.(html|patch|csv)|-> [--kind text|folder|table|hex|picture|git] [--rules ...] [--quiet --exit-code] <left> <right>`，无需打开窗口即可在 CI/CD 流水线中产出报告并返回标准退出码（`0` 一致 / `1` 差异 / `2` 错误）。
             - **三方文件夹合并 (BC Pro) & 全格式压缩包对比**：新增 `FolderMergeView` 三路目录合并与冲突直连三路文本合并；压缩包虚拟目录扩展支持 `.tar` / `.tar.gz` / `.tgz` / `.gz` / `.7z` 与 `.zip`/`.jar`/`.war`，新增重命名检测、过滤预设保存与默认系统回收站安全删除。

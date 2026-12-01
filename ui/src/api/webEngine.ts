@@ -63,6 +63,8 @@ export interface HarmonyBridgeApi {
   deletePath(targetPath: string): Promise<boolean>;
   openExternalUrl(url: string): Promise<boolean>;
   windowAction(action: string): Promise<void>;
+  readClipboardText?(): Promise<string>;
+  writeClipboardText?(text: string): Promise<boolean>;
 }
 
 declare global {
@@ -1136,6 +1138,7 @@ export async function compareFoldersWeb(
 
     let status: FolderDiffStatus = 'same';
     let detail: string | null = null;
+    let contentDiff = false;
     if (l && r) {
       if (!isDir) {
         let sameContent = false;
@@ -1162,13 +1165,20 @@ export async function compareFoldersWeb(
           status = 'same';
         } else if (l.modifiedMs - r.modifiedMs > tolMs) {
           status = 'leftNewer';
-          detail = '左侧较新';
+          detail = opts.criteria === 'timestampSize'
+            ? (l.size !== r.size ? '大小不同 · 左侧较新' : '左侧较新')
+            : '二进制内容不同';
+          contentDiff = opts.criteria === 'timestampSize' ? l.size !== r.size : true;
         } else if (r.modifiedMs - l.modifiedMs > tolMs) {
           status = 'rightNewer';
-          detail = '右侧较新';
+          detail = opts.criteria === 'timestampSize'
+            ? (l.size !== r.size ? '大小不同 · 右侧较新' : '右侧较新')
+            : '二进制内容不同';
+          contentDiff = opts.criteria === 'timestampSize' ? l.size !== r.size : true;
         } else {
           status = 'diff';
           detail = '内容不同';
+          contentDiff = true;
         }
       }
     } else if (l) {
@@ -1188,6 +1198,8 @@ export async function compareFoldersWeb(
       left: l ? { fullPath: l.fullPath, size: l.size, modifiedMs: l.modifiedMs, isDir: l.isDir, isArchiveEntry: false } : null,
       right: r ? { fullPath: r.fullPath, size: r.size, modifiedMs: r.modifiedMs, isDir: r.isDir, isArchiveEntry: false } : null,
       detail,
+      contentDiff,
+      diffChildCount: 0,
     });
   }
 
@@ -1204,25 +1216,31 @@ export async function compareFoldersWeb(
     entries = entries.filter((e) => !e.isDir || nonEmptyDirs.has(e.relPath));
   }
 
-  // Bubble child status to parent dirs
+  // Bubble child status, contentDiff & diffChildCount to parent dirs
   const dirAgg = new Map<string, FolderDiffStatus>();
+  const dirContentDiff = new Set<string>();
+  const dirDiffCount = new Map<string, number>();
   for (const e of entries) {
     if (e.isDir) continue;
     let p = e.parentRel;
     while (p) {
       const cur = dirAgg.get(p) ?? 'same';
       dirAgg.set(p, cur === 'same' ? e.status : cur === e.status || e.status === 'same' ? cur : 'diff');
+      if (e.contentDiff) dirContentDiff.add(p);
+      if (e.status !== 'same') dirDiffCount.set(p, (dirDiffCount.get(p) ?? 0) + 1);
       p = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
     }
   }
   for (const e of entries) {
-    if (e.isDir && e.left && e.right && dirAgg.has(e.relPath)) {
-      e.status = dirAgg.get(e.relPath)!;
+    if (e.isDir && e.left && e.right) {
+      if (dirAgg.has(e.relPath)) e.status = dirAgg.get(e.relPath)!;
+      if (dirContentDiff.has(e.relPath)) e.contentDiff = true;
+      if (dirDiffCount.has(e.relPath)) e.diffChildCount = dirDiffCount.get(e.relPath)!;
     }
   }
 
   const stats = {
-    totalItems: 0, sameFiles: 0, diffFiles: 0, leftNewerFiles: 0, rightNewerFiles: 0,
+    totalItems: 0, sameFiles: 0, diffFiles: 0, contentDiffFiles: 0, leftNewerFiles: 0, rightNewerFiles: 0,
     leftOrphanFiles: 0, rightOrphanFiles: 0, totalLeftBytes: 0, totalRightBytes: 0,
     elapsedMs: Math.round(performance.now() - t0),
   };
@@ -1231,6 +1249,7 @@ export async function compareFoldersWeb(
     stats.totalItems++;
     stats.totalLeftBytes += e.left?.size ?? 0;
     stats.totalRightBytes += e.right?.size ?? 0;
+    if (e.contentDiff) stats.contentDiffFiles++;
     if (e.status === 'same') stats.sameFiles++;
     else if (e.status === 'leftNewer') stats.leftNewerFiles++;
     else if (e.status === 'rightNewer') stats.rightNewerFiles++;

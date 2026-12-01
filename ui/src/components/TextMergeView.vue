@@ -5,6 +5,7 @@ import { activeLocale, t } from '../i18n';
 import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
 import type { MergeHunk, MergeResolution, ThreeWayMergeResult } from '../api/types';
 import { basename } from '../utils/format';
+import { appConfirm } from '../composables/useAppDialog';
 
 function tr(zh: string, en: string): string {
   return activeLocale.value === 'en-US' ? en : zh;
@@ -123,7 +124,7 @@ watch(
 
 watch(
   () => props.refreshNonce,
-  (n, o) => {
+  async (n, o) => {
     if (!n || n === o) return;
     if (hasUnsavedWork()) {
       const confirmMsg =
@@ -133,7 +134,7 @@ watch(
               '文件已在外部修改，是否放弃未保存的合并编辑并重新载入？',
               'File changed on disk. Discard unsaved merge edits and reload?',
             );
-      if (!window.confirm(confirmMsg)) {
+      if (!(await appConfirm(confirmMsg, { title: tr('外部文件已更改', 'External File Changed'), danger: true }))) {
         const keptMsg =
           t('externalChangedKept') !== 'externalChangedKept'
             ? t('externalChangedKept')
@@ -142,23 +143,23 @@ watch(
         return;
       }
     }
-    void loadAllAndMerge(false).then(() => {
-      const reloadedMsg =
-        t('externalReloaded') !== 'externalReloaded'
-          ? t('externalReloaded')
-          : tr('文件已在外部修改，已刷新', 'File changed on disk — reloaded');
-      emit('notify', reloadedMsg, 'info');
-    });
+    await loadAllAndMerge(false);
+    const reloadedMsg =
+      t('externalReloaded') !== 'externalReloaded'
+        ? t('externalReloaded')
+        : tr('文件已在外部修改，已刷新', 'File changed on disk — reloaded');
+    emit('notify', reloadedMsg, 'info');
   },
 );
 
 async function loadAllAndMerge(promptIfDirty = false) {
   if (promptIfDirty && hasUnsavedWork()) {
-    const ok = window.confirm(
+    const ok = await appConfirm(
       tr(
         '当前存在手动解决的冲突或自由编辑内容，重新合并将覆盖这些更改，是否继续？',
         'Re-merging will overwrite your manual conflict resolutions or free edits. Continue?',
       ),
+      { title: tr('重新合并确认', 'Confirm Re-merge'), danger: true },
     );
     if (!ok) return;
   }
@@ -263,18 +264,19 @@ function rebuildMergedText(): string {
   return result.value.hunks.flatMap((h) => h.mergedLines).join('\n');
 }
 
-function confirmOverwriteFreeEdit(): boolean {
+async function confirmOverwriteFreeEdit(): Promise<boolean> {
   if (!customOutputDirty.value) return true;
-  return window.confirm(
+  return appConfirm(
     tr(
       '你已在「自由编辑输出」中手动修改了合并文本，应用块选择将覆盖自由编辑内容，是否继续？',
       'Applying a hunk resolution will overwrite your manual edits in Free Edit output. Continue?',
     ),
+    { title: tr('覆盖自由编辑内容', 'Overwrite Free Edit Output'), danger: true },
   );
 }
 
-function resolveHunk(hunk: MergeHunk, choice: MergeResolution, skipConfirm = false) {
-  if (!skipConfirm && !confirmOverwriteFreeEdit()) return;
+async function resolveHunk(hunk: MergeHunk, choice: MergeResolution, skipConfirm = false) {
+  if (!skipConfirm && !(await confirmOverwriteFreeEdit())) return;
   hunk.resolution = choice;
   if (choice === 'takeLeft') hunk.mergedLines = [...hunk.leftLines];
   else if (choice === 'takeRight') hunk.mergedLines = [...hunk.rightLines];
@@ -290,10 +292,10 @@ function resolveHunk(hunk: MergeHunk, choice: MergeResolution, skipConfirm = fal
   updateStatus();
 }
 
-function resolveAllConflicts(choice: 'takeLeft' | 'takeRight' | 'takeBase') {
-  if (!confirmOverwriteFreeEdit()) return;
+async function resolveAllConflicts(choice: 'takeLeft' | 'takeRight' | 'takeBase') {
+  if (!(await confirmOverwriteFreeEdit())) return;
   for (const h of allConflictHunks.value) {
-    resolveHunk(h, choice, true);
+    await resolveHunk(h, choice, true);
   }
   const choiceLabel =
     choice === 'takeLeft'
@@ -336,11 +338,12 @@ async function browse(which: 'left' | 'base' | 'right') {
 
 async function saveMergedOutput() {
   if (unresolvedConflicts.value.length > 0 && !customOutputDirty.value) {
-    const ok = window.confirm(
+    const ok = await appConfirm(
       tr(
         `当前仍有 ${unresolvedConflicts.value.length} 处未解决冲突（含冲突标记），确定仍要保存吗？`,
         `${unresolvedConflicts.value.length} unresolved conflict(s) remain (with conflict markers). Save anyway?`,
       ),
+      { title: tr('存在未解决冲突', 'Unresolved Conflicts'), danger: true },
     );
     if (!ok) return;
   }
