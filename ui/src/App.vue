@@ -1,20 +1,23 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './components/Icon.vue';
 import HomeView from './components/HomeView.vue';
-import FolderCompareView from './components/FolderCompareView.vue';
-import FolderSyncView from './components/FolderSyncView.vue';
-import FolderMergeView from './components/FolderMergeView.vue';
-import TextCompareView from './components/TextCompareView.vue';
-import TextMergeView from './components/TextMergeView.vue';
-import PatchApplyView from './components/PatchApplyView.vue';
-import TableCompareView from './components/TableCompareView.vue';
-import HexCompareView from './components/HexCompareView.vue';
-import PictureCompareView from './components/PictureCompareView.vue';
-import GitCompareView, { type GitMergeConflictPayload } from './components/GitCompareView.vue';
 import DropZoneOverlay, { type DropOverlayMode, type DropSide } from './components/DropZoneOverlay.vue';
-import Modals, { type ActiveModal } from './components/Modals.vue';
 import AppDialogHost from './components/AppDialogHost.vue';
+import type { GitMergeConflictPayload } from './components/GitCompareView.vue';
+import type { ActiveModal } from './components/Modals.vue';
+
+const FolderCompareView = defineAsyncComponent(() => import('./components/FolderCompareView.vue'));
+const FolderSyncView = defineAsyncComponent(() => import('./components/FolderSyncView.vue'));
+const FolderMergeView = defineAsyncComponent(() => import('./components/FolderMergeView.vue'));
+const TextCompareView = defineAsyncComponent(() => import('./components/TextCompareView.vue'));
+const TextMergeView = defineAsyncComponent(() => import('./components/TextMergeView.vue'));
+const PatchApplyView = defineAsyncComponent(() => import('./components/PatchApplyView.vue'));
+const TableCompareView = defineAsyncComponent(() => import('./components/TableCompareView.vue'));
+const HexCompareView = defineAsyncComponent(() => import('./components/HexCompareView.vue'));
+const PictureCompareView = defineAsyncComponent(() => import('./components/PictureCompareView.vue'));
+const GitCompareView = defineAsyncComponent(() => import('./components/GitCompareView.vue'));
+const Modals = defineAsyncComponent(() => import('./components/Modals.vue'));
 import { activeLocale, t } from './i18n';
 import {
   clearRecents,
@@ -56,7 +59,7 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.5';
+const FALLBACK_VERSION = '1.0.6';
 
 const appInfo = ref<AppInfoDto | null>(null);
 const store = ref<SessionStoreData>({
@@ -104,6 +107,7 @@ let startupUpdateTimer: number | null = null;
 
 const toasts = ref<Array<{ id: number; msg: string; level: 'info' | 'success' | 'error' }>>([]);
 let toastSeq = 1;
+const toastTimers = new Set<number>();
 
 // Split Drag-and-Drop Overlay State (Tauri v2 Native + HTML5 Web/HarmonyOS Fallback)
 const isDragHovering = ref(false);
@@ -124,9 +128,11 @@ let lastDropAt = 0;
 function notify(msg: string, level: 'info' | 'success' | 'error' = 'info') {
   const id = toastSeq++;
   toasts.value.push({ id, msg, level });
-  window.setTimeout(() => {
+  const timerId = window.setTimeout(() => {
+    toastTimers.delete(timerId);
     toasts.value = toasts.value.filter((x) => x.id !== id);
   }, 3600);
+  toastTimers.add(timerId);
 }
 
 const activeTab = computed(() => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0]);
@@ -292,13 +298,22 @@ function openTab(
   }
 }
 
+const MAX_CLOSED_TAB_INLINE_CHARS = 256 * 1024;
+
 function pushClosedTabSnapshot(tab: WorkbenchTab) {
   if (tab.kind === 'home') return;
+  const trimInline = (text: string | undefined, hasPath: boolean): string | undefined => {
+    if (!text || hasPath) return undefined;
+    return text.length <= MAX_CLOSED_TAB_INLINE_CHARS ? text : undefined;
+  };
   closedTabStack.value.unshift({
     ...tab,
     dirty: false,
     refreshNonce: 0,
     refreshPaths: [],
+    initialLeftText: trimInline(tab.initialLeftText, Boolean(tab.leftPath.trim())),
+    initialBaseText: trimInline(tab.initialBaseText, Boolean((tab.basePath ?? '').trim())),
+    initialRightText: trimInline(tab.initialRightText, Boolean(tab.rightPath.trim())),
   });
   if (closedTabStack.value.length > 20) {
     closedTabStack.value.length = 20;
@@ -641,6 +656,26 @@ async function handleExportSessions() {
   }
 }
 
+const VALID_IMPORT_SESSION_KINDS = new Set<SessionKind>([
+  'folderCompare',
+  'folderSync',
+  'folderMerge',
+  'textCompare',
+  'textMerge',
+  'patchApply',
+  'tableCompare',
+  'hexCompare',
+  'pictureCompare',
+  'gitCompare',
+]);
+const MAX_IMPORT_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_IMPORT_SESSIONS = 500;
+
+function sanitizeImportText(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLen);
+}
+
 async function handleImportSessions() {
   const isEn = activeLocale.value === 'en-US';
   try {
@@ -659,20 +694,38 @@ async function handleImportSessions() {
         const inp = document.createElement('input');
         inp.type = 'file';
         inp.accept = '.json,application/json';
+        let settled = false;
+        const finish = (value: string) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        inp.oncancel = () => finish('');
         inp.onchange = () => {
           const f = inp.files?.[0];
           if (!f) {
-            resolve('');
+            finish('');
+            return;
+          }
+          if (f.size > MAX_IMPORT_JSON_BYTES) {
+            finish('');
+            notify(
+              isEn ? 'Import file exceeds the 2 MB size limit' : '导入文件超过 2 MB 大小限制',
+              'error',
+            );
             return;
           }
           const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result ?? ''));
-          reader.onerror = () => resolve('');
+          reader.onload = () => finish(String(reader.result ?? ''));
+          reader.onerror = () => finish('');
           reader.readAsText(f);
         };
         inp.click();
       });
       if (!rawJson) return;
+    }
+    if (rawJson.length > MAX_IMPORT_JSON_BYTES) {
+      throw new Error(isEn ? 'Import JSON exceeds 2 MB limit' : '导入的 JSON 文件超过 2 MB 限制');
     }
     const parsed = JSON.parse(rawJson) as { sessions?: unknown[] } | unknown[];
     const items = Array.isArray(parsed)
@@ -681,21 +734,32 @@ async function handleImportSessions() {
         ? parsed.sessions
         : [];
     let imported = 0;
-    for (const raw of items) {
-      if (!raw || typeof raw !== 'object') continue;
-      const s = raw as Partial<SavedSession>;
-      if (!s.name || !s.kind) continue;
+    for (const raw of items.slice(0, MAX_IMPORT_SESSIONS)) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const s = raw as Record<string, unknown>;
+      const rawKind = typeof s.kind === 'string' ? (s.kind as SessionKind) : null;
+      const name = sanitizeImportText(s.name, 120);
+      if (!name || !rawKind || !VALID_IMPORT_SESSION_KINDS.has(rawKind)) continue;
+      const folder = sanitizeImportText(s.folder, 80) || t('sessionFolderDefault');
+      const leftPath = sanitizeImportText(s.leftPath, 4096);
+      const rightPath = sanitizeImportText(s.rightPath, 4096);
+      const basePath = sanitizeImportText(s.basePath, 4096) || null;
+      const outputPath = sanitizeImportText(s.outputPath, 4096) || null;
+      const notes =
+        typeof s.notes === 'string'
+          ? s.notes.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, 2000)
+          : '';
       await upsertSession({
-        id: typeof s.id === 'string' && s.id.trim() ? s.id : '',
-        name: String(s.name).slice(0, 120),
-        kind: s.kind,
-        folder: typeof s.folder === 'string' && s.folder.trim() ? s.folder : t('sessionFolderDefault'),
-        leftPath: typeof s.leftPath === 'string' ? s.leftPath : '',
-        rightPath: typeof s.rightPath === 'string' ? s.rightPath : '',
-        basePath: typeof s.basePath === 'string' ? s.basePath : null,
-        outputPath: typeof s.outputPath === 'string' ? s.outputPath : null,
+        id: '',
+        name,
+        kind: rawKind,
+        folder,
+        leftPath,
+        rightPath,
+        basePath,
+        outputPath,
         pinned: Boolean(s.pinned),
-        notes: typeof s.notes === 'string' ? s.notes : '',
+        notes,
         updatedAt: '',
       });
       imported++;
@@ -1062,7 +1126,12 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
   }
 }
 
+const MAX_BROWSER_DROP_TEXT_BYTES = 32 * 1024 * 1024;
+
 function readBrowserFileAsText(file: File): Promise<string> {
+  if (file.size > MAX_BROWSER_DROP_TEXT_BYTES) {
+    return Promise.reject(new Error(`File "${file.name}" exceeds the 32 MB browser text drop limit`));
+  }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
@@ -1435,21 +1504,28 @@ onMounted(async () => {
   }
 
   try {
-    appInfo.value = await getAppInfo();
-    store.value = await loadSessionStore();
+    const info = await getAppInfo();
+    if (isUnmounted) return;
+    appInfo.value = info;
+    const loadedStore = await loadSessionStore();
+    if (isUnmounted) return;
+    store.value = loadedStore;
     applyPreferencesToDom(store.value.preferences);
-    shellMenuStatus.value = await getShellIntegrationStatus().catch(() => null);
+    const shellStatus = await getShellIntegrationStatus().catch(() => null);
+    if (isUnmounted) return;
+    shellMenuStatus.value = shellStatus;
     const cli = await getCliLaunchArgs();
+    if (isUnmounted) return;
     if (cli) {
       openTab(cli.kind, cli.leftPath, cli.rightPath, undefined, cli.basePath ?? undefined, cli.outputPath ?? undefined);
     }
-    if (store.value.preferences.checkUpdates !== false) {
+    if (store.value.preferences.checkUpdates !== false && !isUnmounted) {
       startupUpdateTimer = window.setTimeout(() => {
         if (!isUnmounted) void runUpdateCheck(false);
       }, 1800);
     }
   } catch (err) {
-    notify(String(err), 'error');
+    if (!isUnmounted) notify(String(err), 'error');
   }
 });
 
@@ -1486,6 +1562,10 @@ onBeforeUnmount(() => {
     window.clearTimeout(startupUpdateTimer);
     startupUpdateTimer = null;
   }
+  for (const timerId of toastTimers) {
+    window.clearTimeout(timerId);
+  }
+  toastTimers.clear();
   window.removeEventListener('keydown', handleGlobalKeydown);
   window.removeEventListener('dragenter', handleWindowDragEnter);
   window.removeEventListener('dragover', handleWindowDragOver);

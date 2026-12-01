@@ -18,7 +18,8 @@ use crate::compare::{
     SideFileMeta,
 };
 use crate::ops::{
-    copy_path, delete_empty_dir_with_mode, delete_path_with_mode, validate_rel_path,
+    batch_delete_files_with_mode, copy_path, delete_empty_dir_with_mode, resolve_confined_child,
+    validate_rel_path,
 };
 
 const MAX_MERGE_TEXT_BYTES: u64 = 16 * 1024 * 1024;
@@ -143,6 +144,9 @@ fn sniff_is_text(item: &ScannedItem) -> bool {
     if item.meta.size == 0 {
         return true;
     }
+    if let Some(is_bin) = item.is_binary {
+        return !is_bin;
+    }
     if item.meta.is_archive_entry {
         return read_item_bytes(item)
             .map(|b| !is_probably_binary(&b))
@@ -164,7 +168,25 @@ fn read_side_bytes(raw_path: &str) -> CoreResult<Vec<u8>> {
     }
     let p = Path::new(raw_path);
     validate_path(p)?;
-    Ok(std::fs::read(p)?)
+    let file = File::open(p)?;
+    let mut buf = Vec::new();
+    file.take(MAX_MERGE_TEXT_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_MERGE_TEXT_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过三方自动文本合并 16MB 上限 / Exceeds 16MB auto text merge limit",
+            clean_display_path(p)
+        )));
+    }
+    Ok(buf)
+}
+
+fn resolve_merge_side_source(root: &Path, is_arch: bool, safe_rel: &Path, rel_str: &str) -> CoreResult<std::path::PathBuf> {
+    if is_arch {
+        Ok(std::path::PathBuf::from(format!("{}!/{}", root.display(), rel_str)))
+    } else {
+        resolve_confined_child(root, safe_rel)
+    }
 }
 
 fn classify_entry(
@@ -566,7 +588,28 @@ pub fn execute_folder_merge(
     plan: &FolderMergePlan,
     output_dir: &Path,
 ) -> CoreResult<FolderMergeReport> {
+    execute_folder_merge_with_options(plan, output_dir, plan.permanent_delete)
+}
+
+/// Executes a 3-way folder merge plan into `output_dir` using an explicit server-enforced
+/// `permanent_delete` policy, strictly resolving all source and output paths inside their roots.
+pub fn execute_folder_merge_with_options(
+    plan: &FolderMergePlan,
+    output_dir: &Path,
+    permanent_delete: bool,
+) -> CoreResult<FolderMergeReport> {
     validate_path(output_dir)?;
+    let left_root = Path::new(&plan.left_root);
+    let base_root = Path::new(&plan.base_root);
+    let right_root = Path::new(&plan.right_root);
+    validate_path(left_root)?;
+    validate_path(base_root)?;
+    validate_path(right_root)?;
+
+    let left_is_arch = is_archive_path(left_root);
+    let base_is_arch = is_archive_path(base_root);
+    let right_is_arch = is_archive_path(right_root);
+
     let out_str = output_dir.to_string_lossy();
     if split_archive_virtual_path(&out_str).is_some() || is_archive_path(output_dir) {
         return Err(CoreError::PermissionDenied(format!(
@@ -587,7 +630,7 @@ pub fn execute_folder_merge(
         ..Default::default()
     };
 
-    let mut file_deletes: Vec<(&FolderMergeEntry, std::path::PathBuf)> = Vec::new();
+    let mut file_deletes: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut dir_deletes: Vec<(&FolderMergeEntry, std::path::PathBuf)> = Vec::new();
 
     // Pass 1: create directories & copy/merge files
@@ -601,7 +644,15 @@ pub fn execute_folder_merge(
                 continue;
             }
         };
-        let out_path = output_dir.join(&safe_rel);
+        let out_path = match resolve_confined_child(output_dir, &safe_rel) {
+            Ok(p) => p,
+            Err(e) => {
+                report
+                    .errors
+                    .push(format!("安全拦截 {}: {e}", entry.rel_path));
+                continue;
+            }
+        };
 
         if entry.is_dir {
             match entry.action {
@@ -644,8 +695,10 @@ pub fn execute_folder_merge(
 
         match entry.action {
             FolderMergeAction::TakeLeft => {
-                if let Some(meta) = &entry.left {
-                    match copy_path(Path::new(&meta.full_path), &out_path) {
+                if entry.left.is_some() {
+                    match resolve_merge_side_source(left_root, left_is_arch, &safe_rel, &entry.rel_path)
+                        .and_then(|src| copy_path(&src, &out_path))
+                    {
                         Ok(bytes) => {
                             report.written_files += 1;
                             report.bytes_written += bytes;
@@ -661,8 +714,10 @@ pub fn execute_folder_merge(
                 }
             }
             FolderMergeAction::TakeRight => {
-                if let Some(meta) = &entry.right {
-                    match copy_path(Path::new(&meta.full_path), &out_path) {
+                if entry.right.is_some() {
+                    match resolve_merge_side_source(right_root, right_is_arch, &safe_rel, &entry.rel_path)
+                        .and_then(|src| copy_path(&src, &out_path))
+                    {
                         Ok(bytes) => {
                             report.written_files += 1;
                             report.bytes_written += bytes;
@@ -678,8 +733,10 @@ pub fn execute_folder_merge(
                 }
             }
             FolderMergeAction::TakeBase => {
-                if let Some(meta) = &entry.base {
-                    match copy_path(Path::new(&meta.full_path), &out_path) {
+                if entry.base.is_some() {
+                    match resolve_merge_side_source(base_root, base_is_arch, &safe_rel, &entry.rel_path)
+                        .and_then(|src| copy_path(&src, &out_path))
+                    {
                         Ok(bytes) => {
                             report.written_files += 1;
                             report.bytes_written += bytes;
@@ -695,17 +752,23 @@ pub fn execute_folder_merge(
                 }
             }
             FolderMergeAction::MergeText => {
-                let left_bytes = match &entry.left {
-                    Some(m) => read_side_bytes(&m.full_path),
-                    None => Ok(Vec::new()),
+                let left_bytes = if entry.left.is_some() {
+                    resolve_merge_side_source(left_root, left_is_arch, &safe_rel, &entry.rel_path)
+                        .and_then(|p| read_side_bytes(&p.to_string_lossy()))
+                } else {
+                    Ok(Vec::new())
                 };
-                let base_bytes = match &entry.base {
-                    Some(m) => read_side_bytes(&m.full_path),
-                    None => Ok(Vec::new()),
+                let base_bytes = if entry.base.is_some() {
+                    resolve_merge_side_source(base_root, base_is_arch, &safe_rel, &entry.rel_path)
+                        .and_then(|p| read_side_bytes(&p.to_string_lossy()))
+                } else {
+                    Ok(Vec::new())
                 };
-                let right_bytes = match &entry.right {
-                    Some(m) => read_side_bytes(&m.full_path),
-                    None => Ok(Vec::new()),
+                let right_bytes = if entry.right.is_some() {
+                    resolve_merge_side_source(right_root, right_is_arch, &safe_rel, &entry.rel_path)
+                        .and_then(|p| read_side_bytes(&p.to_string_lossy()))
+                } else {
+                    Ok(Vec::new())
                 };
                 match (left_bytes, base_bytes, right_bytes) {
                     (Ok(bl), Ok(bb), Ok(br)) => {
@@ -755,7 +818,7 @@ pub fn execute_folder_merge(
                 }
             }
             FolderMergeAction::Delete => {
-                file_deletes.push((entry, out_path));
+                file_deletes.push((entry.rel_path.clone(), out_path));
             }
             FolderMergeAction::Unresolved => {
                 report.skipped_items += 1;
@@ -778,29 +841,17 @@ pub fn execute_folder_merge(
         }
     }
 
-    // Pass 2: delete files from output (if present)
-    for (entry, out_path) in file_deletes {
-        let Ok(meta) = std::fs::symlink_metadata(&out_path) else {
-            continue;
-        };
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            match delete_empty_dir_with_mode(&out_path, plan.permanent_delete) {
-                Ok(true) => report.deleted_items += 1,
-                Ok(false) => report.skipped_items += 1,
-                Err(e) => report.errors.push(format!("删除 {}: {e}", entry.rel_path)),
-            }
-            continue;
-        }
-        match delete_path_with_mode(&out_path, plan.permanent_delete) {
-            Ok(()) => report.deleted_items += 1,
-            Err(e) => report.errors.push(format!("删除 {}: {e}", entry.rel_path)),
-        }
-    }
+    // Pass 2: delete files from output (batched Recycle Bin delete when !permanent_delete)
+    let (del_cnt, skip_cnt, del_errs) =
+        batch_delete_files_with_mode(&file_deletes, permanent_delete);
+    report.deleted_items += del_cnt;
+    report.skipped_items += skip_cnt;
+    report.errors.extend(del_errs);
 
     // Pass 3: remove directories deepest-first, ONLY if empty
     dir_deletes.sort_by_key(|(entry, _)| std::cmp::Reverse(entry.rel_path.len()));
     for (entry, out_path) in dir_deletes {
-        match delete_empty_dir_with_mode(&out_path, plan.permanent_delete) {
+        match delete_empty_dir_with_mode(&out_path, permanent_delete) {
             Ok(true) => report.deleted_items += 1,
             Ok(false) => report.skipped_items += 1,
             Err(e) => report.errors.push(format!("删除目录 {}: {e}", entry.rel_path)),

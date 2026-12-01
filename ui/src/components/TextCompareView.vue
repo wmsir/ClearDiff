@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
 import {
@@ -16,7 +16,7 @@ import {
 } from '../api/ipc';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import type { DiffRowKind, InlineSpan } from '../api/types';
-import { basename, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
+import { basename, countLines, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
 import {
   annotateMovedBlocks,
   type ExtendedDiffHunk,
@@ -344,11 +344,12 @@ function emitDefaultOptions() {
   });
 }
 
-const diffResult = ref<ExtendedTextDiffResult | null>(null);
+const diffResult = shallowRef<ExtendedTextDiffResult | null>(null);
 const activeRowIndex = ref<number>(0);
 const activeHunkIdx = ref<number>(-1);
-const undoStack = ref<UndoSnapshot[]>([]);
-const redoStack = ref<UndoSnapshot[]>([]);
+const undoStack = shallowRef<UndoSnapshot[]>([]);
+const redoStack = shallowRef<UndoSnapshot[]>([]);
+const MAX_UNDO_TOTAL_CHARS = 16 * 1024 * 1024; // ~32 MB UTF-16 budget
 
 // SVG Bezier Ribbon state
 const ribbonBox = ref({ left: 0, width: 46, height: 0 });
@@ -550,13 +551,21 @@ function inferLanguage(hint: string, content: string): string {
 
 // ---------- Structured Formatting & Semantic Sort Helpers ----------
 
-function sortJsonKeysDeep(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortJsonKeysDeep);
+function sortJsonKeysDeep(value: unknown, depth = 0): unknown {
+  if (depth > 128) {
+    throw new Error(tr('JSON 嵌套层级过深（超过 128 层）', 'JSON nesting depth exceeds 128 levels'));
+  }
+  if (Array.isArray(value)) return value.map((item) => sortJsonKeysDeep(item, depth + 1));
   if (value !== null && typeof value === 'object') {
     const obj = value as Record<string, unknown>;
     const sorted: Record<string, unknown> = {};
     for (const key of Object.keys(obj).sort()) {
-      sorted[key] = sortJsonKeysDeep(obj[key]);
+      Object.defineProperty(sorted, key, {
+        value: sortJsonKeysDeep(obj[key], depth + 1),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return sorted;
   }
@@ -1162,26 +1171,40 @@ function restoreSnapshot(snap: UndoSnapshot) {
   }
 }
 
+function trimUndoBudget(stack: UndoSnapshot[]): UndoSnapshot[] {
+  const next = stack.slice(-50);
+  let totalChars = 0;
+  for (const s of next) totalChars += s.left.length + s.right.length;
+  while (next.length > 1 && totalChars > MAX_UNDO_TOTAL_CHARS) {
+    const dropped = next.shift();
+    if (dropped) totalChars -= dropped.left.length + dropped.right.length;
+  }
+  return next;
+}
+
 function pushUndo() {
-  undoStack.value.push(captureSnapshot());
-  if (undoStack.value.length > 50) undoStack.value.shift();
+  undoStack.value = trimUndoBudget([...undoStack.value, captureSnapshot()]);
   redoStack.value = [];
 }
 
 function undo() {
   if (computing.value) return;
-  const prev = undoStack.value.pop();
-  if (!prev) return;
-  redoStack.value.push(captureSnapshot());
+  const list = undoStack.value;
+  if (list.length === 0) return;
+  const prev = list[list.length - 1];
+  undoStack.value = list.slice(0, -1);
+  redoStack.value = trimUndoBudget([...redoStack.value, captureSnapshot()]);
   restoreSnapshot(prev);
   void computeDiff();
 }
 
 function redo() {
   if (computing.value) return;
-  const next = redoStack.value.pop();
-  if (!next) return;
-  undoStack.value.push(captureSnapshot());
+  const list = redoStack.value;
+  if (list.length === 0) return;
+  const next = list[list.length - 1];
+  redoStack.value = list.slice(0, -1);
+  undoStack.value = trimUndoBudget([...undoStack.value, captureSnapshot()]);
   restoreSnapshot(next);
   void computeDiff();
 }
@@ -1455,8 +1478,8 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
 
 // ---------- Computed Rows, Bookmarks, Moved Blocks, Virtualization ----------
 
-const leftLineTotal = computed<number>(() => (leftText.value === '' ? 0 : leftText.value.split('\n').length));
-const rightLineTotal = computed<number>(() => (rightText.value === '' ? 0 : rightText.value.split('\n').length));
+const leftLineTotal = computed<number>(() => countLines(leftText.value));
+const rightLineTotal = computed<number>(() => countLines(rightText.value));
 const hasAnyLoadedContent = computed<boolean>(() =>
   Boolean(
     leftText.value.length > 0 ||
@@ -2501,40 +2524,70 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function renderHighlightedLine(text: string, lang: string): string {
-  const display = formatDisplayText(text);
+const compiledFindInfo = computed<{
+  re: RegExp;
+  hasHtmlMeta: boolean;
+} | null>(() => {
   const rawQuery = debouncedFindQuery.value;
-  if (!rawQuery) {
-    return highlightCodeLine(display, lang);
-  }
-
+  if (!rawQuery) return null;
   const displayQuery = formatDisplayText(rawQuery);
-  const hasHtmlMeta = /[&<>"']/.test(displayQuery);
   const flags = findCaseSensitive.value ? 'g' : 'gi';
-  const re = new RegExp(escapeRegExp(displayQuery), flags);
+  return {
+    re: new RegExp(escapeRegExp(displayQuery), flags),
+    hasHtmlMeta: /[&<>"']/.test(displayQuery),
+  };
+});
 
-  if (hasHtmlMeta) {
-    let result = '';
-    let lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(display)) !== null) {
-      result += escapeHtml(display.slice(lastIndex, m.index));
-      result += `<mark class="find-hl">${escapeHtml(m[0])}</mark>`;
-      lastIndex = m.index + m[0].length;
-      if (m[0].length === 0) break;
+const highlightLineCache = new Map<string, string>();
+const MAX_HIGHLIGHT_CACHE = 1000;
+
+watch([showWhitespaceLocal, debouncedFindQuery, findCaseSensitive], () => {
+  highlightLineCache.clear();
+});
+
+function renderHighlightedLine(text: string, lang: string): string {
+  const cacheKey = `${lang}\0${text}`;
+  const cached = highlightLineCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const display = formatDisplayText(text);
+  const findInfo = compiledFindInfo.value;
+  let rendered: string;
+  if (!findInfo) {
+    rendered = highlightCodeLine(display, lang);
+  } else {
+    const { re, hasHtmlMeta } = findInfo;
+    re.lastIndex = 0;
+    if (hasHtmlMeta) {
+      let result = '';
+      let lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(display)) !== null) {
+        result += escapeHtml(display.slice(lastIndex, m.index));
+        result += `<mark class="find-hl">${escapeHtml(m[0])}</mark>`;
+        lastIndex = m.index + m[0].length;
+        if (m[0].length === 0) break;
+      }
+      result += escapeHtml(display.slice(lastIndex));
+      rendered = result;
+    } else {
+      const syntaxHtml = highlightCodeLine(display, lang);
+      rendered = syntaxHtml
+        .split(/(<[^>]+>|&(?:amp|lt|gt|quot|#39);)/g)
+        .map((segment) => {
+          if (!segment || segment.startsWith('<') || segment.startsWith('&')) return segment;
+          re.lastIndex = 0;
+          return segment.replace(re, '<mark class="find-hl">$&</mark>');
+        })
+        .join('');
     }
-    result += escapeHtml(display.slice(lastIndex));
-    return result;
   }
 
-  const syntaxHtml = highlightCodeLine(display, lang);
-  return syntaxHtml
-    .split(/(<[^>]+>|&(?:amp|lt|gt|quot|#39);)/g)
-    .map((segment) => {
-      if (!segment || segment.startsWith('<') || segment.startsWith('&')) return segment;
-      return segment.replace(re, '<mark class="find-hl">$&</mark>');
-    })
-    .join('');
+  if (highlightLineCache.size >= MAX_HIGHLIGHT_CACHE) {
+    highlightLineCache.clear();
+  }
+  highlightLineCache.set(cacheKey, rendered);
+  return rendered;
 }
 
 interface HighlightSegment {

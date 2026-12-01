@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::compare::{FolderCompareResult, FolderDiffStatus};
 use crate::ops::{
-    copy_path, delete_empty_dir_with_mode, delete_path_with_mode, validate_rel_path,
+    batch_delete_files_with_mode, copy_path, delete_empty_dir_with_mode, resolve_confined_child,
+    validate_rel_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -324,8 +325,28 @@ pub fn execute_folder_sync_with_options(
             }
         };
 
-        let l_path = left_root.join(&safe_rel);
-        let r_path = right_root.join(&safe_rel);
+        let l_path = if left_is_arch {
+            left_root.join(&safe_rel)
+        } else {
+            match resolve_confined_child(left_root, &safe_rel) {
+                Ok(p) => p,
+                Err(e) => {
+                    report.errors.push(format!("安全拦截 {}: {e}", item.rel_path));
+                    continue;
+                }
+            }
+        };
+        let r_path = if right_is_arch {
+            right_root.join(&safe_rel)
+        } else {
+            match resolve_confined_child(right_root, &safe_rel) {
+                Ok(p) => p,
+                Err(e) => {
+                    report.errors.push(format!("安全拦截 {}: {e}", item.rel_path));
+                    continue;
+                }
+            }
+        };
 
         match item.action {
             SyncActionKind::CopyLeftToRight => {
@@ -339,13 +360,10 @@ pub fn execute_folder_sync_with_options(
                 }
                 let src_path = if left_is_arch {
                     std::path::PathBuf::from(format!(
-                        "{}!/ {}",
+                        "{}!/{}",
                         left_root.display(),
                         item.rel_path
                     ))
-                    .to_string_lossy()
-                    .replace("!/ ", "!/")
-                    .into()
                 } else {
                     l_path
                 };
@@ -415,25 +433,16 @@ pub fn execute_folder_sync_with_options(
         }
     }
 
-    // 1. Delete files first
-    for (item, target) in file_deletes {
-        let Ok(meta) = std::fs::symlink_metadata(&target) else {
-            continue;
-        };
-        // Guard against deleting a directory when the plan item expected a file
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            match delete_empty_dir_with_mode(&target, permanent_delete) {
-                Ok(true) => report.deleted_items += 1,
-                Ok(false) => report.skipped_items += 1,
-                Err(e) => report.errors.push(format!("删除 {}: {e}", item.rel_path)),
-            }
-            continue;
-        }
-        match delete_path_with_mode(&target, permanent_delete) {
-            Ok(()) => report.deleted_items += 1,
-            Err(e) => report.errors.push(format!("删除 {}: {e}", item.rel_path)),
-        }
-    }
+    // 1. Delete files first (batched Recycle Bin delete when !permanent_delete)
+    let file_delete_pairs: Vec<(String, std::path::PathBuf)> = file_deletes
+        .into_iter()
+        .map(|(item, target)| (item.rel_path.clone(), target))
+        .collect();
+    let (del_cnt, skip_cnt, del_errs) =
+        batch_delete_files_with_mode(&file_delete_pairs, permanent_delete);
+    report.deleted_items += del_cnt;
+    report.skipped_items += skip_cnt;
+    report.errors.extend(del_errs);
 
     // 2. Delete directories deepest-first, ONLY when empty so excluded/unchecked children stay safe!
     dir_deletes.sort_by_key(|(item, _)| std::cmp::Reverse(item.rel_path.len()));

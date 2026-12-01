@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
 import { deletePath, findDuplicateFiles, pickFolder, revealInExplorer } from '../api/ipc';
@@ -81,7 +81,7 @@ const FONT_PRESETS = [
 const dupRootInput = ref('');
 const dupScanning = ref(false);
 const dupSearched = ref(false);
-const dupGroups = ref<DuplicateGroup[]>([]);
+const dupGroups = shallowRef<DuplicateGroup[]>([]);
 const dupError = ref('');
 
 watch(
@@ -624,7 +624,7 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.5' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.6' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ t('aboutDesc') }}
         </p>

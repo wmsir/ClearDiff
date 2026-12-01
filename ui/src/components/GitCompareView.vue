@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
@@ -388,12 +388,12 @@ const sidebarScrollRef = ref<HTMLElement | null>(null);
 
 // Repo & Ref State
 const repoInput = ref(props.leftPath);
-const repoInfo = ref<GitRepoInfo | null>(null);
+const repoInfo = shallowRef<GitRepoInfo | null>(null);
 const leftRef = ref('HEAD');
 const rightRef = ref(REF_WORKING_TREE);
 const loadingRepo = ref(false);
 const loadingDiff = ref(false);
-const result = ref<GitCompareResultV2 | null>(null);
+const result = shallowRef<GitCompareResultV2 | null>(null);
 const activeCommit = ref<GitCommitInfo | null>(null);
 const resolvingConflictPath = ref<string | null>(null);
 let compareSeq = 0;
@@ -405,7 +405,7 @@ const threeDotPref = ref<boolean>(
 const threeDotActive = ref<boolean>(false);
 
 // Working-tree / Index status entries (drives single-file stage / unstage badges & actions)
-const gitStatusEntries = ref<GitStatusEntry[]>([]);
+const gitStatusEntries = shallowRef<GitStatusEntry[]>([]);
 const demoStagedOverrides = ref<Record<string, 'staged' | 'unstaged'>>({});
 let statusLoadSeq = 0;
 
@@ -432,7 +432,7 @@ const searchAllBranches = ref<boolean>(
     : false,
 );
 const commitSearchLoading = ref(false);
-const commitSearchResults = ref<GitCommitInfo[] | null>(null);
+const commitSearchResults = shallowRef<GitCommitInfo[] | null>(null);
 const commitSearchFromBackend = ref(false);
 const commitSearchError = ref<string | null>(null);
 let commitSearchSeq = 0;
@@ -442,8 +442,8 @@ let commitSearchTimer: ReturnType<typeof setTimeout> | null = null;
 const activeFile = ref<GitChangedFile | null>(null);
 const diffPaneLoading = ref(false);
 const diffPaneError = ref<string | null>(null);
-const activeLeftDoc = ref<TextFileDocument | null>(null);
-const activeRightDoc = ref<TextFileDocument | null>(null);
+const activeLeftDoc = shallowRef<TextFileDocument | null>(null);
+const activeRightDoc = shallowRef<TextFileDocument | null>(null);
 const activeLeftText = ref('');
 const editableRightText = ref('');
 const savedRightText = ref('');
@@ -455,13 +455,13 @@ let fileLoadSeq = 0;
 const showBlame = ref(
   typeof props.defaultOptions?.showBlame === 'boolean' ? props.defaultOptions.showBlame : false,
 );
-const blameLines = ref<GitBlameLine[]>([]);
+const blameLines = shallowRef<GitBlameLine[]>([]);
 const blameLoading = ref(false);
 let blameLoadSeq = 0;
 
 // Per-File Commit History Drawer State
 const showFileHistory = ref(false);
-const fileHistory = ref<GitCommitInfo[]>([]);
+const fileHistory = shallowRef<GitCommitInfo[]>([]);
 const fileHistoryLoading = ref(false);
 const fileHistoryError = ref<string | null>(null);
 const historySnapshot = ref<GitCommitInfo | null>(null);
@@ -476,9 +476,26 @@ interface RevisionViewerState {
   error: string | null;
   doc: TextFileDocument | null;
 }
-const revisionViewer = ref<RevisionViewerState | null>(null);
+const revisionViewer = shallowRef<RevisionViewerState | null>(null);
 const revisionWrap = ref(false);
 const revisionSearch = ref('');
+const debouncedRevisionSearch = ref('');
+let revisionSearchTimer: ReturnType<typeof setTimeout> | null = null;
+watch(revisionSearch, (q) => {
+  if (revisionSearchTimer !== null) {
+    clearTimeout(revisionSearchTimer);
+    revisionSearchTimer = null;
+  }
+  const trimmed = q.trim();
+  if (!trimmed) {
+    debouncedRevisionSearch.value = '';
+    return;
+  }
+  revisionSearchTimer = setTimeout(() => {
+    debouncedRevisionSearch.value = trimmed;
+    revisionSearchTimer = null;
+  }, 120);
+});
 let revisionViewerSeq = 0;
 
 // Single-File Stage / Unstage Confirmation Modal
@@ -1979,11 +1996,16 @@ interface RevisionLineSegment {
   match: boolean;
 }
 
-const revisionLines = computed<Array<{ lineNo: number; segments: RevisionLineSegment[] }>>(() => {
+const revisionRawLines = computed<string[]>(() => {
   const doc = revisionViewer.value?.doc;
   if (!doc || doc.isBinary || !doc.content) return [];
-  const rawLines = doc.content.split('\n');
-  const q = revisionSearch.value.trim();
+  return doc.content.split('\n');
+});
+
+const revisionLines = computed<Array<{ lineNo: number; segments: RevisionLineSegment[] }>>(() => {
+  const rawLines = revisionRawLines.value;
+  if (rawLines.length === 0) return [];
+  const q = debouncedRevisionSearch.value;
   if (!q) {
     return rawLines.map((line, i) => ({
       lineNo: i + 1,
@@ -2013,7 +2035,7 @@ const revisionLines = computed<Array<{ lineNo: number; segments: RevisionLineSeg
 });
 
 const revisionMatchCount = computed<number>(() => {
-  if (!revisionSearch.value.trim()) return 0;
+  if (!debouncedRevisionSearch.value) return 0;
   let count = 0;
   for (const row of revisionLines.value) {
     for (const seg of row.segments) {
@@ -2574,6 +2596,10 @@ onBeforeUnmount(() => {
   if (commitSearchTimer !== null) {
     clearTimeout(commitSearchTimer);
     commitSearchTimer = null;
+  }
+  if (revisionSearchTimer !== null) {
+    clearTimeout(revisionSearchTimer);
+    revisionSearchTimer = null;
   }
 });
 </script>

@@ -1,10 +1,13 @@
-﻿use std::collections::BTreeMap;
-use std::io::Cursor;
+﻿use std::collections::{BTreeMap, VecDeque};
+use std::io::{Cursor, Read as _};
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use cleardiff_core::{sha256_hex, validate_path, CoreError, CoreResult};
-use image::{GenericImageView, ImageDecoder, ImageFormat, Rgba, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{GenericImageView, ImageDecoder, ImageEncoder, ImageFormat, RgbaImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,11 +115,16 @@ pub struct ImageMetadataCompare {
 }
 
 fn encode_png_data_url(img: &RgbaImage) -> CoreResult<String> {
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png)
+    let mut raw_png = Vec::with_capacity((img.as_raw().len() / 4).max(1024));
+    let encoder =
+        PngEncoder::new_with_quality(&mut raw_png, CompressionType::Fast, FilterType::Sub);
+    encoder
+        .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
         .map_err(|e| CoreError::Internal(format!("编码对比 PNG 失败: {e}")))?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
-    Ok(format!("data:image/png;base64,{b64}"))
+    let mut out = String::with_capacity("data:image/png;base64,".len() + raw_png.len().div_ceil(3) * 4);
+    out.push_str("data:image/png;base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(&raw_png, &mut out);
+    Ok(out)
 }
 
 fn format_name(f: ImageFormat) -> String {
@@ -137,6 +145,14 @@ fn check_image_dimensions(width: u32, height: u32, label: &str) -> CoreResult<()
     Ok(())
 }
 
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS.saturating_mul(8));
+    limits
+}
+
 fn read_validated(path: &Path) -> CoreResult<Vec<u8>> {
     validate_path(path)?;
     if !path.is_file() {
@@ -149,10 +165,69 @@ fn read_validated(path: &Path) -> CoreResult<Vec<u8>> {
             path.display()
         )));
     }
-    Ok(std::fs::read(path)?)
+    let file = std::fs::File::open(path)?;
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(8 * 1024 * 1024));
+    file.take(MAX_IMAGE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过图片对比大小上限 128 MB",
+            path.display()
+        )));
+    }
+    Ok(raw)
 }
 
-fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, RgbaImage)> {
+#[derive(Clone, PartialEq, Eq)]
+struct DecodedCacheKey {
+    path: String,
+    len: u64,
+    mtime_nanos: u128,
+}
+
+#[derive(Clone)]
+struct DecodedCacheEntry {
+    key: DecodedCacheKey,
+    meta: ImageMetaDto,
+    rgba: Arc<RgbaImage>,
+}
+
+const DECODED_IMAGE_CACHE_CAP: usize = 4;
+
+fn decoded_image_cache() -> &'static Mutex<VecDeque<DecodedCacheEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<DecodedCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(DECODED_IMAGE_CACHE_CAP)))
+}
+
+fn cache_key_for_path(path: &Path) -> Option<DecodedCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(DecodedCacheKey {
+        path: cleardiff_core::clean_display_path(path),
+        len: meta.len(),
+        mtime_nanos,
+    })
+}
+
+fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>)> {
+    let key_opt = cache_key_for_path(path);
+    if let Some(ref key) = key_opt {
+        if let Ok(mut guard) = decoded_image_cache().lock() {
+            if let Some(pos) = guard.iter().position(|e| &e.key == key) {
+                if let Some(hit) = guard.remove(pos) {
+                    let out = (hit.meta.clone(), Arc::clone(&hit.rgba));
+                    guard.push_front(hit);
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
     let raw = read_validated(path)?;
     let display = cleardiff_core::clean_display_path(path);
     let mut reader = image::ImageReader::new(Cursor::new(&raw))
@@ -162,28 +237,20 @@ fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, RgbaImage)> {
         .format()
         .map(format_name)
         .unwrap_or_else(|| "UNKNOWN".into());
+    reader.limits(image_limits());
 
-    // Pre-check dimensions from header before allocating pixel buffers (stops decompression bombs).
-    let (hdr_w, hdr_h) = image::ImageReader::new(Cursor::new(&raw))
-        .with_guessed_format()
-        .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display}): {e}")))?
-        .into_dimensions()
-        .map_err(|e| CoreError::ParseError(format!("读取图片尺寸失败 ({display}): {e}")))?;
+    let decoder = reader
+        .into_decoder()
+        .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display}): {e}")))?;
+    let (hdr_w, hdr_h) = decoder.dimensions();
     check_image_dimensions(hdr_w, hdr_h, &display)?;
 
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_PIXELS.saturating_mul(8));
-    reader.limits(limits);
-
-    let dyn_img = reader
-        .decode()
+    let dyn_img = image::DynamicImage::from_decoder(decoder)
         .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
     let (width, height) = dyn_img.dimensions();
     check_image_dimensions(width, height, &display)?;
     let color_type = format!("{:?}", dyn_img.color());
-    let rgba = dyn_img.to_rgba8();
+    let rgba = Arc::new(dyn_img.to_rgba8());
     let mime = match format.as_str() {
         "JPEG" => "image/jpeg",
         "GIF" => "image/gif",
@@ -193,29 +260,44 @@ fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, RgbaImage)> {
         _ => "image/png",
     };
     let data_url = if matches!(format.as_str(), "PNG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "ICO") {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
-        format!("data:{mime};base64,{b64}")
+        let prefix = format!("data:{mime};base64,");
+        let mut out = String::with_capacity(prefix.len() + raw.len().div_ceil(3) * 4);
+        out.push_str(&prefix);
+        base64::engine::general_purpose::STANDARD.encode_string(&raw, &mut out);
+        out
     } else {
         encode_png_data_url(&rgba)?
     };
 
-    Ok((
-        ImageMetaDto {
-            path: display,
-            width,
-            height,
-            format,
-            color_type,
-            file_size: raw.len() as u64,
-            sha256: sha256_hex(&raw),
-            data_url,
-        },
-        rgba,
-    ))
+    let meta = ImageMetaDto {
+        path: display,
+        width,
+        height,
+        format,
+        color_type,
+        file_size: raw.len() as u64,
+        sha256: sha256_hex(&raw),
+        data_url,
+    };
+
+    if let Some(key) = key_opt {
+        if let Ok(mut guard) = decoded_image_cache().lock() {
+            if guard.len() >= DECODED_IMAGE_CACHE_CAP {
+                guard.pop_back();
+            }
+            guard.push_front(DecodedCacheEntry {
+                key,
+                meta: meta.clone(),
+                rgba: Arc::clone(&rgba),
+            });
+        }
+    }
+
+    Ok((meta, rgba))
 }
 
 /// Incrementally tracks the bounding box of mismatched pixels.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct BboxAcc {
     min_x: u32,
     min_y: u32,
@@ -225,6 +307,7 @@ struct BboxAcc {
 }
 
 impl BboxAcc {
+    #[inline]
     fn add(&mut self, x: u32, y: u32) {
         if self.count == 0 {
             self.min_x = x;
@@ -240,6 +323,22 @@ impl BboxAcc {
         self.count += 1;
     }
 
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other;
+        } else {
+            self.min_x = self.min_x.min(other.min_x);
+            self.max_x = self.max_x.max(other.max_x);
+            self.min_y = self.min_y.min(other.min_y);
+            self.max_y = self.max_y.max(other.max_y);
+            self.count += other.count;
+        }
+    }
+
     fn finish(&self) -> Option<DiffBoundingBox> {
         (self.count > 0).then(|| DiffBoundingBox {
             x: self.min_x,
@@ -251,10 +350,8 @@ impl BboxAcc {
     }
 }
 
-/// Pixel-diffs two decoded RGBA buffers (top-left aligned). Returns the visual mismatch
-/// overlay (red = changed pixel, cyan = dimension overhang, muted gray = equal,
-/// transparent = outside both images) and stats, including the bounding box of all
-/// mismatched pixels.
+/// Pixel-diffs two decoded RGBA buffers (top-left aligned) in parallel across rows using raw
+/// `&[u8]` slices with branch-free overlap vs overhang loops.
 pub fn diff_rgba_images(
     left: &RgbaImage,
     right: &RgbaImage,
@@ -265,53 +362,96 @@ pub fn diff_rgba_images(
     let (rw, rh) = right.dimensions();
     let out_w = lw.max(rw).max(1);
     let out_h = lh.max(rh).max(1);
-    let mut diff_img = RgbaImage::new(out_w, out_h);
+    let min_w = lw.min(rw) as usize;
+    let lw_usize = lw as usize;
+    let rw_usize = rw as usize;
+    let out_w_usize = out_w as usize;
+    let l_raw = left.as_raw();
+    let r_raw = right.as_raw();
 
-    let mut max_channel_delta = 0u8;
-    let mut bbox = BboxAcc::default();
+    let mut diff_buf = vec![0u8; out_w_usize * (out_h as usize) * 4];
+    let row_bytes = out_w_usize * 4;
 
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let in_l = x < lw && y < lh;
-            let in_r = x < rw && y < rh;
+    let (bbox, max_channel_delta) = diff_buf
+        .par_chunks_mut(row_bytes)
+        .enumerate()
+        .map(|(y_usize, dst_row)| {
+            let y = y_usize as u32;
+            let in_l_row = y < lh;
+            let in_r_row = y < rh;
+            let mut row_bbox = BboxAcc::default();
+            let mut row_max_delta = 0u8;
 
-            match (in_l, in_r) {
-                (true, true) => {
-                    let lp = left.get_pixel(x, y).0;
-                    let rp = right.get_pixel(x, y).0;
-                    let dr = lp[0].abs_diff(rp[0]);
-                    let dg = lp[1].abs_diff(rp[1]);
-                    let db = lp[2].abs_diff(rp[2]);
-                    let da = if ignore_alpha { 0 } else { lp[3].abs_diff(rp[3]) };
+            if in_l_row && in_r_row {
+                let l_row = &l_raw[y_usize * lw_usize * 4..(y_usize + 1) * lw_usize * 4];
+                let r_row = &r_raw[y_usize * rw_usize * 4..(y_usize + 1) * rw_usize * 4];
+                // Overlap [0..min_w]: zero bounds checks
+                for x in 0..min_w {
+                    let off = x * 4;
+                    let lr = l_row[off];
+                    let lg = l_row[off + 1];
+                    let lb = l_row[off + 2];
+                    let la = l_row[off + 3];
+                    let dr = lr.abs_diff(r_row[off]);
+                    let dg = lg.abs_diff(r_row[off + 1]);
+                    let db = lb.abs_diff(r_row[off + 2]);
+                    let da = if ignore_alpha { 0 } else { la.abs_diff(r_row[off + 3]) };
                     let delta = dr.max(dg).max(db).max(da);
-                    if delta > max_channel_delta {
-                        max_channel_delta = delta;
+                    if delta > row_max_delta {
+                        row_max_delta = delta;
                     }
                     if delta > tolerance {
-                        bbox.add(x, y);
-                        // Vivid red-to-amber intensity scaled by delta
+                        row_bbox.add(x as u32, y);
                         let intensity = (160u16 + (u16::from(delta) * 95 / 255)).min(255) as u8;
-                        diff_img.put_pixel(x, y, Rgba([intensity, 36, 56, 255]));
+                        dst_row[off] = intensity;
+                        dst_row[off + 1] = 36;
+                        dst_row[off + 2] = 56;
+                        dst_row[off + 3] = 255;
                     } else {
-                        // Subtle dimmed grayscale context so visual landmarks remain recognizable
-                        let lum = ((u16::from(lp[0]) * 77 + u16::from(lp[1]) * 150 + u16::from(lp[2]) * 29) >> 8) as u8;
+                        let lum = ((u16::from(lr) * 77 + u16::from(lg) * 150 + u16::from(lb) * 29)
+                            >> 8) as u8;
                         let muted = (u16::from(lum) / 2 + 24).min(255) as u8;
-                        diff_img.put_pixel(x, y, Rgba([muted, muted, muted, 255]));
+                        dst_row[off] = muted;
+                        dst_row[off + 1] = muted;
+                        dst_row[off + 2] = muted;
+                        dst_row[off + 3] = 255;
                     }
                 }
-                (true, false) | (false, true) => {
-                    // Dimension overhang highlighted in vivid cyan-blue (classic BC picture mismatch)
-                    bbox.add(x, y);
-                    max_channel_delta = 255;
-                    diff_img.put_pixel(x, y, Rgba([56, 189, 248, 255]));
+                // Overhang [min_w..out_w]: present on exactly one side
+                for x in min_w..out_w_usize {
+                    let off = x * 4;
+                    row_bbox.add(x as u32, y);
+                    row_max_delta = 255;
+                    dst_row[off] = 56;
+                    dst_row[off + 1] = 189;
+                    dst_row[off + 2] = 248;
+                    dst_row[off + 3] = 255;
                 }
-                (false, false) => {
-                    // Outside both images (e.g., wide-short vs narrow-tall dead corner)
-                    diff_img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+            } else if in_l_row || in_r_row {
+                let active_w = if in_l_row { lw_usize } else { rw_usize };
+                for x in 0..active_w {
+                    let off = x * 4;
+                    row_bbox.add(x as u32, y);
+                    row_max_delta = 255;
+                    dst_row[off] = 56;
+                    dst_row[off + 1] = 189;
+                    dst_row[off + 2] = 248;
+                    dst_row[off + 3] = 255;
                 }
+                // Remaining dead corner [active_w..out_w] is already [0, 0, 0, 0]
             }
-        }
-    }
+            (row_bbox, row_max_delta)
+        })
+        .reduce(
+            || (BboxAcc::default(), 0u8),
+            |(mut b1, d1), (b2, d2)| {
+                b1.merge(b2);
+                (b1, d1.max(d2))
+            },
+        );
+
+    let diff_img = RgbaImage::from_raw(out_w, out_h, diff_buf)
+        .unwrap_or_else(|| RgbaImage::new(out_w, out_h));
 
     let mismatched_pixels = bbox.count;
     let total_pixels = u64::from(out_w) * u64::from(out_h);
@@ -345,8 +485,12 @@ pub fn compare_images(
     tolerance: u8,
     ignore_alpha: bool,
 ) -> CoreResult<ImageCompareResult> {
-    let (left_meta, left_img) = load_image_info(left_path)?;
-    let (right_meta, right_img) = load_image_info(right_path)?;
+    let (left_res, right_res) = rayon::join(
+        || load_image_info(left_path),
+        || load_image_info(right_path),
+    );
+    let (left_meta, left_img) = left_res?;
+    let (right_meta, right_img) = right_res?;
     let out_w = left_meta.width.max(right_meta.width).max(1);
     let out_h = left_meta.height.max(right_meta.height).max(1);
     check_image_dimensions(out_w, out_h, "diff canvas")?;
@@ -409,14 +553,16 @@ pub fn extract_exif_tags(raw: &[u8]) -> Vec<ExifTagDto> {
 /// Reads header-level metadata (format, dimensions, color type) + EXIF from in-memory bytes
 /// without decoding pixel data.
 pub fn read_image_metadata_from_bytes(raw: &[u8], display_path: &str) -> CoreResult<ImageMetadataDto> {
-    let reader = image::ImageReader::new(Cursor::new(raw))
+    let mut reader = image::ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display_path}): {e}")))?;
+    reader.limits(image_limits());
     let format = reader.format().map(format_name).unwrap_or_else(|| "UNKNOWN".into());
     let decoder = reader
         .into_decoder()
         .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display_path}): {e}")))?;
     let (width, height) = decoder.dimensions();
+    check_image_dimensions(width, height, display_path)?;
     let color = decoder.color_type();
     drop(decoder);
 
@@ -509,6 +655,7 @@ pub fn compare_image_metadata(left_path: &Path, right_path: &Path) -> CoreResult
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgba;
 
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
         let tmp = std::env::temp_dir().join(format!("cleardiff_media_{tag}_{}", std::process::id()));

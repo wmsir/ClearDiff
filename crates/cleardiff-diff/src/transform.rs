@@ -342,61 +342,78 @@ fn tokenize_xml(input: &str) -> Result<Vec<XmlToken<'_>>, String> {
     Ok(tokens)
 }
 
-/// If `tokens[open_idx]` is an `OpenTag` whose direct children contain mixed text + inline tags
-/// (e.g. `<p>Hello <b>world</b></p>`), returns the index of its matching `CloseTag` so the element
-/// can be emitted inline without mutating significant whitespace.
-fn find_inline_mixed_close(tokens: &[XmlToken<'_>], open_idx: usize) -> Option<usize> {
-    let mut nest = 0usize;
-    let mut has_direct_text = false;
-    let mut has_direct_child_tag = false;
+const MAX_XML_DEPTH: usize = 256;
 
-    for (j, tok) in tokens.iter().enumerate().skip(open_idx) {
+/// Single-pass O(N) precomputation of inline mixed-content elements (e.g. `<p>Hello <b>world</b></p>`),
+/// replacing the O(N^2) per-tag lookahead and enforcing `MAX_XML_DEPTH` against deeply-nested XML DoS.
+fn compute_inline_mixed_closes(tokens: &[XmlToken<'_>]) -> Result<Vec<Option<usize>>, String> {
+    struct OpenFrame {
+        open_idx: usize,
+        has_direct_text: bool,
+        has_direct_child_tag: bool,
+        has_direct_special: bool,
+        has_newline: bool,
+    }
+    let mut closes = vec![None; tokens.len()];
+    let mut stack: Vec<OpenFrame> = Vec::with_capacity(32);
+
+    for (j, tok) in tokens.iter().enumerate() {
         match tok {
             XmlToken::OpenTag { .. } => {
-                if nest == 1 {
-                    has_direct_child_tag = true;
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_direct_child_tag = true;
                 }
-                nest += 1;
+                if stack.len() >= MAX_XML_DEPTH {
+                    return Err(format!(
+                        "XML nesting depth exceeds safety limit ({MAX_XML_DEPTH})"
+                    ));
+                }
+                stack.push(OpenFrame {
+                    open_idx: j,
+                    has_direct_text: false,
+                    has_direct_child_tag: false,
+                    has_direct_special: false,
+                    has_newline: false,
+                });
             }
             XmlToken::CloseTag { .. } => {
-                nest = nest.saturating_sub(1);
-                if nest == 0 {
-                    return if has_direct_text && has_direct_child_tag {
-                        Some(j)
-                    } else {
-                        None
-                    };
+                if let Some(frame) = stack.pop() {
+                    if !frame.has_newline
+                        && !frame.has_direct_special
+                        && frame.has_direct_text
+                        && frame.has_direct_child_tag
+                    {
+                        closes[frame.open_idx] = Some(j);
+                    }
+                    if frame.has_newline {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.has_newline = true;
+                        }
+                    }
                 }
             }
             XmlToken::SelfClosing(_) => {
-                if nest == 1 {
-                    has_direct_child_tag = true;
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_direct_child_tag = true;
                 }
             }
-            XmlToken::Text(t) => {
-                if t.contains('\n') {
-                    return None;
-                }
-                if nest == 1 {
-                    has_direct_text = true;
-                }
-            }
-            XmlToken::Cdata(c) => {
-                if c.contains('\n') {
-                    return None;
-                }
-                if nest == 1 {
-                    has_direct_text = true;
+            XmlToken::Text(t) | XmlToken::Cdata(t) => {
+                if let Some(parent) = stack.last_mut() {
+                    if t.contains('\n') {
+                        parent.has_newline = true;
+                    } else {
+                        parent.has_direct_text = true;
+                    }
                 }
             }
             XmlToken::Special(_) => {
-                if nest == 1 {
-                    return None;
+                if let Some(parent) = stack.last_mut() {
+                    parent.has_direct_special = true;
                 }
             }
         }
     }
-    None
+    Ok(closes)
 }
 
 /// Pretty-prints XML with 2-space indentation without external crate dependencies.
@@ -410,6 +427,7 @@ pub fn format_xml(text: &str) -> Result<String, String> {
     }
 
     let tokens = tokenize_xml(trimmed)?;
+    let inline_closes = compute_inline_mixed_closes(&tokens)?;
     let mut lines: Vec<String> = Vec::with_capacity(tokens.len());
     let mut depth: usize = 0;
     let mut idx: usize = 0;
@@ -458,7 +476,7 @@ pub fn format_xml(text: &str) -> Result<String, String> {
                 }
 
                 // Preserve mixed-content inline elements (e.g. `<p>Hello <b>world</b></p>`) verbatim.
-                if let Some(close_idx) = find_inline_mixed_close(&tokens, idx) {
+                if let Some(close_idx) = inline_closes[idx] {
                     let mut line = String::with_capacity(depth * 2 + 64);
                     push_indent(&mut line, depth);
                     for tok in &tokens[idx..=close_idx] {
@@ -473,7 +491,7 @@ pub fn format_xml(text: &str) -> Result<String, String> {
                 push_indent(&mut line, depth);
                 line.push_str(raw);
                 lines.push(line);
-                depth += 1;
+                depth = (depth + 1).min(MAX_XML_DEPTH);
                 idx += 1;
             }
             XmlToken::CloseTag { raw, .. } => {
@@ -646,5 +664,13 @@ mod tests {
             "foo\nbar\r\nbaz"
         );
         assert!(format_structured_text("hello", "unknown-kind", false).is_err());
+    }
+
+    #[test]
+    fn rejects_excessive_xml_nesting_depth() {
+        let deep = format!("{}x{}", "<a>".repeat(300), "</a>".repeat(300));
+        let err = format_structured_text(&deep, "xml", false)
+            .expect_err("must reject nesting > MAX_XML_DEPTH");
+        assert!(err.contains("depth"), "unexpected error: {err}");
     }
 }

@@ -934,4 +934,41 @@ mod tests {
         assert!(stage_git_file(repo.path(), "does_not_exist.txt").is_err());
         assert!(unstage_git_file(repo.path(), "does_not_exist.txt").is_err());
     }
+
+    #[test]
+    fn external_tool_entries_terminate_flags_and_html_handles_multibyte_merge_base() {
+        let entries = build_git_external_tool_entries("/usr/local/bin/cleardiff").unwrap();
+        let diff_cmd = &entries[1].1;
+        let merge_cmd = &entries[4].1;
+        assert!(
+            diff_cmd.contains(" -- \"$LOCAL\" \"$REMOTE\""),
+            "difftool cmd must include -- terminator: {diff_cmd}"
+        );
+        assert!(
+            merge_cmd.contains(" -- \"$LOCAL\" \"$REMOTE\" \"$BASE\" \"$MERGED\""),
+            "mergetool cmd must include -- terminator: {merge_cmd}"
+        );
+
+        let fake_res = GitCompareResult {
+            repo_root: "/tmp/repo".into(),
+            left_ref: "main".into(),
+            right_ref: "feat".into(),
+            merge_base: Some("测试中文哈希值ABCDEF".into()),
+            requested_left_ref: Some("main".into()),
+            files: vec![],
+            commits: vec![],
+            stats: GitCompareStats {
+                total_files: 0,
+                modified: 0,
+                added: 0,
+                deleted: 0,
+                renamed: 0,
+                type_changed: 0,
+                total_additions: 0,
+                total_deletions: 0,
+            },
+        };
+        let html = export_git_diff_html(Path::new("/tmp/repo"), &fake_res);
+        assert!(html.contains("Merge-Base:") && html.contains("测试中文哈希值A"));
+    }
 }

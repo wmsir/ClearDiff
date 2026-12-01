@@ -190,21 +190,25 @@ pub fn search_git_commits(
             if let Ok(disambig) = run_git_raw(Some(&root), &["rev-parse", disambig_arg.as_str()]) {
                 if disambig.status.success() {
                     let stdout = String::from_utf8_lossy(&disambig.stdout);
-                    for cand in stdout.lines().map(str::trim).filter(|s| !s.is_empty()).take(16) {
-                        if results.len() >= limit {
-                            break;
-                        }
-                        let cand_spec = format!("{cand}^{{commit}}");
-                        if run_git_raw(
-                            Some(&root),
-                            &["rev-parse", "--verify", "--quiet", cand_spec.as_str()],
-                        )
-                        .is_ok_and(|o| o.status.success())
-                        {
-                            for commit in collect_git_log(&root, &["-n", "1", cand, "--"]) {
-                                if seen.insert(commit.hash.clone()) {
-                                    results.push(commit);
-                                }
+                    let cands: Vec<&str> = stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(16)
+                        .collect();
+                    if !cands.is_empty() {
+                        // Resolve all disambiguated candidates in one single `git log` spawn.
+                        let mut args: Vec<&str> = Vec::with_capacity(cands.len() + 3);
+                        args.push("--no-walk");
+                        args.push("--ignore-missing");
+                        args.extend(cands);
+                        args.push("--");
+                        for commit in collect_git_log(&root, &args) {
+                            if results.len() >= limit {
+                                break;
+                            }
+                            if seen.insert(commit.hash.clone()) {
+                                results.push(commit);
                             }
                         }
                     }
@@ -215,8 +219,18 @@ pub fn search_git_commits(
 
     let grep_arg = format!("--grep={q}");
     let author_arg = format!("--author={q}");
-    let by_message = run_log(&["--regexp-ignore-case", "--fixed-strings", grep_arg.as_str()]);
-    let by_author = run_log(&["--regexp-ignore-case", "--fixed-strings", author_arg.as_str()]);
+    let (by_message, by_author) = std::thread::scope(|s| {
+        let h_msg = s.spawn(|| {
+            run_log(&["--regexp-ignore-case", "--fixed-strings", grep_arg.as_str()])
+        });
+        let h_author = s.spawn(|| {
+            run_log(&["--regexp-ignore-case", "--fixed-strings", author_arg.as_str()])
+        });
+        (
+            h_msg.join().unwrap_or_default(),
+            h_author.join().unwrap_or_default(),
+        )
+    });
 
     for commit in merge_by_date(by_message, by_author) {
         if results.len() >= limit {

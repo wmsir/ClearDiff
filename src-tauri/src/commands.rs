@@ -1,6 +1,6 @@
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cleardiff_core::{
     clean_display_path, decode_bytes, detect_language_from_path, detect_session_kind,
@@ -15,7 +15,7 @@ use cleardiff_diff::{
 };
 use cleardiff_fs::{
     compare_folders, compare_folders_three_way, copy_path, create_dir_path, delete_path_with_mode,
-    execute_folder_merge, execute_folder_sync_with_options, export_folder_diff_csv,
+    execute_folder_merge_with_options, execute_folder_sync_with_options, export_folder_diff_csv,
     export_folder_diff_html, find_duplicate_files, plan_folder_sync, read_archive_entry_bytes,
     rename_path, touch_path, DuplicateGroup, FolderCompareOptions, FolderCompareResult,
     FolderMergePlan, FolderMergeReport, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
@@ -75,7 +75,7 @@ pub struct AppState {
     pub store: RwLock<SessionStoreData>,
     pub cli_launch: RwLock<Option<CliLaunchArgs>>,
     pub watcher: WatcherManager,
-    pub clipboard: Mutex<Option<arboard::Clipboard>>,
+    pub clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
 }
 
 impl AppState {
@@ -86,7 +86,7 @@ impl AppState {
             store: RwLock::new(store),
             cli_launch: RwLock::new(cli_launch),
             watcher: WatcherManager::new(),
-            clipboard: Mutex::new(None),
+            clipboard: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -105,65 +105,84 @@ fn brand_dialog_title(title: Option<String>) -> String {
 }
 
 #[tauri::command]
-pub fn read_clipboard_text_cmd(state: State<'_, AppState>) -> Result<String, String> {
-    let mut guard = state.clipboard.lock().map_err(map_err)?;
-    if guard.is_none() {
-        *guard = Some(arboard::Clipboard::new().map_err(map_err)?);
-    }
-    if let Some(cb) = guard.as_mut() {
-        match cb.get_text() {
-            Ok(text) => return Ok(text),
-            Err(arboard::Error::ContentNotAvailable) => return Ok(String::new()),
-            Err(_) => {
-                // Re-open handle once in case the display/clipboard session reset
-                *guard = None;
+pub async fn read_clipboard_text_cmd(state: State<'_, AppState>) -> Result<String, String> {
+    let clipboard = Arc::clone(&state.clipboard);
+    tokio::task::spawn_blocking(move || {
+        let mut guard = clipboard.lock().map_err(map_err)?;
+        if guard.is_none() {
+            *guard = Some(arboard::Clipboard::new().map_err(map_err)?);
+        }
+        if let Some(cb) = guard.as_mut() {
+            match cb.get_text() {
+                Ok(text) => return Ok(text),
+                Err(arboard::Error::ContentNotAvailable) => return Ok(String::new()),
+                Err(_) => {
+                    *guard = None;
+                }
             }
         }
-    }
-    let mut fresh = arboard::Clipboard::new().map_err(map_err)?;
-    let res = match fresh.get_text() {
-        Ok(text) => Ok(text),
-        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
-        Err(e) => Err(e.to_string()),
-    };
-    *guard = Some(fresh);
-    res
+        let mut fresh = arboard::Clipboard::new().map_err(map_err)?;
+        let res = match fresh.get_text() {
+            Ok(text) => Ok(text),
+            Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+            Err(e) => Err(e.to_string()),
+        };
+        *guard = Some(fresh);
+        res
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
-pub fn write_clipboard_text_cmd(
+pub async fn write_clipboard_text_cmd(
     state: State<'_, AppState>,
     text: String,
 ) -> Result<(), String> {
-    let mut guard = state.clipboard.lock().map_err(map_err)?;
-    if guard.is_none() {
-        *guard = Some(arboard::Clipboard::new().map_err(map_err)?);
-    }
-    if let Some(cb) = guard.as_mut() {
-        if cb.set_text(text.clone()).is_ok() {
-            return Ok(());
+    let clipboard = Arc::clone(&state.clipboard);
+    tokio::task::spawn_blocking(move || {
+        let mut guard = clipboard.lock().map_err(map_err)?;
+        if guard.is_none() {
+            *guard = Some(arboard::Clipboard::new().map_err(map_err)?);
         }
-        *guard = None;
-    }
-    let mut fresh = arboard::Clipboard::new().map_err(map_err)?;
-    fresh.set_text(text).map_err(map_err)?;
-    *guard = Some(fresh);
-    Ok(())
+        if let Some(cb) = guard.as_mut() {
+            if cb.set_text(text.as_str()).is_ok() {
+                return Ok(());
+            }
+            *guard = None;
+        }
+        let mut fresh = arboard::Clipboard::new().map_err(map_err)?;
+        fresh.set_text(text).map_err(map_err)?;
+        *guard = Some(fresh);
+        Ok(())
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
-pub fn get_shell_integration_status_cmd() -> ShellMenuStatus {
-    get_context_menu_status()
+pub async fn get_shell_integration_status_cmd() -> Result<ShellMenuStatus, String> {
+    tokio::task::spawn_blocking(get_context_menu_status)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
-pub fn register_shell_integration_cmd(locale: Option<String>) -> Result<ShellMenuStatus, String> {
-    register_context_menu(locale.as_deref().unwrap_or("zh-CN"))
+pub async fn register_shell_integration_cmd(
+    locale: Option<String>,
+) -> Result<ShellMenuStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        register_context_menu(locale.as_deref().unwrap_or("zh-CN"))
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
-pub fn unregister_shell_integration_cmd() -> Result<ShellMenuStatus, String> {
-    unregister_context_menu()
+pub async fn unregister_shell_integration_cmd() -> Result<ShellMenuStatus, String> {
+    tokio::task::spawn_blocking(unregister_context_menu)
+        .await
+        .map_err(map_err)?
 }
 
 /// Validates that `raw` is a clean, shell-safe `https://` URL before handing it to the OS launcher.
@@ -224,60 +243,125 @@ pub fn open_external_url_cmd(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn watch_active_paths_cmd(
+pub async fn watch_active_paths_cmd(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     tab_id: String,
     paths: Vec<String>,
 ) -> Result<(), String> {
-    state.watcher.watch_paths(app, tab_id, paths)
+    let watcher = state.watcher.clone();
+    tokio::task::spawn_blocking(move || watcher.watch_paths(app, tab_id, paths))
+        .await
+        .map_err(map_err)?
 }
 
 fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
-static GIT_BLOB_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_VIRTUAL_BLOB_BYTES: usize = 64 * 1024 * 1024;
 const MAX_VIRTUAL_BLOB_CACHE: usize = 8;
 
-static VIRTUAL_BLOB_CACHE: OnceLock<Mutex<Vec<(String, PathBuf)>>> = OnceLock::new();
+/// Reference-counted temp file handle stored inside a private `0o700` per-process cache directory.
+/// The underlying file is removed only when BOTH evicted from cache AND dropped by all active
+/// concurrent readers (eliminating eviction TOCTOU races and world-readable `/tmp` leaks).
+struct TempBlobGuard {
+    path: PathBuf,
+}
 
-fn blob_cache() -> &'static Mutex<Vec<(String, PathBuf)>> {
+impl Drop for TempBlobGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn virtual_blob_cache_dir() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let parent = crate::shell_integration::shell_ipc_dir();
+        let dir = parent.join(format!("vblobs-{}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true).mode(0o700);
+            let _ = b.create(&dir);
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        dir
+    })
+}
+
+type VirtualBlobEntry = (String, Arc<TempBlobGuard>);
+static VIRTUAL_BLOB_CACHE: OnceLock<Mutex<Vec<VirtualBlobEntry>>> = OnceLock::new();
+
+fn blob_cache() -> &'static Mutex<Vec<VirtualBlobEntry>> {
     VIRTUAL_BLOB_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn cache_lookup_blob(key: &str) -> Option<PathBuf> {
+pub fn cleanup_virtual_blob_cache() {
+    if let Some(cache) = VIRTUAL_BLOB_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+    let dir = virtual_blob_cache_dir();
+    if dir.is_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn cache_lookup_blob(key: &str) -> Option<Arc<TempBlobGuard>> {
     let mut guard = blob_cache().lock().ok()?;
-    if let Some(pos) = guard.iter().position(|(k, p)| k == key && p.is_file()) {
+    if let Some(pos) = guard.iter().position(|(k, b)| k == key && b.path.is_file()) {
         let entry = guard.remove(pos);
-        let path = entry.1.clone();
+        let blob = Arc::clone(&entry.1);
         guard.push(entry);
-        return Some(path);
+        return Some(blob);
     }
     None
 }
 
-fn cache_store_blob(key: String, ext: &str, bytes: &[u8]) -> cleardiff_core::CoreResult<PathBuf> {
-    let seq = GIT_BLOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "cleardiff_vblob_{}_{}.{ext}",
-        std::process::id(),
-        seq
-    ));
-    std::fs::write(&tmp_path, bytes)?;
+fn cache_store_blob(
+    key: String,
+    ext: &str,
+    bytes: &[u8],
+) -> cleardiff_core::CoreResult<Arc<TempBlobGuard>> {
+    let dir = virtual_blob_cache_dir();
+    let _ = std::fs::create_dir_all(dir);
+    let tmp_path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)?;
+    file.write_all(bytes)?;
+    drop(file);
+
+    let blob = Arc::new(TempBlobGuard { path: tmp_path });
     if let Ok(mut guard) = blob_cache().lock() {
         if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
-            let (_, old) = guard.remove(pos);
-            let _ = std::fs::remove_file(old);
+            guard.remove(pos);
         }
-        guard.push((key, tmp_path.clone()));
+        guard.push((key, Arc::clone(&blob)));
         while guard.len() > MAX_VIRTUAL_BLOB_CACHE {
-            let (_, old) = guard.remove(0);
-            let _ = std::fs::remove_file(old);
+            guard.remove(0);
         }
     }
-    Ok(tmp_path)
+    Ok(blob)
 }
 
 fn file_mtime_token(path: &Path) -> u128 {
@@ -344,17 +428,9 @@ fn is_virtual_archive_path(raw: &str) -> Option<(&str, &str)> {
 }
 
 fn run_git_command(repo_root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(repo_root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(args);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.output()
+    cleardiff_git::repo::git_command(Some(repo_root))
+        .args(args)
+        .output()
 }
 
 fn read_git_blob_bytes_bounded(
@@ -382,7 +458,7 @@ fn read_git_blob_bytes_bounded(
             }
         }
     }
-    let output = run_git_command(repo_root, &["show", spec.as_str()])?;
+    let output = run_git_command(repo_root, &["show", "--no-textconv", spec.as_str()])?;
     if output.status.success() {
         if output.stdout.len() > MAX_VIRTUAL_BLOB_BYTES {
             return Err(cleardiff_core::CoreError::FileTooLarge(
@@ -401,20 +477,12 @@ fn read_git_blob_bytes_bounded(
 
 struct MaterializedPath {
     path: PathBuf,
-    temp_file: bool,
+    _blob_guard: Option<Arc<TempBlobGuard>>,
 }
 
 impl MaterializedPath {
     fn as_path(&self) -> &Path {
         &self.path
-    }
-}
-
-impl Drop for MaterializedPath {
-    fn drop(&mut self) {
-        if self.temp_file {
-            let _ = std::fs::remove_file(&self.path);
-        }
     }
 }
 
@@ -446,14 +514,12 @@ fn materialize_maybe_git_path(
         let rel_norm = validate_virtual_rel_path(rel)?;
 
         if ref_trimmed == REF_WORKING_TREE {
-            let mut disk_path = repo_root.clone();
-            for seg in rel_norm.split('/') {
-                disk_path.push(seg);
-            }
+            let disk_path =
+                cleardiff_git::repo::resolve_confined_worktree_path(&repo_root, &rel_norm)?;
             if disk_path.is_file() {
                 return Ok(MaterializedPath {
                     path: disk_path,
-                    temp_file: false,
+                    _blob_guard: None,
                 });
             }
             if !allow_missing_as_empty {
@@ -469,10 +535,10 @@ fn materialize_maybe_git_path(
         } else {
             format!("git:{raw}:{allow_missing_as_empty}")
         };
-        if let Some(cached) = cache_lookup_blob(&cache_key) {
+        if let Some(blob) = cache_lookup_blob(&cache_key) {
             return Ok(MaterializedPath {
-                path: cached,
-                temp_file: false,
+                path: blob.path.clone(),
+                _blob_guard: Some(blob),
             });
         }
 
@@ -487,10 +553,10 @@ fn materialize_maybe_git_path(
             read_git_blob_bytes_bounded(&repo_root, ref_trimmed, &rel_norm, allow_missing_as_empty)?
         };
 
-        let cached_path = cache_store_blob(cache_key, safe_temp_ext(&rel_norm), &bytes)?;
+        let blob = cache_store_blob(cache_key, safe_temp_ext(&rel_norm), &bytes)?;
         return Ok(MaterializedPath {
-            path: cached_path,
-            temp_file: false,
+            path: blob.path.clone(),
+            _blob_guard: Some(blob),
         });
     }
 
@@ -499,10 +565,10 @@ fn materialize_maybe_git_path(
         let inner_norm = validate_virtual_rel_path(inner)?;
         let tok = file_mtime_token(&arch_path);
         let cache_key = format!("arch:{raw}:{allow_missing_as_empty}:t={tok}");
-        if let Some(cached) = cache_lookup_blob(&cache_key) {
+        if let Some(blob) = cache_lookup_blob(&cache_key) {
             return Ok(MaterializedPath {
-                path: cached,
-                temp_file: false,
+                path: blob.path.clone(),
+                _blob_guard: Some(blob),
             });
         }
         let bytes = match read_archive_entry_bytes(&arch_path, &inner_norm) {
@@ -517,16 +583,16 @@ fn materialize_maybe_git_path(
             Err(_) if allow_missing_as_empty => Vec::new(),
             Err(e) => return Err(e),
         };
-        let cached_path = cache_store_blob(cache_key, safe_temp_ext(&inner_norm), &bytes)?;
+        let blob = cache_store_blob(cache_key, safe_temp_ext(&inner_norm), &bytes)?;
         return Ok(MaterializedPath {
-            path: cached_path,
-            temp_file: false,
+            path: blob.path.clone(),
+            _blob_guard: Some(blob),
         });
     }
 
     Ok(MaterializedPath {
         path: resolve_user_path(raw)?,
-        temp_file: false,
+        _blob_guard: None,
     })
 }
 
@@ -608,79 +674,87 @@ pub async fn save_file_dialog_cmd(
 }
 
 #[tauri::command]
-pub fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
-    let resolved = resolve_user_path(&path).map_err(map_err)?;
-    if !resolved.exists() {
-        return Err(format!(
-            "路径不存在 / Path does not exist: {}",
-            clean_display_path(&resolved)
-        ));
-    }
-    let abs = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-    let clean = clean_display_path(&abs);
-    if clean.contains('"') || clean.chars().any(|c| c.is_control()) {
-        return Err("路径包含非法字符 / Path contains disallowed characters".into());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let win_path = clean.replace('/', "\\");
-        if abs.is_file() {
-            std::process::Command::new("explorer")
-                .raw_arg(format!("/select,\"{win_path}\""))
-                .spawn()
-                .map_err(map_err)?;
-        } else {
-            std::process::Command::new("explorer")
-                .arg(&win_path)
+pub async fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let resolved = resolve_user_path(&path).map_err(map_err)?;
+        if !resolved.exists() {
+            return Err(format!(
+                "路径不存在 / Path does not exist: {}",
+                clean_display_path(&resolved)
+            ));
+        }
+        let abs = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+        let clean = clean_display_path(&abs);
+        if clean.contains('"') || clean.chars().any(|c| c.is_control()) {
+            return Err("路径包含非法字符 / Path contains disallowed characters".into());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let win_path = clean.replace('/', "\\");
+            if abs.is_file() {
+                std::process::Command::new("explorer")
+                    .raw_arg(format!("/select,\"{win_path}\""))
+                    .spawn()
+                    .map_err(map_err)?;
+            } else {
+                std::process::Command::new("explorer")
+                    .arg(&win_path)
+                    .spawn()
+                    .map_err(map_err)?;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if abs.is_file() {
+                std::process::Command::new("open")
+                    .arg("-R")
+                    .arg("--")
+                    .arg(&clean)
+                    .spawn()
+                    .map_err(map_err)?;
+            } else {
+                std::process::Command::new("open")
+                    .arg("--")
+                    .arg(&clean)
+                    .spawn()
+                    .map_err(map_err)?;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let dir = if abs.is_file() {
+                abs.parent().unwrap_or(&abs)
+            } else {
+                &abs
+            };
+            let dir_clean = clean_display_path(dir);
+            std::process::Command::new("xdg-open")
+                .arg(&dir_clean)
                 .spawn()
                 .map_err(map_err)?;
         }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if abs.is_file() {
-            std::process::Command::new("open")
-                .arg("-R")
-                .arg("--")
-                .arg(&clean)
-                .spawn()
-                .map_err(map_err)?;
-        } else {
-            std::process::Command::new("open")
-                .arg("--")
-                .arg(&clean)
-                .spawn()
-                .map_err(map_err)?;
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let dir = if abs.is_file() {
-            abs.parent().unwrap_or(&abs)
-        } else {
-            &abs
-        };
-        let dir_clean = clean_display_path(dir);
-        std::process::Command::new("xdg-open")
-            .arg(&dir_clean)
-            .spawn()
-            .map_err(map_err)?;
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
-pub fn detect_session_kind_cmd(
+pub async fn detect_session_kind_cmd(
     left_path: String,
     right_path: String,
     base_path: Option<String>,
-) -> SessionKind {
-    detect_session_kind(
-        Path::new(&left_path),
-        Path::new(&right_path),
-        base_path.as_deref().map(Path::new),
-    )
+) -> Result<SessionKind, String> {
+    tokio::task::spawn_blocking(move || {
+        detect_session_kind(
+            Path::new(&left_path),
+            Path::new(&right_path),
+            base_path.as_deref().map(Path::new),
+        )
+    })
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1111,21 +1185,22 @@ pub async fn execute_folder_merge_cmd(
     plan: FolderMergePlan,
     output_dir: String,
 ) -> Result<FolderMergeReport, String> {
-    if let Ok(out) = resolve_user_path(&output_dir) {
-        state.watcher.mark_self_write_dir(&out);
-    }
-    let out_after = output_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let perm = state
+        .store
+        .read()
+        .map(|g| g.preferences.permanent_delete)
+        .unwrap_or(false);
+    let watcher = state.watcher.clone();
+    tokio::task::spawn_blocking(move || {
         let out = resolve_user_path(&output_dir)?;
-        execute_folder_merge(&plan, &out)
+        watcher.mark_self_write_dir(&out);
+        let res = execute_folder_merge_with_options(&plan, &out, perm);
+        watcher.mark_self_write_dir(&out);
+        res
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)?;
-    if let Ok(out) = resolve_user_path(&out_after) {
-        state.watcher.mark_self_write_dir(&out);
-    }
-    Ok(res)
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1134,28 +1209,24 @@ pub async fn copy_path_cmd(
     src: String,
     dst: String,
 ) -> Result<u64, String> {
-    if let Ok(d) = resolve_user_path(&dst) {
-        state.watcher.mark_self_write(&d);
-        if d.is_dir() {
-            state.watcher.mark_self_write_dir(&d);
-        }
-    }
-    let dst_after = dst.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let watcher = state.watcher.clone();
+    tokio::task::spawn_blocking(move || {
         let s = resolve_user_path(&src)?;
         let d = resolve_user_path(&dst)?;
-        copy_path(&s, &d)
+        watcher.mark_self_write(&d);
+        if d.is_dir() {
+            watcher.mark_self_write_dir(&d);
+        }
+        let res = copy_path(&s, &d);
+        watcher.mark_self_write(&d);
+        if d.is_dir() {
+            watcher.mark_self_write_dir(&d);
+        }
+        res
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)?;
-    if let Ok(d) = resolve_user_path(&dst_after) {
-        state.watcher.mark_self_write(&d);
-        if d.is_dir() {
-            state.watcher.mark_self_write_dir(&d);
-        }
-    }
-    Ok(res)
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1164,31 +1235,27 @@ pub async fn delete_path_cmd(
     target: String,
     permanent: Option<bool>,
 ) -> Result<(), String> {
-    let perm = permanent.unwrap_or_else(|| {
-        state
-            .store
-            .read()
-            .map(|g| g.preferences.permanent_delete)
-            .unwrap_or(false)
-    });
-    if let Ok(t) = resolve_user_path(&target) {
-        state.watcher.mark_self_write(&t);
-        if t.is_dir() {
-            state.watcher.mark_self_write_dir(&t);
-        }
-    }
-    let t_after = target.clone();
+    // Enforce server preference for permanent_delete (never allow escalation from untrusted call)
+    let pref_perm = state
+        .store
+        .read()
+        .map(|g| g.preferences.permanent_delete)
+        .unwrap_or(false);
+    let perm = permanent.unwrap_or(pref_perm) && pref_perm;
+    let watcher = state.watcher.clone();
     tokio::task::spawn_blocking(move || {
         let t = resolve_user_path(&target)?;
-        delete_path_with_mode(&t, perm)
+        watcher.mark_self_write(&t);
+        if t.is_dir() {
+            watcher.mark_self_write_dir(&t);
+        }
+        let res = delete_path_with_mode(&t, perm);
+        watcher.mark_self_write(&t);
+        res
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)?;
-    if let Ok(t) = resolve_user_path(&t_after) {
-        state.watcher.mark_self_write(&t);
-    }
-    Ok(())
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1197,21 +1264,17 @@ pub async fn touch_path_cmd(
     target: String,
     timestamp_ms: Option<i64>,
 ) -> Result<(), String> {
-    if let Ok(t) = resolve_user_path(&target) {
-        state.watcher.mark_self_write(&t);
-    }
-    let t_after = target.clone();
+    let watcher = state.watcher.clone();
     tokio::task::spawn_blocking(move || {
         let t = resolve_user_path(&target)?;
-        touch_path(&t, timestamp_ms)
+        watcher.mark_self_write(&t);
+        let res = touch_path(&t, timestamp_ms);
+        watcher.mark_self_write(&t);
+        res
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)?;
-    if let Ok(t) = resolve_user_path(&t_after) {
-        state.watcher.mark_self_write(&t);
-    }
-    Ok(())
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1748,15 +1811,12 @@ pub async fn export_git_diff_html_cmd(
 }
 
 #[tauri::command]
-pub async fn configure_git_external_tool_cmd(exe_path: Option<String>) -> Result<String, String> {
+pub async fn configure_git_external_tool_cmd(_exe_path: Option<String>) -> Result<String, String> {
+    // Always resolve current executable path in Rust; never accept an untrusted frontend exe_path
+    // for writing global `~/.gitconfig` difftool/mergetool commands.
     tokio::task::spawn_blocking(move || {
-        let resolved_exe = match exe_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(p) => p.to_string(),
-            None => {
-                let cur = std::env::current_exe()?;
-                clean_display_path(&cur)
-            }
-        };
+        let cur = std::env::current_exe()?;
+        let resolved_exe = clean_display_path(&cur);
         configure_git_external_tool(&resolved_exe)
     })
     .await

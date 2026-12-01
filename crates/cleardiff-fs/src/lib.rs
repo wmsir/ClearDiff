@@ -11,8 +11,9 @@ pub use compare::{
     FolderCompareStats, FolderDiffStatus, FolderEntryNode, SideFileMeta,
 };
 pub use merge::{
-    compare_folders_three_way, execute_folder_merge, FolderMergeAction, FolderMergeConflict,
-    FolderMergeEntry, FolderMergePlan, FolderMergeReport, FolderMergeStats, FolderMergeStatus,
+    compare_folders_three_way, execute_folder_merge, execute_folder_merge_with_options,
+    FolderMergeAction, FolderMergeConflict, FolderMergeEntry, FolderMergePlan, FolderMergeReport,
+    FolderMergeStats, FolderMergeStatus,
 };
 pub use ops::{
     copy_path, create_dir_path, delete_path, delete_path_with_mode, read_archive_entry_bytes,

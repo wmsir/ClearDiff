@@ -1,7 +1,9 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cleardiff_core::{clean_display_path, detect_session_kind, is_archive_path, SessionKind};
 use serde::{Deserialize, Serialize};
@@ -75,11 +77,17 @@ pub fn shell_ipc_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Library")
-        .join("Application Support")
-        .join("cn.fwpt.cleardiff")
-        .join("shell-ipc");
+        .map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("cn.fwpt.cleardiff")
+                .join("shell-ipc")
+        })
+        .unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join(format!("cn.fwpt.cleardiff-{}", std::process::id()))
+                .join("shell-ipc")
+        });
 
     #[cfg(all(unix, not(target_os = "macos")))]
     let base = std::env::var_os("XDG_DATA_HOME")
@@ -87,17 +95,103 @@ pub fn shell_ipc_dir() -> PathBuf {
         .or_else(|| {
             std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
         })
-        .unwrap_or_else(std::env::temp_dir)
-        .join("cn.fwpt.cleardiff")
-        .join("shell-ipc");
+        .map(|d| d.join("cn.fwpt.cleardiff").join("shell-ipc"))
+        .unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join(format!("cn.fwpt.cleardiff-{}", std::process::id()))
+                .join("shell-ipc")
+        });
 
-    let _ = std::fs::create_dir_all(&base);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        let _ = builder.create(&base);
         let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
     }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(&base);
+    }
     base
+}
+
+fn write_private_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(".tmp-{}-{}", std::process::id(), uuid::Uuid::new_v4());
+    let tmp_path = parent.join(tmp_name);
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)?;
+    if let Err(e) = file.write_all(content).and_then(|_| file.flush()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_ipc_line_bounded(stream: &mut TcpStream, max_bytes: usize, deadline: Instant) -> Option<String> {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(250))));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len().saturating_add(n) > max_bytes {
+                    return None;
+                }
+                if let Some(pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    buf.extend_from_slice(&chunk[..pos]);
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn instance_info_path() -> PathBuf {
@@ -338,9 +432,9 @@ fn try_send_instance_message(msg_builder: impl FnOnce(String) -> InstanceMessage
     {
         return false;
     }
-    let mut reader = BufReader::new(stream);
-    let mut ack = String::new();
-    reader.read_line(&mut ack).is_ok() && ack.trim() == "OK"
+    let deadline = Instant::now() + Duration::from_millis(500);
+    read_ipc_line_bounded(&mut stream, 64, deadline)
+        .is_some_and(|ack| ack.trim() == "OK")
 }
 
 pub fn try_forward_compare_to_running_instance(args: &CliLaunchArgs) -> bool {
@@ -372,58 +466,68 @@ pub fn start_instance_ipc_server(app: tauri::AppHandle) {
     };
     let info_path = instance_info_path();
     if let Ok(json) = serde_json::to_string(&info) {
-        let _ = std::fs::write(&info_path, json);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&info_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = write_private_file_atomic(&info_path, json.as_bytes());
     }
 
+    let active_conns = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-            let Ok(mut writer) = stream.try_clone() else {
-                continue;
-            };
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() || line.len() > 65_536 {
+        for mut stream in listener.incoming().flatten() {
+            // Bound concurrent IPC handler threads to block local connection floods / Slowloris.
+            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+            if prev >= 8 {
+                active_conns.fetch_sub(1, Ordering::AcqRel);
+                drop(stream);
                 continue;
             }
-            let Ok(msg) = serde_json::from_str::<InstanceMessage>(line.trim()) else {
-                continue;
-            };
-            match msg {
-                InstanceMessage::OpenCompare {
-                    token: req_token,
-                    args,
-                } => {
-                    if req_token != token {
-                        let _ = writer.write_all(b"DENIED\n");
-                        continue;
+            let counter = Arc::clone(&active_conns);
+            let app_clone = app.clone();
+            let token_clone = token.clone();
+            std::thread::spawn(move || {
+                struct ConnGuard(Arc<AtomicUsize>);
+                impl Drop for ConnGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
                     }
-                    let _ = writer.write_all(b"OK\n");
-                    if let Some(win) = app.get_webview_window("main") {
-                        let _ = win.unminimize();
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
-                    let _ = app.emit("cleardiff://open-compare", &args);
                 }
-                InstanceMessage::ShellNotice {
-                    token: req_token,
-                    message,
-                } => {
-                    if req_token != token {
-                        let _ = writer.write_all(b"DENIED\n");
-                        continue;
+                let _guard = ConnGuard(counter);
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                let Some(line) = read_ipc_line_bounded(&mut stream, 65_536, deadline) else {
+                    return;
+                };
+                let Ok(msg) = serde_json::from_str::<InstanceMessage>(line.trim()) else {
+                    return;
+                };
+                match msg {
+                    InstanceMessage::OpenCompare {
+                        token: req_token,
+                        args,
+                    } => {
+                        if !constant_time_eq(req_token.as_bytes(), token_clone.as_bytes()) {
+                            let _ = stream.write_all(b"DENIED\n");
+                            return;
+                        }
+                        let _ = stream.write_all(b"OK\n");
+                        if let Some(win) = app_clone.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        let _ = app_clone.emit("cleardiff://open-compare", &args);
                     }
-                    let _ = writer.write_all(b"OK\n");
-                    let _ = app.emit("cleardiff://shell-notice", &message);
+                    InstanceMessage::ShellNotice {
+                        token: req_token,
+                        message,
+                    } => {
+                        if !constant_time_eq(req_token.as_bytes(), token_clone.as_bytes()) {
+                            let _ = stream.write_all(b"DENIED\n");
+                            return;
+                        }
+                        let _ = stream.write_all(b"OK\n");
+                        let _ = app_clone.emit("cleardiff://shell-notice", &message);
+                    }
                 }
-            }
+            });
         }
     });
 }
@@ -817,9 +921,24 @@ mod platform_menu {
         } else {
             "使用 ClearDiff 对比"
         };
+        let raw_exe = clean_display_path(&exe);
+        if raw_exe.chars().any(|c| c.is_control()) {
+            return Err("可执行文件路径包含非法控制字符".to_string());
+        }
+        // Apply freedesktop Desktop Entry Exec double-quote escaping (\, ", `, $, and % -> %%).
+        let mut desktop_exe = String::with_capacity(raw_exe.len() + 8);
+        for ch in raw_exe.chars() {
+            match ch {
+                '\\' | '"' | '`' | '$' => {
+                    desktop_exe.push('\\');
+                    desktop_exe.push(ch);
+                }
+                '%' => desktop_exe.push_str("%%"),
+                _ => desktop_exe.push(ch),
+            }
+        }
         let desktop = format!(
-            "[Desktop Entry]\nType=Service\nMimeType=all/all;\nActions=ClearDiffCompare;\n\n[Desktop Action ClearDiffCompare]\nName={label}\nName[zh_CN]=使用 ClearDiff 对比\nName[en]=Compare with ClearDiff\nIcon=cleardiff\nExec=\"{}\" --shell-compare %F\n",
-            clean_display_path(&exe)
+            "[Desktop Entry]\nType=Service\nMimeType=all/all;\nActions=ClearDiffCompare;\n\n[Desktop Action ClearDiffCompare]\nName={label}\nName[zh_CN]=使用 ClearDiff 对比\nName[en]=Compare with ClearDiff\nIcon=cleardiff\nExec=\"{desktop_exe}\" --shell-compare %F\n"
         );
         std::fs::write(&kde, desktop).map_err(|e| e.to_string())?;
         let _ = std::fs::set_permissions(&kde, std::fs::Permissions::from_mode(0o755));

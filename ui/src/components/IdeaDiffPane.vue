@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import { activeLocale } from '../i18n';
 import { diffTexts } from '../api/ipc';
 import type { DiffRowKind, InlineSpan, WhitespaceRule } from '../api/types';
-import { detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
+import { countLines, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
 import {
   annotateMovedBlocks,
   type ExtendedDiffHunk,
@@ -165,8 +165,9 @@ const findInputRef = ref<HTMLInputElement | null>(null);
 
 // Local working copy of right text to keep undo/redo responsive even before parent echoes back
 const workingRightText = ref<string>(props.rightText);
-const undoStack = ref<string[]>([]);
-const redoStack = ref<string[]>([]);
+const undoStack = shallowRef<string[]>([]);
+const redoStack = shallowRef<string[]>([]);
+const MAX_UNDO_TOTAL_CHARS = 16 * 1024 * 1024; // ~32 MB UTF-16 budget
 let lastEmittedRight: string | null = null;
 
 // View & Diff Controls
@@ -245,7 +246,7 @@ function emitDefaultOptions() {
   });
 }
 
-const diffResult = ref<ExtendedTextDiffResult | null>(null);
+const diffResult = shallowRef<ExtendedTextDiffResult | null>(null);
 const computing = ref(false);
 const activeRowIndex = ref(0);
 const activeHunkIdx = ref(-1);
@@ -315,10 +316,8 @@ const resolvedLanguage = computed(() =>
   inferLanguage(props.rightLabel || props.leftLabel, props.rightText || props.leftText),
 );
 
-const leftLineCount = computed(() => (props.leftText === '' ? 0 : props.leftText.split('\n').length));
-const rightLineCount = computed(() =>
-  workingRightText.value === '' ? 0 : workingRightText.value.split('\n').length,
-);
+const leftLineCount = computed(() => countLines(props.leftText));
+const rightLineCount = computed(() => countLines(workingRightText.value));
 
 const hasFileNav = computed(() => props.totalFiles != null && props.totalFiles > 0);
 const canPrevFile = computed(
@@ -1040,10 +1039,20 @@ function onScroll() {
 
 // ---------- Editable Working Tree Hunk Apply / Revert / Inline Edit ----------
 
+function trimRightUndoBudget(stack: string[]): string[] {
+  const next = stack.slice(-60);
+  let totalChars = 0;
+  for (const s of next) totalChars += s.length;
+  while (next.length > 1 && totalChars > MAX_UNDO_TOTAL_CHARS) {
+    const dropped = next.shift();
+    if (dropped) totalChars -= dropped.length;
+  }
+  return next;
+}
+
 function commitRightChange(nextText: string) {
   if (!props.rightEditable || nextText === workingRightText.value) return;
-  undoStack.value.push(workingRightText.value);
-  if (undoStack.value.length > 60) undoStack.value.shift();
+  undoStack.value = trimRightUndoBudget([...undoStack.value, workingRightText.value]);
   redoStack.value = [];
   workingRightText.value = nextText;
   lastEmittedRight = nextText;
@@ -1091,9 +1100,11 @@ function applySingleLineToRight(row: ExtendedDiffRow) {
 
 function undoRight() {
   if (!props.rightEditable || computing.value) return;
-  const prev = undoStack.value.pop();
-  if (prev === undefined) return;
-  redoStack.value.push(workingRightText.value);
+  const list = undoStack.value;
+  if (list.length === 0) return;
+  const prev = list[list.length - 1];
+  undoStack.value = list.slice(0, -1);
+  redoStack.value = trimRightUndoBudget([...redoStack.value, workingRightText.value]);
   workingRightText.value = prev;
   lastEmittedRight = prev;
   emit('update:rightText', prev);
@@ -1102,9 +1113,11 @@ function undoRight() {
 
 function redoRight() {
   if (!props.rightEditable || computing.value) return;
-  const next = redoStack.value.pop();
-  if (next === undefined) return;
-  undoStack.value.push(workingRightText.value);
+  const list = redoStack.value;
+  if (list.length === 0) return;
+  const next = list[list.length - 1];
+  redoStack.value = list.slice(0, -1);
+  undoStack.value = trimRightUndoBudget([...undoStack.value, workingRightText.value]);
   workingRightText.value = next;
   lastEmittedRight = next;
   emit('update:rightText', next);
@@ -1273,37 +1286,69 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function renderHighlightedLine(text: string): string {
-  const display = formatDisplayText(text);
+const compiledFindInfo = computed<{
+  re: RegExp;
+  hasHtmlMeta: boolean;
+} | null>(() => {
   const rawQuery = debouncedFindQuery.value;
-  if (!rawQuery) {
-    return highlightCodeLine(display, resolvedLanguage.value);
-  }
+  if (!rawQuery) return null;
   const displayQuery = formatDisplayText(rawQuery);
   const flags = findCaseSensitive.value ? 'g' : 'gi';
-  const re = new RegExp(escapeRegExp(displayQuery), flags);
-  if (/[&<>"']/.test(displayQuery)) {
-    let result = '';
-    let lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(display)) !== null) {
-      result += escapeHtml(display.slice(lastIndex, m.index));
-      result += `<mark class="find-hl">${escapeHtml(m[0])}</mark>`;
-      lastIndex = m.index + m[0].length;
-      if (m[0].length === 0) break;
+  return {
+    re: new RegExp(escapeRegExp(displayQuery), flags),
+    hasHtmlMeta: /[&<>"']/.test(displayQuery),
+  };
+});
+
+const highlightLineCache = new Map<string, string>();
+const MAX_HIGHLIGHT_CACHE = 1000;
+
+watch([resolvedLanguage, showWhitespace, debouncedFindQuery, findCaseSensitive], () => {
+  highlightLineCache.clear();
+});
+
+function renderHighlightedLine(text: string): string {
+  const cached = highlightLineCache.get(text);
+  if (cached !== undefined) return cached;
+
+  const display = formatDisplayText(text);
+  const findInfo = compiledFindInfo.value;
+  let rendered: string;
+  if (!findInfo) {
+    rendered = highlightCodeLine(display, resolvedLanguage.value);
+  } else {
+    const { re, hasHtmlMeta } = findInfo;
+    re.lastIndex = 0;
+    if (hasHtmlMeta) {
+      let result = '';
+      let lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(display)) !== null) {
+        result += escapeHtml(display.slice(lastIndex, m.index));
+        result += `<mark class="find-hl">${escapeHtml(m[0])}</mark>`;
+        lastIndex = m.index + m[0].length;
+        if (m[0].length === 0) break;
+      }
+      result += escapeHtml(display.slice(lastIndex));
+      rendered = result;
+    } else {
+      const syntaxHtml = highlightCodeLine(display, resolvedLanguage.value);
+      rendered = syntaxHtml
+        .split(/(<[^>]+>|&(?:amp|lt|gt|quot|#39);)/g)
+        .map((seg) => {
+          if (!seg || seg.startsWith('<') || seg.startsWith('&')) return seg;
+          re.lastIndex = 0;
+          return seg.replace(re, '<mark class="find-hl">$&</mark>');
+        })
+        .join('');
     }
-    result += escapeHtml(display.slice(lastIndex));
-    return result;
   }
 
-  const syntaxHtml = highlightCodeLine(display, resolvedLanguage.value);
-  return syntaxHtml
-    .split(/(<[^>]+>|&(?:amp|lt|gt|quot|#39);)/g)
-    .map((seg) => {
-      if (!seg || seg.startsWith('<') || seg.startsWith('&')) return seg;
-      return seg.replace(re, '<mark class="find-hl">$&</mark>');
-    })
-    .join('');
+  if (highlightLineCache.size >= MAX_HIGHLIGHT_CACHE) {
+    highlightLineCache.clear();
+  }
+  highlightLineCache.set(text, rendered);
+  return rendered;
 }
 
 function splitSpanForFind(span: InlineSpan): HighlightSegment[] {

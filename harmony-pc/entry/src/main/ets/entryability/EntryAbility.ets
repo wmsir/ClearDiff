@@ -34,4 +34,13 @@ export default class EntryAbility extends UIAbility {
       }
     });
   }
+
+  onWindowStageDestroy(): void {
+    HarmonyRuntimeHolder.setMainWindow(null);
+  }
+
+  onDestroy(): void {
+    HarmonyRuntimeHolder.setMainWindow(null);
+    HarmonyRuntimeHolder.setContext(null);
+  }
 }

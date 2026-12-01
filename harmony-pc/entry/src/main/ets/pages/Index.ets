@@ -61,14 +61,23 @@ struct Index {
     if (hashIdx >= 0) rel = rel.slice(0, hashIdx);
     const queryIdx = rel.indexOf('?');
     if (queryIdx >= 0) rel = rel.slice(0, queryIdx);
-    rel = rel.replace(/^\/+/, '');
+    // Decode BEFORE stripping leading slashes so encoded `%2F` or `%2E%2E` cannot bypass checks
     try {
       rel = decodeURIComponent(rel);
     } catch {
-      // keep raw
+      return '';
     }
+    rel = rel.replace(/^\/+/, '');
     if (!rel || rel.endsWith('/')) rel = `${rel}index.html`;
-    if (rel.includes('..') || rel.includes('\\') || rel.includes('\0')) return '';
+    if (
+      rel.includes('..') ||
+      rel.includes('\\') ||
+      rel.includes('\0') ||
+      rel.includes('//') ||
+      rel.split('/').some((seg) => seg === '.' || seg === '..')
+    ) {
+      return '';
+    }
     return `web/${rel}`;
   }
 
@@ -137,7 +146,8 @@ struct Index {
         .backgroundColor('#F4F6F9')
         .javaScriptAccess(true)
         .domStorageAccess(true)
-        .databaseAccess(true)
+        .databaseAccess(false)
+        .geolocationAccess(false)
         .fileAccess(false)
         .imageAccess(true)
         .mixedMode(MixedMode.None)
@@ -146,18 +156,23 @@ struct Index {
           if (this.isAppOriginUrl(reqUrl)) {
             return false;
           }
-          if (reqUrl.startsWith('https://')) {
+          if (
+            reqUrl.startsWith('https://') &&
+            event?.data?.isMainFrame() &&
+            event?.data?.isRequestGesture()
+          ) {
             this.bridge.openExternalUrl(reqUrl);
           }
           return true;
         })
         .onInterceptRequest((event) => {
           const reqUrl = event?.request?.getRequestUrl() ?? '';
+          const method = (event?.request?.getRequestMethod() ?? 'GET').toUpperCase();
           const rawPath = this.resolveRawFilePath(reqUrl);
           if (rawPath !== null) {
             return this.serveLocalAsset(rawPath);
           }
-          if (this.isAllowedExternalApi(reqUrl)) {
+          if (method === 'GET' && this.isAllowedExternalApi(reqUrl)) {
             return null;
           }
           return this.buildStatusResponse(403, 'Forbidden', 'Blocked non-app origin');
@@ -176,6 +191,8 @@ struct Index {
             'pickFile',
             'pickFolder',
             'readFileBase64',
+            'statFileJson',
+            'readFileSliceBase64',
             'writeFileBase64',
             'listDirectoryJson',
             'copyFile',
@@ -185,6 +202,18 @@ struct Index {
             'writeClipboardText',
             'windowAction'
           ],
+          permission: JSON.stringify({
+            javascriptProxyPermission: {
+              urlPermissionList: [
+                {
+                  scheme: 'https',
+                  host: 'app.cleardiff.local',
+                  port: '',
+                  path: ''
+                }
+              ]
+            }
+          }),
           controller: this.controller
         })
 

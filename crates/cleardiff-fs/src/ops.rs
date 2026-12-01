@@ -168,6 +168,146 @@ pub fn copy_path(src: &Path, dst: &Path) -> CoreResult<u64> {
     copy_single_file(src, dst)
 }
 
+/// Returns `true` if `meta` is a Unix symlink or a Windows NTFS reparse point (symlink / junction).
+pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves a validated relative path under `root`, rejecting any symlink or NTFS junction
+/// along intermediate or leaf components and verifying canonical containment under `root`.
+pub(crate) fn resolve_confined_child(root: &Path, safe_rel: &Path) -> CoreResult<PathBuf> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut cur = root.to_path_buf();
+    let mut last_existing = canon_root.clone();
+    for comp in safe_rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(CoreError::PermissionDenied(format!(
+                "拒绝非法相对路径组件 / Unsafe relative path component: {}",
+                safe_rel.display()
+            )));
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "拒绝通过符号链接/联接点读写或删除目录外文件 / Symlink or reparse point rejected: {}",
+                        safe_rel.display()
+                    )));
+                }
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    if !canon.starts_with(&canon_root) {
+                        return Err(CoreError::PermissionDenied(format!(
+                            "路径越界逃逸根目录 / Path escapes root directory: {}",
+                            safe_rel.display()
+                        )));
+                    }
+                    last_existing = canon;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !last_existing.starts_with(&canon_root) {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "路径越界逃逸根目录 / Path escapes root directory: {}",
+                        safe_rel.display()
+                    )));
+                }
+            }
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+    }
+    Ok(cur)
+}
+
+/// Guards against catastrophic deletion of filesystem roots (`/`, `C:\`) or the user's `$HOME`.
+fn is_dangerous_delete_target(target: &Path) -> bool {
+    let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if canon.parent().is_none() {
+        return true;
+    }
+    // Check user home directory
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(h) = home {
+        let canon_home = std::fs::canonicalize(&h).unwrap_or(h);
+        if canon == canon_home {
+            return true;
+        }
+    }
+    false
+}
+
+/// Batch-deletes file targets safely, grouping Recycle Bin deletions via `trash::delete_all`
+/// (up to 512 paths per OS batch call) to avoid O(N) COM/Finder latency spikes.
+pub(crate) fn batch_delete_files_with_mode(
+    targets: &[(String, PathBuf)],
+    permanent: bool,
+) -> (usize, usize, Vec<String>) {
+    let mut deleted = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+    let mut trash_batch: Vec<(&str, &Path)> = Vec::new();
+
+    for (rel, target) in targets {
+        let Ok(meta) = std::fs::symlink_metadata(target) else {
+            continue;
+        };
+        if is_dangerous_delete_target(target) {
+            errors.push(format!(
+                "删除 {rel}: 拒绝删除系统根目录或用户主目录 / Refusing to delete root or home directory"
+            ));
+            continue;
+        }
+        // Guard against deleting a directory when the plan item expected a file
+        if meta.is_dir() && !is_symlink_or_reparse(&meta) {
+            match delete_empty_dir_with_mode(target, permanent) {
+                Ok(true) => deleted += 1,
+                Ok(false) => skipped += 1,
+                Err(e) => errors.push(format!("删除 {rel}: {e}")),
+            }
+            continue;
+        }
+        if permanent {
+            match delete_path_with_mode(target, true) {
+                Ok(()) => deleted += 1,
+                Err(e) => errors.push(format!("删除 {rel}: {e}")),
+            }
+        } else {
+            trash_batch.push((rel.as_str(), target.as_path()));
+        }
+    }
+
+    for chunk in trash_batch.chunks(512) {
+        let paths: Vec<&Path> = chunk.iter().map(|(_, p)| *p).collect();
+        match trash::delete_all(&paths) {
+            Ok(()) => deleted += chunk.len(),
+            Err(_) => {
+                // Fall back per-file on batch failure so valid items still succeed with exact errors.
+                for (rel, path) in chunk {
+                    match delete_path_with_mode(path, false) {
+                        Ok(()) => deleted += 1,
+                        Err(e) => errors.push(format!("删除 {rel}: {e}")),
+                    }
+                }
+            }
+        }
+    }
+
+    (deleted, skipped, errors)
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path, visited: &mut HashSet<PathBuf>) -> CoreResult<u64> {
     std::fs::create_dir_all(dst)?;
     let mut total = 0u64;
@@ -176,36 +316,18 @@ fn copy_dir_recursive(src: &Path, dst: &Path, visited: &mut HashSet<PathBuf>) ->
         let child_src = entry.path();
         let child_dst = dst.join(entry.file_name());
         let sym_meta = std::fs::symlink_metadata(&child_src)?;
-        if sym_meta.file_type().is_symlink() {
-            // Check symlink target safely; skip broken links or cycles
-            let Ok(target_meta) = std::fs::metadata(&child_src) else {
-                continue;
-            };
-            if target_meta.is_dir() {
-                let Ok(canon) = std::fs::canonicalize(&child_src) else {
-                    continue;
-                };
-                if !visited.insert(canon.clone()) {
-                    continue; // Symlink loop detected — skip safely
-                }
-                let res = copy_dir_recursive(&child_src, &child_dst, visited);
-                visited.remove(&canon);
-                total += res?;
-            } else {
-                total += copy_single_file(&child_src, &child_dst)?;
-            }
-        } else if sym_meta.is_dir() {
+        if is_symlink_or_reparse(&sym_meta) {
+            // Never dereference symlinks/junctions during directory copy (prevents external read & DAG bombs).
+            continue;
+        }
+        if sym_meta.is_dir() {
             if let Ok(canon) = std::fs::canonicalize(&child_src) {
-                if !visited.insert(canon.clone()) {
+                if !visited.insert(canon) {
                     continue;
                 }
-                let res = copy_dir_recursive(&child_src, &child_dst, visited);
-                visited.remove(&canon);
-                total += res?;
-            } else {
-                total += copy_dir_recursive(&child_src, &child_dst, visited)?;
             }
-        } else {
+            total += copy_dir_recursive(&child_src, &child_dst, visited)?;
+        } else if sym_meta.is_file() {
             total += copy_single_file(&child_src, &child_dst)?;
         }
     }
@@ -218,7 +340,13 @@ fn copy_single_file(src: &Path, dst: &Path) -> CoreResult<u64> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    if dst.exists() {
+    if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
+        if is_symlink_or_reparse(&dst_meta) {
+            return Err(CoreError::PermissionDenied(format!(
+                "拒绝通过目标符号链接覆盖外部文件 / Refusing to overwrite through destination symlink: {}",
+                clean_display_path(dst)
+            )));
+        }
         let _ = set_readonly(dst, false);
     }
     let meta = std::fs::metadata(src)?;
@@ -242,7 +370,7 @@ fn clear_readonly_recursive(target: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(target) else {
         return;
     };
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse(&meta) {
         return;
     }
     if meta.is_dir() {
@@ -258,9 +386,9 @@ fn clear_readonly_recursive(target: &Path) {
 }
 
 fn remove_permanent(target: &Path, meta: &std::fs::Metadata) -> CoreResult<()> {
-    if meta.file_type().is_symlink() {
+    if is_symlink_or_reparse(meta) {
         if std::fs::remove_file(target).is_err() {
-            // On Windows, directory symlinks are removed with remove_dir
+            // On Windows, directory symlinks & NTFS junctions are removed with remove_dir
             std::fs::remove_dir(target)?;
         }
         return Ok(());
@@ -292,6 +420,12 @@ fn remove_permanent(target: &Path, meta: &std::fs::Metadata) -> CoreResult<()> {
 pub fn delete_path_with_mode(target: &Path, permanent: bool) -> CoreResult<()> {
     validate_path(target)?;
     reject_archive_virtual(target, "删除")?;
+    if is_dangerous_delete_target(target) {
+        return Err(CoreError::PermissionDenied(format!(
+            "拒绝删除系统根目录或用户主目录 / Refusing to delete filesystem root or home directory: {}",
+            clean_display_path(target)
+        )));
+    }
 
     let meta = match std::fs::symlink_metadata(target) {
         Ok(m) => m,
@@ -619,5 +753,15 @@ mod tests {
         assert!(create_dir_path(&tmp.join("no_such_parent"), "child").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn refuses_deleting_filesystem_root() {
+        #[cfg(target_os = "windows")]
+        let root = Path::new("C:\\");
+        #[cfg(not(target_os = "windows"))]
+        let root = Path::new("/");
+        assert!(is_dangerous_delete_target(root));
+        assert!(delete_path_with_mode(root, true).is_err());
     }
 }

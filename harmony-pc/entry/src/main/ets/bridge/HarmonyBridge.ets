@@ -8,6 +8,9 @@ import { window } from '@kit.ArkUI';
 const DOMAIN = 0x0000;
 const TAG = 'ClearDiffBridge';
 const MAX_BRIDGE_READ_BYTES = 64 * 1024 * 1024;
+const MAX_BRIDGE_WRITE_BYTES = 64 * 1024 * 1024;
+const MAX_BRIDGE_SLICE_BYTES = 2 * 1024 * 1024;
+const MAX_STORAGE_BYTES = 5 * 1024 * 1024;
 
 interface DirScanEntry {
   relPath: string;
@@ -21,7 +24,7 @@ export class HarmonyRuntimeHolder {
   private static abilityContext: common.UIAbilityContext | null = null;
   private static mainWindow: window.Window | null = null;
 
-  static setContext(ctx: common.UIAbilityContext): void {
+  static setContext(ctx: common.UIAbilityContext | null): void {
     HarmonyRuntimeHolder.abilityContext = ctx;
   }
 
@@ -29,7 +32,7 @@ export class HarmonyRuntimeHolder {
     return HarmonyRuntimeHolder.abilityContext;
   }
 
-  static setMainWindow(win: window.Window): void {
+  static setMainWindow(win: window.Window | null): void {
     HarmonyRuntimeHolder.mainWindow = win;
   }
 
@@ -43,7 +46,10 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.5';
+  readonly appVersion: string = '1.0.6';
+  private authorizedRoots: Set<string> = new Set<string>();
+  private authorizedFiles: Set<string> = new Set<string>();
+  private authorizedUris: Set<string> = new Set<string>();
 
   getPlatform(): string {
     return 'harmonyos-pc';
@@ -71,6 +77,113 @@ export class HarmonyBridge {
     return dataDir;
   }
 
+  private normalizePosixPath(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+      return '';
+    }
+    const clean = trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
+    const segments = clean.split('/');
+    for (const seg of segments) {
+      if (seg === '..' || seg === '.') {
+        return '';
+      }
+    }
+    return clean;
+  }
+
+  private isPrivateOrSystemPath(posixPath: string): boolean {
+    if (!posixPath) return true;
+    const blockedPrefixes = ['/proc', '/sys', '/dev', '/etc'];
+    for (const p of blockedPrefixes) {
+      if (posixPath === p || posixPath.startsWith(`${p}/`)) {
+        return true;
+      }
+    }
+    const ctx = HarmonyRuntimeHolder.getContext();
+    if (ctx) {
+      const appDirs = [ctx.filesDir, ctx.cacheDir, ctx.preferencesDir, ctx.databaseDir]
+        .filter((d) => typeof d === 'string' && d.length > 0)
+        .map((d) => d.replace(/\/+$/, ''));
+      for (const dir of appDirs) {
+        if (posixPath === dir || posixPath.startsWith(`${dir}/`)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private grantFileAccess(uriOrPath: string): void {
+    if (!uriOrPath) return;
+    this.authorizedUris.add(uriOrPath);
+    const posix = this.normalizePosixPath(this.toFsPath(uriOrPath));
+    if (posix && !this.isPrivateOrSystemPath(posix)) {
+      this.authorizedFiles.add(posix);
+    }
+  }
+
+  private grantFolderAccess(uriOrPath: string): void {
+    if (!uriOrPath) return;
+    this.authorizedUris.add(uriOrPath);
+    const posix = this.normalizePosixPath(this.toFsPath(uriOrPath));
+    if (posix && !this.isPrivateOrSystemPath(posix)) {
+      this.authorizedRoots.add(posix);
+    }
+  }
+
+  private resolveAuthorizedPath(uriOrPath: string): string {
+    const raw = typeof uriOrPath === 'string' ? uriOrPath.trim() : '';
+    if (!raw || raw.includes('\0') || /[\u0000-\u001f\u007f]/.test(raw)) {
+      throw new Error('Rejected invalid or control-character path');
+    }
+    const posix = this.normalizePosixPath(this.toFsPath(raw));
+    if (!posix || this.isPrivateOrSystemPath(posix)) {
+      throw new Error('Access denied: protected app or system path');
+    }
+    if (this.authorizedUris.has(raw) || this.authorizedFiles.has(posix)) {
+      return posix;
+    }
+    let matchedRoot = '';
+    this.authorizedRoots.forEach((root) => {
+      if (!matchedRoot && (posix === root || posix.startsWith(`${root}/`))) {
+        matchedRoot = root;
+      }
+    });
+    if (!matchedRoot) {
+      throw new Error('Access denied: path must be selected via system file/folder picker');
+    }
+    // Walk relative segments under matchedRoot checking lstatSync to block symlink escape
+    if (posix.length > matchedRoot.length) {
+      const rel = posix.slice(matchedRoot.length + 1);
+      let cur = matchedRoot;
+      for (const seg of rel.split('/')) {
+        if (!seg) continue;
+        cur = `${cur}/${seg}`;
+        try {
+          const st = fs.lstatSync(cur);
+          if (st.isSymbolicLink()) {
+            throw new Error('Access denied: symlink traversal blocked');
+          }
+        } catch (err) {
+          if (String(err).includes('symlink')) {
+            throw new Error('Access denied: symlink traversal blocked');
+          }
+          // Non-existent target leaf (e.g., copy destination) — stop walking
+          break;
+        }
+      }
+    }
+    return posix;
+  }
+
+  private toArrayBufferView(bytes: Uint8Array): ArrayBuffer {
+    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+      return bytes.buffer;
+    }
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  }
+
   readStorage(): string {
     const dataDir = this.getDataDir();
     if (!dataDir) return '';
@@ -84,6 +197,9 @@ export class HarmonyBridge {
   }
 
   writeStorage(json: string): boolean {
+    if (typeof json !== 'string' || json.length > MAX_STORAGE_BYTES) {
+      return false;
+    }
     const dataDir = this.getDataDir();
     if (!dataDir) return false;
     const filePath = `${dataDir}/sessions.json`;
@@ -98,6 +214,11 @@ export class HarmonyBridge {
       fs.renameSync(tmpPath, filePath);
       return true;
     } catch {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
       return false;
     }
   }
@@ -110,7 +231,11 @@ export class HarmonyBridge {
       opts.maxSelectNumber = 1;
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris = await docPicker.select(opts);
-      return uris && uris.length > 0 ? uris[0] : '';
+      const picked = uris && uris.length > 0 ? uris[0] : '';
+      if (picked) {
+        this.grantFileAccess(picked);
+      }
+      return picked;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'pickFile failed: %{public}s', String(err));
       return '';
@@ -126,7 +251,11 @@ export class HarmonyBridge {
       opts.maxSelectNumber = 1;
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris = await docPicker.select(opts);
-      return uris && uris.length > 0 ? uris[0] : '';
+      const picked = uris && uris.length > 0 ? uris[0] : '';
+      if (picked) {
+        this.grantFolderAccess(picked);
+      }
+      return picked;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'pickFolder failed: %{public}s', String(err));
       return '';
@@ -202,12 +331,11 @@ export class HarmonyBridge {
   }
 
   async readFileBase64(uriOrPath: string): Promise<string> {
-    if (!uriOrPath) {
-      throw new Error('Path is empty');
-    }
-    const file = this.openWithFallback(uriOrPath, fs.OpenMode.READ_ONLY);
+    const posix = this.resolveAuthorizedPath(uriOrPath);
+    const openTarget = uriOrPath.startsWith('file://') ? uriOrPath : posix;
+    const file = this.openWithFallback(openTarget, fs.OpenMode.READ_ONLY);
     try {
-      const stat = fs.statSync(file.fd);
+      const stat = await fs.stat(file.fd);
       if (stat.size > MAX_BRIDGE_READ_BYTES) {
         throw new Error(`File exceeds HarmonyOS bridge limit (${MAX_BRIDGE_READ_BYTES} bytes)`);
       }
@@ -219,7 +347,7 @@ export class HarmonyBridge {
       const chunkSize = Math.min(stat.size, 1024 * 1024);
       const chunkBuf = new ArrayBuffer(chunkSize);
       while (offset < stat.size) {
-        const readLen = fs.readSync(file.fd, chunkBuf, { offset, length: Math.min(chunkSize, stat.size - offset) });
+        const readLen = await fs.read(file.fd, chunkBuf, { offset, length: Math.min(chunkSize, stat.size - offset) });
         if (readLen <= 0) break;
         out.set(new Uint8Array(chunkBuf, 0, readLen), offset);
         offset += readLen;
@@ -230,25 +358,68 @@ export class HarmonyBridge {
       hilog.error(DOMAIN, TAG, 'readFileBase64 failed: %{public}s', String(err));
       throw new Error(`readFileBase64 failed: ${String(err)}`);
     } finally {
-      fs.closeSync(file);
+      await fs.close(file);
+    }
+  }
+
+  async statFileJson(uriOrPath: string): Promise<string> {
+    const posix = this.resolveAuthorizedPath(uriOrPath);
+    const openTarget = uriOrPath.startsWith('file://') ? uriOrPath : posix;
+    const file = this.openWithFallback(openTarget, fs.OpenMode.READ_ONLY);
+    try {
+      const stat = await fs.stat(file.fd);
+      return JSON.stringify({
+        size: stat.size,
+        modifiedMs: stat.mtime * 1000,
+        isDir: stat.isDirectory()
+      });
+    } finally {
+      await fs.close(file);
+    }
+  }
+
+  async readFileSliceBase64(uriOrPath: string, offset: number, length: number): Promise<string> {
+    const posix = this.resolveAuthorizedPath(uriOrPath);
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    const safeLen = Math.min(MAX_BRIDGE_SLICE_BYTES, Math.max(0, Math.floor(Number(length) || 0)));
+    if (safeLen === 0) return '';
+    const openTarget = uriOrPath.startsWith('file://') ? uriOrPath : posix;
+    const file = this.openWithFallback(openTarget, fs.OpenMode.READ_ONLY);
+    try {
+      const stat = await fs.stat(file.fd);
+      if (safeOffset >= stat.size) return '';
+      const toRead = Math.min(safeLen, stat.size - safeOffset);
+      const buf = new ArrayBuffer(toRead);
+      const readLen = await fs.read(file.fd, buf, { offset: safeOffset, length: toRead });
+      if (readLen <= 0) return '';
+      const helper = new util.Base64Helper();
+      return helper.encodeToStringSync(new Uint8Array(buf, 0, readLen));
+    } finally {
+      await fs.close(file);
     }
   }
 
   async writeFileBase64(uriOrPath: string, contentBase64: string): Promise<boolean> {
-    if (!uriOrPath) return false;
     try {
+      const posix = this.resolveAuthorizedPath(uriOrPath);
+      if (typeof contentBase64 !== 'string' || contentBase64.length > Math.ceil(MAX_BRIDGE_WRITE_BYTES * 4 / 3) + 16) {
+        throw new Error('Payload exceeds HarmonyOS bridge write limit (64 MB)');
+      }
       const helper = new util.Base64Helper();
       const bytes = helper.decodeSync(contentBase64);
-      const payload: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-      const posix = this.toFsPath(uriOrPath);
+      if (bytes.byteLength > MAX_BRIDGE_WRITE_BYTES) {
+        throw new Error('Decoded payload exceeds HarmonyOS bridge write limit (64 MB)');
+      }
+      const payload: ArrayBuffer = this.toArrayBufferView(bytes);
       if (!uriOrPath.startsWith('file://') && posix) {
         this.ensureParentDir(posix);
       }
-      const file = this.openWithFallback(uriOrPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      const openTarget = uriOrPath.startsWith('file://') ? uriOrPath : posix;
+      const file = this.openWithFallback(openTarget, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, payload);
+        await fs.write(file.fd, payload);
       } finally {
-        fs.closeSync(file);
+        await fs.close(file);
       }
       return true;
     } catch (err) {
@@ -302,9 +473,8 @@ export class HarmonyBridge {
 
   async listDirectoryJson(dirPath: string): Promise<string> {
     const out: DirScanEntry[] = [];
-    const posix = this.toFsPath(dirPath);
-    if (posix) {
-      const clean = posix.length > 1 && posix.endsWith('/') ? posix.slice(0, -1) : posix;
+    const clean = this.resolveAuthorizedPath(dirPath);
+    if (clean) {
       const visited = new Set<string>();
       this.walkDir(clean, '', out, 0, visited);
     }
@@ -329,9 +499,12 @@ export class HarmonyBridge {
 
   async copyFile(srcPath: string, dstPath: string): Promise<boolean> {
     try {
-      const src = this.toFsPath(srcPath);
-      const dst = this.toFsPath(dstPath);
+      const src = this.resolveAuthorizedPath(srcPath);
+      const dst = this.resolveAuthorizedPath(dstPath);
       if (!src || !dst) return false;
+      if (dst === src || dst.startsWith(`${src}/`)) {
+        throw new Error('Cannot copy directory into itself or its descendant');
+      }
       this.copyRecursiveSync(src, dst, 0);
       return true;
     } catch (err) {
@@ -356,7 +529,7 @@ export class HarmonyBridge {
 
   async deletePath(targetPath: string): Promise<boolean> {
     try {
-      const target = this.toFsPath(targetPath);
+      const target = this.resolveAuthorizedPath(targetPath);
       if (!target) return false;
       this.deleteRecursiveSync(target, 0);
       return true;
@@ -370,6 +543,9 @@ export class HarmonyBridge {
     const ctx = HarmonyRuntimeHolder.getContext();
     if (!ctx) return '';
     try {
+      if (typeof contentBase64 !== 'string' || contentBase64.length > Math.ceil(MAX_BRIDGE_WRITE_BYTES * 4 / 3) + 16) {
+        throw new Error('Payload exceeds HarmonyOS bridge save limit (64 MB)');
+      }
       const cleanName = (filename || 'cleardiff-report.html')
         .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_')
         .slice(0, 120);
@@ -379,14 +555,18 @@ export class HarmonyBridge {
       const uris = await docPicker.save(saveOpts);
       if (!uris || uris.length === 0) return '';
       const targetUri = uris[0];
+      this.grantFileAccess(targetUri);
       const helper = new util.Base64Helper();
       const bytes = helper.decodeSync(contentBase64);
-      const payload: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      if (bytes.byteLength > MAX_BRIDGE_WRITE_BYTES) {
+        throw new Error('Decoded payload exceeds HarmonyOS bridge save limit (64 MB)');
+      }
+      const payload: ArrayBuffer = this.toArrayBufferView(bytes);
       const file = fs.openSync(targetUri, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, payload);
+        await fs.write(file.fd, payload);
       } finally {
-        fs.closeSync(file);
+        await fs.close(file);
       }
       return targetUri;
     } catch (err) {
@@ -398,7 +578,9 @@ export class HarmonyBridge {
   async openExternalUrl(url: string): Promise<boolean> {
     const ctx = HarmonyRuntimeHolder.getContext();
     const trimmed = typeof url === 'string' ? url.trim() : '';
-    if (!ctx || !/^(?:https?:\/\/|mailto:)\S/i.test(trimmed)) return false;
+    if (!ctx || trimmed.length > 2048 || !/^https:\/\/[^\s\u0000-\u001f\u007f"'`<>\\|;^]+$/i.test(trimmed)) {
+      return false;
+    }
     try {
       const want: Want = {
         action: 'ohos.want.action.viewData',

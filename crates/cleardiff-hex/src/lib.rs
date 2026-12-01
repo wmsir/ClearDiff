@@ -123,6 +123,21 @@ pub fn scan_hex_diff(left_path: &Path, right_path: &Path) -> CoreResult<HexScanS
         if chunk_max == 0 {
             break;
         }
+        // SIMD memcmp fast-path for identical 256 KB blocks
+        if nl == nr && bl[..nl] == br[..nr] {
+            if let Some(start) = active_range_start.take() {
+                if diff_ranges.len() < MAX_DIFF_RANGES_RECORDED {
+                    diff_ranges.push(HexDiffRange {
+                        start_offset: start,
+                        length: offset - start,
+                    });
+                } else {
+                    truncated_ranges = true;
+                }
+            }
+            offset += nl as u64;
+            continue;
+        }
         for i in 0..chunk_max {
             let lb = if i < nl { Some(bl[i]) } else { None };
             let rb = if i < nr { Some(br[i]) } else { None };
@@ -322,9 +337,34 @@ pub fn patch_hex_file(path: &Path, patches: &[HexBytePatch]) -> CoreResult<u64> 
         }
     }
     let mut f = OpenOptions::new().read(true).write(true).open(path)?;
+    // Coalesce contiguous byte patches (last write wins on duplicate offset) to minimize syscalls.
+    let mut by_offset: std::collections::BTreeMap<u64, u8> = std::collections::BTreeMap::new();
     for p in patches {
-        f.seek(SeekFrom::Start(p.offset))?;
-        f.write_all(&[p.value])?;
+        by_offset.insert(p.offset, p.value);
+    }
+    let mut run_start: Option<u64> = None;
+    let mut run_buf: Vec<u8> = Vec::new();
+    for (off, val) in by_offset {
+        match run_start {
+            Some(start) if start + run_buf.len() as u64 == off => {
+                run_buf.push(val);
+            }
+            Some(start) => {
+                f.seek(SeekFrom::Start(start))?;
+                f.write_all(&run_buf)?;
+                run_start = Some(off);
+                run_buf.clear();
+                run_buf.push(val);
+            }
+            None => {
+                run_start = Some(off);
+                run_buf.push(val);
+            }
+        }
+    }
+    if let Some(start) = run_start {
+        f.seek(SeekFrom::Start(start))?;
+        f.write_all(&run_buf)?;
     }
     f.flush()?;
     Ok(f.metadata()?.len())
@@ -344,19 +384,26 @@ fn open_opt(path: &Path) -> CoreResult<(Option<File>, u64)> {
     }
 }
 
-fn read_block(f: &mut Option<File>, size: u64, offset: u64, len: usize) -> CoreResult<Vec<u8>> {
+fn read_block_into(
+    f: &mut Option<File>,
+    size: u64,
+    offset: u64,
+    len: usize,
+    buf: &mut Vec<u8>,
+) -> CoreResult<usize> {
+    buf.clear();
     let Some(file) = f.as_mut() else {
-        return Ok(Vec::new());
+        return Ok(0);
     };
     if offset >= size || len == 0 {
-        return Ok(Vec::new());
+        return Ok(0);
     }
     let n = (size - offset).min(len as u64) as usize;
-    let mut buf = vec![0u8; n];
+    buf.resize(n, 0);
     file.seek(SeekFrom::Start(offset))?;
-    let got = read_up_to(file, &mut buf)?;
+    let got = read_up_to(file, buf)?;
     buf.truncate(got);
-    Ok(buf)
+    Ok(got)
 }
 
 /// Finds the next (`backward == false`) or previous (`backward == true`) positional difference range
@@ -379,20 +426,26 @@ pub fn find_next_hex_diff(
     let (mut fr, rs) = open_opt(right_path)?;
     let max = ls.max(rs);
     const BLOCK: u64 = 256 * 1024;
+    let mut l_buf = Vec::with_capacity(BLOCK as usize);
+    let mut r_buf = Vec::with_capacity(BLOCK as usize);
 
     let differs = |l: &[u8], r: &[u8], i: usize| l.get(i) != r.get(i);
 
     let mut cursor = from_offset;
     loop {
-        // 1. Locate a differing byte.
+        // 1. Locate a differing byte (reusing 256 KB buffers + SIMD memcmp fast-path).
         let mut hit: Option<u64> = None;
         if !backward {
             let mut pos = cursor.map_or(0, |c| c.saturating_add(1));
             while pos < max && hit.is_none() {
                 let len = BLOCK.min(max - pos) as usize;
-                let l = read_block(&mut fl, ls, pos, len)?;
-                let r = read_block(&mut fr, rs, pos, len)?;
-                if let Some(i) = (0..len).find(|&i| differs(&l, &r, i)) {
+                let nl = read_block_into(&mut fl, ls, pos, len, &mut l_buf)?;
+                let nr = read_block_into(&mut fr, rs, pos, len, &mut r_buf)?;
+                if nl == len && nr == len && l_buf == r_buf {
+                    pos += len as u64;
+                    continue;
+                }
+                if let Some(i) = (0..len).find(|&i| differs(&l_buf, &r_buf, i)) {
                     hit = Some(pos + i as u64);
                 }
                 pos += len as u64;
@@ -402,9 +455,13 @@ pub fn find_next_hex_diff(
             while end > 0 && hit.is_none() {
                 let start = end.saturating_sub(BLOCK);
                 let len = (end - start) as usize;
-                let l = read_block(&mut fl, ls, start, len)?;
-                let r = read_block(&mut fr, rs, start, len)?;
-                if let Some(i) = (0..len).rev().find(|&i| differs(&l, &r, i)) {
+                let nl = read_block_into(&mut fl, ls, start, len, &mut l_buf)?;
+                let nr = read_block_into(&mut fr, rs, start, len, &mut r_buf)?;
+                if nl == len && nr == len && l_buf == r_buf {
+                    end = start;
+                    continue;
+                }
+                if let Some(i) = (0..len).rev().find(|&i| differs(&l_buf, &r_buf, i)) {
                     hit = Some(start + i as u64);
                 }
                 end = start;
@@ -419,9 +476,9 @@ pub fn find_next_hex_diff(
         while start > 0 {
             let s = start.saturating_sub(BLOCK);
             let len = (start - s) as usize;
-            let l = read_block(&mut fl, ls, s, len)?;
-            let r = read_block(&mut fr, rs, s, len)?;
-            match (0..len).rev().find(|&i| !differs(&l, &r, i)) {
+            let _ = read_block_into(&mut fl, ls, s, len, &mut l_buf)?;
+            let _ = read_block_into(&mut fr, rs, s, len, &mut r_buf)?;
+            match (0..len).rev().find(|&i| !differs(&l_buf, &r_buf, i)) {
                 Some(i) => {
                     start = s + i as u64 + 1;
                     break;
@@ -432,9 +489,9 @@ pub fn find_next_hex_diff(
         let mut end = hit + 1;
         while end < max {
             let len = BLOCK.min(max - end) as usize;
-            let l = read_block(&mut fl, ls, end, len)?;
-            let r = read_block(&mut fr, rs, end, len)?;
-            match (0..len).find(|&i| !differs(&l, &r, i)) {
+            let _ = read_block_into(&mut fl, ls, end, len, &mut l_buf)?;
+            let _ = read_block_into(&mut fr, rs, end, len, &mut r_buf)?;
+            match (0..len).find(|&i| !differs(&l_buf, &r_buf, i)) {
                 Some(i) => {
                     end += i as u64;
                     break;
@@ -564,7 +621,8 @@ impl StreamWindow {
         let have_end = self.base + self.buf.len() as u64;
         if have_end < want_end {
             let read_len = ((want_end - have_end) as usize).max(STREAM_CHUNK);
-            let block = read_block(&mut self.file, self.size, have_end, read_len)?;
+            let mut block = Vec::new();
+            read_block_into(&mut self.file, self.size, have_end, read_len, &mut block)?;
             self.buf.extend_from_slice(&block);
         }
         Ok(())
@@ -587,8 +645,10 @@ impl StreamWindow {
 }
 
 /// Finds the cheapest resync point `(a, b)` (minimising `a + b`, ties prefer `a == b`) such that
-/// `left[i + a ..][..m] == right[j + b ..][..m]` with `a, b <= window`, using a hash index of the
-/// right-hand m-grams so the search is O(window) instead of O(window²).
+/// `left[i + a ..][..m] == right[j + b ..][..m]` with `a, b <= window`.
+/// Because `b` is scanned in strictly ascending order, for any fixed `a` only the smallest `b`
+/// (or the 2nd smallest when `a == 0 && b0 == 0`) can ever be optimal — storing `(b0, Option<b1>)`
+/// guarantees strict O(window) worst-case time even on all-zero files with zero inner Vec allocs.
 fn find_resync(
     lw: &StreamWindow,
     rw: &StreamWindow,
@@ -597,10 +657,20 @@ fn find_resync(
     window: usize,
     m: usize,
 ) -> Option<(u64, u64)> {
-    let mut index: std::collections::HashMap<&[u8], Vec<u64>> = std::collections::HashMap::new();
+    let mut index: std::collections::HashMap<&[u8], (u64, Option<u64>)> =
+        std::collections::HashMap::with_capacity(window.min(4096));
     for b in 0..=window as u64 {
         match rw.slice(j + b, m) {
-            Some(gram) => index.entry(gram).or_default().push(b),
+            Some(gram) => {
+                index
+                    .entry(gram)
+                    .and_modify(|slot| {
+                        if slot.0 == 0 && slot.1.is_none() {
+                            slot.1 = Some(b);
+                        }
+                    })
+                    .or_insert((b, None));
+            }
             None => break,
         }
     }
@@ -617,11 +687,9 @@ fn find_resync(
         let Some(gram) = lw.slice(i + a, m) else {
             break;
         };
-        if let Some(cands) = index.get(gram) {
-            for &b in cands {
-                if a == 0 && b == 0 {
-                    continue;
-                }
+        if let Some(&(b0, b1)) = index.get(gram) {
+            let b_opt = if a == 0 && b0 == 0 { b1 } else { Some(b0) };
+            if let Some(b) = b_opt {
                 let better = match best {
                     None => true,
                     Some((ba, bb)) => {
@@ -997,6 +1065,40 @@ mod tests {
             }]
         )
         .is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resync_stays_linear_on_repetitive_zero_blocks() {
+        let tmp = tmp_dir("linear_zeros");
+        let (l, r) = (tmp.join("l.bin"), tmp.join("r.bin"));
+        let mut a = vec![0u8; 64 * 1024];
+        let mut b = vec![0u8; 64 * 1024];
+        // Insert periodic mismatches inside uniform 0x00 regions to stress find_resync
+        for k in (0..a.len()).step_by(2048) {
+            a[k] = 0xAA;
+            b[k] = 0x55;
+        }
+        std::fs::write(&l, &a).unwrap();
+        std::fs::write(&r, &b).unwrap();
+
+        let started = std::time::Instant::now();
+        let scan = scan_hex_aligned(
+            &l,
+            &r,
+            &HexResyncOptions {
+                window: 2048,
+                min_match: 8,
+            },
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "find_resync regressed from O(window): took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(scan.left_size, a.len() as u64);
+        assert_eq!(scan.right_size, b.len() as u64);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1,5 +1,5 @@
 use std::fmt::Write;
-use std::io::Write as IoWrite;
+use std::io::{Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -7,16 +7,33 @@ use cleardiff_core::{clean_display_path, validate_path, CoreError, CoreResult};
 
 use crate::{GitCommitInfo, GitRepoInfo, GitStashInfo, REF_INDEX, REF_WORKING_TREE};
 
-/// Creates a `git` command pre-configured to avoid interactive prompts,
-/// octal path quoting on UTF-8 filenames, ANSI colors, and Windows console flashes.
-pub(crate) fn git_command(repo_root: Option<&Path>) -> Command {
+/// Creates a hardened `git` command pre-configured to avoid interactive prompts,
+/// octal path quoting, ANSI colors, Windows console flashes, and untrusted repo
+/// hooks/fsmonitor/external-diff/ext-protocol code execution.
+pub fn git_command(repo_root: Option<&Path>) -> Command {
     let mut cmd = Command::new("git");
     if let Some(dir) = repo_root {
         cmd.current_dir(dir);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("LC_MESSAGES", "C");
-    cmd.args(["-c", "core.quotepath=false", "-c", "color.ui=false"]);
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.fsmonitorHookVersion=0",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "protocol.ext.allow=never",
+    ]);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -59,19 +76,86 @@ pub(crate) fn run_git_env(
     cmd.args(args).output().map_err(map_spawn_err)
 }
 
-pub(crate) fn run_git_with_stdin(
+/// Runs `git` while strictly bounding stdout bytes to prevent unbounded RAM growth / OOM.
+pub(crate) fn run_git_bounded(
     repo_root: Option<&Path>,
+    envs: &[(&str, &str)],
     args: &[&str],
-    stdin_bytes: &[u8],
+    max_stdout_bytes: u64,
+    label: &str,
 ) -> CoreResult<Output> {
-    let mut child = git_command(repo_root)
+    let mut cmd = git_command(repo_root);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(map_spawn_err)?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::Internal("无法捕获 git 标准输出".to_string()))?;
+    let stderr_handle = child.stderr.take().map(|stderr_pipe| {
+        std::thread::spawn(move || {
+            let mut err_buf = Vec::new();
+            let _ = stderr_pipe.take(1024 * 1024).read_to_end(&mut err_buf);
+            err_buf
+        })
+    });
+
+    let mut stdout = Vec::new();
+    let limit = max_stdout_bytes.saturating_add(1);
+    stdout_pipe
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut stdout)
+        .map_err(CoreError::Io)?;
+
+    if stdout.len() as u64 > max_stdout_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        return Err(CoreError::FileTooLarge(format!(
+            "{label} 超过大小上限 ({} MB) / Exceeds output size limit",
+            max_stdout_bytes / (1024 * 1024)
+        )));
+    }
+
+    let status = child.wait().map_err(CoreError::Io)?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) fn run_git_with_stdin_owned(
+    repo_root: Option<&Path>,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    stdin_owned: Vec<u8>,
+) -> CoreResult<Output> {
+    let mut cmd = git_command(repo_root);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(map_spawn_err)?;
-    let stdin_owned = stdin_bytes.to_vec();
     let writer = child.stdin.take().map(|mut stdin| {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&stdin_owned);
@@ -82,6 +166,62 @@ pub(crate) fn run_git_with_stdin(
         let _ = handle.join();
     }
     Ok(output)
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves a validated relative path inside `repo_root`, rejecting any symlink or NTFS junction
+/// along intermediate or leaf components and verifying canonical containment under `repo_root`.
+pub fn resolve_confined_worktree_path(repo_root: &Path, norm_rel: &str) -> CoreResult<PathBuf> {
+    let canon_root = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let mut cur = repo_root.to_path_buf();
+    let mut last_existing = canon_root.clone();
+    for seg in norm_rel.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "拒绝跟随仓库外或符号链接路径 / Symlink or reparse point rejected: {norm_rel}"
+                    )));
+                }
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    if !canon.starts_with(&canon_root) {
+                        return Err(CoreError::PermissionDenied(format!(
+                            "路径越界逃逸仓库根目录 / Path escapes repository root: {norm_rel}"
+                        )));
+                    }
+                    last_existing = canon;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Remaining components do not exist yet; verify last existing ancestor stayed inside root.
+                if !last_existing.starts_with(&canon_root) {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "路径越界逃逸仓库根目录 / Path escapes repository root: {norm_rel}"
+                    )));
+                }
+            }
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+    }
+    Ok(cur)
 }
 
 pub(crate) fn run_git_optional(repo_root: &Path, args: &[&str]) -> Option<String> {
@@ -220,7 +360,11 @@ pub(crate) fn validate_rel_path(rel_path: &str) -> CoreResult<String> {
     Ok(normalized)
 }
 
-pub(crate) fn collect_git_log(repo_root: &Path, extra_args: &[&str]) -> Vec<GitCommitInfo> {
+pub(crate) fn collect_git_log_env(
+    repo_root: &Path,
+    envs: &[(&str, &str)],
+    extra_args: &[&str],
+) -> Vec<GitCommitInfo> {
     let mut args = vec![
         "log",
         "-z",
@@ -228,13 +372,17 @@ pub(crate) fn collect_git_log(repo_root: &Path, extra_args: &[&str]) -> Vec<GitC
         "--format=%H%x1f%h%x1f%an%x1f%ad%x1f%s",
     ];
     args.extend_from_slice(extra_args);
-    let Ok(output) = run_git_raw(Some(repo_root), &args) else {
+    let Ok(output) = run_git_env(Some(repo_root), envs, &args) else {
         return Vec::new();
     };
     if !output.status.success() {
         return Vec::new();
     }
     parse_git_log_z(&output.stdout)
+}
+
+pub(crate) fn collect_git_log(repo_root: &Path, extra_args: &[&str]) -> Vec<GitCommitInfo> {
+    collect_git_log_env(repo_root, &[], extra_args)
 }
 
 pub(crate) fn parse_git_log_z(raw: &[u8]) -> Vec<GitCommitInfo> {
@@ -327,22 +475,63 @@ fn collect_stashes(repo_root: &Path) -> Vec<GitStashInfo> {
     stashes
 }
 
-fn collect_conflict_files(repo_root: &Path) -> Vec<String> {
-    let Ok(output) = run_git_raw(
+fn collect_status_summary(repo_root: &Path) -> (bool, Vec<String>) {
+    let Ok(output) = run_git_env(
         Some(repo_root),
-        &["diff", "--name-only", "--diff-filter=U", "-z"],
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        &["status", "--porcelain=v1", "-z"],
     ) else {
-        return Vec::new();
+        return (false, Vec::new());
     };
     if !output.status.success() {
-        return Vec::new();
+        return (false, Vec::new());
     }
-    output
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|chunk| !chunk.is_empty())
-        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-        .collect()
+    let entries = crate::ops::parse_status_porcelain_z(&output.stdout);
+    let is_dirty = !entries.is_empty();
+    let conflict_files = entries
+        .into_iter()
+        .filter(|e| e.is_conflicted)
+        .map(|e| e.path)
+        .collect();
+    (is_dirty, conflict_files)
+}
+
+fn collect_branches(repo_root: &Path) -> (Vec<String>, Vec<String>) {
+    let Ok(output) = run_git_raw(
+        Some(repo_root),
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)%09%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    ) else {
+        return (Vec::new(), Vec::new());
+    };
+    if !output.status.success() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut local = Vec::new();
+    let mut remote = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((full, short)) = line.split_once('\t') else {
+            continue;
+        };
+        let short = short.trim();
+        if short.is_empty() {
+            continue;
+        }
+        if full.starts_with("refs/heads/") {
+            local.push(short.to_string());
+        } else if full.starts_with("refs/remotes/")
+            && !short.ends_with("/HEAD")
+            && short != "origin"
+        {
+            remote.push(short.to_string());
+        }
+    }
+    (local, remote)
 }
 
 /// Inspects a Git repository at or above `path`, returning its root, current branch,
@@ -350,53 +539,50 @@ fn collect_conflict_files(repo_root: &Path) -> Vec<String> {
 pub fn inspect_git_repo(path: &Path) -> CoreResult<GitRepoInfo> {
     let root = ensure_git_repo_root(path)?;
     let repo_root = clean_display_path(&root);
-    let head_short_sha = run_git_optional(&root, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
 
-    let current_branch = match run_git_optional(&root, &["symbolic-ref", "--short", "HEAD"]) {
-        Some(branch) if !branch.is_empty() => branch,
-        _ if !head_short_sha.is_empty() => format!("HEAD ({head_short_sha})"),
-        _ => "HEAD".to_string(),
-    };
+    let (
+        (head_short_sha, current_branch),
+        (is_dirty, conflict_files),
+        (local_branches, remote_branches),
+        tags,
+        commits,
+        stashes,
+    ) = std::thread::scope(|s| {
+        let h_head = s.spawn(|| {
+            let short =
+                run_git_optional(&root, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+            let branch = match run_git_optional(&root, &["symbolic-ref", "--short", "HEAD"]) {
+                Some(b) if !b.is_empty() => b,
+                _ if !short.is_empty() => format!("HEAD ({short})"),
+                _ => "HEAD".to_string(),
+            };
+            (short, branch)
+        });
+        let h_status = s.spawn(|| collect_status_summary(&root));
+        let h_branches = s.spawn(|| collect_branches(&root));
+        let h_tags = s.spawn(|| {
+            run_git_lines(
+                &root,
+                &[
+                    "for-each-ref",
+                    "--sort=-creatordate",
+                    "--format=%(refname:short)",
+                    "refs/tags",
+                ],
+            )
+        });
+        let h_commits = s.spawn(|| collect_git_log(&root, &["-n", "40"]));
+        let h_stashes = s.spawn(|| collect_stashes(&root));
 
-    let is_dirty = run_git_optional(&root, &["status", "--porcelain"])
-        .is_some_and(|status| !status.is_empty());
-
-    let local_branches = run_git_lines(
-        &root,
-        &[
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname:short)",
-            "refs/heads",
-        ],
-    );
-
-    let remote_branches = run_git_lines(
-        &root,
-        &[
-            "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname:short)",
-            "refs/remotes",
-        ],
-    )
-    .into_iter()
-    .filter(|b| !b.ends_with("/HEAD") && b != "origin")
-    .collect();
-
-    let tags = run_git_lines(
-        &root,
-        &[
-            "for-each-ref",
-            "--sort=-creatordate",
-            "--format=%(refname:short)",
-            "refs/tags",
-        ],
-    );
-
-    let commits = collect_git_log(&root, &["-n", "40"]);
-    let stashes = collect_stashes(&root);
-    let conflict_files = collect_conflict_files(&root);
+        (
+            h_head.join().unwrap_or_else(|_| (String::new(), "HEAD".to_string())),
+            h_status.join().unwrap_or_else(|_| (false, Vec::new())),
+            h_branches.join().unwrap_or_else(|_| (Vec::new(), Vec::new())),
+            h_tags.join().unwrap_or_default(),
+            h_commits.join().unwrap_or_default(),
+            h_stashes.join().unwrap_or_default(),
+        )
+    });
 
     Ok(GitRepoInfo {
         repo_root,
@@ -429,10 +615,11 @@ pub fn build_git_external_tool_entries(exe_path: &str) -> CoreResult<Vec<(String
             "可执行文件路径包含非法或潜在 Shell 注入字符 / Executable path contains illegal or unsafe shell characters".to_string(),
         ));
     }
-    // Use forward slashes and POSIX single-quoting so Git's `/bin/sh -c` wrapper cannot expand variables or subshells.
+    // Use forward slashes, POSIX single-quoting, and `--` option terminator so filenames starting
+    // with `-` (e.g. `--report=...`) can never inject CLI flags into ClearDiff.
     let norm = trimmed.replace('\\', "/");
-    let diff_cmd = format!("'{norm}' \"$LOCAL\" \"$REMOTE\"");
-    let merge_cmd = format!("'{norm}' \"$LOCAL\" \"$REMOTE\" \"$BASE\" \"$MERGED\"");
+    let diff_cmd = format!("'{norm}' -- \"$LOCAL\" \"$REMOTE\"");
+    let merge_cmd = format!("'{norm}' -- \"$LOCAL\" \"$REMOTE\" \"$BASE\" \"$MERGED\"");
 
     Ok(vec![
         ("diff.tool".to_string(), "cleardiff".to_string()),

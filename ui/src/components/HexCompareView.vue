@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
@@ -261,10 +261,10 @@ watch([bytesPerRow, resyncEnabled, resyncWindow, littleEndian], () => {
 
 // Loaded data state
 const loading = ref(false);
-const summary = ref<HexScanSummary | null>(null);
-const alignedScan = ref<HexAlignedScan | null>(null);
-const page = ref<HexPageResult | null>(null);
-const dualSlice = ref<HexDualSlice | null>(null);
+const summary = shallowRef<HexScanSummary | null>(null);
+const alignedScan = shallowRef<HexAlignedScan | null>(null);
+const page = shallowRef<HexPageResult | null>(null);
+const dualSlice = shallowRef<HexDualSlice | null>(null);
 const currentVisualOffset = ref(0);
 let loadSeq = 0;
 let pageSeq = 0;

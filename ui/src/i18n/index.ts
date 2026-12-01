@@ -576,5 +576,7 @@ const EN: Record<string, string> = {
 
 export function t(key: string): string {
   const dict = activeLocale.value === 'en-US' ? EN : ZH;
-  return dict[key] ?? ZH[key] ?? key;
+  if (Object.prototype.hasOwnProperty.call(dict, key)) return dict[key];
+  if (Object.prototype.hasOwnProperty.call(ZH, key)) return ZH[key];
+  return key;
 }

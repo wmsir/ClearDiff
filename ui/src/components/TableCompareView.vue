@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
@@ -75,7 +75,7 @@ const loadedLeftPath = ref('');
 const loadedRightPath = ref('');
 let compareSeq = 0;
 const loading = ref(false);
-const result = ref<TableCompareResultV3 | null>(null);
+const result = shallowRef<TableCompareResultV3 | null>(null);
 const filterMode = ref<'all' | 'diffs' | 'same'>('all');
 const delimiter = ref<string>(pick('delimiter', ''));
 const hasHeader = ref(pick('hasHeader', true));
@@ -329,12 +329,17 @@ const viewH = ref(600);
 const viewW = ref(1000);
 const colWidths = ref<number[]>([]);
 let resizeObs: ResizeObserver | null = null;
+let scrollRafId: number | null = null;
 
 function onScroll() {
-  const el = scrollEl.value;
-  if (!el) return;
-  scrollTop.value = el.scrollTop;
-  scrollLeft.value = el.scrollLeft;
+  if (scrollRafId !== null) return;
+  scrollRafId = window.requestAnimationFrame(() => {
+    scrollRafId = null;
+    const el = scrollEl.value;
+    if (!el) return;
+    scrollTop.value = el.scrollTop;
+    scrollLeft.value = el.scrollLeft;
+  });
 }
 
 function measure() {
@@ -690,20 +695,31 @@ function statusSymbol(s: string): string {
 
 onMounted(() => {
   measure();
-  if (scrollEl.value && typeof ResizeObserver !== 'undefined') {
-    resizeObs = new ResizeObserver(measure);
-    resizeObs.observe(scrollEl.value);
-  }
   if (leftPathIn.value && rightPathIn.value) void runCompare();
 });
 
-watch(scrollEl, (el) => {
-  if (el && resizeObs) resizeObs.observe(el);
-  measure();
-});
+watch(
+  scrollEl,
+  (el) => {
+    resizeObs?.disconnect();
+    resizeObs = null;
+    if (!el) return;
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObs = new ResizeObserver(measure);
+      resizeObs.observe(el);
+    }
+  },
+  { flush: 'post', immediate: true },
+);
 
 onUnmounted(() => {
   resizeObs?.disconnect();
+  resizeObs = null;
+  if (scrollRafId !== null) {
+    window.cancelAnimationFrame(scrollRafId);
+    scrollRafId = null;
+  }
   stopResize();
 });
 </script>

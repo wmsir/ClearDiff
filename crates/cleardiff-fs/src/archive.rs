@@ -5,32 +5,73 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use cleardiff_core::{
-    archive_kind, archive_kind_from_name, clean_display_path, validate_path, ArchiveKind,
-    CoreError, CoreResult,
+    archive_kind, archive_kind_from_name, clean_display_path, is_probably_binary, validate_path,
+    ArchiveKind, CoreError, CoreResult,
 };
 use flate2::read::GzDecoder;
 use globset::GlobSet;
+use sha2::{Digest, Sha256};
 
 use crate::compare::{ScannedItem, SideFileMeta};
 
 /// Maximum uncompressed bytes read from a single archive entry (128 MiB) to guard against
 /// decompression bombs.
 pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum cumulative uncompressed bytes scanned across an entire archive (1 GiB).
+pub const MAX_ARCHIVE_SCAN_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum archive entries scanned to prevent entry-flood OOM.
+pub const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+/// Maximum archive entry path nesting depth to prevent O(D^2) parent amplification.
+pub const MAX_ARCHIVE_DEPTH: usize = 64;
+
+/// A `Read` wrapper enforcing a strict cumulative decompressed byte budget across an archive.
+struct BoundedArchiveReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> BoundedArchiveReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedArchiveReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n as u64 > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "压缩包累计解压字节数超出安全上限 (1 GB) / Cumulative archive decompression limit exceeded",
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
 
 /// Normalizes an archive entry path to a safe forward-slash relative path, returning `None`
-/// for empty paths, absolute paths, Windows drive prefixes, NUL bytes, or `.` / `..` segments.
+/// for empty paths, absolute paths, Windows drive prefixes, NUL bytes, excessive nesting depth,
+/// or `.` / `..` segments.
 pub(crate) fn normalize_archive_rel(raw: &str) -> Option<String> {
     if raw.contains('\0') {
         return None;
     }
     let replaced = raw.replace('\\', "/");
     let mut s = replaced.as_str();
+    // Reject absolute archive paths before trimming leading slashes
+    if s.starts_with('/') {
+        return None;
+    }
     // Strip harmless leading "./" segments common in tarballs
     while let Some(rest) = s.strip_prefix("./") {
         s = rest;
     }
-    let s = s.trim_matches('/');
-    if s.is_empty() {
+    let s = s.trim_end_matches('/');
+    if s.is_empty() || s.starts_with('/') {
         return None;
     }
     // Reject Windows drive letters like "C:/..."
@@ -47,6 +88,9 @@ pub(crate) fn normalize_archive_rel(raw: &str) -> Option<String> {
             return None;
         }
         clean_parts.push(seg);
+        if clean_parts.len() > MAX_ARCHIVE_DEPTH {
+            return None;
+        }
     }
     if clean_parts.is_empty() {
         return None;
@@ -67,10 +111,17 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: u64, label: &str) -> CoreResu
     Ok(buf)
 }
 
-fn stream_size_and_crc32<R: Read>(mut reader: R, max_bytes: u64) -> CoreResult<(u64, u32)> {
-    let mut hasher = crc32fast::Hasher::new();
+/// Computes size, CRC32, SHA-256, and binary-sniff flag in a single streaming pass (`O(entry_size)`).
+fn stream_digest_and_binary<R: Read>(
+    mut reader: R,
+    max_bytes: u64,
+) -> CoreResult<(u64, u32, [u8; 32], bool)> {
+    let mut crc = crc32fast::Hasher::new();
+    let mut sha = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
+    let mut is_bin = false;
+    let mut sniffed = false;
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
@@ -83,9 +134,14 @@ fn stream_size_and_crc32<R: Read>(mut reader: R, max_bytes: u64) -> CoreResult<(
                 max_bytes / (1024 * 1024)
             )));
         }
-        hasher.update(&buf[..n]);
+        if !sniffed {
+            is_bin = is_probably_binary(&buf[..n.min(8192)]);
+            sniffed = true;
+        }
+        crc.update(&buf[..n]);
+        sha.update(&buf[..n]);
     }
-    Ok((total, hasher.finalize()))
+    Ok((total, crc.finalize(), sha.finalize().into(), is_bin))
 }
 
 fn is_excluded(rel: &str, exclude_set: Option<&GlobSet>) -> bool {
@@ -146,6 +202,8 @@ fn ensure_parent_dirs(
                     crc32: None,
                 },
                 source_root: archive_path.to_path_buf(),
+                sha256: None,
+                is_binary: None,
             });
     }
 }
@@ -170,7 +228,10 @@ pub(crate) fn scan_archive(
             let file = File::open(archive_path)?;
             scan_tar_stream(
                 archive_path,
-                BufReader::with_capacity(64 * 1024, file),
+                BoundedArchiveReader::new(
+                    BufReader::with_capacity(64 * 1024, file),
+                    MAX_ARCHIVE_SCAN_BYTES,
+                ),
                 include_set,
                 exclude_set,
                 max_depth,
@@ -179,7 +240,13 @@ pub(crate) fn scan_archive(
         ArchiveKind::TarGz => {
             let file = File::open(archive_path)?;
             let decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, file));
-            scan_tar_stream(archive_path, decoder, include_set, exclude_set, max_depth)
+            scan_tar_stream(
+                archive_path,
+                BoundedArchiveReader::new(decoder, MAX_ARCHIVE_SCAN_BYTES),
+                include_set,
+                exclude_set,
+                max_depth,
+            )
         }
         ArchiveKind::Gzip => scan_gzip_single(archive_path, include_set, exclude_set, max_depth),
         ArchiveKind::SevenZ => {
@@ -198,6 +265,12 @@ fn scan_zip_archive(
     let mut zip = zip::ZipArchive::new(file).map_err(|e| {
         CoreError::ParseError(format!("无法读取 ZIP 压缩包 {}: {e}", archive_path.display()))
     })?;
+    if zip.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(CoreError::InvalidInput(format!(
+            "ZIP 压缩包条目数 ({}) 超过安全上限 ({MAX_ARCHIVE_ENTRIES})",
+            zip.len()
+        )));
+    }
     let archive_display = clean_display_path(archive_path);
     let mut map = BTreeMap::new();
 
@@ -257,6 +330,8 @@ fn scan_zip_archive(
                     crc32: if is_dir { None } else { Some(entry.crc32()) },
                 },
                 source_root: archive_path.to_path_buf(),
+                sha256: None,
+                is_binary: None,
             },
         );
     }
@@ -277,8 +352,15 @@ fn scan_tar_stream<R: Read>(
     })?;
     let archive_display = clean_display_path(archive_path);
     let mut map = BTreeMap::new();
+    let mut seen_entries = 0usize;
 
     for entry_res in entries {
+        seen_entries += 1;
+        if seen_entries > MAX_ARCHIVE_ENTRIES {
+            return Err(CoreError::InvalidInput(format!(
+                "TAR 压缩包条目数超出安全上限 ({MAX_ARCHIVE_ENTRIES})"
+            )));
+        }
         let mut entry = entry_res.map_err(|e| {
             CoreError::ParseError(format!(
                 "解析 TAR 条目失败 {}: {e}",
@@ -290,6 +372,13 @@ fn scan_tar_stream<R: Read>(
         if !is_dir && !entry_type.is_file() {
             // Skip symlinks, hardlinks, FIFOs, PAX headers, device nodes safely.
             continue;
+        }
+        let declared_size = if is_dir { 0 } else { entry.size() };
+        if declared_size > MAX_ARCHIVE_ENTRY_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "TAR 压缩包条目超出安全上限 ({} MB)",
+                MAX_ARCHIVE_ENTRY_BYTES / (1024 * 1024)
+            )));
         }
         let raw_path = entry
             .path()
@@ -314,16 +403,14 @@ fn scan_tar_stream<R: Read>(
             .ok()
             .map(|s| (s as i64).saturating_mul(1000))
             .unwrap_or(0);
-        let declared_size = if is_dir { 0 } else { entry.size() };
 
-        // Since tar streams advance sequentially through file data anyway, compute CRC32
-        // on the fly for reasonable files so CRC32 comparison is O(N) instead of O(N^2).
-        let crc32 = if !is_dir && declared_size <= MAX_ARCHIVE_ENTRY_BYTES {
-            stream_size_and_crc32(&mut entry, MAX_ARCHIVE_ENTRY_BYTES)
-                .ok()
-                .map(|(_, crc)| crc)
+        // Compute CRC32 + SHA-256 + binary-sniff in ONE single streaming pass so Binary/Sha256/
+        // Rename/3-Way-Merge never re-decompress the .tar/.tar.gz archive N times!
+        let (crc32, sha256, is_binary) = if !is_dir {
+            let (_, crc, sha, bin) = stream_digest_and_binary(&mut entry, MAX_ARCHIVE_ENTRY_BYTES)?;
+            (Some(crc), Some(sha), Some(bin))
         } else {
-            None
+            (None, None, None)
         };
 
         map.insert(
@@ -339,6 +426,8 @@ fn scan_tar_stream<R: Read>(
                     crc32,
                 },
                 source_root: archive_path.to_path_buf(),
+                sha256,
+                is_binary,
             },
         );
     }
@@ -403,9 +492,10 @@ fn scan_gzip_single(
         return Ok(map);
     }
 
-    let (size, crc32) = stream_size_and_crc32(&mut decoder, MAX_ARCHIVE_ENTRY_BYTES).map_err(|e| {
-        CoreError::ParseError(format!("无法读取 GZIP 文件 {}: {e}", archive_path.display()))
-    })?;
+    let (size, crc32, sha256, is_binary) =
+        stream_digest_and_binary(&mut decoder, MAX_ARCHIVE_ENTRY_BYTES).map_err(|e| {
+            CoreError::ParseError(format!("无法读取 GZIP 文件 {}: {e}", archive_path.display()))
+        })?;
     let archive_display = clean_display_path(archive_path);
 
     map.insert(
@@ -421,6 +511,8 @@ fn scan_gzip_single(
                 crc32: Some(crc32),
             },
             source_root: archive_path.to_path_buf(),
+            sha256: Some(sha256),
+            is_binary: Some(is_binary),
         },
     );
 
@@ -433,57 +525,105 @@ fn scan_sevenz_archive(
     exclude_set: Option<&GlobSet>,
     max_depth: Option<usize>,
 ) -> CoreResult<BTreeMap<String, ScannedItem>> {
-    let archive = sevenz_rust::Archive::open(archive_path).map_err(|e| {
-        CoreError::ParseError(format!("无法读取 7Z 压缩包 {}: {e}", archive_path.display()))
-    })?;
+    let mut reader = sevenz_rust::SevenZReader::open(archive_path, sevenz_rust::Password::empty())
+        .map_err(|e| {
+            CoreError::ParseError(format!("无法读取 7Z 压缩包 {}: {e}", archive_path.display()))
+        })?;
+    let total_entries = reader.archive().files.len();
+    if total_entries > MAX_ARCHIVE_ENTRIES {
+        return Err(CoreError::InvalidInput(format!(
+            "7Z 压缩包条目数 ({total_entries}) 超过安全上限 ({MAX_ARCHIVE_ENTRIES})"
+        )));
+    }
     let archive_display = clean_display_path(archive_path);
     let mut map = BTreeMap::new();
+    let mut cumulative_bytes = 0u64;
+    let mut scan_err: Option<CoreError> = None;
 
-    for entry in &archive.files {
-        if entry.is_anti_item() {
-            continue;
-        }
-        let Some(trimmed) = normalize_archive_rel(entry.name()) else {
-            continue;
-        };
-        let is_dir = entry.is_directory();
-        if exceeds_depth(&trimmed, max_depth)
-            || is_excluded(&trimmed, exclude_set)
-            || !is_included(&trimmed, is_dir, include_set)
-        {
-            continue;
-        }
+    // Single streaming pass computes SHA-256 + CRC32 + binary-sniff for all entries in O(ArchiveSize),
+    // eliminating O(N × ArchiveSize) solid-block re-decompression on Binary/Sha256/Rename/Merge!
+    reader
+        .for_each_entries(|entry, data| {
+            if entry.is_anti_item() {
+                return Ok(true);
+            }
+            let Some(trimmed) = normalize_archive_rel(entry.name()) else {
+                return Ok(true);
+            };
+            let is_dir = entry.is_directory();
+            if exceeds_depth(&trimmed, max_depth)
+                || is_excluded(&trimmed, exclude_set)
+                || !is_included(&trimmed, is_dir, include_set)
+            {
+                return Ok(true);
+            }
 
-        ensure_parent_dirs(&mut map, &trimmed, archive_path, &archive_display);
+            ensure_parent_dirs(&mut map, &trimmed, archive_path, &archive_display);
 
-        let modified_ms = if entry.has_last_modified_date {
-            (entry.last_modified_date().to_unix_time_nanos() / 1_000_000) as i64
-        } else {
-            0
-        };
-        let crc32 = if !is_dir && entry.has_crc {
-            Some(entry.crc as u32)
-        } else {
-            None
-        };
+            let modified_ms = if entry.has_last_modified_date {
+                (entry.last_modified_date().to_unix_time_nanos() / 1_000_000) as i64
+            } else {
+                0
+            };
+            let declared_size = if is_dir { 0 } else { entry.size() };
 
-        map.insert(
-            trimmed.clone(),
-            ScannedItem {
-                rel_path: trimmed.clone(),
-                meta: SideFileMeta {
-                    full_path: format!("{archive_display}!/{trimmed}"),
-                    size: if is_dir { 0 } else { entry.size() },
-                    modified_ms,
-                    is_dir,
-                    is_archive_entry: true,
-                    crc32,
+            let (crc32, sha256, is_binary) = if !is_dir {
+                if declared_size > MAX_ARCHIVE_ENTRY_BYTES {
+                    scan_err = Some(CoreError::InvalidInput(format!(
+                        "7Z 条目超出安全上限 ({} MB): {trimmed}",
+                        MAX_ARCHIVE_ENTRY_BYTES / (1024 * 1024)
+                    )));
+                    return Ok(false);
+                }
+                let budget = MAX_ARCHIVE_SCAN_BYTES
+                    .saturating_sub(cumulative_bytes)
+                    .min(MAX_ARCHIVE_ENTRY_BYTES);
+                match stream_digest_and_binary(data, budget) {
+                    Ok((sz, crc, sha, bin)) => {
+                        cumulative_bytes = cumulative_bytes.saturating_add(sz);
+                        if cumulative_bytes > MAX_ARCHIVE_SCAN_BYTES {
+                            scan_err = Some(CoreError::InvalidInput(
+                                "7Z 累计解压字节数超出安全上限 (1 GB)".into(),
+                            ));
+                            return Ok(false);
+                        }
+                        (Some(crc), Some(sha), Some(bin))
+                    }
+                    Err(e) => {
+                        scan_err = Some(e);
+                        return Ok(false);
+                    }
+                }
+            } else {
+                (None, None, None)
+            };
+
+            map.insert(
+                trimmed.clone(),
+                ScannedItem {
+                    rel_path: trimmed.clone(),
+                    meta: SideFileMeta {
+                        full_path: format!("{archive_display}!/{trimmed}"),
+                        size: declared_size,
+                        modified_ms,
+                        is_dir,
+                        is_archive_entry: true,
+                        crc32,
+                    },
+                    source_root: archive_path.to_path_buf(),
+                    sha256,
+                    is_binary,
                 },
-                source_root: archive_path.to_path_buf(),
-            },
-        );
-    }
+            );
+            Ok(true)
+        })
+        .map_err(|e| {
+            CoreError::ParseError(format!("扫描 7Z 压缩包失败 {}: {e}", archive_path.display()))
+        })?;
 
+    if let Some(err) = scan_err {
+        return Err(err);
+    }
     Ok(map)
 }
 
@@ -516,14 +656,21 @@ pub fn read_archive_entry_bytes(archive_path: &Path, entry_rel: &str) -> CoreRes
             let file = File::open(archive_path)?;
             read_tar_entry(
                 archive_path,
-                BufReader::with_capacity(64 * 1024, file),
+                BoundedArchiveReader::new(
+                    BufReader::with_capacity(64 * 1024, file),
+                    MAX_ARCHIVE_SCAN_BYTES,
+                ),
                 &target_rel,
             )
         }
         ArchiveKind::TarGz => {
             let file = File::open(archive_path)?;
             let decoder = GzDecoder::new(BufReader::with_capacity(64 * 1024, file));
-            read_tar_entry(archive_path, decoder, &target_rel)
+            read_tar_entry(
+                archive_path,
+                BoundedArchiveReader::new(decoder, MAX_ARCHIVE_SCAN_BYTES),
+                &target_rel,
+            )
         }
         ArchiveKind::Gzip => read_gzip_entry(archive_path, &target_rel),
         ArchiveKind::SevenZ => read_sevenz_entry(archive_path, &target_rel),
@@ -837,5 +984,20 @@ mod tests {
         assert_eq!(cmp.stats.right_orphan_files, 1); // v1..v2.txt
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalize_archive_rel_rejects_absolute_traversal_and_deep_paths() {
+        assert_eq!(normalize_archive_rel("/etc/passwd"), None);
+        assert_eq!(normalize_archive_rel("\\Windows\\System32\\cmd.exe"), None);
+        assert_eq!(normalize_archive_rel("../escape.txt"), None);
+        assert_eq!(normalize_archive_rel("a/../../escape.txt"), None);
+        assert_eq!(normalize_archive_rel("C:/secret.txt"), None);
+        let too_deep = (0..=MAX_ARCHIVE_DEPTH).map(|_| "d").collect::<Vec<_>>().join("/");
+        assert_eq!(normalize_archive_rel(&too_deep), None);
+        assert_eq!(
+            normalize_archive_rel("./src/v1..v2.rs"),
+            Some("src/v1..v2.rs".to_string())
+        );
     }
 }

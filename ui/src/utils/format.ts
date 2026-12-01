@@ -32,28 +32,41 @@ export function detectLanguage(path: string): string {
   return map[ext] || 'plaintext';
 }
 
+export function countLines(text: string): number {
+  if (!text) return 0;
+  let count = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
 export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-const KEYWORD_MAP: Record<string, RegExp> = {
-  rust: /\b(fn|let|mut|pub|struct|enum|impl|trait|match|if|else|for|while|loop|return|use|mod|async|await|const|static|where|type|crate|self|Self|Ok|Err|Some|None|true|false)\b/g,
-  typescript: /\b(export|import|from|interface|type|const|let|var|function|async|await|return|if|else|for|while|switch|case|break|new|class|extends|implements|throw|try|catch|finally|public|private|readonly|true|false|null|undefined)\b/g,
-  javascript: /\b(export|import|from|const|let|var|function|async|await|return|if|else|for|while|switch|case|break|new|class|extends|throw|try|catch|finally|true|false|null|undefined)\b/g,
-  python: /\b(def|class|import|from|as|return|if|elif|else|for|while|in|not|and|or|try|except|finally|with|yield|async|await|True|False|None|pass|raise)\b/g,
-  java: /\b(public|private|protected|class|interface|extends|implements|static|final|void|return|if|else|for|while|new|try|catch|throw|import|package|true|false|null)\b/g,
-  go: /\b(func|package|import|type|struct|interface|var|const|if|else|for|range|return|go|defer|select|case|switch|chan|map|true|false|nil)\b/g,
-  cpp: /\b(int|long|float|double|char|void|bool|auto|const|static|struct|class|namespace|template|typename|return|if|else|for|while|switch|case|include|public|private|virtual|override|nullptr|true|false)\b/g,
-  sql: /\b(SELECT|FROM|WHERE|JOIN|LEFT|RIGHT|INNER|ON|GROUP|BY|ORDER|LIMIT|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ALTER|DROP|AS|AND|OR|NOT|NULL|DISTINCT|COUNT|SUM)\b/gi,
-  json: /"([^"\\]|\\.)*"(?=\s*:)/g,
+const KEYWORD_SETS: Record<string, Set<string>> = {
+  rust: new Set(['fn','let','mut','pub','struct','enum','impl','trait','match','if','else','for','while','loop','return','use','mod','async','await','const','static','where','type','crate','self','Self','Ok','Err','Some','None','true','false']),
+  typescript: new Set(['export','import','from','interface','type','const','let','var','function','async','await','return','if','else','for','while','switch','case','break','new','class','extends','implements','throw','try','catch','finally','public','private','readonly','true','false','null','undefined']),
+  javascript: new Set(['export','import','from','const','let','var','function','async','await','return','if','else','for','while','switch','case','break','new','class','extends','throw','try','catch','finally','true','false','null','undefined']),
+  python: new Set(['def','class','import','from','as','return','if','elif','else','for','while','in','not','and','or','try','except','finally','with','yield','async','await','True','False','None','pass','raise']),
+  java: new Set(['public','private','protected','class','interface','extends','implements','static','final','void','return','if','else','for','while','new','try','catch','throw','import','package','true','false','null']),
+  go: new Set(['func','package','import','type','struct','interface','var','const','if','else','for','range','return','go','defer','select','case','switch','chan','map','true','false','nil']),
+  cpp: new Set(['int','long','float','double','char','void','bool','auto','const','static','struct','class','namespace','template','typename','return','if','else','for','while','switch','case','include','public','private','virtual','override','nullptr','true','false']),
+  sql: new Set(['SELECT','FROM','WHERE','JOIN','LEFT','RIGHT','INNER','ON','GROUP','BY','ORDER','LIMIT','INSERT','INTO','VALUES','UPDATE','SET','DELETE','CREATE','TABLE','ALTER','DROP','AS','AND','OR','NOT','NULL','DISTINCT','COUNT','SUM']),
 };
 
+// Single-pass escaped-HTML tokenizer: avoids placeholder sentinel collisions and protects strings from keyword highlighting.
+const ESCAPED_CODE_TOKEN_RE =
+  /(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(&#?\w+;)|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
 /**
- * Lightweight, safe syntax highlighter for diff code lines (runs only on visible virtual rows).
+ * Lightweight, safe single-pass syntax highlighter for diff code lines (runs only on visible virtual rows).
  */
 export function highlightCodeLine(text: string, lang: string): string {
   const esc = escapeHtml(text);
@@ -69,16 +82,17 @@ export function highlightCodeLine(text: string, lang: string): string {
       .replace(/\b(true|false|null)\b/g, '<span class="tok-kw">$1</span>')
       .replace(/(:\s*)(-?\d+(?:\.\d+)?)/g, '$1<span class="tok-num">$2</span>');
   }
-  const kw = KEYWORD_MAP[lang] || KEYWORD_MAP[lang === 'tsx' || lang === 'jsx' ? 'typescript' : ''];
-  if (!kw) return esc;
-  // Highlight strings first using placeholder tokens so keywords inside strings are untouched
-  const strings: string[] = [];
-  let masked = esc.replace(/(&quot;(?:[^&]|&(?!quot;))*?&quot;|'(?:[^'&]|&(?!#39;))*?')/g, (m) => {
-    const idx = strings.length;
-    strings.push(`<span class="tok-str">${m}</span>`);
-    return `\u0001STR${idx}\u0002`;
+  const resolvedLang = lang === 'tsx' || lang === 'jsx' ? 'typescript' : lang;
+  const kwSet = KEYWORD_SETS[resolvedLang];
+  if (!kwSet) return esc;
+  const isSql = resolvedLang === 'sql';
+  return esc.replace(ESCAPED_CODE_TOKEN_RE, (match, strTok, entityTok, numTok, identTok) => {
+    if (strTok) return `<span class="tok-str">${strTok}</span>`;
+    if (entityTok) return entityTok;
+    if (numTok) return `<span class="tok-num">${numTok}</span>`;
+    if (identTok && kwSet.has(isSql ? identTok.toUpperCase() : identTok)) {
+      return `<span class="tok-kw">${identTok}</span>`;
+    }
+    return match;
   });
-  masked = masked.replace(kw, '<span class="tok-kw">$&</span>');
-  masked = masked.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
-  return masked.replace(/\u0001STR(\d+)\u0002/g, (_, idx) => strings[Number(idx)] || '');
 }

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::io::Read;
 use std::path::Path;
 
 use cleardiff_core::encoding::MAX_TEXT_FILE_BYTES;
@@ -7,10 +8,10 @@ use cleardiff_core::{
     clean_display_path, decode_bytes, detect_language_from_path, is_probably_binary, CoreError,
     CoreResult, TextFileDocument,
 };
-use cleardiff_diff::export_unified_patch;
 
 use crate::repo::{
-    collect_git_log, ensure_git_repo_root, run_git_raw, run_git_with_stdin, validate_git_ref,
+    collect_git_log, collect_git_log_env, ensure_git_repo_root, resolve_confined_worktree_path,
+    run_git_bounded, run_git_env, run_git_raw, run_git_with_stdin_owned, validate_git_ref,
     validate_rel_path,
 };
 use crate::{
@@ -18,6 +19,10 @@ use crate::{
     GitCompareStats, GitConflictStages, GitFileStatus, GIT_EMPTY_TREE_SHA, REF_INDEX,
     REF_WORKING_TREE,
 };
+
+const LITERAL_PATHSPECS: &[(&str, &str)] = &[("GIT_LITERAL_PATHSPECS", "1")];
+const MAX_PATCH_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_BLAME_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
 
 enum DiffSpec {
     Identical,
@@ -189,22 +194,69 @@ fn list_untracked_files(repo_root: &Path) -> Vec<String> {
         .collect()
 }
 
+fn read_file_bounded(path: &Path, max_bytes: u64) -> CoreResult<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut raw = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过文本对比上限 {}MB / Exceeds text compare limit",
+            clean_display_path(path),
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(raw)
+}
+
 fn inspect_working_tree_file_lines(repo_root: &Path, rel_path: &str) -> (usize, bool) {
-    let full = repo_root.join(rel_path);
-    let Ok(meta) = std::fs::metadata(&full) else {
+    let Ok(norm_rel) = validate_rel_path(rel_path) else {
+        return (0, false);
+    };
+    let Ok(full) = resolve_confined_worktree_path(repo_root, &norm_rel) else {
+        return (0, false);
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&full) else {
         return (0, false);
     };
     if !meta.is_file() || meta.len() > MAX_TEXT_FILE_BYTES {
         return (0, true);
     }
-    let Ok(raw) = std::fs::read(&full) else {
+    let Ok(mut file) = std::fs::File::open(&full) else {
         return (0, false);
     };
-    if is_probably_binary(&raw) {
+    // Sniff first 8 KB for binary detection before scanning the rest of the file.
+    let mut head = [0u8; 8192];
+    let Ok(head_n) = file.read(&mut head) else {
+        return (0, false);
+    };
+    if head_n == 0 {
+        return (0, false);
+    }
+    if is_probably_binary(&head[..head_n]) {
         return (0, true);
     }
-    let (decoded, _, _, _) = decode_bytes(&raw, None);
-    (decoded.lines().count(), false)
+    let mut newlines = head[..head_n].iter().filter(|&&b| b == b'\n').count();
+    let mut last_byte = head[head_n - 1];
+    let mut total_read = head_n as u64;
+    let mut buf = [0u8; 65_536];
+    while let Ok(n) = file.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        total_read += n as u64;
+        if total_read > MAX_TEXT_FILE_BYTES {
+            return (0, true);
+        }
+        newlines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        last_byte = buf[n - 1];
+    }
+    let line_count = if last_byte == b'\n' {
+        newlines
+    } else {
+        newlines + 1
+    };
+    (line_count, false)
 }
 
 fn run_git_diff_command(
@@ -212,15 +264,22 @@ fn run_git_diff_command(
     mode_flags: &[&str],
     tail_args: &[String],
 ) -> CoreResult<Vec<u8>> {
-    let mut args: Vec<&str> = Vec::with_capacity(4 + mode_flags.len() + tail_args.len());
+    let mut args: Vec<&str> = Vec::with_capacity(5 + mode_flags.len() + tail_args.len());
     args.push("diff");
     args.push("--no-ext-diff");
+    args.push("--no-textconv");
     args.push("-M");
     args.extend_from_slice(mode_flags);
     for a in tail_args {
         args.push(a.as_str());
     }
-    let output = run_git_raw(Some(repo_root), &args)?;
+    let output = run_git_bounded(
+        Some(repo_root),
+        &[],
+        &args,
+        MAX_PATCH_OUTPUT_BYTES,
+        "git diff",
+    )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(CoreError::InvalidInput(format!(
@@ -245,10 +304,57 @@ pub fn compare_git_refs(
     let mut files = Vec::new();
     let mut seen_paths = HashSet::new();
 
-    if let DiffSpec::GitArgs(tail_args) = build_diff_spec(left, right) {
-        let ns_bytes = run_git_diff_command(&root, &["--name-status", "-z"], &tail_args)?;
-        let num_bytes = run_git_diff_command(&root, &["--numstat", "-z"], &tail_args)?;
+    let need_commits = left != right
+        && !is_virtual_ref(left)
+        && !is_virtual_ref(right)
+        && left != GIT_EMPTY_TREE_SHA
+        && right != GIT_EMPTY_TREE_SHA;
+    let left_is_wt = left == REF_WORKING_TREE;
+    let right_is_wt = right == REF_WORKING_TREE;
+    let need_untracked = left_is_wt != right_is_wt;
 
+    let (diff_pair, untracked_paths, commits) = match build_diff_spec(left, right) {
+        DiffSpec::Identical => (None, Vec::new(), Vec::new()),
+        DiffSpec::GitArgs(tail_args) => std::thread::scope(|s| {
+            let h_ns = s.spawn(|| run_git_diff_command(&root, &["--name-status", "-z"], &tail_args));
+            let h_num = s.spawn(|| run_git_diff_command(&root, &["--numstat", "-z"], &tail_args));
+            let h_untracked = s.spawn(|| {
+                if need_untracked {
+                    list_untracked_files(&root)
+                } else {
+                    Vec::new()
+                }
+            });
+            let h_commits = s.spawn(|| {
+                if need_commits {
+                    let forward_range = format!("{left}..{right}");
+                    let forward =
+                        collect_git_log(&root, &["-n", "100", forward_range.as_str(), "--"]);
+                    if forward.is_empty() {
+                        let reverse_range = format!("{right}..{left}");
+                        collect_git_log(&root, &["-n", "100", reverse_range.as_str(), "--"])
+                    } else {
+                        forward
+                    }
+                } else {
+                    Vec::new()
+                }
+            });
+            let ns_res = h_ns
+                .join()
+                .unwrap_or_else(|_| Err(CoreError::Internal("git diff thread panicked".into())));
+            let num_res = h_num
+                .join()
+                .unwrap_or_else(|_| Err(CoreError::Internal("git diff thread panicked".into())));
+            let untracked = h_untracked.join().unwrap_or_default();
+            let commits = h_commits.join().unwrap_or_default();
+            (Some((ns_res, num_res)), untracked, commits)
+        }),
+    };
+
+    if let Some((ns_res, num_res)) = diff_pair {
+        let ns_bytes = ns_res?;
+        let num_bytes = num_res?;
         let status_entries = parse_name_status_z(&ns_bytes);
         let numstats = parse_numstat_z(&num_bytes);
 
@@ -265,11 +371,8 @@ pub fn compare_git_refs(
             });
         }
 
-        // Include untracked working-tree files when comparing against WORKING_TREE.
-        let left_is_wt = left == REF_WORKING_TREE;
-        let right_is_wt = right == REF_WORKING_TREE;
-        if left_is_wt != right_is_wt {
-            for rel in list_untracked_files(&root) {
+        if need_untracked {
+            for rel in untracked_paths {
                 if seen_paths.contains(&rel) {
                     continue;
                 }
@@ -314,24 +417,6 @@ pub fn compare_git_refs(
         stats.total_additions += f.additions;
         stats.total_deletions += f.deletions;
     }
-
-    let commits = if left != right
-        && !is_virtual_ref(left)
-        && !is_virtual_ref(right)
-        && left != GIT_EMPTY_TREE_SHA
-        && right != GIT_EMPTY_TREE_SHA
-    {
-        let forward_range = format!("{left}..{right}");
-        let forward = collect_git_log(&root, &["-n", "100", forward_range.as_str(), "--"]);
-        if forward.is_empty() {
-            let reverse_range = format!("{right}..{left}");
-            collect_git_log(&root, &["-n", "100", reverse_range.as_str(), "--"])
-        } else {
-            forward
-        }
-    } else {
-        Vec::new()
-    };
 
     Ok(GitCompareResult {
         repo_root: display_root,
@@ -401,8 +486,9 @@ pub fn get_git_file_history(
         return Ok(Vec::new());
     }
     let limit = max_count.min(1000).to_string();
-    Ok(collect_git_log(
+    Ok(collect_git_log_env(
         &root,
+        LITERAL_PATHSPECS,
         &["--follow", "-n", limit.as_str(), "--", norm_rel.as_str()],
     ))
 }
@@ -445,50 +531,55 @@ fn format_blame_timestamp(unix_secs: Option<i64>, tz: Option<&str>) -> String {
         .to_string()
 }
 
-struct PendingBlame {
-    line_no: usize,
-    hash: String,
+#[derive(Default)]
+struct BlameCommitMeta {
     short_hash: String,
     author: String,
     author_time: Option<i64>,
     author_tz: Option<String>,
+    date: String,
     summary: String,
 }
 
-fn parse_blame_line_porcelain(raw: &[u8]) -> Vec<GitBlameLine> {
+fn parse_blame_porcelain(raw: &[u8]) -> Vec<GitBlameLine> {
     let text = String::from_utf8_lossy(raw);
     let mut lines = Vec::new();
-    let mut current: Option<PendingBlame> = None;
+    let mut commits: HashMap<String, BlameCommitMeta> = HashMap::new();
+    let mut current: Option<(usize, String)> = None;
 
     for raw_line in text.split('\n') {
         if raw_line.starts_with('\t') {
-            if let Some(pending) = current.take() {
-                let date = format_blame_timestamp(
-                    pending.author_time,
-                    pending.author_tz.as_deref(),
-                );
-                lines.push(GitBlameLine {
-                    line_no: pending.line_no,
-                    hash: pending.hash,
-                    short_hash: pending.short_hash,
-                    author: pending.author,
-                    date,
-                    summary: pending.summary,
-                });
+            if let Some((line_no, hash)) = current.take() {
+                if let Some(meta) = commits.get_mut(&hash) {
+                    if meta.date.is_empty() && meta.author_time.is_some() {
+                        meta.date =
+                            format_blame_timestamp(meta.author_time, meta.author_tz.as_deref());
+                    }
+                    lines.push(GitBlameLine {
+                        line_no,
+                        hash: hash.clone(),
+                        short_hash: meta.short_hash.clone(),
+                        author: meta.author.clone(),
+                        date: meta.date.clone(),
+                        summary: meta.summary.clone(),
+                    });
+                }
             }
             continue;
         }
 
         let line = raw_line.trim_end_matches('\r');
-        if let Some(pending) = current.as_mut() {
-            if let Some(val) = line.strip_prefix("author ") {
-                pending.author = val.to_string();
-            } else if let Some(val) = line.strip_prefix("author-time ") {
-                pending.author_time = val.trim().parse::<i64>().ok();
-            } else if let Some(val) = line.strip_prefix("author-tz ") {
-                pending.author_tz = Some(val.trim().to_string());
-            } else if let Some(val) = line.strip_prefix("summary ") {
-                pending.summary = val.to_string();
+        if let Some((_, ref hash)) = current {
+            if let Some(meta) = commits.get_mut(hash) {
+                if let Some(val) = line.strip_prefix("author ") {
+                    meta.author = val.to_string();
+                } else if let Some(val) = line.strip_prefix("author-time ") {
+                    meta.author_time = val.trim().parse::<i64>().ok();
+                } else if let Some(val) = line.strip_prefix("author-tz ") {
+                    meta.author_tz = Some(val.trim().to_string());
+                } else if let Some(val) = line.strip_prefix("summary ") {
+                    meta.summary = val.to_string();
+                }
             }
         } else if !line.is_empty() {
             let mut parts = line.split_whitespace();
@@ -507,23 +598,21 @@ fn parse_blame_line_porcelain(raw: &[u8]) -> Vec<GitBlameLine> {
             let Ok(line_no) = final_line_str.parse::<usize>() else {
                 continue;
             };
-            let short_hash = hash[..7].to_string();
-            current = Some(PendingBlame {
-                line_no,
-                hash: hash.to_string(),
-                short_hash,
-                author: String::new(),
-                author_time: None,
-                author_tz: None,
-                summary: String::new(),
-            });
+            let hash_owned = hash.to_string();
+            commits
+                .entry(hash_owned.clone())
+                .or_insert_with(|| BlameCommitMeta {
+                    short_hash: hash[..7].to_string(),
+                    ..BlameCommitMeta::default()
+                });
+            current = Some((line_no, hash_owned));
         }
     }
 
     lines
 }
 
-/// Runs `git blame --line-porcelain` on a file at `git_ref` (`WORKING_TREE`, `INDEX`, or any
+/// Runs `git blame --porcelain` on a file at `git_ref` (`WORKING_TREE`, `INDEX`, or any
 /// branch/tag/commit ref). Returns an empty Vec cleanly if the file is untracked or absent in
 /// that revision.
 pub fn get_git_file_blame(
@@ -540,46 +629,57 @@ pub fn get_git_file_blame(
     }
 
     let output = if valid_ref == REF_WORKING_TREE {
-        let mut disk_path = root.clone();
-        for seg in norm_rel.split('/') {
-            disk_path.push(seg);
-        }
+        let disk_path = resolve_confined_worktree_path(&root, &norm_rel)?;
         if !disk_path.is_file() {
             return Ok(Vec::new());
         }
-        run_git_raw(
+        run_git_bounded(
             Some(&root),
-            &["blame", "--line-porcelain", "--", norm_rel.as_str()],
+            LITERAL_PATHSPECS,
+            &["blame", "--porcelain", "--", norm_rel.as_str()],
+            MAX_BLAME_OUTPUT_BYTES,
+            &norm_rel,
         )?
     } else if valid_ref == REF_INDEX {
         let index_spec = format!(":{norm_rel}");
-        let staged = run_git_raw(Some(&root), &["show", index_spec.as_str()])?;
+        check_git_blob_size_limit(&root, &index_spec, &norm_rel)?;
+        let staged = run_git_bounded(
+            Some(&root),
+            &[],
+            &["show", "--no-textconv", index_spec.as_str()],
+            MAX_TEXT_FILE_BYTES,
+            &norm_rel,
+        )?;
         if !staged.status.success() {
             return Ok(Vec::new());
         }
-        run_git_with_stdin(
+        run_git_with_stdin_owned(
             Some(&root),
+            LITERAL_PATHSPECS,
             &[
                 "blame",
-                "--line-porcelain",
+                "--porcelain",
                 "--contents",
                 "-",
                 "HEAD",
                 "--",
                 norm_rel.as_str(),
             ],
-            &staged.stdout,
+            staged.stdout,
         )?
     } else {
-        run_git_raw(
+        run_git_bounded(
             Some(&root),
+            LITERAL_PATHSPECS,
             &[
                 "blame",
-                "--line-porcelain",
+                "--porcelain",
                 valid_ref,
                 "--",
                 norm_rel.as_str(),
             ],
+            MAX_BLAME_OUTPUT_BYTES,
+            &norm_rel,
         )?
     };
 
@@ -587,7 +687,7 @@ pub fn get_git_file_blame(
         return Ok(Vec::new());
     }
 
-    Ok(parse_blame_line_porcelain(&output.stdout))
+    Ok(parse_blame_porcelain(&output.stdout))
 }
 
 fn check_git_blob_size_limit(root: &Path, spec: &str, label: &str) -> CoreResult<()> {
@@ -609,15 +709,17 @@ fn check_git_blob_size_limit(root: &Path, spec: &str, label: &str) -> CoreResult
 
 fn read_conflict_stage_content(root: &Path, stage: u8, norm_rel: &str) -> CoreResult<String> {
     let spec = format!(":{stage}:{norm_rel}");
-    check_git_blob_size_limit(root, &spec, &format!("{norm_rel} (stage {stage})"))?;
-    let output = run_git_raw(Some(root), &["show", spec.as_str()])?;
+    let label = format!("{norm_rel} (stage {stage})");
+    check_git_blob_size_limit(root, &spec, &label)?;
+    let output = run_git_bounded(
+        Some(root),
+        &[],
+        &["show", "--no-textconv", spec.as_str()],
+        MAX_TEXT_FILE_BYTES,
+        &label,
+    )?;
     if !output.status.success() {
         return Ok(String::new());
-    }
-    if output.stdout.len() as u64 > MAX_TEXT_FILE_BYTES {
-        return Err(CoreError::FileTooLarge(format!(
-            "{norm_rel} (stage {stage}) 超过文本对比上限 64MB / Exceeds 64MB text compare limit"
-        )));
     }
     let (content, _, _, _) = decode_bytes(&output.stdout, None);
     Ok(content)
@@ -632,23 +734,26 @@ pub fn read_git_conflict_stages(
 ) -> CoreResult<GitConflictStages> {
     let root = ensure_git_repo_root(repo_root)?;
     let norm_rel = validate_rel_path(rel_path)?;
-
-    let mut disk_path = root.clone();
-    for seg in norm_rel.split('/') {
-        disk_path.push(seg);
-    }
+    let disk_path = resolve_confined_worktree_path(&root, &norm_rel)?;
     let working_path = clean_display_path(&disk_path);
 
-    let base_content = read_conflict_stage_content(&root, 1, &norm_rel)?;
-    let ours_content = read_conflict_stage_content(&root, 2, &norm_rel)?;
-    let theirs_content = read_conflict_stage_content(&root, 3, &norm_rel)?;
+    let (base_res, ours_res, theirs_res) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| read_conflict_stage_content(&root, 1, &norm_rel));
+        let h2 = s.spawn(|| read_conflict_stage_content(&root, 2, &norm_rel));
+        let h3 = s.spawn(|| read_conflict_stage_content(&root, 3, &norm_rel));
+        (
+            h1.join().unwrap_or_else(|_| Err(CoreError::Internal("conflict stage thread panicked".into()))),
+            h2.join().unwrap_or_else(|_| Err(CoreError::Internal("conflict stage thread panicked".into()))),
+            h3.join().unwrap_or_else(|_| Err(CoreError::Internal("conflict stage thread panicked".into()))),
+        )
+    });
 
     Ok(GitConflictStages {
         rel_path: norm_rel,
         working_path,
-        base_content,
-        ours_content,
-        theirs_content,
+        base_content: base_res?,
+        ours_content: ours_res?,
+        theirs_content: theirs_res?,
     })
 }
 
@@ -715,18 +820,18 @@ pub fn read_git_file_content(
     let norm_rel = validate_rel_path(rel_path)?;
 
     if valid_ref == REF_WORKING_TREE {
-        let disk_path = root.join(&norm_rel);
+        let disk_path = resolve_confined_worktree_path(&root, &norm_rel)?;
         let display_path = clean_display_path(&disk_path);
         if !disk_path.is_file() {
             return Ok(empty_text_document(display_path, &norm_rel, false));
         }
-        let meta = std::fs::metadata(&disk_path)?;
+        let meta = std::fs::symlink_metadata(&disk_path)?;
         if meta.len() > MAX_TEXT_FILE_BYTES {
             return Err(CoreError::FileTooLarge(format!(
                 "{norm_rel} 超过文本对比上限 64MB / Exceeds 64MB text compare limit"
             )));
         }
-        let raw = std::fs::read(&disk_path)?;
+        let raw = read_file_bounded(&disk_path, MAX_TEXT_FILE_BYTES)?;
         let modified_ms = meta
             .modified()
             .ok()
@@ -753,7 +858,13 @@ pub fn read_git_file_content(
     };
 
     check_git_blob_size_limit(&root, &spec, &norm_rel)?;
-    let output = run_git_raw(Some(&root), &["show", spec.as_str()])?;
+    let output = run_git_bounded(
+        Some(&root),
+        &[],
+        &["show", "--no-textconv", spec.as_str()],
+        MAX_TEXT_FILE_BYTES,
+        &norm_rel,
+    )?;
     if !output.status.success() {
         // Distinguish between a missing file in a valid ref (return empty doc gracefully)
         // and a genuinely non-existent ref name.
@@ -776,7 +887,7 @@ pub fn read_git_file_content(
 }
 
 /// Restores a single file in the working tree from `source_ref` (`INDEX` or commit/branch/tag).
-/// Rejects `WORKING_TREE` as source and rejects path traversal.
+/// Rejects `WORKING_TREE` as source and rejects path traversal or pathspec magic/wildcards.
 pub fn checkout_git_file(repo_root: &Path, source_ref: &str, rel_path: &str) -> CoreResult<()> {
     let root = ensure_git_repo_root(repo_root)?;
     let valid_ref = validate_git_ref(source_ref)?;
@@ -786,11 +897,21 @@ pub fn checkout_git_file(repo_root: &Path, source_ref: &str, rel_path: &str) -> 
         ));
     }
     let norm_rel = validate_rel_path(rel_path)?;
+    // Verify ancestors do not escape repo root via symlink before overwriting in working tree.
+    let _ = resolve_confined_worktree_path(&root, &norm_rel)?;
 
     let output = if valid_ref == REF_INDEX {
-        run_git_raw(Some(&root), &["checkout", "--", norm_rel.as_str()])?
+        run_git_env(
+            Some(&root),
+            LITERAL_PATHSPECS,
+            &["checkout", "--", norm_rel.as_str()],
+        )?
     } else {
-        run_git_raw(Some(&root), &["checkout", valid_ref, "--", norm_rel.as_str()])?
+        run_git_env(
+            Some(&root),
+            LITERAL_PATHSPECS,
+            &["checkout", valid_ref, "--", norm_rel.as_str()],
+        )?
     };
 
     if !output.status.success() {
@@ -800,6 +921,42 @@ pub fn checkout_git_file(repo_root: &Path, source_ref: &str, rel_path: &str) -> 
         )));
     }
     Ok(())
+}
+
+fn format_untracked_patch_section(rel: &str, text: &str, added_on_right: bool) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let has_trailing_nl = text.ends_with('\n');
+    let count = if has_trailing_nl {
+        lines.len().saturating_sub(1)
+    } else {
+        lines.len()
+    };
+    if count == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len() + count + 128);
+    if added_on_right {
+        let _ = writeln!(out, "--- /dev/null");
+        let _ = writeln!(out, "+++ b/{rel}");
+        let _ = writeln!(out, "@@ -0,0 +1,{count} @@");
+    } else {
+        let _ = writeln!(out, "--- a/{rel}");
+        let _ = writeln!(out, "+++ /dev/null");
+        let _ = writeln!(out, "@@ -1,{count} +0,0 @@");
+    }
+    let prefix = if added_on_right { '+' } else { '-' };
+    for line in &lines[..count] {
+        out.push(prefix);
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !has_trailing_nl {
+        out.push_str("\\ No newline at end of file\n");
+    }
+    out
 }
 
 /// Exports the full unified `.patch` diff between `left_ref` and `right_ref`
@@ -818,37 +975,46 @@ pub fn export_git_diff_patch(
     };
 
     let raw_patch = run_git_diff_command(&root, &[], &tail_args)?;
-    let mut patch = String::from_utf8_lossy(&raw_patch).into_owned();
+    let mut patch = match String::from_utf8(raw_patch) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
 
     let left_is_wt = left == REF_WORKING_TREE;
     let right_is_wt = right == REF_WORKING_TREE;
     if left_is_wt != right_is_wt {
         for rel in list_untracked_files(&root) {
-            let full = root.join(&rel);
-            let Ok(meta) = std::fs::metadata(&full) else {
+            let Ok(norm_rel) = validate_rel_path(&rel) else {
+                continue;
+            };
+            let Ok(full) = resolve_confined_worktree_path(&root, &norm_rel) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
                 continue;
             };
             if !meta.is_file() || meta.len() > MAX_TEXT_FILE_BYTES {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&full) else {
+            let Ok(bytes) = read_file_bounded(&full, MAX_TEXT_FILE_BYTES) else {
                 continue;
             };
             if is_probably_binary(&bytes) {
                 continue;
             }
             let (text, _, _, _) = decode_bytes(&bytes, None);
-            let section = if right_is_wt {
-                export_unified_patch("/dev/null", &format!("b/{rel}"), "", &text, 3)
-            } else {
-                export_unified_patch(&format!("a/{rel}"), "/dev/null", &text, "", 3)
-            };
+            let section = format_untracked_patch_section(&norm_rel, &text, right_is_wt);
             if !section.is_empty() {
                 if !patch.is_empty() && !patch.ends_with('\n') {
                     patch.push('\n');
                 }
-                let _ = writeln!(patch, "diff --git a/{rel} b/{rel}");
+                let _ = writeln!(patch, "diff --git a/{norm_rel} b/{norm_rel}");
                 patch.push_str(&section);
+                if patch.len() as u64 > MAX_PATCH_OUTPUT_BYTES {
+                    return Err(CoreError::FileTooLarge(
+                        "导出补丁超过 128MB 上限 / Exported patch exceeds 128MB limit".to_string(),
+                    ));
+                }
             }
         }
     }
@@ -886,10 +1052,10 @@ pub fn export_git_diff_html(repo_root: &Path, result: &GitCompareResult) -> Stri
     };
     let merge_base_meta = match &result.merge_base {
         Some(mb) => {
-            let short = if mb.len() > 8 { &mb[..8] } else { mb.as_str() };
+            let short: String = mb.chars().take(8).collect();
             format!(
                 "\n    <span>Merge-Base: <strong class=\"mono\">{}</strong></span>",
-                html_esc(short)
+                html_esc(&short)
             )
         }
         None => String::new(),

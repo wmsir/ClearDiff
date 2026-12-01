@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use similar::TextDiff;
 
 use crate::text::{DiffRowKind, InlineSpan, TextDiffResult};
@@ -9,7 +11,9 @@ pub fn export_unified_patch(
     right: &str,
     context_radius: usize,
 ) -> String {
-    let diff = TextDiff::from_lines(left, right);
+    let diff = TextDiff::configure()
+        .timeout(Duration::from_secs(5))
+        .diff_lines(left, right);
     diff.unified_diff()
         .context_radius(context_radius)
         .header(left_label, right_label)

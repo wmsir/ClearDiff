@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
@@ -158,9 +158,9 @@ const maskInput = ref(typeof props.defaultOptions?.[OPT_MASKS] === 'string' ? (p
 const searchQuery = ref('');
 const loading = ref(false);
 const executing = ref(false);
-const plan = ref<FolderMergePlan | null>(null);
-const defaultActions = ref<Map<string, FolderMergeAction>>(new Map());
-const report = ref<FolderMergeReport | null>(null);
+const plan = shallowRef<FolderMergePlan | null>(null);
+const defaultActions = shallowRef<Map<string, FolderMergeAction>>(new Map());
+const report = shallowRef<FolderMergeReport | null>(null);
 const confirmOpen = ref(false);
 const collapsedDirs = ref<Set<string>>(new Set());
 const selectedRels = ref<Set<string>>(new Set());
@@ -579,7 +579,7 @@ function descendantsOf(dir: FolderMergeEntry): FolderMergeEntry[] {
 }
 
 /** Sets an action on an entry; directories cascade to every descendant where the action is valid. */
-function applyAction(entry: FolderMergeEntry, action: FolderMergeAction): number {
+function applyAction(entry: FolderMergeEntry, action: FolderMergeAction, notifyPlan = true): number {
   let changed = 0;
   const targets = entry.isDir ? [entry, ...descendantsOf(entry)] : [entry];
   for (const e of targets) {
@@ -589,6 +589,7 @@ function applyAction(entry: FolderMergeEntry, action: FolderMergeAction): number
       changed++;
     }
   }
+  if (changed > 0 && notifyPlan) triggerRef(plan);
   return changed;
 }
 
@@ -596,7 +597,8 @@ function applyToSelection(action: FolderMergeAction) {
   if (!plan.value) return;
   const targets = plan.value.entries.filter((e) => selectedRels.value.has(e.relPath));
   let changed = 0;
-  for (const e of targets) changed += applyAction(e, action);
+  for (const e of targets) changed += applyAction(e, action, false);
+  if (changed > 0) triggerRef(plan);
   emit(
     'status',
     tr(`已将 ${changed} 项设为「${actionLabel(action)}」`, `Set ${changed} item(s) to "${actionLabel(action)}"`),
@@ -611,12 +613,27 @@ function onRowActionChange(entry: FolderMergeEntry, ev: Event) {
 function resetSelectionToDefault() {
   if (!plan.value) return;
   const sel = selectedRels.value;
+  let changed = false;
   for (const e of plan.value.entries) {
-    const inSel = sel.has(e.relPath) || [...sel].some((r) => e.relPath.startsWith(`${r}/`));
+    let inSel = sel.has(e.relPath);
+    if (!inSel) {
+      let p = e.parentRel;
+      while (p) {
+        if (sel.has(p)) {
+          inSel = true;
+          break;
+        }
+        p = parentOf(p);
+      }
+    }
     if (!inSel) continue;
     const d = defaultActions.value.get(e.relPath);
-    if (d) e.action = d;
+    if (d && e.action !== d) {
+      e.action = d;
+      changed = true;
+    }
   }
+  if (changed) triggerRef(plan);
 }
 
 function autoMerge() {
@@ -629,6 +646,7 @@ function autoMerge() {
       restored++;
     }
   }
+  if (restored > 0) triggerRef(plan);
   emit(
     'notify',
     tr(
@@ -710,7 +728,7 @@ async function executeMerge() {
     return;
   }
   const inPlace = Boolean(outputCollision.value);
-  const plainPlan: FolderMergePlan = JSON.parse(JSON.stringify(plan.value));
+  const plainPlan: FolderMergePlan = plan.value;
   emitPaths();
   executing.value = true;
   emit('status', tr('正在执行三方文件夹合并...', 'Executing folder merge...'));

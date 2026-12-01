@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
@@ -72,8 +72,8 @@ const maskInput = ref(
 );
 const loading = ref(false);
 const executing = ref(false);
-const plan = ref<SyncPlan | null>(null);
-const lastReport = ref<SyncExecutionReport | null>(null);
+const plan = shallowRef<SyncPlan | null>(null);
+const lastReport = shallowRef<SyncExecutionReport | null>(null);
 
 // Store-backed preferences fallback when parent doesn't pass explicit props
 const storePermanentDelete = ref(false);
@@ -334,14 +334,27 @@ async function browseSide(side: 'left' | 'right') {
 
 function toggleAll(val: boolean) {
   if (!plan.value) return;
+  let changed = false;
   for (const item of plan.value.items) {
-    if (item.action !== 'conflict') item.enabled = val;
+    if (item.action !== 'conflict' && item.enabled !== val) {
+      item.enabled = val;
+      changed = true;
+    }
   }
+  if (changed) triggerRef(plan);
 }
 
 function toggleItemRow(item: SyncActionItem) {
   if (item.action !== 'conflict') {
     item.enabled = !item.enabled;
+    triggerRef(plan);
+  }
+}
+
+function setItemEnabled(item: SyncActionItem, enabled: boolean) {
+  if (item.action !== 'conflict' && item.enabled !== enabled) {
+    item.enabled = enabled;
+    triggerRef(plan);
   }
 }
 
@@ -367,12 +380,25 @@ const bottomSpacerHeight = computed(() =>
   useVirtual.value ? (planItems.value.length - virtualEnd.value) * ROW_HEIGHT : 0,
 );
 
+let syncScrollRafId: number | null = null;
+
 function onTableScroll() {
-  if (tableWrapRef.value) {
-    scrollTop.value = tableWrapRef.value.scrollTop;
-    viewportHeight.value = tableWrapRef.value.clientHeight || 640;
-  }
+  if (syncScrollRafId !== null) return;
+  syncScrollRafId = window.requestAnimationFrame(() => {
+    syncScrollRafId = null;
+    if (tableWrapRef.value) {
+      scrollTop.value = tableWrapRef.value.scrollTop;
+      viewportHeight.value = tableWrapRef.value.clientHeight || 640;
+    }
+  });
 }
+
+onBeforeUnmount(() => {
+  if (syncScrollRafId !== null) {
+    window.cancelAnimationFrame(syncScrollRafId);
+    syncScrollRafId = null;
+  }
+});
 
 function actionLabel(a: SyncActionItem['action']): string {
   switch (a) {
@@ -545,9 +571,10 @@ onMounted(() => {
           >
             <td style="text-align: center">
               <input
-                v-model="item.enabled"
+                :checked="item.enabled"
                 type="checkbox"
                 :disabled="item.action === 'conflict'"
+                @change="setItemEnabled(item, ($event.target as HTMLInputElement).checked)"
               />
             </td>
             <td class="mono">{{ item.relPath }}</td>

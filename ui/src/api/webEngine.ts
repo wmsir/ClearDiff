@@ -57,6 +57,8 @@ export interface HarmonyBridgeApi {
   pickFolder(title: string): Promise<string>;
   saveFile(filename: string, contentBase64: string, mimeType: string): Promise<string>;
   readFileBase64(uriOrPath: string): Promise<string>;
+  statFileJson?(uriOrPath: string): Promise<string>;
+  readFileSliceBase64?(uriOrPath: string, offset: number, length: number): Promise<string>;
   writeFileBase64(uriOrPath: string, contentBase64: string): Promise<boolean>;
   listDirectoryJson(dirPath: string): Promise<string>;
   copyFile(srcPath: string, dstPath: string): Promise<boolean>;
@@ -366,7 +368,7 @@ export async function readRawBytesWeb(path: string): Promise<Uint8Array> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     const b64 = await harmony.readFileBase64(path);
-    if (b64) return base64ToBytes(b64);
+    if (typeof b64 === 'string') return b64 ? base64ToBytes(b64) : new Uint8Array();
   }
   throw new Error(`无法读取文件: ${path}`);
 }
@@ -1096,16 +1098,30 @@ function globToRegex(mask: string): RegExp {
   return new RegExp(`^${escaped}$`, 'i');
 }
 
-function matchesMaskList(relPath: string, name: string, masks: string[]): boolean {
-  const segs = relPath.split('/');
+interface CompiledMask {
+  hasSlash: boolean;
+  re: RegExp;
+}
+
+function compileMaskList(masks: string[]): CompiledMask[] {
+  const out: CompiledMask[] = [];
   for (const raw of masks) {
     const m = raw.trim();
     if (!m) continue;
-    const re = globToRegex(m);
-    if (m.includes('/')) {
-      if (re.test(relPath)) return true;
-    } else if (re.test(name) || segs.some((s) => re.test(s))) {
-      return true;
+    out.push({ hasSlash: m.includes('/'), re: globToRegex(m) });
+  }
+  return out;
+}
+
+function matchesCompiledMasks(relPath: string, name: string, masks: CompiledMask[]): boolean {
+  let segs: string[] | null = null;
+  for (const cm of masks) {
+    if (cm.hasSlash) {
+      if (cm.re.test(relPath)) return true;
+    } else {
+      if (cm.re.test(name)) return true;
+      if (!segs) segs = relPath.split('/');
+      if (segs.some((s) => cm.re.test(s))) return true;
     }
   }
   return false;
@@ -1120,8 +1136,8 @@ export async function compareFoldersWeb(
   const [lm, rm] = await Promise.all([scanFolderWeb(leftRoot), scanFolderWeb(rightRoot)]);
   const keys = Array.from(new Set([...lm.keys(), ...rm.keys()])).sort();
   const tolMs = (opts.timestampToleranceSecs ?? 2) * 1000;
-  const includeMasks = (opts.includeMasks ?? []).filter((m) => m.trim().length > 0);
-  const excludeMasks = (opts.excludeMasks ?? []).filter((m) => m.trim().length > 0);
+  const includeMasks = compileMaskList(opts.includeMasks ?? []);
+  const excludeMasks = compileMaskList(opts.excludeMasks ?? []);
 
   let entries: FolderEntryNode[] = [];
   for (const rel of keys) {
@@ -1132,8 +1148,8 @@ export async function compareFoldersWeb(
     const depth = parts.length - 1;
     if (opts.maxDepth != null && depth >= opts.maxDepth) continue;
     const name = parts[parts.length - 1];
-    if (excludeMasks.length > 0 && matchesMaskList(rel, name, excludeMasks)) continue;
-    if (!isDir && includeMasks.length > 0 && !matchesMaskList(rel, name, includeMasks)) continue;
+    if (excludeMasks.length > 0 && matchesCompiledMasks(rel, name, excludeMasks)) continue;
+    if (!isDir && includeMasks.length > 0 && !matchesCompiledMasks(rel, name, includeMasks)) continue;
     const parentRel = parts.slice(0, -1).join('/');
 
     let status: FolderDiffStatus = 'same';
@@ -1335,8 +1351,19 @@ export async function executeFolderSyncWeb(
       report.skippedItems++;
       continue;
     }
-    const lp = `${leftRoot}${sepL}${item.relPath}`;
-    const rp = `${rightRoot}${sepR}${item.relPath}`;
+    const rel = String(item.relPath ?? '');
+    if (
+      !rel ||
+      rel.includes('\0') ||
+      rel.includes('\\') ||
+      rel.startsWith('/') ||
+      rel.split('/').some((seg) => seg === '..' || seg === '.')
+    ) {
+      report.errors.push(`非法相对路径 / Unsafe relative path: ${rel}`);
+      continue;
+    }
+    const lp = `${leftRoot}${sepL}${rel}`;
+    const rp = `${rightRoot}${sepR}${rel}`;
     try {
       if (item.action === 'copyLeftToRight') {
         if (harmony && !lp.startsWith('demo://')) {
@@ -1682,6 +1709,41 @@ export async function readHexPageWeb(
   offset: number,
   pageSize: number,
 ): Promise<HexPageResult> {
+  const harmony = getHarmonyBridge();
+  if (
+    harmony &&
+    typeof harmony.statFileJson === 'function' &&
+    typeof harmony.readFileSliceBase64 === 'function'
+  ) {
+    const readSide = async (p: string): Promise<{ size: number; bytes: Uint8Array }> => {
+      if (!p || p.startsWith('demo://')) {
+        const full = await readRawBytesWeb(p).catch(() => new Uint8Array());
+        return { size: full.length, bytes: full.subarray(offset, offset + pageSize) };
+      }
+      try {
+        const [statJson, sliceB64] = await Promise.all([
+          harmony.statFileJson!(p),
+          harmony.readFileSliceBase64!(p, offset, pageSize),
+        ]);
+        const stat = JSON.parse(statJson) as { size?: number };
+        return {
+          size: Number(stat.size) || 0,
+          bytes: sliceB64 ? base64ToBytes(sliceB64) : new Uint8Array(),
+        };
+      } catch {
+        return { size: 0, bytes: new Uint8Array() };
+      }
+    };
+    const [l, r] = await Promise.all([readSide(leftPath), readSide(rightPath)]);
+    return {
+      offset,
+      pageSize,
+      leftSize: l.size,
+      rightSize: r.size,
+      leftBytes: Array.from(l.bytes),
+      rightBytes: Array.from(r.bytes),
+    };
+  }
   const [lb, rb] = await Promise.all([
     readRawBytesWeb(leftPath).catch(() => new Uint8Array()),
     readRawBytesWeb(rightPath).catch(() => new Uint8Array()),
@@ -2046,7 +2108,13 @@ export function exportTextHtmlWeb(
   rightLabel: string,
   diff: TextDiffResult,
 ): string {
-  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const esc = (s: string) =>
+    s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   const rowsHtml = diff.rows
     .map((r) => {
       const lc = r.kind === 'changed' || r.kind === 'leftOnly' ? 'del' : r.kind === 'rightOnly' ? 'empty' : '';
@@ -2078,18 +2146,26 @@ export async function downloadOrSaveReportWeb(filename: string, content: string,
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
   return filename;
 }
 
 // ---------- Structured Text Transform & Folder CSV / Duplicate Finder (Web / HarmonyOS) ----------
 
-function sortJsonKeysDeep(val: unknown): unknown {
-  if (Array.isArray(val)) return val.map(sortJsonKeysDeep);
+function sortJsonKeysDeep(val: unknown, depth = 0): unknown {
+  if (depth > 128) {
+    throw new Error('JSON 嵌套层级超过安全上限 (128)');
+  }
+  if (Array.isArray(val)) return val.map((item) => sortJsonKeysDeep(item, depth + 1));
   if (val && typeof val === 'object') {
     const out: Record<string, unknown> = {};
     for (const k of Object.keys(val as Record<string, unknown>).sort()) {
-      out[k] = sortJsonKeysDeep((val as Record<string, unknown>)[k]);
+      Object.defineProperty(out, k, {
+        value: sortJsonKeysDeep((val as Record<string, unknown>)[k], depth + 1),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -2144,7 +2220,11 @@ export function formatStructuredTextWeb(text: string, kind: string, sortKeys = f
 }
 
 export function exportFolderDiffCsvWeb(result: FolderCompareResult): string {
-  const esc = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  const esc = (raw: string) => {
+    const trimmed = raw.trimStart();
+    const v = /^[=+\-@\t\r\n]/.test(trimmed) || /^[\t\r\n]/.test(raw) ? `'${raw}` : raw;
+    return /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  };
   const lines: string[] = [
     'Relative Path,Type,Status,Left Size,Left Modified,Right Size,Right Modified,Detail',
   ];
@@ -2597,7 +2677,13 @@ export function exportGitDiffPatchWeb(
 }
 
 export function exportGitDiffHtmlWeb(repoRoot: string, result: GitCompareResult): string {
-  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const esc = (s: string) =>
+    s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   const rows = result.files
     .map(
       (f) =>

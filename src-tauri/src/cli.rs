@@ -144,11 +144,18 @@ const HEADLESS_FLAGS: &[&str] = &[
 ];
 
 /// Returns true when the raw process arguments request headless mode.
+/// Stops scanning flags after `--` so filenames starting with `--` never trigger headless mode.
 pub fn wants_headless(args: &[String]) -> bool {
-    args.iter().any(|a| {
+    for a in args {
+        if a == "--" {
+            break;
+        }
         let key = a.split_once('=').map(|(k, _)| k).unwrap_or(a.as_str());
-        HEADLESS_FLAGS.contains(&key)
-    })
+        if HEADLESS_FLAGS.contains(&key) {
+            return true;
+        }
+    }
+    false
 }
 
 fn split_list(raw: &str) -> Vec<String> {
@@ -161,9 +168,20 @@ fn split_list(raw: &str) -> Vec<String> {
 /// Parses headless arguments (excluding argv[0]).
 pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
+    let mut after_double_dash = false;
     let mut i = 0;
     while i < args.len() {
         let raw = &args[i];
+        if after_double_dash {
+            opts.positional.push(raw.clone());
+            i += 1;
+            continue;
+        }
+        if raw == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
         let (key, inline_val) = match raw.split_once('=') {
             Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
             _ => (raw.clone(), None),
@@ -291,10 +309,20 @@ fn esc(s: &str) -> String {
 }
 
 fn csv_cell(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    let trimmed = s.trim_start_matches(' ');
+    let needs_formula_guard = trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n'));
+    let guarded: std::borrow::Cow<'_, str> = if needs_formula_guard {
+        std::borrow::Cow::Owned(format!("'{s}"))
     } else {
-        s.to_string()
+        std::borrow::Cow::Borrowed(s)
+    };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded.into_owned()
     }
 }
 
@@ -1003,5 +1031,18 @@ mod tests {
         };
         assert!(run_compare(&eq).unwrap().identical);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn double_dash_stops_flag_parsing_and_csv_neutralizes_formulas() {
+        assert!(!wants_headless(&s(&["--", "--report=evil.html", "a.txt"])));
+        let parsed = parse_args(&s(&["--", "--report=literal.txt", "-q"])).unwrap();
+        assert_eq!(parsed.report, None);
+        assert!(!parsed.quiet);
+        assert_eq!(parsed.positional, vec!["--report=literal.txt", "-q"]);
+
+        assert_eq!(csv_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_cell("+1+1"), "'+1+1");
+        assert_eq!(csv_cell("-42.5"), "-42.5");
     }
 }

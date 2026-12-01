@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::io::Read;
 use std::path::Path;
 
 use chardetng::EncodingDetector;
@@ -188,17 +190,27 @@ pub fn decode_bytes_raw(
 /// Decodes raw bytes into normalized LF text along with detected encoding & BOM metadata.
 pub fn decode_bytes(raw: &[u8], encoding_override: Option<&str>) -> (String, String, bool, LineEnding) {
     let (decoded, label, has_bom, line_ending) = decode_bytes_raw(raw, encoding_override);
-    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    // Avoid 2x full-file String clones when the file is already pure LF (most source files).
+    let normalized = match line_ending {
+        LineEnding::Lf => decoded,
+        LineEnding::CrLf => decoded.replace("\r\n", "\n"),
+        LineEnding::Cr => decoded.replace('\r', "\n"),
+        LineEnding::Mixed => decoded.replace("\r\n", "\n").replace('\r', "\n"),
+    };
     (normalized, label, has_bom, line_ending)
 }
 
 /// Encodes text back to raw bytes with specified encoding, BOM, and line endings.
 pub fn encode_text(text: &str, encoding: &str, line_ending: &str, with_bom: bool) -> Vec<u8> {
     let eol = LineEnding::from_label(line_ending);
-    let canonical_lf = text.replace("\r\n", "\n").replace('\r', "\n");
-    let formatted = match eol {
-        LineEnding::CrLf => canonical_lf.replace('\n', "\r\n"),
-        LineEnding::Cr => canonical_lf.replace('\n', "\r"),
+    let canonical_lf: Cow<'_, str> = if !text.contains('\r') {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    };
+    let formatted: Cow<'_, str> = match eol {
+        LineEnding::CrLf => Cow::Owned(canonical_lf.replace('\n', "\r\n")),
+        LineEnding::Cr => Cow::Owned(canonical_lf.replace('\n', "\r")),
         LineEnding::Lf | LineEnding::Mixed => canonical_lf,
     };
 
@@ -231,6 +243,33 @@ pub fn encode_text(text: &str, encoding: &str, line_ending: &str, with_bom: bool
     out
 }
 
+fn count_text_lines_fast(content: &str) -> usize {
+    if content.is_empty() {
+        return 0;
+    }
+    let bytes = content.as_bytes();
+    let mut breaks = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                breaks += 1;
+                i += 1;
+            }
+            b'\r' => {
+                breaks += 1;
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    breaks + 1
+}
+
 pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResult<TextFileDocument> {
     validate_path(path)?;
     if !path.is_file() {
@@ -243,13 +282,23 @@ pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResul
             path.display()
         )));
     }
-    let raw = std::fs::read(path)?;
+    // Bounded read avoids TOCTOU growth or special-file OOM even if file grows after stat().
+    let file = std::fs::File::open(path)?;
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+    file.take(MAX_TEXT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_TEXT_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过文本对比上限 64MB，请改用十六进制比较",
+            path.display()
+        )));
+    }
     let is_binary = is_probably_binary(&raw);
     let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, encoding_override);
     let line_count = if content.is_empty() {
         0
     } else {
-        content.split('\n').count()
+        content.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1
     };
     let display = clean_display_path(path);
     let file_name = path
@@ -271,7 +320,7 @@ pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResul
         encoding,
         has_bom,
         line_ending: line_ending.as_str().to_string(),
-        byte_size: meta.len(),
+        byte_size: raw.len() as u64,
         line_count,
         is_binary,
         read_only: meta.permissions().readonly(),
@@ -295,11 +344,7 @@ pub fn write_text_file(
     let (_, resolved_label, _) = resolve_encoding(encoding);
     let bytes = encode_text(content, encoding, line_ending, with_bom);
     std::fs::write(path, &bytes)?;
-    let line_count = if content.is_empty() {
-        0
-    } else {
-        content.replace("\r\n", "\n").split('\n').count()
-    };
+    let line_count = count_text_lines_fast(content);
     Ok(TextFileStats {
         path: clean_display_path(path),
         byte_size: bytes.len() as u64,

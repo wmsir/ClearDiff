@@ -1,9 +1,14 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use similar::{Algorithm, ChangeTag, TextDiff};
+
+const MAX_USER_REGEXES: usize = 32;
+const MAX_USER_REGEX_LEN: usize = 1_024;
+const USER_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
 /// Wall-clock deadline for line-level diffing so pathological inputs never hang the UI.
 const LINE_DIFF_TIMEOUT: Duration = Duration::from_secs(3);
@@ -228,6 +233,8 @@ fn strip_simple_comments_stateful(line: &str, in_block_comment: &mut bool) -> St
     let mut chunk_start = i;
     let mut quote: Option<u8> = None;
     let mut stripped_any = i > 0;
+    let mut no_more_dquote = false;
+    let mut no_more_squote = false;
 
     while i < len {
         let b = bytes[i];
@@ -245,15 +252,23 @@ fn strip_simple_comments_stateful(line: &str, in_block_comment: &mut bool) -> St
 
         match b {
             b'"' => {
-                if has_closing_quote(bytes, i + 1, b'"') {
-                    quote = Some(b'"');
+                if !no_more_dquote {
+                    if has_closing_quote(bytes, i + 1, b'"') {
+                        quote = Some(b'"');
+                    } else {
+                        no_more_dquote = true;
+                    }
                 }
                 i += 1;
             }
             b'\'' => {
                 // Only enter single-quoted literal if closed on the same line (avoids Rust lifetimes like `'a`).
-                if has_closing_quote(bytes, i + 1, b'\'') {
-                    quote = Some(b'\'');
+                if !no_more_squote {
+                    if has_closing_quote(bytes, i + 1, b'\'') {
+                        quote = Some(b'\'');
+                    } else {
+                        no_more_squote = true;
+                    }
                 }
                 i += 1;
             }
@@ -324,17 +339,30 @@ fn normalize_numbers(line: &str) -> String {
     out
 }
 
-fn normalize_line_for_compare(
-    line: &str,
+fn normalize_line_for_compare<'a>(
+    line: &'a str,
     opts: &TextDiffOptions,
     regexes: &[Regex],
     in_block_comment: &mut bool,
-) -> String {
-    let mut s = if opts.ignore_line_endings {
-        line.trim_end_matches('\r').to_string()
+) -> Cow<'a, str> {
+    let base: &'a str = if opts.ignore_line_endings {
+        line.trim_end_matches('\r')
     } else {
-        line.to_string()
+        line
     };
+
+    // Zero-allocation fast path when no text normalization rules are active (the default).
+    if !opts.ignore_comments
+        && !opts.ignore_numbers
+        && regexes.is_empty()
+        && !opts.ignore_blank_lines
+        && opts.whitespace == WhitespaceRule::Exact
+        && !opts.ignore_case
+    {
+        return Cow::Borrowed(base);
+    }
+
+    let mut s = base.to_string();
 
     if opts.ignore_comments {
         s = strip_simple_comments_stateful(&s, in_block_comment);
@@ -349,7 +377,7 @@ fn normalize_line_for_compare(
     }
 
     if opts.ignore_blank_lines && s.trim().is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
 
     s = match opts.whitespace {
@@ -379,7 +407,7 @@ fn normalize_line_for_compare(
         s = s.to_lowercase();
     }
 
-    s
+    Cow::Owned(s)
 }
 
 /// Computes intra-line character-level highlight spans for a modified pair of lines.
@@ -464,17 +492,23 @@ struct CandidateLine<'a> {
     row_index: usize,
     line_no: usize,
     key: &'a str,
+    line_hash: u64,
+}
+
+fn hash_line_fnv(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 fn hash_window(seg: &[CandidateLine<'_>], start: usize, len: usize) -> u64 {
-    // FNV-1a 64-bit over the normalized lines of the window
+    // Combine pre-computed per-line hashes (avoids re-scanning line bytes min_len times)
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for item in &seg[start..start + len] {
-        for b in item.key.as_bytes() {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h ^= 0xff;
+        h ^= item.line_hash;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
@@ -482,7 +516,7 @@ fn hash_window(seg: &[CandidateLine<'_>], start: usize, len: usize) -> u64 {
 
 fn collect_side_segments<'a>(
     rows: &[AlignedDiffRow],
-    keys: &'a [String],
+    keys: &'a [&'a str],
     is_left: bool,
 ) -> Vec<Vec<CandidateLine<'a>>> {
     let mut segments: Vec<Vec<CandidateLine<'a>>> = Vec::new();
@@ -500,11 +534,12 @@ fn collect_side_segments<'a>(
         };
         if eligible {
             if let Some(line_no) = line_no_opt {
-                if let Some(key) = keys.get(line_no.saturating_sub(1)) {
+                if let Some(&key) = keys.get(line_no.saturating_sub(1)) {
                     current.push(CandidateLine {
                         row_index: row.row_index,
                         line_no,
-                        key: key.as_str(),
+                        key,
+                        line_hash: hash_line_fnv(key),
                     });
                     continue;
                 }
@@ -533,8 +568,8 @@ struct RawMovedMatch {
 fn detect_moved_blocks(
     rows: &mut [AlignedDiffRow],
     hunks: &mut [DiffHunkSummary],
-    left_keys: &[String],
-    right_keys: &[String],
+    left_keys: &[&str],
+    right_keys: &[&str],
     min_lines: usize,
 ) -> Vec<MovedBlock> {
     let min_len = min_lines.max(1);
@@ -576,6 +611,9 @@ fn detect_moved_blocks(
             break;
         }
         for lo in 0..=lseg.len() - min_len {
+            if (lo & 1023) == 0 && Instant::now() > deadline {
+                break;
+            }
             let h = hash_window(lseg, lo, min_len);
             let Some(Some(bucket)) = right_index.get(&h) else {
                 continue;
@@ -753,23 +791,31 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
     let compiled_regexes: Vec<Regex> = options
         .unimportant_regexes
         .iter()
-        .filter(|pat| !pat.trim().is_empty())
-        .filter_map(|pat| Regex::new(pat).ok())
+        .filter(|pat| !pat.trim().is_empty() && pat.len() <= MAX_USER_REGEX_LEN)
+        .take(MAX_USER_REGEXES)
+        .filter_map(|pat| {
+            RegexBuilder::new(pat)
+                .size_limit(USER_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(USER_REGEX_SIZE_LIMIT)
+                .nest_limit(64)
+                .build()
+                .ok()
+        })
         .collect();
 
     let mut left_in_block_comment = false;
-    let left_keys: Vec<String> = left_raw
+    let left_keys: Vec<Cow<'_, str>> = left_raw
         .iter()
         .map(|l| normalize_line_for_compare(l, options, &compiled_regexes, &mut left_in_block_comment))
         .collect();
     let mut right_in_block_comment = false;
-    let right_keys: Vec<String> = right_raw
+    let right_keys: Vec<Cow<'_, str>> = right_raw
         .iter()
         .map(|r| normalize_line_for_compare(r, options, &compiled_regexes, &mut right_in_block_comment))
         .collect();
 
-    let left_key_refs: Vec<&str> = left_keys.iter().map(String::as_str).collect();
-    let right_key_refs: Vec<&str> = right_keys.iter().map(String::as_str).collect();
+    let left_key_refs: Vec<&str> = left_keys.iter().map(Cow::as_ref).collect();
+    let right_key_refs: Vec<&str> = right_keys.iter().map(Cow::as_ref).collect();
 
     let algo = match options.algorithm {
         DiffAlgorithmKind::Myers => Algorithm::Myers,
@@ -1026,7 +1072,10 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                                 let ri = r_start + offset;
                                 let l_txt = clean_cr(left_raw[li]);
                                 let r_txt = clean_cr(right_raw[ri]);
-                                let (ls, rs) = if allow_inline_for_hunk {
+                                let (ls, rs) = if allow_inline_for_hunk
+                                    && l_txt.len() <= 4096
+                                    && r_txt.len() <= 4096
+                                {
                                     let pair_bytes = l_txt.len() + r_txt.len();
                                     if inline_lines_used < MAX_INLINE_DIFF_LINES
                                         && inline_bytes_used + pair_bytes <= MAX_INLINE_TOTAL_BYTES
@@ -1154,8 +1203,8 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
         detect_moved_blocks(
             &mut rows,
             &mut hunks,
-            &left_keys,
-            &right_keys,
+            &left_key_refs,
+            &right_key_refs,
             options.moved_min_lines,
         )
     } else {

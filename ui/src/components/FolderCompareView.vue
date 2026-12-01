@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
@@ -167,10 +167,11 @@ function readCriteriaOpt(): CompareCriteria {
   return CRITERIA_VALUES.includes(v as CompareCriteria) ? (v as CompareCriteria) : 'binary';
 }
 
+const rootRef = ref<HTMLElement | null>(null);
 const leftInput = ref(props.leftPath);
 const rightInput = ref(props.rightPath);
 const loading = ref(false);
-const result = ref<ExtFolderCompareResult | null>(null);
+const result = shallowRef<ExtFolderCompareResult | null>(null);
 const filterMode = ref<FilterMode>('all');
 const criteria = ref<CompareCriteria>(readCriteriaOpt());
 const maskInput = ref('');
@@ -179,6 +180,23 @@ const useDefaultExcludes = ref(readBoolOpt('folderCompare.useDefaultExcludes', t
 const detectRenames = ref(readBoolOpt('folderCompare.detectRenames', false));
 const flattenView = ref(readBoolOpt('folderCompare.flattenView', false));
 const searchQuery = ref('');
+const debouncedSearchQuery = ref('');
+let searchDebounceTimer: number | null = null;
+watch(searchQuery, (q) => {
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  const trimmed = q.trim();
+  if (!trimmed) {
+    debouncedSearchQuery.value = '';
+    return;
+  }
+  searchDebounceTimer = window.setTimeout(() => {
+    debouncedSearchQuery.value = trimmed;
+    searchDebounceTimer = null;
+  }, 120);
+});
 const sortKey = ref<SortKey>('default');
 const sortDir = ref<SortDir>('asc');
 const collapsedDirs = ref<Set<string>>(new Set());
@@ -220,7 +238,7 @@ interface QuickPreviewState {
   summary: string;
 }
 const quickPreviewEnabled = ref(true);
-const quickPreview = ref<QuickPreviewState | null>(null);
+const quickPreview = shallowRef<QuickPreviewState | null>(null);
 const quickPreviewHeight = ref(215);
 let previewSeq = 0;
 
@@ -232,8 +250,11 @@ const pinnedCompareSource = ref<{
   isDir: boolean;
 } | null>(null);
 
+let stopQuickPreviewResize: (() => void) | null = null;
+
 function startQuickPreviewResize(ev: PointerEvent) {
   ev.preventDefault();
+  stopQuickPreviewResize?.();
   const startY = ev.clientY;
   const startH = quickPreviewHeight.value;
   const onMove = (e: PointerEvent) => {
@@ -244,9 +265,13 @@ function startQuickPreviewResize(ev: PointerEvent) {
   const onUp = () => {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    stopQuickPreviewResize = null;
   };
+  stopQuickPreviewResize = onUp;
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
 }
 
 let compareSeq = 0;
@@ -810,11 +835,13 @@ function compareNullableNumber(a: number | null, b: number | null, dir: SortDir)
   return dir === 'asc' ? a - b : b - a;
 }
 
+const NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
+
 function compareNullableString(a: string | null, b: string | null, dir: SortDir): number {
   if (a === null && b === null) return 0;
   if (a === null) return 1;
   if (b === null) return -1;
-  const cmp = a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true });
+  const cmp = NAME_COLLATOR.compare(a, b);
   return dir === 'asc' ? cmp : -cmp;
 }
 
@@ -878,7 +905,7 @@ function compareEntries(a: ExtFolderEntryNode, b: ExtFolderEntryNode): number {
   }
 
   if (diff !== 0) return diff;
-  return a.relPath.localeCompare(b.relPath, undefined, { sensitivity: 'base', numeric: true });
+  return NAME_COLLATOR.compare(a.relPath, b.relPath);
 }
 
 function sortTreeEntries(
@@ -1011,7 +1038,7 @@ const entryByRel = computed(() => {
 const matchedFileEntries = computed<ExtFolderEntryNode[]>(() => {
   if (!result.value) return [];
   const fm = filterMode.value;
-  const q = searchQuery.value.trim().toLowerCase();
+  const q = debouncedSearchQuery.value.toLowerCase();
   return result.value.entries.filter((e) => {
     if (isPureDir(e)) return false;
     if (!matchesLeafFilterMode(e, fm)) return false;
@@ -1031,7 +1058,7 @@ const visibleEntries = computed<ExtFolderEntryNode[]>(() => {
   if (!result.value) return [];
   const collapsed = collapsedDirs.value;
   const fm = filterMode.value;
-  const q = searchQuery.value.trim().toLowerCase();
+  const q = debouncedSearchQuery.value.toLowerCase();
 
   if (flattenView.value) {
     const flat = matchedFileEntries.value;
@@ -1125,12 +1152,40 @@ const bottomSpacerHeight = computed(() =>
   useVirtual.value ? (visibleEntries.value.length - virtualEnd.value) * ROW_HEIGHT : 0,
 );
 
-function onTableScroll() {
-  ctxMenu.value = null;
+let tableScrollRafId: number | null = null;
+let tableResizeObs: ResizeObserver | null = null;
+
+function syncTableViewport() {
   if (tableWrapRef.value) {
-    scrollTop.value = tableWrapRef.value.scrollTop;
     viewportHeight.value = tableWrapRef.value.clientHeight || 640;
   }
+}
+
+watch(
+  tableWrapRef,
+  (el) => {
+    tableResizeObs?.disconnect();
+    tableResizeObs = null;
+    if (!el) return;
+    syncTableViewport();
+    if (typeof ResizeObserver !== 'undefined') {
+      tableResizeObs = new ResizeObserver(syncTableViewport);
+      tableResizeObs.observe(el);
+    }
+  },
+  { flush: 'post' },
+);
+
+function onTableScroll() {
+  if (ctxMenu.value) ctxMenu.value = null;
+  if (tableScrollRafId !== null) return;
+  tableScrollRafId = window.requestAnimationFrame(() => {
+    tableScrollRafId = null;
+    if (tableWrapRef.value) {
+      scrollTop.value = tableWrapRef.value.scrollTop;
+      viewportHeight.value = tableWrapRef.value.clientHeight || 640;
+    }
+  });
 }
 
 const hoveredPairRel = computed<string | null>(() => {
@@ -1162,6 +1217,7 @@ async function jumpToRel(targetRel: string) {
   if (!visibleEntries.value.some((e) => e.relPath === targetRel)) {
     filterMode.value = 'all';
     searchQuery.value = '';
+    debouncedSearchQuery.value = '';
   }
   selectedRels.value = new Set([targetRel]);
   activeRel.value = targetRel;
@@ -1778,6 +1834,7 @@ function statusLabel(st: ExtFolderDiffStatus): string {
 }
 
 function onGlobalKeyDown(ev: KeyboardEvent) {
+  if (!rootRef.value || rootRef.value.offsetParent === null) return;
   if (ev.key === 'Escape') {
     ctxMenu.value = null;
     presetsOpen.value = false;
@@ -1797,11 +1854,22 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown);
+  stopQuickPreviewResize?.();
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  if (tableScrollRafId !== null) {
+    window.cancelAnimationFrame(tableScrollRafId);
+    tableScrollRafId = null;
+  }
+  tableResizeObs?.disconnect();
+  tableResizeObs = null;
 });
 </script>
 
 <template>
-  <div class="session-view" @click="ctxMenu = null; presetsOpen = false">
+  <div ref="rootRef" class="session-view" @click="ctxMenu = null; presetsOpen = false">
     <!-- Action Toolbar -->
     <div class="session-toolbar">
       <button class="btn primary" :disabled="loading || !leftInput || !rightInput" @click="runCompare()">

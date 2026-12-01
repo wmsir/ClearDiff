@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 license = "MIT"
 authors = ["FWPT Team"]
@@ -47,3 +47,29 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Restore full LLVM vectorization/SIMD for compute-intensive engines while keeping GUI glue compact.
+[profile.release.package.cleardiff-diff]
+opt-level = 3
+[profile.release.package.cleardiff-media]
+opt-level = 3
+[profile.release.package.cleardiff-hex]
+opt-level = 3
+[profile.release.package.cleardiff-fs]
+opt-level = 3
+[profile.release.package.cleardiff-table]
+opt-level = 3
+[profile.release.package.similar]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.miniz_oxide]
+opt-level = 3
+[profile.release.package.sevenz-rust]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.crc32fast]
+opt-level = 3

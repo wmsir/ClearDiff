@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
 import { activeLocale, t } from '../i18n';
 import { pickFile, readClipboardText, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
-import { basename, detectLanguage } from '../utils/format';
+import { basename, countLines, detectLanguage } from '../utils/format';
 import {
   invokeApplyPatchText,
   invokeParseUnifiedPatch,
@@ -86,10 +86,10 @@ function emitDefaultOptions() {
   });
 }
 
-const parsedPatch = ref<UnifiedPatch | null>(null);
+const parsedPatch = shallowRef<UnifiedPatch | null>(null);
 const selectedFileIndex = ref(0);
 const parseError = ref<string | null>(null);
-const applyResult = ref<PatchApplyResult | null>(null);
+const applyResult = shallowRef<PatchApplyResult | null>(null);
 const previewOutputText = ref('');
 const outputEditedManually = ref(false);
 const outputDirty = ref(false);
@@ -701,7 +701,7 @@ onBeforeUnmount(() => {
       <div class="pa-raw-col">
         <div class="pa-raw-hdr">
           <span>{{ tr('目标原文', 'Target Original Text') }}</span>
-          <span class="pa-raw-meta">{{ targetText ? targetText.split('\n').length : 0 }} {{ tr('行', 'lines') }}</span>
+          <span class="pa-raw-meta">{{ countLines(targetText) }} {{ tr('行', 'lines') }}</span>
         </div>
         <textarea
           v-model="targetText"
@@ -714,7 +714,7 @@ onBeforeUnmount(() => {
       <div class="pa-raw-col">
         <div class="pa-raw-hdr">
           <span>{{ tr('Unified Patch 内容 (--- a/ +++ b/ @@ ... @@)', 'Unified Patch Text (--- a/ +++ b/ @@ ... @@)') }}</span>
-          <span class="pa-raw-meta">{{ patchText ? patchText.split('\n').length : 0 }} {{ tr('行', 'lines') }}</span>
+          <span class="pa-raw-meta">{{ countLines(patchText) }} {{ tr('行', 'lines') }}</span>
         </div>
         <textarea
           v-model="patchText"

@@ -9,6 +9,7 @@ cleardiff-core = { path = "../cleardiff-core" }
 serde.workspace = true
 image.workspace = true
 base64.workspace = true
+rayon.workspace = true
 # Pure-Rust EXIF reader (JPEG / TIFF / PNG eXIf / WebP / HEIF containers), no C deps.
 kamadak-exif = "0.6.2"
 

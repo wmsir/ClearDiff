@@ -105,6 +105,16 @@ ClearDiff --quiet --exit-code expected.json actual.json
 
 ## 更新日志 (Changelog)
 
+### v1.0.6
+- **全链路安全加固（Rust / Tauri / Git / 压缩包 / 鸿蒙 PC / 前端）**：
+  - **Git 与文件系统边界**：全部 `git` 调用强制禁用 `core.fsmonitor`、`core.hooksPath`、`diff.external`、`--no-textconv`、`protocol.ext.allow=never` 并启用 `GIT_LITERAL_PATHSPECS=1`；工作区文件读写、目录复制与三方合并全面阻断符号链接/NTFS 联接点逃逸，服务端强制校验合并源路径与 `permanent_delete` 策略，禁止删除文件系统根/用户主目录。
+  - **解析器与解压防 DoS**：Unified Patch 解析严格校验 hunk 行数边界（杜绝 25 字节 OOM 崩溃）；XML 格式化限制 256 层深度并重构为单遍 `O(N)`；正则规则受限 NFA/DFA 预算；`.zip`/`.tar`/`.7z`/`.xlsx`/`.ods` 加入条目数与累计解压字节上限；CLI 与 Web CSV 导出全面防公式注入。
+  - **桌面 IPC 与鸿蒙原生桥安全**：Shell 右键回环 IPC 限制 64 KB 行长、1.5s 超时、并发上限与常量时间令牌比对，前置分发防止 `--shell-compare` 被无头参数劫持；临时虚拟 Blob 迁移至私有 `0700`/`0600` 目录并在退出时清理；鸿蒙 PC `HarmonyBridge` 落地选择器授权路径白名单、64 MB 读写上限与 ArkWeb 严格源限定。
+  - **前端安全**：单遍词法高亮消除哨兵冲突；JSON 排序防 `__proto__` 原型污染与超深递归；会话 JSON 导入实施 2 MB / 500 条上限与白名单校验。
+- **后端计算与前端渲染全面性能优化**：
+  - **Rust 引擎提速**：`Cargo.toml` 为 12 个计算/压缩/哈希/图像 crate 启用 `opt-level = 3`；`.tar`/`.tar.gz`/`.gz`/`.7z` 单遍流式计算 CRC32 + SHA-256 + 二进制嗅探；重命名/重复文件引入 8 KB 首尾局部哈希过滤；Git 仓库检视/分支对比并发执行与 `--porcelain` 增量缓存；十六进制重同步降至严格 `O(window)`；表格双侧并行载入与零拷贝比较；图片 4 槽 LRU 缓存 + `rayon` 行级并行像素对比 + 快速 PNG 编码；批量回收站删除与全异步 `spawn_blocking` Tauri 命令。
+  - **Vue 3 前端优化**：10 大工作区视图与 `Modals` 改为 `defineAsyncComponent` 按需懒加载，`webEngine.ts` 在桌面端完全延迟分包；全视图大结果集切换 `shallowRef`；文本/Git 行高亮 1000 条缓存 + 预编译查找正则 + 32 MB 撤销栈内存预算；修复表格 `ResizeObserver`、后台标签 `F7` 串扰、拖拽句柄泄漏并全面接入 rAF 滚动节流与搜索防抖。
+
 ### v1.0.5
 - **未保存修改防误丢 & 专业标签页体验 (`App.vue` + 6 大可编辑视图)**：
   - 全部可编辑视图（文本对比、三路合并、补丁应用、表格编辑、十六进制补丁、Git 工作区编辑）实时同步 `dirty` 标记，标签栏展示未保存琥珀色圆点，关闭标签或退出桌面窗口前弹窗二次确认。

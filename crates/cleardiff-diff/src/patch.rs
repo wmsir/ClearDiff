@@ -216,7 +216,11 @@ fn parse_range_pair(token: &str, prefix: char, line_no: usize) -> Result<(usize,
     }
 }
 
-fn parse_hunk_header(line: &str, line_no: usize) -> Result<PatchHunk, PatchParseError> {
+fn parse_hunk_header(
+    line: &str,
+    line_no: usize,
+    remaining_lines: usize,
+) -> Result<PatchHunk, PatchParseError> {
     let after_open = line.strip_prefix("@@ ").ok_or_else(|| {
         PatchParseError::new(line_no, format!("Malformed hunk header: '{line}'"))
     })?;
@@ -237,13 +241,27 @@ fn parse_hunk_header(line: &str, line_no: usize) -> Result<PatchHunk, PatchParse
     let (old_start, old_count) = parse_range_pair(old_tok, '-', line_no)?;
     let (new_start, new_count) = parse_range_pair(new_tok, '+', line_no)?;
 
+    if old_count > remaining_lines || new_count > remaining_lines {
+        return Err(PatchParseError::new(
+            line_no,
+            format!(
+                "Hunk line count (-{old_count}/+{new_count}) exceeds remaining patch lines ({remaining_lines})"
+            ),
+        ));
+    }
+
+    let cap = old_count
+        .max(new_count)
+        .min(remaining_lines)
+        .min(65_536);
+
     Ok(PatchHunk {
         old_start,
         old_count,
         new_start,
         new_count,
         section,
-        lines: Vec::with_capacity(old_count.max(new_count) + 4),
+        lines: Vec::with_capacity(cap),
     })
 }
 
@@ -340,7 +358,8 @@ pub fn parse_unified_patch(patch_text: &str) -> Result<UnifiedPatch, PatchParseE
         }
 
         if line.starts_with("@@ ") {
-            let mut hunk = parse_hunk_header(line, i + 1)?;
+            let remaining_lines = raw_lines.len().saturating_sub(i + 1);
+            let mut hunk = parse_hunk_header(line, i + 1, remaining_lines)?;
             let mut rem_old = hunk.old_count;
             let mut rem_new = hunk.new_count;
             i += 1;
@@ -513,21 +532,21 @@ fn split_original_lines(original: &str) -> (Vec<String>, &'static str, bool) {
     (lines, eol, ends_with_newline)
 }
 
-fn collapse_ws(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut in_ws = false;
-    for ch in line.chars() {
-        if ch.is_whitespace() {
-            if !in_ws {
-                out.push(' ');
-                in_ws = true;
+/// Zero-allocation comparison of two lines with collapsed runs of whitespace and trimmed edges.
+fn eq_collapsed_ws(a: &str, b: &str) -> bool {
+    let mut ai = a.split_whitespace();
+    let mut bi = b.split_whitespace();
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(aw), Some(bw)) => {
+                if aw != bw {
+                    return false;
+                }
             }
-        } else {
-            out.push(ch);
-            in_ws = false;
+            (None, None) => return true,
+            _ => return false,
         }
     }
-    out.trim().to_string()
 }
 
 fn lines_equal(a: &str, b: &str, ignore_whitespace: bool) -> bool {
@@ -535,7 +554,7 @@ fn lines_equal(a: &str, b: &str, ignore_whitespace: bool) -> bool {
         return true;
     }
     if ignore_whitespace {
-        collapse_ws(a) == collapse_ws(b)
+        eq_collapsed_ws(a, b)
     } else {
         false
     }
@@ -632,15 +651,26 @@ fn search_match_position(
     }
 
     let search_limit = max_offset
-        .unwrap_or_else(|| work_lines.len() + pattern.len() + 1)
-        .min(work_lines.len() + expected_idx.unsigned_abs() + 1);
+        .unwrap_or_else(|| {
+            work_lines
+                .len()
+                .saturating_add(pattern.len())
+                .saturating_add(1)
+        })
+        .min(
+            work_lines
+                .len()
+                .saturating_add(expected_idx.unsigned_abs())
+                .saturating_add(1),
+        );
 
     for dist in 0..=search_limit {
         let candidates: [Option<isize>; 2] = if dist == 0 {
             [Some(expected_idx), None]
+        } else if let Ok(d) = isize::try_from(dist) {
+            [expected_idx.checked_add(d), expected_idx.checked_sub(d)]
         } else {
-            let d = dist as isize;
-            [Some(expected_idx + d), Some(expected_idx - d)]
+            break;
         };
         for cand in candidates.into_iter().flatten() {
             if cand < min_allowed as isize || cand > max_start as isize {
@@ -698,12 +728,15 @@ pub fn apply_unified_patch_with(
             0
         };
 
-        // Base 0-based start line for the untrimmed hunk.
-        let base_expected: isize = if hunk.old_count == 0 {
-            (hunk.old_start as isize) + running_delta
+        // Base 0-based start line for the untrimmed hunk (saturating to avoid isize overflow).
+        let raw_start = if hunk.old_count == 0 {
+            hunk.old_start
         } else {
-            (hunk.old_start.saturating_sub(1) as isize) + running_delta
+            hunk.old_start.saturating_sub(1)
         };
+        let base_expected: isize = isize::try_from(raw_start)
+            .unwrap_or(isize::MAX / 2)
+            .saturating_add(running_delta);
 
         struct HunkMatch<'a> {
             pos: usize,
@@ -1164,5 +1197,15 @@ new file mode 100644
         let res = apply_patch_text(orig, patch, 0, &PatchApplyOptions::default()).unwrap();
         assert!(res.clean);
         assert_eq!(res.output, "title\n++ new divider\nbody\n");
+    }
+
+    #[test]
+    fn rejects_crafted_oom_hunk_count_without_allocating() {
+        let evil = "--- a/x.txt\n+++ b/x.txt\n@@ -1,9999999999 +1,1 @@\n-a\n+b\n";
+        let err = parse_unified_patch(evil).expect_err("must reject impossible hunk line count");
+        assert!(
+            err.to_string().contains("exceeds remaining"),
+            "unexpected error: {err}"
+        );
     }
 }

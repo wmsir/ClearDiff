@@ -2,7 +2,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::archive::{read_archive_entry_bytes, scan_archive};
+use crate::archive::{read_archive_entry_bytes, scan_archive, MAX_ARCHIVE_ENTRY_BYTES};
+use crate::ops::is_symlink_or_reparse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -172,6 +173,11 @@ pub(crate) struct ScannedItem {
     pub rel_path: String,
     pub meta: SideFileMeta,
     pub source_root: PathBuf,
+    /// Precomputed SHA-256 digest populated during single-pass sequential archive scans
+    /// (`.tar`, `.tar.gz`, `.gz`, `.7z`) to avoid O(N × ArchiveSize) re-decompression.
+    pub sha256: Option<[u8; 32]>,
+    /// Precomputed binary-sniff flag (first 8 KB) populated during sequential archive scans.
+    pub is_binary: Option<bool>,
 }
 
 pub(crate) fn build_globset(patterns: &[String]) -> Option<GlobSet> {
@@ -252,11 +258,24 @@ pub(crate) fn scan_directory(
         if entry.depth() == 0 {
             continue;
         }
+        let ft = entry.file_type();
+        // When not following symlinks, skip symlinks, Windows reparse points/junctions,
+        // FIFOs, sockets, and device nodes so we never leak external files or hang on FIFOs.
+        if !opts.follow_symlinks {
+            if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+                continue;
+            }
+            if let Ok(sym_meta) = std::fs::symlink_metadata(entry.path()) {
+                if is_symlink_or_reparse(&sym_meta) {
+                    continue;
+                }
+            }
+        }
         let Ok(rel) = entry.path().strip_prefix(root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let is_dir = entry.file_type().is_dir();
+        let is_dir = ft.is_dir();
 
         if !is_dir {
             if let Some(inc) = include_set {
@@ -289,6 +308,8 @@ pub(crate) fn scan_directory(
                     crc32: None,
                 },
                 source_root: root.to_path_buf(),
+                sha256: None,
+                is_binary: None,
             },
         );
     }
@@ -300,8 +321,32 @@ pub(crate) fn read_item_bytes(item: &ScannedItem) -> CoreResult<Vec<u8>> {
     if item.meta.is_archive_entry {
         read_archive_entry_bytes(&item.source_root, &item.rel_path)
     } else {
-        Ok(std::fs::read(&item.meta.full_path)?)
+        let file = File::open(&item.meta.full_path)?;
+        let mut buf = Vec::with_capacity((item.meta.size as usize).min(4 * 1024 * 1024));
+        file.take(MAX_ARCHIVE_ENTRY_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_ARCHIVE_ENTRY_BYTES {
+            return Err(CoreError::FileTooLarge(format!(
+                "{} 超过单文件读取上限 ({} MB)",
+                item.meta.full_path,
+                MAX_ARCHIVE_ENTRY_BYTES / (1024 * 1024)
+            )));
+        }
+        Ok(buf)
     }
+}
+
+fn sniff_item_is_binary(item: &ScannedItem) -> Option<bool> {
+    if let Some(b) = item.is_binary {
+        return Some(b);
+    }
+    if item.meta.is_archive_entry {
+        return None;
+    }
+    let mut f = File::open(&item.meta.full_path).ok()?;
+    let mut buf = [0u8; 8192];
+    let n = f.read(&mut buf).ok()?;
+    Some(is_probably_binary(&buf[..n]))
 }
 
 /// Reads until `buf` is full or EOF is reached, avoiding false diffs on short reads (SMB/FUSE).
@@ -341,6 +386,9 @@ fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
 }
 
 pub(crate) fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
+    if let Some(digest) = item.sha256 {
+        return Ok(digest);
+    }
     if item.meta.is_archive_entry {
         let bytes = read_item_bytes(item)?;
         let mut h = Sha256::new();
@@ -364,6 +412,19 @@ pub(crate) fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
 pub(crate) fn compare_binary_streams(left: &ScannedItem, right: &ScannedItem) -> CoreResult<bool> {
     if left.meta.size != right.meta.size {
         return Ok(false);
+    }
+    // Fast-path CRC32 rejection when both sides already have header/scan CRCs (0 bytes decompressed)
+    if let (Some(cl), Some(cr)) = (left.meta.crc32, right.meta.crc32) {
+        if cl != cr {
+            return Ok(false);
+        }
+    }
+    // Fast-path precomputed SHA-256 (avoids re-decompressing .tar/.tar.gz/.7z per entry)
+    match (left.sha256, right.sha256) {
+        (Some(hl), Some(hr)) => return Ok(hl == hr),
+        (Some(hl), None) => return Ok(hl == compute_file_sha256(right)?),
+        (None, Some(hr)) => return Ok(compute_file_sha256(left)? == hr),
+        (None, None) => {}
     }
     if left.meta.is_archive_entry || right.meta.is_archive_entry {
         return Ok(read_item_bytes(left)? == read_item_bytes(right)?);
@@ -449,13 +510,25 @@ pub(crate) fn compare_file_pair(
             }
         }
         CompareCriteria::RulesBased => {
-            // Fall back to binary comparison for files > 16MB or binary files
-            if left.meta.size > 16 * 1024 * 1024 || right.meta.size > 16 * 1024 * 1024 {
+            // Fall back to binary comparison for files > 16MB or binary files (sniffing 8KB first!)
+            if left.meta.size > 16 * 1024 * 1024
+                || right.meta.size > 16 * 1024 * 1024
+                || sniff_item_is_binary(left) == Some(true)
+                || sniff_item_is_binary(right) == Some(true)
+            {
                 return match compare_binary_streams(left, right) {
                     Ok(true) => (FolderDiffStatus::Same, None),
-                    Ok(false) => (newer_status, Some("大文件二进制不同".into())),
+                    Ok(false) => (newer_status, Some("二进制不同".into())),
                     Err(e) => (FolderDiffStatus::Error, Some(e.to_string())),
                 };
+            }
+            // Fast-path byte-identical files using precomputed digests before full decode/diff
+            if left.meta.size == right.meta.size {
+                if let (Some(hl), Some(hr)) = (left.sha256, right.sha256) {
+                    if hl == hr {
+                        return (FolderDiffStatus::Same, None);
+                    }
+                }
             }
             match (read_item_bytes(left), read_item_bytes(right)) {
                 (Ok(bl), Ok(br)) => {
@@ -492,29 +565,91 @@ pub(crate) fn compare_file_pair(
     }
 }
 
+fn cmp_case_insensitive_zero_alloc(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    let mut ai = a.chars().flat_map(|c| c.to_lowercase());
+    let mut bi = b.chars().flat_map(|c| c.to_lowercase());
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ac), Some(bc)) => {
+                let ord = ac.cmp(&bc);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
+}
+
 /// Strictly transitive Beyond Compare tree comparator: directories before files within each
 /// parent directory, case-insensitive name ordering with exact tie-breaker so case-colliding
 /// siblings (`Docs/`, `docs/`, `Docs/a.txt`) never violate `Ord` transitivity.
+/// Uses streaming `split('/')` with zero heap allocations per comparison.
 pub(crate) fn compare_tree_paths(
     a_rel: &str,
     a_is_dir: bool,
     b_rel: &str,
     b_is_dir: bool,
 ) -> Ordering {
-    let a_parts: Vec<&str> = a_rel.split('/').collect();
-    let b_parts: Vec<&str> = b_rel.split('/').collect();
-    let min_len = a_parts.len().min(b_parts.len());
-    for i in 0..min_len {
-        if a_parts[i] != b_parts[i] {
-            let a_is_dir_here = (i + 1 < a_parts.len()) || a_is_dir;
-            let b_is_dir_here = (i + 1 < b_parts.len()) || b_is_dir;
-            return b_is_dir_here
-                .cmp(&a_is_dir_here)
-                .then_with(|| a_parts[i].to_lowercase().cmp(&b_parts[i].to_lowercase()))
-                .then_with(|| a_parts[i].cmp(b_parts[i]));
+    let mut a_iter = a_rel.split('/').peekable();
+    let mut b_iter = b_rel.split('/').peekable();
+    loop {
+        match (a_iter.next(), b_iter.next()) {
+            (Some(ap), Some(bp)) => {
+                if ap != bp {
+                    let a_is_dir_here = a_iter.peek().is_some() || a_is_dir;
+                    let b_is_dir_here = b_iter.peek().is_some() || b_is_dir;
+                    return b_is_dir_here
+                        .cmp(&a_is_dir_here)
+                        .then_with(|| cmp_case_insensitive_zero_alloc(ap, bp))
+                        .then_with(|| ap.cmp(bp));
+                }
+            }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
         }
     }
-    a_parts.len().cmp(&b_parts.len())
+}
+
+/// Fast 8 KB head+tail partial hash pre-filter to eliminate non-matching large same-size files
+/// without reading gigabytes of disk data.
+fn partial_hash_path(path: &Path, size: u64) -> CoreResult<[u8; 32]> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 4096];
+    let n1 = read_chunk_full(&mut f, &mut buf)?;
+    hasher.update(&buf[..n1]);
+    if size > 8192 {
+        f.seek(SeekFrom::Start(size - 4096))?;
+        let n2 = read_chunk_full(&mut f, &mut buf)?;
+        hasher.update(&buf[..n2]);
+    } else if size > 4096 {
+        let n2 = read_chunk_full(&mut f, &mut buf)?;
+        hasher.update(&buf[..n2]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn partial_hash_item(item: &ScannedItem) -> CoreResult<[u8; 32]> {
+    if let Some(full) = item.sha256 {
+        return Ok(full);
+    }
+    if item.meta.is_archive_entry {
+        return compute_file_sha256(item);
+    }
+    partial_hash_path(Path::new(&item.meta.full_path), item.meta.size)
 }
 
 /// Pairs left-orphan and right-orphan files with identical size + SHA-256 content as
@@ -563,9 +698,72 @@ fn detect_renamed_files(
         return 0;
     }
 
-    // Hash candidates in parallel via rayon (0-byte files don't need I/O)
+    // Stage 2: fast 8KB head+tail partial hash pre-filter for large disk files (> 8KB)
+    let mut left_small_or_surviving: Vec<(u64, usize)> = Vec::new();
+    let mut right_small_or_surviving: Vec<(u64, usize)> = Vec::new();
+    let mut left_large: Vec<(u64, usize)> = Vec::new();
+    let mut right_large: Vec<(u64, usize)> = Vec::new();
+
+    for (size, idx) in left_candidates {
+        let is_disk_large = size > 8192
+            && left_map
+                .get(&nodes[idx].rel_path)
+                .is_some_and(|it| !it.meta.is_archive_entry && it.sha256.is_none());
+        if is_disk_large {
+            left_large.push((size, idx));
+        } else {
+            left_small_or_surviving.push((size, idx));
+        }
+    }
+    for (size, idx) in right_candidates {
+        let is_disk_large = size > 8192
+            && right_map
+                .get(&nodes[idx].rel_path)
+                .is_some_and(|it| !it.meta.is_archive_entry && it.sha256.is_none());
+        if is_disk_large {
+            right_large.push((size, idx));
+        } else {
+            right_small_or_surviving.push((size, idx));
+        }
+    }
+
+    if !left_large.is_empty() && !right_large.is_empty() {
+        let l_part: Vec<((u64, [u8; 32]), usize)> = left_large
+            .into_par_iter()
+            .filter_map(|(size, idx)| {
+                let item = left_map.get(&nodes[idx].rel_path)?;
+                partial_hash_item(item).ok().map(|h| ((size, h), idx))
+            })
+            .collect();
+        let r_part: Vec<((u64, [u8; 32]), usize)> = right_large
+            .into_par_iter()
+            .filter_map(|(size, idx)| {
+                let item = right_map.get(&nodes[idx].rel_path)?;
+                partial_hash_item(item).ok().map(|h| ((size, h), idx))
+            })
+            .collect();
+        let r_keys: BTreeSet<(u64, [u8; 32])> = r_part.iter().map(|(k, _)| *k).collect();
+        let mut l_matched_keys: BTreeSet<(u64, [u8; 32])> = BTreeSet::new();
+        for (k, idx) in l_part {
+            if r_keys.contains(&k) {
+                l_matched_keys.insert(k);
+                left_small_or_surviving.push((k.0, idx));
+            }
+        }
+        for (k, idx) in r_part {
+            if l_matched_keys.contains(&k) {
+                right_small_or_surviving.push((k.0, idx));
+            }
+        }
+    } else {
+        // Mixed disk/archive same-size candidates must still be hashed directly.
+        left_small_or_surviving.extend(left_large);
+        right_small_or_surviving.extend(right_large);
+    }
+
+    // Stage 3: Full SHA-256 on surviving candidates in parallel (0-byte files need no I/O)
     let zero_hash = [0u8; 32];
-    let left_hashed: Vec<((u64, [u8; 32]), usize)> = left_candidates
+    let left_hashed: Vec<((u64, [u8; 32]), usize)> = left_small_or_surviving
         .into_par_iter()
         .filter_map(|(size, idx)| {
             if size == 0 {
@@ -575,7 +773,7 @@ fn detect_renamed_files(
             compute_file_sha256(item).ok().map(|h| ((size, h), idx))
         })
         .collect();
-    let right_hashed: Vec<((u64, [u8; 32]), usize)> = right_candidates
+    let right_hashed: Vec<((u64, [u8; 32]), usize)> = right_small_or_surviving
         .into_par_iter()
         .filter_map(|(size, idx)| {
             if size == 0 {
@@ -986,9 +1184,10 @@ fn csv_escape(field: &str) -> String {
 }
 
 /// Escapes a text field for CSV while neutralizing spreadsheet formula injection
-/// (values starting with `=`, `+`, `-`, `@`, `\t`, or `\r`).
+/// (values starting with `=`, `+`, `-`, `@`, `\t`, `\r`, or `\n`, even after leading spaces).
 fn csv_escape_safe(field: &str) -> String {
-    if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let trimmed = field.trim_start_matches(' ');
+    if trimmed.starts_with(['=', '+', '-', '@', '\t', '\r', '\n']) {
         let mut guarded = String::with_capacity(field.len() + 1);
         guarded.push('\'');
         guarded.push_str(field);
@@ -1093,9 +1292,14 @@ fn hash_path_sha256_hex(path: &Path) -> CoreResult<String> {
     Ok(hex)
 }
 
-/// Finds identical files under `root` by grouping on file size first, then computing
-/// streaming SHA-256 digests in parallel via `rayon`. Returned groups are sorted by
-/// wasted bytes (`size * (paths.len() - 1)`) descending.
+const EMPTY_SHA256_HEX: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Finds identical files under `root` using a 3-stage pipeline:
+/// (1) size grouping (0-byte files short-circuit without I/O),
+/// (2) 8 KB head+tail partial-hash pre-filter for files > 8 KB, and
+/// (3) full parallel streaming SHA-256 only on colliding buckets.
+/// Returned groups are sorted by wasted bytes (`size * (paths.len() - 1)`) descending.
 pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
     validate_path(root)?;
     if !root.exists() {
@@ -1122,13 +1326,49 @@ pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
             .push(entry.into_path());
     }
 
-    let candidates: Vec<(u64, PathBuf)> = by_size
-        .into_iter()
-        .filter(|(_, paths)| paths.len() >= 2)
-        .flat_map(|(size, paths)| paths.into_iter().map(move |p| (size, p)))
-        .collect();
+    let mut by_hash: BTreeMap<(u64, String), Vec<String>> = BTreeMap::new();
+    let mut small_candidates: Vec<(u64, PathBuf)> = Vec::new();
+    let mut large_candidates: Vec<(u64, PathBuf)> = Vec::new();
 
-    let hashed: Vec<((u64, String), String)> = candidates
+    for (size, paths) in by_size {
+        if paths.len() < 2 {
+            continue;
+        }
+        if size == 0 {
+            by_hash.insert(
+                (0, EMPTY_SHA256_HEX.to_string()),
+                paths.into_iter().map(|p| clean_display_path(&p)).collect(),
+            );
+        } else if size > 8192 {
+            for p in paths {
+                large_candidates.push((size, p));
+            }
+        } else {
+            for p in paths {
+                small_candidates.push((size, p));
+            }
+        }
+    }
+
+    // Stage 2: fast 8KB head+tail partial hash for large files (> 8KB)
+    let large_partial: Vec<((u64, [u8; 32]), PathBuf)> = large_candidates
+        .into_par_iter()
+        .filter_map(|(size, path)| partial_hash_path(&path, size).ok().map(|h| ((size, h), path)))
+        .collect();
+    let mut partial_buckets: BTreeMap<(u64, [u8; 32]), Vec<PathBuf>> = BTreeMap::new();
+    for (k, p) in large_partial {
+        partial_buckets.entry(k).or_default().push(p);
+    }
+    for ((size, _), paths) in partial_buckets {
+        if paths.len() >= 2 {
+            for p in paths {
+                small_candidates.push((size, p));
+            }
+        }
+    }
+
+    // Stage 3: full SHA-256 only on colliding survivors
+    let hashed: Vec<((u64, String), String)> = small_candidates
         .into_par_iter()
         .filter_map(|(size, path)| {
             hash_path_sha256_hex(&path)
@@ -1137,7 +1377,6 @@ pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
         })
         .collect();
 
-    let mut by_hash: BTreeMap<(u64, String), Vec<String>> = BTreeMap::new();
     for (key, display_path) in hashed {
         by_hash.entry(key).or_default().push(display_path);
     }

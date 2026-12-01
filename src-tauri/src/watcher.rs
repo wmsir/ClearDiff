@@ -93,21 +93,21 @@ impl SelfWriteLedger {
             .retain(|_, ts| now.saturating_duration_since(*ts) < SELF_WRITE_PRUNE_TTL);
     }
 
-    fn record_file(&mut self, path: &Path) {
+    fn record_file_keys(&mut self, norm: String, canon: Option<String>) {
         let now = Instant::now();
         self.prune(now);
-        self.files.insert(normalize_cmp_path(path), now);
-        if let Ok(canon) = std::fs::canonicalize(path) {
-            self.files.insert(normalize_cmp_path(&canon), now);
+        self.files.insert(norm, now);
+        if let Some(c) = canon {
+            self.files.insert(c, now);
         }
     }
 
-    fn record_dir(&mut self, path: &Path) {
+    fn record_dir_keys(&mut self, norm: String, canon: Option<String>) {
         let now = Instant::now();
         self.prune(now);
-        self.dirs.insert(normalize_cmp_path(path), now);
-        if let Ok(canon) = std::fs::canonicalize(path) {
-            self.dirs.insert(normalize_cmp_path(&canon), now);
+        self.dirs.insert(norm, now);
+        if let Some(c) = canon {
+            self.dirs.insert(c, now);
         }
     }
 
@@ -147,8 +147,9 @@ struct ActiveWatch {
 }
 
 /// Manages the single active-tab watcher and self-write suppression ledger.
+#[derive(Clone)]
 pub struct WatcherManager {
-    active: Mutex<Option<ActiveWatch>>,
+    active: Arc<Mutex<Option<ActiveWatch>>>,
     self_writes: Arc<Mutex<SelfWriteLedger>>,
 }
 
@@ -161,22 +162,31 @@ impl Default for WatcherManager {
 impl WatcherManager {
     pub fn new() -> Self {
         Self {
-            active: Mutex::new(None),
+            active: Arc::new(Mutex::new(None)),
             self_writes: Arc::new(Mutex::new(SelfWriteLedger::default())),
         }
     }
 
     /// Marks a file path as recently written by ClearDiff so the watcher ignores the echo.
+    /// Canonicalization runs outside the lock so FS syscalls never contend with the notify thread.
     pub fn mark_self_write(&self, path: &Path) {
+        let norm = normalize_cmp_path(path);
+        let canon = std::fs::canonicalize(path)
+            .ok()
+            .map(|c| normalize_cmp_path(&c));
         if let Ok(mut guard) = self.self_writes.lock() {
-            guard.record_file(path);
+            guard.record_file_keys(norm, canon);
         }
     }
 
     /// Marks a directory tree as recently written by ClearDiff (sync / merge / bulk ops).
     pub fn mark_self_write_dir(&self, dir: &Path) {
+        let norm = normalize_cmp_path(dir);
+        let canon = std::fs::canonicalize(dir)
+            .ok()
+            .map(|c| normalize_cmp_path(&c));
         if let Ok(mut guard) = self.self_writes.lock() {
-            guard.record_dir(dir);
+            guard.record_dir_keys(norm, canon);
         }
     }
 
@@ -258,29 +268,41 @@ impl WatcherManager {
             if !is_relevant_event_kind(&event.kind) {
                 return;
             }
-            let mut matched: Vec<String> = Vec::new();
-            let ledger = self_writes.lock().ok();
+            let mut candidates: Vec<(String, Option<String>, String)> = Vec::new();
             for p in &event.paths {
                 if should_ignore_path(p) {
                     continue;
                 }
                 let ev_norm = normalize_cmp_path(p);
-                let ev_canon = std::fs::canonicalize(p)
-                    .ok()
-                    .map(|c| normalize_cmp_path(&c));
-                if !targets
-                    .iter()
-                    .any(|t| t.matches(&ev_norm, ev_canon.as_deref()))
-                {
-                    continue;
+                // Fast lexical match avoids calling canonicalize() on unrelated events;
+                // only fall back to canonicalize() if lexical match misses.
+                let mut ev_canon: Option<String> = None;
+                let hit = if targets.iter().any(|t| t.matches(&ev_norm, None)) {
+                    true
+                } else {
+                    ev_canon = std::fs::canonicalize(p)
+                        .ok()
+                        .map(|c| normalize_cmp_path(&c));
+                    targets
+                        .iter()
+                        .any(|t| t.matches(&ev_norm, ev_canon.as_deref()))
+                };
+                if hit {
+                    candidates.push((ev_norm, ev_canon, clean_display_path(p)));
                 }
-                if ledger
-                    .as_ref()
-                    .is_some_and(|l| l.is_suppressed(&ev_norm, ev_canon.as_deref()))
-                {
-                    continue;
+            }
+            if candidates.is_empty() {
+                return;
+            }
+            let mut matched: Vec<String> = Vec::with_capacity(candidates.len());
+            if let Ok(ledger) = self_writes.lock() {
+                for (ev_norm, ev_canon, display) in candidates {
+                    if !ledger.is_suppressed(&ev_norm, ev_canon.as_deref()) {
+                        matched.push(display);
+                    }
                 }
-                matched.push(clean_display_path(p));
+            } else {
+                matched.extend(candidates.into_iter().map(|(_, _, d)| d));
             }
             if !matched.is_empty() {
                 let _ = tx.send(matched);
@@ -455,12 +477,12 @@ mod tests {
     fn self_write_suppresses_recent_writes() {
         let mut ledger = SelfWriteLedger::default();
         let p = Path::new("/work/demo/file.txt");
-        ledger.record_file(p);
+        ledger.record_file_keys(normalize_cmp_path(p), None);
         assert!(ledger.is_suppressed(&normalize_cmp_path(p), None));
         assert!(!ledger.is_suppressed(&normalize_cmp_path(Path::new("/work/demo/other.txt")), None));
 
         let d = Path::new("/work/sync");
-        ledger.record_dir(d);
+        ledger.record_dir_keys(normalize_cmp_path(d), None);
         assert!(ledger.is_suppressed(&normalize_cmp_path(Path::new("/work/sync/sub/a.txt")), None));
         assert!(!ledger.is_suppressed(&normalize_cmp_path(Path::new("/work/sync2/a.txt")), None));
     }

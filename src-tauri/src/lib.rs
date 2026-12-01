@@ -285,9 +285,12 @@ fn install_webview2_permission_guard(app: &tauri::App) {
                             String::new()
                         };
                         let lower = uri.to_ascii_lowercase();
-                        let is_local_app = lower.starts_with("http://tauri.localhost")
-                            || lower.starts_with("https://tauri.localhost")
-                            || lower.starts_with("http://localhost:1425");
+                        let matches_origin = |origin: &str| -> bool {
+                            lower == origin || lower.starts_with(&format!("{origin}/"))
+                        };
+                        let is_local_app = matches_origin("http://tauri.localhost")
+                            || matches_origin("https://tauri.localhost")
+                            || (cfg!(debug_assertions) && matches_origin("http://localhost:1425"));
                         if kind_ok
                             && kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
                             && is_local_app
@@ -308,14 +311,15 @@ fn install_webview2_permission_guard(app: &tauri::App) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if let Some(exit_code) = cli::try_run_headless() {
-        std::process::exit(exit_code);
-    }
-
+    // Dispatch OS context-menu verbs before headless CLI parsing so paths named `-o` or `--report=...`
+    // passed via right-click `--shell-compare` never trigger headless mode.
     let cli_launch = match shell_integration::handle_shell_cli_early() {
         shell_integration::ShellEarlyAction::Exit(code) => std::process::exit(code),
         shell_integration::ShellEarlyAction::LaunchGui(args) => Some(args),
         shell_integration::ShellEarlyAction::Normal => {
+            if let Some(exit_code) = cli::try_run_headless() {
+                std::process::exit(exit_code);
+            }
             let parsed = parse_cli_args();
             if let Some(ref args) = parsed {
                 if shell_integration::try_forward_compare_to_running_instance(args) {
@@ -436,6 +440,7 @@ pub fn run() {
     app.run(|_app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             shell_integration::cleanup_instance_ipc_file();
+            commands::cleanup_virtual_blob_cache();
         }
     });
 }

@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read as _;
 use std::path::Path;
 
 use calamine::{open_workbook_auto, Data, Reader};
@@ -9,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_TABLE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_TABLE_ROWS: usize = 500_000;
+const MAX_SPREADSHEET_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SPREADSHEET_ZIP_ENTRIES: usize = 50_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -239,8 +242,9 @@ pub fn load_table_from_text(
     }
 
     let (headers, rows) = if has_header {
-        let h = all_rows.remove(0);
-        (h, all_rows)
+        let mut it = all_rows.into_iter();
+        let h = it.next().unwrap_or_default();
+        (h, it.collect())
     } else {
         let max_cols = all_rows.iter().map(Vec::len).max().unwrap_or(0);
         let h = (0..max_cols).map(|i| format!("Col {}", i + 1)).collect();
@@ -313,6 +317,48 @@ fn load_json_table(text: &str) -> CoreResult<LoadedTable> {
     })
 }
 
+fn read_table_file_bounded(path: &Path, label: &str) -> CoreResult<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut raw = Vec::new();
+    file.take(MAX_TABLE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_TABLE_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过表格{label}文件大小上限 128 MB",
+            path.display()
+        )));
+    }
+    Ok(raw)
+}
+
+/// Guards ZIP-based spreadsheet containers (`.xlsx`, `.xlsm`, `.ods`) against compressed XML bombs
+/// by checking central-directory entry count and total uncompressed size before `calamine` allocates.
+fn verify_zip_spreadsheet_budget(path: &Path) -> CoreResult<()> {
+    let file = std::fs::File::open(path)?;
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return Ok(());
+    };
+    if archive.len() > MAX_SPREADSHEET_ZIP_ENTRIES {
+        return Err(CoreError::FileTooLarge(format!(
+            "工作簿内部成员数量 ({}) 超过安全上限 ({MAX_SPREADSHEET_ZIP_ENTRIES})",
+            archive.len()
+        )));
+    }
+    let mut total_uncompressed = 0u64;
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index_raw(i) {
+            total_uncompressed = total_uncompressed.saturating_add(entry.size());
+            if total_uncompressed > MAX_SPREADSHEET_UNCOMPRESSED_BYTES {
+                return Err(CoreError::FileTooLarge(
+                    "工作簿解压体积超过安全上限 (512 MB)，疑似压缩炸弹 / Spreadsheet exceeds uncompressed safety budget"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn load_table_file(
     path: &Path,
     sheet_opt: Option<&str>,
@@ -337,6 +383,9 @@ pub fn load_table_file(
         .to_ascii_lowercase();
 
     if matches!(ext.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "ods") {
+        if matches!(ext.as_str(), "xlsx" | "xlsm" | "ods") {
+            verify_zip_spreadsheet_budget(path)?;
+        }
         let mut wb = open_workbook_auto(path)
             .map_err(|e| CoreError::ParseError(format!("打开 Excel 工作簿失败: {e}")))?;
         let sheets = wb.sheet_names().to_vec();
@@ -365,7 +414,7 @@ pub fn load_table_file(
             )));
         }
 
-        let mut all_rows: Vec<Vec<String>> = range
+        let all_rows: Vec<Vec<String>> = range
             .rows()
             .map(|r| r.iter().map(cell_data_to_string).collect())
             .collect();
@@ -380,8 +429,9 @@ pub fn load_table_file(
         }
 
         let (headers, rows) = if has_header {
-            let h = all_rows.remove(0);
-            (h, all_rows)
+            let mut it = all_rows.into_iter();
+            let h = it.next().unwrap_or_default();
+            (h, it.collect())
         } else {
             let max_cols = all_rows.iter().map(Vec::len).max().unwrap_or(0);
             let h = (0..max_cols).map(|i| format!("Col {}", i + 1)).collect();
@@ -396,14 +446,18 @@ pub fn load_table_file(
         });
     }
 
-    let raw = std::fs::read(path)?;
+    let raw = read_table_file_bounded(path, "对比")?;
     let (text, _, _, _) = decode_bytes(&raw, None);
     load_table_from_text(&text, ext == "json", delimiter, has_header)
 }
 
 fn cells_equal(a: &str, b: &str, opts: &TableCompareOptions) -> bool {
-    let mut sa = if opts.ignore_whitespace { a.trim() } else { a }.to_string();
-    let mut sb = if opts.ignore_whitespace { b.trim() } else { b }.to_string();
+    let sa = if opts.ignore_whitespace { a.trim() } else { a };
+    let sb = if opts.ignore_whitespace { b.trim() } else { b };
+
+    if sa == sb {
+        return true;
+    }
 
     if let Some(tol) = opts.numeric_tolerance {
         if tol.is_finite() && tol >= 0.0 {
@@ -415,10 +469,12 @@ fn cells_equal(a: &str, b: &str, opts: &TableCompareOptions) -> bool {
         }
     }
     if opts.ignore_case {
-        sa = sa.to_lowercase();
-        sb = sb.to_lowercase();
+        if sa.is_ascii() && sb.is_ascii() {
+            return sa.eq_ignore_ascii_case(sb);
+        }
+        return sa.to_lowercase() == sb.to_lowercase();
     }
-    sa == sb
+    false
 }
 
 fn make_row_key(row: &[String], key_cols: &[Option<usize>], opts: &TableCompareOptions) -> String {
@@ -466,16 +522,39 @@ pub fn build_column_layout(
         let lh = left.headers.len();
         let rh = right.headers.len();
         let mut right_used = vec![false; rh];
+        let mut exact_map: HashMap<&str, VecDeque<usize>> = HashMap::with_capacity(rh);
+        let mut lower_map: HashMap<String, VecDeque<usize>> = HashMap::with_capacity(rh);
+        for (ri, rname) in right.headers.iter().enumerate() {
+            let trimmed = rname.trim();
+            if !trimmed.is_empty() {
+                exact_map.entry(trimmed).or_default().push_back(ri);
+                lower_map.entry(header_norm(rname)).or_default().push_back(ri);
+            }
+        }
         for (li, name) in left.headers.iter().enumerate() {
-            let norm = header_norm(name);
-            let matched = if norm.is_empty() {
+            let trimmed = name.trim();
+            let matched = if trimmed.is_empty() {
                 None
             } else {
-                (0..rh)
-                    .find(|&ri| !right_used[ri] && right.headers[ri].trim() == name.trim())
-                    .or_else(|| {
-                        (0..rh).find(|&ri| !right_used[ri] && header_norm(&right.headers[ri]) == norm)
+                let exact_hit = exact_map.get_mut(trimmed).and_then(|q| {
+                    while let Some(ri) = q.pop_front() {
+                        if !right_used[ri] {
+                            return Some(ri);
+                        }
+                    }
+                    None
+                });
+                exact_hit.or_else(|| {
+                    let norm = header_norm(name);
+                    lower_map.get_mut(&norm).and_then(|q| {
+                        while let Some(ri) = q.pop_front() {
+                            if !right_used[ri] {
+                                return Some(ri);
+                            }
+                        }
+                        None
                     })
+                })
             };
             if let Some(ri) = matched {
                 right_used[ri] = true;
@@ -684,19 +763,25 @@ pub fn compare_table_files(
     right_path: &Path,
     opts: &TableCompareOptions,
 ) -> CoreResult<TableCompareResult> {
-    let left = load_table_file(
-        left_path,
-        opts.left_sheet.as_deref(),
-        opts.delimiter.as_deref(),
-        opts.has_header,
-    )?;
-    let right = load_table_file(
-        right_path,
-        opts.right_sheet.as_deref(),
-        opts.delimiter.as_deref(),
-        opts.has_header,
-    )?;
-    Ok(compare_tables(&left, &right, opts))
+    let (left_res, right_res) = rayon::join(
+        || {
+            load_table_file(
+                left_path,
+                opts.left_sheet.as_deref(),
+                opts.delimiter.as_deref(),
+                opts.has_header,
+            )
+        },
+        || {
+            load_table_file(
+                right_path,
+                opts.right_sheet.as_deref(),
+                opts.delimiter.as_deref(),
+                opts.has_header,
+            )
+        },
+    );
+    Ok(compare_tables(&left_res?, &right_res?, opts))
 }
 
 // ---------------------------------------------------------------------------
@@ -740,7 +825,7 @@ pub fn save_table_cell_edits(
             path.display()
         )));
     }
-    let raw = std::fs::read(path)?;
+    let raw = read_table_file_bounded(path, "编辑")?;
     let (text, encoding, has_bom, line_ending) = decode_bytes(&raw, None);
     let delim = detect_delimiter(&text, delimiter)?;
     let mut rdr = csv::ReaderBuilder::new()
@@ -748,8 +833,14 @@ pub fn save_table_cell_edits(
         .has_headers(false)
         .flexible(true)
         .from_reader(text.as_bytes());
+    let row_limit = MAX_TABLE_ROWS + usize::from(has_header);
     let mut rows: Vec<Vec<String>> = Vec::new();
     for rec in rdr.records() {
+        if rows.len() >= row_limit {
+            return Err(CoreError::FileTooLarge(format!(
+                "表格行数超过编辑上限 {MAX_TABLE_ROWS} 行"
+            )));
+        }
         let rec = rec.map_err(|e| CoreError::ParseError(format!("CSV 解析失败: {e}")))?;
         rows.push(rec.iter().map(String::from).collect());
     }
@@ -854,29 +945,49 @@ fn status_label(s: TableRowStatus) -> &'static str {
 
 /// Exports the comparison as CSV (no BOM; callers may prepend `\u{FEFF}` for Excel).
 pub fn export_table_diff_csv(result: &TableCompareResult, only_diffs: bool) -> String {
-    let mut out = String::new();
-    let mut header = vec!["Status".to_string(), "LeftRow".into(), "RightRow".into(), "Key".into()];
+    use std::fmt::Write as _;
+    let est = result
+        .rows
+        .len()
+        .saturating_mul(result.headers.len().saturating_add(2))
+        .saturating_mul(16)
+        .min(32 * 1024 * 1024);
+    let mut out = String::with_capacity(est.max(256));
+    out.push_str("Status,LeftRow,RightRow,Key");
     for h in &result.headers {
-        header.push(format!("{h} (L)"));
-        header.push(format!("{h} (R)"));
+        out.push(',');
+        out.push_str(&csv_escape_field(&format!("{h} (L)")));
+        out.push(',');
+        out.push_str(&csv_escape_field(&format!("{h} (R)")));
     }
-    out.push_str(&header.iter().map(|h| csv_escape_field(h)).collect::<Vec<_>>().join(","));
     out.push('\n');
     for row in &result.rows {
         if only_diffs && row.status == TableRowStatus::Same {
             continue;
         }
-        let mut vals = vec![
-            status_label(row.status).to_string(),
-            row.left_row_no.map(|n| n.to_string()).unwrap_or_default(),
-            row.right_row_no.map(|n| n.to_string()).unwrap_or_default(),
-            row.key_label.clone().unwrap_or_default(),
-        ];
-        for c in &row.cells {
-            vals.push(c.left.clone().unwrap_or_default());
-            vals.push(c.right.clone().unwrap_or_default());
+        out.push_str(status_label(row.status));
+        out.push(',');
+        if let Some(n) = row.left_row_no {
+            let _ = write!(out, "{n}");
         }
-        out.push_str(&vals.iter().map(|v| csv_escape_field(v)).collect::<Vec<_>>().join(","));
+        out.push(',');
+        if let Some(n) = row.right_row_no {
+            let _ = write!(out, "{n}");
+        }
+        out.push(',');
+        if let Some(k) = &row.key_label {
+            out.push_str(&csv_escape_field(k));
+        }
+        for c in &row.cells {
+            out.push(',');
+            if let Some(l) = &c.left {
+                out.push_str(&csv_escape_field(l));
+            }
+            out.push(',');
+            if let Some(r) = &c.right {
+                out.push_str(&csv_escape_field(r));
+            }
+        }
         out.push('\n');
     }
     out
@@ -891,7 +1002,16 @@ pub fn export_table_diff_html(
 ) -> String {
     use std::fmt::Write as _;
     let s = &result.stats;
-    let mut html = String::with_capacity(4096 + result.rows.len() * result.headers.len() * 24);
+    let cap = 4096usize
+        .saturating_add(
+            result
+                .rows
+                .len()
+                .saturating_mul(result.headers.len().max(1))
+                .saturating_mul(24),
+        )
+        .min(32 * 1024 * 1024);
+    let mut html = String::with_capacity(cap);
     html.push_str(
         "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>ClearDiff Table Report</title><style>\
 body{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;margin:24px;color:#1f2328;background:#fff}\

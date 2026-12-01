@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
@@ -276,8 +276,8 @@ function readOptBool(opts: Record<string, unknown> | undefined, key: string, fal
 
 const leftPathIn = ref(props.leftPath);
 const rightPathIn = ref(props.rightPath);
-const result = ref<ImageCompareResultExt | null>(null);
-const metaCompare = ref<ImageMetadataCompare | null>(null);
+const result = shallowRef<ImageCompareResultExt | null>(null);
+const metaCompare = shallowRef<ImageMetadataCompare | null>(null);
 const metaSource = ref<'backend' | 'fallback'>('fallback');
 const loading = ref(false);
 

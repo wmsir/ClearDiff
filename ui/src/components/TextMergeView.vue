@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
 import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
 import type { MergeHunk, MergeResolution, ThreeWayMergeResult } from '../api/types';
-import { basename } from '../utils/format';
+import { basename, countLines } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
 
 function tr(zh: string, en: string): string {
@@ -55,7 +55,7 @@ const outputEncoding = ref('UTF-8');
 const outputEol = ref('LF');
 const outputBom = ref(false);
 
-const result = ref<ThreeWayMergeResult | null>(null);
+const result = shallowRef<ThreeWayMergeResult | null>(null);
 const customOutputMode = ref(false);
 const customOutputText = ref('');
 const customOutputDirty = ref(false);
@@ -266,6 +266,16 @@ function rebuildMergedText(): string {
   return result.value.hunks.flatMap((h) => h.mergedLines).join('\n');
 }
 
+const mergedPreviewText = computed<string>(() => {
+  if (customOutputMode.value || customOutputDirty.value) {
+    return customOutputText.value;
+  }
+  if (!result.value) return '';
+  return result.value.mergedText;
+});
+
+const mergedLineCount = computed<number>(() => countLines(mergedPreviewText.value));
+
 async function confirmOverwriteFreeEdit(): Promise<boolean> {
   if (!customOutputDirty.value) return true;
   return appConfirm(
@@ -277,28 +287,43 @@ async function confirmOverwriteFreeEdit(): Promise<boolean> {
   );
 }
 
-async function resolveHunk(hunk: MergeHunk, choice: MergeResolution, skipConfirm = false) {
-  if (!skipConfirm && !(await confirmOverwriteFreeEdit())) return;
+function applyHunkChoice(hunk: MergeHunk, choice: MergeResolution) {
   hunk.resolution = choice;
   if (choice === 'takeLeft') hunk.mergedLines = [...hunk.leftLines];
   else if (choice === 'takeRight') hunk.mergedLines = [...hunk.rightLines];
   else if (choice === 'takeBase') hunk.mergedLines = [...hunk.baseLines];
   else if (choice === 'takeLeftRight') hunk.mergedLines = [...hunk.leftLines, ...hunk.rightLines];
   else if (choice === 'takeRightLeft') hunk.mergedLines = [...hunk.rightLines, ...hunk.leftLines];
+}
+
+async function resolveHunk(hunk: MergeHunk, choice: MergeResolution, skipConfirm = false) {
+  if (!skipConfirm && !(await confirmOverwriteFreeEdit())) return;
+  applyHunkChoice(hunk, choice);
   hasManualResolutions.value = true;
   if (result.value) {
     result.value.mergedText = rebuildMergedText();
     customOutputText.value = result.value.mergedText;
     customOutputDirty.value = false;
+    triggerRef(result);
   }
   updateStatus();
 }
 
 async function resolveAllConflicts(choice: 'takeLeft' | 'takeRight' | 'takeBase') {
   if (!(await confirmOverwriteFreeEdit())) return;
-  for (const h of allConflictHunks.value) {
-    await resolveHunk(h, choice, true);
+  const conflicts = allConflictHunks.value;
+  if (conflicts.length === 0) return;
+  for (const h of conflicts) {
+    applyHunkChoice(h, choice);
   }
+  hasManualResolutions.value = true;
+  if (result.value) {
+    result.value.mergedText = rebuildMergedText();
+    customOutputText.value = result.value.mergedText;
+    customOutputDirty.value = false;
+    triggerRef(result);
+  }
+  updateStatus();
   const choiceLabel =
     choice === 'takeLeft'
       ? tr('采用左侧', 'Take Left')
@@ -617,12 +642,7 @@ onBeforeUnmount(() => {
             </select>
           </div>
           <span style="color: var(--text-muted); font-size: 11.5px">
-            {{
-              tr(
-                `共 ${(customOutputMode || customOutputDirty ? customOutputText : rebuildMergedText()).split('\n').length} 行`,
-                `${(customOutputMode || customOutputDirty ? customOutputText : rebuildMergedText()).split('\n').length} lines`,
-              )
-            }}
+            {{ tr(`共 ${mergedLineCount} 行`, `${mergedLineCount} lines`) }}
           </span>
         </div>
         <textarea
@@ -633,7 +653,7 @@ onBeforeUnmount(() => {
           spellcheck="false"
           @input="customOutputDirty = true"
         />
-        <pre v-else class="mo-preview selectable" :style="codePaneStyle">{{ customOutputDirty ? customOutputText : rebuildMergedText() }}</pre>
+        <pre v-else class="mo-preview selectable" :style="codePaneStyle">{{ mergedPreviewText }}</pre>
       </div>
     </div>
 
