@@ -170,18 +170,17 @@ pub fn copy_path(src: &Path, dst: &Path) -> CoreResult<u64> {
 
 /// Returns `true` if `meta` is a Unix symlink or a Windows NTFS reparse point (symlink / junction).
 pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Resolves a validated relative path under `root`, rejecting any symlink or NTFS junction
