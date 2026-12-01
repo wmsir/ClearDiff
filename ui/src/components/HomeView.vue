@@ -17,6 +17,8 @@ const emit = defineEmits<{
   (e: 'open-saved', session: SavedSession): void;
   (e: 'delete-saved', id: string): void;
   (e: 'open-recent', recent: RecentComparison): void;
+  (e: 'clipboard-compare'): void;
+  (e: 'open-duplicates'): void;
 }>();
 
 const searchQuery = ref('');
@@ -36,6 +38,7 @@ const SESSION_CARDS: SessionCardDef[] = [
   { kind: 'tableCompare', titleKey: 'tableCompare', descKey: 'tableCompareDesc', accent: '#14b8a6' },
   { kind: 'hexCompare', titleKey: 'hexCompare', descKey: 'hexCompareDesc', accent: '#8b5cf6' },
   { kind: 'pictureCompare', titleKey: 'pictureCompare', descKey: 'pictureCompareDesc', accent: '#ec4899' },
+  { kind: 'gitCompare', titleKey: 'gitCompare', descKey: 'gitCompareDesc', accent: '#f97316' },
 ];
 
 const filteredSessions = computed(() => {
@@ -128,7 +131,7 @@ const filteredRecents = computed(() => {
         </div>
         <div class="hero-badges">
           <span class="stat-pill blue">Rust 原生多核引擎</span>
-          <span class="stat-pill green">7 大专业对比会话</span>
+          <span class="stat-pill green">8 大专业对比会话</span>
           <span class="stat-pill purple">离线零依赖</span>
         </div>
       </div>
@@ -155,6 +158,31 @@ const filteredRecents = computed(() => {
           </div>
           <div class="sc-title">{{ t(card.titleKey) }}</div>
           <div class="sc-desc">{{ t(card.descKey) }}</div>
+        </div>
+      </div>
+
+      <div class="cards-section-title">{{ t('quickTools') }}</div>
+      <div class="quick-tools-grid">
+        <div class="session-card quick-card" @click="emit('clipboard-compare')">
+          <div class="sc-top">
+            <div class="sc-icon-box" style="color: #06b6d4; background: rgba(6, 182, 212, 0.14)">
+              <Icon name="clipboard" :size="20" />
+            </div>
+            <span class="stat-pill mono">Ctrl+Shift+V</span>
+          </div>
+          <div class="sc-title">{{ t('clipboardCompare') }}</div>
+          <div class="sc-desc">{{ t('clipboardCompareDesc') }}</div>
+        </div>
+
+        <div class="session-card quick-card" @click="emit('open-duplicates')">
+          <div class="sc-top">
+            <div class="sc-icon-box" style="color: #a855f7; background: rgba(168, 85, 247, 0.14)">
+              <Icon name="duplicate" :size="20" />
+            </div>
+            <span class="stat-pill purple">SHA-256</span>
+          </div>
+          <div class="sc-title">{{ t('duplicateFinder') }}</div>
+          <div class="sc-desc">{{ t('duplicateFinderDesc') }}</div>
         </div>
       </div>
     </main>
@@ -309,6 +337,14 @@ const filteredRecents = computed(() => {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 12px;
+}
+.quick-tools-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+}
+.quick-card {
+  border-style: dashed;
 }
 .session-card {
   background: var(--bg-surface);

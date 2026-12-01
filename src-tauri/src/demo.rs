@@ -21,6 +21,84 @@ pub struct DemoPathsDto {
     pub hex_right: String,
     pub image_left: String,
     pub image_right: String,
+    pub git_repo: String,
+}
+
+fn run_demo_git(dir: &Path, args: &[&str]) -> bool {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+fn ensure_demo_git_repo(repo_dir: &Path) {
+    if repo_dir.join(".git").exists() {
+        return;
+    }
+    if std::fs::create_dir_all(repo_dir).is_err() {
+        return;
+    }
+    if !run_demo_git(repo_dir, &["init"]) {
+        return;
+    }
+    let _ = run_demo_git(repo_dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let _ = run_demo_git(repo_dir, &["config", "user.name", "ClearDiff Demo"]);
+    let _ = run_demo_git(repo_dir, &["config", "user.email", "demo@cleardiff.local"]);
+    let _ = run_demo_git(repo_dir, &["config", "core.autocrlf", "false"]);
+
+    let _ = write_if_missing(
+        &repo_dir.join("README.md"),
+        b"# ClearDiff Git Demo\n\nVersion: 1.0.0\nModules: Folder, Text, 3-Way Merge, Table, Hex, Picture\n",
+    );
+    let _ = write_if_missing(
+        &repo_dir.join("src/router.ts"),
+        b"export type Route = 'home' | 'folder' | 'text' | 'merge';\n\nexport function resolveRoute(name: string): Route {\n  if (name === 'folder' || name === 'text' || name === 'merge') return name;\n  return 'home';\n}\n",
+    );
+    let _ = write_if_missing(
+        &repo_dir.join("config/release.json"),
+        b"{\n  \"version\": \"1.0.0\",\n  \"channel\": \"stable\",\n  \"gitCompare\": false\n}\n",
+    );
+    let _ = run_demo_git(repo_dir, &["add", "."]);
+    let _ = run_demo_git(repo_dir, &["commit", "-m", "chore: initial v1.0.0 release"]);
+    let _ = run_demo_git(repo_dir, &["tag", "v1.0.0"]);
+
+    if !run_demo_git(repo_dir, &["checkout", "-b", "feature/v1.0.1"]) {
+        return;
+    }
+    let _ = std::fs::write(
+        repo_dir.join("README.md"),
+        b"# ClearDiff Git Demo\n\nVersion: 1.0.1\nModules: Folder, Text, 3-Way Merge, Table, Hex, Picture, Git Compare\nHighlights: Branch/Commit diff, Clipboard compare, Duplicate finder\n",
+    );
+    let _ = std::fs::write(
+        repo_dir.join("src/router.ts"),
+        b"export type Route = 'home' | 'folder' | 'text' | 'merge' | 'git';\n\nexport function resolveRoute(name: string): Route {\n  if (name === 'folder' || name === 'text' || name === 'merge' || name === 'git') {\n    return name;\n  }\n  return 'home';\n}\n",
+    );
+    let _ = std::fs::write(
+        repo_dir.join("src/git_compare.ts"),
+        b"export interface GitDiffSummary {\n  leftRef: string;\n  rightRef: string;\n  changedFiles: number;\n}\n\nexport function formatRefPair(left: string, right: string): string {\n  return `${left}..${right}`;\n}\n",
+    );
+    let _ = std::fs::write(
+        repo_dir.join("config/release.json"),
+        b"{\n  \"version\": \"1.0.1\",\n  \"channel\": \"stable\",\n  \"gitCompare\": true,\n  \"duplicateFinder\": true\n}\n",
+    );
+    let _ = run_demo_git(repo_dir, &["add", "."]);
+    let _ = run_demo_git(
+        repo_dir,
+        &["commit", "-m", "feat: add Git branch compare and duplicate finder"],
+    );
+
+    // Leave a light working-tree edit so HEAD vs WORKING_TREE also shows a live diff.
+    let _ = std::fs::write(
+        repo_dir.join("README.md"),
+        b"# ClearDiff Git Demo\n\nVersion: 1.0.1\nModules: Folder, Text, 3-Way Merge, Table, Hex, Picture, Git Compare\nHighlights: Branch/Commit diff, Clipboard compare, Duplicate finder\nStatus: Working tree preview ready\n",
+    );
 }
 
 fn write_if_missing(path: &Path, bytes: &[u8]) -> CoreResult<()> {
@@ -283,6 +361,10 @@ export async function processPayment(req: ChargeRequest): Promise<boolean> {
     let image_right = root.join("images/ui_after.png");
     generate_demo_images(&image_left, &image_right)?;
 
+    // 7. Demo Git Repository
+    let git_repo = root.join("git-repo");
+    ensure_demo_git_repo(&git_repo);
+
     Ok(DemoPathsDto {
         folder_left: clean_display_path(&folder_left),
         folder_right: clean_display_path(&folder_right),
@@ -298,5 +380,6 @@ export async function processPayment(req: ChargeRequest): Promise<boolean> {
         hex_right: clean_display_path(&hex_right),
         image_left: clean_display_path(&image_left),
         image_right: clean_display_path(&image_right),
+        git_repo: clean_display_path(&git_repo),
     })
 }

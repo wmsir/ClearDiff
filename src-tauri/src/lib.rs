@@ -243,6 +243,18 @@ pub fn run() {
             commands::patch_hex_file_cmd,
             commands::compare_images_cmd,
             commands::write_report_file_cmd,
+            commands::format_structured_text_cmd,
+            commands::rename_path_cmd,
+            commands::create_dir_path_cmd,
+            commands::export_folder_diff_csv_cmd,
+            commands::find_duplicate_files_cmd,
+            commands::inspect_git_repo_cmd,
+            commands::compare_git_refs_cmd,
+            commands::read_git_file_content_cmd,
+            commands::checkout_git_file_cmd,
+            commands::export_git_diff_patch_cmd,
+            commands::export_git_diff_html_cmd,
+            commands::configure_git_external_tool_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClearDiff application");

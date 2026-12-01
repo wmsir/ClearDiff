@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ClearDiff",
   "mainBinaryName": "ClearDiff",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "identifier": "cn.fwpt.cleardiff",
   "build": {
     "beforeDevCommand": {
@@ -36,7 +36,7 @@
     "targets": "all",
     "category": "DeveloperTool",
     "shortDescription": "Cross-platform commercial file, folder, table, hex, and picture compare & merge tool.",
-    "longDescription": "ClearDiff is a native desktop comparison and synchronization suite supporting Folder Compare, Folder Sync, Text Compare, 3-Way Text Merge, Table/Excel Compare, Hex Binary Compare, and Picture Compare.",
+    "longDescription": "ClearDiff is a native desktop comparison and synchronization suite supporting Folder Compare, Folder Sync, Text Compare, 3-Way Text Merge, Table/Excel Compare, Hex Binary Compare, Picture Compare, and Git Branch/Commit Compare.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

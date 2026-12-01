@@ -9,13 +9,17 @@ import TextMergeView from './components/TextMergeView.vue';
 import TableCompareView from './components/TableCompareView.vue';
 import HexCompareView from './components/HexCompareView.vue';
 import PictureCompareView from './components/PictureCompareView.vue';
+import GitCompareView from './components/GitCompareView.vue';
 import Modals, { type ActiveModal } from './components/Modals.vue';
 import { activeLocale, t } from './i18n';
 import {
   deleteSession,
+  detectSessionKind,
   ensureDemoWorkspace,
   getAppInfo,
   getCliLaunchArgs,
+  inspectGitRepo,
+  isTauriRuntime,
   loadSessionStore,
   recordRecent,
   savePreferences,
@@ -63,6 +67,8 @@ const saveDraft = ref<{ kind: SessionKind; leftPath: string; rightPath: string; 
 
 const toasts = ref<Array<{ id: number; msg: string; level: 'info' | 'success' | 'error' }>>([]);
 let toastSeq = 1;
+const isDragHovering = ref(false);
+let unlistenDragDrop: (() => void) | null = null;
 
 function notify(msg: string, level: 'info' | 'success' | 'error' = 'info') {
   const id = toastSeq++;
@@ -79,6 +85,18 @@ function applyThemeAndLocale(prefs: AppPreferences) {
   activeLocale.value = prefs.locale === 'en-US' ? 'en-US' : 'zh-CN';
 }
 
+function formatTabTitle(kind: SessionKind, leftPath: string, rightPath: string): string {
+  if (kind === 'gitCompare') {
+    if (leftPath && rightPath) return `${basename(leftPath)} (${rightPath})`;
+    if (leftPath) return `Git: ${basename(leftPath)}`;
+    return t(kind);
+  }
+  if (leftPath && rightPath) {
+    return `${basename(leftPath)} ⇄ ${basename(rightPath)}`;
+  }
+  return t(kind);
+}
+
 function openTab(
   kind: SessionKind,
   leftPath = '',
@@ -86,13 +104,15 @@ function openTab(
   title?: string,
   basePath?: string,
   outputPath?: string,
+  inlineOpts?: {
+    initialLeftText?: string;
+    initialRightText?: string;
+    initialLeftLabel?: string;
+    initialRightLabel?: string;
+  },
 ) {
   const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const computedTitle =
-    title ||
-    (leftPath && rightPath
-      ? `${basename(leftPath)} ⇄ ${basename(rightPath)}`
-      : t(kind));
+  const computedTitle = title || formatTabTitle(kind, leftPath, rightPath);
   tabs.value.push({
     id,
     title: computedTitle,
@@ -101,6 +121,10 @@ function openTab(
     rightPath,
     basePath,
     outputPath,
+    initialLeftText: inlineOpts?.initialLeftText,
+    initialRightText: inlineOpts?.initialRightText,
+    initialLeftLabel: inlineOpts?.initialLeftLabel,
+    initialRightLabel: inlineOpts?.initialRightLabel,
   });
   activeTabId.value = id;
   if (leftPath && rightPath) {
@@ -125,14 +149,40 @@ function updateTabPaths(tab: WorkbenchTab, left: string, right: string, base?: s
   tab.rightPath = right;
   if (base !== undefined) tab.basePath = base;
   if (output !== undefined) tab.outputPath = output;
-  if (left && right) {
-    tab.title = `${basename(left)} ⇄ ${basename(right)}`;
-    if (tab.kind !== 'home') {
-      void recordRecent(tab.kind, left, right, base).then((s) => {
-        store.value = s;
-      });
-    }
+  if (left && right && tab.kind !== 'home') {
+    tab.title = formatTabTitle(tab.kind, left, right);
+    void recordRecent(tab.kind, left, right, base).then((s) => {
+      store.value = s;
+    });
   }
+}
+
+async function launchClipboardCompare() {
+  let clipText = '';
+  try {
+    if (navigator.clipboard?.readText) {
+      clipText = await navigator.clipboard.readText();
+    }
+  } catch {
+    // Clipboard permission denied or unavailable; open scratchpad ready for manual paste.
+  }
+  const isEn = activeLocale.value === 'en-US';
+  openTab('textCompare', '', '', t('clipboardCompare'), undefined, undefined, {
+    initialLeftText: clipText,
+    initialRightText: '',
+    initialLeftLabel: isEn ? 'Clipboard (Left)' : '剪贴板内容 (左)',
+    initialRightLabel: isEn ? 'Paste Target (Right)' : '粘贴目标文本 (右)',
+  });
+  notify(
+    clipText
+      ? isEn
+        ? 'Loaded clipboard text into Left pane — paste target text on the Right to compare'
+        : '已将剪贴板内容载入左侧，可在右侧粘贴目标文本立即对比'
+      : isEn
+        ? 'Opened Clipboard Quick Compare scratchpad — paste or type on both sides'
+        : '已打开剪贴板快速对比工作区，可直接粘贴或编辑两侧文本',
+    'info',
+  );
 }
 
 async function launchDemo(kind: SessionKind) {
@@ -152,6 +202,8 @@ async function launchDemo(kind: SessionKind) {
       openTab('hexCompare', demo.hexLeft, demo.hexRight, '示例: 固件十六进制对比');
     } else if (kind === 'pictureCompare') {
       openTab('pictureCompare', demo.imageLeft, demo.imageRight, '示例: UI 图片对比');
+    } else if (kind === 'gitCompare') {
+      openTab('gitCompare', demo.gitRepo, 'main..feature/v1.0.1', '示例: Git 分支对比');
     }
   } catch (err) {
     notify(String(err), 'error');
@@ -221,6 +273,10 @@ function handleCommand(cmdId: string) {
     openTab(cmdId.slice(4) as SessionKind);
   } else if (cmdId.startsWith('demo:')) {
     void launchDemo(cmdId.slice(5) as SessionKind);
+  } else if (cmdId === 'action:clipboardCompare') {
+    void launchClipboardCompare();
+  } else if (cmdId === 'modal:duplicates') {
+    activeModal.value = 'duplicates';
   } else if (cmdId.startsWith('theme:')) {
     void updatePrefs({ ...store.value.preferences, theme: cmdId.slice(6) as AppPreferences['theme'] });
   } else if (cmdId === 'lang:toggle') {
@@ -228,8 +284,68 @@ function handleCommand(cmdId: string) {
   }
 }
 
+async function handleOpenDuplicateCompare(leftPath: string, rightPath: string) {
+  try {
+    const kind = await detectSessionKind(leftPath, rightPath);
+    openTab(kind, leftPath, rightPath);
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
+async function handleDroppedPaths(paths: string[]) {
+  if (!paths || paths.length === 0) return;
+  try {
+    if (paths.length >= 3) {
+      openTab('textMerge', paths[0], paths[1], undefined, paths[2]);
+      notify(`已开启三路合并: ${basename(paths[0])} / ${basename(paths[1])}`, 'success');
+      return;
+    }
+    if (paths.length === 2) {
+      const kind = await detectSessionKind(paths[0], paths[1]);
+      openTab(kind, paths[0], paths[1]);
+      notify(`已自动识别并开启「${t(kind)}」`, 'success');
+      return;
+    }
+    // Single item dropped: check if it is a Git repository first.
+    const single = paths[0];
+    try {
+      const info = await inspectGitRepo(single);
+      openTab('gitCompare', info.repoRoot, '');
+      notify(`已识别 Git 仓库: ${basename(info.repoRoot)} (${info.currentBranch})`, 'success');
+      return;
+    } catch {
+      // Not a Git repository
+    }
+    const cur = activeTab.value;
+    if (cur && cur.kind !== 'home' && cur.kind !== 'gitCompare') {
+      if (!cur.leftPath) {
+        updateTabPaths(cur, single, cur.rightPath);
+        notify(`已填入左侧路径: ${basename(single)}`, 'info');
+        return;
+      }
+      if (!cur.rightPath) {
+        updateTabPaths(cur, cur.leftPath, single);
+        notify(`已填入右侧路径: ${basename(single)}`, 'info');
+        return;
+      }
+    }
+    notify('请一次拖入 2 个文件/目录自动对比，或拖入 1 个 Git 仓库目录', 'info');
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
 function handleGlobalKeydown(ev: KeyboardEvent) {
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+  const target = ev.target as HTMLElement | null;
+  const inEditable =
+    target !== null &&
+    (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+  if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'v' && !inEditable) {
+    ev.preventDefault();
+    void launchClipboardCompare();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
     ev.preventDefault();
     activeModal.value = activeModal.value === 'palette' ? null : 'palette';
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'w') {
@@ -252,6 +368,24 @@ const platformLabel = computed(() => {
 
 onMounted(async () => {
   window.addEventListener('keydown', handleGlobalKeydown);
+  if (isTauriRuntime()) {
+    try {
+      const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+      unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === 'enter' || payload.type === 'over') {
+          isDragHovering.value = true;
+        } else if (payload.type === 'drop') {
+          isDragHovering.value = false;
+          void handleDroppedPaths(payload.paths);
+        } else {
+          isDragHovering.value = false;
+        }
+      });
+    } catch {
+      // Non-fatal if webview drag-drop listener is unavailable
+    }
+  }
   try {
     appInfo.value = await getAppInfo();
     store.value = await loadSessionStore();
@@ -267,6 +401,10 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleGlobalKeydown);
+  if (unlistenDragDrop) {
+    unlistenDragDrop();
+    unlistenDragDrop = null;
+  }
 });
 </script>
 
@@ -297,6 +435,16 @@ onBeforeUnmount(() => {
         </button>
         <button class="btn ghost sm" @click="openTab('pictureCompare')">
           <Icon name="pictureCompare" :size="13" /> {{ t('pictureCompare') }}
+        </button>
+        <button class="btn ghost sm" @click="openTab('gitCompare')">
+          <Icon name="gitCompare" :size="13" /> Git
+        </button>
+        <div class="toolbar-sep" />
+        <button class="btn ghost sm" @click="launchClipboardCompare" :title="`${t('clipboardCompare')} (Ctrl+Shift+V)`">
+          <Icon name="clipboard" :size="13" />
+        </button>
+        <button class="btn ghost sm" @click="activeModal = 'duplicates'" :title="t('duplicateFinder')">
+          <Icon name="duplicate" :size="13" />
         </button>
       </div>
 
@@ -355,6 +503,8 @@ onBeforeUnmount(() => {
             @open-saved="openSavedSession"
             @delete-saved="handleDeleteSaved"
             @open-recent="openRecentSession"
+            @clipboard-compare="launchClipboardCompare"
+            @open-duplicates="activeModal = 'duplicates'"
           />
 
           <FolderCompareView
@@ -384,6 +534,10 @@ onBeforeUnmount(() => {
             :right-path="tab.rightPath"
             :font-size="store.preferences.fontSize"
             :show-whitespace="store.preferences.showWhitespace"
+            :initial-left-text="tab.initialLeftText"
+            :initial-right-text="tab.initialRightText"
+            :initial-left-label="tab.initialLeftLabel"
+            :initial-right-label="tab.initialRightLabel"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @save-session="(l, r) => openSaveSessionModal('textCompare', l, r)"
             @notify="notify"
@@ -431,6 +585,17 @@ onBeforeUnmount(() => {
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
+
+          <GitCompareView
+            v-else-if="tab.kind === 'gitCompare'"
+            :left-path="tab.leftPath"
+            :right-path="tab.rightPath"
+            @update-paths="(l, r) => updateTabPaths(tab, l, r)"
+            @open-tab="(k, l, r, title) => openTab(k, l, r, title)"
+            @save-session="(l, r) => openSaveSessionModal('gitCompare', l, r)"
+            @notify="notify"
+            @status="(s) => (statusText = s)"
+          />
         </div>
       </template>
     </main>
@@ -442,7 +607,7 @@ onBeforeUnmount(() => {
       </div>
       <div style="display: flex; align-items: center; gap: 12px; flex-shrink: 0">
         <span>{{ activeTab.kind === 'home' ? t('home') : t(activeTab.kind) }}</span>
-        <span>v{{ appInfo?.version || '1.0.0' }}</span>
+        <span>v{{ appInfo?.version || '1.0.1' }}</span>
         <span>{{ platformLabel }}</span>
       </div>
     </footer>
@@ -457,7 +622,18 @@ onBeforeUnmount(() => {
       @run-command="handleCommand"
       @save-session-confirm="handleSaveSessionConfirm"
       @save-preferences="updatePrefs"
+      @open-compare="handleOpenDuplicateCompare"
+      @notify="notify"
     />
+
+    <!-- OS File Drag-and-Drop Overlay -->
+    <div v-if="isDragHovering" class="drop-overlay">
+      <div class="drop-overlay-card">
+        <Icon name="folderCompare" :size="40" style="color: var(--accent)" />
+        <div class="drop-overlay-title">{{ t('dropOverlayTitle') }}</div>
+        <div class="drop-overlay-sub">{{ t('dropOverlaySub') }}</div>
+      </div>
+    </div>
 
     <!-- Toast Notifications -->
     <div class="toast-stack">
@@ -467,3 +643,39 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  background: rgba(15, 23, 42, 0.62);
+  backdrop-filter: blur(3px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.drop-overlay-card {
+  border: 2px dashed var(--accent);
+  background: var(--bg-toolbar);
+  border-radius: 14px;
+  padding: 32px 44px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  box-shadow: var(--shadow-modal);
+}
+.drop-overlay-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.drop-overlay-sub {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  max-width: 420px;
+}
+</style>

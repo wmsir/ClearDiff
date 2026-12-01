@@ -3,6 +3,7 @@ target/
 node_modules/
 **/node_modules/
 ui/dist/
+src-tauri/gen/schemas/
 dist-release/
 dist-win/
 dist-macos/

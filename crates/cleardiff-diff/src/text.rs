@@ -40,6 +40,10 @@ pub struct TextDiffOptions {
     pub algorithm: DiffAlgorithmKind,
     #[serde(default = "default_true")]
     pub compute_inline: bool,
+    #[serde(default)]
+    pub word_level_inline: bool,
+    #[serde(default)]
+    pub ignore_numbers: bool,
 }
 
 fn default_true() -> bool {
@@ -57,6 +61,8 @@ impl Default for TextDiffOptions {
             unimportant_regexes: Vec::new(),
             algorithm: DiffAlgorithmKind::Myers,
             compute_inline: true,
+            word_level_inline: false,
+            ignore_numbers: false,
         }
     }
 }
@@ -137,16 +143,79 @@ fn strip_simple_comments(line: &str) -> String {
     if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
         return String::new();
     }
-    // Strip trailing // or /* ... */ outside simple quotes
-    let mut out = line.to_string();
-    if let Some(start) = out.find("/*") {
-        if let Some(end) = out[start + 2..].find("*/") {
-            let mut stripped = String::with_capacity(out.len());
-            stripped.push_str(&out[..start]);
-            stripped.push_str(&out[start + 2 + end + 2..]);
-            out = stripped;
+
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    let mut chunk_start = 0;
+    let mut quote: Option<u8> = None;
+    let mut stripped_any = false;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'/' => {
+                out.push_str(&line[chunk_start..i]);
+                stripped_any = true;
+                chunk_start = len;
+                break;
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                out.push_str(&line[chunk_start..i]);
+                stripped_any = true;
+                if let Some(rel_end) = line[i + 2..].find("*/") {
+                    i = i + 2 + rel_end + 2;
+                    chunk_start = i;
+                } else {
+                    chunk_start = len;
+                    break;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if chunk_start < len {
+        out.push_str(&line[chunk_start..]);
+    }
+    if stripped_any {
+        out.trim_end().to_string()
+    } else {
+        out
+    }
+}
+
+fn normalize_numbers(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_digits = false;
+    for ch in line.chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+                in_digits = true;
+            }
         } else {
-            out.truncate(start);
+            out.push(ch);
+            in_digits = false;
         }
     }
     out
@@ -161,6 +230,10 @@ fn normalize_line_for_compare(line: &str, opts: &TextDiffOptions, regexes: &[Reg
 
     if opts.ignore_comments {
         s = strip_simple_comments(&s);
+    }
+
+    if opts.ignore_numbers {
+        s = normalize_numbers(&s);
     }
 
     for re in regexes {
@@ -197,8 +270,21 @@ fn normalize_line_for_compare(line: &str, opts: &TextDiffOptions, regexes: &[Reg
     s
 }
 
-/// Computes intra-line inline highlight spans for a modified pair of lines.
+/// Computes intra-line character-level highlight spans for a modified pair of lines.
 pub fn compute_inline_spans(left: &str, right: &str) -> (Vec<InlineSpan>, Vec<InlineSpan>) {
+    compute_inline_spans_impl(left, right, false)
+}
+
+/// Computes intra-line word-level highlight spans for a modified pair of lines.
+pub fn compute_word_inline_spans(left: &str, right: &str) -> (Vec<InlineSpan>, Vec<InlineSpan>) {
+    compute_inline_spans_impl(left, right, true)
+}
+
+fn compute_inline_spans_impl(
+    left: &str,
+    right: &str,
+    word_level: bool,
+) -> (Vec<InlineSpan>, Vec<InlineSpan>) {
     // Avoid pathological CPU time on giant minified single lines (> 4096 chars)
     if left.len() > 4096 || right.len() > 4096 {
         return (
@@ -213,7 +299,11 @@ pub fn compute_inline_spans(left: &str, right: &str) -> (Vec<InlineSpan>, Vec<In
         );
     }
 
-    let diff = TextDiff::from_chars(left, right);
+    let diff = if word_level {
+        TextDiff::from_unicode_words(left, right)
+    } else {
+        TextDiff::from_chars(left, right)
+    };
     let mut left_spans: Vec<InlineSpan> = Vec::new();
     let mut right_spans: Vec<InlineSpan> = Vec::new();
 
@@ -453,7 +543,11 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                             let l_txt = clean_cr(left_raw[li]);
                             let r_txt = clean_cr(right_raw[ri]);
                             let (ls, rs) = if options.compute_inline {
-                                let (a, b) = compute_inline_spans(&l_txt, &r_txt);
+                                let (a, b) = if options.word_level_inline {
+                                    compute_word_inline_spans(&l_txt, &r_txt)
+                                } else {
+                                    compute_inline_spans(&l_txt, &r_txt)
+                                };
                                 (Some(a), Some(b))
                             } else {
                                 (None, None)
@@ -554,5 +648,51 @@ mod tests {
         );
         assert_eq!(res.stats.changed_lines, 0);
         assert_eq!(res.stats.unimportant_lines, 1);
+    }
+
+    #[test]
+    fn ignores_trailing_comments_outside_quotes_and_supports_word_inline_and_numbers() {
+        let left = "let url = \"https://a.test\"; // old note\nlet count = 42;";
+        let right = "let url = \"https://a.test\"; // new note\nlet count = 99;";
+
+        let comment_only = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_comments: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(comment_only.stats.unimportant_lines, 1);
+        assert_eq!(comment_only.stats.changed_lines, 1);
+
+        let comment_and_num = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_comments: true,
+                ignore_numbers: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(comment_and_num.stats.unimportant_lines, 2);
+        assert_eq!(comment_and_num.stats.changed_lines, 0);
+
+        let url_diff = diff_texts(
+            "let url = \"https://a.test\";",
+            "let url = \"https://b.test\";",
+            &TextDiffOptions {
+                ignore_comments: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(url_diff.stats.changed_lines, 1);
+
+        let (ls, rs) = compute_word_inline_spans("fetchUserData(id)", "loadOrderInfo(id)");
+        assert_eq!(ls.len(), 2);
+        assert!(ls[0].changed);
+        assert_eq!(ls[0].text, "fetchUserData");
+        assert!(!ls[1].changed);
+        assert_eq!(rs[0].text, "loadOrderInfo");
     }
 }

@@ -3,10 +3,16 @@ import type {
   DemoPathsDto,
   DiffHunkSummary,
   DiffRowKind,
+  DuplicateGroup,
   FolderCompareOptions,
   FolderCompareResult,
   FolderDiffStatus,
   FolderEntryNode,
+  GitChangedFile,
+  GitCommitInfo,
+  GitCompareResult,
+  GitCompareStats,
+  GitRepoInfo,
   HexBytePatch,
   HexDiffRange,
   HexPageResult,
@@ -283,6 +289,7 @@ export function getWebDemoPaths(): DemoPathsDto {
     hexRight: 'demo://hex/firmware_v2.bin',
     imageLeft: 'demo://images/ui_before.png',
     imageRight: 'demo://images/ui_after.png',
+    gitRepo: 'demo://git/cleardiff-demo',
   };
 }
 
@@ -330,6 +337,23 @@ export function detectLanguage(path: string): string {
 }
 
 export async function readTextFileWeb(path: string): Promise<TextFileDocument> {
+  if (path.startsWith('git::')) {
+    const rest = path.slice('git::'.length);
+    const first = rest.indexOf('::');
+    const second = first >= 0 ? rest.indexOf('::', first + 2) : -1;
+    if (first > 0 && second > first + 2) {
+      const repoRoot = rest.slice(0, first);
+      const gitRef = rest.slice(first + 2, second);
+      const relPath = rest.slice(second + 2);
+      return readGitFileContentWeb(repoRoot, gitRef, relPath);
+    }
+  }
+  const demoGitPrefix = 'demo://git/cleardiff-demo/';
+  if (path.startsWith(demoGitPrefix)) {
+    const relPath = path.slice(demoGitPrefix.length);
+    const doc = readGitFileContentWeb('demo://git/cleardiff-demo', 'WORKING_TREE', relPath);
+    return { ...doc, path, readOnly: false };
+  }
   const bytes = await readRawBytesWeb(path);
   const content = decUtf8(bytes).replace(/\r\n/g, '\n');
   const lines = content === '' ? 0 : content.split('\n').length;
@@ -356,9 +380,18 @@ export async function saveTextFileWeb(
   lineEnding: string,
   withBom: boolean,
 ): Promise<TextFileStats> {
+  if (path.startsWith('git::') || path.includes('!/')) {
+    throw new Error('无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目）');
+  }
   const formatted = lineEnding === 'CRLF' ? content.replace(/\n/g, '\r\n') : content;
   const bytes = encUtf8(formatted);
-  await writeRawBytesWeb(path, bytes);
+  const demoGitPrefix = 'demo://git/cleardiff-demo/';
+  if (path.startsWith(demoGitPrefix)) {
+    const relPath = path.slice(demoGitPrefix.length);
+    DEMO_GIT_WORKING_TREE[relPath] = content;
+  } else {
+    await writeRawBytesWeb(path, bytes);
+  }
   return {
     path,
     byteSize: bytes.length,
@@ -379,6 +412,7 @@ function normalizeLine(line: string, opts: TextDiffOptions, regexes: RegExp[]): 
     s = s.replace(/\/\*[\s\S]*?\*\//g, '');
   }
   for (const re of regexes) s = s.replace(re, '');
+  if (opts.ignoreNumbers) s = s.replace(/\d+(?:\.\d+)?/g, '');
   if (opts.whitespace === 'ignoreLeading') s = s.trimStart();
   else if (opts.whitespace === 'ignoreTrailing') s = s.trimEnd();
   else if (opts.whitespace === 'ignoreChanges') s = s.replace(/\s+/g, ' ').trim();
@@ -1462,4 +1496,384 @@ export async function downloadOrSaveReportWeb(filename: string, content: string,
   a.click();
   URL.revokeObjectURL(url);
   return filename;
+}
+
+// ---------- Structured Text Transform & Folder CSV / Duplicate Finder (Web / HarmonyOS) ----------
+
+function sortJsonKeysDeep(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(sortJsonKeysDeep);
+  if (val && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+      out[k] = sortJsonKeysDeep((val as Record<string, unknown>)[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
+export function formatStructuredTextWeb(text: string, kind: string, sortKeys = false): string {
+  const normalizedKind = kind.trim().toLowerCase();
+  if (normalizedKind === 'json' || normalizedKind === 'json-sort') {
+    const parsed: unknown = JSON.parse(text);
+    const target = sortKeys || normalizedKind === 'json-sort' ? sortJsonKeysDeep(parsed) : parsed;
+    return `${JSON.stringify(target, null, 2)}\n`;
+  }
+  if (normalizedKind === 'xml') {
+    const compact = text.replace(/>\s+</g, '><').trim();
+    const tokens = compact.replace(/(>)(<)(\/*)/g, '$1\n$2$3').split('\n');
+    let indent = 0;
+    const formatted: string[] = [];
+    for (const raw of tokens) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (/^<\//.test(line)) indent = Math.max(0, indent - 1);
+      formatted.push(`${'  '.repeat(indent)}${line}`);
+      if (/^<[^!?/][^>]*[^/]>$/.test(line) && !/<\/[^>]+>$/.test(line)) indent++;
+    }
+    return `${formatted.join('\n')}\n`;
+  }
+  if (normalizedKind.startsWith('lines-sort')) {
+    const ci = normalizedKind.includes('ci');
+    const dedup = normalizedKind.includes('unique');
+    const lines = text.replace(/\r\n/g, '\n').split('\n');
+    lines.sort((a, b) => (ci ? a.toLowerCase().localeCompare(b.toLowerCase()) : a.localeCompare(b)));
+    if (!dedup) return lines.join('\n');
+    const seen = new Set<string>();
+    return lines
+      .filter((l) => {
+        const key = ci ? l.toLowerCase() : l;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .join('\n');
+  }
+  if (normalizedKind === 'trim-trailing') {
+    return text
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((l) => l.replace(/[ \t]+$/, ''))
+      .join('\n');
+  }
+  return text;
+}
+
+export function exportFolderDiffCsvWeb(result: FolderCompareResult): string {
+  const esc = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  const lines: string[] = [
+    'Relative Path,Type,Status,Left Size,Left Modified,Right Size,Right Modified,Detail',
+  ];
+  for (const e of result.entries) {
+    const entryType = e.isDir ? 'dir' : e.isArchive ? 'archive' : 'file';
+    lines.push(
+      [
+        esc(e.relPath),
+        entryType,
+        e.status,
+        e.left && !e.isDir ? String(e.left.size) : '',
+        e.left && !e.isDir ? new Date(e.left.modifiedMs).toISOString() : '',
+        e.right && !e.isDir ? String(e.right.size) : '',
+        e.right && !e.isDir ? new Date(e.right.modifiedMs).toISOString() : '',
+        esc(e.detail ?? ''),
+      ].join(','),
+    );
+  }
+  return `\uFEFF${lines.join('\n')}\n`;
+}
+
+async function sha256BytesWeb(bytes: Uint8Array): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < bytes.length; i++) {
+    h1 ^= bytes[i];
+    h1 = Math.imul(h1, 0x01000193);
+    h2 = Math.imul(h2 ^ bytes[i], 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export async function findDuplicateFilesWeb(root: string): Promise<DuplicateGroup[]> {
+  const map = await scanFolderWeb(root);
+  const bySize = new Map<number, WebFsItem[]>();
+  for (const item of map.values()) {
+    if (item.isDir || item.size === 0) continue;
+    const list = bySize.get(item.size);
+    if (list) list.push(item);
+    else bySize.set(item.size, [item]);
+  }
+  const groups: DuplicateGroup[] = [];
+  for (const [size, items] of bySize.entries()) {
+    if (items.length < 2) continue;
+    const byHash = new Map<string, string[]>();
+    for (const item of items) {
+      try {
+        const bytes = await readRawBytesWeb(item.fullPath);
+        const hash = await sha256BytesWeb(bytes);
+        const arr = byHash.get(hash);
+        if (arr) arr.push(item.fullPath);
+        else byHash.set(hash, [item.fullPath]);
+      } catch {
+        // skip unreadable file
+      }
+    }
+    for (const [sha256, paths] of byHash.entries()) {
+      if (paths.length >= 2) {
+        paths.sort();
+        groups.push({ sha256, size, paths });
+      }
+    }
+  }
+  groups.sort((a, b) => {
+    const wa = a.size * (a.paths.length - 1);
+    const wb = b.size * (b.paths.length - 1);
+    return wb - wa || b.size - a.size;
+  });
+  return groups;
+}
+
+// ---------- Built-in Git Demo Engine (HarmonyOS PC / Web Instant Preview) ----------
+
+const DEMO_GIT_COMMITS: GitCommitInfo[] = [
+  {
+    hash: 'e8c41a29b4d10f7c5a3e8b1234567890abcdef01',
+    shortHash: 'e8c41a2',
+    author: 'FWPT Team',
+    date: '2026-12-01 09:15',
+    subject: 'feat: add native Git branch compare, structured formatter & duplicate finder',
+  },
+  {
+    hash: 'a4f90b17c2e83d4a6b9c1234567890abcdef0002',
+    shortHash: 'a4f90b1',
+    author: 'FWPT Team',
+    date: '2026-11-30 22:40',
+    subject: 'feat: upgrade folder compare with flatten view, quick search & CSV export',
+  },
+  {
+    hash: '7d21c034f8a12b6e9c0d1234567890abcdef0003',
+    shortHash: '7d21c03',
+    author: 'FWPT Team',
+    date: '2026-11-29 18:00',
+    subject: 'chore: ClearDiff v1.0.0 initial release',
+  },
+];
+
+const DEMO_GIT_MAIN_FILES: Record<string, string> = {
+  'README.md': `# ClearDiff Demo Repository\n\nVersion: 1.0.0\nSupported views:\n- Folder Compare & Sync\n- Text Compare & 3-Way Merge\n- Table, Hex & Picture Compare\n`,
+  'src/router.ts': `export type SessionRoute = 'home' | 'folder' | 'text' | 'merge';\n\nexport function normalizeRoute(input: string): SessionRoute {\n  if (input === 'folder' || input === 'text' || input === 'merge') {\n    return input;\n  }\n  return 'home';\n}\n`,
+  'config/release.json': `{\n  "version": "1.0.0",\n  "channel": "stable",\n  "features": {\n    "gitCompare": false,\n    "clipboardQuickCompare": false\n  }\n}\n`,
+  'src/legacy_diff.ts': `// Deprecated line-only diff helper\nexport function legacyDiff(a: string, b: string): boolean {\n  return a === b;\n}\n`,
+};
+
+const DEMO_GIT_MID_FILES: Record<string, string> = {
+  ...DEMO_GIT_MAIN_FILES,
+  'README.md': `# ClearDiff Demo Repository\n\nVersion: 1.0.1-rc1\nSupported views:\n- Folder Compare (Flatten / Sort / Quick Search / CSV)\n- Text Compare & 3-Way Merge\n- Table, Hex & Picture Compare\n`,
+};
+
+const DEMO_GIT_FEATURE_FILES: Record<string, string> = {
+  'README.md': `# ClearDiff Demo Repository\n\nVersion: 1.0.1\nSupported views:\n- Folder Compare (Flatten / Sort / Quick Search / CSV)\n- Text Compare (JSON/XML Format, Bookmarks, Word Wrap) & 3-Way Merge\n- Table, Hex & Picture Compare\n- Git Branch / Commit / Working Tree Compare\n`,
+  'src/router.ts': `export type SessionRoute = 'home' | 'folder' | 'text' | 'merge' | 'git';\n\nexport function normalizeRoute(input: string): SessionRoute {\n  if (input === 'folder' || input === 'text' || input === 'merge' || input === 'git') {\n    return input;\n  }\n  return 'home';\n}\n`,
+  'config/release.json': `{\n  "version": "1.0.1",\n  "channel": "stable",\n  "features": {\n    "gitCompare": true,\n    "clipboardQuickCompare": true,\n    "duplicateFinder": true\n  }\n}\n`,
+  'src/git_compare.ts': `export interface GitDiffPreview {\n  leftRef: string;\n  rightRef: string;\n  filesChanged: number;\n}\n\nexport function formatRefPair(leftRef: string, rightRef: string): string {\n  return \`\${leftRef}..\${rightRef}\`;\n}\n`,
+};
+
+const DEMO_GIT_INDEX_FILES: Record<string, string> = {
+  ...DEMO_GIT_FEATURE_FILES,
+  'config/release.json': `{\n  "version": "1.0.1",\n  "channel": "stable",\n  "features": {\n    "gitCompare": true,\n    "clipboardQuickCompare": true,\n    "duplicateFinder": true,\n    "osDragDrop": true\n  }\n}\n`,
+};
+
+const DEMO_GIT_WORKING_TREE: Record<string, string> = {
+  ...DEMO_GIT_INDEX_FILES,
+  'README.md': `${DEMO_GIT_FEATURE_FILES['README.md']}\n> Working tree preview: unstaged documentation edit ready for diffing.\n`,
+};
+
+function getDemoGitSnapshot(gitRef: string): Record<string, string> {
+  const ref = gitRef.trim();
+  if (ref === 'WORKING_TREE') return DEMO_GIT_WORKING_TREE;
+  if (ref === 'INDEX') return DEMO_GIT_INDEX_FILES;
+  if (ref === 'main' || ref === 'origin/main' || ref === 'v1.0.0' || ref === '7d21c03') {
+    return DEMO_GIT_MAIN_FILES;
+  }
+  if (ref === 'HEAD~1' || ref === 'a4f90b1' || ref === 'e8c41a2~1') {
+    return DEMO_GIT_MID_FILES;
+  }
+  return DEMO_GIT_FEATURE_FILES;
+}
+
+export function inspectGitRepoWeb(path: string): GitRepoInfo {
+  const repoRoot = path.trim() || 'demo://git/cleardiff-demo';
+  const isDirty =
+    JSON.stringify(DEMO_GIT_WORKING_TREE) !== JSON.stringify(DEMO_GIT_FEATURE_FILES);
+  return {
+    repoRoot,
+    currentBranch: 'feature/v1.0.1',
+    headShortSha: 'e8c41a2',
+    isDirty,
+    localBranches: ['feature/v1.0.1', 'main'],
+    remoteBranches: ['origin/main'],
+    tags: ['v1.0.0'],
+    commits: DEMO_GIT_COMMITS,
+  };
+}
+
+export function compareGitRefsWeb(
+  repoRoot: string,
+  leftRef: string,
+  rightRef: string,
+): GitCompareResult {
+  const lSnap = getDemoGitSnapshot(leftRef);
+  const rSnap = getDemoGitSnapshot(rightRef);
+  const allPaths = Array.from(new Set([...Object.keys(lSnap), ...Object.keys(rSnap)])).sort();
+
+  const files: GitChangedFile[] = [];
+  const stats: GitCompareStats = {
+    totalFiles: 0,
+    added: 0,
+    modified: 0,
+    deleted: 0,
+    renamed: 0,
+    typeChanged: 0,
+    totalAdditions: 0,
+    totalDeletions: 0,
+  };
+
+  const diffOpts: TextDiffOptions = {
+    ignoreCase: false,
+    whitespace: 'exact',
+    ignoreBlankLines: false,
+    ignoreLineEndings: true,
+    ignoreComments: false,
+    unimportantRegexes: [],
+    algorithm: 'myers',
+    computeInline: false,
+  };
+
+  for (const p of allPaths) {
+    const lContent = lSnap[p];
+    const rContent = rSnap[p];
+    if (lContent === rContent) continue;
+
+    if (lContent === undefined && rContent !== undefined) {
+      const adds = rContent === '' ? 0 : rContent.replace(/\n$/, '').split('\n').length;
+      files.push({ path: p, oldPath: null, status: 'added', additions: adds, deletions: 0, isBinary: false });
+      stats.added++;
+      stats.totalAdditions += adds;
+    } else if (lContent !== undefined && rContent === undefined) {
+      const dels = lContent === '' ? 0 : lContent.replace(/\n$/, '').split('\n').length;
+      files.push({ path: p, oldPath: null, status: 'deleted', additions: 0, deletions: dels, isBinary: false });
+      stats.deleted++;
+      stats.totalDeletions += dels;
+    } else {
+      const d = diffTextsWeb(lContent, rContent, diffOpts);
+      const adds = d.stats.changedLines + d.stats.rightOnlyLines;
+      const dels = d.stats.changedLines + d.stats.leftOnlyLines;
+      files.push({ path: p, oldPath: null, status: 'modified', additions: adds, deletions: dels, isBinary: false });
+      stats.modified++;
+      stats.totalAdditions += adds;
+      stats.totalDeletions += dels;
+    }
+  }
+  stats.totalFiles = files.length;
+
+  const isVirtual = (r: string) => r === 'WORKING_TREE' || r === 'INDEX';
+  const commits =
+    !isVirtual(leftRef) && !isVirtual(rightRef) && leftRef !== rightRef
+      ? DEMO_GIT_COMMITS.slice(0, leftRef === 'HEAD~1' ? 1 : 2)
+      : [];
+
+  return {
+    repoRoot: repoRoot.trim() || 'demo://git/cleardiff-demo',
+    leftRef,
+    rightRef,
+    files,
+    commits,
+    stats,
+  };
+}
+
+export function readGitFileContentWeb(
+  repoRoot: string,
+  gitRef: string,
+  relPath: string,
+): TextFileDocument {
+  const snap = getDemoGitSnapshot(gitRef);
+  const content = snap[relPath] ?? '';
+  const bytes = encUtf8(content);
+  return {
+    path: `git::${repoRoot}::${gitRef}::${relPath}`,
+    fileName: relPath.split('/').pop() || relPath,
+    content,
+    encoding: 'UTF-8',
+    hasBom: false,
+    lineEnding: 'LF',
+    byteSize: bytes.length,
+    lineCount: content === '' ? 0 : content.split('\n').length,
+    language: detectLanguage(relPath),
+    isBinary: false,
+    readOnly: gitRef !== 'WORKING_TREE',
+    modifiedMs: Date.now(),
+  };
+}
+
+export function checkoutGitFileWeb(_repoRoot: string, sourceRef: string, relPath: string): void {
+  if (sourceRef === 'WORKING_TREE') {
+    throw new Error('不能从工作区自身检出文件');
+  }
+  const snap = getDemoGitSnapshot(sourceRef);
+  if (relPath in snap) {
+    DEMO_GIT_WORKING_TREE[relPath] = snap[relPath];
+  } else {
+    delete DEMO_GIT_WORKING_TREE[relPath];
+  }
+}
+
+export function exportGitDiffPatchWeb(
+  repoRoot: string,
+  leftRef: string,
+  rightRef: string,
+): string {
+  const res = compareGitRefsWeb(repoRoot, leftRef, rightRef);
+  const lSnap = getDemoGitSnapshot(leftRef);
+  const rSnap = getDemoGitSnapshot(rightRef);
+  return res.files
+    .map((f) =>
+      exportUnifiedPatchWeb(
+        `a/${f.oldPath || f.path}`,
+        `b/${f.path}`,
+        lSnap[f.oldPath || f.path] ?? '',
+        rSnap[f.path] ?? '',
+      ),
+    )
+    .join('\n');
+}
+
+export function exportGitDiffHtmlWeb(repoRoot: string, result: GitCompareResult): string {
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const rows = result.files
+    .map(
+      (f) =>
+        `<tr><td>${esc(f.status)}</td><td>${esc(f.path)}</td><td style="color:#34d399">+${f.additions}</td><td style="color:#f87171">-${f.deletions}</td></tr>`,
+    )
+    .join('\n');
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>ClearDiff Git Report</title><style>body{background:#1e1f22;color:#dfe1e5;font-family:sans-serif;margin:0}table{width:100%;border-collapse:collapse}th,td{padding:7px 12px;border-bottom:1px solid #323438;text-align:left}</style></head><body><h2 style="padding:14px 16px;margin:0;background:#2b2d30">ClearDiff Git Diff: ${esc(repoRoot)} (${esc(result.leftRef)} ⇄ ${esc(result.rightRef)})</h2><table><thead><tr><th>Status</th><th>Path</th><th>+</th><th>-</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+}
+
+export function configureGitExternalToolWeb(exePath?: string | null): string {
+  const exe = (exePath?.trim() || 'cleardiff').replace(/\\/g, '/');
+  return [
+    'git config --global diff.tool cleardiff',
+    `git config --global difftool.cleardiff.cmd '"${exe}" "$LOCAL" "$REMOTE"'`,
+    'git config --global difftool.prompt false',
+    'git config --global merge.tool cleardiff',
+    `git config --global mergetool.cleardiff.cmd '"${exe}" "$LOCAL" "$REMOTE" "$BASE" "$MERGED"'`,
+    'git config --global mergetool.cleardiff.trustExitCode true',
+  ].join('\n');
 }

@@ -60,6 +60,21 @@ defineProps<{
       <circle cx="8.5" cy="9.5" r="1.5" />
       <path d="m21 16-5-5-4 4-2.5-2.5L3 19" />
     </template>
+    <template v-else-if="name === 'gitCompare' || name === 'gitBranch'">
+      <circle cx="6" cy="6" r="2.5" />
+      <circle cx="18" cy="6" r="2.5" />
+      <circle cx="6" cy="18" r="2.5" />
+      <path d="M6 8.5v7M18 8.5v1a4.5 4.5 0 0 1-4.5 4.5H9.5" />
+    </template>
+    <template v-else-if="name === 'clipboard'">
+      <rect x="8" y="2.5" width="8" height="3.5" rx="1" />
+      <path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2" />
+      <path d="M8 11h8M8 15h6" />
+    </template>
+    <template v-else-if="name === 'duplicate' || name === 'copy'">
+      <rect x="8" y="8" width="12" height="12" rx="2" />
+      <path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2" />
+    </template>
     <template v-else-if="name === 'file'">
       <path d="M6 3h8l4 4v14H6z" />
       <path d="M14 3v4h4" />

@@ -334,14 +334,15 @@ jobs:
             | **完整性校验** | `SHA256SUMS.txt` | 全平台安装包 SHA-256 校验清单 |
 
             ### 核心功能矩阵 / Feature Matrix
-            - **文件夹比较 (Folder Compare)**：多核并行递归对比，支持时间+大小、二进制逐字节、CRC32、SHA-256 与按文本规则对比；原生支持 `.zip`/`.jar` 压缩包当目录展开对比；支持过滤掩码、差异筛选、双向复制/删除/同步时间戳与导出 HTML 报告。
+            - **文件夹比较 (Folder Compare)**：多核并行递归对比，支持时间+大小、二进制逐字节、CRC32、SHA-256 与按文本规则对比；原生支持 `.zip`/`.jar` 压缩包当目录展开对比；支持平铺文件视图、实时快速搜索、7 列排序、批量快捷选择、重命名/复制路径与导出 HTML / CSV 报告。
             - **文件夹同步 (Folder Sync)**：内置「更新右侧 / 更新左侧 / 镜像右侧 / 镜像左侧 / 双向智能更新」5 大策略，提供执行前动作预演清单与单项勾选控制。
-            - **文本比较 (Text Compare)**：Myers / Patience 算法、字符级内联差异高亮、语法着色、中间差异块一键 `→ / ←` 复制、可点击差异缩略图、底部经典「当前行字符对齐检视栏」、多编码（UTF-8 / BOM / GB18030 / UTF-16）与 CRLF/LF 转换、忽略规则与正则过滤、查找替换及 Unified `.patch` / HTML 报告导出。
+            - **文本比较 (Text Compare)**：Myers / Patience 算法、字符级/词级内联差异高亮、语法着色、中间差异块与单行 `→ / ←` 复制、双击原地行编辑、行书签 (`F2`)、跳转行号 (`Ctrl+G`)、软换行、剪贴板快速对比 (`Ctrl+Shift+V`)、JSON/XML 结构化格式化与键排序对比、多编码（UTF-8 / BOM / GB18030 / UTF-16）转换、忽略规则与 Unified `.patch` / HTML 报告导出。
             - **三路文本合并 (3-Way Text Merge)**：左 / 基准 / 右三栏同步对比 + 底部实时合并输出，自动合并无冲突修改，一键裁决冲突（采用左 / 右 / 基准 / 左+右 / 右+左）。
             - **表格比较 (Table / Data Compare)**：支持 CSV / TSV / JSON 数组 / Excel (`.xlsx` / `.xls`) 多工作表，点击列头支持主键列无序对齐、数值容差与差异 CSV 导出。
             - **十六进制比较 (Hex Compare)**：分页高性能流式扫描（无惧大文件）、偏移跳转、Hex/ASCII 检索、实时多类型字节检视器（Int8/UInt8/UInt16/UInt32/Float32/Binary）与原地字节编辑保存。
             - **图片比较 (Picture Compare)**：容差像素差异图、左右并排同步缩放、卷帘对比、透明叠加（Onion-Skin）与像素差异率统计。
-            - **CLI 与 Git 集成**：支持命令行直接拉起 `ClearDiff <left> <right> [base] [output]` 自动识别会话类型。
+            - **Git 分支 / 提交 / 工作区对比 (Git Compare)**：原生对比分支、标签、提交、暂存区与工作区，内置并排预览、双击直开文本对比、文件检出恢复、Patch / HTML 导出与一键配置全局 `git difftool / mergetool`。
+            - **重复文件查找、拖拽与 CLI 集成**：内置多核并行 SHA-256 重复文件查找器、原生 OS 文件拖拽自动识别对比，支持命令行直连 `ClearDiff <left> <right> [base] [output]`。
 
             > **macOS 首次启动提示**：开源构建未经 Apple 公证，如系统提示无法验证开发者，请在终端执行 `xattr -cr /Applications/ClearDiff.app` 后打开。
         env:

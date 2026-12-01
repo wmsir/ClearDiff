@@ -7,13 +7,19 @@ use cleardiff_core::{
     SavedSession, SessionKind, SessionStoreData, TextFileDocument, TextFileStats,
 };
 use cleardiff_diff::{
-    diff_texts, export_text_diff_html, export_unified_patch, merge_three_way, TextDiffOptions,
-    TextDiffResult, ThreeWayMergeResult,
+    diff_texts, export_text_diff_html, export_unified_patch, format_structured_text,
+    merge_three_way, TextDiffOptions, TextDiffResult, ThreeWayMergeResult,
 };
 use cleardiff_fs::{
-    compare_folders, copy_path, delete_path, execute_folder_sync, export_folder_diff_html,
-    plan_folder_sync, read_archive_entry_bytes, touch_path, FolderCompareOptions,
+    compare_folders, copy_path, create_dir_path, delete_path, execute_folder_sync,
+    export_folder_diff_csv, export_folder_diff_html, find_duplicate_files, plan_folder_sync,
+    read_archive_entry_bytes, rename_path, touch_path, DuplicateGroup, FolderCompareOptions,
     FolderCompareResult, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
+};
+use cleardiff_git::{
+    checkout_git_file, compare_git_refs, configure_git_external_tool, export_git_diff_html,
+    export_git_diff_patch, inspect_git_repo, parse_git_virtual_path, read_git_file_content,
+    GitCompareResult, GitRepoInfo,
 };
 use cleardiff_hex::{
     find_hex_pattern, patch_hex_file, read_hex_page, scan_hex_diff, HexBytePatch, HexPageResult,
@@ -282,6 +288,10 @@ pub async fn read_text_file_cmd(
     encoding_override: Option<String>,
 ) -> Result<TextFileDocument, String> {
     tokio::task::spawn_blocking(move || {
+        // Support virtual Git blob paths formatted as `git::<repo>::<ref>::<rel_path>`
+        if let Some((repo, git_ref, rel)) = parse_git_virtual_path(&path) {
+            return read_git_file_content(Path::new(repo), git_ref, rel);
+        }
         // Support virtual archive paths formatted as `archive.zip!/inner/path.txt`
         if let Some((arch, inner)) = path.split_once("!/") {
             let arch_path = resolve_user_path(arch)?;
@@ -337,6 +347,11 @@ pub async fn save_text_file_cmd(
     with_bom: bool,
 ) -> Result<TextFileStats, String> {
     tokio::task::spawn_blocking(move || {
+        if parse_git_virtual_path(&path).is_some() || path.contains("!/") {
+            return Err(cleardiff_core::CoreError::PermissionDenied(
+                "无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目），请使用另存为 / Cannot overwrite read-only virtual path".into(),
+            ));
+        }
         let resolved = resolve_user_path(&path)?;
         write_text_file(&resolved, &content, &encoding, &line_ending, with_bom)
     })
@@ -626,6 +641,161 @@ pub async fn write_report_file_cmd(path: String, content: String) -> Result<Stri
         }
         std::fs::write(&p, content.as_bytes())?;
         Ok::<String, cleardiff_core::CoreError>(clean_display_path(&p))
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn format_structured_text_cmd(
+    text: String,
+    kind: String,
+    sort_keys: Option<bool>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        format_structured_text(&text, &kind, sort_keys.unwrap_or(false))
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn rename_path_cmd(src: String, new_name: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let s = resolve_user_path(&src)?;
+        rename_path(&s, &new_name)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn create_dir_path_cmd(parent: String, dir_name: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = resolve_user_path(&parent)?;
+        create_dir_path(&p, &dir_name)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_folder_diff_csv_cmd(result: FolderCompareResult) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || export_folder_diff_csv(&result))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn find_duplicate_files_cmd(root: String) -> Result<Vec<DuplicateGroup>, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&root)?;
+        find_duplicate_files(&r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn inspect_git_repo_cmd(path: String) -> Result<GitRepoInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = resolve_user_path(&path)?;
+        inspect_git_repo(&p)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_git_refs_cmd(
+    repo_root: String,
+    left_ref: String,
+    right_ref: String,
+) -> Result<GitCompareResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        compare_git_refs(&r, &left_ref, &right_ref)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn read_git_file_content_cmd(
+    repo_root: String,
+    git_ref: String,
+    rel_path: String,
+) -> Result<TextFileDocument, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        read_git_file_content(&r, &git_ref, &rel_path)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn checkout_git_file_cmd(
+    repo_root: String,
+    source_ref: String,
+    rel_path: String,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        checkout_git_file(&r, &source_ref, &rel_path)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_git_diff_patch_cmd(
+    repo_root: String,
+    left_ref: String,
+    right_ref: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        export_git_diff_patch(&r, &left_ref, &right_ref)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_git_diff_html_cmd(
+    repo_root: String,
+    result: GitCompareResult,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        Ok::<String, cleardiff_core::CoreError>(export_git_diff_html(&r, &result))
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn configure_git_external_tool_cmd(exe_path: Option<String>) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let resolved_exe = match exe_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => p.to_string(),
+            None => {
+                let cur = std::env::current_exe()?;
+                clean_display_path(&cur)
+            }
+        };
+        configure_git_external_tool(&resolved_exe)
     })
     .await
     .map_err(map_err)?

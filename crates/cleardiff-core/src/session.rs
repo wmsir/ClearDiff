@@ -16,6 +16,7 @@ pub enum SessionKind {
     TableCompare,
     HexCompare,
     PictureCompare,
+    GitCompare,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

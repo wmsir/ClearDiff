@@ -1,4 +1,6 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -134,6 +136,14 @@ pub struct FolderCompareResult {
     pub stats: FolderCompareStats,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateGroup {
+    pub sha256: String,
+    pub size: u64,
+    pub paths: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct ScannedItem {
     rel_path: String,
@@ -154,19 +164,16 @@ fn build_globset(patterns: &[String]) -> Option<GlobSet> {
             builder.add(g);
             added += 1;
         }
-        if !pat.contains('/') && !pat.contains('*') {
+        if !pat.contains('/') {
             if let Ok(g) = Glob::new(&format!("**/{pat}")) {
                 builder.add(g);
                 added += 1;
             }
-            if let Ok(g) = Glob::new(&format!("**/{pat}/**")) {
-                builder.add(g);
-                added += 1;
-            }
-        } else if !pat.contains('/') {
-            if let Ok(g) = Glob::new(&format!("**/{pat}")) {
-                builder.add(g);
-                added += 1;
+            if !pat.contains('*') {
+                if let Ok(g) = Glob::new(&format!("**/{pat}/**")) {
+                    builder.add(g);
+                    added += 1;
+                }
             }
         }
     }
@@ -789,4 +796,341 @@ fn html_esc(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(field.len() + 2);
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    } else {
+        field.to_string()
+    }
+}
+
+fn format_csv_timestamp(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_default()
+}
+
+/// Exports a folder comparison result as UTF-8 RFC 4180 CSV.
+pub fn export_folder_diff_csv(result: &FolderCompareResult) -> String {
+    let mut out = String::with_capacity(result.entries.len() * 96 + 96);
+    out.push_str(
+        "Relative Path,Type,Status,Left Size,Left Modified,Right Size,Right Modified,Detail\n",
+    );
+    for e in &result.entries {
+        let entry_type = if e.is_dir {
+            "dir"
+        } else if e.is_archive {
+            "archive"
+        } else {
+            "file"
+        };
+        let status = match e.status {
+            FolderDiffStatus::Same => "same",
+            FolderDiffStatus::Diff => "diff",
+            FolderDiffStatus::LeftNewer => "leftNewer",
+            FolderDiffStatus::RightNewer => "rightNewer",
+            FolderDiffStatus::LeftOrphan => "leftOrphan",
+            FolderDiffStatus::RightOrphan => "rightOrphan",
+            FolderDiffStatus::Error => "error",
+        };
+        let left_size = e
+            .left
+            .as_ref()
+            .filter(|m| !m.is_dir)
+            .map(|m| m.size.to_string())
+            .unwrap_or_default();
+        let left_mod = e
+            .left
+            .as_ref()
+            .filter(|m| !m.is_dir)
+            .map(|m| format_csv_timestamp(m.modified_ms))
+            .unwrap_or_default();
+        let right_size = e
+            .right
+            .as_ref()
+            .filter(|m| !m.is_dir)
+            .map(|m| m.size.to_string())
+            .unwrap_or_default();
+        let right_mod = e
+            .right
+            .as_ref()
+            .filter(|m| !m.is_dir)
+            .map(|m| format_csv_timestamp(m.modified_ms))
+            .unwrap_or_default();
+        let detail = e.detail.as_deref().unwrap_or("");
+
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{}",
+            csv_escape(&e.rel_path),
+            entry_type,
+            status,
+            left_size,
+            csv_escape(&left_mod),
+            right_size,
+            csv_escape(&right_mod),
+            csv_escape(detail),
+        );
+    }
+    out
+}
+
+fn hash_path_sha256_hex(path: &Path) -> CoreResult<String> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Finds identical files under `root` by grouping on file size first, then computing
+/// streaming SHA-256 digests in parallel via `rayon`. Returned groups are sorted by
+/// wasted bytes (`size * (paths.len() - 1)`) descending.
+pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
+    validate_path(root)?;
+    if !root.exists() {
+        return Err(CoreError::NotFound(root.display().to_string()));
+    }
+    if !root.is_dir() {
+        return Err(CoreError::InvalidInput(format!(
+            "路径不是文件夹: {}",
+            root.display()
+        )));
+    }
+
+    let mut by_size: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
+    for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        by_size
+            .entry(meta.len())
+            .or_default()
+            .push(entry.into_path());
+    }
+
+    let candidates: Vec<(u64, PathBuf)> = by_size
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 2)
+        .flat_map(|(size, paths)| paths.into_iter().map(move |p| (size, p)))
+        .collect();
+
+    let hashed: Vec<((u64, String), String)> = candidates
+        .into_par_iter()
+        .filter_map(|(size, path)| {
+            hash_path_sha256_hex(&path)
+                .ok()
+                .map(|sha256| ((size, sha256), clean_display_path(&path)))
+        })
+        .collect();
+
+    let mut by_hash: BTreeMap<(u64, String), Vec<String>> = BTreeMap::new();
+    for (key, display_path) in hashed {
+        by_hash.entry(key).or_default().push(display_path);
+    }
+
+    let mut groups: Vec<DuplicateGroup> = by_hash
+        .into_iter()
+        .filter_map(|((size, sha256), mut paths)| {
+            if paths.len() < 2 {
+                return None;
+            }
+            paths.sort();
+            Some(DuplicateGroup {
+                sha256,
+                size,
+                paths,
+            })
+        })
+        .collect();
+
+    groups.sort_by_key(|g| {
+        let wasted = g
+            .size
+            .saturating_mul(g.paths.len().saturating_sub(1) as u64);
+        Reverse((wasted, g.size))
+    });
+
+    Ok(groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cleardiff_core::sha256_hex;
+
+    #[test]
+    fn export_folder_diff_csv_formats_headers_and_escapes_fields() {
+        let result = FolderCompareResult {
+            left_root: "/left".into(),
+            right_root: "/right".into(),
+            left_is_archive: false,
+            right_is_archive: false,
+            entries: vec![
+                FolderEntryNode {
+                    rel_path: "docs".into(),
+                    name: "docs".into(),
+                    parent_rel: String::new(),
+                    depth: 0,
+                    is_dir: true,
+                    is_archive: false,
+                    status: FolderDiffStatus::Diff,
+                    left: Some(SideFileMeta {
+                        full_path: "/left/docs".into(),
+                        size: 0,
+                        modified_ms: 0,
+                        is_dir: true,
+                        is_archive_entry: false,
+                        crc32: None,
+                    }),
+                    right: Some(SideFileMeta {
+                        full_path: "/right/docs".into(),
+                        size: 0,
+                        modified_ms: 0,
+                        is_dir: true,
+                        is_archive_entry: false,
+                        crc32: None,
+                    }),
+                    detail: None,
+                },
+                FolderEntryNode {
+                    rel_path: "docs/report, \"v1\".txt".into(),
+                    name: "report, \"v1\".txt".into(),
+                    parent_rel: "docs".into(),
+                    depth: 1,
+                    is_dir: false,
+                    is_archive: false,
+                    status: FolderDiffStatus::LeftNewer,
+                    left: Some(SideFileMeta {
+                        full_path: "/left/docs/report, \"v1\".txt".into(),
+                        size: 512,
+                        modified_ms: 1_700_000_000_000,
+                        is_dir: false,
+                        is_archive_entry: false,
+                        crc32: None,
+                    }),
+                    right: Some(SideFileMeta {
+                        full_path: "/right/docs/report, \"v1\".txt".into(),
+                        size: 256,
+                        modified_ms: 1_699_000_000_000,
+                        is_dir: false,
+                        is_archive_entry: false,
+                        crc32: None,
+                    }),
+                    detail: Some("大小, \"不同\"".into()),
+                },
+                FolderEntryNode {
+                    rel_path: "only_right.zip".into(),
+                    name: "only_right.zip".into(),
+                    parent_rel: String::new(),
+                    depth: 0,
+                    is_dir: false,
+                    is_archive: true,
+                    status: FolderDiffStatus::RightOrphan,
+                    left: None,
+                    right: Some(SideFileMeta {
+                        full_path: "/right/only_right.zip".into(),
+                        size: 1024,
+                        modified_ms: 0,
+                        is_dir: false,
+                        is_archive_entry: false,
+                        crc32: None,
+                    }),
+                    detail: None,
+                },
+            ],
+            stats: FolderCompareStats::default(),
+        };
+
+        let csv = export_folder_diff_csv(&result);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[0],
+            "Relative Path,Type,Status,Left Size,Left Modified,Right Size,Right Modified,Detail"
+        );
+        assert_eq!(lines[1], "docs,dir,diff,,,,,");
+        assert_eq!(
+            lines[2],
+            "\"docs/report, \"\"v1\"\".txt\",file,leftNewer,512,2023-11-14 22:13:20 UTC,256,2023-11-03 08:26:40 UTC,\"大小, \"\"不同\"\"\""
+        );
+        assert_eq!(lines[3], "only_right.zip,archive,rightOrphan,,,1024,,");
+    }
+
+    #[test]
+    fn find_duplicate_files_groups_and_sorts_by_wasted_bytes_desc() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_dups_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("sub/deep")).unwrap();
+
+        let big_data = vec![b'A'; 100]; // 2 copies -> 100 wasted bytes
+        let med_data = vec![b'B'; 60]; // 3 copies -> 120 wasted bytes
+        let other_60 = vec![b'C'; 60]; // same size as med_data, different content
+
+        std::fs::write(tmp.join("big1.bin"), &big_data).unwrap();
+        std::fs::write(tmp.join("sub/big2.bin"), &big_data).unwrap();
+
+        std::fs::write(tmp.join("med1.txt"), &med_data).unwrap();
+        std::fs::write(tmp.join("sub/med2.txt"), &med_data).unwrap();
+        std::fs::write(tmp.join("sub/deep/med3.txt"), &med_data).unwrap();
+
+        std::fs::write(tmp.join("same_size_diff.txt"), &other_60).unwrap();
+        std::fs::write(tmp.join("unique.txt"), b"only me").unwrap();
+
+        let groups = find_duplicate_files(&tmp).unwrap();
+        assert_eq!(groups.len(), 2);
+
+        // Group 0: 3x 60B => 120 wasted bytes
+        assert_eq!(groups[0].size, 60);
+        assert_eq!(groups[0].paths.len(), 3);
+        assert_eq!(groups[0].sha256, sha256_hex(&med_data));
+
+        // Group 1: 2x 100B => 100 wasted bytes
+        assert_eq!(groups[1].size, 100);
+        assert_eq!(groups[1].paths.len(), 2);
+        assert_eq!(groups[1].sha256, sha256_hex(&big_data));
+
+        // Verify non-duplicates are absent
+        for g in &groups {
+            for p in &g.paths {
+                assert!(!p.ends_with("same_size_diff.txt"));
+                assert!(!p.ends_with("unique.txt"));
+            }
+        }
+
+        // Validation checks
+        assert!(find_duplicate_files(&tmp.join("nonexistent_dir")).is_err());
+        assert!(find_duplicate_files(&tmp.join("unique.txt")).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

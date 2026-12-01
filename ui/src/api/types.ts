@@ -5,7 +5,8 @@ export type SessionKind =
   | 'textMerge'
   | 'tableCompare'
   | 'hexCompare'
-  | 'pictureCompare';
+  | 'pictureCompare'
+  | 'gitCompare';
 
 export interface SavedSession {
   id: string;
@@ -79,6 +80,7 @@ export interface DemoPathsDto {
   hexRight: string;
   imageLeft: string;
   imageRight: string;
+  gitRepo: string;
 }
 
 export interface TextFileDocument {
@@ -123,6 +125,8 @@ export interface TextDiffOptions {
   unimportantRegexes: string[];
   algorithm: DiffAlgorithmKind;
   computeInline: boolean;
+  wordLevelInline?: boolean;
+  ignoreNumbers?: boolean;
 }
 
 export type DiffRowKind = 'equal' | 'unimportant' | 'changed' | 'leftOnly' | 'rightOnly';
@@ -414,6 +418,62 @@ export interface ImageCompareResult {
   stats: ImageDiffStats;
 }
 
+export interface DuplicateGroup {
+  sha256: string;
+  size: number;
+  paths: string[];
+}
+
+export type GitFileStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'typeChanged';
+
+export interface GitCommitInfo {
+  hash: string;
+  shortHash: string;
+  author: string;
+  date: string;
+  subject: string;
+}
+
+export interface GitRepoInfo {
+  repoRoot: string;
+  currentBranch: string;
+  headShortSha: string;
+  isDirty: boolean;
+  localBranches: string[];
+  remoteBranches: string[];
+  tags: string[];
+  commits: GitCommitInfo[];
+}
+
+export interface GitChangedFile {
+  path: string;
+  oldPath?: string | null;
+  status: GitFileStatus;
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+}
+
+export interface GitCompareStats {
+  totalFiles: number;
+  added: number;
+  modified: number;
+  deleted: number;
+  renamed: number;
+  typeChanged: number;
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
+export interface GitCompareResult {
+  repoRoot: string;
+  leftRef: string;
+  rightRef: string;
+  files: GitChangedFile[];
+  commits: GitCommitInfo[];
+  stats: GitCompareStats;
+}
+
 export interface WorkbenchTab {
   id: string;
   title: string;
@@ -424,4 +484,8 @@ export interface WorkbenchTab {
   outputPath?: string;
   dirty?: boolean;
   sessionId?: string;
+  initialLeftText?: string;
+  initialRightText?: string;
+  initialLeftLabel?: string;
+  initialRightLabel?: string;
 }

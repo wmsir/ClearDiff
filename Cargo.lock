@@ -406,11 +406,12 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cleardiff-core",
  "cleardiff-diff",
  "cleardiff-fs",
+ "cleardiff-git",
  "cleardiff-hex",
  "cleardiff-media",
  "cleardiff-table",
@@ -424,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chardetng",
  "chrono",
@@ -438,16 +439,17 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-diff"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "regex",
  "serde",
+ "serde_json",
  "similar",
 ]
 
 [[package]]
 name = "cleardiff-fs"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "cleardiff-core",
@@ -462,8 +464,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cleardiff-git"
+version = "1.0.1"
+dependencies = [
+ "chrono",
+ "cleardiff-core",
+ "cleardiff-diff",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cleardiff-hex"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cleardiff-core",
  "serde",
@@ -471,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-media"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "cleardiff-core",
@@ -481,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-table"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "calamine",
  "cleardiff-core",

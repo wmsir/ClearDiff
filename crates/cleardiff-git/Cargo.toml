@@ -1,0 +1,12 @@
+[package]
+name = "cleardiff-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cleardiff-core = { path = "../cleardiff-core" }
+cleardiff-diff = { path = "../cleardiff-diff" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

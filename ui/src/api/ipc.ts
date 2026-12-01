@@ -4,8 +4,11 @@ import type {
   AppPreferences,
   CliLaunchArgs,
   DemoPathsDto,
+  DuplicateGroup,
   FolderCompareOptions,
   FolderCompareResult,
+  GitCompareResult,
+  GitRepoInfo,
   HexBytePatch,
   HexPageResult,
   HexScanSummary,
@@ -26,21 +29,31 @@ import type {
   ThreeWayMergeResult,
 } from './types';
 import {
+  checkoutGitFileWeb,
   compareFoldersWeb,
+  compareGitRefsWeb,
   compareImagesWeb,
   compareTableTextsWeb,
+  configureGitExternalToolWeb,
   detectSessionKindWeb,
   diffTextsWeb,
   downloadOrSaveReportWeb,
   executeFolderSyncWeb,
+  exportFolderDiffCsvWeb,
+  exportGitDiffHtmlWeb,
+  exportGitDiffPatchWeb,
   exportTextHtmlWeb,
   exportUnifiedPatchWeb,
+  findDuplicateFilesWeb,
+  formatStructuredTextWeb,
   getHarmonyBridge,
   getWebDemoPaths,
+  inspectGitRepoWeb,
   loadStoreWeb,
   mergeThreeWayWeb,
   patchHexFileWeb,
   planFolderSyncWeb,
+  readGitFileContentWeb,
   readHexPageWeb,
   readTextFileWeb,
   saveStoreWeb,
@@ -63,14 +76,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.0',
+      version: harmony.getAppVersion() || '1.0.1',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: 'HarmonyOS Sandbox',
     };
   }
   return {
-    version: '1.0.0',
+    version: '1.0.1',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -527,6 +540,118 @@ export async function saveExportReport(
     if (!target) return null;
     return invoke<string>('write_report_file_cmd', { path: target, content });
   }
-  const mime = extensions.includes('patch') || extensions.includes('diff') ? 'text/plain' : 'text/html';
+  const mime = extensions.includes('csv')
+    ? 'text/csv'
+    : extensions.includes('patch') || extensions.includes('diff')
+      ? 'text/plain'
+      : 'text/html';
   return downloadOrSaveReportWeb(defaultFileName, content, mime);
+}
+
+export async function formatStructuredText(
+  text: string,
+  kind: string,
+  sortKeys = false,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('format_structured_text_cmd', { text, kind, sortKeys });
+  }
+  return formatStructuredTextWeb(text, kind, sortKeys);
+}
+
+export async function renamePath(src: string, newName: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('rename_path_cmd', { src, newName });
+  }
+  throw new Error('本地文件重命名需在桌面客户端中执行');
+}
+
+export async function createDirPath(parent: string, dirName: string): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('create_dir_path_cmd', { parent, dirName });
+  }
+  throw new Error('新建文件夹需在桌面客户端中执行');
+}
+
+export async function exportFolderDiffCsv(result: FolderCompareResult): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_folder_diff_csv_cmd', { result });
+  }
+  return exportFolderDiffCsvWeb(result);
+}
+
+export async function findDuplicateFiles(root: string): Promise<DuplicateGroup[]> {
+  if (isTauriRuntime()) {
+    return invoke<DuplicateGroup[]>('find_duplicate_files_cmd', { root });
+  }
+  return findDuplicateFilesWeb(root);
+}
+
+export async function inspectGitRepo(path: string): Promise<GitRepoInfo> {
+  if (isTauriRuntime()) {
+    return invoke<GitRepoInfo>('inspect_git_repo_cmd', { path });
+  }
+  return inspectGitRepoWeb(path);
+}
+
+export async function compareGitRefs(
+  repoRoot: string,
+  leftRef: string,
+  rightRef: string,
+): Promise<GitCompareResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitCompareResult>('compare_git_refs_cmd', { repoRoot, leftRef, rightRef });
+  }
+  return compareGitRefsWeb(repoRoot, leftRef, rightRef);
+}
+
+export async function readGitFileContent(
+  repoRoot: string,
+  gitRef: string,
+  relPath: string,
+): Promise<TextFileDocument> {
+  if (isTauriRuntime()) {
+    return invoke<TextFileDocument>('read_git_file_content_cmd', { repoRoot, gitRef, relPath });
+  }
+  return readGitFileContentWeb(repoRoot, gitRef, relPath);
+}
+
+export async function checkoutGitFile(
+  repoRoot: string,
+  sourceRef: string,
+  relPath: string,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('checkout_git_file_cmd', { repoRoot, sourceRef, relPath });
+    return;
+  }
+  checkoutGitFileWeb(repoRoot, sourceRef, relPath);
+}
+
+export async function exportGitDiffPatch(
+  repoRoot: string,
+  leftRef: string,
+  rightRef: string,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_git_diff_patch_cmd', { repoRoot, leftRef, rightRef });
+  }
+  return exportGitDiffPatchWeb(repoRoot, leftRef, rightRef);
+}
+
+export async function exportGitDiffHtml(
+  repoRoot: string,
+  result: GitCompareResult,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_git_diff_html_cmd', { repoRoot, result });
+  }
+  return exportGitDiffHtmlWeb(repoRoot, result);
+}
+
+export async function configureGitExternalTool(exePath?: string | null): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('configure_git_external_tool_cmd', { exePath: exePath ?? null });
+  }
+  return configureGitExternalToolWeb(exePath);
 }
