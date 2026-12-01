@@ -15,11 +15,62 @@ import {
 import type {
   AlignedDiffRow,
   DiffHunkSummary,
+  DiffRowKind,
   InlineSpan,
   TextDiffOptions,
   TextDiffResult,
 } from '../api/types';
 import { basename, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
+
+type ExtendedDiffOptions = TextDiffOptions & {
+  wordLevelInline?: boolean;
+  ignoreNumbers?: boolean;
+};
+
+type ViewMode = 'sideBySide' | 'unified';
+
+type DisplayItem =
+  | { type: 'row'; row: AlignedDiffRow }
+  | {
+      type: 'fold';
+      id: string;
+      startRow: number;
+      endRow: number;
+      count: number;
+      leftRange: string;
+      rightRange: string;
+    };
+
+interface UnifiedDisplayLine {
+  key: string;
+  row: AlignedDiffRow;
+  hunk: DiffHunkSummary | null;
+  lineKind: 'equal' | 'unimportant' | 'removed' | 'added';
+  prefix: ' ' | '-' | '+';
+  leftLineNo: number | null;
+  rightLineNo: number | null;
+  text: string;
+  spans: InlineSpan[] | null;
+  side: 'left' | 'right' | 'both';
+}
+
+type UnifiedItem =
+  | { type: 'fold'; id: string; startRow: number; endRow: number; count: number; leftRange: string; rightRange: string }
+  | { type: 'hunkHeader'; hunk: DiffHunkSummary }
+  | { type: 'line'; line: UnifiedDisplayLine };
+
+interface RibbonPath {
+  hunkId: number;
+  kind: DiffRowKind;
+  fillPath: string;
+  topPath: string;
+  bottomPath: string;
+  active: boolean;
+  hovered: boolean;
+}
+
+const CONTEXT_LINES = 3;
+const MIN_FOLD_LINES = 4;
 
 type TransformKind =
   | 'json'
@@ -73,6 +124,10 @@ const leftLang = ref('plaintext');
 const rightLang = ref('plaintext');
 
 const filterMode = ref<'all' | 'diffs' | 'context' | 'same'>('all');
+const viewMode = ref<ViewMode>('sideBySide');
+const collapseUnchanged = ref(false);
+const expandedFolds = ref<Set<string>>(new Set());
+const hoveredHunkId = ref<number | null>(null);
 const editRawMode = ref(false);
 const wordWrap = ref(false);
 const showRules = ref(false);
@@ -90,7 +145,7 @@ const findInputRef = ref<HTMLInputElement | null>(null);
 const gotoInputRef = ref<HTMLInputElement | null>(null);
 const formatMenuRef = ref<HTMLElement | null>(null);
 
-const diffOptions = ref<TextDiffOptions>({
+const diffOptions = ref<ExtendedDiffOptions>({
   ignoreCase: false,
   whitespace: 'exact',
   ignoreBlankLines: false,
@@ -99,6 +154,8 @@ const diffOptions = ref<TextDiffOptions>({
   unimportantRegexes: [],
   algorithm: 'myers',
   computeInline: true,
+  wordLevelInline: false,
+  ignoreNumbers: false,
 });
 
 const diffResult = ref<TextDiffResult | null>(null);
@@ -107,6 +164,15 @@ const activeHunkIdx = ref<number>(-1);
 const scrollContainer = ref<HTMLElement | null>(null);
 const undoStack = ref<Array<{ left: string; right: string }>>([]);
 const redoStack = ref<Array<{ left: string; right: string }>>([]);
+
+// IntelliJ IDEA SVG Bezier Ribbon state
+const ribbonBox = ref({ left: 0, width: 46, height: 0 });
+const ribbons = ref<RibbonPath[]>([]);
+const viewportThumb = ref({ topPct: 0, heightPct: 100 });
+let rowElMap = new Map<number, HTMLElement>();
+let firstMidEl: HTMLElement | null = null;
+let ribbonRafId: number | null = null;
+let resizeObserver: ResizeObserver | null = null;
 
 // Bookmarks keyed by aligned rowIndex
 const bookmarkedRows = ref<Set<number>>(new Set());
@@ -130,18 +196,54 @@ watch(
 );
 
 watch(
+  () => [props.leftPath, props.rightPath],
+  async ([nextLeft, nextRight]) => {
+    const l = (nextLeft ?? '').trim();
+    const r = (nextRight ?? '').trim();
+    let needLeft = false;
+    let needRight = false;
+
+    if (l && l !== leftPathInput.value.trim()) {
+      leftPathInput.value = l;
+      needLeft = true;
+    }
+    if (r && r !== rightPathInput.value.trim()) {
+      rightPathInput.value = r;
+      needRight = true;
+    }
+
+    if (needLeft && needRight) {
+      await Promise.all([loadSide('left', null, true), loadSide('right', null, true)]);
+      await computeDiff();
+    } else if (needLeft) {
+      await loadSide('left', null, true);
+      await computeDiff();
+    } else if (needRight) {
+      await loadSide('right', null, true);
+      await computeDiff();
+    }
+  },
+);
+
+watch(
   () => [props.initialLeftText, props.initialRightText, props.initialLeftLabel, props.initialRightLabel],
   ([lText, rText, lLabel, rLabel]) => {
     let changed = false;
     if (lLabel !== undefined) leftLabel.value = lLabel;
     if (rLabel !== undefined) rightLabel.value = rLabel;
     if (lText !== undefined) {
+      if (!(props.leftPath ?? '').trim()) {
+        leftPathInput.value = '';
+      }
       leftText.value = lText;
       leftLang.value = inferLanguage(leftPathInput.value || leftLabel.value, lText);
       leftDirty.value = false;
       changed = true;
     }
     if (rText !== undefined) {
+      if (!(props.rightPath ?? '').trim()) {
+        rightPathInput.value = '';
+      }
       rightText.value = rText;
       rightLang.value = inferLanguage(rightPathInput.value || rightLabel.value, rText);
       rightDirty.value = false;
@@ -460,7 +562,7 @@ function scheduleRecompute() {
 }
 
 async function computeDiff() {
-  const opts: TextDiffOptions = {
+  const opts: ExtendedDiffOptions = {
     ...diffOptions.value,
     unimportantRegexes: unimportantRegexInput.value
       .split('\n')
@@ -487,12 +589,19 @@ async function computeDiff() {
       'status',
       `文本对比 · ${s.totalHunks} 处差异块 · 修改 ${s.changedLines} 行 · 仅左 ${s.leftOnlyLines} · 仅右 ${s.rightOnlyLines} · 相同 ${s.sameLines}`,
     );
+    await nextTick();
+    rebuildRowElMap();
+    scheduleRibbonUpdate();
   } catch (err) {
     emit('notify', String(err), 'error');
   }
 }
 
-async function loadSide(side: 'left' | 'right', encodingOverride?: string | null) {
+async function loadSide(
+  side: 'left' | 'right',
+  encodingOverride?: string | null,
+  skipPostActions = false,
+) {
   const path = (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
   if (!path) return;
   try {
@@ -514,16 +623,26 @@ async function loadSide(side: 'left' | 'right', encodingOverride?: string | null
       rightLabel.value = '';
       rightDirty.value = false;
     }
-    emit('update-paths', leftPathInput.value, rightPathInput.value);
-    await computeDiff();
+    if (!skipPostActions) {
+      emit('update-paths', leftPathInput.value, rightPathInput.value);
+      await computeDiff();
+    }
   } catch (err) {
     emit('notify', String(err), 'error');
   }
 }
 
 async function loadBoth() {
+  if (props.leftPath && !leftPathInput.value.trim()) {
+    leftPathInput.value = props.leftPath;
+  }
+  if (props.rightPath && !rightPathInput.value.trim()) {
+    rightPathInput.value = props.rightPath;
+  }
+
   const hasInlineLeft = props.initialLeftText !== undefined;
   const hasInlineRight = props.initialRightText !== undefined;
+  const tasks: Promise<void>[] = [];
 
   if (hasInlineLeft) {
     leftText.value = props.initialLeftText ?? '';
@@ -531,7 +650,7 @@ async function loadBoth() {
     leftLang.value = inferLanguage(leftPathInput.value || leftLabel.value, leftText.value);
     leftDirty.value = false;
   } else if (leftPathInput.value.trim()) {
-    await loadSide('left');
+    tasks.push(loadSide('left', null, true));
   }
 
   if (hasInlineRight) {
@@ -540,12 +659,13 @@ async function loadBoth() {
     rightLang.value = inferLanguage(rightPathInput.value || rightLabel.value, rightText.value);
     rightDirty.value = false;
   } else if (rightPathInput.value.trim()) {
-    await loadSide('right');
+    tasks.push(loadSide('right', null, true));
   }
 
-  if (hasInlineLeft || hasInlineRight || (!leftPathInput.value.trim() && !rightPathInput.value.trim())) {
-    await computeDiff();
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
   }
+  await computeDiff();
 }
 
 async function browseSide(side: 'left' | 'right') {
@@ -631,6 +751,7 @@ function clearBoth() {
   leftDirty.value = false;
   rightDirty.value = false;
   bookmarkedRows.value = new Set();
+  expandedFolds.value = new Set();
   activeRowIndex.value = 0;
   activeHunkIdx.value = -1;
   emit('update-paths', '', '');
@@ -908,6 +1029,15 @@ const visibleRows = computed<AlignedDiffRow[]>(() => {
   return all.filter((_, idx) => keep.has(idx));
 });
 
+const hunkById = computed<Map<number, DiffHunkSummary>>(() => {
+  const map = new Map<number, DiffHunkSummary>();
+  if (!diffResult.value) return map;
+  for (const h of diffResult.value.hunks) {
+    map.set(h.id, h);
+  }
+  return map;
+});
+
 const hunkStartRowMap = computed<Map<number, DiffHunkSummary>>(() => {
   const map = new Map<number, DiffHunkSummary>();
   if (!diffResult.value) return map;
@@ -916,6 +1046,372 @@ const hunkStartRowMap = computed<Map<number, DiffHunkSummary>>(() => {
   }
   return map;
 });
+
+const sideDisplayItems = computed<DisplayItem[]>(() => {
+  const rows = visibleRows.value;
+  if (rows.length === 0) return [];
+  const hunks = diffResult.value?.hunks ?? [];
+
+  if (!collapseUnchanged.value || filterMode.value !== 'all' || hunks.length === 0) {
+    return rows.map((row) => ({ type: 'row', row }));
+  }
+
+  const n = rows.length;
+  const keep = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (rows[i].kind !== 'equal' && rows[i].kind !== 'unimportant') {
+      const lo = Math.max(0, i - CONTEXT_LINES);
+      const hi = Math.min(n - 1, i + CONTEXT_LINES);
+      for (let j = lo; j <= hi; j++) keep[j] = 1;
+    }
+  }
+
+  const items: DisplayItem[] = [];
+  let i = 0;
+  while (i < n) {
+    if (keep[i]) {
+      items.push({ type: 'row', row: rows[i] });
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < n && !keep[i]) i++;
+    const end = i - 1;
+    const count = end - start + 1;
+    const id = `${rows[start].rowIndex}-${rows[end].rowIndex}`;
+    if (count < MIN_FOLD_LINES || expandedFolds.value.has(id)) {
+      for (let k = start; k <= end; k++) {
+        items.push({ type: 'row', row: rows[k] });
+      }
+    } else {
+      const firstRow = rows[start];
+      const lastRow = rows[end];
+      const leftRange =
+        firstRow.leftLineNo != null && lastRow.leftLineNo != null
+          ? `L ${firstRow.leftLineNo}–${lastRow.leftLineNo}`
+          : '';
+      const rightRange =
+        firstRow.rightLineNo != null && lastRow.rightLineNo != null
+          ? `R ${firstRow.rightLineNo}–${lastRow.rightLineNo}`
+          : '';
+      items.push({
+        type: 'fold',
+        id,
+        startRow: firstRow.rowIndex,
+        endRow: lastRow.rowIndex,
+        count,
+        leftRange,
+        rightRange,
+      });
+    }
+  }
+  return items;
+});
+
+const collapsedLineTotal = computed<number>(() =>
+  sideDisplayItems.value.reduce((acc, it) => (it.type === 'fold' ? acc + it.count : acc), 0),
+);
+
+const unifiedItems = computed<UnifiedItem[]>(() => {
+  const base = sideDisplayItems.value;
+  if (base.length === 0) return [];
+  const out: UnifiedItem[] = [];
+  let idx = 0;
+
+  while (idx < base.length) {
+    const item = base[idx];
+    if (item.type === 'fold') {
+      out.push(item);
+      idx++;
+      continue;
+    }
+    const row = item.row;
+    if (row.hunkId == null) {
+      out.push({
+        type: 'line',
+        line: {
+          key: `eq-${row.rowIndex}`,
+          row,
+          hunk: null,
+          lineKind: row.kind === 'unimportant' ? 'unimportant' : 'equal',
+          prefix: ' ',
+          leftLineNo: row.leftLineNo ?? null,
+          rightLineNo: row.rightLineNo ?? null,
+          text: row.rightText ?? row.leftText ?? '',
+          spans: null,
+          side: 'both',
+        },
+      });
+      idx++;
+      continue;
+    }
+
+    const hId = row.hunkId;
+    const hunk = hunkById.value.get(hId) ?? null;
+    const hunkRows: AlignedDiffRow[] = [];
+    while (idx < base.length) {
+      const next = base[idx];
+      if (next.type !== 'row' || next.row.hunkId !== hId) break;
+      hunkRows.push(next.row);
+      idx++;
+    }
+
+    if (hunk) {
+      out.push({ type: 'hunkHeader', hunk });
+    }
+
+    for (const r of hunkRows) {
+      if (r.leftText != null) {
+        out.push({
+          type: 'line',
+          line: {
+            key: `rem-${r.rowIndex}`,
+            row: r,
+            hunk,
+            lineKind: 'removed',
+            prefix: '-',
+            leftLineNo: r.leftLineNo ?? null,
+            rightLineNo: null,
+            text: r.leftText,
+            spans: r.leftSpans ?? null,
+            side: 'left',
+          },
+        });
+      }
+    }
+    for (const r of hunkRows) {
+      if (r.rightText != null) {
+        out.push({
+          type: 'line',
+          line: {
+            key: `add-${r.rowIndex}`,
+            row: r,
+            hunk,
+            lineKind: 'added',
+            prefix: '+',
+            leftLineNo: null,
+            rightLineNo: r.rightLineNo ?? null,
+            text: r.rightText,
+            spans: r.rightSpans ?? null,
+            side: 'right',
+          },
+        });
+      }
+    }
+  }
+  return out;
+});
+
+function setFilterMode(mode: 'all' | 'diffs' | 'context' | 'same') {
+  filterMode.value = mode;
+  if (mode !== 'all') {
+    collapseUnchanged.value = false;
+  }
+  void nextTick(() => {
+    rebuildRowElMap();
+    scheduleRibbonUpdate();
+  });
+}
+
+function setViewMode(mode: ViewMode) {
+  viewMode.value = mode;
+  if (editRawMode.value) editRawMode.value = false;
+  void nextTick(() => {
+    rebuildRowElMap();
+    scheduleRibbonUpdate();
+  });
+}
+
+function toggleCollapseUnchanged() {
+  if (!collapseUnchanged.value) {
+    filterMode.value = 'all';
+    expandedFolds.value = new Set();
+    collapseUnchanged.value = true;
+  } else {
+    collapseUnchanged.value = false;
+    expandedFolds.value = new Set();
+  }
+  void nextTick(() => {
+    rebuildRowElMap();
+    scheduleRibbonUpdate();
+  });
+}
+
+function expandFold(id: string) {
+  const next = new Set(expandedFolds.value);
+  next.add(id);
+  expandedFolds.value = next;
+  void nextTick(() => {
+    rebuildRowElMap();
+    scheduleRibbonUpdate();
+  });
+}
+
+function expandFoldContaining(rowIndex: number): boolean {
+  if (!collapseUnchanged.value) return false;
+  for (const item of sideDisplayItems.value) {
+    if (item.type === 'fold' && rowIndex >= item.startRow && rowIndex <= item.endRow) {
+      const next = new Set(expandedFolds.value);
+      next.add(item.id);
+      expandedFolds.value = next;
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------- IntelliJ IDEA SVG Bezier Connecting Ribbons ----------
+
+function rebuildRowElMap() {
+  rowElMap = new Map<number, HTMLElement>();
+  firstMidEl = null;
+  const sc = scrollContainer.value;
+  if (!sc || viewMode.value !== 'sideBySide' || editRawMode.value) return;
+  const rowEls = sc.querySelectorAll<HTMLElement>('[data-row]');
+  for (const el of rowEls) {
+    const idx = Number(el.dataset.row);
+    if (Number.isFinite(idx)) {
+      rowElMap.set(idx, el);
+    }
+  }
+  firstMidEl = sc.querySelector<HTMLElement>('.td-mid');
+}
+
+function updateRibbonsNow() {
+  ribbonRafId = null;
+  const sc = scrollContainer.value;
+  if (!sc) return;
+
+  if (sc.scrollHeight > 0) {
+    const topPct = (sc.scrollTop / sc.scrollHeight) * 100;
+    const heightPct = Math.max(4, Math.min(100, (sc.clientHeight / sc.scrollHeight) * 100));
+    viewportThumb.value = { topPct, heightPct };
+  }
+
+  if (viewMode.value !== 'sideBySide' || editRawMode.value || !diffResult.value) {
+    ribbons.value = [];
+    return;
+  }
+
+  if (!firstMidEl || !firstMidEl.isConnected) {
+    rebuildRowElMap();
+  }
+  if (!firstMidEl) {
+    ribbons.value = [];
+    return;
+  }
+
+  const scRect = sc.getBoundingClientRect();
+  const midRect = firstMidEl.getBoundingClientRect();
+  const w = Math.max(1, Math.round(midRect.width));
+  const vh = Math.max(1, sc.clientHeight);
+  ribbonBox.value = {
+    left: midRect.left - scRect.left,
+    width: w,
+    height: vh,
+  };
+
+  const rows = diffResult.value.rows;
+  const hunks = diffResult.value.hunks;
+  const out: RibbonPath[] = [];
+  const activeHunk = activeHunkIdx.value >= 0 ? hunks[activeHunkIdx.value]?.id ?? -1 : -1;
+
+  for (const h of hunks) {
+    let lFirstIdx = -1;
+    let lLastIdx = -1;
+    let rFirstIdx = -1;
+    let rLastIdx = -1;
+
+    for (let ri = h.startRow; ri <= h.endRow && ri < rows.length; ri++) {
+      const r = rows[ri];
+      if (r.leftText != null) {
+        if (lFirstIdx < 0) lFirstIdx = ri;
+        lLastIdx = ri;
+      }
+      if (r.rightText != null) {
+        if (rFirstIdx < 0) rFirstIdx = ri;
+        rLastIdx = ri;
+      }
+    }
+
+    if (!rowElMap.has(h.startRow)) continue;
+
+    let ly1 = 0;
+    let ly2 = 0;
+    let ry1 = 0;
+    let ry2 = 0;
+
+    if (lFirstIdx >= 0) {
+      const el1 = rowElMap.get(lFirstIdx);
+      const el2 = rowElMap.get(lLastIdx);
+      if (!el1 || !el2) continue;
+      ly1 = el1.getBoundingClientRect().top - scRect.top;
+      ly2 = el2.getBoundingClientRect().bottom - scRect.top;
+    }
+
+    if (rFirstIdx >= 0) {
+      const el1 = rowElMap.get(rFirstIdx);
+      const el2 = rowElMap.get(rLastIdx);
+      if (!el1 || !el2) continue;
+      ry1 = el1.getBoundingClientRect().top - scRect.top;
+      ry2 = el2.getBoundingClientRect().bottom - scRect.top;
+    }
+
+    if (lFirstIdx < 0 && rFirstIdx >= 0) {
+      ly1 = ry1;
+      ly2 = ry1 + 2;
+    } else if (rFirstIdx < 0 && lFirstIdx >= 0) {
+      ry1 = ly1;
+      ry2 = ly1 + 2;
+    } else if (lFirstIdx < 0 && rFirstIdx < 0) {
+      continue;
+    }
+
+    if (Math.max(ly2, ry2) < -24 || Math.min(ly1, ry1) > vh + 24) {
+      continue;
+    }
+
+    const cx1 = +(w * 0.44).toFixed(2);
+    const cx2 = +(w * 0.56).toFixed(2);
+    const yL1 = +ly1.toFixed(2);
+    const yL2 = +ly2.toFixed(2);
+    const yR1 = +ry1.toFixed(2);
+    const yR2 = +ry2.toFixed(2);
+
+    const topPath = `M 0 ${yL1} C ${cx1} ${yL1}, ${cx2} ${yR1}, ${w} ${yR1}`;
+    const bottomPath = `M 0 ${yL2} C ${cx1} ${yL2}, ${cx2} ${yR2}, ${w} ${yR2}`;
+    const fillPath = `${topPath} L ${w} ${yR2} C ${cx2} ${yR2}, ${cx1} ${yL2}, 0 ${yL2} Z`;
+
+    out.push({
+      hunkId: h.id,
+      kind: h.kind,
+      fillPath,
+      topPath,
+      bottomPath,
+      active: h.id === activeHunk,
+      hovered: h.id === hoveredHunkId.value,
+    });
+  }
+
+  ribbons.value = out;
+}
+
+function scheduleRibbonUpdate() {
+  if (ribbonRafId != null) return;
+  ribbonRafId = window.requestAnimationFrame(updateRibbonsNow);
+}
+
+function onScroll() {
+  scheduleRibbonUpdate();
+}
+
+function onRowHover(hunkId: number | null | undefined) {
+  const next = hunkId ?? null;
+  if (hoveredHunkId.value !== next) {
+    hoveredHunkId.value = next;
+    scheduleRibbonUpdate();
+  }
+}
 
 const activeRow = computed<AlignedDiffRow | null>(() => {
   if (!diffResult.value) return null;
@@ -983,14 +1479,27 @@ const minimapMatchRows = computed<number[]>(() => {
 
 function jumpToRow(rowIndex: number) {
   activeRowIndex.value = rowIndex;
+  const expanded = expandFoldContaining(rowIndex);
+  if (expanded) {
+    void nextTick(() => {
+      rebuildRowElMap();
+      const target = scrollContainer.value?.querySelector(`[data-row="${rowIndex}"]`) as HTMLElement | null;
+      if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      scheduleRibbonUpdate();
+    });
+    return;
+  }
   const el = scrollContainer.value?.querySelector(`[data-row="${rowIndex}"]`) as HTMLElement | null;
   if (el) {
     el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    scheduleRibbonUpdate();
   } else if (filterMode.value !== 'all') {
     filterMode.value = 'all';
     void nextTick(() => {
+      rebuildRowElMap();
       const target = scrollContainer.value?.querySelector(`[data-row="${rowIndex}"]`) as HTMLElement | null;
       if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      scheduleRibbonUpdate();
     });
   }
 }
@@ -1279,31 +1788,31 @@ function handleDocumentClick(ev: MouseEvent) {
   }
 }
 
-function handleDrop(side: 'left' | 'right', ev: DragEvent) {
-  ev.preventDefault();
-  const file = ev.dataTransfer?.files?.[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    const text = typeof reader.result === 'string' ? reader.result : '';
-    pushUndo();
-    if (side === 'left') {
-      leftPathInput.value = file.name;
-      leftLabel.value = '';
-      leftText.value = text;
-      leftLang.value = inferLanguage(file.name, text);
-      leftDirty.value = true;
-    } else {
-      rightPathInput.value = file.name;
-      rightLabel.value = '';
-      rightText.value = text;
-      rightLang.value = inferLanguage(file.name, text);
-      rightDirty.value = true;
+watch(
+  scrollContainer,
+  (el) => {
+    resizeObserver?.disconnect();
+    resizeObserver = null;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        rebuildRowElMap();
+        scheduleRibbonUpdate();
+      });
+      resizeObserver.observe(el);
+      void nextTick(() => {
+        rebuildRowElMap();
+        scheduleRibbonUpdate();
+      });
     }
-    void computeDiff();
-  };
-  reader.readAsText(file);
-}
+  },
+  { flush: 'post' },
+);
+
+watch([viewMode, filterMode, collapseUnchanged, wordWrap, editRawMode, () => props.fontSize], async () => {
+  await nextTick();
+  rebuildRowElMap();
+  scheduleRibbonUpdate();
+});
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown);
@@ -1314,6 +1823,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeydown);
   window.removeEventListener('click', handleDocumentClick);
+  if (ribbonRafId != null) window.cancelAnimationFrame(ribbonRafId);
+  resizeObserver?.disconnect();
 });
 </script>
 
@@ -1337,10 +1848,41 @@ onBeforeUnmount(() => {
       </button>
       <div class="toolbar-sep" />
 
-      <button class="btn sm" :class="{ active: filterMode === 'all' }" @click="filterMode = 'all'">{{ t('filterAll') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'diffs' }" @click="filterMode = 'diffs'">{{ t('filterDiffs') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'context' }" @click="filterMode = 'context'">{{ t('filterContext') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'same' }" @click="filterMode = 'same'">{{ t('filterSame') }}</button>
+      <button class="btn sm" :class="{ active: filterMode === 'all' && !collapseUnchanged }" @click="setFilterMode('all')">{{ t('filterAll') }}</button>
+      <button class="btn sm" :class="{ active: filterMode === 'diffs' }" @click="setFilterMode('diffs')">{{ t('filterDiffs') }}</button>
+      <button class="btn sm" :class="{ active: filterMode === 'context' }" @click="setFilterMode('context')">{{ t('filterContext') }}</button>
+      <button class="btn sm" :class="{ active: filterMode === 'same' }" @click="setFilterMode('same')">{{ t('filterSame') }}</button>
+
+      <div class="toolbar-sep" />
+
+      <!-- Side-by-Side vs Unified Inline Switcher -->
+      <div class="view-segmented" role="group" aria-label="对比视图模式">
+        <button
+          class="seg-btn"
+          :class="{ active: viewMode === 'sideBySide' && !editRawMode }"
+          title="左右并排对比（含 IDEA 贝塞尔差异连线）"
+          @click="setViewMode('sideBySide')"
+        >
+          并排
+        </button>
+        <button
+          class="seg-btn"
+          :class="{ active: viewMode === 'unified' && !editRawMode }"
+          title="统一内联差异视图 (Unified Inline)"
+          @click="setViewMode('unified')"
+        >
+          统一
+        </button>
+      </div>
+      <button
+        class="btn sm"
+        :class="{ active: collapseUnchanged }"
+        title="折叠未变更代码片段（保留差异块上下 ±3 行上下文，可单独点击展开）"
+        @click="toggleCollapseUnchanged"
+      >
+        ⋯ 折叠未变更
+        <span v-if="collapseUnchanged && collapsedLineTotal > 0" class="fold-count-pill">{{ collapsedLineTotal }}</span>
+      </button>
 
       <div class="toolbar-sep" />
 
@@ -1433,6 +1975,14 @@ onBeforeUnmount(() => {
       <label class="rule-check"><input v-model="diffOptions.ignoreBlankLines" type="checkbox" @change="computeDiff" /> {{ t('ignoreBlankLines') }}</label>
       <label class="rule-check"><input v-model="diffOptions.ignoreComments" type="checkbox" @change="computeDiff" /> {{ t('ignoreComments') }}</label>
       <label class="rule-check"><input v-model="diffOptions.ignoreLineEndings" type="checkbox" @change="computeDiff" /> {{ t('ignoreLineEndings') }}</label>
+      <label class="rule-check" title="按完整单词而非单字符高亮行内差异 (IntelliJ IDEA 风格)">
+        <input v-model="diffOptions.wordLevelInline" type="checkbox" @change="computeDiff" />
+        词级内联差异
+      </label>
+      <label class="rule-check" title="比较行时忽略纯数字/小数差异">
+        <input v-model="diffOptions.ignoreNumbers" type="checkbox" @change="computeDiff" />
+        忽略数字
+      </label>
       <label class="rule-select">
         {{ t('whitespace') }}:
         <select v-model="diffOptions.whitespace" class="select" @change="computeDiff">
@@ -1517,7 +2067,7 @@ onBeforeUnmount(() => {
 
     <!-- Dual Path & Encoding Bar -->
     <div class="path-bar-grid">
-      <div class="path-box" @dragover.prevent @drop="handleDrop('left', $event)">
+      <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
         <span v-if="leftLabel && !leftPathInput" class="virtual-label" :title="leftLabel">{{ leftLabel }}</span>
         <input
@@ -1540,7 +2090,7 @@ onBeforeUnmount(() => {
       <button class="btn ghost sm" @click="swapSides" :title="t('swap')">
         <Icon name="swap" :size="14" />
       </button>
-      <div class="path-box" @dragover.prevent @drop="handleDrop('right', $event)">
+      <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
         <span v-if="rightLabel && !rightPathInput" class="virtual-label" :title="rightLabel">{{ rightLabel }}</span>
         <input
@@ -1582,10 +2132,14 @@ onBeforeUnmount(() => {
       />
     </div>
 
-    <!-- Synchronized Beyond Compare Diff Workspace -->
+    <!-- Synchronized Diff Workspace (Side-by-Side with IDEA Bezier Ribbons / Unified Inline) -->
     <div v-else class="td-workspace">
-      <!-- Vertical Diff Overview Minimap (Hunks + Search Matches + Bookmarks) -->
+      <!-- Vertical Diff Overview Minimap (Hunks + Search Matches + Bookmarks + Viewport Thumb) -->
       <div class="td-minimap" title="点击快速定位差异、书签或搜索匹配位置" @click="onMinimapClick">
+        <div
+          class="td-mini-viewport"
+          :style="{ top: `${viewportThumb.topPct}%`, height: `${viewportThumb.heightPct}%` }"
+        />
         <template v-if="diffResult && diffResult.rows.length > 0">
           <div
             v-for="h in diffResult.hunks"
@@ -1612,153 +2166,333 @@ onBeforeUnmount(() => {
         </template>
       </div>
 
-      <!-- Synchronized Side-by-Side Diff Table -->
+      <!-- Synchronized Diff Table (Side-by-Side or Unified Inline) -->
       <div
         ref="scrollContainer"
         class="td-scroll"
         :class="{ wrap: wordWrap }"
         :style="{ fontSize: `${fontSize || 13}px` }"
-        @dragover.prevent
+        @scroll="onScroll"
       >
-        <div
-          v-for="row in visibleRows"
-          :key="row.rowIndex"
-          :data-row="row.rowIndex"
-          class="td-row"
-          :class="[
-            `k-${row.kind}`,
-            {
-              active: activeRowIndex === row.rowIndex,
-              'find-match': matchedRowSet.has(row.rowIndex),
-              bookmarked: bookmarkedRows.has(row.rowIndex),
-            },
-          ]"
-          @click="activeRowIndex = row.rowIndex"
-        >
-          <!-- Left Line Number Gutter (click to toggle bookmark) -->
-          <div
-            class="td-ln"
-            :class="{ bookmarked: bookmarkedRows.has(row.rowIndex) }"
-            title="点击切换行书签 (F2 跳转)"
-            @click.stop="toggleBookmark(row.rowIndex)"
-          >
-            <span v-if="bookmarkedRows.has(row.rowIndex)" class="bm-dot" aria-hidden="true" />
-            <span>{{ row.leftLineNo ?? '' }}</span>
-          </div>
-
-          <!-- Left Code Cell (double-click for inline line editing) -->
-          <div
-            class="td-code left"
-            :class="{ empty: row.leftText == null, editing: isEditingCell(row.rowIndex, 'left') }"
-            title="双击可直接在行内编辑此行"
-            @dblclick.stop="startInlineEdit(row, 'left')"
-          >
-            <input
-              v-if="isEditingCell(row.rowIndex, 'left')"
-              :ref="setInlineInputRef"
-              v-model="editingValue"
-              class="td-inline-input"
-              spellcheck="false"
-              @keydown.enter.prevent.stop="commitInlineEdit"
-              @keydown.escape.prevent.stop="cancelInlineEdit"
-              @blur="commitInlineEdit"
-              @click.stop
-            />
-            <template v-else-if="row.leftSpans">
-              <span
-                v-for="(sp, si) in row.leftSpans"
-                :key="si"
-                :class="{ 'inline-chg-l': sp.changed }"
+        <div v-if="sideDisplayItems.length > 0" class="td-rows-wrap">
+          <!-- IntelliJ IDEA SVG Bezier Connecting Ribbons (Sticky Viewport Layer) -->
+          <div v-if="viewMode === 'sideBySide'" class="td-ribbon-sticky">
+            <svg
+              class="td-ribbon-svg"
+              :style="{
+                left: `${ribbonBox.left}px`,
+                width: `${ribbonBox.width}px`,
+                height: `${ribbonBox.height}px`,
+              }"
+              :viewBox="`0 0 ${Math.max(1, ribbonBox.width)} ${Math.max(1, ribbonBox.height)}`"
+              preserveAspectRatio="none"
+            >
+              <g
+                v-for="rb in ribbons"
+                :key="rb.hunkId"
+                :class="['td-ribbon-group', `rk-${rb.kind}`, { active: rb.active, hovered: rb.hovered }]"
               >
-                <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
-                  <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
-                  <template v-else>{{ seg.text }}</template>
-                </template>
-              </span>
-            </template>
-            <span
-              v-else-if="row.leftText != null"
-              v-html="renderHighlightedLine(row.leftText, leftLang)"
-            />
+                <path :d="rb.fillPath" class="td-ribbon-fill" />
+                <path :d="rb.topPath" class="td-ribbon-edge" />
+                <path :d="rb.bottomPath" class="td-ribbon-edge" />
+              </g>
+            </svg>
           </div>
 
-          <!-- Center Hunk & Single-Line Copy Gutter (Iconic BC Arrows) -->
-          <div class="td-mid">
-            <template v-if="hunkStartRowMap.has(row.rowIndex)">
-              <button
-                class="hunk-btn lr"
-                title="将此差异块从左复制到右"
-                @click.stop="copyHunk(hunkStartRowMap.get(row.rowIndex)!, 'lr')"
-              >→</button>
-              <button
-                class="hunk-btn rl"
-                title="将此差异块从右复制到左"
-                @click.stop="copyHunk(hunkStartRowMap.get(row.rowIndex)!, 'rl')"
-              >←</button>
-            </template>
-            <template v-else-if="row.kind !== 'equal' && row.kind !== 'unimportant'">
-              <button
-                class="hunk-btn lr single"
-                title="仅复制此行 L→R"
-                @click.stop="copySingleLine(row, 'lr')"
-              >→</button>
-              <button
-                class="hunk-btn rl single"
-                title="仅复制此行 R→L"
-                @click.stop="copySingleLine(row, 'rl')"
-              >←</button>
-            </template>
-          </div>
-
-          <!-- Right Line Number Gutter (click to toggle bookmark) -->
-          <div
-            class="td-ln"
-            :class="{ bookmarked: bookmarkedRows.has(row.rowIndex) }"
-            title="点击切换行书签 (F2 跳转)"
-            @click.stop="toggleBookmark(row.rowIndex)"
-          >
-            <span v-if="bookmarkedRows.has(row.rowIndex)" class="bm-dot" aria-hidden="true" />
-            <span>{{ row.rightLineNo ?? '' }}</span>
-          </div>
-
-          <!-- Right Code Cell (double-click for inline line editing) -->
-          <div
-            class="td-code right"
-            :class="{ empty: row.rightText == null, editing: isEditingCell(row.rowIndex, 'right') }"
-            title="双击可直接在行内编辑此行"
-            @dblclick.stop="startInlineEdit(row, 'right')"
-          >
-            <input
-              v-if="isEditingCell(row.rowIndex, 'right')"
-              :ref="setInlineInputRef"
-              v-model="editingValue"
-              class="td-inline-input"
-              spellcheck="false"
-              @keydown.enter.prevent.stop="commitInlineEdit"
-              @keydown.escape.prevent.stop="cancelInlineEdit"
-              @blur="commitInlineEdit"
-              @click.stop
-            />
-            <template v-else-if="row.rightSpans">
-              <span
-                v-for="(sp, si) in row.rightSpans"
-                :key="si"
-                :class="{ 'inline-chg-r': sp.changed }"
+          <!-- SIDE-BY-SIDE VIEW -->
+          <template v-if="viewMode === 'sideBySide'">
+            <template
+              v-for="item in sideDisplayItems"
+              :key="item.type === 'fold' ? `f-${item.id}` : `r-${item.row.rowIndex}`"
+            >
+              <!-- Collapsible Unchanged Fragment Expand Bar -->
+              <div
+                v-if="item.type === 'fold'"
+                class="td-fold-bar"
+                title="点击展开此未变更代码片段"
+                @click="expandFold(item.id)"
               >
-                <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
-                  <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
-                  <template v-else>{{ seg.text }}</template>
-                </template>
-              </span>
+                <span class="fold-dots">⋯</span>
+                <span>展开 {{ item.count }} 行未变更代码</span>
+                <span v-if="item.leftRange || item.rightRange" class="fold-range">
+                  ({{ [item.leftRange, item.rightRange].filter(Boolean).join(' · ') }})
+                </span>
+                <span class="fold-dots">⋯</span>
+              </div>
+
+              <!-- Side-by-Side Row -->
+              <div
+                v-else
+                :data-row="item.row.rowIndex"
+                class="td-row"
+                :class="[
+                  `k-${item.row.kind}`,
+                  {
+                    active: activeRowIndex === item.row.rowIndex,
+                    'find-match': matchedRowSet.has(item.row.rowIndex),
+                    bookmarked: bookmarkedRows.has(item.row.rowIndex),
+                    'hunk-hovered': item.row.hunkId != null && hoveredHunkId === item.row.hunkId,
+                  },
+                ]"
+                @click="activeRowIndex = item.row.rowIndex"
+                @mouseenter="onRowHover(item.row.hunkId)"
+                @mouseleave="onRowHover(null)"
+              >
+                <!-- Left Line Number Gutter (click to toggle bookmark) -->
+                <div
+                  class="td-ln"
+                  :class="{ bookmarked: bookmarkedRows.has(item.row.rowIndex) }"
+                  title="点击切换行书签 (F2 跳转)"
+                  @click.stop="toggleBookmark(item.row.rowIndex)"
+                >
+                  <span v-if="bookmarkedRows.has(item.row.rowIndex)" class="bm-dot" aria-hidden="true" />
+                  <span>{{ item.row.leftLineNo ?? '' }}</span>
+                </div>
+
+                <!-- Left Code Cell (double-click for inline line editing) -->
+                <div
+                  class="td-code left"
+                  :class="{ empty: item.row.leftText == null, editing: isEditingCell(item.row.rowIndex, 'left') }"
+                  title="双击可直接在行内编辑此行"
+                  @dblclick.stop="startInlineEdit(item.row, 'left')"
+                >
+                  <input
+                    v-if="isEditingCell(item.row.rowIndex, 'left')"
+                    :ref="setInlineInputRef"
+                    v-model="editingValue"
+                    class="td-inline-input"
+                    spellcheck="false"
+                    @keydown.enter.prevent.stop="commitInlineEdit"
+                    @keydown.escape.prevent.stop="cancelInlineEdit"
+                    @blur="commitInlineEdit"
+                    @click.stop
+                  />
+                  <template v-else-if="item.row.leftSpans">
+                    <span
+                      v-for="(sp, si) in item.row.leftSpans"
+                      :key="si"
+                      :class="{ 'inline-chg-l': sp.changed }"
+                    >
+                      <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
+                        <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
+                        <template v-else>{{ seg.text }}</template>
+                      </template>
+                    </span>
+                  </template>
+                  <span
+                    v-else-if="item.row.leftText != null"
+                    v-html="renderHighlightedLine(item.row.leftText, leftLang)"
+                  />
+                </div>
+
+                <!-- Center Hunk & Single-Line Copy Gutter (Iconic BC Arrows + IDEA Bezier Ribbons) -->
+                <div class="td-mid">
+                  <template v-if="hunkStartRowMap.has(item.row.rowIndex)">
+                    <button
+                      class="hunk-btn lr"
+                      title="将此差异块从左复制到右"
+                      @click.stop="copyHunk(hunkStartRowMap.get(item.row.rowIndex)!, 'lr')"
+                    >→</button>
+                    <button
+                      class="hunk-btn rl"
+                      title="将此差异块从右复制到左"
+                      @click.stop="copyHunk(hunkStartRowMap.get(item.row.rowIndex)!, 'rl')"
+                    >←</button>
+                  </template>
+                  <template v-else-if="item.row.kind !== 'equal' && item.row.kind !== 'unimportant'">
+                    <button
+                      class="hunk-btn lr single"
+                      title="仅复制此行 L→R"
+                      @click.stop="copySingleLine(item.row, 'lr')"
+                    >→</button>
+                    <button
+                      class="hunk-btn rl single"
+                      title="仅复制此行 R→L"
+                      @click.stop="copySingleLine(item.row, 'rl')"
+                    >←</button>
+                  </template>
+                </div>
+
+                <!-- Right Line Number Gutter (click to toggle bookmark) -->
+                <div
+                  class="td-ln"
+                  :class="{ bookmarked: bookmarkedRows.has(item.row.rowIndex) }"
+                  title="点击切换行书签 (F2 跳转)"
+                  @click.stop="toggleBookmark(item.row.rowIndex)"
+                >
+                  <span v-if="bookmarkedRows.has(item.row.rowIndex)" class="bm-dot" aria-hidden="true" />
+                  <span>{{ item.row.rightLineNo ?? '' }}</span>
+                </div>
+
+                <!-- Right Code Cell (double-click for inline line editing) -->
+                <div
+                  class="td-code right"
+                  :class="{ empty: item.row.rightText == null, editing: isEditingCell(item.row.rowIndex, 'right') }"
+                  title="双击可直接在行内编辑此行"
+                  @dblclick.stop="startInlineEdit(item.row, 'right')"
+                >
+                  <input
+                    v-if="isEditingCell(item.row.rowIndex, 'right')"
+                    :ref="setInlineInputRef"
+                    v-model="editingValue"
+                    class="td-inline-input"
+                    spellcheck="false"
+                    @keydown.enter.prevent.stop="commitInlineEdit"
+                    @keydown.escape.prevent.stop="cancelInlineEdit"
+                    @blur="commitInlineEdit"
+                    @click.stop
+                  />
+                  <template v-else-if="item.row.rightSpans">
+                    <span
+                      v-for="(sp, si) in item.row.rightSpans"
+                      :key="si"
+                      :class="{ 'inline-chg-r': sp.changed }"
+                    >
+                      <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
+                        <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
+                        <template v-else>{{ seg.text }}</template>
+                      </template>
+                    </span>
+                  </template>
+                  <span
+                    v-else-if="item.row.rightText != null"
+                    v-html="renderHighlightedLine(item.row.rightText, rightLang)"
+                  />
+                </div>
+              </div>
             </template>
-            <span
-              v-else-if="row.rightText != null"
-              v-html="renderHighlightedLine(row.rightText, rightLang)"
-            />
-          </div>
+          </template>
+
+          <!-- UNIFIED INLINE VIEW -->
+          <template v-else>
+            <template
+              v-for="uItem in unifiedItems"
+              :key="
+                uItem.type === 'fold'
+                  ? `uf-${uItem.id}`
+                  : uItem.type === 'hunkHeader'
+                    ? `uh-${uItem.hunk.id}`
+                    : uItem.line.key
+              "
+            >
+              <!-- Collapsible Unchanged Fold Bar -->
+              <div
+                v-if="uItem.type === 'fold'"
+                class="td-fold-bar"
+                title="点击展开此未变更代码片段"
+                @click="expandFold(uItem.id)"
+              >
+                <span class="fold-dots">⋯</span>
+                <span>展开 {{ uItem.count }} 行未变更代码</span>
+                <span v-if="uItem.leftRange || uItem.rightRange" class="fold-range">
+                  ({{ [uItem.leftRange, uItem.rightRange].filter(Boolean).join(' · ') }})
+                </span>
+                <span class="fold-dots">⋯</span>
+              </div>
+
+              <!-- Unified Hunk Header Bar with Hunk Copy Controls -->
+              <div v-else-if="uItem.type === 'hunkHeader'" class="td-unified-hunk">
+                <span class="td-uh-range">
+                  @@ -{{ uItem.hunk.leftStartLine }},{{ uItem.hunk.leftLineCount }} +{{ uItem.hunk.rightStartLine }},{{ uItem.hunk.rightLineCount }} @@
+                </span>
+                <span class="td-uh-tag" :class="`dk-${uItem.hunk.kind}`">
+                  {{ uItem.hunk.kind === 'changed' ? '修改' : uItem.hunk.kind === 'rightOnly' ? '仅右侧' : '仅左侧' }}
+                </span>
+                <div style="flex: 1" />
+                <button
+                  class="btn sm"
+                  title="将此差异块从左复制到右"
+                  @click.stop="copyHunk(uItem.hunk, 'lr')"
+                >
+                  应用 L→R
+                </button>
+                <button
+                  class="btn sm"
+                  title="将此差异块从右复制到左"
+                  @click.stop="copyHunk(uItem.hunk, 'rl')"
+                >
+                  应用 R→L
+                </button>
+              </div>
+
+              <!-- Unified Inline Row -->
+              <div
+                v-else
+                :data-row="uItem.line.row.rowIndex"
+                class="td-urow"
+                :class="[
+                  `uk-${uItem.line.lineKind}`,
+                  {
+                    active: activeRowIndex === uItem.line.row.rowIndex,
+                    'find-match': matchedRowSet.has(uItem.line.row.rowIndex),
+                    bookmarked: bookmarkedRows.has(uItem.line.row.rowIndex),
+                  },
+                ]"
+                @click="activeRowIndex = uItem.line.row.rowIndex"
+              >
+                <div
+                  class="td-ln"
+                  :class="{ bookmarked: bookmarkedRows.has(uItem.line.row.rowIndex) }"
+                  title="点击切换行书签 (F2 跳转)"
+                  @click.stop="toggleBookmark(uItem.line.row.rowIndex)"
+                >
+                  <span v-if="bookmarkedRows.has(uItem.line.row.rowIndex)" class="bm-dot" aria-hidden="true" />
+                  <span>{{ uItem.line.leftLineNo ?? '' }}</span>
+                </div>
+                <div
+                  class="td-ln"
+                  :class="{ bookmarked: bookmarkedRows.has(uItem.line.row.rowIndex) }"
+                  title="点击切换行书签 (F2 跳转)"
+                  @click.stop="toggleBookmark(uItem.line.row.rowIndex)"
+                >
+                  <span>{{ uItem.line.rightLineNo ?? '' }}</span>
+                </div>
+                <div class="td-uprefix" :class="`pk-${uItem.line.lineKind}`">{{ uItem.line.prefix }}</div>
+                <div
+                  class="td-ucode"
+                  :class="{
+                    editing: isEditingCell(uItem.line.row.rowIndex, uItem.line.side === 'left' ? 'left' : 'right'),
+                  }"
+                  title="双击可直接在行内编辑此行"
+                  @dblclick.stop="startInlineEdit(uItem.line.row, uItem.line.side === 'left' ? 'left' : 'right')"
+                >
+                  <input
+                    v-if="isEditingCell(uItem.line.row.rowIndex, uItem.line.side === 'left' ? 'left' : 'right')"
+                    :ref="setInlineInputRef"
+                    v-model="editingValue"
+                    class="td-inline-input"
+                    spellcheck="false"
+                    @keydown.enter.prevent.stop="commitInlineEdit"
+                    @keydown.escape.prevent.stop="cancelInlineEdit"
+                    @blur="commitInlineEdit"
+                    @click.stop
+                  />
+                  <template v-else-if="uItem.line.spans">
+                    <span
+                      v-for="(sp, si) in uItem.line.spans"
+                      :key="si"
+                      :class="{
+                        'inline-chg-l': sp.changed && uItem.line.lineKind === 'removed',
+                        'inline-chg-r': sp.changed && uItem.line.lineKind === 'added',
+                      }"
+                    >
+                      <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
+                        <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
+                        <template v-else>{{ seg.text }}</template>
+                      </template>
+                    </span>
+                  </template>
+                  <span
+                    v-else
+                    v-html="renderHighlightedLine(uItem.line.text, uItem.line.side === 'left' ? leftLang : rightLang)"
+                  />
+                </div>
+              </div>
+            </template>
+          </template>
         </div>
 
-        <div v-if="visibleRows.length === 0" class="empty-state">
+        <div v-if="sideDisplayItems.length === 0" class="empty-state">
           <Icon name="check" :size="36" style="color: var(--diff-green)" />
           <div>{{ t('noDiffs') }}</div>
         </div>
@@ -1947,12 +2681,23 @@ onBeforeUnmount(() => {
   position: relative;
   cursor: pointer;
   flex-shrink: 0;
+  overflow: hidden;
+}
+.td-mini-viewport {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background: rgba(148, 163, 184, 0.18);
+  border-top: 1px solid rgba(148, 163, 184, 0.35);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.35);
+  pointer-events: none;
 }
 .td-mini-block {
   position: absolute;
   left: 2px;
   right: 2px;
   border-radius: 1px;
+  pointer-events: none;
 }
 .td-mini-block.k-changed {
   background: var(--diff-red);
@@ -1978,12 +2723,237 @@ onBeforeUnmount(() => {
   background: var(--diff-blue);
 }
 
+.view-segmented {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 1px;
+  gap: 1px;
+}
+.seg-btn {
+  height: 20px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.2px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.seg-btn:hover {
+  color: var(--text-primary);
+}
+.seg-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.fold-count-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-family: var(--font-mono);
+}
+
 .td-scroll {
   flex: 1;
   overflow: auto;
   font-family: var(--font-mono);
   line-height: 1.52;
   background: var(--bg-panel);
+  position: relative;
+}
+.td-rows-wrap {
+  position: relative;
+  min-width: 100%;
+}
+
+/* Sticky Viewport SVG Layer for IntelliJ IDEA Bezier Connecting Ribbons */
+.td-ribbon-sticky {
+  position: sticky;
+  top: 0;
+  left: 0;
+  height: 0;
+  width: 100%;
+  overflow: visible;
+  z-index: 2;
+  pointer-events: none;
+}
+.td-ribbon-svg {
+  position: absolute;
+  top: 0;
+  display: block;
+  overflow: hidden;
+  pointer-events: none;
+}
+.td-ribbon-fill {
+  stroke: none;
+  transition: fill-opacity 0.12s ease;
+}
+.td-ribbon-edge {
+  fill: none;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.td-ribbon-group.rk-changed .td-ribbon-fill {
+  fill: var(--diff-blue);
+  fill-opacity: 0.16;
+}
+.td-ribbon-group.rk-changed .td-ribbon-edge {
+  stroke: var(--diff-blue);
+  stroke-opacity: 0.5;
+}
+.td-ribbon-group.rk-rightOnly .td-ribbon-fill {
+  fill: var(--diff-green);
+  fill-opacity: 0.17;
+}
+.td-ribbon-group.rk-rightOnly .td-ribbon-edge {
+  stroke: var(--diff-green);
+  stroke-opacity: 0.52;
+}
+.td-ribbon-group.rk-leftOnly .td-ribbon-fill {
+  fill: var(--diff-red);
+  fill-opacity: 0.15;
+}
+.td-ribbon-group.rk-leftOnly .td-ribbon-edge {
+  stroke: var(--diff-red);
+  stroke-opacity: 0.48;
+}
+.td-ribbon-group.hovered .td-ribbon-fill,
+.td-ribbon-group.active .td-ribbon-fill {
+  fill-opacity: 0.28;
+}
+.td-ribbon-group.hovered .td-ribbon-edge,
+.td-ribbon-group.active .td-ribbon-edge {
+  stroke-opacity: 0.85;
+  stroke-width: 1.3;
+}
+
+/* Collapsible Unchanged Fragment Expand Bar */
+.td-fold-bar {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 24px;
+  padding: 0 12px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.td-fold-bar:hover {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+.fold-dots {
+  color: var(--accent);
+  font-weight: 700;
+  letter-spacing: 2px;
+}
+.fold-range {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.8px;
+}
+
+/* Unified Inline Diff View */
+.td-unified-hunk {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 10px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11px;
+}
+.td-uh-range {
+  font-family: var(--font-mono);
+  color: var(--diff-blue);
+  font-weight: 600;
+}
+.td-uh-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 6px;
+  border-radius: 8px;
+}
+.td-uh-tag.dk-changed {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+}
+.td-uh-tag.dk-rightOnly {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+.td-uh-tag.dk-leftOnly {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+}
+.td-urow {
+  display: grid;
+  grid-template-columns: 54px 54px 22px minmax(0, 1fr);
+  border-bottom: 1px solid transparent;
+  min-height: 21px;
+}
+.td-urow.active {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.td-urow.find-match .td-ln {
+  box-shadow: inset 2px 0 0 var(--diff-amber);
+}
+.td-urow.uk-removed .td-ucode,
+.td-urow.uk-removed .td-uprefix {
+  background: var(--diff-red-bg);
+}
+.td-urow.uk-added .td-ucode,
+.td-urow.uk-added .td-uprefix {
+  background: var(--diff-green-bg);
+}
+.td-urow.uk-unimportant .td-ucode {
+  background: var(--diff-unimp-bg);
+  color: var(--text-secondary);
+}
+.td-uprefix {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  user-select: none;
+  color: var(--text-muted);
+}
+.td-uprefix.pk-removed {
+  color: var(--diff-red);
+}
+.td-uprefix.pk-added {
+  color: var(--diff-green);
+}
+.td-ucode {
+  padding: 0 8px;
+  white-space: pre;
+  overflow-x: hidden;
+  user-select: text;
+}
+.td-ucode.editing {
+  padding: 0 2px;
 }
 .td-row {
   display: grid;
@@ -2041,7 +3011,8 @@ onBeforeUnmount(() => {
   text-overflow: clip;
   user-select: text;
 }
-.td-scroll.wrap .td-code {
+.td-scroll.wrap .td-code,
+.td-scroll.wrap .td-ucode {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
@@ -2089,7 +3060,7 @@ onBeforeUnmount(() => {
 }
 :deep(mark.find-hl),
 mark.find-hl {
-  background: var(--diff-amber);
+  background: #fde047;
   color: #111318;
   border-radius: 2px;
   padding: 0 1px;
@@ -2106,6 +3077,8 @@ mark.find-hl {
   gap: 2px;
 }
 .hunk-btn {
+  position: relative;
+  z-index: 4;
   width: 19px;
   height: 17px;
   border: 1px solid var(--border);

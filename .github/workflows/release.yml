@@ -333,16 +333,22 @@ jobs:
             | **鸿蒙 PC (HarmonyOS 5 / API 12+)** | `ClearDiff-*-harmonyos-pc-project.zip` | 内置已编译前端与 ArkTS `@kit.CoreFileKit` 原生工程，DevEco Studio / hvigor 一键签出 `.hap` / `.app` |
             | **完整性校验** | `SHA256SUMS.txt` | 全平台安装包 SHA-256 校验清单 |
 
+            ### v1.0.2 版本亮点 / Highlights
+            - **IntelliJ IDEA 级 Git 代码审查工作台**：支持目录树（含单层目录压缩 Compact Middle Packages）与平铺视图切换、单次提交审查（含根提交）、储藏 (`Stash`) 对比、**Git Blame 逐行提交色带**、**单文件提交历史 (`git log --follow`)**、工作区实时编辑 (`Ctrl+S`)、`Alt+← / Alt+→` 切文件与 **一键三路合并解决 Git 冲突**（读取 `:1:`/`:2:`/`:3:` 阶段并直接保存回工作区）；支持 Git 二进制/图片版本一键在十六进制或图片对比器中打开。
+            - **SVG 贝塞尔曲线连接带 & 折叠未变更代码**：文本比较与 Git 审查全面升级为 IDEA 风格平滑 SVG 贝塞尔连接带、**并排 (Side-by-Side) / 统一 (Unified) 视图切换** 与 **折叠未变更代码段**（保留 ±3 行上下文，按块展开）。
+            - **左右分屏精准拖拽引擎**：拖入单个文件/目录时浮层明确指示 **左半屏 (放入左侧)** / **右半屏 (放入右侧)**，全面支持 HiDPI 坐标换算、防重复标签页与所有对比视图响应式自动触发；拖入 2 项立即并排对比，拖入 3 项自动开启三路合并。
+            - **默认浅色商务主题 (`Light`) 与纯净视觉升级**：全端（含鸿蒙 PC 启动页）默认启用柔和舒适的浅色商务主题，零黑闪冷启动，并将空白占位替换为柔和纯净色块，同步保留深色极客与护眼绿主题一键切换。
+
             ### 核心功能矩阵 / Feature Matrix
             - **文件夹比较 (Folder Compare)**：多核并行递归对比，支持时间+大小、二进制逐字节、CRC32、SHA-256 与按文本规则对比；原生支持 `.zip`/`.jar` 压缩包当目录展开对比；支持平铺文件视图、实时快速搜索、7 列排序、批量快捷选择、重命名/复制路径与导出 HTML / CSV 报告。
             - **文件夹同步 (Folder Sync)**：内置「更新右侧 / 更新左侧 / 镜像右侧 / 镜像左侧 / 双向智能更新」5 大策略，提供执行前动作预演清单与单项勾选控制。
-            - **文本比较 (Text Compare)**：Myers / Patience 算法、字符级/词级内联差异高亮、语法着色、中间差异块与单行 `→ / ←` 复制、双击原地行编辑、行书签 (`F2`)、跳转行号 (`Ctrl+G`)、软换行、剪贴板快速对比 (`Ctrl+Shift+V`)、JSON/XML 结构化格式化与键排序对比、多编码（UTF-8 / BOM / GB18030 / UTF-16）转换、忽略规则与 Unified `.patch` / HTML 报告导出。
-            - **三路文本合并 (3-Way Text Merge)**：左 / 基准 / 右三栏同步对比 + 底部实时合并输出，自动合并无冲突修改，一键裁决冲突（采用左 / 右 / 基准 / 左+右 / 右+左）。
+            - **文本比较 (Text Compare)**：Myers / Patience 算法、词级/字符级内联差异高亮、语法着色、**SVG 贝塞尔连接带**、**并排/统一视图**、**折叠未变更代码**、差异块与单行 `→ / ←` 复制、双击原地行编辑、行书签 (`F2`)、跳转行号 (`Ctrl+G`)、软换行、剪贴板快速对比 (`Ctrl+Shift+V`)、JSON/XML 结构化格式化与键排序对比、多编码（UTF-8 / BOM / GB18030 / UTF-16）转换、忽略规则（含忽略数字）与 Unified `.patch` / HTML 报告导出。
+            - **三路文本合并 (3-Way Text Merge)**：左 / 基准 / 右三栏同步对比 + 底部实时合并输出，自动合并无冲突修改，一键裁决冲突（采用左 / 右 / 基准 / 左+右 / 右+左），深度对接 Git 冲突三阶段直接写回工作区。
             - **表格比较 (Table / Data Compare)**：支持 CSV / TSV / JSON 数组 / Excel (`.xlsx` / `.xls`) 多工作表，点击列头支持主键列无序对齐、数值容差与差异 CSV 导出。
-            - **十六进制比较 (Hex Compare)**：分页高性能流式扫描（无惧大文件）、偏移跳转、Hex/ASCII 检索、实时多类型字节检视器（Int8/UInt8/UInt16/UInt32/Float32/Binary）与原地字节编辑保存。
-            - **图片比较 (Picture Compare)**：容差像素差异图、左右并排同步缩放、卷帘对比、透明叠加（Onion-Skin）与像素差异率统计。
-            - **Git 分支 / 提交 / 工作区对比 (Git Compare)**：原生对比分支、标签、提交、暂存区与工作区，内置并排预览、双击直开文本对比、文件检出恢复、Patch / HTML 导出与一键配置全局 `git difftool / mergetool`。
-            - **重复文件查找、拖拽与 CLI 集成**：内置多核并行 SHA-256 重复文件查找器、原生 OS 文件拖拽自动识别对比，支持命令行直连 `ClearDiff <left> <right> [base] [output]`。
+            - **十六进制比较 (Hex Compare)**：分页高性能流式扫描（无惧大文件）、偏移跳转、Hex/ASCII 检索、实时多类型字节检视器（Int8/UInt8/UInt16/UInt32/Float32/Binary）与原地字节编辑保存（支持读取 Git 历史二进制版本）。
+            - **图片比较 (Picture Compare)**：容差像素差异图、左右并排同步缩放、卷帘对比、透明叠加（Onion-Skin）与像素差异率统计（支持读取 Git 历史图片版本）。
+            - **IDEA 级 Git 对比工作台 (Git Compare)**：原生对比分支、标签、储藏、提交、暂存区与工作区，提供目录树/平铺切换、Git Blame、单文件提交历史、合并冲突三路解决、工作区直接编辑、文件检出恢复、Patch / HTML 导出与一键配置全局 `git difftool / mergetool`。
+            - **重复文件查找、分屏拖拽与 CLI 集成**：内置多核并行 SHA-256 重复文件查找器、全屏左右分屏 OS/Web 文件拖拽自动识别对比，支持命令行直连 `ClearDiff <left> <right> [base] [output]`。
 
             > **macOS 首次启动提示**：开源构建未经 Apple 公证，如系统提示无法验证开发者，请在终端执行 `xattr -cr /Applications/ClearDiff.app` 后打开。
         env:

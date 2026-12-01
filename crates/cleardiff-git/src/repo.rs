@@ -1,10 +1,11 @@
 use std::fmt::Write;
+use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use cleardiff_core::{clean_display_path, validate_path, CoreError, CoreResult};
 
-use crate::{GitCommitInfo, GitRepoInfo, REF_INDEX, REF_WORKING_TREE};
+use crate::{GitCommitInfo, GitRepoInfo, GitStashInfo, REF_INDEX, REF_WORKING_TREE};
 
 /// Creates a `git` command pre-configured to avoid interactive prompts,
 /// octal path quoting on UTF-8 filenames, ANSI colors, and Windows console flashes.
@@ -36,6 +37,40 @@ pub(crate) fn run_git_raw(repo_root: Option<&Path>, args: &[&str]) -> CoreResult
             CoreError::Io(err)
         }
     })
+}
+
+pub(crate) fn run_git_with_stdin(
+    repo_root: Option<&Path>,
+    args: &[&str],
+    stdin_bytes: &[u8],
+) -> CoreResult<Output> {
+    let mut child = git_command(repo_root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                CoreError::NotFound(
+                    "未找到 git 可执行文件，请确认已安装 Git 并加入系统 PATH / git executable not found in PATH"
+                        .to_string(),
+                )
+            } else {
+                CoreError::Io(err)
+            }
+        })?;
+    let stdin_owned = stdin_bytes.to_vec();
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&stdin_owned);
+        })
+    });
+    let output = child.wait_with_output().map_err(CoreError::Io)?;
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    Ok(output)
 }
 
 pub(crate) fn run_git_optional(repo_root: &Path, args: &[&str]) -> Option<String> {
@@ -207,8 +242,82 @@ pub(crate) fn parse_git_log_z(raw: &[u8]) -> Vec<GitCommitInfo> {
     commits
 }
 
+fn parse_stash_subject(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    for prefix in ["WIP on ", "On "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some((branch, msg)) = rest.split_once(':') {
+                let branch = branch.trim().to_string();
+                let subject = msg.trim().to_string();
+                return (
+                    branch,
+                    if subject.is_empty() {
+                        trimmed.to_string()
+                    } else {
+                        subject
+                    },
+                );
+            }
+        }
+    }
+    (String::new(), trimmed.to_string())
+}
+
+fn collect_stashes(repo_root: &Path) -> Vec<GitStashInfo> {
+    let Ok(output) = run_git_raw(
+        Some(repo_root),
+        &["stash", "list", "--format=%gd%x1f%gs%x1f%ci"],
+    ) else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut stashes = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut fields = trimmed.splitn(3, '\x1f');
+        let reference = fields.next().unwrap_or("").trim().to_string();
+        let raw_subject = fields.next().unwrap_or("").trim();
+        let date = fields.next().unwrap_or("").trim().to_string();
+        if reference.is_empty() {
+            continue;
+        }
+        let (branch, subject) = parse_stash_subject(raw_subject);
+        stashes.push(GitStashInfo {
+            reference,
+            branch,
+            subject,
+            date,
+        });
+    }
+    stashes
+}
+
+fn collect_conflict_files(repo_root: &Path) -> Vec<String> {
+    let Ok(output) = run_git_raw(
+        Some(repo_root),
+        &["diff", "--name-only", "--diff-filter=U", "-z"],
+    ) else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect()
+}
+
 /// Inspects a Git repository at or above `path`, returning its root, current branch,
-/// HEAD short SHA, dirty state, branches, tags, and latest 40 commits.
+/// HEAD short SHA, dirty state, branches, tags, latest 40 commits, stashes, and conflict files.
 pub fn inspect_git_repo(path: &Path) -> CoreResult<GitRepoInfo> {
     let root = ensure_git_repo_root(path)?;
     let repo_root = clean_display_path(&root);
@@ -257,6 +366,8 @@ pub fn inspect_git_repo(path: &Path) -> CoreResult<GitRepoInfo> {
     );
 
     let commits = collect_git_log(&root, &["-n", "40"]);
+    let stashes = collect_stashes(&root);
+    let conflict_files = collect_conflict_files(&root);
 
     Ok(GitRepoInfo {
         repo_root,
@@ -267,6 +378,8 @@ pub fn inspect_git_repo(path: &Path) -> CoreResult<GitRepoInfo> {
         remote_branches,
         tags,
         commits,
+        stashes,
+        conflict_files,
     })
 }
 

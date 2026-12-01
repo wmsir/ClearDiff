@@ -41,7 +41,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.1';
+  readonly appVersion: string = '1.0.2';
 
   getPlatform(): string {
     return 'harmonyos-pc';

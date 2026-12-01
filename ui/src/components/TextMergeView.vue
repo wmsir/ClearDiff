@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import { t } from '../i18n';
 import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
@@ -11,6 +11,9 @@ const props = defineProps<{
   basePath: string;
   rightPath: string;
   outputPath?: string;
+  initialLeftText?: string;
+  initialBaseText?: string;
+  initialRightText?: string;
 }>();
 
 const emit = defineEmits<{
@@ -33,12 +36,61 @@ const customOutputMode = ref(false);
 const customOutputText = ref('');
 const activeConflictIdx = ref(-1);
 
+watch(
+  () => [props.leftPath, props.basePath, props.rightPath, props.outputPath],
+  ([l, b, r, o]) => {
+    let changed = false;
+    const nextL = (l ?? '').trim();
+    const nextB = (b ?? '').trim();
+    const nextR = (r ?? '').trim();
+    const nextO = (o ?? '').trim();
+    if (nextL && nextL !== leftPathIn.value.trim()) {
+      leftPathIn.value = nextL;
+      changed = true;
+    }
+    if (nextB && nextB !== basePathIn.value.trim()) {
+      basePathIn.value = nextB;
+      changed = true;
+    }
+    if (nextR && nextR !== rightPathIn.value.trim()) {
+      rightPathIn.value = nextR;
+      changed = true;
+    }
+    if (nextO && nextO !== outputPathIn.value.trim()) {
+      outputPathIn.value = nextO;
+    }
+    if (changed && (leftPathIn.value.trim() || basePathIn.value.trim() || rightPathIn.value.trim())) {
+      void loadAllAndMerge();
+    }
+  },
+);
+
+watch(
+  () => [props.initialLeftText, props.initialBaseText, props.initialRightText],
+  ([lText, bText, rText]) => {
+    if (lText === undefined && bText === undefined && rText === undefined) return;
+    if (leftPathIn.value.trim() || basePathIn.value.trim() || rightPathIn.value.trim()) return;
+    leftText.value = lText ?? '';
+    baseText.value = bText ?? '';
+    rightText.value = rText ?? '';
+    if (props.outputPath && props.outputPath.trim()) {
+      outputPathIn.value = props.outputPath.trim();
+    }
+    void recomputeMerge();
+  },
+);
+
 async function loadAllAndMerge() {
   try {
+    const hasPaths = Boolean(
+      leftPathIn.value.trim() || basePathIn.value.trim() || rightPathIn.value.trim(),
+    );
     if (leftPathIn.value.trim()) leftText.value = (await readTextFile(leftPathIn.value.trim())).content;
     if (basePathIn.value.trim()) baseText.value = (await readTextFile(basePathIn.value.trim())).content;
     if (rightPathIn.value.trim()) rightText.value = (await readTextFile(rightPathIn.value.trim())).content;
-    emit('update-paths', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
+    if (hasPaths) {
+      emit('update-paths', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
+    }
     await recomputeMerge();
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -142,6 +194,15 @@ async function saveMergedOutput() {
 onMounted(() => {
   if (leftPathIn.value || basePathIn.value || rightPathIn.value) {
     void loadAllAndMerge();
+  } else if (
+    props.initialLeftText !== undefined ||
+    props.initialBaseText !== undefined ||
+    props.initialRightText !== undefined
+  ) {
+    leftText.value = props.initialLeftText ?? '';
+    baseText.value = props.initialBaseText ?? '';
+    rightText.value = props.initialRightText ?? '';
+    void recomputeMerge();
   }
 });
 </script>
@@ -181,17 +242,32 @@ onMounted(() => {
     <div class="path-bar-grid three-col">
       <div class="path-box">
         <span class="side-pill left">LEFT</span>
-        <input v-model="leftPathIn" class="input mono" placeholder="左侧文件 (Ours)..." @keydown.enter="loadAllAndMerge" />
+        <input
+          v-model="leftPathIn"
+          class="input mono"
+          :placeholder="props.initialLeftText !== undefined ? 'Git Ours (:2:) 已载入内存...' : '左侧文件 (Ours)...'"
+          @keydown.enter="loadAllAndMerge"
+        />
         <button class="btn sm" @click="browse('left')">...</button>
       </div>
       <div class="path-box">
         <span class="side-pill base">BASE</span>
-        <input v-model="basePathIn" class="input mono" placeholder="基准文件 (Ancestor)..." @keydown.enter="loadAllAndMerge" />
+        <input
+          v-model="basePathIn"
+          class="input mono"
+          :placeholder="props.initialBaseText !== undefined ? 'Git Base (:1:) 已载入内存...' : '基准文件 (Ancestor)...'"
+          @keydown.enter="loadAllAndMerge"
+        />
         <button class="btn sm" @click="browse('base')">...</button>
       </div>
       <div class="path-box">
         <span class="side-pill right">RIGHT</span>
-        <input v-model="rightPathIn" class="input mono" placeholder="右侧文件 (Theirs)..." @keydown.enter="loadAllAndMerge" />
+        <input
+          v-model="rightPathIn"
+          class="input mono"
+          :placeholder="props.initialRightText !== undefined ? 'Git Theirs (:3:) 已载入内存...' : '右侧文件 (Theirs)...'"
+          @keydown.enter="loadAllAndMerge"
+        />
         <button class="btn sm" @click="browse('right')">...</button>
       </div>
     </div>

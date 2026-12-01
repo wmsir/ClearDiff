@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import { t } from '../i18n';
 import { compareTableFiles, pickFile, saveExportReport } from '../api/ipc';
@@ -30,6 +30,28 @@ const ignoreWhitespace = ref(true);
 const numericTol = ref<string>('');
 const leftSheet = ref<string>('');
 const rightSheet = ref<string>('');
+
+watch(
+  () => [props.leftPath, props.rightPath],
+  ([l, r]) => {
+    let changed = false;
+    const nextL = (l ?? '').trim();
+    const nextR = (r ?? '').trim();
+    if (nextL && nextL !== leftPathIn.value.trim()) {
+      leftPathIn.value = nextL;
+      leftSheet.value = '';
+      changed = true;
+    }
+    if (nextR && nextR !== rightPathIn.value.trim()) {
+      rightPathIn.value = nextR;
+      rightSheet.value = '';
+      changed = true;
+    }
+    if (changed && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      void runCompare();
+    }
+  },
+);
 
 async function runCompare() {
   const l = leftPathIn.value.trim();
@@ -71,9 +93,15 @@ async function browseSide(side: 'left' | 'right') {
     ['csv', 'tsv', 'xlsx', 'xls', 'json'],
   );
   if (!picked) return;
-  if (side === 'left') leftPathIn.value = picked;
-  else rightPathIn.value = picked;
-  if (leftPathIn.value && rightPathIn.value) void runCompare();
+  if (side === 'left') {
+    leftPathIn.value = picked;
+    leftSheet.value = '';
+  } else {
+    rightPathIn.value = picked;
+    rightSheet.value = '';
+  }
+  emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
 }
 
 function toggleKeyColumn(colIdx: number) {

@@ -9,7 +9,8 @@ import TextMergeView from './components/TextMergeView.vue';
 import TableCompareView from './components/TableCompareView.vue';
 import HexCompareView from './components/HexCompareView.vue';
 import PictureCompareView from './components/PictureCompareView.vue';
-import GitCompareView from './components/GitCompareView.vue';
+import GitCompareView, { type GitMergeConflictPayload } from './components/GitCompareView.vue';
+import DropZoneOverlay, { type DropOverlayMode, type DropSide } from './components/DropZoneOverlay.vue';
 import Modals, { type ActiveModal } from './components/Modals.vue';
 import { activeLocale, t } from './i18n';
 import {
@@ -42,7 +43,7 @@ const store = ref<SessionStoreData>({
   recents: [],
   preferences: {
     locale: 'zh-CN',
-    theme: 'dark',
+    theme: 'light',
     fontSize: 13,
     tabSize: 4,
     showLineNumbers: true,
@@ -67,8 +68,17 @@ const saveDraft = ref<{ kind: SessionKind; leftPath: string; rightPath: string; 
 
 const toasts = ref<Array<{ id: number; msg: string; level: 'info' | 'success' | 'error' }>>([]);
 let toastSeq = 1;
+
+// Split Drag-and-Drop Overlay State (Tauri v2 Native + HTML5 Web/HarmonyOS Fallback)
 const isDragHovering = ref(false);
+const dragHoverSide = ref<DropSide | null>(null);
+const dragPaths = ref<string[]>([]);
+const dragItemCount = ref(0);
 let unlistenDragDrop: (() => void) | null = null;
+let isUnmounted = false;
+let htmlDragDepth = 0;
+let lastDropSig = '';
+let lastDropAt = 0;
 
 function notify(msg: string, level: 'info' | 'success' | 'error' = 'info') {
   const id = toastSeq++;
@@ -80,19 +90,64 @@ function notify(msg: string, level: 'info' | 'success' | 'error' = 'info') {
 
 const activeTab = computed(() => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0]);
 
+const dropOverlayMode = computed<DropOverlayMode>(() => {
+  if (dragItemCount.value >= 3) return 'merge';
+  if (dragItemCount.value === 2) return 'dual';
+  return 'split';
+});
+
+const dragItemNames = computed(() => dragPaths.value.map((p) => basename(p) || p));
+
+const activeTabDropLabel = computed(() => {
+  const cur = activeTab.value;
+  const isEn = activeLocale.value === 'en-US';
+  if (!cur || cur.kind === 'home') {
+    return isEn ? 'Home · Auto-detect compare mode' : '主页 · 自动识别对比类型';
+  }
+  return t(cur.kind);
+});
+
+const activeLeftDisplayName = computed(() => {
+  const cur = activeTab.value;
+  if (!cur || cur.kind === 'home') return '';
+  if (cur.leftPath) return basename(cur.leftPath) || cur.leftPath;
+  return cur.initialLeftLabel || '';
+});
+
+const activeRightDisplayName = computed(() => {
+  const cur = activeTab.value;
+  if (!cur || cur.kind === 'home') return '';
+  if (cur.rightPath) return basename(cur.rightPath) || cur.rightPath;
+  return cur.initialRightLabel || '';
+});
+
 function applyThemeAndLocale(prefs: AppPreferences) {
-  document.documentElement.setAttribute('data-theme', prefs.theme || 'dark');
+  document.documentElement.setAttribute('data-theme', prefs.theme || 'light');
   activeLocale.value = prefs.locale === 'en-US' ? 'en-US' : 'zh-CN';
 }
 
-function formatTabTitle(kind: SessionKind, leftPath: string, rightPath: string): string {
+function formatTabTitle(
+  kind: SessionKind,
+  leftPath: string,
+  rightPath: string,
+  leftFallback = '',
+  rightFallback = '',
+): string {
+  const leftName = leftPath ? basename(leftPath) : leftFallback;
+  const rightName = rightPath ? basename(rightPath) : rightFallback;
   if (kind === 'gitCompare') {
-    if (leftPath && rightPath) return `${basename(leftPath)} (${rightPath})`;
-    if (leftPath) return `Git: ${basename(leftPath)}`;
+    if (leftName && rightPath) return `${leftName} (${rightPath})`;
+    if (leftName) return `Git: ${leftName}`;
     return t(kind);
   }
-  if (leftPath && rightPath) {
-    return `${basename(leftPath)} ⇄ ${basename(rightPath)}`;
+  if (leftName && rightName) {
+    return `${leftName} ⇄ ${rightName}`;
+  }
+  if (leftName) {
+    return `${leftName} ⇄ …`;
+  }
+  if (rightName) {
+    return `… ⇄ ${rightName}`;
   }
   return t(kind);
 }
@@ -106,13 +161,22 @@ function openTab(
   outputPath?: string,
   inlineOpts?: {
     initialLeftText?: string;
+    initialBaseText?: string;
     initialRightText?: string;
     initialLeftLabel?: string;
     initialRightLabel?: string;
   },
 ) {
   const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const computedTitle = title || formatTabTitle(kind, leftPath, rightPath);
+  const computedTitle =
+    title ||
+    formatTabTitle(
+      kind,
+      leftPath,
+      rightPath,
+      inlineOpts?.initialLeftLabel || '',
+      inlineOpts?.initialRightLabel || '',
+    );
   tabs.value.push({
     id,
     title: computedTitle,
@@ -122,6 +186,7 @@ function openTab(
     basePath,
     outputPath,
     initialLeftText: inlineOpts?.initialLeftText,
+    initialBaseText: inlineOpts?.initialBaseText,
     initialRightText: inlineOpts?.initialRightText,
     initialLeftLabel: inlineOpts?.initialLeftLabel,
     initialRightLabel: inlineOpts?.initialRightLabel,
@@ -149,11 +214,20 @@ function updateTabPaths(tab: WorkbenchTab, left: string, right: string, base?: s
   tab.rightPath = right;
   if (base !== undefined) tab.basePath = base;
   if (output !== undefined) tab.outputPath = output;
-  if (left && right && tab.kind !== 'home') {
-    tab.title = formatTabTitle(tab.kind, left, right);
-    void recordRecent(tab.kind, left, right, base).then((s) => {
-      store.value = s;
-    });
+  if (tab.kind !== 'home') {
+    const nextTitle = formatTabTitle(
+      tab.kind,
+      left,
+      right,
+      tab.initialLeftLabel || '',
+      tab.initialRightLabel || '',
+    );
+    tab.title = nextTitle;
+    if (left && right) {
+      void recordRecent(tab.kind, left, right, base ?? tab.basePath).then((s) => {
+        store.value = s;
+      });
+    }
   }
 }
 
@@ -257,7 +331,7 @@ async function updatePrefs(next: AppPreferences) {
 }
 
 function cycleTheme() {
-  const order: Array<AppPreferences['theme']> = ['dark', 'light', 'eyecare'];
+  const order: Array<AppPreferences['theme']> = ['light', 'dark', 'eyecare'];
   const idx = order.indexOf(store.value.preferences.theme);
   const nextTheme = order[(idx + 1) % order.length];
   void updatePrefs({ ...store.value.preferences, theme: nextTheme });
@@ -293,47 +367,400 @@ async function handleOpenDuplicateCompare(leftPath: string, rightPath: string) {
   }
 }
 
-async function handleDroppedPaths(paths: string[]) {
-  if (!paths || paths.length === 0) return;
+function handleOpenMergeConflict(payload: GitMergeConflictPayload) {
+  const existing = tabs.value.find(
+    (tab) =>
+      tab.kind === 'textMerge' &&
+      tab.outputPath === payload.workingPath &&
+      !tab.leftPath.trim() &&
+      !tab.rightPath.trim(),
+  );
+  if (existing) {
+    existing.title = payload.title;
+    existing.initialLeftText = payload.oursContent;
+    existing.initialBaseText = payload.baseContent;
+    existing.initialRightText = payload.theirsContent;
+    existing.outputPath = payload.workingPath;
+    activeTabId.value = existing.id;
+    return;
+  }
+  openTab('textMerge', '', '', payload.title, '', payload.workingPath, {
+    initialLeftText: payload.oursContent,
+    initialBaseText: payload.baseContent,
+    initialRightText: payload.theirsContent,
+  });
+}
+
+function resetDragState() {
+  isDragHovering.value = false;
+  dragHoverSide.value = null;
+  dragPaths.value = [];
+  dragItemCount.value = 0;
+  htmlDragDepth = 0;
+}
+
+function resolveDropSideFromPhysicalX(physicalX: number | undefined): DropSide {
+  const viewportWidth = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+  if (typeof physicalX !== 'number' || !Number.isFinite(physicalX)) {
+    return dragHoverSide.value ?? 'left';
+  }
+  const dpr = window.devicePixelRatio || 1;
+  const logicalX = physicalX / dpr;
+  return logicalX < viewportWidth / 2 ? 'left' : 'right';
+}
+
+function resolveDropSideFromClientX(clientX: number): DropSide {
+  const viewportWidth = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+  return clientX < viewportWidth / 2 ? 'left' : 'right';
+}
+
+function isDuplicateDropEvent(signature: string): boolean {
+  const now = Date.now();
+  if (signature === lastDropSig && now - lastDropAt < 450) {
+    return true;
+  }
+  lastDropSig = signature;
+  lastDropAt = now;
+  return false;
+}
+
+function isTabEmpty(tab: WorkbenchTab): boolean {
+  return (
+    !tab.leftPath.trim() &&
+    !tab.rightPath.trim() &&
+    !(tab.basePath ?? '').trim() &&
+    !tab.initialLeftText &&
+    !tab.initialBaseText &&
+    !tab.initialRightText
+  );
+}
+
+function isItemCompatibleWithTab(tabKind: WorkbenchTab['kind'], detectedKind: SessionKind): boolean {
+  if (tabKind === 'home') return false;
+  if (tabKind === 'gitCompare') return detectedKind === 'folderCompare';
+  if (tabKind === 'folderCompare' || tabKind === 'folderSync') return detectedKind === 'folderCompare';
+  if (tabKind === 'pictureCompare') return detectedKind === 'pictureCompare';
+  if (tabKind === 'tableCompare') return detectedKind === 'tableCompare' || detectedKind === 'textCompare';
+  if (tabKind === 'hexCompare') return detectedKind !== 'folderCompare';
+  if (tabKind === 'textCompare' || tabKind === 'textMerge') {
+    return detectedKind === 'textCompare' || detectedKind === 'tableCompare';
+  }
+  return false;
+}
+
+async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
+  const cleanPaths = (paths ?? []).map((p) => p.trim()).filter(Boolean);
+  if (cleanPaths.length === 0) return;
+
+  const sig = `${side}::${cleanPaths.join('|')}`;
+  if (isDuplicateDropEvent(sig)) return;
+
+  const isEn = activeLocale.value === 'en-US';
+  const cur = activeTab.value;
+
   try {
-    if (paths.length >= 3) {
-      openTab('textMerge', paths[0], paths[1], undefined, paths[2]);
-      notify(`已开启三路合并: ${basename(paths[0])} / ${basename(paths[1])}`, 'success');
-      return;
-    }
-    if (paths.length === 2) {
-      const kind = await detectSessionKind(paths[0], paths[1]);
-      openTab(kind, paths[0], paths[1]);
-      notify(`已自动识别并开启「${t(kind)}」`, 'success');
-      return;
-    }
-    // Single item dropped: check if it is a Git repository first.
-    const single = paths[0];
-    try {
-      const info = await inspectGitRepo(single);
-      openTab('gitCompare', info.repoRoot, '');
-      notify(`已识别 Git 仓库: ${basename(info.repoRoot)} (${info.currentBranch})`, 'success');
-      return;
-    } catch {
-      // Not a Git repository
-    }
-    const cur = activeTab.value;
-    if (cur && cur.kind !== 'home' && cur.kind !== 'gitCompare') {
-      if (!cur.leftPath) {
-        updateTabPaths(cur, single, cur.rightPath);
-        notify(`已填入左侧路径: ${basename(single)}`, 'info');
+    // 3+ items: open or reuse ONE 3-Way Merge tab with Left / Base / Right
+    if (cleanPaths.length >= 3) {
+      const [leftP, baseP, rightP] = cleanPaths;
+      const existing = tabs.value.find(
+        (tab) =>
+          tab.kind === 'textMerge' &&
+          tab.leftPath === leftP &&
+          tab.basePath === baseP &&
+          tab.rightPath === rightP,
+      );
+      if (existing) {
+        activeTabId.value = existing.id;
+        notify(
+          isEn
+            ? `Switched to existing 3-Way Merge: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`
+            : `已切换到已有三路合并标签: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
+          'info',
+        );
         return;
       }
-      if (!cur.rightPath) {
-        updateTabPaths(cur, cur.leftPath, single);
-        notify(`已填入右侧路径: ${basename(single)}`, 'info');
+      if (cur && cur.kind === 'textMerge' && isTabEmpty(cur)) {
+        updateTabPaths(cur, leftP, rightP, baseP);
+      } else {
+        openTab('textMerge', leftP, rightP, undefined, baseP);
+      }
+      notify(
+        isEn
+          ? `Opened 3-Way Merge: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`
+          : `已开启三路合并: 左 ${basename(leftP)} / 基准 ${basename(baseP)} / 右 ${basename(rightP)}`,
+        'success',
+      );
+      return;
+    }
+
+    // 2 items: instant L ⇄ R compare (reuse blank matching tab or deduplicate identical tab)
+    if (cleanPaths.length === 2) {
+      const [p0, p1] = cleanPaths;
+      const kind = await detectSessionKind(p0, p1);
+      const existing = tabs.value.find(
+        (tab) => tab.kind === kind && tab.leftPath === p0 && tab.rightPath === p1,
+      );
+      if (existing) {
+        activeTabId.value = existing.id;
+        notify(
+          isEn
+            ? `Switched to existing compare tab: ${basename(p0)} ⇄ ${basename(p1)}`
+            : `已切换到已有对比标签: ${basename(p0)} ⇄ ${basename(p1)}`,
+          'info',
+        );
         return;
       }
+      if (cur && cur.kind === kind && isTabEmpty(cur)) {
+        cur.initialLeftText = undefined;
+        cur.initialRightText = undefined;
+        cur.initialLeftLabel = undefined;
+        cur.initialRightLabel = undefined;
+        updateTabPaths(cur, p0, p1);
+      } else {
+        openTab(kind, p0, p1);
+      }
+      notify(
+        isEn
+          ? `Auto-detected "${t(kind)}" and comparing ${basename(p0)} ⇄ ${basename(p1)}`
+          : `已自动识别「${t(kind)}」并开始对比: ${basename(p0)} ⇄ ${basename(p1)}`,
+        'success',
+      );
+      return;
     }
-    notify('请一次拖入 2 个文件/目录自动对比，或拖入 1 个 Git 仓库目录', 'info');
+
+    // 1 item dropped onto chosen Left or Right half
+    const single = cleanPaths[0];
+    const detectedKind = await detectSessionKind(single, single);
+    const sideLabelZh = side === 'left' ? '左侧' : '右侧';
+    const sideLabelEn = side === 'left' ? 'Left' : 'Right';
+
+    // Active tab is Git Compare and a folder was dropped -> update repo root
+    if (cur && cur.kind === 'gitCompare' && detectedKind === 'folderCompare') {
+      let targetRepo = single;
+      try {
+        const info = await inspectGitRepo(single);
+        targetRepo = info.repoRoot;
+        updateTabPaths(cur, targetRepo, cur.rightPath);
+        notify(
+          isEn
+            ? `Switched Git repo: ${basename(info.repoRoot)} (${info.currentBranch})`
+            : `已切换 Git 仓库: ${basename(info.repoRoot)} (${info.currentBranch})`,
+          'success',
+        );
+        return;
+      } catch {
+        // Not a valid Git repo -> fall through to open Folder Compare on chosen side
+      }
+    }
+
+    // Compatible open compare tab -> populate chosen side immediately without creating duplicate tabs
+    if (cur && isItemCompatibleWithTab(cur.kind, detectedKind)) {
+      if (side === 'left') {
+        cur.initialLeftText = undefined;
+        cur.initialLeftLabel = undefined;
+        updateTabPaths(cur, single, cur.rightPath, cur.basePath, cur.outputPath);
+      } else {
+        cur.initialRightText = undefined;
+        cur.initialRightLabel = undefined;
+        updateTabPaths(cur, cur.leftPath, single, cur.basePath, cur.outputPath);
+      }
+      const bothReady = Boolean(cur.leftPath.trim() && cur.rightPath.trim());
+      notify(
+        bothReady
+          ? isEn
+            ? `Placed "${basename(single)}" on ${sideLabelEn} — comparing now`
+            : `已放入${sideLabelZh}「${basename(single)}」并立即开始对比`
+          : isEn
+            ? `Placed "${basename(single)}" on ${sideLabelEn} — drop another item on the ${side === 'left' ? 'Right' : 'Left'} to compare`
+            : `已放入${sideLabelZh}「${basename(single)}」，请再拖入${side === 'left' ? '右侧' : '左侧'}项目开始对比`,
+        bothReady ? 'success' : 'info',
+      );
+      return;
+    }
+
+    // Home tab or incompatible active tab -> auto-detect kind & open ONE clean tab with item on chosen side
+    if (side === 'left') {
+      openTab(detectedKind, single, '');
+    } else {
+      openTab(detectedKind, '', single);
+    }
+    notify(
+      isEn
+        ? `Opened "${t(detectedKind)}" with "${basename(single)}" on ${sideLabelEn}`
+        : `已自动识别「${t(detectedKind)}」并放入${sideLabelZh}「${basename(single)}」，再拖入${side === 'left' ? '右侧' : '左侧'}即可对比`,
+      'info',
+    );
   } catch (err) {
     notify(String(err), 'error');
   }
+}
+
+function readBrowserFileAsText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
+    reader.readAsText(file);
+  });
+}
+
+async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
+  if (!files || files.length === 0) return;
+
+  // If the runtime exposes native OS paths on File objects, reuse the full native path pipeline.
+  const nativePaths = files
+    .map((f) => (f as File & { path?: string }).path?.trim() ?? '')
+    .filter(Boolean);
+  if (nativePaths.length === files.length) {
+    await handleDroppedPaths(nativePaths, side);
+    return;
+  }
+
+  const sig = `web::${side}::${files.map((f) => `${f.name}:${f.size}:${f.lastModified}`).join('|')}`;
+  if (isDuplicateDropEvent(sig)) return;
+
+  const isEn = activeLocale.value === 'en-US';
+  const cur = activeTab.value;
+
+  try {
+    if (files.length >= 2) {
+      const [leftFile, rightFile] = files;
+      const [leftContent, rightContent] = await Promise.all([
+        readBrowserFileAsText(leftFile),
+        readBrowserFileAsText(rightFile),
+      ]);
+      if (cur && cur.kind === 'textCompare' && isTabEmpty(cur)) {
+        cur.leftPath = '';
+        cur.rightPath = '';
+        cur.initialLeftText = leftContent;
+        cur.initialRightText = rightContent;
+        cur.initialLeftLabel = leftFile.name;
+        cur.initialRightLabel = rightFile.name;
+        cur.title = `${leftFile.name} ⇄ ${rightFile.name}`;
+      } else {
+        openTab('textCompare', '', '', `${leftFile.name} ⇄ ${rightFile.name}`, undefined, undefined, {
+          initialLeftText: leftContent,
+          initialRightText: rightContent,
+          initialLeftLabel: leftFile.name,
+          initialRightLabel: rightFile.name,
+        });
+      }
+      notify(
+        isEn
+          ? `Loaded ${leftFile.name} ⇄ ${rightFile.name} for comparison`
+          : `已载入 ${leftFile.name} ⇄ ${rightFile.name} 并立即对比`,
+        'success',
+      );
+      return;
+    }
+
+    const file = files[0];
+    const content = await readBrowserFileAsText(file);
+    const sideLabelZh = side === 'left' ? '左侧' : '右侧';
+    const sideLabelEn = side === 'left' ? 'Left' : 'Right';
+
+    if (cur && cur.kind === 'textCompare') {
+      if (side === 'left') {
+        cur.leftPath = '';
+        cur.initialLeftLabel = file.name;
+        cur.initialLeftText = content;
+      } else {
+        cur.rightPath = '';
+        cur.initialRightLabel = file.name;
+        cur.initialRightText = content;
+      }
+      cur.title = formatTabTitle(
+        'textCompare',
+        cur.leftPath,
+        cur.rightPath,
+        cur.initialLeftLabel || '',
+        cur.initialRightLabel || '',
+      );
+      const bothReady = Boolean(
+        (cur.leftPath || cur.initialLeftText !== undefined) &&
+          (cur.rightPath || cur.initialRightText !== undefined),
+      );
+      notify(
+        bothReady
+          ? isEn
+            ? `Loaded "${file.name}" into ${sideLabelEn} — comparing now`
+            : `已放入${sideLabelZh}「${file.name}」并立即对比`
+          : isEn
+            ? `Loaded "${file.name}" into ${sideLabelEn} — drop another file on the ${side === 'left' ? 'Right' : 'Left'}`
+            : `已放入${sideLabelZh}「${file.name}」，请再拖入${side === 'left' ? '右侧' : '左侧'}文件`,
+        bothReady ? 'success' : 'info',
+      );
+      return;
+    }
+
+    openTab(
+      'textCompare',
+      '',
+      '',
+      side === 'left' ? `${file.name} ⇄ …` : `… ⇄ ${file.name}`,
+      undefined,
+      undefined,
+      side === 'left'
+        ? { initialLeftText: content, initialLeftLabel: file.name }
+        : { initialRightText: content, initialRightLabel: file.name },
+    );
+    notify(
+      isEn
+        ? `Opened Text Compare with "${file.name}" on ${sideLabelEn}`
+        : `已打开文本比较并将「${file.name}」放入${sideLabelZh}`,
+      'info',
+    );
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
+function hasDraggedFiles(ev: DragEvent): boolean {
+  const dt = ev.dataTransfer;
+  if (!dt) return false;
+  if (dt.types && Array.from(dt.types).includes('Files')) return true;
+  return (dt.files?.length ?? 0) > 0;
+}
+
+function handleWindowDragEnter(ev: DragEvent) {
+  if (!hasDraggedFiles(ev)) return;
+  ev.preventDefault();
+  if (isTauriRuntime()) return;
+  htmlDragDepth += 1;
+  const count = ev.dataTransfer?.items?.length || ev.dataTransfer?.files?.length || 1;
+  dragPaths.value = [];
+  dragItemCount.value = count;
+  dragHoverSide.value = resolveDropSideFromClientX(ev.clientX);
+  isDragHovering.value = true;
+}
+
+function handleWindowDragOver(ev: DragEvent) {
+  if (!hasDraggedFiles(ev)) return;
+  ev.preventDefault();
+  if (isTauriRuntime()) return;
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+  const count = ev.dataTransfer?.items?.length || ev.dataTransfer?.files?.length || dragItemCount.value || 1;
+  dragItemCount.value = count;
+  dragHoverSide.value = resolveDropSideFromClientX(ev.clientX);
+  isDragHovering.value = true;
+}
+
+function handleWindowDragLeave(ev: DragEvent) {
+  if (isTauriRuntime()) return;
+  htmlDragDepth = Math.max(0, htmlDragDepth - 1);
+  if (htmlDragDepth === 0 || ev.relatedTarget === null) {
+    resetDragState();
+  }
+}
+
+function handleWindowDrop(ev: DragEvent) {
+  if (!hasDraggedFiles(ev)) return;
+  ev.preventDefault();
+  if (isTauriRuntime()) return;
+  const side = resolveDropSideFromClientX(ev.clientX);
+  const files = Array.from(ev.dataTransfer?.files ?? []);
+  resetDragState();
+  void handleDroppedBrowserFiles(files, side);
 }
 
 function handleGlobalKeydown(ev: KeyboardEvent) {
@@ -367,21 +794,44 @@ const platformLabel = computed(() => {
 });
 
 onMounted(async () => {
+  isUnmounted = false;
+  applyThemeAndLocale(store.value.preferences);
   window.addEventListener('keydown', handleGlobalKeydown);
+  window.addEventListener('dragenter', handleWindowDragEnter);
+  window.addEventListener('dragover', handleWindowDragOver);
+  window.addEventListener('dragleave', handleWindowDragLeave);
+  window.addEventListener('drop', handleWindowDrop);
+  window.addEventListener('dragend', resetDragState);
+  window.addEventListener('blur', resetDragState);
+
   if (isTauriRuntime()) {
     try {
       const { getCurrentWebview } = await import('@tauri-apps/api/webview');
-      unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
+      const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
         const payload = event.payload;
-        if (payload.type === 'enter' || payload.type === 'over') {
+        if (payload.type === 'enter') {
+          const paths = (payload.paths ?? []).filter(Boolean);
+          dragPaths.value = paths;
+          dragItemCount.value = paths.length || 1;
+          dragHoverSide.value = resolveDropSideFromPhysicalX(payload.position?.x);
+          isDragHovering.value = true;
+        } else if (payload.type === 'over') {
+          dragHoverSide.value = resolveDropSideFromPhysicalX(payload.position?.x);
           isDragHovering.value = true;
         } else if (payload.type === 'drop') {
-          isDragHovering.value = false;
-          void handleDroppedPaths(payload.paths);
+          const side = resolveDropSideFromPhysicalX(payload.position?.x);
+          const dropped = (payload.paths && payload.paths.length > 0 ? payload.paths : dragPaths.value).filter(Boolean);
+          resetDragState();
+          void handleDroppedPaths(dropped, side);
         } else {
-          isDragHovering.value = false;
+          resetDragState();
         }
       });
+      if (isUnmounted) {
+        unlisten();
+      } else {
+        unlistenDragDrop = unlisten;
+      }
     } catch {
       // Non-fatal if webview drag-drop listener is unavailable
     }
@@ -400,7 +850,14 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
   window.removeEventListener('keydown', handleGlobalKeydown);
+  window.removeEventListener('dragenter', handleWindowDragEnter);
+  window.removeEventListener('dragover', handleWindowDragOver);
+  window.removeEventListener('dragleave', handleWindowDragLeave);
+  window.removeEventListener('drop', handleWindowDrop);
+  window.removeEventListener('dragend', resetDragState);
+  window.removeEventListener('blur', resetDragState);
   if (unlistenDragDrop) {
     unlistenDragDrop();
     unlistenDragDrop = null;
@@ -452,7 +909,7 @@ onBeforeUnmount(() => {
         <button class="btn sm" @click="activeModal = 'palette'" title="命令面板 (Ctrl+K)">
           <Icon name="search" :size="13" /> Ctrl+K
         </button>
-        <button class="btn ghost sm" @click="cycleTheme" title="切换主题 (深色 / 浅色 / 护眼绿)">
+        <button class="btn ghost sm" @click="cycleTheme" title="切换主题 (浅色 / 深色 / 护眼绿)">
           <Icon name="sun" :size="14" />
         </button>
         <button class="btn ghost sm" @click="toggleLocale" title="中文 / English">
@@ -550,6 +1007,9 @@ onBeforeUnmount(() => {
             :base-path="tab.basePath || ''"
             :right-path="tab.rightPath"
             :output-path="tab.outputPath"
+            :initial-left-text="tab.initialLeftText"
+            :initial-base-text="tab.initialBaseText"
+            :initial-right-text="tab.initialRightText"
             @update-paths="(l, r, b, o) => updateTabPaths(tab, l, r, b, o)"
             @save-session="(l, r, b) => openSaveSessionModal('textMerge', l, r, b)"
             @notify="notify"
@@ -592,6 +1052,7 @@ onBeforeUnmount(() => {
             :right-path="tab.rightPath"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @open-tab="(k, l, r, title) => openTab(k, l, r, title)"
+            @open-merge-conflict="handleOpenMergeConflict"
             @save-session="(l, r) => openSaveSessionModal('gitCompare', l, r)"
             @notify="notify"
             @status="(s) => (statusText = s)"
@@ -607,7 +1068,7 @@ onBeforeUnmount(() => {
       </div>
       <div style="display: flex; align-items: center; gap: 12px; flex-shrink: 0">
         <span>{{ activeTab.kind === 'home' ? t('home') : t(activeTab.kind) }}</span>
-        <span>v{{ appInfo?.version || '1.0.1' }}</span>
+        <span>v{{ appInfo?.version || '1.0.2' }}</span>
         <span>{{ platformLabel }}</span>
       </div>
     </footer>
@@ -626,14 +1087,18 @@ onBeforeUnmount(() => {
       @notify="notify"
     />
 
-    <!-- OS File Drag-and-Drop Overlay -->
-    <div v-if="isDragHovering" class="drop-overlay">
-      <div class="drop-overlay-card">
-        <Icon name="folderCompare" :size="40" style="color: var(--accent)" />
-        <div class="drop-overlay-title">{{ t('dropOverlayTitle') }}</div>
-        <div class="drop-overlay-sub">{{ t('dropOverlaySub') }}</div>
-      </div>
-    </div>
+    <!-- Split Left/Right OS & Web File Drag-and-Drop Overlay -->
+    <DropZoneOverlay
+      :visible="isDragHovering"
+      :mode="dropOverlayMode"
+      :hover-side="dragHoverSide"
+      :item-names="dragItemNames"
+      :item-count="dragItemCount"
+      :active-tab-label="activeTabDropLabel"
+      :current-left-name="activeLeftDisplayName"
+      :current-right-name="activeRightDisplayName"
+      :is-git-active="activeTab.kind === 'gitCompare'"
+    />
 
     <!-- Toast Notifications -->
     <div class="toast-stack">
@@ -643,39 +1108,3 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
-
-<style scoped>
-.drop-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 950;
-  background: rgba(15, 23, 42, 0.62);
-  backdrop-filter: blur(3px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-}
-.drop-overlay-card {
-  border: 2px dashed var(--accent);
-  background: var(--bg-toolbar);
-  border-radius: 14px;
-  padding: 32px 44px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  text-align: center;
-  box-shadow: var(--shadow-modal);
-}
-.drop-overlay-title {
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--text-primary);
-}
-.drop-overlay-sub {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  max-width: 420px;
-}
-</style>

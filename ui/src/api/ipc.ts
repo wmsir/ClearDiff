@@ -7,7 +7,10 @@ import type {
   DuplicateGroup,
   FolderCompareOptions,
   FolderCompareResult,
+  GitBlameLine,
+  GitCommitInfo,
   GitCompareResult,
+  GitConflictStages,
   GitRepoInfo,
   HexBytePatch,
   HexPageResult,
@@ -31,6 +34,7 @@ import type {
 import {
   checkoutGitFileWeb,
   compareFoldersWeb,
+  compareGitCommitWeb,
   compareGitRefsWeb,
   compareImagesWeb,
   compareTableTextsWeb,
@@ -46,6 +50,8 @@ import {
   exportUnifiedPatchWeb,
   findDuplicateFilesWeb,
   formatStructuredTextWeb,
+  getGitFileBlameWeb,
+  getGitFileHistoryWeb,
   getHarmonyBridge,
   getWebDemoPaths,
   inspectGitRepoWeb,
@@ -53,6 +59,7 @@ import {
   mergeThreeWayWeb,
   patchHexFileWeb,
   planFolderSyncWeb,
+  readGitConflictStagesWeb,
   readGitFileContentWeb,
   readHexPageWeb,
   readTextFileWeb,
@@ -76,14 +83,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.1',
+      version: harmony.getAppVersion() || '1.0.2',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: 'HarmonyOS Sandbox',
     };
   }
   return {
-    version: '1.0.1',
+    version: '1.0.2',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -605,6 +612,16 @@ export async function compareGitRefs(
   return compareGitRefsWeb(repoRoot, leftRef, rightRef);
 }
 
+export async function compareGitCommit(
+  repoRoot: string,
+  commitHash: string,
+): Promise<GitCompareResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitCompareResult>('compare_git_commit_cmd', { repoRoot, commitHash });
+  }
+  return compareGitCommitWeb(repoRoot, commitHash);
+}
+
 export async function readGitFileContent(
   repoRoot: string,
   gitRef: string,
@@ -614,6 +631,49 @@ export async function readGitFileContent(
     return invoke<TextFileDocument>('read_git_file_content_cmd', { repoRoot, gitRef, relPath });
   }
   return readGitFileContentWeb(repoRoot, gitRef, relPath);
+}
+
+export async function getGitFileHistory(
+  repoRoot: string,
+  relPath: string,
+  maxCount = 30,
+): Promise<GitCommitInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<GitCommitInfo[]>('get_git_file_history_cmd', {
+      repoRoot,
+      relPath,
+      maxCount,
+    });
+  }
+  return getGitFileHistoryWeb(repoRoot, relPath, maxCount);
+}
+
+export async function getGitFileBlame(
+  repoRoot: string,
+  gitRef: string,
+  relPath: string,
+): Promise<GitBlameLine[]> {
+  if (isTauriRuntime()) {
+    return invoke<GitBlameLine[]>('get_git_file_blame_cmd', {
+      repoRoot,
+      gitRef,
+      relPath,
+    });
+  }
+  return getGitFileBlameWeb(repoRoot, gitRef, relPath);
+}
+
+export async function readGitConflictStages(
+  repoRoot: string,
+  relPath: string,
+): Promise<GitConflictStages> {
+  if (isTauriRuntime()) {
+    return invoke<GitConflictStages>('read_git_conflict_stages_cmd', {
+      repoRoot,
+      relPath,
+    });
+  }
+  return readGitConflictStagesWeb(repoRoot, relPath);
 }
 
 export async function checkoutGitFile(

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import { t } from '../i18n';
 import { compareImages, pickFile } from '../api/ipc';
@@ -28,6 +28,26 @@ const zoom = ref(100);
 const swipePercent = ref(50);
 const blendOpacity = ref(50);
 const loading = ref(false);
+
+watch(
+  () => [props.leftPath, props.rightPath],
+  ([l, r]) => {
+    let changed = false;
+    const nextL = (l ?? '').trim();
+    const nextR = (r ?? '').trim();
+    if (nextL && nextL !== leftPathIn.value.trim()) {
+      leftPathIn.value = nextL;
+      changed = true;
+    }
+    if (nextR && nextR !== rightPathIn.value.trim()) {
+      rightPathIn.value = nextR;
+      changed = true;
+    }
+    if (changed && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      void runCompare();
+    }
+  },
+);
 
 async function runCompare() {
   const l = leftPathIn.value.trim();
@@ -58,7 +78,8 @@ async function browseSide(side: 'left' | 'right') {
   if (!picked) return;
   if (side === 'left') leftPathIn.value = picked;
   else rightPathIn.value = picked;
-  if (leftPathIn.value && rightPathIn.value) void runCompare();
+  emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
 }
 
 onMounted(() => {

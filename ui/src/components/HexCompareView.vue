@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import { t } from '../i18n';
 import { findHexPattern, patchHexFile, pickFile, readHexPage, scanHexDiff } from '../api/ipc';
@@ -31,10 +31,36 @@ const findHexInput = ref('');
 const pendingLeftPatches = ref<Map<number, number>>(new Map());
 const pendingRightPatches = ref<Map<number, number>>(new Map());
 
+watch(
+  () => [props.leftPath, props.rightPath],
+  ([l, r]) => {
+    let changed = false;
+    const nextL = (l ?? '').trim();
+    const nextR = (r ?? '').trim();
+    if (nextL && nextL !== leftPathIn.value.trim()) {
+      leftPathIn.value = nextL;
+      changed = true;
+    }
+    if (nextR && nextR !== rightPathIn.value.trim()) {
+      rightPathIn.value = nextR;
+      changed = true;
+    }
+    if (changed && leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      void loadAll();
+    }
+  },
+);
+
 async function loadAll() {
   const l = leftPathIn.value.trim();
   const r = rightPathIn.value.trim();
-  if (!l && !r) return;
+  if (!l || !r) {
+    if (l || r) {
+      emit('update-paths', l, r);
+      emit('status', '十六进制对比 · 请继续选择或拖入另一侧二进制文件');
+    }
+    return;
+  }
   emit('update-paths', l, r);
   try {
     summary.value = await scanHexDiff(l, r);
@@ -62,7 +88,10 @@ async function browseSide(side: 'left' | 'right') {
   if (!picked) return;
   if (side === 'left') leftPathIn.value = picked;
   else rightPathIn.value = picked;
-  await loadAll();
+  emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+    await loadAll();
+  }
 }
 
 function getEffectiveByte(side: 'left' | 'right', absOffset: number): number | null {
@@ -247,7 +276,7 @@ const totalPages = computed(() => Math.max(1, Math.ceil((summary.value?.maxSize 
 const currentPageNum = computed(() => Math.floor(currentOffset.value / PAGE_SIZE) + 1);
 
 onMounted(() => {
-  if (leftPathIn.value || rightPathIn.value) void loadAll();
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void loadAll();
 });
 </script>
 

@@ -125,7 +125,7 @@ struct Index {
       Web({ src: APP_ENTRY_URL, controller: this.controller })
         .width('100%')
         .height('100%')
-        .backgroundColor('#1E1F22')
+        .backgroundColor('#F4F6F9')
         .javaScriptAccess(true)
         .domStorageAccess(true)
         .databaseAccess(true)
@@ -161,18 +161,18 @@ struct Index {
 
       if (!this.pageReady) {
         Column({ space: 12 }) {
-          LoadingProgress().width(36).height(36).color('#3B82F6')
-          Text('明镜比对 ClearDiff').fontSize(15).fontColor('#989DA8')
+          LoadingProgress().width(36).height(36).color('#2563EB')
+          Text('明镜比对 ClearDiff').fontSize(15).fontColor('#4B5565')
         }
         .width('100%')
         .height('100%')
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
-        .backgroundColor('#1E1F22')
+        .backgroundColor('#F4F6F9')
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#1E1F22')
+    .backgroundColor('#F4F6F9')
   }
 }

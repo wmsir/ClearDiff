@@ -84,7 +84,7 @@ impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             locale: "zh-CN".into(),
-            theme: "dark".into(),
+            theme: "light".into(),
             font_size: 13,
             tab_size: 4,
             show_line_numbers: true,

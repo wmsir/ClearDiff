@@ -4,7 +4,8 @@ pub mod repo;
 use serde::{Deserialize, Serialize};
 
 pub use diff::{
-    checkout_git_file, compare_git_refs, export_git_diff_html, export_git_diff_patch,
+    checkout_git_file, compare_git_commit, compare_git_refs, export_git_diff_html,
+    export_git_diff_patch, get_git_file_blame, get_git_file_history, read_git_conflict_stages,
     read_git_file_content,
 };
 pub use repo::{build_git_external_tool_entries, configure_git_external_tool, inspect_git_repo};
@@ -13,6 +14,8 @@ pub use repo::{build_git_external_tool_entries, configure_git_external_tool, ins
 pub const REF_WORKING_TREE: &str = "WORKING_TREE";
 /// Special virtual Git ref representing the staged Git index.
 pub const REF_INDEX: &str = "INDEX";
+/// Git's built-in empty tree SHA-1 used as the left parent when diffing root commits.
+pub const GIT_EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 const GIT_VIRTUAL_PREFIX: &str = "git::";
 
@@ -28,6 +31,36 @@ pub struct GitCommitInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitStashInfo {
+    pub reference: String,
+    pub branch: String,
+    pub subject: String,
+    pub date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBlameLine {
+    pub line_no: usize,
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub date: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitConflictStages {
+    pub rel_path: String,
+    pub working_path: String,
+    pub base_content: String,
+    pub ours_content: String,
+    pub theirs_content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitRepoInfo {
     pub repo_root: String,
     pub current_branch: String,
@@ -37,6 +70,10 @@ pub struct GitRepoInfo {
     pub remote_branches: Vec<String>,
     pub tags: Vec<String>,
     pub commits: Vec<GitCommitInfo>,
+    #[serde(default)]
+    pub stashes: Vec<GitStashInfo>,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,5 +353,230 @@ mod tests {
             .contains("C:/Program Files/ClearDiff/cleardiff.exe"));
         assert!(build_git_external_tool_entries("").is_err());
         assert!(build_git_external_tool_entries("bad\"quote.exe").is_err());
+    }
+
+    #[test]
+    fn repo_info_deserializes_legacy_json_without_stashes_or_conflicts() {
+        let legacy_json = r#"{
+            "repoRoot": "/tmp/repo",
+            "currentBranch": "main",
+            "headShortSha": "abc1234",
+            "isDirty": false,
+            "localBranches": ["main"],
+            "remoteBranches": [],
+            "tags": [],
+            "commits": []
+        }"#;
+        let parsed: GitRepoInfo =
+            serde_json::from_str(legacy_json).expect("deserialize legacy GitRepoInfo");
+        assert!(parsed.stashes.is_empty());
+        assert!(parsed.conflict_files.is_empty());
+    }
+
+    #[test]
+    fn compares_single_commit_including_root_commit_and_reads_file_history_and_blame() {
+        let repo = TempGitRepo::new();
+        repo.write("README.md", "# Root\nLine 2\n");
+        repo.write("src/old.rs", "pub fn alpha() -> i32 {\n    1\n}\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Root commit"]);
+        let root_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        // Second commit modifies README.md, renames src/old.rs -> src/renamed.rs, adds src/extra.rs
+        repo.write("README.md", "# Root\nLine 2 updated\nLine 3\n");
+        repo.git(&["mv", "src/old.rs", "src/renamed.rs"]);
+        repo.write("src/extra.rs", "pub fn extra() {}\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Second commit"]);
+        let second_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        // 1. compare_git_commit on root commit (compares against empty tree SHA)
+        let root_diff = compare_git_commit(repo.path(), &root_sha).expect("compare root commit");
+        assert_eq!(root_diff.left_ref, GIT_EMPTY_TREE_SHA);
+        assert_eq!(root_diff.right_ref, root_sha);
+        assert_eq!(root_diff.stats.added, 2);
+        assert_eq!(root_diff.stats.total_files, 2);
+        assert_eq!(root_diff.commits.len(), 1);
+        assert_eq!(root_diff.commits[0].subject, "Root commit");
+
+        // Reading left side (empty tree) returns empty document cleanly, right side has content.
+        let empty_left = read_git_file_content(repo.path(), &root_diff.left_ref, "README.md")
+            .expect("read README from empty tree");
+        assert!(empty_left.content.is_empty());
+        let root_right = read_git_file_content(repo.path(), &root_diff.right_ref, "README.md")
+            .expect("read README from root commit");
+        assert!(root_right.content.contains("# Root"));
+
+        // 2. compare_git_commit on child commit (<sha>^ vs <sha>)
+        let second_diff =
+            compare_git_commit(repo.path(), &second_sha).expect("compare second commit");
+        assert_eq!(second_diff.left_ref, format!("{second_sha}^"));
+        assert_eq!(second_diff.right_ref, second_sha);
+        assert_eq!(second_diff.stats.modified, 1);
+        assert_eq!(second_diff.stats.renamed, 1);
+        assert_eq!(second_diff.stats.added, 1);
+        assert_eq!(second_diff.commits.len(), 1);
+        assert_eq!(second_diff.commits[0].subject, "Second commit");
+
+        let parent_readme =
+            read_git_file_content(repo.path(), &second_diff.left_ref, "README.md")
+                .expect("read parent README");
+        assert!(parent_readme.content.contains("Line 2\n"));
+        assert!(compare_git_commit(repo.path(), REF_WORKING_TREE).is_err());
+        assert!(compare_git_commit(repo.path(), "deadbeefdeadbeef").is_err());
+
+        // 3. get_git_file_history follows renames
+        let history =
+            get_git_file_history(repo.path(), "src/renamed.rs", 10).expect("file history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].subject, "Second commit");
+        assert_eq!(history[1].subject, "Root commit");
+
+        let limited =
+            get_git_file_history(repo.path(), "src/renamed.rs", 1).expect("limited history");
+        assert_eq!(limited.len(), 1);
+        assert!(get_git_file_history(repo.path(), "src/renamed.rs", 0)
+            .expect("zero max_count")
+            .is_empty());
+        assert!(get_git_file_history(repo.path(), "does/not/exist.rs", 10)
+            .expect("missing file history")
+            .is_empty());
+        assert!(get_git_file_history(repo.path(), "../escape.rs", 10).is_err());
+
+        // 4. get_git_file_blame on commit ref, WORKING_TREE, INDEX, and missing/untracked files
+        let head_blame =
+            get_git_file_blame(repo.path(), "HEAD", "README.md").expect("blame HEAD README");
+        assert_eq!(head_blame.len(), 3);
+        assert_eq!(head_blame[0].line_no, 1);
+        assert_eq!(head_blame[0].hash, root_sha);
+        assert_eq!(head_blame[0].short_hash, &root_sha[..7]);
+        assert_eq!(head_blame[0].author, "ClearDiff Tester");
+        assert_eq!(head_blame[0].summary, "Root commit");
+        assert!(!head_blame[0].date.is_empty());
+        assert_eq!(head_blame[1].line_no, 2);
+        assert_eq!(head_blame[1].hash, second_sha);
+        assert_eq!(head_blame[1].summary, "Second commit");
+
+        let blame_json = serde_json::to_string(&head_blame[0]).expect("serialize GitBlameLine");
+        assert!(blame_json.contains("\"lineNo\":1"));
+        assert!(blame_json.contains("\"shortHash\""));
+
+        // Edit README.md in working tree & stage a change to test WORKING_TREE and INDEX blame.
+        repo.write("README.md", "# Root\nLine 2 staged\nLine 3\n");
+        repo.git(&["add", "README.md"]);
+        let idx_blame =
+            get_git_file_blame(repo.path(), REF_INDEX, "README.md").expect("blame INDEX README");
+        assert_eq!(idx_blame.len(), 3);
+        assert_eq!(idx_blame[0].hash, root_sha);
+        assert_eq!(idx_blame[1].short_hash, "0000000");
+
+        repo.write("README.md", "# Root\nLine 2 working\nLine 3\nLine 4 local\n");
+        let wt_blame = get_git_file_blame(repo.path(), REF_WORKING_TREE, "README.md")
+            .expect("blame WT README");
+        assert_eq!(wt_blame.len(), 4);
+        assert_eq!(wt_blame[0].hash, root_sha);
+        assert_eq!(wt_blame[3].line_no, 4);
+        assert_eq!(wt_blame[3].short_hash, "0000000");
+
+        // Untracked / missing file / empty tree return empty Vec cleanly.
+        repo.write("untracked.txt", "local only\n");
+        assert!(get_git_file_blame(repo.path(), REF_WORKING_TREE, "untracked.txt")
+            .expect("blame untracked")
+            .is_empty());
+        assert!(get_git_file_blame(repo.path(), &root_sha, "src/extra.rs")
+            .expect("blame missing in ref")
+            .is_empty());
+        assert!(get_git_file_blame(repo.path(), GIT_EMPTY_TREE_SHA, "README.md")
+            .expect("blame empty tree")
+            .is_empty());
+    }
+
+    #[test]
+    fn inspects_stashes_and_reads_three_way_merge_conflict_stages() {
+        let repo = TempGitRepo::new();
+        repo.write("src/conflict.txt", "line 1\nbase line\nline 3\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Base commit"]);
+
+        // Create a stash and verify inspect_git_repo parses it cleanly.
+        repo.write("src/conflict.txt", "line 1\nstashed wip\nline 3\n");
+        repo.git(&["stash", "push", "-m", "WIP stash preview"]);
+
+        let info_with_stash = inspect_git_repo(repo.path()).expect("inspect repo with stash");
+        assert_eq!(info_with_stash.stashes.len(), 1);
+        assert_eq!(info_with_stash.stashes[0].reference, "stash@{0}");
+        assert_eq!(info_with_stash.stashes[0].branch, "main");
+        assert!(info_with_stash.stashes[0].subject.contains("WIP stash preview"));
+        assert!(!info_with_stash.stashes[0].date.is_empty());
+        assert!(info_with_stash.conflict_files.is_empty());
+
+        let repo_json = serde_json::to_string(&info_with_stash).expect("serialize GitRepoInfo");
+        assert!(repo_json.contains("\"stashes\""));
+        assert!(repo_json.contains("\"conflictFiles\""));
+
+        // Stash ref works directly in compare_git_refs.
+        let stash_diff =
+            compare_git_refs(repo.path(), "HEAD", "stash@{0}").expect("compare HEAD vs stash");
+        assert!(stash_diff
+            .files
+            .iter()
+            .any(|f| f.path == "src/conflict.txt" && f.status == GitFileStatus::Modified));
+
+        // Create a real 3-way modify/modify conflict AND an add/add conflict (no stage :1:).
+        repo.git(&["checkout", "-b", "theirs-branch"]);
+        repo.write("src/conflict.txt", "line 1\ntheirs line\nline 3\n");
+        repo.write("add_add.txt", "theirs added\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Theirs changes"]);
+
+        repo.git(&["checkout", "main"]);
+        repo.write("src/conflict.txt", "line 1\nours line\nline 3\n");
+        repo.write("add_add.txt", "ours added\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Ours changes"]);
+
+        let merge_output = Command::new("git")
+            .current_dir(repo.path())
+            .args(["merge", "theirs-branch"])
+            .output()
+            .expect("spawn git merge");
+        assert!(
+            !merge_output.status.success(),
+            "expected merge conflict when merging theirs-branch"
+        );
+
+        let info_conflict = inspect_git_repo(repo.path()).expect("inspect conflicted repo");
+        assert!(info_conflict
+            .conflict_files
+            .contains(&"src/conflict.txt".to_string()));
+        assert!(info_conflict
+            .conflict_files
+            .contains(&"add_add.txt".to_string()));
+
+        // Verify :1: base, :2: ours, :3: theirs stages for modify/modify conflict.
+        let stages = read_git_conflict_stages(repo.path(), "src/conflict.txt")
+            .expect("read conflict stages");
+        assert_eq!(stages.rel_path, "src/conflict.txt");
+        assert!(stages.working_path.ends_with("conflict.txt"));
+        assert!(Path::new(&stages.working_path).is_file());
+        assert_eq!(stages.base_content, "line 1\nbase line\nline 3\n");
+        assert_eq!(stages.ours_content, "line 1\nours line\nline 3\n");
+        assert_eq!(stages.theirs_content, "line 1\ntheirs line\nline 3\n");
+
+        let stages_json = serde_json::to_string(&stages).expect("serialize GitConflictStages");
+        assert!(stages_json.contains("\"relPath\":\"src/conflict.txt\""));
+        assert!(stages_json.contains("\"workingPath\""));
+        assert!(stages_json.contains("\"baseContent\""));
+        assert!(stages_json.contains("\"oursContent\""));
+        assert!(stages_json.contains("\"theirsContent\""));
+
+        // Verify add/add conflict where stage :1: is absent defaults base_content cleanly to "".
+        let add_add_stages =
+            read_git_conflict_stages(repo.path(), "add_add.txt").expect("read add/add stages");
+        assert!(add_add_stages.base_content.is_empty());
+        assert_eq!(add_add_stages.ours_content, "ours added\n");
+        assert_eq!(add_add_stages.theirs_content, "theirs added\n");
+
+        assert!(read_git_conflict_stages(repo.path(), "../escape.txt").is_err());
     }
 }

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use cleardiff_core::{
@@ -17,9 +18,11 @@ use cleardiff_fs::{
     FolderCompareResult, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
 };
 use cleardiff_git::{
-    checkout_git_file, compare_git_refs, configure_git_external_tool, export_git_diff_html,
-    export_git_diff_patch, inspect_git_repo, parse_git_virtual_path, read_git_file_content,
-    GitCompareResult, GitRepoInfo,
+    checkout_git_file, compare_git_commit, compare_git_refs, configure_git_external_tool,
+    export_git_diff_html, export_git_diff_patch, get_git_file_blame, get_git_file_history,
+    inspect_git_repo, parse_git_virtual_path, read_git_conflict_stages, read_git_file_content,
+    GitBlameLine, GitCommitInfo, GitCompareResult, GitConflictStages, GitRepoInfo,
+    GIT_EMPTY_TREE_SHA, REF_INDEX, REF_WORKING_TREE,
 };
 use cleardiff_hex::{
     find_hex_pattern, patch_hex_file, read_hex_page, scan_hex_diff, HexBytePatch, HexPageResult,
@@ -74,6 +77,127 @@ impl AppState {
 
 fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
+}
+
+static GIT_BLOB_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct MaterializedPath {
+    path: PathBuf,
+    temp_file: bool,
+}
+
+impl MaterializedPath {
+    fn as_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for MaterializedPath {
+    fn drop(&mut self) {
+        if self.temp_file {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn materialize_maybe_git_path(
+    raw: &str,
+    allow_missing_as_empty: bool,
+) -> cleardiff_core::CoreResult<MaterializedPath> {
+    if let Some((repo, git_ref, rel)) = parse_git_virtual_path(raw) {
+        let repo_root = resolve_user_path(repo)?;
+        let ref_trimmed = git_ref.trim();
+        let rel_norm = rel.trim().replace('\\', "/");
+        if ref_trimmed.is_empty()
+            || ref_trimmed.starts_with('-')
+            || ref_trimmed
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+            || rel_norm.is_empty()
+            || rel_norm.starts_with('/')
+            || rel_norm.contains('\0')
+            || rel_norm.split('/').any(|s| s == ".." || s.is_empty())
+        {
+            return Err(cleardiff_core::CoreError::InvalidInput(format!(
+                "无效的 Git 虚拟路径 / Invalid Git virtual path: {raw}"
+            )));
+        }
+
+        if ref_trimmed == REF_WORKING_TREE {
+            let mut disk_path = repo_root.clone();
+            for seg in rel_norm.split('/') {
+                disk_path.push(seg);
+            }
+            if disk_path.is_file() {
+                return Ok(MaterializedPath {
+                    path: disk_path,
+                    temp_file: false,
+                });
+            }
+            if !allow_missing_as_empty {
+                return Err(cleardiff_core::CoreError::NotFound(format!(
+                    "工作区中不存在文件 / File not found in working tree: {rel_norm}"
+                )));
+            }
+        }
+
+        let bytes = if ref_trimmed == GIT_EMPTY_TREE_SHA || ref_trimmed == REF_WORKING_TREE {
+            if !allow_missing_as_empty {
+                return Err(cleardiff_core::CoreError::NotFound(format!(
+                    "Git 版本 '{ref_trimmed}' 中不存在文件 / File absent in Git ref '{ref_trimmed}': {rel_norm}"
+                )));
+            }
+            Vec::new()
+        } else {
+            let spec = if ref_trimmed == REF_INDEX {
+                format!(":{rel_norm}")
+            } else {
+                format!("{ref_trimmed}:{rel_norm}")
+            };
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(&repo_root)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["show", spec.as_str()]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let output = cmd.output()?;
+            if output.status.success() {
+                output.stdout
+            } else if allow_missing_as_empty {
+                Vec::new()
+            } else {
+                return Err(cleardiff_core::CoreError::NotFound(format!(
+                    "Git 版本 '{ref_trimmed}' 中不存在文件 / File not found in Git ref '{ref_trimmed}': {rel_norm}"
+                )));
+            }
+        };
+
+        let seq = GIT_BLOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ext = Path::new(&rel_norm)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 12 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("bin");
+        let tmp_path = std::env::temp_dir().join(format!(
+            "cleardiff_git_blob_{}_{}.{ext}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::write(&tmp_path, bytes)?;
+        return Ok(MaterializedPath {
+            path: tmp_path,
+            temp_file: true,
+        });
+    }
+
+    Ok(MaterializedPath {
+        path: resolve_user_path(raw)?,
+        temp_file: false,
+    })
 }
 
 #[tauri::command]
@@ -561,9 +685,9 @@ pub async fn scan_hex_diff_cmd(
     right_path: String,
 ) -> Result<HexScanSummary, String> {
     tokio::task::spawn_blocking(move || {
-        let l = resolve_user_path(&left_path)?;
-        let r = resolve_user_path(&right_path)?;
-        scan_hex_diff(&l, &r)
+        let l = materialize_maybe_git_path(&left_path, true)?;
+        let r = materialize_maybe_git_path(&right_path, true)?;
+        scan_hex_diff(l.as_path(), r.as_path())
     })
     .await
     .map_err(map_err)?
@@ -578,9 +702,9 @@ pub async fn read_hex_page_cmd(
     page_size: usize,
 ) -> Result<HexPageResult, String> {
     tokio::task::spawn_blocking(move || {
-        let l = resolve_user_path(&left_path)?;
-        let r = resolve_user_path(&right_path)?;
-        read_hex_page(&l, &r, offset, page_size)
+        let l = materialize_maybe_git_path(&left_path, true)?;
+        let r = materialize_maybe_git_path(&right_path, true)?;
+        read_hex_page(l.as_path(), r.as_path(), offset, page_size)
     })
     .await
     .map_err(map_err)?
@@ -594,8 +718,8 @@ pub async fn find_hex_pattern_cmd(
     start_offset: u64,
 ) -> Result<Option<u64>, String> {
     tokio::task::spawn_blocking(move || {
-        let p = resolve_user_path(&path)?;
-        find_hex_pattern(&p, &pattern, start_offset)
+        let p = materialize_maybe_git_path(&path, true)?;
+        find_hex_pattern(p.as_path(), &pattern, start_offset)
     })
     .await
     .map_err(map_err)?
@@ -605,6 +729,12 @@ pub async fn find_hex_pattern_cmd(
 #[tauri::command]
 pub async fn patch_hex_file_cmd(path: String, patches: Vec<HexBytePatch>) -> Result<u64, String> {
     tokio::task::spawn_blocking(move || {
+        if parse_git_virtual_path(&path).is_some() {
+            return Err(cleardiff_core::CoreError::PermissionDenied(
+                "无法直接修改只读 Git 历史版本二进制文件 / Cannot patch read-only Git revision blob"
+                    .into(),
+            ));
+        }
         let p = resolve_user_path(&path)?;
         patch_hex_file(&p, &patches)
     })
@@ -621,9 +751,16 @@ pub async fn compare_images_cmd(
     ignore_alpha: bool,
 ) -> Result<ImageCompareResult, String> {
     tokio::task::spawn_blocking(move || {
-        let l = resolve_user_path(&left_path)?;
-        let r = resolve_user_path(&right_path)?;
-        compare_images(&l, &r, tolerance, ignore_alpha)
+        let l = materialize_maybe_git_path(&left_path, false)?;
+        let r = materialize_maybe_git_path(&right_path, false)?;
+        let mut res = compare_images(l.as_path(), r.as_path(), tolerance, ignore_alpha)?;
+        if parse_git_virtual_path(&left_path).is_some() {
+            res.left.path = left_path;
+        }
+        if parse_git_virtual_path(&right_path).is_some() {
+            res.right.path = right_path;
+        }
+        Ok::<ImageCompareResult, cleardiff_core::CoreError>(res)
     })
     .await
     .map_err(map_err)?
@@ -727,6 +864,20 @@ pub async fn compare_git_refs_cmd(
 }
 
 #[tauri::command]
+pub async fn compare_git_commit_cmd(
+    repo_root: String,
+    commit_hash: String,
+) -> Result<GitCompareResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        compare_git_commit(&r, &commit_hash)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn read_git_file_content_cmd(
     repo_root: String,
     git_ref: String,
@@ -735,6 +886,50 @@ pub async fn read_git_file_content_cmd(
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         read_git_file_content(&r, &git_ref, &rel_path)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn get_git_file_history_cmd(
+    repo_root: String,
+    rel_path: String,
+    max_count: Option<usize>,
+) -> Result<Vec<GitCommitInfo>, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        get_git_file_history(&r, &rel_path, max_count.unwrap_or(30))
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn get_git_file_blame_cmd(
+    repo_root: String,
+    git_ref: String,
+    rel_path: String,
+) -> Result<Vec<GitBlameLine>, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        get_git_file_blame(&r, &git_ref, &rel_path)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn read_git_conflict_stages_cmd(
+    repo_root: String,
+    rel_path: String,
+) -> Result<GitConflictStages, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        read_git_conflict_stages(&r, &rel_path)
     })
     .await
     .map_err(map_err)?

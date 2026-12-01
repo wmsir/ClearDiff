@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
 import { t } from '../i18n';
 import { executeFolderSync, pickFolder, planFolderSync } from '../api/ipc';
@@ -31,6 +31,26 @@ const loading = ref(false);
 const executing = ref(false);
 const plan = ref<SyncPlan | null>(null);
 const lastReport = ref<SyncExecutionReport | null>(null);
+
+watch(
+  () => [props.leftPath, props.rightPath],
+  ([l, r]) => {
+    let changed = false;
+    const nextL = (l ?? '').trim();
+    const nextR = (r ?? '').trim();
+    if (nextL && nextL !== leftInput.value.trim()) {
+      leftInput.value = nextL;
+      changed = true;
+    }
+    if (nextR && nextR !== rightInput.value.trim()) {
+      rightInput.value = nextR;
+      changed = true;
+    }
+    if (changed && leftInput.value.trim() && rightInput.value.trim()) {
+      void previewSync();
+    }
+  },
+);
 
 const defaultCompareOpts: FolderCompareOptions = {
   criteria: 'timestampSize',
@@ -108,7 +128,8 @@ async function browseSide(side: 'left' | 'right') {
   if (!dir) return;
   if (side === 'left') leftInput.value = dir;
   else rightInput.value = dir;
-  if (leftInput.value && rightInput.value) void previewSync();
+  emit('update-paths', leftInput.value.trim(), rightInput.value.trim());
+  if (leftInput.value.trim() && rightInput.value.trim()) void previewSync();
 }
 
 function toggleAll(val: boolean) {

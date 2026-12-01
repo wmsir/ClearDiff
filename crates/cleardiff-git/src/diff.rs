@@ -10,11 +10,13 @@ use cleardiff_core::{
 use cleardiff_diff::export_unified_patch;
 
 use crate::repo::{
-    collect_git_log, ensure_git_repo_root, run_git_raw, validate_git_ref, validate_rel_path,
+    collect_git_log, ensure_git_repo_root, run_git_raw, run_git_with_stdin, validate_git_ref,
+    validate_rel_path,
 };
 use crate::{
-    format_git_virtual_path, GitChangedFile, GitCompareResult, GitCompareStats, GitFileStatus,
-    REF_INDEX, REF_WORKING_TREE,
+    format_git_virtual_path, GitBlameLine, GitChangedFile, GitCommitInfo, GitCompareResult,
+    GitCompareStats, GitConflictStages, GitFileStatus, GIT_EMPTY_TREE_SHA, REF_INDEX,
+    REF_WORKING_TREE,
 };
 
 enum DiffSpec {
@@ -313,7 +315,12 @@ pub fn compare_git_refs(
         stats.total_deletions += f.deletions;
     }
 
-    let commits = if left != right && !is_virtual_ref(left) && !is_virtual_ref(right) {
+    let commits = if left != right
+        && !is_virtual_ref(left)
+        && !is_virtual_ref(right)
+        && left != GIT_EMPTY_TREE_SHA
+        && right != GIT_EMPTY_TREE_SHA
+    {
         let forward_range = format!("{left}..{right}");
         let forward = collect_git_log(&root, &["-n", "100", forward_range.as_str()]);
         if forward.is_empty() {
@@ -333,6 +340,295 @@ pub fn compare_git_refs(
         files,
         commits,
         stats,
+    })
+}
+
+/// Compares a single commit against its first parent (`<commit_hash>^` vs `<commit_hash>`).
+/// Handles root commits (commits with no parent) by comparing against Git's empty tree SHA
+/// (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`).
+pub fn compare_git_commit(repo_root: &Path, commit_hash: &str) -> CoreResult<GitCompareResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let commit_ref = validate_git_ref(commit_hash)?;
+    if is_virtual_ref(commit_ref) {
+        return Err(CoreError::InvalidInput(format!(
+            "单提交对比不能使用虚拟引用 / Commit compare requires a commit ref, not {commit_ref}"
+        )));
+    }
+
+    let verify_spec = format!("{commit_ref}^{{commit}}");
+    let verify = run_git_raw(
+        Some(&root),
+        &["rev-parse", "--verify", "--quiet", verify_spec.as_str()],
+    )?;
+    if !verify.status.success() {
+        return Err(CoreError::NotFound(format!(
+            "无效的 Git 提交 / Invalid Git commit: {commit_ref}"
+        )));
+    }
+
+    let parent_spec = format!("{commit_ref}^");
+    let has_parent = run_git_raw(
+        Some(&root),
+        &["rev-parse", "--verify", "--quiet", parent_spec.as_str()],
+    )?
+    .status
+    .success();
+
+    let left_ref = if has_parent {
+        parent_spec
+    } else {
+        GIT_EMPTY_TREE_SHA.to_string()
+    };
+
+    let mut result = compare_git_refs(&root, &left_ref, commit_ref)?;
+    if result.commits.is_empty() {
+        result.commits = collect_git_log(&root, &["-n", "1", commit_ref]);
+    }
+    Ok(result)
+}
+
+/// Returns per-file Git commit history following renames (`git log --follow -n <N> -- <rel_path>`).
+pub fn get_git_file_history(
+    repo_root: &Path,
+    rel_path: &str,
+    max_count: usize,
+) -> CoreResult<Vec<GitCommitInfo>> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let norm_rel = validate_rel_path(rel_path)?;
+    if max_count == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = max_count.min(1000).to_string();
+    Ok(collect_git_log(
+        &root,
+        &["--follow", "-n", limit.as_str(), "--", norm_rel.as_str()],
+    ))
+}
+
+fn parse_tz_offset_secs(tz: &str) -> Option<i32> {
+    let trimmed = tz.trim();
+    if trimmed.len() != 5 {
+        return None;
+    }
+    let sign = match trimmed.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours: i32 = trimmed[1..3].parse().ok()?;
+    let mins: i32 = trimmed[3..5].parse().ok()?;
+    if hours > 23 || mins > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+fn format_blame_timestamp(unix_secs: Option<i64>, tz: Option<&str>) -> String {
+    let Some(secs) = unix_secs else {
+        return String::new();
+    };
+    let Some(utc) = chrono::DateTime::from_timestamp(secs, 0) else {
+        return String::new();
+    };
+    if let Some(offset_secs) = tz.and_then(parse_tz_offset_secs) {
+        if let Some(offset) = chrono::FixedOffset::east_opt(offset_secs) {
+            return utc
+                .with_timezone(&offset)
+                .format("%Y-%m-%d %H:%M")
+                .to_string();
+        }
+    }
+    utc.with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+struct PendingBlame {
+    line_no: usize,
+    hash: String,
+    short_hash: String,
+    author: String,
+    author_time: Option<i64>,
+    author_tz: Option<String>,
+    summary: String,
+}
+
+fn parse_blame_line_porcelain(raw: &[u8]) -> Vec<GitBlameLine> {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines = Vec::new();
+    let mut current: Option<PendingBlame> = None;
+
+    for raw_line in text.split('\n') {
+        if raw_line.starts_with('\t') {
+            if let Some(pending) = current.take() {
+                let date = format_blame_timestamp(
+                    pending.author_time,
+                    pending.author_tz.as_deref(),
+                );
+                lines.push(GitBlameLine {
+                    line_no: pending.line_no,
+                    hash: pending.hash,
+                    short_hash: pending.short_hash,
+                    author: pending.author,
+                    date,
+                    summary: pending.summary,
+                });
+            }
+            continue;
+        }
+
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(pending) = current.as_mut() {
+            if let Some(val) = line.strip_prefix("author ") {
+                pending.author = val.to_string();
+            } else if let Some(val) = line.strip_prefix("author-time ") {
+                pending.author_time = val.trim().parse::<i64>().ok();
+            } else if let Some(val) = line.strip_prefix("author-tz ") {
+                pending.author_tz = Some(val.trim().to_string());
+            } else if let Some(val) = line.strip_prefix("summary ") {
+                pending.summary = val.to_string();
+            }
+        } else if !line.is_empty() {
+            let mut parts = line.split_whitespace();
+            let Some(hash) = parts.next() else {
+                continue;
+            };
+            let Some(_orig_line) = parts.next() else {
+                continue;
+            };
+            let Some(final_line_str) = parts.next() else {
+                continue;
+            };
+            if hash.len() < 7 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Ok(line_no) = final_line_str.parse::<usize>() else {
+                continue;
+            };
+            let short_hash = hash[..7].to_string();
+            current = Some(PendingBlame {
+                line_no,
+                hash: hash.to_string(),
+                short_hash,
+                author: String::new(),
+                author_time: None,
+                author_tz: None,
+                summary: String::new(),
+            });
+        }
+    }
+
+    lines
+}
+
+/// Runs `git blame --line-porcelain` on a file at `git_ref` (`WORKING_TREE`, `INDEX`, or any
+/// branch/tag/commit ref). Returns an empty Vec cleanly if the file is untracked or absent in
+/// that revision.
+pub fn get_git_file_blame(
+    repo_root: &Path,
+    git_ref: &str,
+    rel_path: &str,
+) -> CoreResult<Vec<GitBlameLine>> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let valid_ref = validate_git_ref(git_ref)?;
+    let norm_rel = validate_rel_path(rel_path)?;
+
+    if valid_ref == GIT_EMPTY_TREE_SHA {
+        return Ok(Vec::new());
+    }
+
+    let output = if valid_ref == REF_WORKING_TREE {
+        let mut disk_path = root.clone();
+        for seg in norm_rel.split('/') {
+            disk_path.push(seg);
+        }
+        if !disk_path.is_file() {
+            return Ok(Vec::new());
+        }
+        run_git_raw(
+            Some(&root),
+            &["blame", "--line-porcelain", "--", norm_rel.as_str()],
+        )?
+    } else if valid_ref == REF_INDEX {
+        let index_spec = format!(":{norm_rel}");
+        let staged = run_git_raw(Some(&root), &["show", index_spec.as_str()])?;
+        if !staged.status.success() {
+            return Ok(Vec::new());
+        }
+        run_git_with_stdin(
+            Some(&root),
+            &[
+                "blame",
+                "--line-porcelain",
+                "--contents",
+                "-",
+                "HEAD",
+                "--",
+                norm_rel.as_str(),
+            ],
+            &staged.stdout,
+        )?
+    } else {
+        run_git_raw(
+            Some(&root),
+            &[
+                "blame",
+                "--line-porcelain",
+                valid_ref,
+                "--",
+                norm_rel.as_str(),
+            ],
+        )?
+    };
+
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+
+    Ok(parse_blame_line_porcelain(&output.stdout))
+}
+
+fn read_conflict_stage_content(root: &Path, stage: u8, norm_rel: &str) -> CoreResult<String> {
+    let spec = format!(":{stage}:{norm_rel}");
+    let output = run_git_raw(Some(root), &["show", spec.as_str()])?;
+    if !output.status.success() {
+        return Ok(String::new());
+    }
+    if output.stdout.len() as u64 > MAX_TEXT_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{norm_rel} (stage {stage}) 超过文本对比上限 64MB / Exceeds 64MB text compare limit"
+        )));
+    }
+    let (content, _, _, _) = decode_bytes(&output.stdout, None);
+    Ok(content)
+}
+
+/// Reads the three Git merge conflict index stages (`:1:` base, `:2:` ours/left, `:3:` theirs/right)
+/// for an unmerged file, cleanly defaulting missing stages (e.g. add/add or modify/delete conflicts)
+/// to empty strings, along with the full working-tree file path on disk.
+pub fn read_git_conflict_stages(
+    repo_root: &Path,
+    rel_path: &str,
+) -> CoreResult<GitConflictStages> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let norm_rel = validate_rel_path(rel_path)?;
+
+    let mut disk_path = root.clone();
+    for seg in norm_rel.split('/') {
+        disk_path.push(seg);
+    }
+    let working_path = clean_display_path(&disk_path);
+
+    let base_content = read_conflict_stage_content(&root, 1, &norm_rel)?;
+    let ours_content = read_conflict_stage_content(&root, 2, &norm_rel)?;
+    let theirs_content = read_conflict_stage_content(&root, 3, &norm_rel)?;
+
+    Ok(GitConflictStages {
+        rel_path: norm_rel,
+        working_path,
+        base_content,
+        ours_content,
+        theirs_content,
     })
 }
 
@@ -427,6 +723,9 @@ pub fn read_git_file_content(
 
     let display_root = clean_display_path(&root);
     let display_path = format_git_virtual_path(&display_root, valid_ref, &norm_rel);
+    if valid_ref == GIT_EMPTY_TREE_SHA {
+        return Ok(empty_text_document(display_path, &norm_rel, true));
+    }
     let spec = if valid_ref == REF_INDEX {
         format!(":{norm_rel}")
     } else {

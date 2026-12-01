@@ -69,8 +69,8 @@ const COMMANDS = [
   { id: 'demo:hexCompare', label: '体验示例：固件十六进制二进制对比', icon: 'sparkle' },
   { id: 'demo:pictureCompare', label: '体验示例：像素容差与卷帘图片对比', icon: 'sparkle' },
   { id: 'demo:gitCompare', label: '体验示例：Git 分支与工作区对比', icon: 'sparkle' },
+  { id: 'theme:light', label: '切换主题：浅色商务 (Light · 默认)', icon: 'sun' },
   { id: 'theme:dark', label: '切换主题：深色极客 (Dark)', icon: 'sun' },
-  { id: 'theme:light', label: '切换主题：浅色商务 (Light)', icon: 'sun' },
   { id: 'theme:eyecare', label: '切换主题：护眼豆沙绿 (Eyecare)', icon: 'sun' },
   { id: 'lang:toggle', label: '切换界面语言 (简体中文 / English)', icon: 'globe' },
 ];
@@ -209,8 +209,8 @@ function submitSaveSession() {
         <label class="form-row">
           <span>外观主题</span>
           <select v-model="localPrefs.theme" class="select">
-            <option value="dark">{{ t('themeDark') }}</option>
             <option value="light">{{ t('themeLight') }}</option>
+            <option value="dark">{{ t('themeDark') }}</option>
             <option value="eyecare">{{ t('themeEyecare') }}</option>
           </select>
         </label>
@@ -246,12 +246,14 @@ function submitSaveSession() {
           <tbody>
             <tr><td><kbd>Ctrl/⌘ + K</kbd></td><td>打开命令面板（快速新建会话 / 加载示例 / 查重 / 切换主题）</td></tr>
             <tr><td><kbd>Ctrl/⌘ + Shift + V</kbd></td><td>剪贴板快速对比（读取剪贴板直接打开文本对比工作区）</td></tr>
-            <tr><td><kbd>F7</kbd> / <kbd>Shift + F7</kbd></td><td>跳转到下一处 / 上一处差异块</td></tr>
+            <tr><td><kbd>F7</kbd> / <kbd>Shift + F7</kbd></td><td>跳转到下一处 / 上一处差异块（Git 审查到末尾自动衔接下一文件）</td></tr>
+            <tr><td><kbd>Alt + ←</kbd> / <kbd>Alt + →</kbd></td><td>Git 对比工作台中快速切换到上一个 / 下一个变更文件</td></tr>
             <tr><td><kbd>F2</kbd> / <kbd>Shift + F2</kbd></td><td>跳转到下一处 / 上一处行书签（<kbd>Ctrl + F2</kbd> 切换书签）</td></tr>
             <tr><td><kbd>Ctrl/⌘ + G</kbd></td><td>文本比较中快速跳转到指定行号</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>在文本比较中打开查找与替换栏</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>保存已修改的左侧 / 右侧文件</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>在文本比较 / Git 审查中打开查找栏</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>保存已修改的左侧 / 右侧 / Git 工作区文件</td></tr>
             <tr><td><kbd>Ctrl/⌘ + W</kbd></td><td>关闭当前对比标签页（macOS 防止误关窗口）</td></tr>
+            <tr><td><kbd>拖拽至左/右半屏</kbd></td><td>拖入 1 项精准放入左侧或右侧；拖入 2 项立即并排对比；拖入 3 项开启三路合并</td></tr>
             <tr><td><kbd>F1</kbd></td><td>查看快捷键指南</td></tr>
           </tbody>
         </table>
@@ -346,11 +348,11 @@ function submitSaveSession() {
         <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">明镜比对 ClearDiff v{{ appInfo?.version || '1.0.1' }}</h3>
+        <h3 style="margin: 0 0 6px 0">明镜比对 ClearDiff v{{ appInfo?.version || '1.0.2' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           基于 Rust + Tauri v2 + Vue 3 + HarmonyOS ArkTS 构建的商业级跨平台文件与目录对比合并工具，
-          完整覆盖文件夹对比、文件夹同步、文本对比（含 JSON/XML 格式化与剪贴板快比）、三路文本合并、
-          表格/Excel 对比、十六进制对比、图片对比、Git 分支/提交对比与 SHA-256 重复文件查找。
+          完整覆盖文件夹对比、文件夹同步、文本对比（SVG 贝塞尔曲线连接带、折叠未变更、并排/统一视图、JSON/XML 格式化与剪贴板快比）、
+          三路文本合并、表格/Excel 对比、十六进制对比、图片对比、IntelliJ IDEA 级 Git 代码审查工作台（目录树、Blame、文件历史、Stash 与冲突解决）及 SHA-256 重复文件查找。
         </p>
         <div class="form-meta mono">
           <div>运行平台: {{ appInfo?.platform || 'desktop' }} ({{ appInfo?.arch || 'x64' }})</div>

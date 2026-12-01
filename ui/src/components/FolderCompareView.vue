@@ -83,8 +83,20 @@ function tr(zh: string, en: string): string {
 watch(
   () => [props.leftPath, props.rightPath],
   ([l, r]) => {
-    if (l && l !== leftInput.value) leftInput.value = l;
-    if (r && r !== rightInput.value) rightInput.value = r;
+    let changed = false;
+    const nextL = (l ?? '').trim();
+    const nextR = (r ?? '').trim();
+    if (nextL && nextL !== leftInput.value.trim()) {
+      leftInput.value = nextL;
+      changed = true;
+    }
+    if (nextR && nextR !== rightInput.value.trim()) {
+      rightInput.value = nextR;
+      changed = true;
+    }
+    if (changed && leftInput.value.trim() && rightInput.value.trim()) {
+      void runCompare();
+    }
   },
 );
 
@@ -151,14 +163,16 @@ async function browseSide(side: 'left' | 'right') {
   if (!dir) return;
   if (side === 'left') leftInput.value = dir;
   else rightInput.value = dir;
-  if (leftInput.value && rightInput.value) void runCompare();
+  emit('update-paths', leftInput.value.trim(), rightInput.value.trim());
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
 }
 
 function swapSides() {
   const tmp = leftInput.value;
   leftInput.value = rightInput.value;
   rightInput.value = tmp;
-  if (leftInput.value && rightInput.value) void runCompare();
+  emit('update-paths', leftInput.value.trim(), rightInput.value.trim());
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
 }
 
 function toggleDir(rel: string) {

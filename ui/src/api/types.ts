@@ -434,6 +434,30 @@ export interface GitCommitInfo {
   subject: string;
 }
 
+export interface GitStashInfo {
+  reference: string;
+  branch: string;
+  subject: string;
+  date: string;
+}
+
+export interface GitBlameLine {
+  lineNo: number;
+  hash: string;
+  shortHash: string;
+  author: string;
+  date: string;
+  summary: string;
+}
+
+export interface GitConflictStages {
+  relPath: string;
+  workingPath: string;
+  baseContent: string;
+  oursContent: string;
+  theirsContent: string;
+}
+
 export interface GitRepoInfo {
   repoRoot: string;
   currentBranch: string;
@@ -443,6 +467,8 @@ export interface GitRepoInfo {
   remoteBranches: string[];
   tags: string[];
   commits: GitCommitInfo[];
+  stashes?: GitStashInfo[];
+  conflictFiles?: string[];
 }
 
 export interface GitChangedFile {
@@ -485,6 +511,7 @@ export interface WorkbenchTab {
   dirty?: boolean;
   sessionId?: string;
   initialLeftText?: string;
+  initialBaseText?: string;
   initialRightText?: string;
   initialLeftLabel?: string;
   initialRightLabel?: string;
