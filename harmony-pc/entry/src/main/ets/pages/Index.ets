@@ -7,6 +7,9 @@ const DOMAIN = 0x0000;
 const TAG = 'ClearDiffWeb';
 const APP_ORIGIN = 'https://app.cleardiff.local';
 const APP_ENTRY_URL = `${APP_ORIGIN}/index.html`;
+const GITHUB_RELEASES_API = 'https://api.github.com/repos/wmsir/ClearDiff/releases/latest';
+const APP_CSP =
+  "default-src 'self' https://app.cleardiff.local; script-src 'self' https://app.cleardiff.local; style-src 'self' 'unsafe-inline' https://app.cleardiff.local; img-src 'self' data: blob: https://app.cleardiff.local; font-src 'self' data: https://app.cleardiff.local; connect-src 'self' https://app.cleardiff.local https://api.github.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 @Entry
 @Component
@@ -110,7 +113,9 @@ struct Index {
       res.setResponseCode(200);
       res.setReasonMessage('OK');
       res.setResponseHeader([
-        { headerKey: 'Access-Control-Allow-Origin', headerValue: APP_ORIGIN }
+        { headerKey: 'Access-Control-Allow-Origin', headerValue: APP_ORIGIN },
+        { headerKey: 'Content-Security-Policy', headerValue: APP_CSP },
+        { headerKey: 'X-Content-Type-Options', headerValue: 'nosniff' }
       ]);
       res.setResponseIsReady(true);
       return res;
@@ -118,6 +123,10 @@ struct Index {
       hilog.warn(DOMAIN, TAG, 'Asset not found: %{public}s (%{public}s)', rawPath, String(err));
       return this.buildStatusResponse(404, 'Not Found', 'Not Found');
     }
+  }
+
+  private isAllowedExternalApi(url: string): boolean {
+    return url === GITHUB_RELEASES_API || url.startsWith(`${GITHUB_RELEASES_API}?`);
   }
 
   build() {
@@ -132,10 +141,26 @@ struct Index {
         .fileAccess(false)
         .imageAccess(true)
         .mixedMode(MixedMode.None)
+        .onLoadIntercept((event) => {
+          const reqUrl = event?.data?.getRequestUrl() ?? '';
+          if (this.isAppOriginUrl(reqUrl)) {
+            return false;
+          }
+          if (reqUrl.startsWith('https://')) {
+            this.bridge.openExternalUrl(reqUrl);
+          }
+          return true;
+        })
         .onInterceptRequest((event) => {
           const reqUrl = event?.request?.getRequestUrl() ?? '';
           const rawPath = this.resolveRawFilePath(reqUrl);
-          return rawPath !== null ? this.serveLocalAsset(rawPath) : null;
+          if (rawPath !== null) {
+            return this.serveLocalAsset(rawPath);
+          }
+          if (this.isAllowedExternalApi(reqUrl)) {
+            return null;
+          }
+          return this.buildStatusResponse(403, 'Forbidden', 'Blocked non-app origin');
         })
         .onFirstContentfulPaint(() => this.markPageReady())
         .onPageEnd(() => this.markPageReady())

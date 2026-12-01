@@ -1,9 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
-import { executeFolderSync, pickFolder, planFolderSync } from '../api/ipc';
+import { activeLocale, t } from '../i18n';
+import {
+  executeFolderSync,
+  isTauriRuntime,
+  loadSessionStore,
+  pickFolder,
+  planFolderSync,
+} from '../api/ipc';
 import type {
+  CompareCriteria,
   FolderCompareOptions,
   SyncActionItem,
   SyncExecutionReport,
@@ -12,9 +20,27 @@ import type {
 } from '../api/types';
 import { formatBytes } from '../utils/format';
 
+const CRITERIA_VALUES: readonly CompareCriteria[] = ['timestampSize', 'binary', 'crc32', 'sha256', 'rulesBased'];
+const PRESET_VALUES: readonly SyncPreset[] = [
+  'updateLeftToRight',
+  'updateRightToLeft',
+  'mirrorLeftToRight',
+  'mirrorRightToLeft',
+  'twoWayUpdate',
+];
+const ROW_HEIGHT = 31;
+const VIRTUAL_THRESHOLD = 250;
+const VIRTUAL_OVERSCAN = 14;
+
 const props = defineProps<{
   leftPath: string;
   rightPath: string;
+  refreshNonce?: number;
+  refreshPaths?: string[];
+  defaultOptions?: Record<string, unknown>;
+  permanentDelete?: boolean;
+  confirmBeforeDelete?: boolean;
+  timestampToleranceSecs?: number;
 }>();
 
 const emit = defineEmits<{
@@ -22,15 +48,69 @@ const emit = defineEmits<{
   (e: 'save-session', left: string, right: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
+  (e: 'update-default-options', opts: Record<string, unknown>): void;
 }>();
+
+function tr(zh: string, en: string): string {
+  return activeLocale.value === 'en-US' ? en : zh;
+}
+
+function readEnumOpt<T>(key: string, allowed: readonly T[], fallback: T): T {
+  const v = props.defaultOptions?.[key];
+  return allowed.includes(v as T) ? (v as T) : fallback;
+}
 
 const leftInput = ref(props.leftPath);
 const rightInput = ref(props.rightPath);
-const preset = ref<SyncPreset>('updateLeftToRight');
+const preset = ref<SyncPreset>(readEnumOpt('folderSync.preset', PRESET_VALUES, 'updateLeftToRight'));
+const criteria = ref<CompareCriteria>(readEnumOpt('folderSync.criteria', CRITERIA_VALUES, 'timestampSize'));
+const maskInput = ref(
+  typeof props.defaultOptions?.['folderSync.masks'] === 'string'
+    ? (props.defaultOptions['folderSync.masks'] as string)
+    : '',
+);
 const loading = ref(false);
 const executing = ref(false);
 const plan = ref<SyncPlan | null>(null);
 const lastReport = ref<SyncExecutionReport | null>(null);
+
+// Store-backed preferences fallback when parent doesn't pass explicit props
+const storePermanentDelete = ref(false);
+const storeConfirmDelete = ref(true);
+const storeTimestampTolerance = ref(2);
+const localPermanentOverride = ref<boolean | null>(null);
+
+const effectivePermanentDelete = computed(
+  () => localPermanentOverride.value ?? props.permanentDelete ?? storePermanentDelete.value,
+);
+const effectiveConfirmDelete = computed(() => props.confirmBeforeDelete ?? storeConfirmDelete.value);
+const effectiveToleranceSecs = computed(() => props.timestampToleranceSecs ?? storeTimestampTolerance.value);
+
+// Virtual scroll state
+const tableWrapRef = ref<HTMLElement | null>(null);
+const scrollTop = ref(0);
+const viewportHeight = ref(640);
+
+let previewSeq = 0;
+
+function persistOptions() {
+  emit('update-default-options', {
+    ...(props.defaultOptions ?? {}),
+    'folderSync.preset': preset.value,
+    'folderSync.criteria': criteria.value,
+    'folderSync.masks': maskInput.value,
+  });
+}
+
+function normPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function isUnder(path: string, root: string): boolean {
+  const p = normPath(path);
+  const r = normPath(root);
+  return Boolean(r) && (p === r || p.startsWith(`${r}/`) || r.startsWith(`${p}/`));
+}
 
 watch(
   () => [props.leftPath, props.rightPath],
@@ -52,70 +132,184 @@ watch(
   },
 );
 
-const defaultCompareOpts: FolderCompareOptions = {
-  criteria: 'timestampSize',
-  timestampToleranceSecs: 2,
-  includeMasks: [],
-  excludeMasks: ['.git', '.DS_Store', 'Thumbs.db'],
-  ignoreEmptyDirs: false,
-  followSymlinks: false,
-  maxDepth: null,
-  textRules: {
-    ignoreCase: false,
-    whitespace: 'exact',
-    ignoreBlankLines: false,
-    ignoreLineEndings: true,
-    ignoreComments: false,
-    unimportantRegexes: [],
-    algorithm: 'myers',
-    computeInline: false,
+watch(
+  () => props.refreshNonce,
+  (n, old) => {
+    if (n === undefined || n === old || !plan.value || executing.value) return;
+    const roots = [plan.value.leftRoot, plan.value.rightRoot];
+    const paths = props.refreshPaths ?? [];
+    if (paths.length > 0 && !paths.some((p) => roots.some((r) => isUnder(p, r)))) return;
+    void previewSync({ silent: true, preserveReport: true }).then((ok) => {
+      if (!ok) return;
+      const msg = t('externalReloaded');
+      emit(
+        'notify',
+        msg === 'externalReloaded'
+          ? tr('文件已在外部修改，已刷新同步预览', 'Files changed on disk — sync preview reloaded')
+          : msg,
+        'info',
+      );
+    });
   },
-};
+);
 
-async function previewSync() {
-  const l = leftInput.value.trim();
-  const r = rightInput.value.trim();
-  if (!l || !r) return;
-  emit('update-paths', l, r);
-  loading.value = true;
-  lastReport.value = null;
+function parseMasks(raw: string): { include: string[]; exclude: string[] } {
+  const include: string[] = [];
+  const exclude: string[] = ['.git', '.DS_Store', 'Thumbs.db'];
+  for (const token of raw.split(/[;,]+/)) {
+    const s = token.trim();
+    if (!s) continue;
+    if (s.startsWith('-')) {
+      const ex = s.slice(1).trim();
+      if (ex && !exclude.includes(ex)) exclude.push(ex);
+    } else if (!include.includes(s)) {
+      include.push(s);
+    }
+  }
+  return { include, exclude };
+}
+
+function buildCompareOpts(): FolderCompareOptions {
+  const { include, exclude } = parseMasks(maskInput.value);
+  return {
+    criteria: criteria.value,
+    timestampToleranceSecs: effectiveToleranceSecs.value,
+    includeMasks: include,
+    excludeMasks: exclude,
+    ignoreEmptyDirs: false,
+    followSymlinks: false,
+    maxDepth: null,
+    textRules: {
+      ignoreCase: false,
+      whitespace: 'exact',
+      ignoreBlankLines: false,
+      ignoreLineEndings: true,
+      ignoreComments: false,
+      unimportantRegexes: [],
+      algorithm: 'myers',
+      computeInline: false,
+    },
+  };
+}
+
+async function hydratePrefs() {
   try {
-    plan.value = await planFolderSync(l, r, preset.value, defaultCompareOpts);
-    emit('status', `同步预览已生成：待执行动作 ${plan.value.items.length} 项`);
+    const store = await loadSessionStore();
+    const prefs = store.preferences as unknown as Record<string, unknown>;
+    if (typeof prefs.permanentDelete === 'boolean') storePermanentDelete.value = prefs.permanentDelete;
+    if (typeof prefs.confirmBeforeDelete === 'boolean') storeConfirmDelete.value = prefs.confirmBeforeDelete;
+    if (typeof prefs.timestampToleranceSecs === 'number') storeTimestampTolerance.value = prefs.timestampToleranceSecs;
+  } catch {
+    // Keep safe defaults
+  }
+}
+
+async function previewSync(opts: { silent?: boolean; preserveReport?: boolean } = {}): Promise<boolean> {
+  const l = opts.silent && plan.value ? plan.value.leftRoot : leftInput.value.trim();
+  const r = opts.silent && plan.value ? plan.value.rightRoot : rightInput.value.trim();
+  if (!l || !r) return false;
+  const rootsChanged =
+    !plan.value ||
+    normPath(plan.value.leftRoot) !== normPath(l) ||
+    normPath(plan.value.rightRoot) !== normPath(r);
+  if (!opts.silent) {
+    emit('update-paths', l, r);
+    persistOptions();
+    loading.value = true;
+  }
+  if (!opts.preserveReport) {
+    lastReport.value = null;
+  }
+  const seq = ++previewSeq;
+  try {
+    const nextPlan = await planFolderSync(l, r, preset.value, buildCompareOpts());
+    if (seq !== previewSeq) return false;
+    plan.value = nextPlan;
+    if (!opts.silent) {
+      emit(
+        'status',
+        tr(
+          `同步预览已生成：待执行动作 ${nextPlan.items.length} 项`,
+          `Sync preview ready: ${nextPlan.items.length} planned action(s)`,
+        ),
+      );
+    }
+    return true;
   } catch (err) {
-    emit('notify', String(err), 'error');
+    if (seq === previewSeq) {
+      if (rootsChanged) plan.value = null;
+      emit('notify', String(err), 'error');
+    }
+    return false;
   } finally {
-    loading.value = false;
+    if (seq === previewSeq && !opts.silent) {
+      loading.value = false;
+    }
   }
 }
 
 async function runSyncNow() {
   if (!plan.value) return;
-  const enabledCount = plan.value.items.filter((i) => i.enabled).length;
-  if (enabledCount === 0) {
-    emit('notify', '没有勾选任何同步项', 'info');
+  const enabledItems = plan.value.items.filter((i) => i.enabled);
+  if (enabledItems.length === 0) {
+    emit('notify', tr('没有勾选任何同步项', 'No sync actions selected'), 'info');
     return;
   }
-  const hasDeletes = plan.value.items.some(
-    (i) => i.enabled && (i.action === 'deleteLeft' || i.action === 'deleteRight'),
-  );
-  if (hasDeletes) {
-    const ok = window.confirm('本次镜像同步包含删除操作，确定继续执行吗？');
-    if (!ok) return;
+  const copyLR = enabledItems.filter((i) => i.action === 'copyLeftToRight').length;
+  const copyRL = enabledItems.filter((i) => i.action === 'copyRightToLeft').length;
+  const delL = enabledItems.filter((i) => i.action === 'deleteLeft').length;
+  const delR = enabledItems.filter((i) => i.action === 'deleteRight').length;
+  const hasDeletes = delL + delR > 0;
+  const permanent = effectivePermanentDelete.value;
+
+  if (hasDeletes || effectiveConfirmDelete.value) {
+    const delMode = permanent
+      ? tr('永久删除（不可恢复）', 'PERMANENT DELETE (cannot be undone)')
+      : tr('移至系统回收站', 'Move to OS Recycle Bin / Trash');
+    const summaryLines = [
+      tr(
+        `确定执行以下同步操作吗？`,
+        `Execute the following folder sync actions?`,
+      ),
+      `• L → R: ${copyLR}   |   R → L: ${copyRL}`,
+      hasDeletes
+        ? tr(
+            `• 删除左侧: ${delL}   |   删除右侧: ${delR}（${delMode}）`,
+            `• Delete Left: ${delL}   |   Delete Right: ${delR} (${delMode})`,
+          )
+        : '',
+    ].filter(Boolean);
+    if (!window.confirm(summaryLines.join('\n'))) return;
   }
+
   executing.value = true;
   try {
-    lastReport.value = await executeFolderSync(
-      plan.value.leftRoot,
-      plan.value.rightRoot,
-      plan.value.items,
-    );
+    let report: SyncExecutionReport;
+    if (isTauriRuntime()) {
+      report = await invoke<SyncExecutionReport>('execute_folder_sync_cmd', {
+        leftRoot: plan.value.leftRoot,
+        rightRoot: plan.value.rightRoot,
+        items: plan.value.items,
+        permanentDelete: permanent,
+      });
+    } else {
+      report = await executeFolderSync(
+        plan.value.leftRoot,
+        plan.value.rightRoot,
+        plan.value.items,
+      );
+    }
+    lastReport.value = report;
     emit(
       'notify',
-      `同步完成：复制 ${lastReport.value.copiedFiles} 文件 (${formatBytes(lastReport.value.bytesTransferred)})，删除 ${lastReport.value.deletedItems} 项`,
-      lastReport.value.errors.length ? 'error' : 'success',
+      tr(
+        `同步完成：复制 ${report.copiedFiles} 文件 (${formatBytes(report.bytesTransferred)})，删除 ${report.deletedItems} 项${report.errors.length ? `，错误 ${report.errors.length}` : ''}`,
+        `Sync done: copied ${report.copiedFiles} file(s) (${formatBytes(report.bytesTransferred)}), deleted ${report.deletedItems}${report.errors.length ? `, ${report.errors.length} error(s)` : ''}`,
+      ),
+      report.errors.length ? 'error' : 'success',
     );
-    await previewSync();
+    // Preserve lastReport (and any errors) while refreshing the preview list!
+    await previewSync({ preserveReport: true });
   } catch (err) {
     emit('notify', String(err), 'error');
   } finally {
@@ -124,7 +318,9 @@ async function runSyncNow() {
 }
 
 async function browseSide(side: 'left' | 'right') {
-  const dir = await pickFolder(side === 'left' ? '选择左侧目录' : '选择右侧目录');
+  const dir = await pickFolder(
+    side === 'left' ? tr('选择左侧目录', 'Select left folder') : tr('选择右侧目录', 'Select right folder'),
+  );
   if (!dir) return;
   if (side === 'left') leftInput.value = dir;
   else rightInput.value = dir;
@@ -139,20 +335,54 @@ function toggleAll(val: boolean) {
   }
 }
 
+function toggleItemRow(item: SyncActionItem) {
+  if (item.action !== 'conflict') {
+    item.enabled = !item.enabled;
+  }
+}
+
 const activeItemsCount = computed(() => plan.value?.items.filter((i) => i.enabled).length ?? 0);
+
+// Virtual windowing for large sync plans (> 250 items)
+const planItems = computed(() => plan.value?.items ?? []);
+const useVirtual = computed(() => planItems.value.length > VIRTUAL_THRESHOLD);
+const virtualStart = computed(() => {
+  if (!useVirtual.value) return 0;
+  return Math.max(0, Math.floor(scrollTop.value / ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+});
+const virtualEnd = computed(() => {
+  if (!useVirtual.value) return planItems.value.length;
+  const count = Math.ceil(viewportHeight.value / ROW_HEIGHT) + VIRTUAL_OVERSCAN * 2;
+  return Math.min(planItems.value.length, virtualStart.value + count);
+});
+const renderedItems = computed(() =>
+  useVirtual.value ? planItems.value.slice(virtualStart.value, virtualEnd.value) : planItems.value,
+);
+const topSpacerHeight = computed(() => (useVirtual.value ? virtualStart.value * ROW_HEIGHT : 0));
+const bottomSpacerHeight = computed(() =>
+  useVirtual.value ? (planItems.value.length - virtualEnd.value) * ROW_HEIGHT : 0,
+);
+
+function onTableScroll() {
+  if (tableWrapRef.value) {
+    scrollTop.value = tableWrapRef.value.scrollTop;
+    viewportHeight.value = tableWrapRef.value.clientHeight || 640;
+  }
+}
 
 function actionLabel(a: SyncActionItem['action']): string {
   switch (a) {
-    case 'copyLeftToRight': return '复制到右侧 →';
-    case 'copyRightToLeft': return '← 复制到左侧';
-    case 'deleteLeft': return '删除左侧';
-    case 'deleteRight': return '删除右侧';
-    case 'conflict': return '冲突跳过';
-    default: return '跳过';
+    case 'copyLeftToRight': return tr('复制到右侧 →', 'Copy to Right →');
+    case 'copyRightToLeft': return tr('← 复制到左侧', '← Copy to Left');
+    case 'deleteLeft': return tr('删除左侧', 'Delete Left');
+    case 'deleteRight': return tr('删除右侧', 'Delete Right');
+    case 'conflict': return tr('冲突跳过', 'Conflict (Skip)');
+    default: return tr('跳过', 'Skip');
   }
 }
 
 onMounted(() => {
+  void hydratePrefs();
   if (leftInput.value && rightInput.value) void previewSync();
 });
 </script>
@@ -160,7 +390,7 @@ onMounted(() => {
 <template>
   <div class="session-view">
     <div class="session-toolbar">
-      <select v-model="preset" class="select" @change="previewSync">
+      <select v-model="preset" class="select" @change="previewSync()">
         <option value="updateLeftToRight">{{ t('presetUpdateLR') }}</option>
         <option value="updateRightToLeft">{{ t('presetUpdateRL') }}</option>
         <option value="mirrorLeftToRight">{{ t('presetMirrorLR') }}</option>
@@ -168,7 +398,28 @@ onMounted(() => {
         <option value="twoWayUpdate">{{ t('presetTwoWay') }}</option>
       </select>
 
-      <button class="btn" :disabled="loading || !leftInput || !rightInput" @click="previewSync">
+      <select
+        v-model="criteria"
+        class="select"
+        :title="tr('文件比较方式', 'Comparison criteria')"
+        @change="previewSync()"
+      >
+        <option value="timestampSize">{{ t('criteriaTimeSize') }}</option>
+        <option value="binary">{{ t('criteriaBinary') }}</option>
+        <option value="crc32">{{ t('criteriaCrc') }}</option>
+        <option value="sha256">{{ t('criteriaSha256') }}</option>
+        <option value="rulesBased">{{ t('criteriaRules') }}</option>
+      </select>
+
+      <input
+        v-model="maskInput"
+        class="input mono sync-mask-input"
+        placeholder="*.ts;*.rs;-node_modules"
+        :title="tr('过滤掩码，用分号分隔，-开头表示排除（回车刷新预览）', 'Filter masks separated by ; — prefix - to exclude (Enter to preview)')"
+        @keydown.enter="previewSync()"
+      />
+
+      <button class="btn" :disabled="loading || !leftInput || !rightInput" @click="previewSync()">
         <Icon name="refresh" :size="14" />
         {{ t('syncPreview') }}
       </button>
@@ -183,8 +434,20 @@ onMounted(() => {
       </button>
 
       <div class="toolbar-sep" />
-      <button class="btn sm" :disabled="!plan" @click="toggleAll(true)">全选</button>
-      <button class="btn sm" :disabled="!plan" @click="toggleAll(false)">全不选</button>
+      <button class="btn sm" :disabled="!plan" @click="toggleAll(true)">{{ tr('全选', 'Select All') }}</button>
+      <button class="btn sm" :disabled="!plan" @click="toggleAll(false)">{{ tr('全不选', 'Select None') }}</button>
+
+      <label
+        class="sync-del-mode"
+        :title="tr('默认将删除的文件移入系统回收站；勾选后改为永久删除', 'Deletions go to OS Recycle Bin / Trash by default; check to delete permanently')"
+      >
+        <input
+          type="checkbox"
+          :checked="effectivePermanentDelete"
+          @change="localPermanentOverride = ($event.target as HTMLInputElement).checked"
+        />
+        {{ tr('永久删除', 'Permanent Delete') }}
+      </label>
 
       <div style="flex: 1" />
       <button class="btn sm" :disabled="!leftInput || !rightInput" @click="emit('save-session', leftInput, rightInput)">
@@ -196,42 +459,86 @@ onMounted(() => {
     <div class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftInput" class="input mono" placeholder="左侧源目录..." @keydown.enter="previewSync" />
+        <input
+          v-model="leftInput"
+          class="input mono"
+          :placeholder="tr('左侧源目录...', 'Left source folder...')"
+          @keydown.enter="previewSync()"
+        />
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
       </div>
       <Icon name="folderSync" :size="16" />
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightInput" class="input mono" placeholder="右侧目标目录..." @keydown.enter="previewSync" />
+        <input
+          v-model="rightInput"
+          class="input mono"
+          :placeholder="tr('右侧目标目录...', 'Right target folder...')"
+          @keydown.enter="previewSync()"
+        />
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
       </div>
     </div>
 
     <div v-if="plan" class="sync-summary">
-      <span class="stat-pill green">L → R 复制: {{ plan.copyToRightCount }}</span>
-      <span class="stat-pill blue">R → L 复制: {{ plan.copyToLeftCount }}</span>
-      <span class="stat-pill red">删除左侧: {{ plan.deleteLeftCount }}</span>
-      <span class="stat-pill red">删除右侧: {{ plan.deleteRightCount }}</span>
-      <span v-if="plan.conflictCount" class="stat-pill amber">冲突: {{ plan.conflictCount }}</span>
-      <span class="stat-pill">预计传输: {{ formatBytes(plan.totalTransferBytes) }}</span>
-      <span v-if="lastReport" class="stat-pill green" style="margin-left: auto">
-        上次执行：复制 {{ lastReport.copiedFiles }} / 删除 {{ lastReport.deletedItems }} / 错误 {{ lastReport.errors.length }}
+      <span class="stat-pill green">L → R {{ tr('复制', 'Copy') }}: {{ plan.copyToRightCount }}</span>
+      <span class="stat-pill blue">R → L {{ tr('复制', 'Copy') }}: {{ plan.copyToLeftCount }}</span>
+      <span class="stat-pill red">{{ tr('删除左侧', 'Delete L') }}: {{ plan.deleteLeftCount }}</span>
+      <span class="stat-pill red">{{ tr('删除右侧', 'Delete R') }}: {{ plan.deleteRightCount }}</span>
+      <span v-if="plan.conflictCount" class="stat-pill amber">{{ tr('冲突', 'Conflicts') }}: {{ plan.conflictCount }}</span>
+      <span class="stat-pill">{{ tr('预计传输', 'Est. Transfer') }}: {{ formatBytes(plan.totalTransferBytes) }}</span>
+      <span class="stat-pill">
+        {{ effectivePermanentDelete ? tr('删除模式: 永久', 'Delete: Permanent') : tr('删除模式: 回收站', 'Delete: Trash') }}
+      </span>
+      <span
+        v-if="lastReport"
+        class="stat-pill"
+        :class="lastReport.errors.length ? 'red' : 'green'"
+        style="margin-left: auto"
+      >
+        {{ tr('上次执行', 'Last run') }}:
+        {{ tr('复制', 'Copied') }} {{ lastReport.copiedFiles }}
+        / {{ tr('删除', 'Deleted') }} {{ lastReport.deletedItems }}
+        / {{ tr('错误', 'Errors') }} {{ lastReport.errors.length }}
       </span>
     </div>
 
-    <div v-if="plan && plan.items.length > 0" class="sync-table-wrap">
+    <!-- Visible Error Drawer from Last Sync Execution -->
+    <div v-if="lastReport && lastReport.errors.length > 0" class="sync-errors-box">
+      <div class="sync-errors-head">
+        <span>
+          {{ tr(`上次同步出现 ${lastReport.errors.length} 个错误：`, `${lastReport.errors.length} error(s) in last sync:`) }}
+        </span>
+        <button class="btn sm ghost" :title="tr('关闭错误面板', 'Dismiss errors')" @click="lastReport = null">
+          <Icon name="close" :size="11" />
+        </button>
+      </div>
+      <div class="sync-errors-list">
+        <div v-for="(err, idx) in lastReport.errors" :key="idx" class="sync-error-line mono">{{ err }}</div>
+      </div>
+    </div>
+
+    <div v-if="plan && plan.items.length > 0" ref="tableWrapRef" class="sync-table-wrap" @scroll="onTableScroll">
       <table class="sync-table">
         <thead>
           <tr>
-            <th style="width: 44px; text-align: center">执行</th>
-            <th style="width: 38%">相对路径</th>
-            <th style="width: 15%">同步动作</th>
-            <th style="width: 11%; text-align: right">大小</th>
-            <th>原因说明</th>
+            <th style="width: 64px; text-align: center; white-space: nowrap">{{ tr('执行', 'Run') }}</th>
+            <th style="width: 38%">{{ tr('相对路径', 'Relative Path') }}</th>
+            <th style="width: 16%">{{ tr('同步动作', 'Action') }}</th>
+            <th style="width: 11%; text-align: right">{{ tr('大小', 'Size') }}</th>
+            <th>{{ tr('原因说明', 'Reason') }}</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="item in plan.items" :key="item.relPath + item.action">
+          <tr v-if="topSpacerHeight > 0" aria-hidden="true">
+            <td colspan="5" :style="{ height: `${topSpacerHeight}px`, padding: 0, border: 'none' }" />
+          </tr>
+          <tr
+            v-for="item in renderedItems"
+            :key="item.relPath + item.action"
+            tabindex="0"
+            @keydown.space.prevent="toggleItemRow(item)"
+          >
             <td style="text-align: center">
               <input
                 v-model="item.enabled"
@@ -246,24 +553,43 @@ onMounted(() => {
             <td class="mono" style="text-align: right">{{ item.isDir ? 'DIR' : formatBytes(item.size) }}</td>
             <td style="color: var(--text-secondary)">{{ item.reason }}</td>
           </tr>
+          <tr v-if="bottomSpacerHeight > 0" aria-hidden="true">
+            <td colspan="5" :style="{ height: `${bottomSpacerHeight}px`, padding: 0, border: 'none' }" />
+          </tr>
         </tbody>
       </table>
     </div>
 
     <div v-else-if="plan && plan.items.length === 0" class="empty-state">
       <Icon name="check" :size="40" style="color: var(--diff-green)" />
-      <div style="font-size: 14px; font-weight: 600">两侧目录已满足当前同步策略，无需执行任何文件变更</div>
+      <div style="font-size: 14px; font-weight: 600">
+        {{ tr('两侧目录已满足当前同步策略，无需执行任何文件变更', 'Both folders already satisfy the selected sync strategy — no changes needed') }}
+      </div>
     </div>
 
     <div v-else class="empty-state">
       <Icon name="folderSync" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('folderSync') }}</div>
-      <div>选择左侧与右侧目录后，点击「{{ t('syncPreview') }}」查看安全预演清单</div>
+      <div>
+        {{ tr(`选择左侧与右侧目录后，点击「${t('syncPreview')}」查看安全预演清单`, `Select Left and Right folders, then click "${t('syncPreview')}" to review planned actions`) }}
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+.sync-mask-input {
+  width: 145px;
+}
+.sync-del-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
 .sync-summary {
   display: flex;
   align-items: center;
@@ -273,9 +599,38 @@ onMounted(() => {
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
+.sync-errors-box {
+  background: var(--diff-red-bg);
+  border-bottom: 1px solid var(--border);
+  padding: 6px 12px;
+  max-height: 150px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sync-errors-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--diff-red);
+}
+.sync-errors-list {
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sync-error-line {
+  font-size: 11.2px;
+  color: var(--diff-red);
+  word-break: break-all;
+}
 .sync-table-wrap {
   flex: 1;
   overflow: auto;
+  min-height: 0;
 }
 .sync-table {
   width: 100%;
@@ -285,6 +640,7 @@ onMounted(() => {
 .sync-table th {
   position: sticky;
   top: 0;
+  z-index: 2;
   background: var(--bg-toolbar);
   color: var(--text-secondary);
   padding: 7px 10px;
@@ -297,6 +653,10 @@ onMounted(() => {
 }
 .sync-table tr:hover {
   background: var(--bg-hover);
+}
+.sync-table tbody tr:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
 }
 .mono {
   font-family: var(--font-mono);

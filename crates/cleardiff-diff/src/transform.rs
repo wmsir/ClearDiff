@@ -214,8 +214,22 @@ enum XmlToken<'a> {
     OpenTag { raw: &'a str, name: &'a str },
     CloseTag { raw: &'a str, name: &'a str },
     SelfClosing(&'a str),
+    Cdata(&'a str),
     Special(&'a str),
     Text(&'a str),
+}
+
+impl<'a> XmlToken<'a> {
+    fn raw(&self) -> &'a str {
+        match *self {
+            XmlToken::OpenTag { raw, .. }
+            | XmlToken::CloseTag { raw, .. }
+            | XmlToken::SelfClosing(raw)
+            | XmlToken::Cdata(raw)
+            | XmlToken::Special(raw)
+            | XmlToken::Text(raw) => raw,
+        }
+    }
 }
 
 fn tokenize_xml(input: &str) -> Result<Vec<XmlToken<'_>>, String> {
@@ -239,7 +253,7 @@ fn tokenize_xml(input: &str) -> Result<Vec<XmlToken<'_>>, String> {
                     .find("]]>")
                     .ok_or_else(|| "Invalid XML: unclosed CDATA section".to_string())?;
                 let end = i + 9 + rel + 3;
-                tokens.push(XmlToken::Special(&input[i..end]));
+                tokens.push(XmlToken::Cdata(&input[i..end]));
                 i = end;
             } else if let Some(after_pi) = rest.strip_prefix("<?") {
                 let rel = after_pi
@@ -317,15 +331,72 @@ fn tokenize_xml(input: &str) -> Result<Vec<XmlToken<'_>>, String> {
                 Some(rel) => i + rel,
                 None => len,
             };
-            let chunk = input[i..end].trim();
-            if !chunk.is_empty() {
-                tokens.push(XmlToken::Text(chunk));
+            let raw_chunk = &input[i..end];
+            if !raw_chunk.trim().is_empty() {
+                tokens.push(XmlToken::Text(raw_chunk));
             }
             i = end;
         }
     }
 
     Ok(tokens)
+}
+
+/// If `tokens[open_idx]` is an `OpenTag` whose direct children contain mixed text + inline tags
+/// (e.g. `<p>Hello <b>world</b></p>`), returns the index of its matching `CloseTag` so the element
+/// can be emitted inline without mutating significant whitespace.
+fn find_inline_mixed_close(tokens: &[XmlToken<'_>], open_idx: usize) -> Option<usize> {
+    let mut nest = 0usize;
+    let mut has_direct_text = false;
+    let mut has_direct_child_tag = false;
+
+    for (j, tok) in tokens.iter().enumerate().skip(open_idx) {
+        match tok {
+            XmlToken::OpenTag { .. } => {
+                if nest == 1 {
+                    has_direct_child_tag = true;
+                }
+                nest += 1;
+            }
+            XmlToken::CloseTag { .. } => {
+                nest = nest.saturating_sub(1);
+                if nest == 0 {
+                    return if has_direct_text && has_direct_child_tag {
+                        Some(j)
+                    } else {
+                        None
+                    };
+                }
+            }
+            XmlToken::SelfClosing(_) => {
+                if nest == 1 {
+                    has_direct_child_tag = true;
+                }
+            }
+            XmlToken::Text(t) => {
+                if t.contains('\n') {
+                    return None;
+                }
+                if nest == 1 {
+                    has_direct_text = true;
+                }
+            }
+            XmlToken::Cdata(c) => {
+                if c.contains('\n') {
+                    return None;
+                }
+                if nest == 1 {
+                    has_direct_text = true;
+                }
+            }
+            XmlToken::Special(_) => {
+                if nest == 1 {
+                    return None;
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Pretty-prints XML with 2-space indentation without external crate dependencies.
@@ -363,9 +434,9 @@ pub fn format_xml(text: &str) -> Result<String, String> {
                     }
                 }
 
-                // Keep single-line leaf text elements like <title>Hello</title> inline.
+                // Keep single-line leaf text or CDATA elements inline without inserting whitespace/newlines.
                 if let (
-                    Some(XmlToken::Text(body)),
+                    Some(XmlToken::Text(body) | XmlToken::Cdata(body)),
                     Some(XmlToken::CloseTag {
                         raw: close_raw,
                         name: close_name,
@@ -386,6 +457,18 @@ pub fn format_xml(text: &str) -> Result<String, String> {
                     }
                 }
 
+                // Preserve mixed-content inline elements (e.g. `<p>Hello <b>world</b></p>`) verbatim.
+                if let Some(close_idx) = find_inline_mixed_close(&tokens, idx) {
+                    let mut line = String::with_capacity(depth * 2 + 64);
+                    push_indent(&mut line, depth);
+                    for tok in &tokens[idx..=close_idx] {
+                        line.push_str(tok.raw());
+                    }
+                    lines.push(line);
+                    idx = close_idx + 1;
+                    continue;
+                }
+
                 let mut line = String::with_capacity(depth * 2 + raw.len());
                 push_indent(&mut line, depth);
                 line.push_str(raw);
@@ -401,10 +484,17 @@ pub fn format_xml(text: &str) -> Result<String, String> {
                 lines.push(line);
                 idx += 1;
             }
-            XmlToken::SelfClosing(raw) | XmlToken::Special(raw) | XmlToken::Text(raw) => {
+            XmlToken::SelfClosing(raw) | XmlToken::Special(raw) | XmlToken::Cdata(raw) => {
                 let mut line = String::with_capacity(depth * 2 + raw.len());
                 push_indent(&mut line, depth);
                 line.push_str(raw);
+                lines.push(line);
+                idx += 1;
+            }
+            XmlToken::Text(raw) => {
+                let mut line = String::with_capacity(depth * 2 + raw.len());
+                push_indent(&mut line, depth);
+                line.push_str(raw.trim());
                 lines.push(line);
                 idx += 1;
             }
@@ -522,13 +612,15 @@ mod tests {
             "  <flag/>\n",
             "  <items>\n",
             "    <item id=\"1\">alpha</item>\n",
-            "    <item id=\"2\">\n",
-            "      <![CDATA[<raw>]]>\n",
-            "    </item>\n",
+            "    <item id=\"2\"><![CDATA[<raw>]]></item>\n",
             "  </items>\n",
             "</config>"
         );
         assert_eq!(formatted, expected);
+
+        let mixed = format_structured_text("<doc><p>Hello <b>world</b>!</p></doc>", "xml", false)
+            .expect("mixed xml");
+        assert_eq!(mixed, "<doc>\n  <p>Hello <b>world</b>!</p>\n</doc>");
 
         assert!(format_structured_text("plain text without tags", "xml", false).is_err());
         assert!(format_structured_text("<root><unclosed", "xml", false).is_err());

@@ -7,15 +7,26 @@ import type {
   DuplicateGroup,
   FolderCompareOptions,
   FolderCompareResult,
+  FolderFilterPreset,
+  FolderMergePlan,
+  FolderMergeReport,
   GitBlameLine,
   GitCommitInfo,
   GitCompareResult,
   GitConflictStages,
   GitRepoInfo,
+  GitStatusEntry,
+  HexAlignedScan,
   HexBytePatch,
+  HexDiffRange,
+  HexDualSlice,
   HexPageResult,
+  HexResyncOptions,
   HexScanSummary,
   ImageCompareResult,
+  ImageMetadataCompare,
+  PatchApplyOptions,
+  PatchApplyResult,
   SavedSession,
   SessionKind,
   SessionStoreData,
@@ -23,6 +34,7 @@ import type {
   SyncExecutionReport,
   SyncPlan,
   SyncPreset,
+  TableCellEdit,
   TableCompareOptions,
   TableCompareResult,
   TextDiffOptions,
@@ -30,15 +42,24 @@ import type {
   TextFileDocument,
   TextFileStats,
   ThreeWayMergeResult,
+  UnifiedPatch,
 } from './types';
+import {
+  applyPatchText as applyPatchTextFallback,
+  parseUnifiedPatch as parseUnifiedPatchFallback,
+} from '../utils/patchApply';
 import {
   checkoutGitFileWeb,
   compareFoldersWeb,
   compareGitCommitWeb,
+  compareGitRefsMergeBaseWeb,
   compareGitRefsWeb,
+  compareImageMetadataWeb,
   compareImagesWeb,
   compareTableTextsWeb,
   configureGitExternalToolWeb,
+  copyPathWeb,
+  deletePathWeb,
   detectSessionKindWeb,
   diffTextsWeb,
   downloadOrSaveReportWeb,
@@ -46,12 +67,16 @@ import {
   exportFolderDiffCsvWeb,
   exportGitDiffHtmlWeb,
   exportGitDiffPatchWeb,
+  exportTableDiffHtmlWeb,
   exportTextHtmlWeb,
   exportUnifiedPatchWeb,
   findDuplicateFilesWeb,
+  findGitMergeBaseWeb,
+  findHexPatternWeb,
   formatStructuredTextWeb,
   getGitFileBlameWeb,
   getGitFileHistoryWeb,
+  getGitStatusEntriesWeb,
   getHarmonyBridge,
   getWebDemoPaths,
   inspectGitRepoWeb,
@@ -66,7 +91,34 @@ import {
   saveStoreWeb,
   saveTextFileWeb,
   scanHexDiffWeb,
+  searchGitCommitsWeb,
+  stageGitFileWeb,
+  unstageGitFileWeb,
 } from './webEngine';
+
+function makeUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const buf = new Uint8Array(16);
+    crypto.getRandomValues(buf);
+    buf[6] = (buf[6] & 0x0f) | 0x40;
+    buf[8] = (buf[8] & 0x3f) | 0x80;
+    const hex = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `cd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function escapeHtmlBasic(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -83,14 +135,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.2',
+      version: harmony.getAppVersion() || '1.0.3',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: 'HarmonyOS Sandbox',
     };
   }
   return {
-    version: '1.0.2',
+    version: '1.0.3',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -157,6 +209,33 @@ export async function revealInExplorer(path: string): Promise<void> {
   }
 }
 
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!trimmed.startsWith('https://')) {
+    throw new Error('仅允许打开 https:// 链接 / Only https:// URLs are allowed');
+  }
+  if (isTauriRuntime()) {
+    await invoke('open_external_url_cmd', { url: trimmed });
+    return;
+  }
+  const harmony = getHarmonyBridge();
+  if (harmony) {
+    const ok = await harmony.openExternalUrl(trimmed);
+    if (!ok) throw new Error('无法打开外部链接 / Failed to open external URL');
+    return;
+  }
+  window.open(trimmed, '_blank', 'noopener,noreferrer');
+}
+
+export async function watchActivePaths(tabId: string, paths: string[]): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('watch_active_paths_cmd', { tabId, paths });
+  } catch {
+    // Non-fatal if OS watcher quota is reached
+  }
+}
+
 export async function detectSessionKind(
   leftPath: string,
   rightPath: string,
@@ -186,7 +265,7 @@ export async function upsertSession(session: SavedSession): Promise<SavedSession
   const store = loadStoreWeb();
   const next: SavedSession = {
     ...session,
-    id: session.id || crypto.randomUUID(),
+    id: session.id || makeUuid(),
     updatedAt: new Date().toISOString(),
   };
   const idx = store.sessions.findIndex((s) => s.id === next.id);
@@ -226,7 +305,7 @@ export async function recordRecent(
     (r) => !(r.kind === kind && r.leftPath === leftPath && r.rightPath === rightPath),
   );
   store.recents.unshift({
-    id: crypto.randomUUID(),
+    id: makeUuid(),
     kind,
     leftPath,
     rightPath,
@@ -248,6 +327,43 @@ export async function savePreferences(preferences: AppPreferences): Promise<AppP
   return preferences;
 }
 
+export async function upsertFilterPreset(preset: FolderFilterPreset): Promise<FolderFilterPreset[]> {
+  if (isTauriRuntime()) {
+    return invoke<FolderFilterPreset[]>('upsert_filter_preset_cmd', { preset });
+  }
+  const store = loadStoreWeb();
+  const list = store.folderFilterPresets ?? [];
+  const cleanName = preset.name.trim();
+  if (!cleanName) throw new Error('预设名称不能为空 / Preset name cannot be empty');
+  const next: FolderFilterPreset = {
+    name: cleanName,
+    includeMasks: preset.includeMasks.map((s) => s.trim()).filter(Boolean),
+    excludeMasks: preset.excludeMasks.map((s) => s.trim()).filter(Boolean),
+    updatedAt: new Date().toISOString(),
+  };
+  const lower = cleanName.toLowerCase();
+  const idx = list.findIndex((p) => p.name.trim().toLowerCase() === lower);
+  if (idx >= 0) list[idx] = next;
+  else list.push(next);
+  list.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  store.folderFilterPresets = list;
+  saveStoreWeb(store);
+  return list;
+}
+
+export async function deleteFilterPreset(name: string): Promise<FolderFilterPreset[]> {
+  if (isTauriRuntime()) {
+    return invoke<FolderFilterPreset[]>('delete_filter_preset_cmd', { name });
+  }
+  const store = loadStoreWeb();
+  const lower = name.trim().toLowerCase();
+  store.folderFilterPresets = (store.folderFilterPresets ?? []).filter(
+    (p) => p.name.trim().toLowerCase() !== lower,
+  );
+  saveStoreWeb(store);
+  return store.folderFilterPresets;
+}
+
 export async function ensureDemoWorkspace(): Promise<DemoPathsDto> {
   if (isTauriRuntime()) {
     return invoke<DemoPathsDto>('ensure_demo_workspace_cmd');
@@ -265,7 +381,7 @@ export async function readTextFile(
       encodingOverride: encodingOverride ?? null,
     });
   }
-  return readTextFileWeb(path);
+  return readTextFileWeb(path, encodingOverride);
 }
 
 export async function saveTextFile(
@@ -309,6 +425,30 @@ export async function mergeThreeWay(
   return mergeThreeWayWeb(left, base, right);
 }
 
+export async function parseUnifiedPatch(patchText: string): Promise<UnifiedPatch> {
+  if (isTauriRuntime()) {
+    return invoke<UnifiedPatch>('parse_unified_patch_cmd', { patchText });
+  }
+  return parseUnifiedPatchFallback(patchText);
+}
+
+export async function applyPatchText(
+  original: string,
+  patchText: string,
+  fileIndex = 0,
+  options?: Partial<PatchApplyOptions>,
+): Promise<PatchApplyResult> {
+  if (isTauriRuntime()) {
+    return invoke<PatchApplyResult>('apply_unified_patch_cmd', {
+      original,
+      patchText,
+      fileIndex,
+      options: options ?? null,
+    });
+  }
+  return applyPatchTextFallback(original, patchText, fileIndex, options);
+}
+
 export async function exportUnifiedPatch(
   leftLabel: string,
   rightLabel: string,
@@ -325,7 +465,7 @@ export async function exportUnifiedPatch(
       contextRadius,
     });
   }
-  return exportUnifiedPatchWeb(leftLabel, rightLabel, left, right);
+  return exportUnifiedPatchWeb(leftLabel, rightLabel, left, right, contextRadius);
 }
 
 export async function exportTextDiffHtml(
@@ -377,36 +517,59 @@ export async function executeFolderSync(
   leftRoot: string,
   rightRoot: string,
   items: SyncActionItem[],
+  permanentDelete?: boolean,
 ): Promise<SyncExecutionReport> {
   if (isTauriRuntime()) {
-    return invoke<SyncExecutionReport>('execute_folder_sync_cmd', { leftRoot, rightRoot, items });
+    return invoke<SyncExecutionReport>('execute_folder_sync_cmd', {
+      leftRoot,
+      rightRoot,
+      items,
+      permanentDelete: permanentDelete ?? null,
+    });
   }
   return executeFolderSyncWeb(leftRoot, rightRoot, items);
+}
+
+export async function compareFoldersThreeWay(
+  leftRoot: string,
+  baseRoot: string,
+  rightRoot: string,
+  options: FolderCompareOptions,
+): Promise<FolderMergePlan> {
+  if (isTauriRuntime()) {
+    return invoke<FolderMergePlan>('compare_folders_three_way_cmd', {
+      leftRoot,
+      baseRoot,
+      rightRoot,
+      options,
+    });
+  }
+  throw new Error('三方文件夹合并需要桌面客户端 / 3-way folder merge requires the desktop client');
+}
+
+export async function executeFolderMerge(
+  plan: FolderMergePlan,
+  outputDir: string,
+): Promise<FolderMergeReport> {
+  if (isTauriRuntime()) {
+    return invoke<FolderMergeReport>('execute_folder_merge_cmd', { plan, outputDir });
+  }
+  throw new Error('三方文件夹合并需要桌面客户端 / 3-way folder merge requires the desktop client');
 }
 
 export async function copyPath(src: string, dst: string): Promise<number> {
   if (isTauriRuntime()) {
     return invoke<number>('copy_path_cmd', { src, dst });
   }
-  const harmony = getHarmonyBridge();
-  if (harmony && !src.startsWith('demo://')) {
-    await harmony.copyFile(src, dst);
-    return 0;
-  }
-  const doc = await readTextFileWeb(src);
-  await saveTextFileWeb(dst, doc.content, doc.encoding, doc.lineEnding, doc.hasBom);
-  return doc.byteSize;
+  return copyPathWeb(src, dst);
 }
 
-export async function deletePath(target: string): Promise<void> {
+export async function deletePath(target: string, permanent?: boolean): Promise<void> {
   if (isTauriRuntime()) {
-    await invoke('delete_path_cmd', { target });
+    await invoke('delete_path_cmd', { target, permanent: permanent ?? null });
     return;
   }
-  const harmony = getHarmonyBridge();
-  if (harmony && !target.startsWith('demo://')) {
-    await harmony.deletePath(target);
-  }
+  await deletePathWeb(target);
 }
 
 export async function touchPath(target: string, timestampMs?: number | null): Promise<void> {
@@ -422,13 +585,14 @@ export async function exportFolderDiffHtml(
   if (isTauriRuntime()) {
     return invoke<string>('export_folder_diff_html_cmd', { title, result });
   }
+  const safeTitle = escapeHtmlBasic(title);
   const rows = result.entries
     .map(
       (e) =>
-        `<tr><td style="padding-left:${e.depth * 18 + 8}px">${e.isDir ? '📁' : '📄'} ${e.name}</td><td>${e.left?.size ?? ''}</td><td>${e.status}</td><td>${e.right?.size ?? ''}</td></tr>`,
+        `<tr><td style="padding-left:${e.depth * 18 + 8}px">${e.isDir ? '📁' : '📄'} ${escapeHtmlBasic(e.name)}</td><td>${e.left?.size ?? ''}</td><td>${escapeHtmlBasic(e.status)}</td><td>${e.right?.size ?? ''}</td></tr>`,
     )
     .join('\n');
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>${title}</title><style>body{background:#1e1f22;color:#dfe1e5;font-family:sans-serif;margin:0}table{width:100%;border-collapse:collapse}th,td{padding:6px 10px;border-bottom:1px solid #323438;text-align:left}</style></head><body><h2 style="padding:14px">${title}</h2><table><thead><tr><th>名称</th><th>左侧大小</th><th>状态</th><th>右侧大小</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>${safeTitle}</title><style>body{background:#1e1f22;color:#dfe1e5;font-family:sans-serif;margin:0}table{width:100%;border-collapse:collapse}th,td{padding:6px 10px;border-bottom:1px solid #323438;text-align:left}</style></head><body><h2 style="padding:14px">${safeTitle}</h2><table><thead><tr><th>名称</th><th>左侧大小</th><th>状态</th><th>右侧大小</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
 }
 
 export async function compareTableFiles(
@@ -465,6 +629,40 @@ export async function compareTableTexts(
   return compareTableTextsWeb(leftText, rightText, isJson, options);
 }
 
+export async function saveTableCellEdits(
+  path: string,
+  delimiter: string | null,
+  hasHeader: boolean,
+  edits: TableCellEdit[],
+): Promise<number> {
+  if (isTauriRuntime()) {
+    return invoke<number>('save_table_cell_edits_cmd', {
+      path,
+      delimiter,
+      hasHeader,
+      edits,
+    });
+  }
+  throw new Error('保存表格修改需在桌面客户端中执行 / Saving table edits requires the desktop client');
+}
+
+export async function exportTableDiffHtml(
+  result: TableCompareResult,
+  leftLabel: string,
+  rightLabel: string,
+  onlyDiffs = false,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_table_diff_html_cmd', {
+      result,
+      leftLabel,
+      rightLabel,
+      onlyDiffs,
+    });
+  }
+  return exportTableDiffHtmlWeb(result, leftLabel, rightLabel, onlyDiffs);
+}
+
 export async function scanHexDiff(leftPath: string, rightPath: string): Promise<HexScanSummary> {
   if (isTauriRuntime()) {
     return invoke<HexScanSummary>('scan_hex_diff_cmd', { leftPath, rightPath });
@@ -494,22 +692,11 @@ export async function findHexPattern(
   pattern: number[],
   startOffset: number,
 ): Promise<number | null> {
+  if (pattern.length === 0) return null;
   if (isTauriRuntime()) {
     return invoke<number | null>('find_hex_pattern_cmd', { path, pattern, startOffset });
   }
-  const page = await readHexPageWeb(path, path, startOffset, 1024 * 1024);
-  const bytes = page.leftBytes;
-  for (let i = 0; i <= bytes.length - pattern.length; i++) {
-    let ok = true;
-    for (let j = 0; j < pattern.length; j++) {
-      if (bytes[i + j] !== pattern[j]) {
-        ok = false;
-        break;
-      }
-    }
-    if (ok) return startOffset + i;
-  }
-  return null;
+  return findHexPatternWeb(path, pattern, startOffset);
 }
 
 export async function patchHexFile(path: string, patches: HexBytePatch[]): Promise<number> {
@@ -517,6 +704,98 @@ export async function patchHexFile(path: string, patches: HexBytePatch[]): Promi
     return invoke<number>('patch_hex_file_cmd', { path, patches });
   }
   return patchHexFileWeb(path, patches);
+}
+
+export async function findNextHexDiff(
+  leftPath: string,
+  rightPath: string,
+  fromOffset: number | null,
+  backward = false,
+): Promise<HexDiffRange | null> {
+  if (isTauriRuntime()) {
+    return invoke<HexDiffRange | null>('find_next_hex_diff_cmd', {
+      leftPath,
+      rightPath,
+      fromOffset,
+      backward,
+    });
+  }
+  const summary = await scanHexDiffWeb(leftPath, rightPath);
+  if (summary.diffRanges.length === 0) return null;
+  if (fromOffset == null) {
+    return backward ? summary.diffRanges[summary.diffRanges.length - 1] : summary.diffRanges[0];
+  }
+  if (backward) {
+    for (let i = summary.diffRanges.length - 1; i >= 0; i--) {
+      if (summary.diffRanges[i].startOffset < fromOffset) return summary.diffRanges[i];
+    }
+    return null;
+  }
+  return summary.diffRanges.find((r) => r.startOffset > fromOffset) ?? null;
+}
+
+export async function scanHexAligned(
+  leftPath: string,
+  rightPath: string,
+  options?: HexResyncOptions,
+): Promise<HexAlignedScan> {
+  if (isTauriRuntime()) {
+    return invoke<HexAlignedScan>('scan_hex_aligned_cmd', {
+      leftPath,
+      rightPath,
+      options: options ?? null,
+    });
+  }
+  const summary = await scanHexDiffWeb(leftPath, rightPath);
+  const segments = summary.diffRanges.map((r) => ({
+    kind: 'replace' as const,
+    leftOffset: r.startOffset,
+    leftLen: r.length,
+    rightOffset: r.startOffset,
+    rightLen: r.length,
+  }));
+  return {
+    leftSize: summary.leftSize,
+    rightSize: summary.rightSize,
+    segments,
+    diffSegments: segments.length,
+    leftDiffBytes: summary.diffBytes,
+    rightDiffBytes: summary.diffBytes,
+    resyncPoints: 0,
+    truncated: summary.truncatedRanges,
+  };
+}
+
+export async function readHexDualSlice(
+  leftPath: string,
+  leftOffset: number,
+  leftLen: number,
+  rightPath: string,
+  rightOffset: number,
+  rightLen: number,
+): Promise<HexDualSlice> {
+  if (isTauriRuntime()) {
+    return invoke<HexDualSlice>('read_hex_dual_slice_cmd', {
+      leftPath,
+      leftOffset,
+      leftLen,
+      rightPath,
+      rightOffset,
+      rightLen,
+    });
+  }
+  const [lPage, rPage] = await Promise.all([
+    readHexPageWeb(leftPath, leftPath, leftOffset, leftLen),
+    readHexPageWeb(rightPath, rightPath, rightOffset, rightLen),
+  ]);
+  return {
+    leftOffset,
+    rightOffset,
+    leftSize: lPage.leftSize,
+    rightSize: rPage.leftSize,
+    leftBytes: lPage.leftBytes,
+    rightBytes: rPage.leftBytes,
+  };
 }
 
 export async function compareImages(
@@ -534,6 +813,19 @@ export async function compareImages(
     });
   }
   return compareImagesWeb(leftPath, rightPath, tolerance, ignoreAlpha);
+}
+
+export async function compareImageMetadata(
+  leftPath: string,
+  rightPath: string,
+): Promise<ImageMetadataCompare> {
+  if (isTauriRuntime()) {
+    return invoke<ImageMetadataCompare>('compare_image_metadata_cmd', {
+      leftPath,
+      rightPath,
+    });
+  }
+  return compareImageMetadataWeb(leftPath, rightPath);
 }
 
 export async function saveExportReport(
@@ -714,4 +1006,70 @@ export async function configureGitExternalTool(exePath?: string | null): Promise
     return invoke<string>('configure_git_external_tool_cmd', { exePath: exePath ?? null });
   }
   return configureGitExternalToolWeb(exePath);
+}
+
+export async function findGitMergeBase(
+  repoRoot: string,
+  leftRef: string,
+  rightRef: string,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('find_git_merge_base_cmd', { repoRoot, leftRef, rightRef });
+  }
+  return findGitMergeBaseWeb(repoRoot, leftRef, rightRef);
+}
+
+export async function compareGitRefsMergeBase(
+  repoRoot: string,
+  leftRef: string,
+  rightRef: string,
+): Promise<GitCompareResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitCompareResult>('compare_git_refs_merge_base_cmd', {
+      repoRoot,
+      leftRef,
+      rightRef,
+    });
+  }
+  return compareGitRefsMergeBaseWeb(repoRoot, leftRef, rightRef);
+}
+
+export async function searchGitCommits(
+  repoRoot: string,
+  query: string,
+  allRefs = false,
+  maxCount = 80,
+): Promise<GitCommitInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<GitCommitInfo[]>('search_git_commits_cmd', {
+      repoRoot,
+      query,
+      allRefs,
+      maxCount,
+    });
+  }
+  return searchGitCommitsWeb(repoRoot, query, allRefs, maxCount);
+}
+
+export async function getGitStatusEntries(repoRoot: string): Promise<GitStatusEntry[]> {
+  if (isTauriRuntime()) {
+    return invoke<GitStatusEntry[]>('get_git_status_entries_cmd', { repoRoot });
+  }
+  return getGitStatusEntriesWeb(repoRoot);
+}
+
+export async function stageGitFile(repoRoot: string, relPath: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('stage_git_file_cmd', { repoRoot, relPath });
+    return;
+  }
+  stageGitFileWeb(repoRoot, relPath);
+}
+
+export async function unstageGitFile(repoRoot: string, relPath: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('unstage_git_file_cmd', { repoRoot, relPath });
+    return;
+  }
+  unstageGitFileWeb(repoRoot, relPath);
 }

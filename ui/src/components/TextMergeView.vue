@@ -1,10 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
+import { activeLocale, t } from '../i18n';
 import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
 import type { MergeHunk, MergeResolution, ThreeWayMergeResult } from '../api/types';
 import { basename } from '../utils/format';
+
+function tr(zh: string, en: string): string {
+  return activeLocale.value === 'en-US' ? en : zh;
+}
+
+const ENCODINGS = ['UTF-8', 'UTF-8 BOM', 'GB18030', 'UTF-16 LE', 'UTF-16 BE', 'Windows-1252'];
 
 const props = defineProps<{
   leftPath: string;
@@ -14,6 +20,14 @@ const props = defineProps<{
   initialLeftText?: string;
   initialBaseText?: string;
   initialRightText?: string;
+  fontSize?: number;
+  fontFamily?: string;
+  tabSize?: number;
+  wordWrap?: boolean;
+  showLineNumbers?: boolean;
+  refreshNonce?: number;
+  refreshPaths?: string[];
+  defaultOptions?: Record<string, unknown>;
 }>();
 
 const emit = defineEmits<{
@@ -21,8 +35,10 @@ const emit = defineEmits<{
   (e: 'save-session', left: string, right: string, base?: string, output?: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
+  (e: 'update-default-options', opts: Record<string, unknown>): void;
 }>();
 
+const rootRef = ref<HTMLElement | null>(null);
 const leftPathIn = ref(props.leftPath);
 const basePathIn = ref(props.basePath);
 const rightPathIn = ref(props.rightPath);
@@ -31,10 +47,35 @@ const outputPathIn = ref(props.outputPath || '');
 const leftText = ref('');
 const baseText = ref('');
 const rightText = ref('');
+
+// Preserved encoding / EOL / BOM from source files (prefer Left -> Base -> Right)
+const outputEncoding = ref('UTF-8');
+const outputEol = ref('LF');
+const outputBom = ref(false);
+
 const result = ref<ThreeWayMergeResult | null>(null);
 const customOutputMode = ref(false);
 const customOutputText = ref('');
+const customOutputDirty = ref(false);
+const hasManualResolutions = ref(false);
 const activeConflictIdx = ref(-1);
+
+let mergeSeq = 0;
+
+const codePaneStyle = computed<Record<string, string>>(() => {
+  const s: Record<string, string> = {
+    fontSize: `${props.fontSize || 12.5}px`,
+    tabSize: String(props.tabSize || 4),
+  };
+  if (props.fontFamily && props.fontFamily.trim()) {
+    s.fontFamily = props.fontFamily.trim();
+  }
+  return s;
+});
+
+function hasUnsavedWork(): boolean {
+  return customOutputDirty.value || hasManualResolutions.value;
+}
 
 watch(
   () => [props.leftPath, props.basePath, props.rightPath, props.outputPath],
@@ -60,7 +101,7 @@ watch(
       outputPathIn.value = nextO;
     }
     if (changed && (leftPathIn.value.trim() || basePathIn.value.trim() || rightPathIn.value.trim())) {
-      void loadAllAndMerge();
+      void loadAllAndMerge(false);
     }
   },
 );
@@ -80,27 +121,117 @@ watch(
   },
 );
 
-async function loadAllAndMerge() {
-  try {
-    const hasPaths = Boolean(
-      leftPathIn.value.trim() || basePathIn.value.trim() || rightPathIn.value.trim(),
+watch(
+  () => props.refreshNonce,
+  (n, o) => {
+    if (!n || n === o) return;
+    if (hasUnsavedWork()) {
+      const confirmMsg =
+        t('externalChangedConfirm') !== 'externalChangedConfirm'
+          ? t('externalChangedConfirm')
+          : tr(
+              '文件已在外部修改，是否放弃未保存的合并编辑并重新载入？',
+              'File changed on disk. Discard unsaved merge edits and reload?',
+            );
+      if (!window.confirm(confirmMsg)) {
+        const keptMsg =
+          t('externalChangedKept') !== 'externalChangedKept'
+            ? t('externalChangedKept')
+            : tr('已保留你的未保存编辑', 'Kept your unsaved edits');
+        emit('notify', keptMsg, 'info');
+        return;
+      }
+    }
+    void loadAllAndMerge(false).then(() => {
+      const reloadedMsg =
+        t('externalReloaded') !== 'externalReloaded'
+          ? t('externalReloaded')
+          : tr('文件已在外部修改，已刷新', 'File changed on disk — reloaded');
+      emit('notify', reloadedMsg, 'info');
+    });
+  },
+);
+
+async function loadAllAndMerge(promptIfDirty = false) {
+  if (promptIfDirty && hasUnsavedWork()) {
+    const ok = window.confirm(
+      tr(
+        '当前存在手动解决的冲突或自由编辑内容，重新合并将覆盖这些更改，是否继续？',
+        'Re-merging will overwrite your manual conflict resolutions or free edits. Continue?',
+      ),
     );
-    if (leftPathIn.value.trim()) leftText.value = (await readTextFile(leftPathIn.value.trim())).content;
-    if (basePathIn.value.trim()) baseText.value = (await readTextFile(basePathIn.value.trim())).content;
-    if (rightPathIn.value.trim()) rightText.value = (await readTextFile(rightPathIn.value.trim())).content;
+    if (!ok) return;
+  }
+
+  const seq = ++mergeSeq;
+  try {
+    const lPath = leftPathIn.value.trim();
+    const bPath = basePathIn.value.trim();
+    const rPath = rightPathIn.value.trim();
+    const hasPaths = Boolean(lPath || bPath || rPath);
+
+    let detectedMeta: { encoding: string; eol: string; bom: boolean } | null = null;
+
+    if (lPath) {
+      const doc = await readTextFile(lPath);
+      if (seq !== mergeSeq) return;
+      leftText.value = doc.content;
+      detectedMeta = {
+        encoding: doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding,
+        eol: doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding,
+        bom: doc.hasBom,
+      };
+    }
+    if (bPath) {
+      const doc = await readTextFile(bPath);
+      if (seq !== mergeSeq) return;
+      baseText.value = doc.content;
+      if (!detectedMeta) {
+        detectedMeta = {
+          encoding: doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding,
+          eol: doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding,
+          bom: doc.hasBom,
+        };
+      }
+    }
+    if (rPath) {
+      const doc = await readTextFile(rPath);
+      if (seq !== mergeSeq) return;
+      rightText.value = doc.content;
+      if (!detectedMeta) {
+        detectedMeta = {
+          encoding: doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding,
+          eol: doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding,
+          bom: doc.hasBom,
+        };
+      }
+    }
+
+    if (detectedMeta) {
+      outputEncoding.value = detectedMeta.encoding;
+      outputEol.value = detectedMeta.eol;
+      outputBom.value = detectedMeta.bom;
+    }
+
     if (hasPaths) {
       emit('update-paths', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
     }
-    await recomputeMerge();
+    await recomputeMerge(seq);
   } catch (err) {
     emit('notify', String(err), 'error');
   }
 }
 
-async function recomputeMerge() {
+async function recomputeMerge(existingSeq?: number) {
+  const seq = existingSeq ?? ++mergeSeq;
   try {
-    result.value = await mergeThreeWay(leftText.value, baseText.value, rightText.value);
-    customOutputText.value = result.value.mergedText;
+    const merged = await mergeThreeWay(leftText.value, baseText.value, rightText.value);
+    if (seq !== mergeSeq) return;
+    result.value = merged;
+    customOutputText.value = merged.mergedText;
+    customOutputDirty.value = false;
+    hasManualResolutions.value = false;
+    activeConflictIdx.value = -1;
     updateStatus();
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -112,7 +243,10 @@ function updateStatus() {
   const unresolved = unresolvedConflicts.value.length;
   emit(
     'status',
-    `三路合并 · 自动合并 ${result.value.autoMergedCount} 块 · 未解决冲突 ${unresolved} 处`,
+    tr(
+      `三路合并 · 自动合并 ${result.value.autoMergedCount} 块 · 未解决冲突 ${unresolved} 处`,
+      `3-Way Merge · Auto-merged ${result.value.autoMergedCount} · Unresolved conflicts ${unresolved}`,
+    ),
   );
 }
 
@@ -129,25 +263,49 @@ function rebuildMergedText(): string {
   return result.value.hunks.flatMap((h) => h.mergedLines).join('\n');
 }
 
-function resolveHunk(hunk: MergeHunk, choice: MergeResolution) {
+function confirmOverwriteFreeEdit(): boolean {
+  if (!customOutputDirty.value) return true;
+  return window.confirm(
+    tr(
+      '你已在「自由编辑输出」中手动修改了合并文本，应用块选择将覆盖自由编辑内容，是否继续？',
+      'Applying a hunk resolution will overwrite your manual edits in Free Edit output. Continue?',
+    ),
+  );
+}
+
+function resolveHunk(hunk: MergeHunk, choice: MergeResolution, skipConfirm = false) {
+  if (!skipConfirm && !confirmOverwriteFreeEdit()) return;
   hunk.resolution = choice;
   if (choice === 'takeLeft') hunk.mergedLines = [...hunk.leftLines];
   else if (choice === 'takeRight') hunk.mergedLines = [...hunk.rightLines];
   else if (choice === 'takeBase') hunk.mergedLines = [...hunk.baseLines];
   else if (choice === 'takeLeftRight') hunk.mergedLines = [...hunk.leftLines, ...hunk.rightLines];
   else if (choice === 'takeRightLeft') hunk.mergedLines = [...hunk.rightLines, ...hunk.leftLines];
+  hasManualResolutions.value = true;
   if (result.value) {
     result.value.mergedText = rebuildMergedText();
     customOutputText.value = result.value.mergedText;
+    customOutputDirty.value = false;
   }
   updateStatus();
 }
 
 function resolveAllConflicts(choice: 'takeLeft' | 'takeRight' | 'takeBase') {
+  if (!confirmOverwriteFreeEdit()) return;
   for (const h of allConflictHunks.value) {
-    resolveHunk(h, choice);
+    resolveHunk(h, choice, true);
   }
-  emit('notify', `已将全部冲突设为「${choice === 'takeLeft' ? '采用左侧' : choice === 'takeRight' ? '采用右侧' : '保留基准'}」`, 'success');
+  const choiceLabel =
+    choice === 'takeLeft'
+      ? tr('采用左侧', 'Take Left')
+      : choice === 'takeRight'
+        ? tr('采用右侧', 'Take Right')
+        : tr('保留基准', 'Take Base');
+  emit(
+    'notify',
+    tr(`已将全部冲突设为「${choiceLabel}」`, `Resolved all conflicts with "${choiceLabel}"`),
+    'success',
+  );
 }
 
 function jumpConflict(step: 1 | -1) {
@@ -157,43 +315,85 @@ function jumpConflict(step: 1 | -1) {
   if (next >= list.length) next = 0;
   if (next < 0) next = list.length - 1;
   activeConflictIdx.value = next;
-  const el = document.querySelector(`[data-merge-hunk="${list[next].id}"]`) as HTMLElement | null;
+  const el = rootRef.value?.querySelector(`[data-merge-hunk="${list[next].id}"]`) as HTMLElement | null;
   if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
 async function browse(which: 'left' | 'base' | 'right') {
-  const picked = await pickFile(`选择${which === 'left' ? '左侧' : which === 'base' ? '基准' : '右侧'}文件`);
+  const title =
+    which === 'left'
+      ? tr('选择左侧文件', 'Select Left File')
+      : which === 'base'
+        ? tr('选择基准文件', 'Select Base File')
+        : tr('选择右侧文件', 'Select Right File');
+  const picked = await pickFile(title);
   if (!picked) return;
   if (which === 'left') leftPathIn.value = picked;
   else if (which === 'base') basePathIn.value = picked;
   else rightPathIn.value = picked;
-  await loadAllAndMerge();
+  await loadAllAndMerge(false);
 }
 
 async function saveMergedOutput() {
-  if (unresolvedConflicts.value.length > 0) {
-    const ok = window.confirm(`当前仍有 ${unresolvedConflicts.value.length} 处未解决冲突（含冲突标记），确定仍要保存吗？`);
+  if (unresolvedConflicts.value.length > 0 && !customOutputDirty.value) {
+    const ok = window.confirm(
+      tr(
+        `当前仍有 ${unresolvedConflicts.value.length} 处未解决冲突（含冲突标记），确定仍要保存吗？`,
+        `${unresolvedConflicts.value.length} unresolved conflict(s) remain (with conflict markers). Save anyway?`,
+      ),
+    );
     if (!ok) return;
   }
   let target = outputPathIn.value.trim();
   if (!target) {
-    const picked = await saveFileDialog('保存三路合并结果', 'merged.txt');
+    const picked = await saveFileDialog(tr('保存三路合并结果', 'Save 3-Way Merge Result'), 'merged.txt');
     if (!picked) return;
     target = picked;
     outputPathIn.value = target;
   }
-  const finalContent = customOutputMode.value ? customOutputText.value : rebuildMergedText();
+  const finalContent = customOutputMode.value || customOutputDirty.value ? customOutputText.value : rebuildMergedText();
   try {
-    await saveTextFile(target, finalContent, 'UTF-8', 'LF', false);
-    emit('notify', `合并结果已保存至 ${basename(target)}`, 'success');
+    const enc = outputEncoding.value;
+    const eol = outputEol.value;
+    const bom = enc === 'UTF-8 BOM' || outputBom.value;
+    await saveTextFile(target, finalContent, enc, eol, bom);
+    customOutputDirty.value = false;
+    hasManualResolutions.value = false;
+    emit(
+      'notify',
+      tr(
+        `合并结果已保存至 ${basename(target)} (${enc} / ${eol})`,
+        `Merged result saved to ${basename(target)} (${enc} / ${eol})`,
+      ),
+      'success',
+    );
   } catch (err) {
     emit('notify', String(err), 'error');
   }
 }
 
+function handleKeydown(ev: KeyboardEvent) {
+  if (!rootRef.value || rootRef.value.offsetParent === null) return;
+  const activeEl = document.activeElement;
+  const inForeignInput =
+    activeEl &&
+    (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT') &&
+    !rootRef.value.contains(activeEl);
+  if (inForeignInput) return;
+
+  if (ev.key === 'F7') {
+    ev.preventDefault();
+    jumpConflict(ev.shiftKey ? -1 : 1);
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+    ev.preventDefault();
+    void saveMergedOutput();
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', handleKeydown);
   if (leftPathIn.value || basePathIn.value || rightPathIn.value) {
-    void loadAllAndMerge();
+    void loadAllAndMerge(false);
   } else if (
     props.initialLeftText !== undefined ||
     props.initialBaseText !== undefined ||
@@ -205,36 +405,68 @@ onMounted(() => {
     void recomputeMerge();
   }
 });
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleKeydown);
+});
 </script>
 
 <template>
-  <div class="session-view">
+  <div ref="rootRef" class="session-view">
     <div class="session-toolbar">
-      <button class="btn primary sm" @click="loadAllAndMerge">
-        <Icon name="refresh" :size="13" /> 重新合并
+      <button class="btn primary sm" @click="loadAllAndMerge(true)">
+        <Icon name="refresh" :size="13" /> {{ tr('重新合并', 'Re-Merge') }}
       </button>
       <div class="toolbar-sep" />
-      <button class="btn sm" :disabled="allConflictHunks.length === 0" @click="jumpConflict(-1)">
+      <button
+        class="btn sm"
+        :disabled="allConflictHunks.length === 0"
+        :title="`${t('prevConflict')} (Shift+F7)`"
+        @click="jumpConflict(-1)"
+      >
         <Icon name="arrowUp" :size="13" /> {{ t('prevConflict') }}
       </button>
-      <button class="btn sm" :disabled="allConflictHunks.length === 0" @click="jumpConflict(1)">
+      <button
+        class="btn sm"
+        :disabled="allConflictHunks.length === 0"
+        :title="`${t('nextConflict')} (F7)`"
+        @click="jumpConflict(1)"
+      >
         <Icon name="arrowDown" :size="13" /> {{ t('nextConflict') }}
       </button>
 
       <span class="stat-pill" :class="unresolvedConflicts.length > 0 ? 'red' : 'green'">
-        {{ unresolvedConflicts.length > 0 ? `${unresolvedConflicts.length} 处未解决冲突` : '✓ 无未解决冲突' }}
+        {{
+          unresolvedConflicts.length > 0
+            ? tr(`${unresolvedConflicts.length} 处未解决冲突`, `${unresolvedConflicts.length} unresolved`)
+            : tr('✓ 无未解决冲突', '✓ No conflicts')
+        }}
       </span>
 
       <div class="toolbar-sep" />
-      <button class="btn sm" :disabled="allConflictHunks.length === 0" @click="resolveAllConflicts('takeLeft')">全部采用左侧</button>
-      <button class="btn sm" :disabled="allConflictHunks.length === 0" @click="resolveAllConflicts('takeRight')">全部采用右侧</button>
-      <button class="btn sm" :class="{ active: customOutputMode }" @click="customOutputMode = !customOutputMode">
-        <Icon name="edit" :size="13" /> {{ customOutputMode ? '返回块视图' : '自由编辑输出' }}
+      <button class="btn sm" :disabled="allConflictHunks.length === 0" @click="resolveAllConflicts('takeLeft')">
+        {{ tr('全部采用左侧', 'All Left') }}
       </button>
+      <button class="btn sm" :disabled="allConflictHunks.length === 0" @click="resolveAllConflicts('takeRight')">
+        {{ tr('全部采用右侧', 'All Right') }}
+      </button>
+      <button class="btn sm" :class="{ active: customOutputMode }" @click="customOutputMode = !customOutputMode">
+        <Icon name="edit" :size="13" />
+        {{ customOutputMode ? tr('返回块视图', 'Block Preview') : tr('自由编辑输出', 'Free Edit Output') }}
+      </button>
+      <span v-if="customOutputDirty" class="stat-pill amber">
+        {{ tr('已自由编辑', 'Custom Edited') }}
+      </span>
 
       <div style="flex: 1" />
-      <button class="btn primary sm" @click="saveMergedOutput">
-        <Icon name="save" :size="13" /> 保存合并输出
+      <button class="btn primary sm" :title="tr('保存合并输出 (Ctrl+S)', 'Save Merged Output (Ctrl+S)')" @click="saveMergedOutput">
+        <Icon name="save" :size="13" /> {{ tr('保存合并输出', 'Save Merged') }}
+      </button>
+      <button
+        class="btn sm"
+        @click="emit('save-session', leftPathIn, rightPathIn, basePathIn, outputPathIn)"
+      >
+        <Icon name="pin" :size="13" /> {{ t('saveSession') }}
       </button>
     </div>
 
@@ -245,30 +477,63 @@ onMounted(() => {
         <input
           v-model="leftPathIn"
           class="input mono"
-          :placeholder="props.initialLeftText !== undefined ? 'Git Ours (:2:) 已载入内存...' : '左侧文件 (Ours)...'"
-          @keydown.enter="loadAllAndMerge"
+          :placeholder="
+            props.initialLeftText !== undefined
+              ? tr('Git Ours (:2:) 已载入内存...', 'Git Ours (:2:) loaded in memory...')
+              : tr('左侧文件 (Ours)...', 'Left file (Ours)...')
+          "
+          @keydown.enter="loadAllAndMerge(true)"
         />
-        <button class="btn sm" @click="browse('left')">...</button>
+        <button
+          class="btn sm"
+          :title="tr('浏览左侧文件', 'Browse Left file')"
+          :aria-label="tr('浏览左侧文件', 'Browse Left file')"
+          @click="browse('left')"
+        >
+          ...
+        </button>
       </div>
       <div class="path-box">
         <span class="side-pill base">BASE</span>
         <input
           v-model="basePathIn"
           class="input mono"
-          :placeholder="props.initialBaseText !== undefined ? 'Git Base (:1:) 已载入内存...' : '基准文件 (Ancestor)...'"
-          @keydown.enter="loadAllAndMerge"
+          :placeholder="
+            props.initialBaseText !== undefined
+              ? tr('Git Base (:1:) 已载入内存...', 'Git Base (:1:) loaded in memory...')
+              : tr('基准文件 (Ancestor)...', 'Base file (Ancestor)...')
+          "
+          @keydown.enter="loadAllAndMerge(true)"
         />
-        <button class="btn sm" @click="browse('base')">...</button>
+        <button
+          class="btn sm"
+          :title="tr('浏览基准文件', 'Browse Base file')"
+          :aria-label="tr('浏览基准文件', 'Browse Base file')"
+          @click="browse('base')"
+        >
+          ...
+        </button>
       </div>
       <div class="path-box">
         <span class="side-pill right">RIGHT</span>
         <input
           v-model="rightPathIn"
           class="input mono"
-          :placeholder="props.initialRightText !== undefined ? 'Git Theirs (:3:) 已载入内存...' : '右侧文件 (Theirs)...'"
-          @keydown.enter="loadAllAndMerge"
+          :placeholder="
+            props.initialRightText !== undefined
+              ? tr('Git Theirs (:3:) 已载入内存...', 'Git Theirs (:3:) loaded in memory...')
+              : tr('右侧文件 (Theirs)...', 'Right file (Theirs)...')
+          "
+          @keydown.enter="loadAllAndMerge(true)"
         />
-        <button class="btn sm" @click="browse('right')">...</button>
+        <button
+          class="btn sm"
+          :title="tr('浏览右侧文件', 'Browse Right file')"
+          :aria-label="tr('浏览右侧文件', 'Browse Right file')"
+          @click="browse('right')"
+        >
+          ...
+        </button>
       </div>
     </div>
 
@@ -287,11 +552,15 @@ onMounted(() => {
           <div v-if="hunk.kind !== 'equal'" class="mh-bar">
             <span class="mh-title">
               <template v-if="hunk.kind === 'conflict'">
-                ⚠ 冲突块 #{{ hunk.id + 1 }} ({{ hunk.resolution === 'unresolved' ? t('unresolved') : t('resolved') }})
+                ⚠ {{ tr(`冲突块 #${hunk.id + 1}`, `Conflict #${hunk.id + 1}`) }} ({{ hunk.resolution === 'unresolved' ? t('unresolved') : t('resolved') }})
               </template>
-              <template v-else-if="hunk.kind === 'leftChanged'">← 左侧修改（已自动合并）</template>
-              <template v-else-if="hunk.kind === 'rightChanged'">→ 右侧修改（已自动合并）</template>
-              <template v-else>双方一致修改</template>
+              <template v-else-if="hunk.kind === 'leftChanged'">
+                ← {{ tr('左侧修改（已自动合并）', 'Left changed (auto-merged)') }}
+              </template>
+              <template v-else-if="hunk.kind === 'rightChanged'">
+                → {{ tr('右侧修改（已自动合并）', 'Right changed (auto-merged)') }}
+              </template>
+              <template v-else>{{ tr('双方一致修改', 'Both modified identically') }}</template>
             </span>
             <div class="mh-actions">
               <button class="btn sm" :class="{ active: hunk.resolution === 'takeLeft' }" @click="resolveHunk(hunk, 'takeLeft')">{{ t('takeLeft') }}</button>
@@ -303,9 +572,9 @@ onMounted(() => {
           </div>
 
           <div class="mh-cols">
-            <pre class="mh-pane left selectable">{{ hunk.leftLines.join('\n') || ' ' }}</pre>
-            <pre class="mh-pane base selectable">{{ hunk.baseLines.join('\n') || ' ' }}</pre>
-            <pre class="mh-pane right selectable">{{ hunk.rightLines.join('\n') || ' ' }}</pre>
+            <pre class="mh-pane left selectable" :style="codePaneStyle">{{ hunk.leftLines.join('\n') || ' ' }}</pre>
+            <pre class="mh-pane base selectable" :style="codePaneStyle">{{ hunk.baseLines.join('\n') || ' ' }}</pre>
+            <pre class="mh-pane right selectable" :style="codePaneStyle">{{ hunk.rightLines.join('\n') || ' ' }}</pre>
           </div>
         </div>
       </div>
@@ -313,28 +582,60 @@ onMounted(() => {
       <!-- Bottom Merged Output Pane -->
       <div class="merge-output-pane">
         <div class="mo-header">
-          <div style="display: flex; align-items: center; gap: 8px">
+          <div class="mo-header-left">
             <span class="side-pill out">{{ t('outputSide') }}</span>
-            <input v-model="outputPathIn" class="input mono" style="width: 360px" placeholder="输出保存路径..." />
+            <input
+              v-model="outputPathIn"
+              class="input mono"
+              style="width: 320px"
+              :placeholder="tr('输出保存路径...', 'Output save path...')"
+            />
+            <select
+              v-model="outputEncoding"
+              class="select"
+              style="width: 96px"
+              :title="tr('输出文件编码', 'Output file encoding')"
+              :aria-label="tr('输出文件编码', 'Output file encoding')"
+            >
+              <option v-for="e in ENCODINGS" :key="e" :value="e">{{ e }}</option>
+            </select>
+            <select
+              v-model="outputEol"
+              class="select"
+              style="width: 66px"
+              :title="tr('输出换行符', 'Output line ending')"
+              :aria-label="tr('输出换行符', 'Output line ending')"
+            >
+              <option value="LF">LF</option>
+              <option value="CRLF">CRLF</option>
+              <option value="CR">CR</option>
+            </select>
           </div>
           <span style="color: var(--text-muted); font-size: 11.5px">
-            共 {{ (customOutputMode ? customOutputText : rebuildMergedText()).split('\n').length }} 行
+            {{
+              tr(
+                `共 ${(customOutputMode || customOutputDirty ? customOutputText : rebuildMergedText()).split('\n').length} 行`,
+                `${(customOutputMode || customOutputDirty ? customOutputText : rebuildMergedText()).split('\n').length} lines`,
+              )
+            }}
           </span>
         </div>
         <textarea
           v-if="customOutputMode"
           v-model="customOutputText"
           class="mo-editor"
+          :style="codePaneStyle"
           spellcheck="false"
+          @input="customOutputDirty = true"
         />
-        <pre v-else class="mo-preview selectable">{{ rebuildMergedText() }}</pre>
+        <pre v-else class="mo-preview selectable" :style="codePaneStyle">{{ customOutputDirty ? customOutputText : rebuildMergedText() }}</pre>
       </div>
     </div>
 
     <div v-else class="empty-state">
       <Icon name="textMerge" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('textMerge') }}</div>
-      <div>选择左侧 (Left)、基准 (Base)、右侧 (Right) 三个文件即可启动三路合并</div>
+      <div>{{ tr('选择左侧 (Left)、基准 (Base)、右侧 (Right) 三个文件即可启动三路合并', 'Select Left, Base, and Right files to start a 3-way merge') }}</div>
     </div>
   </div>
 </template>
@@ -422,9 +723,17 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 5px 10px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.mo-header-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .mo-editor,
 .mo-preview {

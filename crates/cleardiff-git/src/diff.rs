@@ -322,10 +322,10 @@ pub fn compare_git_refs(
         && right != GIT_EMPTY_TREE_SHA
     {
         let forward_range = format!("{left}..{right}");
-        let forward = collect_git_log(&root, &["-n", "100", forward_range.as_str()]);
+        let forward = collect_git_log(&root, &["-n", "100", forward_range.as_str(), "--"]);
         if forward.is_empty() {
             let reverse_range = format!("{right}..{left}");
-            collect_git_log(&root, &["-n", "100", reverse_range.as_str()])
+            collect_git_log(&root, &["-n", "100", reverse_range.as_str(), "--"])
         } else {
             forward
         }
@@ -340,6 +340,8 @@ pub fn compare_git_refs(
         files,
         commits,
         stats,
+        merge_base: None,
+        requested_left_ref: None,
     })
 }
 
@@ -382,7 +384,7 @@ pub fn compare_git_commit(repo_root: &Path, commit_hash: &str) -> CoreResult<Git
 
     let mut result = compare_git_refs(&root, &left_ref, commit_ref)?;
     if result.commits.is_empty() {
-        result.commits = collect_git_log(&root, &["-n", "1", commit_ref]);
+        result.commits = collect_git_log(&root, &["-n", "1", commit_ref, "--"]);
     }
     Ok(result)
 }
@@ -588,8 +590,26 @@ pub fn get_git_file_blame(
     Ok(parse_blame_line_porcelain(&output.stdout))
 }
 
+fn check_git_blob_size_limit(root: &Path, spec: &str, label: &str) -> CoreResult<()> {
+    let size_out = run_git_raw(Some(root), &["cat-file", "-s", spec])?;
+    if size_out.status.success() {
+        if let Ok(bytes) = String::from_utf8_lossy(&size_out.stdout)
+            .trim()
+            .parse::<u64>()
+        {
+            if bytes > MAX_TEXT_FILE_BYTES {
+                return Err(CoreError::FileTooLarge(format!(
+                    "{label} 超过文本对比上限 64MB / Exceeds 64MB text compare limit"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_conflict_stage_content(root: &Path, stage: u8, norm_rel: &str) -> CoreResult<String> {
     let spec = format!(":{stage}:{norm_rel}");
+    check_git_blob_size_limit(root, &spec, &format!("{norm_rel} (stage {stage})"))?;
     let output = run_git_raw(Some(root), &["show", spec.as_str()])?;
     if !output.status.success() {
         return Ok(String::new());
@@ -732,6 +752,7 @@ pub fn read_git_file_content(
         format!("{valid_ref}:{norm_rel}")
     };
 
+    check_git_blob_size_limit(&root, &spec, &norm_rel)?;
     let output = run_git_raw(Some(&root), &["show", spec.as_str()])?;
     if !output.status.success() {
         // Distinguish between a missing file in a valid ref (return empty doc gracefully)
@@ -854,7 +875,25 @@ fn html_esc(s: &str) -> String {
 pub fn export_git_diff_html(repo_root: &Path, result: &GitCompareResult) -> String {
     let generated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let repo_label = clean_display_path(repo_root);
-    let title = format!("{} ⇄ {}", result.left_ref, result.right_ref);
+    let display_left = result
+        .requested_left_ref
+        .as_deref()
+        .unwrap_or(result.left_ref.as_str());
+    let title = if result.merge_base.is_some() {
+        format!("{display_left}...{}", result.right_ref)
+    } else {
+        format!("{} ⇄ {}", result.left_ref, result.right_ref)
+    };
+    let merge_base_meta = match &result.merge_base {
+        Some(mb) => {
+            let short = if mb.len() > 8 { &mb[..8] } else { mb.as_str() };
+            format!(
+                "\n    <span>Merge-Base: <strong class=\"mono\">{}</strong></span>",
+                html_esc(short)
+            )
+        }
+        None => String::new(),
+    };
 
     let mut file_rows = String::with_capacity(result.files.len() * 160);
     for f in &result.files {
@@ -956,7 +995,7 @@ pub fn export_git_diff_html(repo_root: &Path, result: &GitCompareResult) -> Stri
   <div class="meta">
     <span>仓库: <strong>{repo}</strong></span>
     <span>左侧引用: <strong>{left}</strong></span>
-    <span>右侧引用: <strong>{right}</strong></span>
+    <span>右侧引用: <strong>{right}</strong></span>{merge_base_meta}
     <span>变更文件: <strong>{total}</strong></span>
     <span>新增: <strong style="color:#34d399">{added}</strong></span>
     <span>修改: <strong style="color:#fbbf24">{modified}</strong></span>
@@ -975,8 +1014,9 @@ pub fn export_git_diff_html(repo_root: &Path, result: &GitCompareResult) -> Stri
 </html>"#,
         title = html_esc(&title),
         repo = html_esc(&repo_label),
-        left = html_esc(&result.left_ref),
+        left = html_esc(display_left),
         right = html_esc(&result.right_ref),
+        merge_base_meta = merge_base_meta,
         total = result.stats.total_files,
         added = result.stats.added,
         modified = result.stats.modified,

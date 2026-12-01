@@ -1,9 +1,14 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use calamine::{open_workbook_auto, Data, Reader};
-use cleardiff_core::{decode_bytes, validate_path, CoreError, CoreResult};
+use cleardiff_core::{
+    decode_bytes, validate_path, write_text_file, CoreError, CoreResult, LineEnding,
+};
 use serde::{Deserialize, Serialize};
+
+pub const MAX_TABLE_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_TABLE_ROWS: usize = 500_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +29,12 @@ pub struct TableCompareOptions {
     pub left_sheet: Option<String>,
     #[serde(default)]
     pub right_sheet: Option<String>,
+    /// Match columns by header name instead of by position (only effective when `has_header`).
+    #[serde(default)]
+    pub align_by_header: bool,
+    /// Indices into the merged result columns (`TableCompareResult::columns`) whose values are not compared.
+    #[serde(default)]
+    pub ignored_columns: Vec<usize>,
 }
 
 fn default_true() -> bool {
@@ -41,8 +52,34 @@ impl Default for TableCompareOptions {
             numeric_tolerance: None,
             left_sheet: None,
             right_sheet: None,
+            align_by_header: false,
+            ignored_columns: Vec::new(),
         }
     }
+}
+
+/// How one merged result column maps onto the source columns of each side.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableColumnInfo {
+    pub name: String,
+    /// Source column index in the left table (`None` when the column only exists on the right).
+    pub left_index: Option<usize>,
+    /// Source column index in the right table (`None` when the column only exists on the left).
+    pub right_index: Option<usize>,
+    pub ignored: bool,
+    pub is_key: bool,
+}
+
+/// A single edited cell to write back into a CSV/TSV file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableCellEdit {
+    /// 1-based data row number (same numbering as `leftRowNo` / `rightRowNo`).
+    pub row_no: usize,
+    /// 0-based source column index in that file (`leftIndex` / `rightIndex`).
+    pub column: usize,
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +125,12 @@ pub struct TableCompareStats {
 #[serde(rename_all = "camelCase")]
 pub struct TableCompareResult {
     pub headers: Vec<String>,
+    /// Per merged column mapping (same length/order as `headers` and each row's `cells`).
+    #[serde(default)]
+    pub columns: Vec<TableColumnInfo>,
+    /// True when columns were matched by header name.
+    #[serde(default)]
+    pub aligned_by_header: bool,
     pub left_sheets: Vec<String>,
     pub right_sheets: Vec<String>,
     pub active_left_sheet: Option<String>,
@@ -104,26 +147,37 @@ pub struct LoadedTable {
     pub active_sheet: Option<String>,
 }
 
-fn detect_delimiter(sample: &str, explicit: Option<&str>) -> u8 {
+fn detect_delimiter(sample: &str, explicit: Option<&str>) -> CoreResult<u8> {
     if let Some(d) = explicit {
-        return match d {
-            "\\t" | "tab" | "\t" => b'\t',
-            ";" => b';',
-            "|" => b'|',
-            "," => b',',
-            other => other.as_bytes().first().copied().unwrap_or(b','),
-        };
+        if !d.is_empty() {
+            return match d {
+                "\\t" | "tab" | "\t" => Ok(b'\t'),
+                ";" => Ok(b';'),
+                "|" => Ok(b'|'),
+                "," => Ok(b','),
+                other => {
+                    let bytes = other.as_bytes();
+                    if bytes.len() == 1 && bytes[0].is_ascii() {
+                        Ok(bytes[0])
+                    } else {
+                        Err(CoreError::InvalidInput(format!(
+                            "自定义分隔符必须是单个 ASCII 字符 (Custom delimiter must be a single ASCII byte, got {other:?})"
+                        )))
+                    }
+                }
+            };
+        }
     }
     let first_line = sample.lines().next().unwrap_or("");
     let tabs = first_line.matches('\t').count();
     let semis = first_line.matches(';').count();
     let commas = first_line.matches(',').count();
     if tabs > commas && tabs >= semis {
-        b'\t'
+        Ok(b'\t')
     } else if semis > commas {
-        b';'
+        Ok(b';')
     } else {
-        b','
+        Ok(b',')
     }
 }
 
@@ -156,7 +210,7 @@ pub fn load_table_from_text(
     if is_json {
         return load_json_table(text);
     }
-    let delim = detect_delimiter(text, delimiter);
+    let delim = detect_delimiter(text, delimiter)?;
     let mut rdr = csv::ReaderBuilder::new()
         .delimiter(delim)
         .has_headers(false)
@@ -164,7 +218,13 @@ pub fn load_table_from_text(
         .from_reader(text.as_bytes());
 
     let mut all_rows: Vec<Vec<String>> = Vec::new();
+    let row_limit = MAX_TABLE_ROWS + usize::from(has_header);
     for rec in rdr.records() {
+        if all_rows.len() >= row_limit {
+            return Err(CoreError::FileTooLarge(format!(
+                "表格行数超过上限 {MAX_TABLE_ROWS} 行 (Table exceeds {MAX_TABLE_ROWS} rows)"
+            )));
+        }
         let rec = rec.map_err(|e| CoreError::ParseError(format!("CSV 解析失败: {e}")))?;
         all_rows.push(rec.iter().map(String::from).collect());
     }
@@ -201,11 +261,17 @@ fn load_json_table(text: &str) -> CoreResult<LoadedTable> {
     let Some(arr) = val.as_array() else {
         return Err(CoreError::ParseError("JSON 表格数据必须是数组格式 [...]".into()));
     };
+    if arr.len() > MAX_TABLE_ROWS {
+        return Err(CoreError::FileTooLarge(format!(
+            "JSON 表格行数超过上限 {MAX_TABLE_ROWS} 行 (Table exceeds {MAX_TABLE_ROWS} rows)"
+        )));
+    }
     let mut header_order: Vec<String> = Vec::new();
+    let mut header_seen: HashSet<String> = HashSet::new();
     for item in arr {
         if let Some(obj) = item.as_object() {
             for k in obj.keys() {
-                if !header_order.contains(k) {
+                if header_seen.insert(k.clone()) {
                     header_order.push(k.clone());
                 }
             }
@@ -257,6 +323,13 @@ pub fn load_table_file(
     if !path.is_file() {
         return Err(CoreError::NotFound(path.display().to_string()));
     }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_TABLE_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过表格对比文件大小上限 128 MB",
+            path.display()
+        )));
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -283,6 +356,14 @@ pub fn load_table_file(
         let range = wb
             .worksheet_range(&target_sheet)
             .map_err(|e| CoreError::ParseError(format!("读取工作表 {target_sheet} 失败: {e}")))?;
+
+        let row_limit = MAX_TABLE_ROWS + usize::from(has_header);
+        if range.height() > row_limit {
+            return Err(CoreError::FileTooLarge(format!(
+                "工作表 {target_sheet} 行数 ({}) 超过上限 {MAX_TABLE_ROWS} 行",
+                range.height()
+            )));
+        }
 
         let mut all_rows: Vec<Vec<String>> = range
             .rows()
@@ -325,9 +406,11 @@ fn cells_equal(a: &str, b: &str, opts: &TableCompareOptions) -> bool {
     let mut sb = if opts.ignore_whitespace { b.trim() } else { b }.to_string();
 
     if let Some(tol) = opts.numeric_tolerance {
-        if let (Ok(fa), Ok(fb)) = (sa.trim().parse::<f64>(), sb.trim().parse::<f64>()) {
-            if (fa - fb).abs() <= tol {
-                return true;
+        if tol.is_finite() && tol >= 0.0 {
+            if let (Ok(fa), Ok(fb)) = (sa.trim().parse::<f64>(), sb.trim().parse::<f64>()) {
+                if fa.is_finite() && fb.is_finite() && (fa - fb).abs() <= tol {
+                    return true;
+                }
             }
         }
     }
@@ -338,11 +421,11 @@ fn cells_equal(a: &str, b: &str, opts: &TableCompareOptions) -> bool {
     sa == sb
 }
 
-fn make_row_key(row: &[String], key_cols: &[usize], opts: &TableCompareOptions) -> String {
+fn make_row_key(row: &[String], key_cols: &[Option<usize>], opts: &TableCompareOptions) -> String {
     key_cols
         .iter()
-        .map(|&idx| {
-            let raw = row.get(idx).map(String::as_str).unwrap_or("");
+        .map(|idx| {
+            let raw = idx.and_then(|i| row.get(i)).map(String::as_str).unwrap_or("");
             let trimmed = if opts.ignore_whitespace { raw.trim() } else { raw };
             if opts.ignore_case {
                 trimmed.to_lowercase()
@@ -354,48 +437,125 @@ fn make_row_key(row: &[String], key_cols: &[usize], opts: &TableCompareOptions) 
         .join("\u{1F}")
 }
 
+fn table_width(t: &LoadedTable) -> usize {
+    t.headers
+        .len()
+        .max(t.rows.iter().map(Vec::len).max().unwrap_or(0))
+}
+
+fn header_norm(h: &str) -> String {
+    h.trim().to_lowercase()
+}
+
+/// Builds the merged column layout of two tables.
+///
+/// * Positional mode (default): column `i` of the left table is compared with column `i` of the right.
+/// * `align_by_header` (requires `has_header`): columns are paired by header name (exact trimmed match
+///   first, then case-insensitive), in left order, followed by right-only columns. Extra data columns
+///   beyond the header row are paired positionally.
+pub fn build_column_layout(
+    left: &LoadedTable,
+    right: &LoadedTable,
+    opts: &TableCompareOptions,
+) -> Vec<TableColumnInfo> {
+    let left_cols = table_width(left);
+    let right_cols = table_width(right);
+    let mut cols: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
+
+    if opts.align_by_header && opts.has_header {
+        let lh = left.headers.len();
+        let rh = right.headers.len();
+        let mut right_used = vec![false; rh];
+        for (li, name) in left.headers.iter().enumerate() {
+            let norm = header_norm(name);
+            let matched = if norm.is_empty() {
+                None
+            } else {
+                (0..rh)
+                    .find(|&ri| !right_used[ri] && right.headers[ri].trim() == name.trim())
+                    .or_else(|| {
+                        (0..rh).find(|&ri| !right_used[ri] && header_norm(&right.headers[ri]) == norm)
+                    })
+            };
+            if let Some(ri) = matched {
+                right_used[ri] = true;
+            }
+            cols.push((name.clone(), Some(li), matched));
+        }
+        for (ri, used) in right_used.iter().enumerate() {
+            if !used {
+                cols.push((right.headers[ri].clone(), None, Some(ri)));
+            }
+        }
+        let extra = left_cols.saturating_sub(lh).max(right_cols.saturating_sub(rh));
+        for k in 0..extra {
+            let l = (lh + k < left_cols).then_some(lh + k);
+            let r = (rh + k < right_cols).then_some(rh + k);
+            cols.push((String::new(), l, r));
+        }
+    } else {
+        for c in 0..left_cols.max(right_cols) {
+            let name = left
+                .headers
+                .get(c)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| right.headers.get(c).filter(|s| !s.trim().is_empty()))
+                .cloned()
+                .unwrap_or_default();
+            cols.push((name, (c < left_cols).then_some(c), (c < right_cols).then_some(c)));
+        }
+    }
+
+    cols.into_iter()
+        .enumerate()
+        .map(|(i, (name, left_index, right_index))| TableColumnInfo {
+            name: if name.trim().is_empty() {
+                format!("Col {}", i + 1)
+            } else {
+                name
+            },
+            left_index,
+            right_index,
+            ignored: opts.ignored_columns.contains(&i),
+            is_key: opts.key_columns.contains(&i),
+        })
+        .collect()
+}
+
 pub fn compare_tables(
     left: &LoadedTable,
     right: &LoadedTable,
     opts: &TableCompareOptions,
 ) -> TableCompareResult {
-    let col_count = left
-        .headers
-        .len()
-        .max(right.headers.len())
-        .max(left.rows.iter().map(Vec::len).max().unwrap_or(0))
-        .max(right.rows.iter().map(Vec::len).max().unwrap_or(0));
+    let columns = build_column_layout(left, right, opts);
+    let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
 
-    let mut headers = Vec::with_capacity(col_count);
-    for c in 0..col_count {
-        let name = left
-            .headers
-            .get(c)
-            .filter(|s| !s.is_empty())
-            .or_else(|| right.headers.get(c).filter(|s| !s.is_empty()))
-            .cloned()
-            .unwrap_or_else(|| format!("Col {}", c + 1));
-        headers.push(name);
-    }
+    let key_infos: Vec<&TableColumnInfo> = opts
+        .key_columns
+        .iter()
+        .filter_map(|&k| columns.get(k))
+        .collect();
+    let left_keys: Vec<Option<usize>> = key_infos.iter().map(|c| c.left_index).collect();
+    let right_keys: Vec<Option<usize>> = key_infos.iter().map(|c| c.right_index).collect();
 
     let mut aligned: Vec<TableAlignedRow> = Vec::new();
     let mut stats = TableCompareStats::default();
 
-    if !opts.key_columns.is_empty() {
-        // Key-column aligned comparison (supports unsorted matching like Beyond Compare Data Compare!)
-        let mut left_buckets: BTreeMap<String, Vec<(usize, &Vec<String>)>> = BTreeMap::new();
+    if !key_infos.is_empty() {
+        // Key-column aligned comparison (supports unsorted matching like Beyond Compare Data Compare)
+        let mut left_buckets: HashMap<String, Vec<(usize, &Vec<String>)>> = HashMap::new();
         let mut right_buckets: HashMap<String, Vec<(usize, &Vec<String>)>> = HashMap::new();
         let mut key_order: Vec<String> = Vec::new();
 
         for (idx, row) in left.rows.iter().enumerate() {
-            let k = make_row_key(row, &opts.key_columns, opts);
+            let k = make_row_key(row, &left_keys, opts);
             if !left_buckets.contains_key(&k) {
                 key_order.push(k.clone());
             }
             left_buckets.entry(k).or_default().push((idx + 1, row));
         }
         for (idx, row) in right.rows.iter().enumerate() {
-            let k = make_row_key(row, &opts.key_columns, opts);
+            let k = make_row_key(row, &right_keys, opts);
             if !left_buckets.contains_key(&k) && !right_buckets.contains_key(&k) {
                 key_order.push(k.clone());
             }
@@ -408,14 +568,12 @@ pub fn compare_tables(
             let max_pair = l_list.len().max(r_list.len());
             let display_key = k.replace('\u{1F}', " | ");
             for p in 0..max_pair {
-                let l_item = l_list.get(p).copied();
-                let r_item = r_list.get(p).copied();
                 push_aligned_row(
                     &mut aligned,
                     &mut stats,
-                    col_count,
-                    l_item,
-                    r_item,
+                    &columns,
+                    l_list.get(p).copied(),
+                    r_list.get(p).copied(),
                     Some(display_key.clone()),
                     opts,
                 );
@@ -427,7 +585,7 @@ pub fn compare_tables(
         for i in 0..max_rows {
             let l_item = left.rows.get(i).map(|r| (i + 1, r));
             let r_item = right.rows.get(i).map(|r| (i + 1, r));
-            push_aligned_row(&mut aligned, &mut stats, col_count, l_item, r_item, None, opts);
+            push_aligned_row(&mut aligned, &mut stats, &columns, l_item, r_item, None, opts);
         }
     }
 
@@ -435,6 +593,8 @@ pub fn compare_tables(
 
     TableCompareResult {
         headers,
+        columns,
+        aligned_by_header: opts.align_by_header && opts.has_header,
         left_sheets: left.sheets.clone(),
         right_sheets: right.sheets.clone(),
         active_left_sheet: left.active_sheet.clone(),
@@ -444,24 +604,28 @@ pub fn compare_tables(
     }
 }
 
+fn cell_value(row: &[String], idx: Option<usize>) -> String {
+    idx.and_then(|i| row.get(i)).cloned().unwrap_or_default()
+}
+
 fn push_aligned_row(
     out: &mut Vec<TableAlignedRow>,
     stats: &mut TableCompareStats,
-    col_count: usize,
+    columns: &[TableColumnInfo],
     left: Option<(usize, &Vec<String>)>,
     right: Option<(usize, &Vec<String>)>,
     key_label: Option<String>,
     opts: &TableCompareOptions,
 ) {
-    let mut cells = Vec::with_capacity(col_count);
+    let mut cells = Vec::with_capacity(columns.len());
     let mut row_diff_cells = 0usize;
 
     let status = match (left, right) {
         (Some((_, lr)), Some((_, rr))) => {
-            for c in 0..col_count {
-                let lv = lr.get(c).cloned().unwrap_or_default();
-                let rv = rr.get(c).cloned().unwrap_or_default();
-                let eq = cells_equal(&lv, &rv, opts);
+            for col in columns {
+                let lv = cell_value(lr, col.left_index);
+                let rv = cell_value(rr, col.right_index);
+                let eq = col.ignored || cells_equal(&lv, &rv, opts);
                 if !eq {
                     row_diff_cells += 1;
                 }
@@ -481,9 +645,9 @@ fn push_aligned_row(
             }
         }
         (Some((_, lr)), None) => {
-            for c in 0..col_count {
+            for col in columns {
                 cells.push(TableCellDiff {
-                    left: Some(lr.get(c).cloned().unwrap_or_default()),
+                    left: Some(cell_value(lr, col.left_index)),
                     right: None,
                     equal: false,
                 });
@@ -492,10 +656,10 @@ fn push_aligned_row(
             TableRowStatus::LeftOnly
         }
         (None, Some((_, rr))) => {
-            for c in 0..col_count {
+            for col in columns {
                 cells.push(TableCellDiff {
                     left: None,
-                    right: Some(rr.get(c).cloned().unwrap_or_default()),
+                    right: Some(cell_value(rr, col.right_index)),
                     equal: false,
                 });
             }
@@ -535,17 +699,288 @@ pub fn compare_table_files(
     Ok(compare_tables(&left, &right, opts))
 }
 
+// ---------------------------------------------------------------------------
+// Inline edit write-back (CSV / TSV)
+// ---------------------------------------------------------------------------
+
+/// Returns true when `path` is a delimited text table that can be edited and saved in place.
+pub fn is_table_editable(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !matches!(ext.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "json")
+}
+
+/// Applies cell edits to a CSV/TSV file in place, preserving delimiter, encoding, BOM, line ending
+/// and the presence/absence of a trailing newline. Returns the number of cells actually changed.
+pub fn save_table_cell_edits(
+    path: &Path,
+    delimiter: Option<&str>,
+    has_header: bool,
+    edits: &[TableCellEdit],
+) -> CoreResult<usize> {
+    validate_path(path)?;
+    if !path.is_file() {
+        return Err(CoreError::NotFound(path.display().to_string()));
+    }
+    if !is_table_editable(path) {
+        return Err(CoreError::InvalidInput(
+            "仅支持将编辑保存回 CSV / TSV 文本表格 (Only CSV/TSV files can be saved)".into(),
+        ));
+    }
+    if edits.is_empty() {
+        return Ok(0);
+    }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_TABLE_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过表格编辑文件大小上限 128 MB",
+            path.display()
+        )));
+    }
+    let raw = std::fs::read(path)?;
+    let (text, encoding, has_bom, line_ending) = decode_bytes(&raw, None);
+    let delim = detect_delimiter(&text, delimiter)?;
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(delim)
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for rec in rdr.records() {
+        let rec = rec.map_err(|e| CoreError::ParseError(format!("CSV 解析失败: {e}")))?;
+        rows.push(rec.iter().map(String::from).collect());
+    }
+
+    const MAX_EDIT_COL: usize = 16_384;
+    let header_offset = usize::from(has_header);
+    let mut applied = 0usize;
+    for e in edits {
+        if e.row_no == 0 {
+            return Err(CoreError::InvalidInput("行号必须从 1 开始 (rowNo must be >= 1)".into()));
+        }
+        if e.column >= MAX_EDIT_COL {
+            return Err(CoreError::InvalidInput(format!(
+                "列索引超出上限 {MAX_EDIT_COL} (column {} out of bounds)",
+                e.column
+            )));
+        }
+        let idx = e.row_no - 1 + header_offset;
+        let Some(row) = rows.get_mut(idx) else {
+            return Err(CoreError::InvalidInput(format!(
+                "行 {} 不存在，文件可能已在外部修改 (row {} not found)",
+                e.row_no, e.row_no
+            )));
+        };
+        if row.len() <= e.column {
+            row.resize(e.column + 1, String::new());
+        }
+        if row[e.column] != e.value {
+            row[e.column] = e.value.clone();
+            applied += 1;
+        }
+    }
+    if applied == 0 {
+        return Ok(0);
+    }
+
+    let mut wtr = csv::WriterBuilder::new()
+        .delimiter(delim)
+        .flexible(true)
+        .terminator(csv::Terminator::Any(b'\n'))
+        .from_writer(Vec::new());
+    for r in &rows {
+        wtr.write_record(r)
+            .map_err(|e| CoreError::Internal(format!("CSV 写入失败: {e}")))?;
+    }
+    let bytes = wtr
+        .into_inner()
+        .map_err(|e| CoreError::Internal(format!("CSV 写入失败: {e}")))?;
+    let mut out = String::from_utf8(bytes).map_err(|e| CoreError::Internal(e.to_string()))?;
+    if !text.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    let eol = match line_ending {
+        LineEnding::CrLf => "CRLF",
+        LineEnding::Cr => "CR",
+        LineEnding::Lf | LineEnding::Mixed => "LF",
+    };
+    write_text_file(path, &out, &encoding, eol, has_bom)?;
+    Ok(applied)
+}
+
+// ---------------------------------------------------------------------------
+// Reports
+// ---------------------------------------------------------------------------
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Quotes a CSV field (RFC 4180) and neutralises spreadsheet formula injection
+/// (`=`, `+`, `-`, `@`, TAB, CR prefixes) unless the value is a plain number.
+pub fn csv_escape_field(s: &str) -> String {
+    let risky = (s.trim_start().starts_with(['=', '+', '-', '@']) || s.starts_with(['\t', '\r']))
+        && s.trim().parse::<f64>().is_err();
+    let v = if risky { format!("'{s}") } else { s.to_string() };
+    if v.contains([',', '"', '\n', '\r', ';', '\t']) {
+        format!("\"{}\"", v.replace('"', "\"\""))
+    } else {
+        v
+    }
+}
+
+fn status_label(s: TableRowStatus) -> &'static str {
+    match s {
+        TableRowStatus::Same => "same",
+        TableRowStatus::Diff => "diff",
+        TableRowStatus::LeftOnly => "leftOnly",
+        TableRowStatus::RightOnly => "rightOnly",
+    }
+}
+
+/// Exports the comparison as CSV (no BOM; callers may prepend `\u{FEFF}` for Excel).
+pub fn export_table_diff_csv(result: &TableCompareResult, only_diffs: bool) -> String {
+    let mut out = String::new();
+    let mut header = vec!["Status".to_string(), "LeftRow".into(), "RightRow".into(), "Key".into()];
+    for h in &result.headers {
+        header.push(format!("{h} (L)"));
+        header.push(format!("{h} (R)"));
+    }
+    out.push_str(&header.iter().map(|h| csv_escape_field(h)).collect::<Vec<_>>().join(","));
+    out.push('\n');
+    for row in &result.rows {
+        if only_diffs && row.status == TableRowStatus::Same {
+            continue;
+        }
+        let mut vals = vec![
+            status_label(row.status).to_string(),
+            row.left_row_no.map(|n| n.to_string()).unwrap_or_default(),
+            row.right_row_no.map(|n| n.to_string()).unwrap_or_default(),
+            row.key_label.clone().unwrap_or_default(),
+        ];
+        for c in &row.cells {
+            vals.push(c.left.clone().unwrap_or_default());
+            vals.push(c.right.clone().unwrap_or_default());
+        }
+        out.push_str(&vals.iter().map(|v| csv_escape_field(v)).collect::<Vec<_>>().join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// Exports a self-contained, light-themed HTML report of the table comparison.
+pub fn export_table_diff_html(
+    result: &TableCompareResult,
+    left_label: &str,
+    right_label: &str,
+    only_diffs: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let s = &result.stats;
+    let mut html = String::with_capacity(4096 + result.rows.len() * result.headers.len() * 24);
+    html.push_str(
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>ClearDiff Table Report</title><style>\
+body{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;margin:24px;color:#1f2328;background:#fff}\
+h1{font-size:18px;margin:0 0 6px}.paths{font-family:Consolas,monospace;font-size:12px;color:#57606a;margin-bottom:12px}\
+.stats span{display:inline-block;margin:0 8px 8px 0;padding:3px 10px;border-radius:12px;background:#f6f8fa;font-size:12px}\
+.stats .d{background:#ffebe9;color:#cf222e}.stats .l{background:#fbefff;color:#8250df}.stats .r{background:#ddf4ff;color:#0969da}.stats .s{background:#dafbe1;color:#1a7f37}\
+table{border-collapse:collapse;font-size:12px;width:100%}th,td{border:1px solid #d0d7de;padding:4px 8px;text-align:left;vertical-align:top}\
+th{background:#f6f8fa;position:sticky;top:0}th.ign{color:#8c959f;text-decoration:line-through}th.key{color:#0969da}\
+tr.leftOnly{background:#fbefff}tr.rightOnly{background:#ddf4ff}td.c{background:#ffebe9}td.n{font-family:Consolas,monospace;color:#57606a;text-align:right}\
+del{color:#cf222e;text-decoration:line-through;display:block}ins{color:#1a7f37;text-decoration:none;font-weight:600;display:block}\
+footer{margin-top:16px;font-size:11px;color:#8c959f}</style></head><body>",
+    );
+    let _ = write!(
+        html,
+        "<h1>表格对比报告 · Table Compare Report</h1><div class=\"paths\">L: {}<br>R: {}</div>",
+        html_escape(left_label),
+        html_escape(right_label)
+    );
+    let _ = write!(
+        html,
+        "<div class=\"stats\"><span>总行 Total: {}</span><span class=\"s\">相同 Same: {}</span><span class=\"d\">差异 Diff: {} ({} cells)</span><span class=\"l\">仅左 Left only: {}</span><span class=\"r\">仅右 Right only: {}</span></div>",
+        s.total_rows, s.same_rows, s.diff_rows, s.diff_cells, s.left_only_rows, s.right_only_rows
+    );
+    html.push_str("<table><thead><tr><th>状态</th><th>L#</th><th>R#</th>");
+    for (i, h) in result.headers.iter().enumerate() {
+        let info = result.columns.get(i);
+        let class = match info {
+            Some(c) if c.ignored => " class=\"ign\"",
+            Some(c) if c.is_key => " class=\"key\"",
+            _ => "",
+        };
+        let _ = write!(html, "<th{class}>{}</th>", html_escape(h));
+    }
+    html.push_str("</tr></thead><tbody>");
+    for row in &result.rows {
+        if only_diffs && row.status == TableRowStatus::Same {
+            continue;
+        }
+        let sym = match row.status {
+            TableRowStatus::Same => "=",
+            TableRowStatus::Diff => "≠",
+            TableRowStatus::LeftOnly => "L",
+            TableRowStatus::RightOnly => "R",
+        };
+        let _ = write!(
+            html,
+            "<tr class=\"{}\"><td>{sym}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>",
+            status_label(row.status),
+            row.left_row_no.map(|n| n.to_string()).unwrap_or_default(),
+            row.right_row_no.map(|n| n.to_string()).unwrap_or_default()
+        );
+        for c in &row.cells {
+            let l = c.left.as_deref().unwrap_or("");
+            let r = c.right.as_deref().unwrap_or("");
+            match row.status {
+                TableRowStatus::Diff if !c.equal => {
+                    let _ = write!(
+                        html,
+                        "<td class=\"c\"><del>{}</del><ins>{}</ins></td>",
+                        html_escape(l),
+                        html_escape(r)
+                    );
+                }
+                TableRowStatus::RightOnly => {
+                    let _ = write!(html, "<td>{}</td>", html_escape(r));
+                }
+                _ => {
+                    let _ = write!(html, "<td>{}</td>", html_escape(l));
+                }
+            }
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</tbody></table><footer>Generated by ClearDiff</footer></body></html>");
+    html
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn load(csv: &str) -> LoadedTable {
+        load_table_from_text(csv, false, Some(","), true).unwrap()
+    }
+
     #[test]
     fn aligns_rows_by_key_and_numeric_tolerance() {
-        let left_csv = "id,name,price\n1,Apple,10.00\n2,Banana,5.50\n3,Cherry,12.00\n";
-        let right_csv = "id,name,price\n2,Banana,5.504\n1,Apple,10.99\n4,Date,8.00\n";
-
-        let l = load_table_from_text(left_csv, false, Some(","), true).unwrap();
-        let r = load_table_from_text(right_csv, false, Some(","), true).unwrap();
+        let l = load("id,name,price\n1,Apple,10.00\n2,Banana,5.50\n3,Cherry,12.00\n");
+        let r = load("id,name,price\n2,Banana,5.504\n1,Apple,10.99\n4,Date,8.00\n");
         let opts = TableCompareOptions {
             key_columns: vec![0],
             numeric_tolerance: Some(0.01),
@@ -556,5 +991,149 @@ mod tests {
         assert_eq!(res.stats.diff_rows, 1); // Apple price differs
         assert_eq!(res.stats.left_only_rows, 1); // Cherry
         assert_eq!(res.stats.right_only_rows, 1); // Date
+    }
+
+    #[test]
+    fn header_alignment_matches_reordered_columns() {
+        let l = load("id,name,price\n1,Apple,10\n2,Banana,5\n");
+        let r = load("price,ID,name,extra\n10,1,Apple,x\n6,2,Banana,y\n");
+
+        // Positional: everything looks different.
+        let positional = compare_tables(&l, &r, &TableCompareOptions::default());
+        assert_eq!(positional.stats.same_rows, 0);
+        assert!(!positional.aligned_by_header);
+
+        let opts = TableCompareOptions {
+            align_by_header: true,
+            key_columns: vec![0],
+            ..Default::default()
+        };
+        let res = compare_tables(&l, &r, &opts);
+        assert!(res.aligned_by_header);
+        assert_eq!(res.headers, vec!["id", "name", "price", "extra"]);
+        assert_eq!(res.columns[0].right_index, Some(1)); // case-insensitive "ID"
+        assert_eq!(res.columns[2].right_index, Some(0));
+        assert_eq!(res.columns[3].left_index, None);
+        assert!(res.columns[0].is_key);
+        // Row 1 differs only by the right-only "extra" column; row 2 also by price.
+        assert_eq!(res.stats.diff_rows, 2);
+        assert_eq!(res.stats.diff_cells, 3);
+
+        // Ignoring the right-only column leaves just Banana's price.
+        let opts2 = TableCompareOptions {
+            ignored_columns: vec![3],
+            ..opts
+        };
+        let res2 = compare_tables(&l, &r, &opts2);
+        assert_eq!(res2.stats.same_rows, 1);
+        assert_eq!(res2.stats.diff_rows, 1);
+        assert_eq!(res2.stats.diff_cells, 1);
+        assert!(res2.columns[3].ignored);
+        let banana = res2.rows.iter().find(|r| r.key_label.as_deref() == Some("2")).unwrap();
+        assert!(!banana.cells[2].equal);
+        assert!(banana.cells[3].equal);
+    }
+
+    #[test]
+    fn header_alignment_without_header_falls_back_to_positional() {
+        let l = load_table_from_text("1,a\n2,b\n", false, Some(","), false).unwrap();
+        let r = load_table_from_text("1,a\n2,c\n", false, Some(","), false).unwrap();
+        let opts = TableCompareOptions {
+            has_header: false,
+            align_by_header: true,
+            ..Default::default()
+        };
+        let res = compare_tables(&l, &r, &opts);
+        assert!(!res.aligned_by_header);
+        assert_eq!(res.headers, vec!["Col 1", "Col 2"]);
+        assert_eq!(res.stats.diff_rows, 1);
+    }
+
+    #[test]
+    fn ignored_columns_do_not_count_as_differences() {
+        let l = load("id,updated,value\n1,2024-01-01,a\n2,2024-01-02,b\n");
+        let r = load("id,updated,value\n1,2025-05-05,a\n2,2025-05-06,B\n");
+        let opts = TableCompareOptions {
+            ignored_columns: vec![1],
+            ..Default::default()
+        };
+        let res = compare_tables(&l, &r, &opts);
+        assert_eq!(res.stats.same_rows, 1);
+        assert_eq!(res.stats.diff_rows, 1);
+        assert_eq!(res.stats.diff_cells, 1);
+        let with_case = TableCompareOptions {
+            ignore_case: true,
+            ..opts
+        };
+        assert_eq!(compare_tables(&l, &r, &with_case).stats.same_rows, 2);
+    }
+
+    #[test]
+    fn saves_cell_edits_preserving_format() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_table_edit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let p = tmp.join("t.csv");
+        std::fs::write(&p, b"\xEF\xBB\xBFid;name\r\n1;Apple\r\n2;\"Ba;nana\"").unwrap();
+
+        let edits = vec![
+            TableCellEdit { row_no: 1, column: 1, value: "Apricot, \"ripe\"".into() },
+            TableCellEdit { row_no: 2, column: 2, value: "new".into() },
+            TableCellEdit { row_no: 2, column: 0, value: "2".into() }, // unchanged
+        ];
+        let n = save_table_cell_edits(&p, None, true, &edits).unwrap();
+        assert_eq!(n, 2);
+        let raw = std::fs::read(&p).unwrap();
+        assert!(raw.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let text = String::from_utf8(raw[3..].to_vec()).unwrap();
+        assert_eq!(text, "id;name\r\n1;\"Apricot, \"\"ripe\"\"\"\r\n2;\"Ba;nana\";new");
+
+        let reloaded = load_table_file(&p, None, Some(";"), true).unwrap();
+        assert_eq!(reloaded.rows[0][1], "Apricot, \"ripe\"");
+        assert_eq!(reloaded.rows[1], vec!["2", "Ba;nana", "new"]);
+
+        assert!(save_table_cell_edits(
+            &p,
+            None,
+            true,
+            &[TableCellEdit { row_no: 9, column: 0, value: "x".into() }]
+        )
+        .is_err());
+        let x = tmp.join("t.xlsx");
+        std::fs::write(&x, b"x").unwrap();
+        assert!(save_table_cell_edits(&x, None, true, &edits).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reports_escape_html_and_formulas() {
+        let l = load("id,name\n1,<b>x</b>\n2,=cmd()\n");
+        let r = load("id,name\n1,<i>y</i>\n2,=cmd()\n");
+        let res = compare_tables(&l, &r, &TableCompareOptions::default());
+        let html = export_table_diff_html(&res, "a<.csv", "b.csv", true);
+        assert!(html.contains("&lt;b&gt;x&lt;/b&gt;"));
+        assert!(html.contains("a&lt;.csv"));
+        assert!(!html.contains("<b>x"));
+        let csv = export_table_diff_csv(&res, false);
+        assert!(csv.contains("'=cmd()"));
+        assert_eq!(csv_escape_field("-12.5"), "-12.5");
+        assert_eq!(csv_escape_field("a,b"), "\"a,b\"");
+    }
+
+    #[test]
+    fn rejects_non_ascii_delimiter_and_dedups_json_headers() {
+        assert!(load_table_from_text("a,b\n1,2\n", false, Some("，"), true).is_err());
+        assert!(load_table_from_text("a,b\n1,2\n", false, Some("::"), true).is_err());
+        let tbl = load_table_from_text(
+            r#"[{"b":1,"a":2},{"a":3,"c":4}]"#,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(tbl.headers.len(), 3);
+        assert!(tbl.headers.contains(&"a".to_string()));
+        assert!(tbl.headers.contains(&"b".to_string()));
+        assert!(tbl.headers.contains(&"c".to_string()));
     }
 }

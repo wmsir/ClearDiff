@@ -1,10 +1,12 @@
 use std::path::Path;
 
-use cleardiff_core::{validate_path, CoreResult};
+use cleardiff_core::{is_archive_path, validate_path, CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 
 use crate::compare::{FolderCompareResult, FolderDiffStatus};
-use crate::ops::{copy_path, delete_path};
+use crate::ops::{
+    copy_path, delete_empty_dir_with_mode, delete_path_with_mode, validate_rel_path,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -74,8 +76,25 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
     let mut total_transfer_bytes = 0u64;
 
     for entry in &compare.entries {
+        // Detect file-vs-directory type collisions and flag them as Conflict instead of
+        // attempting invalid file-into-dir overwrites or destructive dir deletions.
+        if let (Some(l), Some(r)) = (&entry.left, &entry.right) {
+            if l.is_dir != r.is_dir {
+                conflict_count += 1;
+                items.push(SyncActionItem {
+                    rel_path: entry.rel_path.clone(),
+                    is_dir: false,
+                    action: SyncActionKind::Conflict,
+                    enabled: false,
+                    size: l.size.max(r.size),
+                    reason: "类型冲突（文件 vs 文件夹）/ Type conflict (file vs folder)".into(),
+                });
+                continue;
+            }
+        }
+
         if entry.is_dir {
-            // Handle orphan directories for mirror/update modes
+            // Handle orphan directories for mirror modes (removed ONLY if empty at execution time)
             match (preset, entry.status) {
                 (SyncPreset::MirrorLeftToRight, FolderDiffStatus::RightOrphan) => {
                     delete_right_count += 1;
@@ -85,7 +104,8 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
                         action: SyncActionKind::DeleteRight,
                         enabled: true,
                         size: 0,
-                        reason: "右侧多余目录（镜像删除）".into(),
+                        reason: "右侧空目录（镜像清理）/ Extra right folder (mirror cleanup)"
+                            .into(),
                     });
                 }
                 (SyncPreset::MirrorRightToLeft, FolderDiffStatus::LeftOrphan) => {
@@ -96,7 +116,8 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
                         action: SyncActionKind::DeleteLeft,
                         enabled: true,
                         size: 0,
-                        reason: "左侧多余目录（镜像删除）".into(),
+                        reason: "左侧空目录（镜像清理）/ Extra left folder (mirror cleanup)"
+                            .into(),
                     });
                 }
                 _ => {}
@@ -107,7 +128,19 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
         let l_size = entry.left.as_ref().map(|m| m.size).unwrap_or(0);
         let r_size = entry.right.as_ref().map(|m| m.size).unwrap_or(0);
 
-        let decision = match (preset, entry.status) {
+        // Normalize `Renamed` back to its single-side presence so sync never drops moved files
+        let effective_status = match entry.status {
+            FolderDiffStatus::Renamed => {
+                if entry.left.is_some() {
+                    FolderDiffStatus::LeftOrphan
+                } else {
+                    FolderDiffStatus::RightOrphan
+                }
+            }
+            other => other,
+        };
+
+        let decision = match (preset, effective_status) {
             (_, FolderDiffStatus::Same) => None,
 
             (SyncPreset::UpdateLeftToRight, FolderDiffStatus::LeftOrphan) => Some((
@@ -180,15 +213,27 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
                 "镜像清理 → 删除左侧多余文件",
             )),
 
-            (SyncPreset::TwoWayUpdate, FolderDiffStatus::LeftOrphan | FolderDiffStatus::LeftNewer) => {
-                Some((SyncActionKind::CopyLeftToRight, l_size, "双向同步 → 左侧较新复制到右侧"))
-            }
-            (SyncPreset::TwoWayUpdate, FolderDiffStatus::RightOrphan | FolderDiffStatus::RightNewer) => {
-                Some((SyncActionKind::CopyRightToLeft, r_size, "双向同步 → 右侧较新复制到左侧"))
-            }
-            (SyncPreset::TwoWayUpdate, FolderDiffStatus::Diff) => {
-                Some((SyncActionKind::Conflict, l_size.max(r_size), "时间戳相近但内容不同（冲突）"))
-            }
+            (
+                SyncPreset::TwoWayUpdate,
+                FolderDiffStatus::LeftOrphan | FolderDiffStatus::LeftNewer,
+            ) => Some((
+                SyncActionKind::CopyLeftToRight,
+                l_size,
+                "双向同步 → 左侧较新复制到右侧",
+            )),
+            (
+                SyncPreset::TwoWayUpdate,
+                FolderDiffStatus::RightOrphan | FolderDiffStatus::RightNewer,
+            ) => Some((
+                SyncActionKind::CopyRightToLeft,
+                r_size,
+                "双向同步 → 右侧较新复制到左侧",
+            )),
+            (SyncPreset::TwoWayUpdate, FolderDiffStatus::Diff) => Some((
+                SyncActionKind::Conflict,
+                l_size.max(r_size),
+                "时间戳相近但内容不同（冲突）",
+            )),
             _ => None,
         };
 
@@ -232,59 +277,170 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
     }
 }
 
+/// Executes a folder sync plan with safe deletion (OS Recycle Bin / Trash) by default.
 pub fn execute_folder_sync(
     left_root: &Path,
     right_root: &Path,
     items: &[SyncActionItem],
 ) -> CoreResult<SyncExecutionReport> {
+    execute_folder_sync_with_options(left_root, right_root, items, false)
+}
+
+/// Executes a folder sync plan, controlling whether deletions go to the OS Recycle Bin / Trash
+/// (`permanent_delete = false`) or are permanently removed (`permanent_delete = true`).
+///
+/// Safety guarantees:
+/// - Every `item.rel_path` is strictly validated as a non-empty relative path with only normal components.
+/// - Directory deletions only remove **empty** directories so filtered-out or unchecked child files
+///   are never silently destroyed.
+pub fn execute_folder_sync_with_options(
+    left_root: &Path,
+    right_root: &Path,
+    items: &[SyncActionItem],
+    permanent_delete: bool,
+) -> CoreResult<SyncExecutionReport> {
     validate_path(left_root)?;
     validate_path(right_root)?;
 
+    let left_is_arch = is_archive_path(left_root);
+    let right_is_arch = is_archive_path(right_root);
+
     let mut report = SyncExecutionReport::default();
 
-    // Perform copies first, then deletions (deepest paths first for directories)
-    let mut deletes: Vec<&SyncActionItem> = Vec::new();
+    // Perform copies first, then file deletions, then empty-directory removals (deepest first).
+    let mut file_deletes: Vec<(&SyncActionItem, std::path::PathBuf)> = Vec::new();
+    let mut dir_deletes: Vec<(&SyncActionItem, std::path::PathBuf)> = Vec::new();
+
     for item in items {
         if !item.enabled || matches!(item.action, SyncActionKind::Skip | SyncActionKind::Conflict) {
             report.skipped_items += 1;
             continue;
         }
-        let l_path = left_root.join(&item.rel_path);
-        let r_path = right_root.join(&item.rel_path);
+        let safe_rel = match validate_rel_path(&item.rel_path) {
+            Ok(p) => p,
+            Err(e) => {
+                report.errors.push(format!("非法路径 {}: {e}", item.rel_path));
+                continue;
+            }
+        };
+
+        let l_path = left_root.join(&safe_rel);
+        let r_path = right_root.join(&safe_rel);
 
         match item.action {
-            SyncActionKind::CopyLeftToRight => match copy_path(&l_path, &r_path) {
-                Ok(n) => {
-                    report.copied_files += 1;
-                    report.bytes_transferred += n;
+            SyncActionKind::CopyLeftToRight => {
+                if right_is_arch {
+                    report.errors.push(format!(
+                        "L→R {}: {}",
+                        item.rel_path,
+                        CoreError::PermissionDenied("右侧为只读压缩包 / Right root is a read-only archive".into())
+                    ));
+                    continue;
                 }
-                Err(e) => report.errors.push(format!("L→R {}: {e}", item.rel_path)),
-            },
-            SyncActionKind::CopyRightToLeft => match copy_path(&r_path, &l_path) {
-                Ok(n) => {
-                    report.copied_files += 1;
-                    report.bytes_transferred += n;
+                let src_path = if left_is_arch {
+                    std::path::PathBuf::from(format!(
+                        "{}!/ {}",
+                        left_root.display(),
+                        item.rel_path
+                    ))
+                    .to_string_lossy()
+                    .replace("!/ ", "!/")
+                    .into()
+                } else {
+                    l_path
+                };
+                match copy_path(&src_path, &r_path) {
+                    Ok(n) => {
+                        report.copied_files += 1;
+                        report.bytes_transferred += n;
+                    }
+                    Err(e) => report.errors.push(format!("L→R {}: {e}", item.rel_path)),
                 }
-                Err(e) => report.errors.push(format!("R→L {}: {e}", item.rel_path)),
-            },
-            SyncActionKind::DeleteLeft | SyncActionKind::DeleteRight => deletes.push(item),
+            }
+            SyncActionKind::CopyRightToLeft => {
+                if left_is_arch {
+                    report.errors.push(format!(
+                        "R→L {}: {}",
+                        item.rel_path,
+                        CoreError::PermissionDenied("左侧为只读压缩包 / Left root is a read-only archive".into())
+                    ));
+                    continue;
+                }
+                let src_path = if right_is_arch {
+                    std::path::PathBuf::from(format!(
+                        "{}!/{}",
+                        right_root.display(),
+                        item.rel_path
+                    ))
+                } else {
+                    r_path
+                };
+                match copy_path(&src_path, &l_path) {
+                    Ok(n) => {
+                        report.copied_files += 1;
+                        report.bytes_transferred += n;
+                    }
+                    Err(e) => report.errors.push(format!("R→L {}: {e}", item.rel_path)),
+                }
+            }
+            SyncActionKind::DeleteLeft => {
+                if left_is_arch {
+                    report.errors.push(format!(
+                        "删除 {}: 左侧为只读压缩包 / Left root is a read-only archive",
+                        item.rel_path
+                    ));
+                    continue;
+                }
+                if item.is_dir {
+                    dir_deletes.push((item, l_path));
+                } else {
+                    file_deletes.push((item, l_path));
+                }
+            }
+            SyncActionKind::DeleteRight => {
+                if right_is_arch {
+                    report.errors.push(format!(
+                        "删除 {}: 右侧为只读压缩包 / Right root is a read-only archive",
+                        item.rel_path
+                    ));
+                    continue;
+                }
+                if item.is_dir {
+                    dir_deletes.push((item, r_path));
+                } else {
+                    file_deletes.push((item, r_path));
+                }
+            }
             SyncActionKind::Conflict | SyncActionKind::Skip => {}
         }
     }
 
-    // Delete deepest entries first so files are removed before parent directories
-    deletes.sort_by_key(|a| std::cmp::Reverse(a.rel_path.len()));
-    for item in deletes {
-        let target = match item.action {
-            SyncActionKind::DeleteLeft => left_root.join(&item.rel_path),
-            SyncActionKind::DeleteRight => right_root.join(&item.rel_path),
-            _ => continue,
+    // 1. Delete files first
+    for (item, target) in file_deletes {
+        let Ok(meta) = std::fs::symlink_metadata(&target) else {
+            continue;
         };
-        if !target.exists() {
+        // Guard against deleting a directory when the plan item expected a file
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            match delete_empty_dir_with_mode(&target, permanent_delete) {
+                Ok(true) => report.deleted_items += 1,
+                Ok(false) => report.skipped_items += 1,
+                Err(e) => report.errors.push(format!("删除 {}: {e}", item.rel_path)),
+            }
             continue;
         }
-        match delete_path(&target) {
+        match delete_path_with_mode(&target, permanent_delete) {
             Ok(()) => report.deleted_items += 1,
+            Err(e) => report.errors.push(format!("删除 {}: {e}", item.rel_path)),
+        }
+    }
+
+    // 2. Delete directories deepest-first, ONLY when empty so excluded/unchecked children stay safe!
+    dir_deletes.sort_by_key(|(item, _)| std::cmp::Reverse(item.rel_path.len()));
+    for (item, target) in dir_deletes {
+        match delete_empty_dir_with_mode(&target, permanent_delete) {
+            Ok(true) => report.deleted_items += 1,
+            Ok(false) => report.skipped_items += 1,
             Err(e) => report.errors.push(format!("删除 {}: {e}", item.rel_path)),
         }
     }
@@ -324,11 +480,97 @@ mod tests {
         assert_eq!(plan.copy_to_right_count, 1);
         assert_eq!(plan.delete_right_count, 1);
 
-        let exec = execute_folder_sync(&left, &right, &plan.items).unwrap();
+        let exec = execute_folder_sync_with_options(&left, &right, &plan.items, true).unwrap();
         assert_eq!(exec.copied_files, 1);
         assert_eq!(exec.deleted_items, 1);
         assert!(right.join("sub/only_l.txt").is_file());
         assert!(!right.join("only_r.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_rejects_path_escape_and_preserves_excluded_and_unchecked_files() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_sync_safe_{}", std::process::id()));
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        let outside = tmp.join("outside.txt");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(right.join("orphan_dir")).unwrap();
+        std::fs::write(&outside, "must survive").unwrap();
+
+        // Excluded file (.txt) + included file (.rs) inside orphan_dir
+        std::fs::write(right.join("orphan_dir/keep.txt"), "excluded by mask").unwrap();
+        std::fs::write(right.join("orphan_dir/del.rs"), "included").unwrap();
+        std::fs::write(right.join("orphan_dir/unchecked.rs"), "unchecked").unwrap();
+
+        let opts = FolderCompareOptions {
+            criteria: crate::CompareCriteria::Binary,
+            include_masks: vec!["*.rs".into()],
+            ..Default::default()
+        };
+        let cmp = compare_folders(&left, &right, &opts).unwrap();
+        let mut plan = plan_folder_sync(&cmp, SyncPreset::MirrorLeftToRight);
+
+        // User unchecks `unchecked.rs`
+        for item in &mut plan.items {
+            if item.rel_path == "orphan_dir/unchecked.rs" {
+                item.enabled = false;
+            }
+        }
+        // Inject malicious path escape & root-wipe items
+        plan.items.push(SyncActionItem {
+            rel_path: "".into(),
+            is_dir: true,
+            action: SyncActionKind::DeleteRight,
+            enabled: true,
+            size: 0,
+            reason: "root wipe attempt".into(),
+        });
+        plan.items.push(SyncActionItem {
+            rel_path: outside.to_string_lossy().into_owned(),
+            is_dir: false,
+            action: SyncActionKind::DeleteRight,
+            enabled: true,
+            size: 0,
+            reason: "absolute escape".into(),
+        });
+
+        let exec = execute_folder_sync_with_options(&left, &right, &plan.items, true).unwrap();
+        assert_eq!(exec.errors.len(), 2, "both escape attempts must be rejected");
+        assert!(outside.is_file(), "outside file must never be deleted");
+        assert!(right.is_dir(), "right root must never be wiped");
+        assert!(!right.join("orphan_dir/del.rs").exists(), "enabled file should be deleted");
+        assert!(
+            right.join("orphan_dir/keep.txt").is_file(),
+            "excluded file inside orphan_dir must survive"
+        );
+        assert!(
+            right.join("orphan_dir/unchecked.rs").is_file(),
+            "unchecked file inside orphan_dir must survive"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_flags_file_vs_dir_collision_as_conflict() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_sync_col_{}", std::process::id()));
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(right.join("clash")).unwrap();
+        std::fs::write(left.join("clash"), b"file").unwrap();
+        std::fs::write(right.join("clash/inner.txt"), b"dir child").unwrap();
+
+        let cmp = compare_folders(&left, &right, &FolderCompareOptions::default()).unwrap();
+        let plan = plan_folder_sync(&cmp, SyncPreset::MirrorLeftToRight);
+        let clash = plan.items.iter().find(|i| i.rel_path == "clash").unwrap();
+        assert_eq!(clash.action, SyncActionKind::Conflict);
+        assert!(!clash.enabled);
+        assert_eq!(plan.conflict_count, 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

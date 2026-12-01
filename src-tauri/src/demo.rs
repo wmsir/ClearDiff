@@ -28,6 +28,7 @@ fn run_demo_git(dir: &Path, args: &[&str]) -> bool {
     let mut cmd = std::process::Command::new("git");
     cmd.current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args);
     #[cfg(target_os = "windows")]
     {
@@ -39,8 +40,11 @@ fn run_demo_git(dir: &Path, args: &[&str]) -> bool {
 }
 
 fn ensure_demo_git_repo(repo_dir: &Path) {
-    if repo_dir.join(".git").exists() {
+    if repo_dir.join(".git").exists() && run_demo_git(repo_dir, &["rev-parse", "--verify", "HEAD"]) {
         return;
+    }
+    if repo_dir.join(".git").exists() {
+        let _ = std::fs::remove_dir_all(repo_dir.join(".git"));
     }
     if std::fs::create_dir_all(repo_dir).is_err() {
         return;
@@ -52,6 +56,8 @@ fn ensure_demo_git_repo(repo_dir: &Path) {
     let _ = run_demo_git(repo_dir, &["config", "user.name", "ClearDiff Demo"]);
     let _ = run_demo_git(repo_dir, &["config", "user.email", "demo@cleardiff.local"]);
     let _ = run_demo_git(repo_dir, &["config", "core.autocrlf", "false"]);
+    let _ = run_demo_git(repo_dir, &["config", "commit.gpgsign", "false"]);
+    let _ = run_demo_git(repo_dir, &["config", "tag.gpgsign", "false"]);
 
     let _ = write_if_missing(
         &repo_dir.join("README.md"),
@@ -65,8 +71,12 @@ fn ensure_demo_git_repo(repo_dir: &Path) {
         &repo_dir.join("config/release.json"),
         b"{\n  \"version\": \"1.0.0\",\n  \"channel\": \"stable\",\n  \"gitCompare\": false\n}\n",
     );
-    let _ = run_demo_git(repo_dir, &["add", "."]);
-    let _ = run_demo_git(repo_dir, &["commit", "-m", "chore: initial v1.0.0 release"]);
+    if !run_demo_git(repo_dir, &["add", "."])
+        || !run_demo_git(repo_dir, &["commit", "-m", "chore: initial v1.0.0 release"])
+    {
+        let _ = std::fs::remove_dir_all(repo_dir.join(".git"));
+        return;
+    }
     let _ = run_demo_git(repo_dir, &["tag", "v1.0.0"]);
 
     if !run_demo_git(repo_dir, &["checkout", "-b", "feature/v1.0.1"]) {

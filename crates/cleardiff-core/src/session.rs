@@ -17,6 +17,14 @@ pub enum SessionKind {
     HexCompare,
     PictureCompare,
     GitCompare,
+    /// Apply a unified `.patch` / `.diff` file to a file or folder (v1.0.3).
+    PatchApply,
+    /// Beyond Compare Pro style 3-way Folder Merge (v1.0.3).
+    FolderMerge,
+}
+
+fn default_session_folder() -> String {
+    "默认分组".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,14 +33,23 @@ pub struct SavedSession {
     pub id: String,
     pub name: String,
     pub kind: SessionKind,
+    #[serde(default = "default_session_folder")]
     pub folder: String,
+    #[serde(default)]
     pub left_path: String,
+    #[serde(default)]
     pub right_path: String,
+    #[serde(default)]
     pub base_path: Option<String>,
+    #[serde(default)]
     pub output_path: Option<String>,
+    #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
     pub notes: String,
+    #[serde(default)]
     pub updated_at: String,
+    #[serde(default)]
     pub options_json: Option<serde_json::Value>,
 }
 
@@ -42,7 +59,7 @@ impl SavedSession {
             id: Uuid::new_v4().to_string(),
             name,
             kind,
-            folder: "默认分组".into(),
+            folder: default_session_folder(),
             left_path,
             right_path,
             base_path: None,
@@ -60,14 +77,22 @@ impl SavedSession {
 pub struct RecentComparison {
     pub id: String,
     pub kind: SessionKind,
+    #[serde(default)]
     pub left_path: String,
+    #[serde(default)]
     pub right_path: String,
+    #[serde(default)]
     pub base_path: Option<String>,
+    #[serde(default)]
     pub opened_at: String,
 }
 
+/// Application preferences persisted in `sessions.json`.
+///
+/// Every field falls back to [`AppPreferences::default`] when missing so files written by
+/// older ClearDiff versions keep loading (`#[serde(default)]` on the struct).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppPreferences {
     pub locale: String,
     pub theme: String,
@@ -78,6 +103,18 @@ pub struct AppPreferences {
     pub word_wrap: bool,
     pub confirm_before_delete: bool,
     pub timestamp_tolerance_secs: i64,
+    /// Editor font family override (empty = theme default monospace stack).
+    pub editor_font_family: String,
+    /// Query GitHub releases for a newer version on startup.
+    pub check_updates: bool,
+    /// Reload the active tab when its files change on disk.
+    pub auto_refresh: bool,
+    /// Per-view default options keyed by session kind (opaque JSON object owned by the UI).
+    pub view_defaults: serde_json::Value,
+    /// Release version the user chose to skip in the update banner.
+    pub skipped_update_version: String,
+    /// When `true`, deletions bypass the OS Recycle Bin / Trash and remove files permanently.
+    pub permanent_delete: bool,
 }
 
 impl Default for AppPreferences {
@@ -92,16 +129,46 @@ impl Default for AppPreferences {
             word_wrap: false,
             confirm_before_delete: true,
             timestamp_tolerance_secs: 2,
+            editor_font_family: String::new(),
+            check_updates: true,
+            auto_refresh: true,
+            view_defaults: serde_json::Value::Object(serde_json::Map::new()),
+            skipped_update_version: String::new(),
+            permanent_delete: false,
         }
     }
 }
 
+/// A named include/exclude mask preset for Folder Compare (Beyond Compare "Filters" presets).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FolderFilterPreset {
+    pub name: String,
+    pub include_masks: Vec<String>,
+    pub exclude_masks: Vec<String>,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct SessionStoreData {
     pub sessions: Vec<SavedSession>,
     pub recents: Vec<RecentComparison>,
     pub preferences: AppPreferences,
+    /// Saved Folder Compare filter presets (kept outside `preferences` so that saving
+    /// preferences from a stale UI copy never wipes them).
+    pub folder_filter_presets: Vec<FolderFilterPreset>,
+}
+
+fn clean_masks(masks: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(masks.len());
+    for m in masks {
+        let t = m.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
 }
 
 impl SessionStoreData {
@@ -144,6 +211,53 @@ impl SessionStoreData {
         self.sessions.len() != before
     }
 
+    /// Inserts or replaces (matched case-insensitively by trimmed name) a Folder Compare
+    /// filter preset and returns the full, name-sorted preset list.
+    pub fn upsert_filter_preset(
+        &mut self,
+        preset: FolderFilterPreset,
+    ) -> CoreResult<Vec<FolderFilterPreset>> {
+        let name = preset.name.trim().to_string();
+        if name.is_empty() {
+            return Err(crate::CoreError::InvalidInput(
+                "预设名称不能为空 / Preset name cannot be empty".into(),
+            ));
+        }
+        if name.chars().count() > 80 {
+            return Err(crate::CoreError::InvalidInput(
+                "预设名称过长 / Preset name too long (max 80)".into(),
+            ));
+        }
+        let clean = FolderFilterPreset {
+            name: name.clone(),
+            include_masks: clean_masks(preset.include_masks),
+            exclude_masks: clean_masks(preset.exclude_masks),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        let lower = name.to_lowercase();
+        if let Some(existing) = self
+            .folder_filter_presets
+            .iter_mut()
+            .find(|p| p.name.trim().to_lowercase() == lower)
+        {
+            *existing = clean;
+        } else {
+            self.folder_filter_presets.push(clean);
+        }
+        self.folder_filter_presets
+            .sort_by_key(|p| p.name.to_lowercase());
+        Ok(self.folder_filter_presets.clone())
+    }
+
+    /// Removes a filter preset by name (case-insensitive). Returns `true` when removed.
+    pub fn delete_filter_preset(&mut self, name: &str) -> bool {
+        let lower = name.trim().to_lowercase();
+        let before = self.folder_filter_presets.len();
+        self.folder_filter_presets
+            .retain(|p| p.name.trim().to_lowercase() != lower);
+        self.folder_filter_presets.len() != before
+    }
+
     pub fn record_recent(
         &mut self,
         kind: SessionKind,
@@ -172,5 +286,98 @@ impl SessionStoreData {
             },
         );
         self.recents.truncate(40);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_legacy_v102_json_with_defaults() {
+        let legacy = r#"{
+            "sessions": [{
+                "id": "a", "name": "n", "kind": "folderCompare", "folder": "默认分组",
+                "leftPath": "/l", "rightPath": "/r", "basePath": null, "outputPath": null,
+                "pinned": false, "notes": "", "updatedAt": "2026-01-01T00:00:00Z", "optionsJson": null
+            }],
+            "recents": [],
+            "preferences": {
+                "locale": "en-US", "theme": "dark", "fontSize": 14, "tabSize": 2,
+                "showLineNumbers": true, "showWhitespace": false, "wordWrap": true,
+                "confirmBeforeDelete": true, "timestampToleranceSecs": 3
+            }
+        }"#;
+        let data: SessionStoreData = serde_json::from_str(legacy).unwrap();
+        assert_eq!(data.sessions.len(), 1);
+        assert_eq!(data.preferences.locale, "en-US");
+        assert_eq!(data.preferences.font_size, 14);
+        assert!(data.preferences.check_updates);
+        assert!(data.preferences.auto_refresh);
+        assert!(!data.preferences.permanent_delete);
+        assert!(data.preferences.view_defaults.is_object());
+        assert!(data.folder_filter_presets.is_empty());
+
+        // Minimal / partial documents also load.
+        let partial: SessionStoreData =
+            serde_json::from_str(r#"{"preferences":{"theme":"eyecare"}}"#).unwrap();
+        assert_eq!(partial.preferences.theme, "eyecare");
+        assert_eq!(partial.preferences.locale, "zh-CN");
+
+        let kind: SessionKind = serde_json::from_str("\"folderMerge\"").unwrap();
+        assert_eq!(kind, SessionKind::FolderMerge);
+        let kind: SessionKind = serde_json::from_str("\"patchApply\"").unwrap();
+        assert_eq!(kind, SessionKind::PatchApply);
+    }
+
+    #[test]
+    fn filter_presets_upsert_sort_and_delete() {
+        let mut data = SessionStoreData::default();
+        assert!(data
+            .upsert_filter_preset(FolderFilterPreset {
+                name: "   ".into(),
+                ..Default::default()
+            })
+            .is_err());
+
+        let list = data
+            .upsert_filter_preset(FolderFilterPreset {
+                name: " Rust ".into(),
+                include_masks: vec!["*.rs".into(), " *.rs ".into(), "".into()],
+                exclude_masks: vec!["target".into()],
+                updated_at: String::new(),
+            })
+            .unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Rust");
+        assert_eq!(list[0].include_masks, vec!["*.rs".to_string()]);
+
+        let list = data
+            .upsert_filter_preset(FolderFilterPreset {
+                name: "android".into(),
+                include_masks: vec!["*.kt".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(list[0].name, "android");
+
+        // Same name (case-insensitive) replaces instead of duplicating.
+        let list = data
+            .upsert_filter_preset(FolderFilterPreset {
+                name: "RUST".into(),
+                include_masks: vec!["*.toml".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].include_masks, vec!["*.toml".to_string()]);
+
+        let json = serde_json::to_string(&data).unwrap();
+        assert!(json.contains("folderFilterPresets"));
+        assert!(json.contains("includeMasks"));
+
+        assert!(data.delete_filter_preset("rust"));
+        assert!(!data.delete_filter_preset("rust"));
+        assert_eq!(data.folder_filter_presets.len(), 1);
     }
 }

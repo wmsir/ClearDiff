@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
+import { activeLocale, t } from '../i18n';
 import { deletePath, findDuplicateFiles, pickFolder, revealInExplorer } from '../api/ipc';
 import type { AppInfoDto, AppPreferences, DuplicateGroup, SessionKind } from '../api/types';
 import { formatBytes } from '../utils/format';
@@ -20,6 +20,7 @@ const props = defineProps<{
   preferences: AppPreferences;
   appInfo: AppInfoDto | null;
   saveDraft: { kind: SessionKind; leftPath: string; rightPath: string; basePath?: string };
+  checkingUpdates?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -27,15 +28,51 @@ const emit = defineEmits<{
   (e: 'run-command', cmdId: string): void;
   (e: 'save-session-confirm', name: string, folder: string, notes: string): void;
   (e: 'save-preferences', prefs: AppPreferences): void;
+  (e: 'reset-view-defaults'): void;
+  (e: 'check-updates'): void;
   (e: 'open-compare', leftPath: string, rightPath: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
 }>();
 
 const paletteQuery = ref('');
+const activeCmdIndex = ref(0);
+const paletteInputRef = ref<HTMLInputElement | null>(null);
+const cmdListRef = ref<HTMLDivElement | null>(null);
+
 const sessionName = ref('');
-const sessionFolder = ref('默认分组');
+const sessionFolder = ref('');
 const sessionNotes = ref('');
-const localPrefs = ref<AppPreferences>({ ...props.preferences });
+
+function buildLocalPrefs(src: AppPreferences): AppPreferences {
+  return {
+    locale: src.locale || 'zh-CN',
+    theme: src.theme || 'light',
+    fontSize: src.fontSize ?? 13,
+    tabSize: src.tabSize ?? 4,
+    showLineNumbers: src.showLineNumbers ?? true,
+    showWhitespace: src.showWhitespace ?? false,
+    wordWrap: src.wordWrap ?? false,
+    confirmBeforeDelete: src.confirmBeforeDelete ?? true,
+    timestampToleranceSecs: src.timestampToleranceSecs ?? 2,
+    editorFontFamily: src.editorFontFamily ?? '',
+    checkUpdates: src.checkUpdates ?? true,
+    autoRefresh: src.autoRefresh ?? true,
+    viewDefaults: src.viewDefaults ?? {},
+    skippedUpdateVersion: src.skippedUpdateVersion ?? '',
+    permanentDelete: src.permanentDelete ?? false,
+  };
+}
+
+const localPrefs = ref<AppPreferences>(buildLocalPrefs(props.preferences));
+
+const FONT_PRESETS = [
+  { labelKey: 'prefFontSystemDefault', value: '' },
+  { label: 'JetBrains Mono', value: "'JetBrains Mono', monospace" },
+  { label: 'Cascadia Code', value: "'Cascadia Code', monospace" },
+  { label: 'Fira Code', value: "'Fira Code', monospace" },
+  { label: 'Consolas', value: "Consolas, 'Courier New', monospace" },
+  { label: 'SF Mono / Menlo', value: "'SF Mono', Menlo, Monaco, monospace" },
+];
 
 const dupRootInput = ref('');
 const dupScanning = ref(false);
@@ -46,39 +83,127 @@ const dupError = ref('');
 watch(
   () => props.preferences,
   (next) => {
-    localPrefs.value = { ...next };
+    localPrefs.value = buildLocalPrefs(next);
   },
   { deep: true },
 );
 
-const COMMANDS = [
-  { id: 'new:folderCompare', label: '新建：文件夹比较 (Folder Compare)', icon: 'folderCompare' },
-  { id: 'new:folderSync', label: '新建：文件夹同步 (Folder Sync)', icon: 'folderSync' },
-  { id: 'new:textCompare', label: '新建：文本比较 (Text Compare)', icon: 'textCompare' },
-  { id: 'new:textMerge', label: '新建：三路文本合并 (3-Way Merge)', icon: 'textMerge' },
-  { id: 'new:tableCompare', label: '新建：表格比较 (Table / Excel Compare)', icon: 'tableCompare' },
-  { id: 'new:hexCompare', label: '新建：十六进制比较 (Hex Compare)', icon: 'hexCompare' },
-  { id: 'new:pictureCompare', label: '新建：图片比较 (Picture Compare)', icon: 'pictureCompare' },
-  { id: 'new:gitCompare', label: '新建：Git 分支 / 提交对比 (Git Compare)', icon: 'gitCompare' },
-  { id: 'action:clipboardCompare', label: '剪贴板快速对比 (Clipboard Quick Compare · Ctrl+Shift+V)', icon: 'clipboard' },
-  { id: 'modal:duplicates', label: '工具：重复文件查找器 (Duplicate File Finder · SHA-256)', icon: 'duplicate' },
-  { id: 'demo:folderCompare', label: '体验示例：文件夹对比与同步', icon: 'sparkle' },
-  { id: 'demo:textCompare', label: '体验示例：源码文本对比 (TypeScript)', icon: 'sparkle' },
-  { id: 'demo:textMerge', label: '体验示例：三路合并冲突裁决 (JSON)', icon: 'sparkle' },
-  { id: 'demo:tableCompare', label: '体验示例：表格主键对齐对比 (CSV)', icon: 'sparkle' },
-  { id: 'demo:hexCompare', label: '体验示例：固件十六进制二进制对比', icon: 'sparkle' },
-  { id: 'demo:pictureCompare', label: '体验示例：像素容差与卷帘图片对比', icon: 'sparkle' },
-  { id: 'demo:gitCompare', label: '体验示例：Git 分支与工作区对比', icon: 'sparkle' },
-  { id: 'theme:light', label: '切换主题：浅色商务 (Light · 默认)', icon: 'sun' },
-  { id: 'theme:dark', label: '切换主题：深色极客 (Dark)', icon: 'sun' },
-  { id: 'theme:eyecare', label: '切换主题：护眼豆沙绿 (Eyecare)', icon: 'sun' },
-  { id: 'lang:toggle', label: '切换界面语言 (简体中文 / English)', icon: 'globe' },
-];
+watch(
+  () => props.modal,
+  async (next) => {
+    if (next === 'palette') {
+      paletteQuery.value = '';
+      activeCmdIndex.value = 0;
+      await nextTick();
+      paletteInputRef.value?.focus();
+    } else if (next === 'saveSession') {
+      sessionFolder.value = t('sessionFolderDefault');
+    } else if (next === 'preferences') {
+      localPrefs.value = buildLocalPrefs(props.preferences);
+    }
+  },
+);
+
+const commands = computed(() => [
+  { id: 'new:folderCompare', label: `${t('cmdNewPrefix')}${t('folderCompare')}`, icon: 'folderCompare' },
+  { id: 'new:folderSync', label: `${t('cmdNewPrefix')}${t('folderSync')}`, icon: 'folderSync' },
+  { id: 'new:folderMerge', label: `${t('cmdNewPrefix')}${t('folderMerge')}`, icon: 'folderMerge' },
+  { id: 'new:textCompare', label: `${t('cmdNewPrefix')}${t('textCompare')}`, icon: 'textCompare' },
+  { id: 'new:textMerge', label: `${t('cmdNewPrefix')}${t('textMerge')}`, icon: 'textMerge' },
+  { id: 'new:patchApply', label: `${t('cmdNewPrefix')}${t('patchApply')}`, icon: 'patchApply' },
+  { id: 'new:tableCompare', label: `${t('cmdNewPrefix')}${t('tableCompare')}`, icon: 'tableCompare' },
+  { id: 'new:hexCompare', label: `${t('cmdNewPrefix')}${t('hexCompare')}`, icon: 'hexCompare' },
+  { id: 'new:pictureCompare', label: `${t('cmdNewPrefix')}${t('pictureCompare')}`, icon: 'pictureCompare' },
+  { id: 'new:gitCompare', label: `${t('cmdNewPrefix')}${t('gitCompare')}`, icon: 'gitCompare' },
+  { id: 'action:clipboardCompare', label: `${t('clipboardCompare')} (Ctrl+Shift+V)`, icon: 'clipboard' },
+  { id: 'modal:duplicates', label: `${t('cmdToolPrefix')}${t('duplicateFinder')} (SHA-256)`, icon: 'duplicate' },
+  { id: 'demo:folderCompare', label: `${t('cmdDemoPrefix')}${t('folderCompare')}`, icon: 'sparkle' },
+  { id: 'demo:folderMerge', label: `${t('cmdDemoPrefix')}${t('folderMerge')}`, icon: 'sparkle' },
+  { id: 'demo:textCompare', label: `${t('cmdDemoPrefix')}${t('textCompare')}`, icon: 'sparkle' },
+  { id: 'demo:textMerge', label: `${t('cmdDemoPrefix')}${t('textMerge')}`, icon: 'sparkle' },
+  { id: 'demo:patchApply', label: `${t('cmdDemoPrefix')}${t('patchApply')}`, icon: 'sparkle' },
+  { id: 'demo:tableCompare', label: `${t('cmdDemoPrefix')}${t('tableCompare')}`, icon: 'sparkle' },
+  { id: 'demo:hexCompare', label: `${t('cmdDemoPrefix')}${t('hexCompare')}`, icon: 'sparkle' },
+  { id: 'demo:pictureCompare', label: `${t('cmdDemoPrefix')}${t('pictureCompare')}`, icon: 'sparkle' },
+  { id: 'demo:gitCompare', label: `${t('cmdDemoPrefix')}${t('gitCompare')}`, icon: 'sparkle' },
+  { id: 'theme:light', label: `${t('cmdThemePrefix')}${t('themeLight')}`, icon: 'sun' },
+  { id: 'theme:dark', label: `${t('cmdThemePrefix')}${t('themeDark')}`, icon: 'sun' },
+  { id: 'theme:eyecare', label: `${t('cmdThemePrefix')}${t('themeEyecare')}`, icon: 'sun' },
+  { id: 'lang:toggle', label: t('cmdToggleLang'), icon: 'globe' },
+  { id: 'modal:preferences', label: t('cmdOpenPrefs'), icon: 'settings' },
+  { id: 'modal:shortcuts', label: t('cmdOpenShortcuts'), icon: 'keyboard' },
+  { id: 'action:checkUpdates', label: t('cmdCheckUpdates'), icon: 'update' },
+]);
 
 const filteredCommands = computed(() => {
   const q = paletteQuery.value.trim().toLowerCase();
-  if (!q) return COMMANDS;
-  return COMMANDS.filter((c) => c.label.toLowerCase().includes(q));
+  if (!q) return commands.value;
+  return commands.value.filter(
+    (c) => c.label.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
+  );
+});
+
+watch(filteredCommands, (list) => {
+  if (activeCmdIndex.value >= list.length) {
+    activeCmdIndex.value = Math.max(0, list.length - 1);
+  }
+});
+
+function scrollActiveCmdIntoView() {
+  void nextTick(() => {
+    const el = cmdListRef.value?.querySelector<HTMLElement>('.cmd-item.selected');
+    el?.scrollIntoView({ block: 'nearest' });
+  });
+}
+
+function executePaletteCommand(cmdId: string) {
+  emit('close');
+  emit('run-command', cmdId);
+}
+
+function handlePaletteKeydown(ev: KeyboardEvent) {
+  const len = filteredCommands.value.length;
+  if (len === 0) return;
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault();
+    activeCmdIndex.value = (activeCmdIndex.value + 1) % len;
+    scrollActiveCmdIntoView();
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    activeCmdIndex.value = (activeCmdIndex.value - 1 + len) % len;
+    scrollActiveCmdIntoView();
+  } else if (ev.key === 'Home') {
+    ev.preventDefault();
+    activeCmdIndex.value = 0;
+    scrollActiveCmdIntoView();
+  } else if (ev.key === 'End') {
+    ev.preventDefault();
+    activeCmdIndex.value = len - 1;
+    scrollActiveCmdIntoView();
+  } else if (ev.key === 'Enter') {
+    ev.preventDefault();
+    const chosen = filteredCommands.value[activeCmdIndex.value];
+    if (chosen) {
+      executePaletteCommand(chosen.id);
+    }
+  }
+}
+
+const savedViewDefaultsCount = computed(() =>
+  Object.keys(localPrefs.value.viewDefaults ?? {}).length,
+);
+
+const selectedFontPreset = computed({
+  get() {
+    const cur = (localPrefs.value.editorFontFamily ?? '').trim();
+    const match = FONT_PRESETS.find((p) => p.value === cur);
+    return match ? match.value : '__custom__';
+  },
+  set(val: string) {
+    if (val !== '__custom__') {
+      localPrefs.value.editorFontFamily = val;
+    }
+  },
 });
 
 const dupWastedBytes = computed(() =>
@@ -86,7 +211,11 @@ const dupWastedBytes = computed(() =>
 );
 
 async function browseDupFolder() {
-  const picked = await pickFolder('选择要扫描重复文件的文件夹 / Select Folder');
+  const title =
+    activeLocale.value === 'en-US'
+      ? 'Select Folder to Scan for Duplicates'
+      : '选择要扫描重复文件的文件夹';
+  const picked = await pickFolder(title);
   if (!picked) return;
   dupRootInput.value = picked;
   await scanDuplicates();
@@ -109,15 +238,25 @@ async function scanDuplicates() {
   }
 }
 
-async function removeDuplicateFile(groupSha: string, filePath: string) {
-  const ok = window.confirm(`确定删除该重复文件副本吗？\n${filePath}`);
-  if (!ok) return;
+async function handleRevealPath(p: string) {
   try {
-    await deletePath(filePath);
+    await revealInExplorer(p);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+async function removeDuplicateFile(groupSha: string, filePath: string) {
+  if (props.preferences.confirmBeforeDelete !== false) {
+    const ok = window.confirm(`${t('dupDeleteConfirm')}\n${filePath}`);
+    if (!ok) return;
+  }
+  try {
+    await deletePath(filePath, props.preferences.permanentDelete);
     dupGroups.value = dupGroups.value
       .map((g) => (g.sha256 === groupSha ? { ...g, paths: g.paths.filter((p) => p !== filePath) } : g))
       .filter((g) => g.paths.length >= 2);
-    emit('notify', `已删除重复文件: ${filePath}`, 'success');
+    emit('notify', `${t('dupDeletedToast')}: ${filePath}`, 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -125,9 +264,22 @@ async function removeDuplicateFile(groupSha: string, filePath: string) {
 
 function submitSaveSession() {
   const finalName = sessionName.value.trim() || `${t(props.saveDraft.kind)} ${new Date().toLocaleTimeString()}`;
-  emit('save-session-confirm', finalName, sessionFolder.value.trim() || '默认分组', sessionNotes.value.trim());
+  const finalFolder = sessionFolder.value.trim() || t('sessionFolderDefault');
+  emit('save-session-confirm', finalName, finalFolder, sessionNotes.value.trim());
   sessionName.value = '';
   sessionNotes.value = '';
+}
+
+function applyPreferences() {
+  const sanitized: AppPreferences = {
+    ...localPrefs.value,
+    fontSize: Math.min(24, Math.max(10, Number(localPrefs.value.fontSize) || 13)),
+    tabSize: Math.min(16, Math.max(1, Number(localPrefs.value.tabSize) || 4)),
+    timestampToleranceSecs: Math.min(3600, Math.max(0, Number(localPrefs.value.timestampToleranceSecs) || 0)),
+    editorFontFamily: (localPrefs.value.editorFontFamily ?? '').trim(),
+  };
+  emit('save-preferences', sanitized);
+  emit('close');
 }
 </script>
 
@@ -137,22 +289,29 @@ function submitSaveSession() {
     <div v-if="modal === 'palette'" class="modal-card">
       <div class="modal-header">
         <span><Icon name="search" :size="15" /> {{ t('commandPalette') }} (Ctrl+K)</span>
-        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+        <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
+          <Icon name="close" :size="14" />
+        </button>
       </div>
       <div class="modal-body" style="padding: 12px">
         <input
+          ref="paletteInputRef"
           v-model="paletteQuery"
           class="input"
           style="width: 100%; height: 32px; margin-bottom: 10px"
           :placeholder="t('searchPlaceholder')"
-          autofocus
+          @keydown="handlePaletteKeydown"
         />
-        <div class="cmd-list">
+        <div ref="cmdListRef" class="cmd-list" role="listbox">
           <button
-            v-for="c in filteredCommands"
+            v-for="(c, idx) in filteredCommands"
             :key="c.id"
             class="cmd-item"
-            @click="emit('run-command', c.id); emit('close')"
+            :class="{ selected: idx === activeCmdIndex }"
+            role="option"
+            :aria-selected="idx === activeCmdIndex"
+            @mouseenter="activeCmdIndex = idx"
+            @click="executePaletteCommand(c.id)"
           >
             <Icon :name="c.icon" :size="14" />
             <span>{{ c.label }}</span>
@@ -165,96 +324,163 @@ function submitSaveSession() {
     <div v-else-if="modal === 'saveSession'" class="modal-card">
       <div class="modal-header">
         <span>{{ t('saveSession') }}</span>
-        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+        <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
+          <Icon name="close" :size="14" />
+        </button>
       </div>
-      <div class="modal-body form-stack">
+      <form class="modal-body form-stack" @submit.prevent="submitSaveSession">
         <label class="form-row">
-          <span>会话名称</span>
-          <input v-model="sessionName" class="input" placeholder="例如：生产配置对比" />
+          <span>{{ t('sessionNameLabel') }}</span>
+          <input
+            v-model="sessionName"
+            class="input"
+            :placeholder="t('sessionNamePlaceholder')"
+            autofocus
+          />
         </label>
         <label class="form-row">
-          <span>所属分组</span>
+          <span>{{ t('sessionFolderLabel') }}</span>
           <input v-model="sessionFolder" class="input" />
         </label>
         <div class="form-meta mono">
-          <div>左: {{ saveDraft.leftPath || '-' }}</div>
-          <div>右: {{ saveDraft.rightPath || '-' }}</div>
-          <div v-if="saveDraft.basePath">基准: {{ saveDraft.basePath }}</div>
+          <div>{{ t('leftSide') }}: {{ saveDraft.leftPath || '-' }}</div>
+          <div>{{ t('rightSide') }}: {{ saveDraft.rightPath || '-' }}</div>
+          <div v-if="saveDraft.basePath">{{ t('baseSide') }}: {{ saveDraft.basePath }}</div>
         </div>
         <label class="form-row">
-          <span>备注</span>
-          <input v-model="sessionNotes" class="input" placeholder="可选备注信息..." />
+          <span>{{ t('sessionNotesLabel') }}</span>
+          <input v-model="sessionNotes" class="input" :placeholder="t('sessionNotesPlaceholder')" />
         </label>
-      </div>
-      <div class="modal-footer">
-        <button class="btn" @click="emit('close')">{{ t('cancel') }}</button>
-        <button class="btn primary" @click="submitSaveSession">{{ t('save') }}</button>
-      </div>
+        <div class="modal-footer modal-footer-inline">
+          <button type="button" class="btn" @click="emit('close')">{{ t('cancel') }}</button>
+          <button type="submit" class="btn primary">{{ t('save') }}</button>
+        </div>
+      </form>
     </div>
 
     <!-- Preferences Modal -->
-    <div v-else-if="modal === 'preferences'" class="modal-card">
+    <div v-else-if="modal === 'preferences'" class="modal-card modal-prefs">
       <div class="modal-header">
-        <span>{{ t('preferences') }}</span>
-        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+        <span><Icon name="settings" :size="15" /> {{ t('preferences') }}</span>
+        <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
+          <Icon name="close" :size="14" />
+        </button>
       </div>
       <div class="modal-body form-stack">
+        <div class="pref-grid-2">
+          <label class="form-row">
+            <span>{{ t('prefLocale') }}</span>
+            <select v-model="localPrefs.locale" class="select">
+              <option value="zh-CN">简体中文</option>
+              <option value="en-US">English</option>
+            </select>
+          </label>
+          <label class="form-row">
+            <span>{{ t('prefTheme') }}</span>
+            <select v-model="localPrefs.theme" class="select">
+              <option value="light">{{ t('themeLight') }}</option>
+              <option value="dark">{{ t('themeDark') }}</option>
+              <option value="eyecare">{{ t('themeEyecare') }}</option>
+            </select>
+          </label>
+        </div>
+
         <label class="form-row">
-          <span>界面语言</span>
-          <select v-model="localPrefs.locale" class="select">
-            <option value="zh-CN">简体中文</option>
-            <option value="en-US">English</option>
-          </select>
+          <span>{{ t('prefFontFamily') }}</span>
+          <div class="pref-font-row">
+            <select v-model="selectedFontPreset" class="select">
+              <option v-for="p in FONT_PRESETS" :key="p.value" :value="p.value">
+                {{ p.labelKey ? t(p.labelKey) : p.label }}
+              </option>
+              <option value="__custom__">Custom...</option>
+            </select>
+            <input
+              v-model="localPrefs.editorFontFamily"
+              class="input mono"
+              :placeholder="t('prefFontCustomPlaceholder')"
+            />
+          </div>
         </label>
-        <label class="form-row">
-          <span>外观主题</span>
-          <select v-model="localPrefs.theme" class="select">
-            <option value="light">{{ t('themeLight') }}</option>
-            <option value="dark">{{ t('themeDark') }}</option>
-            <option value="eyecare">{{ t('themeEyecare') }}</option>
-          </select>
-        </label>
-        <label class="form-row">
-          <span>代码对比字号 (px)</span>
-          <input v-model.number="localPrefs.fontSize" type="number" min="11" max="22" class="input" />
-        </label>
-        <label class="form-row">
-          <span>目录对比时间戳容差 (秒)</span>
-          <input v-model.number="localPrefs.timestampToleranceSecs" type="number" min="0" max="60" class="input" />
-        </label>
-        <label class="form-check">
-          <input v-model="localPrefs.showWhitespace" type="checkbox" /> 默认显示空白字符 (空格/制表符)
-        </label>
-        <label class="form-check">
-          <input v-model="localPrefs.confirmBeforeDelete" type="checkbox" /> 删除或镜像清理前弹窗确认
-        </label>
+
+        <div class="pref-grid-3">
+          <label class="form-row">
+            <span>{{ t('prefFontSize') }}</span>
+            <input v-model.number="localPrefs.fontSize" type="number" min="10" max="24" class="input" />
+          </label>
+          <label class="form-row">
+            <span>{{ t('prefTabSize') }}</span>
+            <select v-model.number="localPrefs.tabSize" class="select">
+              <option :value="2">2</option>
+              <option :value="4">4</option>
+              <option :value="8">8</option>
+            </select>
+          </label>
+          <label class="form-row">
+            <span>{{ t('prefTimestampTol') }}</span>
+            <input v-model.number="localPrefs.timestampToleranceSecs" type="number" min="0" max="60" class="input" />
+          </label>
+        </div>
+
+        <div class="pref-checks">
+          <label class="form-check">
+            <input v-model="localPrefs.showLineNumbers" type="checkbox" /> {{ t('prefShowLineNumbers') }}
+          </label>
+          <label class="form-check">
+            <input v-model="localPrefs.showWhitespace" type="checkbox" /> {{ t('prefShowWhitespace') }}
+          </label>
+          <label class="form-check">
+            <input v-model="localPrefs.wordWrap" type="checkbox" /> {{ t('prefWordWrap') }}
+          </label>
+          <label class="form-check">
+            <input v-model="localPrefs.confirmBeforeDelete" type="checkbox" /> {{ t('prefConfirmBeforeDelete') }}
+          </label>
+          <label class="form-check">
+            <input v-model="localPrefs.permanentDelete" type="checkbox" /> {{ t('prefPermanentDelete') }}
+          </label>
+          <label class="form-check">
+            <input v-model="localPrefs.autoRefresh" type="checkbox" /> {{ t('prefAutoRefresh') }}
+          </label>
+          <label class="form-check">
+            <input v-model="localPrefs.checkUpdates" type="checkbox" /> {{ t('prefCheckUpdates') }}
+          </label>
+        </div>
+
+        <div v-if="savedViewDefaultsCount > 0" class="pref-reset-row">
+          <button type="button" class="btn sm" @click="emit('reset-view-defaults')">
+            <Icon name="refresh" :size="12" /> {{ t('prefViewDefaultsReset') }} ({{ savedViewDefaultsCount }})
+          </button>
+        </div>
       </div>
       <div class="modal-footer">
         <button class="btn" @click="emit('close')">{{ t('cancel') }}</button>
-        <button class="btn primary" @click="emit('save-preferences', localPrefs); emit('close')">{{ t('apply') }}</button>
+        <button class="btn primary" @click="applyPreferences">{{ t('apply') }}</button>
       </div>
     </div>
 
     <!-- Shortcuts Modal -->
-    <div v-else-if="modal === 'shortcuts'" class="modal-card">
+    <div v-else-if="modal === 'shortcuts'" class="modal-card modal-wide">
       <div class="modal-header">
-        <span>{{ t('shortcuts') }}</span>
-        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+        <span><Icon name="keyboard" :size="15" /> {{ t('shortcuts') }}</span>
+        <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
+          <Icon name="close" :size="14" />
+        </button>
       </div>
       <div class="modal-body">
         <table class="sc-table">
           <tbody>
-            <tr><td><kbd>Ctrl/⌘ + K</kbd></td><td>打开命令面板（快速新建会话 / 加载示例 / 查重 / 切换主题）</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + Shift + V</kbd></td><td>剪贴板快速对比（读取剪贴板直接打开文本对比工作区）</td></tr>
-            <tr><td><kbd>F7</kbd> / <kbd>Shift + F7</kbd></td><td>跳转到下一处 / 上一处差异块（Git 审查到末尾自动衔接下一文件）</td></tr>
-            <tr><td><kbd>Alt + ←</kbd> / <kbd>Alt + →</kbd></td><td>Git 对比工作台中快速切换到上一个 / 下一个变更文件</td></tr>
-            <tr><td><kbd>F2</kbd> / <kbd>Shift + F2</kbd></td><td>跳转到下一处 / 上一处行书签（<kbd>Ctrl + F2</kbd> 切换书签）</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + G</kbd></td><td>文本比较中快速跳转到指定行号</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>在文本比较 / Git 审查中打开查找栏</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>保存已修改的左侧 / 右侧 / Git 工作区文件</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + W</kbd></td><td>关闭当前对比标签页（macOS 防止误关窗口）</td></tr>
-            <tr><td><kbd>拖拽至左/右半屏</kbd></td><td>拖入 1 项精准放入左侧或右侧；拖入 2 项立即并排对比；拖入 3 项开启三路合并</td></tr>
-            <tr><td><kbd>F1</kbd></td><td>查看快捷键指南</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + K</kbd></td><td>{{ t('scPalette') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + Shift + V</kbd></td><td>{{ t('scClipboard') }}</td></tr>
+            <tr><td><kbd>F7</kbd> / <kbd>Shift + F7</kbd></td><td>{{ t('scNextPrevDiff') }}</td></tr>
+            <tr><td><kbd>Alt + ←</kbd> / <kbd>Alt + →</kbd></td><td>{{ t('scGitSwitchFile') }}</td></tr>
+            <tr><td><kbd>F2</kbd> / <kbd>Shift + F2</kbd></td><td>{{ t('scBookmark') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + G</kbd></td><td>{{ t('scGotoLine') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>{{ t('scFind') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + Z</kbd> / <kbd>Ctrl/⌘ + Y</kbd></td><td>{{ t('scUndoRedo') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>{{ t('scSave') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + W</kbd></td><td>{{ t('scCloseTab') }}</td></tr>
+            <tr><td><kbd>Drag &amp; Drop</kbd></td><td>{{ t('scDragDrop') }}</td></tr>
+            <tr><td><kbd>F1</kbd></td><td>{{ t('scHelp') }}</td></tr>
+            <tr><td><kbd>Esc</kbd></td><td>{{ t('scEsc') }}</td></tr>
           </tbody>
         </table>
       </div>
@@ -267,7 +493,9 @@ function submitSaveSession() {
     <div v-else-if="modal === 'duplicates'" class="modal-card modal-wide">
       <div class="modal-header">
         <span><Icon name="duplicate" :size="15" /> {{ t('duplicateFinder') }}</span>
-        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+        <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
+          <Icon name="close" :size="14" />
+        </button>
       </div>
       <div class="modal-body dup-body">
         <div class="dup-bar">
@@ -303,9 +531,9 @@ function submitSaveSession() {
           <div v-for="group in dupGroups" :key="group.sha256" class="dup-group-card">
             <div class="dup-group-head">
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
-                <span class="stat-pill purple">{{ group.paths.length }} 份副本</span>
-                <span class="stat-pill">{{ formatBytes(group.size) }} / 份</span>
-                <span class="stat-pill amber">冗余 {{ formatBytes(group.size * (group.paths.length - 1)) }}</span>
+                <span class="stat-pill purple">{{ group.paths.length }} {{ t('dupCopiesUnit') }}</span>
+                <span class="stat-pill">{{ formatBytes(group.size) }} / {{ t('dupPerCopy') }}</span>
+                <span class="stat-pill amber">{{ t('dupRedundant') }} {{ formatBytes(group.size * (group.paths.length - 1)) }}</span>
                 <span class="mono dup-sha" :title="group.sha256">SHA256: {{ group.sha256.slice(0, 12) }}</span>
               </div>
               <button
@@ -320,12 +548,18 @@ function submitSaveSession() {
               <div v-for="p in group.paths" :key="p" class="dup-path-row">
                 <span class="mono dup-path-text" :title="p">{{ p }}</span>
                 <div class="dup-path-actions">
-                  <button class="btn ghost sm" :title="t('openInExplorer')" @click="revealInExplorer(p)">
+                  <button
+                    class="btn ghost sm"
+                    :title="t('openInExplorer')"
+                    :aria-label="t('openInExplorer')"
+                    @click="handleRevealPath(p)"
+                  >
                     <Icon name="folder" :size="12" />
                   </button>
                   <button
                     class="btn ghost sm danger"
                     :title="t('duplicateDeleteFile')"
+                    :aria-label="t('duplicateDeleteFile')"
                     @click="removeDuplicateFile(group.sha256, p)"
                   >
                     <Icon name="trash" :size="12" />
@@ -345,22 +579,27 @@ function submitSaveSession() {
     <div v-else-if="modal === 'about'" class="modal-card">
       <div class="modal-header">
         <span>{{ t('about') }}</span>
-        <button class="btn ghost sm" @click="emit('close')"><Icon name="close" :size="14" /></button>
+        <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
+          <Icon name="close" :size="14" />
+        </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">明镜比对 ClearDiff v{{ appInfo?.version || '1.0.2' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.3' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
-          基于 Rust + Tauri v2 + Vue 3 + HarmonyOS ArkTS 构建的商业级跨平台文件与目录对比合并工具，
-          完整覆盖文件夹对比、文件夹同步、文本对比（SVG 贝塞尔曲线连接带、折叠未变更、并排/统一视图、JSON/XML 格式化与剪贴板快比）、
-          三路文本合并、表格/Excel 对比、十六进制对比、图片对比、IntelliJ IDEA 级 Git 代码审查工作台（目录树、Blame、文件历史、Stash 与冲突解决）及 SHA-256 重复文件查找。
+          {{ t('aboutDesc') }}
         </p>
         <div class="form-meta mono">
-          <div>运行平台: {{ appInfo?.platform || 'desktop' }} ({{ appInfo?.arch || 'x64' }})</div>
-          <div>工作空间: {{ appInfo?.workspaceDir || '-' }}</div>
-          <div>命令行集成: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
+          <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform || 'desktop' }} ({{ appInfo?.arch || 'x64' }})</div>
+          <div>{{ t('aboutWorkspace') }}: {{ appInfo?.workspaceDir || '-' }}</div>
+          <div>{{ t('aboutCliGui') }}: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
+          <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
         </div>
       </div>
-      <div class="modal-footer">
+      <div class="modal-footer" style="justify-content: space-between">
+        <button class="btn" :disabled="checkingUpdates" @click="emit('check-updates')">
+          <Icon name="update" :size="13" />
+          {{ checkingUpdates ? t('checkingUpdates') : t('checkUpdates') }}
+        </button>
         <button class="btn primary" @click="emit('close')">{{ t('close') }}</button>
       </div>
     </div>
@@ -388,7 +627,8 @@ function submitSaveSession() {
   cursor: pointer;
   font-size: 12.5px;
 }
-.cmd-item:hover {
+.cmd-item:hover,
+.cmd-item.selected {
   background: var(--accent-soft);
   color: var(--accent);
 }
@@ -404,11 +644,38 @@ function submitSaveSession() {
   font-size: 12px;
   font-weight: 600;
 }
+.pref-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.pref-grid-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 10px;
+}
+.pref-font-row {
+  display: grid;
+  grid-template-columns: 180px 1fr;
+  gap: 8px;
+}
+.pref-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+.pref-reset-row {
+  display: flex;
+  justify-content: flex-start;
+  padding-top: 4px;
+}
 .form-check {
   display: flex;
   align-items: center;
   gap: 7px;
   font-size: 12.5px;
+  cursor: pointer;
 }
 .form-meta {
   background: var(--bg-surface);
@@ -419,6 +686,12 @@ function submitSaveSession() {
   color: var(--text-secondary);
   word-break: break-all;
 }
+.modal-footer-inline {
+  margin: 4px -16px -16px;
+}
+.modal-prefs {
+  width: 600px;
+}
 .sc-table {
   width: 100%;
   border-collapse: collapse;
@@ -426,6 +699,10 @@ function submitSaveSession() {
 .sc-table td {
   padding: 7px 6px;
   border-bottom: 1px solid var(--border-subtle);
+}
+.sc-table td:first-child {
+  white-space: nowrap;
+  padding-right: 14px;
 }
 kbd {
   background: var(--bg-elevated);

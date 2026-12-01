@@ -38,11 +38,37 @@ pub struct HexPageResult {
     pub right_bytes: Vec<u8>,
 }
 
+/// Independent byte slices read from each side (used when alignment resync shifts left/right offsets).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexDualSlice {
+    pub left_offset: u64,
+    pub right_offset: u64,
+    pub left_size: u64,
+    pub right_size: u64,
+    pub left_bytes: Vec<u8>,
+    pub right_bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HexBytePatch {
     pub offset: u64,
     pub value: u8,
+}
+
+/// Reads until `buf` is full or EOF is reached (handles OS short reads cleanly).
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 /// Streams both binary files in 256KB chunks to compute exact byte diff stats and diff jump ranges
@@ -86,11 +112,11 @@ pub fn scan_hex_diff(left_path: &Path, right_path: &Path) -> CoreResult<HexScanS
 
     while offset < max_size {
         let nl = match fl.as_mut() {
-            Some(f) => f.read(&mut bl)?,
+            Some(f) => read_up_to(f, &mut bl)?,
             None => 0,
         };
         let nr = match fr.as_mut() {
-            Some(f) => f.read(&mut br)?,
+            Some(f) => read_up_to(f, &mut br)?,
             None => 0,
         };
         let chunk_max = nl.max(nr);
@@ -125,7 +151,7 @@ pub fn scan_hex_diff(left_path: &Path, right_path: &Path) -> CoreResult<HexScanS
         if diff_ranges.len() < MAX_DIFF_RANGES_RECORDED {
             diff_ranges.push(HexDiffRange {
                 start_offset: start,
-                length: max_size.saturating_sub(start),
+                length: offset.saturating_sub(start),
             });
         } else {
             truncated_ranges = true;
@@ -166,19 +192,63 @@ pub fn read_hex_page(
     })
 }
 
+/// Reads independent byte windows from left and right files (clamped to `MAX_HEX_PAGE_BYTES` each).
+pub fn read_hex_dual_slice(
+    left_path: &Path,
+    left_offset: u64,
+    left_len: usize,
+    right_path: &Path,
+    right_offset: u64,
+    right_len: usize,
+) -> CoreResult<HexDualSlice> {
+    validate_path(left_path)?;
+    validate_path(right_path)?;
+    let ll = left_len.min(MAX_HEX_PAGE_BYTES);
+    let rl = right_len.min(MAX_HEX_PAGE_BYTES);
+    let (left_size, left_bytes) = if ll == 0 {
+        let sz = if left_path.is_file() {
+            std::fs::metadata(left_path)?.len()
+        } else {
+            0
+        };
+        (sz, Vec::new())
+    } else {
+        read_slice_at(left_path, left_offset, ll)?
+    };
+    let (right_size, right_bytes) = if rl == 0 {
+        let sz = if right_path.is_file() {
+            std::fs::metadata(right_path)?.len()
+        } else {
+            0
+        };
+        (sz, Vec::new())
+    } else {
+        read_slice_at(right_path, right_offset, rl)?
+    };
+    Ok(HexDualSlice {
+        left_offset,
+        right_offset,
+        left_size,
+        right_size,
+        left_bytes,
+        right_bytes,
+    })
+}
+
 fn read_slice_at(path: &Path, offset: u64, len: usize) -> CoreResult<(u64, Vec<u8>)> {
     if !path.is_file() {
         return Ok((0, Vec::new()));
     }
     let mut f = File::open(path)?;
     let total = f.metadata()?.len();
-    if offset >= total {
+    if offset >= total || len == 0 {
         return Ok((total, Vec::new()));
     }
     f.seek(SeekFrom::Start(offset))?;
     let to_read = (total - offset).min(len as u64) as usize;
     let mut buf = vec![0u8; to_read];
-    f.read_exact(&mut buf)?;
+    let n = read_up_to(&mut f, &mut buf)?;
+    buf.truncate(n);
     Ok((total, buf))
 }
 
@@ -187,6 +257,12 @@ pub fn find_hex_pattern(path: &Path, pattern: &[u8], start_offset: u64) -> CoreR
     validate_path(path)?;
     if pattern.is_empty() {
         return Ok(None);
+    }
+    const MAX_PATTERN_BYTES: usize = 1024 * 1024;
+    if pattern.len() > MAX_PATTERN_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "搜索字节模式不能超过 {MAX_PATTERN_BYTES} 字节"
+        )));
     }
     if !path.is_file() {
         return Err(CoreError::NotFound(path.display().to_string()));
@@ -198,14 +274,14 @@ pub fn find_hex_pattern(path: &Path, pattern: &[u8], start_offset: u64) -> CoreR
     }
     f.seek(SeekFrom::Start(start_offset))?;
 
-    const CHUNK: usize = 256 * 1024;
+    let chunk = (256 * 1024).max(pattern.len());
     let overlap = pattern.len().saturating_sub(1);
-    let mut buf = vec![0u8; CHUNK + overlap];
+    let mut buf = vec![0u8; chunk + overlap];
     let mut carried = 0usize;
     let mut file_pos = start_offset;
 
     loop {
-        let n = f.read(&mut buf[carried..carried + CHUNK])?;
+        let n = read_up_to(&mut f, &mut buf[carried..carried + chunk])?;
         if n == 0 {
             break;
         }
@@ -214,9 +290,10 @@ pub fn find_hex_pattern(path: &Path, pattern: &[u8], start_offset: u64) -> CoreR
             return Ok(Some(file_pos - carried as u64 + pos as u64));
         }
         file_pos += n as u64;
-        if valid >= overlap && overlap > 0 {
-            buf.copy_within(valid - overlap..valid, 0);
-            carried = overlap;
+        if overlap > 0 {
+            let keep = valid.min(overlap);
+            buf.copy_within(valid - keep..valid, 0);
+            carried = keep;
         } else {
             carried = 0;
         }
@@ -224,19 +301,500 @@ pub fn find_hex_pattern(path: &Path, pattern: &[u8], start_offset: u64) -> CoreR
     Ok(None)
 }
 
-/// Applies surgical byte patches to a binary file (extending with zeroes if patching past EOF).
+/// Applies surgical byte patches to an existing binary file (extending up to 16 MB past EOF if needed).
 pub fn patch_hex_file(path: &Path, patches: &[HexBytePatch]) -> CoreResult<u64> {
     validate_path(path)?;
-    if patches.is_empty() {
-        return Ok(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
+    if !path.is_file() {
+        return Err(CoreError::NotFound(path.display().to_string()));
     }
-    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    let current_len = std::fs::metadata(path)?.len();
+    if patches.is_empty() {
+        return Ok(current_len);
+    }
+    const MAX_PATCH_EXTEND_BYTES: u64 = 16 * 1024 * 1024;
+    let max_allowed = current_len.saturating_add(MAX_PATCH_EXTEND_BYTES);
+    for p in patches {
+        if p.offset > max_allowed {
+            return Err(CoreError::InvalidInput(format!(
+                "补丁偏移 0x{:X} 超出文件末尾允许范围 (offset exceeds file length + 16 MB)",
+                p.offset
+            )));
+        }
+    }
+    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
     for p in patches {
         f.seek(SeekFrom::Start(p.offset))?;
         f.write_all(&[p.value])?;
     }
     f.flush()?;
     Ok(f.metadata()?.len())
+}
+
+// ---------------------------------------------------------------------------
+// Streaming next/previous difference search (works beyond the recorded range cap)
+// ---------------------------------------------------------------------------
+
+fn open_opt(path: &Path) -> CoreResult<(Option<File>, u64)> {
+    if path.is_file() {
+        let f = File::open(path)?;
+        let len = f.metadata()?.len();
+        Ok((Some(f), len))
+    } else {
+        Ok((None, 0))
+    }
+}
+
+fn read_block(f: &mut Option<File>, size: u64, offset: u64, len: usize) -> CoreResult<Vec<u8>> {
+    let Some(file) = f.as_mut() else {
+        return Ok(Vec::new());
+    };
+    if offset >= size || len == 0 {
+        return Ok(Vec::new());
+    }
+    let n = (size - offset).min(len as u64) as usize;
+    let mut buf = vec![0u8; n];
+    file.seek(SeekFrom::Start(offset))?;
+    let got = read_up_to(file, &mut buf)?;
+    buf.truncate(got);
+    Ok(buf)
+}
+
+/// Finds the next (`backward == false`) or previous (`backward == true`) positional difference range
+/// relative to the cursor `from_offset`, streaming the files in 256KB blocks.
+///
+/// * forward: the first range that **starts after** `from_offset` (`None` = search from offset 0).
+/// * backward: the range containing the nearest differing byte **before** `from_offset`
+///   (`None` = search from the end of the files).
+///
+/// Returns the whole contiguous differing range.
+pub fn find_next_hex_diff(
+    left_path: &Path,
+    right_path: &Path,
+    from_offset: Option<u64>,
+    backward: bool,
+) -> CoreResult<Option<HexDiffRange>> {
+    validate_path(left_path)?;
+    validate_path(right_path)?;
+    let (mut fl, ls) = open_opt(left_path)?;
+    let (mut fr, rs) = open_opt(right_path)?;
+    let max = ls.max(rs);
+    const BLOCK: u64 = 256 * 1024;
+
+    let differs = |l: &[u8], r: &[u8], i: usize| l.get(i) != r.get(i);
+
+    let mut cursor = from_offset;
+    loop {
+        // 1. Locate a differing byte.
+        let mut hit: Option<u64> = None;
+        if !backward {
+            let mut pos = cursor.map_or(0, |c| c.saturating_add(1));
+            while pos < max && hit.is_none() {
+                let len = BLOCK.min(max - pos) as usize;
+                let l = read_block(&mut fl, ls, pos, len)?;
+                let r = read_block(&mut fr, rs, pos, len)?;
+                if let Some(i) = (0..len).find(|&i| differs(&l, &r, i)) {
+                    hit = Some(pos + i as u64);
+                }
+                pos += len as u64;
+            }
+        } else {
+            let mut end = cursor.unwrap_or(max).min(max);
+            while end > 0 && hit.is_none() {
+                let start = end.saturating_sub(BLOCK);
+                let len = (end - start) as usize;
+                let l = read_block(&mut fl, ls, start, len)?;
+                let r = read_block(&mut fr, rs, start, len)?;
+                if let Some(i) = (0..len).rev().find(|&i| differs(&l, &r, i)) {
+                    hit = Some(start + i as u64);
+                }
+                end = start;
+            }
+        }
+        let Some(hit) = hit else {
+            return Ok(None);
+        };
+
+        // 2. Expand to the full contiguous range around the hit.
+        let mut start = hit;
+        while start > 0 {
+            let s = start.saturating_sub(BLOCK);
+            let len = (start - s) as usize;
+            let l = read_block(&mut fl, ls, s, len)?;
+            let r = read_block(&mut fr, rs, s, len)?;
+            match (0..len).rev().find(|&i| !differs(&l, &r, i)) {
+                Some(i) => {
+                    start = s + i as u64 + 1;
+                    break;
+                }
+                None => start = s,
+            }
+        }
+        let mut end = hit + 1;
+        while end < max {
+            let len = BLOCK.min(max - end) as usize;
+            let l = read_block(&mut fl, ls, end, len)?;
+            let r = read_block(&mut fr, rs, end, len)?;
+            match (0..len).find(|&i| !differs(&l, &r, i)) {
+                Some(i) => {
+                    end += i as u64;
+                    break;
+                }
+                None => end += len as u64,
+            }
+        }
+        // Forward search hit the range the cursor is already inside: continue after it.
+        if !backward && cursor.is_some_and(|c| start <= c) {
+            cursor = Some(end - 1);
+            continue;
+        }
+        return Ok(Some(HexDiffRange {
+            start_offset: start,
+            length: end - start,
+        }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alignment resync (insertions / deletions)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_RESYNC_WINDOW: usize = 1024;
+pub const MAX_RESYNC_WINDOW: usize = 64 * 1024;
+pub const DEFAULT_RESYNC_MIN_MATCH: usize = 8;
+const MAX_ALIGN_SEGMENTS: usize = 50_000;
+const STREAM_CHUNK: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexResyncOptions {
+    /// Maximum look-ahead (bytes) on each side when searching for a resync point.
+    #[serde(default = "default_window")]
+    pub window: usize,
+    /// Number of consecutive equal bytes required to accept a resync point.
+    #[serde(default = "default_min_match")]
+    pub min_match: usize,
+}
+
+fn default_window() -> usize {
+    DEFAULT_RESYNC_WINDOW
+}
+fn default_min_match() -> usize {
+    DEFAULT_RESYNC_MIN_MATCH
+}
+
+impl Default for HexResyncOptions {
+    fn default() -> Self {
+        Self {
+            window: DEFAULT_RESYNC_WINDOW,
+            min_match: DEFAULT_RESYNC_MIN_MATCH,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HexSegmentKind {
+    /// Identical bytes on both sides (`left_len == right_len`).
+    Equal,
+    /// Bytes differ on both sides (lengths may differ).
+    Replace,
+    /// Bytes present only on the right (`left_len == 0`).
+    Insert,
+    /// Bytes present only on the left (`right_len == 0`).
+    Delete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexAlignSegment {
+    pub kind: HexSegmentKind,
+    pub left_offset: u64,
+    pub left_len: u64,
+    pub right_offset: u64,
+    pub right_len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexAlignedScan {
+    pub left_size: u64,
+    pub right_size: u64,
+    /// Ordered, gap-free segments covering both files completely.
+    pub segments: Vec<HexAlignSegment>,
+    /// Number of non-equal segments.
+    pub diff_segments: usize,
+    pub left_diff_bytes: u64,
+    pub right_diff_bytes: u64,
+    /// Number of resync points found (insertions/deletions/replacements recovered from).
+    pub resync_points: usize,
+    /// True when the segment cap was reached; the tail is reported as one `Replace` segment.
+    pub truncated: bool,
+}
+
+/// Sliding read window over an optional file.
+struct StreamWindow {
+    file: Option<File>,
+    size: u64,
+    buf: Vec<u8>,
+    base: u64,
+}
+
+impl StreamWindow {
+    fn open(path: &Path) -> CoreResult<Self> {
+        let (file, size) = open_opt(path)?;
+        Ok(Self {
+            file,
+            size,
+            buf: Vec::new(),
+            base: 0,
+        })
+    }
+
+    /// Makes `[pos, pos + need)` resident (clamped to EOF). `pos` must be monotonically non-decreasing.
+    fn ensure(&mut self, pos: u64, need: usize) -> CoreResult<()> {
+        let want_end = pos.saturating_add(need as u64).min(self.size);
+        if pos >= self.base + self.buf.len() as u64 || pos < self.base {
+            self.buf.clear();
+            self.base = pos;
+        } else if pos - self.base > STREAM_CHUNK as u64 {
+            let drop = (pos - self.base) as usize;
+            self.buf.drain(..drop);
+            self.base = pos;
+        }
+        let have_end = self.base + self.buf.len() as u64;
+        if have_end < want_end {
+            let read_len = ((want_end - have_end) as usize).max(STREAM_CHUNK);
+            let block = read_block(&mut self.file, self.size, have_end, read_len)?;
+            self.buf.extend_from_slice(&block);
+        }
+        Ok(())
+    }
+
+    fn get(&self, pos: u64) -> Option<u8> {
+        if pos < self.base {
+            return None;
+        }
+        self.buf.get((pos - self.base) as usize).copied()
+    }
+
+    fn slice(&self, pos: u64, len: usize) -> Option<&[u8]> {
+        if pos < self.base {
+            return None;
+        }
+        let s = (pos - self.base) as usize;
+        self.buf.get(s..s + len)
+    }
+}
+
+/// Finds the cheapest resync point `(a, b)` (minimising `a + b`, ties prefer `a == b`) such that
+/// `left[i + a ..][..m] == right[j + b ..][..m]` with `a, b <= window`, using a hash index of the
+/// right-hand m-grams so the search is O(window) instead of O(window²).
+fn find_resync(
+    lw: &StreamWindow,
+    rw: &StreamWindow,
+    i: u64,
+    j: u64,
+    window: usize,
+    m: usize,
+) -> Option<(u64, u64)> {
+    let mut index: std::collections::HashMap<&[u8], Vec<u64>> = std::collections::HashMap::new();
+    for b in 0..=window as u64 {
+        match rw.slice(j + b, m) {
+            Some(gram) => index.entry(gram).or_default().push(b),
+            None => break,
+        }
+    }
+    if index.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u64, u64)> = None;
+    for a in 0..=window as u64 {
+        if let Some((ba, bb)) = best {
+            if a > ba + bb {
+                break;
+            }
+        }
+        let Some(gram) = lw.slice(i + a, m) else {
+            break;
+        };
+        if let Some(cands) = index.get(gram) {
+            for &b in cands {
+                if a == 0 && b == 0 {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((ba, bb)) => {
+                        let (c, bc) = (a + b, ba + bb);
+                        c < bc || (c == bc && a.abs_diff(b) < ba.abs_diff(bb))
+                    }
+                };
+                if better {
+                    best = Some((a, b));
+                }
+            }
+        }
+    }
+    best
+}
+
+fn push_segment(out: &mut Vec<HexAlignSegment>, kind: HexSegmentKind, lo: u64, ll: u64, ro: u64, rl: u64) {
+    if ll == 0 && rl == 0 {
+        return;
+    }
+    let kind = match kind {
+        HexSegmentKind::Replace if ll == 0 => HexSegmentKind::Insert,
+        HexSegmentKind::Replace if rl == 0 => HexSegmentKind::Delete,
+        k => k,
+    };
+    if let Some(last) = out.last_mut() {
+        let mergeable = last.kind == kind
+            && last.left_offset + last.left_len == lo
+            && last.right_offset + last.right_len == ro;
+        if mergeable {
+            last.left_len += ll;
+            last.right_len += rl;
+            return;
+        }
+    }
+    out.push(HexAlignSegment {
+        kind,
+        left_offset: lo,
+        left_len: ll,
+        right_offset: ro,
+        right_len: rl,
+    });
+}
+
+/// Folds chance matches shorter than `min_len` that sit between two differing segments into one
+/// `Replace`, so unrelated regions are reported as a single block instead of thousands of fragments.
+fn coalesce_noise(segs: Vec<HexAlignSegment>, min_len: u64) -> Vec<HexAlignSegment> {
+    let n = segs.len();
+    let mut out: Vec<HexAlignSegment> = Vec::with_capacity(n);
+    for (idx, s) in segs.iter().enumerate() {
+        let is_noise = s.kind == HexSegmentKind::Equal
+            && s.left_len < min_len
+            && idx > 0
+            && idx + 1 < n
+            && segs[idx - 1].kind != HexSegmentKind::Equal
+            && segs[idx + 1].kind != HexSegmentKind::Equal;
+        let as_diff = is_noise || s.kind != HexSegmentKind::Equal;
+        if as_diff {
+            if let Some(last) = out.last_mut().filter(|l| l.kind != HexSegmentKind::Equal) {
+                last.left_len += s.left_len;
+                last.right_len += s.right_len;
+                last.kind = match (last.left_len, last.right_len) {
+                    (0, _) => HexSegmentKind::Insert,
+                    (_, 0) => HexSegmentKind::Delete,
+                    _ => HexSegmentKind::Replace,
+                };
+                continue;
+            }
+            let mut c = s.clone();
+            if is_noise {
+                c.kind = HexSegmentKind::Replace;
+            }
+            out.push(c);
+        } else {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+/// Compares two binary files with insertion/deletion resynchronisation: when bytes stop matching,
+/// a bounded look-ahead (`window` bytes on each side, `min_match` bytes of agreement) finds where the
+/// streams line up again. Files are streamed, so memory stays O(window + 256KB).
+pub fn scan_hex_aligned(
+    left_path: &Path,
+    right_path: &Path,
+    opts: &HexResyncOptions,
+) -> CoreResult<HexAlignedScan> {
+    validate_path(left_path)?;
+    validate_path(right_path)?;
+    let window = opts.window.clamp(16, MAX_RESYNC_WINDOW);
+    let m = opts.min_match.clamp(2, 256);
+    let mut lw = StreamWindow::open(left_path)?;
+    let mut rw = StreamWindow::open(right_path)?;
+    let (ls, rs) = (lw.size, rw.size);
+
+    let mut segs: Vec<HexAlignSegment> = Vec::new();
+    let mut resync_points = 0usize;
+    let mut truncated = false;
+    let (mut i, mut j) = (0u64, 0u64);
+
+    while i < ls && j < rs {
+        if segs.len() >= MAX_ALIGN_SEGMENTS {
+            truncated = true;
+            break;
+        }
+        // Fast path: run of equal bytes.
+        lw.ensure(i, STREAM_CHUNK)?;
+        rw.ensure(j, STREAM_CHUNK)?;
+        let start = (i, j);
+        while i < ls && j < rs {
+            match (lw.get(i), rw.get(j)) {
+                (Some(a), Some(b)) if a == b => {
+                    i += 1;
+                    j += 1;
+                }
+                (Some(_), Some(_)) => break,
+                _ => {
+                    lw.ensure(i, STREAM_CHUNK)?;
+                    rw.ensure(j, STREAM_CHUNK)?;
+                }
+            }
+        }
+        push_segment(&mut segs, HexSegmentKind::Equal, start.0, i - start.0, start.1, j - start.1);
+        if i >= ls || j >= rs {
+            break;
+        }
+        // Mismatch at (i, j): search for a resync point.
+        lw.ensure(i, window + m + 1)?;
+        rw.ensure(j, window + m + 1)?;
+        match find_resync(&lw, &rw, i, j, window, m) {
+            Some((a, b)) => {
+                push_segment(&mut segs, HexSegmentKind::Replace, i, a, j, b);
+                resync_points += 1;
+                i += a;
+                j += b;
+            }
+            None => {
+                // No anchor within the window on either side: consume a window-sized substitution so
+                // the total work stays linear (O(window) search per `window` bytes consumed).
+                let step = (window as u64).min(ls - i).min(rs - j).max(1);
+                push_segment(&mut segs, HexSegmentKind::Replace, i, step, j, step);
+                i += step;
+                j += step;
+            }
+        }
+    }
+    if truncated {
+        push_segment(&mut segs, HexSegmentKind::Replace, i, ls - i, j, rs - j);
+    } else {
+        push_segment(&mut segs, HexSegmentKind::Delete, i, ls - i, j, 0);
+        push_segment(&mut segs, HexSegmentKind::Insert, i, 0, j, rs - j);
+    }
+    let segs = coalesce_noise(segs, m as u64);
+
+    let mut diff_segments = 0usize;
+    let mut left_diff_bytes = 0u64;
+    let mut right_diff_bytes = 0u64;
+    for s in segs.iter().filter(|s| s.kind != HexSegmentKind::Equal) {
+        diff_segments += 1;
+        left_diff_bytes += s.left_len;
+        right_diff_bytes += s.right_len;
+    }
+    Ok(HexAlignedScan {
+        left_size: ls,
+        right_size: rs,
+        segments: segs,
+        diff_segments,
+        left_diff_bytes,
+        right_diff_bytes,
+        resync_points,
+        truncated,
+    })
 }
 
 #[cfg(test)]
@@ -265,6 +823,180 @@ mod tests {
         let page = read_hex_page(&l, &r, 0, 64).unwrap();
         assert_eq!(page.left_bytes[2], 0x99);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn noise(n: usize, seed: u32) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 7) as u8
+            })
+            .collect()
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_hex_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        tmp
+    }
+
+    fn assert_covering(scan: &HexAlignedScan) {
+        let (mut lo, mut ro) = (0u64, 0u64);
+        for s in &scan.segments {
+            assert_eq!(s.left_offset, lo);
+            assert_eq!(s.right_offset, ro);
+            if s.kind == HexSegmentKind::Equal {
+                assert_eq!(s.left_len, s.right_len);
+            }
+            lo += s.left_len;
+            ro += s.right_len;
+        }
+        assert_eq!(lo, scan.left_size);
+        assert_eq!(ro, scan.right_size);
+    }
+
+    #[test]
+    fn resync_recovers_from_insertions_and_deletions() {
+        let tmp = tmp_dir("resync");
+        let base = noise(600_000, 7);
+        let mut right = base.clone();
+        right.splice(1000..1000, [0xAA, 0xBB, 0xCC]); // insert 3 bytes
+        right.drain(300_003..300_008); // delete 5 bytes (left 300_000..300_005)
+        right[500_000] ^= 0xFF; // one substitution
+        let (l, r) = (tmp.join("l.bin"), tmp.join("r.bin"));
+        std::fs::write(&l, &base).unwrap();
+        std::fs::write(&r, &right).unwrap();
+
+        // Positional comparison sees almost the whole file as different.
+        assert!(scan_hex_diff(&l, &r).unwrap().diff_bytes > 500_000);
+
+        let scan = scan_hex_aligned(&l, &r, &HexResyncOptions::default()).unwrap();
+        assert_covering(&scan);
+        assert!(!scan.truncated);
+        let diffs: Vec<_> = scan
+            .segments
+            .iter()
+            .filter(|s| s.kind != HexSegmentKind::Equal)
+            .collect();
+        assert_eq!(diffs.len(), 3, "{diffs:?}");
+        assert_eq!(diffs[0].kind, HexSegmentKind::Insert);
+        assert_eq!((diffs[0].left_offset, diffs[0].right_offset, diffs[0].right_len), (1000, 1000, 3));
+        assert_eq!(diffs[1].kind, HexSegmentKind::Delete);
+        assert_eq!((diffs[1].left_offset, diffs[1].left_len), (300_000, 5));
+        assert_eq!(diffs[2].kind, HexSegmentKind::Replace);
+        assert_eq!((diffs[2].left_len, diffs[2].right_len), (1, 1));
+        assert_eq!(scan.left_diff_bytes, 6);
+        assert_eq!(scan.right_diff_bytes, 4);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resync_handles_tails_empty_files_and_unrelated_data() {
+        let tmp = tmp_dir("tails");
+        let (l, r, e) = (tmp.join("l.bin"), tmp.join("r.bin"), tmp.join("e.bin"));
+        let mut right = b"HEADER-0123456789".to_vec();
+        std::fs::write(&l, &right).unwrap();
+        right.extend_from_slice(b"TAIL");
+        std::fs::write(&r, &right).unwrap();
+        std::fs::write(&e, b"").unwrap();
+
+        let scan = scan_hex_aligned(&l, &r, &HexResyncOptions::default()).unwrap();
+        assert_covering(&scan);
+        assert_eq!(scan.segments.len(), 2);
+        assert_eq!(scan.segments[1].kind, HexSegmentKind::Insert);
+        assert_eq!(scan.segments[1].right_len, 4);
+
+        let empty = scan_hex_aligned(&e, &l, &HexResyncOptions::default()).unwrap();
+        assert_covering(&empty);
+        assert_eq!(empty.segments.len(), 1);
+        assert_eq!(empty.segments[0].kind, HexSegmentKind::Insert);
+
+        // Completely unrelated data: bounded search, still a full covering, finishes quickly.
+        std::fs::write(&l, noise(400_000, 1)).unwrap();
+        std::fs::write(&r, noise(400_000, 2)).unwrap();
+        let t0 = std::time::Instant::now();
+        let unrelated = scan_hex_aligned(&l, &r, &HexResyncOptions { window: 4096, min_match: 8 }).unwrap();
+        assert!(t0.elapsed().as_secs() < 20);
+        assert_covering(&unrelated);
+        assert_eq!(unrelated.left_diff_bytes, 400_000);
+        assert_eq!(unrelated.segments.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finds_next_and_previous_diff_ranges() {
+        let tmp = tmp_dir("nextdiff");
+        let mut a = vec![0u8; 700_000];
+        let mut b = a.clone();
+        b[10..14].copy_from_slice(&[1, 1, 1, 1]);
+        b[300_000] = 9;
+        b[600_000..600_002].copy_from_slice(&[5, 5]);
+        a.extend_from_slice(&[7, 7]); // left longer: tail differs
+        let (l, r) = (tmp.join("a.bin"), tmp.join("b.bin"));
+        std::fs::write(&l, &a).unwrap();
+        std::fs::write(&r, &b).unwrap();
+
+        let n1 = find_next_hex_diff(&l, &r, None, false).unwrap().unwrap();
+        assert_eq!((n1.start_offset, n1.length), (10, 4));
+        // From the start or the inside of a range, "next" moves on to the following range.
+        let n2 = find_next_hex_diff(&l, &r, Some(10), false).unwrap().unwrap();
+        assert_eq!((n2.start_offset, n2.length), (300_000, 1));
+        assert_eq!(find_next_hex_diff(&l, &r, Some(12), false).unwrap().unwrap().start_offset, 300_000);
+        let n3 = find_next_hex_diff(&l, &r, Some(300_000), false).unwrap().unwrap();
+        assert_eq!((n3.start_offset, n3.length), (600_000, 2));
+        let n4 = find_next_hex_diff(&l, &r, Some(600_001), false).unwrap().unwrap();
+        assert_eq!((n4.start_offset, n4.length), (700_000, 2));
+        assert!(find_next_hex_diff(&l, &r, Some(700_000), false).unwrap().is_none());
+
+        let p0 = find_next_hex_diff(&l, &r, None, true).unwrap().unwrap();
+        assert_eq!((p0.start_offset, p0.length), (700_000, 2));
+        let p1 = find_next_hex_diff(&l, &r, Some(600_000), true).unwrap().unwrap();
+        assert_eq!((p1.start_offset, p1.length), (300_000, 1));
+        let p2 = find_next_hex_diff(&l, &r, Some(300_000), true).unwrap().unwrap();
+        assert_eq!((p2.start_offset, p2.length), (10, 4));
+        assert!(find_next_hex_diff(&l, &r, Some(10), true).unwrap().is_none());
+
+        // A difference at offset 0 is found when searching from the beginning.
+        b[0] = 0xEE;
+        std::fs::write(&r, &b).unwrap();
+        assert_eq!(find_next_hex_diff(&l, &r, None, false).unwrap().unwrap().start_offset, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reads_dual_slice_and_rejects_missing_patch_target() {
+        let tmp = tmp_dir("dual");
+        let (l, r, missing) = (tmp.join("l.bin"), tmp.join("r.bin"), tmp.join("nope.bin"));
+        std::fs::write(&l, b"0123456789").unwrap();
+        std::fs::write(&r, b"ABCDEFGHIJKL").unwrap();
+
+        let dual = read_hex_dual_slice(&l, 2, 4, &r, 5, 3).unwrap();
+        assert_eq!(dual.left_offset, 2);
+        assert_eq!(dual.right_offset, 5);
+        assert_eq!(dual.left_size, 10);
+        assert_eq!(dual.right_size, 12);
+        assert_eq!(dual.left_bytes, b"2345");
+        assert_eq!(dual.right_bytes, b"FGH");
+
+        let zero = read_hex_dual_slice(&l, 0, 0, &r, 0, 2).unwrap();
+        assert!(zero.left_bytes.is_empty());
+        assert_eq!(zero.right_bytes, b"AB");
+
+        assert!(patch_hex_file(&missing, &[HexBytePatch { offset: 0, value: 1 }]).is_err());
+        assert!(!missing.exists());
+        assert!(patch_hex_file(
+            &l,
+            &[HexBytePatch {
+                offset: 100 * 1024 * 1024,
+                value: 1,
+            }]
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

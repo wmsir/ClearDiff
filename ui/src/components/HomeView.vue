@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
+import { activeLocale, t } from '../i18n';
 import type { RecentComparison, SavedSession, SessionKind } from '../api/types';
 import { basename } from '../utils/format';
 
@@ -15,8 +15,10 @@ const emit = defineEmits<{
   (e: 'new-session', kind: SessionKind): void;
   (e: 'launch-demo', kind: SessionKind): void;
   (e: 'open-saved', session: SavedSession): void;
+  (e: 'toggle-pin-saved', session: SavedSession): void;
   (e: 'delete-saved', id: string): void;
   (e: 'open-recent', recent: RecentComparison): void;
+  (e: 'save-recent', recent: RecentComparison): void;
   (e: 'clipboard-compare'): void;
   (e: 'open-duplicates'): void;
 }>();
@@ -33,8 +35,10 @@ interface SessionCardDef {
 const SESSION_CARDS: SessionCardDef[] = [
   { kind: 'folderCompare', titleKey: 'folderCompare', descKey: 'folderCompareDesc', accent: '#3b82f6' },
   { kind: 'folderSync', titleKey: 'folderSync', descKey: 'folderSyncDesc', accent: '#10b981' },
+  { kind: 'folderMerge', titleKey: 'folderMerge', descKey: 'folderMergeDesc', accent: '#0d9488' },
   { kind: 'textCompare', titleKey: 'textCompare', descKey: 'textCompareDesc', accent: '#ef4444' },
   { kind: 'textMerge', titleKey: 'textMerge', descKey: 'textMergeDesc', accent: '#f59e0b' },
+  { kind: 'patchApply', titleKey: 'patchApply', descKey: 'patchApplyDesc', accent: '#6366f1' },
   { kind: 'tableCompare', titleKey: 'tableCompare', descKey: 'tableCompareDesc', accent: '#14b8a6' },
   { kind: 'hexCompare', titleKey: 'hexCompare', descKey: 'hexCompareDesc', accent: '#8b5cf6' },
   { kind: 'pictureCompare', titleKey: 'pictureCompare', descKey: 'pictureCompareDesc', accent: '#ec4899' },
@@ -43,22 +47,79 @@ const SESSION_CARDS: SessionCardDef[] = [
 
 const filteredSessions = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return props.sessions;
-  return props.sessions.filter(
-    (s) =>
-      s.name.toLowerCase().includes(q) ||
-      s.leftPath.toLowerCase().includes(q) ||
-      s.rightPath.toLowerCase().includes(q),
-  );
+  const base = !q
+    ? [...props.sessions]
+    : props.sessions.filter(
+        (s) =>
+          s.name.toLowerCase().includes(q) ||
+          s.folder.toLowerCase().includes(q) ||
+          s.leftPath.toLowerCase().includes(q) ||
+          s.rightPath.toLowerCase().includes(q) ||
+          (s.basePath ?? '').toLowerCase().includes(q),
+      );
+  return base.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
 });
 
 const filteredRecents = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
   if (!q) return props.recents;
   return props.recents.filter(
-    (r) => r.leftPath.toLowerCase().includes(q) || r.rightPath.toLowerCase().includes(q),
+    (r) =>
+      r.leftPath.toLowerCase().includes(q) ||
+      r.rightPath.toLowerCase().includes(q) ||
+      (r.basePath ?? '').toLowerCase().includes(q) ||
+      t(r.kind).toLowerCase().includes(q),
   );
 });
+
+function formatRecentSummary(r: RecentComparison): string {
+  const l = basename(r.leftPath) || r.leftPath;
+  const rr = basename(r.rightPath) || r.rightPath;
+  if (r.kind === 'gitCompare') {
+    return rr ? `${l} (${rr})` : l;
+  }
+  if (r.basePath) {
+    const b = basename(r.basePath) || r.basePath;
+    return `${l} / ${b} / ${rr}`;
+  }
+  return `${l} ⇄ ${rr}`;
+}
+
+function formatRecentTooltip(r: RecentComparison): string {
+  const lines = [`[${t(r.kind)}]`, `L: ${r.leftPath || '-'}`];
+  if (r.basePath) lines.push(`B: ${r.basePath}`);
+  lines.push(`R: ${r.rightPath || '-'}`);
+  return lines.join('\n');
+}
+
+function formatSessionTooltip(s: SavedSession): string {
+  const lines = [`${s.name} (${t(s.kind)})`, `L: ${s.leftPath || '-'}`];
+  if (s.basePath) lines.push(`B: ${s.basePath}`);
+  lines.push(`R: ${s.rightPath || '-'}`);
+  if (s.notes) lines.push(s.notes);
+  return lines.join('\n');
+}
+
+function formatRelativeTime(iso: string): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  const isEn = activeLocale.value === 'en-US';
+  if (diffSec < 60) return isEn ? 'just now' : '刚刚';
+  if (diffSec < 3600) {
+    const m = Math.floor(diffSec / 60);
+    return isEn ? `${m}m ago` : `${m} 分钟前`;
+  }
+  if (diffSec < 86400) {
+    const h = Math.floor(diffSec / 3600);
+    return isEn ? `${h}h ago` : `${h} 小时前`;
+  }
+  const d = Math.floor(diffSec / 86400);
+  if (d < 30) return isEn ? `${d}d ago` : `${d} 天前`;
+  const dt = new Date(ts);
+  return `${dt.getMonth() + 1}/${dt.getDate()}`;
+}
 </script>
 
 <template>
@@ -67,7 +128,22 @@ const filteredRecents = computed(() => {
     <aside class="home-sidebar">
       <div class="hs-search">
         <Icon name="search" :size="14" style="color: var(--text-muted)" />
-        <input v-model="searchQuery" class="hs-search-input" :placeholder="t('searchPlaceholder')" />
+        <input
+          v-model="searchQuery"
+          class="hs-search-input"
+          :placeholder="t('searchPlaceholder')"
+          :aria-label="t('searchPlaceholder')"
+        />
+        <button
+          v-if="searchQuery"
+          class="hs-clear-btn"
+          type="button"
+          :title="t('close')"
+          :aria-label="t('close')"
+          @click="searchQuery = ''"
+        >
+          <Icon name="close" :size="11" />
+        </button>
       </div>
 
       <div class="hs-section">
@@ -76,26 +152,51 @@ const filteredRecents = computed(() => {
           <span class="stat-pill">{{ filteredSessions.length }}</span>
         </div>
         <div v-if="filteredSessions.length === 0" class="hs-empty">
-          暂无保存的会话，在任意对比页点击「保存会话」可一键收藏
+          {{ t('savedSessionsEmpty') }}
         </div>
         <div
           v-for="s in filteredSessions"
           :key="s.id"
           class="hs-item"
+          :class="{ pinned: s.pinned }"
+          :title="formatSessionTooltip(s)"
+          tabindex="0"
+          role="button"
           @click="emit('open-saved', s)"
+          @keydown.enter="emit('open-saved', s)"
+          @keydown.space.prevent="emit('open-saved', s)"
         >
           <Icon :name="s.kind" :size="14" />
           <div class="hs-item-body">
-            <div class="hs-item-name">{{ s.name }}</div>
-            <div class="hs-item-sub">{{ basename(s.leftPath) }} ⇄ {{ basename(s.rightPath) }}</div>
+            <div class="hs-item-name">
+              <span v-if="s.pinned" class="hs-pin-dot" :title="t('pinSession')">★</span>
+              {{ s.name }}
+            </div>
+            <div class="hs-item-sub">
+              {{ basename(s.leftPath) || s.leftPath }} ⇄ {{ basename(s.rightPath) || s.rightPath }}
+            </div>
           </div>
-          <button
-            class="hs-del"
-            title="删除会话"
-            @click.stop="emit('delete-saved', s.id)"
-          >
-            <Icon name="trash" :size="12" />
-          </button>
+          <div class="hs-item-actions">
+            <button
+              class="hs-act"
+              :class="{ active: s.pinned }"
+              type="button"
+              :title="s.pinned ? t('unpinSession') : t('pinSession')"
+              :aria-label="s.pinned ? t('unpinSession') : t('pinSession')"
+              @click.stop="emit('toggle-pin-saved', s)"
+            >
+              <Icon name="pin" :size="12" />
+            </button>
+            <button
+              class="hs-del"
+              type="button"
+              :title="t('deleteSessionTitle')"
+              :aria-label="t('deleteSessionTitle')"
+              @click.stop="emit('delete-saved', s.id)"
+            >
+              <Icon name="trash" :size="12" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -104,17 +205,36 @@ const filteredRecents = computed(() => {
           <span>{{ t('recentSessions') }}</span>
           <span class="stat-pill">{{ filteredRecents.length }}</span>
         </div>
-        <div v-if="filteredRecents.length === 0" class="hs-empty">尚无历史对比记录</div>
+        <div v-if="filteredRecents.length === 0" class="hs-empty">{{ t('recentSessionsEmpty') }}</div>
         <div
           v-for="r in filteredRecents"
           :key="r.id"
           class="hs-item"
+          :title="formatRecentTooltip(r)"
+          tabindex="0"
+          role="button"
           @click="emit('open-recent', r)"
+          @keydown.enter="emit('open-recent', r)"
+          @keydown.space.prevent="emit('open-recent', r)"
         >
           <Icon :name="r.kind" :size="14" />
           <div class="hs-item-body">
-            <div class="hs-item-name">{{ basename(r.leftPath) || r.leftPath }} ⇄ {{ basename(r.rightPath) || r.rightPath }}</div>
-            <div class="hs-item-sub">{{ t(r.kind) }}</div>
+            <div class="hs-item-name">{{ formatRecentSummary(r) }}</div>
+            <div class="hs-item-sub hs-recent-meta">
+              <span>{{ t(r.kind) }}</span>
+              <span v-if="r.openedAt" class="hs-time">{{ formatRelativeTime(r.openedAt) }}</span>
+            </div>
+          </div>
+          <div class="hs-item-actions">
+            <button
+              class="hs-act"
+              type="button"
+              :title="t('saveRecentAsSession')"
+              :aria-label="t('saveRecentAsSession')"
+              @click.stop="emit('save-recent', r)"
+            >
+              <Icon name="save" :size="12" />
+            </button>
           </div>
         </div>
       </div>
@@ -126,13 +246,13 @@ const filteredRecents = computed(() => {
         <div>
           <h1 class="hero-title">{{ t('appName') }}</h1>
           <p class="hero-sub">
-            {{ t('appSubtitle') }} · 支持 macOS / Windows / 鸿蒙 PC / Linux ({{ platformLabel }})
+            {{ t('appSubtitle') }} · {{ t('heroPlatforms') }} ({{ platformLabel }})
           </p>
         </div>
         <div class="hero-badges">
-          <span class="stat-pill blue">Rust 原生多核引擎</span>
-          <span class="stat-pill green">8 大专业对比会话</span>
-          <span class="stat-pill purple">离线零依赖</span>
+          <span class="stat-pill blue">{{ t('heroBadgeRust') }}</span>
+          <span class="stat-pill green">{{ t('heroBadgeModes') }}</span>
+          <span class="stat-pill purple">{{ t('heroBadgeOffline') }}</span>
         </div>
       </div>
 
@@ -142,7 +262,11 @@ const filteredRecents = computed(() => {
           v-for="card in SESSION_CARDS"
           :key="card.kind"
           class="session-card"
+          tabindex="0"
+          role="button"
           @click="emit('new-session', card.kind)"
+          @keydown.enter="emit('new-session', card.kind)"
+          @keydown.space.prevent="emit('new-session', card.kind)"
         >
           <div class="sc-top">
             <div class="sc-icon-box" :style="{ color: card.accent, background: `${card.accent}1e` }">
@@ -150,10 +274,11 @@ const filteredRecents = computed(() => {
             </div>
             <button
               class="btn sm ghost sc-demo-btn"
-              title="一键加载真实示例数据体验"
+              type="button"
+              :title="t('demoBtnTitle')"
               @click.stop="emit('launch-demo', card.kind)"
             >
-              <Icon name="sparkle" :size="12" /> 示例
+              <Icon name="sparkle" :size="12" /> {{ t('demoBtn') }}
             </button>
           </div>
           <div class="sc-title">{{ t(card.titleKey) }}</div>
@@ -163,7 +288,14 @@ const filteredRecents = computed(() => {
 
       <div class="cards-section-title">{{ t('quickTools') }}</div>
       <div class="quick-tools-grid">
-        <div class="session-card quick-card" @click="emit('clipboard-compare')">
+        <div
+          class="session-card quick-card"
+          tabindex="0"
+          role="button"
+          @click="emit('clipboard-compare')"
+          @keydown.enter="emit('clipboard-compare')"
+          @keydown.space.prevent="emit('clipboard-compare')"
+        >
           <div class="sc-top">
             <div class="sc-icon-box" style="color: #06b6d4; background: rgba(6, 182, 212, 0.14)">
               <Icon name="clipboard" :size="20" />
@@ -174,7 +306,14 @@ const filteredRecents = computed(() => {
           <div class="sc-desc">{{ t('clipboardCompareDesc') }}</div>
         </div>
 
-        <div class="session-card quick-card" @click="emit('open-duplicates')">
+        <div
+          class="session-card quick-card"
+          tabindex="0"
+          role="button"
+          @click="emit('open-duplicates')"
+          @keydown.enter="emit('open-duplicates')"
+          @keydown.space.prevent="emit('open-duplicates')"
+        >
           <div class="sc-top">
             <div class="sc-icon-box" style="color: #a855f7; background: rgba(168, 85, 247, 0.14)">
               <Icon name="duplicate" :size="20" />
@@ -218,11 +357,26 @@ const filteredRecents = computed(() => {
 }
 .hs-search-input {
   flex: 1;
+  min-width: 0;
   border: none;
   outline: none;
   background: transparent;
   color: var(--text-primary);
   font-size: 12px;
+}
+.hs-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 2px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+}
+.hs-clear-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
 }
 .hs-section {
   display: flex;
@@ -253,9 +407,14 @@ const filteredRecents = computed(() => {
   border-radius: 6px;
   cursor: pointer;
   transition: background 0.12s ease;
+  outline: none;
 }
-.hs-item:hover {
+.hs-item:hover,
+.hs-item:focus-visible {
   background: var(--bg-hover);
+}
+.hs-item.pinned {
+  background: var(--accent-soft);
 }
 .hs-item-body {
   flex: 1;
@@ -268,6 +427,11 @@ const filteredRecents = computed(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.hs-pin-dot {
+  color: var(--diff-amber);
+  margin-right: 3px;
+  font-size: 11px;
+}
 .hs-item-sub {
   font-size: 11px;
   color: var(--text-muted);
@@ -275,6 +439,24 @@ const filteredRecents = computed(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.hs-recent-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.hs-time {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  opacity: 0.85;
+}
+.hs-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.hs-act,
 .hs-del {
   border: none;
   background: transparent;
@@ -283,9 +465,21 @@ const filteredRecents = computed(() => {
   padding: 4px;
   border-radius: 4px;
   opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
 }
-.hs-item:hover .hs-del {
+.hs-item:hover .hs-act,
+.hs-item:hover .hs-del,
+.hs-item:focus-within .hs-act,
+.hs-item:focus-within .hs-del,
+.hs-act.active {
   opacity: 1;
+}
+.hs-act:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.hs-act.active {
+  color: var(--diff-amber);
 }
 .hs-del:hover {
   background: var(--diff-red-bg);
@@ -335,12 +529,12 @@ const filteredRecents = computed(() => {
 }
 .session-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
   gap: 12px;
 }
 .quick-tools-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 12px;
 }
 .quick-card {
@@ -355,9 +549,11 @@ const filteredRecents = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 9px;
+  outline: none;
   transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
 }
-.session-card:hover {
+.session-card:hover,
+.session-card:focus-visible {
   transform: translateY(-2px);
   border-color: var(--accent);
   background: var(--bg-elevated);

@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './components/Icon.vue';
 import HomeView from './components/HomeView.vue';
 import FolderCompareView from './components/FolderCompareView.vue';
 import FolderSyncView from './components/FolderSyncView.vue';
+import FolderMergeView from './components/FolderMergeView.vue';
 import TextCompareView from './components/TextCompareView.vue';
 import TextMergeView from './components/TextMergeView.vue';
+import PatchApplyView from './components/PatchApplyView.vue';
 import TableCompareView from './components/TableCompareView.vue';
 import HexCompareView from './components/HexCompareView.vue';
 import PictureCompareView from './components/PictureCompareView.vue';
@@ -17,15 +19,20 @@ import {
   deleteSession,
   detectSessionKind,
   ensureDemoWorkspace,
+  exportUnifiedPatch,
   getAppInfo,
   getCliLaunchArgs,
   inspectGitRepo,
   isTauriRuntime,
   loadSessionStore,
+  openExternalUrl,
+  readTextFile,
   recordRecent,
   savePreferences,
   upsertSession,
+  watchActivePaths,
 } from './api/ipc';
+import { checkForUpdates, GITHUB_RELEASES_PAGE, type UpdateCheckResult } from './api/updater';
 import type {
   AppInfoDto,
   AppPreferences,
@@ -36,6 +43,8 @@ import type {
   WorkbenchTab,
 } from './api/types';
 import { basename } from './utils/format';
+
+const FALLBACK_VERSION = '1.0.3';
 
 const appInfo = ref<AppInfoDto | null>(null);
 const store = ref<SessionStoreData>({
@@ -51,20 +60,31 @@ const store = ref<SessionStoreData>({
     wordWrap: false,
     confirmBeforeDelete: true,
     timestampToleranceSecs: 2,
+    editorFontFamily: '',
+    checkUpdates: true,
+    autoRefresh: true,
+    viewDefaults: {},
+    skippedUpdateVersion: '',
+    permanentDelete: false,
   },
+  folderFilterPresets: [],
 });
 
 const tabs = ref<WorkbenchTab[]>([
-  { id: 'home', title: '主页', kind: 'home', leftPath: '', rightPath: '' },
+  { id: 'home', title: '', kind: 'home', leftPath: '', rightPath: '' },
 ]);
 const activeTabId = ref('home');
-const statusText = ref(t('ready'));
+const statusText = ref('');
 const activeModal = ref<ActiveModal>(null);
 const saveDraft = ref<{ kind: SessionKind; leftPath: string; rightPath: string; basePath?: string }>({
   kind: 'textCompare',
   leftPath: '',
   rightPath: '',
 });
+
+const updateBanner = ref<UpdateCheckResult | null>(null);
+const checkingUpdates = ref(false);
+let startupUpdateTimer: number | null = null;
 
 const toasts = ref<Array<{ id: number; msg: string; level: 'info' | 'success' | 'error' }>>([]);
 let toastSeq = 1;
@@ -75,6 +95,7 @@ const dragHoverSide = ref<DropSide | null>(null);
 const dragPaths = ref<string[]>([]);
 const dragItemCount = ref(0);
 let unlistenDragDrop: (() => void) | null = null;
+let unlistenExternalChange: (() => void) | null = null;
 let isUnmounted = false;
 let htmlDragDepth = 0;
 let lastDropSig = '';
@@ -121,9 +142,59 @@ const activeRightDisplayName = computed(() => {
   return cur.initialRightLabel || '';
 });
 
-function applyThemeAndLocale(prefs: AppPreferences) {
-  document.documentElement.setAttribute('data-theme', prefs.theme || 'light');
+function applyPreferencesToDom(prefs: AppPreferences) {
+  const root = document.documentElement;
+  root.setAttribute('data-theme', prefs.theme || 'light');
   activeLocale.value = prefs.locale === 'en-US' ? 'en-US' : 'zh-CN';
+  const customFont = (prefs.editorFontFamily ?? '').trim();
+  if (customFont) {
+    root.style.setProperty('--font-mono', customFont);
+  } else {
+    root.style.removeProperty('--font-mono');
+  }
+  root.style.setProperty('--editor-font-size', `${prefs.fontSize || 13}px`);
+  root.style.setProperty('--editor-tab-size', String(prefs.tabSize || 4));
+}
+
+function getViewDefaults(kind: SessionKind): Record<string, unknown> {
+  const map = store.value.preferences.viewDefaults;
+  if (map && typeof map === 'object' && !Array.isArray(map)) {
+    const entry = map[kind];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      return entry;
+    }
+  }
+  return {};
+}
+
+async function handleUpdateViewDefaults(kind: SessionKind, opts: Record<string, unknown>) {
+  const current = store.value.preferences;
+  const prevMap =
+    current.viewDefaults && typeof current.viewDefaults === 'object' ? current.viewDefaults : {};
+  const mergedKind = { ...(prevMap[kind] ?? {}), ...opts };
+  const nextPrefs: AppPreferences = {
+    ...current,
+    viewDefaults: { ...prevMap, [kind]: mergedKind },
+  };
+  store.value.preferences = nextPrefs;
+  try {
+    store.value.preferences = await savePreferences(nextPrefs);
+  } catch {
+    // Non-fatal background preference persistence
+  }
+}
+
+async function handleResetViewDefaults() {
+  const nextPrefs: AppPreferences = {
+    ...store.value.preferences,
+    viewDefaults: {},
+  };
+  try {
+    store.value.preferences = await savePreferences(nextPrefs);
+    notify(t('toastViewDefaultsReset'), 'success');
+  } catch (err) {
+    notify(String(err), 'error');
+  }
 }
 
 function formatTabTitle(
@@ -185,6 +256,8 @@ function openTab(
     rightPath,
     basePath,
     outputPath,
+    refreshNonce: 0,
+    refreshPaths: [],
     initialLeftText: inlineOpts?.initialLeftText,
     initialBaseText: inlineOpts?.initialBaseText,
     initialRightText: inlineOpts?.initialRightText,
@@ -262,22 +335,41 @@ async function launchClipboardCompare() {
 async function launchDemo(kind: SessionKind) {
   try {
     const demo = await ensureDemoWorkspace();
+    const prefix = `${t('demoBtn')}: `;
     if (kind === 'folderCompare') {
-      openTab('folderCompare', demo.folderLeft, demo.folderRight, '示例: 文件夹对比');
+      openTab('folderCompare', demo.folderLeft, demo.folderRight, `${prefix}${t('folderCompare')}`);
     } else if (kind === 'folderSync') {
-      openTab('folderSync', demo.folderLeft, demo.folderRight, '示例: 文件夹同步');
+      openTab('folderSync', demo.folderLeft, demo.folderRight, `${prefix}${t('folderSync')}`);
+    } else if (kind === 'folderMerge') {
+      openTab(
+        'folderMerge',
+        demo.folderLeft,
+        demo.folderRight,
+        `${prefix}${t('folderMerge')}`,
+        demo.folderLeft,
+      );
     } else if (kind === 'textCompare') {
-      openTab('textCompare', demo.textLeft, demo.textRight, '示例: service.ts 对比');
+      openTab('textCompare', demo.textLeft, demo.textRight, `${prefix}service.ts`);
     } else if (kind === 'textMerge') {
-      openTab('textMerge', demo.mergeLeft, demo.mergeRight, '示例: 三路合并', demo.mergeBase, demo.mergeOutput);
+      openTab('textMerge', demo.mergeLeft, demo.mergeRight, `${prefix}${t('textMerge')}`, demo.mergeBase, demo.mergeOutput);
+    } else if (kind === 'patchApply') {
+      const [lDoc, rDoc] = await Promise.all([
+        readTextFile(demo.textLeft),
+        readTextFile(demo.textRight),
+      ]);
+      const patchText = await exportUnifiedPatch('a/service_v1.ts', 'b/service_v2.ts', lDoc.content, rDoc.content, 3);
+      openTab('patchApply', demo.textLeft, '', `${prefix}${t('patchApply')}`, undefined, undefined, {
+        initialLeftText: lDoc.content,
+        initialRightText: patchText,
+      });
     } else if (kind === 'tableCompare') {
-      openTab('tableCompare', demo.tableLeft, demo.tableRight, '示例: 价格表 CSV 对比');
+      openTab('tableCompare', demo.tableLeft, demo.tableRight, `${prefix}${t('tableCompare')}`);
     } else if (kind === 'hexCompare') {
-      openTab('hexCompare', demo.hexLeft, demo.hexRight, '示例: 固件十六进制对比');
+      openTab('hexCompare', demo.hexLeft, demo.hexRight, `${prefix}${t('hexCompare')}`);
     } else if (kind === 'pictureCompare') {
-      openTab('pictureCompare', demo.imageLeft, demo.imageRight, '示例: UI 图片对比');
+      openTab('pictureCompare', demo.imageLeft, demo.imageRight, `${prefix}${t('pictureCompare')}`);
     } else if (kind === 'gitCompare') {
-      openTab('gitCompare', demo.gitRepo, 'main..feature/v1.0.1', '示例: Git 分支对比');
+      openTab('gitCompare', demo.gitRepo, 'main...feature/v1.0.1', `${prefix}Git`);
     }
   } catch (err) {
     notify(String(err), 'error');
@@ -287,6 +379,10 @@ async function launchDemo(kind: SessionKind) {
 function openSaveSessionModal(kind: SessionKind, leftPath: string, rightPath: string, basePath?: string) {
   saveDraft.value = { kind, leftPath, rightPath, basePath };
   activeModal.value = 'saveSession';
+}
+
+function handleSaveRecentAsSession(r: RecentComparison) {
+  openSaveSessionModal(r.kind, r.leftPath, r.rightPath, r.basePath ?? undefined);
 }
 
 async function handleSaveSessionConfirm(name: string, folder: string, notes: string) {
@@ -307,13 +403,22 @@ async function handleSaveSessionConfirm(name: string, folder: string, notes: str
   await upsertSession(session);
   store.value = await loadSessionStore();
   activeModal.value = null;
-  notify(`已保存会话「${name}」`, 'success');
+  notify(`${t('toastSessionSaved')}: ${name}`, 'success');
+}
+
+async function handleTogglePinSaved(session: SavedSession) {
+  try {
+    await upsertSession({ ...session, pinned: !session.pinned });
+    store.value = await loadSessionStore();
+  } catch (err) {
+    notify(String(err), 'error');
+  }
 }
 
 async function handleDeleteSaved(id: string) {
   await deleteSession(id);
   store.value = await loadSessionStore();
-  notify('已删除会话', 'info');
+  notify(t('toastSessionDeleted'), 'info');
 }
 
 function openSavedSession(s: SavedSession) {
@@ -324,10 +429,12 @@ function openRecentSession(r: RecentComparison) {
   openTab(r.kind, r.leftPath, r.rightPath, undefined, r.basePath ?? undefined);
 }
 
-async function updatePrefs(next: AppPreferences) {
+async function updatePrefs(next: AppPreferences, silent = false) {
   store.value.preferences = await savePreferences(next);
-  applyThemeAndLocale(store.value.preferences);
-  notify('设置已保存', 'success');
+  applyPreferencesToDom(store.value.preferences);
+  if (!silent) {
+    notify(t('toastPrefsSaved'), 'success');
+  }
 }
 
 function cycleTheme() {
@@ -342,6 +449,46 @@ function toggleLocale() {
   void updatePrefs({ ...store.value.preferences, locale: nextLocale });
 }
 
+async function runUpdateCheck(manual: boolean) {
+  if (checkingUpdates.value) return;
+  checkingUpdates.value = true;
+  try {
+    const currentVer = appInfo.value?.version || FALLBACK_VERSION;
+    const res = await checkForUpdates(currentVer);
+    if (res.hasUpdate) {
+      const skipped = (store.value.preferences.skippedUpdateVersion ?? '').trim();
+      if (manual || res.latestVersion !== skipped) {
+        updateBanner.value = res;
+      }
+    } else if (manual) {
+      updateBanner.value = null;
+      notify(`${t('updateUpToDate')} (v${res.currentVersion})`, 'success');
+    }
+  } catch {
+    if (manual) {
+      notify(t('updateCheckFailed'), 'info');
+    }
+  } finally {
+    checkingUpdates.value = false;
+  }
+}
+
+async function handleOpenReleaseNotes() {
+  const url = updateBanner.value?.releaseUrl || GITHUB_RELEASES_PAGE;
+  try {
+    await openExternalUrl(url);
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
+async function handleSkipUpdateVersion() {
+  if (!updateBanner.value) return;
+  const ver = updateBanner.value.latestVersion;
+  updateBanner.value = null;
+  await updatePrefs({ ...store.value.preferences, skippedUpdateVersion: ver }, true);
+}
+
 function handleCommand(cmdId: string) {
   if (cmdId.startsWith('new:')) {
     openTab(cmdId.slice(4) as SessionKind);
@@ -349,8 +496,14 @@ function handleCommand(cmdId: string) {
     void launchDemo(cmdId.slice(5) as SessionKind);
   } else if (cmdId === 'action:clipboardCompare') {
     void launchClipboardCompare();
+  } else if (cmdId === 'action:checkUpdates') {
+    void runUpdateCheck(true);
   } else if (cmdId === 'modal:duplicates') {
     activeModal.value = 'duplicates';
+  } else if (cmdId === 'modal:preferences') {
+    activeModal.value = 'preferences';
+  } else if (cmdId === 'modal:shortcuts') {
+    activeModal.value = 'shortcuts';
   } else if (cmdId.startsWith('theme:')) {
     void updatePrefs({ ...store.value.preferences, theme: cmdId.slice(6) as AppPreferences['theme'] });
   } else if (cmdId === 'lang:toggle') {
@@ -438,12 +591,18 @@ function isTabEmpty(tab: WorkbenchTab): boolean {
 function isItemCompatibleWithTab(tabKind: WorkbenchTab['kind'], detectedKind: SessionKind): boolean {
   if (tabKind === 'home') return false;
   if (tabKind === 'gitCompare') return detectedKind === 'folderCompare';
-  if (tabKind === 'folderCompare' || tabKind === 'folderSync') return detectedKind === 'folderCompare';
+  if (tabKind === 'folderCompare' || tabKind === 'folderSync' || tabKind === 'folderMerge') {
+    return detectedKind === 'folderCompare';
+  }
   if (tabKind === 'pictureCompare') return detectedKind === 'pictureCompare';
   if (tabKind === 'tableCompare') return detectedKind === 'tableCompare' || detectedKind === 'textCompare';
   if (tabKind === 'hexCompare') return detectedKind !== 'folderCompare';
-  if (tabKind === 'textCompare' || tabKind === 'textMerge') {
-    return detectedKind === 'textCompare' || detectedKind === 'tableCompare';
+  if (tabKind === 'textCompare' || tabKind === 'textMerge' || tabKind === 'patchApply') {
+    return (
+      detectedKind === 'textCompare' ||
+      detectedKind === 'tableCompare' ||
+      detectedKind === 'patchApply'
+    );
   }
   return false;
 }
@@ -459,12 +618,14 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
   const cur = activeTab.value;
 
   try {
-    // 3+ items: open or reuse ONE 3-Way Merge tab with Left / Base / Right
+    // 3+ items: open or reuse ONE 3-Way Merge (FolderMerge if 3 dirs, else TextMerge)
     if (cleanPaths.length >= 3) {
       const [leftP, baseP, rightP] = cleanPaths;
+      const mergeKind = await detectSessionKind(leftP, rightP, baseP);
+      const targetKind: SessionKind = mergeKind === 'folderMerge' ? 'folderMerge' : 'textMerge';
       const existing = tabs.value.find(
         (tab) =>
-          tab.kind === 'textMerge' &&
+          tab.kind === targetKind &&
           tab.leftPath === leftP &&
           tab.basePath === baseP &&
           tab.rightPath === rightP,
@@ -473,21 +634,21 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
         activeTabId.value = existing.id;
         notify(
           isEn
-            ? `Switched to existing 3-Way Merge: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`
-            : `已切换到已有三路合并标签: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
+            ? `Switched to existing ${t(targetKind)}: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`
+            : `已切换到已有「${t(targetKind)}」标签: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
           'info',
         );
         return;
       }
-      if (cur && cur.kind === 'textMerge' && isTabEmpty(cur)) {
+      if (cur && cur.kind === targetKind && isTabEmpty(cur)) {
         updateTabPaths(cur, leftP, rightP, baseP);
       } else {
-        openTab('textMerge', leftP, rightP, undefined, baseP);
+        openTab(targetKind, leftP, rightP, undefined, baseP);
       }
       notify(
         isEn
-          ? `Opened 3-Way Merge: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`
-          : `已开启三路合并: 左 ${basename(leftP)} / 基准 ${basename(baseP)} / 右 ${basename(rightP)}`,
+          ? `Opened ${t(targetKind)}: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`
+          : `已开启「${t(targetKind)}」: 左 ${basename(leftP)} / 基准 ${basename(baseP)} / 右 ${basename(rightP)}`,
         'success',
       );
       return;
@@ -496,7 +657,8 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
     // 2 items: instant L ⇄ R compare (reuse blank matching tab or deduplicate identical tab)
     if (cleanPaths.length === 2) {
       const [p0, p1] = cleanPaths;
-      const kind = await detectSessionKind(p0, p1);
+      const isSecondPatch = /\.(patch|diff)$/i.test(p1) && !/\.(patch|diff)$/i.test(p0);
+      const kind: SessionKind = isSecondPatch ? 'patchApply' : await detectSessionKind(p0, p1);
       const existing = tabs.value.find(
         (tab) => tab.kind === kind && tab.leftPath === p0 && tab.rightPath === p1,
       );
@@ -530,17 +692,17 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
 
     // 1 item dropped onto chosen Left or Right half
     const single = cleanPaths[0];
-    const detectedKind = await detectSessionKind(single, single);
+    const detectedKind: SessionKind = /\.(patch|diff)$/i.test(single)
+      ? 'patchApply'
+      : await detectSessionKind(single, single);
     const sideLabelZh = side === 'left' ? '左侧' : '右侧';
     const sideLabelEn = side === 'left' ? 'Left' : 'Right';
 
     // Active tab is Git Compare and a folder was dropped -> update repo root
     if (cur && cur.kind === 'gitCompare' && detectedKind === 'folderCompare') {
-      let targetRepo = single;
       try {
         const info = await inspectGitRepo(single);
-        targetRepo = info.repoRoot;
-        updateTabPaths(cur, targetRepo, cur.rightPath);
+        updateTabPaths(cur, info.repoRoot, cur.rightPath);
         notify(
           isEn
             ? `Switched Git repo: ${basename(info.repoRoot)} (${info.currentBranch})`
@@ -579,7 +741,9 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
     }
 
     // Home tab or incompatible active tab -> auto-detect kind & open ONE clean tab with item on chosen side
-    if (side === 'left') {
+    if (detectedKind === 'patchApply') {
+      openTab('patchApply', '', single);
+    } else if (side === 'left') {
       openTab(detectedKind, single, '');
     } else {
       openTab(detectedKind, '', single);
@@ -607,7 +771,6 @@ function readBrowserFileAsText(file: File): Promise<string> {
 async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
   if (!files || files.length === 0) return;
 
-  // If the runtime exposes native OS paths on File objects, reuse the full native path pipeline.
   const nativePaths = files
     .map((f) => (f as File & { path?: string }).path?.trim() ?? '')
     .filter(Boolean);
@@ -793,9 +956,30 @@ const platformLabel = computed(() => {
   return `${appInfo.value.platform}/${appInfo.value.arch}`;
 });
 
+// Sync active tab's watched local paths with Rust `notify` file watcher
+watch(
+  () => {
+    const cur = activeTab.value;
+    const autoRef = store.value.preferences.autoRefresh !== false;
+    if (!autoRef || !cur || cur.kind === 'home') {
+      return { tabId: '', paths: [] as string[] };
+    }
+    const raw =
+      cur.kind === 'gitCompare'
+        ? [cur.leftPath]
+        : [cur.leftPath, cur.rightPath, cur.basePath ?? ''];
+    const paths = raw.map((p) => p.trim()).filter(Boolean);
+    return { tabId: cur.id, paths };
+  },
+  ({ tabId, paths }) => {
+    void watchActivePaths(tabId, paths);
+  },
+  { deep: true, immediate: true },
+);
+
 onMounted(async () => {
   isUnmounted = false;
-  applyThemeAndLocale(store.value.preferences);
+  applyPreferencesToDom(store.value.preferences);
   window.addEventListener('keydown', handleGlobalKeydown);
   window.addEventListener('dragenter', handleWindowDragEnter);
   window.addEventListener('dragover', handleWindowDragOver);
@@ -835,14 +1019,43 @@ onMounted(async () => {
     } catch {
       // Non-fatal if webview drag-drop listener is unavailable
     }
+
+    try {
+      const { listen } = await import('@tauri-apps/api/event');
+      const unlistenExt = await listen<{ tabId: string; paths: string[] }>(
+        'cleardiff://external-change',
+        (event) => {
+          if (store.value.preferences.autoRefresh === false) return;
+          const payload = event.payload;
+          if (!payload || payload.tabId !== activeTabId.value) return;
+          const tab = tabs.value.find((x) => x.id === payload.tabId);
+          if (!tab || tab.kind === 'home') return;
+          tab.refreshPaths = Array.isArray(payload.paths) ? payload.paths : [];
+          tab.refreshNonce = (tab.refreshNonce ?? 0) + 1;
+        },
+      );
+      if (isUnmounted) {
+        unlistenExt();
+      } else {
+        unlistenExternalChange = unlistenExt;
+      }
+    } catch {
+      // Non-fatal if event listener is unavailable
+    }
   }
+
   try {
     appInfo.value = await getAppInfo();
     store.value = await loadSessionStore();
-    applyThemeAndLocale(store.value.preferences);
+    applyPreferencesToDom(store.value.preferences);
     const cli = await getCliLaunchArgs();
     if (cli) {
       openTab(cli.kind, cli.leftPath, cli.rightPath, undefined, cli.basePath ?? undefined, cli.outputPath ?? undefined);
+    }
+    if (store.value.preferences.checkUpdates !== false) {
+      startupUpdateTimer = window.setTimeout(() => {
+        if (!isUnmounted) void runUpdateCheck(false);
+      }, 1800);
     }
   } catch (err) {
     notify(String(err), 'error');
@@ -851,6 +1064,10 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  if (startupUpdateTimer !== null) {
+    window.clearTimeout(startupUpdateTimer);
+    startupUpdateTimer = null;
+  }
   window.removeEventListener('keydown', handleGlobalKeydown);
   window.removeEventListener('dragenter', handleWindowDragEnter);
   window.removeEventListener('dragover', handleWindowDragOver);
@@ -862,6 +1079,11 @@ onBeforeUnmount(() => {
     unlistenDragDrop();
     unlistenDragDrop = null;
   }
+  if (unlistenExternalChange) {
+    unlistenExternalChange();
+    unlistenExternalChange = null;
+  }
+  void watchActivePaths('', []);
 });
 </script>
 
@@ -874,15 +1096,21 @@ onBeforeUnmount(() => {
         <span>{{ t('appName') }}</span>
       </div>
 
-      <div class="wb-menu-group">
+      <div class="wb-menu-group wb-topbar-nav">
         <button class="btn ghost sm" @click="openTab('folderCompare')">
           <Icon name="folderCompare" :size="13" /> {{ t('folderCompare') }}
+        </button>
+        <button class="btn ghost sm" @click="openTab('folderMerge')">
+          <Icon name="folderMerge" :size="13" /> {{ t('folderMerge') }}
         </button>
         <button class="btn ghost sm" @click="openTab('textCompare')">
           <Icon name="textCompare" :size="13" /> {{ t('textCompare') }}
         </button>
         <button class="btn ghost sm" @click="openTab('textMerge')">
           <Icon name="textMerge" :size="13" /> {{ t('textMerge') }}
+        </button>
+        <button class="btn ghost sm" @click="openTab('patchApply')">
+          <Icon name="patchApply" :size="13" /> {{ t('patchApply') }}
         </button>
         <button class="btn ghost sm" @click="openTab('tableCompare')">
           <Icon name="tableCompare" :size="13" /> {{ t('tableCompare') }}
@@ -897,30 +1125,99 @@ onBeforeUnmount(() => {
           <Icon name="gitCompare" :size="13" /> Git
         </button>
         <div class="toolbar-sep" />
-        <button class="btn ghost sm" @click="launchClipboardCompare" :title="`${t('clipboardCompare')} (Ctrl+Shift+V)`">
+        <button
+          class="btn ghost sm"
+          :title="`${t('clipboardCompare')} (Ctrl+Shift+V)`"
+          :aria-label="t('clipboardCompare')"
+          @click="launchClipboardCompare"
+        >
           <Icon name="clipboard" :size="13" />
         </button>
-        <button class="btn ghost sm" @click="activeModal = 'duplicates'" :title="t('duplicateFinder')">
+        <button
+          class="btn ghost sm"
+          :title="t('duplicateFinder')"
+          :aria-label="t('duplicateFinder')"
+          @click="activeModal = 'duplicates'"
+        >
           <Icon name="duplicate" :size="13" />
         </button>
       </div>
 
-      <div class="wb-menu-group">
-        <button class="btn sm" @click="activeModal = 'palette'" title="命令面板 (Ctrl+K)">
+      <div class="wb-menu-group wb-topbar-utils">
+        <button class="btn sm" :title="t('topbarPaletteTitle')" @click="activeModal = 'palette'">
           <Icon name="search" :size="13" /> Ctrl+K
         </button>
-        <button class="btn ghost sm" @click="cycleTheme" title="切换主题 (浅色 / 深色 / 护眼绿)">
+        <button
+          class="btn ghost sm"
+          :title="t('topbarThemeTitle')"
+          :aria-label="t('topbarThemeTitle')"
+          @click="cycleTheme"
+        >
           <Icon name="sun" :size="14" />
         </button>
-        <button class="btn ghost sm" @click="toggleLocale" title="中文 / English">
+        <button
+          class="btn ghost sm"
+          :title="t('topbarLocaleTitle')"
+          @click="toggleLocale"
+        >
           <Icon name="globe" :size="14" /> {{ store.preferences.locale === 'zh-CN' ? '中' : 'EN' }}
         </button>
-        <button class="btn ghost sm" @click="activeModal = 'preferences'" :title="t('preferences')">
+        <button
+          class="btn ghost sm"
+          :title="t('checkUpdates')"
+          :aria-label="t('checkUpdates')"
+          :disabled="checkingUpdates"
+          @click="runUpdateCheck(true)"
+        >
+          <Icon name="update" :size="14" />
+        </button>
+        <button
+          class="btn ghost sm"
+          :title="t('preferences')"
+          :aria-label="t('preferences')"
+          @click="activeModal = 'preferences'"
+        >
           <Icon name="settings" :size="14" />
         </button>
-        <button class="btn ghost sm" @click="activeModal = 'about'">?</button>
+        <button
+          class="btn ghost sm"
+          :title="t('topbarAboutTitle')"
+          :aria-label="t('about')"
+          @click="activeModal = 'about'"
+        >
+          ?
+        </button>
       </div>
     </header>
+
+    <!-- Calm Update Available Banner -->
+    <div v-if="updateBanner" class="wb-update-banner" role="status">
+      <div class="wb-update-banner-left">
+        <Icon name="update" :size="14" style="color: var(--diff-blue)" />
+        <span class="wb-update-banner-text">
+          <strong>{{ t('updateAvailableTitle') }} v{{ updateBanner.latestVersion }}</strong>
+          <span style="color: var(--text-secondary); margin-left: 6px">
+            (v{{ updateBanner.currentVersion }} → v{{ updateBanner.latestVersion }})
+          </span>
+        </span>
+      </div>
+      <div class="wb-update-banner-actions">
+        <button class="btn primary sm" @click="handleOpenReleaseNotes">
+          <Icon name="externalLink" :size="12" /> {{ t('updateViewRelease') }}
+        </button>
+        <button class="btn ghost sm" @click="handleSkipUpdateVersion">
+          {{ t('updateSkipVersion') }}
+        </button>
+        <button
+          class="btn ghost sm"
+          :title="t('close')"
+          :aria-label="t('close')"
+          @click="updateBanner = null"
+        >
+          <Icon name="close" :size="12" />
+        </button>
+      </div>
+    </div>
 
     <!-- Multi-Session Tab Bar -->
     <nav class="wb-tabs-bar">
@@ -936,12 +1233,20 @@ onBeforeUnmount(() => {
         <button
           v-if="tab.id !== 'home'"
           class="wb-tab-close"
+          :title="t('close')"
+          :aria-label="t('close')"
           @click.stop="closeTab(tab.id)"
         >
           <Icon name="close" :size="11" />
         </button>
       </div>
-      <button class="btn ghost sm" style="margin-bottom: 3px" title="新建会话 (主页)" @click="activeTabId = 'home'">
+      <button
+        class="btn ghost sm"
+        style="margin-bottom: 3px"
+        :title="t('topbarNewTabTitle')"
+        :aria-label="t('topbarNewTabTitle')"
+        @click="activeTabId = 'home'"
+      >
         <Icon name="plus" :size="13" />
       </button>
     </nav>
@@ -958,8 +1263,10 @@ onBeforeUnmount(() => {
             @new-session="(k) => openTab(k)"
             @launch-demo="launchDemo"
             @open-saved="openSavedSession"
+            @toggle-pin-saved="handleTogglePinSaved"
             @delete-saved="handleDeleteSaved"
             @open-recent="openRecentSession"
+            @save-recent="handleSaveRecentAsSession"
             @clipboard-compare="launchClipboardCompare"
             @open-duplicates="activeModal = 'duplicates'"
           />
@@ -968,9 +1275,16 @@ onBeforeUnmount(() => {
             v-else-if="tab.kind === 'folderCompare'"
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('folderCompare')"
+            :timestamp-tolerance-secs="store.preferences.timestampToleranceSecs"
+            :confirm-before-delete="store.preferences.confirmBeforeDelete"
+            :permanent-delete="store.preferences.permanentDelete"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
-            @open-tab="(k, l, r, title) => openTab(k, l, r, title)"
+            @open-tab="(k, l, r, title, b, o) => openTab(k, l, r, title, b, o)"
             @save-session="(l, r) => openSaveSessionModal('folderCompare', l, r)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('folderCompare', opts)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -979,8 +1293,32 @@ onBeforeUnmount(() => {
             v-else-if="tab.kind === 'folderSync'"
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('folderSync')"
+            :timestamp-tolerance-secs="store.preferences.timestampToleranceSecs"
+            :confirm-before-delete="store.preferences.confirmBeforeDelete"
+            :permanent-delete="store.preferences.permanentDelete"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @save-session="(l, r) => openSaveSessionModal('folderSync', l, r)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('folderSync', opts)"
+            @notify="notify"
+            @status="(s) => (statusText = s)"
+          />
+
+          <FolderMergeView
+            v-else-if="tab.kind === 'folderMerge'"
+            :left-path="tab.leftPath"
+            :right-path="tab.rightPath"
+            :base-path="tab.basePath"
+            :output-path="tab.outputPath"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('folderMerge')"
+            @update-paths="(l, r, b, o) => updateTabPaths(tab, l, r, b, o)"
+            @open-tab="(k, l, r, title, b, o) => openTab(k as SessionKind, l, r, title, b, o)"
+            @save-session="(l, r, b) => openSaveSessionModal('folderMerge', l, r, b)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('folderMerge', opts)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -990,13 +1328,22 @@ onBeforeUnmount(() => {
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
             :font-size="store.preferences.fontSize"
+            :font-family="store.preferences.editorFontFamily"
+            :tab-size="store.preferences.tabSize"
+            :word-wrap="store.preferences.wordWrap"
+            :show-line-numbers="store.preferences.showLineNumbers"
             :show-whitespace="store.preferences.showWhitespace"
             :initial-left-text="tab.initialLeftText"
             :initial-right-text="tab.initialRightText"
             :initial-left-label="tab.initialLeftLabel"
             :initial-right-label="tab.initialRightLabel"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('textCompare')"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
+            @open-tab="(k, l, r, title) => openTab(k as SessionKind, l, r, title)"
             @save-session="(l, r) => openSaveSessionModal('textCompare', l, r)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('textCompare', opts)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1007,11 +1354,41 @@ onBeforeUnmount(() => {
             :base-path="tab.basePath || ''"
             :right-path="tab.rightPath"
             :output-path="tab.outputPath"
+            :font-size="store.preferences.fontSize"
+            :font-family="store.preferences.editorFontFamily"
+            :tab-size="store.preferences.tabSize"
+            :word-wrap="store.preferences.wordWrap"
+            :show-line-numbers="store.preferences.showLineNumbers"
             :initial-left-text="tab.initialLeftText"
             :initial-base-text="tab.initialBaseText"
             :initial-right-text="tab.initialRightText"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('textMerge')"
             @update-paths="(l, r, b, o) => updateTabPaths(tab, l, r, b, o)"
             @save-session="(l, r, b) => openSaveSessionModal('textMerge', l, r, b)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('textMerge', opts)"
+            @notify="notify"
+            @status="(s) => (statusText = s)"
+          />
+
+          <PatchApplyView
+            v-else-if="tab.kind === 'patchApply'"
+            :left-path="tab.leftPath"
+            :right-path="tab.rightPath"
+            :font-size="store.preferences.fontSize"
+            :font-family="store.preferences.editorFontFamily"
+            :tab-size="store.preferences.tabSize"
+            :word-wrap="store.preferences.wordWrap"
+            :show-line-numbers="store.preferences.showLineNumbers"
+            :initial-target-text="tab.initialLeftText"
+            :initial-patch-text="tab.initialRightText"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('patchApply')"
+            @update-paths="(l, r) => updateTabPaths(tab, l, r)"
+            @save-session="(l, r) => openSaveSessionModal('patchApply', l, r)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('patchApply', opts)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1020,8 +1397,12 @@ onBeforeUnmount(() => {
             v-else-if="tab.kind === 'tableCompare'"
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('tableCompare')"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @save-session="(l, r) => openSaveSessionModal('tableCompare', l, r)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('tableCompare', opts)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1030,8 +1411,12 @@ onBeforeUnmount(() => {
             v-else-if="tab.kind === 'hexCompare'"
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('hexCompare')"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @save-session="(l, r) => openSaveSessionModal('hexCompare', l, r)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('hexCompare', opts)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1040,8 +1425,12 @@ onBeforeUnmount(() => {
             v-else-if="tab.kind === 'pictureCompare'"
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('pictureCompare')"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @save-session="(l, r) => openSaveSessionModal('pictureCompare', l, r)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('pictureCompare', opts)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1050,10 +1439,14 @@ onBeforeUnmount(() => {
             v-else-if="tab.kind === 'gitCompare'"
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            :default-options="getViewDefaults('gitCompare')"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @open-tab="(k, l, r, title) => openTab(k, l, r, title)"
             @open-merge-conflict="handleOpenMergeConflict"
             @save-session="(l, r) => openSaveSessionModal('gitCompare', l, r)"
+            @update-default-options="(opts) => handleUpdateViewDefaults('gitCompare', opts)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1064,11 +1457,11 @@ onBeforeUnmount(() => {
     <!-- Bottom Precision Status Bar -->
     <footer class="wb-statusbar">
       <div style="display: flex; align-items: center; gap: 10px; overflow: hidden">
-        <span>{{ statusText }}</span>
+        <span>{{ statusText || t('ready') }}</span>
       </div>
       <div style="display: flex; align-items: center; gap: 12px; flex-shrink: 0">
         <span>{{ activeTab.kind === 'home' ? t('home') : t(activeTab.kind) }}</span>
-        <span>v{{ appInfo?.version || '1.0.2' }}</span>
+        <span>v{{ appInfo?.version || FALLBACK_VERSION }}</span>
         <span>{{ platformLabel }}</span>
       </div>
     </footer>
@@ -1079,10 +1472,13 @@ onBeforeUnmount(() => {
       :preferences="store.preferences"
       :app-info="appInfo"
       :save-draft="saveDraft"
+      :checking-updates="checkingUpdates"
       @close="activeModal = null"
       @run-command="handleCommand"
       @save-session-confirm="handleSaveSessionConfirm"
-      @save-preferences="updatePrefs"
+      @save-preferences="(p) => updatePrefs(p)"
+      @reset-view-defaults="handleResetViewDefaults"
+      @check-updates="runUpdateCheck(true)"
       @open-compare="handleOpenDuplicateCompare"
       @notify="notify"
     />

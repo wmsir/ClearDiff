@@ -73,7 +73,7 @@ export function highlightCodeLine(text: string, lang: string): string {
   if (!kw) return esc;
   // Highlight strings first using placeholder tokens so keywords inside strings are untouched
   const strings: string[] = [];
-  let masked = esc.replace(/(&quot;[^&]*?&quot;|'[^']*?')/g, (m) => {
+  let masked = esc.replace(/(&quot;(?:[^&]|&(?!quot;))*?&quot;|'(?:[^'&]|&(?!#39;))*?')/g, (m) => {
     const idx = strings.length;
     strings.push(`<span class="tok-str">${m}</span>`);
     return `\u0001STR${idx}\u0002`;

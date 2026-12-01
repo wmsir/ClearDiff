@@ -127,15 +127,25 @@ fn resolve_encoding(name: &str) -> (&'static Encoding, &'static str, bool) {
         "UTF-8 BOM" | "UTF-8-BOM" | "UTF8-BOM" => (UTF_8, "UTF-8", true),
         "UTF-8" | "UTF8" => (UTF_8, "UTF-8", false),
         "GBK" | "GB18030" | "GB2312" => (GB18030, "GB18030", false),
-        "UTF-16LE" | "UTF-16 LE" => (UTF_16LE, "UTF-16 LE", true),
-        "UTF-16BE" | "UTF-16 BE" => (UTF_16BE, "UTF-16 BE", true),
+        "UTF-16LE" | "UTF-16 LE" => (UTF_16LE, "UTF-16 LE", false),
+        "UTF-16BE" | "UTF-16 BE" => (UTF_16BE, "UTF-16 BE", false),
         "WINDOWS-1252" | "CP1252" | "ISO-8859-1" | "LATIN1" => (WINDOWS_1252, "Windows-1252", false),
-        _ => (UTF_8, "UTF-8", false),
+        _ => {
+            if let Some(enc) = Encoding::for_label(name.trim().as_bytes()) {
+                (enc, enc.name(), false)
+            } else {
+                (UTF_8, "UTF-8", false)
+            }
+        }
     }
 }
 
-/// Decodes raw bytes into normalized LF text along with detected encoding & BOM metadata.
-pub fn decode_bytes(raw: &[u8], encoding_override: Option<&str>) -> (String, String, bool, LineEnding) {
+/// Decodes raw bytes preserving the original line endings (`\r\n`, `\r`, `\n`),
+/// along with detected encoding, BOM flag, and line-ending classification.
+pub fn decode_bytes_raw(
+    raw: &[u8],
+    encoding_override: Option<&str>,
+) -> (String, String, bool, LineEnding) {
     let (enc, label, has_bom, slice) = if let Some(ov) = encoding_override {
         let (e, lbl, wants_bom) = resolve_encoding(ov);
         let stripped = if e == UTF_8 && raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -172,6 +182,12 @@ pub fn decode_bytes(raw: &[u8], encoding_override: Option<&str>) -> (String, Str
 
     let (decoded, _, _) = enc.decode(slice);
     let line_ending = detect_line_ending(&decoded);
+    (decoded.into_owned(), label, has_bom, line_ending)
+}
+
+/// Decodes raw bytes into normalized LF text along with detected encoding & BOM metadata.
+pub fn decode_bytes(raw: &[u8], encoding_override: Option<&str>) -> (String, String, bool, LineEnding) {
+    let (decoded, label, has_bom, line_ending) = decode_bytes_raw(raw, encoding_override);
     let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
     (normalized, label, has_bom, line_ending)
 }
@@ -276,6 +292,7 @@ pub fn write_text_file(
             std::fs::create_dir_all(parent)?;
         }
     }
+    let (_, resolved_label, _) = resolve_encoding(encoding);
     let bytes = encode_text(content, encoding, line_ending, with_bom);
     std::fs::write(path, &bytes)?;
     let line_count = if content.is_empty() {
@@ -287,7 +304,7 @@ pub fn write_text_file(
         path: clean_display_path(path),
         byte_size: bytes.len() as u64,
         line_count,
-        encoding: encoding.to_string(),
+        encoding: resolved_label.to_string(),
         has_bom: with_bom,
         line_ending: LineEnding::from_label(line_ending).as_str().to_string(),
     })
@@ -312,6 +329,31 @@ mod tests {
         assert_eq!(decoded16, sample);
         assert_eq!(enc16, "UTF-16 LE");
         assert!(bom16);
+    }
+
+    #[test]
+    fn roundtrips_chardetng_encodings_and_utf16_no_bom_override() {
+        // Shift_JIS must round-trip without falling back to UTF-8.
+        let jp = "こんにちは世界\nテスト";
+        let sjis = encode_text(jp, "Shift_JIS", "LF", false);
+        assert_ne!(sjis, jp.as_bytes());
+        let (decoded_jp, enc_jp, bom_jp, _) = decode_bytes(&sjis, Some("Shift_JIS"));
+        assert_eq!(decoded_jp, jp);
+        assert_eq!(enc_jp, "Shift_JIS");
+        assert!(!bom_jp);
+
+        // UTF-16 LE override on BOM-less bytes must not fabricate has_bom=true.
+        let u16_no_bom = encode_text("hello", "UTF-16 LE", "LF", false);
+        assert!(!u16_no_bom.starts_with(&[0xFF, 0xFE]));
+        let (decoded, enc, bom, _) = decode_bytes(&u16_no_bom, Some("UTF-16 LE"));
+        assert_eq!(decoded, "hello");
+        assert_eq!(enc, "UTF-16 LE");
+        assert!(!bom);
+
+        // decode_bytes_raw preserves CRLF for ignore_line_endings: false comparisons.
+        let (raw_text, _, _, eol) = decode_bytes_raw(b"a\r\nb\r\n", None);
+        assert_eq!(raw_text, "a\r\nb\r\n");
+        assert_eq!(eol, LineEnding::CrLf);
     }
 
     #[test]

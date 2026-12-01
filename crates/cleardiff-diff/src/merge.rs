@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use similar::{DiffOp, TextDiff};
 
@@ -57,7 +59,9 @@ struct EditRange {
 fn collect_edits(base: &[String], side: &[String]) -> Vec<EditRange> {
     let base_refs: Vec<&str> = base.iter().map(String::as_str).collect();
     let side_refs: Vec<&str> = side.iter().map(String::as_str).collect();
-    let diff = TextDiff::from_slices(&base_refs, &side_refs);
+    let diff = TextDiff::configure()
+        .timeout(Duration::from_secs(3))
+        .diff_slices(&base_refs, &side_refs);
     let mut edits = Vec::new();
     for op in diff.ops() {
         match *op {
@@ -100,6 +104,7 @@ fn to_lines(text: &str) -> Vec<String> {
         return Vec::new();
     }
     text.replace("\r\n", "\n")
+        .replace('\r', "\n")
         .split('\n')
         .map(String::from)
         .collect()
@@ -322,5 +327,15 @@ mod tests {
         assert!(res.merged_text.contains("line1_left"));
         assert!(res.merged_text.contains("line5_right"));
         assert!(res.merged_text.contains("<<<<<<< LEFT"));
+    }
+
+    #[test]
+    fn handles_bare_cr_line_endings() {
+        let base = "a\rb\rc";
+        let left = "a_l\rb\rc";
+        let right = "a\rb\rc_r";
+        let res = merge_three_way(left, base, right);
+        assert_eq!(res.conflict_count, 0);
+        assert_eq!(res.merged_text, "a_l\nb\nc_r");
     }
 }

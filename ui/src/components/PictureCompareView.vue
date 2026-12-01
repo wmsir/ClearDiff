@@ -1,14 +1,108 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
-import { compareImages, pickFile } from '../api/ipc';
-import type { ImageCompareResult } from '../api/types';
+import { activeLocale, t } from '../i18n';
+import { compareImages, isTauriRuntime, pickFile } from '../api/ipc';
+import type { ImageCompareResult, ImageDiffStats, ImageMetaDto } from '../api/types';
 import { formatBytes } from '../utils/format';
+
+// ---------- Local types mirroring crates/cleardiff-media (until wired in api/types.ts) ----------
+
+export interface DiffBoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  pixelCount: number;
+}
+
+export interface ExifTagDto {
+  key: string;
+  name: string;
+  group: string;
+  value: string;
+}
+
+export interface ImageMetadataDto {
+  path: string;
+  format: string;
+  width: number;
+  height: number;
+  colorType: string;
+  bitsPerPixel: number;
+  hasAlpha: boolean;
+  fileSize: number;
+  sha256: string;
+  exif: ExifTagDto[];
+}
+
+export interface MetadataRow {
+  key: string;
+  group: string;
+  label: string;
+  left: string | null;
+  right: string | null;
+  differs: boolean;
+}
+
+export interface ImageMetadataCompare {
+  left: ImageMetadataDto;
+  right: ImageMetadataDto;
+  rows: MetadataRow[];
+  differingRows: number;
+}
+
+type ImageDiffStatsExt = ImageDiffStats & {
+  diffBbox?: DiffBoundingBox | null;
+};
+
+type ImageCompareResultExt = Omit<ImageCompareResult, 'stats'> & {
+  stats: ImageDiffStatsExt;
+};
+
+type ViewMode = 'diff' | 'sideBySide' | 'swipe' | 'blend';
+type PaneKind = 'left' | 'right' | 'diff' | 'swipe' | 'blend';
+
+interface PixelBuffer {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+}
+
+interface PixelRgba {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+  hex: string;
+  hexAlpha: string;
+  css: string;
+}
+
+interface InspectedPixel {
+  x: number;
+  y: number;
+  pane: PaneKind;
+  left: PixelRgba | null;
+  right: PixelRgba | null;
+  diff: PixelRgba | null;
+  dr: number | null;
+  dg: number | null;
+  db: number | null;
+  da: number | null;
+  maxDelta: number | null;
+  status: 'equal' | 'diff' | 'overhang' | 'empty';
+}
+
+// ---------- Props & Emits (includes Platform Contract #54/#57) ----------
 
 const props = defineProps<{
   leftPath: string;
   rightPath: string;
+  refreshNonce?: number;
+  refreshPaths?: string[];
+  defaultOptions?: Record<string, unknown>;
 }>();
 
 const emit = defineEmits<{
@@ -16,18 +110,916 @@ const emit = defineEmits<{
   (e: 'save-session', left: string, right: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
+  (e: 'update-default-options', opts: Record<string, unknown>): void;
 }>();
+
+// ---------- Bilingual i18n (zh-CN / en-US) ----------
+
+const LOCAL_I18N: Record<'zh-CN' | 'en-US', Record<string, string>> = {
+  'zh-CN': {
+    leftPlaceholder: '左侧图片路径...',
+    rightPlaceholder: '右侧图片路径...',
+    pickLeftImage: '选择左侧图片',
+    pickRightImage: '选择右侧图片',
+    zoomOut: '缩小',
+    zoomIn: '放大',
+    zoomFit: '适应',
+    zoomFitTitle: '缩放适应视口',
+    zoomOneToOneTitle: '原始 1:1 像素尺寸',
+    diffBbox: '差异框',
+    diffBboxTitle: '显示 / 隐藏差异像素包围盒',
+    jumpToBboxTitle: '点击居中并缩放至差异区域',
+    metadataBtn: '元数据 / EXIF',
+    metadataTitle: '元数据与 EXIF 对比',
+    metadataOnlyDiff: '仅显示差异',
+    metadataFallbackNote: '基础元数据摘要（完整 EXIF 需桌面端）',
+    metadataProp: '属性 / 标签',
+    metadataGroup: '分组',
+    metadataBasic: '基础',
+    metadataExif: 'EXIF',
+    metadataAllEqual: '所有元数据字段一致',
+    metadataNone: '暂无元数据',
+    metadataDiffSummary: '项差异',
+    metadataTotal: '共',
+    metadataRowsUnit: '项',
+    closePanel: '关闭面板',
+    identicalPixels: '✓ 像素完全一致',
+    diffPixels: '差异像素',
+    leftShort: '左',
+    rightShort: '右',
+    maxDelta: '最大通道差',
+    bboxLabel: '差异框',
+    swipePos: '卷帘位置',
+    blendOpacity: '右侧透明度',
+    leftOriginal: '左侧原图',
+    rightOriginal: '右侧原图',
+    diffMapTitle: '像素容差差异图 (红=像素变化 / 蓝=尺寸超出)',
+    swipeTitle: '卷帘对比 (左 / 右 1:1 左上角对齐)',
+    blendTitle: '透明叠加对比 (1:1 左上角对齐)',
+    inspectorHint: '悬停任意画面查看双侧像素 RGBA / #HEX · 拖拽平移 · 滚轮以光标为中心缩放 · 单击锁定像素',
+    inspectorCoord: '坐标',
+    inspectorLeft: '左',
+    inspectorRight: '右',
+    inspectorDiff: '差异图',
+    inspectorOutOfBounds: '超出范围',
+    inspectorEqual: '一致',
+    inspectorDiffTag: '差异',
+    inspectorOverhang: '尺寸超出',
+    inspectorEmpty: '空白区',
+    inspectorPinned: '已锁定',
+    inspectorUnpin: '取消锁定像素',
+    emptyHint: '支持 PNG / JPEG / WebP / GIF / BMP / ICO / TIFF，提供同步缩放平移、双侧像素取色、EXIF 对比与差异包围盒',
+    statusPrefix: '图片对比',
+    metaDimensions: '尺寸',
+    metaFormat: '格式',
+    metaColorType: '色彩类型',
+    metaBitsPerPixel: '色深 (位/像素)',
+    metaHasAlpha: 'Alpha 通道',
+    metaFileSize: '文件大小',
+    metaSha256: 'SHA-256',
+    yes: '有',
+    no: '无',
+    externalReloaded: '文件已在外部修改，已刷新',
+  },
+  'en-US': {
+    leftPlaceholder: 'Left image path...',
+    rightPlaceholder: 'Right image path...',
+    pickLeftImage: 'Select Left Image',
+    pickRightImage: 'Select Right Image',
+    zoomOut: 'Zoom out',
+    zoomIn: 'Zoom in',
+    zoomFit: 'Fit',
+    zoomFitTitle: 'Fit image to viewport',
+    zoomOneToOneTitle: 'Actual 1:1 pixel size',
+    diffBbox: 'Diff Box',
+    diffBboxTitle: 'Toggle difference bounding box overlay',
+    jumpToBboxTitle: 'Click to center and zoom to the differing region',
+    metadataBtn: 'Metadata / EXIF',
+    metadataTitle: 'Metadata & EXIF Comparison',
+    metadataOnlyDiff: 'Only differences',
+    metadataFallbackNote: 'Basic summary (full EXIF requires desktop)',
+    metadataProp: 'Property / Tag',
+    metadataGroup: 'Group',
+    metadataBasic: 'Basic',
+    metadataExif: 'EXIF',
+    metadataAllEqual: 'All metadata fields match',
+    metadataNone: 'No metadata available',
+    metadataDiffSummary: 'diff',
+    metadataTotal: 'total',
+    metadataRowsUnit: '',
+    closePanel: 'Close panel',
+    identicalPixels: '✓ Pixels identical',
+    diffPixels: 'Diff pixels',
+    leftShort: 'L',
+    rightShort: 'R',
+    maxDelta: 'Max Δ',
+    bboxLabel: 'BBox',
+    swipePos: 'Swipe',
+    blendOpacity: 'Right opacity',
+    leftOriginal: 'Left Original',
+    rightOriginal: 'Right Original',
+    diffMapTitle: 'Tolerance Pixel Diff (Red = changed / Cyan = overhang)',
+    swipeTitle: 'Swipe Compare (Top-left 1:1 aligned)',
+    blendTitle: 'Onion-skin Blend (Top-left 1:1 aligned)',
+    inspectorHint: 'Hover any pane to inspect Left/Right RGBA & #HEX · Drag to pan · Scroll to zoom at cursor · Click to pin pixel',
+    inspectorCoord: 'XY',
+    inspectorLeft: 'L',
+    inspectorRight: 'R',
+    inspectorDiff: 'Diff',
+    inspectorOutOfBounds: 'Out of bounds',
+    inspectorEqual: 'Equal',
+    inspectorDiffTag: 'Diff',
+    inspectorOverhang: 'Overhang',
+    inspectorEmpty: 'Empty',
+    inspectorPinned: 'Pinned',
+    inspectorUnpin: 'Unpin pixel',
+    emptyHint: 'Supports PNG / JPEG / WebP / GIF / BMP / ICO / TIFF with synced pan & zoom, dual pixel inspector, EXIF diff & bounding box',
+    statusPrefix: 'Picture Compare',
+    metaDimensions: 'Dimensions',
+    metaFormat: 'Format',
+    metaColorType: 'Color type',
+    metaBitsPerPixel: 'Bits per pixel',
+    metaHasAlpha: 'Alpha channel',
+    metaFileSize: 'File size',
+    metaSha256: 'SHA-256',
+    yes: 'Yes',
+    no: 'No',
+    externalReloaded: 'File changed on disk — reloaded',
+  },
+};
+
+function tr(key: string): string {
+  const globalVal = t(key);
+  if (globalVal !== key) return globalVal;
+  const loc = activeLocale.value === 'en-US' ? 'en-US' : 'zh-CN';
+  return LOCAL_I18N[loc][key] ?? LOCAL_I18N['en-US'][key] ?? key;
+}
+
+// ---------- View state (initialized from defaultOptions) ----------
+
+const VALID_MODES: ViewMode[] = ['diff', 'sideBySide', 'swipe', 'blend'];
+
+function readOptMode(opts?: Record<string, unknown>): ViewMode {
+  const m = opts?.viewMode;
+  return typeof m === 'string' && VALID_MODES.includes(m as ViewMode) ? (m as ViewMode) : 'diff';
+}
+
+function readOptNum(opts: Record<string, unknown> | undefined, key: string, fallback: number, min: number, max: number): number {
+  const v = opts?.[key];
+  return typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : fallback;
+}
+
+function readOptBool(opts: Record<string, unknown> | undefined, key: string, fallback: boolean): boolean {
+  const v = opts?.[key];
+  return typeof v === 'boolean' ? v : fallback;
+}
 
 const leftPathIn = ref(props.leftPath);
 const rightPathIn = ref(props.rightPath);
-const result = ref<ImageCompareResult | null>(null);
-const viewMode = ref<'diff' | 'sideBySide' | 'swipe' | 'blend'>('diff');
-const tolerance = ref(5);
-const ignoreAlpha = ref(false);
-const zoom = ref(100);
+const result = ref<ImageCompareResultExt | null>(null);
+const metaCompare = ref<ImageMetadataCompare | null>(null);
+const metaSource = ref<'backend' | 'fallback'>('fallback');
+const loading = ref(false);
+
+const viewMode = ref<ViewMode>(readOptMode(props.defaultOptions));
+const tolerance = ref(readOptNum(props.defaultOptions, 'tolerance', 5, 0, 128));
+const ignoreAlpha = ref(readOptBool(props.defaultOptions, 'ignoreAlpha', false));
+const showBbox = ref(readOptBool(props.defaultOptions, 'showBbox', true));
+const showMetadata = ref(readOptBool(props.defaultOptions, 'showMetadata', false));
+const onlyDiffMeta = ref(readOptBool(props.defaultOptions, 'onlyDiffMeta', false));
 const swipePercent = ref(50);
 const blendOpacity = ref(50);
-const loading = ref(false);
+
+function emitDefaultOptions() {
+  emit('update-default-options', {
+    viewMode: viewMode.value,
+    tolerance: tolerance.value,
+    ignoreAlpha: ignoreAlpha.value,
+    showBbox: showBbox.value,
+    showMetadata: showMetadata.value,
+    onlyDiffMeta: onlyDiffMeta.value,
+  });
+}
+
+function setViewMode(mode: ViewMode) {
+  if (viewMode.value === mode) return;
+  viewMode.value = mode;
+  emitDefaultOptions();
+}
+
+function toggleBbox() {
+  showBbox.value = !showBbox.value;
+  emitDefaultOptions();
+}
+
+function toggleMetadata() {
+  showMetadata.value = !showMetadata.value;
+  emitDefaultOptions();
+}
+
+function toggleOnlyDiffMeta() {
+  onlyDiffMeta.value = !onlyDiffMeta.value;
+  emitDefaultOptions();
+}
+
+// ---------- Synchronized Pan & Zoom ----------
+
+const MIN_SCALE = 0.02;
+const MAX_SCALE = 16;
+
+const scale = ref(1);
+const viewCenterX = ref(0);
+const viewCenterY = ref(0);
+const isPanning = ref(false);
+const isDraggingSwipe = ref(false);
+
+const vpLeftRef = ref<HTMLElement | null>(null);
+const vpDiffRef = ref<HTMLElement | null>(null);
+const vpRightRef = ref<HTMLElement | null>(null);
+const vpOverlayRef = ref<HTMLElement | null>(null);
+
+const stageW = computed(() =>
+  result.value ? Math.max(result.value.left.width, result.value.right.width, 1) : 1,
+);
+const stageH = computed(() =>
+  result.value ? Math.max(result.value.left.height, result.value.right.height, 1) : 1,
+);
+const zoomPercent = computed(() => Math.round(scale.value * 100));
+const isPixelated = computed(() => scale.value >= 2);
+
+const stageTransformStyle = computed(() => ({
+  width: `${stageW.value}px`,
+  height: `${stageH.value}px`,
+  transform: `translate3d(${(-viewCenterX.value * scale.value).toFixed(2)}px, ${(-viewCenterY.value * scale.value).toFixed(2)}px, 0) scale(${scale.value})`,
+}));
+
+function clampScale(s: number): number {
+  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, s));
+}
+
+function clampCenter(v: number, dim: number): number {
+  return Math.min(dim, Math.max(0, v));
+}
+
+function getActiveViewportDims(): { width: number; height: number } {
+  const candidates: (HTMLElement | null)[] =
+    viewMode.value === 'diff'
+      ? [vpLeftRef.value, vpDiffRef.value, vpRightRef.value]
+      : viewMode.value === 'sideBySide'
+        ? [vpLeftRef.value, vpRightRef.value]
+        : [vpOverlayRef.value];
+  const measured = candidates
+    .filter((el): el is HTMLElement => el !== null && el.clientWidth > 0 && el.clientHeight > 0);
+  if (measured.length === 0) return { width: 480, height: 360 };
+  const width = Math.min(...measured.map((el) => el.clientWidth));
+  const height = Math.min(...measured.map((el) => el.clientHeight));
+  return { width, height };
+}
+
+function fitToView(maxAutoScale = MAX_SCALE) {
+  if (!result.value) return;
+  const { width, height } = getActiveViewportDims();
+  const pad = 28;
+  const availW = Math.max(32, width - pad);
+  const availH = Math.max(32, height - pad);
+  const fit = Math.min(availW / stageW.value, availH / stageH.value, maxAutoScale);
+  scale.value = clampScale(fit);
+  viewCenterX.value = stageW.value / 2;
+  viewCenterY.value = stageH.value / 2;
+}
+
+function resetZoomOneToOne() {
+  if (!result.value) return;
+  scale.value = 1;
+  viewCenterX.value = stageW.value / 2;
+  viewCenterY.value = stageH.value / 2;
+}
+
+function stepZoom(factor: number) {
+  if (!result.value) return;
+  scale.value = clampScale(scale.value * factor);
+}
+
+function zoomToBbox() {
+  const box = effectiveBbox.value;
+  if (!box || !result.value) return;
+  const { width, height } = getActiveViewportDims();
+  const availW = Math.max(48, width - 48);
+  const availH = Math.max(48, height - 48);
+  const fit = Math.min(availW / Math.max(box.width, 8), availH / Math.max(box.height, 8));
+  scale.value = clampScale(fit);
+  viewCenterX.value = clampCenter(box.x + box.width / 2, stageW.value);
+  viewCenterY.value = clampCenter(box.y + box.height / 2, stageH.value);
+}
+
+function clientToImageCoords(
+  el: HTMLElement,
+  clientX: number,
+  clientY: number,
+): { imgX: number; imgY: number; px: number; py: number } {
+  const rect = el.getBoundingClientRect();
+  const mx = clientX - rect.left - rect.width / 2;
+  const my = clientY - rect.top - rect.height / 2;
+  const imgX = viewCenterX.value + mx / scale.value;
+  const imgY = viewCenterY.value + my / scale.value;
+  return {
+    imgX,
+    imgY,
+    px: Math.floor(imgX),
+    py: Math.floor(imgY),
+  };
+}
+
+function onViewportWheel(e: WheelEvent, pane: PaneKind) {
+  if (!result.value) return;
+  e.preventDefault();
+  const el = e.currentTarget as HTMLElement | null;
+  if (!el) return;
+
+  const rect = el.getBoundingClientRect();
+  const mx = e.clientX - rect.left - rect.width / 2;
+  const my = e.clientY - rect.top - rect.height / 2;
+  const oldScale = scale.value;
+  const imgX = viewCenterX.value + mx / oldScale;
+  const imgY = viewCenterY.value + my / oldScale;
+
+  // Exponential factor feels consistent across mouse wheels and precision trackpads
+  const factor = Math.min(1.4, Math.max(0.7, Math.exp(-e.deltaY * 0.0015)));
+  const nextScale = clampScale(oldScale * factor);
+  scale.value = nextScale;
+  viewCenterX.value = clampCenter(imgX - mx / nextScale, stageW.value);
+  viewCenterY.value = clampCenter(imgY - my / nextScale, stageH.value);
+
+  updateHoverAtClient(el, e.clientX, e.clientY, pane);
+}
+
+let panPointerId: number | null = null;
+let panStartClientX = 0;
+let panStartClientY = 0;
+let panStartCenterX = 0;
+let panStartCenterY = 0;
+let panMoved = false;
+
+function onViewportPointerDown(e: PointerEvent) {
+  if (!result.value) return;
+  if (e.button !== 0 && e.button !== 1) return;
+  const el = e.currentTarget as HTMLElement | null;
+  if (!el) return;
+  e.preventDefault();
+  panPointerId = e.pointerId;
+  panStartClientX = e.clientX;
+  panStartClientY = e.clientY;
+  panStartCenterX = viewCenterX.value;
+  panStartCenterY = viewCenterY.value;
+  panMoved = false;
+  isPanning.value = true;
+  try {
+    el.setPointerCapture(e.pointerId);
+  } catch {
+    // synthetic pointer events may not support capture
+  }
+}
+
+function onViewportPointerMove(e: PointerEvent, pane: PaneKind) {
+  const el = e.currentTarget as HTMLElement | null;
+  if (!el || !result.value) return;
+  if (isPanning.value && panPointerId === e.pointerId) {
+    const dx = e.clientX - panStartClientX;
+    const dy = e.clientY - panStartClientY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+      panMoved = true;
+    }
+    viewCenterX.value = clampCenter(panStartCenterX - dx / scale.value, stageW.value);
+    viewCenterY.value = clampCenter(panStartCenterY - dy / scale.value, stageH.value);
+  }
+  updateHoverAtClient(el, e.clientX, e.clientY, pane);
+}
+
+function onViewportPointerUp(e: PointerEvent, pane: PaneKind) {
+  const el = e.currentTarget as HTMLElement | null;
+  if (panPointerId !== e.pointerId) return;
+  const wasClick = !panMoved && e.button === 0;
+  isPanning.value = false;
+  panPointerId = null;
+  if (el) {
+    try {
+      if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    if (wasClick) {
+      const { px, py } = clientToImageCoords(el, e.clientX, e.clientY);
+      if (px >= 0 && px < stageW.value && py >= 0 && py < stageH.value) {
+        if (pinnedPixel.value && pinnedPixel.value.x === px && pinnedPixel.value.y === py) {
+          pinnedPixel.value = null;
+        } else {
+          pinnedPixel.value = samplePixelAt(px, py, pane);
+        }
+      }
+    }
+  }
+}
+
+function onViewportPointerCancel() {
+  isPanning.value = false;
+  panPointerId = null;
+}
+
+function onViewportPointerLeave() {
+  if (!isPanning.value) {
+    hoverPixel.value = null;
+  }
+}
+
+// Swipe divider direct drag in viewport
+let swipePointerId: number | null = null;
+
+function onSwipeHandlePointerDown(e: PointerEvent) {
+  if (!result.value || e.button !== 0) return;
+  const target = e.currentTarget as HTMLElement | null;
+  if (!target) return;
+  e.preventDefault();
+  e.stopPropagation();
+  swipePointerId = e.pointerId;
+  isDraggingSwipe.value = true;
+  try {
+    target.setPointerCapture(e.pointerId);
+  } catch {
+    // ignore
+  }
+}
+
+function onSwipeHandlePointerMove(e: PointerEvent) {
+  if (!isDraggingSwipe.value || swipePointerId !== e.pointerId || !vpOverlayRef.value) return;
+  e.stopPropagation();
+  const { imgX } = clientToImageCoords(vpOverlayRef.value, e.clientX, e.clientY);
+  const pct = Math.round((imgX / stageW.value) * 100);
+  swipePercent.value = Math.min(100, Math.max(0, pct));
+}
+
+function onSwipeHandlePointerUp(e: PointerEvent) {
+  if (swipePointerId !== e.pointerId) return;
+  e.stopPropagation();
+  isDraggingSwipe.value = false;
+  swipePointerId = null;
+  const target = e.currentTarget as HTMLElement | null;
+  if (target) {
+    try {
+      if (target.hasPointerCapture(e.pointerId)) target.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+// ---------- Client-side Canvas Pixel Buffer & Pixel Inspector ----------
+
+const leftBuffer = ref<PixelBuffer | null>(null);
+const rightBuffer = ref<PixelBuffer | null>(null);
+const diffBuffer = ref<PixelBuffer | null>(null);
+const clientFallbackBbox = ref<DiffBoundingBox | null>(null);
+
+const hoverPixel = ref<InspectedPixel | null>(null);
+const pinnedPixel = ref<InspectedPixel | null>(null);
+const activePixel = computed<InspectedPixel | null>(() => pinnedPixel.value ?? hoverPixel.value);
+
+const effectiveBbox = computed<DiffBoundingBox | null>(() => {
+  if (!result.value) return null;
+  if (result.value.stats.diffBbox !== undefined) {
+    return result.value.stats.diffBbox;
+  }
+  return clientFallbackBbox.value;
+});
+
+function toHex2(n: number): string {
+  return n.toString(16).padStart(2, '0').toUpperCase();
+}
+
+function readPixelFromBuffer(buf: PixelBuffer | null, x: number, y: number): PixelRgba | null {
+  if (!buf || x < 0 || y < 0 || x >= buf.width || y >= buf.height) return null;
+  const idx = (y * buf.width + x) * 4;
+  const r = buf.data[idx];
+  const g = buf.data[idx + 1];
+  const b = buf.data[idx + 2];
+  const a = buf.data[idx + 3];
+  const hex = `#${toHex2(r)}${toHex2(g)}${toHex2(b)}`;
+  const hexAlpha = `${hex}${toHex2(a)}`;
+  const css = `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`;
+  return { r, g, b, a, hex, hexAlpha, css };
+}
+
+function samplePixelAt(x: number, y: number, pane: PaneKind): InspectedPixel {
+  const left = readPixelFromBuffer(leftBuffer.value, x, y);
+  const right = readPixelFromBuffer(rightBuffer.value, x, y);
+  const diff = readPixelFromBuffer(diffBuffer.value, x, y);
+
+  if (left && right) {
+    const dr = Math.abs(left.r - right.r);
+    const dg = Math.abs(left.g - right.g);
+    const db = Math.abs(left.b - right.b);
+    const da = ignoreAlpha.value ? 0 : Math.abs(left.a - right.a);
+    const maxDelta = Math.max(dr, dg, db, da);
+    return {
+      x,
+      y,
+      pane,
+      left,
+      right,
+      diff,
+      dr,
+      dg,
+      db,
+      da,
+      maxDelta,
+      status: maxDelta > tolerance.value ? 'diff' : 'equal',
+    };
+  }
+  if (left || right) {
+    return {
+      x,
+      y,
+      pane,
+      left,
+      right,
+      diff,
+      dr: null,
+      dg: null,
+      db: null,
+      da: null,
+      maxDelta: 255,
+      status: 'overhang',
+    };
+  }
+  return {
+    x,
+    y,
+    pane,
+    left: null,
+    right: null,
+    diff,
+    dr: null,
+    dg: null,
+    db: null,
+    da: null,
+    maxDelta: null,
+    status: 'empty',
+  };
+}
+
+function updateHoverAtClient(el: HTMLElement, clientX: number, clientY: number, pane: PaneKind) {
+  const { px, py } = clientToImageCoords(el, clientX, clientY);
+  if (px >= 0 && px < stageW.value && py >= 0 && py < stageH.value) {
+    hoverPixel.value = samplePixelAt(px, py, pane);
+  } else {
+    hoverPixel.value = null;
+  }
+}
+
+function decodeDataUrlPixels(url: string): Promise<PixelBuffer | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth;
+      const h = img.naturalHeight;
+      if (w <= 0 || h <= 0) {
+        resolve(null);
+        return;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(null);
+        return;
+      }
+      ctx.drawImage(img, 0, 0);
+      try {
+        const imgData = ctx.getImageData(0, 0, w, h);
+        resolve({ width: w, height: h, data: imgData.data });
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+function computeClientBbox(
+  lBuf: PixelBuffer | null,
+  rBuf: PixelBuffer | null,
+  tol: number,
+  ignAlpha: boolean,
+): DiffBoundingBox | null {
+  if (!lBuf || !rBuf) return null;
+  const lw = lBuf.width;
+  const lh = lBuf.height;
+  const rw = rBuf.width;
+  const rh = rBuf.height;
+  const outW = Math.max(lw, rw);
+  const outH = Math.max(lh, rh);
+  let minX = outW;
+  let minY = outH;
+  let maxX = -1;
+  let maxY = -1;
+  let count = 0;
+
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      const inL = x < lw && y < lh;
+      const inR = x < rw && y < rh;
+      let isDiff = false;
+      if (inL && inR) {
+        const li = (y * lw + x) * 4;
+        const ri = (y * rw + x) * 4;
+        const dr = Math.abs(lBuf.data[li] - rBuf.data[ri]);
+        const dg = Math.abs(lBuf.data[li + 1] - rBuf.data[ri + 1]);
+        const db = Math.abs(lBuf.data[li + 2] - rBuf.data[ri + 2]);
+        const da = ignAlpha ? 0 : Math.abs(lBuf.data[li + 3] - rBuf.data[ri + 3]);
+        isDiff = Math.max(dr, dg, db, da) > tol;
+      } else if (inL !== inR) {
+        isDiff = true;
+      }
+      if (isDiff) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        count++;
+      }
+    }
+  }
+  if (count === 0) return null;
+  return {
+    x: minX,
+    y: minY,
+    width: maxX - minX + 1,
+    height: maxY - minY + 1,
+    pixelCount: count,
+  };
+}
+
+let pixelDecodeSeq = 0;
+
+async function decodeResultBuffers(res: ImageCompareResultExt, tol: number, ignAlpha: boolean) {
+  const seq = ++pixelDecodeSeq;
+  const [lBuf, rBuf, dBuf] = await Promise.all([
+    decodeDataUrlPixels(res.left.dataUrl),
+    decodeDataUrlPixels(res.right.dataUrl),
+    decodeDataUrlPixels(res.diffDataUrl),
+  ]);
+  if (seq !== pixelDecodeSeq) return;
+  leftBuffer.value = lBuf;
+  rightBuffer.value = rBuf;
+  diffBuffer.value = dBuf;
+  if (res.stats.diffBbox === undefined) {
+    clientFallbackBbox.value = computeClientBbox(lBuf, rBuf, tol, ignAlpha);
+  } else {
+    clientFallbackBbox.value = null;
+  }
+  if (pinnedPixel.value) {
+    const { x, y, pane } = pinnedPixel.value;
+    if (x < stageW.value && y < stageH.value) {
+      pinnedPixel.value = samplePixelAt(x, y, pane);
+    } else {
+      pinnedPixel.value = null;
+    }
+  }
+}
+
+// ---------- Metadata / EXIF IPC Wrapper + Web/HarmonyOS Graceful Fallback ----------
+
+function inferBitsPerPixel(colorType: string): number {
+  switch (colorType) {
+    case 'L8':
+      return 8;
+    case 'La8':
+    case 'L16':
+      return 16;
+    case 'Rgb8':
+      return 24;
+    case 'Rgba8':
+    case 'La16':
+      return 32;
+    case 'Rgb16':
+      return 48;
+    case 'Rgba16':
+      return 64;
+    case 'Rgb32F':
+      return 96;
+    case 'Rgba32F':
+      return 128;
+    default:
+      return 32;
+  }
+}
+
+function inferHasAlpha(colorType: string): boolean {
+  return colorType.includes('a') || colorType.includes('A');
+}
+
+function metaFromBasic(m: ImageMetaDto): ImageMetadataDto {
+  return {
+    path: m.path,
+    format: m.format,
+    width: m.width,
+    height: m.height,
+    colorType: m.colorType,
+    bitsPerPixel: inferBitsPerPixel(m.colorType),
+    hasAlpha: inferHasAlpha(m.colorType),
+    fileSize: m.fileSize,
+    sha256: m.sha256,
+    exif: [],
+  };
+}
+
+function buildFallbackMetadataCompare(res: ImageCompareResultExt): ImageMetadataCompare {
+  const left = metaFromBasic(res.left);
+  const right = metaFromBasic(res.right);
+  const makeRow = (key: string, label: string, lVal: string, rVal: string): MetadataRow => ({
+    key,
+    group: 'basic',
+    label,
+    left: lVal,
+    right: rVal,
+    differs: lVal !== rVal,
+  });
+  const rows: MetadataRow[] = [
+    makeRow('dimensions', 'Dimensions', `${left.width} × ${left.height}`, `${right.width} × ${right.height}`),
+    makeRow('format', 'Format', left.format, right.format),
+    makeRow('colorType', 'Color type', left.colorType, right.colorType),
+    makeRow('bitsPerPixel', 'Bits per pixel', String(left.bitsPerPixel), String(right.bitsPerPixel)),
+    makeRow('hasAlpha', 'Alpha channel', String(left.hasAlpha), String(right.hasAlpha)),
+    makeRow('fileSize', 'File size', String(left.fileSize), String(right.fileSize)),
+    makeRow('sha256', 'SHA-256', left.sha256, right.sha256),
+  ];
+  return {
+    left,
+    right,
+    rows,
+    differingRows: rows.filter((r) => r.differs).length,
+  };
+}
+
+async function tryBackendMetadataCompare(
+  leftPath: string,
+  rightPath: string,
+): Promise<ImageMetadataCompare | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<ImageMetadataCompare>('compare_image_metadata_cmd', {
+      leftPath,
+      rightPath,
+    });
+  } catch {
+    return null;
+  }
+}
+
+const BASIC_LABEL_MAP: Record<string, string> = {
+  dimensions: 'metaDimensions',
+  format: 'metaFormat',
+  colorType: 'metaColorType',
+  bitsPerPixel: 'metaBitsPerPixel',
+  hasAlpha: 'metaHasAlpha',
+  fileSize: 'metaFileSize',
+  sha256: 'metaSha256',
+};
+
+function formatMetaRowLabel(row: MetadataRow): string {
+  if (row.group === 'basic' && BASIC_LABEL_MAP[row.key]) {
+    return tr(BASIC_LABEL_MAP[row.key]);
+  }
+  return row.label;
+}
+
+function formatMetaCellValue(row: MetadataRow, val: string | null): string {
+  if (val === null || val === undefined) return '—';
+  if (row.group === 'basic') {
+    if (row.key === 'fileSize') {
+      const n = Number(val);
+      return Number.isFinite(n) ? formatBytes(n) : val;
+    }
+    if (row.key === 'hasAlpha') {
+      return val === 'true' ? tr('yes') : tr('no');
+    }
+    if (row.key === 'sha256' && val.length > 20) {
+      return `${val.slice(0, 16)}…`;
+    }
+  }
+  return val;
+}
+
+const displayedMetaRows = computed<MetadataRow[]>(() => {
+  if (!metaCompare.value) return [];
+  return onlyDiffMeta.value
+    ? metaCompare.value.rows.filter((r) => r.differs)
+    : metaCompare.value.rows;
+});
+
+// ---------- Compare Execution (with compareSeq race guard) ----------
+
+let compareSeq = 0;
+let lastLoadedKey = '';
+
+function clearVisualState() {
+  result.value = null;
+  metaCompare.value = null;
+  leftBuffer.value = null;
+  rightBuffer.value = null;
+  diffBuffer.value = null;
+  clientFallbackBbox.value = null;
+  hoverPixel.value = null;
+  pinnedPixel.value = null;
+  pixelDecodeSeq++;
+}
+
+function emitStatusSummary(res: ImageCompareResultExt) {
+  const s = res.stats;
+  emit(
+    'status',
+    `${tr('statusPrefix')} · ${tr('diffPixels')} ${s.mismatchedPixels.toLocaleString()} (${s.mismatchPercent.toFixed(2)}%) · ${tr('maxDelta')} ${s.maxChannelDelta}`,
+  );
+}
+
+async function runCompare(opts?: { silentReloadNotify?: boolean }) {
+  const l = leftPathIn.value.trim();
+  const r = rightPathIn.value.trim();
+  if (!l || !r) return;
+
+  const seq = ++compareSeq;
+  const tol = tolerance.value;
+  const ignAlpha = ignoreAlpha.value;
+  const pairKey = `${l}\0${r}`;
+  const isNewPair = pairKey !== lastLoadedKey;
+
+  emit('update-paths', l, r);
+  loading.value = true;
+  try {
+    const [cmpRes, backendMeta] = await Promise.all([
+      compareImages(l, r, tol, ignAlpha) as Promise<ImageCompareResultExt>,
+      tryBackendMetadataCompare(l, r),
+    ]);
+    if (seq !== compareSeq) return;
+
+    result.value = cmpRes;
+    lastLoadedKey = pairKey;
+    if (backendMeta) {
+      metaCompare.value = backendMeta;
+      metaSource.value = 'backend';
+    } else {
+      metaCompare.value = buildFallbackMetadataCompare(cmpRes);
+      metaSource.value = 'fallback';
+    }
+
+    emitStatusSummary(cmpRes);
+    void decodeResultBuffers(cmpRes, tol, ignAlpha);
+
+    if (isNewPair) {
+      await nextTick();
+      if (seq !== compareSeq) return;
+      fitToView(1);
+    }
+
+    if (opts?.silentReloadNotify) {
+      emit('notify', tr('externalReloaded'), 'info');
+    }
+  } catch (err) {
+    if (seq !== compareSeq) return;
+    clearVisualState();
+    lastLoadedKey = '';
+    emit('notify', String(err), 'error');
+  } finally {
+    if (seq === compareSeq) {
+      loading.value = false;
+    }
+  }
+}
+
+function onToleranceOrAlphaChange() {
+  emitDefaultOptions();
+  void runCompare();
+}
+
+async function browseSide(side: 'left' | 'right') {
+  try {
+    const picked = await pickFile(
+      side === 'left' ? tr('pickLeftImage') : tr('pickRightImage'),
+      'Images',
+      ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'tif', 'tiff'],
+    );
+    if (!picked) return;
+    if (side === 'left') leftPathIn.value = picked;
+    else rightPathIn.value = picked;
+    emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+    if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      void runCompare();
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
 
 watch(
   () => [props.leftPath, props.rightPath],
@@ -49,74 +1041,122 @@ watch(
   },
 );
 
-async function runCompare() {
-  const l = leftPathIn.value.trim();
-  const r = rightPathIn.value.trim();
-  if (!l || !r) return;
-  emit('update-paths', l, r);
-  loading.value = true;
-  try {
-    result.value = await compareImages(l, r, tolerance.value, ignoreAlpha.value);
-    const s = result.value.stats;
-    emit(
-      'status',
-      `图片对比 · 差异像素 ${s.mismatchedPixels.toLocaleString()} (${s.mismatchPercent.toFixed(2)}%) · 最大通道差 ${s.maxChannelDelta}`,
-    );
-  } catch (err) {
-    emit('notify', String(err), 'error');
-  } finally {
-    loading.value = false;
-  }
-}
+watch(
+  () => props.refreshNonce,
+  (n, o) => {
+    if (!n || n === o) return;
+    if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      void runCompare({ silentReloadNotify: true });
+    }
+  },
+);
 
-async function browseSide(side: 'left' | 'right') {
-  const picked = await pickFile(
-    side === 'left' ? '选择左侧图片' : '选择右侧图片',
-    'Images',
-    ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico'],
-  );
-  if (!picked) return;
-  if (side === 'left') leftPathIn.value = picked;
-  else rightPathIn.value = picked;
-  emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
-}
+watch(activeLocale, () => {
+  if (result.value) {
+    emitStatusSummary(result.value);
+  }
+});
 
 onMounted(() => {
-  if (leftPathIn.value && rightPathIn.value) void runCompare();
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+    void runCompare();
+  }
+});
+
+onUnmounted(() => {
+  compareSeq++;
+  pixelDecodeSeq++;
 });
 </script>
 
 <template>
   <div class="session-view">
     <div class="session-toolbar">
-      <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare">
+      <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
       </button>
       <div class="toolbar-sep" />
 
-      <button class="btn sm" :class="{ active: viewMode === 'diff' }" @click="viewMode = 'diff'">{{ t('modeDiff') }}</button>
-      <button class="btn sm" :class="{ active: viewMode === 'sideBySide' }" @click="viewMode = 'sideBySide'">{{ t('modeSideBySide') }}</button>
-      <button class="btn sm" :class="{ active: viewMode === 'swipe' }" @click="viewMode = 'swipe'">{{ t('modeSwipe') }}</button>
-      <button class="btn sm" :class="{ active: viewMode === 'blend' }" @click="viewMode = 'blend'">{{ t('modeBlend') }}</button>
+      <button class="btn sm" :class="{ active: viewMode === 'diff' }" @click="setViewMode('diff')">
+        {{ t('modeDiff') }}
+      </button>
+      <button class="btn sm" :class="{ active: viewMode === 'sideBySide' }" @click="setViewMode('sideBySide')">
+        {{ t('modeSideBySide') }}
+      </button>
+      <button class="btn sm" :class="{ active: viewMode === 'swipe' }" @click="setViewMode('swipe')">
+        {{ t('modeSwipe') }}
+      </button>
+      <button class="btn sm" :class="{ active: viewMode === 'blend' }" @click="setViewMode('blend')">
+        {{ t('modeBlend') }}
+      </button>
 
       <div class="toolbar-sep" />
 
       <label class="pic-ctrl">
         {{ t('tolerance') }}: <strong>{{ tolerance }}</strong>
-        <input v-model.number="tolerance" type="range" min="0" max="128" @change="runCompare" />
+        <input v-model.number="tolerance" type="range" min="0" max="128" @change="onToleranceOrAlphaChange" />
       </label>
       <label class="pic-ctrl">
-        <input v-model="ignoreAlpha" type="checkbox" @change="runCompare" />
+        <input v-model="ignoreAlpha" type="checkbox" @change="onToleranceOrAlphaChange" />
         {{ t('ignoreAlpha') }}
       </label>
 
       <div class="toolbar-sep" />
-      <label class="pic-ctrl">
-        缩放: <strong>{{ zoom }}%</strong>
-        <input v-model.number="zoom" type="range" min="25" max="400" step="25" />
-      </label>
-      <button class="btn sm" @click="zoom = 100">1:1</button>
+
+      <div class="pic-zoom-group">
+        <button
+          class="btn sm"
+          :disabled="!result"
+          :title="tr('zoomOut')"
+          :aria-label="tr('zoomOut')"
+          @click="stepZoom(0.8)"
+        >
+          −
+        </button>
+        <span class="pic-zoom-indicator mono" :title="`${zoomPercent}%`">{{ zoomPercent }}%</span>
+        <button
+          class="btn sm"
+          :disabled="!result"
+          :title="tr('zoomIn')"
+          :aria-label="tr('zoomIn')"
+          @click="stepZoom(1.25)"
+        >
+          +
+        </button>
+        <button class="btn sm" :disabled="!result" :title="tr('zoomFitTitle')" @click="fitToView()">
+          {{ tr('zoomFit') }}
+        </button>
+        <button class="btn sm" :disabled="!result" :title="tr('zoomOneToOneTitle')" @click="resetZoomOneToOne()">
+          1:1
+        </button>
+      </div>
+
+      <div class="toolbar-sep" />
+
+      <button
+        class="btn sm"
+        :class="{ active: showBbox && !!effectiveBbox }"
+        :disabled="!result || !effectiveBbox"
+        :title="tr('diffBboxTitle')"
+        @click="toggleBbox"
+      >
+        {{ tr('diffBbox') }}
+      </button>
+      <button
+        class="btn sm"
+        :class="{ active: showMetadata }"
+        :disabled="!result"
+        :title="tr('metadataTitle')"
+        @click="toggleMetadata"
+      >
+        {{ tr('metadataBtn') }}
+        <span
+          v-if="metaCompare && metaCompare.differingRows > 0"
+          class="meta-count-badge"
+        >
+          {{ metaCompare.differingRows }}
+        </span>
+      </button>
 
       <div style="flex: 1" />
       <button class="btn sm" :disabled="!leftPathIn || !rightPathIn" @click="emit('save-session', leftPathIn, rightPathIn)">
@@ -127,13 +1167,13 @@ onMounted(() => {
     <div class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftPathIn" class="input mono" placeholder="左侧图片路径..." @keydown.enter="runCompare" />
+        <input v-model="leftPathIn" class="input mono" :placeholder="tr('leftPlaceholder')" @keydown.enter="runCompare()" />
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
       </div>
       <Icon name="pictureCompare" :size="15" />
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightPathIn" class="input mono" placeholder="右侧图片路径..." @keydown.enter="runCompare" />
+        <input v-model="rightPathIn" class="input mono" :placeholder="tr('rightPlaceholder')" @keydown.enter="runCompare()" />
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
       </div>
     </div>
@@ -141,20 +1181,118 @@ onMounted(() => {
     <!-- Metadata & Pixel Stats Bar -->
     <div v-if="result" class="pic-stats">
       <span class="stat-pill" :class="result.stats.identical ? 'green' : 'red'">
-        {{ result.stats.identical ? '✓ 像素完全一致' : `差异像素: ${result.stats.mismatchedPixels.toLocaleString()} (${result.stats.mismatchPercent.toFixed(2)}%)` }}
+        {{
+          result.stats.identical
+            ? tr('identicalPixels')
+            : `${tr('diffPixels')}: ${result.stats.mismatchedPixels.toLocaleString()} (${result.stats.mismatchPercent.toFixed(2)}%)`
+        }}
       </span>
-      <span class="stat-pill">左: {{ result.left.width }}×{{ result.left.height }} {{ result.left.format }} ({{ formatBytes(result.left.fileSize) }})</span>
-      <span class="stat-pill">右: {{ result.right.width }}×{{ result.right.height }} {{ result.right.format }} ({{ formatBytes(result.right.fileSize) }})</span>
-      <span class="stat-pill amber">最大通道差: {{ result.stats.maxChannelDelta }}</span>
+      <span class="stat-pill">
+        {{ tr('leftShort') }}: {{ result.left.width }}×{{ result.left.height }} {{ result.left.format }} ({{ formatBytes(result.left.fileSize) }})
+      </span>
+      <span class="stat-pill">
+        {{ tr('rightShort') }}: {{ result.right.width }}×{{ result.right.height }} {{ result.right.format }} ({{ formatBytes(result.right.fileSize) }})
+      </span>
+      <span class="stat-pill amber">{{ tr('maxDelta') }}: {{ result.stats.maxChannelDelta }}</span>
+
+      <button
+        v-if="effectiveBbox"
+        class="stat-pill blue pic-bbox-pill"
+        :title="tr('jumpToBboxTitle')"
+        @click="zoomToBbox"
+      >
+        {{ tr('bboxLabel') }}: ({{ effectiveBbox.x }}, {{ effectiveBbox.y }}) {{ effectiveBbox.width }}×{{ effectiveBbox.height }}
+      </button>
 
       <label v-if="viewMode === 'swipe'" class="pic-ctrl" style="margin-left: auto">
-        卷帘位置: {{ swipePercent }}%
+        {{ tr('swipePos') }}: <strong>{{ swipePercent }}%</strong>
         <input v-model.number="swipePercent" type="range" min="0" max="100" />
       </label>
       <label v-if="viewMode === 'blend'" class="pic-ctrl" style="margin-left: auto">
-        右侧透明度: {{ blendOpacity }}%
+        {{ tr('blendOpacity') }}: <strong>{{ blendOpacity }}%</strong>
         <input v-model.number="blendOpacity" type="range" min="0" max="100" />
       </label>
+    </div>
+
+    <!-- Dual-Side Pixel Inspector Bar -->
+    <div v-if="result" class="pic-inspector">
+      <template v-if="activePixel">
+        <span class="insp-coord mono">
+          {{ tr('inspectorCoord') }} ({{ activePixel.x }}, {{ activePixel.y }})
+        </span>
+
+        <span class="insp-side">
+          <span class="insp-tag left">{{ tr('inspectorLeft') }}</span>
+          <template v-if="activePixel.left">
+            <span class="insp-swatch"><span :style="{ background: activePixel.left.css }" /></span>
+            <span class="mono">{{ activePixel.left.a < 255 ? activePixel.left.hexAlpha : activePixel.left.hex }}</span>
+            <span class="insp-rgba mono">
+              rgba({{ activePixel.left.r }}, {{ activePixel.left.g }}, {{ activePixel.left.b }}, {{ activePixel.left.a }})
+            </span>
+          </template>
+          <span v-else class="insp-muted">{{ tr('inspectorOutOfBounds') }}</span>
+        </span>
+
+        <span class="insp-side">
+          <span class="insp-tag right">{{ tr('inspectorRight') }}</span>
+          <template v-if="activePixel.right">
+            <span class="insp-swatch"><span :style="{ background: activePixel.right.css }" /></span>
+            <span class="mono">{{ activePixel.right.a < 255 ? activePixel.right.hexAlpha : activePixel.right.hex }}</span>
+            <span class="insp-rgba mono">
+              rgba({{ activePixel.right.r }}, {{ activePixel.right.g }}, {{ activePixel.right.b }}, {{ activePixel.right.a }})
+            </span>
+          </template>
+          <span v-else class="insp-muted">{{ tr('inspectorOutOfBounds') }}</span>
+        </span>
+
+        <span
+          v-if="activePixel.diff"
+          class="insp-side"
+          :title="`rgba(${activePixel.diff.r}, ${activePixel.diff.g}, ${activePixel.diff.b}, ${activePixel.diff.a})`"
+        >
+          <span class="insp-tag diff">{{ tr('inspectorDiff') }}</span>
+          <span class="insp-swatch"><span :style="{ background: activePixel.diff.css }" /></span>
+          <span class="mono">{{ activePixel.diff.a < 255 ? activePixel.diff.hexAlpha : activePixel.diff.hex }}</span>
+          <span v-if="activePixel.pane === 'diff'" class="insp-rgba mono">
+            rgba({{ activePixel.diff.r }}, {{ activePixel.diff.g }}, {{ activePixel.diff.b }}, {{ activePixel.diff.a }})
+          </span>
+        </span>
+
+        <span
+          class="stat-pill"
+          :class="
+            activePixel.status === 'equal'
+              ? 'green'
+              : activePixel.status === 'diff'
+                ? 'red'
+                : activePixel.status === 'overhang'
+                  ? 'blue'
+                  : ''
+          "
+        >
+          <template v-if="activePixel.status === 'equal' || activePixel.status === 'diff'">
+            {{ activePixel.status === 'diff' ? tr('inspectorDiffTag') : tr('inspectorEqual') }} · Δ{{ activePixel.maxDelta }}
+            <span class="mono" style="opacity: 0.85">({{ activePixel.dr }},{{ activePixel.dg }},{{ activePixel.db }},{{ activePixel.da }})</span>
+          </template>
+          <template v-else-if="activePixel.status === 'overhang'">
+            {{ tr('inspectorOverhang') }}
+          </template>
+          <template v-else>
+            {{ tr('inspectorEmpty') }}
+          </template>
+        </span>
+
+        <button
+          v-if="pinnedPixel"
+          class="btn sm ghost insp-pin-btn"
+          :title="tr('inspectorUnpin')"
+          :aria-label="tr('inspectorUnpin')"
+          @click="pinnedPixel = null"
+        >
+          <Icon name="pin" :size="12" /> {{ tr('inspectorPinned') }} ×
+        </button>
+      </template>
+      <span v-else class="insp-hint">{{ tr('inspectorHint') }}</span>
     </div>
 
     <!-- Main Visual Canvas Stage -->
@@ -162,21 +1300,128 @@ onMounted(() => {
       <!-- Mode 1: Tolerance Pixel Diff + Side Previews -->
       <div v-if="viewMode === 'diff'" class="pic-triple">
         <div class="pic-card">
-          <div class="pic-card-title">左侧原图</div>
-          <div class="pic-viewport">
-            <img :src="result.left.dataUrl" :style="{ width: `${result.left.width * zoom / 100}px` }" alt="Left" />
+          <div class="pic-card-title">{{ tr('leftOriginal') }} ({{ result.left.width }}×{{ result.left.height }})</div>
+          <div
+            ref="vpLeftRef"
+            class="pic-viewport"
+            :class="{ panning: isPanning }"
+            @wheel="onViewportWheel($event, 'left')"
+            @pointerdown="onViewportPointerDown"
+            @pointermove="onViewportPointerMove($event, 'left')"
+            @pointerup="onViewportPointerUp($event, 'left')"
+            @pointercancel="onViewportPointerCancel"
+            @pointerleave="onViewportPointerLeave"
+          >
+            <div class="pic-transform-stage" :style="stageTransformStyle">
+              <img
+                :src="result.left.dataUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                draggable="false"
+                alt="Left"
+              />
+              <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <rect
+                  v-if="showBbox && effectiveBbox"
+                  class="bbox-rect"
+                  :x="effectiveBbox.x"
+                  :y="effectiveBbox.y"
+                  :width="effectiveBbox.width"
+                  :height="effectiveBbox.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="activePixel" class="pixel-cursor">
+                  <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                </g>
+              </svg>
+            </div>
           </div>
         </div>
+
         <div class="pic-card focus">
-          <div class="pic-card-title">像素容差差异图 (红=像素变化 / 蓝=尺寸超出)</div>
-          <div class="pic-viewport">
-            <img :src="result.diffDataUrl" :style="{ width: `${Math.max(result.left.width, result.right.width) * zoom / 100}px` }" alt="Diff" />
+          <div class="pic-card-title">{{ tr('diffMapTitle') }}</div>
+          <div
+            ref="vpDiffRef"
+            class="pic-viewport"
+            :class="{ panning: isPanning }"
+            @wheel="onViewportWheel($event, 'diff')"
+            @pointerdown="onViewportPointerDown"
+            @pointermove="onViewportPointerMove($event, 'diff')"
+            @pointerup="onViewportPointerUp($event, 'diff')"
+            @pointercancel="onViewportPointerCancel"
+            @pointerleave="onViewportPointerLeave"
+          >
+            <div class="pic-transform-stage" :style="stageTransformStyle">
+              <img
+                :src="result.diffDataUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{ width: `${stageW}px`, height: `${stageH}px` }"
+                draggable="false"
+                alt="Diff"
+              />
+              <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <rect
+                  v-if="showBbox && effectiveBbox"
+                  class="bbox-rect"
+                  :x="effectiveBbox.x"
+                  :y="effectiveBbox.y"
+                  :width="effectiveBbox.width"
+                  :height="effectiveBbox.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="activePixel" class="pixel-cursor">
+                  <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                </g>
+              </svg>
+            </div>
           </div>
         </div>
+
         <div class="pic-card">
-          <div class="pic-card-title">右侧原图</div>
-          <div class="pic-viewport">
-            <img :src="result.right.dataUrl" :style="{ width: `${result.right.width * zoom / 100}px` }" alt="Right" />
+          <div class="pic-card-title">{{ tr('rightOriginal') }} ({{ result.right.width }}×{{ result.right.height }})</div>
+          <div
+            ref="vpRightRef"
+            class="pic-viewport"
+            :class="{ panning: isPanning }"
+            @wheel="onViewportWheel($event, 'right')"
+            @pointerdown="onViewportPointerDown"
+            @pointermove="onViewportPointerMove($event, 'right')"
+            @pointerup="onViewportPointerUp($event, 'right')"
+            @pointercancel="onViewportPointerCancel"
+            @pointerleave="onViewportPointerLeave"
+          >
+            <div class="pic-transform-stage" :style="stageTransformStyle">
+              <img
+                :src="result.right.dataUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{ width: `${result.right.width}px`, height: `${result.right.height}px` }"
+                draggable="false"
+                alt="Right"
+              />
+              <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <rect
+                  v-if="showBbox && effectiveBbox"
+                  class="bbox-rect"
+                  :x="effectiveBbox.x"
+                  :y="effectiveBbox.y"
+                  :width="effectiveBbox.width"
+                  :height="effectiveBbox.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="activePixel" class="pixel-cursor">
+                  <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                </g>
+              </svg>
+            </div>
           </div>
         </div>
       </div>
@@ -184,63 +1429,291 @@ onMounted(() => {
       <!-- Mode 2: Side-by-Side -->
       <div v-else-if="viewMode === 'sideBySide'" class="pic-dual">
         <div class="pic-card">
-          <div class="pic-card-title">左侧 ({{ result.left.width }}×{{ result.left.height }})</div>
-          <div class="pic-viewport">
-            <img :src="result.left.dataUrl" :style="{ width: `${result.left.width * zoom / 100}px` }" alt="Left" />
+          <div class="pic-card-title">{{ t('leftSide') }} ({{ result.left.width }}×{{ result.left.height }})</div>
+          <div
+            ref="vpLeftRef"
+            class="pic-viewport"
+            :class="{ panning: isPanning }"
+            @wheel="onViewportWheel($event, 'left')"
+            @pointerdown="onViewportPointerDown"
+            @pointermove="onViewportPointerMove($event, 'left')"
+            @pointerup="onViewportPointerUp($event, 'left')"
+            @pointercancel="onViewportPointerCancel"
+            @pointerleave="onViewportPointerLeave"
+          >
+            <div class="pic-transform-stage" :style="stageTransformStyle">
+              <img
+                :src="result.left.dataUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                draggable="false"
+                alt="Left"
+              />
+              <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <rect
+                  v-if="showBbox && effectiveBbox"
+                  class="bbox-rect"
+                  :x="effectiveBbox.x"
+                  :y="effectiveBbox.y"
+                  :width="effectiveBbox.width"
+                  :height="effectiveBbox.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="activePixel" class="pixel-cursor">
+                  <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                </g>
+              </svg>
+            </div>
           </div>
         </div>
+
         <div class="pic-card">
-          <div class="pic-card-title">右侧 ({{ result.right.width }}×{{ result.right.height }})</div>
-          <div class="pic-viewport">
-            <img :src="result.right.dataUrl" :style="{ width: `${result.right.width * zoom / 100}px` }" alt="Right" />
+          <div class="pic-card-title">{{ t('rightSide') }} ({{ result.right.width }}×{{ result.right.height }})</div>
+          <div
+            ref="vpRightRef"
+            class="pic-viewport"
+            :class="{ panning: isPanning }"
+            @wheel="onViewportWheel($event, 'right')"
+            @pointerdown="onViewportPointerDown"
+            @pointermove="onViewportPointerMove($event, 'right')"
+            @pointerup="onViewportPointerUp($event, 'right')"
+            @pointercancel="onViewportPointerCancel"
+            @pointerleave="onViewportPointerLeave"
+          >
+            <div class="pic-transform-stage" :style="stageTransformStyle">
+              <img
+                :src="result.right.dataUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{ width: `${result.right.width}px`, height: `${result.right.height}px` }"
+                draggable="false"
+                alt="Right"
+              />
+              <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <rect
+                  v-if="showBbox && effectiveBbox"
+                  class="bbox-rect"
+                  :x="effectiveBbox.x"
+                  :y="effectiveBbox.y"
+                  :width="effectiveBbox.width"
+                  :height="effectiveBbox.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="activePixel" class="pixel-cursor">
+                  <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                </g>
+              </svg>
+            </div>
           </div>
         </div>
       </div>
 
-      <!-- Mode 3: Swipe Curtain -->
-      <div v-else-if="viewMode === 'swipe'" class="pic-overlay-wrap">
-        <div
-          class="pic-overlay-box"
-          :style="{
-            width: `${Math.max(result.left.width, result.right.width) * zoom / 100}px`,
-            height: `${Math.max(result.left.height, result.right.height) * zoom / 100}px`,
-          }"
-        >
-          <img :src="result.right.dataUrl" class="ov-img" alt="Right" />
-          <img
-            :src="result.left.dataUrl"
-            class="ov-img"
-            :style="{ clipPath: `inset(0 ${100 - swipePercent}% 0 0)` }"
-            alt="Left"
-          />
-          <div class="swipe-line" :style="{ left: `${swipePercent}%` }" />
+      <!-- Mode 3: Swipe Curtain (strict top-left 1:1 natural pixel alignment) -->
+      <div v-else-if="viewMode === 'swipe'" class="pic-single">
+        <div class="pic-card">
+          <div class="pic-card-title">{{ tr('swipeTitle') }}</div>
+          <div
+            ref="vpOverlayRef"
+            class="pic-viewport"
+            :class="{ panning: isPanning }"
+            @wheel="onViewportWheel($event, 'swipe')"
+            @pointerdown="onViewportPointerDown"
+            @pointermove="onViewportPointerMove($event, 'swipe')"
+            @pointerup="onViewportPointerUp($event, 'swipe')"
+            @pointercancel="onViewportPointerCancel"
+            @pointerleave="onViewportPointerLeave"
+          >
+            <div class="pic-transform-stage" :style="stageTransformStyle">
+              <div class="swipe-clip-layer" :style="{ clipPath: `inset(0 0 0 ${swipePercent}%)` }">
+                <img
+                  :src="result.right.dataUrl"
+                  class="stage-img"
+                  :class="{ pixelated: isPixelated }"
+                  :style="{ width: `${result.right.width}px`, height: `${result.right.height}px` }"
+                  draggable="false"
+                  alt="Right"
+                />
+              </div>
+              <div class="swipe-clip-layer" :style="{ clipPath: `inset(0 ${100 - swipePercent}% 0 0)` }">
+                <img
+                  :src="result.left.dataUrl"
+                  class="stage-img"
+                  :class="{ pixelated: isPixelated }"
+                  :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                  draggable="false"
+                  alt="Left"
+                />
+              </div>
+              <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <rect
+                  v-if="showBbox && effectiveBbox"
+                  class="bbox-rect"
+                  :x="effectiveBbox.x"
+                  :y="effectiveBbox.y"
+                  :width="effectiveBbox.width"
+                  :height="effectiveBbox.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <line
+                  :x1="(stageW * swipePercent) / 100"
+                  y1="0"
+                  :x2="(stageW * swipePercent) / 100"
+                  :y2="stageH"
+                  class="swipe-svg-line"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="activePixel" class="pixel-cursor">
+                  <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                </g>
+              </svg>
+              <div
+                class="swipe-hit-handle"
+                :style="{ left: `${swipePercent}%`, width: `${Math.max(12 / scale, 2)}px` }"
+                @pointerdown="onSwipeHandlePointerDown"
+                @pointermove="onSwipeHandlePointerMove"
+                @pointerup="onSwipeHandlePointerUp"
+                @pointercancel="onSwipeHandlePointerUp"
+              />
+            </div>
+          </div>
         </div>
       </div>
 
-      <!-- Mode 4: Onion Skin Blend -->
-      <div v-else class="pic-overlay-wrap">
-        <div
-          class="pic-overlay-box"
-          :style="{
-            width: `${Math.max(result.left.width, result.right.width) * zoom / 100}px`,
-            height: `${Math.max(result.left.height, result.right.height) * zoom / 100}px`,
-          }"
-        >
-          <img :src="result.left.dataUrl" class="ov-img" alt="Left" />
-          <img
-            :src="result.right.dataUrl"
-            class="ov-img"
-            :style="{ opacity: blendOpacity / 100 }"
-            alt="Right"
-          />
+      <!-- Mode 4: Onion Skin Blend (strict top-left 1:1 natural pixel alignment) -->
+      <div v-else class="pic-single">
+        <div class="pic-card">
+          <div class="pic-card-title">{{ tr('blendTitle') }}</div>
+          <div
+            ref="vpOverlayRef"
+            class="pic-viewport"
+            :class="{ panning: isPanning }"
+            @wheel="onViewportWheel($event, 'blend')"
+            @pointerdown="onViewportPointerDown"
+            @pointermove="onViewportPointerMove($event, 'blend')"
+            @pointerup="onViewportPointerUp($event, 'blend')"
+            @pointercancel="onViewportPointerCancel"
+            @pointerleave="onViewportPointerLeave"
+          >
+            <div class="pic-transform-stage" :style="stageTransformStyle">
+              <img
+                :src="result.left.dataUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                draggable="false"
+                alt="Left"
+              />
+              <img
+                :src="result.right.dataUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{
+                  width: `${result.right.width}px`,
+                  height: `${result.right.height}px`,
+                  opacity: blendOpacity / 100,
+                }"
+                draggable="false"
+                alt="Right"
+              />
+              <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <rect
+                  v-if="showBbox && effectiveBbox"
+                  class="bbox-rect"
+                  :x="effectiveBbox.x"
+                  :y="effectiveBbox.y"
+                  :width="effectiveBbox.width"
+                  :height="effectiveBbox.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="activePixel" class="pixel-cursor">
+                  <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                </g>
+              </svg>
+            </div>
+          </div>
         </div>
       </div>
     </div>
 
-    <div v-else class="empty-state">
+    <!-- Collapsible Metadata & EXIF Summary Compare Panel -->
+    <div v-if="result && showMetadata" class="pic-meta-drawer">
+      <div class="pic-meta-header">
+        <strong>{{ tr('metadataTitle') }}</strong>
+        <span
+          v-if="metaCompare"
+          class="stat-pill"
+          :class="metaCompare.differingRows > 0 ? 'amber' : 'green'"
+        >
+          {{ metaCompare.differingRows }} {{ tr('metadataDiffSummary') }} / {{ tr('metadataTotal') }} {{ metaCompare.rows.length }} {{ tr('metadataRowsUnit') }}
+        </span>
+        <span v-if="metaSource === 'fallback'" class="pic-meta-note">
+          {{ tr('metadataFallbackNote') }}
+        </span>
+        <div style="flex: 1" />
+        <label class="pic-ctrl">
+          <input :checked="onlyDiffMeta" type="checkbox" @change="toggleOnlyDiffMeta" />
+          {{ tr('metadataOnlyDiff') }}
+        </label>
+        <button
+          class="btn sm ghost"
+          :title="tr('closePanel')"
+          :aria-label="tr('closePanel')"
+          @click="toggleMetadata"
+        >
+          <Icon name="close" :size="13" />
+        </button>
+      </div>
+
+      <div class="pic-meta-table-wrap">
+        <table v-if="metaCompare && displayedMetaRows.length > 0" class="pic-meta-table">
+          <thead>
+            <tr>
+              <th style="width: 24%">{{ tr('metadataProp') }}</th>
+              <th style="width: 10%">{{ tr('metadataGroup') }}</th>
+              <th style="width: 33%">{{ t('leftSide') }}</th>
+              <th style="width: 33%">{{ t('rightSide') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="row in displayedMetaRows"
+              :key="row.key"
+              :class="{ 'meta-row-diff': row.differs }"
+            >
+              <td class="meta-key" :title="row.key">{{ formatMetaRowLabel(row) }}</td>
+              <td>
+                <span class="meta-group-pill" :class="row.group === 'exif' ? 'exif' : 'basic'">
+                  {{ row.group === 'exif' ? tr('metadataExif') : tr('metadataBasic') }}
+                </span>
+              </td>
+              <td class="mono meta-val" :class="{ missing: row.left === null }" :title="row.left ?? ''">
+                {{ formatMetaCellValue(row, row.left) }}
+              </td>
+              <td class="mono meta-val" :class="{ missing: row.right === null }" :title="row.right ?? ''">
+                {{ formatMetaCellValue(row, row.right) }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else class="pic-meta-empty">
+          {{ metaCompare ? tr('metadataAllEqual') : tr('metadataNone') }}
+        </div>
+      </div>
+    </div>
+
+    <div v-else-if="!result" class="empty-state">
       <Icon name="pictureCompare" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('pictureCompare') }}</div>
-      <div>支持 PNG / JPEG / WebP / GIF / BMP / ICO，提供容差差异图、卷帘与透明叠加对比</div>
+      <div>{{ tr('emptyHint') }}</div>
     </div>
   </div>
 </template>
@@ -251,35 +1724,184 @@ onMounted(() => {
   align-items: center;
   gap: 6px;
   font-size: 12px;
+  color: var(--text-primary);
 }
+
+.pic-zoom-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pic-zoom-indicator {
+  min-width: 44px;
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 0 4px;
+}
+
+.meta-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  margin-left: 3px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+}
+
 .pic-stats {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
+  padding: 5px 12px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
+
+.pic-bbox-pill {
+  border: none;
+  cursor: pointer;
+  font-family: var(--font-mono);
+}
+
+.pic-bbox-pill:hover {
+  filter: brightness(0.95);
+}
+
+.pic-inspector {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 28px;
+  padding: 3px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  flex-wrap: wrap;
+}
+
+.insp-hint {
+  color: var(--text-muted);
+}
+
+.insp-coord {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.insp-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.insp-tag {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.insp-tag.left {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+}
+
+.insp-tag.right {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+
+.insp-tag.diff {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+}
+
+.insp-swatch {
+  position: relative;
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  overflow: hidden;
+  background-image:
+    linear-gradient(45deg, rgba(128, 128, 128, 0.25) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(128, 128, 128, 0.25) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(128, 128, 128, 0.25) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(128, 128, 128, 0.25) 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}
+
+.insp-swatch > span {
+  position: absolute;
+  inset: 0;
+}
+
+.insp-rgba {
+  color: var(--text-secondary);
+}
+
+.insp-muted {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.insp-pin-btn {
+  margin-left: auto;
+  color: var(--accent);
+}
+
 .pic-stage {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  padding: 12px;
+  overflow: hidden;
+  padding: 10px;
   background: var(--bg-panel);
+  display: flex;
+  flex-direction: column;
 }
+
 .pic-triple {
   display: grid;
   grid-template-columns: 1fr 1.25fr 1fr;
   gap: 10px;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
 }
+
 .pic-dual {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 10px;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
 }
+
+.pic-single {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.pic-single > .pic-card {
+  flex: 1;
+}
+
 .pic-card {
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -287,65 +1909,222 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  min-height: 260px;
+  min-height: 180px;
+  min-width: 0;
 }
+
 .pic-card.focus {
   border-color: var(--accent);
 }
+
 .pic-card-title {
-  padding: 6px 10px;
+  padding: 5px 10px;
   font-size: 11.5px;
   font-weight: 600;
+  color: var(--text-primary);
   background: var(--bg-toolbar);
   border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+
 .pic-viewport {
+  position: relative;
   flex: 1;
-  overflow: auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 12px;
+  min-height: 0;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+  background-color: var(--bg-panel);
   background-image:
-    linear-gradient(45deg, rgba(128, 128, 128, 0.1) 25%, transparent 25%),
-    linear-gradient(-45deg, rgba(128, 128, 128, 0.1) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, rgba(128, 128, 128, 0.1) 75%),
-    linear-gradient(-45deg, transparent 75%, rgba(128, 128, 128, 0.1) 75%);
+    linear-gradient(45deg, rgba(128, 128, 128, 0.12) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(128, 128, 128, 0.12) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(128, 128, 128, 0.12) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(128, 128, 128, 0.12) 75%);
   background-size: 16px 16px;
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
-.pic-viewport img {
+
+.pic-viewport.panning {
+  cursor: grabbing;
+}
+
+.pic-transform-stage {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform-origin: 0 0;
+  will-change: transform;
+  outline: 1px solid var(--border-strong);
+  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.22);
+}
+
+.stage-img {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  max-width: none;
+  max-height: none;
+  pointer-events: none;
   image-rendering: auto;
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
 }
-.pic-overlay-wrap {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: auto;
+
+.stage-img.pixelated {
+  image-rendering: pixelated;
 }
-.pic-overlay-box {
-  position: relative;
-  border: 1px solid var(--border);
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
-  overflow: hidden;
-}
-.ov-img {
+
+.swipe-clip-layer {
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
+  pointer-events: none;
 }
-.swipe-line {
+
+.stage-overlay-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.bbox-rect {
+  fill: rgba(239, 68, 68, 0.08);
+  stroke: var(--diff-red);
+  stroke-width: 2;
+  stroke-dasharray: 6 3;
+}
+
+.swipe-svg-line {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.swipe-hit-handle {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 2px;
-  background: var(--accent);
-  box-shadow: 0 0 8px var(--accent);
-  pointer-events: none;
+  transform: translateX(-50%);
+  cursor: ew-resize;
+  z-index: 3;
+}
+
+.cursor-axis {
+  stroke: var(--accent);
+  stroke-width: 1;
+  stroke-opacity: 0.45;
+  stroke-dasharray: 3 3;
+}
+
+.cursor-cell {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+/* Metadata & EXIF Drawer */
+.pic-meta-drawer {
+  display: flex;
+  flex-direction: column;
+  height: 220px;
+  min-height: 120px;
+  max-height: 42%;
+  border-top: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+}
+
+.pic-meta-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.pic-meta-note {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.pic-meta-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-panel);
+}
+
+.pic-meta-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  table-layout: fixed;
+}
+
+.pic-meta-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  text-align: left;
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+}
+
+.pic-meta-table td {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pic-meta-table tr.meta-row-diff {
+  background: var(--diff-amber-bg);
+}
+
+.pic-meta-table tr.meta-row-diff td:first-child {
+  box-shadow: inset 3px 0 0 var(--diff-amber);
+  font-weight: 600;
+}
+
+.pic-meta-table tr.meta-row-diff td.meta-val {
+  color: var(--diff-amber);
+  font-weight: 600;
+}
+
+.pic-meta-table td.meta-val.missing {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.meta-group-pill {
+  display: inline-block;
+  padding: 0 6px;
+  border-radius: 9px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.meta-group-pill.exif {
+  background: var(--diff-purple-bg);
+  color: var(--diff-purple);
+}
+
+.pic-meta-empty {
+  padding: 20px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 </style>

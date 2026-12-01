@@ -1,139 +1,730 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
-import { findHexPattern, patchHexFile, pickFile, readHexPage, scanHexDiff } from '../api/ipc';
-import type { HexBytePatch, HexPageResult, HexScanSummary } from '../api/types';
+import { activeLocale, t } from '../i18n';
+import { findHexPattern, isTauriRuntime, patchHexFile, pickFile, readHexPage, scanHexDiff } from '../api/ipc';
+import type { HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary } from '../api/types';
 import { formatBytes } from '../utils/format';
 
-const props = defineProps<{
-  leftPath: string;
-  rightPath: string;
-}>();
+// ---------------------------------------------------------------------------
+// v1.0.3 IPC contract (declared locally until @platform wires ipc.ts / types.ts)
+// ---------------------------------------------------------------------------
+interface HexResyncOptions {
+  window: number;
+  minMatch: number;
+}
+type HexSegmentKind = 'equal' | 'replace' | 'insert' | 'delete';
+interface HexAlignSegment {
+  kind: HexSegmentKind;
+  leftOffset: number;
+  leftLen: number;
+  rightOffset: number;
+  rightLen: number;
+}
+interface HexAlignedScan {
+  leftSize: number;
+  rightSize: number;
+  segments: HexAlignSegment[];
+  diffSegments: number;
+  leftDiffBytes: number;
+  rightDiffBytes: number;
+  resyncPoints: number;
+  truncated: boolean;
+}
+interface HexDualSlice {
+  leftOffset: number;
+  rightOffset: number;
+  leftSize: number;
+  rightSize: number;
+  leftBytes: number[];
+  rightBytes: number[];
+}
+
+async function findNextHexDiffIpc(
+  leftPath: string,
+  rightPath: string,
+  fromOffset: number | null,
+  backward: boolean,
+): Promise<HexDiffRange | null> {
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<HexDiffRange | null>('find_next_hex_diff_cmd', {
+        leftPath,
+        rightPath,
+        fromOffset,
+        backward,
+      });
+    } catch {
+      /* command not wired yet: fall through to local range lookup */
+    }
+  }
+  return null;
+}
+
+async function scanHexAlignedIpc(leftPath: string, rightPath: string, options: HexResyncOptions): Promise<HexAlignedScan> {
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<HexAlignedScan>('scan_hex_aligned_cmd', { leftPath, rightPath, options });
+    } catch {
+      /* command not wired yet: fall back to client-side resync for small files */
+    }
+  }
+  return scanHexAlignedFallback(leftPath, rightPath, options);
+}
+
+async function readHexDualSliceIpc(
+  leftPath: string,
+  leftOffset: number,
+  leftLen: number,
+  rightPath: string,
+  rightOffset: number,
+  rightLen: number,
+): Promise<HexDualSlice> {
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<HexDualSlice>('read_hex_dual_slice_cmd', {
+        leftPath,
+        leftOffset,
+        leftLen,
+        rightPath,
+        rightOffset,
+        rightLen,
+      });
+    } catch {
+      /* command not wired yet: fall back to parallel readHexPage calls */
+    }
+  }
+  const [lp, rp] = await Promise.all([
+    leftLen > 0 ? readHexPage(leftPath, leftPath, leftOffset, Math.max(16, leftLen)) : Promise.resolve(null),
+    rightLen > 0 ? readHexPage(rightPath, rightPath, rightOffset, Math.max(16, rightLen)) : Promise.resolve(null),
+  ]);
+  return {
+    leftOffset,
+    rightOffset,
+    leftSize: lp?.leftSize ?? summary.value?.leftSize ?? 0,
+    rightSize: rp?.rightSize ?? summary.value?.rightSize ?? 0,
+    leftBytes: lp ? lp.leftBytes.slice(0, leftLen) : [],
+    rightBytes: rp ? rp.rightBytes.slice(0, rightLen) : [],
+  };
+}
+
+// Client-side bounded resync fallback for web/HarmonyOS demo mode (files up to 64KB per read)
+async function scanHexAlignedFallback(leftPath: string, rightPath: string, opts: HexResyncOptions): Promise<HexAlignedScan> {
+  const p = await readHexPage(leftPath, rightPath, 0, 64 * 1024);
+  const lb = p.leftBytes;
+  const rb = p.rightBytes;
+  const ls = lb.length;
+  const rs = rb.length;
+  const win = Math.max(16, Math.min(4096, opts.window));
+  const m = Math.max(2, Math.min(32, opts.minMatch));
+  const segs: HexAlignSegment[] = [];
+  const push = (kind: HexSegmentKind, lo: number, ll: number, ro: number, rl: number) => {
+    if (ll === 0 && rl === 0) return;
+    const k: HexSegmentKind = kind === 'replace' && ll === 0 ? 'insert' : kind === 'replace' && rl === 0 ? 'delete' : kind;
+    const last = segs[segs.length - 1];
+    if (last && last.kind === k && last.leftOffset + last.leftLen === lo && last.rightOffset + last.rightLen === ro) {
+      last.leftLen += ll;
+      last.rightLen += rl;
+      return;
+    }
+    segs.push({ kind: k, leftOffset: lo, leftLen: ll, rightOffset: ro, rightLen: rl });
+  };
+  let i = 0;
+  let j = 0;
+  let resyncPoints = 0;
+  while (i < ls && j < rs) {
+    const si = i;
+    const sj = j;
+    while (i < ls && j < rs && lb[i] === rb[j]) {
+      i++;
+      j++;
+    }
+    push('equal', si, i - si, sj, j - sj);
+    if (i >= ls || j >= rs) break;
+    let bestA = -1;
+    let bestB = -1;
+    let bestCost = Infinity;
+    const maxA = Math.min(win, ls - i - m);
+    const maxB = Math.min(win, rs - j - m);
+    for (let a = 0; a <= maxA && a <= bestCost; a++) {
+      for (let b = 0; b <= maxB; b++) {
+        if (a === 0 && b === 0) continue;
+        const cost = a + b;
+        if (cost > bestCost) break;
+        let ok = true;
+        for (let k = 0; k < m; k++) {
+          if (lb[i + a + k] !== rb[j + b + k]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && (cost < bestCost || Math.abs(a - b) < Math.abs(bestA - bestB))) {
+          bestA = a;
+          bestB = b;
+          bestCost = cost;
+        }
+      }
+    }
+    if (bestA >= 0) {
+      push('replace', i, bestA, j, bestB);
+      resyncPoints++;
+      i += bestA;
+      j += bestB;
+    } else {
+      const step = Math.max(1, Math.min(win, ls - i, rs - j));
+      push('replace', i, step, j, step);
+      i += step;
+      j += step;
+    }
+  }
+  push('delete', i, ls - i, j, 0);
+  push('insert', i, 0, j, rs - j);
+  let diffSegments = 0;
+  let leftDiffBytes = 0;
+  let rightDiffBytes = 0;
+  for (const s of segs) {
+    if (s.kind !== 'equal') {
+      diffSegments++;
+      leftDiffBytes += s.leftLen;
+      rightDiffBytes += s.rightLen;
+    }
+  }
+  return {
+    leftSize: p.leftSize,
+    rightSize: p.rightSize,
+    segments: segs,
+    diffSegments,
+    leftDiffBytes,
+    rightDiffBytes,
+    resyncPoints,
+    truncated: p.leftSize > ls || p.rightSize > rs,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Props / Emits / Localization
+// ---------------------------------------------------------------------------
+const props = withDefaults(
+  defineProps<{
+    leftPath: string;
+    rightPath: string;
+    refreshNonce?: number;
+    refreshPaths?: string[];
+    defaultOptions?: Record<string, unknown>;
+  }>(),
+  { refreshNonce: 0, refreshPaths: () => [], defaultOptions: () => ({}) },
+);
 
 const emit = defineEmits<{
   (e: 'update-paths', left: string, right: string): void;
   (e: 'save-session', left: string, right: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
+  (e: 'update-default-options', opts: Record<string, unknown>): void;
 }>();
 
-const PAGE_SIZE = 2048; // 128 rows x 16 bytes per page for crisp 60fps
+const tr = (zh: string, en: string) => (activeLocale.value === 'en-US' ? en : zh);
+
+const d = props.defaultOptions ?? {};
+const initBpr = d.bytesPerRow === 8 || d.bytesPerRow === 16 || d.bytesPerRow === 32 ? (d.bytesPerRow as 8 | 16 | 32) : 16;
+const initResync = typeof d.resyncEnabled === 'boolean' ? d.resyncEnabled : false;
+const initResyncWindow = typeof d.resyncWindow === 'number' && d.resyncWindow >= 64 ? d.resyncWindow : 1024;
+const initLittleEndian = typeof d.littleEndian === 'boolean' ? d.littleEndian : true;
+
+const ROWS_PER_PAGE = 128;
+
+// Paths (separate live input vs loaded paths so uncommitted path edits never patch the wrong file)
 const leftPathIn = ref(props.leftPath);
 const rightPathIn = ref(props.rightPath);
+const loadedLeftPath = ref('');
+const loadedRightPath = ref('');
+
+// Options
+const bytesPerRow = ref<8 | 16 | 32>(initBpr);
+const resyncEnabled = ref(initResync);
+const resyncWindow = ref(initResyncWindow);
+const resyncMinMatch = ref(8);
+const littleEndian = ref(initLittleEndian);
+const pageSize = computed(() => ROWS_PER_PAGE * bytesPerRow.value);
+
+watch([bytesPerRow, resyncEnabled, resyncWindow, littleEndian], () => {
+  emit('update-default-options', {
+    bytesPerRow: bytesPerRow.value,
+    resyncEnabled: resyncEnabled.value,
+    resyncWindow: resyncWindow.value,
+    littleEndian: littleEndian.value,
+  });
+});
+
+// Loaded data state
+const loading = ref(false);
 const summary = ref<HexScanSummary | null>(null);
+const alignedScan = ref<HexAlignedScan | null>(null);
 const page = ref<HexPageResult | null>(null);
-const currentOffset = ref(0);
-const selectedAbsOffset = ref<number>(0);
-const activeRangeIdx = ref(-1);
-const gotoHexInput = ref('0x00000000');
-const findHexInput = ref('');
+const dualSlice = ref<HexDualSlice | null>(null);
+const currentVisualOffset = ref(0);
+let loadSeq = 0;
+let pageSeq = 0;
+
+// Selection range (in visual slots: equal to file offset in positional mode)
+const selSide = ref<'left' | 'right'>('left');
+const selAnchor = ref(0);
+const selFocus = ref(0);
+const isDragging = ref(false);
+const pendingNibble = ref<{ side: 'left' | 'right'; fileOffset: number; high: number } | null>(null);
+
+const selRange = computed(() => {
+  const start = Math.min(selAnchor.value, selFocus.value);
+  const end = Math.max(selAnchor.value, selFocus.value);
+  return { start, end, length: end - start + 1 };
+});
+
+// Pending patches (keyed by REAL file offset per side)
 const pendingLeftPatches = ref<Map<number, number>>(new Map());
 const pendingRightPatches = ref<Map<number, number>>(new Map());
+const hasPendingPatches = computed(() => pendingLeftPatches.value.size > 0 || pendingRightPatches.value.size > 0);
 
+// Navigation / Search / Bookmarks
+const activeRangeIdx = ref(-1);
+const gotoHexInput = ref('0x00000000');
+const findInput = ref('');
+const findMode = ref<'hex' | 'ascii'>('hex');
+const findSide = ref<'left' | 'right'>('left');
+const copyFormat = ref<'hex' | 'c' | 'base64'>('hex');
+
+interface HexBookmark {
+  id: number;
+  offset: number;
+  side: 'left' | 'right';
+  label: string;
+}
+let nextBookmarkId = 1;
+const bookmarks = ref<HexBookmark[]>([]);
+const bookmarkSet = computed(() => new Set(bookmarks.value.map((b) => `${b.side}:${b.offset}`)));
+
+const scrollEl = ref<HTMLDivElement | null>(null);
+
+// ---------------------------------------------------------------------------
+// Aligned visual timeline (resync mode)
+// ---------------------------------------------------------------------------
+interface VisualSegment {
+  seg: HexAlignSegment;
+  visStart: number;
+  visLen: number;
+}
+
+const visualSegments = computed<VisualSegment[]>(() => {
+  if (!resyncEnabled.value || !alignedScan.value) return [];
+  const out: VisualSegment[] = [];
+  let v = 0;
+  for (const seg of alignedScan.value.segments) {
+    const visLen = Math.max(seg.leftLen, seg.rightLen);
+    if (visLen === 0) continue;
+    out.push({ seg, visStart: v, visLen });
+    v += visLen;
+  }
+  return out;
+});
+
+const totalVisualSize = computed(() => {
+  if (resyncEnabled.value && alignedScan.value) {
+    const last = visualSegments.value[visualSegments.value.length - 1];
+    return last ? last.visStart + last.visLen : 0;
+  }
+  return summary.value?.maxSize ?? 0;
+});
+
+function findVisualSegmentIndex(visPos: number): number {
+  const arr = visualSegments.value;
+  let lo = 0;
+  let hi = arr.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = arr[mid];
+    if (visPos < s.visStart) hi = mid - 1;
+    else if (visPos >= s.visStart + s.visLen) lo = mid + 1;
+    else return mid;
+  }
+  return -1;
+}
+
+function mapVisualSlot(visPos: number): {
+  leftOff: number | null;
+  rightOff: number | null;
+  kind: HexSegmentKind;
+} {
+  if (!resyncEnabled.value || !alignedScan.value) {
+    const ls = summary.value?.leftSize ?? page.value?.leftSize ?? 0;
+    const rs = summary.value?.rightSize ?? page.value?.rightSize ?? 0;
+    return {
+      leftOff: visPos < ls ? visPos : null,
+      rightOff: visPos < rs ? visPos : null,
+      kind: 'equal',
+    };
+  }
+  const idx = findVisualSegmentIndex(visPos);
+  if (idx < 0) return { leftOff: null, rightOff: null, kind: 'equal' };
+  const vs = visualSegments.value[idx];
+  const rel = visPos - vs.visStart;
+  return {
+    leftOff: rel < vs.seg.leftLen ? vs.seg.leftOffset + rel : null,
+    rightOff: rel < vs.seg.rightLen ? vs.seg.rightOffset + rel : null,
+    kind: vs.seg.kind,
+  };
+}
+
+function fileOffsetToVisual(side: 'left' | 'right', fileOff: number): number {
+  if (!resyncEnabled.value || !alignedScan.value) return fileOff;
+  for (const vs of visualSegments.value) {
+    const start = side === 'left' ? vs.seg.leftOffset : vs.seg.rightOffset;
+    const len = side === 'left' ? vs.seg.leftLen : vs.seg.rightLen;
+    if (len > 0 && fileOff >= start && fileOff < start + len) {
+      return vs.visStart + (fileOff - start);
+    }
+  }
+  return Math.max(0, totalVisualSize.value - 1);
+}
+
+// ---------------------------------------------------------------------------
+// Load / Paging
+// ---------------------------------------------------------------------------
 watch(
   () => [props.leftPath, props.rightPath],
   ([l, r]) => {
-    let changed = false;
     const nextL = (l ?? '').trim();
     const nextR = (r ?? '').trim();
-    if (nextL && nextL !== leftPathIn.value.trim()) {
-      leftPathIn.value = nextL;
-      changed = true;
+    const changed = (!!nextL && nextL !== leftPathIn.value.trim()) || (!!nextR && nextR !== rightPathIn.value.trim());
+    if (!changed) return;
+    if (hasPendingPatches.value && !window.confirm(tr('切换文件将丢弃未保存的字节修改，继续？', 'Switching files discards unsaved byte patches. Continue?'))) {
+      return;
     }
-    if (nextR && nextR !== rightPathIn.value.trim()) {
-      rightPathIn.value = nextR;
-      changed = true;
-    }
-    if (changed && leftPathIn.value.trim() && rightPathIn.value.trim()) {
-      void loadAll();
+    if (nextL) leftPathIn.value = nextL;
+    if (nextR) rightPathIn.value = nextR;
+    if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      void loadAll({ forceDiscard: true });
     }
   },
 );
 
-async function loadAll() {
-  const l = leftPathIn.value.trim();
-  const r = rightPathIn.value.trim();
+// External change auto-refresh (platform contract #54)
+watch(
+  () => props.refreshNonce,
+  (n, o) => {
+    if (!n || n === o || (!summary.value && !alignedScan.value)) return;
+    if (hasPendingPatches.value) {
+      if (!window.confirm(t('externalChangedConfirm'))) {
+        emit('notify', t('externalChangedKept'), 'info');
+        return;
+      }
+    }
+    void loadAll({ forceDiscard: true, keepOffset: true }).then(() => emit('notify', t('externalReloaded'), 'info'));
+  },
+);
+
+async function loadAll(opts: { forceDiscard?: boolean; keepOffset?: boolean; preserveSide?: 'left' | 'right' } = {}) {
+  const l = opts.preserveSide ? loadedLeftPath.value : leftPathIn.value.trim();
+  const r = opts.preserveSide ? loadedRightPath.value : rightPathIn.value.trim();
   if (!l || !r) {
     if (l || r) {
       emit('update-paths', l, r);
-      emit('status', '十六进制对比 · 请继续选择或拖入另一侧二进制文件');
+      emit('status', tr('十六进制对比 · 请继续选择或拖入另一侧二进制文件', 'Hex compare · Select or drop the other binary file'));
     }
     return;
   }
+  if (!opts.forceDiscard && !opts.preserveSide && hasPendingPatches.value) {
+    if (!window.confirm(tr('重新扫描将丢弃未保存的字节修改，继续？', 'Re-comparing discards unsaved byte patches. Continue?'))) {
+      return;
+    }
+  }
   emit('update-paths', l, r);
+  const seq = ++loadSeq;
+  const pathsChanged = l !== loadedLeftPath.value || r !== loadedRightPath.value;
+  loading.value = true;
   try {
-    summary.value = await scanHexDiff(l, r);
-    currentOffset.value = 0;
-    pendingLeftPatches.value.clear();
-    pendingRightPatches.value.clear();
-    await loadPage(0);
+    const scanPromise = scanHexDiff(l, r);
+    const resyncPromise = resyncEnabled.value
+      ? scanHexAlignedIpc(l, r, { window: resyncWindow.value, minMatch: resyncMinMatch.value })
+      : Promise.resolve(null);
+    const [scanRes, alignedRes] = await Promise.all([scanPromise, resyncPromise]);
+    if (seq !== loadSeq) return;
+    summary.value = scanRes;
+    alignedScan.value = alignedRes;
+    loadedLeftPath.value = l;
+    loadedRightPath.value = r;
+    pendingNibble.value = null;
+    if (opts.preserveSide === 'left') {
+      pendingRightPatches.value = new Map();
+    } else if (opts.preserveSide === 'right') {
+      pendingLeftPatches.value = new Map();
+    } else {
+      pendingLeftPatches.value = new Map();
+      pendingRightPatches.value = new Map();
+    }
+    if (pathsChanged) {
+      bookmarks.value = [];
+      activeRangeIdx.value = -1;
+    }
+    const targetVis = opts.keepOffset ? Math.min(currentVisualOffset.value, Math.max(0, totalVisualSize.value - 1)) : 0;
+    if (!opts.keepOffset) {
+      selAnchor.value = 0;
+      selFocus.value = 0;
+    }
+    await loadPage(targetVis);
+    if (seq !== loadSeq) return;
+    emitStatus();
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    if (pathsChanged) {
+      summary.value = null;
+      alignedScan.value = null;
+      page.value = null;
+      dualSlice.value = null;
+      loadedLeftPath.value = '';
+      loadedRightPath.value = '';
+    }
+    emit('notify', String(err), 'error');
+  } finally {
+    if (seq === loadSeq) loading.value = false;
+  }
+}
+
+function emitStatus() {
+  if (resyncEnabled.value && alignedScan.value) {
+    const a = alignedScan.value;
     emit(
       'status',
-      `十六进制对比 · 左 ${formatBytes(summary.value.leftSize)} / 右 ${formatBytes(summary.value.rightSize)} · 差异字节 ${summary.value.diffBytes} (${summary.value.diffRanges.length} 段)`,
+      tr(
+        `十六进制重同步对比 · 左 ${formatBytes(a.leftSize)} / 右 ${formatBytes(a.rightSize)} · ${a.diffSegments} 处差异段 (重同步 ${a.resyncPoints} 次)`,
+        `Hex resync compare · L ${formatBytes(a.leftSize)} / R ${formatBytes(a.rightSize)} · ${a.diffSegments} diff segments (${a.resyncPoints} resyncs)`,
+      ),
     );
+  } else if (summary.value) {
+    const s = summary.value;
+    emit(
+      'status',
+      tr(
+        `十六进制对比 · 左 ${formatBytes(s.leftSize)} / 右 ${formatBytes(s.rightSize)} · 差异字节 ${s.diffBytes} (${s.diffRanges.length}${s.truncatedRanges ? '+' : ''} 段)`,
+        `Hex compare · L ${formatBytes(s.leftSize)} / R ${formatBytes(s.rightSize)} · ${s.diffBytes} diff bytes (${s.diffRanges.length}${s.truncatedRanges ? '+' : ''} ranges)`,
+      ),
+    );
+  }
+}
+
+async function loadPage(visOffset: number, scrollTargetVis?: number) {
+  const l = loadedLeftPath.value;
+  const r = loadedRightPath.value;
+  if (!l || !r) return;
+  const bpr = bytesPerRow.value;
+  const maxStart = Math.max(0, totalVisualSize.value - 1);
+  const clamped = Math.max(0, Math.min(visOffset, maxStart));
+  const aligned = Math.floor(clamped / bpr) * bpr;
+  const seq = ++pageSeq;
+  try {
+    if (resyncEnabled.value && alignedScan.value) {
+      const endVis = Math.min(totalVisualSize.value, aligned + pageSize.value);
+      let lMin = Infinity;
+      let lMax = 0;
+      let rMin = Infinity;
+      let rMax = 0;
+      const startSeg = findVisualSegmentIndex(aligned);
+      if (startSeg >= 0) {
+        for (let idx = startSeg; idx < visualSegments.value.length; idx++) {
+          const vs = visualSegments.value[idx];
+          if (vs.visStart >= endVis) break;
+          const overlapStart = Math.max(aligned, vs.visStart) - vs.visStart;
+          const overlapEnd = Math.min(endVis, vs.visStart + vs.visLen) - vs.visStart;
+          if (vs.seg.leftLen > overlapStart) {
+            const lo = vs.seg.leftOffset + overlapStart;
+            const hi = vs.seg.leftOffset + Math.min(vs.seg.leftLen, overlapEnd);
+            if (lo < lMin) lMin = lo;
+            if (hi > lMax) lMax = hi;
+          }
+          if (vs.seg.rightLen > overlapStart) {
+            const ro = vs.seg.rightOffset + overlapStart;
+            const hi = vs.seg.rightOffset + Math.min(vs.seg.rightLen, overlapEnd);
+            if (ro < rMin) rMin = ro;
+            if (hi > rMax) rMax = hi;
+          }
+        }
+      }
+      const leftStart = lMin === Infinity ? 0 : lMin;
+      const leftLen = lMin === Infinity ? 0 : Math.max(0, lMax - lMin);
+      const rightStart = rMin === Infinity ? 0 : rMin;
+      const rightLen = rMin === Infinity ? 0 : Math.max(0, rMax - rMin);
+      const slice = await readHexDualSliceIpc(l, leftStart, leftLen, r, rightStart, rightLen);
+      if (seq !== pageSeq) return;
+      currentVisualOffset.value = aligned;
+      dualSlice.value = slice;
+      page.value = null;
+    } else {
+      const p = await readHexPage(l, r, aligned, pageSize.value);
+      if (seq !== pageSeq) return;
+      currentVisualOffset.value = aligned;
+      page.value = p;
+      dualSlice.value = null;
+    }
+    if (scrollTargetVis != null) {
+      await nextTick();
+      scrollToVisualOffset(scrollTargetVis);
+    }
+  } catch (err) {
+    if (seq !== pageSeq) return;
+    emit('notify', String(err), 'error');
+  }
+}
+
+function scrollToVisualOffset(visOffset: number) {
+  const container = scrollEl.value;
+  if (!container) return;
+  const rowStart = currentVisualOffset.value + Math.floor((visOffset - currentVisualOffset.value) / bytesPerRow.value) * bytesPerRow.value;
+  const rowEl = container.querySelector<HTMLElement>(`[data-row-vis="${rowStart}"]`);
+  rowEl?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
+async function onToggleResync() {
+  if (!loadedLeftPath.value || !loadedRightPath.value) return;
+  const seq = ++loadSeq;
+  loading.value = true;
+  try {
+    if (resyncEnabled.value) {
+      alignedScan.value = await scanHexAlignedIpc(loadedLeftPath.value, loadedRightPath.value, {
+        window: resyncWindow.value,
+        minMatch: resyncMinMatch.value,
+      });
+    } else {
+      alignedScan.value = null;
+    }
+    if (seq !== loadSeq) return;
+    activeRangeIdx.value = -1;
+    selAnchor.value = 0;
+    selFocus.value = 0;
+    await loadPage(0);
+    emitStatus();
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    emit('notify', String(err), 'error');
+  } finally {
+    if (seq === loadSeq) loading.value = false;
+  }
+}
+
+async function onChangeBytesPerRow() {
+  if (!loadedLeftPath.value || !loadedRightPath.value) return;
+  const keepVis = selFocus.value;
+  const pageStart = Math.floor(keepVis / pageSize.value) * pageSize.value;
+  await loadPage(pageStart, keepVis);
+}
+
+async function browseSide(side: 'left' | 'right') {
+  try {
+    const picked = await pickFile(side === 'left' ? tr('选择左侧二进制文件', 'Choose left binary file') : tr('选择右侧二进制文件', 'Choose right binary file'));
+    if (!picked) return;
+    if (hasPendingPatches.value && !window.confirm(tr('切换文件将丢弃未保存的字节修改，继续？', 'Switching files discards unsaved byte patches. Continue?'))) {
+      return;
+    }
+    if (side === 'left') leftPathIn.value = picked;
+    else rightPathIn.value = picked;
+    emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+    if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+      await loadAll({ forceDiscard: true });
+    }
   } catch (err) {
     emit('notify', String(err), 'error');
   }
 }
 
-async function loadPage(offset: number) {
-  const aligned = Math.max(0, Math.floor(offset / 16) * 16);
-  currentOffset.value = aligned;
-  page.value = await readHexPage(leftPathIn.value.trim(), rightPathIn.value.trim(), aligned, PAGE_SIZE);
-}
-
-async function browseSide(side: 'left' | 'right') {
-  const picked = await pickFile(side === 'left' ? '选择左侧二进制文件' : '选择右侧二进制文件');
-  if (!picked) return;
-  if (side === 'left') leftPathIn.value = picked;
-  else rightPathIn.value = picked;
-  emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
-    await loadAll();
-  }
-}
-
-function getEffectiveByte(side: 'left' | 'right', absOffset: number): number | null {
-  if (!page.value) return null;
-  const rel = absOffset - page.value.offset;
-  if (rel < 0 || rel >= page.value.pageSize) return null;
+// ---------------------------------------------------------------------------
+// Byte lookup & Grid rows
+// ---------------------------------------------------------------------------
+function getEffectiveByteByFileOffset(side: 'left' | 'right', fileOffset: number | null): number | null {
+  if (fileOffset == null || fileOffset < 0) return null;
   const patchMap = side === 'left' ? pendingLeftPatches.value : pendingRightPatches.value;
-  if (patchMap.has(absOffset)) return patchMap.get(absOffset)!;
+  if (patchMap.has(fileOffset)) return patchMap.get(fileOffset)!;
+  if (resyncEnabled.value && dualSlice.value) {
+    const base = side === 'left' ? dualSlice.value.leftOffset : dualSlice.value.rightOffset;
+    const arr = side === 'left' ? dualSlice.value.leftBytes : dualSlice.value.rightBytes;
+    const rel = fileOffset - base;
+    return rel >= 0 && rel < arr.length ? arr[rel] : null;
+  }
+  if (!page.value) return null;
+  const rel = fileOffset - page.value.offset;
   const arr = side === 'left' ? page.value.leftBytes : page.value.rightBytes;
-  return rel < arr.length ? arr[rel] : null;
+  return rel >= 0 && rel < arr.length ? arr[rel] : null;
 }
 
-const rows = computed(() => {
-  if (!page.value) return [];
-  const maxPageLen = Math.max(page.value.leftBytes.length, page.value.rightBytes.length);
-  const rowCount = Math.ceil(maxPageLen / 16);
-  const out: Array<{
-    offset: number;
-    leftCells: Array<number | null>;
-    rightCells: Array<number | null>;
-    diffs: boolean[];
-  }> = [];
+interface HexCell {
+  vis: number;
+  leftOff: number | null;
+  rightOff: number | null;
+  lb: number | null;
+  rb: number | null;
+  diff: boolean;
+  kind: HexSegmentKind;
+}
+
+interface HexRow {
+  visStart: number;
+  leftOff: number | null;
+  rightOff: number | null;
+  cells: HexCell[];
+  hasBookmark: boolean;
+}
+
+const hasLoadedData = computed(() => Boolean(page.value || dualSlice.value));
+
+const headerCols = computed(() => Array.from({ length: bytesPerRow.value }, (_, i) => i.toString(16).toUpperCase().padStart(2, '0')));
+
+const rows = computed<HexRow[]>(() => {
+  if (!hasLoadedData.value) return [];
+  const bpr = bytesPerRow.value;
+  const visStart = currentVisualOffset.value;
+  const avail = Math.max(0, Math.min(pageSize.value, totalVisualSize.value - visStart));
+  const rowCount = Math.ceil(avail / bpr);
+  const bset = bookmarkSet.value;
+  const out: HexRow[] = [];
+
   for (let r = 0; r < rowCount; r++) {
-    const rowOff = page.value.offset + r * 16;
-    const leftCells: Array<number | null> = [];
-    const rightCells: Array<number | null> = [];
-    const diffs: boolean[] = [];
-    for (let c = 0; c < 16; c++) {
-      const abs = rowOff + c;
-      const lb = getEffectiveByte('left', abs);
-      const rb = getEffectiveByte('right', abs);
-      leftCells.push(lb);
-      rightCells.push(rb);
-      diffs.push(lb !== rb);
+    const rowVis = visStart + r * bpr;
+    const cells: HexCell[] = [];
+    let firstLeft: number | null = null;
+    let firstRight: number | null = null;
+    let hasBm = false;
+    for (let c = 0; c < bpr; c++) {
+      const vis = rowVis + c;
+      if (vis >= totalVisualSize.value) {
+        cells.push({ vis, leftOff: null, rightOff: null, lb: null, rb: null, diff: false, kind: 'equal' });
+        continue;
+      }
+      const mapped = mapVisualSlot(vis);
+      const lb = getEffectiveByteByFileOffset('left', mapped.leftOff);
+      const rb = getEffectiveByteByFileOffset('right', mapped.rightOff);
+      if (firstLeft == null && mapped.leftOff != null) firstLeft = mapped.leftOff;
+      if (firstRight == null && mapped.rightOff != null) firstRight = mapped.rightOff;
+      if (
+        (mapped.leftOff != null && bset.has(`left:${mapped.leftOff}`)) ||
+        (mapped.rightOff != null && bset.has(`right:${mapped.rightOff}`))
+      ) {
+        hasBm = true;
+      }
+      const diff = resyncEnabled.value ? mapped.kind !== 'equal' || lb !== rb : lb !== rb;
+      cells.push({
+        vis,
+        leftOff: mapped.leftOff,
+        rightOff: mapped.rightOff,
+        lb,
+        rb,
+        diff,
+        kind: mapped.kind,
+      });
     }
-    out.push({ offset: rowOff, leftCells, rightCells, diffs });
+    out.push({ visStart: rowVis, leftOff: firstLeft, rightOff: firstRight, cells, hasBookmark: hasBm });
   }
   return out;
 });
 
-function toHex(b: number | null): string {
-  if (b == null) return '  ';
+function toHex(b: number | null, isGap = false): string {
+  if (b == null) return isGap ? '··' : '  ';
   return b.toString(16).toUpperCase().padStart(2, '0');
 }
 
@@ -142,111 +733,562 @@ function toAscii(b: number | null): string {
   return b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.';
 }
 
-function toOffsetHex(n: number): string {
+function toOffsetHex(n: number | null): string {
+  if (n == null) return '········';
   return n.toString(16).toUpperCase().padStart(8, '0');
 }
 
-async function jumpDiffRange(step: 1 | -1) {
-  const ranges = summary.value?.diffRanges ?? [];
-  if (ranges.length === 0) return;
-  let next = activeRangeIdx.value + step;
-  if (next >= ranges.length) next = 0;
-  if (next < 0) next = ranges.length - 1;
-  activeRangeIdx.value = next;
-  const off = ranges[next].startOffset;
-  selectedAbsOffset.value = off;
-  await loadPage(Math.floor(off / PAGE_SIZE) * PAGE_SIZE);
-}
-
-async function doGotoOffset() {
-  const clean = gotoHexInput.value.trim().replace(/^0x/i, '');
-  const val = parseInt(clean, 16);
-  if (Number.isNaN(val) || val < 0) return;
-  selectedAbsOffset.value = val;
-  await loadPage(Math.floor(val / PAGE_SIZE) * PAGE_SIZE);
-}
-
-async function doFindHex() {
-  const raw = findHexInput.value.trim();
-  if (!raw || !leftPathIn.value) return;
-  // Support space-separated hex bytes like "DE AD BE EF" OR ASCII string
-  let pattern: number[];
-  if (/^([0-9a-fA-F]{2}\s*)+$/.test(raw)) {
-    pattern = raw.split(/\s+/).filter(Boolean).map((h) => parseInt(h, 16));
+// ---------------------------------------------------------------------------
+// Selection & Clipboard (Hex / C array / Base64)
+// ---------------------------------------------------------------------------
+function onCellMouseDown(e: MouseEvent, side: 'left' | 'right', vis: number) {
+  if (e.button !== 0 || vis >= totalVisualSize.value) return;
+  pendingNibble.value = null;
+  selSide.value = side;
+  if (e.shiftKey) {
+    selFocus.value = vis;
   } else {
-    pattern = Array.from(new TextEncoder().encode(raw));
-  }
-  const hit = await findHexPattern(leftPathIn.value, pattern, selectedAbsOffset.value + 1);
-  if (hit != null) {
-    selectedAbsOffset.value = hit;
-    await loadPage(Math.floor(hit / PAGE_SIZE) * PAGE_SIZE);
-    emit('notify', `在偏移 0x${toOffsetHex(hit)} 找到匹配`, 'success');
-  } else {
-    emit('notify', '未找到匹配字节序列', 'info');
+    selAnchor.value = vis;
+    selFocus.value = vis;
+    isDragging.value = true;
   }
 }
 
-function editByte(side: 'left' | 'right', absOffset: number) {
-  const cur = getEffectiveByte(side, absOffset);
-  const input = window.prompt(
-    `修改${side === 'left' ? '左侧' : '右侧'} 偏移 0x${toOffsetHex(absOffset)} 的字节值 (00-FF):`,
-    cur != null ? toHex(cur) : '00',
-  );
-  if (input == null) return;
-  const parsed = parseInt(input.trim(), 16);
-  if (Number.isNaN(parsed) || parsed < 0 || parsed > 255) {
-    emit('notify', '请输入合法的十六进制字节 (00–FF)', 'error');
+function onCellMouseEnter(vis: number) {
+  if (!isDragging.value || vis >= totalVisualSize.value) return;
+  selFocus.value = vis;
+}
+
+function stopDrag() {
+  isDragging.value = false;
+}
+
+function isInSelection(vis: number): boolean {
+  return vis >= selRange.value.start && vis <= selRange.value.end;
+}
+
+function isBookmarked(side: 'left' | 'right', fileOff: number | null): boolean {
+  return fileOff != null && bookmarkSet.value.has(`${side}:${fileOff}`);
+}
+
+const MAX_COPY_BYTES = 64 * 1024;
+
+async function collectSelectedBytes(side: 'left' | 'right'): Promise<number[]> {
+  const { start, end } = selRange.value;
+  const count = end - start + 1;
+  if (count <= 0) return [];
+  if (count > MAX_COPY_BYTES) {
+    throw new Error(tr(`单次复制不能超过 ${MAX_COPY_BYTES} 字节`, `Selection copy is limited to ${MAX_COPY_BYTES} bytes`));
+  }
+  const pageStart = currentVisualOffset.value;
+  const pageEnd = pageStart + pageSize.value - 1;
+  const inCurrentPage = start >= pageStart && end <= pageEnd;
+
+  if (inCurrentPage) {
+    const out: number[] = [];
+    for (let vis = start; vis <= end; vis++) {
+      const m = mapVisualSlot(vis);
+      const off = side === 'left' ? m.leftOff : m.rightOff;
+      const b = getEffectiveByteByFileOffset(side, off);
+      if (b != null) out.push(b);
+    }
+    return out;
+  }
+
+  // Cross-page selection: fetch directly from disk and overlay pending patches
+  const path = side === 'left' ? loadedLeftPath.value : loadedRightPath.value;
+  const patches = side === 'left' ? pendingLeftPatches.value : pendingRightPatches.value;
+  if (!resyncEnabled.value) {
+    const fetched = await readHexPage(path, path, start, Math.max(16, count));
+    const slice = fetched.leftBytes.slice(0, count);
+    return slice.map((b, i) => (patches.has(start + i) ? patches.get(start + i)! : b));
+  }
+  let minOff = Infinity;
+  let maxOff = -1;
+  const offs: number[] = [];
+  for (let vis = start; vis <= end; vis++) {
+    const m = mapVisualSlot(vis);
+    const off = side === 'left' ? m.leftOff : m.rightOff;
+    if (off != null) {
+      offs.push(off);
+      if (off < minOff) minOff = off;
+      if (off > maxOff) maxOff = off;
+    }
+  }
+  if (offs.length === 0) return [];
+  const span = maxOff - minOff + 1;
+  if (span > MAX_COPY_BYTES) {
+    throw new Error(tr(`单次复制不能超过 ${MAX_COPY_BYTES} 字节`, `Selection copy is limited to ${MAX_COPY_BYTES} bytes`));
+  }
+  const fetched = await readHexPage(path, path, minOff, Math.max(16, span));
+  return offs
+    .map((off) => {
+      if (patches.has(off)) return patches.get(off)!;
+      const rel = off - minOff;
+      return rel >= 0 && rel < fetched.leftBytes.length ? fetched.leftBytes[rel] : -1;
+    })
+    .filter((b) => b >= 0);
+}
+
+function bytesToBase64(bytes: number[]): string {
+  let bin = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.slice(i, i + CHUNK));
+  }
+  return btoa(bin);
+}
+
+function formatBytesAs(bytes: number[], fmt: 'hex' | 'c' | 'base64'): string {
+  if (fmt === 'hex') return bytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ');
+  if (fmt === 'base64') return bytesToBase64(bytes);
+  const lines: string[] = [];
+  for (let i = 0; i < bytes.length; i += 12) {
+    lines.push('  ' + bytes.slice(i, i + 12).map((b) => `0x${b.toString(16).toUpperCase().padStart(2, '0')}`).join(', '));
+  }
+  return `const unsigned char data[${bytes.length}] = {\n${lines.join(',\n')}\n};`;
+}
+
+async function copyText(text: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
     return;
   }
-  if (side === 'left') {
-    const next = new Map(pendingLeftPatches.value);
-    next.set(absOffset, parsed);
-    pendingLeftPatches.value = next;
-  } else {
-    const next = new Map(pendingRightPatches.value);
-    next.set(absOffset, parsed);
-    pendingRightPatches.value = next;
-  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  document.body.removeChild(ta);
 }
 
-function copySelectedByte(direction: 'lr' | 'rl') {
-  const off = selectedAbsOffset.value;
-  if (direction === 'lr') {
-    const val = getEffectiveByte('left', off);
-    if (val == null) return;
-    const next = new Map(pendingRightPatches.value);
-    next.set(off, val);
-    pendingRightPatches.value = next;
-  } else {
-    const val = getEffectiveByte('right', off);
-    if (val == null) return;
-    const next = new Map(pendingLeftPatches.value);
-    next.set(off, val);
-    pendingLeftPatches.value = next;
-  }
-}
-
-async function savePatches(side: 'left' | 'right') {
-  const map = side === 'left' ? pendingLeftPatches.value : pendingRightPatches.value;
-  const path = (side === 'left' ? leftPathIn.value : rightPathIn.value).trim();
-  if (map.size === 0 || !path) return;
-  const patches: HexBytePatch[] = Array.from(map.entries()).map(([offset, value]) => ({ offset, value }));
+async function copySelection(fmt: 'hex' | 'c' | 'base64' = copyFormat.value) {
+  if (!hasLoadedData.value) return;
   try {
-    await patchHexFile(path, patches);
-    emit('notify', `已写入 ${patches.length} 处字节修改`, 'success');
-    await loadAll();
+    const bytes = await collectSelectedBytes(selSide.value);
+    if (bytes.length === 0) {
+      emit('notify', tr('选区内没有可复制的字节', 'No bytes in the current selection'), 'info');
+      return;
+    }
+    await copyText(formatBytesAs(bytes, fmt));
+    const label = fmt === 'hex' ? 'Hex' : fmt === 'c' ? 'C Array' : 'Base64';
+    emit('notify', tr(`已复制 ${bytes.length} 字节 (${label})`, `Copied ${bytes.length} byte(s) as ${label}`), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
 }
 
-// Live Multi-Type Data Inspector for selected byte offset
+// ---------------------------------------------------------------------------
+// Bookmarks
+// ---------------------------------------------------------------------------
+function currentSelectedFileOffset(): { side: 'left' | 'right'; offset: number } | null {
+  const m = mapVisualSlot(selFocus.value);
+  const preferred = selSide.value === 'left' ? m.leftOff : m.rightOff;
+  if (preferred != null) return { side: selSide.value, offset: preferred };
+  const other: 'left' | 'right' = selSide.value === 'left' ? 'right' : 'left';
+  const fallback = other === 'left' ? m.leftOff : m.rightOff;
+  return fallback != null ? { side: other, offset: fallback } : null;
+}
+
+function toggleBookmarkAtCursor() {
+  const cur = currentSelectedFileOffset();
+  if (!cur) return;
+  const existing = bookmarks.value.findIndex((b) => b.side === cur.side && b.offset === cur.offset);
+  if (existing >= 0) {
+    bookmarks.value = bookmarks.value.filter((_, i) => i !== existing);
+  } else {
+    bookmarks.value = [
+      ...bookmarks.value,
+      { id: nextBookmarkId++, offset: cur.offset, side: cur.side, label: `0x${toOffsetHex(cur.offset)}` },
+    ].sort((a, b) => a.offset - b.offset);
+  }
+}
+
+function toggleBookmarkAtRow(row: HexRow) {
+  const side: 'left' | 'right' = row.leftOff != null ? 'left' : 'right';
+  const off = row.leftOff ?? row.rightOff;
+  if (off == null) return;
+  const existing = bookmarks.value.findIndex((b) => b.side === side && b.offset === off);
+  if (existing >= 0) {
+    bookmarks.value = bookmarks.value.filter((_, i) => i !== existing);
+  } else {
+    bookmarks.value = [...bookmarks.value, { id: nextBookmarkId++, offset: off, side, label: `0x${toOffsetHex(off)}` }].sort(
+      (a, b) => a.offset - b.offset,
+    );
+  }
+}
+
+async function jumpToBookmark(bm: HexBookmark) {
+  const vis = fileOffsetToVisual(bm.side, bm.offset);
+  selSide.value = bm.side;
+  selAnchor.value = vis;
+  selFocus.value = vis;
+  const targetPage = Math.floor(vis / pageSize.value) * pageSize.value;
+  if (targetPage !== currentVisualOffset.value) {
+    await loadPage(targetPage, vis);
+  } else {
+    scrollToVisualOffset(vis);
+  }
+}
+
+async function jumpBookmarkStep(dir: 1 | -1) {
+  const list = bookmarks.value;
+  if (list.length === 0) return;
+  const cur = currentSelectedFileOffset()?.offset ?? -1;
+  let target: HexBookmark;
+  if (dir === 1) {
+    target = list.find((b) => b.offset > cur) ?? list[0];
+  } else {
+    target = [...list].reverse().find((b) => b.offset < cur) ?? list[list.length - 1];
+  }
+  await jumpToBookmark(target);
+}
+
+function removeBookmark(id: number) {
+  bookmarks.value = bookmarks.value.filter((b) => b.id !== id);
+}
+
+// ---------------------------------------------------------------------------
+// Jump Next / Prev Diff (smooth cross-page)
+// ---------------------------------------------------------------------------
+async function navigateToVisualRange(visStart: number, visLen = 1) {
+  const safeStart = Math.max(0, Math.min(visStart, Math.max(0, totalVisualSize.value - 1)));
+  const safeEnd = Math.min(totalVisualSize.value - 1, safeStart + Math.max(1, visLen) - 1);
+  selAnchor.value = safeStart;
+  selFocus.value = visLen <= 64 ? safeEnd : safeStart;
+  const targetPage = Math.floor(safeStart / pageSize.value) * pageSize.value;
+  if (targetPage !== currentVisualOffset.value) {
+    await loadPage(targetPage, safeStart);
+  } else {
+    await nextTick();
+    scrollToVisualOffset(safeStart);
+  }
+}
+
+async function jumpDiffRange(step: 1 | -1) {
+  if (resyncEnabled.value && alignedScan.value) {
+    const diffs = visualSegments.value.filter((vs) => vs.seg.kind !== 'equal');
+    if (diffs.length === 0) return;
+    const cur = selFocus.value;
+    let idx: number;
+    if (step === 1) {
+      idx = diffs.findIndex((d) => d.visStart > cur);
+      if (idx < 0) {
+        idx = 0;
+        emit('notify', tr('已回到首个差异段', 'Wrapped to first diff segment'), 'info');
+      }
+    } else {
+      idx = -1;
+      for (let i = diffs.length - 1; i >= 0; i--) {
+        if (diffs[i].visStart < cur) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0) {
+        idx = diffs.length - 1;
+        emit('notify', tr('已回到末尾差异段', 'Wrapped to last diff segment'), 'info');
+      }
+    }
+    activeRangeIdx.value = idx;
+    await navigateToVisualRange(diffs[idx].visStart, Math.min(diffs[idx].visLen, 64));
+    return;
+  }
+
+  const s = summary.value;
+  if (!s || s.diffBytes === 0) return;
+
+  // Use streaming Rust search when ranges are truncated (large files with >20k diff segments)
+  if (s.truncatedRanges) {
+    const cur = selFocus.value;
+    let hit = await findNextHexDiffIpc(loadedLeftPath.value, loadedRightPath.value, cur, step === -1);
+    if (!hit) {
+      hit = await findNextHexDiffIpc(loadedLeftPath.value, loadedRightPath.value, null, step === -1);
+      if (hit) emit('notify', step === 1 ? tr('已回到首个差异', 'Wrapped to first diff') : tr('已回到末尾差异', 'Wrapped to last diff'), 'info');
+    }
+    if (hit) {
+      await navigateToVisualRange(hit.startOffset, Math.min(hit.length, 64));
+      return;
+    }
+  }
+
+  const ranges = s.diffRanges;
+  if (ranges.length === 0) return;
+  const cur = selFocus.value;
+  let nextIdx = -1;
+  if (step === 1) {
+    nextIdx = ranges.findIndex((r) => r.startOffset > cur);
+    if (nextIdx < 0) {
+      nextIdx = 0;
+      if (ranges.length > 1) emit('notify', tr('已回到首个差异', 'Wrapped to first diff'), 'info');
+    }
+  } else {
+    for (let i = ranges.length - 1; i >= 0; i--) {
+      if (ranges[i].startOffset < cur) {
+        nextIdx = i;
+        break;
+      }
+    }
+    if (nextIdx < 0) {
+      nextIdx = ranges.length - 1;
+      if (ranges.length > 1) emit('notify', tr('已回到末尾差异', 'Wrapped to last diff'), 'info');
+    }
+  }
+  activeRangeIdx.value = nextIdx;
+  const r = ranges[nextIdx];
+  await navigateToVisualRange(r.startOffset, Math.min(r.length, 64));
+}
+
+// ---------------------------------------------------------------------------
+// Goto & Find (with validation, wrap-around, and error handling)
+// ---------------------------------------------------------------------------
+async function doGotoOffset() {
+  if (!hasLoadedData.value) return;
+  const raw = gotoHexInput.value.trim();
+  const isDec = raw.startsWith('#');
+  const val = isDec ? parseInt(raw.slice(1), 10) : parseInt(raw.replace(/^0x/i, ''), 16);
+  if (Number.isNaN(val) || val < 0) {
+    emit('notify', tr('请输入合法的十六进制偏移 (如 0x100) 或十进制 (#256)', 'Enter a valid hex offset (e.g. 0x100) or decimal (#256)'), 'error');
+    return;
+  }
+  const sideSize = selSide.value === 'left' ? summary.value?.leftSize ?? 0 : summary.value?.rightSize ?? 0;
+  const maxBound = Math.max(0, (resyncEnabled.value ? sideSize : totalVisualSize.value) - 1);
+  const bounded = Math.min(val, maxBound);
+  if (val > maxBound) {
+    emit('notify', tr(`偏移超出文件末尾，已跳转至 0x${toOffsetHex(bounded)}`, `Offset past EOF; clamped to 0x${toOffsetHex(bounded)}`), 'info');
+  }
+  const vis = resyncEnabled.value ? fileOffsetToVisual(selSide.value, bounded) : bounded;
+  await navigateToVisualRange(vis, 1);
+}
+
+function parseSearchPattern(): number[] | null {
+  const raw = findInput.value.trim();
+  if (!raw) return null;
+  if (findMode.value === 'ascii') {
+    return Array.from(new TextEncoder().encode(raw));
+  }
+  const compact = raw.replace(/0x/gi, '').replace(/[\s,_-]+/g, '');
+  if (!compact || compact.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(compact)) {
+    emit('notify', tr('请输入偶数位十六进制字节 (例如 DE AD BE EF 或 DEADBEEF)', 'Enter an even number of hex digits (e.g. DE AD BE EF or DEADBEEF)'), 'error');
+    return null;
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i < compact.length; i += 2) {
+    bytes.push(parseInt(compact.slice(i, i + 2), 16));
+  }
+  return bytes;
+}
+
+async function doFindHex() {
+  const targetPath = findSide.value === 'left' ? loadedLeftPath.value : loadedRightPath.value;
+  if (!targetPath) return;
+  const pattern = parseSearchPattern();
+  if (!pattern || pattern.length === 0) return;
+  try {
+    const m = mapVisualSlot(selFocus.value);
+    const curOff = findSide.value === 'left' ? m.leftOff : m.rightOff;
+    const startOff = curOff != null ? curOff + 1 : 0;
+    let hit = await findHexPattern(targetPath, pattern, startOff);
+    let wrapped = false;
+    if (hit == null && startOff > 0) {
+      hit = await findHexPattern(targetPath, pattern, 0);
+      wrapped = hit != null;
+    }
+    if (hit != null) {
+      const vis = fileOffsetToVisual(findSide.value, hit);
+      selSide.value = findSide.value;
+      await navigateToVisualRange(vis, pattern.length);
+      emit(
+        'notify',
+        wrapped
+          ? tr(`已从文件开头找到匹配: 0x${toOffsetHex(hit)}`, `Wrapped to start; match at 0x${toOffsetHex(hit)}`)
+          : tr(`在偏移 0x${toOffsetHex(hit)} 找到匹配`, `Match found at 0x${toOffsetHex(hit)}`),
+        'success',
+      );
+    } else {
+      emit('notify', tr('未找到匹配字节序列', 'Byte sequence not found'), 'info');
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Editing & Patching (preserving the other side's pending patches)
+// ---------------------------------------------------------------------------
+function applyPatch(side: 'left' | 'right', fileOffset: number, value: number) {
+  if (side === 'left') {
+    const next = new Map(pendingLeftPatches.value);
+    next.set(fileOffset, value);
+    pendingLeftPatches.value = next;
+  } else {
+    const next = new Map(pendingRightPatches.value);
+    next.set(fileOffset, value);
+    pendingRightPatches.value = next;
+  }
+}
+
+function editByte(side: 'left' | 'right', fileOffset: number | null) {
+  if (fileOffset == null) return;
+  const cur = getEffectiveByteByFileOffset(side, fileOffset);
+  const sideLabel = side === 'left' ? tr('左侧', 'Left') : tr('右侧', 'Right');
+  const input = window.prompt(
+    tr(`修改${sideLabel} 偏移 0x${toOffsetHex(fileOffset)} 的字节值 (00-FF):`, `Edit ${sideLabel} byte at 0x${toOffsetHex(fileOffset)} (00-FF):`),
+    cur != null ? toHex(cur) : '00',
+  );
+  if (input == null) return;
+  const clean = input.trim().replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]{1,2}$/.test(clean)) {
+    emit('notify', tr('请输入合法的十六进制字节 (00–FF)', 'Enter a valid hex byte (00–FF)'), 'error');
+    return;
+  }
+  applyPatch(side, fileOffset, parseInt(clean, 16));
+}
+
+function copySelectedBytesAcross(direction: 'lr' | 'rl') {
+  const { start, end } = selRange.value;
+  const count = end - start + 1;
+  if (count > pageSize.value) {
+    emit('notify', tr('请先缩小当前页内的选区再复制', 'Select bytes within the current page to copy across'), 'info');
+    return;
+  }
+  let copied = 0;
+  for (let vis = start; vis <= end; vis++) {
+    const m = mapVisualSlot(vis);
+    if (direction === 'lr') {
+      const val = getEffectiveByteByFileOffset('left', m.leftOff);
+      const dstOff = resyncEnabled.value ? m.rightOff : m.leftOff;
+      if (val != null && dstOff != null) {
+        applyPatch('right', dstOff, val);
+        copied++;
+      }
+    } else {
+      const val = getEffectiveByteByFileOffset('right', m.rightOff);
+      const dstOff = resyncEnabled.value ? m.leftOff : m.rightOff;
+      if (val != null && dstOff != null) {
+        applyPatch('left', dstOff, val);
+        copied++;
+      }
+    }
+  }
+  if (copied > 0) {
+    emit('notify', tr(`已暂存复制 ${copied} 字节，点击保存生效`, `Staged ${copied} copied byte(s); click Save to write`), 'info');
+  }
+}
+
+async function savePatches(side: 'left' | 'right') {
+  const map = side === 'left' ? pendingLeftPatches.value : pendingRightPatches.value;
+  const path = side === 'left' ? loadedLeftPath.value : loadedRightPath.value;
+  if (map.size === 0 || !path) return;
+  const patches: HexBytePatch[] = Array.from(map.entries()).map(([offset, value]) => ({ offset, value }));
+  try {
+    await patchHexFile(path, patches);
+    emit('notify', tr(`已写入 ${patches.length} 处字节修改`, `Saved ${patches.length} byte patch(es)`), 'success');
+    // Preserve the OTHER side's unsaved patches and keep current page offset!
+    await loadAll({ forceDiscard: true, keepOffset: true, preserveSide: side === 'left' ? 'right' : 'left' });
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard navigation & inline hex editing
+// ---------------------------------------------------------------------------
+function onKeydown(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement | null)?.tagName;
+  const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+
+  if (e.key === 'F7') {
+    e.preventDefault();
+    void jumpDiffRange(e.shiftKey ? -1 : 1);
+    return;
+  }
+  if (e.key === 'F2') {
+    e.preventDefault();
+    void jumpBookmarkStep(e.shiftKey ? -1 : 1);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b' && !inInput) {
+    e.preventDefault();
+    toggleBookmarkAtCursor();
+    return;
+  }
+  if (inInput || !hasLoadedData.value) return;
+
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+    e.preventDefault();
+    void copySelection(copyFormat.value);
+    return;
+  }
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    const cur = currentSelectedFileOffset();
+    if (cur) editByte(cur.side, cur.offset);
+    return;
+  }
+  if (e.key === 'Escape') {
+    pendingNibble.value = null;
+    return;
+  }
+
+  // Arrow navigation (with Shift for range selection)
+  const bpr = bytesPerRow.value;
+  let delta = 0;
+  if (e.key === 'ArrowRight') delta = 1;
+  else if (e.key === 'ArrowLeft') delta = -1;
+  else if (e.key === 'ArrowDown') delta = bpr;
+  else if (e.key === 'ArrowUp') delta = -bpr;
+  if (delta !== 0) {
+    e.preventDefault();
+    pendingNibble.value = null;
+    const next = Math.max(0, Math.min(totalVisualSize.value - 1, selFocus.value + delta));
+    selFocus.value = next;
+    if (!e.shiftKey) selAnchor.value = next;
+    const targetPage = Math.floor(next / pageSize.value) * pageSize.value;
+    if (targetPage !== currentVisualOffset.value) {
+      void loadPage(targetPage, next);
+    } else {
+      scrollToVisualOffset(next);
+    }
+    return;
+  }
+
+  // Direct two-nibble hex typing on focused byte
+  if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[0-9a-fA-F]$/.test(e.key)) {
+    const cur = currentSelectedFileOffset();
+    if (!cur) return;
+    e.preventDefault();
+    const nib = parseInt(e.key, 16);
+    if (pendingNibble.value && pendingNibble.value.side === cur.side && pendingNibble.value.fileOffset === cur.offset) {
+      const byteVal = (pendingNibble.value.high << 4) | nib;
+      pendingNibble.value = null;
+      applyPatch(cur.side, cur.offset, byteVal);
+      if (selFocus.value + 1 < totalVisualSize.value) {
+        selFocus.value += 1;
+        selAnchor.value = selFocus.value;
+      }
+    } else {
+      const existing = getEffectiveByteByFileOffset(cur.side, cur.offset) ?? 0;
+      pendingNibble.value = { side: cur.side, fileOffset: cur.offset, high: nib };
+      applyPatch(cur.side, cur.offset, (nib << 4) | (existing & 0x0f));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live Multi-Type Data Inspector (both Left & Right, LE/BE toggle)
+// ---------------------------------------------------------------------------
 const inspector = computed(() => {
-  const readBytes = (side: 'left' | 'right'): Uint8Array => {
+  const m = mapVisualSlot(selFocus.value);
+  const le = littleEndian.value;
+  const readBytes = (side: 'left' | 'right', startOff: number | null): Uint8Array => {
+    if (startOff == null) return new Uint8Array(0);
     const buf = new Uint8Array(8);
     let len = 0;
     for (let i = 0; i < 8; i++) {
-      const b = getEffectiveByte(side, selectedAbsOffset.value + i);
+      const b = getEffectiveByteByFileOffset(side, startOff + i);
       if (b == null) break;
       buf[i] = b;
       len++;
@@ -260,150 +1302,285 @@ const inspector = computed(() => {
       u8: bytes[0],
       i8: dv.getInt8(0),
       bin: bytes[0].toString(2).padStart(8, '0'),
-      u16le: bytes.length >= 2 ? dv.getUint16(0, true) : null,
-      u32le: bytes.length >= 4 ? dv.getUint32(0, true) : null,
-      f32le: bytes.length >= 4 ? dv.getFloat32(0, true).toPrecision(6) : null,
+      u16: bytes.length >= 2 ? dv.getUint16(0, le) : null,
+      i16: bytes.length >= 2 ? dv.getInt16(0, le) : null,
+      u32: bytes.length >= 4 ? dv.getUint32(0, le) : null,
+      f32: bytes.length >= 4 ? dv.getFloat32(0, le).toPrecision(6) : null,
     };
   };
   return {
-    offsetHex: `0x${toOffsetHex(selectedAbsOffset.value)}`,
-    left: decode(readBytes('left')),
-    right: decode(readBytes('right')),
+    leftOffsetHex: `0x${toOffsetHex(m.leftOff)}`,
+    rightOffsetHex: `0x${toOffsetHex(m.rightOff)}`,
+    left: decode(readBytes('left', m.leftOff)),
+    right: decode(readBytes('right', m.rightOff)),
   };
 });
 
-const totalPages = computed(() => Math.max(1, Math.ceil((summary.value?.maxSize ?? 0) / PAGE_SIZE)));
-const currentPageNum = computed(() => Math.floor(currentOffset.value / PAGE_SIZE) + 1);
+const totalPages = computed(() => Math.max(1, Math.ceil(totalVisualSize.value / pageSize.value)));
+const currentPageNum = computed(() => Math.floor(currentVisualOffset.value / pageSize.value) + 1);
+
+const gridStyle = computed(() => {
+  const asciiW = `${bytesPerRow.value * 8 + 20}px`;
+  if (resyncEnabled.value) {
+    return { gridTemplateColumns: `82px auto ${asciiW} 8px 82px auto ${asciiW}` };
+  }
+  return { gridTemplateColumns: `82px auto ${asciiW} 8px auto ${asciiW}` };
+});
 
 onMounted(() => {
+  window.addEventListener('mouseup', stopDrag);
   if (leftPathIn.value.trim() && rightPathIn.value.trim()) void loadAll();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('mouseup', stopDrag);
 });
 </script>
 
 <template>
-  <div class="session-view">
+  <div class="session-view" tabindex="0" @keydown="onKeydown">
     <div class="session-toolbar">
-      <button class="btn primary sm" @click="loadAll">
+      <button class="btn primary sm" :disabled="loading" @click="loadAll()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
       </button>
       <div class="toolbar-sep" />
-      <button class="btn sm" :disabled="!summary || summary.diffRanges.length === 0" @click="jumpDiffRange(-1)">
+      <button
+        class="btn sm"
+        :disabled="(!summary || summary.diffBytes === 0) && (!alignedScan || alignedScan.diffSegments === 0)"
+        :title="`${t('prevDiff')} (Shift+F7)`"
+        @click="jumpDiffRange(-1)"
+      >
         <Icon name="arrowUp" :size="13" /> {{ t('prevDiff') }}
       </button>
-      <button class="btn sm" :disabled="!summary || summary.diffRanges.length === 0" @click="jumpDiffRange(1)">
+      <button
+        class="btn sm"
+        :disabled="(!summary || summary.diffBytes === 0) && (!alignedScan || alignedScan.diffSegments === 0)"
+        :title="`${t('nextDiff')} (F7)`"
+        @click="jumpDiffRange(1)"
+      >
         <Icon name="arrowDown" :size="13" /> {{ t('nextDiff') }}
       </button>
       <div class="toolbar-sep" />
-      <input v-model="gotoHexInput" class="input mono" style="width: 112px" placeholder="0x00000000" @keydown.enter="doGotoOffset" />
-      <button class="btn sm" @click="doGotoOffset">跳转偏移</button>
-      <input v-model="findHexInput" class="input mono" style="width: 150px" placeholder="查找 Hex/ASCII..." @keydown.enter="doFindHex" />
-      <button class="btn sm" @click="doFindHex">{{ t('find') }}</button>
+      <label class="hx-opt" :title="tr('每行显示的字节数', 'Bytes displayed per row')">
+        <select v-model.number="bytesPerRow" class="select sm-select" @change="onChangeBytesPerRow">
+          <option :value="8">8 B/{{ tr('行', 'row') }}</option>
+          <option :value="16">16 B/{{ tr('行', 'row') }}</option>
+          <option :value="32">32 B/{{ tr('行', 'row') }}</option>
+        </select>
+      </label>
+      <label class="hx-opt" :title="tr('对存在小段插入/删除的文件启用对齐重同步', 'Align files with small insertions or deletions using bounded resync')">
+        <input v-model="resyncEnabled" type="checkbox" @change="onToggleResync" /> {{ tr('插入/删除重同步', 'Resync (Ins/Del)') }}
+      </label>
+      <select
+        v-if="resyncEnabled"
+        v-model.number="resyncWindow"
+        class="select sm-select"
+        :title="tr('重同步搜索窗口大小', 'Resync look-ahead window')"
+        @change="onToggleResync"
+      >
+        <option :value="256">±256 B</option>
+        <option :value="1024">±1 KB</option>
+        <option :value="4096">±4 KB</option>
+        <option :value="16384">±16 KB</option>
+      </select>
       <div class="toolbar-sep" />
-      <button class="btn sm" @click="copySelectedByte('lr')">复制字节 →</button>
-      <button class="btn sm" @click="copySelectedByte('rl')">← 复制字节</button>
-      <button class="btn sm" :disabled="pendingLeftPatches.size === 0" @click="savePatches('left')">
-        保存左侧 ({{ pendingLeftPatches.size }})
-      </button>
-      <button class="btn sm" :disabled="pendingRightPatches.size === 0" @click="savePatches('right')">
-        保存右侧 ({{ pendingRightPatches.size }})
-      </button>
+      <input
+        v-model="gotoHexInput"
+        class="input mono"
+        style="width: 100px"
+        placeholder="0x00000000"
+        :title="tr('十六进制偏移 (0x100) 或 #十进制', 'Hex offset (0x100) or #decimal')"
+        @keydown.enter="doGotoOffset"
+      />
+      <button class="btn sm" :disabled="!hasLoadedData" @click="doGotoOffset">{{ tr('跳转', 'Go') }}</button>
+      <select v-model="findMode" class="select sm-select" :title="tr('查找格式', 'Search mode')">
+        <option value="hex">Hex</option>
+        <option value="ascii">ASCII</option>
+      </select>
+      <select v-model="findSide" class="select sm-select" :title="tr('查找目标侧', 'Search side')">
+        <option value="left">{{ tr('左', 'L') }}</option>
+        <option value="right">{{ tr('右', 'R') }}</option>
+      </select>
+      <input
+        v-model="findInput"
+        class="input mono"
+        style="width: 132px"
+        :placeholder="findMode === 'hex' ? 'DE AD BE EF' : 'ASCII...'"
+        @keydown.enter="doFindHex"
+      />
+      <button class="btn sm" :disabled="!hasLoadedData" @click="doFindHex">{{ t('find') }}</button>
 
       <div style="flex: 1" />
-      <button class="btn sm" :disabled="currentOffset === 0" @click="loadPage(currentOffset - PAGE_SIZE)">上一页</button>
+      <button class="btn sm" :disabled="currentVisualOffset === 0" @click="loadPage(currentVisualOffset - pageSize)">
+        {{ tr('上一页', 'Prev') }}
+      </button>
       <span style="font-size: 11.5px; color: var(--text-secondary)">
-        页 {{ currentPageNum }} / {{ totalPages }}
+        {{ tr(`页 ${currentPageNum} / ${totalPages}`, `Page ${currentPageNum} / ${totalPages}`) }}
       </span>
       <button
         class="btn sm"
-        :disabled="!summary || currentOffset + PAGE_SIZE >= summary.maxSize"
-        @click="loadPage(currentOffset + PAGE_SIZE)"
-      >下一页</button>
+        :disabled="!hasLoadedData || currentVisualOffset + pageSize >= totalVisualSize"
+        @click="loadPage(currentVisualOffset + pageSize)"
+      >
+        {{ tr('下一页', 'Next') }}
+      </button>
+    </div>
+
+    <!-- Secondary action bar: selection copy, bookmarks, byte copy & save -->
+    <div v-if="hasLoadedData" class="hex-subbar">
+      <span class="stat-pill">
+        {{ tr('选区', 'Sel') }}: {{ selSide === 'left' ? 'L' : 'R' }} · {{ selRange.length }} B
+      </span>
+      <select v-model="copyFormat" class="select sm-select" :title="tr('复制格式', 'Copy format')">
+        <option value="hex">Hex</option>
+        <option value="c">C Array</option>
+        <option value="base64">Base64</option>
+      </select>
+      <button class="btn xs" :title="tr('复制选区 (Ctrl+C)', 'Copy selection (Ctrl+C)')" @click="copySelection(copyFormat)">
+        {{ tr('复制选区', 'Copy') }}
+      </button>
+      <div class="toolbar-sep" />
+      <button class="btn xs" :title="tr('添加/取消书签 (Ctrl+B)', 'Toggle bookmark (Ctrl+B)')" @click="toggleBookmarkAtCursor">
+        ★ {{ tr('书签', 'Bookmark') }}
+      </button>
+      <button v-if="bookmarks.length" class="btn xs" :title="tr('上一个书签 (Shift+F2)', 'Previous bookmark (Shift+F2)')" @click="jumpBookmarkStep(-1)">‹</button>
+      <button v-if="bookmarks.length" class="btn xs" :title="tr('下一个书签 (F2)', 'Next bookmark (F2)')" @click="jumpBookmarkStep(1)">›</button>
+      <span v-for="bm in bookmarks" :key="bm.id" class="bm-chip" @click="jumpToBookmark(bm)">
+        <span>{{ bm.side === 'left' ? 'L' : 'R' }}:{{ bm.label }}</span>
+        <button class="bm-x" :aria-label="tr('删除书签', 'Remove bookmark')" @click.stop="removeBookmark(bm.id)">×</button>
+      </span>
+      <div style="flex: 1" />
+      <span v-if="resyncEnabled && alignedScan" class="stat-pill blue">
+        {{ tr(`重同步: ${alignedScan.resyncPoints} 次 · ${alignedScan.diffSegments} 差异段`, `Resync: ${alignedScan.resyncPoints} · ${alignedScan.diffSegments} diff segs`) }}
+      </span>
+      <button class="btn xs" @click="copySelectedBytesAcross('lr')">{{ tr('复制字节 →', 'Copy →') }}</button>
+      <button class="btn xs" @click="copySelectedBytesAcross('rl')">{{ tr('← 复制字节', '← Copy') }}</button>
+      <button class="btn xs" :class="{ primary: pendingLeftPatches.size > 0 }" :disabled="pendingLeftPatches.size === 0" @click="savePatches('left')">
+        {{ tr('保存左侧', 'Save L') }} ({{ pendingLeftPatches.size }})
+      </button>
+      <button class="btn xs" :class="{ primary: pendingRightPatches.size > 0 }" :disabled="pendingRightPatches.size === 0" @click="savePatches('right')">
+        {{ tr('保存右侧', 'Save R') }} ({{ pendingRightPatches.size }})
+      </button>
     </div>
 
     <div class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftPathIn" class="input mono" placeholder="左侧二进制文件路径..." @keydown.enter="loadAll" />
+        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧二进制文件路径...', 'Left binary file path...')" @keydown.enter="loadAll()" />
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
       </div>
       <Icon name="hexCompare" :size="15" />
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightPathIn" class="input mono" placeholder="右侧二进制文件路径..." @keydown.enter="loadAll" />
+        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧二进制文件路径...', 'Right binary file path...')" @keydown.enter="loadAll()" />
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
       </div>
     </div>
 
     <!-- Dual Hex + ASCII Grid -->
-    <div v-if="page" class="hex-scroll">
-      <div class="hex-row header">
-        <div class="hx-off">Offset</div>
-        <div class="hx-bytes">00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F</div>
-        <div class="hx-ascii">ASCII (Left)</div>
+    <div v-if="hasLoadedData" ref="scrollEl" class="hex-scroll" :class="{ 'no-select': isDragging }">
+      <div class="hex-row header" :style="gridStyle">
+        <div class="hx-off">{{ resyncEnabled ? 'L Offset' : 'Offset' }}</div>
+        <div class="hx-bytes">
+          <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: i > 0 && i % 8 === 0 }">{{ h }}</span>
+        </div>
+        <div class="hx-ascii">ASCII (L)</div>
         <div class="hx-div" />
-        <div class="hx-bytes">00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F</div>
-        <div class="hx-ascii">ASCII (Right)</div>
+        <div v-if="resyncEnabled" class="hx-off">R Offset</div>
+        <div class="hx-bytes">
+          <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: i > 0 && i % 8 === 0 }">{{ h }}</span>
+        </div>
+        <div class="hx-ascii">ASCII (R)</div>
       </div>
 
-      <div v-for="row in rows" :key="row.offset" class="hex-row">
-        <div class="hx-off">{{ toOffsetHex(row.offset) }}</div>
+      <div v-for="row in rows" :key="row.visStart" :data-row-vis="row.visStart" class="hex-row" :style="gridStyle">
+        <div
+          class="hx-off clickable"
+          :class="{ bookmarked: row.hasBookmark }"
+          :title="tr('点击切换该行书签', 'Click to toggle bookmark on this row')"
+          @click="toggleBookmarkAtRow(row)"
+        >{{ row.hasBookmark ? '★' : '' }}{{ toOffsetHex(row.leftOff) }}</div>
 
         <!-- Left Hex Bytes -->
         <div class="hx-bytes">
           <span
-            v-for="(b, idx) in row.leftCells"
+            v-for="(c, idx) in row.cells"
             :key="idx"
             class="hx-b"
             :class="{
-              diff: row.diffs[idx],
-              sel: selectedAbsOffset === row.offset + idx,
-              gap: idx === 8,
-              dirty: pendingLeftPatches.has(row.offset + idx),
+              diff: c.diff && c.kind !== 'insert',
+              ins: resyncEnabled && c.kind === 'insert',
+              del: resyncEnabled && c.kind === 'delete',
+              gapCell: resyncEnabled && c.leftOff == null && c.vis < totalVisualSize,
+              sel: isInSelection(c.vis),
+              selActive: selFocus === c.vis && selSide === 'left',
+              gap: idx > 0 && idx % 8 === 0,
+              dirty: c.leftOff != null && pendingLeftPatches.has(c.leftOff),
+              bm: isBookmarked('left', c.leftOff),
             }"
-            @click="selectedAbsOffset = row.offset + idx"
-            @dblclick="editByte('left', row.offset + idx)"
-            title="双击修改字节"
-          >{{ toHex(b) }}</span>
+            :title="tr('单击/拖动/Shift 选择，直接键入十六进制或双击编辑', 'Click/drag/Shift to select; type hex or double-click to edit')"
+            @mousedown="onCellMouseDown($event, 'left', c.vis)"
+            @mouseenter="onCellMouseEnter(c.vis)"
+            @dblclick="editByte('left', c.leftOff)"
+          >{{ toHex(c.lb, resyncEnabled && c.leftOff == null && c.vis < totalVisualSize) }}</span>
         </div>
 
         <!-- Left ASCII -->
         <div class="hx-ascii">
           <span
-            v-for="(b, idx) in row.leftCells"
+            v-for="(c, idx) in row.cells"
             :key="idx"
-            :class="{ diff: row.diffs[idx], sel: selectedAbsOffset === row.offset + idx }"
-            @click="selectedAbsOffset = row.offset + idx"
-          >{{ toAscii(b) }}</span>
+            :class="{
+              diff: c.diff && c.kind !== 'insert',
+              del: resyncEnabled && c.kind === 'delete',
+              sel: isInSelection(c.vis),
+            }"
+            @mousedown="onCellMouseDown($event, 'left', c.vis)"
+            @mouseenter="onCellMouseEnter(c.vis)"
+          >{{ toAscii(c.lb) }}</span>
         </div>
 
         <div class="hx-div" />
 
+        <div v-if="resyncEnabled" class="hx-off">{{ toOffsetHex(row.rightOff) }}</div>
+
         <!-- Right Hex Bytes -->
         <div class="hx-bytes">
           <span
-            v-for="(b, idx) in row.rightCells"
+            v-for="(c, idx) in row.cells"
             :key="idx"
             class="hx-b"
             :class="{
-              diff: row.diffs[idx],
-              sel: selectedAbsOffset === row.offset + idx,
-              gap: idx === 8,
-              dirty: pendingRightPatches.has(row.offset + idx),
+              diff: c.diff && c.kind !== 'delete',
+              ins: resyncEnabled && c.kind === 'insert',
+              del: resyncEnabled && c.kind === 'delete',
+              gapCell: resyncEnabled && c.rightOff == null && c.vis < totalVisualSize,
+              sel: isInSelection(c.vis),
+              selActive: selFocus === c.vis && selSide === 'right',
+              gap: idx > 0 && idx % 8 === 0,
+              dirty: c.rightOff != null && pendingRightPatches.has(c.rightOff),
+              bm: isBookmarked('right', c.rightOff),
             }"
-            @click="selectedAbsOffset = row.offset + idx"
-            @dblclick="editByte('right', row.offset + idx)"
-            title="双击修改字节"
-          >{{ toHex(b) }}</span>
+            :title="tr('单击/拖动/Shift 选择，直接键入十六进制或双击编辑', 'Click/drag/Shift to select; type hex or double-click to edit')"
+            @mousedown="onCellMouseDown($event, 'right', c.vis)"
+            @mouseenter="onCellMouseEnter(c.vis)"
+            @dblclick="editByte('right', c.rightOff)"
+          >{{ toHex(c.rb, resyncEnabled && c.rightOff == null && c.vis < totalVisualSize) }}</span>
         </div>
 
         <!-- Right ASCII -->
         <div class="hx-ascii">
           <span
-            v-for="(b, idx) in row.rightCells"
+            v-for="(c, idx) in row.cells"
             :key="idx"
-            :class="{ diff: row.diffs[idx], sel: selectedAbsOffset === row.offset + idx }"
-            @click="selectedAbsOffset = row.offset + idx"
-          >{{ toAscii(b) }}</span>
+            :class="{
+              diff: c.diff && c.kind !== 'delete',
+              ins: resyncEnabled && c.kind === 'insert',
+              sel: isInSelection(c.vis),
+            }"
+            @mousedown="onCellMouseDown($event, 'right', c.vis)"
+            @mouseenter="onCellMouseEnter(c.vis)"
+          >{{ toAscii(c.rb) }}</span>
         </div>
       </div>
     </div>
@@ -411,30 +1588,79 @@ onMounted(() => {
     <div v-else class="empty-state">
       <Icon name="hexCompare" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('hexCompare') }}</div>
-      <div>选择任意二进制文件进行分页字节对比（双击任意字节即可原地编辑并保存）</div>
+      <div>{{ tr('选择任意二进制文件进行分页字节对比：支持拖选/Shift选区复制、书签、8/16/32列宽、插入/删除重同步及原地编辑', 'Compare binary files page by page: range select & copy (Hex/C/Base64), bookmarks, 8/16/32 bytes/row, ins/del resync, and inline byte editing') }}</div>
     </div>
 
     <!-- Bottom Multi-Type Data Inspector -->
-    <div v-if="page" class="hex-inspector">
-      <span class="stat-pill blue">{{ t('dataInspector') }} @ {{ inspector.offsetHex }}</span>
+    <div v-if="hasLoadedData" class="hex-inspector">
+      <span class="stat-pill blue">
+        {{ t('dataInspector') }} @ L:{{ inspector.leftOffsetHex }}<template v-if="resyncEnabled"> / R:{{ inspector.rightOffsetHex }}</template>
+      </span>
+      <button class="btn xs" :title="tr('切换大小端字节序', 'Toggle endianness')" @click="littleEndian = !littleEndian">
+        {{ littleEndian ? 'LE' : 'BE' }}
+      </button>
       <span v-if="inspector.left" class="insp-group">
         <strong>L:</strong>
-        UInt8={{ inspector.left.u8 }} · Int8={{ inspector.left.i8 }} · Bin={{ inspector.left.bin }}
-        <template v-if="inspector.left.u16le != null"> · UInt16={{ inspector.left.u16le }}</template>
-        <template v-if="inspector.left.u32le != null"> · UInt32={{ inspector.left.u32le }}</template>
-        <template v-if="inspector.left.f32le != null"> · Float32={{ inspector.left.f32le }}</template>
+        U8={{ inspector.left.u8 }} · I8={{ inspector.left.i8 }} · Bin={{ inspector.left.bin }}
+        <template v-if="inspector.left.u16 != null"> · U16={{ inspector.left.u16 }} · I16={{ inspector.left.i16 }}</template>
+        <template v-if="inspector.left.u32 != null"> · U32={{ inspector.left.u32 }}</template>
+        <template v-if="inspector.left.f32 != null"> · F32={{ inspector.left.f32 }}</template>
       </span>
       <span v-if="inspector.right" class="insp-group">
         <strong>R:</strong>
-        UInt8={{ inspector.right.u8 }} · Int8={{ inspector.right.i8 }} · Bin={{ inspector.right.bin }}
-        <template v-if="inspector.right.u16le != null"> · UInt16={{ inspector.right.u16le }}</template>
-        <template v-if="inspector.right.u32le != null"> · UInt32={{ inspector.right.u32le }}</template>
+        U8={{ inspector.right.u8 }} · I8={{ inspector.right.i8 }} · Bin={{ inspector.right.bin }}
+        <template v-if="inspector.right.u16 != null"> · U16={{ inspector.right.u16 }} · I16={{ inspector.right.i16 }}</template>
+        <template v-if="inspector.right.u32 != null"> · U32={{ inspector.right.u32 }}</template>
+        <template v-if="inspector.right.f32 != null"> · F32={{ inspector.right.f32 }}</template>
       </span>
     </div>
   </div>
 </template>
 
 <style scoped>
+.hx-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+.sm-select {
+  height: 24px;
+  font-size: 11.5px;
+  padding: 0 4px;
+}
+.hex-subbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  flex-wrap: wrap;
+}
+.bm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 4px 1px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+.bm-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
 .hex-scroll {
   flex: 1;
   overflow: auto;
@@ -442,9 +1668,11 @@ onMounted(() => {
   font-size: 12.2px;
   background: var(--bg-panel);
 }
+.hex-scroll.no-select {
+  user-select: none;
+}
 .hex-row {
   display: grid;
-  grid-template-columns: 82px auto 136px 8px auto 136px;
   align-items: center;
   padding: 2px 10px;
   border-bottom: 1px solid var(--border-subtle);
@@ -463,6 +1691,13 @@ onMounted(() => {
 .hx-off {
   color: var(--text-muted);
 }
+.hx-off.clickable {
+  cursor: pointer;
+}
+.hx-off.bookmarked {
+  color: var(--accent);
+  font-weight: 700;
+}
 .hx-bytes {
   display: flex;
   gap: 4px;
@@ -473,6 +1708,10 @@ onMounted(() => {
   text-align: center;
   border-radius: 3px;
   cursor: pointer;
+  position: relative;
+}
+.hx-b.hdr {
+  cursor: default;
 }
 .hx-b.gap {
   margin-left: 8px;
@@ -483,14 +1722,46 @@ onMounted(() => {
   color: var(--diff-red);
   font-weight: 700;
 }
+.hx-b.ins,
+.hx-ascii .ins {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+  font-weight: 700;
+}
+.hx-b.del,
+.hx-ascii .del {
+  background: var(--diff-purple-bg);
+  color: var(--diff-purple);
+  font-weight: 700;
+}
+.hx-b.gapCell {
+  background: transparent;
+  color: var(--text-muted);
+  font-weight: 400;
+  opacity: 0.55;
+}
 .hx-b.sel,
 .hx-ascii .sel {
-  outline: 1px solid var(--accent);
   background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.hx-b.selActive {
+  outline: 2px solid var(--accent);
+  z-index: 1;
 }
 .hx-b.dirty {
   background: var(--diff-amber-bg);
   color: var(--diff-amber);
+}
+.hx-b.bm::after {
+  content: '';
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 .hx-ascii {
   padding-left: 10px;
@@ -504,7 +1775,7 @@ onMounted(() => {
 .hex-inspector {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   padding: 6px 12px;
   background: var(--bg-surface);
   border-top: 1px solid var(--border);

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
+import { activeLocale, t } from '../i18n';
 import {
   diffTexts,
   exportTextDiffHtml,
@@ -12,25 +12,26 @@ import {
   saveFileDialog,
   saveTextFile,
 } from '../api/ipc';
-import type {
-  AlignedDiffRow,
-  DiffHunkSummary,
-  DiffRowKind,
-  InlineSpan,
-  TextDiffOptions,
-  TextDiffResult,
-} from '../api/types';
+import type { DiffRowKind, InlineSpan } from '../api/types';
 import { basename, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
+import {
+  annotateMovedBlocks,
+  type ExtendedDiffHunk,
+  type ExtendedDiffOptions,
+  type ExtendedDiffRow,
+  type ExtendedTextDiffResult,
+  type MovedBlock,
+} from '../utils/movedBlocks';
+import { useVirtualList } from '../composables/useVirtualList';
 
-type ExtendedDiffOptions = TextDiffOptions & {
-  wordLevelInline?: boolean;
-  ignoreNumbers?: boolean;
-};
+function tr(zh: string, en: string): string {
+  return activeLocale.value === 'en-US' ? en : zh;
+}
 
 type ViewMode = 'sideBySide' | 'unified';
 
 type DisplayItem =
-  | { type: 'row'; row: AlignedDiffRow }
+  | { type: 'row'; row: ExtendedDiffRow }
   | {
       type: 'fold';
       id: string;
@@ -43,8 +44,8 @@ type DisplayItem =
 
 interface UnifiedDisplayLine {
   key: string;
-  row: AlignedDiffRow;
-  hunk: DiffHunkSummary | null;
+  row: ExtendedDiffRow;
+  hunk: ExtendedDiffHunk | null;
   lineKind: 'equal' | 'unimportant' | 'removed' | 'added';
   prefix: ' ' | '-' | '+';
   leftLineNo: number | null;
@@ -52,16 +53,25 @@ interface UnifiedDisplayLine {
   text: string;
   spans: InlineSpan[] | null;
   side: 'left' | 'right' | 'both';
+  movedId: number | null;
 }
 
 type UnifiedItem =
-  | { type: 'fold'; id: string; startRow: number; endRow: number; count: number; leftRange: string; rightRange: string }
-  | { type: 'hunkHeader'; hunk: DiffHunkSummary }
+  | {
+      type: 'fold';
+      id: string;
+      startRow: number;
+      endRow: number;
+      count: number;
+      leftRange: string;
+      rightRange: string;
+    }
+  | { type: 'hunkHeader'; hunk: ExtendedDiffHunk }
   | { type: 'line'; line: UnifiedDisplayLine };
 
 interface RibbonPath {
   hunkId: number;
-  kind: DiffRowKind;
+  kind: DiffRowKind | 'moved';
   fillPath: string;
   topPath: string;
   bottomPath: string;
@@ -69,8 +79,43 @@ interface RibbonPath {
   hovered: boolean;
 }
 
+interface HunkRowSpan {
+  hunk: ExtendedDiffHunk;
+  lFirst: number;
+  lLast: number;
+  rFirst: number;
+  rLast: number;
+}
+
+interface BookmarkAnchor {
+  side: 'left' | 'right';
+  lineNo: number;
+}
+
+interface UndoSnapshot {
+  left: string;
+  right: string;
+  leftDirty: boolean;
+  rightDirty: boolean;
+  leftPath: string;
+  rightPath: string;
+  leftLabel: string;
+  rightLabel: string;
+  leftEncoding: string;
+  rightEncoding: string;
+  leftEol: string;
+  rightEol: string;
+  leftBom: boolean;
+  rightBom: boolean;
+  leftLang: string;
+  rightLang: string;
+  bookmarks: BookmarkAnchor[];
+}
+
 const CONTEXT_LINES = 3;
 const MIN_FOLD_LINES = 4;
+const FOLD_BAR_HEIGHT = 24;
+const UNIFIED_HUNK_HEIGHT = 28;
 
 type TransformKind =
   | 'json'
@@ -91,11 +136,18 @@ const props = defineProps<{
   leftPath: string;
   rightPath: string;
   fontSize?: number;
+  fontFamily?: string;
+  tabSize?: number;
+  wordWrap?: boolean;
+  showLineNumbers?: boolean;
   showWhitespace?: boolean;
   initialLeftText?: string;
   initialRightText?: string;
   initialLeftLabel?: string;
   initialRightLabel?: string;
+  refreshNonce?: number;
+  refreshPaths?: string[];
+  defaultOptions?: Record<string, unknown>;
 }>();
 
 const emit = defineEmits<{
@@ -103,6 +155,8 @@ const emit = defineEmits<{
   (e: 'save-session', left: string, right: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
+  (e: 'update-default-options', opts: Record<string, unknown>): void;
+  (e: 'open-tab', kind: string, left: string, right: string, title?: string): void;
 }>();
 
 const rootRef = ref<HTMLElement | null>(null);
@@ -129,21 +183,30 @@ const collapseUnchanged = ref(false);
 const expandedFolds = ref<Set<string>>(new Set());
 const hoveredHunkId = ref<number | null>(null);
 const editRawMode = ref(false);
-const wordWrap = ref(false);
+const wordWrap = ref(Boolean(props.wordWrap));
 const showRules = ref(false);
 const showFind = ref(false);
 const showGoto = ref(false);
 const showFormatMenu = ref(false);
 const findQuery = ref('');
+const debouncedFindQuery = ref('');
+const findCaseSensitive = ref(false);
 const replaceQuery = ref('');
 const gotoLineInput = ref('');
 const gotoSide = ref<'left' | 'right'>('left');
 const showWhitespaceLocal = ref(Boolean(props.showWhitespace));
 const unimportantRegexInput = ref('');
+const hScrollPx = ref(0);
+const scrollViewportWidth = ref(900);
+const diffError = ref<string | null>(null);
+const computing = ref(false);
+const flashMovedId = ref<number | null>(null);
 
 const findInputRef = ref<HTMLInputElement | null>(null);
 const gotoInputRef = ref<HTMLInputElement | null>(null);
 const formatMenuRef = ref<HTMLElement | null>(null);
+const scrollContainer = ref<HTMLElement | null>(null);
+const hScrollBarRef = ref<HTMLElement | null>(null);
 
 const diffOptions = ref<ExtendedDiffOptions>({
   ignoreCase: false,
@@ -156,26 +219,71 @@ const diffOptions = ref<ExtendedDiffOptions>({
   computeInline: true,
   wordLevelInline: false,
   ignoreNumbers: false,
+  detectMoved: true,
+  movedMinLines: 3,
 });
 
-const diffResult = ref<TextDiffResult | null>(null);
+function applyInitialDefaultOptions(raw: Record<string, unknown> | undefined) {
+  if (!raw) return;
+  if (typeof raw.ignoreCase === 'boolean') diffOptions.value.ignoreCase = raw.ignoreCase;
+  if (typeof raw.ignoreBlankLines === 'boolean') diffOptions.value.ignoreBlankLines = raw.ignoreBlankLines;
+  if (typeof raw.ignoreComments === 'boolean') diffOptions.value.ignoreComments = raw.ignoreComments;
+  if (typeof raw.ignoreLineEndings === 'boolean') diffOptions.value.ignoreLineEndings = raw.ignoreLineEndings;
+  if (typeof raw.wordLevelInline === 'boolean') diffOptions.value.wordLevelInline = raw.wordLevelInline;
+  if (typeof raw.ignoreNumbers === 'boolean') diffOptions.value.ignoreNumbers = raw.ignoreNumbers;
+  if (typeof raw.detectMoved === 'boolean') diffOptions.value.detectMoved = raw.detectMoved;
+  if (typeof raw.movedMinLines === 'number' && raw.movedMinLines >= 1) {
+    diffOptions.value.movedMinLines = Math.min(20, Math.round(raw.movedMinLines));
+  }
+  if (
+    raw.whitespace === 'exact' ||
+    raw.whitespace === 'ignoreLeading' ||
+    raw.whitespace === 'ignoreTrailing' ||
+    raw.whitespace === 'ignoreChanges' ||
+    raw.whitespace === 'ignoreAll'
+  ) {
+    diffOptions.value.whitespace = raw.whitespace;
+  }
+  if (raw.algorithm === 'myers' || raw.algorithm === 'patience') {
+    diffOptions.value.algorithm = raw.algorithm;
+  }
+}
+
+applyInitialDefaultOptions(props.defaultOptions);
+
+function emitDefaultOptions() {
+  emit('update-default-options', {
+    ignoreCase: diffOptions.value.ignoreCase,
+    whitespace: diffOptions.value.whitespace,
+    ignoreBlankLines: diffOptions.value.ignoreBlankLines,
+    ignoreLineEndings: diffOptions.value.ignoreLineEndings,
+    ignoreComments: diffOptions.value.ignoreComments,
+    wordLevelInline: diffOptions.value.wordLevelInline,
+    ignoreNumbers: diffOptions.value.ignoreNumbers,
+    algorithm: diffOptions.value.algorithm,
+    detectMoved: diffOptions.value.detectMoved,
+    movedMinLines: diffOptions.value.movedMinLines,
+  });
+}
+
+const diffResult = ref<ExtendedTextDiffResult | null>(null);
 const activeRowIndex = ref<number>(0);
 const activeHunkIdx = ref<number>(-1);
-const scrollContainer = ref<HTMLElement | null>(null);
-const undoStack = ref<Array<{ left: string; right: string }>>([]);
-const redoStack = ref<Array<{ left: string; right: string }>>([]);
+const undoStack = ref<UndoSnapshot[]>([]);
+const redoStack = ref<UndoSnapshot[]>([]);
 
-// IntelliJ IDEA SVG Bezier Ribbon state
+// SVG Bezier Ribbon state
 const ribbonBox = ref({ left: 0, width: 46, height: 0 });
 const ribbons = ref<RibbonPath[]>([]);
 const viewportThumb = ref({ topPct: 0, heightPct: 100 });
-let rowElMap = new Map<number, HTMLElement>();
-let firstMidEl: HTMLElement | null = null;
 let ribbonRafId: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
+let diffSeq = 0;
+let flashMovedTimer: number | null = null;
+let findDebounceTimer: number | null = null;
 
-// Bookmarks keyed by aligned rowIndex
-const bookmarkedRows = ref<Set<number>>(new Set());
+// Line-anchored bookmarks (survive edits & hunk copies accurately!)
+const bookmarkAnchors = ref<BookmarkAnchor[]>([]);
 
 // Inline single-line editing state
 const editingCell = ref<InlineEditState | null>(null);
@@ -188,12 +296,50 @@ function setInlineInputRef(el: unknown) {
 
 const ENCODINGS = ['UTF-8', 'UTF-8 BOM', 'GB18030', 'UTF-16 LE', 'UTF-16 BE', 'Windows-1252'];
 
+const resolvedFontSize = computed(() => Math.max(10, Math.min(26, props.fontSize || 13)));
+const baseRowHeight = computed(() => Math.max(21, Math.round(resolvedFontSize.value * 1.52) + 1));
+const showLineNums = computed(() => props.showLineNumbers !== false);
+
+const scrollPaneStyle = computed<Record<string, string>>(() => {
+  const s: Record<string, string> = {
+    fontSize: `${resolvedFontSize.value}px`,
+    '--td-row-h': `${baseRowHeight.value}px`,
+    tabSize: String(props.tabSize || 4),
+  };
+  if (props.fontFamily && props.fontFamily.trim()) {
+    s['--font-mono'] = props.fontFamily.trim();
+    s.fontFamily = props.fontFamily.trim();
+  }
+  return s;
+});
+
 watch(
   () => props.showWhitespace,
   (v) => {
     if (v != null) showWhitespaceLocal.value = v;
   },
 );
+
+watch(
+  () => props.wordWrap,
+  (v) => {
+    if (v != null) wordWrap.value = v;
+  },
+);
+
+watch(findQuery, (q) => {
+  if (findDebounceTimer != null) window.clearTimeout(findDebounceTimer);
+  const trimmed = q.trim();
+  if (!trimmed) {
+    debouncedFindQuery.value = '';
+    return;
+  }
+  const rowCount = diffResult.value?.rows.length ?? 0;
+  const delay = rowCount > 5000 ? 150 : 60;
+  findDebounceTimer = window.setTimeout(() => {
+    debouncedFindQuery.value = trimmed;
+  }, delay);
+});
 
 watch(
   () => [props.leftPath, props.rightPath],
@@ -255,6 +401,55 @@ watch(
   },
 );
 
+// Platform external-change auto-refresh contract (#54)
+watch(
+  () => props.refreshNonce,
+  (n, o) => {
+    if (!n || n === o) return;
+    const lp = leftPathInput.value.trim();
+    const rp = rightPathInput.value.trim();
+    if (!lp && !rp) return;
+
+    const changed = props.refreshPaths ?? [];
+    const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase();
+    const changedSet = changed.length > 0 ? new Set(changed.map(norm)) : null;
+    const reloadLeft = Boolean(lp && (!changedSet || changedSet.has(norm(lp))));
+    const reloadRight = Boolean(rp && (!changedSet || changedSet.has(norm(rp))));
+    if (!reloadLeft && !reloadRight) return;
+
+    const hasUnsaved = (reloadLeft && leftDirty.value) || (reloadRight && rightDirty.value);
+    if (hasUnsaved) {
+      const confirmMsg =
+        t('externalChangedConfirm') !== 'externalChangedConfirm'
+          ? t('externalChangedConfirm')
+          : tr(
+              '文件已在外部修改，是否放弃未保存的编辑并重新载入？',
+              'File changed on disk. Discard unsaved edits and reload?',
+            );
+      if (!window.confirm(confirmMsg)) {
+        const keptMsg =
+          t('externalChangedKept') !== 'externalChangedKept'
+            ? t('externalChangedKept')
+            : tr('已保留你的未保存编辑', 'Kept your unsaved edits');
+        emit('notify', keptMsg, 'info');
+        return;
+      }
+    }
+
+    const tasks: Promise<void>[] = [];
+    if (reloadLeft) tasks.push(loadSide('left', null, true));
+    if (reloadRight) tasks.push(loadSide('right', null, true));
+    void Promise.all(tasks).then(async () => {
+      await computeDiff();
+      const reloadedMsg =
+        t('externalReloaded') !== 'externalReloaded'
+          ? t('externalReloaded')
+          : tr('文件已在外部修改，已刷新', 'File changed on disk — reloaded');
+      emit('notify', reloadedMsg, 'info');
+    });
+  },
+);
+
 function inferLanguage(hint: string, content: string): string {
   const fromHint = hint ? detectLanguage(hint) : 'plaintext';
   if (fromHint !== 'plaintext') return fromHint;
@@ -276,12 +471,10 @@ function inferLanguage(hint: string, content: string): string {
   return 'plaintext';
 }
 
-// ---------- Structured Formatting & Semantic Sort Helpers (mirrors cleardiff-diff::transform) ----------
+// ---------- Structured Formatting & Semantic Sort Helpers ----------
 
 function sortJsonKeysDeep(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(sortJsonKeysDeep);
-  }
+  if (Array.isArray(value)) return value.map(sortJsonKeysDeep);
   if (value !== null && typeof value === 'object') {
     const obj = value as Record<string, unknown>;
     const sorted: Record<string, unknown> = {};
@@ -304,6 +497,7 @@ type XmlTok =
   | { kind: 'open'; raw: string; name: string }
   | { kind: 'close'; raw: string; name: string }
   | { kind: 'self'; raw: string }
+  | { kind: 'cdata'; raw: string }
   | { kind: 'special'; raw: string }
   | { kind: 'text'; raw: string };
 
@@ -316,17 +510,17 @@ function tokenizeXmlTs(input: string): XmlTok[] {
     if (input[i] === '<') {
       if (input.startsWith('<!--', i)) {
         const endIdx = input.indexOf('-->', i + 4);
-        if (endIdx < 0) throw new Error('XML 注释未闭合 (<!--)');
+        if (endIdx < 0) throw new Error(tr('XML 注释未闭合 (<!--)', 'Unclosed XML comment (<!--)'));
         tokens.push({ kind: 'special', raw: input.slice(i, endIdx + 3) });
         i = endIdx + 3;
       } else if (input.startsWith('<![CDATA[', i)) {
         const endIdx = input.indexOf(']]>', i + 9);
-        if (endIdx < 0) throw new Error('XML CDATA 段落未闭合');
-        tokens.push({ kind: 'special', raw: input.slice(i, endIdx + 3) });
+        if (endIdx < 0) throw new Error(tr('XML CDATA 段落未闭合', 'Unclosed XML CDATA section'));
+        tokens.push({ kind: 'cdata', raw: input.slice(i, endIdx + 3) });
         i = endIdx + 3;
       } else if (input.startsWith('<?', i)) {
         const endIdx = input.indexOf('?>', i + 2);
-        if (endIdx < 0) throw new Error('XML 处理指令未闭合 (<?)');
+        if (endIdx < 0) throw new Error(tr('XML 处理指令未闭合 (<?)', 'Unclosed XML processing instruction (<?)'));
         tokens.push({ kind: 'special', raw: input.slice(i, endIdx + 2) });
         i = endIdx + 2;
       } else if (input.startsWith('<!', i)) {
@@ -350,7 +544,7 @@ function tokenizeXmlTs(input: string): XmlTok[] {
           }
           j += 1;
         }
-        if (foundEnd < 0) throw new Error('XML 声明未闭合');
+        if (foundEnd < 0) throw new Error(tr('XML 声明未闭合', 'Unclosed XML declaration'));
         tokens.push({ kind: 'special', raw: input.slice(i, foundEnd) });
         i = foundEnd;
       } else {
@@ -369,7 +563,7 @@ function tokenizeXmlTs(input: string): XmlTok[] {
           }
           j += 1;
         }
-        if (foundEnd < 0) throw new Error('XML 标签未闭合');
+        if (foundEnd < 0) throw new Error(tr('XML 标签未闭合', 'Unclosed XML tag'));
         const raw = input.slice(i, foundEnd);
         const inner = raw.slice(1, -1).trim();
         if (inner.startsWith('/')) {
@@ -386,22 +580,45 @@ function tokenizeXmlTs(input: string): XmlTok[] {
     } else {
       const nextLt = input.indexOf('<', i);
       const end = nextLt < 0 ? len : nextLt;
-      const chunk = input.slice(i, end).trim();
-      if (chunk.length > 0) {
+      const chunk = input.slice(i, end);
+      if (chunk.trim().length > 0) {
         tokens.push({ kind: 'text', raw: chunk });
       }
       i = end;
     }
   }
-
   return tokens;
+}
+
+function findMixedCloseTs(tokens: XmlTok[], openIdx: number): number {
+  let nest = 0;
+  let hasText = false;
+  let hasChildTag = false;
+  for (let j = openIdx; j < tokens.length; j++) {
+    const tok = tokens[j];
+    if (tok.kind === 'open') {
+      if (nest === 1) hasChildTag = true;
+      nest++;
+    } else if (tok.kind === 'close') {
+      nest = Math.max(0, nest - 1);
+      if (nest === 0) return hasText && hasChildTag ? j : -1;
+    } else if (tok.kind === 'self') {
+      if (nest === 1) hasChildTag = true;
+    } else if (tok.kind === 'text' || tok.kind === 'cdata') {
+      if (tok.raw.includes('\n')) return -1;
+      if (nest === 1) hasText = true;
+    } else if (nest === 1) {
+      return -1;
+    }
+  }
+  return -1;
 }
 
 function formatXmlTs(text: string): string {
   const trimmed = text.replace(/^\uFEFF/, '').trim();
   if (!trimmed) return '';
   if (!trimmed.includes('<')) {
-    throw new Error('输入内容不包含有效的 XML 标签');
+    throw new Error(tr('输入内容不包含有效的 XML 标签', 'Input contains no valid XML tags'));
   }
   const tokens = tokenizeXmlTs(trimmed);
   const lines: string[] = [];
@@ -420,7 +637,7 @@ function formatXmlTs(text: string): string {
       }
       if (
         next1 &&
-        next1.kind === 'text' &&
+        (next1.kind === 'text' || next1.kind === 'cdata') &&
         !next1.raw.includes('\n') &&
         next2 &&
         next2.kind === 'close' &&
@@ -430,6 +647,14 @@ function formatXmlTs(text: string): string {
         idx += 3;
         continue;
       }
+      const mixedClose = findMixedCloseTs(tokens, idx);
+      if (mixedClose >= 0) {
+        let joined = '  '.repeat(depth);
+        for (let k = idx; k <= mixedClose; k++) joined += tokens[k].raw;
+        lines.push(joined);
+        idx = mixedClose + 1;
+        continue;
+      }
       lines.push(`${'  '.repeat(depth)}${cur.raw}`);
       depth += 1;
       idx += 1;
@@ -437,12 +662,14 @@ function formatXmlTs(text: string): string {
       depth = Math.max(0, depth - 1);
       lines.push(`${'  '.repeat(depth)}${cur.raw}`);
       idx += 1;
+    } else if (cur.kind === 'text') {
+      lines.push(`${'  '.repeat(depth)}${cur.raw.trim()}`);
+      idx += 1;
     } else {
       lines.push(`${'  '.repeat(depth)}${cur.raw}`);
       idx += 1;
     }
   }
-
   return lines.join('\n');
 }
 
@@ -488,32 +715,41 @@ function runTransformOnText(text: string, kind: TransformKind): string {
   }
 }
 
-const TRANSFORM_LABELS: Record<TransformKind, string> = {
-  json: '格式化 JSON',
-  'json-sort': 'JSON 键排序对比',
-  xml: '格式化 XML',
-  'lines-sort': '按行排序',
-  'lines-sort-unique': '按行排序并去重',
-  'trim-trailing': '去除行尾空白',
-};
+function transformLabel(kind: TransformKind): string {
+  switch (kind) {
+    case 'json':
+      return tr('格式化 JSON', 'Format JSON');
+    case 'json-sort':
+      return tr('JSON 键排序对比', 'Sort JSON Keys');
+    case 'xml':
+      return tr('格式化 XML', 'Format XML');
+    case 'lines-sort':
+      return tr('按行排序', 'Sort Lines');
+    case 'lines-sort-unique':
+      return tr('按行排序并去重', 'Sort & Deduplicate Lines');
+    case 'trim-trailing':
+      return tr('去除行尾空白', 'Trim Trailing Whitespace');
+  }
+}
 
 function applyTransform(kind: TransformKind) {
   showFormatMenu.value = false;
   const hasLeft = leftText.value.trim().length > 0;
   const hasRight = rightText.value.trim().length > 0;
   if (!hasLeft && !hasRight) {
-    emit('notify', '请先加载或粘贴需要处理的文本', 'info');
+    emit('notify', tr('请先加载或粘贴需要处理的文本', 'Load or paste text first'), 'info');
     return;
   }
 
   let nextLeft = leftText.value;
   let nextRight = rightText.value;
+  const label = transformLabel(kind);
 
   if (hasLeft) {
     try {
       nextLeft = runTransformOnText(leftText.value, kind);
     } catch (err) {
-      emit('notify', `左侧${TRANSFORM_LABELS[kind]}失败: ${String(err)}`, 'error');
+      emit('notify', tr(`左侧${label}失败: ${String(err)}`, `Left ${label} failed: ${String(err)}`), 'error');
       return;
     }
   }
@@ -521,13 +757,13 @@ function applyTransform(kind: TransformKind) {
     try {
       nextRight = runTransformOnText(rightText.value, kind);
     } catch (err) {
-      emit('notify', `右侧${TRANSFORM_LABELS[kind]}失败: ${String(err)}`, 'error');
+      emit('notify', tr(`右侧${label}失败: ${String(err)}`, `Right ${label} failed: ${String(err)}`), 'error');
       return;
     }
   }
 
   if (nextLeft === leftText.value && nextRight === rightText.value) {
-    emit('notify', `双侧内容已满足「${TRANSFORM_LABELS[kind]}」，无需变更`, 'info');
+    emit('notify', tr(`双侧内容已满足「${label}」，无需变更`, `Both sides already satisfy "${label}"`), 'info');
     return;
   }
 
@@ -548,7 +784,7 @@ function applyTransform(kind: TransformKind) {
     if (hasRight) rightLang.value = 'xml';
   }
   void computeDiff();
-  emit('notify', `已完成双侧「${TRANSFORM_LABELS[kind]}」（可撤销）`, 'success');
+  emit('notify', tr(`已完成双侧「${label}」（可撤销）`, `Applied "${label}" to both sides (undoable)`), 'success');
 }
 
 // ---------- Diff Computation & File I/O ----------
@@ -556,12 +792,22 @@ function applyTransform(kind: TransformKind) {
 let recomputeTimer: number | null = null;
 function scheduleRecompute() {
   if (recomputeTimer != null) window.clearTimeout(recomputeTimer);
+  const totalLines = leftLineTotal.value + rightLineTotal.value;
+  const delay = totalLines > 10_000 ? 360 : 140;
   recomputeTimer = window.setTimeout(() => {
     void computeDiff();
-  }, 120);
+  }, delay);
+}
+
+function onRuleChange() {
+  emitDefaultOptions();
+  void computeDiff();
 }
 
 async function computeDiff() {
+  const seq = ++diffSeq;
+  computing.value = true;
+  diffError.value = null;
   const opts: ExtendedDiffOptions = {
     ...diffOptions.value,
     unimportantRegexes: unimportantRegexInput.value
@@ -570,30 +816,51 @@ async function computeDiff() {
       .filter(Boolean),
   };
   try {
-    const res = await diffTexts(leftText.value, rightText.value, opts);
+    const rawRes = await diffTexts(leftText.value, rightText.value, opts);
+    if (seq !== diffSeq) return;
+    const res = annotateMovedBlocks(rawRes, opts);
     diffResult.value = res;
-    if (bookmarkedRows.value.size > 0) {
-      const pruned = new Set<number>();
-      for (const idx of bookmarkedRows.value) {
-        if (idx >= 0 && idx < res.rows.length) pruned.add(idx);
-      }
-      if (pruned.size !== bookmarkedRows.value.size) {
-        bookmarkedRows.value = pruned;
+
+    // Prune bookmarks referencing line numbers past EOF
+    const maxL = leftLineTotal.value;
+    const maxR = rightLineTotal.value;
+    if (bookmarkAnchors.value.length > 0) {
+      const valid = bookmarkAnchors.value.filter((b) =>
+        b.side === 'left' ? b.lineNo >= 1 && b.lineNo <= maxL : b.lineNo >= 1 && b.lineNo <= maxR,
+      );
+      if (valid.length !== bookmarkAnchors.value.length) {
+        bookmarkAnchors.value = valid;
       }
     }
+
     if (activeRowIndex.value >= res.rows.length && res.rows.length > 0) {
       activeRowIndex.value = res.rows.length - 1;
+    } else if (res.rows.length === 0) {
+      activeRowIndex.value = 0;
     }
     const s = res.stats;
+    const movedSuffix =
+      (res.movedBlocks?.length ?? 0) > 0
+        ? tr(` · 移动 ${res.movedBlocks!.length} 块`, ` · Moved ${res.movedBlocks!.length}`)
+        : '';
     emit(
       'status',
-      `文本对比 · ${s.totalHunks} 处差异块 · 修改 ${s.changedLines} 行 · 仅左 ${s.leftOnlyLines} · 仅右 ${s.rightOnlyLines} · 相同 ${s.sameLines}`,
+      tr(
+        `文本对比 · ${s.totalHunks} 处差异块 · 修改 ${s.changedLines} 行 · 仅左 ${s.leftOnlyLines} · 仅右 ${s.rightOnlyLines} · 相同 ${s.sameLines}${movedSuffix}`,
+        `Text Compare · ${s.totalHunks} hunks · Modified ${s.changedLines} · Left-only ${s.leftOnlyLines} · Right-only ${s.rightOnlyLines} · Same ${s.sameLines}${movedSuffix}`,
+      ),
     );
     await nextTick();
-    rebuildRowElMap();
+    vList.rebuild(false);
+    await nextTick();
+    vList.measureNow();
     scheduleRibbonUpdate();
   } catch (err) {
+    if (seq !== diffSeq) return;
+    diffError.value = String(err);
     emit('notify', String(err), 'error');
+  } finally {
+    if (seq === diffSeq) computing.value = false;
   }
 }
 
@@ -669,7 +936,9 @@ async function loadBoth() {
 }
 
 async function browseSide(side: 'left' | 'right') {
-  const picked = await pickFile(side === 'left' ? '选择左侧文件' : '选择右侧文件');
+  const picked = await pickFile(
+    side === 'left' ? tr('选择左侧文件', 'Select Left File') : tr('选择右侧文件', 'Select Right File'),
+  );
   if (!picked) return;
   if (side === 'left') {
     leftPathInput.value = picked;
@@ -698,33 +967,40 @@ async function pasteFromClipboard(side: 'left' | 'right') {
   if (clipText === null) {
     const manual = window.prompt(
       side === 'left'
-        ? '当前环境限制自动读取剪贴板，请按 Ctrl+V 粘贴左侧文本：'
-        : '当前环境限制自动读取剪贴板，请按 Ctrl+V 粘贴右侧文本：',
+        ? tr('当前环境限制自动读取剪贴板，请按 Ctrl+V 粘贴左侧文本：', 'Paste text for Left side:')
+        : tr('当前环境限制自动读取剪贴板，请按 Ctrl+V 粘贴右侧文本：', 'Paste text for Right side:'),
       '',
     );
     if (manual === null) return;
     clipText = manual;
   }
   if (clipText.length === 0) {
-    emit('notify', '剪贴板内容为空', 'info');
+    emit('notify', tr('剪贴板内容为空', 'Clipboard is empty'), 'info');
     return;
   }
 
   pushUndo();
   if (side === 'left') {
     leftText.value = clipText;
-    if (!leftPathInput.value.trim()) leftLabel.value = '剪贴板 (左)';
+    if (!leftPathInput.value.trim()) leftLabel.value = tr('剪贴板 (左)', 'Clipboard (Left)');
     leftLang.value = inferLanguage(leftPathInput.value || leftLabel.value, clipText);
     leftDirty.value = Boolean(leftPathInput.value.trim());
   } else {
     rightText.value = clipText;
-    if (!rightPathInput.value.trim()) rightLabel.value = '剪贴板 (右)';
+    if (!rightPathInput.value.trim()) rightLabel.value = tr('剪贴板 (右)', 'Clipboard (Right)');
     rightLang.value = inferLanguage(rightPathInput.value || rightLabel.value, clipText);
     rightDirty.value = Boolean(rightPathInput.value.trim());
   }
   await computeDiff();
   const lineCount = clipText.split('\n').length;
-  emit('notify', `已粘贴到${side === 'left' ? '左侧' : '右侧'} (${lineCount} 行)`, 'success');
+  emit(
+    'notify',
+    tr(
+      `已粘贴到${side === 'left' ? '左侧' : '右侧'} (${lineCount} 行)`,
+      `Pasted to ${side === 'left' ? 'Left' : 'Right'} (${lineCount} lines)`,
+    ),
+    'success',
+  );
 }
 
 function clearBoth() {
@@ -750,46 +1026,89 @@ function clearBoth() {
   rightLang.value = 'plaintext';
   leftDirty.value = false;
   rightDirty.value = false;
-  bookmarkedRows.value = new Set();
+  bookmarkAnchors.value = [];
   expandedFolds.value = new Set();
   activeRowIndex.value = 0;
   activeHunkIdx.value = -1;
   emit('update-paths', '', '');
   void computeDiff();
-  emit('notify', '已清空两侧对比内容（可点击撤销恢复）', 'info');
+  emit('notify', tr('已清空两侧对比内容（可点击撤销恢复）', 'Cleared both sides (click Undo to restore)'), 'info');
 }
 
 // ---------- Undo / Redo / Swap / Hunk & Single-Line Copy ----------
 
+function captureSnapshot(): UndoSnapshot {
+  return {
+    left: leftText.value,
+    right: rightText.value,
+    leftDirty: leftDirty.value,
+    rightDirty: rightDirty.value,
+    leftPath: leftPathInput.value,
+    rightPath: rightPathInput.value,
+    leftLabel: leftLabel.value,
+    rightLabel: rightLabel.value,
+    leftEncoding: leftEncoding.value,
+    rightEncoding: rightEncoding.value,
+    leftEol: leftEol.value,
+    rightEol: rightEol.value,
+    leftBom: leftBom.value,
+    rightBom: rightBom.value,
+    leftLang: leftLang.value,
+    rightLang: rightLang.value,
+    bookmarks: bookmarkAnchors.value.map((b) => ({ ...b })),
+  };
+}
+
+function restoreSnapshot(snap: UndoSnapshot) {
+  const pathsChanged = snap.leftPath !== leftPathInput.value || snap.rightPath !== rightPathInput.value;
+  leftText.value = snap.left;
+  rightText.value = snap.right;
+  leftDirty.value = snap.leftDirty;
+  rightDirty.value = snap.rightDirty;
+  leftPathInput.value = snap.leftPath;
+  rightPathInput.value = snap.rightPath;
+  leftLabel.value = snap.leftLabel;
+  rightLabel.value = snap.rightLabel;
+  leftEncoding.value = snap.leftEncoding;
+  rightEncoding.value = snap.rightEncoding;
+  leftEol.value = snap.leftEol;
+  rightEol.value = snap.rightEol;
+  leftBom.value = snap.leftBom;
+  rightBom.value = snap.rightBom;
+  leftLang.value = snap.leftLang;
+  rightLang.value = snap.rightLang;
+  bookmarkAnchors.value = snap.bookmarks.map((b) => ({ ...b }));
+  if (pathsChanged) {
+    emit('update-paths', leftPathInput.value, rightPathInput.value);
+  }
+}
+
 function pushUndo() {
-  undoStack.value.push({ left: leftText.value, right: rightText.value });
+  undoStack.value.push(captureSnapshot());
   if (undoStack.value.length > 50) undoStack.value.shift();
   redoStack.value = [];
 }
 
 function undo() {
+  if (computing.value) return;
   const prev = undoStack.value.pop();
   if (!prev) return;
-  redoStack.value.push({ left: leftText.value, right: rightText.value });
-  leftText.value = prev.left;
-  rightText.value = prev.right;
-  leftDirty.value = true;
-  rightDirty.value = true;
+  redoStack.value.push(captureSnapshot());
+  restoreSnapshot(prev);
   void computeDiff();
 }
 
 function redo() {
+  if (computing.value) return;
   const next = redoStack.value.pop();
   if (!next) return;
-  undoStack.value.push({ left: leftText.value, right: rightText.value });
-  leftText.value = next.left;
-  rightText.value = next.right;
-  leftDirty.value = true;
-  rightDirty.value = true;
+  undoStack.value.push(captureSnapshot());
+  restoreSnapshot(next);
   void computeDiff();
 }
 
 function swapSides() {
+  if (computing.value) return;
   pushUndo();
   cancelInlineEdit();
   [leftPathInput.value, rightPathInput.value] = [rightPathInput.value, leftPathInput.value];
@@ -797,13 +1116,39 @@ function swapSides() {
   [leftText.value, rightText.value] = [rightText.value, leftText.value];
   [leftEncoding.value, rightEncoding.value] = [rightEncoding.value, leftEncoding.value];
   [leftEol.value, rightEol.value] = [rightEol.value, leftEol.value];
+  [leftBom.value, rightBom.value] = [rightBom.value, leftBom.value];
   [leftLang.value, rightLang.value] = [rightLang.value, leftLang.value];
   [leftDirty.value, rightDirty.value] = [rightDirty.value, leftDirty.value];
+  bookmarkAnchors.value = bookmarkAnchors.value.map((b) => ({
+    side: b.side === 'left' ? 'right' : 'left',
+    lineNo: b.lineNo,
+  }));
   emit('update-paths', leftPathInput.value, rightPathInput.value);
   void computeDiff();
 }
 
-function copyHunk(hunk: DiffHunkSummary, direction: 'lr' | 'rl') {
+function adjustBookmarksForSplice(side: 'left' | 'right', startLine1: number, removedCount: number, insertedCount: number) {
+  const delta = insertedCount - removedCount;
+  if (delta === 0 && removedCount === 0) return;
+  const endRemoved = startLine1 + removedCount;
+  const next: BookmarkAnchor[] = [];
+  for (const b of bookmarkAnchors.value) {
+    if (b.side !== side) {
+      next.push(b);
+      continue;
+    }
+    if (b.lineNo < startLine1) {
+      next.push(b);
+    } else if (b.lineNo >= endRemoved) {
+      next.push({ side: b.side, lineNo: Math.max(1, b.lineNo + delta) });
+    }
+    // Bookmarks inside a deleted/replaced range are dropped cleanly
+  }
+  bookmarkAnchors.value = next;
+}
+
+function copyHunk(hunk: ExtendedDiffHunk, direction: 'lr' | 'rl') {
+  if (computing.value) return;
   pushUndo();
   cancelInlineEdit();
   const lLines = leftText.value === '' ? [] : leftText.value.split('\n');
@@ -815,11 +1160,13 @@ function copyHunk(hunk: DiffHunkSummary, direction: 'lr' | 'rl') {
   if (direction === 'lr') {
     const srcSlice = lLines.slice(lStart, lStart + hunk.leftLineCount);
     rLines.splice(rStart, hunk.rightLineCount, ...srcSlice);
+    adjustBookmarksForSplice('right', rStart + 1, hunk.rightLineCount, srcSlice.length);
     rightText.value = rLines.join('\n');
     rightDirty.value = true;
   } else {
     const srcSlice = rLines.slice(rStart, rStart + hunk.rightLineCount);
     lLines.splice(lStart, hunk.leftLineCount, ...srcSlice);
+    adjustBookmarksForSplice('left', lStart + 1, hunk.leftLineCount, srcSlice.length);
     leftText.value = lLines.join('\n');
     leftDirty.value = true;
   }
@@ -835,8 +1182,8 @@ function findInsertIndex(rowIndex: number, side: 'left' | 'right'): number {
   return 0;
 }
 
-function copySingleLine(row: AlignedDiffRow, direction: 'lr' | 'rl') {
-  if (row.kind === 'equal') return;
+function copySingleLine(row: ExtendedDiffRow, direction: 'lr' | 'rl') {
+  if (computing.value || row.kind === 'equal') return;
   pushUndo();
   cancelInlineEdit();
 
@@ -849,8 +1196,10 @@ function copySingleLine(row: AlignedDiffRow, direction: 'lr' | 'rl') {
     } else if (row.leftLineNo != null && row.rightLineNo == null) {
       const insertAt = findInsertIndex(row.rowIndex, 'right');
       rLines.splice(insertAt, 0, lLines[row.leftLineNo - 1] ?? '');
+      adjustBookmarksForSplice('right', insertAt + 1, 0, 1);
     } else if (row.leftLineNo == null && row.rightLineNo != null) {
       rLines.splice(row.rightLineNo - 1, 1);
+      adjustBookmarksForSplice('right', row.rightLineNo, 1, 0);
     }
     rightText.value = rLines.join('\n');
     rightDirty.value = true;
@@ -860,8 +1209,10 @@ function copySingleLine(row: AlignedDiffRow, direction: 'lr' | 'rl') {
     } else if (row.rightLineNo != null && row.leftLineNo == null) {
       const insertAt = findInsertIndex(row.rowIndex, 'left');
       lLines.splice(insertAt, 0, rLines[row.rightLineNo - 1] ?? '');
+      adjustBookmarksForSplice('left', insertAt + 1, 0, 1);
     } else if (row.rightLineNo == null && row.leftLineNo != null) {
       lLines.splice(row.leftLineNo - 1, 1);
+      adjustBookmarksForSplice('left', row.leftLineNo, 1, 0);
     }
     leftText.value = lLines.join('\n');
     leftDirty.value = true;
@@ -870,6 +1221,7 @@ function copySingleLine(row: AlignedDiffRow, direction: 'lr' | 'rl') {
 }
 
 function copyAll(direction: 'lr' | 'rl') {
+  if (computing.value) return;
   pushUndo();
   cancelInlineEdit();
   if (direction === 'lr') {
@@ -888,7 +1240,8 @@ function isEditingCell(rowIndex: number, side: 'left' | 'right'): boolean {
   return editingCell.value !== null && editingCell.value.rowIndex === rowIndex && editingCell.value.side === side;
 }
 
-function startInlineEdit(row: AlignedDiffRow, side: 'left' | 'right') {
+function startInlineEdit(row: ExtendedDiffRow, side: 'left' | 'right') {
+  if (computing.value) return;
   const lineNo = side === 'left' ? (row.leftLineNo ?? null) : (row.rightLineNo ?? null);
   const currentText = side === 'left' ? (row.leftText ?? '') : (row.rightText ?? '');
   activeRowIndex.value = row.rowIndex;
@@ -916,7 +1269,6 @@ function commitInlineEdit() {
   const nextVal = editingValue.value;
   editingCell.value = null;
 
-  // No-op if nothing actually changed on an existing line, or empty insert on a hatched cell
   if (state.lineNo !== null && nextVal === state.originalValue) return;
   if (state.lineNo === null && nextVal === '') return;
 
@@ -929,6 +1281,7 @@ function commitInlineEdit() {
   } else {
     const insertAt = findInsertIndex(state.rowIndex, state.side);
     lines.splice(insertAt, 0, nextVal);
+    adjustBookmarksForSplice(state.side, insertAt + 1, 0, 1);
   }
 
   if (state.side === 'left') {
@@ -971,14 +1324,20 @@ async function saveSide(side: 'left' | 'right') {
       (side === 'left' ? 'left.txt' : 'right.txt');
     const picked = await saveFileDialog(
       side === 'left'
-        ? (isVirtual ? '另存为左侧文件' : '保存左侧文件')
-        : (isVirtual ? '另存为右侧文件' : '保存右侧文件'),
+        ? isVirtual
+          ? tr('另存为左侧文件', 'Save Left File As')
+          : tr('保存左侧文件', 'Save Left File')
+        : isVirtual
+          ? tr('另存为右侧文件', 'Save Right File As')
+          : tr('保存右侧文件', 'Save Right File'),
       defaultName,
     );
     if (!picked) {
       emit(
         'notify',
-        isVirtual ? '只读虚拟路径不可直接覆盖，已取消另存为' : '请先指定保存文件路径',
+        isVirtual
+          ? tr('只读虚拟路径不可直接覆盖，已取消另存为', 'Virtual read-only path cannot be overwritten; Save As cancelled')
+          : tr('请先指定保存文件路径', 'Please specify a save file path'),
         'info',
       );
       return;
@@ -1001,51 +1360,165 @@ async function saveSide(side: 'left' | 'right') {
     await saveTextFile(path, content, enc, eol, bom);
     if (side === 'left') leftDirty.value = false;
     else rightDirty.value = false;
-    emit('notify', `已保存 ${basename(path)} (${enc} / ${eol})`, 'success');
+    emit('notify', tr(`已保存 ${basename(path)} (${enc} / ${eol})`, `Saved ${basename(path)} (${enc} / ${eol})`), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
 }
 
-// ---------- Computed Rows, Bookmarks, Search Highlights ----------
+// ---------- Computed Rows, Bookmarks, Moved Blocks, Virtualization ----------
 
 const leftLineTotal = computed<number>(() => (leftText.value === '' ? 0 : leftText.value.split('\n').length));
 const rightLineTotal = computed<number>(() => (rightText.value === '' ? 0 : rightText.value.split('\n').length));
+const hasAnyLoadedContent = computed<boolean>(() =>
+  Boolean(
+    leftText.value.length > 0 ||
+      rightText.value.length > 0 ||
+      leftPathInput.value.trim() ||
+      rightPathInput.value.trim() ||
+      leftLabel.value ||
+      rightLabel.value,
+  ),
+);
 
-const visibleRows = computed<AlignedDiffRow[]>(() => {
+const visibleRows = computed<ExtendedDiffRow[]>(() => {
   if (!diffResult.value) return [];
   const all = diffResult.value.rows;
   const fm = filterMode.value;
   if (fm === 'all') return all;
   if (fm === 'diffs') return all.filter((r) => r.kind !== 'equal' && r.kind !== 'unimportant');
   if (fm === 'same') return all.filter((r) => r.kind === 'equal' || r.kind === 'unimportant');
-  // Context (±3 lines around diffs)
-  const keep = new Set<number>();
+  const keep = new Uint8Array(all.length);
   for (let i = 0; i < all.length; i++) {
     if (all[i].kind !== 'equal' && all[i].kind !== 'unimportant') {
-      for (let j = Math.max(0, i - 3); j <= Math.min(all.length - 1, i + 3); j++) keep.add(j);
+      const lo = Math.max(0, i - 3);
+      const hi = Math.min(all.length - 1, i + 3);
+      for (let j = lo; j <= hi; j++) keep[j] = 1;
     }
   }
-  return all.filter((_, idx) => keep.has(idx));
+  return all.filter((_, idx) => keep[idx] === 1);
 });
 
-const hunkById = computed<Map<number, DiffHunkSummary>>(() => {
-  const map = new Map<number, DiffHunkSummary>();
-  if (!diffResult.value) return map;
-  for (const h of diffResult.value.hunks) {
+const hunkById = computed<Map<number, ExtendedDiffHunk>>(() => {
+  const map = new Map<number, ExtendedDiffHunk>();
+  for (const h of diffResult.value?.hunks ?? []) {
     map.set(h.id, h);
   }
   return map;
 });
 
-const hunkStartRowMap = computed<Map<number, DiffHunkSummary>>(() => {
-  const map = new Map<number, DiffHunkSummary>();
-  if (!diffResult.value) return map;
-  for (const h of diffResult.value.hunks) {
+const hunkStartRowMap = computed<Map<number, ExtendedDiffHunk>>(() => {
+  const map = new Map<number, ExtendedDiffHunk>();
+  for (const h of diffResult.value?.hunks ?? []) {
     map.set(h.startRow, h);
   }
   return map;
 });
+
+const movedBlockMap = computed<Map<number, MovedBlock>>(() => {
+  const map = new Map<number, MovedBlock>();
+  for (const b of diffResult.value?.movedBlocks ?? []) {
+    map.set(b.id, b);
+  }
+  return map;
+});
+
+const leftMovedStartMap = computed<Map<number, MovedBlock>>(() => {
+  const map = new Map<number, MovedBlock>();
+  for (const b of diffResult.value?.movedBlocks ?? []) {
+    map.set(b.leftStartRow, b);
+  }
+  return map;
+});
+
+const rightMovedStartMap = computed<Map<number, MovedBlock>>(() => {
+  const map = new Map<number, MovedBlock>();
+  for (const b of diffResult.value?.movedBlocks ?? []) {
+    map.set(b.rightStartRow, b);
+  }
+  return map;
+});
+
+const hunkRowSpans = computed<HunkRowSpan[]>(() => {
+  const rows = diffResult.value?.rows ?? [];
+  const hunks = diffResult.value?.hunks ?? [];
+  const out: HunkRowSpan[] = new Array(hunks.length);
+  for (let i = 0; i < hunks.length; i++) {
+    const h = hunks[i];
+    let lFirst = -1;
+    let lLast = -1;
+    let rFirst = -1;
+    let rLast = -1;
+    const end = Math.min(h.endRow, rows.length - 1);
+    for (let ri = h.startRow; ri <= end; ri++) {
+      const r = rows[ri];
+      if (r.leftText != null) {
+        if (lFirst < 0) lFirst = ri;
+        lLast = ri;
+      }
+      if (r.rightText != null) {
+        if (rFirst < 0) rFirst = ri;
+        rLast = ri;
+      }
+    }
+    out[i] = { hunk: h, lFirst, lLast, rFirst, rLast };
+  }
+  return out;
+});
+
+const maxLineChars = computed<number>(() => {
+  const rows = diffResult.value?.rows ?? [];
+  let max = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const l = rows[i].leftText?.length ?? 0;
+    const r = rows[i].rightText?.length ?? 0;
+    if (l > max) max = l;
+    if (r > max) max = r;
+  }
+  return max;
+});
+
+const codeColumnWidth = computed<number>(() => {
+  const vw = Math.max(240, scrollViewportWidth.value);
+  if (viewMode.value === 'unified') {
+    const lnW = showLineNums.value ? 108 : 0;
+    return Math.max(120, vw - lnW - 26);
+  }
+  const lnW = showLineNums.value ? 108 : 0;
+  return Math.max(120, Math.floor((vw - lnW - 50) / 2));
+});
+
+const hScrollOverflowPx = computed<number>(() => {
+  const charPx = resolvedFontSize.value * 0.62;
+  const needed = Math.round(maxLineChars.value * charPx + 36);
+  return Math.max(0, needed - codeColumnWidth.value);
+});
+
+const hScrollContentWidth = computed<number>(() => scrollViewportWidth.value + hScrollOverflowPx.value);
+
+const showHScrollBar = computed<boolean>(
+  () => !wordWrap.value && !editRawMode.value && hScrollOverflowPx.value > 0,
+);
+
+const codeInnerStyle = computed<Record<string, string> | undefined>(() => {
+  if (wordWrap.value || hScrollPx.value <= 0) return undefined;
+  return { transform: `translateX(-${hScrollPx.value}px)` };
+});
+
+function onHScrollBar() {
+  if (!hScrollBarRef.value) return;
+  hScrollPx.value = hScrollBarRef.value.scrollLeft;
+}
+
+function onWorkspaceWheel(ev: WheelEvent) {
+  if (wordWrap.value || !showHScrollBar.value || !hScrollBarRef.value) return;
+  const delta = ev.shiftKey && Math.abs(ev.deltaY) > 0 ? ev.deltaY : ev.deltaX;
+  if (Math.abs(delta) > 0 && (ev.shiftKey || Math.abs(ev.deltaX) > Math.abs(ev.deltaY))) {
+    ev.preventDefault();
+    hScrollBarRef.value.scrollLeft = Math.max(0, hScrollBarRef.value.scrollLeft + delta);
+    hScrollPx.value = hScrollBarRef.value.scrollLeft;
+  }
+}
 
 const sideDisplayItems = computed<DisplayItem[]>(() => {
   const rows = visibleRows.value;
@@ -1113,6 +1586,7 @@ const collapsedLineTotal = computed<number>(() =>
 );
 
 const unifiedItems = computed<UnifiedItem[]>(() => {
+  if (viewMode.value !== 'unified') return [];
   const base = sideDisplayItems.value;
   if (base.length === 0) return [];
   const out: UnifiedItem[] = [];
@@ -1140,6 +1614,7 @@ const unifiedItems = computed<UnifiedItem[]>(() => {
           text: row.rightText ?? row.leftText ?? '',
           spans: null,
           side: 'both',
+          movedId: null,
         },
       });
       idx++;
@@ -1148,7 +1623,7 @@ const unifiedItems = computed<UnifiedItem[]>(() => {
 
     const hId = row.hunkId;
     const hunk = hunkById.value.get(hId) ?? null;
-    const hunkRows: AlignedDiffRow[] = [];
+    const hunkRows: ExtendedDiffRow[] = [];
     while (idx < base.length) {
       const next = base[idx];
       if (next.type !== 'row' || next.row.hunkId !== hId) break;
@@ -1175,6 +1650,7 @@ const unifiedItems = computed<UnifiedItem[]>(() => {
             text: r.leftText,
             spans: r.leftSpans ?? null,
             side: 'left',
+            movedId: r.leftMovedId ?? null,
           },
         });
       }
@@ -1194,6 +1670,7 @@ const unifiedItems = computed<UnifiedItem[]>(() => {
             text: r.rightText,
             spans: r.rightSpans ?? null,
             side: 'right',
+            movedId: r.rightMovedId ?? null,
           },
         });
       }
@@ -1202,24 +1679,126 @@ const unifiedItems = computed<UnifiedItem[]>(() => {
   return out;
 });
 
+const rowToSideDisplayIdx = computed<Int32Array>(() => {
+  const total = diffResult.value?.rows.length ?? 0;
+  const arr = new Int32Array(total).fill(-1);
+  const items = sideDisplayItems.value;
+  for (let di = 0; di < items.length; di++) {
+    const it = items[di];
+    if (it.type === 'row') {
+      arr[it.row.rowIndex] = di;
+    } else {
+      for (let r = it.startRow; r <= it.endRow && r < total; r++) {
+        arr[r] = di;
+      }
+    }
+  }
+  return arr;
+});
+
+const rowToUnifiedDisplayIdx = computed<Int32Array>(() => {
+  const total = diffResult.value?.rows.length ?? 0;
+  const arr = new Int32Array(total).fill(-1);
+  if (viewMode.value !== 'unified') return arr;
+  const items = unifiedItems.value;
+  for (let di = 0; di < items.length; di++) {
+    const it = items[di];
+    if (it.type === 'line') {
+      if (arr[it.line.row.rowIndex] === -1) {
+        arr[it.line.row.rowIndex] = di;
+      }
+    } else if (it.type === 'fold') {
+      for (let r = it.startRow; r <= it.endRow && r < total; r++) {
+        arr[r] = di;
+      }
+    }
+  }
+  return arr;
+});
+
+const activeItemCount = computed(() =>
+  viewMode.value === 'sideBySide' ? sideDisplayItems.value.length : unifiedItems.value.length,
+);
+
+const vList = useVirtualList({
+  scrollEl: scrollContainer,
+  count: () => activeItemCount.value,
+  estimate: (index: number) => {
+    if (viewMode.value === 'sideBySide') {
+      const it = sideDisplayItems.value[index];
+      return it && it.type === 'fold' ? FOLD_BAR_HEIGHT : baseRowHeight.value;
+    }
+    const ui = unifiedItems.value[index];
+    if (!ui) return baseRowHeight.value;
+    if (ui.type === 'fold') return FOLD_BAR_HEIGHT;
+    if (ui.type === 'hunkHeader') return UNIFIED_HUNK_HEIGHT;
+    return baseRowHeight.value;
+  },
+  measure: () => wordWrap.value,
+  overscan: 18,
+});
+
+function sideItemKey(item: DisplayItem): string {
+  return item.type === 'fold' ? `f-${item.id}` : `r-${item.row.rowIndex}`;
+}
+
+function unifiedItemKey(uItem: UnifiedItem): string {
+  if (uItem.type === 'fold') return `uf-${uItem.id}`;
+  if (uItem.type === 'hunkHeader') return `uh-${uItem.hunk.id}`;
+  return uItem.line.key;
+}
+
+watch(
+  [sideDisplayItems, unifiedItems, viewMode, wordWrap, baseRowHeight, editRawMode],
+  async () => {
+    if (editRawMode.value) return;
+    vList.rebuild(false);
+    await nextTick();
+    vList.measureNow();
+    scheduleRibbonUpdate();
+  },
+  { flush: 'post' },
+);
+
+watch(
+  () => vList.range.value,
+  async () => {
+    if (wordWrap.value) {
+      await nextTick();
+      vList.measureNow();
+    }
+    scheduleRibbonUpdate();
+  },
+  { flush: 'post' },
+);
+
+// Resolve line-anchored bookmarks onto current aligned row indexes
+const bookmarkedRows = computed<Set<number>>(() => {
+  const set = new Set<number>();
+  if (bookmarkAnchors.value.length === 0 || !diffResult.value) return set;
+  const leftMap = new Map<number, number>();
+  const rightMap = new Map<number, number>();
+  for (const r of diffResult.value.rows) {
+    if (r.leftLineNo != null) leftMap.set(r.leftLineNo, r.rowIndex);
+    if (r.rightLineNo != null) rightMap.set(r.rightLineNo, r.rowIndex);
+  }
+  for (const bm of bookmarkAnchors.value) {
+    const rowIdx = bm.side === 'left' ? leftMap.get(bm.lineNo) : rightMap.get(bm.lineNo);
+    if (rowIdx !== undefined) set.add(rowIdx);
+  }
+  return set;
+});
+
 function setFilterMode(mode: 'all' | 'diffs' | 'context' | 'same') {
   filterMode.value = mode;
   if (mode !== 'all') {
     collapseUnchanged.value = false;
   }
-  void nextTick(() => {
-    rebuildRowElMap();
-    scheduleRibbonUpdate();
-  });
 }
 
 function setViewMode(mode: ViewMode) {
   viewMode.value = mode;
   if (editRawMode.value) editRawMode.value = false;
-  void nextTick(() => {
-    rebuildRowElMap();
-    scheduleRibbonUpdate();
-  });
 }
 
 function toggleCollapseUnchanged() {
@@ -1231,20 +1810,12 @@ function toggleCollapseUnchanged() {
     collapseUnchanged.value = false;
     expandedFolds.value = new Set();
   }
-  void nextTick(() => {
-    rebuildRowElMap();
-    scheduleRibbonUpdate();
-  });
 }
 
 function expandFold(id: string) {
   const next = new Set(expandedFolds.value);
   next.add(id);
   expandedFolds.value = next;
-  void nextTick(() => {
-    rebuildRowElMap();
-    scheduleRibbonUpdate();
-  });
 }
 
 function expandFoldContaining(rowIndex: number): boolean {
@@ -1260,21 +1831,15 @@ function expandFoldContaining(rowIndex: number): boolean {
   return false;
 }
 
-// ---------- IntelliJ IDEA SVG Bezier Connecting Ribbons ----------
+// ---------- O(visible) SVG Bezier Connecting Ribbons ----------
 
-function rebuildRowElMap() {
-  rowElMap = new Map<number, HTMLElement>();
-  firstMidEl = null;
-  const sc = scrollContainer.value;
-  if (!sc || viewMode.value !== 'sideBySide' || editRawMode.value) return;
-  const rowEls = sc.querySelectorAll<HTMLElement>('[data-row]');
-  for (const el of rowEls) {
-    const idx = Number(el.dataset.row);
-    if (Number.isFinite(idx)) {
-      rowElMap.set(idx, el);
-    }
-  }
-  firstMidEl = sc.querySelector<HTMLElement>('.td-mid');
+function rowIndexOfDisplayItem(di: number, edge: 'min' | 'max'): number {
+  const items = sideDisplayItems.value;
+  if (items.length === 0) return 0;
+  const clamped = Math.max(0, Math.min(items.length - 1, di));
+  const it = items[clamped];
+  if (it.type === 'row') return it.row.rowIndex;
+  return edge === 'min' ? it.startRow : it.endRow;
 }
 
 function updateRibbonsNow() {
@@ -1282,9 +1847,10 @@ function updateRibbonsNow() {
   const sc = scrollContainer.value;
   if (!sc) return;
 
-  if (sc.scrollHeight > 0) {
-    const topPct = (sc.scrollTop / sc.scrollHeight) * 100;
-    const heightPct = Math.max(4, Math.min(100, (sc.clientHeight / sc.scrollHeight) * 100));
+  const totalH = Math.max(sc.scrollHeight, vList.totalHeight.value);
+  if (totalH > 0) {
+    const topPct = Math.max(0, Math.min(100, (sc.scrollTop / totalH) * 100));
+    const heightPct = Math.max(4, Math.min(100, (sc.clientHeight / totalH) * 100));
     viewportThumb.value = { topPct, heightPct };
   }
 
@@ -1293,16 +1859,14 @@ function updateRibbonsNow() {
     return;
   }
 
-  if (!firstMidEl || !firstMidEl.isConnected) {
-    rebuildRowElMap();
-  }
-  if (!firstMidEl) {
+  const midEl = sc.querySelector<HTMLElement>('.td-mid');
+  if (!midEl) {
     ribbons.value = [];
     return;
   }
 
   const scRect = sc.getBoundingClientRect();
-  const midRect = firstMidEl.getBoundingClientRect();
+  const midRect = midEl.getBoundingClientRect();
   const w = Math.max(1, Math.round(midRect.width));
   const vh = Math.max(1, sc.clientHeight);
   ribbonBox.value = {
@@ -1311,59 +1875,69 @@ function updateRibbonsNow() {
     height: vh,
   };
 
-  const rows = diffResult.value.rows;
+  const spans = hunkRowSpans.value;
+  if (spans.length === 0) {
+    ribbons.value = [];
+    return;
+  }
+
+  const { start: vStart, end: vEnd } = vList.range.value;
+  if (vEnd <= vStart) {
+    ribbons.value = [];
+    return;
+  }
+
+  const minRow = rowIndexOfDisplayItem(vStart, 'min');
+  const maxRow = rowIndexOfDisplayItem(Math.max(vStart, vEnd - 1), 'max');
+
+  let lo = 0;
+  let hi = spans.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (spans[mid].hunk.endRow < minRow) lo = mid + 1;
+    else hi = mid;
+  }
+
+  const rowMap = rowToSideDisplayIdx.value;
+  const scrollTop = sc.scrollTop;
   const hunks = diffResult.value.hunks;
+  const activeHunkId = activeHunkIdx.value >= 0 ? hunks[activeHunkIdx.value]?.id ?? -1 : -1;
+  const clampY = (y: number) => Math.max(-48, Math.min(vh + 48, y));
   const out: RibbonPath[] = [];
-  const activeHunk = activeHunkIdx.value >= 0 ? hunks[activeHunkIdx.value]?.id ?? -1 : -1;
 
-  for (const h of hunks) {
-    let lFirstIdx = -1;
-    let lLastIdx = -1;
-    let rFirstIdx = -1;
-    let rLastIdx = -1;
-
-    for (let ri = h.startRow; ri <= h.endRow && ri < rows.length; ri++) {
-      const r = rows[ri];
-      if (r.leftText != null) {
-        if (lFirstIdx < 0) lFirstIdx = ri;
-        lLastIdx = ri;
-      }
-      if (r.rightText != null) {
-        if (rFirstIdx < 0) rFirstIdx = ri;
-        rLastIdx = ri;
-      }
-    }
-
-    if (!rowElMap.has(h.startRow)) continue;
+  for (let i = lo; i < spans.length; i++) {
+    const sp = spans[i];
+    const h = sp.hunk;
+    if (h.startRow > maxRow) break;
 
     let ly1 = 0;
     let ly2 = 0;
     let ry1 = 0;
     let ry2 = 0;
 
-    if (lFirstIdx >= 0) {
-      const el1 = rowElMap.get(lFirstIdx);
-      const el2 = rowElMap.get(lLastIdx);
-      if (!el1 || !el2) continue;
-      ly1 = el1.getBoundingClientRect().top - scRect.top;
-      ly2 = el2.getBoundingClientRect().bottom - scRect.top;
+    if (sp.lFirst >= 0) {
+      const di1 = rowMap[sp.lFirst];
+      const di2 = rowMap[sp.lLast];
+      if (di1 < 0 || di2 < 0) continue;
+      ly1 = vList.offsetOf(di1) - scrollTop;
+      ly2 = vList.offsetOf(di2) + vList.heightOf(di2) - scrollTop;
     }
 
-    if (rFirstIdx >= 0) {
-      const el1 = rowElMap.get(rFirstIdx);
-      const el2 = rowElMap.get(rLastIdx);
-      if (!el1 || !el2) continue;
-      ry1 = el1.getBoundingClientRect().top - scRect.top;
-      ry2 = el2.getBoundingClientRect().bottom - scRect.top;
+    if (sp.rFirst >= 0) {
+      const di1 = rowMap[sp.rFirst];
+      const di2 = rowMap[sp.rLast];
+      if (di1 < 0 || di2 < 0) continue;
+      ry1 = vList.offsetOf(di1) - scrollTop;
+      ry2 = vList.offsetOf(di2) + vList.heightOf(di2) - scrollTop;
     }
 
-    if (lFirstIdx < 0 && rFirstIdx >= 0) {
+    if (sp.lFirst < 0 && sp.rFirst >= 0) {
       ly1 = ry1;
       ly2 = ry1 + 2;
-    } else if (rFirstIdx < 0 && lFirstIdx >= 0) {
+    } else if (sp.rFirst < 0 && sp.lFirst >= 0) {
       ry1 = ly1;
       ry2 = ly1 + 2;
-    } else if (lFirstIdx < 0 && rFirstIdx < 0) {
+    } else if (sp.lFirst < 0 && sp.rFirst < 0) {
       continue;
     }
 
@@ -1373,10 +1947,10 @@ function updateRibbonsNow() {
 
     const cx1 = +(w * 0.44).toFixed(2);
     const cx2 = +(w * 0.56).toFixed(2);
-    const yL1 = +ly1.toFixed(2);
-    const yL2 = +ly2.toFixed(2);
-    const yR1 = +ry1.toFixed(2);
-    const yR2 = +ry2.toFixed(2);
+    const yL1 = +clampY(ly1).toFixed(2);
+    const yL2 = +clampY(ly2).toFixed(2);
+    const yR1 = +clampY(ry1).toFixed(2);
+    const yR2 = +clampY(ry2).toFixed(2);
 
     const topPath = `M 0 ${yL1} C ${cx1} ${yL1}, ${cx2} ${yR1}, ${w} ${yR1}`;
     const bottomPath = `M 0 ${yL2} C ${cx1} ${yL2}, ${cx2} ${yR2}, ${w} ${yR2}`;
@@ -1384,11 +1958,11 @@ function updateRibbonsNow() {
 
     out.push({
       hunkId: h.id,
-      kind: h.kind,
+      kind: h.movedId != null ? 'moved' : h.kind,
       fillPath,
       topPath,
       bottomPath,
-      active: h.id === activeHunk,
+      active: h.id === activeHunkId,
       hovered: h.id === hoveredHunkId.value,
     });
   }
@@ -1402,6 +1976,7 @@ function scheduleRibbonUpdate() {
 }
 
 function onScroll() {
+  vList.onScroll();
   scheduleRibbonUpdate();
 }
 
@@ -1413,48 +1988,58 @@ function onRowHover(hunkId: number | null | undefined) {
   }
 }
 
-const activeRow = computed<AlignedDiffRow | null>(() => {
+const activeRow = computed<ExtendedDiffRow | null>(() => {
   if (!diffResult.value) return null;
   return diffResult.value.rows[activeRowIndex.value] ?? null;
 });
 
-function countOccurrences(haystackLower: string, needleLower: string): number {
-  if (!needleLower) return 0;
+function countOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0;
   let count = 0;
   let pos = 0;
-  while (pos <= haystackLower.length - needleLower.length) {
-    const found = haystackLower.indexOf(needleLower, pos);
+  while (pos <= haystack.length - needle.length) {
+    const found = haystack.indexOf(needle, pos);
     if (found < 0) break;
     count += 1;
-    pos = found + needleLower.length;
+    pos = found + needle.length;
   }
   return count;
 }
 
-const normalizedFindQuery = computed(() => findQuery.value.trim().toLowerCase());
+function rowMatchesFind(r: ExtendedDiffRow, q: string): boolean {
+  if (!q) return false;
+  if (findCaseSensitive.value) {
+    return Boolean((r.leftText && r.leftText.includes(q)) || (r.rightText && r.rightText.includes(q)));
+  }
+  const ql = q.toLowerCase();
+  return Boolean(
+    (r.leftText && r.leftText.toLowerCase().includes(ql)) ||
+      (r.rightText && r.rightText.toLowerCase().includes(ql)),
+  );
+}
 
 const matchedRowSet = computed<Set<number>>(() => {
-  const q = normalizedFindQuery.value;
+  const q = debouncedFindQuery.value;
   const set = new Set<number>();
   if (!q || !diffResult.value) return set;
   for (const r of diffResult.value.rows) {
-    if (
-      (r.leftText && r.leftText.toLowerCase().includes(q)) ||
-      (r.rightText && r.rightText.toLowerCase().includes(q))
-    ) {
-      set.add(r.rowIndex);
-    }
+    if (rowMatchesFind(r, q)) set.add(r.rowIndex);
   }
   return set;
 });
 
 const totalMatchCount = computed<number>(() => {
-  const q = normalizedFindQuery.value;
+  const q = debouncedFindQuery.value;
   if (!q || !diffResult.value) return 0;
+  const needle = findCaseSensitive.value ? q : q.toLowerCase();
   let count = 0;
   for (const r of diffResult.value.rows) {
-    if (r.leftText) count += countOccurrences(r.leftText.toLowerCase(), q);
-    if (r.rightText) count += countOccurrences(r.rightText.toLowerCase(), q);
+    if (r.leftText) {
+      count += countOccurrences(findCaseSensitive.value ? r.leftText : r.leftText.toLowerCase(), needle);
+    }
+    if (r.rightText) {
+      count += countOccurrences(findCaseSensitive.value ? r.rightText : r.rightText.toLowerCase(), needle);
+    }
   }
   return count;
 });
@@ -1463,44 +2048,120 @@ const sortedBookmarks = computed<number[]>(() =>
   Array.from(bookmarkedRows.value).sort((a, b) => a - b),
 );
 
-const minimapMatchRows = computed<number[]>(() => {
-  const all = Array.from(matchedRowSet.value);
-  const maxMarkers = 300;
-  if (all.length <= maxMarkers) return all;
-  const step = all.length / maxMarkers;
-  const sampled: number[] = [];
-  for (let i = 0; i < maxMarkers; i++) {
-    sampled.push(all[Math.floor(i * step)]);
+interface MinimapBlock {
+  key: string;
+  kind: DiffRowKind | 'moved';
+  topPct: number;
+  heightPct: number;
+}
+
+const minimapHunkBlocks = computed<MinimapBlock[]>(() => {
+  const hunks = diffResult.value?.hunks ?? [];
+  const totalItems = activeItemCount.value;
+  if (hunks.length === 0 || totalItems === 0) return [];
+  const map = viewMode.value === 'sideBySide' ? rowToSideDisplayIdx.value : rowToUnifiedDisplayIdx.value;
+
+  const maxMarkers = 350;
+  const step = hunks.length > maxMarkers ? hunks.length / maxMarkers : 1;
+  const count = Math.min(hunks.length, maxMarkers);
+  const out: MinimapBlock[] = [];
+  for (let i = 0; i < count; i++) {
+    const h = hunks[Math.floor(i * step)];
+    const startDi = map[h.startRow];
+    const endDi = map[h.endRow];
+    if (startDi < 0) continue;
+    const span = Math.max(1, endDi >= startDi ? endDi - startDi + 1 : 1);
+    out.push({
+      key: `h-${h.id}`,
+      kind: h.movedId != null ? 'moved' : h.kind,
+      topPct: (startDi / totalItems) * 100,
+      heightPct: Math.max(1.2, (span / totalItems) * 100),
+    });
   }
-  return sampled;
+  return out;
 });
 
-// ---------- Navigation: Row, Hunk, Bookmark, Go to Line, Find ----------
+const minimapMatchPositions = computed<Array<{ key: string; topPct: number }>>(() => {
+  const totalItems = activeItemCount.value;
+  if (totalItems === 0 || matchedRowSet.value.size === 0) return [];
+  const map = viewMode.value === 'sideBySide' ? rowToSideDisplayIdx.value : rowToUnifiedDisplayIdx.value;
+  const all = Array.from(matchedRowSet.value);
+  const maxMarkers = 300;
+  const step = all.length > maxMarkers ? all.length / maxMarkers : 1;
+  const count = Math.min(all.length, maxMarkers);
+  const out: Array<{ key: string; topPct: number }> = [];
+  for (let i = 0; i < count; i++) {
+    const rIdx = all[Math.floor(i * step)];
+    const di = map[rIdx];
+    if (di >= 0) out.push({ key: `m-${rIdx}`, topPct: (di / totalItems) * 100 });
+  }
+  return out;
+});
+
+const minimapBookmarkPositions = computed<Array<{ key: string; topPct: number }>>(() => {
+  const totalItems = activeItemCount.value;
+  if (totalItems === 0 || sortedBookmarks.value.length === 0) return [];
+  const map = viewMode.value === 'sideBySide' ? rowToSideDisplayIdx.value : rowToUnifiedDisplayIdx.value;
+  const out: Array<{ key: string; topPct: number }> = [];
+  for (const rIdx of sortedBookmarks.value) {
+    const di = map[rIdx];
+    if (di >= 0) out.push({ key: `b-${rIdx}`, topPct: (di / totalItems) * 100 });
+  }
+  return out;
+});
+
+// ---------- Navigation: Row, Hunk, Moved Block, Bookmark, Go to Line, Find ----------
+
+function scrollToDisplayForRow(rowIndex: number) {
+  const map = viewMode.value === 'sideBySide' ? rowToSideDisplayIdx.value : rowToUnifiedDisplayIdx.value;
+  const di = map[rowIndex];
+  if (di >= 0) {
+    vList.scrollToIndex(di, 'center', true);
+    scheduleRibbonUpdate();
+  }
+}
 
 function jumpToRow(rowIndex: number) {
   activeRowIndex.value = rowIndex;
   const expanded = expandFoldContaining(rowIndex);
   if (expanded) {
     void nextTick(() => {
-      rebuildRowElMap();
-      const target = scrollContainer.value?.querySelector(`[data-row="${rowIndex}"]`) as HTMLElement | null;
-      if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      scheduleRibbonUpdate();
+      vList.rebuild(false);
+      scrollToDisplayForRow(rowIndex);
     });
     return;
   }
-  const el = scrollContainer.value?.querySelector(`[data-row="${rowIndex}"]`) as HTMLElement | null;
-  if (el) {
-    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    scheduleRibbonUpdate();
+  const map = viewMode.value === 'sideBySide' ? rowToSideDisplayIdx.value : rowToUnifiedDisplayIdx.value;
+  if (map[rowIndex] >= 0) {
+    scrollToDisplayForRow(rowIndex);
   } else if (filterMode.value !== 'all') {
     filterMode.value = 'all';
     void nextTick(() => {
-      rebuildRowElMap();
-      const target = scrollContainer.value?.querySelector(`[data-row="${rowIndex}"]`) as HTMLElement | null;
-      if (target) target.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      scheduleRibbonUpdate();
+      vList.rebuild(false);
+      scrollToDisplayForRow(rowIndex);
     });
+  }
+}
+
+function jumpToMovedTarget(block: MovedBlock, direction: 'toRight' | 'toLeft') {
+  const targetRow = direction === 'toRight' ? block.rightStartRow : block.leftStartRow;
+  flashMovedId.value = block.id;
+  if (flashMovedTimer != null) window.clearTimeout(flashMovedTimer);
+  flashMovedTimer = window.setTimeout(() => {
+    flashMovedId.value = null;
+  }, 1500);
+  jumpToRow(targetRow);
+}
+
+function jumpActiveRowMovedPartner() {
+  const row = activeRow.value;
+  if (!row) return;
+  if (row.leftMovedId != null) {
+    const b = movedBlockMap.value.get(row.leftMovedId);
+    if (b) jumpToMovedTarget(b, 'toRight');
+  } else if (row.rightMovedId != null) {
+    const b = movedBlockMap.value.get(row.rightMovedId);
+    if (b) jumpToMovedTarget(b, 'toLeft');
   }
 }
 
@@ -1514,20 +2175,49 @@ function jumpHunk(step: 1 | -1) {
   jumpToRow(hunks[next].startRow);
 }
 
-function toggleBookmark(rowIndex: number) {
-  const next = new Set(bookmarkedRows.value);
-  if (next.has(rowIndex)) {
-    next.delete(rowIndex);
+function toggleBookmarkForRow(row: ExtendedDiffRow, preferSide: 'left' | 'right' = 'left') {
+  const anchor: BookmarkAnchor | null =
+    preferSide === 'left'
+      ? row.leftLineNo != null
+        ? { side: 'left', lineNo: row.leftLineNo }
+        : row.rightLineNo != null
+          ? { side: 'right', lineNo: row.rightLineNo }
+          : null
+      : row.rightLineNo != null
+        ? { side: 'right', lineNo: row.rightLineNo }
+        : row.leftLineNo != null
+          ? { side: 'left', lineNo: row.leftLineNo }
+          : null;
+  if (!anchor) return;
+
+  // If this row is already bookmarked (on either side), remove matching anchors for this row
+  const existingIdx = bookmarkAnchors.value.findIndex(
+    (b) =>
+      (b.side === 'left' && row.leftLineNo != null && b.lineNo === row.leftLineNo) ||
+      (b.side === 'right' && row.rightLineNo != null && b.lineNo === row.rightLineNo),
+  );
+  if (existingIdx >= 0) {
+    bookmarkAnchors.value = bookmarkAnchors.value.filter(
+      (b) =>
+        !(
+          (b.side === 'left' && row.leftLineNo != null && b.lineNo === row.leftLineNo) ||
+          (b.side === 'right' && row.rightLineNo != null && b.lineNo === row.rightLineNo)
+        ),
+    );
   } else {
-    next.add(rowIndex);
+    bookmarkAnchors.value = [...bookmarkAnchors.value, anchor];
   }
-  bookmarkedRows.value = next;
+}
+
+function toggleBookmarkAtActiveRow() {
+  const row = activeRow.value;
+  if (row) toggleBookmarkForRow(row, 'left');
 }
 
 function jumpBookmark(step: 1 | -1) {
   const list = sortedBookmarks.value;
   if (list.length === 0) {
-    emit('notify', '暂无行书签，点击行号列即可添加书签', 'info');
+    emit('notify', tr('暂无行书签，点击行号列即可添加书签', 'No bookmarks yet — click any line number to toggle'), 'info');
     return;
   }
   if (step === 1) {
@@ -1552,7 +2242,7 @@ function toggleGotoBar() {
 function jumpToLineNumber() {
   const parsed = Number.parseInt(gotoLineInput.value.trim(), 10);
   if (!Number.isFinite(parsed) || parsed < 1) {
-    emit('notify', '请输入有效的正整数行号', 'info');
+    emit('notify', tr('请输入有效的正整数行号', 'Please enter a valid positive line number'), 'info');
     return;
   }
   const rows = diffResult.value?.rows ?? [];
@@ -1567,23 +2257,28 @@ function jumpToLineNumber() {
     return;
   }
 
-  // Fallback: jump to the last row that has a line number on that side
   const lastMatchingSide = [...rows]
     .reverse()
     .find((r) => (gotoSide.value === 'left' ? r.leftLineNo != null : r.rightLineNo != null));
   if (lastMatchingSide) {
     jumpToRow(lastMatchingSide.rowIndex);
     const maxLine = gotoSide.value === 'left' ? lastMatchingSide.leftLineNo : lastMatchingSide.rightLineNo;
-    emit('notify', `超出最大行号，已跳转至第 ${maxLine} 行`, 'info');
+    emit(
+      'notify',
+      tr(`超出最大行号，已跳转至第 ${maxLine} 行`, `Exceeds last line; jumped to line ${maxLine}`),
+      'info',
+    );
   }
 }
 
 function onMinimapClick(ev: MouseEvent) {
-  if (!diffResult.value || diffResult.value.rows.length === 0) return;
+  const totalItems = activeItemCount.value;
+  if (totalItems === 0) return;
   const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect();
   const ratio = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-  const idx = Math.floor(ratio * (diffResult.value.rows.length - 1));
-  jumpToRow(idx);
+  const di = Math.floor(ratio * (totalItems - 1));
+  vList.scrollToIndex(di, 'center', false);
+  scheduleRibbonUpdate();
 }
 
 function openFindBar() {
@@ -1595,39 +2290,62 @@ function openFindBar() {
 }
 
 function findStep(step: 1 | -1) {
-  const q = normalizedFindQuery.value;
+  const q = findQuery.value.trim();
   if (!q || !diffResult.value || diffResult.value.rows.length === 0) return;
+  debouncedFindQuery.value = q;
   const rows = diffResult.value.rows;
   const n = rows.length;
   for (let offset = 1; offset <= n; offset++) {
     const idx = (activeRowIndex.value + step * offset + n) % n;
-    const r = rows[idx];
-    if (
-      (r.leftText && r.leftText.toLowerCase().includes(q)) ||
-      (r.rightText && r.rightText.toLowerCase().includes(q))
-    ) {
+    if (rowMatchesFind(rows[idx], q)) {
       jumpToRow(idx);
       return;
     }
   }
-  emit('notify', `未找到 "${findQuery.value}"`, 'info');
+  emit('notify', tr(`未找到 "${q}"`, `Not found: "${q}"`), 'info');
 }
 
 function replaceAll(side: 'left' | 'right') {
-  const q = findQuery.value;
-  if (!q) return;
+  const q = findQuery.value.trim();
+  if (!q || computing.value) return;
+  const src = side === 'left' ? leftText.value : rightText.value;
+  const re = new RegExp(escapeRegExp(q), findCaseSensitive.value ? 'g' : 'gi');
+  let replacements = 0;
+  const next = src.replace(re, () => {
+    replacements += 1;
+    return replaceQuery.value;
+  });
+  if (replacements === 0) {
+    emit(
+      'notify',
+      tr(
+        `${side === 'left' ? '左侧' : '右侧'}未找到 "${q}"，未作修改`,
+        `No matches for "${q}" on ${side === 'left' ? 'Left' : 'Right'}`,
+      ),
+      'info',
+    );
+    return;
+  }
   pushUndo();
   if (side === 'left') {
-    leftText.value = leftText.value.split(q).join(replaceQuery.value);
+    leftText.value = next;
     leftDirty.value = true;
   } else {
-    rightText.value = rightText.value.split(q).join(replaceQuery.value);
+    rightText.value = next;
     rightDirty.value = true;
   }
   void computeDiff();
+  emit(
+    'notify',
+    tr(
+      `已在${side === 'left' ? '左侧' : '右侧'}替换 ${replacements} 处`,
+      `Replaced ${replacements} occurrence(s) on ${side === 'left' ? 'Left' : 'Right'}`,
+    ),
+    'success',
+  );
 }
 
-// ---------- Export Patch / HTML ----------
+// ---------- Export Patch / HTML / Open Apply Patch ----------
 
 async function doExportPatch() {
   try {
@@ -1635,7 +2353,7 @@ async function doExportPatch() {
     const rightName = rightPathInput.value || rightLabel.value || 'right.txt';
     const patch = await exportUnifiedPatch(leftName, rightName, leftText.value, rightText.value, 3);
     const saved = await saveExportReport(`diff-${Date.now()}.patch`, patch, 'Unified Patch', ['patch', 'diff']);
-    if (saved) emit('notify', `补丁文件已导出: ${saved}`, 'success');
+    if (saved) emit('notify', tr(`补丁文件已导出: ${saved}`, `Patch exported: ${saved}`), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -1655,10 +2373,16 @@ async function doExportHtml() {
       diffOptions.value,
     );
     const saved = await saveExportReport(`text-diff-${Date.now()}.html`, html, 'HTML Report', ['html']);
-    if (saved) emit('notify', `HTML 对比报告已导出: ${saved}`, 'success');
+    if (saved) emit('notify', tr(`HTML 对比报告已导出: ${saved}`, `HTML report exported: ${saved}`), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
+}
+
+function openApplyPatchTab() {
+  const target = leftPathInput.value.trim();
+  const title = target ? `${tr('应用补丁', 'Apply Patch')}: ${basename(target)}` : tr('应用补丁', 'Apply Patch');
+  emit('open-tab', 'patchApply', target, '', title);
 }
 
 // ---------- Display Formatting & Safe Search Highlighting ----------
@@ -1674,17 +2398,17 @@ function escapeRegExp(s: string): string {
 
 function renderHighlightedLine(text: string, lang: string): string {
   const display = formatDisplayText(text);
-  const rawQuery = findQuery.value.trim();
+  const rawQuery = debouncedFindQuery.value;
   if (!rawQuery) {
     return highlightCodeLine(display, lang);
   }
 
   const displayQuery = formatDisplayText(rawQuery);
   const hasHtmlMeta = /[&<>"']/.test(displayQuery);
-  const re = new RegExp(escapeRegExp(displayQuery), 'gi');
+  const flags = findCaseSensitive.value ? 'g' : 'gi';
+  const re = new RegExp(escapeRegExp(displayQuery), flags);
 
   if (hasHtmlMeta) {
-    // Render safely from raw text when query contains HTML metacharacters
     let result = '';
     let lastIndex = 0;
     let m: RegExpExecArray | null;
@@ -1698,7 +2422,6 @@ function renderHighlightedLine(text: string, lang: string): string {
     return result;
   }
 
-  // Preserve syntax tokens while wrapping matches only in plain-text segments (skip tags & entities)
   const syntaxHtml = highlightCodeLine(display, lang);
   return syntaxHtml
     .split(/(<[^>]+>|&(?:amp|lt|gt|quot|#39);)/g)
@@ -1716,20 +2439,20 @@ interface HighlightSegment {
 
 function splitSpanForFind(span: InlineSpan): HighlightSegment[] {
   const display = formatDisplayText(span.text);
-  const rawQuery = findQuery.value.trim();
+  const rawQuery = debouncedFindQuery.value;
   if (!rawQuery) return [{ text: display, matched: false }];
 
   const displayQuery = formatDisplayText(rawQuery);
-  const lower = display.toLowerCase();
-  const qLower = displayQuery.toLowerCase();
-  if (!qLower || !lower.includes(qLower)) {
+  const hay = findCaseSensitive.value ? display : display.toLowerCase();
+  const needle = findCaseSensitive.value ? displayQuery : displayQuery.toLowerCase();
+  if (!needle || !hay.includes(needle)) {
     return [{ text: display, matched: false }];
   }
 
   const parts: HighlightSegment[] = [];
   let pos = 0;
   while (pos < display.length) {
-    const idx = lower.indexOf(qLower, pos);
+    const idx = hay.indexOf(needle, pos);
     if (idx < 0) {
       parts.push({ text: display.slice(pos), matched: false });
       break;
@@ -1743,11 +2466,17 @@ function splitSpanForFind(span: InlineSpan): HighlightSegment[] {
   return parts;
 }
 
-// ---------- Keyboard Shortcuts & Drag-Drop ----------
+// ---------- Keyboard Shortcuts ----------
 
 function handleKeydown(ev: KeyboardEvent) {
-  // Ignore when this tab is hidden (App.vue keeps tabs mounted via v-show)
   if (!rootRef.value || rootRef.value.offsetParent === null) return;
+
+  const activeEl = document.activeElement;
+  const inInput =
+    activeEl &&
+    (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
+  const inForeignInput = inInput && !rootRef.value.contains(activeEl);
+  if (inForeignInput) return;
 
   if (ev.key === 'F7') {
     ev.preventDefault();
@@ -1755,7 +2484,7 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if (ev.key === 'F2') {
     ev.preventDefault();
     if (ev.ctrlKey || ev.metaKey) {
-      toggleBookmark(activeRowIndex.value);
+      toggleBookmarkAtActiveRow();
     } else {
       jumpBookmark(ev.shiftKey ? -1 : 1);
     }
@@ -1769,6 +2498,13 @@ function handleKeydown(ev: KeyboardEvent) {
     ev.preventDefault();
     if (leftDirty.value) void saveSide('left');
     if (rightDirty.value) void saveSide('right');
+  } else if ((ev.ctrlKey || ev.metaKey) && !inInput && ev.key.toLowerCase() === 'z') {
+    ev.preventDefault();
+    if (ev.shiftKey) redo();
+    else undo();
+  } else if ((ev.ctrlKey || ev.metaKey) && !inInput && ev.key.toLowerCase() === 'y') {
+    ev.preventDefault();
+    redo();
   } else if (ev.key === 'Escape') {
     if (showFormatMenu.value) {
       showFormatMenu.value = false;
@@ -1793,26 +2529,26 @@ watch(
   (el) => {
     resizeObserver?.disconnect();
     resizeObserver = null;
+    if (el) {
+      scrollViewportWidth.value = el.clientWidth || 900;
+    }
     if (el && typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
-        rebuildRowElMap();
+        scrollViewportWidth.value = el.clientWidth || 900;
+        vList.updateRange(true);
+        vList.measureNow();
         scheduleRibbonUpdate();
       });
       resizeObserver.observe(el);
       void nextTick(() => {
-        rebuildRowElMap();
+        vList.rebuild(false);
+        vList.measureNow();
         scheduleRibbonUpdate();
       });
     }
   },
   { flush: 'post' },
 );
-
-watch([viewMode, filterMode, collapseUnchanged, wordWrap, editRawMode, () => props.fontSize], async () => {
-  await nextTick();
-  rebuildRowElMap();
-  scheduleRibbonUpdate();
-});
 
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown);
@@ -1824,6 +2560,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeydown);
   window.removeEventListener('click', handleDocumentClick);
   if (ribbonRafId != null) window.cancelAnimationFrame(ribbonRafId);
+  if (recomputeTimer != null) window.clearTimeout(recomputeTimer);
+  if (flashMovedTimer != null) window.clearTimeout(flashMovedTimer);
+  if (findDebounceTimer != null) window.clearTimeout(findDebounceTimer);
   resizeObserver?.disconnect();
 });
 </script>
@@ -1842,9 +2581,9 @@ onBeforeUnmount(() => {
         class="btn sm"
         :disabled="bookmarkedRows.size === 0"
         @click="jumpBookmark(1)"
-        title="跳转下一书签 (F2 / Shift+F2；点击行号列切换书签)"
+        :title="tr('跳转下一书签 (F2 / Shift+F2；点击行号列切换书签)', 'Next bookmark (F2 / Shift+F2; click line numbers to toggle)')"
       >
-        <span class="bm-btn-dot" /> 下一书签<span v-if="bookmarkedRows.size > 0"> ({{ bookmarkedRows.size }})</span>
+        <span class="bm-btn-dot" /> {{ tr('下一书签', 'Bookmark') }}<span v-if="bookmarkedRows.size > 0"> ({{ bookmarkedRows.size }})</span>
       </button>
       <div class="toolbar-sep" />
 
@@ -1856,79 +2595,99 @@ onBeforeUnmount(() => {
       <div class="toolbar-sep" />
 
       <!-- Side-by-Side vs Unified Inline Switcher -->
-      <div class="view-segmented" role="group" aria-label="对比视图模式">
+      <div class="view-segmented" role="group" :aria-label="tr('对比视图模式', 'Diff view mode')">
         <button
           class="seg-btn"
           :class="{ active: viewMode === 'sideBySide' && !editRawMode }"
-          title="左右并排对比（含 IDEA 贝塞尔差异连线）"
+          :title="tr('左右并排对比（含 IDEA 贝塞尔差异连线）', 'Side-by-side comparison with Bezier ribbons')"
           @click="setViewMode('sideBySide')"
         >
-          并排
+          {{ tr('并排', 'Split') }}
         </button>
         <button
           class="seg-btn"
           :class="{ active: viewMode === 'unified' && !editRawMode }"
-          title="统一内联差异视图 (Unified Inline)"
+          :title="tr('统一内联差异视图 (Unified Inline)', 'Unified inline diff view')"
           @click="setViewMode('unified')"
         >
-          统一
+          {{ tr('统一', 'Unified') }}
         </button>
       </div>
       <button
         class="btn sm"
         :class="{ active: collapseUnchanged }"
-        title="折叠未变更代码片段（保留差异块上下 ±3 行上下文，可单独点击展开）"
+        :title="tr('折叠未变更代码片段（保留差异块上下 ±3 行上下文，可单独点击展开）', 'Collapse unchanged regions (±3 lines context)')"
         @click="toggleCollapseUnchanged"
       >
-        ⋯ 折叠未变更
+        ⋯ {{ tr('折叠未变更', 'Collapse') }}
         <span v-if="collapseUnchanged && collapsedLineTotal > 0" class="fold-count-pill">{{ collapsedLineTotal }}</span>
       </button>
 
       <div class="toolbar-sep" />
 
       <button class="btn sm" :class="{ active: editRawMode }" @click="editRawMode = !editRawMode">
-        <Icon name="edit" :size="13" /> {{ editRawMode ? '退出双栏源码编辑' : '直接编辑文本' }}
+        <Icon name="edit" :size="13" /> {{ editRawMode ? tr('退出双栏源码编辑', 'Exit Raw Edit') : tr('直接编辑文本', 'Raw Edit') }}
       </button>
-      <button class="btn sm" :disabled="undoStack.length === 0" @click="undo" title="撤销">↶</button>
-      <button class="btn sm" :disabled="redoStack.length === 0" @click="redo" title="重做">↷</button>
-      <button class="btn sm" @click="copyAll('lr')" title="全量覆盖右侧">全部 →</button>
-      <button class="btn sm" @click="copyAll('rl')" title="全量覆盖左侧">← 全部</button>
+      <button
+        class="btn sm"
+        :disabled="undoStack.length === 0 || computing"
+        :title="tr('撤销 (Ctrl+Z)', 'Undo (Ctrl+Z)')"
+        :aria-label="tr('撤销', 'Undo')"
+        @click="undo"
+      >
+        ↶
+      </button>
+      <button
+        class="btn sm"
+        :disabled="redoStack.length === 0 || computing"
+        :title="tr('重做 (Ctrl+Y)', 'Redo (Ctrl+Y)')"
+        :aria-label="tr('重做', 'Redo')"
+        @click="redo"
+      >
+        ↷
+      </button>
+      <button class="btn sm" :disabled="computing" @click="copyAll('lr')" :title="tr('全量覆盖右侧', 'Copy all Left to Right')">
+        {{ tr('全部 →', 'All →') }}
+      </button>
+      <button class="btn sm" :disabled="computing" @click="copyAll('rl')" :title="tr('全量覆盖左侧', 'Copy all Right to Left')">
+        {{ tr('← 全部', '← All') }}
+      </button>
 
       <!-- Structured Format & Semantic Sort Dropdown -->
       <div ref="formatMenuRef" class="format-dropdown">
         <button
           class="btn sm"
           :class="{ active: showFormatMenu }"
-          title="结构化格式化与语义排序（双侧同步执行）"
+          :title="tr('结构化格式化与语义排序（双侧同步执行）', 'Structured formatting and semantic sorting (both sides)')"
           @click.stop="showFormatMenu = !showFormatMenu"
         >
-          <Icon name="sparkle" :size="13" /> 格式化/排序 ▾
+          <Icon name="sparkle" :size="13" /> {{ tr('格式化/排序 ▾', 'Format/Sort ▾') }}
         </button>
         <div v-if="showFormatMenu" class="format-popover">
           <button class="format-item" @click="applyTransform('json')">
-            <span>{ } 格式化 JSON</span>
-            <span class="format-hint">2 空格缩进</span>
+            <span>{ } {{ tr('格式化 JSON', 'Format JSON') }}</span>
+            <span class="format-hint">{{ tr('2 空格缩进', '2-space indent') }}</span>
           </button>
           <button class="format-item" @click="applyTransform('json-sort')">
-            <span>⇅ JSON 键排序对比</span>
-            <span class="format-hint">递归按字母序</span>
+            <span>⇅ {{ tr('JSON 键排序对比', 'Sort JSON Keys') }}</span>
+            <span class="format-hint">{{ tr('递归按字母序', 'Recursive A-Z') }}</span>
           </button>
           <button class="format-item" @click="applyTransform('xml')">
-            <span>&lt;/&gt; 格式化 XML</span>
-            <span class="format-hint">标签层级对齐</span>
+            <span>&lt;/&gt; {{ tr('格式化 XML', 'Format XML') }}</span>
+            <span class="format-hint">{{ tr('标签层级对齐', 'Indent XML tree') }}</span>
           </button>
           <div class="format-sep" />
           <button class="format-item" @click="applyTransform('lines-sort')">
-            <span>A→Z 按行排序</span>
-            <span class="format-hint">字母升序</span>
+            <span>A→Z {{ tr('按行排序', 'Sort Lines') }}</span>
+            <span class="format-hint">{{ tr('字母升序', 'Ascending') }}</span>
           </button>
           <button class="format-item" @click="applyTransform('lines-sort-unique')">
-            <span>A→Z 按行排序并去重</span>
-            <span class="format-hint">移除重复行</span>
+            <span>A→Z {{ tr('按行排序并去重', 'Sort & Deduplicate') }}</span>
+            <span class="format-hint">{{ tr('移除重复行', 'Remove dupes') }}</span>
           </button>
           <button class="format-item" @click="applyTransform('trim-trailing')">
-            <span>✂ 去除行尾空白</span>
-            <span class="format-hint">清理空格/Tab</span>
+            <span>✂ {{ tr('去除行尾空白', 'Trim Trailing WS') }}</span>
+            <span class="format-hint">{{ tr('清理空格/Tab', 'Spaces & tabs') }}</span>
           </button>
         </div>
       </div>
@@ -1938,29 +2697,58 @@ onBeforeUnmount(() => {
       <button class="btn sm" :class="{ active: showRules }" @click="showRules = !showRules">
         <Icon name="sliders" :size="13" /> {{ t('rules') }}
       </button>
-      <button class="btn sm" :class="{ active: showFind }" @click="showFind ? (showFind = false) : openFindBar()" title="查找与替换 (Ctrl+F)">
+      <button
+        class="btn sm"
+        :class="{ active: showFind }"
+        @click="showFind ? (showFind = false) : openFindBar()"
+        :title="tr('查找与替换 (Ctrl+F)', 'Find & Replace (Ctrl+F)')"
+      >
         <Icon name="search" :size="13" /> {{ t('find') }}
       </button>
-      <button class="btn sm" :class="{ active: showGoto }" @click="toggleGotoBar" title="跳转到指定行 (Ctrl+G)">
-        # 行号
+      <button class="btn sm" :class="{ active: showGoto }" @click="toggleGotoBar" :title="tr('跳转到指定行 (Ctrl+G)', 'Go to line (Ctrl+G)')">
+        # {{ tr('行号', 'Line') }}
       </button>
-      <button class="btn sm" :class="{ active: wordWrap }" @click="wordWrap = !wordWrap" title="切换长行自动软换行">
-        ↩ 软换行
+      <button class="btn sm" :class="{ active: wordWrap }" @click="wordWrap = !wordWrap" :title="tr('切换长行自动软换行', 'Toggle soft line wrap')">
+        ↩ {{ tr('软换行', 'Wrap') }}
       </button>
-      <button class="btn sm" :class="{ active: showWhitespaceLocal }" @click="showWhitespaceLocal = !showWhitespaceLocal" title="显示空格/制表符">
+      <button
+        class="btn sm"
+        :class="{ active: showWhitespaceLocal }"
+        @click="showWhitespaceLocal = !showWhitespaceLocal"
+        :title="tr('显示空格/制表符', 'Show whitespace symbols')"
+        :aria-label="tr('显示空格/制表符', 'Show whitespace symbols')"
+      >
         ¶
       </button>
-      <button class="btn sm ghost" @click="clearBoth" title="清空左右两侧内容并重置">
-        <Icon name="trash" :size="13" /> 清空重置
+      <button class="btn sm ghost" @click="clearBoth" :title="tr('清空左右两侧内容并重置', 'Clear both sides and reset')">
+        <Icon name="trash" :size="13" /> {{ tr('清空重置', 'Clear') }}
       </button>
 
       <div style="flex: 1" />
+
+      <span
+        v-if="diffResult && (diffResult.movedBlocks?.length ?? 0) > 0"
+        class="moved-stat-pill"
+        :title="tr('已检测到移动代码块，点击行尾徽标跳转', 'Moved code blocks detected; click badge to jump')"
+      >
+        ⇄ {{ diffResult.movedBlocks?.length }} {{ tr('移动', 'moved') }}
+      </span>
+      <span
+        v-if="diffResult?.approximate"
+        class="approx-pill"
+        :title="tr('大文件已启用快速模式以保持流畅', 'Fast large-file mode active')"
+      >
+        {{ tr('快速模式', 'Fast Mode') }}
+      </span>
 
       <button class="btn sm" :disabled="!leftDirty" @click="saveSide('left')">
         <Icon name="save" :size="13" /> {{ t('saveLeft') }}<span v-if="leftDirty">*</span>
       </button>
       <button class="btn sm" :disabled="!rightDirty" @click="saveSide('right')">
         <Icon name="save" :size="13" /> {{ t('saveRight') }}<span v-if="rightDirty">*</span>
+      </button>
+      <button class="btn sm" @click="openApplyPatchTab" :title="tr('打开应用补丁 (Text Patch) 视图', 'Open Apply Patch view')">
+        {{ tr('应用补丁', 'Apply Patch') }}
       </button>
       <button class="btn sm" @click="doExportPatch">{{ t('exportPatch') }}</button>
       <button class="btn sm" @click="doExportHtml">{{ t('exportHtml') }}</button>
@@ -1971,21 +2759,34 @@ onBeforeUnmount(() => {
 
     <!-- Rules Drawer -->
     <div v-if="showRules" class="rules-bar">
-      <label class="rule-check"><input v-model="diffOptions.ignoreCase" type="checkbox" @change="computeDiff" /> {{ t('ignoreCase') }}</label>
-      <label class="rule-check"><input v-model="diffOptions.ignoreBlankLines" type="checkbox" @change="computeDiff" /> {{ t('ignoreBlankLines') }}</label>
-      <label class="rule-check"><input v-model="diffOptions.ignoreComments" type="checkbox" @change="computeDiff" /> {{ t('ignoreComments') }}</label>
-      <label class="rule-check"><input v-model="diffOptions.ignoreLineEndings" type="checkbox" @change="computeDiff" /> {{ t('ignoreLineEndings') }}</label>
-      <label class="rule-check" title="按完整单词而非单字符高亮行内差异 (IntelliJ IDEA 风格)">
-        <input v-model="diffOptions.wordLevelInline" type="checkbox" @change="computeDiff" />
-        词级内联差异
+      <label class="rule-check"><input v-model="diffOptions.ignoreCase" type="checkbox" @change="onRuleChange" /> {{ t('ignoreCase') }}</label>
+      <label class="rule-check"><input v-model="diffOptions.ignoreBlankLines" type="checkbox" @change="onRuleChange" /> {{ t('ignoreBlankLines') }}</label>
+      <label class="rule-check"><input v-model="diffOptions.ignoreComments" type="checkbox" @change="onRuleChange" /> {{ t('ignoreComments') }}</label>
+      <label class="rule-check"><input v-model="diffOptions.ignoreLineEndings" type="checkbox" @change="onRuleChange" /> {{ t('ignoreLineEndings') }}</label>
+      <label class="rule-check" :title="tr('按完整单词而非单字符高亮行内差异', 'Highlight intra-line diffs by word instead of character')">
+        <input v-model="diffOptions.wordLevelInline" type="checkbox" @change="onRuleChange" />
+        {{ tr('词级内联差异', 'Word Inline') }}
       </label>
-      <label class="rule-check" title="比较行时忽略纯数字/小数差异">
-        <input v-model="diffOptions.ignoreNumbers" type="checkbox" @change="computeDiff" />
-        忽略数字
+      <label class="rule-check" :title="tr('比较行时忽略纯数字差异', 'Ignore numeric differences while comparing lines')">
+        <input v-model="diffOptions.ignoreNumbers" type="checkbox" @change="onRuleChange" />
+        {{ tr('忽略数字', 'Ignore Numbers') }}
+      </label>
+      <label class="rule-check" :title="tr('检测从一处移除并在另一处插入的相同代码块', 'Detect blocks removed in one place and inserted elsewhere')">
+        <input v-model="diffOptions.detectMoved" type="checkbox" @change="onRuleChange" />
+        {{ tr('检测移动块', 'Detect Moved') }}
+      </label>
+      <label v-if="diffOptions.detectMoved" class="rule-select">
+        {{ tr('最少行', 'Min lines') }}:
+        <select v-model.number="diffOptions.movedMinLines" class="select" @change="onRuleChange">
+          <option :value="2">2</option>
+          <option :value="3">3</option>
+          <option :value="4">4</option>
+          <option :value="5">5</option>
+        </select>
       </label>
       <label class="rule-select">
         {{ t('whitespace') }}:
-        <select v-model="diffOptions.whitespace" class="select" @change="computeDiff">
+        <select v-model="diffOptions.whitespace" class="select" @change="onRuleChange">
           <option value="exact">{{ t('wsExact') }}</option>
           <option value="ignoreLeading">{{ t('wsLeading') }}</option>
           <option value="ignoreTrailing">{{ t('wsTrailing') }}</option>
@@ -1994,18 +2795,18 @@ onBeforeUnmount(() => {
         </select>
       </label>
       <label class="rule-select">
-        算法:
-        <select v-model="diffOptions.algorithm" class="select" @change="computeDiff">
-          <option value="myers">Myers (默认)</option>
-          <option value="patience">Patience (结构对齐)</option>
+        {{ tr('算法', 'Algorithm') }}:
+        <select v-model="diffOptions.algorithm" class="select" @change="onRuleChange">
+          <option value="myers">{{ tr('Myers (默认)', 'Myers (Default)') }}</option>
+          <option value="patience">{{ tr('Patience (结构对齐)', 'Patience (Structural)') }}</option>
         </select>
       </label>
       <input
         v-model="unimportantRegexInput"
         class="input mono"
         style="width: 210px"
-        placeholder="忽略正则如 timestamp=\d+"
-        @change="computeDiff"
+        :placeholder="tr('忽略正则如 timestamp=\\d+', 'Ignore regex e.g. timestamp=\\d+')"
+        @change="onRuleChange"
       />
     </div>
 
@@ -2016,23 +2817,41 @@ onBeforeUnmount(() => {
         v-model="findQuery"
         class="input"
         style="width: 210px"
-        placeholder="查找文本 (Enter 下一个 / Shift+Enter 上一个)..."
+        :placeholder="tr('查找文本 (Enter 下一个 / Shift+Enter 上一个)...', 'Find text (Enter next / Shift+Enter prev)...')"
         @keydown.enter.prevent="findStep($event.shiftKey ? -1 : 1)"
       />
+      <button
+        class="btn sm"
+        :class="{ active: findCaseSensitive }"
+        :title="tr('区分大小写', 'Match Case')"
+        @click="findCaseSensitive = !findCaseSensitive"
+      >
+        Aa
+      </button>
       <span
-        v-if="findQuery.trim()"
+        v-if="debouncedFindQuery"
         class="stat-pill"
         :class="totalMatchCount > 0 ? 'amber' : 'red'"
-        :title="`共分布在 ${matchedRowSet.size} 行`"
+        :title="tr(`共分布在 ${matchedRowSet.size} 行`, `Across ${matchedRowSet.size} rows`)"
       >
-        {{ totalMatchCount }} 处匹配
+        {{ tr(`${totalMatchCount} 处匹配`, `${totalMatchCount} matches`) }}
       </span>
-      <button class="btn sm" @click="findStep(-1)" title="查找上一个 (Shift+Enter)">上一个</button>
-      <button class="btn sm" @click="findStep(1)" title="查找下一个 (Enter)">下一个</button>
-      <input v-model="replaceQuery" class="input" style="width: 180px" placeholder="替换为..." />
-      <button class="btn sm" @click="replaceAll('left')">全部替换(左)</button>
-      <button class="btn sm" @click="replaceAll('right')">全部替换(右)</button>
-      <button class="btn ghost sm" style="margin-left: auto" @click="showFind = false">
+      <button class="btn sm" @click="findStep(-1)" :title="tr('查找上一个 (Shift+Enter)', 'Previous match (Shift+Enter)')">
+        {{ tr('上一个', 'Prev') }}
+      </button>
+      <button class="btn sm" @click="findStep(1)" :title="tr('查找下一个 (Enter)', 'Next match (Enter)')">
+        {{ tr('下一个', 'Next') }}
+      </button>
+      <input v-model="replaceQuery" class="input" style="width: 180px" :placeholder="tr('替换为...', 'Replace with...')" />
+      <button class="btn sm" :disabled="computing" @click="replaceAll('left')">{{ tr('全部替换(左)', 'Replace All (L)') }}</button>
+      <button class="btn sm" :disabled="computing" @click="replaceAll('right')">{{ tr('全部替换(右)', 'Replace All (R)') }}</button>
+      <button
+        class="btn ghost sm"
+        style="margin-left: auto"
+        :title="tr('关闭查找栏 (Esc)', 'Close Find (Esc)')"
+        :aria-label="tr('关闭查找栏', 'Close Find')"
+        @click="showFind = false"
+      >
         <Icon name="close" :size="13" />
       </button>
     </div>
@@ -2040,10 +2859,10 @@ onBeforeUnmount(() => {
     <!-- Go to Line Bar (Ctrl+G) -->
     <div v-if="showGoto" class="rules-bar">
       <span class="rule-select">
-        跳转行号 (Ctrl+G):
+        {{ tr('跳转行号 (Ctrl+G):', 'Go to Line (Ctrl+G):') }}
         <select v-model="gotoSide" class="select" style="width: 82px">
-          <option value="left">左侧行</option>
-          <option value="right">右侧行</option>
+          <option value="left">{{ tr('左侧行', 'Left') }}</option>
+          <option value="right">{{ tr('右侧行', 'Right') }}</option>
         </select>
       </span>
       <input
@@ -2053,14 +2872,20 @@ onBeforeUnmount(() => {
         min="1"
         class="input mono"
         style="width: 120px"
-        placeholder="输入行号..."
+        :placeholder="tr('输入行号...', 'Line number...')"
         @keydown.enter.prevent="jumpToLineNumber"
       />
-      <button class="btn sm primary" @click="jumpToLineNumber">跳转</button>
+      <button class="btn sm primary" @click="jumpToLineNumber">{{ tr('跳转', 'Go') }}</button>
       <span style="color: var(--text-muted)">
-        共左侧 {{ leftLineTotal }} 行 · 右侧 {{ rightLineTotal }} 行
+        {{ tr(`共左侧 ${leftLineTotal} 行 · 右侧 ${rightLineTotal} 行`, `Left ${leftLineTotal} lines · Right ${rightLineTotal} lines`) }}
       </span>
-      <button class="btn ghost sm" style="margin-left: auto" @click="showGoto = false">
+      <button
+        class="btn ghost sm"
+        style="margin-left: auto"
+        :title="tr('关闭跳转栏 (Esc)', 'Close Go to Line (Esc)')"
+        :aria-label="tr('关闭跳转栏', 'Close Go to Line')"
+        @click="showGoto = false"
+      >
         <Icon name="close" :size="13" />
       </button>
     </div>
@@ -2073,21 +2898,38 @@ onBeforeUnmount(() => {
         <input
           v-model="leftPathInput"
           class="input mono"
-          :placeholder="leftLabel ? '输入本地路径以另存或加载...' : '左侧文件路径 (支持拖拽)...'"
+          :placeholder="
+            leftLabel
+              ? tr('输入本地路径以另存或加载...', 'Enter local path to load or save...')
+              : tr('左侧文件路径 (支持拖拽)...', 'Left file path (drag & drop supported)...')
+          "
           @keydown.enter="loadSide('left')"
         />
-        <button class="btn sm" @click="pasteFromClipboard('left')" title="从剪贴板粘贴到左侧">粘贴</button>
+        <button class="btn sm" @click="pasteFromClipboard('left')" :title="tr('从剪贴板粘贴到左侧', 'Paste from clipboard to Left')">
+          {{ tr('粘贴', 'Paste') }}
+        </button>
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
-        <select v-model="leftEncoding" class="select" style="width: 94px" @change="loadSide('left', leftEncoding)">
+        <select
+          v-model="leftEncoding"
+          class="select"
+          style="width: 94px"
+          :aria-label="tr('左侧文件编码', 'Left encoding')"
+          @change="loadSide('left', leftEncoding)"
+        >
           <option v-for="e in ENCODINGS" :key="e" :value="e">{{ e }}</option>
         </select>
-        <select v-model="leftEol" class="select" style="width: 64px">
+        <select v-model="leftEol" class="select" style="width: 64px" :aria-label="tr('左侧换行符', 'Left EOL')">
           <option value="LF">LF</option>
           <option value="CRLF">CRLF</option>
           <option value="CR">CR</option>
         </select>
       </div>
-      <button class="btn ghost sm" @click="swapSides" :title="t('swap')">
+      <button
+        class="btn ghost sm"
+        @click="swapSides"
+        :title="t('swap')"
+        :aria-label="t('swap')"
+      >
         <Icon name="swap" :size="14" />
       </button>
       <div class="path-box">
@@ -2096,15 +2938,27 @@ onBeforeUnmount(() => {
         <input
           v-model="rightPathInput"
           class="input mono"
-          :placeholder="rightLabel ? '输入本地路径以另存或加载...' : '右侧文件路径 (支持拖拽)...'"
+          :placeholder="
+            rightLabel
+              ? tr('输入本地路径以另存或加载...', 'Enter local path to load or save...')
+              : tr('右侧文件路径 (支持拖拽)...', 'Right file path (drag & drop supported)...')
+          "
           @keydown.enter="loadSide('right')"
         />
-        <button class="btn sm" @click="pasteFromClipboard('right')" title="从剪贴板粘贴到右侧">粘贴</button>
+        <button class="btn sm" @click="pasteFromClipboard('right')" :title="tr('从剪贴板粘贴到右侧', 'Paste from clipboard to Right')">
+          {{ tr('粘贴', 'Paste') }}
+        </button>
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
-        <select v-model="rightEncoding" class="select" style="width: 94px" @change="loadSide('right', rightEncoding)">
+        <select
+          v-model="rightEncoding"
+          class="select"
+          style="width: 94px"
+          :aria-label="tr('右侧文件编码', 'Right encoding')"
+          @change="loadSide('right', rightEncoding)"
+        >
           <option v-for="e in ENCODINGS" :key="e" :value="e">{{ e }}</option>
         </select>
-        <select v-model="rightEol" class="select" style="width: 64px">
+        <select v-model="rightEol" class="select" style="width: 64px" :aria-label="tr('右侧换行符', 'Right EOL')">
           <option value="LF">LF</option>
           <option value="CRLF">CRLF</option>
           <option value="CR">CR</option>
@@ -2118,63 +2972,68 @@ onBeforeUnmount(() => {
         v-model="leftText"
         class="raw-textarea"
         :class="{ wrap: wordWrap }"
+        :style="scrollPaneStyle"
         spellcheck="false"
-        placeholder="在此直接编辑或粘贴左侧文本..."
+        :placeholder="tr('在此直接编辑或粘贴左侧文本...', 'Type or paste Left text directly...')"
         @input="leftDirty = true; scheduleRecompute()"
       />
       <textarea
         v-model="rightText"
         class="raw-textarea"
         :class="{ wrap: wordWrap }"
+        :style="scrollPaneStyle"
         spellcheck="false"
-        placeholder="在此直接编辑或粘贴右侧文本..."
+        :placeholder="tr('在此直接编辑或粘贴右侧文本...', 'Type or paste Right text directly...')"
         @input="rightDirty = true; scheduleRecompute()"
       />
     </div>
 
-    <!-- Synchronized Diff Workspace (Side-by-Side with IDEA Bezier Ribbons / Unified Inline) -->
-    <div v-else class="td-workspace">
-      <!-- Vertical Diff Overview Minimap (Hunks + Search Matches + Bookmarks + Viewport Thumb) -->
-      <div class="td-minimap" title="点击快速定位差异、书签或搜索匹配位置" @click="onMinimapClick">
+    <!-- Synchronized Virtualized Diff Workspace -->
+    <div v-else class="td-workspace" @wheel="onWorkspaceWheel">
+      <!-- Vertical Diff Overview Minimap (Aligned with Display Items) -->
+      <div
+        class="td-minimap"
+        :title="tr('点击快速定位差异、书签或搜索匹配位置', 'Click to jump to diff, bookmark, or search match')"
+        @click="onMinimapClick"
+      >
         <div
           class="td-mini-viewport"
           :style="{ top: `${viewportThumb.topPct}%`, height: `${viewportThumb.heightPct}%` }"
         />
-        <template v-if="diffResult && diffResult.rows.length > 0">
-          <div
-            v-for="h in diffResult.hunks"
-            :key="`h-${h.id}`"
-            class="td-mini-block"
-            :class="`k-${h.kind}`"
-            :style="{
-              top: `${(h.startRow / diffResult.rows.length) * 100}%`,
-              height: `${Math.max(1.2, ((h.endRow - h.startRow + 1) / diffResult.rows.length) * 100)}%`,
-            }"
-          />
-          <div
-            v-for="mIdx in minimapMatchRows"
-            :key="`m-${mIdx}`"
-            class="td-mini-mark find"
-            :style="{ top: `${(mIdx / diffResult.rows.length) * 100}%` }"
-          />
-          <div
-            v-for="bIdx in sortedBookmarks"
-            :key="`b-${bIdx}`"
-            class="td-mini-mark bm"
-            :style="{ top: `${(bIdx / diffResult.rows.length) * 100}%` }"
-          />
-        </template>
+        <div
+          v-for="hb in minimapHunkBlocks"
+          :key="hb.key"
+          class="td-mini-block"
+          :class="`k-${hb.kind}`"
+          :style="{ top: `${hb.topPct}%`, height: `${hb.heightPct}%` }"
+        />
+        <div
+          v-for="mm in minimapMatchPositions"
+          :key="mm.key"
+          class="td-mini-mark find"
+          :style="{ top: `${mm.topPct}%` }"
+        />
+        <div
+          v-for="bm in minimapBookmarkPositions"
+          :key="bm.key"
+          class="td-mini-mark bm"
+          :style="{ top: `${bm.topPct}%` }"
+        />
       </div>
 
-      <!-- Synchronized Diff Table (Side-by-Side or Unified Inline) -->
+      <!-- Synchronized Virtualized Diff Table -->
       <div
         ref="scrollContainer"
         class="td-scroll"
         :class="{ wrap: wordWrap }"
-        :style="{ fontSize: `${fontSize || 13}px` }"
+        :style="scrollPaneStyle"
         @scroll="onScroll"
       >
-        <div v-if="sideDisplayItems.length > 0" class="td-rows-wrap">
+        <div
+          v-if="activeItemCount > 0"
+          class="td-rows-wrap"
+          :style="{ height: `${vList.totalHeight.value}px` }"
+        >
           <!-- IntelliJ IDEA SVG Bezier Connecting Ribbons (Sticky Viewport Layer) -->
           <div v-if="viewMode === 'sideBySide'" class="td-ribbon-sticky">
             <svg
@@ -2199,332 +3058,589 @@ onBeforeUnmount(() => {
             </svg>
           </div>
 
-          <!-- SIDE-BY-SIDE VIEW -->
+          <!-- Top Virtual Spacer -->
+          <div class="td-vpad" :style="{ height: `${vList.padTop.value}px` }" />
+
+          <!-- SIDE-BY-SIDE VIEW (Virtualized) -->
           <template v-if="viewMode === 'sideBySide'">
             <template
-              v-for="item in sideDisplayItems"
-              :key="item.type === 'fold' ? `f-${item.id}` : `r-${item.row.rowIndex}`"
+              v-for="vi in vList.visibleIndexes.value"
+              :key="sideDisplayItems[vi] ? sideItemKey(sideDisplayItems[vi]) : `sv-${vi}`"
             >
-              <!-- Collapsible Unchanged Fragment Expand Bar -->
-              <div
-                v-if="item.type === 'fold'"
-                class="td-fold-bar"
-                title="点击展开此未变更代码片段"
-                @click="expandFold(item.id)"
-              >
-                <span class="fold-dots">⋯</span>
-                <span>展开 {{ item.count }} 行未变更代码</span>
-                <span v-if="item.leftRange || item.rightRange" class="fold-range">
-                  ({{ [item.leftRange, item.rightRange].filter(Boolean).join(' · ') }})
-                </span>
-                <span class="fold-dots">⋯</span>
-              </div>
-
-              <!-- Side-by-Side Row -->
-              <div
-                v-else
-                :data-row="item.row.rowIndex"
-                class="td-row"
-                :class="[
-                  `k-${item.row.kind}`,
-                  {
-                    active: activeRowIndex === item.row.rowIndex,
-                    'find-match': matchedRowSet.has(item.row.rowIndex),
-                    bookmarked: bookmarkedRows.has(item.row.rowIndex),
-                    'hunk-hovered': item.row.hunkId != null && hoveredHunkId === item.row.hunkId,
-                  },
-                ]"
-                @click="activeRowIndex = item.row.rowIndex"
-                @mouseenter="onRowHover(item.row.hunkId)"
-                @mouseleave="onRowHover(null)"
-              >
-                <!-- Left Line Number Gutter (click to toggle bookmark) -->
+              <template v-if="sideDisplayItems[vi]">
+                <!-- Collapsible Unchanged Fragment Expand Bar -->
                 <div
-                  class="td-ln"
-                  :class="{ bookmarked: bookmarkedRows.has(item.row.rowIndex) }"
-                  title="点击切换行书签 (F2 跳转)"
-                  @click.stop="toggleBookmark(item.row.rowIndex)"
+                  v-if="sideDisplayItems[vi].type === 'fold'"
+                  :data-vi="vi"
+                  class="td-fold-bar"
+                  role="button"
+                  tabindex="0"
+                  :title="tr('点击展开此未变更代码片段', 'Click to expand unchanged lines')"
+                  @click="expandFold((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).id)"
+                  @keydown.enter.prevent="expandFold((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).id)"
+                  @keydown.space.prevent="expandFold((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).id)"
                 >
-                  <span v-if="bookmarkedRows.has(item.row.rowIndex)" class="bm-dot" aria-hidden="true" />
-                  <span>{{ item.row.leftLineNo ?? '' }}</span>
-                </div>
-
-                <!-- Left Code Cell (double-click for inline line editing) -->
-                <div
-                  class="td-code left"
-                  :class="{ empty: item.row.leftText == null, editing: isEditingCell(item.row.rowIndex, 'left') }"
-                  title="双击可直接在行内编辑此行"
-                  @dblclick.stop="startInlineEdit(item.row, 'left')"
-                >
-                  <input
-                    v-if="isEditingCell(item.row.rowIndex, 'left')"
-                    :ref="setInlineInputRef"
-                    v-model="editingValue"
-                    class="td-inline-input"
-                    spellcheck="false"
-                    @keydown.enter.prevent.stop="commitInlineEdit"
-                    @keydown.escape.prevent.stop="cancelInlineEdit"
-                    @blur="commitInlineEdit"
-                    @click.stop
-                  />
-                  <template v-else-if="item.row.leftSpans">
-                    <span
-                      v-for="(sp, si) in item.row.leftSpans"
-                      :key="si"
-                      :class="{ 'inline-chg-l': sp.changed }"
-                    >
-                      <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
-                        <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
-                        <template v-else>{{ seg.text }}</template>
-                      </template>
-                    </span>
-                  </template>
+                  <span class="fold-dots">⋯</span>
+                  <span>
+                    {{
+                      tr(
+                        `展开 ${(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).count} 行未变更代码`,
+                        `Expand ${(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).count} unchanged lines`,
+                      )
+                    }}
+                  </span>
                   <span
-                    v-else-if="item.row.leftText != null"
-                    v-html="renderHighlightedLine(item.row.leftText, leftLang)"
-                  />
+                    v-if="
+                      (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).leftRange ||
+                      (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).rightRange
+                    "
+                    class="fold-range"
+                  >
+                    ({{
+                      [
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).leftRange,
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).rightRange,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    }})
+                  </span>
+                  <span class="fold-dots">⋯</span>
                 </div>
 
-                <!-- Center Hunk & Single-Line Copy Gutter (Iconic BC Arrows + IDEA Bezier Ribbons) -->
-                <div class="td-mid">
-                  <template v-if="hunkStartRowMap.has(item.row.rowIndex)">
-                    <button
-                      class="hunk-btn lr"
-                      title="将此差异块从左复制到右"
-                      @click.stop="copyHunk(hunkStartRowMap.get(item.row.rowIndex)!, 'lr')"
-                    >→</button>
-                    <button
-                      class="hunk-btn rl"
-                      title="将此差异块从右复制到左"
-                      @click.stop="copyHunk(hunkStartRowMap.get(item.row.rowIndex)!, 'rl')"
-                    >←</button>
-                  </template>
-                  <template v-else-if="item.row.kind !== 'equal' && item.row.kind !== 'unimportant'">
-                    <button
-                      class="hunk-btn lr single"
-                      title="仅复制此行 L→R"
-                      @click.stop="copySingleLine(item.row, 'lr')"
-                    >→</button>
-                    <button
-                      class="hunk-btn rl single"
-                      title="仅复制此行 R→L"
-                      @click.stop="copySingleLine(item.row, 'rl')"
-                    >←</button>
-                  </template>
-                </div>
-
-                <!-- Right Line Number Gutter (click to toggle bookmark) -->
+                <!-- Side-by-Side Row -->
                 <div
-                  class="td-ln"
-                  :class="{ bookmarked: bookmarkedRows.has(item.row.rowIndex) }"
-                  title="点击切换行书签 (F2 跳转)"
-                  @click.stop="toggleBookmark(item.row.rowIndex)"
+                  v-else
+                  :data-vi="vi"
+                  :data-row="(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex"
+                  class="td-row"
+                  :class="[
+                    `k-${(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.kind}`,
+                    {
+                      'no-ln': !showLineNums,
+                      active: activeRowIndex === (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex,
+                      'find-match': matchedRowSet.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex),
+                      bookmarked: bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex),
+                      'hunk-hovered':
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.hunkId != null &&
+                        hoveredHunkId === (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.hunkId,
+                      'moved-flash':
+                        flashMovedId !== null &&
+                        ((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftMovedId === flashMovedId ||
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightMovedId === flashMovedId),
+                    },
+                  ]"
+                  @click="activeRowIndex = (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex"
+                  @mouseenter="onRowHover((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.hunkId)"
+                  @mouseleave="onRowHover(null)"
                 >
-                  <span v-if="bookmarkedRows.has(item.row.rowIndex)" class="bm-dot" aria-hidden="true" />
-                  <span>{{ item.row.rightLineNo ?? '' }}</span>
-                </div>
-
-                <!-- Right Code Cell (double-click for inline line editing) -->
-                <div
-                  class="td-code right"
-                  :class="{ empty: item.row.rightText == null, editing: isEditingCell(item.row.rowIndex, 'right') }"
-                  title="双击可直接在行内编辑此行"
-                  @dblclick.stop="startInlineEdit(item.row, 'right')"
-                >
-                  <input
-                    v-if="isEditingCell(item.row.rowIndex, 'right')"
-                    :ref="setInlineInputRef"
-                    v-model="editingValue"
-                    class="td-inline-input"
-                    spellcheck="false"
-                    @keydown.enter.prevent.stop="commitInlineEdit"
-                    @keydown.escape.prevent.stop="cancelInlineEdit"
-                    @blur="commitInlineEdit"
-                    @click.stop
-                  />
-                  <template v-else-if="item.row.rightSpans">
+                  <!-- Left Line Number Gutter -->
+                  <div
+                    v-if="showLineNums"
+                    class="td-ln"
+                    :class="{ bookmarked: bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex) }"
+                    role="button"
+                    tabindex="0"
+                    :title="tr('点击切换行书签 (F2 跳转)', 'Click to toggle bookmark (F2 to jump)')"
+                    @click.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'left')"
+                    @keydown.enter.prevent.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'left')"
+                    @keydown.space.prevent.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'left')"
+                  >
                     <span
-                      v-for="(sp, si) in item.row.rightSpans"
-                      :key="si"
-                      :class="{ 'inline-chg-r': sp.changed }"
+                      v-if="bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)"
+                      class="bm-dot"
+                      aria-hidden="true"
+                    />
+                    <span>{{ (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo ?? '' }}</span>
+                  </div>
+
+                  <!-- Left Code Cell -->
+                  <div
+                    class="td-code left"
+                    :class="{
+                      empty: (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftText == null,
+                      moved: (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftMovedId != null,
+                      editing: isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'left'),
+                    }"
+                    :title="tr('双击可直接在行内编辑此行', 'Double-click to edit line inline')"
+                    @dblclick.stop="startInlineEdit((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'left')"
+                  >
+                    <button
+                      v-if="
+                        !isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'left') &&
+                        leftMovedStartMap.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)
+                      "
+                      class="moved-jump-chip"
+                      :title="tr('跳转到移动位置', 'Go to moved block')"
+                      @click.stop="
+                        jumpToMovedTarget(
+                          leftMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!,
+                          'toRight',
+                        )
+                      "
                     >
-                      <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
-                        <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
-                        <template v-else>{{ seg.text }}</template>
+                      ⇄ {{
+                        tr(
+                          `移至 R${leftMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.rightStartLine}`,
+                          `Moved → R${leftMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.rightStartLine}`,
+                        )
+                      }}
+                    </button>
+                    <input
+                      v-if="isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'left')"
+                      :ref="setInlineInputRef"
+                      v-model="editingValue"
+                      class="td-inline-input"
+                      spellcheck="false"
+                      @keydown.enter.prevent.stop="commitInlineEdit"
+                      @keydown.escape.prevent.stop="cancelInlineEdit"
+                      @blur="commitInlineEdit"
+                      @click.stop
+                    />
+                    <span v-else class="code-line-inner" :style="codeInnerStyle">
+                      <template v-if="(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftSpans">
+                        <span
+                          v-for="(sp, si) in (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftSpans"
+                          :key="si"
+                          :class="{ 'inline-chg-l': sp.changed }"
+                        >
+                          <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
+                            <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
+                            <template v-else>{{ seg.text }}</template>
+                          </template>
+                        </span>
                       </template>
+                      <span
+                        v-else-if="(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftText != null"
+                        v-html="renderHighlightedLine((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftText!, leftLang)"
+                      />
                     </span>
-                  </template>
-                  <span
-                    v-else-if="item.row.rightText != null"
-                    v-html="renderHighlightedLine(item.row.rightText, rightLang)"
-                  />
+                  </div>
+
+                  <!-- Center Hunk & Single-Line Copy Gutter -->
+                  <div class="td-mid">
+                    <template v-if="hunkStartRowMap.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)">
+                      <button
+                        class="hunk-btn lr"
+                        :disabled="computing"
+                        :title="tr('将此差异块从左复制到右', 'Copy hunk Left → Right')"
+                        :aria-label="tr('复制差异块 L→R', 'Copy hunk L→R')"
+                        @click.stop="copyHunk(hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!, 'lr')"
+                      >
+                        →
+                      </button>
+                      <button
+                        class="hunk-btn rl"
+                        :disabled="computing"
+                        :title="tr('将此差异块从右复制到左', 'Copy hunk Right → Left')"
+                        :aria-label="tr('复制差异块 R→L', 'Copy hunk R→L')"
+                        @click.stop="copyHunk(hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!, 'rl')"
+                      >
+                        ←
+                      </button>
+                    </template>
+                    <template
+                      v-else-if="
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.kind !== 'equal' &&
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.kind !== 'unimportant'
+                      "
+                    >
+                      <button
+                        class="hunk-btn lr single"
+                        :disabled="computing"
+                        :title="tr('仅复制此行 L→R', 'Copy line L→R')"
+                        :aria-label="tr('复制此行 L→R', 'Copy line L→R')"
+                        @click.stop="copySingleLine((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'lr')"
+                      >
+                        →
+                      </button>
+                      <button
+                        class="hunk-btn rl single"
+                        :disabled="computing"
+                        :title="tr('仅复制此行 R→L', 'Copy line R→L')"
+                        :aria-label="tr('复制此行 R→L', 'Copy line R→L')"
+                        @click.stop="copySingleLine((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'rl')"
+                      >
+                        ←
+                      </button>
+                    </template>
+                  </div>
+
+                  <!-- Right Line Number Gutter -->
+                  <div
+                    v-if="showLineNums"
+                    class="td-ln"
+                    :class="{ bookmarked: bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex) }"
+                    role="button"
+                    tabindex="0"
+                    :title="tr('点击切换行书签 (F2 跳转)', 'Click to toggle bookmark (F2 to jump)')"
+                    @click.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'right')"
+                    @keydown.enter.prevent.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'right')"
+                    @keydown.space.prevent.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'right')"
+                  >
+                    <span
+                      v-if="bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)"
+                      class="bm-dot"
+                      aria-hidden="true"
+                    />
+                    <span>{{ (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo ?? '' }}</span>
+                  </div>
+
+                  <!-- Right Code Cell -->
+                  <div
+                    class="td-code right"
+                    :class="{
+                      empty: (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightText == null,
+                      moved: (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightMovedId != null,
+                      editing: isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'right'),
+                    }"
+                    :title="tr('双击可直接在行内编辑此行', 'Double-click to edit line inline')"
+                    @dblclick.stop="startInlineEdit((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'right')"
+                  >
+                    <button
+                      v-if="
+                        !isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'right') &&
+                        rightMovedStartMap.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)
+                      "
+                      class="moved-jump-chip"
+                      :title="tr('跳转到移动原位置', 'Go to moved block origin')"
+                      @click.stop="
+                        jumpToMovedTarget(
+                          rightMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!,
+                          'toLeft',
+                        )
+                      "
+                    >
+                      ⇄ {{
+                        tr(
+                          `来自 L${rightMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.leftStartLine}`,
+                          `From L${rightMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.leftStartLine}`,
+                        )
+                      }}
+                    </button>
+                    <input
+                      v-if="isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'right')"
+                      :ref="setInlineInputRef"
+                      v-model="editingValue"
+                      class="td-inline-input"
+                      spellcheck="false"
+                      @keydown.enter.prevent.stop="commitInlineEdit"
+                      @keydown.escape.prevent.stop="cancelInlineEdit"
+                      @blur="commitInlineEdit"
+                      @click.stop
+                    />
+                    <span v-else class="code-line-inner" :style="codeInnerStyle">
+                      <template v-if="(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightSpans">
+                        <span
+                          v-for="(sp, si) in (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightSpans"
+                          :key="si"
+                          :class="{ 'inline-chg-r': sp.changed }"
+                        >
+                          <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
+                            <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
+                            <template v-else>{{ seg.text }}</template>
+                          </template>
+                        </span>
+                      </template>
+                      <span
+                        v-else-if="(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightText != null"
+                        v-html="renderHighlightedLine((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightText!, rightLang)"
+                      />
+                    </span>
+                  </div>
                 </div>
-              </div>
+              </template>
             </template>
           </template>
 
-          <!-- UNIFIED INLINE VIEW -->
+          <!-- UNIFIED INLINE VIEW (Virtualized) -->
           <template v-else>
             <template
-              v-for="uItem in unifiedItems"
-              :key="
-                uItem.type === 'fold'
-                  ? `uf-${uItem.id}`
-                  : uItem.type === 'hunkHeader'
-                    ? `uh-${uItem.hunk.id}`
-                    : uItem.line.key
-              "
+              v-for="vi in vList.visibleIndexes.value"
+              :key="unifiedItems[vi] ? unifiedItemKey(unifiedItems[vi]) : `uv-${vi}`"
             >
-              <!-- Collapsible Unchanged Fold Bar -->
-              <div
-                v-if="uItem.type === 'fold'"
-                class="td-fold-bar"
-                title="点击展开此未变更代码片段"
-                @click="expandFold(uItem.id)"
-              >
-                <span class="fold-dots">⋯</span>
-                <span>展开 {{ uItem.count }} 行未变更代码</span>
-                <span v-if="uItem.leftRange || uItem.rightRange" class="fold-range">
-                  ({{ [uItem.leftRange, uItem.rightRange].filter(Boolean).join(' · ') }})
-                </span>
-                <span class="fold-dots">⋯</span>
-              </div>
-
-              <!-- Unified Hunk Header Bar with Hunk Copy Controls -->
-              <div v-else-if="uItem.type === 'hunkHeader'" class="td-unified-hunk">
-                <span class="td-uh-range">
-                  @@ -{{ uItem.hunk.leftStartLine }},{{ uItem.hunk.leftLineCount }} +{{ uItem.hunk.rightStartLine }},{{ uItem.hunk.rightLineCount }} @@
-                </span>
-                <span class="td-uh-tag" :class="`dk-${uItem.hunk.kind}`">
-                  {{ uItem.hunk.kind === 'changed' ? '修改' : uItem.hunk.kind === 'rightOnly' ? '仅右侧' : '仅左侧' }}
-                </span>
-                <div style="flex: 1" />
-                <button
-                  class="btn sm"
-                  title="将此差异块从左复制到右"
-                  @click.stop="copyHunk(uItem.hunk, 'lr')"
-                >
-                  应用 L→R
-                </button>
-                <button
-                  class="btn sm"
-                  title="将此差异块从右复制到左"
-                  @click.stop="copyHunk(uItem.hunk, 'rl')"
-                >
-                  应用 R→L
-                </button>
-              </div>
-
-              <!-- Unified Inline Row -->
-              <div
-                v-else
-                :data-row="uItem.line.row.rowIndex"
-                class="td-urow"
-                :class="[
-                  `uk-${uItem.line.lineKind}`,
-                  {
-                    active: activeRowIndex === uItem.line.row.rowIndex,
-                    'find-match': matchedRowSet.has(uItem.line.row.rowIndex),
-                    bookmarked: bookmarkedRows.has(uItem.line.row.rowIndex),
-                  },
-                ]"
-                @click="activeRowIndex = uItem.line.row.rowIndex"
-              >
+              <template v-if="unifiedItems[vi]">
+                <!-- Collapsible Unchanged Fold Bar -->
                 <div
-                  class="td-ln"
-                  :class="{ bookmarked: bookmarkedRows.has(uItem.line.row.rowIndex) }"
-                  title="点击切换行书签 (F2 跳转)"
-                  @click.stop="toggleBookmark(uItem.line.row.rowIndex)"
+                  v-if="unifiedItems[vi].type === 'fold'"
+                  :data-vi="vi"
+                  class="td-fold-bar"
+                  role="button"
+                  tabindex="0"
+                  :title="tr('点击展开此未变更代码片段', 'Click to expand unchanged lines')"
+                  @click="expandFold((unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).id)"
+                  @keydown.enter.prevent="expandFold((unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).id)"
+                  @keydown.space.prevent="expandFold((unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).id)"
                 >
-                  <span v-if="bookmarkedRows.has(uItem.line.row.rowIndex)" class="bm-dot" aria-hidden="true" />
-                  <span>{{ uItem.line.leftLineNo ?? '' }}</span>
-                </div>
-                <div
-                  class="td-ln"
-                  :class="{ bookmarked: bookmarkedRows.has(uItem.line.row.rowIndex) }"
-                  title="点击切换行书签 (F2 跳转)"
-                  @click.stop="toggleBookmark(uItem.line.row.rowIndex)"
-                >
-                  <span>{{ uItem.line.rightLineNo ?? '' }}</span>
-                </div>
-                <div class="td-uprefix" :class="`pk-${uItem.line.lineKind}`">{{ uItem.line.prefix }}</div>
-                <div
-                  class="td-ucode"
-                  :class="{
-                    editing: isEditingCell(uItem.line.row.rowIndex, uItem.line.side === 'left' ? 'left' : 'right'),
-                  }"
-                  title="双击可直接在行内编辑此行"
-                  @dblclick.stop="startInlineEdit(uItem.line.row, uItem.line.side === 'left' ? 'left' : 'right')"
-                >
-                  <input
-                    v-if="isEditingCell(uItem.line.row.rowIndex, uItem.line.side === 'left' ? 'left' : 'right')"
-                    :ref="setInlineInputRef"
-                    v-model="editingValue"
-                    class="td-inline-input"
-                    spellcheck="false"
-                    @keydown.enter.prevent.stop="commitInlineEdit"
-                    @keydown.escape.prevent.stop="cancelInlineEdit"
-                    @blur="commitInlineEdit"
-                    @click.stop
-                  />
-                  <template v-else-if="uItem.line.spans">
-                    <span
-                      v-for="(sp, si) in uItem.line.spans"
-                      :key="si"
-                      :class="{
-                        'inline-chg-l': sp.changed && uItem.line.lineKind === 'removed',
-                        'inline-chg-r': sp.changed && uItem.line.lineKind === 'added',
-                      }"
-                    >
-                      <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
-                        <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
-                        <template v-else>{{ seg.text }}</template>
-                      </template>
-                    </span>
-                  </template>
+                  <span class="fold-dots">⋯</span>
+                  <span>
+                    {{
+                      tr(
+                        `展开 ${(unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).count} 行未变更代码`,
+                        `Expand ${(unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).count} unchanged lines`,
+                      )
+                    }}
+                  </span>
                   <span
-                    v-else
-                    v-html="renderHighlightedLine(uItem.line.text, uItem.line.side === 'left' ? leftLang : rightLang)"
-                  />
+                    v-if="
+                      (unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).leftRange ||
+                      (unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).rightRange
+                    "
+                    class="fold-range"
+                  >
+                    ({{
+                      [
+                        (unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).leftRange,
+                        (unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).rightRange,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    }})
+                  </span>
+                  <span class="fold-dots">⋯</span>
                 </div>
-              </div>
+
+                <!-- Unified Hunk Header Bar -->
+                <div
+                  v-else-if="unifiedItems[vi].type === 'hunkHeader'"
+                  :data-vi="vi"
+                  class="td-unified-hunk"
+                >
+                  <span class="td-uh-range">
+                    @@ -{{ (unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk.leftStartLine }},{{ (unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk.leftLineCount }} +{{ (unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk.rightStartLine }},{{ (unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk.rightLineCount }} @@
+                  </span>
+                  <span
+                    class="td-uh-tag"
+                    :class="
+                      (unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk.movedId != null
+                        ? 'dk-moved'
+                        : `dk-${(unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk.kind}`
+                    "
+                  >
+                    {{
+                      (unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk.movedId != null
+                        ? tr('移动', 'Moved')
+                        : (unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk.kind === 'changed'
+                          ? tr('修改', 'Modified')
+                          : (unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk.kind === 'rightOnly'
+                            ? tr('仅右侧', 'Right Only')
+                            : tr('仅左侧', 'Left Only')
+                    }}
+                  </span>
+                  <div style="flex: 1" />
+                  <button
+                    class="btn sm"
+                    :disabled="computing"
+                    :title="tr('将此差异块从左复制到右', 'Apply hunk Left → Right')"
+                    @click.stop="copyHunk((unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk, 'lr')"
+                  >
+                    {{ tr('应用 L→R', 'Apply L→R') }}
+                  </button>
+                  <button
+                    class="btn sm"
+                    :disabled="computing"
+                    :title="tr('将此差异块从右复制到左', 'Apply hunk Right → Left')"
+                    @click.stop="copyHunk((unifiedItems[vi] as Extract<UnifiedItem, { type: 'hunkHeader' }>).hunk, 'rl')"
+                  >
+                    {{ tr('应用 R→L', 'Apply R→L') }}
+                  </button>
+                </div>
+
+                <!-- Unified Inline Row -->
+                <div
+                  v-else
+                  :data-vi="vi"
+                  :data-row="(unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex"
+                  class="td-urow"
+                  :class="[
+                    `uk-${(unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.lineKind}`,
+                    {
+                      'no-ln': !showLineNums,
+                      moved: (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.movedId != null,
+                      'moved-flash':
+                        flashMovedId !== null &&
+                        (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.movedId === flashMovedId,
+                      active: activeRowIndex === (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex,
+                      'find-match': matchedRowSet.has((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex),
+                      bookmarked: bookmarkedRows.has((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex),
+                    },
+                  ]"
+                  @click="activeRowIndex = (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex"
+                >
+                  <div
+                    v-if="showLineNums"
+                    class="td-ln"
+                    :class="{ bookmarked: bookmarkedRows.has((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex) }"
+                    role="button"
+                    tabindex="0"
+                    :title="tr('点击切换行书签 (F2 跳转)', 'Click to toggle bookmark (F2 to jump)')"
+                    @click.stop="toggleBookmarkForRow((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row, 'left')"
+                    @keydown.enter.prevent.stop="toggleBookmarkForRow((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row, 'left')"
+                    @keydown.space.prevent.stop="toggleBookmarkForRow((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row, 'left')"
+                  >
+                    <span
+                      v-if="bookmarkedRows.has((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex)"
+                      class="bm-dot"
+                      aria-hidden="true"
+                    />
+                    <span>{{ (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.leftLineNo ?? '' }}</span>
+                  </div>
+                  <div
+                    v-if="showLineNums"
+                    class="td-ln"
+                    :class="{ bookmarked: bookmarkedRows.has((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex) }"
+                    role="button"
+                    tabindex="0"
+                    :title="tr('点击切换行书签 (F2 跳转)', 'Click to toggle bookmark (F2 to jump)')"
+                    @click.stop="toggleBookmarkForRow((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row, 'right')"
+                    @keydown.enter.prevent.stop="toggleBookmarkForRow((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row, 'right')"
+                    @keydown.space.prevent.stop="toggleBookmarkForRow((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row, 'right')"
+                  >
+                    <span>{{ (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.rightLineNo ?? '' }}</span>
+                  </div>
+                  <div
+                    class="td-uprefix"
+                    :class="`pk-${(unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.lineKind}`"
+                  >
+                    {{ (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.prefix }}
+                  </div>
+                  <div
+                    class="td-ucode"
+                    :class="{
+                      editing: isEditingCell(
+                        (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex,
+                        (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.side === 'left' ? 'left' : 'right',
+                      ),
+                    }"
+                    :title="tr('双击可直接在行内编辑此行', 'Double-click to edit line inline')"
+                    @dblclick.stop="
+                      startInlineEdit(
+                        (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row,
+                        (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.side === 'left' ? 'left' : 'right',
+                      )
+                    "
+                  >
+                    <input
+                      v-if="
+                        isEditingCell(
+                          (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex,
+                          (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.side === 'left' ? 'left' : 'right',
+                        )
+                      "
+                      :ref="setInlineInputRef"
+                      v-model="editingValue"
+                      class="td-inline-input"
+                      spellcheck="false"
+                      @keydown.enter.prevent.stop="commitInlineEdit"
+                      @keydown.escape.prevent.stop="cancelInlineEdit"
+                      @blur="commitInlineEdit"
+                      @click.stop
+                    />
+                    <span v-else class="code-line-inner" :style="codeInnerStyle">
+                      <template v-if="(unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.spans">
+                        <span
+                          v-for="(sp, si) in (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.spans"
+                          :key="si"
+                          :class="{
+                            'inline-chg-l': sp.changed && (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.lineKind === 'removed',
+                            'inline-chg-r': sp.changed && (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.lineKind === 'added',
+                          }"
+                        >
+                          <template v-for="(seg, gi) in splitSpanForFind(sp)" :key="gi">
+                            <mark v-if="seg.matched" class="find-hl">{{ seg.text }}</mark>
+                            <template v-else>{{ seg.text }}</template>
+                          </template>
+                        </span>
+                      </template>
+                      <span
+                        v-else
+                        v-html="
+                          renderHighlightedLine(
+                            (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.text,
+                            (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.side === 'left' ? leftLang : rightLang,
+                          )
+                        "
+                      />
+                    </span>
+                  </div>
+                </div>
+              </template>
             </template>
           </template>
         </div>
 
-        <div v-if="sideDisplayItems.length === 0" class="empty-state">
+        <!-- Distinct Empty / Error / Filtered States -->
+        <div v-else-if="diffError" class="empty-state">
+          <Icon name="close" :size="32" style="color: var(--diff-red)" />
+          <div>{{ tr('差异计算失败：', 'Diff failed: ') }}{{ diffError }}</div>
+          <button class="btn sm primary" @click="computeDiff">{{ tr('重试', 'Retry') }}</button>
+        </div>
+        <div v-else-if="!hasAnyLoadedContent" class="empty-state">
+          <Icon name="textCompare" :size="36" style="color: var(--text-muted)" />
+          <div>{{ tr('请选择、拖拽或粘贴左右两侧文件以开始文本对比', 'Browse, drop, or paste files on Left and Right to compare') }}</div>
+        </div>
+        <div v-else-if="filterMode !== 'all' && diffResult && diffResult.rows.length > 0" class="empty-state">
+          <Icon name="check" :size="32" style="color: var(--text-muted)" />
+          <div>
+            {{
+              filterMode === 'diffs' || filterMode === 'context'
+                ? t('noDiffs')
+                : tr('当前筛选条件下没有匹配的行', 'No rows match the active filter')
+            }}
+          </div>
+          <button class="btn sm" @click="setFilterMode('all')">{{ tr('显示全部行', 'Show All Rows') }}</button>
+        </div>
+        <div v-else class="empty-state">
           <Icon name="check" :size="36" style="color: var(--diff-green)" />
           <div>{{ t('noDiffs') }}</div>
         </div>
       </div>
     </div>
 
-    <!-- Iconic Beyond Compare Bottom Line-by-Line Detail Inspector + Single-Line Copy -->
+    <!-- Synchronized Horizontal Scroll Track (when soft-wrap is off & lines are long) -->
+    <div
+      v-if="showHScrollBar"
+      ref="hScrollBarRef"
+      class="td-hscroll-bar"
+      :title="tr('横向滚动长行（也支持 Shift+滚轮）', 'Horizontal scroll for long lines (Shift+Wheel)')"
+      @scroll="onHScrollBar"
+    >
+      <div :style="{ width: `${hScrollContentWidth}px`, height: '1px' }" />
+    </div>
+
+    <!-- Bottom Line-by-Line Detail Inspector + Single-Line Copy + Moved Jump -->
     <div v-if="activeRow" class="line-detail-panel">
       <div class="ld-header">
         <div class="ld-header-left">
           <span>{{ t('lineDetail') }}</span>
-          <span class="ld-hint">（双击正文行可实时编辑）</span>
+          <span class="ld-hint">{{ tr('（双击正文行可实时编辑）', '(Double-click any code line to edit)') }}</span>
+          <button
+            v-if="activeRow.leftMovedId != null || activeRow.rightMovedId != null"
+            class="btn sm moved-btn"
+            @click="jumpActiveRowMovedPartner"
+          >
+            ⇄ {{ tr('跳转到移动位置', 'Go to moved block') }}
+          </button>
         </div>
         <div class="ld-header-actions">
           <button
             class="btn sm"
-            :disabled="activeRow.kind === 'equal'"
-            title="仅将当前选中行从左侧复制到右侧"
+            :disabled="activeRow.kind === 'equal' || computing"
+            :title="tr('仅将当前选中行从左侧复制到右侧', 'Copy only active line Left → Right')"
             @click="copySingleLine(activeRow, 'lr')"
           >
-            复制当前行 L→R
+            {{ tr('复制当前行 L→R', 'Copy Line L→R') }}
           </button>
           <button
             class="btn sm"
-            :disabled="activeRow.kind === 'equal'"
-            title="仅将当前选中行从右侧复制到左侧"
+            :disabled="activeRow.kind === 'equal' || computing"
+            :title="tr('仅将当前选中行从右侧复制到左侧', 'Copy only active line Right → Left')"
             @click="copySingleLine(activeRow, 'rl')"
           >
-            复制当前行 R→L
+            {{ tr('复制当前行 R→L', 'Copy Line R→L') }}
           </button>
           <span style="color: var(--text-muted)">
-            左行 {{ activeRow.leftLineNo ?? '-' }} · 右行 {{ activeRow.rightLineNo ?? '-' }}
+            {{ tr('左行', 'L') }} {{ activeRow.leftLineNo ?? '-' }} · {{ tr('右行', 'R') }} {{ activeRow.rightLineNo ?? '-' }}
           </span>
         </div>
       </div>
@@ -2640,6 +3756,25 @@ onBeforeUnmount(() => {
   background: var(--diff-blue);
 }
 
+.moved-stat-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 9px;
+  background: var(--diff-moved-bg, rgba(15, 159, 154, 0.13));
+  color: var(--diff-moved, #0f9f9a);
+  white-space: nowrap;
+}
+.approx-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 9px;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+  white-space: nowrap;
+}
+
 .raw-edit-grid {
   flex: 1;
   min-height: 0;
@@ -2708,6 +3843,9 @@ onBeforeUnmount(() => {
 .td-mini-block.k-rightOnly {
   background: var(--diff-green);
 }
+.td-mini-block.k-moved {
+  background: var(--diff-moved, #0f9f9a);
+}
 .td-mini-mark {
   position: absolute;
   left: 1px;
@@ -2766,7 +3904,9 @@ onBeforeUnmount(() => {
 
 .td-scroll {
   flex: 1;
-  overflow: auto;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
   font-family: var(--font-mono);
   line-height: 1.52;
   background: var(--bg-panel);
@@ -2776,8 +3916,20 @@ onBeforeUnmount(() => {
   position: relative;
   min-width: 100%;
 }
+.td-vpad {
+  width: 100%;
+  pointer-events: none;
+}
+.td-hscroll-bar {
+  height: 11px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--bg-gutter);
+  border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
 
-/* Sticky Viewport SVG Layer for IntelliJ IDEA Bezier Connecting Ribbons */
+/* Sticky Viewport SVG Layer for Bezier Connecting Ribbons */
 .td-ribbon-sticky {
   position: sticky;
   top: 0;
@@ -2828,6 +3980,14 @@ onBeforeUnmount(() => {
   stroke: var(--diff-red);
   stroke-opacity: 0.48;
 }
+.td-ribbon-group.rk-moved .td-ribbon-fill {
+  fill: var(--diff-moved, #0f9f9a);
+  fill-opacity: 0.18;
+}
+.td-ribbon-group.rk-moved .td-ribbon-edge {
+  stroke: var(--diff-moved, #0f9f9a);
+  stroke-opacity: 0.58;
+}
 .td-ribbon-group.hovered .td-ribbon-fill,
 .td-ribbon-group.active .td-ribbon-fill {
   fill-opacity: 0.28;
@@ -2858,9 +4018,11 @@ onBeforeUnmount(() => {
   user-select: none;
   transition: background 0.12s ease, color 0.12s ease;
 }
-.td-fold-bar:hover {
+.td-fold-bar:hover,
+.td-fold-bar:focus-visible {
   background: var(--bg-active);
   color: var(--text-primary);
+  outline: none;
 }
 .fold-dots {
   color: var(--accent);
@@ -2878,7 +4040,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 3px 10px;
+  height: 28px;
+  padding: 0 10px;
   background: var(--bg-surface);
   border-top: 1px solid var(--border-subtle);
   border-bottom: 1px solid var(--border-subtle);
@@ -2907,11 +4070,24 @@ onBeforeUnmount(() => {
   background: var(--diff-red-bg);
   color: var(--diff-red);
 }
+.td-uh-tag.dk-moved {
+  background: var(--diff-moved-bg, rgba(15, 159, 154, 0.14));
+  color: var(--diff-moved, #0f9f9a);
+}
 .td-urow {
   display: grid;
   grid-template-columns: 54px 54px 22px minmax(0, 1fr);
+  height: var(--td-row-h, 21px);
+  overflow: hidden;
   border-bottom: 1px solid transparent;
-  min-height: 21px;
+}
+.td-scroll.wrap .td-urow {
+  height: auto;
+  min-height: var(--td-row-h, 21px);
+  overflow: visible;
+}
+.td-urow.no-ln {
+  grid-template-columns: 22px minmax(0, 1fr);
 }
 .td-urow.active {
   outline: 1px solid var(--accent);
@@ -2932,6 +4108,13 @@ onBeforeUnmount(() => {
   background: var(--diff-unimp-bg);
   color: var(--text-secondary);
 }
+.td-urow.moved .td-ucode,
+.td-urow.moved .td-uprefix {
+  background: var(--diff-moved-bg, rgba(15, 159, 154, 0.12));
+}
+.td-urow.moved .td-uprefix {
+  color: var(--diff-moved, #0f9f9a);
+}
 .td-uprefix {
   display: flex;
   align-items: center;
@@ -2949,21 +4132,35 @@ onBeforeUnmount(() => {
 .td-ucode {
   padding: 0 8px;
   white-space: pre;
-  overflow-x: hidden;
+  overflow: hidden;
   user-select: text;
 }
 .td-ucode.editing {
   padding: 0 2px;
 }
+
 .td-row {
   display: grid;
   grid-template-columns: 54px minmax(0, 1fr) 46px 54px minmax(0, 1fr);
+  height: var(--td-row-h, 21px);
+  overflow: hidden;
   border-bottom: 1px solid transparent;
-  min-height: 21px;
+}
+.td-scroll.wrap .td-row {
+  height: auto;
+  min-height: var(--td-row-h, 21px);
+  overflow: visible;
+}
+.td-row.no-ln {
+  grid-template-columns: minmax(0, 1fr) 46px minmax(0, 1fr);
 }
 .td-row.active {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
+}
+.td-row.moved-flash,
+.td-urow.moved-flash {
+  box-shadow: inset 0 0 0 1px var(--diff-moved, #0f9f9a);
 }
 .td-row.find-match .td-ln {
   box-shadow: inset 2px 0 0 var(--diff-amber);
@@ -2986,9 +4183,11 @@ onBeforeUnmount(() => {
   user-select: none;
   cursor: pointer;
 }
-.td-ln:hover {
+.td-ln:hover,
+.td-ln:focus-visible {
   color: var(--text-primary);
   background: var(--bg-hover);
+  outline: none;
 }
 .td-ln.bookmarked {
   background: var(--diff-blue-bg);
@@ -3005,17 +4204,28 @@ onBeforeUnmount(() => {
 }
 
 .td-code {
+  position: relative;
   padding: 0 8px;
   white-space: pre;
-  overflow-x: hidden;
+  overflow: hidden;
   text-overflow: clip;
   user-select: text;
+}
+.code-line-inner {
+  display: inline-block;
+  min-width: 100%;
+  will-change: transform;
 }
 .td-scroll.wrap .td-code,
 .td-scroll.wrap .td-ucode {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
+  overflow: visible;
+}
+.td-scroll.wrap .code-line-inner {
+  display: inline;
+  will-change: auto;
 }
 .td-code.editing {
   padding: 0 2px;
@@ -3023,7 +4233,7 @@ onBeforeUnmount(() => {
 .td-inline-input {
   width: 100%;
   height: 100%;
-  min-height: 20px;
+  min-height: 19px;
   padding: 0 6px;
   border: 1px solid var(--accent);
   border-radius: 3px;
@@ -3050,6 +4260,41 @@ onBeforeUnmount(() => {
   background: var(--diff-unimp-bg);
   color: var(--text-secondary);
 }
+
+/* Moved-block calm teal styling */
+.td-row .td-code.moved:not(.empty) {
+  background: var(--diff-moved-bg, rgba(15, 159, 154, 0.12));
+  box-shadow: inset 2px 0 0 var(--diff-moved, #0f9f9a);
+}
+.moved-jump-chip {
+  position: absolute;
+  right: 6px;
+  top: 1px;
+  z-index: 3;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--diff-moved, #0f9f9a);
+  border-radius: 9px;
+  background: var(--bg-panel);
+  color: var(--diff-moved, #0f9f9a);
+  font-family: var(--font-ui);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  cursor: pointer;
+  opacity: 0.92;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.moved-jump-chip:hover {
+  background: var(--diff-moved, #0f9f9a);
+  color: #ffffff;
+  opacity: 1;
+}
+.moved-btn {
+  border-color: var(--diff-moved, #0f9f9a);
+  color: var(--diff-moved, #0f9f9a);
+}
+
 .inline-chg-l {
   background: var(--diff-red-inline);
   border-radius: 2px;
@@ -3093,23 +4338,27 @@ mark.find-hl {
   align-items: center;
   justify-content: center;
 }
+.hunk-btn:disabled {
+  opacity: 0.4;
+  cursor: wait;
+}
 .hunk-btn.single {
   opacity: 0;
   transition: opacity 0.12s ease;
 }
-.td-row:hover .hunk-btn.single,
-.td-row.active .hunk-btn.single {
+.td-row:hover .hunk-btn.single:not(:disabled),
+.td-row.active .hunk-btn.single:not(:disabled) {
   opacity: 0.85;
 }
-.hunk-btn.single:hover {
+.hunk-btn.single:hover:not(:disabled) {
   opacity: 1;
 }
-.hunk-btn.lr:hover {
+.hunk-btn.lr:hover:not(:disabled) {
   background: var(--diff-green-bg);
   border-color: var(--diff-green);
   color: var(--diff-green);
 }
-.hunk-btn.rl:hover {
+.hunk-btn.rl:hover:not(:disabled) {
   background: var(--diff-purple-bg);
   border-color: var(--diff-purple);
   color: var(--diff-purple);

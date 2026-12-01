@@ -1,4 +1,5 @@
 pub mod diff;
+pub mod ops;
 pub mod repo;
 
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,10 @@ pub use diff::{
     checkout_git_file, compare_git_commit, compare_git_refs, export_git_diff_html,
     export_git_diff_patch, get_git_file_blame, get_git_file_history, read_git_conflict_stages,
     read_git_file_content,
+};
+pub use ops::{
+    compare_git_refs_merge_base, find_git_merge_base, get_git_status_entries,
+    search_git_commits, stage_git_file, unstage_git_file,
 };
 pub use repo::{build_git_external_tool_entries, configure_git_external_tool, inspect_git_repo};
 
@@ -119,6 +124,32 @@ pub struct GitCompareResult {
     pub files: Vec<GitChangedFile>,
     pub commits: Vec<GitCommitInfo>,
     pub stats: GitCompareStats,
+    /// Full SHA of `git merge-base <requested_left_ref> <right_ref>` when this result came from a
+    /// three-dot (`A...B`) compare. In that case `left_ref` equals this SHA so every blob read,
+    /// checkout, and patch export keeps working against the merge-base side unchanged.
+    #[serde(default)]
+    pub merge_base: Option<String>,
+    /// The user-requested left ref (e.g. `main`) of a three-dot compare; `None` for regular compares.
+    #[serde(default)]
+    pub requested_left_ref: Option<String>,
+}
+
+/// One entry of `git status --porcelain=v1`, used to drive per-file stage / unstage actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatusEntry {
+    pub path: String,
+    pub old_path: Option<String>,
+    /// Porcelain `X` column (index side), e.g. `"M"`, `"A"`, `"D"`, `"R"`, `"?"`, `" "`.
+    pub index_status: String,
+    /// Porcelain `Y` column (working-tree side).
+    pub worktree_status: String,
+    /// The file has changes staged in the index (can be unstaged).
+    pub is_staged: bool,
+    /// The file has unstaged working-tree changes (can be staged).
+    pub has_unstaged: bool,
+    pub is_untracked: bool,
+    pub is_conflicted: bool,
 }
 
 /// Formats a virtual path referencing a specific Git revision of a file,
@@ -350,9 +381,19 @@ mod tests {
         assert_eq!(entries[0], ("diff.tool".to_string(), "cleardiff".to_string()));
         assert!(entries[1]
             .1
-            .contains("C:/Program Files/ClearDiff/cleardiff.exe"));
+            .contains("'C:/Program Files/ClearDiff/cleardiff.exe'"));
+        assert_eq!(
+            entries[5],
+            (
+                "mergetool.cleardiff.trustExitCode".to_string(),
+                "false".to_string()
+            )
+        );
         assert!(build_git_external_tool_entries("").is_err());
         assert!(build_git_external_tool_entries("bad\"quote.exe").is_err());
+        assert!(build_git_external_tool_entries("bad'quote.exe").is_err());
+        assert!(build_git_external_tool_entries("$(whoami)/cleardiff").is_err());
+        assert!(build_git_external_tool_entries("`id`/cleardiff").is_err());
     }
 
     #[test]
@@ -578,5 +619,319 @@ mod tests {
         assert_eq!(add_add_stages.theirs_content, "theirs added\n");
 
         assert!(read_git_conflict_stages(repo.path(), "../escape.txt").is_err());
+    }
+
+    #[test]
+    fn compares_branches_against_merge_base_three_dot() {
+        let repo = TempGitRepo::new();
+        repo.write("common.txt", "base common\n");
+        repo.write("shared.txt", "base shared\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Base commit"]);
+        let base_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        // Fork feature branch from base_sha and modify common.txt + add feature.txt
+        repo.git(&["checkout", "-b", "feature/mb"]);
+        repo.write("common.txt", "feature common\n");
+        repo.write("feature.txt", "feature only\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Feature work"]);
+
+        // Advance main independently (must NOT show up in three-dot `main...feature/mb`)
+        repo.git(&["checkout", "main"]);
+        repo.write("shared.txt", "main advanced\n");
+        repo.write("main_only.txt", "added on main\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Main work"]);
+
+        // 1. find_git_merge_base returns exact base_sha
+        let mb = find_git_merge_base(repo.path(), "main", "feature/mb").expect("find merge base");
+        assert_eq!(mb, base_sha);
+
+        // 2. Two-dot compare sees all 4 files (including main's divergent edits)
+        let two_dot =
+            compare_git_refs(repo.path(), "main", "feature/mb").expect("two-dot compare");
+        assert!(two_dot.merge_base.is_none());
+        assert!(two_dot.requested_left_ref.is_none());
+        assert_eq!(two_dot.stats.total_files, 4);
+
+        // 3. Three-dot compare diffs from merge-base -> ONLY feature/mb's 2 files
+        let three_dot = compare_git_refs_merge_base(repo.path(), "main", "feature/mb")
+            .expect("three-dot compare");
+        assert_eq!(three_dot.merge_base.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(three_dot.left_ref, base_sha);
+        assert_eq!(three_dot.right_ref, "feature/mb");
+        assert_eq!(three_dot.requested_left_ref.as_deref(), Some("main"));
+        assert_eq!(three_dot.stats.total_files, 2);
+        assert_eq!(three_dot.stats.added, 1);
+        assert_eq!(three_dot.stats.modified, 1);
+        assert!(three_dot.files.iter().any(|f| f.path == "common.txt"));
+        assert!(three_dot.files.iter().any(|f| f.path == "feature.txt"));
+        assert!(!three_dot.files.iter().any(|f| f.path == "main_only.txt"));
+        assert!(!three_dot.files.iter().any(|f| f.path == "shared.txt"));
+        assert_eq!(three_dot.commits.len(), 1);
+        assert_eq!(three_dot.commits[0].subject, "Feature work");
+
+        // Blob read via result.left_ref reads the merge-base version
+        let left_doc = read_git_file_content(repo.path(), &three_dot.left_ref, "common.txt")
+            .expect("read merge-base blob");
+        assert_eq!(left_doc.content, "base common\n");
+
+        // Serde camelCase + legacy deserialization without mergeBase/requestedLeftRef
+        let json = serde_json::to_string(&three_dot).expect("serialize three-dot result");
+        assert!(json.contains("\"mergeBase\""));
+        assert!(json.contains("\"requestedLeftRef\":\"main\""));
+        let legacy: GitCompareResult = serde_json::from_str(
+            r#"{
+                "repoRoot": "/tmp/r",
+                "leftRef": "main",
+                "rightRef": "HEAD",
+                "files": [],
+                "commits": [],
+                "stats": {
+                    "totalFiles": 0, "added": 0, "modified": 0, "deleted": 0,
+                    "renamed": 0, "typeChanged": 0, "totalAdditions": 0, "totalDeletions": 0
+                }
+            }"#,
+        )
+        .expect("deserialize legacy GitCompareResult");
+        assert!(legacy.merge_base.is_none());
+        assert!(legacy.requested_left_ref.is_none());
+
+        // HTML report includes three-dot title & merge-base short sha
+        let html = export_git_diff_html(repo.path(), &three_dot);
+        assert!(html.contains("main...feature/mb"));
+        assert!(html.contains(&base_sha[..8]));
+
+        // WORKING_TREE on right works (resolves merge-base against HEAD = feature/mb)
+        repo.git(&["checkout", "feature/mb"]);
+        repo.write("wt_extra.txt", "local change\n");
+        let wt_mb = compare_git_refs_merge_base(repo.path(), "main", REF_WORKING_TREE)
+            .expect("three-dot against WORKING_TREE");
+        assert_eq!(wt_mb.merge_base.as_deref(), Some(base_sha.as_str()));
+        assert!(wt_mb.files.iter().any(|f| f.path == "wt_extra.txt"));
+
+        // Invalid left refs rejected; orphan branch with no common ancestor returns Err
+        assert!(compare_git_refs_merge_base(repo.path(), REF_WORKING_TREE, "main").is_err());
+        assert!(compare_git_refs_merge_base(repo.path(), GIT_EMPTY_TREE_SHA, "main").is_err());
+        repo.git(&["checkout", "--orphan", "orphan-branch"]);
+        repo.git(&["rm", "-rf", "."]);
+        repo.write("orphan.txt", "alone\n");
+        repo.git(&["add", "orphan.txt"]);
+        repo.git(&["commit", "-m", "Orphan root"]);
+        assert!(compare_git_refs_merge_base(repo.path(), "main", "orphan-branch").is_err());
+    }
+
+    #[test]
+    fn searches_commits_by_message_author_and_hash_prefix() {
+        let repo = TempGitRepo::new();
+        repo.write("a.txt", "v1\n");
+        repo.git(&["add", "."]);
+        repo.git(&[
+            "-c",
+            "user.name=Alice Dev",
+            "-c",
+            "user.email=alice@example.com",
+            "commit",
+            "-m",
+            "feat[v2]: initial parser setup",
+        ]);
+        let sha_alice = repo.git(&["rev-parse", "HEAD"]);
+
+        repo.write("b.txt", "v2\n");
+        repo.git(&["add", "."]);
+        repo.git(&[
+            "-c",
+            "user.name=Bob Reviewer",
+            "-c",
+            "user.email=bob@example.com",
+            "commit",
+            "-m",
+            "fix: handle --flag option safely",
+        ]);
+        let sha_bob = repo.git(&["rev-parse", "HEAD"]);
+
+        // Commit on a side branch not reachable from main
+        repo.git(&["checkout", "-b", "side-branch"]);
+        repo.write("side.txt", "side\n");
+        repo.git(&["add", "."]);
+        repo.git(&[
+            "-c",
+            "user.name=Carol Ops",
+            "-c",
+            "user.email=carol@example.com",
+            "commit",
+            "-m",
+            "chore: side branch telemetry",
+        ]);
+        repo.git(&["checkout", "main"]);
+
+        // 1. Search by message (case-insensitive & fixed string with regex chars `[v2]`)
+        let by_msg =
+            search_git_commits(repo.path(), "FEAT[V2]", false, 50).expect("search message");
+        assert_eq!(by_msg.len(), 1);
+        assert_eq!(by_msg[0].hash, sha_alice);
+
+        // 2. Search query starting with `-` (no flag injection)
+        let by_dash =
+            search_git_commits(repo.path(), "--flag", false, 50).expect("search dash query");
+        assert_eq!(by_dash.len(), 1);
+        assert_eq!(by_dash[0].hash, sha_bob);
+
+        // 3. Search by author
+        let by_author =
+            search_git_commits(repo.path(), "bob reviewer", false, 50).expect("search author");
+        assert_eq!(by_author.len(), 1);
+        assert_eq!(by_author[0].hash, sha_bob);
+
+        // 4. Search by hash prefix (7-char short hash and 5-char prefix)
+        let by_hash =
+            search_git_commits(repo.path(), &sha_alice[..7], false, 50).expect("search hash");
+        assert_eq!(by_hash.len(), 1);
+        assert_eq!(by_hash[0].hash, sha_alice);
+
+        let by_short_hash =
+            search_git_commits(repo.path(), &sha_bob[..5], false, 50).expect("search 5-char hash");
+        assert_eq!(by_short_hash.len(), 1);
+        assert_eq!(by_short_hash[0].hash, sha_bob);
+
+        // 5. all_refs = false excludes side-branch; all_refs = true includes it
+        let head_only =
+            search_git_commits(repo.path(), "telemetry", false, 50).expect("head-only search");
+        assert!(head_only.is_empty());
+        let all_branches =
+            search_git_commits(repo.path(), "telemetry", true, 50).expect("all-refs search");
+        assert_eq!(all_branches.len(), 1);
+        assert_eq!(all_branches[0].author, "Carol Ops");
+
+        // 6. Empty query returns recent commits; max_count = 0 returns empty; control char rejected
+        let all_head = search_git_commits(repo.path(), "", false, 10).expect("empty query");
+        assert_eq!(all_head.len(), 2);
+        assert!(search_git_commits(repo.path(), "feat", false, 0)
+            .expect("zero max")
+            .is_empty());
+        assert!(search_git_commits(repo.path(), "bad\nquery", false, 10).is_err());
+    }
+
+    #[test]
+    fn stages_and_unstages_single_files_and_rejects_unsafe_paths() {
+        let repo = TempGitRepo::new();
+
+        // Unborn HEAD: stage then unstage a file before first commit
+        repo.write("first.txt", "hello\n");
+        stage_git_file(repo.path(), "first.txt").expect("stage on unborn HEAD");
+        let st = get_git_status_entries(repo.path()).expect("status unborn staged");
+        assert!(st.iter().any(|e| e.path == "first.txt" && e.is_staged));
+        unstage_git_file(repo.path(), "first.txt").expect("unstage on unborn HEAD");
+        let st = get_git_status_entries(repo.path()).expect("status unborn unstaged");
+        assert!(st.iter().any(|e| e.path == "first.txt" && e.is_untracked));
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("first.txt")).expect("read first.txt"),
+            "hello\n"
+        );
+
+        // Create initial commit with tracked files + directory
+        repo.write("src/app.rs", "fn main() {}\n");
+        repo.write("drop_me.txt", "bye\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Init"]);
+
+        // 1. Stage & unstage modified tracked file (working-tree edit must remain intact)
+        repo.write("src/app.rs", "fn main() { println!(\"v2\"); }\n");
+        stage_git_file(repo.path(), "src/app.rs").expect("stage modified");
+        let entries = get_git_status_entries(repo.path()).expect("status after stage");
+        let app_entry = entries
+            .iter()
+            .find(|e| e.path == "src/app.rs")
+            .expect("app.rs entry");
+        assert!(app_entry.is_staged);
+        assert!(!app_entry.has_unstaged);
+
+        // Edit again so both index and working tree differ
+        repo.write("src/app.rs", "fn main() { println!(\"v3\"); }\n");
+        let entries = get_git_status_entries(repo.path()).expect("status MM");
+        let app_entry = entries
+            .iter()
+            .find(|e| e.path == "src/app.rs")
+            .expect("app.rs MM entry");
+        assert!(app_entry.is_staged && app_entry.has_unstaged);
+
+        unstage_git_file(repo.path(), "src/app.rs").expect("unstage modified");
+        let entries = get_git_status_entries(repo.path()).expect("status after unstage");
+        let app_entry = entries
+            .iter()
+            .find(|e| e.path == "src/app.rs")
+            .expect("app.rs unstaged entry");
+        assert!(!app_entry.is_staged);
+        assert!(app_entry.has_unstaged);
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("src/app.rs")).expect("read app.rs"),
+            "fn main() { println!(\"v3\"); }\n"
+        );
+
+        // 2. Stage & unstage untracked file (including leading-dash and UTF-8 Chinese filename)
+        repo.write("-dash-file.txt", "dash content\n");
+        repo.write("文档/说明.txt", "中文内容\n");
+        stage_git_file(repo.path(), "-dash-file.txt").expect("stage dash file");
+        stage_git_file(repo.path(), "文档/说明.txt").expect("stage utf8 file");
+        let entries = get_git_status_entries(repo.path()).expect("status special staged");
+        assert!(entries
+            .iter()
+            .any(|e| e.path == "-dash-file.txt" && e.is_staged));
+        assert!(entries
+            .iter()
+            .any(|e| e.path == "文档/说明.txt" && e.is_staged));
+
+        unstage_git_file(repo.path(), "-dash-file.txt").expect("unstage dash file");
+        unstage_git_file(repo.path(), "文档/说明.txt").expect("unstage utf8 file");
+        let entries = get_git_status_entries(repo.path()).expect("status special unstaged");
+        assert!(entries
+            .iter()
+            .any(|e| e.path == "-dash-file.txt" && e.is_untracked));
+        assert!(entries
+            .iter()
+            .any(|e| e.path == "文档/说明.txt" && e.is_untracked));
+
+        // 3. Stage & unstage a deletion of a tracked file
+        std::fs::remove_file(repo.path().join("drop_me.txt")).expect("delete tracked file");
+        stage_git_file(repo.path(), "drop_me.txt").expect("stage deletion");
+        let entries = get_git_status_entries(repo.path()).expect("status deleted staged");
+        assert!(entries
+            .iter()
+            .any(|e| e.path == "drop_me.txt" && e.is_staged && e.index_status == "D"));
+        unstage_git_file(repo.path(), "drop_me.txt").expect("unstage deletion");
+        let entries = get_git_status_entries(repo.path()).expect("status deleted unstaged");
+        assert!(entries
+            .iter()
+            .any(|e| e.path == "drop_me.txt" && !e.is_staged && e.has_unstaged));
+
+        // 4. Reject traversal, absolute, drive-prefixed, .git, empty, directory, and missing paths
+        for bad in [
+            "",
+            "../escape.txt",
+            "src/../../escape.txt",
+            "/etc/passwd",
+            ".git",
+            ".git/config",
+            "src/.GIT/HEAD",
+            "./src/app.rs",
+            "src",
+        ] {
+            assert!(
+                stage_git_file(repo.path(), bad).is_err(),
+                "expected stage_git_file to reject {bad:?}"
+            );
+            assert!(
+                unstage_git_file(repo.path(), bad).is_err(),
+                "expected unstage_git_file to reject {bad:?}"
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(stage_git_file(repo.path(), "D:secret.txt").is_err());
+            assert!(unstage_git_file(repo.path(), "D:secret.txt").is_err());
+        }
+        assert!(stage_git_file(repo.path(), "does_not_exist.txt").is_err());
+        assert!(unstage_git_file(repo.path(), "does_not_exist.txt").is_err());
     }
 }

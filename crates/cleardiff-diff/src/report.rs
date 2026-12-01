@@ -60,9 +60,18 @@ pub fn export_text_diff_html(
         let (l_cls, r_cls) = match row.kind {
             DiffRowKind::Equal => ("eq", "eq"),
             DiffRowKind::Unimportant => ("unimp", "unimp"),
-            DiffRowKind::Changed => ("chg-l", "chg-r"),
-            DiffRowKind::LeftOnly => ("del", "empty"),
-            DiffRowKind::RightOnly => ("empty", "add"),
+            DiffRowKind::Changed => (
+                if row.left_moved_id.is_some() { "moved" } else { "chg-l" },
+                if row.right_moved_id.is_some() { "moved" } else { "chg-r" },
+            ),
+            DiffRowKind::LeftOnly => (
+                if row.left_moved_id.is_some() { "moved" } else { "del" },
+                "empty",
+            ),
+            DiffRowKind::RightOnly => (
+                "empty",
+                if row.right_moved_id.is_some() { "moved" } else { "add" },
+            ),
         };
         let l_no = row.left_line_no.map(|n| n.to_string()).unwrap_or_default();
         let r_no = row.right_line_no.map(|n| n.to_string()).unwrap_or_default();
@@ -93,6 +102,7 @@ pub fn export_text_diff_html(
   td.code pre {{ margin: 0; padding: 1px 8px; white-space: pre-wrap; word-break: break-all; line-height: 1.5; }}
   .chg-l, .del {{ background: rgba(239, 68, 68, 0.14); }}
   .chg-r, .add {{ background: rgba(16, 185, 129, 0.14); }}
+  .moved {{ background: rgba(15, 159, 154, 0.16); }}
   .unimp {{ background: rgba(148, 163, 184, 0.08); color: #9da1a8; }}
   .empty {{ background: repeating-linear-gradient(-45deg, #222428, #222428 6px, #1e1f22 6px, #1e1f22 12px); }}
   mark.hl-l {{ background: rgba(239, 68, 68, 0.42); color: #fff; border-radius: 2px; }}

@@ -1,35 +1,104 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
-import { compareTableFiles, pickFile, saveExportReport } from '../api/ipc';
-import type { TableCompareOptions, TableCompareResult } from '../api/types';
+import { activeLocale, t } from '../i18n';
+import { compareTableFiles, isTauriRuntime, pickFile, saveExportReport } from '../api/ipc';
+import type { TableAlignedRow, TableCompareOptions, TableCompareResult } from '../api/types';
 
-const props = defineProps<{
-  leftPath: string;
-  rightPath: string;
-}>();
+// ---------------------------------------------------------------------------
+// v1.0.3 IPC contract (declared locally until @platform wires ipc.ts / types.ts)
+// ---------------------------------------------------------------------------
+interface TableColumnInfo {
+  name: string;
+  leftIndex?: number | null;
+  rightIndex?: number | null;
+  ignored: boolean;
+  isKey: boolean;
+}
+type TableCompareOptionsV3 = TableCompareOptions & { alignByHeader: boolean; ignoredColumns: number[] };
+type TableCompareResultV3 = TableCompareResult & { columns?: TableColumnInfo[]; alignedByHeader?: boolean };
+interface TableCellEdit {
+  rowNo: number;
+  column: number;
+  value: string;
+}
+
+async function saveTableCellEdits(path: string, delimiter: string | null, hasHeader: boolean, edits: TableCellEdit[]): Promise<number> {
+  if (!isTauriRuntime()) throw new Error(tr('网页演示模式不支持写回文件', 'Saving edits is not available in the web demo'));
+  return invoke<number>('save_table_cell_edits_cmd', { path, delimiter, hasHeader, edits });
+}
+
+async function exportTableDiffHtml(res: TableCompareResult, leftLabel: string, rightLabel: string, onlyDiffs: boolean): Promise<string> {
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<string>('export_table_diff_html_cmd', { result: res, leftLabel, rightLabel, onlyDiffs });
+    } catch {
+      /* command not wired yet: fall back to the client-side renderer */
+    }
+  }
+  return buildHtmlReport(res as TableCompareResultV3, leftLabel, rightLabel, onlyDiffs);
+}
+
+const props = withDefaults(
+  defineProps<{
+    leftPath: string;
+    rightPath: string;
+    refreshNonce?: number;
+    refreshPaths?: string[];
+    defaultOptions?: Record<string, unknown>;
+  }>(),
+  { refreshNonce: 0, refreshPaths: () => [], defaultOptions: () => ({}) },
+);
 
 const emit = defineEmits<{
   (e: 'update-paths', left: string, right: string): void;
   (e: 'save-session', left: string, right: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
+  (e: 'update-default-options', opts: Record<string, unknown>): void;
 }>();
+
+const tr = (zh: string, en: string) => (activeLocale.value === 'en-US' ? en : zh);
+
+// ---------------------------------------------------------------------------
+// Options (persisted per-view through defaultOptions / update-default-options)
+// ---------------------------------------------------------------------------
+const d = props.defaultOptions ?? {};
+const pick = <T,>(k: string, fallback: T): T => (d[k] !== undefined && typeof d[k] === typeof fallback ? (d[k] as T) : fallback);
 
 const leftPathIn = ref(props.leftPath);
 const rightPathIn = ref(props.rightPath);
+const loadedLeftPath = ref('');
+const loadedRightPath = ref('');
+let compareSeq = 0;
 const loading = ref(false);
-const result = ref<TableCompareResult | null>(null);
+const result = ref<TableCompareResultV3 | null>(null);
 const filterMode = ref<'all' | 'diffs' | 'same'>('all');
-const delimiter = ref<string>('');
-const hasHeader = ref(true);
+const delimiter = ref<string>(pick('delimiter', ''));
+const hasHeader = ref(pick('hasHeader', true));
+const alignByHeader = ref(pick('alignByHeader', true));
 const keyCols = ref<number[]>([0]);
-const ignoreCase = ref(false);
-const ignoreWhitespace = ref(true);
-const numericTol = ref<string>('');
+const ignoredCols = ref<number[]>([]);
+const ignoreCase = ref(pick('ignoreCase', false));
+const ignoreWhitespace = ref(pick('ignoreWhitespace', true));
+const numericTol = ref<string>(pick('numericTol', ''));
+const onlyDiffCols = ref(pick('onlyDiffCols', false));
 const leftSheet = ref<string>('');
 const rightSheet = ref<string>('');
+const addKeySelect = ref<string>('');
+
+watch([delimiter, hasHeader, alignByHeader, ignoreCase, ignoreWhitespace, numericTol, onlyDiffCols], () => {
+  emit('update-default-options', {
+    delimiter: delimiter.value,
+    hasHeader: hasHeader.value,
+    alignByHeader: alignByHeader.value,
+    ignoreCase: ignoreCase.value,
+    ignoreWhitespace: ignoreWhitespace.value,
+    numericTol: numericTol.value,
+    onlyDiffCols: onlyDiffCols.value,
+  });
+});
 
 watch(
   () => [props.leftPath, props.rightPath],
@@ -53,15 +122,35 @@ watch(
   },
 );
 
+// External change auto-refresh (platform contract #54)
+watch(
+  () => props.refreshNonce,
+  (n, o) => {
+    if (!n || n === o || !result.value) return;
+    if (pendingCount.value > 0) {
+      if (!window.confirm(t('externalChangedConfirm'))) {
+        emit('notify', t('externalChangedKept'), 'info');
+        return;
+      }
+      clearEdits();
+    }
+    void runCompare().then(() => emit('notify', t('externalReloaded'), 'info'));
+  },
+);
+
 async function runCompare() {
   const l = leftPathIn.value.trim();
   const r = rightPathIn.value.trim();
   if (!l || !r) return;
+  if (pendingCount.value > 0 && !window.confirm(tr('重新比较将丢弃未保存的单元格编辑，继续？', 'Re-comparing discards unsaved cell edits. Continue?'))) return;
+  clearEdits();
   emit('update-paths', l, r);
+  const seq = ++compareSeq;
+  const pathsChanged = l !== loadedLeftPath.value || r !== loadedRightPath.value;
   loading.value = true;
   try {
     const tolVal = numericTol.value.trim() === '' ? null : Number(numericTol.value);
-    const opts: TableCompareOptions = {
+    const opts: TableCompareOptionsV3 = {
       delimiter: delimiter.value || null,
       hasHeader: hasHeader.value,
       keyColumns: keyCols.value,
@@ -70,83 +159,553 @@ async function runCompare() {
       numericTolerance: tolVal != null && !Number.isNaN(tolVal) ? tolVal : null,
       leftSheet: leftSheet.value || null,
       rightSheet: rightSheet.value || null,
+      alignByHeader: alignByHeader.value && hasHeader.value,
+      ignoredColumns: ignoredCols.value,
     };
-    result.value = await compareTableFiles(l, r, opts);
-    if (result.value.activeLeftSheet) leftSheet.value = result.value.activeLeftSheet;
-    if (result.value.activeRightSheet) rightSheet.value = result.value.activeRightSheet;
-    const s = result.value.stats;
+    const res = (await compareTableFiles(l, r, opts)) as TableCompareResultV3;
+    if (seq !== compareSeq) return;
+    result.value = res;
+    loadedLeftPath.value = l;
+    loadedRightPath.value = r;
+    if (res.activeLeftSheet) leftSheet.value = res.activeLeftSheet;
+    if (res.activeRightSheet) rightSheet.value = res.activeRightSheet;
+    const colCount = res.headers.length;
+    keyCols.value = keyCols.value.filter((c) => c < colCount);
+    ignoredCols.value = ignoredCols.value.filter((c) => c < colCount);
+    autoSizeColumns();
+    const s = res.stats;
     emit(
       'status',
-      `表格对比 · 共 ${s.totalRows} 行 · 差异行 ${s.diffRows} (差异单元格 ${s.diffCells}) · 仅左 ${s.leftOnlyRows} · 仅右 ${s.rightOnlyRows}`,
+      tr(
+        `表格对比 · 共 ${s.totalRows} 行 · 差异行 ${s.diffRows} (差异单元格 ${s.diffCells}) · 仅左 ${s.leftOnlyRows} · 仅右 ${s.rightOnlyRows}`,
+        `Table compare · ${s.totalRows} rows · ${s.diffRows} differing (${s.diffCells} cells) · ${s.leftOnlyRows} left-only · ${s.rightOnlyRows} right-only`,
+      ),
     );
   } catch (err) {
+    if (seq !== compareSeq) return;
+    if (pathsChanged) {
+      result.value = null;
+      loadedLeftPath.value = '';
+      loadedRightPath.value = '';
+    }
     emit('notify', String(err), 'error');
   } finally {
-    loading.value = false;
+    if (seq === compareSeq) loading.value = false;
   }
 }
 
 async function browseSide(side: 'left' | 'right') {
-  const picked = await pickFile(
-    side === 'left' ? '选择左侧表格文件' : '选择右侧表格文件',
-    'Table Files',
-    ['csv', 'tsv', 'xlsx', 'xls', 'json'],
-  );
-  if (!picked) return;
-  if (side === 'left') {
-    leftPathIn.value = picked;
-    leftSheet.value = '';
-  } else {
-    rightPathIn.value = picked;
-    rightSheet.value = '';
+  try {
+    const picked = await pickFile(
+      side === 'left' ? tr('选择左侧表格文件', 'Choose left table file') : tr('选择右侧表格文件', 'Choose right table file'),
+      'Table Files',
+      ['csv', 'tsv', 'txt', 'xlsx', 'xls', 'xlsm', 'ods', 'json'],
+    );
+    if (!picked) return;
+    if (side === 'left') {
+      leftPathIn.value = picked;
+      leftSheet.value = '';
+    } else {
+      rightPathIn.value = picked;
+      rightSheet.value = '';
+    }
+    emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+    if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
+  } catch (err) {
+    emit('notify', String(err), 'error');
   }
-  emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
+}
+
+// ---------------------------------------------------------------------------
+// Columns: key (composite) & ignored
+// ---------------------------------------------------------------------------
+const columns = computed<TableColumnInfo[]>(() => {
+  const res = result.value;
+  if (!res) return [];
+  if (res.columns && res.columns.length === res.headers.length) return res.columns;
+  // Older backend / web fallback: positional mapping
+  return res.headers.map((name, i) => ({
+    name,
+    leftIndex: i,
+    rightIndex: i,
+    ignored: ignoredCols.value.includes(i),
+    isKey: keyCols.value.includes(i),
+  }));
+});
+
+function colLabel(i: number): string {
+  return columns.value[i]?.name || `#${i + 1}`;
 }
 
 function toggleKeyColumn(colIdx: number) {
-  if (keyCols.value.includes(colIdx)) {
-    keyCols.value = keyCols.value.filter((c) => c !== colIdx);
-  } else {
-    keyCols.value = [...keyCols.value, colIdx];
-  }
+  keyCols.value = keyCols.value.includes(colIdx) ? keyCols.value.filter((c) => c !== colIdx) : [...keyCols.value, colIdx];
   void runCompare();
 }
 
-const visibleRows = computed(() => {
+function addKeyColumn() {
+  const v = Number(addKeySelect.value);
+  addKeySelect.value = '';
+  if (Number.isNaN(v) || keyCols.value.includes(v)) return;
+  keyCols.value = [...keyCols.value, v];
+  void runCompare();
+}
+
+function moveKey(idx: number, dir: -1 | 1) {
+  const next = [...keyCols.value];
+  const j = idx + dir;
+  if (j < 0 || j >= next.length) return;
+  [next[idx], next[j]] = [next[j], next[idx]];
+  keyCols.value = next;
+  void runCompare();
+}
+
+function clearKeys() {
+  keyCols.value = [];
+  void runCompare();
+}
+
+function toggleIgnored(colIdx: number) {
+  ignoredCols.value = ignoredCols.value.includes(colIdx)
+    ? ignoredCols.value.filter((c) => c !== colIdx)
+    : [...ignoredCols.value, colIdx];
+  void runCompare();
+}
+
+function onAlignToggle() {
+  // Indices of left columns are identical in both layouts; right-only columns are not, so reset them.
+  const leftCount = columns.value.filter((c) => c.leftIndex != null).length;
+  ignoredCols.value = ignoredCols.value.filter((c) => c < leftCount);
+  keyCols.value = keyCols.value.filter((c) => c < leftCount);
+  void runCompare();
+}
+
+// ---------------------------------------------------------------------------
+// Rows & columns visible after filters
+// ---------------------------------------------------------------------------
+const visibleRows = computed<TableAlignedRow[]>(() => {
   if (!result.value) return [];
   if (filterMode.value === 'all') return result.value.rows;
   if (filterMode.value === 'diffs') return result.value.rows.filter((r) => r.status !== 'same');
   return result.value.rows.filter((r) => r.status === 'same');
 });
 
+const diffColumnSet = computed(() => {
+  const set = new Set<number>();
+  const res = result.value;
+  if (!res) return set;
+  for (const row of res.rows) {
+    if (row.status === 'same') continue;
+    row.cells.forEach((c, i) => {
+      if (row.status !== 'diff' || !c.equal) set.add(i);
+    });
+    if (set.size === res.headers.length) break;
+  }
+  return set;
+});
+
+const shownCols = computed<number[]>(() => {
+  const all = columns.value.map((_, i) => i);
+  if (!onlyDiffCols.value) return all;
+  return all.filter((i) => diffColumnSet.value.has(i) || keyCols.value.includes(i));
+});
+
+// ---------------------------------------------------------------------------
+// Virtualized grid (rows + columns)
+// ---------------------------------------------------------------------------
+const HEAD_H = 32;
+const ROW_H = 26;
+const ROW_H_SPLIT = 44;
+const FIXED_W = 44 + 56 + 56;
+const OVERSCAN_ROWS = 10;
+const OVERSCAN_COLS = 2;
+
+const scrollEl = ref<HTMLDivElement | null>(null);
+const scrollTop = ref(0);
+const scrollLeft = ref(0);
+const viewH = ref(600);
+const viewW = ref(1000);
+const colWidths = ref<number[]>([]);
+let resizeObs: ResizeObserver | null = null;
+
+function onScroll() {
+  const el = scrollEl.value;
+  if (!el) return;
+  scrollTop.value = el.scrollTop;
+  scrollLeft.value = el.scrollLeft;
+}
+
+function measure() {
+  const el = scrollEl.value;
+  if (!el) return;
+  viewH.value = el.clientHeight;
+  viewW.value = el.clientWidth;
+}
+
+function textWidth(s: string): number {
+  let w = 0;
+  for (let i = 0; i < s.length && i < 80; i++) w += s.charCodeAt(i) > 0x2e80 ? 13 : 7.2;
+  return w;
+}
+
+function autoSizeColumns() {
+  const res = result.value;
+  if (!res) return;
+  const sample = res.rows.slice(0, 300);
+  colWidths.value = res.headers.map((h, i) => {
+    let w = textWidth(h) + 56;
+    for (const row of sample) {
+      const c = row.cells[i];
+      if (!c) continue;
+      w = Math.max(w, textWidth(c.left ?? '') + 22, textWidth(c.right ?? '') + 22);
+    }
+    return Math.round(Math.min(360, Math.max(72, w)));
+  });
+}
+
+function rowHeight(row: TableAlignedRow): number {
+  return row.status === 'diff' ? ROW_H_SPLIT : ROW_H;
+}
+
+const rowOffsets = computed(() => {
+  const rows = visibleRows.value;
+  const offs = new Float64Array(rows.length + 1);
+  for (let i = 0; i < rows.length; i++) offs[i + 1] = offs[i] + rowHeight(rows[i]);
+  return offs;
+});
+
+const totalHeight = computed(() => rowOffsets.value[visibleRows.value.length] ?? 0);
+
+const colOffsets = computed(() => {
+  const cols = shownCols.value;
+  const offs = new Float64Array(cols.length + 1);
+  for (let i = 0; i < cols.length; i++) offs[i + 1] = offs[i] + (colWidths.value[cols[i]] ?? 120);
+  return offs;
+});
+
+const totalWidth = computed(() => FIXED_W + (colOffsets.value[shownCols.value.length] ?? 0));
+
+function lowerBound(arr: Float64Array, n: number, value: number): number {
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid + 1] <= value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+const rowWindow = computed(() => {
+  const n = visibleRows.value.length;
+  const offs = rowOffsets.value;
+  const top = Math.max(0, scrollTop.value - HEAD_H);
+  const start = Math.max(0, lowerBound(offs, n, top) - OVERSCAN_ROWS);
+  const end = Math.min(n, lowerBound(offs, n, top + viewH.value) + OVERSCAN_ROWS + 1);
+  return { start, end };
+});
+
+const colWindow = computed(() => {
+  const n = shownCols.value.length;
+  const offs = colOffsets.value;
+  const left = Math.max(0, scrollLeft.value);
+  const start = Math.max(0, lowerBound(offs, n, left) - OVERSCAN_COLS);
+  const end = Math.min(n, lowerBound(offs, n, left + viewW.value) + OVERSCAN_COLS + 1);
+  return { start, end };
+});
+
+const renderCols = computed(() => {
+  const { start, end } = colWindow.value;
+  return shownCols.value.slice(start, end);
+});
+const leadSpacer = computed(() => colOffsets.value[colWindow.value.start] ?? 0);
+
+const renderRows = computed(() => {
+  const { start, end } = rowWindow.value;
+  const rows = visibleRows.value;
+  const out: Array<{ row: TableAlignedRow; idx: number; top: number; h: number }> = [];
+  for (let i = start; i < end; i++) {
+    out.push({ row: rows[i], idx: i, top: HEAD_H + rowOffsets.value[i], h: rowOffsets.value[i + 1] - rowOffsets.value[i] });
+  }
+  return out;
+});
+
+// Column resizing
+let resizing: { col: number; startX: number; startW: number } | null = null;
+function startResize(e: MouseEvent, col: number) {
+  e.preventDefault();
+  e.stopPropagation();
+  resizing = { col, startX: e.clientX, startW: colWidths.value[col] ?? 120 };
+  window.addEventListener('mousemove', onResizeMove);
+  window.addEventListener('mouseup', stopResize);
+}
+function onResizeMove(e: MouseEvent) {
+  if (!resizing) return;
+  const next = [...colWidths.value];
+  next[resizing.col] = Math.max(48, Math.min(900, resizing.startW + e.clientX - resizing.startX));
+  colWidths.value = next;
+}
+function stopResize() {
+  resizing = null;
+  window.removeEventListener('mousemove', onResizeMove);
+  window.removeEventListener('mouseup', stopResize);
+}
+
+// ---------------------------------------------------------------------------
+// Inline cell editing
+// ---------------------------------------------------------------------------
+const leftEdits = ref<Map<string, string>>(new Map()); // key `${rowNo}:${srcCol}`
+const rightEdits = ref<Map<string, string>>(new Map());
+const pendingCount = computed(() => leftEdits.value.size + rightEdits.value.size);
+const editor = ref<{
+  rowIdx: number;
+  col: number;
+  left: string;
+  right: string;
+  hasLeft: boolean;
+  hasRight: boolean;
+} | null>(null);
+const editorLeftEl = ref<HTMLInputElement | null>(null);
+
+function extOf(p: string): string {
+  return (p.split('.').pop() || '').toLowerCase();
+}
+function isEditablePath(p: string): boolean {
+  return !!p.trim() && !['xlsx', 'xls', 'xlsm', 'xlsb', 'ods', 'json'].includes(extOf(p));
+}
+const leftEditable = computed(() => isEditablePath(loadedLeftPath.value));
+const rightEditable = computed(() => isEditablePath(loadedRightPath.value));
+
+function clearEdits() {
+  leftEdits.value = new Map();
+  rightEdits.value = new Map();
+  editor.value = null;
+}
+
+function editKey(rowNo: number | null | undefined, srcCol: number | null | undefined): string | null {
+  if (rowNo == null || srcCol == null) return null;
+  return `${rowNo}:${srcCol}`;
+}
+
+function cellView(row: TableAlignedRow, ci: number) {
+  const c = row.cells[ci];
+  const col = columns.value[ci];
+  const lk = editKey(row.leftRowNo, col?.leftIndex);
+  const rk = editKey(row.rightRowNo, col?.rightIndex);
+  const lEdited = lk != null && leftEdits.value.has(lk);
+  const rEdited = rk != null && rightEdits.value.has(rk);
+  const l = lEdited ? leftEdits.value.get(lk!)! : (c?.left ?? '');
+  const r = rEdited ? rightEdits.value.get(rk!)! : (c?.right ?? '');
+  let equal = c?.equal ?? true;
+  if ((lEdited || rEdited) && row.status !== 'leftOnly' && row.status !== 'rightOnly') {
+    const norm = (s: string) => {
+      let v = ignoreWhitespace.value ? s.trim() : s;
+      if (ignoreCase.value) v = v.toLowerCase();
+      return v;
+    };
+    equal = !!col?.ignored || norm(l) === norm(r);
+  }
+  return { l, r, equal, edited: lEdited || rEdited, ignored: !!col?.ignored };
+}
+
+function openEditor(rowIdx: number, ci: number) {
+  const row = visibleRows.value[rowIdx];
+  const col = columns.value[ci];
+  if (!row || !col) return;
+  const hasLeft = row.leftRowNo != null && col.leftIndex != null && leftEditable.value;
+  const hasRight = row.rightRowNo != null && col.rightIndex != null && rightEditable.value;
+  if (!hasLeft && !hasRight) {
+    emit('notify', tr('仅 CSV / TSV 文件支持单元格编辑并保存', 'Only CSV / TSV cells can be edited and saved'), 'info');
+    return;
+  }
+  const v = cellView(row, ci);
+  editor.value = { rowIdx, col: ci, left: v.l, right: v.r, hasLeft, hasRight };
+  void nextTick(() => editorLeftEl.value?.focus());
+}
+
+function applyEditor() {
+  const ed = editor.value;
+  if (!ed) return;
+  const row = visibleRows.value[ed.rowIdx];
+  const col = columns.value[ed.col];
+  if (!row || !col) return;
+  const setEdit = (side: 'left' | 'right', value: string) => {
+    const rowNo = side === 'left' ? row.leftRowNo : row.rightRowNo;
+    const src = side === 'left' ? col.leftIndex : col.rightIndex;
+    const key = editKey(rowNo, src);
+    if (key == null) return;
+    const original = (side === 'left' ? row.cells[ed.col]?.left : row.cells[ed.col]?.right) ?? '';
+    const map = new Map(side === 'left' ? leftEdits.value : rightEdits.value);
+    if (value === original) map.delete(key);
+    else map.set(key, value);
+    if (side === 'left') leftEdits.value = map;
+    else rightEdits.value = map;
+  };
+  if (ed.hasLeft) setEdit('left', ed.left);
+  if (ed.hasRight) setEdit('right', ed.right);
+  editor.value = null;
+}
+
+const editorBox = computed(() => {
+  const ed = editor.value;
+  if (!ed) return null;
+  const pos = shownCols.value.indexOf(ed.col);
+  if (pos < 0) return null;
+  const x = FIXED_W + colOffsets.value[pos];
+  const y = HEAD_H + rowOffsets.value[ed.rowIdx];
+  return { left: `${x}px`, top: `${y}px`, width: `${Math.max(280, colWidths.value[ed.col] ?? 120)}px` };
+});
+
+function buildEdits(map: Map<string, string>): TableCellEdit[] {
+  return Array.from(map.entries()).map(([k, value]) => {
+    const [rowNo, column] = k.split(':').map(Number);
+    return { rowNo, column, value };
+  });
+}
+
+async function saveEdits() {
+  if (pendingCount.value === 0) return;
+  const jobs: Array<{ path: string; edits: TableCellEdit[] }> = [];
+  if (leftEdits.value.size && loadedLeftPath.value) jobs.push({ path: loadedLeftPath.value, edits: buildEdits(leftEdits.value) });
+  if (rightEdits.value.size && loadedRightPath.value) jobs.push({ path: loadedRightPath.value, edits: buildEdits(rightEdits.value) });
+  if (jobs.length === 0) return;
+  const summary = jobs.map((j) => `• ${j.path} (${j.edits.length})`).join('\n');
+  if (!window.confirm(tr(`将单元格修改写回以下文件？\n${summary}`, `Write cell edits back to:\n${summary}`))) return;
+  try {
+    let total = 0;
+    for (const j of jobs) total += await saveTableCellEdits(j.path, delimiter.value || null, hasHeader.value, j.edits);
+    clearEdits();
+    emit('notify', tr(`已保存 ${total} 处单元格修改`, `Saved ${total} cell edit(s)`), 'success');
+    await runCompare();
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+function discardEdits() {
+  if (pendingCount.value === 0) return;
+  if (!window.confirm(tr('放弃所有未保存的单元格编辑？', 'Discard all unsaved cell edits?'))) return;
+  clearEdits();
+}
+
+function onKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && pendingCount.value > 0) {
+    e.preventDefault();
+    void saveEdits();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Export
+// ---------------------------------------------------------------------------
+function csvField(v: string): string {
+  const risky = /^[=+\-@\t\r]/.test(v) && Number.isNaN(Number(v.trim()));
+  const s = risky ? `'${v}` : v;
+  return /[",\n\r;\t]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
 async function exportDiffCsv() {
   if (!result.value) return;
-  const esc = (v: string) => `"${v.replace(/"/g, '""')}"`;
-  const headerLine = ['Status', 'LeftRow', 'RightRow', ...result.value.headers.flatMap((h) => [`${h} (L)`, `${h} (R)`])]
-    .map(esc)
-    .join(',');
-  const lines = [headerLine];
-  for (const r of visibleRows.value) {
-    const vals = [
-      r.status,
-      String(r.leftRowNo ?? ''),
-      String(r.rightRowNo ?? ''),
-      ...r.cells.flatMap((c) => [c.left ?? '', c.right ?? '']),
-    ];
-    lines.push(vals.map(esc).join(','));
+  try {
+    const headerLine = ['Status', 'LeftRow', 'RightRow', 'Key', ...result.value.headers.flatMap((h) => [`${h} (L)`, `${h} (R)`])]
+      .map(csvField)
+      .join(',');
+    const lines = [headerLine];
+    for (const r of visibleRows.value) {
+      const vals = [
+        r.status,
+        String(r.leftRowNo ?? ''),
+        String(r.rightRowNo ?? ''),
+        r.keyLabel ?? '',
+        ...r.cells.flatMap((c) => [c.left ?? '', c.right ?? '']),
+      ];
+      lines.push(vals.map(csvField).join(','));
+    }
+    const saved = await saveExportReport(`table-diff-${Date.now()}.csv`, '\uFEFF' + lines.join('\n'), 'CSV File', ['csv']);
+    if (saved) emit('notify', tr(`差异 CSV 已导出: ${saved}`, `Diff CSV exported: ${saved}`), 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
   }
-  const saved = await saveExportReport(`table-diff-${Date.now()}.csv`, '\uFEFF' + lines.join('\n'), 'CSV File', ['csv']);
-  if (saved) emit('notify', `差异 CSV 已导出: ${saved}`, 'success');
+}
+
+function esc(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
+}
+
+function buildHtmlReport(res: TableCompareResultV3, leftLabel: string, rightLabel: string, onlyDiffs: boolean): string {
+  const s = res.stats;
+  const cols = res.columns ?? [];
+  const parts: string[] = [];
+  parts.push(
+    `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>ClearDiff Table Report</title><style>` +
+      `body{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;margin:24px;color:#1f2328;background:#fff}h1{font-size:18px;margin:0 0 6px}` +
+      `.paths{font-family:Consolas,monospace;font-size:12px;color:#57606a;margin-bottom:12px}.stats span{display:inline-block;margin:0 8px 8px 0;padding:3px 10px;border-radius:12px;background:#f6f8fa;font-size:12px}` +
+      `table{border-collapse:collapse;font-size:12px;width:100%}th,td{border:1px solid #d0d7de;padding:4px 8px;text-align:left;vertical-align:top}th{background:#f6f8fa;position:sticky;top:0}` +
+      `th.ign{color:#8c959f;text-decoration:line-through}th.key{color:#0969da}tr.leftOnly{background:#fbefff}tr.rightOnly{background:#ddf4ff}td.c{background:#ffebe9}td.n{font-family:Consolas,monospace;color:#57606a;text-align:right}` +
+      `del{color:#cf222e;display:block}ins{color:#1a7f37;text-decoration:none;font-weight:600;display:block}</style></head><body>`,
+  );
+  parts.push(`<h1>表格对比报告 · Table Compare Report</h1><div class="paths">L: ${esc(leftLabel)}<br>R: ${esc(rightLabel)}</div>`);
+  parts.push(
+    `<div class="stats"><span>Total: ${s.totalRows}</span><span>Same: ${s.sameRows}</span><span>Diff: ${s.diffRows} (${s.diffCells} cells)</span><span>Left only: ${s.leftOnlyRows}</span><span>Right only: ${s.rightOnlyRows}</span></div>`,
+  );
+  parts.push(`<table><thead><tr><th>${tr('状态', 'Status')}</th><th>L#</th><th>R#</th>`);
+  res.headers.forEach((h, i) => {
+    const c = cols[i];
+    const cls = c?.ignored ? ' class="ign"' : c?.isKey ? ' class="key"' : '';
+    parts.push(`<th${cls}>${esc(h)}</th>`);
+  });
+  parts.push('</tr></thead><tbody>');
+  const sym: Record<string, string> = { same: '=', diff: '≠', leftOnly: 'L', rightOnly: 'R' };
+  for (const row of res.rows) {
+    if (onlyDiffs && row.status === 'same') continue;
+    parts.push(`<tr class="${row.status}"><td>${sym[row.status]}</td><td class="n">${row.leftRowNo ?? ''}</td><td class="n">${row.rightRowNo ?? ''}</td>`);
+    for (const c of row.cells) {
+      if (row.status === 'diff' && !c.equal) parts.push(`<td class="c"><del>${esc(c.left ?? '')}</del><ins>${esc(c.right ?? '')}</ins></td>`);
+      else if (row.status === 'rightOnly') parts.push(`<td>${esc(c.right ?? '')}</td>`);
+      else parts.push(`<td>${esc(c.left ?? '')}</td>`);
+    }
+    parts.push('</tr>');
+  }
+  parts.push('</tbody></table></body></html>');
+  return parts.join('');
+}
+
+async function exportDiffHtml() {
+  if (!result.value) return;
+  try {
+    const html = await exportTableDiffHtml(result.value, loadedLeftPath.value || leftPathIn.value.trim(), loadedRightPath.value || rightPathIn.value.trim(), filterMode.value === 'diffs');
+    const saved = await saveExportReport(`table-diff-${Date.now()}.html`, html, 'HTML Report', ['html']);
+    if (saved) emit('notify', tr(`HTML 报告已导出: ${saved}`, `HTML report exported: ${saved}`), 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+function statusSymbol(s: string): string {
+  return s === 'same' ? '=' : s === 'diff' ? '≠' : s === 'leftOnly' ? 'L' : 'R';
 }
 
 onMounted(() => {
+  measure();
+  if (scrollEl.value && typeof ResizeObserver !== 'undefined') {
+    resizeObs = new ResizeObserver(measure);
+    resizeObs.observe(scrollEl.value);
+  }
   if (leftPathIn.value && rightPathIn.value) void runCompare();
+});
+
+watch(scrollEl, (el) => {
+  if (el && resizeObs) resizeObs.observe(el);
+  measure();
+});
+
+onUnmounted(() => {
+  resizeObs?.disconnect();
+  stopResize();
 });
 </script>
 
 <template>
-  <div class="session-view">
+  <div class="session-view" @keydown="onKeydown">
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
@@ -157,23 +716,38 @@ onMounted(() => {
       <button class="btn sm" :class="{ active: filterMode === 'same' }" @click="filterMode = 'same'">{{ t('filterSame') }}</button>
 
       <div class="toolbar-sep" />
-      <select v-model="delimiter" class="select" @change="runCompare">
-        <option value="">自动分隔符</option>
-        <option value=",">逗号 (,)</option>
-        <option value="\t">制表符 (TSV)</option>
-        <option value=";">分号 (;)</option>
+      <select v-model="delimiter" class="select" :title="tr('分隔符', 'Delimiter')" @change="runCompare">
+        <option value="">{{ tr('自动分隔符', 'Auto delimiter') }}</option>
+        <option value=",">{{ tr('逗号 (,)', 'Comma (,)') }}</option>
+        <option value="\t">{{ tr('制表符 (TSV)', 'Tab (TSV)') }}</option>
+        <option value=";">{{ tr('分号 (;)', 'Semicolon (;)') }}</option>
+        <option value="|">{{ tr('竖线 (|)', 'Pipe (|)') }}</option>
       </select>
-      <label class="tbl-opt"><input v-model="hasHeader" type="checkbox" @change="runCompare" /> 首行表头</label>
+      <label class="tbl-opt"><input v-model="hasHeader" type="checkbox" @change="runCompare" /> {{ tr('首行表头', 'Header row') }}</label>
+      <label class="tbl-opt" :title="tr('列顺序不同时按表头名称匹配列', 'Match columns by header name when column order differs')">
+        <input v-model="alignByHeader" type="checkbox" :disabled="!hasHeader" @change="onAlignToggle" /> {{ tr('按表头对齐列', 'Align columns by header') }}
+      </label>
       <label class="tbl-opt"><input v-model="ignoreCase" type="checkbox" @change="runCompare" /> {{ t('ignoreCase') }}</label>
-      <label class="tbl-opt"><input v-model="ignoreWhitespace" type="checkbox" @change="runCompare" /> 忽略首尾空格</label>
+      <label class="tbl-opt"><input v-model="ignoreWhitespace" type="checkbox" @change="runCompare" /> {{ tr('忽略首尾空格', 'Trim whitespace') }}</label>
       <label class="tbl-opt">
         {{ t('numericTol') }}:
         <input v-model="numericTol" class="input mono" style="width: 66px" placeholder="0.001" @change="runCompare" />
       </label>
+      <label class="tbl-opt"><input v-model="onlyDiffCols" type="checkbox" /> {{ tr('仅差异列', 'Diff columns only') }}</label>
 
       <div style="flex: 1" />
+      <template v-if="pendingCount > 0">
+        <button class="btn sm primary" :title="tr('保存到 CSV/TSV (Ctrl+S)', 'Save to CSV/TSV (Ctrl+S)')" @click="saveEdits">
+          <Icon name="save" :size="13" /> {{ tr('保存编辑', 'Save edits') }} ({{ pendingCount }})
+        </button>
+        <button class="btn sm" @click="discardEdits">{{ tr('放弃', 'Discard') }}</button>
+        <div class="toolbar-sep" />
+      </template>
       <button class="btn sm" :disabled="!result" @click="exportDiffCsv">
         <Icon name="download" :size="13" /> {{ t('exportCsv') }}
+      </button>
+      <button class="btn sm" :disabled="!result" @click="exportDiffHtml">
+        <Icon name="download" :size="13" /> {{ t('exportHtml') }}
       </button>
       <button class="btn sm" :disabled="!leftPathIn || !rightPathIn" @click="emit('save-session', leftPathIn, rightPathIn)">
         <Icon name="save" :size="13" /> {{ t('saveSession') }}
@@ -183,7 +757,7 @@ onMounted(() => {
     <div class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftPathIn" class="input mono" placeholder="左侧 CSV / TSV / XLSX / JSON..." @keydown.enter="runCompare" />
+        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / JSON...', 'Left CSV / TSV / XLSX / JSON...')" @keydown.enter="runCompare" />
         <select v-if="result && result.leftSheets.length > 0" v-model="leftSheet" class="select" style="width: 110px" @change="runCompare">
           <option v-for="sh in result.leftSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -192,7 +766,7 @@ onMounted(() => {
       <Icon name="tableCompare" :size="15" />
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightPathIn" class="input mono" placeholder="右侧 CSV / TSV / XLSX / JSON..." @keydown.enter="runCompare" />
+        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / JSON...', 'Right CSV / TSV / XLSX / JSON...')" @keydown.enter="runCompare" />
         <select v-if="result && result.rightSheets.length > 0" v-model="rightSheet" class="select" style="width: 110px" @change="runCompare">
           <option v-for="sh in result.rightSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -200,78 +774,152 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- Stats & Key Column Hint -->
+    <!-- Stats, composite key & ignored columns -->
     <div v-if="result" class="tbl-stats">
-      <span class="stat-pill">总行: {{ result.stats.totalRows }}</span>
-      <span class="stat-pill green">相同: {{ result.stats.sameRows }}</span>
-      <span class="stat-pill red">差异行: {{ result.stats.diffRows }} ({{ result.stats.diffCells }} 格)</span>
-      <span class="stat-pill purple">仅左侧: {{ result.stats.leftOnlyRows }}</span>
-      <span class="stat-pill blue">仅右侧: {{ result.stats.rightOnlyRows }}</span>
-      <span style="margin-left: auto; color: var(--text-muted)">
-        提示：点击列头 🔑 可切换主键对齐列（当前主键列：{{ keyCols.length ? keyCols.map(c => result?.headers[c] || `#${c+1}`).join(', ') : '按行号顺序' }}）
+      <span class="stat-pill">{{ tr('总行', 'Rows') }}: {{ result.stats.totalRows }}</span>
+      <span class="stat-pill green">{{ tr('相同', 'Same') }}: {{ result.stats.sameRows }}</span>
+      <span class="stat-pill red">{{ tr('差异行', 'Diff') }}: {{ result.stats.diffRows }} ({{ result.stats.diffCells }} {{ tr('格', 'cells') }})</span>
+      <span class="stat-pill purple">{{ tr('仅左侧', 'Left only') }}: {{ result.stats.leftOnlyRows }}</span>
+      <span class="stat-pill blue">{{ tr('仅右侧', 'Right only') }}: {{ result.stats.rightOnlyRows }}</span>
+      <span v-if="result.alignedByHeader" class="stat-pill">{{ tr('已按表头对齐', 'Aligned by header') }}</span>
+    </div>
+    <div v-if="result" class="tbl-keys">
+      <span class="kb-label">🔑 {{ tr('主键列', 'Key columns') }}:</span>
+      <span v-if="keyCols.length === 0" class="kb-muted">{{ tr('按行号顺序对齐', 'Aligned by row order') }}</span>
+      <span v-for="(c, i) in keyCols" :key="`k${c}`" class="chip key">
+        <button v-if="i > 0" class="chip-btn" :title="tr('前移', 'Move left')" :aria-label="tr('前移', 'Move left')" @click="moveKey(i, -1)">‹</button>
+        {{ colLabel(c) }}
+        <button v-if="i < keyCols.length - 1" class="chip-btn" :title="tr('后移', 'Move right')" :aria-label="tr('后移', 'Move right')" @click="moveKey(i, 1)">›</button>
+        <button class="chip-btn" :title="tr('移除', 'Remove')" :aria-label="tr('移除主键列', 'Remove key column')" @click="toggleKeyColumn(c)">×</button>
       </span>
+      <select v-model="addKeySelect" class="select sm-select" :title="tr('添加主键列（支持组合主键）', 'Add key column (composite keys supported)')" @change="addKeyColumn">
+        <option value="">+ {{ tr('添加主键列', 'Add key column') }}</option>
+        <template v-for="(col, i) in columns" :key="`ak${i}`">
+          <option v-if="!keyCols.includes(i)" :value="String(i)">{{ col.name }}</option>
+        </template>
+      </select>
+      <button v-if="keyCols.length" class="btn xs" @click="clearKeys">{{ tr('清除主键', 'Clear keys') }}</button>
+      <span class="kb-sep" />
+      <span class="kb-label">{{ tr('忽略列', 'Ignored') }}:</span>
+      <span v-if="ignoredCols.length === 0" class="kb-muted">{{ tr('无（点击列头 ⊘ 忽略）', 'none (click ⊘ in a header)') }}</span>
+      <span v-for="c in ignoredCols" :key="`i${c}`" class="chip ign">
+        {{ colLabel(c) }}
+        <button class="chip-btn" :title="tr('恢复比较', 'Compare again')" :aria-label="tr('恢复比较', 'Compare again')" @click="toggleIgnored(c)">×</button>
+      </span>
+      <span v-if="leftEditable || rightEditable" class="kb-hint">{{ tr('双击单元格可编辑，Ctrl+S 保存', 'Double-click a cell to edit, Ctrl+S to save') }}</span>
     </div>
 
-    <div v-if="result" class="tbl-grid-wrap">
-      <table class="tbl-grid">
-        <thead>
-          <tr>
-            <th class="col-st">状态</th>
-            <th class="col-rn">L#</th>
-            <th class="col-rn">R#</th>
-            <th
-              v-for="(hdr, idx) in result.headers"
-              :key="idx"
-              class="col-hdr"
-              :class="{ 'is-key': keyCols.includes(idx) }"
-              @click="toggleKeyColumn(idx)"
-              title="点击切换是否作为主键对齐列"
-            >
-              <span>{{ keyCols.includes(idx) ? '🔑 ' : '' }}{{ hdr }}</span>
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="row in visibleRows" :key="row.rowIndex" :class="`tr-${row.status}`">
-            <td class="col-st">
-              <span class="st-dot" :class="`tr-${row.status}`">
-                {{ row.status === 'same' ? '=' : row.status === 'diff' ? '≠' : row.status === 'leftOnly' ? 'L' : 'R' }}
-              </span>
-            </td>
-            <td class="col-rn">{{ row.leftRowNo ?? '' }}</td>
-            <td class="col-rn">{{ row.rightRowNo ?? '' }}</td>
-            <td
-              v-for="(cell, ci) in row.cells"
+    <div v-if="result" ref="scrollEl" class="tbl-scroll" @scroll.passive="onScroll">
+      <div class="tbl-canvas" :style="{ height: `${HEAD_H + totalHeight}px`, width: `${totalWidth}px` }">
+        <!-- Header -->
+        <div class="tbl-head" :style="{ width: `${totalWidth}px`, height: `${HEAD_H}px` }">
+          <div class="fx">
+            <div class="c-st">{{ tr('状态', 'St') }}</div>
+            <div class="c-rn">L#</div>
+            <div class="c-rn">R#</div>
+          </div>
+          <div :style="{ width: `${leadSpacer}px`, flex: 'none' }" />
+          <div
+            v-for="ci in renderCols"
+            :key="ci"
+            class="h-cell"
+            :class="{ 'is-key': keyCols.includes(ci), 'is-ign': ignoredCols.includes(ci), 'side-l': columns[ci]?.rightIndex == null, 'side-r': columns[ci]?.leftIndex == null }"
+            :style="{ width: `${colWidths[ci] ?? 120}px` }"
+            :title="columns[ci]?.rightIndex == null ? tr('仅左侧存在此列', 'Column only on the left') : columns[ci]?.leftIndex == null ? tr('仅右侧存在此列', 'Column only on the right') : columns[ci]?.name"
+          >
+            <span class="h-name">{{ keyCols.includes(ci) ? '🔑 ' : '' }}{{ columns[ci]?.name }}</span>
+            <button
+              class="h-btn"
+              :class="{ on: keyCols.includes(ci) }"
+              :title="tr('切换主键列', 'Toggle key column')"
+              :aria-label="tr('切换主键列', 'Toggle key column')"
+              @click="toggleKeyColumn(ci)"
+            >🔑</button>
+            <button
+              class="h-btn"
+              :class="{ on: ignoredCols.includes(ci) }"
+              :title="tr('忽略/恢复此列', 'Ignore / compare this column')"
+              :aria-label="tr('忽略/恢复此列', 'Ignore / compare this column')"
+              @click="toggleIgnored(ci)"
+            >⊘</button>
+            <span class="h-resize" @mousedown="startResize($event, ci)" />
+          </div>
+        </div>
+
+        <!-- Body (virtualized) -->
+        <div
+          v-for="item in renderRows"
+          :key="item.row.rowIndex"
+          class="t-row"
+          :class="`tr-${item.row.status}`"
+          :style="{ top: `${item.top}px`, height: `${item.h}px`, width: `${totalWidth}px` }"
+        >
+          <div class="fx">
+            <div class="c-st">
+              <span class="st-dot" :class="`tr-${item.row.status}`">{{ statusSymbol(item.row.status) }}</span>
+            </div>
+            <div class="c-rn">{{ item.row.leftRowNo ?? '' }}</div>
+            <div class="c-rn">{{ item.row.rightRowNo ?? '' }}</div>
+          </div>
+          <div :style="{ width: `${leadSpacer}px`, flex: 'none' }" />
+          <template v-for="ci in renderCols" :key="ci">
+            <div
+              v-for="v in [cellView(item.row, ci)]"
               :key="ci"
-              class="tbl-cell selectable"
-              :class="{ 'cell-diff': !cell.equal && row.status === 'diff' }"
+              class="t-cell selectable"
+              :class="{
+                'cell-diff': !v.equal && (item.row.status === 'diff' || v.edited),
+                'cell-edited': v.edited,
+                'cell-ign': v.ignored,
+              }"
+              :style="{ width: `${colWidths[ci] ?? 120}px` }"
+              :title="item.row.status === 'diff' && !v.equal ? `L: ${v.l}\nR: ${v.r}` : undefined"
+              @dblclick="openEditor(item.idx, ci)"
             >
-              <template v-if="row.status === 'same'">
-                {{ cell.left }}
-              </template>
-              <template v-else-if="row.status === 'leftOnly'">
-                <span class="val-l">{{ cell.left }}</span>
-              </template>
-              <template v-else-if="row.status === 'rightOnly'">
-                <span class="val-r">{{ cell.right }}</span>
-              </template>
-              <template v-else>
-                <template v-if="cell.equal">{{ cell.left }}</template>
-                <div v-else class="cell-split">
-                  <div class="val-l">{{ cell.left || '∅' }}</div>
-                  <div class="val-r">{{ cell.right || '∅' }}</div>
-                </div>
-              </template>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+              <template v-if="item.row.status === 'leftOnly'"><span class="val-l">{{ v.l }}</span></template>
+              <template v-else-if="item.row.status === 'rightOnly'"><span class="val-r">{{ v.r }}</span></template>
+              <template v-else-if="v.equal">{{ v.l }}</template>
+              <div v-else-if="item.h > ROW_H" class="cell-split">
+                <div class="val-l">{{ v.l || '∅' }}</div>
+                <div class="val-r">{{ v.r || '∅' }}</div>
+              </div>
+              <template v-else><span class="val-l">{{ v.l || '∅' }}</span> → <span class="val-r">{{ v.r || '∅' }}</span></template>
+            </div>
+          </template>
+        </div>
+
+        <!-- Inline editor -->
+        <div v-if="editor && editorBox" class="cell-editor" :style="editorBox" @keydown.esc.stop="editor = null">
+          <div class="ed-title">{{ columns[editor.col]?.name }}</div>
+          <label v-if="editor.hasLeft" class="ed-row">
+            <span class="side-pill left">L</span>
+            <input ref="editorLeftEl" v-model="editor.left" class="input mono" @keydown.enter="applyEditor" />
+          </label>
+          <label v-if="editor.hasRight" class="ed-row">
+            <span class="side-pill right">R</span>
+            <input
+              :ref="(el) => { if (!editor?.hasLeft) editorLeftEl = el as HTMLInputElement | null; }"
+              v-model="editor.right"
+              class="input mono"
+              @keydown.enter="applyEditor"
+            />
+          </label>
+          <div class="ed-actions">
+            <button v-if="editor.hasLeft && editor.hasRight" class="btn xs" :title="tr('左侧值复制到右侧', 'Copy left value to right')" @click="editor.right = editor.left">L → R</button>
+            <button v-if="editor.hasLeft && editor.hasRight" class="btn xs" :title="tr('右侧值复制到左侧', 'Copy right value to left')" @click="editor.left = editor.right">L ← R</button>
+            <div style="flex: 1" />
+            <button class="btn xs" @click="editor = null">{{ tr('取消', 'Cancel') }}</button>
+            <button class="btn xs primary" @click="applyEditor">{{ tr('应用', 'Apply') }}</button>
+          </div>
+        </div>
+      </div>
+      <div v-if="visibleRows.length === 0" class="tbl-empty">{{ tr('没有符合筛选条件的行', 'No rows match the current filter') }}</div>
     </div>
 
     <div v-else class="empty-state">
       <Icon name="tableCompare" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('tableCompare') }}</div>
-      <div>支持 CSV / TSV / JSON 数组 / Excel (.xlsx / .xls)，点击列头可按主键对齐无序行</div>
+      <div>{{ tr('支持 CSV / TSV / JSON 数组 / Excel (.xlsx / .xls)，可按表头对齐列、组合主键对齐无序行、忽略列并直接编辑保存 CSV', 'CSV / TSV / JSON arrays / Excel (.xlsx / .xls): align columns by header, match unordered rows by composite keys, ignore columns, and edit & save CSV cells') }}</div>
     </div>
   </div>
 </template>
@@ -283,7 +931,8 @@ onMounted(() => {
   gap: 5px;
   font-size: 12px;
 }
-.tbl-stats {
+.tbl-stats,
+.tbl-keys {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -293,52 +942,203 @@ onMounted(() => {
   font-size: 11.5px;
   flex-wrap: wrap;
 }
-.tbl-grid-wrap {
-  flex: 1;
-  overflow: auto;
+.tbl-keys {
+  padding-top: 3px;
+  padding-bottom: 4px;
 }
-.tbl-grid {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.2px;
+.kb-label {
+  color: var(--text-secondary);
+  font-weight: 600;
 }
-.tbl-grid th {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  background: var(--bg-toolbar);
-  padding: 7px 10px;
-  text-align: left;
-  border-bottom: 1px solid var(--border);
-  border-right: 1px solid var(--border-subtle);
-  white-space: nowrap;
+.kb-muted,
+.kb-hint {
+  color: var(--text-muted);
 }
-.col-hdr {
+.kb-hint {
+  margin-left: auto;
+}
+.kb-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+  margin: 0 4px;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 4px 1px 8px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+.chip.key {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.chip.ign {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+.chip-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
   cursor: pointer;
+  padding: 0 3px;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 6px;
 }
-.col-hdr:hover {
+.chip-btn:hover {
   background: var(--bg-hover);
 }
-.col-hdr.is-key {
-  color: var(--accent);
-  box-shadow: inset 0 -2px 0 var(--accent);
+.sm-select {
+  height: 22px;
+  font-size: 11.5px;
+  padding: 0 4px;
 }
-.col-st {
+.tbl-scroll {
+  flex: 1;
+  overflow: auto;
+  position: relative;
+  background: var(--bg-panel);
+  outline: none;
+}
+.tbl-canvas {
+  position: relative;
+  font-size: 12.2px;
+  min-width: 100%;
+}
+.tbl-head {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+}
+.fx {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  flex: none;
+  background: inherit;
+  box-shadow: 1px 0 0 var(--border);
+}
+.tbl-head .fx {
+  background: var(--bg-toolbar);
+}
+.c-st,
+.c-rn {
+  flex: none;
+  display: flex;
+  align-items: center;
+  border-right: 1px solid var(--border-subtle);
+}
+.c-st {
   width: 44px;
-  text-align: center !important;
+  justify-content: center;
 }
-.col-rn {
-  width: 46px;
-  text-align: right !important;
+.c-rn {
+  width: 56px;
+  justify-content: flex-end;
+  padding-right: 6px;
   font-family: var(--font-mono);
   color: var(--text-muted);
   font-size: 11px;
 }
-.tbl-grid td {
-  padding: 5px 9px;
-  border-bottom: 1px solid var(--border-subtle);
+.tbl-head .c-st,
+.tbl-head .c-rn {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.h-cell {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px 0 9px;
   border-right: 1px solid var(--border-subtle);
-  vertical-align: top;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.h-cell.is-key {
+  color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.h-cell.is-ign .h-name {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+.h-cell.side-l {
+  box-shadow: inset 0 -2px 0 var(--diff-purple);
+}
+.h-cell.side-r {
+  box-shadow: inset 0 -2px 0 var(--diff-blue);
+}
+.h-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.h-btn {
+  flex: none;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 1px 3px;
+  border-radius: 4px;
+  opacity: 0;
+  color: var(--text-secondary);
+}
+.h-cell:hover .h-btn,
+.h-btn.on,
+.h-btn:focus-visible {
+  opacity: 1;
+}
+.h-btn:hover {
+  background: var(--bg-hover);
+}
+.h-btn.on {
+  color: var(--accent);
+}
+.h-resize {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+}
+.h-resize:hover {
+  background: var(--accent-soft);
+}
+.t-row {
+  position: absolute;
+  left: 0;
+  display: flex;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+}
+.t-row:hover {
+  background: var(--bg-hover);
+}
+.t-cell {
+  flex: none;
+  padding: 4px 9px;
+  border-right: 1px solid var(--border-subtle);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 17px;
 }
 .tr-leftOnly {
   background: var(--diff-purple-bg);
@@ -349,10 +1149,21 @@ onMounted(() => {
 .cell-diff {
   background: var(--diff-red-bg);
 }
+.cell-edited {
+  box-shadow: inset 0 0 0 1px var(--diff-amber);
+  background: var(--diff-amber-bg);
+}
+.cell-ign {
+  color: var(--text-muted);
+}
 .cell-split {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
+}
+.cell-split > div {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .val-l {
   color: var(--diff-red);
@@ -366,6 +1177,7 @@ onMounted(() => {
   width: 20px;
   height: 18px;
   line-height: 18px;
+  text-align: center;
   border-radius: 4px;
   font-size: 11px;
   font-weight: 700;
@@ -384,5 +1196,44 @@ onMounted(() => {
 }
 .st-dot.tr-same {
   color: var(--text-muted);
+}
+.cell-editor {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+}
+.ed-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.ed-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ed-row .input {
+  flex: 1;
+}
+.ed-actions {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+.tbl-empty {
+  position: absolute;
+  top: 60px;
+  left: 0;
+  right: 0;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12.5px;
 }
 </style>

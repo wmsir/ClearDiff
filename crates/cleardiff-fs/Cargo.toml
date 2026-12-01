@@ -15,3 +15,10 @@ crc32fast.workspace = true
 sha2.workspace = true
 zip.workspace = true
 chrono.workspace = true
+tar = "0.4"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+trash = "5"
+sevenz-rust = { version = "0.6", default-features = false }
+
+[dev-dependencies]
+sevenz-rust = { version = "0.6", default-features = false, features = ["compress"] }

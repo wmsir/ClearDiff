@@ -36,6 +36,15 @@ defineProps<{
       <path d="M14 17h7m0 0-2.5-2.5M21 17l-2.5 2.5" />
       <path d="M21 13h-7m0 0 2.5-2.5M14 13l2.5 2.5" />
     </template>
+    <template v-else-if="name === 'folderMerge'">
+      <path d="M3 6.5A2 2 0 0 1 5 4.5h3.5l1.5 2H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-11z" />
+      <path d="M8 10v2.5c0 2 4 2 4 4.5M16 10v2.5c0 2-4 2-4 4.5M12 9.5V17" />
+    </template>
+    <template v-else-if="name === 'patchApply'">
+      <path d="M6 3h8l4 4v14H6z" />
+      <path d="M14 3v4h4" />
+      <path d="M9 12h6M12 9v6M9 17.5h6" />
+    </template>
     <template v-else-if="name === 'textCompare'">
       <rect x="3" y="3" width="8" height="18" rx="1.5" />
       <rect x="13" y="3" width="8" height="18" rx="1.5" />
@@ -160,6 +169,17 @@ defineProps<{
     </template>
     <template v-else-if="name === 'edit'">
       <path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" />
+    </template>
+    <template v-else-if="name === 'update'">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 16V8m-3.5 3.5L12 8l3.5 3.5" />
+    </template>
+    <template v-else-if="name === 'externalLink'">
+      <path d="M15 4h5v5M10 14 20 4M18 13v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+    </template>
+    <template v-else-if="name === 'keyboard'">
+      <rect x="2" y="5" width="20" height="14" rx="2" />
+      <path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M10 13h.01M14 13h.01M18 13h.01M8 16h8" />
     </template>
     <template v-else>
       <circle cx="12" cy="12" r="8" />

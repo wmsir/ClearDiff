@@ -1,6 +1,7 @@
 import type {
   AlignedDiffRow,
   DemoPathsDto,
+  DiffBoundingBox,
   DiffHunkSummary,
   DiffRowKind,
   DuplicateGroup,
@@ -16,13 +17,17 @@ import type {
   GitConflictStages,
   GitRepoInfo,
   GitStashInfo,
+  GitStatusEntry,
   HexBytePatch,
   HexDiffRange,
   HexPageResult,
   HexScanSummary,
   ImageCompareResult,
+  ImageMetadataCompare,
+  ImageMetadataDto,
   InlineSpan,
   MergeHunk,
+  MetadataRow,
   SessionKind,
   SessionStoreData,
   SyncActionItem,
@@ -32,6 +37,7 @@ import type {
   SyncPreset,
   TableAlignedRow,
   TableCellDiff,
+  TableColumnInfo,
   TableCompareOptions,
   TableCompareResult,
   TextDiffOptions,
@@ -40,6 +46,7 @@ import type {
   TextFileStats,
   ThreeWayMergeResult,
 } from './types';
+import { annotateMovedBlocks } from '../utils/movedBlocks';
 
 export interface HarmonyBridgeApi {
   getPlatform(): string;
@@ -73,6 +80,7 @@ export function getHarmonyBridge(): HarmonyBridgeApi | null {
 // Built-in virtual demo filesystem for HarmonyOS / Web instant preview
 const DEMO_FILES = new Map<string, Uint8Array>();
 const DEMO_MTIMES = new Map<string, number>();
+let demoSeeded = false;
 
 function encUtf8(s: string): Uint8Array {
   return new TextEncoder().encode(s);
@@ -134,7 +142,7 @@ function makeDemoImageDataUrl(variant: 'left' | 'right'): string {
 }
 
 function ensureDemoSeeded(): void {
-  if (DEMO_FILES.size > 0) return;
+  if (demoSeeded) return;
   const now = Date.now();
   const put = (path: string, content: string | Uint8Array, deltaMs = 0) => {
     DEMO_FILES.set(path, typeof content === 'string' ? encUtf8(content) : content);
@@ -262,7 +270,8 @@ CD-106,ClearDiff HarmonyOS PC,Desktop,299.00,600,CN`,
   const hdr = encUtf8('CDIFF\x00\x01\x00HEADER_V1_2026\x00\x00');
   b1.set(hdr, 0);
   for (let i = hdr.length; i < 240; i++) b1[i] = (i * 3 + 7) & 0xff;
-  b1.set(encUtf8('\xde\xad\xbe\xefEND_OF_IMAGE'), 240);
+  b1.set([0xde, 0xad, 0xbe, 0xef], 240);
+  b1.set(encUtf8('END_OF_IMAGE'), 244);
   const b2 = new Uint8Array(266);
   b2.set(b1, 0);
   b2[6] = 0x02;
@@ -273,6 +282,45 @@ CD-106,ClearDiff HarmonyOS PC,Desktop,299.00,600,CN`,
   b2.set(encUtf8('_SIGNED_OK'), 256);
   put('demo://hex/firmware_v1.bin', b1);
   put('demo://hex/firmware_v2.bin', b2);
+
+  put(
+    'demo://patch/service.patch',
+    `--- a/service_v1.ts
++++ b/service_v2.ts
+@@ -1,19 +1,21 @@
+-// Payment Gateway Service v1.0
++// Payment Gateway Service v2.0 (Idempotent + Audit)
+ export interface ChargeRequest {
+   orderId: string;
+   amountCents: number;
+-  currency: 'CNY' | 'USD';
++  currency: 'CNY' | 'USD' | 'EUR';
++  idempotencyKey: string;
+ }
+ 
+ export async function processPayment(req: ChargeRequest): Promise<boolean> {
+-  const timeoutMs = 3000;
+-  console.log('Charging order:', req.orderId);
++  const timeoutMs = 5000;
++  console.info('[Audit] Charging order:', req.orderId, req.idempotencyKey);
+   if (req.amountCents <= 0) {
+-    throw new Error('Invalid amount');
++    throw new Error('Amount must be positive');
+   }
+-  const endpoint = 'https://api.v1.fwpt.cn/pay';
++  const endpoint = 'https://api.v2.fwpt.cn/pay/charge';
+   const res = await fetch(endpoint, {
+     method: 'POST',
++    headers: { 'X-Idempotency-Key': req.idempotencyKey },
+     body: JSON.stringify(req),
+   });
+-  return res.ok;
++  return res.status === 200 || res.status === 201;
+ }
+`,
+  );
+
+  demoSeeded = true;
 }
 
 export function getWebDemoPaths(): DemoPathsDto {
@@ -351,7 +399,152 @@ export function detectLanguage(path: string): string {
   return map[ext] || 'plaintext';
 }
 
-export async function readTextFileWeb(path: string): Promise<TextFileDocument> {
+export async function copyPathWeb(src: string, dst: string): Promise<number> {
+  ensureDemoSeeded();
+  const harmony = getHarmonyBridge();
+  if (harmony && !src.startsWith('demo://') && !dst.startsWith('demo://')) {
+    const ok = await harmony.copyFile(src, dst);
+    if (!ok) {
+      throw new Error(`复制失败 / Copy failed: ${src} -> ${dst}`);
+    }
+    return 0;
+  }
+  const cleanSrc = src.replace(/\/+$/, '');
+  const cleanDst = dst.replace(/\/+$/, '');
+  if (DEMO_FILES.has(cleanSrc)) {
+    const bytes = new Uint8Array(DEMO_FILES.get(cleanSrc)!);
+    await writeRawBytesWeb(cleanDst, bytes);
+    return bytes.length;
+  }
+  const prefix = `${cleanSrc}/`;
+  let total = 0;
+  let matched = false;
+  for (const [k, v] of Array.from(DEMO_FILES.entries())) {
+    if (k.startsWith(prefix)) {
+      matched = true;
+      const rel = k.slice(prefix.length);
+      const copy = new Uint8Array(v);
+      await writeRawBytesWeb(`${cleanDst}/${rel}`, copy);
+      total += copy.length;
+    }
+  }
+  if (matched) return total;
+  const raw = await readRawBytesWeb(src);
+  await writeRawBytesWeb(dst, raw);
+  return raw.length;
+}
+
+export async function deletePathWeb(target: string): Promise<void> {
+  ensureDemoSeeded();
+  const harmony = getHarmonyBridge();
+  if (harmony && !target.startsWith('demo://')) {
+    const ok = await harmony.deletePath(target);
+    if (!ok) {
+      throw new Error(`删除失败 / Delete failed: ${target}`);
+    }
+    return;
+  }
+  const clean = target.replace(/\/+$/, '');
+  DEMO_FILES.delete(clean);
+  DEMO_MTIMES.delete(clean);
+  const prefix = `${clean}/`;
+  for (const key of Array.from(DEMO_FILES.keys())) {
+    if (key.startsWith(prefix)) {
+      DEMO_FILES.delete(key);
+      DEMO_MTIMES.delete(key);
+    }
+  }
+}
+
+function decodeTextWithEncoding(
+  bytes: Uint8Array,
+  encodingOverride?: string | null,
+): { text: string; encoding: string; hasBom: boolean; lineEnding: string } {
+  let hasBom = false;
+  let encoding = 'UTF-8';
+  let slice = bytes;
+
+  if (encodingOverride && encodingOverride.trim()) {
+    const raw = encodingOverride.trim();
+    const upper = raw.toUpperCase();
+    let label = 'utf-8';
+    if (upper.includes('GB18030') || upper.includes('GBK') || upper.includes('GB2312')) {
+      label = 'gb18030';
+      encoding = 'GB18030';
+    } else if (upper.includes('UTF-16LE') || upper.includes('UTF-16 LE')) {
+      label = 'utf-16le';
+      encoding = 'UTF-16 LE';
+      if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+        hasBom = true;
+        slice = bytes.subarray(2);
+      }
+    } else if (upper.includes('UTF-16BE') || upper.includes('UTF-16 BE')) {
+      label = 'utf-16be';
+      encoding = 'UTF-16 BE';
+      if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+        hasBom = true;
+        slice = bytes.subarray(2);
+      }
+    } else if (upper.includes('1252') || upper.includes('LATIN')) {
+      label = 'windows-1252';
+      encoding = 'Windows-1252';
+    } else if (upper.includes('BOM')) {
+      label = 'utf-8';
+      encoding = 'UTF-8 BOM';
+      if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+        hasBom = true;
+        slice = bytes.subarray(3);
+      }
+    } else {
+      label = raw.toLowerCase();
+      encoding = raw;
+    }
+    let decoded: string;
+    try {
+      decoded = new TextDecoder(label, { fatal: false }).decode(slice);
+    } catch {
+      decoded = decUtf8(slice);
+      encoding = 'UTF-8';
+    }
+    const lineEnding = decoded.includes('\r\n') ? 'CRLF' : decoded.includes('\r') ? 'CR' : 'LF';
+    return {
+      text: decoded.replace(/\r\n/g, '\n').replace(/\r/g, '\n'),
+      encoding,
+      hasBom,
+      lineEnding,
+    };
+  }
+
+  let label = 'utf-8';
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    hasBom = true;
+    encoding = 'UTF-8 BOM';
+    slice = bytes.subarray(3);
+  } else if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    hasBom = true;
+    encoding = 'UTF-16 LE';
+    label = 'utf-16le';
+    slice = bytes.subarray(2);
+  } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    hasBom = true;
+    encoding = 'UTF-16 BE';
+    label = 'utf-16be';
+    slice = bytes.subarray(2);
+  }
+  const decoded = new TextDecoder(label, { fatal: false }).decode(slice);
+  const lineEnding = decoded.includes('\r\n') ? 'CRLF' : decoded.includes('\r') ? 'CR' : 'LF';
+  return {
+    text: decoded.replace(/\r\n/g, '\n').replace(/\r/g, '\n'),
+    encoding,
+    hasBom,
+    lineEnding,
+  };
+}
+
+export async function readTextFileWeb(
+  path: string,
+  encodingOverride?: string | null,
+): Promise<TextFileDocument> {
   if (path.startsWith('git::')) {
     const rest = path.slice('git::'.length);
     const first = rest.indexOf('::');
@@ -370,15 +563,16 @@ export async function readTextFileWeb(path: string): Promise<TextFileDocument> {
     return { ...doc, path, readOnly: false };
   }
   const bytes = await readRawBytesWeb(path);
-  const content = decUtf8(bytes).replace(/\r\n/g, '\n');
+  const decoded = decodeTextWithEncoding(bytes, encodingOverride);
+  const content = decoded.text;
   const lines = content === '' ? 0 : content.split('\n').length;
   return {
     path,
     fileName: path.split(/[\\/]/).pop() || path,
     content,
-    encoding: 'UTF-8',
-    hasBom: bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
-    lineEnding: 'LF',
+    encoding: decoded.encoding,
+    hasBom: decoded.hasBom,
+    lineEnding: decoded.lineEnding,
     byteSize: bytes.length,
     lineCount: lines,
     language: detectLanguage(path),
@@ -690,7 +884,11 @@ export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions)
   }
   stats.totalRows = rows.length;
   stats.totalHunks = hunks.length;
-  return { rows, hunks, stats };
+  const result: TextDiffResult = { rows, hunks, stats };
+  if (opts.detectMoved) {
+    return annotateMovedBlocks(result, opts);
+  }
+  return result;
 }
 
 // ---------- 3-Way Merge Engine ----------
@@ -884,6 +1082,33 @@ async function scanFolderWeb(root: string): Promise<Map<string, WebFsItem>> {
   return map;
 }
 
+function globToRegex(mask: string): RegExp {
+  const escaped = mask
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '::DOUBLE_STAR::')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '[^/]')
+    .replace(/::DOUBLE_STAR::/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i');
+}
+
+function matchesMaskList(relPath: string, name: string, masks: string[]): boolean {
+  const segs = relPath.split('/');
+  for (const raw of masks) {
+    const m = raw.trim();
+    if (!m) continue;
+    const re = globToRegex(m);
+    if (m.includes('/')) {
+      if (re.test(relPath)) return true;
+    } else if (re.test(name) || segs.some((s) => re.test(s))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function compareFoldersWeb(
   leftRoot: string,
   rightRoot: string,
@@ -892,15 +1117,21 @@ export async function compareFoldersWeb(
   const t0 = performance.now();
   const [lm, rm] = await Promise.all([scanFolderWeb(leftRoot), scanFolderWeb(rightRoot)]);
   const keys = Array.from(new Set([...lm.keys(), ...rm.keys()])).sort();
-  const tolMs = (opts.timestampToleranceSecs || 2) * 1000;
+  const tolMs = (opts.timestampToleranceSecs ?? 2) * 1000;
+  const includeMasks = (opts.includeMasks ?? []).filter((m) => m.trim().length > 0);
+  const excludeMasks = (opts.excludeMasks ?? []).filter((m) => m.trim().length > 0);
 
-  const entries: FolderEntryNode[] = [];
+  let entries: FolderEntryNode[] = [];
   for (const rel of keys) {
     const l = lm.get(rel);
     const r = rm.get(rel);
     const isDir = Boolean(l?.isDir || r?.isDir);
     const parts = rel.split('/');
+    const depth = parts.length - 1;
+    if (opts.maxDepth != null && depth >= opts.maxDepth) continue;
     const name = parts[parts.length - 1];
+    if (excludeMasks.length > 0 && matchesMaskList(rel, name, excludeMasks)) continue;
+    if (!isDir && includeMasks.length > 0 && !matchesMaskList(rel, name, includeMasks)) continue;
     const parentRel = parts.slice(0, -1).join('/');
 
     let status: FolderDiffStatus = 'same';
@@ -908,7 +1139,15 @@ export async function compareFoldersWeb(
     if (l && r) {
       if (!isDir) {
         let sameContent = false;
-        if (opts.criteria !== 'timestampSize') {
+        if (opts.criteria === 'rulesBased') {
+          try {
+            const [dl, dr] = await Promise.all([readTextFileWeb(l.fullPath), readTextFileWeb(r.fullPath)]);
+            const diff = diffTextsWeb(dl.content, dr.content, opts.textRules);
+            sameContent = diff.stats.changedLines + diff.stats.leftOnlyLines + diff.stats.rightOnlyLines === 0;
+          } catch {
+            sameContent = l.size === r.size;
+          }
+        } else if (opts.criteria !== 'timestampSize') {
           try {
             const bl = await readRawBytesWeb(l.fullPath);
             const br = await readRawBytesWeb(r.fullPath);
@@ -942,14 +1181,27 @@ export async function compareFoldersWeb(
       relPath: rel,
       name,
       parentRel,
-      depth: parts.length - 1,
+      depth,
       isDir,
-      isArchive: !isDir && /\.(zip|jar|war)$/i.test(name),
+      isArchive: !isDir && /\.(zip|jar|war|tar|tgz|gz|7z)$/i.test(name),
       status,
       left: l ? { fullPath: l.fullPath, size: l.size, modifiedMs: l.modifiedMs, isDir: l.isDir, isArchiveEntry: false } : null,
       right: r ? { fullPath: r.fullPath, size: r.size, modifiedMs: r.modifiedMs, isDir: r.isDir, isArchiveEntry: false } : null,
       detail,
     });
+  }
+
+  if (opts.ignoreEmptyDirs || includeMasks.length > 0) {
+    const nonEmptyDirs = new Set<string>();
+    for (const e of entries) {
+      if (e.isDir) continue;
+      let p = e.parentRel;
+      while (p) {
+        nonEmptyDirs.add(p);
+        p = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+      }
+    }
+    entries = entries.filter((e) => !e.isDir || nonEmptyDirs.has(e.relPath));
   }
 
   // Bubble child status to parent dirs
@@ -1068,28 +1320,40 @@ export async function executeFolderSyncWeb(
     const rp = `${rightRoot}${sepR}${item.relPath}`;
     try {
       if (item.action === 'copyLeftToRight') {
-        if (harmony && !lp.startsWith('demo://')) await harmony.copyFile(lp, rp);
-        else {
+        if (harmony && !lp.startsWith('demo://')) {
+          const ok = await harmony.copyFile(lp, rp);
+          if (!ok) throw new Error('HarmonyOS copyFile returned false');
+        } else {
           const b = await readRawBytesWeb(lp);
           await writeRawBytesWeb(rp, b);
         }
         report.copiedFiles++;
         report.bytesTransferred += item.size;
       } else if (item.action === 'copyRightToLeft') {
-        if (harmony && !rp.startsWith('demo://')) await harmony.copyFile(rp, lp);
-        else {
+        if (harmony && !rp.startsWith('demo://')) {
+          const ok = await harmony.copyFile(rp, lp);
+          if (!ok) throw new Error('HarmonyOS copyFile returned false');
+        } else {
           const b = await readRawBytesWeb(rp);
           await writeRawBytesWeb(lp, b);
         }
         report.copiedFiles++;
         report.bytesTransferred += item.size;
       } else if (item.action === 'deleteLeft') {
-        if (harmony && !lp.startsWith('demo://')) await harmony.deletePath(lp);
-        else DEMO_FILES.delete(lp);
+        if (harmony && !lp.startsWith('demo://')) {
+          const ok = await harmony.deletePath(lp);
+          if (!ok) throw new Error('HarmonyOS deletePath returned false');
+        } else {
+          await deletePathWeb(lp);
+        }
         report.deletedItems++;
       } else if (item.action === 'deleteRight') {
-        if (harmony && !rp.startsWith('demo://')) await harmony.deletePath(rp);
-        else DEMO_FILES.delete(rp);
+        if (harmony && !rp.startsWith('demo://')) {
+          const ok = await harmony.deletePath(rp);
+          if (!ok) throw new Error('HarmonyOS deletePath returned false');
+        } else {
+          await deletePathWeb(rp);
+        }
         report.deletedItems++;
       }
     } catch (err) {
@@ -1144,14 +1408,29 @@ export function compareTableTextsWeb(
 ): TableCompareResult {
   const parse = (txt: string): { headers: string[]; rows: string[][] } => {
     if (isJson) {
-      const arr = JSON.parse(txt || '[]') as Array<Record<string, unknown>>;
+      const parsed: unknown = JSON.parse(txt.trim() || '[]');
+      const arr: Array<Record<string, unknown>> = Array.isArray(parsed)
+        ? parsed.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object')
+        : parsed !== null && typeof parsed === 'object'
+          ? [parsed as Record<string, unknown>]
+          : [];
       const headers: string[] = [];
+      const seen = new Set<string>();
       for (const obj of arr) {
-        if (obj && typeof obj === 'object') {
-          for (const k of Object.keys(obj)) if (!headers.includes(k)) headers.push(k);
+        for (const k of Object.keys(obj)) {
+          if (!seen.has(k)) {
+            seen.add(k);
+            headers.push(k);
+          }
         }
       }
-      const rows = arr.map((obj) => headers.map((h) => (obj[h] == null ? '' : String(obj[h]))));
+      const rows = arr.map((obj) =>
+        headers.map((h) => {
+          const val = obj[h];
+          if (val == null) return '';
+          return typeof val === 'object' ? JSON.stringify(val) : String(val);
+        }),
+      );
       return { headers, rows };
     }
     const all = parseCsvText(txt, opts.delimiter);
@@ -1163,8 +1442,74 @@ export function compareTableTextsWeb(
 
   const l = parse(leftText);
   const r = parse(rightText);
-  const cols = Math.max(l.headers.length, r.headers.length, ...l.rows.map((x) => x.length), ...r.rows.map((x) => x.length), 0);
-  const headers = Array.from({ length: cols }, (_, i) => l.headers[i] || r.headers[i] || `Col ${i + 1}`);
+
+  const ignoredSet = new Set<number>(opts.ignoredColumns ?? []);
+  const keySet = new Set<number>(opts.keyColumns ?? []);
+  const alignedByHeader = Boolean(opts.alignByHeader && opts.hasHeader);
+
+  let headers: string[] = [];
+  let columns: TableColumnInfo[] = [];
+  let leftColMap: Array<number | null> = [];
+  let rightColMap: Array<number | null> = [];
+
+  if (alignedByHeader) {
+    const rMap = new Map<string, number>();
+    r.headers.forEach((h, idx) => {
+      const k = opts.ignoreCase ? h.trim().toLowerCase() : h.trim();
+      if (!rMap.has(k)) rMap.set(k, idx);
+    });
+    const usedR = new Set<number>();
+    l.headers.forEach((h, li) => {
+      const k = opts.ignoreCase ? h.trim().toLowerCase() : h.trim();
+      const ri = rMap.has(k) && !usedR.has(rMap.get(k)!) ? rMap.get(k)! : null;
+      if (ri !== null) usedR.add(ri);
+      const colIdx = headers.length;
+      headers.push(h || `Col ${colIdx + 1}`);
+      leftColMap.push(li);
+      rightColMap.push(ri);
+      columns.push({
+        name: headers[colIdx],
+        leftIndex: li,
+        rightIndex: ri,
+        ignored: ignoredSet.has(colIdx),
+        isKey: keySet.has(colIdx),
+      });
+    });
+    r.headers.forEach((h, ri) => {
+      if (usedR.has(ri)) return;
+      const colIdx = headers.length;
+      headers.push(h || `Col ${colIdx + 1}`);
+      leftColMap.push(null);
+      rightColMap.push(ri);
+      columns.push({
+        name: headers[colIdx],
+        leftIndex: null,
+        rightIndex: ri,
+        ignored: ignoredSet.has(colIdx),
+        isKey: keySet.has(colIdx),
+      });
+    });
+  } else {
+    const cols = Math.max(
+      l.headers.length,
+      r.headers.length,
+      ...l.rows.map((x) => x.length),
+      ...r.rows.map((x) => x.length),
+      0,
+    );
+    headers = Array.from({ length: cols }, (_, i) => l.headers[i] || r.headers[i] || `Col ${i + 1}`);
+    leftColMap = Array.from({ length: cols }, (_, i) => i);
+    rightColMap = Array.from({ length: cols }, (_, i) => i);
+    columns = headers.map((name, i) => ({
+      name,
+      leftIndex: i,
+      rightIndex: i,
+      ignored: ignoredSet.has(i),
+      isKey: keySet.has(i),
+    }));
+  }
+
+  const cols = headers.length;
 
   const eq = (a: string, b: string) => {
     let sa = opts.ignoreWhitespace ? a.trim() : a;
@@ -1180,6 +1525,11 @@ export function compareTableTextsWeb(
     return sa === sb;
   };
 
+  const getCell = (row: string[], map: Array<number | null>, c: number): string => {
+    const srcIdx = map[c];
+    return srcIdx == null ? '' : (row[srcIdx] ?? '');
+  };
+
   const aligned: TableAlignedRow[] = [];
   const stats = { totalRows: 0, sameRows: 0, diffRows: 0, leftOnlyRows: 0, rightOnlyRows: 0, diffCells: 0 };
 
@@ -1188,9 +1538,9 @@ export function compareTableTextsWeb(
     if (li && ri) {
       let diffC = 0;
       for (let c = 0; c < cols; c++) {
-        const lv = li[1][c] ?? '';
-        const rv = ri[1][c] ?? '';
-        const isEq = eq(lv, rv);
+        const lv = getCell(li[1], leftColMap, c);
+        const rv = getCell(ri[1], rightColMap, c);
+        const isEq = ignoredSet.has(c) || eq(lv, rv);
         if (!isEq) diffC++;
         cells.push({ left: lv, right: rv, equal: isEq });
       }
@@ -1198,31 +1548,35 @@ export function compareTableTextsWeb(
       else { stats.diffRows++; stats.diffCells += diffC; }
       aligned.push({ rowIndex: aligned.length, leftRowNo: li[0], rightRowNo: ri[0], status: diffC === 0 ? 'same' : 'diff', keyLabel, cells });
     } else if (li) {
-      for (let c = 0; c < cols; c++) cells.push({ left: li[1][c] ?? '', right: null, equal: false });
+      for (let c = 0; c < cols; c++) cells.push({ left: getCell(li[1], leftColMap, c), right: null, equal: ignoredSet.has(c) });
       stats.leftOnlyRows++;
       aligned.push({ rowIndex: aligned.length, leftRowNo: li[0], rightRowNo: null, status: 'leftOnly', keyLabel, cells });
     } else if (ri) {
-      for (let c = 0; c < cols; c++) cells.push({ left: null, right: ri[1][c] ?? '', equal: false });
+      for (let c = 0; c < cols; c++) cells.push({ left: null, right: getCell(ri[1], rightColMap, c), equal: ignoredSet.has(c) });
       stats.rightOnlyRows++;
       aligned.push({ rowIndex: aligned.length, leftRowNo: null, rightRowNo: ri[0], status: 'rightOnly', keyLabel, cells });
     }
   };
 
   if (opts.keyColumns && opts.keyColumns.length > 0) {
-    const makeKey = (row: string[]) => opts.keyColumns.map((c) => {
-      const v = opts.ignoreWhitespace ? (row[c] ?? '').trim() : (row[c] ?? '');
-      return opts.ignoreCase ? v.toLowerCase() : v;
-    }).join(' | ');
+    const makeKey = (row: string[], map: Array<number | null>) =>
+      opts.keyColumns
+        .map((c) => {
+          const raw = getCell(row, map, c);
+          const v = opts.ignoreWhitespace ? raw.trim() : raw;
+          return opts.ignoreCase ? v.toLowerCase() : v;
+        })
+        .join(' | ');
     const lb = new Map<string, Array<[number, string[]]>>();
     const rb = new Map<string, Array<[number, string[]]>>();
     const order: string[] = [];
     l.rows.forEach((row, idx) => {
-      const k = makeKey(row);
+      const k = makeKey(row, leftColMap);
       if (!lb.has(k)) { lb.set(k, []); order.push(k); }
       lb.get(k)!.push([idx + 1, row]);
     });
     r.rows.forEach((row, idx) => {
-      const k = makeKey(row);
+      const k = makeKey(row, rightColMap);
       if (!lb.has(k) && !rb.has(k)) order.push(k);
       if (!rb.has(k)) rb.set(k, []);
       rb.get(k)!.push([idx + 1, row]);
@@ -1240,7 +1594,41 @@ export function compareTableTextsWeb(
     }
   }
   stats.totalRows = aligned.length;
-  return { headers, leftSheets: [], rightSheets: [], activeLeftSheet: null, activeRightSheet: null, rows: aligned, stats };
+  return {
+    headers,
+    leftSheets: [],
+    rightSheets: [],
+    activeLeftSheet: null,
+    activeRightSheet: null,
+    rows: aligned,
+    stats,
+    columns,
+    alignedByHeader,
+  };
+}
+
+export function exportTableDiffHtmlWeb(
+  result: TableCompareResult,
+  leftLabel: string,
+  rightLabel: string,
+  onlyDiffs: boolean,
+): string {
+  const esc = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const rows = onlyDiffs ? result.rows.filter((r) => r.status !== 'same') : result.rows;
+  const ths = ['Status', 'L#', 'R#', ...result.headers].map((h) => `<th>${esc(h)}</th>`).join('');
+  const trs = rows
+    .map((r) => {
+      const tds = r.cells
+        .map((c) => {
+          const val = c.equal ? (c.left ?? '') : `${c.left ?? ''} ⇒ ${c.right ?? ''}`;
+          return `<td class="${c.equal ? '' : 'diff'}">${esc(val)}</td>`;
+        })
+        .join('');
+      return `<tr class="${esc(r.status)}"><td>${esc(r.status)}</td><td>${r.leftRowNo ?? ''}</td><td>${r.rightRowNo ?? ''}</td>${tds}</tr>`;
+    })
+    .join('\n');
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>ClearDiff Table Report</title><style>body{font-family:sans-serif;background:#f7f9fc;color:#1e2430;margin:0;padding:16px}table{width:100%;border-collapse:collapse;background:#fff}th,td{border:1px solid #dfe4ee;padding:5px 8px;font-size:12px;text-align:left}th{background:#eef2f7}td.diff{background:#ffeff1;color:#cf222e}</style></head><body><h2>Table Compare: ${esc(leftLabel)} ⇄ ${esc(rightLabel)}</h2><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></body></html>`;
 }
 
 // ---------- Hex Compare Engine ----------
@@ -1287,6 +1675,27 @@ export async function readHexPageWeb(
     leftBytes: Array.from(lb.subarray(offset, offset + pageSize)),
     rightBytes: Array.from(rb.subarray(offset, offset + pageSize)),
   };
+}
+
+export async function findHexPatternWeb(
+  path: string,
+  pattern: number[],
+  startOffset: number,
+): Promise<number | null> {
+  if (!pattern || pattern.length === 0) return null;
+  const bytes = await readRawBytesWeb(path).catch(() => new Uint8Array());
+  const start = Math.max(0, startOffset);
+  for (let i = start; i <= bytes.length - pattern.length; i++) {
+    let ok = true;
+    for (let j = 0; j < pattern.length; j++) {
+      if (bytes[i + j] !== (pattern[j] & 0xff)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return i;
+  }
+  return null;
 }
 
 export async function patchHexFileWeb(path: string, patches: HexBytePatch[]): Promise<number> {
@@ -1353,6 +1762,10 @@ export async function compareImagesWeb(
 
   let mismatched = 0;
   let maxDelta = 0;
+  let minX = outW;
+  let minY = outH;
+  let maxX = -1;
+  let maxY = -1;
 
   for (let y = 0; y < outH; y++) {
     for (let x = 0; x < outW; x++) {
@@ -1370,6 +1783,10 @@ export async function compareImagesWeb(
         if (delta > maxDelta) maxDelta = delta;
         if (delta > tolerance) {
           mismatched++;
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
           out.data[di] = Math.min(255, 160 + Math.round((delta * 95) / 255));
           out.data[di + 1] = 36;
           out.data[di + 2] = 56;
@@ -1382,9 +1799,18 @@ export async function compareImagesWeb(
           out.data[di + 2] = m;
           out.data[di + 3] = 255;
         }
+      } else if (!inL && !inR) {
+        out.data[di] = 0;
+        out.data[di + 1] = 0;
+        out.data[di + 2] = 0;
+        out.data[di + 3] = 0;
       } else {
         mismatched++;
         maxDelta = 255;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
         out.data[di] = 56;
         out.data[di + 1] = 189;
         out.data[di + 2] = 248;
@@ -1396,6 +1822,10 @@ export async function compareImagesWeb(
 
   const totalPixels = outW * outH;
   const sameDimensions = lImg.naturalWidth === rImg.naturalWidth && lImg.naturalHeight === rImg.naturalHeight;
+  const diffBbox: DiffBoundingBox | null =
+    mismatched > 0 && maxX >= minX && maxY >= minY
+      ? { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1, pixelCount: mismatched }
+      : null;
   return {
     left: {
       path: leftPath, width: lImg.naturalWidth, height: lImg.naturalHeight,
@@ -1413,7 +1843,51 @@ export async function compareImagesWeb(
       maxChannelDelta: maxDelta,
       identical: sameDimensions && mismatched === 0,
       sameDimensions,
+      diffBbox,
     },
+  };
+}
+
+export async function compareImageMetadataWeb(
+  leftPath: string,
+  rightPath: string,
+): Promise<ImageMetadataCompare> {
+  const cmp = await compareImagesWeb(leftPath, rightPath, 0, false);
+  const toMeta = (m: ImageCompareResult['left']): ImageMetadataDto => ({
+    path: m.path,
+    format: m.format,
+    width: m.width,
+    height: m.height,
+    colorType: m.colorType,
+    bitsPerPixel: 32,
+    hasAlpha: true,
+    fileSize: m.fileSize,
+    sha256: m.sha256,
+    exif: [],
+  });
+  const left = toMeta(cmp.left);
+  const right = toMeta(cmp.right);
+  const specs: Array<[string, string, string, string]> = [
+    ['format', 'Format', left.format, right.format],
+    ['dimensions', 'Dimensions', `${left.width} × ${left.height}`, `${right.width} × ${right.height}`],
+    ['colorType', 'Color Type', left.colorType, right.colorType],
+    ['bitsPerPixel', 'Bits/Pixel', String(left.bitsPerPixel), String(right.bitsPerPixel)],
+    ['hasAlpha', 'Alpha Channel', String(left.hasAlpha), String(right.hasAlpha)],
+    ['fileSize', 'File Size', String(left.fileSize), String(right.fileSize)],
+  ];
+  const rows: MetadataRow[] = specs.map(([key, label, lv, rv]) => ({
+    key,
+    group: 'basic',
+    label,
+    left: lv,
+    right: rv,
+    differs: lv !== rv,
+  }));
+  return {
+    left,
+    right,
+    rows,
+    differingRows: rows.filter((r) => r.differs).length,
   };
 }
 
@@ -1421,12 +1895,36 @@ export async function compareImagesWeb(
 
 const WEB_STORE_KEY = 'cleardiff_store_v1';
 
+const DEFAULT_WEB_PREFERENCES = {
+  locale: 'zh-CN' as const,
+  theme: 'light' as const,
+  fontSize: 13,
+  tabSize: 4,
+  showLineNumbers: true,
+  showWhitespace: false,
+  wordWrap: false,
+  confirmBeforeDelete: true,
+  timestampToleranceSecs: 2,
+  editorFontFamily: '',
+  checkUpdates: true,
+  autoRefresh: true,
+  viewDefaults: {} as Record<string, Record<string, unknown>>,
+  skippedUpdateVersion: '',
+  permanentDelete: false,
+};
+
 export function loadStoreWeb(): SessionStoreData {
   const harmony = getHarmonyBridge();
   const raw = harmony ? harmony.readStorage() : localStorage.getItem(WEB_STORE_KEY) || '';
   if (raw) {
     try {
-      return JSON.parse(raw) as SessionStoreData;
+      const parsed = JSON.parse(raw) as Partial<SessionStoreData>;
+      return {
+        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+        recents: Array.isArray(parsed.recents) ? parsed.recents : [],
+        preferences: { ...DEFAULT_WEB_PREFERENCES, ...(parsed.preferences ?? {}) },
+        folderFilterPresets: Array.isArray(parsed.folderFilterPresets) ? parsed.folderFilterPresets : [],
+      };
     } catch {
       // ignore corrupted
     }
@@ -1434,17 +1932,8 @@ export function loadStoreWeb(): SessionStoreData {
   return {
     sessions: [],
     recents: [],
-    preferences: {
-      locale: 'zh-CN',
-      theme: 'light',
-      fontSize: 13,
-      tabSize: 4,
-      showLineNumbers: true,
-      showWhitespace: false,
-      wordWrap: false,
-      confirmBeforeDelete: true,
-      timestampToleranceSecs: 2,
-    },
+    preferences: { ...DEFAULT_WEB_PREFERENCES },
+    folderFilterPresets: [],
   };
 }
 
@@ -1463,20 +1952,71 @@ export function exportUnifiedPatchWeb(
   rightLabel: string,
   left: string,
   right: string,
+  contextRadius = 3,
 ): string {
   const diff = diffTextsWeb(left, right, {
     ignoreCase: false, whitespace: 'exact', ignoreBlankLines: false, ignoreLineEndings: true,
     ignoreComments: false, unimportantRegexes: [], algorithm: 'myers', computeInline: false,
   });
+  const rows = diff.rows;
+  const ctx = Math.max(0, Math.floor(contextRadius));
   const out = [`--- ${leftLabel}`, `+++ ${rightLabel}`];
+
+  // Merge hunks whose context windows overlap
+  const ranges: Array<{ start: number; end: number }> = [];
   for (const h of diff.hunks) {
-    out.push(`@@ -${h.leftStartLine},${h.leftLineCount} +${h.rightStartLine},${h.rightLineCount} @@`);
-    for (let i = h.startRow; i <= h.endRow; i++) {
-      const r = diff.rows[i];
-      if (!r) continue;
-      if (r.leftText != null && (r.kind === 'leftOnly' || r.kind === 'changed')) out.push(`-${r.leftText}`);
-      if (r.rightText != null && (r.kind === 'rightOnly' || r.kind === 'changed')) out.push(`+${r.rightText}`);
+    const s = Math.max(0, h.startRow - ctx);
+    const e = Math.min(rows.length - 1, h.endRow + ctx);
+    if (ranges.length > 0 && s <= ranges[ranges.length - 1].end + 1) {
+      ranges[ranges.length - 1].end = Math.max(ranges[ranges.length - 1].end, e);
+    } else {
+      ranges.push({ start: s, end: e });
     }
+  }
+
+  for (const rng of ranges) {
+    const body: string[] = [];
+    let oldStart = 0;
+    let newStart = 0;
+    let oldCount = 0;
+    let newCount = 0;
+    let i = rng.start;
+
+    while (i <= rng.end) {
+      const r = rows[i];
+      if (!r) { i++; continue; }
+      if (r.kind === 'equal' || r.kind === 'unimportant') {
+        if (oldStart === 0 && r.leftLineNo != null) oldStart = r.leftLineNo;
+        if (newStart === 0 && r.rightLineNo != null) newStart = r.rightLineNo;
+        body.push(` ${r.leftText ?? ''}`);
+        oldCount++;
+        newCount++;
+        i++;
+      } else {
+        // Group all deletions before all additions for this contiguous change block
+        const dels: string[] = [];
+        const adds: string[] = [];
+        while (i <= rng.end && rows[i] && rows[i].kind !== 'equal' && rows[i].kind !== 'unimportant') {
+          const cur = rows[i];
+          if (cur.leftText != null && (cur.kind === 'leftOnly' || cur.kind === 'changed')) {
+            if (oldStart === 0 && cur.leftLineNo != null) oldStart = cur.leftLineNo;
+            dels.push(`-${cur.leftText}`);
+            oldCount++;
+          }
+          if (cur.rightText != null && (cur.kind === 'rightOnly' || cur.kind === 'changed')) {
+            if (newStart === 0 && cur.rightLineNo != null) newStart = cur.rightLineNo;
+            adds.push(`+${cur.rightText}`);
+            newCount++;
+          }
+          i++;
+        }
+        body.push(...dels, ...adds);
+      }
+    }
+    if (oldCount === 0 && oldStart === 0) oldStart = 0;
+    if (newCount === 0 && newStart === 0) newStart = 0;
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+    out.push(...body);
   }
   return out.join('\n') + '\n';
 }
@@ -1668,6 +2208,7 @@ export async function findDuplicateFilesWeb(root: string): Promise<DuplicateGrou
 // ---------- Built-in Git Demo Engine (HarmonyOS PC / Web Instant Preview) ----------
 
 const DEMO_GIT_EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const DEMO_GIT_MERGE_BASE_SHA = '7d21c034f8a12b6e9c0d1234567890abcdef0003';
 
 const DEMO_GIT_COMMITS: GitCommitInfo[] = [
   {
@@ -1738,15 +2279,21 @@ const DEMO_GIT_WORKING_TREE: Record<string, string> = {
   'README.md': `${DEMO_GIT_FEATURE_FILES['README.md']}\n> Working tree preview: unstaged documentation edit ready for inline editing & Ctrl+S save.\n`,
 };
 
+const DEMO_GIT_MAIN_TIP_FILES: Record<string, string> = {
+  ...DEMO_GIT_MAIN_FILES,
+  'CHANGELOG.md': `# Changelog\n\n## 1.0.0-hotfix (main)\n- Maintenance patch landed on main after branching feature/v1.0.1\n`,
+};
+
 function getDemoGitSnapshot(gitRef: string): Record<string, string> {
   const ref = gitRef.trim();
   if (ref === DEMO_GIT_EMPTY_TREE_SHA) return {};
   if (ref === 'WORKING_TREE') return DEMO_GIT_WORKING_TREE;
   if (ref === 'INDEX') return DEMO_GIT_INDEX_FILES;
   if (ref === 'stash@{0}') return DEMO_GIT_STASH0_FILES;
+  if (ref === 'main' || ref === 'origin/main') {
+    return DEMO_GIT_MAIN_TIP_FILES;
+  }
   if (
-    ref === 'main' ||
-    ref === 'origin/main' ||
     ref === 'v1.0.0' ||
     ref === '7d21c03' ||
     ref === '7d21c034f8a12b6e9c0d1234567890abcdef0003' ||
@@ -2042,13 +2589,122 @@ export function exportGitDiffHtmlWeb(repoRoot: string, result: GitCompareResult)
 }
 
 export function configureGitExternalToolWeb(exePath?: string | null): string {
-  const exe = (exePath?.trim() || 'cleardiff').replace(/\\/g, '/');
+  const exe = (exePath?.trim() || 'cleardiff').replace(/\\/g, '/').replace(/'/g, `'\\''`);
   return [
     'git config --global diff.tool cleardiff',
-    `git config --global difftool.cleardiff.cmd '"${exe}" "$LOCAL" "$REMOTE"'`,
+    `git config --global difftool.cleardiff.cmd "'${exe}' \\"$LOCAL\\" \\"$REMOTE\\""`,
     'git config --global difftool.prompt false',
     'git config --global merge.tool cleardiff',
-    `git config --global mergetool.cleardiff.cmd '"${exe}" "$LOCAL" "$REMOTE" "$BASE" "$MERGED"'`,
-    'git config --global mergetool.cleardiff.trustExitCode true',
+    `git config --global mergetool.cleardiff.cmd "'${exe}' \\"$LOCAL\\" \\"$REMOTE\\" \\"$BASE\\" \\"$MERGED\\""`,
+    'git config --global mergetool.cleardiff.trustExitCode false',
   ].join('\n');
+}
+
+export function findGitMergeBaseWeb(
+  _repoRoot: string,
+  leftRef: string,
+  rightRef: string,
+): string {
+  if (leftRef.trim() === rightRef.trim()) return leftRef.trim();
+  return DEMO_GIT_MERGE_BASE_SHA;
+}
+
+export function compareGitRefsMergeBaseWeb(
+  repoRoot: string,
+  leftRef: string,
+  rightRef: string,
+): GitCompareResult {
+  const base = findGitMergeBaseWeb(repoRoot, leftRef, rightRef);
+  const res = compareGitRefsWeb(repoRoot, base, rightRef);
+  return {
+    ...res,
+    leftRef: base,
+    mergeBase: base,
+    requestedLeftRef: leftRef,
+  };
+}
+
+export function searchGitCommitsWeb(
+  _repoRoot: string,
+  query: string,
+  _allRefs = false,
+  maxCount = 80,
+): GitCommitInfo[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return DEMO_GIT_COMMITS.slice(0, maxCount);
+  return DEMO_GIT_COMMITS.filter(
+    (c) =>
+      c.hash.toLowerCase().includes(q) ||
+      c.shortHash.toLowerCase().includes(q) ||
+      c.subject.toLowerCase().includes(q) ||
+      c.author.toLowerCase().includes(q),
+  ).slice(0, maxCount);
+}
+
+export function getGitStatusEntriesWeb(_repoRoot: string): GitStatusEntry[] {
+  const keys = new Set<string>([
+    ...Object.keys(DEMO_GIT_FEATURE_FILES),
+    ...Object.keys(DEMO_GIT_INDEX_FILES),
+    ...Object.keys(DEMO_GIT_WORKING_TREE),
+    ...DEMO_GIT_CONFLICT_FILES,
+  ]);
+  const entries: GitStatusEntry[] = [];
+  for (const rel of Array.from(keys).sort()) {
+    const inHead = rel in DEMO_GIT_FEATURE_FILES;
+    const inIdx = rel in DEMO_GIT_INDEX_FILES;
+    const inWt = rel in DEMO_GIT_WORKING_TREE;
+    const headTxt = DEMO_GIT_FEATURE_FILES[rel];
+    const idxTxt = DEMO_GIT_INDEX_FILES[rel];
+    const wtTxt = DEMO_GIT_WORKING_TREE[rel];
+    const isConflicted = DEMO_GIT_CONFLICT_FILES.includes(rel);
+
+    const indexStatus = !inHead && inIdx ? 'A' : inHead && !inIdx ? 'D' : headTxt !== idxTxt ? 'M' : ' ';
+    const worktreeStatus = !inIdx && inWt ? '?' : inIdx && !inWt ? 'D' : idxTxt !== wtTxt ? 'M' : ' ';
+    const isUntracked = !inHead && !inIdx && inWt;
+    const isStaged = indexStatus !== ' ';
+    const hasUnstaged = worktreeStatus !== ' ';
+    if (!isStaged && !hasUnstaged && !isConflicted) continue;
+    entries.push({
+      path: rel,
+      oldPath: null,
+      indexStatus: isConflicted ? 'U' : indexStatus,
+      worktreeStatus: isConflicted ? 'U' : worktreeStatus,
+      isStaged,
+      hasUnstaged,
+      isUntracked,
+      isConflicted,
+    });
+  }
+  return entries;
+}
+
+function assertSafeDemoRelPath(relPath: string): string {
+  const norm = relPath.replace(/\\/g, '/');
+  if (
+    !norm ||
+    norm.startsWith('/') ||
+    /^[A-Za-z]:/.test(norm) ||
+    norm.split('/').some((s) => s === '..' || s === '.' || s.toLowerCase() === '.git' || s === '')
+  ) {
+    throw new Error(`无效相对路径 / Invalid relative path: ${relPath}`);
+  }
+  return norm;
+}
+
+export function stageGitFileWeb(_repoRoot: string, relPath: string): void {
+  const norm = assertSafeDemoRelPath(relPath);
+  if (norm in DEMO_GIT_WORKING_TREE) {
+    DEMO_GIT_INDEX_FILES[norm] = DEMO_GIT_WORKING_TREE[norm];
+  } else {
+    delete DEMO_GIT_INDEX_FILES[norm];
+  }
+}
+
+export function unstageGitFileWeb(_repoRoot: string, relPath: string): void {
+  const norm = assertSafeDemoRelPath(relPath);
+  if (norm in DEMO_GIT_FEATURE_FILES) {
+    DEMO_GIT_INDEX_FILES[norm] = DEMO_GIT_FEATURE_FILES[norm];
+  } else {
+    delete DEMO_GIT_INDEX_FILES[norm];
+  }
 }

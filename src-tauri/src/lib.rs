@@ -1,5 +1,7 @@
+pub mod cli;
 pub mod commands;
 pub mod demo;
+pub mod watcher;
 
 use std::path::{Path, PathBuf};
 use tauri::Manager;
@@ -158,11 +160,86 @@ fn resolve_workspace_dir(fallback_app_data: &Path) -> PathBuf {
     fallback_app_data.to_path_buf()
 }
 
+/// Lexically normalizes `.` and `..` segments against `cwd` so relative CLI paths
+/// such as `../old/a.ts` pass `validate_path` without requiring the target to exist yet.
+fn normalize_cli_path(raw: &str, cwd: Option<&Path>) -> String {
+    use std::path::Component;
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    cleardiff_core::clean_display_path(&out)
+}
+
+fn collect_gui_positional_args(args: &[String], cwd: Option<&Path>) -> Vec<String> {
+    let mut positional = Vec::new();
+    let mut after_double_dash = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if after_double_dash {
+            positional.push(normalize_cli_path(a, cwd));
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if a.starts_with("-psn_") {
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            // Skip unknown `--flag value` pair if the next arg isn't a flag and isn't an existing path
+            if !a.contains('=') {
+                if let Some(next) = args.get(i + 1) {
+                    let next_path = cwd.map(|c| c.join(next)).unwrap_or_else(|| PathBuf::from(next));
+                    if !next.starts_with('-') && !next_path.exists() {
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            // Treat as a filename if it exists on disk (e.g. `-old.txt`), else skip as unknown short flag.
+            let cand = cwd.map(|c| c.join(a)).unwrap_or_else(|| PathBuf::from(a));
+            if cand.exists() {
+                positional.push(normalize_cli_path(a, cwd));
+            }
+            i += 1;
+            continue;
+        }
+        positional.push(normalize_cli_path(a, cwd));
+        i += 1;
+    }
+    positional
+}
+
 fn parse_cli_args() -> Option<CliLaunchArgs> {
-    let raw_args: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .collect();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let cwd = std::env::current_dir().ok();
+    let raw_args = collect_gui_positional_args(&raw, cwd.as_deref());
     if raw_args.len() < 2 {
         return None;
     }
@@ -186,6 +263,10 @@ fn parse_cli_args() -> Option<CliLaunchArgs> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Some(exit_code) = cli::try_run_headless() {
+        std::process::exit(exit_code);
+    }
+
     let cli_launch = parse_cli_args();
 
     tauri::Builder::default()
@@ -214,34 +295,48 @@ pub fn run() {
             commands::pick_folder_cmd,
             commands::save_file_dialog_cmd,
             commands::reveal_in_explorer_cmd,
+            commands::open_external_url_cmd,
+            commands::watch_active_paths_cmd,
             commands::detect_session_kind_cmd,
             commands::load_session_store_cmd,
             commands::upsert_session_cmd,
             commands::delete_session_cmd,
             commands::record_recent_cmd,
             commands::save_preferences_cmd,
+            commands::upsert_filter_preset_cmd,
+            commands::delete_filter_preset_cmd,
             commands::ensure_demo_workspace_cmd,
             commands::read_text_file_cmd,
             commands::read_archive_text_entry_cmd,
             commands::save_text_file_cmd,
             commands::diff_texts_cmd,
             commands::merge_three_way_cmd,
+            commands::parse_unified_patch_cmd,
+            commands::apply_unified_patch_cmd,
             commands::export_unified_patch_cmd,
             commands::export_text_diff_html_cmd,
             commands::compare_folders_cmd,
             commands::plan_folder_sync_cmd,
             commands::execute_folder_sync_cmd,
+            commands::compare_folders_three_way_cmd,
+            commands::execute_folder_merge_cmd,
             commands::copy_path_cmd,
             commands::delete_path_cmd,
             commands::touch_path_cmd,
             commands::export_folder_diff_html_cmd,
             commands::compare_table_files_cmd,
             commands::compare_table_texts_cmd,
+            commands::save_table_cell_edits_cmd,
+            commands::export_table_diff_html_cmd,
             commands::scan_hex_diff_cmd,
             commands::read_hex_page_cmd,
             commands::find_hex_pattern_cmd,
             commands::patch_hex_file_cmd,
+            commands::find_next_hex_diff_cmd,
+            commands::scan_hex_aligned_cmd,
+            commands::read_hex_dual_slice_cmd,
             commands::compare_images_cmd,
+            commands::compare_image_metadata_cmd,
             commands::write_report_file_cmd,
             commands::format_structured_text_cmd,
             commands::rename_path_cmd,
@@ -259,6 +354,12 @@ pub fn run() {
             commands::export_git_diff_patch_cmd,
             commands::export_git_diff_html_cmd,
             commands::configure_git_external_tool_cmd,
+            commands::find_git_merge_base_cmd,
+            commands::compare_git_refs_merge_base_cmd,
+            commands::search_git_commits_cmd,
+            commands::get_git_status_entries_cmd,
+            commands::stage_git_file_cmd,
+            commands::unstage_git_file_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClearDiff application");

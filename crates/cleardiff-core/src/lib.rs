@@ -5,13 +5,67 @@ pub mod session;
 use std::path::{Component, Path, PathBuf};
 
 pub use encoding::{
-    decode_bytes, detect_line_ending, encode_text, is_probably_binary, read_text_file,
-    write_text_file, LineEnding, TextFileDocument, TextFileStats,
+    decode_bytes, decode_bytes_raw, detect_line_ending, encode_text, is_probably_binary,
+    read_text_file, write_text_file, LineEnding, TextFileDocument, TextFileStats,
 };
 pub use error::{CoreError, CoreResult};
 pub use session::{
-    AppPreferences, RecentComparison, SavedSession, SessionKind, SessionStoreData,
+    AppPreferences, FolderFilterPreset, RecentComparison, SavedSession, SessionKind,
+    SessionStoreData,
 };
+
+/// Archive container formats that Folder Compare can browse like folders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArchiveKind {
+    /// `.zip`, `.jar`, `.war`, `.ear`, `.apk`, `.aar`, `.nupkg`, `.vsix`, `.whl`
+    Zip,
+    /// Uncompressed POSIX/GNU `.tar`
+    Tar,
+    /// Gzip-compressed tarball `.tar.gz` / `.tgz`
+    TarGz,
+    /// Single-file gzip stream `.gz` (exposes exactly one inner entry)
+    Gzip,
+    /// 7-Zip `.7z` container (pure-Rust LZMA/LZMA2)
+    SevenZ,
+}
+
+/// Detects the archive format purely from the file name (no filesystem access).
+pub fn archive_kind_from_name(name: &str) -> Option<ArchiveKind> {
+    let lower = name.trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        return Some(ArchiveKind::TarGz);
+    }
+    let ext = lower.rsplit_once('.').map(|(_, e)| e)?;
+    match ext {
+        "zip" | "jar" | "war" | "ear" | "apk" | "aar" | "nupkg" | "vsix" | "whl" => {
+            Some(ArchiveKind::Zip)
+        }
+        "tar" => Some(ArchiveKind::Tar),
+        "gz" => Some(ArchiveKind::Gzip),
+        "7z" => Some(ArchiveKind::SevenZ),
+        _ => None,
+    }
+}
+
+/// Detects the archive format of an existing regular file from its name.
+pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
+    if !path.is_file() {
+        return None;
+    }
+    archive_kind_from_name(path.file_name()?.to_str()?)
+}
+
+/// Splits a virtual archive entry path `C:\x\pkg.tar.gz!/dir/file.txt` into
+/// `("C:\x\pkg.tar.gz", "dir/file.txt")`. Returns `None` for ordinary paths.
+pub fn split_archive_virtual_path(raw: &str) -> Option<(&str, &str)> {
+    let (arch, inner) = raw.split_once("!/")?;
+    if arch.trim().is_empty() || inner.trim().is_empty() {
+        return None;
+    }
+    archive_kind_from_name(arch)?;
+    Some((arch, inner))
+}
 
 /// Rejects empty paths, NUL bytes, and parent directory traversal (`..`) components.
 pub fn validate_path(path: &Path) -> CoreResult<()> {
@@ -60,23 +114,36 @@ pub fn resolve_user_path(raw: &str) -> CoreResult<PathBuf> {
 
 /// Detects the most appropriate Beyond Compare-style session kind from 1–3 paths.
 pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> SessionKind {
-    if base.is_some() {
-        return SessionKind::TextMerge;
-    }
     let l_dir = left.is_dir() || is_archive_path(left);
     let r_dir = right.is_dir() || is_archive_path(right);
+    if let Some(b) = base {
+        let b_dir = b.is_dir() || is_archive_path(b);
+        if l_dir && r_dir && b_dir {
+            return SessionKind::FolderMerge;
+        }
+        return SessionKind::TextMerge;
+    }
     if l_dir && r_dir {
         return SessionKind::FolderCompare;
     }
-    let ext = left
-        .extension()
-        .or_else(|| right.extension())
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    // Support virtual archive entry paths (`archive.zip!/inner/file.png`) by inspecting the inner name.
+    let effective_left = left.to_string_lossy();
+    let effective_right = right.to_string_lossy();
+    let ext_from = |raw: &str, p: &Path| -> Option<String> {
+        let target = split_archive_virtual_path(raw)
+            .map(|(_, inner)| Path::new(inner))
+            .unwrap_or(p);
+        target
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+    };
+    let ext = ext_from(&effective_left, left)
+        .or_else(|| ext_from(&effective_right, right))
+        .unwrap_or_default();
 
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "svg" => {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" => {
             SessionKind::PictureCompare
         }
         "csv" | "tsv" | "xlsx" | "xls" | "xlsm" | "ods" => SessionKind::TableCompare,
@@ -100,13 +167,10 @@ pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> Se
     }
 }
 
+/// Returns `true` for existing files that Folder Compare can open as a virtual folder
+/// (ZIP family, `.tar`, `.tar.gz` / `.tgz`, single-file `.gz`).
 pub fn is_archive_path(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "zip" | "jar" | "war"))
-            .unwrap_or(false)
+    archive_kind(path).is_some()
 }
 
 fn read_head_bytes(path: &Path, max_len: usize) -> std::io::Result<Vec<u8>> {
@@ -174,6 +238,34 @@ mod tests {
         assert!(validate_path(Path::new("../secret.txt")).is_err());
         assert!(validate_path(Path::new("a/b/../../c")).is_err());
         assert!(validate_path(Path::new("valid/path/file.rs")).is_ok());
+    }
+
+    #[test]
+    fn detects_archive_kinds_and_virtual_paths() {
+        assert_eq!(archive_kind_from_name("a.ZIP"), Some(ArchiveKind::Zip));
+        assert_eq!(archive_kind_from_name("lib.jar"), Some(ArchiveKind::Zip));
+        assert_eq!(archive_kind_from_name("x.tar"), Some(ArchiveKind::Tar));
+        assert_eq!(archive_kind_from_name("x.tar.gz"), Some(ArchiveKind::TarGz));
+        assert_eq!(archive_kind_from_name("x.TGZ"), Some(ArchiveKind::TarGz));
+        assert_eq!(archive_kind_from_name("log.txt.gz"), Some(ArchiveKind::Gzip));
+        assert_eq!(archive_kind_from_name("pkg.7z"), Some(ArchiveKind::SevenZ));
+        assert_eq!(archive_kind_from_name("notes.txt"), None);
+        assert_eq!(archive_kind_from_name("gz"), None);
+        assert_eq!(
+            split_archive_virtual_path(r"C:\d\p.tgz!/src/a.rs"),
+            Some((r"C:\d\p.tgz", "src/a.rs"))
+        );
+        assert_eq!(split_archive_virtual_path("/plain/file!/x"), None);
+        assert_eq!(split_archive_virtual_path("/a.zip!/"), None);
+
+        let tmp = std::env::temp_dir().join(format!("cleardiff_core_arch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("dir.zip")).unwrap();
+        std::fs::write(tmp.join("f.tar.gz"), b"x").unwrap();
+        assert!(!is_archive_path(&tmp.join("dir.zip")), "directories are never archives");
+        assert!(is_archive_path(&tmp.join("f.tar.gz")));
+        assert!(!is_archive_path(&tmp.join("missing.zip")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

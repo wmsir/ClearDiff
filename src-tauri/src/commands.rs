@@ -1,43 +1,52 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use cleardiff_core::{
     clean_display_path, decode_bytes, detect_language_from_path, detect_session_kind,
-    is_probably_binary, read_text_file, resolve_user_path, write_text_file, AppPreferences,
-    SavedSession, SessionKind, SessionStoreData, TextFileDocument, TextFileStats,
+    is_probably_binary, read_text_file, resolve_user_path, split_archive_virtual_path,
+    write_text_file, AppPreferences, FolderFilterPreset, SavedSession, SessionKind,
+    SessionStoreData, TextFileDocument, TextFileStats,
 };
 use cleardiff_diff::{
-    diff_texts, export_text_diff_html, export_unified_patch, format_structured_text,
-    merge_three_way, TextDiffOptions, TextDiffResult, ThreeWayMergeResult,
+    apply_patch_text, diff_texts, export_text_diff_html, export_unified_patch,
+    format_structured_text, merge_three_way, parse_unified_patch, PatchApplyOptions,
+    PatchApplyResult, TextDiffOptions, TextDiffResult, ThreeWayMergeResult, UnifiedPatch,
 };
 use cleardiff_fs::{
-    compare_folders, copy_path, create_dir_path, delete_path, execute_folder_sync,
-    export_folder_diff_csv, export_folder_diff_html, find_duplicate_files, plan_folder_sync,
-    read_archive_entry_bytes, rename_path, touch_path, DuplicateGroup, FolderCompareOptions,
-    FolderCompareResult, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
+    compare_folders, compare_folders_three_way, copy_path, create_dir_path, delete_path_with_mode,
+    execute_folder_merge, execute_folder_sync_with_options, export_folder_diff_csv,
+    export_folder_diff_html, find_duplicate_files, plan_folder_sync, read_archive_entry_bytes,
+    rename_path, touch_path, DuplicateGroup, FolderCompareOptions, FolderCompareResult,
+    FolderMergePlan, FolderMergeReport, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
 };
 use cleardiff_git::{
-    checkout_git_file, compare_git_commit, compare_git_refs, configure_git_external_tool,
-    export_git_diff_html, export_git_diff_patch, get_git_file_blame, get_git_file_history,
-    inspect_git_repo, parse_git_virtual_path, read_git_conflict_stages, read_git_file_content,
-    GitBlameLine, GitCommitInfo, GitCompareResult, GitConflictStages, GitRepoInfo,
-    GIT_EMPTY_TREE_SHA, REF_INDEX, REF_WORKING_TREE,
+    checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
+    configure_git_external_tool, export_git_diff_html, export_git_diff_patch, find_git_merge_base,
+    get_git_file_blame, get_git_file_history, get_git_status_entries, inspect_git_repo,
+    parse_git_virtual_path, read_git_conflict_stages, read_git_file_content, search_git_commits,
+    stage_git_file, unstage_git_file, GitBlameLine, GitCommitInfo, GitCompareResult,
+    GitConflictStages, GitRepoInfo, GitStatusEntry, GIT_EMPTY_TREE_SHA, REF_INDEX,
+    REF_WORKING_TREE,
 };
 use cleardiff_hex::{
-    find_hex_pattern, patch_hex_file, read_hex_page, scan_hex_diff, HexBytePatch, HexPageResult,
-    HexScanSummary,
+    find_hex_pattern, find_next_hex_diff, patch_hex_file, read_hex_dual_slice, read_hex_page,
+    scan_hex_aligned, scan_hex_diff, HexAlignedScan, HexBytePatch, HexDiffRange, HexDualSlice,
+    HexPageResult, HexResyncOptions, HexScanSummary,
 };
-use cleardiff_media::{compare_images, ImageCompareResult};
+use cleardiff_media::{
+    compare_image_metadata, compare_images, ImageCompareResult, ImageMetadataCompare,
+};
 use cleardiff_table::{
-    compare_table_files, compare_tables, load_table_from_text, TableCompareOptions,
-    TableCompareResult,
+    compare_table_files, compare_tables, export_table_diff_html, load_table_from_text,
+    save_table_cell_edits, TableCellEdit, TableCompareOptions, TableCompareResult,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::demo::{ensure_demo_workspace, DemoPathsDto};
+use crate::watcher::WatcherManager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +71,7 @@ pub struct AppState {
     pub workspace_dir: PathBuf,
     pub store: RwLock<SessionStoreData>,
     pub cli_launch: RwLock<Option<CliLaunchArgs>>,
+    pub watcher: WatcherManager,
 }
 
 impl AppState {
@@ -71,8 +81,76 @@ impl AppState {
             workspace_dir,
             store: RwLock::new(store),
             cli_launch: RwLock::new(cli_launch),
+            watcher: WatcherManager::new(),
         }
     }
+}
+
+/// Validates that `raw` is a clean, shell-safe `https://` URL before handing it to the OS launcher.
+pub fn validate_https_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("无效的 URL 长度 / Invalid URL length".into());
+    }
+    if !trimmed.starts_with("https://") {
+        return Err("仅允许打开 https:// 链接 / Only https:// URLs are permitted".into());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\' | '|' | ';' | '^')
+    }) {
+        return Err("URL 包含非法字符 / URL contains disallowed characters".into());
+    }
+    let rest = &trimmed["https://".len()..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || !authority.contains('.') {
+        return Err("无效的 URL 主机名 / Invalid URL host".into());
+    }
+    if !authority
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err("URL 主机名包含非法字符 / Disallowed characters in URL host".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+pub fn open_external_url_cmd(url: String) -> Result<(), String> {
+    let validated = validate_https_url(&url)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &validated])
+            .spawn()
+            .map_err(map_err)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&validated)
+            .spawn()
+            .map_err(map_err)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()
+            .map_err(map_err)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn watch_active_paths_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    tab_id: String,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    state.watcher.watch_paths(app, tab_id, paths)
 }
 
 fn map_err<E: std::fmt::Display>(e: E) -> String {
@@ -80,6 +158,166 @@ fn map_err<E: std::fmt::Display>(e: E) -> String {
 }
 
 static GIT_BLOB_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_VIRTUAL_BLOB_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VIRTUAL_BLOB_CACHE: usize = 8;
+
+static VIRTUAL_BLOB_CACHE: OnceLock<Mutex<Vec<(String, PathBuf)>>> = OnceLock::new();
+
+fn blob_cache() -> &'static Mutex<Vec<(String, PathBuf)>> {
+    VIRTUAL_BLOB_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn cache_lookup_blob(key: &str) -> Option<PathBuf> {
+    let mut guard = blob_cache().lock().ok()?;
+    if let Some(pos) = guard.iter().position(|(k, p)| k == key && p.is_file()) {
+        let entry = guard.remove(pos);
+        let path = entry.1.clone();
+        guard.push(entry);
+        return Some(path);
+    }
+    None
+}
+
+fn cache_store_blob(key: String, ext: &str, bytes: &[u8]) -> cleardiff_core::CoreResult<PathBuf> {
+    let seq = GIT_BLOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "cleardiff_vblob_{}_{}.{ext}",
+        std::process::id(),
+        seq
+    ));
+    std::fs::write(&tmp_path, bytes)?;
+    if let Ok(mut guard) = blob_cache().lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            let (_, old) = guard.remove(pos);
+            let _ = std::fs::remove_file(old);
+        }
+        guard.push((key, tmp_path.clone()));
+        while guard.len() > MAX_VIRTUAL_BLOB_CACHE {
+            let (_, old) = guard.remove(0);
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Ok(tmp_path)
+}
+
+fn file_mtime_token(path: &Path) -> u128 {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| {
+            let len = m.len() as u128;
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            mt ^ (len << 64)
+        })
+        .unwrap_or(0)
+}
+
+fn validate_virtual_rel_path(rel: &str) -> Result<String, cleardiff_core::CoreError> {
+    if rel.is_empty() || rel.contains('\0') || rel.chars().any(|c| c.is_control()) {
+        return Err(cleardiff_core::CoreError::InvalidInput(format!(
+            "无效的虚拟相对路径 / Invalid virtual relative path: {rel}"
+        )));
+    }
+    let normalized = rel.replace('\\', "/");
+    let path = Path::new(&normalized);
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() || s.eq_ignore_ascii_case(".git") {
+                    return Err(cleardiff_core::CoreError::PermissionDenied(format!(
+                        "禁止访问 .git 或非法路径段 / Disallowed path segment: {rel}"
+                    )));
+                }
+                parts.push(s.into_owned());
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::ParentDir
+            | Component::CurDir => {
+                return Err(cleardiff_core::CoreError::PermissionDenied(format!(
+                    "拒绝绝对/遍历虚拟路径 / Absolute or traversal virtual path rejected: {rel}"
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(cleardiff_core::CoreError::InvalidInput(
+            "虚拟相对路径不能为空 / Virtual relative path cannot be empty".into(),
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+fn is_virtual_archive_path(raw: &str) -> Option<(&str, &str)> {
+    let pair = split_archive_virtual_path(raw)?;
+    // If an actual file or directory with `!/` in its name exists on disk, treat it as a normal path.
+    if Path::new(raw).exists() {
+        return None;
+    }
+    Some(pair)
+}
+
+fn run_git_command(repo_root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output()
+}
+
+fn read_git_blob_bytes_bounded(
+    repo_root: &Path,
+    git_ref: &str,
+    rel_norm: &str,
+    allow_missing_as_empty: bool,
+) -> cleardiff_core::CoreResult<Vec<u8>> {
+    let spec = if git_ref == REF_INDEX {
+        format!(":{rel_norm}")
+    } else {
+        format!("{git_ref}:{rel_norm}")
+    };
+    if let Ok(sz_out) = run_git_command(repo_root, &["cat-file", "-s", spec.as_str()]) {
+        if sz_out.status.success() {
+            if let Ok(sz) = String::from_utf8_lossy(&sz_out.stdout)
+                .trim()
+                .parse::<usize>()
+            {
+                if sz > MAX_VIRTUAL_BLOB_BYTES {
+                    return Err(cleardiff_core::CoreError::FileTooLarge(format!(
+                        "Git 对象体积 ({sz} B) 超过 64 MB 限制 / Git object exceeds 64 MB limit"
+                    )));
+                }
+            }
+        }
+    }
+    let output = run_git_command(repo_root, &["show", spec.as_str()])?;
+    if output.status.success() {
+        if output.stdout.len() > MAX_VIRTUAL_BLOB_BYTES {
+            return Err(cleardiff_core::CoreError::FileTooLarge(
+                "Git 对象体积超过 64 MB 限制 / Git object exceeds 64 MB limit".into(),
+            ));
+        }
+        Ok(output.stdout)
+    } else if allow_missing_as_empty {
+        Ok(Vec::new())
+    } else {
+        Err(cleardiff_core::CoreError::NotFound(format!(
+            "Git 版本 '{git_ref}' 中不存在文件 / File not found in Git ref '{git_ref}': {rel_norm}"
+        )))
+    }
+}
 
 struct MaterializedPath {
     path: PathBuf,
@@ -100,6 +338,14 @@ impl Drop for MaterializedPath {
     }
 }
 
+fn safe_temp_ext(rel_norm: &str) -> &str {
+    Path::new(rel_norm)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 12 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("bin")
+}
+
 fn materialize_maybe_git_path(
     raw: &str,
     allow_missing_as_empty: bool,
@@ -107,21 +353,17 @@ fn materialize_maybe_git_path(
     if let Some((repo, git_ref, rel)) = parse_git_virtual_path(raw) {
         let repo_root = resolve_user_path(repo)?;
         let ref_trimmed = git_ref.trim();
-        let rel_norm = rel.trim().replace('\\', "/");
         if ref_trimmed.is_empty()
             || ref_trimmed.starts_with('-')
             || ref_trimmed
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace())
-            || rel_norm.is_empty()
-            || rel_norm.starts_with('/')
-            || rel_norm.contains('\0')
-            || rel_norm.split('/').any(|s| s == ".." || s.is_empty())
         {
             return Err(cleardiff_core::CoreError::InvalidInput(format!(
                 "无效的 Git 虚拟路径 / Invalid Git virtual path: {raw}"
             )));
         }
+        let rel_norm = validate_virtual_rel_path(rel)?;
 
         if ref_trimmed == REF_WORKING_TREE {
             let mut disk_path = repo_root.clone();
@@ -141,6 +383,19 @@ fn materialize_maybe_git_path(
             }
         }
 
+        let cache_key = if ref_trimmed == REF_INDEX {
+            let idx_tok = file_mtime_token(&repo_root.join(".git").join("index"));
+            format!("git:{raw}:{allow_missing_as_empty}:idx={idx_tok}")
+        } else {
+            format!("git:{raw}:{allow_missing_as_empty}")
+        };
+        if let Some(cached) = cache_lookup_blob(&cache_key) {
+            return Ok(MaterializedPath {
+                path: cached,
+                temp_file: false,
+            });
+        }
+
         let bytes = if ref_trimmed == GIT_EMPTY_TREE_SHA || ref_trimmed == REF_WORKING_TREE {
             if !allow_missing_as_empty {
                 return Err(cleardiff_core::CoreError::NotFound(format!(
@@ -149,48 +404,43 @@ fn materialize_maybe_git_path(
             }
             Vec::new()
         } else {
-            let spec = if ref_trimmed == REF_INDEX {
-                format!(":{rel_norm}")
-            } else {
-                format!("{ref_trimmed}:{rel_norm}")
-            };
-            let mut cmd = std::process::Command::new("git");
-            cmd.current_dir(&repo_root)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .args(["show", spec.as_str()]);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let output = cmd.output()?;
-            if output.status.success() {
-                output.stdout
-            } else if allow_missing_as_empty {
-                Vec::new()
-            } else {
-                return Err(cleardiff_core::CoreError::NotFound(format!(
-                    "Git 版本 '{ref_trimmed}' 中不存在文件 / File not found in Git ref '{ref_trimmed}': {rel_norm}"
-                )));
-            }
+            read_git_blob_bytes_bounded(&repo_root, ref_trimmed, &rel_norm, allow_missing_as_empty)?
         };
 
-        let seq = GIT_BLOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ext = Path::new(&rel_norm)
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| e.len() <= 12 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-            .unwrap_or("bin");
-        let tmp_path = std::env::temp_dir().join(format!(
-            "cleardiff_git_blob_{}_{}.{ext}",
-            std::process::id(),
-            seq
-        ));
-        std::fs::write(&tmp_path, bytes)?;
+        let cached_path = cache_store_blob(cache_key, safe_temp_ext(&rel_norm), &bytes)?;
         return Ok(MaterializedPath {
-            path: tmp_path,
-            temp_file: true,
+            path: cached_path,
+            temp_file: false,
+        });
+    }
+
+    if let Some((arch, inner)) = is_virtual_archive_path(raw) {
+        let arch_path = resolve_user_path(arch)?;
+        let inner_norm = validate_virtual_rel_path(inner)?;
+        let tok = file_mtime_token(&arch_path);
+        let cache_key = format!("arch:{raw}:{allow_missing_as_empty}:t={tok}");
+        if let Some(cached) = cache_lookup_blob(&cache_key) {
+            return Ok(MaterializedPath {
+                path: cached,
+                temp_file: false,
+            });
+        }
+        let bytes = match read_archive_entry_bytes(&arch_path, &inner_norm) {
+            Ok(b) => {
+                if b.len() > MAX_VIRTUAL_BLOB_BYTES {
+                    return Err(cleardiff_core::CoreError::FileTooLarge(
+                        "压缩包条目体积超过 64 MB 限制 / Archive entry exceeds 64 MB limit".into(),
+                    ));
+                }
+                b
+            }
+            Err(_) if allow_missing_as_empty => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let cached_path = cache_store_blob(cache_key, safe_temp_ext(&inner_norm), &bytes)?;
+        return Ok(MaterializedPath {
+            path: cached_path,
+            temp_file: false,
         });
     }
 
@@ -289,45 +539,60 @@ pub async fn save_file_dialog_cmd(
 #[tauri::command]
 pub fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
     let resolved = resolve_user_path(&path).map_err(map_err)?;
+    if !resolved.exists() {
+        return Err(format!(
+            "路径不存在 / Path does not exist: {}",
+            clean_display_path(&resolved)
+        ));
+    }
+    let abs = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let clean = clean_display_path(&abs);
+    if clean.contains('"') || clean.chars().any(|c| c.is_control()) {
+        return Err("路径包含非法字符 / Path contains disallowed characters".into());
+    }
     #[cfg(target_os = "windows")]
     {
-        if resolved.is_file() {
-            let arg = format!("/select,{}", resolved.display());
+        use std::os::windows::process::CommandExt;
+        let win_path = clean.replace('/', "\\");
+        if abs.is_file() {
             std::process::Command::new("explorer")
-                .arg(arg)
+                .raw_arg(format!("/select,\"{win_path}\""))
                 .spawn()
                 .map_err(map_err)?;
         } else {
             std::process::Command::new("explorer")
-                .arg(&resolved)
+                .arg(&win_path)
                 .spawn()
                 .map_err(map_err)?;
         }
     }
     #[cfg(target_os = "macos")]
     {
-        if resolved.is_file() {
+        if abs.is_file() {
             std::process::Command::new("open")
                 .arg("-R")
-                .arg(&resolved)
+                .arg("--")
+                .arg(&clean)
                 .spawn()
                 .map_err(map_err)?;
         } else {
             std::process::Command::new("open")
-                .arg(&resolved)
+                .arg("--")
+                .arg(&clean)
                 .spawn()
                 .map_err(map_err)?;
         }
     }
     #[cfg(target_os = "linux")]
     {
-        let dir = if resolved.is_file() {
-            resolved.parent().unwrap_or(&resolved)
+        let dir = if abs.is_file() {
+            abs.parent().unwrap_or(&abs)
         } else {
-            &resolved
+            &abs
         };
+        let dir_clean = clean_display_path(dir);
         std::process::Command::new("xdg-open")
-            .arg(dir)
+            .arg(&dir_clean)
             .spawn()
             .map_err(map_err)?;
     }
@@ -398,6 +663,28 @@ pub fn save_preferences_cmd(
 }
 
 #[tauri::command]
+pub fn upsert_filter_preset_cmd(
+    state: State<'_, AppState>,
+    preset: FolderFilterPreset,
+) -> Result<Vec<FolderFilterPreset>, String> {
+    let mut guard = state.store.write().map_err(map_err)?;
+    let list = guard.upsert_filter_preset(preset).map_err(map_err)?;
+    guard.save(&state.workspace_dir).map_err(map_err)?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn delete_filter_preset_cmd(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Vec<FolderFilterPreset>, String> {
+    let mut guard = state.store.write().map_err(map_err)?;
+    guard.delete_filter_preset(&name);
+    guard.save(&state.workspace_dir).map_err(map_err)?;
+    Ok(guard.folder_filter_presets.clone())
+}
+
+#[tauri::command]
 pub async fn ensure_demo_workspace_cmd(state: State<'_, AppState>) -> Result<DemoPathsDto, String> {
     let ws = state.workspace_dir.clone();
     tokio::task::spawn_blocking(move || ensure_demo_workspace(&ws))
@@ -414,12 +701,55 @@ pub async fn read_text_file_cmd(
     tokio::task::spawn_blocking(move || {
         // Support virtual Git blob paths formatted as `git::<repo>::<ref>::<rel_path>`
         if let Some((repo, git_ref, rel)) = parse_git_virtual_path(&path) {
+            if let Some(enc_ovr) = encoding_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let materialized = materialize_maybe_git_path(&path, true)?;
+                let raw = std::fs::read(materialized.as_path())?;
+                if raw.len() > MAX_VIRTUAL_BLOB_BYTES {
+                    return Err(cleardiff_core::CoreError::FileTooLarge(
+                        "Git 文件体积超过 64 MB 限制 / Git file exceeds 64 MB limit".into(),
+                    ));
+                }
+                let is_binary = is_probably_binary(&raw);
+                let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, Some(enc_ovr));
+                let line_count = if content.is_empty() {
+                    0
+                } else {
+                    content.split('\n').count()
+                };
+                let rel_norm = rel.replace('\\', "/");
+                let file_name = rel_norm.rsplit('/').next().unwrap_or(&rel_norm).to_string();
+                let read_only = git_ref.trim() != REF_WORKING_TREE;
+                return Ok(TextFileDocument {
+                    language: detect_language_from_path(&rel_norm),
+                    path,
+                    file_name,
+                    content,
+                    encoding,
+                    has_bom,
+                    line_ending: line_ending.as_str().to_string(),
+                    byte_size: raw.len() as u64,
+                    line_count,
+                    is_binary,
+                    read_only,
+                    modified_ms: None,
+                });
+            }
             return read_git_file_content(Path::new(repo), git_ref, rel);
         }
-        // Support virtual archive paths formatted as `archive.zip!/inner/path.txt`
-        if let Some((arch, inner)) = path.split_once("!/") {
+        // Support virtual archive paths formatted as `archive.(zip|tar|tar.gz|tgz|gz|7z)!/inner/path.txt`
+        if let Some((arch, inner)) = is_virtual_archive_path(&path) {
             let arch_path = resolve_user_path(arch)?;
-            let raw = read_archive_entry_bytes(&arch_path, inner)?;
+            let inner_norm = validate_virtual_rel_path(inner)?;
+            let raw = read_archive_entry_bytes(&arch_path, &inner_norm)?;
+            if raw.len() > MAX_VIRTUAL_BLOB_BYTES {
+                return Err(cleardiff_core::CoreError::FileTooLarge(
+                    "压缩包条目体积超过 64 MB 限制 / Archive entry exceeds 64 MB limit".into(),
+                ));
+            }
             let is_binary = is_probably_binary(&raw);
             let (content, encoding, has_bom, line_ending) =
                 decode_bytes(&raw, encoding_override.as_deref());
@@ -428,9 +758,13 @@ pub async fn read_text_file_cmd(
             } else {
                 content.split('\n').count()
             };
-            let file_name = inner.rsplit('/').next().unwrap_or(inner).to_string();
+            let file_name = inner_norm
+                .rsplit('/')
+                .next()
+                .unwrap_or(&inner_norm)
+                .to_string();
             return Ok(TextFileDocument {
-                language: detect_language_from_path(inner),
+                language: detect_language_from_path(&inner_norm),
                 path,
                 file_name,
                 content,
@@ -464,14 +798,18 @@ pub async fn read_archive_text_entry_cmd(
 
 #[tauri::command]
 pub async fn save_text_file_cmd(
+    state: State<'_, AppState>,
     path: String,
     content: String,
     encoding: String,
     line_ending: String,
     with_bom: bool,
 ) -> Result<TextFileStats, String> {
-    tokio::task::spawn_blocking(move || {
-        if parse_git_virtual_path(&path).is_some() || path.contains("!/") {
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
             return Err(cleardiff_core::CoreError::PermissionDenied(
                 "无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目），请使用另存为 / Cannot overwrite read-only virtual path".into(),
             ));
@@ -481,7 +819,9 @@ pub async fn save_text_file_cmd(
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&res.path));
+    Ok(res)
 }
 
 #[tauri::command]
@@ -507,6 +847,30 @@ pub async fn merge_three_way_cmd(
     tokio::task::spawn_blocking(move || merge_three_way(&left, &base, &right))
         .await
         .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn parse_unified_patch_cmd(patch_text: String) -> Result<UnifiedPatch, String> {
+    tokio::task::spawn_blocking(move || parse_unified_patch(&patch_text))
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn apply_unified_patch_cmd(
+    original: String,
+    patch_text: String,
+    file_index: Option<usize>,
+    options: Option<PatchApplyOptions>,
+) -> Result<PatchApplyResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let opts = options.unwrap_or_default();
+        apply_patch_text(&original, &patch_text, file_index.unwrap_or(0), &opts)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -586,14 +950,65 @@ pub async fn plan_folder_sync_cmd(
 
 #[tauri::command]
 pub async fn execute_folder_sync_cmd(
+    state: State<'_, AppState>,
     left_root: String,
     right_root: String,
     items: Vec<SyncActionItem>,
+    permanent_delete: Option<bool>,
 ) -> Result<SyncExecutionReport, String> {
-    tokio::task::spawn_blocking(move || {
+    let perm = permanent_delete.unwrap_or_else(|| {
+        state
+            .store
+            .read()
+            .map(|g| g.preferences.permanent_delete)
+            .unwrap_or(false)
+    });
+    if let Ok(l) = resolve_user_path(&left_root) {
+        state.watcher.mark_self_write_dir(&l);
+    }
+    if let Ok(r) = resolve_user_path(&right_root) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    let l_after = left_root.clone();
+    let r_after = right_root.clone();
+    let res = tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
         let r = resolve_user_path(&right_root)?;
-        execute_folder_sync(&l, &r, &items)
+        execute_folder_sync_with_options(&l, &r, &items, perm)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(l) = resolve_user_path(&l_after) {
+        state.watcher.mark_self_write_dir(&l);
+    }
+    if let Ok(r) = resolve_user_path(&r_after) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn compare_folders_three_way_cmd(
+    state: State<'_, AppState>,
+    left_root: String,
+    base_root: String,
+    right_root: String,
+    options: Option<FolderCompareOptions>,
+) -> Result<FolderMergePlan, String> {
+    let perm = state
+        .store
+        .read()
+        .map(|g| g.preferences.permanent_delete)
+        .unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        let l = resolve_user_path(&left_root)?;
+        let b = resolve_user_path(&base_root)?;
+        let r = resolve_user_path(&right_root)?;
+        let opts = options.unwrap_or_default();
+        let mut plan = compare_folders_three_way(&l, &b, &r, &opts)?;
+        plan.permanent_delete = perm;
+        Ok::<FolderMergePlan, cleardiff_core::CoreError>(plan)
     })
     .await
     .map_err(map_err)?
@@ -601,37 +1016,112 @@ pub async fn execute_folder_sync_cmd(
 }
 
 #[tauri::command]
-pub async fn copy_path_cmd(src: String, dst: String) -> Result<u64, String> {
-    tokio::task::spawn_blocking(move || {
+pub async fn execute_folder_merge_cmd(
+    state: State<'_, AppState>,
+    plan: FolderMergePlan,
+    output_dir: String,
+) -> Result<FolderMergeReport, String> {
+    if let Ok(out) = resolve_user_path(&output_dir) {
+        state.watcher.mark_self_write_dir(&out);
+    }
+    let out_after = output_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let out = resolve_user_path(&output_dir)?;
+        execute_folder_merge(&plan, &out)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(out) = resolve_user_path(&out_after) {
+        state.watcher.mark_self_write_dir(&out);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn copy_path_cmd(
+    state: State<'_, AppState>,
+    src: String,
+    dst: String,
+) -> Result<u64, String> {
+    if let Ok(d) = resolve_user_path(&dst) {
+        state.watcher.mark_self_write(&d);
+        if d.is_dir() {
+            state.watcher.mark_self_write_dir(&d);
+        }
+    }
+    let dst_after = dst.clone();
+    let res = tokio::task::spawn_blocking(move || {
         let s = resolve_user_path(&src)?;
         let d = resolve_user_path(&dst)?;
         copy_path(&s, &d)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    if let Ok(d) = resolve_user_path(&dst_after) {
+        state.watcher.mark_self_write(&d);
+        if d.is_dir() {
+            state.watcher.mark_self_write_dir(&d);
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command]
-pub async fn delete_path_cmd(target: String) -> Result<(), String> {
+pub async fn delete_path_cmd(
+    state: State<'_, AppState>,
+    target: String,
+    permanent: Option<bool>,
+) -> Result<(), String> {
+    let perm = permanent.unwrap_or_else(|| {
+        state
+            .store
+            .read()
+            .map(|g| g.preferences.permanent_delete)
+            .unwrap_or(false)
+    });
+    if let Ok(t) = resolve_user_path(&target) {
+        state.watcher.mark_self_write(&t);
+        if t.is_dir() {
+            state.watcher.mark_self_write_dir(&t);
+        }
+    }
+    let t_after = target.clone();
     tokio::task::spawn_blocking(move || {
         let t = resolve_user_path(&target)?;
-        delete_path(&t)
+        delete_path_with_mode(&t, perm)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    if let Ok(t) = resolve_user_path(&t_after) {
+        state.watcher.mark_self_write(&t);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn touch_path_cmd(target: String, timestamp_ms: Option<i64>) -> Result<(), String> {
+pub async fn touch_path_cmd(
+    state: State<'_, AppState>,
+    target: String,
+    timestamp_ms: Option<i64>,
+) -> Result<(), String> {
+    if let Ok(t) = resolve_user_path(&target) {
+        state.watcher.mark_self_write(&t);
+    }
+    let t_after = target.clone();
     tokio::task::spawn_blocking(move || {
         let t = resolve_user_path(&target)?;
         touch_path(&t, timestamp_ms)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    if let Ok(t) = resolve_user_path(&t_after) {
+        state.watcher.mark_self_write(&t);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -651,10 +1141,10 @@ pub async fn compare_table_files_cmd(
     options: Option<TableCompareOptions>,
 ) -> Result<TableCompareResult, String> {
     tokio::task::spawn_blocking(move || {
-        let l = resolve_user_path(&left_path)?;
-        let r = resolve_user_path(&right_path)?;
+        let l = materialize_maybe_git_path(&left_path, false)?;
+        let r = materialize_maybe_git_path(&right_path, false)?;
         let opts = options.unwrap_or_default();
-        compare_table_files(&l, &r, &opts)
+        compare_table_files(l.as_path(), r.as_path(), &opts)
     })
     .await
     .map_err(map_err)?
@@ -676,6 +1166,51 @@ pub async fn compare_table_texts_cmd(
     })
     .await
     .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn save_table_cell_edits_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    delimiter: Option<String>,
+    has_header: bool,
+    edits: Vec<TableCellEdit>,
+) -> Result<usize, String> {
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let p_after = path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
+            return Err(cleardiff_core::CoreError::PermissionDenied(
+                "无法直接修改只读虚拟路径表格 / Cannot save edits to read-only virtual path"
+                    .into(),
+            ));
+        }
+        let p = resolve_user_path(&path)?;
+        save_table_cell_edits(&p, delimiter.as_deref(), has_header, &edits)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(p) = resolve_user_path(&p_after) {
+        state.watcher.mark_self_write(&p);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn export_table_diff_html_cmd(
+    result: TableCompareResult,
+    left_label: String,
+    right_label: String,
+    only_diffs: bool,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        export_table_diff_html(&result, &left_label, &right_label, only_diffs)
+    })
+    .await
     .map_err(map_err)
 }
 
@@ -727,16 +1262,88 @@ pub async fn find_hex_pattern_cmd(
 }
 
 #[tauri::command]
-pub async fn patch_hex_file_cmd(path: String, patches: Vec<HexBytePatch>) -> Result<u64, String> {
-    tokio::task::spawn_blocking(move || {
-        if parse_git_virtual_path(&path).is_some() {
+pub async fn patch_hex_file_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    patches: Vec<HexBytePatch>,
+) -> Result<u64, String> {
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let p_after = path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
             return Err(cleardiff_core::CoreError::PermissionDenied(
-                "无法直接修改只读 Git 历史版本二进制文件 / Cannot patch read-only Git revision blob"
+                "无法直接修改只读 Git 历史版本或压缩包二进制文件 / Cannot patch read-only Git or archive blob"
                     .into(),
             ));
         }
         let p = resolve_user_path(&path)?;
         patch_hex_file(&p, &patches)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(p) = resolve_user_path(&p_after) {
+        state.watcher.mark_self_write(&p);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn find_next_hex_diff_cmd(
+    left_path: String,
+    right_path: String,
+    from_offset: Option<u64>,
+    backward: bool,
+) -> Result<Option<HexDiffRange>, String> {
+    tokio::task::spawn_blocking(move || {
+        let l = materialize_maybe_git_path(&left_path, true)?;
+        let r = materialize_maybe_git_path(&right_path, true)?;
+        find_next_hex_diff(l.as_path(), r.as_path(), from_offset, backward)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn scan_hex_aligned_cmd(
+    left_path: String,
+    right_path: String,
+    options: Option<HexResyncOptions>,
+) -> Result<HexAlignedScan, String> {
+    tokio::task::spawn_blocking(move || {
+        let l = materialize_maybe_git_path(&left_path, true)?;
+        let r = materialize_maybe_git_path(&right_path, true)?;
+        let opts = options.unwrap_or_default();
+        scan_hex_aligned(l.as_path(), r.as_path(), &opts)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn read_hex_dual_slice_cmd(
+    left_path: String,
+    left_offset: u64,
+    left_len: usize,
+    right_path: String,
+    right_offset: u64,
+    right_len: usize,
+) -> Result<HexDualSlice, String> {
+    tokio::task::spawn_blocking(move || {
+        let l = materialize_maybe_git_path(&left_path, true)?;
+        let r = materialize_maybe_git_path(&right_path, true)?;
+        read_hex_dual_slice(
+            l.as_path(),
+            left_offset,
+            left_len,
+            r.as_path(),
+            right_offset,
+            right_len,
+        )
     })
     .await
     .map_err(map_err)?
@@ -754,10 +1361,14 @@ pub async fn compare_images_cmd(
         let l = materialize_maybe_git_path(&left_path, false)?;
         let r = materialize_maybe_git_path(&right_path, false)?;
         let mut res = compare_images(l.as_path(), r.as_path(), tolerance, ignore_alpha)?;
-        if parse_git_virtual_path(&left_path).is_some() {
+        if parse_git_virtual_path(&left_path).is_some()
+            || is_virtual_archive_path(&left_path).is_some()
+        {
             res.left.path = left_path;
         }
-        if parse_git_virtual_path(&right_path).is_some() {
+        if parse_git_virtual_path(&right_path).is_some()
+            || is_virtual_archive_path(&right_path).is_some()
+        {
             res.right.path = right_path;
         }
         Ok::<ImageCompareResult, cleardiff_core::CoreError>(res)
@@ -768,8 +1379,41 @@ pub async fn compare_images_cmd(
 }
 
 #[tauri::command]
-pub async fn write_report_file_cmd(path: String, content: String) -> Result<String, String> {
+pub async fn compare_image_metadata_cmd(
+    left_path: String,
+    right_path: String,
+) -> Result<ImageMetadataCompare, String> {
     tokio::task::spawn_blocking(move || {
+        let l = materialize_maybe_git_path(&left_path, false)?;
+        let r = materialize_maybe_git_path(&right_path, false)?;
+        let mut res = compare_image_metadata(l.as_path(), r.as_path())?;
+        if parse_git_virtual_path(&left_path).is_some()
+            || is_virtual_archive_path(&left_path).is_some()
+        {
+            res.left.path = left_path;
+        }
+        if parse_git_virtual_path(&right_path).is_some()
+            || is_virtual_archive_path(&right_path).is_some()
+        {
+            res.right.path = right_path;
+        }
+        Ok::<ImageMetadataCompare, cleardiff_core::CoreError>(res)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn write_report_file_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+) -> Result<String, String> {
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let res = tokio::task::spawn_blocking(move || {
         let p = resolve_user_path(&path)?;
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
@@ -781,7 +1425,9 @@ pub async fn write_report_file_cmd(path: String, content: String) -> Result<Stri
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&res));
+    Ok(res)
 }
 
 #[tauri::command]
@@ -798,25 +1444,46 @@ pub async fn format_structured_text_cmd(
 }
 
 #[tauri::command]
-pub async fn rename_path_cmd(src: String, new_name: String) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
+pub async fn rename_path_cmd(
+    state: State<'_, AppState>,
+    src: String,
+    new_name: String,
+) -> Result<String, String> {
+    if let Ok(s) = resolve_user_path(&src) {
+        state.watcher.mark_self_write(&s);
+        if let Some(parent) = s.parent() {
+            state.watcher.mark_self_write(&parent.join(&new_name));
+        }
+    }
+    let res = tokio::task::spawn_blocking(move || {
         let s = resolve_user_path(&src)?;
         rename_path(&s, &new_name)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&res));
+    Ok(res)
 }
 
 #[tauri::command]
-pub async fn create_dir_path_cmd(parent: String, dir_name: String) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
+pub async fn create_dir_path_cmd(
+    state: State<'_, AppState>,
+    parent: String,
+    dir_name: String,
+) -> Result<String, String> {
+    if let Ok(p) = resolve_user_path(&parent) {
+        state.watcher.mark_self_write(&p.join(&dir_name));
+    }
+    let res = tokio::task::spawn_blocking(move || {
         let p = resolve_user_path(&parent)?;
         create_dir_path(&p, &dir_name)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&res));
+    Ok(res)
 }
 
 #[tauri::command]
@@ -938,17 +1605,27 @@ pub async fn read_git_conflict_stages_cmd(
 
 #[tauri::command]
 pub async fn checkout_git_file_cmd(
+    state: State<'_, AppState>,
     repo_root: String,
     source_ref: String,
     rel_path: String,
 ) -> Result<(), String> {
+    if let Ok(r) = resolve_user_path(&repo_root) {
+        state.watcher.mark_self_write(&r.join(&rel_path));
+    }
+    let repo_after = repo_root.clone();
+    let rel_after = rel_path.clone();
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         checkout_git_file(&r, &source_ref, &rel_path)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    if let Ok(r) = resolve_user_path(&repo_after) {
+        state.watcher.mark_self_write(&r.join(&rel_after));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -995,4 +1672,142 @@ pub async fn configure_git_external_tool_cmd(exe_path: Option<String>) -> Result
     .await
     .map_err(map_err)?
     .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn find_git_merge_base_cmd(
+    repo_root: String,
+    left_ref: String,
+    right_ref: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        find_git_merge_base(&r, &left_ref, &right_ref)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_git_refs_merge_base_cmd(
+    repo_root: String,
+    left_ref: String,
+    right_ref: String,
+) -> Result<GitCompareResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        compare_git_refs_merge_base(&r, &left_ref, &right_ref)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn search_git_commits_cmd(
+    repo_root: String,
+    query: String,
+    all_refs: Option<bool>,
+    max_count: Option<usize>,
+) -> Result<Vec<GitCommitInfo>, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        search_git_commits(
+            &r,
+            &query,
+            all_refs.unwrap_or(false),
+            max_count.unwrap_or(80),
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn get_git_status_entries_cmd(
+    repo_root: String,
+) -> Result<Vec<GitStatusEntry>, String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        get_git_status_entries(&r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn stage_git_file_cmd(repo_root: String, rel_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        stage_git_file(&r, &rel_path)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn unstage_git_file_cmd(repo_root: String, rel_path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        unstage_git_file(&r, &rel_path)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_virtual_archive_path, validate_https_url, validate_virtual_rel_path};
+
+    #[test]
+    fn validates_https_urls_strictly() {
+        assert!(validate_https_url("https://github.com/wmsir/ClearDiff/releases/tag/v1.0.3").is_ok());
+        assert!(validate_https_url("  https://github.com/wmsir/ClearDiff/releases  ").is_ok());
+        assert!(validate_https_url("http://github.com/wmsir/ClearDiff").is_err());
+        assert!(validate_https_url("file:///etc/passwd").is_err());
+        assert!(validate_https_url("javascript:alert(1)").is_err());
+        assert!(validate_https_url("https://github.com/a b").is_err());
+        assert!(validate_https_url("https://github.com/a;calc").is_err());
+        assert!(validate_https_url("https://github.com/a|calc").is_err());
+        assert!(validate_https_url("https://good.com@evil.com/x").is_err());
+        assert!(validate_https_url("https://localhost/foo").is_err());
+        assert!(validate_https_url("https://").is_err());
+    }
+
+    #[test]
+    fn validates_virtual_rel_paths() {
+        assert_eq!(
+            validate_virtual_rel_path("src/main.rs").unwrap(),
+            "src/main.rs"
+        );
+        // Preserves leading/trailing spaces in filenames
+        assert_eq!(
+            validate_virtual_rel_path("dir/ spaced name.txt").unwrap(),
+            "dir/ spaced name.txt"
+        );
+        assert!(validate_virtual_rel_path(".GIT/config").is_err());
+        assert!(validate_virtual_rel_path("sub/.git/hooks").is_err());
+        assert!(validate_virtual_rel_path("../secret").is_err());
+        assert!(validate_virtual_rel_path("/etc/passwd").is_err());
+        #[cfg(windows)]
+        assert!(validate_virtual_rel_path("D:secret.txt").is_err());
+    }
+
+    #[test]
+    fn distinguishes_archives_from_plain_bang_dirs() {
+        assert!(is_virtual_archive_path("C:/work!/notes.txt").is_none());
+        assert_eq!(
+            is_virtual_archive_path("C:/tmp/bundle.zip!/src/a.rs"),
+            Some(("C:/tmp/bundle.zip", "src/a.rs"))
+        );
+        assert_eq!(
+            is_virtual_archive_path("/tmp/app.tar.gz!/README.md"),
+            Some(("/tmp/app.tar.gz", "README.md"))
+        );
+    }
 }

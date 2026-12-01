@@ -35,6 +35,8 @@
   --diff-purple-bg: #f3eeff;
   --diff-amber: #9a6700;
   --diff-amber-bg: #fff6db;
+  --diff-moved: #0f9f9a;
+  --diff-moved-bg: rgba(15, 159, 154, 0.12);
   --diff-unimp-bg: #f5f7fb;
   /* Calm neutral empty-alignment surface wash (no harsh zebra stripes) */
   --hatch-bg: #f4f6fa;
@@ -98,6 +100,8 @@
   --diff-purple-bg: rgba(168, 85, 247, 0.14);
   --diff-amber: #f0b849;
   --diff-amber-bg: rgba(240, 184, 73, 0.15);
+  --diff-moved: #2dd4bf;
+  --diff-moved-bg: rgba(45, 212, 191, 0.14);
   --diff-unimp-bg: rgba(148, 163, 184, 0.07);
   /* Calm recessed neutral empty-alignment tint */
   --hatch-bg: #191b1f;
@@ -159,6 +163,8 @@
   --diff-purple-bg: rgba(107, 63, 160, 0.11);
   --diff-amber: #996314;
   --diff-amber-bg: rgba(180, 110, 20, 0.12);
+  --diff-moved: #0f766e;
+  --diff-moved-bg: rgba(15, 118, 110, 0.11);
   --diff-unimp-bg: rgba(31, 51, 36, 0.045);
   /* Calm sage recessed neutral tint */
   --hatch-bg: #dfece0;
@@ -245,9 +251,10 @@ code,
   justify-content: space-between;
   background: var(--bg-chrome);
   border-bottom: 1px solid var(--border);
-  padding: 0 12px;
+  padding: 0 10px;
   gap: 8px;
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .wb-brand {
@@ -259,18 +266,77 @@ code,
   letter-spacing: -0.01em;
   color: var(--text-primary);
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .wb-brand-logo {
   width: 20px;
   height: 20px;
   border-radius: 5px;
+  flex-shrink: 0;
 }
 
 .wb-menu-group {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
+}
+
+.wb-topbar-nav {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  justify-content: center;
+}
+.wb-topbar-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.wb-topbar-utils {
+  flex-shrink: 0;
+}
+
+.wb-update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+  background: var(--diff-blue-bg);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.wb-update-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+.wb-update-banner-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wb-update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1180px) {
+  .wb-topbar-nav {
+    justify-content: flex-start;
+  }
+  .wb-topbar-nav .btn.sm {
+    padding: 0 6px;
+  }
 }
 
 .wb-tabs-bar {

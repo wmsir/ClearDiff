@@ -26,17 +26,37 @@ pub(crate) fn git_command(repo_root: Option<&Path>) -> Command {
     cmd
 }
 
+fn map_spawn_err(err: std::io::Error) -> CoreError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        CoreError::NotFound(
+            "未找到 git 可执行文件，请确认已安装 Git 并加入系统 PATH / git executable not found in PATH"
+                .to_string(),
+        )
+    } else {
+        CoreError::Io(err)
+    }
+}
+
 pub(crate) fn run_git_raw(repo_root: Option<&Path>, args: &[&str]) -> CoreResult<Output> {
-    git_command(repo_root).args(args).output().map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            CoreError::NotFound(
-                "未找到 git 可执行文件，请确认已安装 Git 并加入系统 PATH / git executable not found in PATH"
-                    .to_string(),
-            )
-        } else {
-            CoreError::Io(err)
-        }
-    })
+    git_command(repo_root)
+        .args(args)
+        .output()
+        .map_err(map_spawn_err)
+}
+
+/// Runs `git` with extra environment variables (e.g. `GIT_LITERAL_PATHSPECS=1` so user-supplied
+/// paths are never interpreted as pathspec magic/globs, or `GIT_OPTIONAL_LOCKS=0` for read-only
+/// status queries that must not take the index lock).
+pub(crate) fn run_git_env(
+    repo_root: Option<&Path>,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> CoreResult<Output> {
+    let mut cmd = git_command(repo_root);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.args(args).output().map_err(map_spawn_err)
 }
 
 pub(crate) fn run_git_with_stdin(
@@ -50,16 +70,7 @@ pub(crate) fn run_git_with_stdin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                CoreError::NotFound(
-                    "未找到 git 可执行文件，请确认已安装 Git 并加入系统 PATH / git executable not found in PATH"
-                        .to_string(),
-                )
-            } else {
-                CoreError::Io(err)
-            }
-        })?;
+        .map_err(map_spawn_err)?;
     let stdin_owned = stdin_bytes.to_vec();
     let writer = child.stdin.take().map(|mut stdin| {
         std::thread::spawn(move || {
@@ -182,8 +193,26 @@ pub(crate) fn validate_rel_path(rel_path: &str) -> CoreResult<String> {
             "拒绝绝对路径 / Absolute path rejected: {rel_path}"
         )));
     }
-    validate_path(Path::new(&normalized))?;
-    if normalized == "." || normalized == ".git" || normalized.starts_with(".git/") {
+    let norm_path = Path::new(&normalized);
+    if norm_path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::ParentDir
+                | std::path::Component::CurDir
+        )
+    }) {
+        return Err(CoreError::PermissionDenied(format!(
+            "拒绝非法路径组件 / Unsafe path component rejected: {rel_path}"
+        )));
+    }
+    validate_path(norm_path)?;
+    if normalized == "."
+        || normalized
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case(".git"))
+    {
         return Err(CoreError::PermissionDenied(format!(
             "拒绝访问 Git 内部路径 / Protected Git internal path rejected: {normalized}"
         )));
@@ -392,19 +421,18 @@ pub fn build_git_external_tool_entries(exe_path: &str) -> CoreResult<Vec<(String
             "ClearDiff 可执行文件路径不能为空 / Executable path cannot be empty".to_string(),
         ));
     }
-    if trimmed.contains('\0')
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
-        || trimmed.contains('"')
-    {
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '"' | '\'' | '$' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')')
+    }) {
         return Err(CoreError::InvalidInput(
-            "可执行文件路径包含非法字符 / Executable path contains illegal characters".to_string(),
+            "可执行文件路径包含非法或潜在 Shell 注入字符 / Executable path contains illegal or unsafe shell characters".to_string(),
         ));
     }
-    // Use forward slashes so Git's POSIX shell wrapper on Windows executes cleanly.
+    // Use forward slashes and POSIX single-quoting so Git's `/bin/sh -c` wrapper cannot expand variables or subshells.
     let norm = trimmed.replace('\\', "/");
-    let diff_cmd = format!("\"{norm}\" \"$LOCAL\" \"$REMOTE\"");
-    let merge_cmd = format!("\"{norm}\" \"$LOCAL\" \"$REMOTE\" \"$BASE\" \"$MERGED\"");
+    let diff_cmd = format!("'{norm}' \"$LOCAL\" \"$REMOTE\"");
+    let merge_cmd = format!("'{norm}' \"$LOCAL\" \"$REMOTE\" \"$BASE\" \"$MERGED\"");
 
     Ok(vec![
         ("diff.tool".to_string(), "cleardiff".to_string()),
@@ -414,7 +442,7 @@ pub fn build_git_external_tool_entries(exe_path: &str) -> CoreResult<Vec<(String
         ("mergetool.cleardiff.cmd".to_string(), merge_cmd),
         (
             "mergetool.cleardiff.trustExitCode".to_string(),
-            "true".to_string(),
+            "false".to_string(),
         ),
     ])
 }

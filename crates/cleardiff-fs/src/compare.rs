@@ -1,14 +1,14 @@
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use cleardiff_core::{
-    clean_display_path, decode_bytes, is_archive_path, is_probably_binary, validate_path,
-    CoreError, CoreResult,
+    archive_kind_from_name, clean_display_path, decode_bytes, decode_bytes_raw, is_archive_path,
+    is_probably_binary, validate_path, CoreError, CoreResult,
 };
 use cleardiff_diff::{diff_texts, TextDiffOptions};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -16,6 +16,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
+
+use crate::archive::{read_archive_entry_bytes, scan_archive};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +49,10 @@ pub struct FolderCompareOptions {
     pub max_depth: Option<usize>,
     #[serde(default)]
     pub text_rules: TextDiffOptions,
+    /// Opt-in detection of renamed/moved files by pairing left-orphans and right-orphans
+    /// that share identical file size and SHA-256 content hash.
+    #[serde(default)]
+    pub detect_renames: bool,
 }
 
 fn default_ts_tol() -> i64 {
@@ -68,6 +74,7 @@ impl Default for FolderCompareOptions {
             follow_symlinks: false,
             max_depth: None,
             text_rules: TextDiffOptions::default(),
+            detect_renames: false,
         }
     }
 }
@@ -81,6 +88,7 @@ pub enum FolderDiffStatus {
     RightNewer,
     LeftOrphan,
     RightOrphan,
+    Renamed,
     Error,
 }
 
@@ -108,10 +116,14 @@ pub struct FolderEntryNode {
     pub left: Option<SideFileMeta>,
     pub right: Option<SideFileMeta>,
     pub detail: Option<String>,
+    /// When `status == FolderDiffStatus::Renamed`, points to the linked partner row's `rel_path`
+    /// on the opposite side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_rel_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct FolderCompareStats {
     pub total_items: usize,
     pub same_files: usize,
@@ -120,6 +132,8 @@ pub struct FolderCompareStats {
     pub right_newer_files: usize,
     pub left_orphan_files: usize,
     pub right_orphan_files: usize,
+    /// Number of renamed/moved file pairs detected when `detect_renames` is enabled.
+    pub renamed_files: usize,
     pub total_left_bytes: u64,
     pub total_right_bytes: u64,
     pub elapsed_ms: u64,
@@ -145,13 +159,13 @@ pub struct DuplicateGroup {
 }
 
 #[derive(Debug, Clone)]
-struct ScannedItem {
-    rel_path: String,
-    meta: SideFileMeta,
-    source_root: PathBuf,
+pub(crate) struct ScannedItem {
+    pub rel_path: String,
+    pub meta: SideFileMeta,
+    pub source_root: PathBuf,
 }
 
-fn build_globset(patterns: &[String]) -> Option<GlobSet> {
+pub(crate) fn build_globset(patterns: &[String]) -> Option<GlobSet> {
     let mut builder = GlobSetBuilder::new();
     let mut added = 0usize;
     for raw in patterns {
@@ -184,7 +198,7 @@ fn build_globset(patterns: &[String]) -> Option<GlobSet> {
     }
 }
 
-fn scan_directory(
+pub(crate) fn scan_directory(
     root: &Path,
     opts: &FolderCompareOptions,
     include_set: Option<&GlobSet>,
@@ -194,11 +208,11 @@ fn scan_directory(
         return Err(CoreError::NotFound(root.display().to_string()));
     }
     if is_archive_path(root) {
-        return scan_zip_archive(root, include_set, exclude_set);
+        return scan_archive(root, include_set, exclude_set, opts.max_depth);
     }
     if !root.is_dir() {
         return Err(CoreError::InvalidInput(format!(
-            "路径不是文件夹或 ZIP 压缩包: {}",
+            "路径不是文件夹或受支持的压缩包 / Not a folder or supported archive: {}",
             root.display()
         )));
     }
@@ -273,105 +287,26 @@ fn scan_directory(
     Ok(map)
 }
 
-fn scan_zip_archive(
-    archive_path: &Path,
-    include_set: Option<&GlobSet>,
-    exclude_set: Option<&GlobSet>,
-) -> CoreResult<BTreeMap<String, ScannedItem>> {
-    let file = File::open(archive_path)?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| CoreError::ParseError(format!("无法读取压缩包 {}: {e}", archive_path.display())))?;
-    let archive_display = clean_display_path(archive_path);
-    let mut map = BTreeMap::new();
-
-    for i in 0..zip.len() {
-        let Ok(entry) = zip.by_index(i) else {
-            continue;
-        };
-        let raw_name = entry.name().replace('\\', "/");
-        let trimmed = raw_name.trim_matches('/').to_string();
-        if trimmed.is_empty() || trimmed.contains("..") {
-            continue;
-        }
-        let is_dir = entry.is_dir();
-        if let Some(ex) = exclude_set {
-            let file_name = trimmed.rsplit('/').next().unwrap_or(&trimmed);
-            if ex.is_match(&trimmed) || ex.is_match(file_name) {
-                continue;
-            }
-        }
-        if !is_dir {
-            if let Some(inc) = include_set {
-                let file_name = trimmed.rsplit('/').next().unwrap_or(&trimmed);
-                if !inc.is_match(&trimmed) && !inc.is_match(file_name) {
-                    continue;
-                }
-            }
-        }
-
-        // Ensure implicit parent directories exist in the tree
-        let parts: Vec<&str> = trimmed.split('/').collect();
-        for p_idx in 1..parts.len() {
-            let parent_rel = parts[..p_idx].join("/");
-            map.entry(parent_rel.clone()).or_insert_with(|| ScannedItem {
-                rel_path: parent_rel.clone(),
-                meta: SideFileMeta {
-                    full_path: format!("{archive_display}!/{parent_rel}"),
-                    size: 0,
-                    modified_ms: 0,
-                    is_dir: true,
-                    is_archive_entry: true,
-                    crc32: None,
-                },
-                source_root: archive_path.to_path_buf(),
-            });
-        }
-
-        let modified_ms = entry
-            .last_modified()
-            .and_then(|dt| {
-                chrono::NaiveDate::from_ymd_opt(
-                    i32::from(dt.year()),
-                    u32::from(dt.month()),
-                    u32::from(dt.day()),
-                )
-                .and_then(|d| {
-                    d.and_hms_opt(
-                        u32::from(dt.hour()),
-                        u32::from(dt.minute()),
-                        u32::from(dt.second()),
-                    )
-                })
-                .map(|ndt| ndt.and_utc().timestamp_millis())
-            })
-            .unwrap_or(0);
-
-        map.insert(
-            trimmed.clone(),
-            ScannedItem {
-                rel_path: trimmed.clone(),
-                meta: SideFileMeta {
-                    full_path: format!("{archive_display}!/{trimmed}"),
-                    size: if is_dir { 0 } else { entry.size() },
-                    modified_ms,
-                    is_dir,
-                    is_archive_entry: true,
-                    crc32: if is_dir { None } else { Some(entry.crc32()) },
-                },
-                source_root: archive_path.to_path_buf(),
-            },
-        );
-    }
-
-    Ok(map)
-}
-
-fn read_item_bytes(item: &ScannedItem) -> CoreResult<Vec<u8>> {
+pub(crate) fn read_item_bytes(item: &ScannedItem) -> CoreResult<Vec<u8>> {
     if item.meta.is_archive_entry {
-        crate::ops::read_archive_entry_bytes(&item.source_root, &item.rel_path)
+        read_archive_entry_bytes(&item.source_root, &item.rel_path)
     } else {
         Ok(std::fs::read(&item.meta.full_path)?)
     }
+}
+
+/// Reads until `buf` is full or EOF is reached, avoiding false diffs on short reads (SMB/FUSE).
+fn read_chunk_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
 }
 
 fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
@@ -387,7 +322,7 @@ fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
     let mut hasher = crc32fast::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = read_chunk_full(&mut reader, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -396,7 +331,7 @@ fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
     Ok(hasher.finalize())
 }
 
-fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
+pub(crate) fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
     if item.meta.is_archive_entry {
         let bytes = read_item_bytes(item)?;
         let mut h = Sha256::new();
@@ -408,7 +343,7 @@ fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = read_chunk_full(&mut reader, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -417,7 +352,7 @@ fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-fn compare_binary_streams(left: &ScannedItem, right: &ScannedItem) -> CoreResult<bool> {
+pub(crate) fn compare_binary_streams(left: &ScannedItem, right: &ScannedItem) -> CoreResult<bool> {
     if left.meta.size != right.meta.size {
         return Ok(false);
     }
@@ -429,8 +364,8 @@ fn compare_binary_streams(left: &ScannedItem, right: &ScannedItem) -> CoreResult
     let mut bl = [0u8; 64 * 1024];
     let mut br = [0u8; 64 * 1024];
     loop {
-        let nl = fl.read(&mut bl)?;
-        let nr = fr.read(&mut br)?;
+        let nl = read_chunk_full(&mut fl, &mut bl)?;
+        let nr = read_chunk_full(&mut fr, &mut br)?;
         if nl != nr || bl[..nl] != br[..nr] {
             return Ok(false);
         }
@@ -440,13 +375,13 @@ fn compare_binary_streams(left: &ScannedItem, right: &ScannedItem) -> CoreResult
     }
 }
 
-fn compare_file_pair(
+pub(crate) fn compare_file_pair(
     left: &ScannedItem,
     right: &ScannedItem,
     opts: &FolderCompareOptions,
 ) -> (FolderDiffStatus, Option<String>) {
-    let tol_ms = opts.timestamp_tolerance_secs.max(0) * 1000;
-    let delta_ms = left.meta.modified_ms - right.meta.modified_ms;
+    let tol_ms = opts.timestamp_tolerance_secs.max(0).saturating_mul(1000);
+    let delta_ms = left.meta.modified_ms.saturating_sub(right.meta.modified_ms);
     let newer_status = if delta_ms > tol_ms {
         FolderDiffStatus::LeftNewer
     } else if delta_ms < -tol_ms {
@@ -477,11 +412,10 @@ fn compare_file_pair(
                 return (newer_status, Some("大小/CRC 不同".into()));
             }
             match (compute_file_crc32(left), compute_file_crc32(right)) {
-                (Ok(cl), Ok(cr)) if cl == cr => (FolderDiffStatus::Same, Some(format!("CRC:{cl:08X}"))),
-                (Ok(cl), Ok(cr)) => (
-                    newer_status,
-                    Some(format!("CRC {cl:08X} ≠ {cr:08X}")),
-                ),
+                (Ok(cl), Ok(cr)) if cl == cr => {
+                    (FolderDiffStatus::Same, Some(format!("CRC:{cl:08X}")))
+                }
+                (Ok(cl), Ok(cr)) => (newer_status, Some(format!("CRC {cl:08X} ≠ {cr:08X}"))),
                 (Err(e), _) | (_, Err(e)) => (FolderDiffStatus::Error, Some(e.to_string())),
             }
         }
@@ -512,8 +446,15 @@ fn compare_file_pair(
                     if is_probably_binary(&bl) || is_probably_binary(&br) {
                         return (newer_status, Some("二进制不同".into()));
                     }
-                    let (tl, _, _, _) = decode_bytes(&bl, None);
-                    let (tr, _, _, _) = decode_bytes(&br, None);
+                    let (tl, tr) = if opts.text_rules.ignore_line_endings {
+                        let (l, _, _, _) = decode_bytes(&bl, None);
+                        let (r, _, _, _) = decode_bytes(&br, None);
+                        (l, r)
+                    } else {
+                        let (l, _, _, _) = decode_bytes_raw(&bl, None);
+                        let (r, _, _, _) = decode_bytes_raw(&br, None);
+                        (l, r)
+                    };
                     let mut fast_opts = opts.text_rules.clone();
                     fast_opts.compute_inline = false;
                     let diff = diff_texts(&tl, &tr, &fast_opts);
@@ -530,6 +471,164 @@ fn compare_file_pair(
             }
         }
     }
+}
+
+/// Strictly transitive Beyond Compare tree comparator: directories before files within each
+/// parent directory, case-insensitive name ordering with exact tie-breaker so case-colliding
+/// siblings (`Docs/`, `docs/`, `Docs/a.txt`) never violate `Ord` transitivity.
+pub(crate) fn compare_tree_paths(
+    a_rel: &str,
+    a_is_dir: bool,
+    b_rel: &str,
+    b_is_dir: bool,
+) -> Ordering {
+    let a_parts: Vec<&str> = a_rel.split('/').collect();
+    let b_parts: Vec<&str> = b_rel.split('/').collect();
+    let min_len = a_parts.len().min(b_parts.len());
+    for i in 0..min_len {
+        if a_parts[i] != b_parts[i] {
+            let a_is_dir_here = (i + 1 < a_parts.len()) || a_is_dir;
+            let b_is_dir_here = (i + 1 < b_parts.len()) || b_is_dir;
+            return b_is_dir_here
+                .cmp(&a_is_dir_here)
+                .then_with(|| a_parts[i].to_lowercase().cmp(&b_parts[i].to_lowercase()))
+                .then_with(|| a_parts[i].cmp(b_parts[i]));
+        }
+    }
+    a_parts.len().cmp(&b_parts.len())
+}
+
+/// Pairs left-orphan and right-orphan files with identical size + SHA-256 content as
+/// `FolderDiffStatus::Renamed` linked rows, returning the number of matched pairs.
+fn detect_renamed_files(
+    nodes: &mut [FolderEntryNode],
+    left_map: &BTreeMap<String, ScannedItem>,
+    right_map: &BTreeMap<String, ScannedItem>,
+) -> usize {
+    let mut left_by_size: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    let mut right_by_size: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.is_dir {
+            continue;
+        }
+        match node.status {
+            FolderDiffStatus::LeftOrphan => {
+                if let Some(m) = &node.left {
+                    left_by_size.entry(m.size).or_default().push(idx);
+                }
+            }
+            FolderDiffStatus::RightOrphan => {
+                if let Some(m) = &node.right {
+                    right_by_size.entry(m.size).or_default().push(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Collect only indices whose size exists on BOTH sides
+    let mut left_candidates: Vec<(u64, usize)> = Vec::new();
+    let mut right_candidates: Vec<(u64, usize)> = Vec::new();
+    for (size, l_indices) in &left_by_size {
+        if let Some(r_indices) = right_by_size.get(size) {
+            for &li in l_indices {
+                left_candidates.push((*size, li));
+            }
+            for &ri in r_indices {
+                right_candidates.push((*size, ri));
+            }
+        }
+    }
+    if left_candidates.is_empty() || right_candidates.is_empty() {
+        return 0;
+    }
+
+    // Hash candidates in parallel via rayon (0-byte files don't need I/O)
+    let zero_hash = [0u8; 32];
+    let left_hashed: Vec<((u64, [u8; 32]), usize)> = left_candidates
+        .into_par_iter()
+        .filter_map(|(size, idx)| {
+            if size == 0 {
+                return Some(((0, zero_hash), idx));
+            }
+            let item = left_map.get(&nodes[idx].rel_path)?;
+            compute_file_sha256(item).ok().map(|h| ((size, h), idx))
+        })
+        .collect();
+    let right_hashed: Vec<((u64, [u8; 32]), usize)> = right_candidates
+        .into_par_iter()
+        .filter_map(|(size, idx)| {
+            if size == 0 {
+                return Some(((0, zero_hash), idx));
+            }
+            let item = right_map.get(&nodes[idx].rel_path)?;
+            compute_file_sha256(item).ok().map(|h| ((size, h), idx))
+        })
+        .collect();
+
+    let mut left_buckets: BTreeMap<(u64, [u8; 32]), Vec<usize>> = BTreeMap::new();
+    for (key, idx) in left_hashed {
+        left_buckets.entry(key).or_default().push(idx);
+    }
+    let mut right_buckets: BTreeMap<(u64, [u8; 32]), Vec<usize>> = BTreeMap::new();
+    for (key, idx) in right_hashed {
+        right_buckets.entry(key).or_default().push(idx);
+    }
+
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for ((size, hash), mut l_list) in left_buckets {
+        let Some(mut r_list) = right_buckets.remove(&(size, hash)) else {
+            continue;
+        };
+        l_list.sort_by(|&a, &b| nodes[a].rel_path.cmp(&nodes[b].rel_path));
+        r_list.sort_by(|&a, &b| nodes[a].rel_path.cmp(&nodes[b].rel_path));
+
+        let mut r_used = vec![false; r_list.len()];
+        let mut l_unmatched: Vec<usize> = Vec::new();
+
+        // Pass 1: prefer identical filename (pure directory move)
+        for &li in &l_list {
+            let l_name = &nodes[li].name;
+            if let Some(pos) = r_list
+                .iter()
+                .enumerate()
+                .position(|(j, &ri)| !r_used[j] && nodes[ri].name == *l_name)
+            {
+                r_used[pos] = true;
+                pairs.push((li, r_list[pos]));
+            } else {
+                l_unmatched.push(li);
+            }
+        }
+
+        // Pass 2: pair remaining non-empty orphans deterministically (renames / moves+renames).
+        // Skip 0-byte cross-name pairing to avoid false matches between empty placeholders.
+        if size > 0 {
+            let r_remaining: Vec<usize> = r_list
+                .iter()
+                .enumerate()
+                .filter_map(|(j, &ri)| (!r_used[j]).then_some(ri))
+                .collect();
+            for (li, ri) in l_unmatched.into_iter().zip(r_remaining) {
+                pairs.push((li, ri));
+            }
+        }
+    }
+
+    for &(li, ri) in &pairs {
+        let l_rel = nodes[li].rel_path.clone();
+        let r_rel = nodes[ri].rel_path.clone();
+        nodes[li].status = FolderDiffStatus::Renamed;
+        nodes[li].paired_rel_path = Some(r_rel.clone());
+        nodes[li].detail = Some(format!("重命名/移动 → {r_rel}"));
+
+        nodes[ri].status = FolderDiffStatus::Renamed;
+        nodes[ri].paired_rel_path = Some(l_rel.clone());
+        nodes[ri].detail = Some(format!("重命名/移动 ← {l_rel}"));
+    }
+
+    pairs.len()
 }
 
 pub fn compare_folders(
@@ -575,15 +674,7 @@ pub fn compare_folders(
                 .map(|(p, _)| p.to_string())
                 .unwrap_or_default();
             let depth = rel.matches('/').count();
-            let is_archive = !is_dir
-                && matches!(
-                    Path::new(&name)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|s| s.to_ascii_lowercase())
-                        .as_deref(),
-                    Some("zip" | "jar" | "war")
-                );
+            let is_archive = !is_dir && archive_kind_from_name(&name).is_some();
 
             let (status, detail) = match (l_opt, r_opt) {
                 (Some(l), Some(r)) => {
@@ -611,32 +702,29 @@ pub fn compare_folders(
                 left: l_opt.map(|x| x.meta.clone()),
                 right: r_opt.map(|x| x.meta.clone()),
                 detail,
+                paired_rel_path: None,
             }
         })
         .collect();
 
-    // Sort directories before files within each parent directory (classic Beyond Compare order)
-    nodes.sort_by(|a, b| {
-        let a_parts: Vec<&str> = a.rel_path.split('/').collect();
-        let b_parts: Vec<&str> = b.rel_path.split('/').collect();
-        let min_len = a_parts.len().min(b_parts.len());
-        for i in 0..min_len {
-            if a_parts[i] != b_parts[i] {
-                let a_is_dir_here = (i + 1 < a_parts.len()) || a.is_dir;
-                let b_is_dir_here = (i + 1 < b_parts.len()) || b.is_dir;
-                return b_is_dir_here
-                    .cmp(&a_is_dir_here)
-                    .then_with(|| a_parts[i].to_lowercase().cmp(&b_parts[i].to_lowercase()));
-            }
-        }
-        a_parts.len().cmp(&b_parts.len())
-    });
+    // Sort directories before files within each parent directory (strictly transitive)
+    nodes.sort_by(|a, b| compare_tree_paths(&a.rel_path, a.is_dir, &b.rel_path, b.is_dir));
 
-    // Bubble up child diff statuses to parent folders so collapsed folders clearly show differences!
+    // Optional renamed/moved detection before parent folder status bubbling
+    let renamed_pairs = if opts.detect_renames {
+        detect_renamed_files(&mut nodes, &left_map, &right_map)
+    } else {
+        0
+    };
+
+    // Bubble up child diff statuses to parent folders so collapsed folders clearly show differences
     let mut folder_status: BTreeMap<String, FolderDiffStatus> = BTreeMap::new();
     let mut folder_has_files: BTreeSet<String> = BTreeSet::new();
     for node in &nodes {
-        if !node.is_dir {
+        let is_pure_dir = node.is_dir
+            && node.left.as_ref().map(|m| m.is_dir).unwrap_or(true)
+            && node.right.as_ref().map(|m| m.is_dir).unwrap_or(true);
+        if !is_pure_dir {
             let mut cur = node.parent_rel.as_str();
             while !cur.is_empty() {
                 folder_has_files.insert(cur.to_string());
@@ -650,7 +738,9 @@ pub fn compare_folders(
     }
 
     for node in &mut nodes {
-        if node.is_dir && node.left.is_some() && node.right.is_some() {
+        let both_dirs = node.left.as_ref().is_some_and(|m| m.is_dir)
+            && node.right.as_ref().is_some_and(|m| m.is_dir);
+        if both_dirs {
             if let Some(&agg) = folder_status.get(&node.rel_path) {
                 node.status = agg;
             }
@@ -658,20 +748,35 @@ pub fn compare_folders(
     }
 
     if opts.ignore_empty_dirs {
-        nodes.retain(|n| !n.is_dir || folder_has_files.contains(&n.rel_path));
+        nodes.retain(|n| {
+            let is_pure_dir = n.is_dir
+                && n.left.as_ref().map(|m| m.is_dir).unwrap_or(true)
+                && n.right.as_ref().map(|m| m.is_dir).unwrap_or(true);
+            !is_pure_dir || folder_has_files.contains(&n.rel_path)
+        });
     }
 
-    let mut stats = FolderCompareStats::default();
+    let mut stats = FolderCompareStats {
+        renamed_files: renamed_pairs,
+        ..Default::default()
+    };
     for node in &nodes {
-        if node.is_dir {
+        let is_pure_dir = node.is_dir
+            && node.left.as_ref().map(|m| m.is_dir).unwrap_or(true)
+            && node.right.as_ref().map(|m| m.is_dir).unwrap_or(true);
+        if is_pure_dir {
             continue;
         }
         stats.total_items += 1;
         if let Some(l) = &node.left {
-            stats.total_left_bytes += l.size;
+            if !l.is_dir {
+                stats.total_left_bytes += l.size;
+            }
         }
         if let Some(r) = &node.right {
-            stats.total_right_bytes += r.size;
+            if !r.is_dir {
+                stats.total_right_bytes += r.size;
+            }
         }
         match node.status {
             FolderDiffStatus::Same => stats.same_files += 1,
@@ -680,6 +785,7 @@ pub fn compare_folders(
             FolderDiffStatus::RightNewer => stats.right_newer_files += 1,
             FolderDiffStatus::LeftOrphan => stats.left_orphan_files += 1,
             FolderDiffStatus::RightOrphan => stats.right_orphan_files += 1,
+            FolderDiffStatus::Renamed => {} // Pair count tracked in `stats.renamed_files`
         }
     }
     stats.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -716,6 +822,7 @@ pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> Str
             FolderDiffStatus::RightNewer => ("rnew", "右侧较新"),
             FolderDiffStatus::LeftOrphan => ("lorph", "仅左侧"),
             FolderDiffStatus::RightOrphan => ("rorph", "仅右侧"),
+            FolderDiffStatus::Renamed => ("ren", "重命名/移动"),
             FolderDiffStatus::Error => ("diff", "错误"),
         };
         let l_size = e
@@ -728,12 +835,18 @@ pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> Str
             .as_ref()
             .map(|m| if m.is_dir { "-".into() } else { format!("{} B", m.size) })
             .unwrap_or_default();
+        let display_name = if let Some(partner) = &e.paired_rel_path {
+            let arrow = if e.left.is_some() { "→" } else { "←" };
+            format!("{} ({arrow} {})", e.name, partner)
+        } else {
+            e.name.clone()
+        };
         rows.push_str(&format!(
             "<tr class=\"{cls}\"><td style=\"padding-left:{indent}px\">{icon} {name}</td><td>{ls}</td><td class=\"st\">{lbl}</td><td>{rs}</td></tr>\n",
             cls = status_label.0,
             indent = indent + 10,
             icon = icon,
-            name = html_esc(&e.name),
+            name = html_esc(&display_name),
             ls = l_size,
             lbl = status_label.1,
             rs = r_size,
@@ -759,6 +872,7 @@ pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> Str
   tr.rnew td.st {{ color: #34d399; font-weight: 600; }}
   tr.lorph td.st {{ color: #a78bfa; font-weight: 600; }}
   tr.rorph td.st {{ color: #60a5fa; font-weight: 600; }}
+  tr.ren td.st {{ color: #2dd4bf; font-weight: 600; }}
   tr.same td.st {{ color: #868a91; }}
 </style>
 </head>
@@ -772,6 +886,7 @@ pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> Str
     <span>差异/较新: {diff}</span>
     <span>仅左侧: {lo}</span>
     <span>仅右侧: {ro}</span>
+    <span>重命名/移动: {ren}</span>
   </div>
 </header>
 <table>
@@ -787,6 +902,7 @@ pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> Str
         diff = result.stats.diff_files + result.stats.left_newer_files + result.stats.right_newer_files,
         lo = result.stats.left_orphan_files,
         ro = result.stats.right_orphan_files,
+        ren = result.stats.renamed_files,
         rows = rows,
     )
 }
@@ -796,6 +912,7 @@ fn html_esc(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn csv_escape(field: &str) -> String {
@@ -815,6 +932,19 @@ fn csv_escape(field: &str) -> String {
     }
 }
 
+/// Escapes a text field for CSV while neutralizing spreadsheet formula injection
+/// (values starting with `=`, `+`, `-`, `@`, `\t`, or `\r`).
+fn csv_escape_safe(field: &str) -> String {
+    if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        let mut guarded = String::with_capacity(field.len() + 1);
+        guarded.push('\'');
+        guarded.push_str(field);
+        csv_escape(&guarded)
+    } else {
+        csv_escape(field)
+    }
+}
+
 fn format_csv_timestamp(ms: i64) -> String {
     if ms <= 0 {
         return String::new();
@@ -824,7 +954,7 @@ fn format_csv_timestamp(ms: i64) -> String {
         .unwrap_or_default()
 }
 
-/// Exports a folder comparison result as UTF-8 RFC 4180 CSV.
+/// Exports a folder comparison result as UTF-8 RFC 4180 CSV with spreadsheet formula protection.
 pub fn export_folder_diff_csv(result: &FolderCompareResult) -> String {
     let mut out = String::with_capacity(result.entries.len() * 96 + 96);
     out.push_str(
@@ -845,6 +975,7 @@ pub fn export_folder_diff_csv(result: &FolderCompareResult) -> String {
             FolderDiffStatus::RightNewer => "rightNewer",
             FolderDiffStatus::LeftOrphan => "leftOrphan",
             FolderDiffStatus::RightOrphan => "rightOrphan",
+            FolderDiffStatus::Renamed => "renamed",
             FolderDiffStatus::Error => "error",
         };
         let left_size = e
@@ -876,14 +1007,14 @@ pub fn export_folder_diff_csv(result: &FolderCompareResult) -> String {
         let _ = writeln!(
             out,
             "{},{},{},{},{},{},{},{}",
-            csv_escape(&e.rel_path),
+            csv_escape_safe(&e.rel_path),
             entry_type,
             status,
             left_size,
             csv_escape(&left_mod),
             right_size,
             csv_escape(&right_mod),
-            csv_escape(detail),
+            csv_escape_safe(detail),
         );
     }
     out
@@ -895,7 +1026,7 @@ fn hash_path_sha256_hex(path: &Path) -> CoreResult<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = read_chunk_full(&mut reader, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -989,7 +1120,7 @@ mod tests {
     use cleardiff_core::sha256_hex;
 
     #[test]
-    fn export_folder_diff_csv_formats_headers_and_escapes_fields() {
+    fn export_folder_diff_csv_formats_headers_escapes_and_neutralizes_formulas() {
         let result = FolderCompareResult {
             left_root: "/left".into(),
             right_root: "/right".into(),
@@ -1021,6 +1152,7 @@ mod tests {
                         crc32: None,
                     }),
                     detail: None,
+                    paired_rel_path: None,
                 },
                 FolderEntryNode {
                     rel_path: "docs/report, \"v1\".txt".into(),
@@ -1047,25 +1179,27 @@ mod tests {
                         crc32: None,
                     }),
                     detail: Some("大小, \"不同\"".into()),
+                    paired_rel_path: None,
                 },
                 FolderEntryNode {
-                    rel_path: "only_right.zip".into(),
-                    name: "only_right.zip".into(),
+                    rel_path: "=CMD()|evil.txt".into(),
+                    name: "=CMD()|evil.txt".into(),
                     parent_rel: String::new(),
                     depth: 0,
                     is_dir: false,
-                    is_archive: true,
+                    is_archive: false,
                     status: FolderDiffStatus::RightOrphan,
                     left: None,
                     right: Some(SideFileMeta {
-                        full_path: "/right/only_right.zip".into(),
+                        full_path: "/right/=CMD()|evil.txt".into(),
                         size: 1024,
                         modified_ms: 0,
                         is_dir: false,
                         is_archive_entry: false,
                         crc32: None,
                     }),
-                    detail: None,
+                    detail: Some("+SUM(A1:A2)".into()),
+                    paired_rel_path: None,
                 },
             ],
             stats: FolderCompareStats::default(),
@@ -1083,7 +1217,158 @@ mod tests {
             lines[2],
             "\"docs/report, \"\"v1\"\".txt\",file,leftNewer,512,2023-11-14 22:13:20 UTC,256,2023-11-03 08:26:40 UTC,\"大小, \"\"不同\"\"\""
         );
-        assert_eq!(lines[3], "only_right.zip,archive,rightOrphan,,,1024,,");
+        assert_eq!(
+            lines[3],
+            "'=CMD()|evil.txt,file,rightOrphan,,,1024,,'+SUM(A1:A2)"
+        );
+    }
+
+    #[test]
+    fn tree_sort_is_strictly_transitive_for_case_colliding_siblings() {
+        let items = vec![
+            ("Docs", true),
+            ("docs", true),
+            ("Docs/a.txt", false),
+            ("docs/b.txt", false),
+            ("alpha.txt", false),
+        ];
+        // Verify transitivity and antisymmetry over all triples
+        for &(a, ad) in &items {
+            for &(b, bd) in &items {
+                let ab = compare_tree_paths(a, ad, b, bd);
+                let ba = compare_tree_paths(b, bd, a, ad);
+                assert_eq!(ab, ba.reverse(), "antisymmetry failed for {a} vs {b}");
+                for &(c, cd) in &items {
+                    let bc = compare_tree_paths(b, bd, c, cd);
+                    let ac = compare_tree_paths(a, ad, c, cd);
+                    if ab == Ordering::Less && bc == Ordering::Less {
+                        assert_eq!(ac, Ordering::Less, "transitivity failed: {a} < {b} < {c}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detects_renamed_and_moved_files_when_enabled() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_rename_det_{}", std::process::id()));
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(left.join("old_dir")).unwrap();
+        std::fs::create_dir_all(right.join("new_dir")).unwrap();
+
+        // Moved across dirs with same name
+        std::fs::write(left.join("old_dir/move_me.txt"), b"moved payload 12345").unwrap();
+        std::fs::write(right.join("new_dir/move_me.txt"), b"moved payload 12345").unwrap();
+        // Renamed in root
+        std::fs::write(left.join("before.rs"), b"fn renamed() -> i32 { 42 }").unwrap();
+        std::fs::write(right.join("after.rs"), b"fn renamed() -> i32 { 42 }").unwrap();
+        // Same size, DIFFERENT content -> must stay orphans
+        std::fs::write(left.join("diff_a.txt"), b"AAAA").unwrap();
+        std::fs::write(right.join("diff_b.txt"), b"BBBB").unwrap();
+        // 0-byte with different names -> must NOT falsely pair
+        std::fs::write(left.join("empty_l.txt"), b"").unwrap();
+        std::fs::write(right.join("empty_r.txt"), b"").unwrap();
+        // Unchanged common file
+        std::fs::write(left.join("common.txt"), b"same").unwrap();
+        std::fs::write(right.join("common.txt"), b"same").unwrap();
+
+        // Off by default
+        let opts_off = FolderCompareOptions {
+            criteria: CompareCriteria::Binary,
+            detect_renames: false,
+            ..Default::default()
+        };
+        let res_off = compare_folders(&left, &right, &opts_off).unwrap();
+        assert_eq!(res_off.stats.renamed_files, 0);
+        assert_eq!(res_off.stats.left_orphan_files, 4);
+        assert_eq!(res_off.stats.right_orphan_files, 4);
+
+        // Enabled
+        let opts_on = FolderCompareOptions {
+            criteria: CompareCriteria::Binary,
+            detect_renames: true,
+            ..Default::default()
+        };
+        let res_on = compare_folders(&left, &right, &opts_on).unwrap();
+        assert_eq!(res_on.stats.renamed_files, 2);
+        assert_eq!(res_on.stats.same_files, 1);
+        assert_eq!(res_on.stats.left_orphan_files, 2); // diff_a.txt + empty_l.txt
+        assert_eq!(res_on.stats.right_orphan_files, 2); // diff_b.txt + empty_r.txt
+
+        let moved_l = res_on
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "old_dir/move_me.txt")
+            .unwrap();
+        assert_eq!(moved_l.status, FolderDiffStatus::Renamed);
+        assert_eq!(moved_l.paired_rel_path.as_deref(), Some("new_dir/move_me.txt"));
+
+        let moved_r = res_on
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "new_dir/move_me.txt")
+            .unwrap();
+        assert_eq!(moved_r.status, FolderDiffStatus::Renamed);
+        assert_eq!(moved_r.paired_rel_path.as_deref(), Some("old_dir/move_me.txt"));
+
+        let renamed_l = res_on
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "before.rs")
+            .unwrap();
+        assert_eq!(renamed_l.status, FolderDiffStatus::Renamed);
+        assert_eq!(renamed_l.paired_rel_path.as_deref(), Some("after.rs"));
+
+        let diff_a = res_on
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "diff_a.txt")
+            .unwrap();
+        assert_eq!(diff_a.status, FolderDiffStatus::LeftOrphan);
+
+        let html = export_folder_diff_html("Renames", &res_on);
+        assert!(html.contains("重命名/移动"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rules_based_respects_ignore_line_endings_and_type_collisions_keep_diff() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_rules_eol_{}", std::process::id()));
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(right.join("collision")).unwrap();
+
+        std::fs::write(left.join("eol.txt"), b"line1\r\nline2\r\n").unwrap();
+        std::fs::write(right.join("eol.txt"), b"line1\nline2\n").unwrap();
+        std::fs::write(left.join("collision"), b"i am a file").unwrap();
+        std::fs::write(right.join("collision/child.txt"), b"inside dir").unwrap();
+
+        let mut opts_ignore = FolderCompareOptions {
+            criteria: CompareCriteria::RulesBased,
+            ..Default::default()
+        };
+        opts_ignore.text_rules.ignore_line_endings = true;
+        let cmp_ign = compare_folders(&left, &right, &opts_ignore).unwrap();
+        let eol_ign = cmp_ign.entries.iter().find(|e| e.rel_path == "eol.txt").unwrap();
+        assert_eq!(eol_ign.status, FolderDiffStatus::Same);
+
+        // Collision row must retain Diff (not be clobbered by child RightOrphan status)
+        let col = cmp_ign.entries.iter().find(|e| e.rel_path == "collision").unwrap();
+        assert_eq!(col.status, FolderDiffStatus::Diff);
+        assert!(cmp_ign.stats.diff_files >= 1);
+
+        let mut opts_strict = opts_ignore.clone();
+        opts_strict.text_rules.ignore_line_endings = false;
+        let cmp_strict = compare_folders(&left, &right, &opts_strict).unwrap();
+        let eol_strict = cmp_strict.entries.iter().find(|e| e.rel_path == "eol.txt").unwrap();
+        assert_ne!(eol_strict.status, FolderDiffStatus::Same);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

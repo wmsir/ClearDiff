@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
@@ -8,9 +8,13 @@ import {
   copyPath,
   deletePath,
   detectSessionKind,
+  exportFolderDiffCsv,
   exportFolderDiffHtml,
   isTauriRuntime,
+  loadSessionStore,
+  pickFile,
   pickFolder,
+  renamePath,
   revealInExplorer,
   saveExportReport,
   touchPath,
@@ -19,12 +23,45 @@ import type {
   CompareCriteria,
   FolderCompareOptions,
   FolderCompareResult,
+  FolderCompareStats,
+  FolderDiffStatus,
   FolderEntryNode,
   SessionKind,
+  SideFileMeta,
 } from '../api/types';
 import { basename, formatBytes, formatTime } from '../utils/format';
 
-type FilterMode = 'all' | 'diffs' | 'same' | 'leftOrphan' | 'rightOrphan' | 'newer';
+// ---------------------------------------------------------------------------
+// Local extended types (for fields wired by @platform in v1.0.3)
+// ---------------------------------------------------------------------------
+type ExtFolderDiffStatus = FolderDiffStatus | 'renamed';
+
+interface ExtFolderCompareOptions extends FolderCompareOptions {
+  detectRenames?: boolean;
+}
+
+interface ExtFolderEntryNode extends Omit<FolderEntryNode, 'status'> {
+  status: ExtFolderDiffStatus;
+  pairedRelPath?: string | null;
+}
+
+interface ExtFolderCompareStats extends FolderCompareStats {
+  renamedFiles?: number;
+}
+
+interface ExtFolderCompareResult extends Omit<FolderCompareResult, 'entries' | 'stats'> {
+  entries: ExtFolderEntryNode[];
+  stats: ExtFolderCompareStats;
+}
+
+interface FolderFilterPreset {
+  name: string;
+  includeMasks: string[];
+  excludeMasks: string[];
+  updatedAt?: string;
+}
+
+type FilterMode = 'all' | 'diffs' | 'same' | 'leftOrphan' | 'rightOrphan' | 'newer' | 'renamed';
 type SortKey =
   | 'default'
   | 'leftName'
@@ -36,48 +73,142 @@ type SortKey =
   | 'rightTime';
 type SortDir = 'asc' | 'desc';
 
-const STATUS_ORDER: Record<FolderEntryNode['status'], number> = {
+const STATUS_ORDER: Record<ExtFolderDiffStatus, number> = {
   diff: 0,
   leftNewer: 1,
   rightNewer: 2,
-  leftOrphan: 3,
-  rightOrphan: 4,
-  error: 5,
-  same: 6,
+  renamed: 3,
+  leftOrphan: 4,
+  rightOrphan: 5,
+  error: 6,
+  same: 7,
 };
+
+const DEFAULT_SYSTEM_EXCLUDES = ['.git', '.DS_Store', 'Thumbs.db'];
+const PRESETS_STORAGE_KEY = 'cleardiff.folderFilterPresets.v1';
+const ARCHIVE_EXTENSIONS = ['zip', 'jar', 'war', 'ear', 'apk', 'aar', 'nupkg', 'vsix', 'whl', 'tar', 'gz', 'tgz', '7z'];
+const CRITERIA_VALUES: readonly CompareCriteria[] = ['timestampSize', 'binary', 'crc32', 'sha256', 'rulesBased'];
+const ROW_HEIGHT = 28;
+const VIRTUAL_THRESHOLD = 250;
+const VIRTUAL_OVERSCAN = 14;
+
+const BUILTIN_PRESETS: Array<{ id: string; zh: string; en: string; includeMasks: string[]; excludeMasks: string[] }> = [
+  {
+    id: 'src',
+    zh: '常见源码',
+    en: 'Source Code',
+    includeMasks: ['*.ts', '*.tsx', '*.js', '*.vue', '*.rs', '*.py', '*.go', '*.java', '*.c', '*.cpp', '*.h', '*.cs'],
+    excludeMasks: ['node_modules', 'target', 'dist', 'build', '.git'],
+  },
+  {
+    id: 'no-build',
+    zh: '忽略构建产物',
+    en: 'Ignore Build Artifacts',
+    includeMasks: [],
+    excludeMasks: ['node_modules', 'target', 'dist', 'build', 'out', '.next', '__pycache__', '*.log', '.git'],
+  },
+  {
+    id: 'docs',
+    zh: '文档与配置',
+    en: 'Docs & Config',
+    includeMasks: ['*.md', '*.txt', '*.json', '*.yaml', '*.yml', '*.toml', '*.xml', '*.ini'],
+    excludeMasks: ['node_modules', 'target', '.git'],
+  },
+];
 
 const props = defineProps<{
   leftPath: string;
   rightPath: string;
+  refreshNonce?: number;
+  refreshPaths?: string[];
+  defaultOptions?: Record<string, unknown>;
+  permanentDelete?: boolean;
+  confirmBeforeDelete?: boolean;
+  timestampToleranceSecs?: number;
 }>();
 
 const emit = defineEmits<{
   (e: 'update-paths', left: string, right: string): void;
-  (e: 'open-tab', kind: SessionKind, left: string, right: string, title?: string): void;
+  (
+    e: 'open-tab',
+    kind: SessionKind | 'folderMerge',
+    left: string,
+    right: string,
+    title?: string,
+    base?: string,
+    output?: string,
+  ): void;
   (e: 'save-session', left: string, right: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
+  (e: 'update-default-options', opts: Record<string, unknown>): void;
 }>();
+
+function tr(zh: string, en: string): string {
+  return activeLocale.value === 'en-US' ? en : zh;
+}
+
+function readBoolOpt(key: string, fallback: boolean): boolean {
+  const v = props.defaultOptions?.[key];
+  return typeof v === 'boolean' ? v : fallback;
+}
+
+function readCriteriaOpt(): CompareCriteria {
+  const v = props.defaultOptions?.['folderCompare.criteria'];
+  return CRITERIA_VALUES.includes(v as CompareCriteria) ? (v as CompareCriteria) : 'timestampSize';
+}
 
 const leftInput = ref(props.leftPath);
 const rightInput = ref(props.rightPath);
 const loading = ref(false);
-const result = ref<FolderCompareResult | null>(null);
+const result = ref<ExtFolderCompareResult | null>(null);
 const filterMode = ref<FilterMode>('all');
-const criteria = ref<CompareCriteria>('timestampSize');
+const criteria = ref<CompareCriteria>(readCriteriaOpt());
 const maskInput = ref('');
-const ignoreEmptyDirs = ref(false);
-const flattenView = ref(false);
+const ignoreEmptyDirs = ref(readBoolOpt('folderCompare.ignoreEmptyDirs', false));
+const useDefaultExcludes = ref(readBoolOpt('folderCompare.useDefaultExcludes', true));
+const detectRenames = ref(readBoolOpt('folderCompare.detectRenames', false));
+const flattenView = ref(readBoolOpt('folderCompare.flattenView', false));
 const searchQuery = ref('');
 const sortKey = ref<SortKey>('default');
 const sortDir = ref<SortDir>('asc');
 const collapsedDirs = ref<Set<string>>(new Set());
 const selectedRels = ref<Set<string>>(new Set());
 const activeRel = ref<string | null>(null);
-const ctxMenu = ref<{ x: number; y: number; entry: FolderEntryNode } | null>(null);
+const hoveredRel = ref<string | null>(null);
+const ctxMenu = ref<{ x: number; y: number; entry: ExtFolderEntryNode } | null>(null);
 
-function tr(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
+// Filter presets state
+const savedPresets = ref<FolderFilterPreset[]>([]);
+const presetsOpen = ref(false);
+const newPresetName = ref('');
+const savingPreset = ref(false);
+
+// Store-backed preferences fallback when parent doesn't pass explicit props
+const storePermanentDelete = ref(false);
+const storeConfirmDelete = ref(true);
+const storeTimestampTolerance = ref(2);
+
+const effectivePermanentDelete = computed(() => props.permanentDelete ?? storePermanentDelete.value);
+const effectiveConfirmDelete = computed(() => props.confirmBeforeDelete ?? storeConfirmDelete.value);
+const effectiveToleranceSecs = computed(() => props.timestampToleranceSecs ?? storeTimestampTolerance.value);
+
+// Virtual scroll state
+const tableWrapRef = ref<HTMLElement | null>(null);
+const scrollTop = ref(0);
+const viewportHeight = ref(640);
+
+let compareSeq = 0;
+
+function persistOptions() {
+  emit('update-default-options', {
+    ...(props.defaultOptions ?? {}),
+    'folderCompare.criteria': criteria.value,
+    'folderCompare.ignoreEmptyDirs': ignoreEmptyDirs.value,
+    'folderCompare.useDefaultExcludes': useDefaultExcludes.value,
+    'folderCompare.detectRenames': detectRenames.value,
+    'folderCompare.flattenView': flattenView.value,
+  });
 }
 
 watch(
@@ -100,39 +231,209 @@ watch(
   },
 );
 
+function normPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function isUnder(path: string, root: string): boolean {
+  const p = normPath(path);
+  const r = normPath(root);
+  return Boolean(r) && (p === r || p.startsWith(`${r}/`) || r.startsWith(`${p}/`));
+}
+
+watch(
+  () => props.refreshNonce,
+  (n, old) => {
+    if (n === undefined || n === old || !result.value) return;
+    const roots = [result.value.leftRoot, result.value.rightRoot];
+    const paths = props.refreshPaths ?? [];
+    if (paths.length > 0 && !paths.some((p) => roots.some((r) => isUnder(p, r)))) return;
+    void runCompare({ silent: true }).then((ok) => {
+      if (!ok) return;
+      const msg = t('externalReloaded');
+      emit(
+        'notify',
+        msg === 'externalReloaded'
+          ? tr('文件已在外部修改，已刷新', 'Files changed on disk — reloaded')
+          : msg,
+        'info',
+      );
+    });
+  },
+);
+
 function parseMasks(raw: string): { include: string[]; exclude: string[] } {
   const include: string[] = [];
-  const exclude: string[] = ['.git', '.DS_Store', 'Thumbs.db'];
+  const exclude: string[] = useDefaultExcludes.value ? [...DEFAULT_SYSTEM_EXCLUDES] : [];
   for (const token of raw.split(/[;,]+/)) {
     const s = token.trim();
     if (!s) continue;
     if (s.startsWith('-')) {
       const ex = s.slice(1).trim();
-      if (ex) exclude.push(ex);
-    } else {
+      if (ex && !exclude.includes(ex)) exclude.push(ex);
+    } else if (!include.includes(s)) {
       include.push(s);
     }
   }
   return { include, exclude };
 }
 
-async function runCompare() {
-  const l = leftInput.value.trim();
-  const r = rightInput.value.trim();
-  if (!l || !r) return;
-  emit('update-paths', l, r);
-  loading.value = true;
-  emit('status', tr('正在对比文件夹...', 'Comparing folders...'));
+function formatMasksToInput(include: string[], exclude: string[]): string {
+  const parts: string[] = [...include];
+  for (const ex of exclude) {
+    if (useDefaultExcludes.value && DEFAULT_SYSTEM_EXCLUDES.includes(ex)) continue;
+    parts.push(`-${ex}`);
+  }
+  return parts.join(';');
+}
+
+function loadLocalPresets(): FolderFilterPreset[] {
+  try {
+    const raw = localStorage.getItem(PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalPresets(list: FolderFilterPreset[]) {
+  try {
+    localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+async function hydrateStoreMetadata() {
+  try {
+    const store = await loadSessionStore();
+    const prefs = store.preferences as unknown as Record<string, unknown>;
+    if (typeof prefs.permanentDelete === 'boolean') {
+      storePermanentDelete.value = prefs.permanentDelete;
+    }
+    if (typeof prefs.confirmBeforeDelete === 'boolean') {
+      storeConfirmDelete.value = prefs.confirmBeforeDelete;
+    }
+    if (typeof prefs.timestampToleranceSecs === 'number') {
+      storeTimestampTolerance.value = prefs.timestampToleranceSecs;
+    }
+    const storePresets = (store as unknown as { folderFilterPresets?: FolderFilterPreset[] })
+      .folderFilterPresets;
+    if (Array.isArray(storePresets) && storePresets.length > 0) {
+      savedPresets.value = storePresets;
+      saveLocalPresets(storePresets);
+    } else {
+      savedPresets.value = loadLocalPresets();
+    }
+  } catch {
+    savedPresets.value = loadLocalPresets();
+  }
+}
+
+function applyPreset(preset: { includeMasks: string[]; excludeMasks: string[]; name?: string }) {
+  // If preset explicitly defines exclusions not containing system defaults, disable implicit defaults
+  // only when the preset has excludes and doesn't include `.git`, otherwise keep user's setting cleanly.
+  maskInput.value = formatMasksToInput(preset.includeMasks, preset.excludeMasks);
+  presetsOpen.value = false;
+  if (leftInput.value.trim() && rightInput.value.trim()) {
+    void runCompare();
+  }
+}
+
+async function saveCurrentPreset() {
+  const name = newPresetName.value.trim();
+  if (!name) {
+    emit('notify', tr('请输入预设名称', 'Please enter a preset name'), 'info');
+    return;
+  }
+  const { include, exclude } = parseMasks(maskInput.value);
+  if (include.length === 0 && exclude.length === 0) {
+    emit('notify', tr('当前筛选掩码为空，无法保存预设', 'Current filter masks are empty'), 'info');
+    return;
+  }
+  const preset: FolderFilterPreset = {
+    name,
+    includeMasks: include,
+    excludeMasks: exclude,
+    updatedAt: new Date().toISOString(),
+  };
+  savingPreset.value = true;
+  try {
+    if (isTauriRuntime()) {
+      try {
+        const list = await invoke<FolderFilterPreset[]>('upsert_filter_preset_cmd', { preset });
+        savedPresets.value = list;
+        saveLocalPresets(list);
+      } catch {
+        // Fallback if backend command is not wired yet
+        const lower = name.toLowerCase();
+        const next = savedPresets.value.filter((p) => p.name.trim().toLowerCase() !== lower);
+        next.push(preset);
+        next.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+        savedPresets.value = next;
+        saveLocalPresets(next);
+      }
+    } else {
+      const lower = name.toLowerCase();
+      const next = savedPresets.value.filter((p) => p.name.trim().toLowerCase() !== lower);
+      next.push(preset);
+      next.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+      savedPresets.value = next;
+      saveLocalPresets(next);
+    }
+    newPresetName.value = '';
+    emit('notify', tr(`已保存筛选预设「${name}」`, `Saved filter preset "${name}"`), 'success');
+  } finally {
+    savingPreset.value = false;
+  }
+}
+
+async function removePreset(name: string) {
+  if (isTauriRuntime()) {
+    try {
+      const list = await invoke<FolderFilterPreset[]>('delete_filter_preset_cmd', { name });
+      savedPresets.value = list;
+      saveLocalPresets(list);
+      emit('notify', tr(`已删除预设「${name}」`, `Deleted preset "${name}"`), 'info');
+      return;
+    } catch {
+      // Fallback below
+    }
+  }
+  const lower = name.trim().toLowerCase();
+  const next = savedPresets.value.filter((p) => p.name.trim().toLowerCase() !== lower);
+  savedPresets.value = next;
+  saveLocalPresets(next);
+  emit('notify', tr(`已删除预设「${name}」`, `Deleted preset "${name}"`), 'info');
+}
+
+async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> {
+  const l = runOpts.silent && result.value ? result.value.leftRoot : leftInput.value.trim();
+  const r = runOpts.silent && result.value ? result.value.rightRoot : rightInput.value.trim();
+  if (!l || !r) return false;
+  const rootsChanged =
+    !result.value ||
+    normPath(result.value.leftRoot) !== normPath(l) ||
+    normPath(result.value.rightRoot) !== normPath(r);
+  if (!runOpts.silent) {
+    emit('update-paths', l, r);
+    loading.value = true;
+    emit('status', tr('正在对比文件夹...', 'Comparing folders...'));
+  }
+  const seq = ++compareSeq;
   try {
     const { include, exclude } = parseMasks(maskInput.value);
-    const opts: FolderCompareOptions = {
+    const opts: ExtFolderCompareOptions = {
       criteria: criteria.value,
-      timestampToleranceSecs: 2,
+      timestampToleranceSecs: effectiveToleranceSecs.value,
       includeMasks: include,
       excludeMasks: exclude,
       ignoreEmptyDirs: ignoreEmptyDirs.value,
       followSymlinks: false,
       maxDepth: null,
+      detectRenames: detectRenames.value,
       textRules: {
         ignoreCase: false,
         whitespace: 'exact',
@@ -144,25 +445,57 @@ async function runCompare() {
         computeInline: false,
       },
     };
-    result.value = await compareFolders(l, r, opts);
-    selectedRels.value = new Set();
-    const s = result.value.stats;
+    const nextRes = (await compareFolders(l, r, opts)) as unknown as ExtFolderCompareResult;
+    if (seq !== compareSeq) return false;
+    result.value = nextRes;
+    if (!runOpts.silent) {
+      selectedRels.value = new Set();
+    }
+    const s = nextRes.stats;
+    const renamedPart = s.renamedFiles
+      ? tr(` · 重命名 ${s.renamedFiles}`, ` · Renamed ${s.renamedFiles}`)
+      : '';
     emit(
       'status',
-      `对比完成 (${s.elapsedMs}ms) · 共 ${s.totalItems} 文件 · 差异 ${s.diffFiles + s.leftNewerFiles + s.rightNewerFiles} · 仅左 ${s.leftOrphanFiles} · 仅右 ${s.rightOrphanFiles}`,
+      tr(
+        `对比完成 (${s.elapsedMs}ms) · 共 ${s.totalItems} 文件 · 差异 ${s.diffFiles + s.leftNewerFiles + s.rightNewerFiles} · 仅左 ${s.leftOrphanFiles} · 仅右 ${s.rightOrphanFiles}${renamedPart}`,
+        `Compared (${s.elapsedMs}ms) · ${s.totalItems} files · ${s.diffFiles + s.leftNewerFiles + s.rightNewerFiles} diff · ${s.leftOrphanFiles} left-only · ${s.rightOrphanFiles} right-only${renamedPart}`,
+      ),
     );
+    return true;
   } catch (err) {
-    emit('notify', String(err), 'error');
+    if (seq === compareSeq) {
+      if (rootsChanged) result.value = null;
+      emit('notify', String(err), 'error');
+    }
+    return false;
   } finally {
-    loading.value = false;
+    if (seq === compareSeq && !runOpts.silent) {
+      loading.value = false;
+    }
   }
 }
 
 async function browseSide(side: 'left' | 'right') {
-  const dir = await pickFolder(side === 'left' ? '选择左侧文件夹' : '选择右侧文件夹');
+  const dir = await pickFolder(
+    side === 'left' ? tr('选择左侧文件夹', 'Select left folder') : tr('选择右侧文件夹', 'Select right folder'),
+  );
   if (!dir) return;
   if (side === 'left') leftInput.value = dir;
   else rightInput.value = dir;
+  emit('update-paths', leftInput.value.trim(), rightInput.value.trim());
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+async function browseArchive(side: 'left' | 'right') {
+  const file = await pickFile(
+    side === 'left' ? tr('选择左侧压缩包', 'Select left archive') : tr('选择右侧压缩包', 'Select right archive'),
+    tr('压缩包', 'Archives'),
+    ARCHIVE_EXTENSIONS,
+  );
+  if (!file) return;
+  if (side === 'left') leftInput.value = file;
+  else rightInput.value = file;
   emit('update-paths', leftInput.value.trim(), rightInput.value.trim());
   if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
 }
@@ -173,6 +506,26 @@ function swapSides() {
   rightInput.value = tmp;
   emit('update-paths', leftInput.value.trim(), rightInput.value.trim());
   if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+function toggleOptionAndCompare(which: 'detectRenames' | 'ignoreEmptyDirs' | 'useDefaultExcludes') {
+  if (which === 'detectRenames') detectRenames.value = !detectRenames.value;
+  else if (which === 'ignoreEmptyDirs') ignoreEmptyDirs.value = !ignoreEmptyDirs.value;
+  else useDefaultExcludes.value = !useDefaultExcludes.value;
+  persistOptions();
+  if (leftInput.value.trim() && rightInput.value.trim()) {
+    void runCompare();
+  }
+}
+
+function toggleFlatten() {
+  flattenView.value = !flattenView.value;
+  persistOptions();
+}
+
+function onCriteriaChange() {
+  persistOptions();
+  void runCompare();
 }
 
 function toggleDir(rel: string) {
@@ -227,7 +580,7 @@ function compareNullableString(a: string | null, b: string | null, dir: SortDir)
   return dir === 'asc' ? cmp : -cmp;
 }
 
-function compareEntries(a: FolderEntryNode, b: FolderEntryNode): number {
+function compareEntries(a: ExtFolderEntryNode, b: ExtFolderEntryNode): number {
   const dir = sortDir.value;
   const key = sortKey.value;
   const flat = flattenView.value;
@@ -250,29 +603,29 @@ function compareEntries(a: FolderEntryNode, b: FolderEntryNode): number {
       break;
     case 'leftSize':
       diff = compareNullableNumber(
-        a.left && !a.isDir ? a.left.size : null,
-        b.left && !b.isDir ? b.left.size : null,
+        a.left && !a.left.isDir ? a.left.size : null,
+        b.left && !b.left.isDir ? b.left.size : null,
         dir,
       );
       break;
     case 'rightSize':
       diff = compareNullableNumber(
-        a.right && !a.isDir ? a.right.size : null,
-        b.right && !b.isDir ? b.right.size : null,
+        a.right && !a.right.isDir ? a.right.size : null,
+        b.right && !b.right.isDir ? b.right.size : null,
         dir,
       );
       break;
     case 'leftTime':
       diff = compareNullableNumber(
-        a.left && !a.isDir ? a.left.modifiedMs : null,
-        b.left && !b.isDir ? b.left.modifiedMs : null,
+        a.left && !a.left.isDir ? a.left.modifiedMs : null,
+        b.left && !b.left.isDir ? b.left.modifiedMs : null,
         dir,
       );
       break;
     case 'rightTime':
       diff = compareNullableNumber(
-        a.right && !a.isDir ? a.right.modifiedMs : null,
-        b.right && !b.isDir ? b.right.modifiedMs : null,
+        a.right && !a.right.isDir ? a.right.modifiedMs : null,
+        b.right && !b.right.isDir ? b.right.modifiedMs : null,
         dir,
       );
       break;
@@ -291,11 +644,11 @@ function compareEntries(a: FolderEntryNode, b: FolderEntryNode): number {
 }
 
 function sortTreeEntries(
-  entries: FolderEntryNode[],
-  cmp: (a: FolderEntryNode, b: FolderEntryNode) => number,
-): FolderEntryNode[] {
+  entries: ExtFolderEntryNode[],
+  cmp: (a: ExtFolderEntryNode, b: ExtFolderEntryNode) => number,
+): ExtFolderEntryNode[] {
   const present = new Set(entries.map((e) => e.relPath));
-  const childrenByParent = new Map<string, FolderEntryNode[]>();
+  const childrenByParent = new Map<string, ExtFolderEntryNode[]>();
 
   for (const e of entries) {
     const parentKey = e.parentRel && present.has(e.parentRel) ? e.parentRel : '';
@@ -311,7 +664,7 @@ function sortTreeEntries(
     });
   }
 
-  const ordered: FolderEntryNode[] = [];
+  const ordered: ExtFolderEntryNode[] = [];
   const visit = (parentKey: string) => {
     const list = childrenByParent.get(parentKey);
     if (!list) return;
@@ -324,52 +677,63 @@ function sortTreeEntries(
   return ordered;
 }
 
-function matchesFilterMode(e: FolderEntryNode, fm: FilterMode): boolean {
+function isPureDir(e: ExtFolderEntryNode): boolean {
+  return e.isDir && (e.left ? e.left.isDir : true) && (e.right ? e.right.isDir : true);
+}
+
+function matchesLeafFilterMode(e: ExtFolderEntryNode, fm: FilterMode): boolean {
   if (fm === 'all') return true;
   if (fm === 'diffs') return e.status !== 'same';
   if (fm === 'same') return e.status === 'same';
-  if (fm === 'leftOrphan') return e.status === 'leftOrphan' || (e.isDir && e.status === 'diff');
-  if (fm === 'rightOrphan') return e.status === 'rightOrphan' || (e.isDir && e.status === 'diff');
+  if (fm === 'leftOrphan') return e.status === 'leftOrphan';
+  if (fm === 'rightOrphan') return e.status === 'rightOrphan';
   if (fm === 'newer') return e.status === 'leftNewer' || e.status === 'rightNewer' || e.status === 'diff';
+  if (fm === 'renamed') return e.status === 'renamed';
   return true;
 }
 
-const visibleEntries = computed<FolderEntryNode[]>(() => {
+const entryByRel = computed(() => {
+  const map = new Map<string, ExtFolderEntryNode>();
+  if (!result.value) return map;
+  for (const e of result.value.entries) {
+    map.set(e.relPath, e);
+  }
+  return map;
+});
+
+/** Entries matching active filterMode + searchQuery (ignoring collapse state — used by both tree & batchSelect). */
+const matchedFileEntries = computed<ExtFolderEntryNode[]>(() => {
+  if (!result.value) return [];
+  const fm = filterMode.value;
+  const q = searchQuery.value.trim().toLowerCase();
+  return result.value.entries.filter((e) => {
+    if (isPureDir(e)) return false;
+    if (!matchesLeafFilterMode(e, fm)) return false;
+    if (
+      q &&
+      !e.relPath.toLowerCase().includes(q) &&
+      !e.name.toLowerCase().includes(q) &&
+      !(e.pairedRelPath && e.pairedRelPath.toLowerCase().includes(q))
+    ) {
+      return false;
+    }
+    return true;
+  });
+});
+
+const visibleEntries = computed<ExtFolderEntryNode[]>(() => {
   if (!result.value) return [];
   const collapsed = collapsedDirs.value;
   const fm = filterMode.value;
   const q = searchQuery.value.trim().toLowerCase();
 
   if (flattenView.value) {
-    const flat = result.value.entries.filter((e) => {
-      if (e.isDir) return false;
-      if (!matchesFilterMode(e, fm)) return false;
-      if (q && !e.relPath.toLowerCase().includes(q) && !e.name.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
+    const flat = matchedFileEntries.value;
     return sortKey.value === 'default' ? flat : [...flat].sort(compareEntries);
   }
 
-  let filtered: FolderEntryNode[];
-  if (q) {
-    // Keep matching rows plus their ancestor folders (ignoring collapsed state while searching)
-    const includedRels = new Set<string>();
-    for (const e of result.value.entries) {
-      if (!matchesFilterMode(e, fm)) continue;
-      if (e.relPath.toLowerCase().includes(q) || e.name.toLowerCase().includes(q)) {
-        includedRels.add(e.relPath);
-        let p = e.parentRel;
-        while (p) {
-          includedRels.add(p);
-          const idx = p.lastIndexOf('/');
-          p = idx >= 0 ? p.slice(0, idx) : '';
-        }
-      }
-    }
-    filtered = result.value.entries.filter((e) => includedRels.has(e.relPath));
-  } else {
+  let filtered: ExtFolderEntryNode[];
+  if (fm === 'all' && !q) {
     filtered = result.value.entries.filter((e) => {
       let p = e.parentRel;
       while (p) {
@@ -377,7 +741,56 @@ const visibleEntries = computed<FolderEntryNode[]>(() => {
         const idx = p.lastIndexOf('/');
         p = idx >= 0 ? p.slice(0, idx) : '';
       }
-      return matchesFilterMode(e, fm);
+      return true;
+    });
+  } else {
+    // Include every matching entry plus its ancestor directories so filtered trees stay coherent
+    // (fixes orphaned indentation under 'same' and avoids false empty 'diff' dirs under 'leftOrphan'/'rightOrphan').
+    const includedRels = new Set<string>();
+    const addWithAncestors = (e: ExtFolderEntryNode) => {
+      includedRels.add(e.relPath);
+      let p = e.parentRel;
+      while (p) {
+        includedRels.add(p);
+        const idx = p.lastIndexOf('/');
+        p = idx >= 0 ? p.slice(0, idx) : '';
+      }
+    };
+
+    for (const e of result.value.entries) {
+      if (isPureDir(e)) {
+        // Keep explicitly matching empty/orphan dirs when they match filter+search directly
+        const matchesDirStatus =
+          (fm === 'leftOrphan' && e.status === 'leftOrphan') ||
+          (fm === 'rightOrphan' && e.status === 'rightOrphan') ||
+          (fm === 'all' && q.length > 0 && (e.relPath.toLowerCase().includes(q) || e.name.toLowerCase().includes(q)));
+        if (matchesDirStatus && (!q || e.relPath.toLowerCase().includes(q) || e.name.toLowerCase().includes(q))) {
+          addWithAncestors(e);
+        }
+        continue;
+      }
+      if (!matchesLeafFilterMode(e, fm)) continue;
+      if (
+        q &&
+        !e.relPath.toLowerCase().includes(q) &&
+        !e.name.toLowerCase().includes(q) &&
+        !(e.pairedRelPath && e.pairedRelPath.toLowerCase().includes(q))
+      ) {
+        continue;
+      }
+      addWithAncestors(e);
+    }
+
+    filtered = result.value.entries.filter((e) => {
+      if (!includedRels.has(e.relPath)) return false;
+      if (q) return true; // Ignore collapse state while actively searching
+      let p = e.parentRel;
+      while (p) {
+        if (collapsed.has(p)) return false;
+        const idx = p.lastIndexOf('/');
+        p = idx >= 0 ? p.slice(0, idx) : '';
+      }
+      return true;
     });
   }
 
@@ -385,7 +798,83 @@ const visibleEntries = computed<FolderEntryNode[]>(() => {
   return sortTreeEntries(filtered, compareEntries);
 });
 
-function selectRow(entry: FolderEntryNode, ev: MouseEvent) {
+// Lightweight virtual windowing for large trees (> 250 visible rows)
+const useVirtual = computed(() => visibleEntries.value.length > VIRTUAL_THRESHOLD);
+const virtualStart = computed(() => {
+  if (!useVirtual.value) return 0;
+  return Math.max(0, Math.floor(scrollTop.value / ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+});
+const virtualEnd = computed(() => {
+  if (!useVirtual.value) return visibleEntries.value.length;
+  const count = Math.ceil(viewportHeight.value / ROW_HEIGHT) + VIRTUAL_OVERSCAN * 2;
+  return Math.min(visibleEntries.value.length, virtualStart.value + count);
+});
+const renderedEntries = computed(() =>
+  useVirtual.value
+    ? visibleEntries.value.slice(virtualStart.value, virtualEnd.value)
+    : visibleEntries.value,
+);
+const topSpacerHeight = computed(() => (useVirtual.value ? virtualStart.value * ROW_HEIGHT : 0));
+const bottomSpacerHeight = computed(() =>
+  useVirtual.value ? (visibleEntries.value.length - virtualEnd.value) * ROW_HEIGHT : 0,
+);
+
+function onTableScroll() {
+  ctxMenu.value = null;
+  if (tableWrapRef.value) {
+    scrollTop.value = tableWrapRef.value.scrollTop;
+    viewportHeight.value = tableWrapRef.value.clientHeight || 640;
+  }
+}
+
+const hoveredPairRel = computed<string | null>(() => {
+  if (!hoveredRel.value) return null;
+  const e = entryByRel.value.get(hoveredRel.value);
+  return e?.pairedRelPath ?? null;
+});
+
+function isLinkedHighlight(entry: ExtFolderEntryNode): boolean {
+  if (!hoveredRel.value) return false;
+  return (
+    entry.relPath === hoveredPairRel.value ||
+    (entry.pairedRelPath !== undefined && entry.pairedRelPath === hoveredRel.value)
+  );
+}
+
+async function jumpToRel(targetRel: string) {
+  // Expand all ancestor directories of targetRel so it becomes visible
+  const nextCollapsed = new Set(collapsedDirs.value);
+  let p = targetRel.includes('/') ? targetRel.slice(0, targetRel.lastIndexOf('/')) : '';
+  let changed = false;
+  while (p) {
+    if (nextCollapsed.delete(p)) changed = true;
+    const idx = p.lastIndexOf('/');
+    p = idx >= 0 ? p.slice(0, idx) : '';
+  }
+  if (changed) collapsedDirs.value = nextCollapsed;
+
+  if (!visibleEntries.value.some((e) => e.relPath === targetRel)) {
+    filterMode.value = 'all';
+    searchQuery.value = '';
+  }
+  selectedRels.value = new Set([targetRel]);
+  activeRel.value = targetRel;
+
+  await nextTick();
+  const idx = visibleEntries.value.findIndex((e) => e.relPath === targetRel);
+  if (idx >= 0 && tableWrapRef.value) {
+    if (useVirtual.value) {
+      const targetTop = Math.max(0, idx * ROW_HEIGHT - tableWrapRef.value.clientHeight / 2);
+      tableWrapRef.value.scrollTop = targetTop;
+      scrollTop.value = targetTop;
+    } else {
+      const rows = tableWrapRef.value.querySelectorAll('tbody tr.fc-row');
+      rows[idx]?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  }
+}
+
+function selectRow(entry: ExtFolderEntryNode, ev: MouseEvent) {
   ctxMenu.value = null;
   const next = new Set(selectedRels.value);
 
@@ -415,13 +904,50 @@ function selectRow(entry: FolderEntryNode, ev: MouseEvent) {
   selectedRels.value = next;
 }
 
-function batchSelect(mode: 'diffs' | 'leftOrphan' | 'rightOrphan' | 'newer' | 'invert' | 'clear') {
+function onRowKeyDown(entry: ExtFolderEntryNode, ev: KeyboardEvent) {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    void openEntryDiff(entry);
+    return;
+  }
+  if (ev.key === ' ') {
+    ev.preventDefault();
+    const next = new Set(selectedRels.value);
+    if (next.has(entry.relPath)) next.delete(entry.relPath);
+    else next.add(entry.relPath);
+    selectedRels.value = next;
+    activeRel.value = entry.relPath;
+    return;
+  }
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    const list = visibleEntries.value;
+    const idx = list.findIndex((e) => e.relPath === entry.relPath);
+    if (idx < 0) return;
+    const nextIdx = ev.key === 'ArrowDown' ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
+    const target = list[nextIdx];
+    if (target) {
+      activeRel.value = target.relPath;
+      selectedRels.value = new Set([target.relPath]);
+      if (tableWrapRef.value && useVirtual.value) {
+        const y = nextIdx * ROW_HEIGHT;
+        if (y < tableWrapRef.value.scrollTop || y + ROW_HEIGHT > tableWrapRef.value.scrollTop + tableWrapRef.value.clientHeight) {
+          tableWrapRef.value.scrollTop = Math.max(0, y - tableWrapRef.value.clientHeight / 2);
+          scrollTop.value = tableWrapRef.value.scrollTop;
+        }
+      }
+    }
+  }
+}
+
+function batchSelect(mode: 'diffs' | 'leftOrphan' | 'rightOrphan' | 'newer' | 'renamed' | 'invert' | 'clear') {
   if (!result.value) return;
   if (mode === 'clear') {
     selectedRels.value = new Set();
     return;
   }
-  const candidates = visibleEntries.value.filter((e) => !e.isDir);
+  // Select across ALL matched files (including those currently inside collapsed folders!)
+  const candidates = matchedFileEntries.value;
   const next = new Set<string>();
   if (mode === 'invert') {
     for (const e of candidates) {
@@ -435,7 +961,8 @@ function batchSelect(mode: 'diffs' | 'leftOrphan' | 'rightOrphan' | 'newer' | 'i
         (mode === 'diffs' && e.status !== 'same') ||
         (mode === 'leftOrphan' && e.status === 'leftOrphan') ||
         (mode === 'rightOrphan' && e.status === 'rightOrphan') ||
-        (mode === 'newer' && (e.status === 'leftNewer' || e.status === 'rightNewer'))
+        (mode === 'newer' && (e.status === 'leftNewer' || e.status === 'rightNewer')) ||
+        (mode === 'renamed' && e.status === 'renamed')
       ) {
         next.add(e.relPath);
       }
@@ -445,25 +972,55 @@ function batchSelect(mode: 'diffs' | 'leftOrphan' | 'rightOrphan' | 'newer' | 'i
   emit('status', tr(`已选中 ${next.size} 个文件`, `Selected ${next.size} file(s)`));
 }
 
-const selectedEntries = computed<FolderEntryNode[]>(() => {
+const selectedEntries = computed<ExtFolderEntryNode[]>(() => {
   if (!result.value) return [];
   return result.value.entries.filter((e) => selectedRels.value.has(e.relPath));
 });
 
-async function openEntryDiff(entry: FolderEntryNode) {
-  if (entry.isDir) {
+/** Deduplicates nested selections so selecting both a folder and its children only operates once. */
+function dedupeTopLevelEntries(entries: ExtFolderEntryNode[]): ExtFolderEntryNode[] {
+  const dirPrefixes = entries.filter((e) => e.isDir).map((e) => `${e.relPath}/`);
+  if (dirPrefixes.length === 0) return entries;
+  return entries.filter((e) => !dirPrefixes.some((p) => e.relPath.startsWith(p)));
+}
+
+function archiveTagLabel(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.tar.gz')) return 'TAR.GZ';
+  const ext = lower.split('.').pop() || 'ARCHIVE';
+  return ext.toUpperCase();
+}
+
+async function openEntryDiff(entry: ExtFolderEntryNode) {
+  if (isPureDir(entry)) {
     toggleDir(entry.relPath);
     return;
   }
-  const lPath = entry.left?.fullPath ?? '';
-  const rPath = entry.right?.fullPath ?? '';
+  let lPath = entry.left?.fullPath ?? '';
+  let rPath = entry.right?.fullPath ?? '';
+  let title = entry.name;
+
+  // For a renamed/moved linked row, compare directly against its partner on the opposite side!
+  if (entry.status === 'renamed' && entry.pairedRelPath) {
+    const partner = entryByRel.value.get(entry.pairedRelPath);
+    if (partner) {
+      if (!lPath && partner.left) {
+        lPath = partner.left.fullPath;
+        title = `${partner.name} ↔ ${entry.name}`;
+      } else if (!rPath && partner.right) {
+        rPath = partner.right.fullPath;
+        title = `${entry.name} ↔ ${partner.name}`;
+      }
+    }
+  }
+
   if (entry.isArchive && lPath && rPath) {
-    emit('open-tab', 'folderCompare', lPath, rPath, `${entry.name} (ZIP)`);
+    emit('open-tab', 'folderCompare', lPath, rPath, `${entry.name} (${archiveTagLabel(entry.name)})`);
     return;
   }
   const kind = await detectSessionKind(lPath || rPath, rPath || lPath);
   const finalKind: SessionKind = kind === 'folderCompare' ? 'textCompare' : kind;
-  emit('open-tab', finalKind, lPath, rPath, entry.name);
+  emit('open-tab', finalKind, lPath, rPath, title);
 }
 
 function joinChild(root: string, rel: string): string {
@@ -475,66 +1032,139 @@ function joinChild(root: string, rel: string): string {
 
 async function copySelected(direction: 'lr' | 'rl') {
   if (!result.value || selectedEntries.value.length === 0) return;
+  if (direction === 'lr' && result.value.rightIsArchive) {
+    emit('notify', tr('右侧是只读压缩包，无法写入文件', 'Right side is a read-only archive'), 'error');
+    return;
+  }
+  if (direction === 'rl' && result.value.leftIsArchive) {
+    emit('notify', tr('左侧是只读压缩包，无法写入文件', 'Left side is a read-only archive'), 'error');
+    return;
+  }
+
+  const topLevel = dedupeTopLevelEntries(selectedEntries.value);
   let copied = 0;
-  for (const e of selectedEntries.value) {
+  for (const e of topLevel) {
     try {
       if (direction === 'lr' && e.left) {
+        if (e.left.isArchiveEntry && e.left.isDir) {
+          emit(
+            'notify',
+            tr(`暂不支持直接复制压缩包内目录 (${e.name})，请选择具体文件`, `Select individual files to extract from archive (${e.name})`),
+            'info',
+          );
+          continue;
+        }
         const dst = e.right?.fullPath || joinChild(result.value.rightRoot, e.relPath);
         await copyPath(e.left.fullPath, dst);
         copied++;
       } else if (direction === 'rl' && e.right) {
+        if (e.right.isArchiveEntry && e.right.isDir) {
+          emit(
+            'notify',
+            tr(`暂不支持直接复制压缩包内目录 (${e.name})，请选择具体文件`, `Select individual files to extract from archive (${e.name})`),
+            'info',
+          );
+          continue;
+        }
         const dst = e.left?.fullPath || joinChild(result.value.leftRoot, e.relPath);
         await copyPath(e.right.fullPath, dst);
         copied++;
       }
     } catch (err) {
-      emit('notify', `复制失败 (${e.name}): ${String(err)}`, 'error');
+      emit('notify', tr(`复制失败 (${e.name}): ${String(err)}`, `Copy failed (${e.name}): ${String(err)}`), 'error');
     }
   }
   if (copied > 0) {
-    emit('notify', `已复制 ${copied} 项`, 'success');
+    emit('notify', tr(`已复制 ${copied} 项`, `Copied ${copied} item(s)`), 'success');
     await runCompare();
   }
 }
 
 async function deleteSelected(side: 'left' | 'right') {
-  if (selectedEntries.value.length === 0) return;
-  const targets = selectedEntries.value
-    .map((e) => (side === 'left' ? e.left?.fullPath : e.right?.fullPath))
-    .filter((p): p is string => Boolean(p));
-  if (targets.length === 0) return;
-  const ok = window.confirm(
-    `确定要永久删除${side === 'left' ? '左侧' : '右侧'}选中的 ${targets.length} 项吗？\n${targets.slice(0, 4).join('\n')}`,
-  );
-  if (!ok) return;
+  if (!result.value || selectedEntries.value.length === 0) return;
+  if ((side === 'left' && result.value.leftIsArchive) || (side === 'right' && result.value.rightIsArchive)) {
+    emit('notify', tr('无法删除只读压缩包内的条目', 'Cannot delete entries inside a read-only archive'), 'error');
+    return;
+  }
+
+  const topLevel = dedupeTopLevelEntries(selectedEntries.value);
+  const targets = topLevel
+    .map((e) => (side === 'left' ? e.left : e.right))
+    .filter((m): m is SideFileMeta => Boolean(m && !m.isArchiveEntry))
+    .map((m) => m.fullPath);
+
+  if (targets.length === 0) {
+    emit('notify', tr('选中项在该侧没有可删除的本地文件', 'No deletable local items on that side'), 'info');
+    return;
+  }
+
+  const permanent = effectivePermanentDelete.value;
+  if (effectiveConfirmDelete.value) {
+    const sideName = side === 'left' ? tr('左侧', 'left') : tr('右侧', 'right');
+    const promptMsg = permanent
+      ? tr(
+          `确定要永久删除${sideName}选中的 ${targets.length} 项吗？（此操作不可恢复）\n${targets.slice(0, 5).join('\n')}`,
+          `Permanently delete ${targets.length} selected ${sideName} item(s)? (Cannot be undone)\n${targets.slice(0, 5).join('\n')}`,
+        )
+      : tr(
+          `确定要将${sideName}选中的 ${targets.length} 项移至回收站吗？\n${targets.slice(0, 5).join('\n')}`,
+          `Move ${targets.length} selected ${sideName} item(s) to the Recycle Bin / Trash?\n${targets.slice(0, 5).join('\n')}`,
+        );
+    if (!window.confirm(promptMsg)) return;
+  }
+
   let count = 0;
   for (const p of targets) {
     try {
-      await deletePath(p);
-      count++;
-    } catch (err) {
-      emit('notify', String(err), 'error');
-    }
-  }
-  emit('notify', `已删除 ${count} 项`, 'success');
-  await runCompare();
-}
-
-async function touchSelected(direction: 'lr' | 'rl') {
-  let count = 0;
-  for (const e of selectedEntries.value) {
-    if (!e.left || !e.right) continue;
-    try {
-      if (direction === 'lr') await touchPath(e.right.fullPath, e.left.modifiedMs);
-      else await touchPath(e.left.fullPath, e.right.modifiedMs);
+      await deletePath(p, permanent);
       count++;
     } catch (err) {
       emit('notify', String(err), 'error');
     }
   }
   if (count > 0) {
-    emit('notify', `已同步 ${count} 项时间戳`, 'success');
+    emit(
+      'notify',
+      permanent
+        ? tr(`已永久删除 ${count} 项`, `Permanently deleted ${count} item(s)`)
+        : tr(`已移至回收站 ${count} 项`, `Moved ${count} item(s) to Trash`),
+      'success',
+    );
     await runCompare();
+  }
+}
+
+async function touchSelected(direction: 'lr' | 'rl') {
+  if (!result.value) return;
+  if ((direction === 'lr' && result.value.rightIsArchive) || (direction === 'rl' && result.value.leftIsArchive)) {
+    emit('notify', tr('无法修改只读压缩包内条目的时间戳', 'Cannot modify timestamps inside an archive'), 'error');
+    return;
+  }
+  let count = 0;
+  for (const e of selectedEntries.value) {
+    if (!e.left || !e.right || e.isDir) continue;
+    const target = direction === 'lr' ? e.right : e.left;
+    const source = direction === 'lr' ? e.left : e.right;
+    if (target.isArchiveEntry) continue;
+    try {
+      await touchPath(target.fullPath, source.modifiedMs);
+      count++;
+    } catch (err) {
+      emit('notify', String(err), 'error');
+    }
+  }
+  if (count > 0) {
+    emit('notify', tr(`已同步 ${count} 项时间戳`, `Synced timestamps for ${count} item(s)`), 'success');
+    await runCompare();
+  }
+}
+
+async function revealEntrySide(meta: SideFileMeta) {
+  const target = meta.isArchiveEntry ? meta.fullPath.split('!/')[0] : meta.fullPath;
+  try {
+    await revealInExplorer(target);
+  } catch (err) {
+    emit('notify', String(err), 'error');
   }
 }
 
@@ -558,7 +1188,7 @@ async function copyFullPathToClipboard(path: string, sideLabel: string) {
   }
 }
 
-async function renameSideEntry(entry: FolderEntryNode, side: 'left' | 'right') {
+async function renameSideEntry(entry: ExtFolderEntryNode, side: 'left' | 'right') {
   const meta = side === 'left' ? entry.left : entry.right;
   if (!meta) return;
   if (meta.isArchiveEntry) {
@@ -578,18 +1208,11 @@ async function renameSideEntry(entry: FolderEntryNode, side: 'left' | 'right') {
     return;
   }
   if (!isTauriRuntime()) {
-    emit(
-      'notify',
-      tr('本地文件重命名需在桌面客户端中执行', 'Local rename requires the desktop client'),
-      'info',
-    );
+    emit('notify', tr('本地文件重命名需在桌面客户端中执行', 'Local rename requires the desktop client'), 'info');
     return;
   }
   try {
-    const renamed = await invoke<string>('rename_path_cmd', {
-      src: meta.fullPath,
-      newName,
-    });
+    const renamed = await renamePath(meta.fullPath, newName);
     emit('notify', tr(`已重命名为: ${basename(renamed)}`, `Renamed to: ${basename(renamed)}`), 'success');
     await runCompare();
   } catch (err) {
@@ -597,47 +1220,13 @@ async function renameSideEntry(entry: FolderEntryNode, side: 'left' | 'right') {
   }
 }
 
-function escapeCsvField(value: string): string {
-  if (/[",\r\n]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`;
-  }
-  return value;
-}
-
-function buildFolderDiffCsv(res: FolderCompareResult): string {
-  const lines: string[] = [
-    'Relative Path,Type,Status,Left Size,Left Modified,Right Size,Right Modified,Detail',
-  ];
-  for (const e of res.entries) {
-    const entryType = e.isDir ? 'dir' : e.isArchive ? 'archive' : 'file';
-    const leftSize = e.left && !e.isDir ? String(e.left.size) : '';
-    const leftMod = e.left && !e.isDir ? formatTime(e.left.modifiedMs) : '';
-    const rightSize = e.right && !e.isDir ? String(e.right.size) : '';
-    const rightMod = e.right && !e.isDir ? formatTime(e.right.modifiedMs) : '';
-    const detail = e.detail ?? '';
-    lines.push(
-      [
-        escapeCsvField(e.relPath),
-        entryType,
-        e.status,
-        leftSize,
-        escapeCsvField(leftMod),
-        rightSize,
-        escapeCsvField(rightMod),
-        escapeCsvField(detail),
-      ].join(','),
-    );
-  }
-  return `\uFEFF${lines.join('\n')}\n`;
-}
-
 async function exportHtmlReport() {
   if (!result.value) return;
   try {
     const title = `${basename(result.value.leftRoot)} vs ${basename(result.value.rightRoot)}`;
-    const html = await exportFolderDiffHtml(title, result.value);
+    const html = await exportFolderDiffHtml(title, result.value as unknown as FolderCompareResult);
     const saved = await saveExportReport(`folder-diff-${Date.now()}.html`, html, 'HTML Report', ['html']);
-    if (saved) emit('notify', `文件夹对比报告已导出: ${saved}`, 'success');
+    if (saved) emit('notify', tr(`文件夹对比报告已导出: ${saved}`, `HTML report exported: ${saved}`), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -646,28 +1235,30 @@ async function exportHtmlReport() {
 async function exportCsvReport() {
   if (!result.value) return;
   try {
-    const csv = buildFolderDiffCsv(result.value);
-    const saved = await saveExportReport(`folder-diff-${Date.now()}.csv`, csv, 'CSV Report', ['csv']);
+    const rawCsv = await exportFolderDiffCsv(result.value as unknown as FolderCompareResult);
+    const withBom = rawCsv.startsWith('\uFEFF') ? rawCsv : `\uFEFF${rawCsv}`;
+    const saved = await saveExportReport(`folder-diff-${Date.now()}.csv`, withBom, 'CSV Report', ['csv']);
     if (saved) emit('notify', tr(`CSV 对比报告已导出: ${saved}`, `CSV report exported: ${saved}`), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
 }
 
-function openContextMenu(entry: FolderEntryNode, ev: MouseEvent) {
+function openContextMenu(entry: ExtFolderEntryNode, ev: MouseEvent) {
   ev.preventDefault();
+  presetsOpen.value = false;
   if (!selectedRels.value.has(entry.relPath)) {
     selectedRels.value = new Set([entry.relPath]);
     activeRel.value = entry.relPath;
   }
-  const menuW = 225;
-  const menuH = 360;
+  const menuW = 240;
+  const menuH = 420;
   const x = Math.max(6, Math.min(ev.clientX, window.innerWidth - menuW));
   const y = Math.max(6, Math.min(ev.clientY, window.innerHeight - menuH));
   ctxMenu.value = { x, y, entry };
 }
 
-function statusLabel(st: FolderEntryNode['status']): string {
+function statusLabel(st: ExtFolderDiffStatus): string {
   switch (st) {
     case 'same': return t('identical');
     case 'diff': return t('different');
@@ -675,22 +1266,36 @@ function statusLabel(st: FolderEntryNode['status']): string {
     case 'rightNewer': return t('rightNewer');
     case 'leftOrphan': return t('leftOrphan');
     case 'rightOrphan': return t('rightOrphan');
+    case 'renamed': return tr('重命名', 'Renamed');
     default: return 'ERR';
   }
 }
 
+function onGlobalKeyDown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    ctxMenu.value = null;
+    presetsOpen.value = false;
+  }
+}
+
 onMounted(() => {
+  window.addEventListener('keydown', onGlobalKeyDown);
+  void hydrateStoreMetadata();
   if (leftInput.value && rightInput.value) {
     void runCompare();
   }
 });
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeyDown);
+});
 </script>
 
 <template>
-  <div class="session-view" @click="ctxMenu = null">
+  <div class="session-view" @click="ctxMenu = null; presetsOpen = false">
     <!-- Action Toolbar -->
     <div class="session-toolbar">
-      <button class="btn primary" :disabled="loading || !leftInput || !rightInput" @click="runCompare">
+      <button class="btn primary" :disabled="loading || !leftInput || !rightInput" @click="runCompare()">
         <Icon name="refresh" :size="14" />
         {{ t('compare') }}
       </button>
@@ -706,11 +1311,20 @@ onMounted(() => {
       <button class="btn sm" :class="{ active: filterMode === 'newer' }" @click="filterMode = 'newer'">{{ t('filterNewer') }}</button>
       <button class="btn sm" :class="{ active: filterMode === 'leftOrphan' }" @click="filterMode = 'leftOrphan'">{{ t('filterLeftOrphan') }}</button>
       <button class="btn sm" :class="{ active: filterMode === 'rightOrphan' }" @click="filterMode = 'rightOrphan'">{{ t('filterRightOrphan') }}</button>
+      <button
+        v-if="detectRenames || (result?.stats.renamedFiles ?? 0) > 0"
+        class="btn sm"
+        :class="{ active: filterMode === 'renamed' }"
+        @click="filterMode = 'renamed'"
+      >
+        {{ tr('重命名', 'Renamed') }}
+        <span v-if="result?.stats.renamedFiles" class="fc-pill-count">{{ result.stats.renamedFiles }}</span>
+      </button>
 
       <div class="toolbar-sep" />
 
-      <!-- Criteria & Mask -->
-      <select v-model="criteria" class="select" @change="runCompare">
+      <!-- Criteria & Mask + Saved Filter Presets -->
+      <select v-model="criteria" class="select" @change="onCriteriaChange">
         <option value="timestampSize">{{ t('criteriaTimeSize') }}</option>
         <option value="binary">{{ t('criteriaBinary') }}</option>
         <option value="crc32">{{ t('criteriaCrc') }}</option>
@@ -718,14 +1332,91 @@ onMounted(() => {
         <option value="rulesBased">{{ t('criteriaRules') }}</option>
       </select>
 
-      <input
-        v-model="maskInput"
-        class="input mono"
-        style="width: 155px"
-        placeholder="*.ts;*.rs;-node_modules"
-        title="文件过滤掩码，用分号分隔，-开头表示排除"
-        @keydown.enter="runCompare"
-      />
+      <div class="fc-mask-group" @click.stop>
+        <input
+          v-model="maskInput"
+          class="input mono"
+          style="width: 150px"
+          placeholder="*.ts;*.rs;-node_modules"
+          :title="tr('文件过滤掩码，用分号分隔，-开头表示排除（回车应用）', 'File filter masks separated by ; — prefix with - to exclude (Enter to apply)')"
+          @keydown.enter="runCompare()"
+        />
+        <button
+          class="btn sm"
+          :class="{ active: presetsOpen }"
+          :title="tr('筛选预设：加载或保存常用包含/排除掩码', 'Filter presets: load or save include/exclude masks')"
+          @click="presetsOpen = !presetsOpen"
+        >
+          <Icon name="pin" :size="12" />
+          {{ tr('预设', 'Presets') }}
+        </button>
+
+        <!-- Saved Filter Presets Popover -->
+        <div v-if="presetsOpen" class="fc-presets-popover" @click.stop>
+          <div class="fc-preset-section-title">{{ tr('保存当前掩码为预设', 'Save Current Masks as Preset') }}</div>
+          <div class="fc-preset-save-row">
+            <input
+              v-model="newPresetName"
+              class="input"
+              :placeholder="tr('输入预设名称...', 'Preset name...')"
+              @keydown.enter="saveCurrentPreset"
+            />
+            <button class="btn sm primary" :disabled="savingPreset" @click="saveCurrentPreset">
+              {{ tr('保存', 'Save') }}
+            </button>
+          </div>
+          <label class="fc-preset-check">
+            <input
+              type="checkbox"
+              :checked="useDefaultExcludes"
+              @change="toggleOptionAndCompare('useDefaultExcludes')"
+            />
+            {{ tr('自动排除 .git / .DS_Store / Thumbs.db', 'Auto-exclude .git / .DS_Store / Thumbs.db') }}
+          </label>
+          <label class="fc-preset-check">
+            <input
+              type="checkbox"
+              :checked="ignoreEmptyDirs"
+              @change="toggleOptionAndCompare('ignoreEmptyDirs')"
+            />
+            {{ tr('忽略空文件夹', 'Ignore empty folders') }}
+          </label>
+
+          <div v-if="savedPresets.length > 0" class="fc-preset-section-title">
+            {{ tr('已保存预设', 'Saved Presets') }}
+          </div>
+          <div v-for="p in savedPresets" :key="p.name" class="fc-preset-row">
+            <button
+              class="fc-preset-apply"
+              :title="[...p.includeMasks, ...p.excludeMasks.map((x) => `-${x}`)].join('; ')"
+              @click="applyPreset(p)"
+            >
+              <span class="fc-preset-name">{{ p.name }}</span>
+              <span class="fc-preset-summary">{{ formatMasksToInput(p.includeMasks, p.excludeMasks) || '*' }}</span>
+            </button>
+            <button
+              class="fc-preset-del"
+              :title="tr('删除预设', 'Delete preset')"
+              @click="removePreset(p.name)"
+            >
+              <Icon name="close" :size="11" />
+            </button>
+          </div>
+
+          <div class="fc-preset-section-title">{{ tr('内置快捷预设', 'Quick Built-in Presets') }}</div>
+          <div v-for="b in BUILTIN_PRESETS" :key="b.id" class="fc-preset-row">
+            <button class="fc-preset-apply" @click="applyPreset(b)">
+              <span class="fc-preset-name">{{ tr(b.zh, b.en) }}</span>
+              <span class="fc-preset-summary">{{ formatMasksToInput(b.includeMasks, b.excludeMasks) }}</span>
+            </button>
+          </div>
+          <div class="fc-preset-row">
+            <button class="fc-preset-apply" @click="maskInput = ''; presetsOpen = false; runCompare()">
+              <span class="fc-preset-name">{{ tr('清除掩码（全部文件）', 'Clear Masks (All Files)') }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
 
       <!-- Live Quick Search -->
       <div class="fc-search-box">
@@ -750,17 +1441,34 @@ onMounted(() => {
 
       <button
         class="btn sm"
+        :class="{ active: detectRenames }"
+        :title="tr('通过文件大小和 SHA-256 哈希检测跨目录移动或重命名的文件', 'Detect moved/renamed files by matching orphan file size + SHA-256 hash')"
+        @click="toggleOptionAndCompare('detectRenames')"
+      >
+        <Icon name="swap" :size="12" />
+        {{ tr('重命名检测', 'Detect Renames') }}
+      </button>
+      <button
+        class="btn sm"
         :class="{ active: flattenView }"
         :title="tr('隐藏文件夹层级，平铺显示全部文件以便跨目录对比与排序', 'Flatten nested folders to compare and sort all files directly')"
-        @click="flattenView = !flattenView"
+        @click="toggleFlatten"
       >
         <Icon name="sliders" :size="12" />
         {{ tr('平铺文件', 'Flatten') }}
       </button>
-      <button class="btn sm" :disabled="selectedEntries.length === 0" @click="copySelected('lr')">
+      <button
+        class="btn sm"
+        :disabled="selectedEntries.length === 0 || Boolean(result?.rightIsArchive)"
+        @click="copySelected('lr')"
+      >
         {{ t('copyLeftToRight') }}
       </button>
-      <button class="btn sm" :disabled="selectedEntries.length === 0" @click="copySelected('rl')">
+      <button
+        class="btn sm"
+        :disabled="selectedEntries.length === 0 || Boolean(result?.leftIsArchive)"
+        @click="copySelected('rl')"
+      >
         {{ t('copyRightToLeft') }}
       </button>
       <button class="btn sm" :disabled="flattenView" @click="expandAll">{{ t('expandAll') }}</button>
@@ -771,10 +1479,19 @@ onMounted(() => {
       <button
         class="btn sm"
         :disabled="!leftInput || !rightInput"
-        @click="emit('open-tab', 'folderSync', leftInput, rightInput, `同步: ${basename(leftInput)}`)"
+        @click="emit('open-tab', 'folderSync', leftInput, rightInput, tr(`同步: ${basename(leftInput)}`, `Sync: ${basename(leftInput)}`))"
       >
         <Icon name="folderSync" :size="13" />
         {{ t('openSyncTab') }}
+      </button>
+      <button
+        class="btn sm"
+        :disabled="!leftInput || !rightInput"
+        :title="tr('以当前左右目录打开三方文件夹合并', 'Open 3-way Folder Merge with current left & right folders')"
+        @click="emit('open-tab', 'folderMerge', leftInput, rightInput, tr(`合并: ${basename(leftInput)}`, `Merge: ${basename(leftInput)}`))"
+      >
+        <Icon name="textMerge" :size="13" />
+        {{ tr('三方合并', '3-Way Merge') }}
       </button>
       <button class="btn sm" :disabled="!result" @click="exportHtmlReport">
         <Icon name="download" :size="13" />
@@ -790,17 +1507,20 @@ onMounted(() => {
       </button>
     </div>
 
-    <!-- Dual Folder Path Inputs -->
+    <!-- Dual Folder / Archive Path Inputs -->
     <div class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
         <input
           v-model="leftInput"
           class="input mono"
-          placeholder="输入左侧目录或 .zip 压缩包路径..."
-          @keydown.enter="runCompare"
+          :placeholder="tr('输入左侧目录或压缩包 (.zip/.tar/.tgz/.gz/.7z)...', 'Left folder or archive (.zip/.tar/.tgz/.gz/.7z)...')"
+          @keydown.enter="runCompare()"
         />
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
+        <button class="btn sm ghost" :title="tr('选择压缩包文件', 'Pick archive file')" @click="browseArchive('left')">
+          <Icon name="archive" :size="13" />
+        </button>
       </div>
       <button class="btn ghost sm" @click="swapSides" :title="t('swap')">
         <Icon name="swap" :size="14" />
@@ -810,22 +1530,28 @@ onMounted(() => {
         <input
           v-model="rightInput"
           class="input mono"
-          placeholder="输入右侧目录或 .zip 压缩包路径..."
-          @keydown.enter="runCompare"
+          :placeholder="tr('输入右侧目录或压缩包 (.zip/.tar/.tgz/.gz/.7z)...', 'Right folder or archive (.zip/.tar/.tgz/.gz/.7z)...')"
+          @keydown.enter="runCompare()"
         />
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
+        <button class="btn sm ghost" :title="tr('选择压缩包文件', 'Pick archive file')" @click="browseArchive('right')">
+          <Icon name="archive" :size="13" />
+        </button>
       </div>
     </div>
 
     <!-- Stats & Batch Quick-Select Strip -->
     <div v-if="result" class="fc-stats-bar">
-      <span class="stat-pill">总文件: {{ result.stats.totalItems }}</span>
-      <span class="stat-pill green">相同: {{ result.stats.sameFiles }}</span>
-      <span class="stat-pill red">差异: {{ result.stats.diffFiles }}</span>
-      <span class="stat-pill amber">左侧较新: {{ result.stats.leftNewerFiles }}</span>
-      <span class="stat-pill blue">右侧较新: {{ result.stats.rightNewerFiles }}</span>
-      <span class="stat-pill purple">仅左侧: {{ result.stats.leftOrphanFiles }}</span>
-      <span class="stat-pill blue">仅右侧: {{ result.stats.rightOrphanFiles }}</span>
+      <span class="stat-pill">{{ tr('总文件', 'Files') }}: {{ result.stats.totalItems }}</span>
+      <span class="stat-pill green">{{ tr('相同', 'Same') }}: {{ result.stats.sameFiles }}</span>
+      <span class="stat-pill red">{{ tr('差异', 'Diff') }}: {{ result.stats.diffFiles }}</span>
+      <span class="stat-pill amber">{{ tr('左侧较新', 'Left Newer') }}: {{ result.stats.leftNewerFiles }}</span>
+      <span class="stat-pill blue">{{ tr('右侧较新', 'Right Newer') }}: {{ result.stats.rightNewerFiles }}</span>
+      <span class="stat-pill purple">{{ tr('仅左侧', 'Left Only') }}: {{ result.stats.leftOrphanFiles }}</span>
+      <span class="stat-pill blue">{{ tr('仅右侧', 'Right Only') }}: {{ result.stats.rightOrphanFiles }}</span>
+      <span v-if="result.stats.renamedFiles" class="stat-pill fc-stat-renamed">
+        {{ tr('重命名/移动', 'Renamed') }}: {{ result.stats.renamedFiles }}
+      </span>
 
       <div class="toolbar-sep" />
 
@@ -835,6 +1561,9 @@ onMounted(() => {
         <button class="btn sm ghost" @click="batchSelect('leftOrphan')">{{ tr('选仅左', 'Left Only') }}</button>
         <button class="btn sm ghost" @click="batchSelect('rightOrphan')">{{ tr('选仅右', 'Right Only') }}</button>
         <button class="btn sm ghost" @click="batchSelect('newer')">{{ tr('选较新', 'Newer') }}</button>
+        <button v-if="result.stats.renamedFiles" class="btn sm ghost" @click="batchSelect('renamed')">
+          {{ tr('选重命名', 'Renamed') }}
+        </button>
         <button class="btn sm ghost" @click="batchSelect('invert')">{{ tr('反选', 'Invert') }}</button>
         <button
           v-if="selectedRels.size > 0"
@@ -849,12 +1578,12 @@ onMounted(() => {
         <template v-if="searchQuery || flattenView || filterMode !== 'all'">
           {{ tr(`显示 ${visibleEntries.length} 项`, `${visibleEntries.length} shown`) }} ·
         </template>
-        左 {{ formatBytes(result.stats.totalLeftBytes) }} / 右 {{ formatBytes(result.stats.totalRightBytes) }} · {{ result.stats.elapsedMs }} ms
+        {{ tr('左', 'L') }} {{ formatBytes(result.stats.totalLeftBytes) }} / {{ tr('右', 'R') }} {{ formatBytes(result.stats.totalRightBytes) }} · {{ result.stats.elapsedMs }} ms
       </span>
     </div>
 
-    <!-- Main Split Tree Table -->
-    <div v-if="result" class="fc-table-wrap">
+    <!-- Main Split Tree Table (virtualized for > 250 rows) -->
+    <div v-if="result" ref="tableWrapRef" class="fc-table-wrap" @scroll="onTableScroll">
       <table class="fc-table">
         <thead>
           <tr>
@@ -862,82 +1591,109 @@ onMounted(() => {
               class="fc-sortable"
               :class="{ sorted: sortKey === 'leftName' }"
               style="width: 30%"
+              tabindex="0"
               :title="tr('点击按左侧名称排序', 'Sort by left name')"
               @click="toggleSort('leftName')"
+              @keydown.enter.space.prevent="toggleSort('leftName')"
             >
-              左侧名称 / Path<span class="fc-sort-ind">{{ sortIndicator('leftName') }}</span>
+              {{ tr('左侧名称 / 路径', 'Left Name / Path') }}<span class="fc-sort-ind">{{ sortIndicator('leftName') }}</span>
             </th>
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'leftSize' }"
               style="width: 8%; text-align: right"
+              tabindex="0"
               :title="tr('点击按左侧大小排序', 'Sort by left size')"
               @click="toggleSort('leftSize')"
+              @keydown.enter.space.prevent="toggleSort('leftSize')"
             >
-              大小<span class="fc-sort-ind">{{ sortIndicator('leftSize') }}</span>
+              {{ tr('大小', 'Size') }}<span class="fc-sort-ind">{{ sortIndicator('leftSize') }}</span>
             </th>
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'leftTime' }"
               style="width: 12%"
+              tabindex="0"
               :title="tr('点击按左侧修改时间排序', 'Sort by left modified time')"
               @click="toggleSort('leftTime')"
+              @keydown.enter.space.prevent="toggleSort('leftTime')"
             >
-              修改时间<span class="fc-sort-ind">{{ sortIndicator('leftTime') }}</span>
+              {{ tr('修改时间', 'Modified') }}<span class="fc-sort-ind">{{ sortIndicator('leftTime') }}</span>
             </th>
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'status' }"
               style="width: 9%; text-align: center"
+              tabindex="0"
               :title="tr('点击按对比状态排序', 'Sort by diff status')"
               @click="toggleSort('status')"
+              @keydown.enter.space.prevent="toggleSort('status')"
             >
-              状态<span class="fc-sort-ind">{{ sortIndicator('status') }}</span>
+              {{ tr('状态', 'Status') }}<span class="fc-sort-ind">{{ sortIndicator('status') }}</span>
             </th>
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'rightName' }"
               style="width: 21%"
+              tabindex="0"
               :title="tr('点击按右侧名称排序', 'Sort by right name')"
               @click="toggleSort('rightName')"
+              @keydown.enter.space.prevent="toggleSort('rightName')"
             >
-              右侧名称 / Path<span class="fc-sort-ind">{{ sortIndicator('rightName') }}</span>
+              {{ tr('右侧名称 / 路径', 'Right Name / Path') }}<span class="fc-sort-ind">{{ sortIndicator('rightName') }}</span>
             </th>
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'rightSize' }"
               style="width: 8%; text-align: right"
+              tabindex="0"
               :title="tr('点击按右侧大小排序', 'Sort by right size')"
               @click="toggleSort('rightSize')"
+              @keydown.enter.space.prevent="toggleSort('rightSize')"
             >
-              大小<span class="fc-sort-ind">{{ sortIndicator('rightSize') }}</span>
+              {{ tr('大小', 'Size') }}<span class="fc-sort-ind">{{ sortIndicator('rightSize') }}</span>
             </th>
             <th
               class="fc-sortable"
               :class="{ sorted: sortKey === 'rightTime' }"
               style="width: 12%"
+              tabindex="0"
               :title="tr('点击按右侧修改时间排序', 'Sort by right modified time')"
               @click="toggleSort('rightTime')"
+              @keydown.enter.space.prevent="toggleSort('rightTime')"
             >
-              修改时间<span class="fc-sort-ind">{{ sortIndicator('rightTime') }}</span>
+              {{ tr('修改时间', 'Modified') }}<span class="fc-sort-ind">{{ sortIndicator('rightTime') }}</span>
             </th>
           </tr>
         </thead>
         <tbody>
+          <tr v-if="topSpacerHeight > 0" class="fc-spacer-row" aria-hidden="true">
+            <td colspan="7" :style="{ height: `${topSpacerHeight}px`, padding: 0, border: 'none' }" />
+          </tr>
           <tr
-            v-for="entry in visibleEntries"
+            v-for="entry in renderedEntries"
             :key="entry.relPath"
             class="fc-row"
-            :class="[`st-${entry.status}`, { selected: selectedRels.has(entry.relPath) }]"
+            :class="[
+              `st-${entry.status}`,
+              {
+                selected: selectedRels.has(entry.relPath),
+                'linked-pair': isLinkedHighlight(entry),
+              },
+            ]"
+            tabindex="0"
             @click="selectRow(entry, $event)"
             @dblclick="openEntryDiff(entry)"
             @contextmenu="openContextMenu(entry, $event)"
+            @keydown="onRowKeyDown(entry, $event)"
+            @mouseenter="hoveredRel = entry.relPath"
+            @mouseleave="hoveredRel = hoveredRel === entry.relPath ? null : hoveredRel"
           >
             <!-- Left Side -->
             <td
               class="fc-name-cell"
               :class="{ missing: !entry.left }"
-              :title="entry.left?.fullPath || entry.relPath"
+              :title="entry.left?.fullPath || (entry.pairedRelPath ? `${tr('重命名自', 'Renamed from')}: ${entry.pairedRelPath}` : entry.relPath)"
             >
               <div
                 class="fc-indent"
@@ -945,8 +1701,9 @@ onMounted(() => {
               >
                 <template v-if="!flattenView">
                   <button
-                    v-if="entry.isDir"
+                    v-if="isPureDir(entry)"
                     class="fc-twisty"
+                    :aria-label="collapsedDirs.has(entry.relPath) ? tr('展开目录', 'Expand folder') : tr('折叠目录', 'Collapse folder')"
                     @click.stop="toggleDir(entry.relPath)"
                   >
                     <Icon :name="collapsedDirs.has(entry.relPath) ? 'chevronRight' : 'chevronDown'" :size="12" />
@@ -954,7 +1711,8 @@ onMounted(() => {
                   <span v-else class="fc-twisty-spacer" />
                 </template>
                 <Icon
-                  :name="entry.isDir ? 'folder' : entry.isArchive ? 'archive' : 'file'"
+                  v-if="entry.left"
+                  :name="entry.left.isDir ? 'folder' : entry.isArchive ? 'archive' : 'file'"
                   :size="14"
                   class="fc-item-icon"
                 />
@@ -962,12 +1720,20 @@ onMounted(() => {
                   <template v-if="entry.left">
                     <span v-if="flattenView && entry.parentRel" class="fc-rel-prefix">{{ entry.parentRel }}/</span>{{ entry.name }}
                   </template>
+                  <button
+                    v-else-if="entry.status === 'renamed' && entry.pairedRelPath"
+                    class="fc-pair-link"
+                    :title="tr(`点击跳转到对应左侧文件: ${entry.pairedRelPath}`, `Jump to linked left file: ${entry.pairedRelPath}`)"
+                    @click.stop="jumpToRel(entry.pairedRelPath)"
+                  >
+                    ↩ {{ entry.pairedRelPath }}
+                  </button>
                   <template v-else>—</template>
                 </span>
               </div>
             </td>
-            <td class="fc-num">{{ entry.left && !entry.isDir ? formatBytes(entry.left.size) : '' }}</td>
-            <td class="fc-time">{{ entry.left && !entry.isDir ? formatTime(entry.left.modifiedMs) : '' }}</td>
+            <td class="fc-num">{{ entry.left && !entry.left.isDir ? formatBytes(entry.left.size) : '' }}</td>
+            <td class="fc-time">{{ entry.left && !entry.left.isDir ? formatTime(entry.left.modifiedMs) : '' }}</td>
 
             <!-- Center Status -->
             <td class="fc-status-cell">
@@ -980,7 +1746,7 @@ onMounted(() => {
             <td
               class="fc-name-cell"
               :class="{ missing: !entry.right }"
-              :title="entry.right?.fullPath || entry.relPath"
+              :title="entry.right?.fullPath || (entry.pairedRelPath ? `${tr('重命名为', 'Renamed to')}: ${entry.pairedRelPath}` : entry.relPath)"
             >
               <div
                 class="fc-indent"
@@ -988,7 +1754,7 @@ onMounted(() => {
               >
                 <Icon
                   v-if="entry.right"
-                  :name="entry.isDir ? 'folder' : entry.isArchive ? 'archive' : 'file'"
+                  :name="entry.right.isDir ? 'folder' : entry.isArchive ? 'archive' : 'file'"
                   :size="14"
                   class="fc-item-icon"
                 />
@@ -996,12 +1762,23 @@ onMounted(() => {
                   <template v-if="entry.right">
                     <span v-if="flattenView && entry.parentRel" class="fc-rel-prefix">{{ entry.parentRel }}/</span>{{ entry.name }}
                   </template>
+                  <button
+                    v-else-if="entry.status === 'renamed' && entry.pairedRelPath"
+                    class="fc-pair-link"
+                    :title="tr(`点击跳转到对应右侧文件: ${entry.pairedRelPath}`, `Jump to linked right file: ${entry.pairedRelPath}`)"
+                    @click.stop="jumpToRel(entry.pairedRelPath)"
+                  >
+                    ↪ {{ entry.pairedRelPath }}
+                  </button>
                   <template v-else>—</template>
                 </span>
               </div>
             </td>
-            <td class="fc-num">{{ entry.right && !entry.isDir ? formatBytes(entry.right.size) : '' }}</td>
-            <td class="fc-time">{{ entry.right && !entry.isDir ? formatTime(entry.right.modifiedMs) : '' }}</td>
+            <td class="fc-num">{{ entry.right && !entry.right.isDir ? formatBytes(entry.right.size) : '' }}</td>
+            <td class="fc-time">{{ entry.right && !entry.right.isDir ? formatTime(entry.right.modifiedMs) : '' }}</td>
+          </tr>
+          <tr v-if="bottomSpacerHeight > 0" class="fc-spacer-row" aria-hidden="true">
+            <td colspan="7" :style="{ height: `${bottomSpacerHeight}px`, padding: 0, border: 'none' }" />
           </tr>
         </tbody>
       </table>
@@ -1020,21 +1797,43 @@ onMounted(() => {
       :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
       @click.stop
     >
-      <button v-if="!ctxMenu.entry.isDir" class="fc-ctx-item" @click="openEntryDiff(ctxMenu.entry); ctxMenu = null">
+      <button v-if="!isPureDir(ctxMenu.entry)" class="fc-ctx-item" @click="openEntryDiff(ctxMenu.entry); ctxMenu = null">
         <Icon name="textCompare" :size="13" /> {{ t('openDiffTab') }}
       </button>
-      <button class="fc-ctx-item" :disabled="!ctxMenu.entry.left" @click="copySelected('lr'); ctxMenu = null">
+      <button
+        v-if="ctxMenu.entry.status === 'renamed' && ctxMenu.entry.pairedRelPath"
+        class="fc-ctx-item"
+        @click="jumpToRel(ctxMenu.entry.pairedRelPath); ctxMenu = null"
+      >
+        <Icon name="swap" :size="13" /> {{ tr('跳转到对应重命名文件', 'Jump to Linked Renamed File') }}
+      </button>
+      <button
+        class="fc-ctx-item"
+        :disabled="!ctxMenu.entry.left || Boolean(result?.rightIsArchive)"
+        @click="copySelected('lr'); ctxMenu = null"
+      >
         <Icon name="arrowRight" :size="13" /> {{ t('copyLeftToRight') }}
       </button>
-      <button class="fc-ctx-item" :disabled="!ctxMenu.entry.right" @click="copySelected('rl'); ctxMenu = null">
+      <button
+        class="fc-ctx-item"
+        :disabled="!ctxMenu.entry.right || Boolean(result?.leftIsArchive)"
+        @click="copySelected('rl'); ctxMenu = null"
+      >
         <Icon name="arrowLeft" :size="13" /> {{ t('copyRightToLeft') }}
       </button>
       <button
-        v-if="ctxMenu.entry.left && ctxMenu.entry.right"
+        v-if="ctxMenu.entry.left && ctxMenu.entry.right && !ctxMenu.entry.right.isArchiveEntry && !ctxMenu.entry.isDir"
         class="fc-ctx-item"
         @click="touchSelected('lr'); ctxMenu = null"
       >
         <Icon name="refresh" :size="13" /> {{ t('touchTimestamp') }} (L → R)
+      </button>
+      <button
+        v-if="ctxMenu.entry.left && ctxMenu.entry.right && !ctxMenu.entry.left.isArchiveEntry && !ctxMenu.entry.isDir"
+        class="fc-ctx-item"
+        @click="touchSelected('rl'); ctxMenu = null"
+      >
+        <Icon name="refresh" :size="13" /> {{ t('touchTimestamp') }} (R → L)
       </button>
       <div class="fc-ctx-sep" />
       <button
@@ -1069,29 +1868,145 @@ onMounted(() => {
       <button
         v-if="ctxMenu.entry.left"
         class="fc-ctx-item"
-        @click="revealInExplorer(ctxMenu.entry.left.fullPath); ctxMenu = null"
+        @click="revealEntrySide(ctxMenu.entry.left); ctxMenu = null"
       >
         <Icon name="folder" :size="13" /> {{ t('openInExplorer') }} ({{ t('leftSide') }})
       </button>
       <button
         v-if="ctxMenu.entry.right"
         class="fc-ctx-item"
-        @click="revealInExplorer(ctxMenu.entry.right.fullPath); ctxMenu = null"
+        @click="revealEntrySide(ctxMenu.entry.right); ctxMenu = null"
       >
         <Icon name="folder" :size="13" /> {{ t('openInExplorer') }} ({{ t('rightSide') }})
       </button>
       <div class="fc-ctx-sep" />
-      <button class="fc-ctx-item danger" :disabled="!ctxMenu.entry.left" @click="deleteSelected('left'); ctxMenu = null">
-        <Icon name="trash" :size="13" /> {{ t('deleteLeft') }}
+      <button
+        class="fc-ctx-item danger"
+        :disabled="!ctxMenu.entry.left || ctxMenu.entry.left.isArchiveEntry || Boolean(result?.leftIsArchive)"
+        @click="deleteSelected('left'); ctxMenu = null"
+      >
+        <Icon name="trash" :size="13" /> {{ t('deleteLeft') }}{{ effectivePermanentDelete ? '' : tr('（回收站）', ' (Trash)') }}
       </button>
-      <button class="fc-ctx-item danger" :disabled="!ctxMenu.entry.right" @click="deleteSelected('right'); ctxMenu = null">
-        <Icon name="trash" :size="13" /> {{ t('deleteRight') }}
+      <button
+        class="fc-ctx-item danger"
+        :disabled="!ctxMenu.entry.right || ctxMenu.entry.right.isArchiveEntry || Boolean(result?.rightIsArchive)"
+        @click="deleteSelected('right'); ctxMenu = null"
+      >
+        <Icon name="trash" :size="13" /> {{ t('deleteRight') }}{{ effectivePermanentDelete ? '' : tr('（回收站）', ' (Trash)') }}
       </button>
     </div>
   </div>
 </template>
 
 <style scoped>
+.fc-mask-group {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.fc-presets-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  z-index: 900;
+  width: 310px;
+  max-height: 390px;
+  overflow: auto;
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.fc-preset-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+.fc-preset-save-row {
+  display: flex;
+  gap: 5px;
+}
+.fc-preset-save-row .input {
+  flex: 1;
+  min-width: 0;
+}
+.fc-preset-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.fc-preset-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.fc-preset-apply {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+}
+.fc-preset-apply:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+.fc-preset-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+.fc-preset-summary {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-preset-del {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.fc-preset-del:hover {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+}
+.fc-pill-count {
+  margin-left: 3px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--diff-purple-bg);
+  color: var(--diff-purple);
+  font-size: 10px;
+  font-weight: 700;
+}
 .fc-search-box {
   position: relative;
   display: inline-flex;
@@ -1104,7 +2019,7 @@ onMounted(() => {
   pointer-events: none;
 }
 .fc-search-input {
-  width: 165px;
+  width: 155px;
   padding-left: 24px;
   padding-right: 22px;
 }
@@ -1137,6 +2052,10 @@ onMounted(() => {
   font-size: 11.5px;
   flex-shrink: 0;
   flex-wrap: wrap;
+}
+.fc-stat-renamed {
+  background: var(--diff-purple-bg);
+  color: var(--diff-purple);
 }
 .fc-quick-select {
   display: inline-flex;
@@ -1177,9 +2096,11 @@ onMounted(() => {
   user-select: none;
   transition: background 0.12s ease, color 0.12s ease;
 }
-.fc-table thead th.fc-sortable:hover {
+.fc-table thead th.fc-sortable:hover,
+.fc-table thead th.fc-sortable:focus-visible {
   background: var(--bg-hover);
   color: var(--text-primary);
+  outline: none;
 }
 .fc-table thead th.fc-sortable.sorted {
   color: var(--accent);
@@ -1190,10 +2111,20 @@ onMounted(() => {
 }
 .fc-row {
   cursor: pointer;
+  height: 28px;
   border-bottom: 1px solid var(--border-subtle);
 }
 .fc-row:hover {
   background: var(--bg-hover);
+}
+.fc-row.linked-pair {
+  background: var(--diff-purple-bg);
+  outline: 1px dashed var(--diff-purple);
+  outline-offset: -1px;
+}
+.fc-row:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
 }
 .fc-row.selected {
   background: var(--bg-active) !important;
@@ -1218,6 +2149,24 @@ onMounted(() => {
 .fc-label {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.fc-pair-link {
+  border: none;
+  background: var(--diff-purple-bg);
+  color: var(--diff-purple);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-pair-link:hover {
+  filter: brightness(0.95);
+  text-decoration: underline;
 }
 .fc-rel-prefix {
   color: var(--text-muted);
@@ -1294,6 +2243,13 @@ onMounted(() => {
 .fc-badge.st-rightOrphan {
   background: var(--diff-blue-bg);
 }
+.fc-row.st-renamed .fc-label,
+.fc-badge.st-renamed {
+  color: var(--accent);
+}
+.fc-badge.st-renamed {
+  background: var(--diff-blue-bg);
+}
 .fc-badge.st-same {
   color: var(--text-muted);
 }
@@ -1305,7 +2261,7 @@ onMounted(() => {
   border: 1px solid var(--border);
   border-radius: 7px;
   padding: 4px;
-  min-width: 210px;
+  min-width: 220px;
   box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;

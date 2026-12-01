@@ -1,8 +1,10 @@
 export type SessionKind =
   | 'folderCompare'
   | 'folderSync'
+  | 'folderMerge'
   | 'textCompare'
   | 'textMerge'
+  | 'patchApply'
   | 'tableCompare'
   | 'hexCompare'
   | 'pictureCompare'
@@ -42,12 +44,26 @@ export interface AppPreferences {
   wordWrap: boolean;
   confirmBeforeDelete: boolean;
   timestampToleranceSecs: number;
+  editorFontFamily?: string;
+  checkUpdates?: boolean;
+  autoRefresh?: boolean;
+  viewDefaults?: Record<string, Record<string, unknown>>;
+  skippedUpdateVersion?: string;
+  permanentDelete?: boolean;
+}
+
+export interface FolderFilterPreset {
+  name: string;
+  includeMasks: string[];
+  excludeMasks: string[];
+  updatedAt: string;
 }
 
 export interface SessionStoreData {
   sessions: SavedSession[];
   recents: RecentComparison[];
   preferences: AppPreferences;
+  folderFilterPresets?: FolderFilterPreset[];
 }
 
 export interface AppInfoDto {
@@ -127,6 +143,8 @@ export interface TextDiffOptions {
   computeInline: boolean;
   wordLevelInline?: boolean;
   ignoreNumbers?: boolean;
+  detectMoved?: boolean;
+  movedMinLines?: number;
 }
 
 export type DiffRowKind = 'equal' | 'unimportant' | 'changed' | 'leftOnly' | 'rightOnly';
@@ -146,6 +164,8 @@ export interface AlignedDiffRow {
   rightText?: string | null;
   leftSpans?: InlineSpan[] | null;
   rightSpans?: InlineSpan[] | null;
+  leftMovedId?: number | null;
+  rightMovedId?: number | null;
 }
 
 export interface DiffHunkSummary {
@@ -157,6 +177,18 @@ export interface DiffHunkSummary {
   rightStartLine: number;
   rightLineCount: number;
   kind: DiffRowKind;
+  movedId?: number | null;
+}
+
+export interface MovedBlock {
+  id: number;
+  leftStartLine: number;
+  rightStartLine: number;
+  lineCount: number;
+  leftStartRow: number;
+  leftEndRow: number;
+  rightStartRow: number;
+  rightEndRow: number;
 }
 
 export interface TextDiffStats {
@@ -167,12 +199,83 @@ export interface TextDiffStats {
   leftOnlyLines: number;
   rightOnlyLines: number;
   totalHunks: number;
+  movedLines?: number;
 }
 
 export interface TextDiffResult {
   rows: AlignedDiffRow[];
   hunks: DiffHunkSummary[];
   stats: TextDiffStats;
+  movedBlocks?: MovedBlock[];
+  approximate?: boolean;
+}
+
+export type PatchLineKind = 'context' | 'add' | 'remove';
+
+export interface PatchLine {
+  kind: PatchLineKind;
+  text: string;
+  noNewline: boolean;
+}
+
+export interface PatchHunk {
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  section: string;
+  lines: PatchLine[];
+}
+
+export interface FilePatch {
+  oldPath: string;
+  newPath: string;
+  isNewFile: boolean;
+  isDeletedFile: boolean;
+  header: string[];
+  hunks: PatchHunk[];
+}
+
+export interface UnifiedPatch {
+  files: FilePatch[];
+}
+
+export interface PatchApplyOptions {
+  fuzz?: number;
+  maxOffset?: number | null;
+  ignoreWhitespace?: boolean;
+  reverse?: boolean;
+}
+
+export interface AppliedHunk {
+  index: number;
+  oldStart: number;
+  appliedAt: number;
+  offset: number;
+  fuzz: number;
+  outputStart: number;
+  outputCount: number;
+}
+
+export type RejectedHunkReason = 'contextMismatch' | 'alreadyApplied' | 'outOfRange';
+
+export interface RejectedHunk {
+  index: number;
+  oldStart: number;
+  reason: RejectedHunkReason;
+  message: string;
+  hunkText: string;
+}
+
+export interface PatchApplyResult {
+  output: string;
+  appliedHunks: AppliedHunk[];
+  rejectedHunks: RejectedHunk[];
+  totalHunks: number;
+  maxOffset: number;
+  maxFuzz: number;
+  clean: boolean;
+  endsWithNewline: boolean;
 }
 
 export type MergeHunkKind = 'equal' | 'leftChanged' | 'rightChanged' | 'bothSame' | 'conflict';
@@ -216,6 +319,7 @@ export interface FolderCompareOptions {
   followSymlinks: boolean;
   maxDepth?: number | null;
   textRules: TextDiffOptions;
+  detectRenames?: boolean;
 }
 
 export type FolderDiffStatus =
@@ -225,6 +329,7 @@ export type FolderDiffStatus =
   | 'rightNewer'
   | 'leftOrphan'
   | 'rightOrphan'
+  | 'renamed'
   | 'error';
 
 export interface SideFileMeta {
@@ -247,6 +352,7 @@ export interface FolderEntryNode {
   left?: SideFileMeta | null;
   right?: SideFileMeta | null;
   detail?: string | null;
+  pairedRelPath?: string | null;
 }
 
 export interface FolderCompareStats {
@@ -257,9 +363,96 @@ export interface FolderCompareStats {
   rightNewerFiles: number;
   leftOrphanFiles: number;
   rightOrphanFiles: number;
+  renamedFiles?: number;
   totalLeftBytes: number;
   totalRightBytes: number;
   elapsedMs: number;
+}
+
+export type FolderMergeStatus =
+  | 'unchanged'
+  | 'changedLeft'
+  | 'changedRight'
+  | 'changedBothSame'
+  | 'conflict'
+  | 'addedLeft'
+  | 'addedRight'
+  | 'addedBothSame'
+  | 'deletedLeft'
+  | 'deletedRight'
+  | 'deletedBoth';
+
+export type FolderMergeAction =
+  | 'takeLeft'
+  | 'takeRight'
+  | 'takeBase'
+  | 'delete'
+  | 'mergeText'
+  | 'unresolved'
+  | 'skip';
+
+export interface FolderMergeEntry {
+  relPath: string;
+  name: string;
+  parentRel: string;
+  depth: number;
+  isDir: boolean;
+  status: FolderMergeStatus;
+  action: FolderMergeAction;
+  left?: SideFileMeta | null;
+  base?: SideFileMeta | null;
+  right?: SideFileMeta | null;
+  isText: boolean;
+  autoMergeable?: boolean | null;
+  detail?: string | null;
+}
+
+export interface FolderMergeStats {
+  totalFiles: number;
+  unchanged: number;
+  changedLeft: number;
+  changedRight: number;
+  changedBothSame: number;
+  conflicts: number;
+  addedLeft: number;
+  addedRight: number;
+  addedBothSame: number;
+  deletedLeft: number;
+  deletedRight: number;
+  deletedBoth: number;
+  autoMergeableConflicts: number;
+  elapsedMs: number;
+}
+
+export interface FolderMergePlan {
+  leftRoot: string;
+  baseRoot: string;
+  rightRoot: string;
+  entries: FolderMergeEntry[];
+  stats: FolderMergeStats;
+  permanentDelete: boolean;
+}
+
+export interface FolderMergeConflict {
+  relPath: string;
+  reason: string;
+  leftPath?: string | null;
+  basePath?: string | null;
+  rightPath?: string | null;
+  outputPath: string;
+  isText: boolean;
+}
+
+export interface FolderMergeReport {
+  outputRoot: string;
+  writtenFiles: number;
+  autoMergedFiles: number;
+  deletedItems: number;
+  createdDirs: number;
+  skippedItems: number;
+  bytesWritten: number;
+  conflicts: FolderMergeConflict[];
+  errors: string[];
 }
 
 export interface FolderCompareResult {
@@ -325,6 +518,22 @@ export interface TableCompareOptions {
   numericTolerance?: number | null;
   leftSheet?: string | null;
   rightSheet?: string | null;
+  alignByHeader?: boolean;
+  ignoredColumns?: number[];
+}
+
+export interface TableColumnInfo {
+  name: string;
+  leftIndex?: number | null;
+  rightIndex?: number | null;
+  ignored: boolean;
+  isKey: boolean;
+}
+
+export interface TableCellEdit {
+  rowNo: number;
+  column: number;
+  value: string;
 }
 
 export type TableRowStatus = 'same' | 'diff' | 'leftOnly' | 'rightOnly';
@@ -361,6 +570,8 @@ export interface TableCompareResult {
   activeRightSheet?: string | null;
   rows: TableAlignedRow[];
   stats: TableCompareStats;
+  columns?: TableColumnInfo[];
+  alignedByHeader?: boolean;
 }
 
 export interface HexDiffRange {
@@ -391,6 +602,85 @@ export interface HexBytePatch {
   value: number;
 }
 
+export interface HexDualSlice {
+  leftOffset: number;
+  rightOffset: number;
+  leftSize: number;
+  rightSize: number;
+  leftBytes: number[];
+  rightBytes: number[];
+}
+
+export interface HexResyncOptions {
+  window?: number;
+  minMatch?: number;
+}
+
+export type HexSegmentKind = 'equal' | 'replace' | 'insert' | 'delete';
+
+export interface HexAlignSegment {
+  kind: HexSegmentKind;
+  leftOffset: number;
+  leftLen: number;
+  rightOffset: number;
+  rightLen: number;
+}
+
+export interface HexAlignedScan {
+  leftSize: number;
+  rightSize: number;
+  segments: HexAlignSegment[];
+  diffSegments: number;
+  leftDiffBytes: number;
+  rightDiffBytes: number;
+  resyncPoints: number;
+  truncated: boolean;
+}
+
+export interface DiffBoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  pixelCount: number;
+}
+
+export interface ExifTagDto {
+  key: string;
+  name: string;
+  group: string;
+  value: string;
+}
+
+export interface ImageMetadataDto {
+  path: string;
+  format: string;
+  width: number;
+  height: number;
+  colorType: string;
+  bitsPerPixel: number;
+  hasAlpha: boolean;
+  fileSize: number;
+  sha256: string;
+  exif: ExifTagDto[];
+}
+
+export interface MetadataRow {
+  key: string;
+  group: string;
+  label: string;
+  left: string | null;
+  right: string | null;
+  differs: boolean;
+}
+
+export interface ImageMetadataCompare {
+  left: ImageMetadataDto;
+  right: ImageMetadataDto;
+  rows: MetadataRow[];
+  differingRows: number;
+}
+
 export interface ImageMetaDto {
   path: string;
   width: number;
@@ -409,6 +699,7 @@ export interface ImageDiffStats {
   maxChannelDelta: number;
   identical: boolean;
   sameDimensions: boolean;
+  diffBbox?: DiffBoundingBox | null;
 }
 
 export interface ImageCompareResult {
@@ -491,6 +782,17 @@ export interface GitCompareStats {
   totalDeletions: number;
 }
 
+export interface GitStatusEntry {
+  path: string;
+  oldPath?: string | null;
+  indexStatus: string;
+  worktreeStatus: string;
+  isStaged: boolean;
+  hasUnstaged: boolean;
+  isUntracked: boolean;
+  isConflicted: boolean;
+}
+
 export interface GitCompareResult {
   repoRoot: string;
   leftRef: string;
@@ -498,6 +800,8 @@ export interface GitCompareResult {
   files: GitChangedFile[];
   commits: GitCommitInfo[];
   stats: GitCompareStats;
+  mergeBase?: string | null;
+  requestedLeftRef?: string | null;
 }
 
 export interface WorkbenchTab {
@@ -510,6 +814,8 @@ export interface WorkbenchTab {
   outputPath?: string;
   dirty?: boolean;
   sessionId?: string;
+  refreshNonce?: number;
+  refreshPaths?: string[];
   initialLeftText?: string;
   initialBaseText?: string;
   initialRightText?: string;
