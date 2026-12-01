@@ -6,6 +6,7 @@ import { activeLocale, t } from '../i18n';
 import {
   compareFolders,
   copyPath,
+  createDirPath,
   deletePath,
   detectSessionKind,
   diffTexts,
@@ -220,7 +221,33 @@ interface QuickPreviewState {
 }
 const quickPreviewEnabled = ref(true);
 const quickPreview = ref<QuickPreviewState | null>(null);
+const quickPreviewHeight = ref(215);
 let previewSeq = 0;
+
+// Manual cross-name Compare To... pin (Beyond Compare "Compare To")
+const pinnedCompareSource = ref<{
+  side: 'left' | 'right';
+  path: string;
+  name: string;
+  isDir: boolean;
+} | null>(null);
+
+function startQuickPreviewResize(ev: PointerEvent) {
+  ev.preventDefault();
+  const startY = ev.clientY;
+  const startH = quickPreviewHeight.value;
+  const onMove = (e: PointerEvent) => {
+    const delta = startY - e.clientY;
+    const maxH = Math.max(260, Math.round(window.innerHeight * 0.65));
+    quickPreviewHeight.value = Math.max(130, Math.min(maxH, startH + delta));
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+}
 
 let compareSeq = 0;
 
@@ -614,6 +641,149 @@ function collapseAll() {
     if (e.isDir) dirs.add(e.relPath);
   }
   collapsedDirs.value = dirs;
+}
+
+/** Collapses all identical folders while expanding only ancestor directories containing changes. */
+function expandDiffsOnly() {
+  if (!result.value) return;
+  const allDirs = new Set<string>();
+  const keepOpen = new Set<string>();
+  for (const e of result.value.entries) {
+    if (e.isDir) allDirs.add(e.relPath);
+    if (!isPureDir(e) && e.status !== 'same') {
+      let p = e.parentRel;
+      while (p) {
+        keepOpen.add(p);
+        const idx = p.lastIndexOf('/');
+        p = idx >= 0 ? p.slice(0, idx) : '';
+      }
+    }
+  }
+  for (const open of keepOpen) {
+    allDirs.delete(open);
+  }
+  collapsedDirs.value = allDirs;
+  emit(
+    'status',
+    keepOpen.size > 0
+      ? tr(`已仅展开 ${keepOpen.size} 个包含差异的目录`, `Expanded ${keepOpen.size} folder(s) containing diffs`)
+      : tr('所有子目录均无差异，已折叠全部目录', 'No sub-folder diffs found — collapsed all folders'),
+  );
+}
+
+function pinForManualCompare(entry: ExtFolderEntryNode, side: 'left' | 'right') {
+  const meta = side === 'left' ? entry.left : entry.right;
+  if (!meta) return;
+  pinnedCompareSource.value = {
+    side,
+    path: meta.fullPath,
+    name: entry.name,
+    isDir: meta.isDir,
+  };
+  emit(
+    'notify',
+    tr(
+      `已设为手动对比起点「${entry.name}」，请右键任意另一文件或文件夹选择「与「${entry.name}」手动对比」`,
+      `Pinned "${entry.name}" — right-click any other file or folder and choose "Compare with ${entry.name}"`,
+    ),
+    'info',
+  );
+}
+
+async function compareWithPinned(entry: ExtFolderEntryNode, side: 'left' | 'right') {
+  const src = pinnedCompareSource.value;
+  const meta = side === 'left' ? entry.left : entry.right;
+  if (!src || !meta) return;
+  const lPath = src.side === 'left' ? src.path : meta.fullPath;
+  const rPath = src.side === 'left' ? meta.fullPath : src.path;
+  const lName = src.side === 'left' ? src.name : entry.name;
+  const rName = src.side === 'left' ? entry.name : src.name;
+  pinnedCompareSource.value = null;
+  if (src.isDir && meta.isDir) {
+    emit('open-tab', 'folderCompare', lPath, rPath, `${lName} ⇄ ${rName}`);
+    return;
+  }
+  const kind = await detectSessionKind(lPath, rPath);
+  const finalKind: SessionKind = kind === 'folderCompare' && (!src.isDir || !meta.isDir) ? 'textCompare' : kind;
+  emit('open-tab', finalKind, lPath, rPath, `${lName} ⇄ ${rName}`);
+}
+
+async function createSubfolderOnSide(entry: ExtFolderEntryNode, side: 'left' | 'right') {
+  if (!result.value) return;
+  if ((side === 'left' && result.value.leftIsArchive) || (side === 'right' && result.value.rightIsArchive)) {
+    emit('notify', tr('压缩包为只读，无法新建文件夹', 'Cannot create folders inside a read-only archive'), 'error');
+    return;
+  }
+  if (!isTauriRuntime()) {
+    emit('notify', tr('本地新建文件夹需在桌面客户端中执行', 'Creating folders requires the desktop client'), 'info');
+    return;
+  }
+  const sideRoot = side === 'left' ? result.value.leftRoot : result.value.rightRoot;
+  const meta = side === 'left' ? entry.left : entry.right;
+  const targetParent = meta && meta.isDir
+    ? meta.fullPath
+    : entry.parentRel
+      ? joinChild(sideRoot, entry.parentRel)
+      : sideRoot;
+  const sideLabel = side === 'left' ? t('leftSide') : t('rightSide');
+  const dirNameRaw = await appPrompt(
+    tr(`在${sideLabel}目录「${basename(targetParent) || targetParent}」中新建子文件夹：`, `New folder name inside ${sideLabel} "${basename(targetParent) || targetParent}":`),
+    '',
+    {
+      title: tr('新建文件夹', 'New Folder'),
+      placeholder: tr('输入文件夹名称...', 'Folder name...'),
+    },
+  );
+  if (dirNameRaw === null) return;
+  const dirName = dirNameRaw.trim();
+  if (!dirName || dirName === '.' || dirName === '..' || /[\\/\0]/.test(dirName)) {
+    emit('notify', tr('文件夹名称无效（不能包含路径分隔符）', 'Invalid folder name'), 'error');
+    return;
+  }
+  try {
+    await createDirPath(targetParent, dirName);
+    emit('notify', tr(`已新建文件夹: ${dirName}`, `Created folder: ${dirName}`), 'success');
+    await runCompare();
+  } catch (err) {
+    emit('notify', tr(`新建文件夹失败: ${String(err)}`, `Create folder failed: ${String(err)}`), 'error');
+  }
+}
+
+async function copyDiffSummaryToClipboard() {
+  if (!result.value) return;
+  const r = result.value;
+  const changed = r.entries.filter((e) => !isPureDir(e) && e.status !== 'same');
+  const lines: string[] = [
+    `# ClearDiff ${tr('文件夹对比摘要', 'Folder Compare Summary')}`,
+    `- ${tr('左侧', 'Left')}: \`${r.leftRoot}\``,
+    `- ${tr('右侧', 'Right')}: \`${r.rightRoot}\``,
+    `- ${tr('统计', 'Stats')}: ${tr('总文件', 'Total')} ${r.stats.totalItems} | ${tr('内容差异', 'Content Diff')} ${contentDiffCount.value} | ${tr('仅左侧', 'Left Only')} ${r.stats.leftOrphanFiles} | ${tr('仅右侧', 'Right Only')} ${r.stats.rightOrphanFiles} | ${tr('相同', 'Same')} ${r.stats.sameFiles}`,
+    '',
+  ];
+  if (changed.length === 0) {
+    lines.push(tr('✅ 两侧文件夹内容完全一致。', '✅ Both folders are completely identical.'));
+  } else {
+    lines.push(`| ${tr('状态', 'Status')} | ${tr('相对路径', 'Relative Path')} | ${tr('左侧大小', 'Left Size')} | ${tr('右侧大小', 'Right Size')} |`);
+    lines.push('| --- | --- | ---: | ---: |');
+    for (const e of changed.slice(0, 500)) {
+      const ls = e.left && !e.left.isDir ? formatBytes(e.left.size) : '—';
+      const rs = e.right && !e.right.isDir ? formatBytes(e.right.size) : '—';
+      lines.push(`| ${formatEntryBadge(e)} | \`${e.relPath}\` | ${ls} | ${rs} |`);
+    }
+    if (changed.length > 500) {
+      lines.push('', tr(`… 另有 ${changed.length - 500} 项未列出`, `… and ${changed.length - 500} more item(s)`));
+    }
+  }
+  try {
+    await writeClipboardText(lines.join('\n'));
+    emit(
+      'notify',
+      tr(`已复制 Markdown 差异清单到剪贴板（共 ${changed.length} 项差异）`, `Copied Markdown diff summary (${changed.length} items) to clipboard`),
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
 }
 
 function toggleSort(key: Exclude<SortKey, 'default'>) {
@@ -1811,9 +1981,27 @@ onBeforeUnmount(() => {
         {{ t('copyRightToLeft') }}
       </button>
       <button class="btn sm" :disabled="flattenView" @click="expandAll">{{ t('expandAll') }}</button>
+      <button
+        class="btn sm"
+        :disabled="flattenView || !result"
+        :title="tr('折叠相同目录，仅展开包含差异文件的文件夹层级', 'Collapse identical folders and expand only branches with diffs')"
+        @click="expandDiffsOnly"
+      >
+        {{ tr('展开差异目录', 'Expand Diffs') }}
+      </button>
       <button class="btn sm" :disabled="flattenView" @click="collapseAll">{{ t('collapseAll') }}</button>
 
       <div style="flex: 1" />
+
+      <button
+        class="btn sm"
+        :disabled="!result"
+        :title="tr('复制 Markdown 格式的差异文件清单到剪贴板', 'Copy Markdown diff file list summary to clipboard')"
+        @click="copyDiffSummaryToClipboard"
+      >
+        <Icon name="clipboard" :size="12" />
+        {{ tr('复制清单', 'Copy List') }}
+      </button>
 
       <button
         class="btn sm"
@@ -2004,6 +2192,10 @@ onBeforeUnmount(() => {
         </template>
       </div>
       <div class="fc-diff-banner-actions">
+        <span v-if="pinnedCompareSource" class="fc-pin-banner-chip">
+          {{ tr(`手动对比起点: ${pinnedCompareSource.name}`, `Pinned: ${pinnedCompareSource.name}`) }}
+          <button type="button" class="fc-pin-clear" @click="pinnedCompareSource = null">×</button>
+        </span>
         <template v-if="totalDiffCount > 0">
           <button
             class="btn sm"
@@ -2259,8 +2451,17 @@ onBeforeUnmount(() => {
       </table>
     </div>
 
-    <!-- Embedded Live Bottom Quick-Diff Preview Drawer -->
-    <div v-if="result && quickPreviewEnabled && quickPreview" class="fc-quick-preview">
+    <!-- Embedded Live Bottom Quick-Diff Preview Drawer (Resizable) -->
+    <div
+      v-if="result && quickPreviewEnabled && quickPreview"
+      class="fc-quick-preview"
+      :style="{ height: `${quickPreviewHeight}px` }"
+    >
+      <div
+        class="fc-qp-resizer"
+        :title="tr('上下拖拽调整快速预览高度', 'Drag to resize quick preview height')"
+        @pointerdown="startQuickPreviewResize"
+      />
       <div class="fc-qp-header">
         <div class="fc-qp-title">
           <Icon name="textCompare" :size="13" />
@@ -2320,7 +2521,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-else class="empty-state">
+    <div v-if="!result" class="empty-state">
       <Icon name="folderCompare" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('folderCompare') }}</div>
       <div>{{ t('pasteOrDrop') }}</div>
@@ -2335,6 +2536,34 @@ onBeforeUnmount(() => {
     >
       <button v-if="!isPureDir(ctxMenu.entry)" class="fc-ctx-item" @click="openEntryDiff(ctxMenu.entry); ctxMenu = null">
         <Icon name="textCompare" :size="13" /> {{ t('openDiffTab') }}
+      </button>
+      <button
+        v-if="pinnedCompareSource && ctxMenu.entry.left && ctxMenu.entry.left.fullPath !== pinnedCompareSource.path"
+        class="fc-ctx-item"
+        @click="compareWithPinned(ctxMenu.entry, 'left'); ctxMenu = null"
+      >
+        <Icon name="swap" :size="13" /> {{ tr(`与「${pinnedCompareSource.name}」手动对比 (${t('leftSide')})`, `Compare Left with "${pinnedCompareSource.name}"`) }}
+      </button>
+      <button
+        v-if="pinnedCompareSource && ctxMenu.entry.right && ctxMenu.entry.right.fullPath !== pinnedCompareSource.path"
+        class="fc-ctx-item"
+        @click="compareWithPinned(ctxMenu.entry, 'right'); ctxMenu = null"
+      >
+        <Icon name="swap" :size="13" /> {{ tr(`与「${pinnedCompareSource.name}」手动对比 (${t('rightSide')})`, `Compare Right with "${pinnedCompareSource.name}"`) }}
+      </button>
+      <button
+        v-if="ctxMenu.entry.left"
+        class="fc-ctx-item"
+        @click="pinForManualCompare(ctxMenu.entry, 'left'); ctxMenu = null"
+      >
+        <Icon name="pin" :size="13" /> {{ tr('设为手动对比起点', 'Pin for Compare To...') }} ({{ t('leftSide') }})
+      </button>
+      <button
+        v-if="ctxMenu.entry.right"
+        class="fc-ctx-item"
+        @click="pinForManualCompare(ctxMenu.entry, 'right'); ctxMenu = null"
+      >
+        <Icon name="pin" :size="13" /> {{ tr('设为手动对比起点', 'Pin for Compare To...') }} ({{ t('rightSide') }})
       </button>
       <button
         v-if="ctxMenu.entry.status === 'renamed' && ctxMenu.entry.pairedRelPath"
@@ -2399,6 +2628,20 @@ onBeforeUnmount(() => {
         @click="renameSideEntry(ctxMenu.entry, 'right'); ctxMenu = null"
       >
         <Icon name="edit" :size="13" /> {{ tr('重命名', 'Rename') }} ({{ t('rightSide') }})
+      </button>
+      <button
+        v-if="!result?.leftIsArchive"
+        class="fc-ctx-item"
+        @click="createSubfolderOnSide(ctxMenu.entry, 'left'); ctxMenu = null"
+      >
+        <Icon name="folder" :size="13" /> {{ tr('新建文件夹', 'New Folder') }} ({{ t('leftSide') }})
+      </button>
+      <button
+        v-if="!result?.rightIsArchive"
+        class="fc-ctx-item"
+        @click="createSubfolderOnSide(ctxMenu.entry, 'right'); ctxMenu = null"
+      >
+        <Icon name="folder" :size="13" /> {{ tr('新建文件夹', 'New Folder') }} ({{ t('rightSide') }})
       </button>
       <div class="fc-ctx-sep" />
       <button
@@ -2951,13 +3194,45 @@ onBeforeUnmount(() => {
 
 .fc-quick-preview {
   height: 215px;
-  min-height: 150px;
-  max-height: 40vh;
-  border-top: 2px solid var(--border-strong);
+  min-height: 130px;
+  max-height: 65vh;
+  border-top: 1px solid var(--border-strong);
   background: var(--bg-panel);
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  position: relative;
+}
+.fc-qp-resizer {
+  height: 5px;
+  cursor: ns-resize;
+  background: transparent;
+  transition: background 0.12s ease;
+  flex-shrink: 0;
+}
+.fc-qp-resizer:hover {
+  background: var(--accent);
+}
+.fc-pin-banner-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-panel);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
+.fc-pin-clear {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-weight: 700;
+  padding: 0 2px;
+  line-height: 1;
 }
 .fc-qp-header {
   display: flex;

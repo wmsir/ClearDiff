@@ -515,7 +515,9 @@ function applyPreferences() {
             <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>{{ t('scFind') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + Z</kbd> / <kbd>Ctrl/⌘ + Y</kbd></td><td>{{ t('scUndoRedo') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>{{ t('scSave') }}</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + W</kbd></td><td>{{ t('scCloseTab') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + W</kbd> / <kbd>Middle Click</kbd></td><td>{{ t('scCloseTab') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + Shift + T</kbd></td><td>{{ activeLocale === 'en-US' ? 'Reopen recently closed tab' : '恢复刚关闭的标签页' }}</td></tr>
+            <tr><td><kbd>Ctrl + Tab</kbd> / <kbd>Ctrl + 1–9</kbd></td><td>{{ activeLocale === 'en-US' ? 'Switch tabs or jump to tab by position' : '快速循环切换或按序号直达标签页' }}</td></tr>
             <tr><td><kbd>Drag &amp; Drop</kbd></td><td>{{ t('scDragDrop') }}</td></tr>
             <tr><td><kbd>F1</kbd></td><td>{{ t('scHelp') }}</td></tr>
             <tr><td><kbd>Esc</kbd></td><td>{{ t('scEsc') }}</td></tr>
@@ -622,7 +624,7 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.4' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.5' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ t('aboutDesc') }}
         </p>

@@ -287,6 +287,16 @@ impl SessionStoreData {
         );
         self.recents.truncate(40);
     }
+
+    pub fn delete_recent(&mut self, id: &str) -> bool {
+        let before = self.recents.len();
+        self.recents.retain(|r| r.id != id);
+        self.recents.len() != before
+    }
+
+    pub fn clear_recents(&mut self) {
+        self.recents.clear();
+    }
 }
 
 #[cfg(test)]
@@ -379,5 +389,19 @@ mod tests {
         assert!(data.delete_filter_preset("rust"));
         assert!(!data.delete_filter_preset("rust"));
         assert_eq!(data.folder_filter_presets.len(), 1);
+    }
+
+    #[test]
+    fn recents_record_delete_and_clear() {
+        let mut data = SessionStoreData::default();
+        data.record_recent(SessionKind::TextCompare, "/a.txt".into(), "/b.txt".into(), None);
+        data.record_recent(SessionKind::FolderCompare, "/d1".into(), "/d2".into(), None);
+        assert_eq!(data.recents.len(), 2);
+        let first_id = data.recents[0].id.clone();
+        assert!(data.delete_recent(&first_id));
+        assert!(!data.delete_recent(&first_id));
+        assert_eq!(data.recents.len(), 1);
+        data.clear_recents();
+        assert!(data.recents.is_empty());
     }
 }

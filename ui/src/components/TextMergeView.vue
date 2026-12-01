@@ -37,6 +37,7 @@ const emit = defineEmits<{
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
+  (e: 'dirty-change', dirty: boolean): void;
 }>();
 
 const rootRef = ref<HTMLElement | null>(null);
@@ -77,6 +78,7 @@ const codePaneStyle = computed<Record<string, string>>(() => {
 function hasUnsavedWork(): boolean {
   return customOutputDirty.value || hasManualResolutions.value;
 }
+watch([customOutputDirty, hasManualResolutions], () => emit('dirty-change', hasUnsavedWork()), { immediate: true });
 
 watch(
   () => [props.leftPath, props.basePath, props.rightPath, props.outputPath],

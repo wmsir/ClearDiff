@@ -136,14 +136,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.4',
+      version: harmony.getAppVersion() || '1.0.5',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: 'HarmonyOS Sandbox',
     };
   }
   return {
-    version: '1.0.4',
+    version: '1.0.5',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -397,6 +397,26 @@ export async function recordRecent(
     openedAt: new Date().toISOString(),
   });
   store.recents = store.recents.slice(0, 40);
+  saveStoreWeb(store);
+  return store;
+}
+
+export async function deleteRecent(id: string): Promise<SessionStoreData> {
+  if (isTauriRuntime()) {
+    return invoke<SessionStoreData>('delete_recent_cmd', { id });
+  }
+  const store = loadStoreWeb();
+  store.recents = store.recents.filter((r) => r.id !== id);
+  saveStoreWeb(store);
+  return store;
+}
+
+export async function clearRecents(): Promise<SessionStoreData> {
+  if (isTauriRuntime()) {
+    return invoke<SessionStoreData>('clear_recents_cmd');
+  }
+  const store = loadStoreWeb();
+  store.recents = [];
   saveStoreWeb(store);
   return store;
 }

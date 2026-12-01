@@ -21,6 +21,10 @@ const emit = defineEmits<{
   (e: 'delete-saved', id: string): void;
   (e: 'open-recent', recent: RecentComparison): void;
   (e: 'save-recent', recent: RecentComparison): void;
+  (e: 'delete-recent', id: string): void;
+  (e: 'clear-recents'): void;
+  (e: 'export-sessions'): void;
+  (e: 'import-sessions'): void;
   (e: 'clipboard-compare'): void;
   (e: 'open-duplicates'): void;
   (e: 'toggle-shell-menu'): void;
@@ -152,7 +156,26 @@ function formatRelativeTime(iso: string): string {
       <div class="hs-section">
         <div class="hs-title">
           <span>{{ t('savedSessions') }}</span>
-          <span class="stat-pill">{{ filteredSessions.length }}</span>
+          <div class="hs-title-right">
+            <button
+              class="hs-mini-btn"
+              type="button"
+              :title="activeLocale === 'en-US' ? 'Import sessions (.json)' : '导入会话配置 (.json)'"
+              @click="emit('import-sessions')"
+            >
+              {{ activeLocale === 'en-US' ? 'Import' : '导入' }}
+            </button>
+            <button
+              v-if="sessions.length > 0"
+              class="hs-mini-btn"
+              type="button"
+              :title="activeLocale === 'en-US' ? 'Export saved sessions (.json)' : '导出已保存会话 (.json)'"
+              @click="emit('export-sessions')"
+            >
+              {{ activeLocale === 'en-US' ? 'Export' : '导出' }}
+            </button>
+            <span class="stat-pill">{{ filteredSessions.length }}</span>
+          </div>
         </div>
         <div v-if="filteredSessions.length === 0" class="hs-empty">
           {{ t('savedSessionsEmpty') }}
@@ -206,7 +229,18 @@ function formatRelativeTime(iso: string): string {
       <div class="hs-section">
         <div class="hs-title">
           <span>{{ t('recentSessions') }}</span>
-          <span class="stat-pill">{{ filteredRecents.length }}</span>
+          <div class="hs-title-right">
+            <button
+              v-if="recents.length > 0"
+              class="hs-mini-btn danger"
+              type="button"
+              :title="activeLocale === 'en-US' ? 'Clear all recent history' : '清空全部最近记录'"
+              @click="emit('clear-recents')"
+            >
+              {{ activeLocale === 'en-US' ? 'Clear' : '清空' }}
+            </button>
+            <span class="stat-pill">{{ filteredRecents.length }}</span>
+          </div>
         </div>
         <div v-if="filteredRecents.length === 0" class="hs-empty">{{ t('recentSessionsEmpty') }}</div>
         <div
@@ -237,6 +271,15 @@ function formatRelativeTime(iso: string): string {
               @click.stop="emit('save-recent', r)"
             >
               <Icon name="save" :size="12" />
+            </button>
+            <button
+              class="hs-del"
+              type="button"
+              :title="activeLocale === 'en-US' ? 'Remove from history' : '删除此条记录'"
+              :aria-label="activeLocale === 'en-US' ? 'Remove from history' : '删除此条记录'"
+              @click.stop="emit('delete-recent', r.id)"
+            >
+              <Icon name="close" :size="11" />
             </button>
           </div>
         </div>
@@ -616,5 +659,30 @@ function formatRelativeTime(iso: string): string {
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.5;
+}
+.hs-title-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.hs-mini-btn {
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  cursor: pointer;
+  line-height: 1.5;
+}
+.hs-mini-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.hs-mini-btn.danger:hover {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+  border-color: var(--diff-red);
 }
 </style>

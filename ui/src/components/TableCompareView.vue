@@ -58,6 +58,7 @@ const emit = defineEmits<{
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
+  (e: 'dirty-change', dirty: boolean): void;
 }>();
 
 const tr = (zh: string, en: string) => (activeLocale.value === 'en-US' ? en : zh);
@@ -458,6 +459,7 @@ function stopResize() {
 const leftEdits = ref<Map<string, string>>(new Map()); // key `${rowNo}:${srcCol}`
 const rightEdits = ref<Map<string, string>>(new Map());
 const pendingCount = computed(() => leftEdits.value.size + rightEdits.value.size);
+watch(pendingCount, (n) => emit('dirty-change', n > 0), { immediate: true });
 const editor = ref<{
   rowIdx: number;
   col: number;

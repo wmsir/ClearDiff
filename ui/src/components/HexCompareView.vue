@@ -223,6 +223,7 @@ const emit = defineEmits<{
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
+  (e: 'dirty-change', dirty: boolean): void;
 }>();
 
 const tr = (zh: string, en: string) => (activeLocale.value === 'en-US' ? en : zh);
@@ -285,6 +286,7 @@ const selRange = computed(() => {
 const pendingLeftPatches = ref<Map<number, number>>(new Map());
 const pendingRightPatches = ref<Map<number, number>>(new Map());
 const hasPendingPatches = computed(() => pendingLeftPatches.value.size > 0 || pendingRightPatches.value.size > 0);
+watch(hasPendingPatches, (d) => emit('dirty-change', d), { immediate: true });
 
 // Navigation / Search / Bookmarks
 const activeRangeIdx = ref(-1);

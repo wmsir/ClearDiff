@@ -92,6 +92,7 @@ const emit = defineEmits<{
   (e: 'update-default-options', opts: Record<string, unknown>): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
+  (e: 'dirty-change', dirty: boolean): void;
 }>();
 
 const LOCAL_I18N: Record<'zh-CN' | 'en-US', Record<string, string>> = {
@@ -447,6 +448,7 @@ const activeLeftText = ref('');
 const editableRightText = ref('');
 const savedRightText = ref('');
 const rightDirty = ref(false);
+watch(rightDirty, (d) => emit('dirty-change', d), { immediate: true });
 let fileLoadSeq = 0;
 
 // Git Blame State

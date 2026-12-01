@@ -17,6 +17,8 @@ import Modals, { type ActiveModal } from './components/Modals.vue';
 import AppDialogHost from './components/AppDialogHost.vue';
 import { activeLocale, t } from './i18n';
 import {
+  clearRecents,
+  deleteRecent,
   deleteSession,
   detectSessionKind,
   ensureDemoWorkspace,
@@ -28,15 +30,18 @@ import {
   isTauriRuntime,
   loadSessionStore,
   openExternalUrl,
+  pickFile,
   readClipboardText,
   readTextFile,
   recordRecent,
   registerShellIntegration,
+  saveExportReport,
   savePreferences,
   unregisterShellIntegration,
   upsertSession,
   watchActivePaths,
 } from './api/ipc';
+import { appConfirm } from './composables/useAppDialog';
 import { checkForUpdates, GITHUB_RELEASES_PAGE, type UpdateCheckResult } from './api/updater';
 import type {
   AppInfoDto,
@@ -51,7 +56,7 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.4';
+const FALLBACK_VERSION = '1.0.5';
 
 const appInfo = ref<AppInfoDto | null>(null);
 const store = ref<SessionStoreData>({
@@ -80,6 +85,8 @@ const store = ref<SessionStoreData>({
 const tabs = ref<WorkbenchTab[]>([
   { id: 'home', title: '', kind: 'home', leftPath: '', rightPath: '' },
 ]);
+const closedTabStack = ref<WorkbenchTab[]>([]);
+const tabCtxMenu = ref<{ x: number; y: number; tabId: string } | null>(null);
 const activeTabId = ref('home');
 const statusText = ref('');
 const activeModal = ref<ActiveModal>(null);
@@ -107,6 +114,8 @@ let unlistenDragDrop: (() => void) | null = null;
 let unlistenExternalChange: (() => void) | null = null;
 let unlistenOpenCompare: (() => void) | null = null;
 let unlistenShellNotice: (() => void) | null = null;
+let unlistenCloseRequested: (() => void) | null = null;
+let allowWindowCloseOnce = false;
 let isUnmounted = false;
 let htmlDragDepth = 0;
 let lastDropSig = '';
@@ -283,14 +292,142 @@ function openTab(
   }
 }
 
-function closeTab(id: string) {
-  if (id === 'home') return;
-  const idx = tabs.value.findIndex((x) => x.id === id);
-  if (idx < 0) return;
-  tabs.value.splice(idx, 1);
-  if (activeTabId.value === id) {
-    activeTabId.value = tabs.value[Math.max(0, idx - 1)]?.id ?? 'home';
+function pushClosedTabSnapshot(tab: WorkbenchTab) {
+  if (tab.kind === 'home') return;
+  closedTabStack.value.unshift({
+    ...tab,
+    dirty: false,
+    refreshNonce: 0,
+    refreshPaths: [],
+  });
+  if (closedTabStack.value.length > 20) {
+    closedTabStack.value.length = 20;
   }
+}
+
+async function closeTab(id: string, skipConfirm = false): Promise<boolean> {
+  if (id === 'home') return false;
+  const idx = tabs.value.findIndex((x) => x.id === id);
+  if (idx < 0) return false;
+  const tab = tabs.value[idx];
+  if (!skipConfirm && tab.dirty) {
+    const isEn = activeLocale.value === 'en-US';
+    const ok = await appConfirm(
+      isEn
+        ? `Tab "${tab.title}" has unsaved changes. Close and discard them?`
+        : `标签页「${tab.title}」有未保存的修改，确定关闭并放弃修改吗？`,
+      {
+        title: isEn ? 'Unsaved Changes' : '未保存修改提醒',
+        confirmText: isEn ? 'Discard & Close' : '放弃并关闭',
+        danger: true,
+      },
+    );
+    if (!ok) return false;
+  }
+  const latestIdx = tabs.value.findIndex((x) => x.id === id);
+  if (latestIdx < 0) return false;
+  const [removed] = tabs.value.splice(latestIdx, 1);
+  if (removed) pushClosedTabSnapshot(removed);
+  if (activeTabId.value === id) {
+    activeTabId.value = tabs.value[Math.max(0, latestIdx - 1)]?.id ?? 'home';
+  }
+  return true;
+}
+
+async function closeTabBatch(targetIds: string[]) {
+  const closable = tabs.value.filter((t) => t.id !== 'home' && targetIds.includes(t.id));
+  if (closable.length === 0) return;
+  const dirtyTabs = closable.filter((t) => t.dirty);
+  if (dirtyTabs.length > 0) {
+    const isEn = activeLocale.value === 'en-US';
+    const names = dirtyTabs.slice(0, 5).map((t) => `• ${t.title}`).join('\n');
+    const ok = await appConfirm(
+      isEn
+        ? `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nClose all selected tabs and discard changes?`
+        : `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定全部关闭并放弃这些修改吗？`,
+      {
+        title: isEn ? 'Unsaved Changes' : '未保存修改提醒',
+        confirmText: isEn ? 'Discard & Close' : '放弃并关闭',
+        danger: true,
+      },
+    );
+    if (!ok) return;
+  }
+  for (const t of closable) {
+    await closeTab(t.id, true);
+  }
+}
+
+function reopenLastClosedTab() {
+  const snap = closedTabStack.value.shift();
+  if (!snap || snap.kind === 'home') {
+    const isEn = activeLocale.value === 'en-US';
+    notify(isEn ? 'No recently closed tab to reopen' : '没有可恢复的已关闭标签页', 'info');
+    return;
+  }
+  openTab(
+    snap.kind,
+    snap.leftPath,
+    snap.rightPath,
+    snap.title,
+    snap.basePath,
+    snap.outputPath,
+    {
+      initialLeftText: snap.initialLeftText,
+      initialBaseText: snap.initialBaseText,
+      initialRightText: snap.initialRightText,
+      initialLeftLabel: snap.initialLeftLabel,
+      initialRightLabel: snap.initialRightLabel,
+    },
+  );
+}
+
+function duplicateTab(id: string) {
+  const src = tabs.value.find((t) => t.id === id);
+  if (!src || src.kind === 'home') return;
+  openTab(
+    src.kind,
+    src.leftPath,
+    src.rightPath,
+    src.title,
+    src.basePath,
+    src.outputPath,
+    {
+      initialLeftText: src.initialLeftText,
+      initialBaseText: src.initialBaseText,
+      initialRightText: src.initialRightText,
+      initialLeftLabel: src.initialLeftLabel,
+      initialRightLabel: src.initialRightLabel,
+    },
+  );
+}
+
+function openTabContextMenu(tab: WorkbenchTab, ev: MouseEvent) {
+  ev.preventDefault();
+  const menuW = 210;
+  const menuH = 260;
+  tabCtxMenu.value = {
+    x: Math.max(6, Math.min(ev.clientX, window.innerWidth - menuW)),
+    y: Math.max(6, Math.min(ev.clientY, window.innerHeight - menuH)),
+    tabId: tab.id,
+  };
+}
+
+function closeOtherTabs(keepId: string) {
+  const ids = tabs.value.filter((t) => t.id !== 'home' && t.id !== keepId).map((t) => t.id);
+  void closeTabBatch(ids);
+}
+
+function closeTabsToRight(anchorId: string) {
+  const idx = tabs.value.findIndex((t) => t.id === anchorId);
+  if (idx < 0) return;
+  const ids = tabs.value.slice(idx + 1).map((t) => t.id);
+  void closeTabBatch(ids);
+}
+
+function closeAllTabs() {
+  const ids = tabs.value.filter((t) => t.id !== 'home').map((t) => t.id);
+  void closeTabBatch(ids);
 }
 
 function updateTabPaths(tab: WorkbenchTab, left: string, right: string, base?: string, output?: string) {
@@ -438,9 +575,166 @@ function openRecentSession(r: RecentComparison) {
   openTab(r.kind, r.leftPath, r.rightPath, undefined, r.basePath ?? undefined);
 }
 
+async function handleDeleteRecent(id: string) {
+  try {
+    store.value = await deleteRecent(id);
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
+async function handleClearRecents() {
+  if (store.value.recents.length === 0) return;
+  const isEn = activeLocale.value === 'en-US';
+  const ok = await appConfirm(
+    isEn
+      ? `Clear all ${store.value.recents.length} recent comparison history entries?`
+      : `确定清空全部 ${store.value.recents.length} 条最近对比记录吗？`,
+    {
+      title: isEn ? 'Clear Recent History' : '清空最近记录',
+      confirmText: isEn ? 'Clear All' : '清空',
+      danger: true,
+    },
+  );
+  if (!ok) return;
+  try {
+    store.value = await clearRecents();
+    notify(isEn ? 'Recent comparison history cleared' : '已清空最近对比记录', 'info');
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
+async function handleExportSessions() {
+  const isEn = activeLocale.value === 'en-US';
+  if (store.value.sessions.length === 0) {
+    notify(isEn ? 'No saved sessions to export' : '暂无可导出的已保存会话', 'info');
+    return;
+  }
+  try {
+    const payload = JSON.stringify(
+      {
+        app: 'ClearDiff',
+        version: appInfo.value?.version || FALLBACK_VERSION,
+        exportedAt: new Date().toISOString(),
+        sessions: store.value.sessions,
+      },
+      null,
+      2,
+    );
+    const saved = await saveExportReport(
+      `cleardiff-sessions-${Date.now()}.json`,
+      payload,
+      'ClearDiff Sessions JSON',
+      ['json'],
+    );
+    if (saved) {
+      notify(
+        isEn
+          ? `Exported ${store.value.sessions.length} session(s) to ${saved}`
+          : `已导出 ${store.value.sessions.length} 个会话至 ${saved}`,
+        'success',
+      );
+    }
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
+async function handleImportSessions() {
+  const isEn = activeLocale.value === 'en-US';
+  try {
+    let rawJson = '';
+    if (isTauriRuntime()) {
+      const picked = await pickFile(
+        isEn ? 'Import Saved Sessions (.json)' : '导入已保存会话 (.json)',
+        'JSON',
+        ['json'],
+      );
+      if (!picked) return;
+      const doc = await readTextFile(picked);
+      rawJson = doc.content;
+    } else {
+      rawJson = await new Promise<string>((resolve) => {
+        const inp = document.createElement('input');
+        inp.type = 'file';
+        inp.accept = '.json,application/json';
+        inp.onchange = () => {
+          const f = inp.files?.[0];
+          if (!f) {
+            resolve('');
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result ?? ''));
+          reader.onerror = () => resolve('');
+          reader.readAsText(f);
+        };
+        inp.click();
+      });
+      if (!rawJson) return;
+    }
+    const parsed = JSON.parse(rawJson) as { sessions?: unknown[] } | unknown[];
+    const items = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.sessions)
+        ? parsed.sessions
+        : [];
+    let imported = 0;
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object') continue;
+      const s = raw as Partial<SavedSession>;
+      if (!s.name || !s.kind) continue;
+      await upsertSession({
+        id: typeof s.id === 'string' && s.id.trim() ? s.id : '',
+        name: String(s.name).slice(0, 120),
+        kind: s.kind,
+        folder: typeof s.folder === 'string' && s.folder.trim() ? s.folder : t('sessionFolderDefault'),
+        leftPath: typeof s.leftPath === 'string' ? s.leftPath : '',
+        rightPath: typeof s.rightPath === 'string' ? s.rightPath : '',
+        basePath: typeof s.basePath === 'string' ? s.basePath : null,
+        outputPath: typeof s.outputPath === 'string' ? s.outputPath : null,
+        pinned: Boolean(s.pinned),
+        notes: typeof s.notes === 'string' ? s.notes : '',
+        updatedAt: '',
+      });
+      imported++;
+    }
+    store.value = await loadSessionStore();
+    notify(
+      imported > 0
+        ? isEn
+          ? `Imported ${imported} saved session(s)`
+          : `已成功导入 ${imported} 个会话`
+        : isEn
+          ? 'No valid sessions found in the JSON file'
+          : '文件中未找到有效的会话数据',
+      imported > 0 ? 'success' : 'info',
+    );
+  } catch (err) {
+    notify(
+      isEn ? `Import failed: ${String(err)}` : `导入会话失败: ${String(err)}`,
+      'error',
+    );
+  }
+}
+
 async function updatePrefs(next: AppPreferences, silent = false) {
+  const prevLocale = store.value.preferences.locale;
   store.value.preferences = await savePreferences(next);
   applyPreferencesToDom(store.value.preferences);
+  if (
+    prevLocale !== store.value.preferences.locale &&
+    shellMenuStatus.value?.supported &&
+    shellMenuStatus.value.registered
+  ) {
+    // Keep OS right-click menu labels aligned with the chosen app language
+    void registerShellIntegration(store.value.preferences.locale)
+      .then((st) => {
+        shellMenuStatus.value = st;
+      })
+      .catch(() => {});
+  }
   if (!silent) {
     notify(t('toastPrefsSaved'), 'success');
   }
@@ -944,19 +1238,37 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
   if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'v' && !inEditable) {
     ev.preventDefault();
     void launchClipboardCompare();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 't') {
+    ev.preventDefault();
+    reopenLastClosedTab();
+  } else if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Tab') {
+    if (tabs.value.length > 1) {
+      ev.preventDefault();
+      const idx = tabs.value.findIndex((x) => x.id === activeTabId.value);
+      const step = ev.shiftKey ? -1 : 1;
+      const next = tabs.value[(idx + step + tabs.value.length) % tabs.value.length];
+      if (next) activeTabId.value = next.id;
+    }
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key >= '1' && ev.key <= '9' && !inEditable) {
+    const idx = Number(ev.key) - 1;
+    if (tabs.value[idx]) {
+      ev.preventDefault();
+      activeTabId.value = tabs.value[idx].id;
+    }
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
     ev.preventDefault();
     activeModal.value = activeModal.value === 'palette' ? null : 'palette';
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'w') {
     if (activeTabId.value !== 'home') {
       ev.preventDefault();
-      closeTab(activeTabId.value);
+      void closeTab(activeTabId.value);
     }
   } else if (ev.key === 'F1') {
     ev.preventDefault();
     activeModal.value = 'shortcuts';
-  } else if (ev.key === 'Escape' && activeModal.value) {
-    activeModal.value = null;
+  } else if (ev.key === 'Escape') {
+    if (tabCtxMenu.value) tabCtxMenu.value = null;
+    else if (activeModal.value) activeModal.value = null;
   }
 }
 
@@ -1086,6 +1398,37 @@ onMounted(async () => {
       } else {
         unlistenShellNotice = unlistenNotice;
       }
+
+      // Guard desktop window close when any tab has unsaved edits
+      const { getCurrentWindow } = await import('@tauri-apps/api/window');
+      const win = getCurrentWindow();
+      const unlistenClose = await win.onCloseRequested(async (event) => {
+        if (allowWindowCloseOnce) return;
+        const dirtyList = tabs.value.filter((x) => x.dirty);
+        if (dirtyList.length === 0) return;
+        event.preventDefault();
+        const isEn = activeLocale.value === 'en-US';
+        const names = dirtyList.slice(0, 5).map((x) => `• ${x.title}`).join('\n');
+        const ok = await appConfirm(
+          isEn
+            ? `${dirtyList.length} open tab(s) have unsaved edits:\n${names}\n\nExit ClearDiff and discard unsaved changes?`
+            : `当前有 ${dirtyList.length} 个标签页包含未保存修改：\n${names}\n\n确定退出 ClearDiff 并放弃这些修改吗？`,
+          {
+            title: isEn ? 'Exit ClearDiff' : '退出确认',
+            confirmText: isEn ? 'Discard & Exit' : '放弃并退出',
+            danger: true,
+          },
+        );
+        if (ok) {
+          allowWindowCloseOnce = true;
+          await win.close();
+        }
+      });
+      if (isUnmounted) {
+        unlistenClose();
+      } else {
+        unlistenCloseRequested = unlistenClose;
+      }
     } catch {
       // Non-fatal if event listener is unavailable
     }
@@ -1166,12 +1509,16 @@ onBeforeUnmount(() => {
     unlistenShellNotice();
     unlistenShellNotice = null;
   }
+  if (unlistenCloseRequested) {
+    unlistenCloseRequested();
+    unlistenCloseRequested = null;
+  }
   void watchActivePaths('', []);
 });
 </script>
 
 <template>
-  <div class="wb-shell">
+  <div class="wb-shell" @click="tabCtxMenu = null">
     <!-- Top Application Chrome Bar -->
     <header class="wb-topbar">
       <div class="wb-brand" @click="activeTabId = 'home'">
@@ -1308,11 +1655,19 @@ onBeforeUnmount(() => {
         v-for="tab in tabs"
         :key="tab.id"
         class="wb-tab"
-        :class="{ active: tab.id === activeTabId }"
+        :class="{ active: tab.id === activeTabId, dirty: Boolean(tab.dirty) }"
+        :title="tab.dirty ? `${tab.title} (${activeLocale === 'en-US' ? 'Unsaved changes' : '有未保存修改'})` : (tab.id === 'home' ? t('home') : tab.title)"
         @click="activeTabId = tab.id"
+        @auxclick.middle.prevent="tab.id !== 'home' && closeTab(tab.id)"
+        @contextmenu="openTabContextMenu(tab, $event)"
       >
         <Icon :name="tab.kind" :size="13" />
         <span class="wb-tab-title">{{ tab.id === 'home' ? t('home') : tab.title }}</span>
+        <span
+          v-if="tab.dirty"
+          class="wb-tab-dirty-dot"
+          :title="activeLocale === 'en-US' ? 'Unsaved changes' : '有未保存的修改'"
+        />
         <button
           v-if="tab.id !== 'home'"
           class="wb-tab-close"
@@ -1334,6 +1689,60 @@ onBeforeUnmount(() => {
       </button>
     </nav>
 
+    <!-- Tab Bar Right-Click Context Menu -->
+    <div
+      v-if="tabCtxMenu"
+      class="wb-tab-ctx-menu"
+      :style="{ left: `${tabCtxMenu.x}px`, top: `${tabCtxMenu.y}px` }"
+      @click.stop
+    >
+      <button
+        class="wb-tab-ctx-item"
+        :disabled="tabCtxMenu.tabId === 'home'"
+        @click="duplicateTab(tabCtxMenu.tabId); tabCtxMenu = null"
+      >
+        <span>{{ activeLocale === 'en-US' ? 'Duplicate Tab' : '复制标签页' }}</span>
+      </button>
+      <button
+        class="wb-tab-ctx-item"
+        :disabled="closedTabStack.length === 0"
+        @click="reopenLastClosedTab(); tabCtxMenu = null"
+      >
+        <span>{{ activeLocale === 'en-US' ? 'Reopen Closed Tab' : '恢复刚关闭的标签' }}</span>
+        <span class="wb-tab-ctx-kbd">Ctrl+Shift+T</span>
+      </button>
+      <div class="wb-tab-ctx-sep" />
+      <button
+        class="wb-tab-ctx-item"
+        :disabled="tabCtxMenu.tabId === 'home'"
+        @click="closeTab(tabCtxMenu.tabId); tabCtxMenu = null"
+      >
+        <span>{{ activeLocale === 'en-US' ? 'Close Tab' : '关闭当前标签' }}</span>
+        <span class="wb-tab-ctx-kbd">Ctrl+W</span>
+      </button>
+      <button
+        class="wb-tab-ctx-item"
+        :disabled="tabs.filter((x) => x.id !== 'home' && x.id !== tabCtxMenu?.tabId).length === 0"
+        @click="closeOtherTabs(tabCtxMenu.tabId); tabCtxMenu = null"
+      >
+        <span>{{ activeLocale === 'en-US' ? 'Close Other Tabs' : '关闭其他标签' }}</span>
+      </button>
+      <button
+        class="wb-tab-ctx-item"
+        :disabled="tabs.findIndex((x) => x.id === tabCtxMenu?.tabId) >= tabs.length - 1"
+        @click="closeTabsToRight(tabCtxMenu.tabId); tabCtxMenu = null"
+      >
+        <span>{{ activeLocale === 'en-US' ? 'Close Tabs to Right' : '关闭右侧标签' }}</span>
+      </button>
+      <button
+        class="wb-tab-ctx-item danger"
+        :disabled="tabs.length <= 1"
+        @click="closeAllTabs(); tabCtxMenu = null"
+      >
+        <span>{{ activeLocale === 'en-US' ? 'Close All Tabs' : '关闭全部标签' }}</span>
+      </button>
+    </div>
+
     <!-- Active Workspace Stage (keep-alive per tab via v-show so state persists when switching tabs!) -->
     <main class="wb-main">
       <template v-for="tab in tabs" :key="tab.id">
@@ -1352,6 +1761,10 @@ onBeforeUnmount(() => {
             @delete-saved="handleDeleteSaved"
             @open-recent="openRecentSession"
             @save-recent="handleSaveRecentAsSession"
+            @delete-recent="handleDeleteRecent"
+            @clear-recents="handleClearRecents"
+            @export-sessions="handleExportSessions"
+            @import-sessions="handleImportSessions"
             @clipboard-compare="launchClipboardCompare"
             @open-duplicates="activeModal = 'duplicates'"
             @toggle-shell-menu="toggleShellMenuIntegration"
@@ -1430,6 +1843,7 @@ onBeforeUnmount(() => {
             @open-tab="(k, l, r, title) => openTab(k as SessionKind, l, r, title)"
             @save-session="(l, r) => openSaveSessionModal('textCompare', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('textCompare', opts)"
+            @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1454,6 +1868,7 @@ onBeforeUnmount(() => {
             @update-paths="(l, r, b, o) => updateTabPaths(tab, l, r, b, o)"
             @save-session="(l, r, b) => openSaveSessionModal('textMerge', l, r, b)"
             @update-default-options="(opts) => handleUpdateViewDefaults('textMerge', opts)"
+            @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1475,6 +1890,7 @@ onBeforeUnmount(() => {
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @save-session="(l, r) => openSaveSessionModal('patchApply', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('patchApply', opts)"
+            @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1489,6 +1905,7 @@ onBeforeUnmount(() => {
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @save-session="(l, r) => openSaveSessionModal('tableCompare', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('tableCompare', opts)"
+            @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1503,6 +1920,7 @@ onBeforeUnmount(() => {
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @save-session="(l, r) => openSaveSessionModal('hexCompare', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('hexCompare', opts)"
+            @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />
@@ -1533,6 +1951,7 @@ onBeforeUnmount(() => {
             @open-merge-conflict="handleOpenMergeConflict"
             @save-session="(l, r) => openSaveSessionModal('gitCompare', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('gitCompare', opts)"
+            @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
             @status="(s) => (statusText = s)"
           />

@@ -105,6 +105,18 @@ ClearDiff --quiet --exit-code expected.json actual.json
 
 ## 更新日志 (Changelog)
 
+### v1.0.5
+- **未保存修改防误丢 & 专业标签页体验 (`App.vue` + 6 大可编辑视图)**：
+  - 全部可编辑视图（文本对比、三路合并、补丁应用、表格编辑、十六进制补丁、Git 工作区编辑）实时同步 `dirty` 标记，标签栏展示未保存琥珀色圆点，关闭标签或退出桌面窗口前弹窗二次确认。
+  - 新增中键关标签、标签右键菜单（复制标签页 / 恢复刚关闭的标签 / 关闭当前 / 关闭其他 / 关闭右侧 / 关闭全部）、`Ctrl+Shift+T` 撤销关标签、`Ctrl+Tab` 循环切页与 `Ctrl+1–9` 序号直达；切换界面语言时自动刷新已注册的系统右键菜单语言。
+- **文件夹对比高频实用能力 (`FolderCompareView.vue`)**：
+  - 修复关闭底部快速预览或两侧一致时的空状态显示问题，并支持拖拽调整底部快速预览抽屉高度。
+  - 新增「展开差异目录」（自动折叠所有完全一致的目录，仅展开含差异的目录链）、跨文件名「手动配对对比 (Compare To...)」、右键「新建文件夹」及一键「复制 Markdown 差异清单」。
+- **文本对比只读锁与快捷评审 (`TextCompareView.vue`)**：
+  - 左右面板支持一键只读锁定（`🔒` / `🔓`），拦截误编辑/粘贴/双向复制/批量替换；新增「从磁盘重新载入」、「另存为」、一键「复制 Markdown Diff 补丁」及差异行右键快捷菜单。
+- **主页历史清理与会话导入导出 (`cleardiff-core` + `HomeView.vue`)**：
+  - 新增 `delete_recent_cmd` / `clear_recents_cmd`，支持单条删除或一键清空最近对比历史；支持将已保存会话导出为 `.json` 并从 `.json` 批量导入。
+
 ### v1.0.4
 - **零浏览器原生弹窗，全软件统一「明镜比对 ClearDiff」品牌提示**：
   - 桌面端剪贴板全部迁移至 Rust 原生 `arboard` (`read_clipboard_text_cmd` / `write_clipboard_text_cmd`)，配合 Windows WebView2 `PermissionRequested` 权限拦截与鸿蒙 ArkWeb `onPermissionRequest` 拦截，彻底消除 `http://tauri.localhost 想要 查看复制到剪贴板的文本和图像` 弹窗。

@@ -12,6 +12,7 @@ import {
   saveExportReport,
   saveFileDialog,
   saveTextFile,
+  writeClipboardText,
 } from '../api/ipc';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import type { DiffRowKind, InlineSpan } from '../api/types';
@@ -159,6 +160,7 @@ const emit = defineEmits<{
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
   (e: 'open-tab', kind: string, left: string, right: string, title?: string): void;
+  (e: 'dirty-change', dirty: boolean): void;
 }>();
 
 const rootRef = ref<HTMLElement | null>(null);
@@ -176,6 +178,80 @@ const leftBom = ref(false);
 const rightBom = ref(false);
 const leftDirty = ref(false);
 const rightDirty = ref(false);
+const leftLocked = ref(false);
+const rightLocked = ref(false);
+const rowCtxMenu = ref<{ x: number; y: number; row: ExtendedDiffRow } | null>(null);
+watch([leftDirty, rightDirty], ([l, r]) => emit('dirty-change', l || r), { immediate: true });
+
+function isSideLocked(side: 'left' | 'right'): boolean {
+  return side === 'left' ? leftLocked.value : rightLocked.value;
+}
+
+function guardWritable(side: 'left' | 'right'): boolean {
+  if (!isSideLocked(side)) return true;
+  emit(
+    'notify',
+    side === 'left'
+      ? tr('左侧已开启只读锁定，请先点击锁图标解锁后再修改', 'Left pane is locked (read-only). Unlock it first to edit.')
+      : tr('右侧已开启只读锁定，请先点击锁图标解锁后再修改', 'Right pane is locked (read-only). Unlock it first to edit.'),
+    'info',
+  );
+  return false;
+}
+
+function toggleLock(side: 'left' | 'right') {
+  if (side === 'left') {
+    leftLocked.value = !leftLocked.value;
+    if (leftLocked.value && editingCell.value?.side === 'left') cancelInlineEdit();
+    emit('notify', leftLocked.value ? tr('已锁定左侧（只读保护）', 'Locked Left pane (read-only)') : tr('已解锁左侧（允许编辑）', 'Unlocked Left pane'), 'info');
+  } else {
+    rightLocked.value = !rightLocked.value;
+    if (rightLocked.value && editingCell.value?.side === 'right') cancelInlineEdit();
+    emit('notify', rightLocked.value ? tr('已锁定右侧（只读保护）', 'Locked Right pane (read-only)') : tr('已解锁右侧（允许编辑）', 'Unlocked Right pane'), 'info');
+  }
+}
+
+async function reloadSideFromDisk(side: 'left' | 'right') {
+  const path = (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
+  if (!path) {
+    emit('notify', tr('该侧尚未关联本地文件', 'No file path loaded on this side'), 'info');
+    return;
+  }
+  const dirty = side === 'left' ? leftDirty.value : rightDirty.value;
+  if (dirty) {
+    const ok = await appConfirm(
+      side === 'left'
+        ? tr('重新从磁盘载入左侧文件将丢弃未保存修改，确定继续？', 'Reloading Left from disk will discard unsaved edits. Continue?')
+        : tr('重新从磁盘载入右侧文件将丢弃未保存修改，确定继续？', 'Reloading Right from disk will discard unsaved edits. Continue?'),
+      { title: tr('重新载入确认', 'Confirm Reload'), danger: true },
+    );
+    if (!ok) return;
+  }
+  await loadSide(side);
+  emit('notify', tr('已从磁盘重新载入', 'Reloaded from disk'), 'info');
+}
+
+function openRowContextMenu(row: ExtendedDiffRow, ev: MouseEvent) {
+  ev.preventDefault();
+  activeRowIndex.value = row.rowIndex;
+  const menuW = 215;
+  const menuH = 240;
+  rowCtxMenu.value = {
+    x: Math.max(6, Math.min(ev.clientX, window.innerWidth - menuW)),
+    y: Math.max(6, Math.min(ev.clientY, window.innerHeight - menuH)),
+    row,
+  };
+}
+
+async function copyRowTextToClipboard(text: string | null | undefined, label: string) {
+  if (text == null) return;
+  try {
+    await writeClipboardText(text);
+    emit('notify', tr(`已复制${label}内容到剪贴板`, `Copied ${label} line to clipboard`), 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
 const leftLang = ref('plaintext');
 const rightLang = ref('plaintext');
 
@@ -746,7 +822,7 @@ function applyTransform(kind: TransformKind) {
   let nextRight = rightText.value;
   const label = transformLabel(kind);
 
-  if (hasLeft) {
+  if (hasLeft && !leftLocked.value) {
     try {
       nextLeft = runTransformOnText(leftText.value, kind);
     } catch (err) {
@@ -754,7 +830,7 @@ function applyTransform(kind: TransformKind) {
       return;
     }
   }
-  if (hasRight) {
+  if (hasRight && !rightLocked.value) {
     try {
       nextRight = runTransformOnText(rightText.value, kind);
     } catch (err) {
@@ -957,6 +1033,7 @@ async function browseSide(side: 'left' | 'right') {
 // ---------- Clipboard Quick Actions & Clear ----------
 
 async function pasteFromClipboard(side: 'left' | 'right') {
+  if (!guardWritable(side)) return;
   let clipText: string | null = null;
   try {
     clipText = await readClipboardText();
@@ -1151,6 +1228,7 @@ function adjustBookmarksForSplice(side: 'left' | 'right', startLine1: number, re
 
 function copyHunk(hunk: ExtendedDiffHunk, direction: 'lr' | 'rl') {
   if (computing.value) return;
+  if (!guardWritable(direction === 'lr' ? 'right' : 'left')) return;
   pushUndo();
   cancelInlineEdit();
   const lLines = leftText.value === '' ? [] : leftText.value.split('\n');
@@ -1186,6 +1264,7 @@ function findInsertIndex(rowIndex: number, side: 'left' | 'right'): number {
 
 function copySingleLine(row: ExtendedDiffRow, direction: 'lr' | 'rl') {
   if (computing.value || row.kind === 'equal') return;
+  if (!guardWritable(direction === 'lr' ? 'right' : 'left')) return;
   pushUndo();
   cancelInlineEdit();
 
@@ -1224,6 +1303,7 @@ function copySingleLine(row: ExtendedDiffRow, direction: 'lr' | 'rl') {
 
 function copyAll(direction: 'lr' | 'rl') {
   if (computing.value) return;
+  if (!guardWritable(direction === 'lr' ? 'right' : 'left')) return;
   pushUndo();
   cancelInlineEdit();
   if (direction === 'lr') {
@@ -1244,6 +1324,7 @@ function isEditingCell(rowIndex: number, side: 'left' | 'right'): boolean {
 
 function startInlineEdit(row: ExtendedDiffRow, side: 'left' | 'right') {
   if (computing.value) return;
+  if (!guardWritable(side)) return;
   const lineNo = side === 'left' ? (row.leftLineNo ?? null) : (row.rightLineNo ?? null);
   const currentText = side === 'left' ? (row.leftText ?? '') : (row.rightText ?? '');
   activeRowIndex.value = row.rowIndex;
@@ -1314,34 +1395,38 @@ function extractVirtualFileName(path: string): string {
   return basename(path);
 }
 
-async function saveSide(side: 'left' | 'right') {
-  let path = (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
-  const isVirtual = isVirtualReadOnlyPath(path);
+async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
+  let path = forceSaveAs ? '' : (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
+  const isVirtual = !forceSaveAs && isVirtualReadOnlyPath(path);
   if (!path || isVirtual) {
     const labelHint = side === 'left' ? leftLabel.value : rightLabel.value;
     const labelName = basename(labelHint.includes(':') ? (labelHint.split(':').pop() ?? '') : labelHint);
+    const existingName = basename((side === 'left' ? leftPathInput.value : rightPathInput.value).trim());
     const defaultName =
       (isVirtual ? extractVirtualFileName(path) : '') ||
+      existingName ||
       labelName ||
       (side === 'left' ? 'left.txt' : 'right.txt');
     const picked = await saveFileDialog(
       side === 'left'
-        ? isVirtual
+        ? isVirtual || forceSaveAs
           ? tr('另存为左侧文件', 'Save Left File As')
           : tr('保存左侧文件', 'Save Left File')
-        : isVirtual
+        : isVirtual || forceSaveAs
           ? tr('另存为右侧文件', 'Save Right File As')
           : tr('保存右侧文件', 'Save Right File'),
       defaultName,
     );
     if (!picked) {
-      emit(
-        'notify',
-        isVirtual
-          ? tr('只读虚拟路径不可直接覆盖，已取消另存为', 'Virtual read-only path cannot be overwritten; Save As cancelled')
-          : tr('请先指定保存文件路径', 'Please specify a save file path'),
-        'info',
-      );
+      if (!forceSaveAs) {
+        emit(
+          'notify',
+          isVirtual
+            ? tr('只读虚拟路径不可直接覆盖，已取消另存为', 'Virtual read-only path cannot be overwritten; Save As cancelled')
+            : tr('请先指定保存文件路径', 'Please specify a save file path'),
+          'info',
+        );
+      }
       return;
     }
     path = picked;
@@ -2308,6 +2393,7 @@ function findStep(step: 1 | -1) {
 }
 
 function replaceAll(side: 'left' | 'right') {
+  if (!guardWritable(side)) return;
   const q = findQuery.value.trim();
   if (!q || computing.value) return;
   const src = side === 'left' ? leftText.value : rightText.value;
@@ -2348,6 +2434,23 @@ function replaceAll(side: 'left' | 'right') {
 }
 
 // ---------- Export Patch / HTML / Open Apply Patch ----------
+
+async function doCopyDiffMarkdown() {
+  try {
+    const leftName = leftPathInput.value || leftLabel.value || 'left.txt';
+    const rightName = rightPathInput.value || rightLabel.value || 'right.txt';
+    const patch = await exportUnifiedPatch(leftName, rightName, leftText.value, rightText.value, 3);
+    if (!patch.trim()) {
+      emit('notify', tr('两侧内容完全一致，无可复制差异', 'Both sides are identical — no diff to copy'), 'info');
+      return;
+    }
+    const md = `\`\`\`diff\n${patch.trimEnd()}\n\`\`\``;
+    await writeClipboardText(md);
+    emit('notify', tr('已复制 Markdown Diff 补丁到剪贴板，可直接粘贴到聊天或 PR', 'Copied Markdown diff block to clipboard'), 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
 
 async function doExportPatch() {
   try {
@@ -2508,7 +2611,9 @@ function handleKeydown(ev: KeyboardEvent) {
     ev.preventDefault();
     redo();
   } else if (ev.key === 'Escape') {
-    if (showFormatMenu.value) {
+    if (rowCtxMenu.value) {
+      rowCtxMenu.value = null;
+    } else if (showFormatMenu.value) {
       showFormatMenu.value = false;
     } else if (showGoto.value) {
       showGoto.value = false;
@@ -2519,6 +2624,7 @@ function handleKeydown(ev: KeyboardEvent) {
 }
 
 function handleDocumentClick(ev: MouseEvent) {
+  rowCtxMenu.value = null;
   if (!showFormatMenu.value) return;
   const target = ev.target as Node | null;
   if (formatMenuRef.value && target && !formatMenuRef.value.contains(target)) {
@@ -2749,6 +2855,9 @@ onBeforeUnmount(() => {
       <button class="btn sm" :disabled="!rightDirty" @click="saveSide('right')">
         <Icon name="save" :size="13" /> {{ t('saveRight') }}<span v-if="rightDirty">*</span>
       </button>
+      <button class="btn sm" @click="doCopyDiffMarkdown" :title="tr('复制 Markdown 格式的 Unified Diff 到剪贴板', 'Copy Markdown Unified Diff to clipboard')">
+        <Icon name="clipboard" :size="12" /> {{ tr('复制差异', 'Copy Diff') }}
+      </button>
       <button class="btn sm" @click="openApplyPatchTab" :title="tr('打开应用补丁 (Text Patch) 视图', 'Open Apply Patch view')">
         {{ tr('应用补丁', 'Apply Patch') }}
       </button>
@@ -2907,10 +3016,24 @@ onBeforeUnmount(() => {
           "
           @keydown.enter="loadSide('left')"
         />
-        <button class="btn sm" @click="pasteFromClipboard('left')" :title="tr('从剪贴板粘贴到左侧', 'Paste from clipboard to Left')">
+        <button
+          class="btn sm"
+          :class="{ active: leftLocked }"
+          :title="leftLocked ? tr('左侧已锁定（只读），点击解锁', 'Left is locked (read-only) — click to unlock') : tr('锁定左侧防止误修改', 'Lock Left pane (read-only protection)')"
+          @click="toggleLock('left')"
+        >
+          {{ leftLocked ? '🔒' : '🔓' }}
+        </button>
+        <button class="btn sm" :disabled="leftLocked" @click="pasteFromClipboard('left')" :title="tr('从剪贴板粘贴到左侧', 'Paste from clipboard to Left')">
           {{ tr('粘贴', 'Paste') }}
         </button>
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
+        <button class="btn sm ghost" :disabled="!leftPathInput.trim()" :title="tr('从磁盘重新载入左侧文件', 'Reload Left from disk')" @click="reloadSideFromDisk('left')">
+          <Icon name="refresh" :size="12" />
+        </button>
+        <button class="btn sm ghost" :title="tr('将左侧内容另存为新文件', 'Save Left As...')" @click="saveSide('left', true)">
+          <Icon name="save" :size="12" />
+        </button>
         <select
           v-model="leftEncoding"
           class="select"
@@ -2947,10 +3070,24 @@ onBeforeUnmount(() => {
           "
           @keydown.enter="loadSide('right')"
         />
-        <button class="btn sm" @click="pasteFromClipboard('right')" :title="tr('从剪贴板粘贴到右侧', 'Paste from clipboard to Right')">
+        <button
+          class="btn sm"
+          :class="{ active: rightLocked }"
+          :title="rightLocked ? tr('右侧已锁定（只读），点击解锁', 'Right is locked (read-only) — click to unlock') : tr('锁定右侧防止误修改', 'Lock Right pane (read-only protection)')"
+          @click="toggleLock('right')"
+        >
+          {{ rightLocked ? '🔒' : '🔓' }}
+        </button>
+        <button class="btn sm" :disabled="rightLocked" @click="pasteFromClipboard('right')" :title="tr('从剪贴板粘贴到右侧', 'Paste from clipboard to Right')">
           {{ tr('粘贴', 'Paste') }}
         </button>
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
+        <button class="btn sm ghost" :disabled="!rightPathInput.trim()" :title="tr('从磁盘重新载入右侧文件', 'Reload Right from disk')" @click="reloadSideFromDisk('right')">
+          <Icon name="refresh" :size="12" />
+        </button>
+        <button class="btn sm ghost" :title="tr('将右侧内容另存为新文件', 'Save Right As...')" @click="saveSide('right', true)">
+          <Icon name="save" :size="12" />
+        </button>
         <select
           v-model="rightEncoding"
           class="select"
@@ -2975,18 +3112,20 @@ onBeforeUnmount(() => {
         class="raw-textarea"
         :class="{ wrap: wordWrap }"
         :style="scrollPaneStyle"
+        :readonly="leftLocked"
         spellcheck="false"
         :placeholder="tr('在此直接编辑或粘贴左侧文本...', 'Type or paste Left text directly...')"
-        @input="leftDirty = true; scheduleRecompute()"
+        @input="!leftLocked && ((leftDirty = true), scheduleRecompute())"
       />
       <textarea
         v-model="rightText"
         class="raw-textarea"
         :class="{ wrap: wordWrap }"
         :style="scrollPaneStyle"
+        :readonly="rightLocked"
         spellcheck="false"
         :placeholder="tr('在此直接编辑或粘贴右侧文本...', 'Type or paste Right text directly...')"
-        @input="rightDirty = true; scheduleRecompute()"
+        @input="!rightLocked && ((rightDirty = true), scheduleRecompute())"
       />
     </div>
 
@@ -3133,6 +3272,7 @@ onBeforeUnmount(() => {
                     },
                   ]"
                   @click="activeRowIndex = (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex"
+                  @contextmenu="openRowContextMenu((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, $event)"
                   @mouseenter="onRowHover((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.hunkId)"
                   @mouseleave="onRowHover(null)"
                 >
@@ -3664,6 +3804,65 @@ onBeforeUnmount(() => {
           <template v-else>{{ activeRow.rightText ?? '' }}</template>
         </code>
       </div>
+    </div>
+
+    <!-- Diff Row Right-Click Context Menu -->
+    <div
+      v-if="rowCtxMenu"
+      class="td-ctx-menu"
+      :style="{ left: `${rowCtxMenu.x}px`, top: `${rowCtxMenu.y}px` }"
+      @click.stop
+    >
+      <button
+        class="td-ctx-item"
+        :disabled="rowCtxMenu.row.leftText == null"
+        @click="copyRowTextToClipboard(rowCtxMenu.row.leftText, t('leftSide')); rowCtxMenu = null"
+      >
+        {{ tr('复制左侧该行文本', 'Copy Left Line Text') }}
+      </button>
+      <button
+        class="td-ctx-item"
+        :disabled="rowCtxMenu.row.rightText == null"
+        @click="copyRowTextToClipboard(rowCtxMenu.row.rightText, t('rightSide')); rowCtxMenu = null"
+      >
+        {{ tr('复制右侧该行文本', 'Copy Right Line Text') }}
+      </button>
+      <div class="td-ctx-sep" />
+      <button
+        class="td-ctx-item"
+        :disabled="rowCtxMenu.row.kind === 'equal' || rightLocked"
+        @click="copySingleLine(rowCtxMenu.row, 'lr'); rowCtxMenu = null"
+      >
+        {{ tr('将此行复制到右侧 (L → R)', 'Copy Line to Right (L → R)') }}
+      </button>
+      <button
+        class="td-ctx-item"
+        :disabled="rowCtxMenu.row.kind === 'equal' || leftLocked"
+        @click="copySingleLine(rowCtxMenu.row, 'rl'); rowCtxMenu = null"
+      >
+        {{ tr('将此行复制到左侧 (R → L)', 'Copy Line to Left (R → L)') }}
+      </button>
+      <div class="td-ctx-sep" />
+      <button
+        class="td-ctx-item"
+        :disabled="leftLocked"
+        @click="startInlineEdit(rowCtxMenu.row, 'left'); rowCtxMenu = null"
+      >
+        {{ tr('原地编辑左侧该行', 'Edit Left Line Inline') }}
+      </button>
+      <button
+        class="td-ctx-item"
+        :disabled="rightLocked"
+        @click="startInlineEdit(rowCtxMenu.row, 'right'); rowCtxMenu = null"
+      >
+        {{ tr('原地编辑右侧该行', 'Edit Right Line Inline') }}
+      </button>
+      <button
+        class="td-ctx-item"
+        @click="toggleBookmarkForRow(rowCtxMenu.row, 'left'); rowCtxMenu = null"
+      >
+        {{ bookmarkedRows.has(rowCtxMenu.row.rowIndex) ? tr('取消行书签', 'Remove Bookmark') : tr('添加行书签 (F2)', 'Toggle Bookmark (F2)') }}
+      </button>
     </div>
   </div>
 </template>
@@ -4427,5 +4626,41 @@ mark.find-hl {
 }
 .ld-code {
   flex: 1;
+}
+.td-ctx-menu {
+  position: fixed;
+  z-index: 1100;
+  min-width: 198px;
+  padding: 5px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.td-ctx-item {
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.td-ctx-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.td-ctx-item:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.td-ctx-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 3px 4px;
 }
 </style>

@@ -723,6 +723,25 @@ pub fn record_recent_cmd(
 }
 
 #[tauri::command]
+pub fn delete_recent_cmd(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<SessionStoreData, String> {
+    let mut guard = state.store.write().map_err(map_err)?;
+    guard.delete_recent(&id);
+    guard.save(&state.workspace_dir).map_err(map_err)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub fn clear_recents_cmd(state: State<'_, AppState>) -> Result<SessionStoreData, String> {
+    let mut guard = state.store.write().map_err(map_err)?;
+    guard.clear_recents();
+    guard.save(&state.workspace_dir).map_err(map_err)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
 pub fn save_preferences_cmd(
     state: State<'_, AppState>,
     preferences: AppPreferences,

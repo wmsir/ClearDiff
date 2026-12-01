@@ -369,6 +369,8 @@ pub fn run() {
             commands::upsert_session_cmd,
             commands::delete_session_cmd,
             commands::record_recent_cmd,
+            commands::delete_recent_cmd,
+            commands::clear_recents_cmd,
             commands::save_preferences_cmd,
             commands::upsert_filter_preset_cmd,
             commands::delete_filter_preset_cmd,
