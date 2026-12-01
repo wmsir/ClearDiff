@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
-import { detectSessionKind, isTauriRuntime, pickFolder, revealInExplorer } from '../api/ipc';
+import {
+  compareFoldersThreeWay,
+  detectSessionKind,
+  executeFolderMerge,
+  pickFolder,
+  revealInExplorer,
+} from '../api/ipc';
 import type { CompareCriteria, FolderCompareOptions, SessionKind, SideFileMeta } from '../api/types';
 import { basename, formatBytes, formatTime } from '../utils/format';
 
@@ -167,7 +172,6 @@ const selectedRels = ref<Set<string>>(new Set());
 const activeRel = ref<string | null>(null);
 const ctxMenu = ref<{ x: number; y: number; entry: FolderMergeEntry } | null>(null);
 let compareSeq = 0;
-let webNotified = false;
 
 const allPathsSet = computed(
   () => Boolean(leftInput.value.trim() && baseInput.value.trim() && rightInput.value.trim()),
@@ -278,13 +282,6 @@ async function runCompare(opts: { silent?: boolean } = {}): Promise<boolean> {
     persistOptions();
     report.value = null;
   }
-  if (!isTauriRuntime()) {
-    if (!opts.silent || !webNotified) {
-      emit('notify', tr('三方文件夹合并需要桌面客户端', '3-way folder merge requires the desktop client'), 'info');
-      webNotified = true;
-    }
-    return false;
-  }
   const seq = ++compareSeq;
   const previous = plan.value;
   if (!opts.silent) {
@@ -292,12 +289,7 @@ async function runCompare(opts: { silent?: boolean } = {}): Promise<boolean> {
     emit('status', tr('正在进行三方文件夹对比...', 'Comparing three folders...'));
   }
   try {
-    const next = await invoke<FolderMergePlan>('compare_folders_three_way_cmd', {
-      leftRoot: l,
-      baseRoot: b,
-      rightRoot: r,
-      options: buildOptions(),
-    });
+    const next = await compareFoldersThreeWay(l, b, r, buildOptions());
     if (seq !== compareSeq) return false;
     const defaults = new Map<string, FolderMergeAction>();
     for (const e of next.entries) defaults.set(e.relPath, e.action);
@@ -723,20 +715,13 @@ async function executeMerge() {
   if (!plan.value) return;
   const outputDir = outputInput.value.trim();
   if (!outputDir) return;
-  if (!isTauriRuntime()) {
-    emit('notify', tr('三方文件夹合并需要桌面客户端', '3-way folder merge requires the desktop client'), 'info');
-    return;
-  }
   const inPlace = Boolean(outputCollision.value);
   const plainPlan: FolderMergePlan = plan.value;
   emitPaths();
   executing.value = true;
   emit('status', tr('正在执行三方文件夹合并...', 'Executing folder merge...'));
   try {
-    const res = await invoke<FolderMergeReport>('execute_folder_merge_cmd', {
-      plan: plainPlan,
-      outputDir,
-    });
+    const res = await executeFolderMerge(plainPlan, outputDir);
     report.value = res;
     const hasProblems = res.errors.length > 0;
     emit(

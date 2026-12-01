@@ -9,6 +9,12 @@ import type {
   FolderCompareResult,
   FolderDiffStatus,
   FolderEntryNode,
+  FolderMergeAction,
+  FolderMergeEntry,
+  FolderMergePlan,
+  FolderMergeReport,
+  FolderMergeStats,
+  FolderMergeStatus,
   GitBlameLine,
   GitChangedFile,
   GitCommitInfo,
@@ -37,6 +43,7 @@ import type {
   SyncPreset,
   TableAlignedRow,
   TableCellDiff,
+  TableCellEdit,
   TableColumnInfo,
   TableCompareOptions,
   TableCompareResult,
@@ -51,6 +58,9 @@ import { annotateMovedBlocks } from '../utils/movedBlocks';
 export interface HarmonyBridgeApi {
   getPlatform(): string;
   getAppVersion(): string;
+  readPrivacyAccepted?(): boolean;
+  revokePrivacyConsent?(): boolean;
+  consumePendingOpenFile?(): string;
   readStorage(): string;
   writeStorage(json: string): boolean;
   pickFile(title: string): Promise<string>;
@@ -63,8 +73,11 @@ export interface HarmonyBridgeApi {
   listDirectoryJson(dirPath: string): Promise<string>;
   copyFile(srcPath: string, dstPath: string): Promise<boolean>;
   deletePath(targetPath: string): Promise<boolean>;
+  renamePath?(srcPath: string, newName: string): Promise<string>;
+  createDir?(parentPath: string, dirName: string): Promise<string>;
   openExternalUrl(url: string): Promise<boolean>;
   windowAction(action: string): Promise<void>;
+  exitApp?(): Promise<void>;
   readClipboardText?(): Promise<string>;
   writeClipboardText?(text: string): Promise<boolean>;
 }
@@ -161,6 +174,12 @@ function ensureDemoSeeded(): void {
   put('demo://release-v1.1/src/common.ts', "export const APP_NAME = 'ClearDiff';\nexport const MAX_RETRIES = 3;\n", -60000);
   put('demo://release-v1.0/src/legacy_adapter.ts', '// Deprecated legacy v1 adapter\nexport function connectLegacy() { return true; }\n', -60000);
   put('demo://release-v1.1/src/harmony_bridge.ts', "// New HarmonyOS 5 PC Bridge\nexport function connectHarmony() { return 'harmonyos-pc'; }\n", 0);
+  // 3-Way Folder Merge demo branch (left = hotfix, base = v1.0, right = v1.1)
+  put('demo://release-v1.0-hotfix/README.md', '# ClearDiff Demo Release v1.0 (Hotfix)\n\nCore modules stable.\n', -30000);
+  put('demo://release-v1.0-hotfix/config/app.toml', '[server]\nhost = "127.0.0.1"\nport = 8080\nworkers = 4\ntimeout_ms = 3000\n', -30000);
+  put('demo://release-v1.0-hotfix/src/common.ts', "export const APP_NAME = 'ClearDiff';\nexport const MAX_RETRIES = 5;\n", -30000);
+  put('demo://release-v1.0-hotfix/src/legacy_adapter.ts', '// Deprecated legacy v1 adapter\nexport function connectLegacy() { return true; }\n', -60000);
+  put('demo://release-v1.0-hotfix/src/hotfix_patch.ts', '// Security hotfix\nexport const HOTFIX = true;\n', -15000);
 
   put(
     'demo://text/service_v1.ts',
@@ -458,6 +477,63 @@ export async function deletePathWeb(target: string): Promise<void> {
       DEMO_MTIMES.delete(key);
     }
   }
+}
+
+export async function renamePathWeb(src: string, newName: string): Promise<string> {
+  ensureDemoSeeded();
+  const cleanName = newName.trim();
+  if (!cleanName || cleanName === '.' || cleanName === '..' || /[\\/\0]/.test(cleanName)) {
+    throw new Error('名称不能包含路径分隔符或非法字符 / Invalid name');
+  }
+  const harmony = getHarmonyBridge();
+  if (harmony && !src.startsWith('demo://') && typeof harmony.renamePath === 'function') {
+    return harmony.renamePath(src, cleanName);
+  }
+  const cleanSrc = src.replace(/\/+$/, '');
+  const slashIdx = cleanSrc.lastIndexOf('/');
+  if (slashIdx <= 0) throw new Error('无法重命名根目录 / Cannot rename root');
+  const dst = `${cleanSrc.slice(0, slashIdx)}/${cleanName}`;
+  if (DEMO_FILES.has(cleanSrc)) {
+    const bytes = DEMO_FILES.get(cleanSrc)!;
+    const mtime = DEMO_MTIMES.get(cleanSrc) ?? Date.now();
+    DEMO_FILES.delete(cleanSrc);
+    DEMO_MTIMES.delete(cleanSrc);
+    DEMO_FILES.set(dst, bytes);
+    DEMO_MTIMES.set(dst, mtime);
+    return dst;
+  }
+  const prefix = `${cleanSrc}/`;
+  let moved = false;
+  for (const [k, v] of Array.from(DEMO_FILES.entries())) {
+    if (k.startsWith(prefix)) {
+      moved = true;
+      const mtime = DEMO_MTIMES.get(k) ?? Date.now();
+      DEMO_FILES.delete(k);
+      DEMO_MTIMES.delete(k);
+      const nextKey = `${dst}/${k.slice(prefix.length)}`;
+      DEMO_FILES.set(nextKey, v);
+      DEMO_MTIMES.set(nextKey, mtime);
+    }
+  }
+  if (!moved) throw new Error(`未找到目标路径: ${src}`);
+  return dst;
+}
+
+export async function createDirPathWeb(parent: string, dirName: string): Promise<string> {
+  ensureDemoSeeded();
+  const cleanName = dirName.trim();
+  if (!cleanName || cleanName === '.' || cleanName === '..' || /[\\/\0]/.test(cleanName)) {
+    throw new Error('文件夹名称无效 / Invalid folder name');
+  }
+  const harmony = getHarmonyBridge();
+  if (harmony && !parent.startsWith('demo://') && typeof harmony.createDir === 'function') {
+    return harmony.createDir(parent, cleanName);
+  }
+  const cleanParent = parent.replace(/\/+$/, '');
+  const dst = `${cleanParent}/${cleanName}`;
+  DEMO_FILES.set(`${dst}/.keep`, new Uint8Array());
+  DEMO_MTIMES.set(`${dst}/.keep`, Date.now());
+  return dst;
 }
 
 function decodeTextWithEncoding(
@@ -1409,6 +1485,340 @@ export async function executeFolderSyncWeb(
   return report;
 }
 
+// ---------- 3-Way Folder Merge Engine (Demo + HarmonyOS FS) ----------
+
+function isLikelyTextBytes(bytes: Uint8Array): boolean {
+  const sampleLen = Math.min(bytes.length, 8192);
+  for (let i = 0; i < sampleLen; i++) {
+    if (bytes[i] === 0) return false;
+  }
+  return true;
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isSafeRelPath(rel: string): boolean {
+  return (
+    Boolean(rel) &&
+    !rel.includes('\0') &&
+    !rel.includes('\\') &&
+    !rel.startsWith('/') &&
+    !rel.split('/').some((seg) => seg === '..' || seg === '.' || seg === '')
+  );
+}
+
+export async function compareFoldersThreeWayWeb(
+  leftRoot: string,
+  baseRoot: string,
+  rightRoot: string,
+  opts: FolderCompareOptions,
+): Promise<FolderMergePlan> {
+  const t0 = performance.now();
+  const [lm, bm, rm] = await Promise.all([
+    scanFolderWeb(leftRoot),
+    scanFolderWeb(baseRoot),
+    scanFolderWeb(rightRoot),
+  ]);
+  const keys = Array.from(new Set([...lm.keys(), ...bm.keys(), ...rm.keys()])).sort();
+  const includeMasks = compileMaskList(opts.includeMasks ?? []);
+  const excludeMasks = compileMaskList(opts.excludeMasks ?? []);
+
+  const entries: FolderMergeEntry[] = [];
+  const stats: FolderMergeStats = {
+    totalFiles: 0,
+    unchanged: 0,
+    changedLeft: 0,
+    changedRight: 0,
+    changedBothSame: 0,
+    conflicts: 0,
+    addedLeft: 0,
+    addedRight: 0,
+    addedBothSame: 0,
+    deletedLeft: 0,
+    deletedRight: 0,
+    deletedBoth: 0,
+    autoMergeableConflicts: 0,
+    elapsedMs: 0,
+  };
+
+  for (const rel of keys) {
+    const l = lm.get(rel);
+    const b = bm.get(rel);
+    const r = rm.get(rel);
+    const isDir = Boolean(l?.isDir || b?.isDir || r?.isDir);
+    const parts = rel.split('/');
+    const depth = parts.length - 1;
+    if (opts.maxDepth != null && depth >= opts.maxDepth) continue;
+    const name = parts[parts.length - 1];
+    if (excludeMasks.length > 0 && matchesCompiledMasks(rel, name, excludeMasks)) continue;
+    if (!isDir && includeMasks.length > 0 && !matchesCompiledMasks(rel, name, includeMasks)) continue;
+    const parentRel = parts.slice(0, -1).join('/');
+
+    let status: FolderMergeStatus = 'unchanged';
+    let action: FolderMergeAction = 'skip';
+    let isText = false;
+    let autoMergeable: boolean | null = null;
+    let detail: string | null = null;
+
+    if (isDir) {
+      if (l && b && r) {
+        status = 'unchanged';
+        action = 'skip';
+      } else if (!b && l && r) {
+        status = 'addedBothSame';
+        action = 'takeLeft';
+      } else if (!b && l) {
+        status = 'addedLeft';
+        action = 'takeLeft';
+      } else if (!b && r) {
+        status = 'addedRight';
+        action = 'takeRight';
+      } else if (b && !l && !r) {
+        status = 'deletedBoth';
+        action = 'delete';
+      } else if (b && !l && r) {
+        status = 'deletedLeft';
+        action = 'delete';
+      } else if (b && l && !r) {
+        status = 'deletedRight';
+        action = 'delete';
+      }
+    } else {
+      const [lb, bb, rb] = await Promise.all([
+        l ? readRawBytesWeb(l.fullPath).catch(() => null) : Promise.resolve(null),
+        b ? readRawBytesWeb(b.fullPath).catch(() => null) : Promise.resolve(null),
+        r ? readRawBytesWeb(r.fullPath).catch(() => null) : Promise.resolve(null),
+      ]);
+      const sample = lb ?? rb ?? bb;
+      isText = sample ? sample.length <= 4 * 1024 * 1024 && isLikelyTextBytes(sample) : false;
+
+      if (bb && lb && rb) {
+        const lEqB = bytesEqual(lb, bb);
+        const rEqB = bytesEqual(rb, bb);
+        const lEqR = bytesEqual(lb, rb);
+        if (lEqB && rEqB) {
+          status = 'unchanged';
+          action = 'takeBase';
+        } else if (!lEqB && rEqB) {
+          status = 'changedLeft';
+          action = 'takeLeft';
+        } else if (lEqB && !rEqB) {
+          status = 'changedRight';
+          action = 'takeRight';
+        } else if (lEqR) {
+          status = 'changedBothSame';
+          action = 'takeLeft';
+        } else {
+          status = 'conflict';
+          if (isText) {
+            const mergeRes = mergeThreeWayWeb(decUtf8(lb), decUtf8(bb), decUtf8(rb));
+            autoMergeable = mergeRes.conflictCount === 0;
+            action = autoMergeable ? 'mergeText' : 'unresolved';
+            detail = autoMergeable
+              ? `可自动三路文本合并（${mergeRes.autoMergedCount} 处非重叠改动）`
+              : `存在 ${mergeRes.conflictCount} 处文本冲突`;
+          } else {
+            autoMergeable = false;
+            action = 'unresolved';
+            detail = '两侧二进制文件同时改动';
+          }
+        }
+      } else if (!bb && lb && rb) {
+        if (bytesEqual(lb, rb)) {
+          status = 'addedBothSame';
+          action = 'takeLeft';
+        } else {
+          status = 'conflict';
+          autoMergeable = false;
+          action = 'unresolved';
+          detail = '两侧同时新增同名但内容不同的文件';
+        }
+      } else if (!bb && lb && !rb) {
+        status = 'addedLeft';
+        action = 'takeLeft';
+      } else if (!bb && !lb && rb) {
+        status = 'addedRight';
+        action = 'takeRight';
+      } else if (bb && !lb && !rb) {
+        status = 'deletedBoth';
+        action = 'delete';
+      } else if (bb && !lb && rb) {
+        if (bytesEqual(rb, bb)) {
+          status = 'deletedLeft';
+          action = 'delete';
+        } else {
+          status = 'conflict';
+          autoMergeable = false;
+          action = 'unresolved';
+          detail = '左侧删除但右侧有修改';
+        }
+      } else if (bb && lb && !rb) {
+        if (bytesEqual(lb, bb)) {
+          status = 'deletedRight';
+          action = 'delete';
+        } else {
+          status = 'conflict';
+          autoMergeable = false;
+          action = 'unresolved';
+          detail = '右侧删除但左侧有修改';
+        }
+      }
+
+      stats.totalFiles++;
+      if (status === 'unchanged') stats.unchanged++;
+      else if (status === 'changedLeft') stats.changedLeft++;
+      else if (status === 'changedRight') stats.changedRight++;
+      else if (status === 'changedBothSame') stats.changedBothSame++;
+      else if (status === 'conflict') {
+        stats.conflicts++;
+        if (autoMergeable) stats.autoMergeableConflicts++;
+      } else if (status === 'addedLeft') stats.addedLeft++;
+      else if (status === 'addedRight') stats.addedRight++;
+      else if (status === 'addedBothSame') stats.addedBothSame++;
+      else if (status === 'deletedLeft') stats.deletedLeft++;
+      else if (status === 'deletedRight') stats.deletedRight++;
+      else if (status === 'deletedBoth') stats.deletedBoth++;
+    }
+
+    entries.push({
+      relPath: rel,
+      name,
+      parentRel,
+      depth,
+      isDir,
+      status,
+      action,
+      left: l ? { fullPath: l.fullPath, size: l.size, modifiedMs: l.modifiedMs, isDir: l.isDir, isArchiveEntry: false } : null,
+      base: b ? { fullPath: b.fullPath, size: b.size, modifiedMs: b.modifiedMs, isDir: b.isDir, isArchiveEntry: false } : null,
+      right: r ? { fullPath: r.fullPath, size: r.size, modifiedMs: r.modifiedMs, isDir: r.isDir, isArchiveEntry: false } : null,
+      isText,
+      autoMergeable,
+      detail,
+    });
+  }
+
+  stats.elapsedMs = Math.round(performance.now() - t0);
+  return {
+    leftRoot,
+    baseRoot,
+    rightRoot,
+    entries,
+    stats,
+    permanentDelete: false,
+  };
+}
+
+export async function executeFolderMergeWeb(
+  plan: FolderMergePlan,
+  outputDir: string,
+): Promise<FolderMergeReport> {
+  const cleanOut = outputDir.replace(/\/+$/, '');
+  const report: FolderMergeReport = {
+    outputRoot: cleanOut,
+    writtenFiles: 0,
+    autoMergedFiles: 0,
+    deletedItems: 0,
+    createdDirs: 0,
+    skippedItems: 0,
+    bytesWritten: 0,
+    conflicts: [],
+    errors: [],
+  };
+
+  for (const e of plan.entries) {
+    if (!isSafeRelPath(e.relPath)) {
+      report.errors.push(`非法相对路径 / Unsafe relative path: ${e.relPath}`);
+      continue;
+    }
+    const targetPath = `${cleanOut}/${e.relPath}`;
+    if (e.action === 'skip') {
+      report.skippedItems++;
+      continue;
+    }
+    if (e.action === 'unresolved') {
+      report.conflicts.push({
+        relPath: e.relPath,
+        reason: e.detail || '未解决的三方合并冲突',
+        leftPath: e.left?.fullPath ?? null,
+        basePath: e.base?.fullPath ?? null,
+        rightPath: e.right?.fullPath ?? null,
+        outputPath: targetPath,
+        isText: e.isText,
+      });
+      continue;
+    }
+    if (e.isDir) {
+      if (e.action === 'delete') {
+        try {
+          await deletePathWeb(targetPath);
+          report.deletedItems++;
+        } catch {
+          // ignore if absent in outputDir
+        }
+      } else {
+        report.createdDirs++;
+      }
+      continue;
+    }
+    try {
+      if (e.action === 'delete') {
+        await deletePathWeb(targetPath);
+        report.deletedItems++;
+      } else if (e.action === 'takeLeft' && e.left) {
+        const bytes = await readRawBytesWeb(e.left.fullPath);
+        await writeRawBytesWeb(targetPath, bytes);
+        report.writtenFiles++;
+        report.bytesWritten += bytes.length;
+      } else if (e.action === 'takeRight' && e.right) {
+        const bytes = await readRawBytesWeb(e.right.fullPath);
+        await writeRawBytesWeb(targetPath, bytes);
+        report.writtenFiles++;
+        report.bytesWritten += bytes.length;
+      } else if (e.action === 'takeBase' && e.base) {
+        const bytes = await readRawBytesWeb(e.base.fullPath);
+        await writeRawBytesWeb(targetPath, bytes);
+        report.writtenFiles++;
+        report.bytesWritten += bytes.length;
+      } else if (e.action === 'mergeText' && e.left && e.base && e.right) {
+        const [ld, bd, rd] = await Promise.all([
+          readTextFileWeb(e.left.fullPath),
+          readTextFileWeb(e.base.fullPath),
+          readTextFileWeb(e.right.fullPath),
+        ]);
+        const merged = mergeThreeWayWeb(ld.content, bd.content, rd.content);
+        if (merged.conflictCount > 0) {
+          report.conflicts.push({
+            relPath: e.relPath,
+            reason: `自动合并存在 ${merged.conflictCount} 处冲突`,
+            leftPath: e.left.fullPath,
+            basePath: e.base.fullPath,
+            rightPath: e.right.fullPath,
+            outputPath: targetPath,
+            isText: true,
+          });
+        } else {
+          const bytes = encUtf8(merged.mergedText);
+          await writeRawBytesWeb(targetPath, bytes);
+          report.writtenFiles++;
+          report.autoMergedFiles++;
+          report.bytesWritten += bytes.length;
+        }
+      } else {
+        report.skippedItems++;
+      }
+    } catch (err) {
+      report.errors.push(`${e.relPath}: ${String(err)}`);
+    }
+  }
+  return report;
+}
+
 // ---------- Table Compare Engine ----------
 
 function parseCsvText(text: string, delimiter?: string | null): string[][] {
@@ -1675,6 +2085,44 @@ export function exportTableDiffHtmlWeb(
     })
     .join('\n');
   return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>ClearDiff Table Report</title><style>body{font-family:sans-serif;background:#f7f9fc;color:#1e2430;margin:0;padding:16px}table{width:100%;border-collapse:collapse;background:#fff}th,td{border:1px solid #dfe4ee;padding:5px 8px;font-size:12px;text-align:left}th{background:#eef2f7}td.diff{background:#ffeff1;color:#cf222e}</style></head><body><h2>Table Compare: ${esc(leftLabel)} ⇄ ${esc(rightLabel)}</h2><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></body></html>`;
+}
+
+export async function saveTableCellEditsWeb(
+  path: string,
+  delimiter: string | null,
+  hasHeader: boolean,
+  edits: TableCellEdit[],
+): Promise<number> {
+  if (!edits || edits.length === 0) return 0;
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.ods') || lower.endsWith('.json')) {
+    throw new Error('仅支持直接写回 CSV / TSV 表格文件 / Direct cell save is supported for CSV / TSV files');
+  }
+  const doc = await readTextFileWeb(path);
+  const delim = delimiter === '\\t' || delimiter === 'tab'
+    ? '\t'
+    : delimiter || (doc.content.split('\n')[0]?.includes('\t') ? '\t' : ',');
+  const rows = parseCsvText(doc.content, delim);
+  const headerOffset = hasHeader ? 1 : 0;
+  let applied = 0;
+  for (const edit of edits) {
+    const rawIdx = headerOffset + Math.max(0, edit.rowNo - 1);
+    if (rawIdx < 0 || rawIdx >= rows.length || edit.column < 0) continue;
+    while (rows[rawIdx].length <= edit.column) {
+      rows[rawIdx].push('');
+    }
+    rows[rawIdx][edit.column] = edit.value;
+    applied++;
+  }
+  const serializeCell = (cell: string): string => {
+    if (cell.includes('"') || cell.includes(delim) || cell.includes('\n') || cell.includes('\r')) {
+      return `"${cell.replace(/"/g, '""')}"`;
+    }
+    return cell;
+  };
+  const serialized = rows.map((r) => r.map(serializeCell).join(delim)).join('\n');
+  await saveTextFileWeb(path, serialized, doc.encoding || 'UTF-8', doc.lineEnding || 'LF', doc.hasBom);
+  return applied;
 }
 
 // ---------- Hex Compare Engine ----------

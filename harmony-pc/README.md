@@ -1,21 +1,26 @@
-# 明镜比对 ClearDiff · 鸿蒙 PC 原生工程（HarmonyOS 5 / API 12+）
+# 明镜比对 ClearDiff · 鸿蒙 PC 原生工程（HarmonyOS 5+ / API 12+ `2in1`）
 
-本目录为 **HarmonyOS 5 (API 12+) Stage Model (`2in1` / `tablet` / `phone`)** 原生工程，基于 **ArkTS + ArkWeb + `@kit.CoreFileKit`** 构建，专为鸿蒙 PC 桌面自由窗口与原生本地文件系统读写优化。
+本目录为 **HarmonyOS 5+ (API 12+) Stage Model (`2in1`)** 原生工程，基于 **ArkTS + ArkWeb + `@kit.CoreFileKit`** 构建，严格遵循 **华为应用市场（AppGallery Connect）最新鸿蒙 PC 审核与隐私合规规范**。
 
-## 已内置的鸿蒙 PC 原生能力
+## 已落实的鸿蒙 PC 原生与 AGC 合规特性
 
-- **桌面自由窗口适配**：`deviceTypes: ["2in1", "tablet", "phone"]`，鸿蒙 PC 默认 1400×900 自由窗口，支持全屏、分屏与悬浮窗。
-- **原生文件与目录选择器**：通过 `@kit.CoreFileKit` `DocumentViewPicker` 支持单文件与目录选择（`DocumentSelectMode.FOLDER`），以及报告导出保存对话窗。
-- **本地递归目录扫描与文件同步**：通过 `fileIo` (`listFileSync` / `statSync` / `copyFileSync` / `unlinkSync` / `rmdirSync`) 驱动文件夹比较、文件夹同步、文本比较、三路合并、表格比较、十六进制比较与图片比较全部 7 大会话。
-- **原子级会话持久化**：通过 `window.__CLEARDIFF_HARMONY__.readStorage / writeStorage` 将收藏会话与用户偏好写入 `context.filesDir/ClearDiff-data/sessions.json`。
+- **纯本地离线 · 零权限申请**：`module.json5` 不申请 `INTERNET` 或任何受限 ACL 权限；ArkWeb 内置严格离线 CSP（阻断一切外部 HTTP/HTTPS 请求，无站外下载导流），零广告、零第三方追踪 SDK。
+- **首次启动原生隐私同意闸门**：在挂载工作台前由原生 ArkTS `PrivacyConsentGate` 完整展示《隐私政策》与《用户协议》（含离线全文与运营主体信息），提供对等「暂不同意并退出」与「同意并继续」按钮，并支持在应用内随时复查与一键「撤回隐私同意」。
+- **鸿蒙 PC 桌面自由窗口与 HiDPI 适配**：`deviceTypes: ["2in1"]`，支持全屏、分屏与悬浮窗（最小窗口 `960 × 620`），启动时按 `display.getDefaultDisplaySync().densityPixels` 自适应缩放初始窗口，并支持渲染进程异常退出的自动恢复与熔断回退页。
+- **原生单次授权文件与目录访问**：通过 `@kit.CoreFileKit` `DocumentViewPicker` 单次授权打开文件/目录与导出报告，支持文件管理器「打开方式 → 明镜比对 ClearDiff」直接关联文本/补丁/CSV/JSON 文件，并在原生桥接层实施严格的路径白名单与防符号链接逃逸校验。
+- **10 大比对合并工作台全功能打通**：完整支持文件夹比较（含重命名/新建文件夹）、文件夹同步、三方文件夹合并、文本比较、三路文本合并、补丁应用、表格比较（含原地编辑写回）、十六进制比较、图片比较、Git 演示工作台与 SHA-256 重复文件查找。
+- **1024×1024 分层图标与商店视觉素材**：`AppScope` 与 `entry` 均配备 `1024×1024` 分层前景/背景图标及 `256×256` 冷启动图标，`store-assets/` 预置 AGC 标准无圆角直角纯底色 `1024×1024` / `216×216` 商店图标与 `1920×1080` PC 商店截图。
 
-## 在 DevEco Studio / 命令行编译 `.hap` / `.app`
+## 一键命令行编译、合规扫描与签名（推荐）
 
-1. 若从源码仓库直接构建，请先在项目根目录同步前端构建产物（GitHub Release 发布的 `ClearDiff-*-harmonyos-pc-project.zip` 已预先打包好 `rawfile/web`，可直接跳过此步）：
-   ```bash
-   cd ui && npm ci && npm run build && cd ..
-   node scripts/build-harmony.mjs
-   ```
-2. 使用 **DevEco Studio 5.0+** 打开 `harmony-pc/` 目录。
-3. 在 `File → Project Structure → Signing Configs` 配置签名（调试可勾选自动签名，上架华为应用市场选择正式发布证书）。
-4. 点击 `Build → Build Hap(s)/APP(s)` 生成 `.hap` 安装包或 `.app` 上架包。
+使用华为官方 Command Line Tools（免安装 DevEco Studio）即可完成 `CodeLinter` 静态检查、`hvigorw` 正式 Release 编译及 `.app`/`.hap` 签名验签：
+
+```powershell
+# 1. 编译并验证未签名 Release .app / .hap（含 CodeLinter 0 缺陷检查）
+python C:\project\fwpt\scripts\build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools --allow-unsigned
+
+# 2. 将 AGC 发布的 .p7b/.cer/.p12 放入 C:\project\fwpt\secrets\harmony\cleardiff\ 后一键签出正式上架包
+python C:\project\fwpt\scripts\build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools
+```
+
+完整 AGC 上架表单填写、工信部鸿蒙 APP 备案与 12 项审核红线清单见 [`docs/HARMONYOS_PC_PUBLISHING_GUIDE.md`](../docs/HARMONYOS_PC_PUBLISHING_GUIDE.md)。

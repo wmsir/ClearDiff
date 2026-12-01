@@ -98,6 +98,23 @@ export function isHarmonyRuntime(): boolean {
   return getHarmonyBridge() !== null;
 }
 
+export function consumeHarmonyPendingOpenFile(): string | null {
+  const harmony = getHarmonyBridge();
+  if (harmony && typeof harmony.consumePendingOpenFile === 'function') {
+    const uri = harmony.consumePendingOpenFile();
+    return typeof uri === 'string' && uri.trim() ? uri.trim() : null;
+  }
+  return null;
+}
+
+export function revokeHarmonyPrivacyConsent(): boolean {
+  const harmony = getHarmonyBridge();
+  if (harmony && typeof harmony.revokePrivacyConsent === 'function') {
+    return Boolean(harmony.revokePrivacyConsent());
+  }
+  return false;
+}
+
 export async function getAppInfo(): Promise<AppInfoDto> {
   if (isTauriRuntime()) {
     return invoke<AppInfoDto>('get_app_info_cmd');
@@ -105,14 +122,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.6',
+      version: harmony.getAppVersion() || '1.0.7',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: 'HarmonyOS Sandbox',
     };
   }
   return {
-    version: '1.0.6',
+    version: '1.0.7',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -649,7 +666,8 @@ export async function compareFoldersThreeWay(
       options,
     });
   }
-  throw new Error('三方文件夹合并需要桌面客户端 / 3-way folder merge requires the desktop client');
+  const web = await loadWebEngine();
+  return web.compareFoldersThreeWayWeb(leftRoot, baseRoot, rightRoot, options);
 }
 
 export async function executeFolderMerge(
@@ -659,7 +677,8 @@ export async function executeFolderMerge(
   if (isTauriRuntime()) {
     return invoke<FolderMergeReport>('execute_folder_merge_cmd', { plan, outputDir });
   }
-  throw new Error('三方文件夹合并需要桌面客户端 / 3-way folder merge requires the desktop client');
+  const web = await loadWebEngine();
+  return web.executeFolderMergeWeb(plan, outputDir);
 }
 
 export async function copyPath(src: string, dst: string): Promise<number> {
@@ -755,7 +774,8 @@ export async function saveTableCellEdits(
       edits,
     });
   }
-  throw new Error('保存表格修改需在桌面客户端中执行 / Saving table edits requires the desktop client');
+  const web = await loadWebEngine();
+  return web.saveTableCellEditsWeb(path, delimiter, hasHeader, edits);
 }
 
 export async function exportTableDiffHtml(
@@ -988,14 +1008,16 @@ export async function renamePath(src: string, newName: string): Promise<string> 
   if (isTauriRuntime()) {
     return invoke<string>('rename_path_cmd', { src, newName });
   }
-  throw new Error('本地文件重命名需在桌面客户端中执行');
+  const web = await loadWebEngine();
+  return web.renamePathWeb(src, newName);
 }
 
 export async function createDirPath(parent: string, dirName: string): Promise<string> {
   if (isTauriRuntime()) {
     return invoke<string>('create_dir_path_cmd', { parent, dirName });
   }
-  throw new Error('新建文件夹需在桌面客户端中执行');
+  const web = await loadWebEngine();
+  return web.createDirPathWeb(parent, dirName);
 }
 
 export async function exportFolderDiffCsv(result: FolderCompareResult): Promise<string> {

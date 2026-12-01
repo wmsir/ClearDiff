@@ -739,10 +739,6 @@ async function createSubfolderOnSide(entry: ExtFolderEntryNode, side: 'left' | '
     emit('notify', tr('压缩包为只读，无法新建文件夹', 'Cannot create folders inside a read-only archive'), 'error');
     return;
   }
-  if (!isTauriRuntime()) {
-    emit('notify', tr('本地新建文件夹需在桌面客户端中执行', 'Creating folders requires the desktop client'), 'info');
-    return;
-  }
   const sideRoot = side === 'left' ? result.value.leftRoot : result.value.rightRoot;
   const meta = side === 'left' ? entry.left : entry.right;
   const targetParent = meta && meta.isDir
@@ -1767,10 +1763,6 @@ async function renameSideEntry(entry: ExtFolderEntryNode, side: 'left' | 'right'
   if (!newName || newName === entry.name) return;
   if (newName === '.' || newName === '..' || /[\\/\0]/.test(newName)) {
     emit('notify', tr('新名称不能包含路径分隔符或非法字符', 'Invalid name: path separators are not allowed'), 'error');
-    return;
-  }
-  if (!isTauriRuntime()) {
-    emit('notify', tr('本地文件重命名需在桌面客户端中执行', 'Local rename requires the desktop client'), 'info');
     return;
   }
   try {

@@ -1,0 +1,13 @@
+# HarmonyOS build caches & signing secrets (never commit)
+.hvigor/
+build/
+entry/build/
+oh_modules/
+oh-package-lock.json5
+.preview/
+*.hap
+*.app
+*.p12
+*.cer
+*.p7b
+*.csr

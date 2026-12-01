@@ -11,6 +11,7 @@ const MAX_BRIDGE_READ_BYTES = 64 * 1024 * 1024;
 const MAX_BRIDGE_WRITE_BYTES = 64 * 1024 * 1024;
 const MAX_BRIDGE_SLICE_BYTES = 2 * 1024 * 1024;
 const MAX_STORAGE_BYTES = 5 * 1024 * 1024;
+const MAX_ENTRY_NAME_LEN = 255;
 
 interface DirScanEntry {
   relPath: string;
@@ -20,9 +21,18 @@ interface DirScanEntry {
   isDir: boolean;
 }
 
+interface FileStatDto {
+  size: number;
+  modifiedMs: number;
+  isDir: boolean;
+}
+
 export class HarmonyRuntimeHolder {
   private static abilityContext: common.UIAbilityContext | null = null;
   private static mainWindow: window.Window | null = null;
+  private static pendingFileUri: string | null = null;
+  private static privacyChangedCallback: ((accepted: boolean) => void) | null = null;
+  private static openFileCallback: (() => void) | null = null;
 
   static setContext(ctx: common.UIAbilityContext | null): void {
     HarmonyRuntimeHolder.abilityContext = ctx;
@@ -39,14 +49,52 @@ export class HarmonyRuntimeHolder {
   static getMainWindow(): window.Window | null {
     return HarmonyRuntimeHolder.mainWindow;
   }
+
+  static setPendingFileUri(uri: string | null): void {
+    HarmonyRuntimeHolder.pendingFileUri = uri;
+  }
+
+  static takePendingFileUri(): string | null {
+    const uri = HarmonyRuntimeHolder.pendingFileUri;
+    HarmonyRuntimeHolder.pendingFileUri = null;
+    return uri;
+  }
+
+  static setPrivacyChangedCallback(cb: ((accepted: boolean) => void) | null): void {
+    HarmonyRuntimeHolder.privacyChangedCallback = cb;
+  }
+
+  static notifyPrivacyChanged(accepted: boolean): void {
+    if (HarmonyRuntimeHolder.privacyChangedCallback) {
+      HarmonyRuntimeHolder.privacyChangedCallback(accepted);
+    }
+  }
+
+  static setOpenFileCallback(cb: (() => void) | null): void {
+    HarmonyRuntimeHolder.openFileCallback = cb;
+  }
+
+  static notifyOpenFile(): void {
+    if (HarmonyRuntimeHolder.openFileCallback) {
+      HarmonyRuntimeHolder.openFileCallback();
+    }
+  }
+
+  static clearRuntimeRefs(): void {
+    HarmonyRuntimeHolder.mainWindow = null;
+    HarmonyRuntimeHolder.abilityContext = null;
+    HarmonyRuntimeHolder.pendingFileUri = null;
+    HarmonyRuntimeHolder.privacyChangedCallback = null;
+    HarmonyRuntimeHolder.openFileCallback = null;
+  }
 }
 
 /**
- * 注入到 ArkWeb 的 `window.__CLEARDIFF_HARMONY__` 鸿蒙 PC 原生文件/目录桥接对象
+ * 注入到 ArkWeb 的 `window.__CLEARDIFF_HARMONY__` 鸿蒙 PC 原生文件/目录与隐私合规桥接对象
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.6';
+  readonly appVersion: string = '1.0.7';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -77,6 +125,93 @@ export class HarmonyBridge {
     return dataDir;
   }
 
+  private writeAtomicText(filePath: string, text: string): boolean {
+    const tmpPath = `${filePath}.tmp`;
+    try {
+      const file = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, text);
+      } finally {
+        fs.closeSync(file);
+      }
+      fs.renameSync(tmpPath, filePath);
+      return true;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'writeAtomicText failed: %{private}s', String(err));
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      return false;
+    }
+  }
+
+  /** 读取用户是否已在首次启动时明确同意《用户协议》与《隐私政策》 */
+  readPrivacyAccepted(): boolean {
+    const dataDir = this.getDataDir();
+    if (!dataDir) return false;
+    const flagPath = `${dataDir}/privacy.flag`;
+    try {
+      if (!fs.accessSync(flagPath)) return false;
+      return fs.readTextSync(flagPath).trim() === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 持久化记录用户隐私政策同意状态（仅由原生 PrivacyConsentGate 或 revokePrivacyConsent 调用，不暴露给 WebView JS）
+   */
+  writePrivacyAcceptedInternal(accepted: boolean): boolean {
+    const dataDir = this.getDataDir();
+    if (!dataDir) return false;
+    const ok = this.writeAtomicText(`${dataDir}/privacy.flag`, accepted ? '1' : '0');
+    if (ok) {
+      HarmonyRuntimeHolder.notifyPrivacyChanged(accepted);
+    }
+    return ok;
+  }
+
+  /** 撤回隐私同意：清除本地会话配置、授权句柄缓存与待打开文件并切回首次启动隐私确认页 */
+  revokePrivacyConsent(): boolean {
+    HarmonyRuntimeHolder.setPendingFileUri(null);
+    this.authorizedRoots.clear();
+    this.authorizedFiles.clear();
+    this.authorizedUris.clear();
+    const dataDir = this.getDataDir();
+    if (dataDir) {
+      const sessPath = `${dataDir}/sessions.json`;
+      try {
+        if (fs.accessSync(sessPath)) {
+          fs.unlinkSync(sessPath);
+        }
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    return this.writePrivacyAcceptedInternal(false);
+  }
+
+  /** 优雅退出应用（用于隐私协议「暂不同意并退出」及崩溃恢复页退出） */
+  async exitApp(): Promise<void> {
+    const ctx = HarmonyRuntimeHolder.getContext();
+    if (!ctx) return;
+    try {
+      await ctx.terminateSelf();
+    } catch {
+      // ignore exit error
+    }
+  }
+
+  /** 消费并授权系统文件管理器「打开方式」传入的待对比文件 URI */
+  consumePendingOpenFile(): string {
+    const uri = HarmonyRuntimeHolder.takePendingFileUri();
+    if (!uri) return '';
+    this.grantFileAccess(uri);
+    return uri;
+  }
+
   private normalizePosixPath(raw: string): string {
     const trimmed = raw.trim();
     if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
@@ -88,6 +223,22 @@ export class HarmonyBridge {
       if (seg === '..' || seg === '.') {
         return '';
       }
+    }
+    return clean;
+  }
+
+  private validateSingleName(rawName: string): string {
+    const clean = typeof rawName === 'string' ? rawName.trim() : '';
+    if (
+      !clean ||
+      clean.length > MAX_ENTRY_NAME_LEN ||
+      clean === '.' ||
+      clean === '..' ||
+      clean.includes('/') ||
+      clean.includes('\\') ||
+      /[\u0000-\u001f\u007f]/.test(clean)
+    ) {
+      throw new Error('名称不合法（不得为空、包含路径分隔符或控制字符）');
     }
     return clean;
   }
@@ -178,10 +329,9 @@ export class HarmonyBridge {
   }
 
   private toArrayBufferView(bytes: Uint8Array): ArrayBuffer {
-    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
-      return bytes.buffer;
-    }
-    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const copy = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(copy).set(bytes);
+    return copy;
   }
 
   readStorage(): string {
@@ -202,25 +352,7 @@ export class HarmonyBridge {
     }
     const dataDir = this.getDataDir();
     if (!dataDir) return false;
-    const filePath = `${dataDir}/sessions.json`;
-    const tmpPath = `${filePath}.tmp`;
-    try {
-      const file = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(file.fd, json);
-      } finally {
-        fs.closeSync(file);
-      }
-      fs.renameSync(tmpPath, filePath);
-      return true;
-    } catch {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup error
-      }
-      return false;
-    }
+    return this.writeAtomicText(`${dataDir}/sessions.json`, json);
   }
 
   async pickFile(_title: string): Promise<string> {
@@ -237,7 +369,7 @@ export class HarmonyBridge {
       }
       return picked;
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'pickFile failed: %{public}s', String(err));
+      hilog.error(DOMAIN, TAG, 'pickFile failed: %{private}s', String(err));
       return '';
     }
   }
@@ -257,7 +389,7 @@ export class HarmonyBridge {
       }
       return picked;
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'pickFolder failed: %{public}s', String(err));
+      hilog.error(DOMAIN, TAG, 'pickFolder failed: %{private}s', String(err));
       return '';
     }
   }
@@ -324,9 +456,21 @@ export class HarmonyBridge {
     } catch (firstErr) {
       const posix = this.toFsPath(uriOrPath);
       if (posix && posix !== uriOrPath) {
-        return fs.openSync(posix, mode);
+        try {
+          return fs.openSync(posix, mode);
+        } catch (secondErr) {
+          throw new Error(String(secondErr));
+        }
       }
-      throw firstErr;
+      throw new Error(String(firstErr));
+    }
+  }
+
+  private safeClose(file: fs.File): void {
+    try {
+      fs.closeSync(file);
+    } catch {
+      // ignore close error
     }
   }
 
@@ -355,10 +499,10 @@ export class HarmonyBridge {
       const helper = new util.Base64Helper();
       return helper.encodeToStringSync(out.subarray(0, offset));
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'readFileBase64 failed: %{public}s', String(err));
+      hilog.error(DOMAIN, TAG, 'readFileBase64 failed: %{private}s', String(err));
       throw new Error(`readFileBase64 failed: ${String(err)}`);
     } finally {
-      await fs.close(file);
+      this.safeClose(file);
     }
   }
 
@@ -368,13 +512,17 @@ export class HarmonyBridge {
     const file = this.openWithFallback(openTarget, fs.OpenMode.READ_ONLY);
     try {
       const stat = await fs.stat(file.fd);
-      return JSON.stringify({
+      const dto: FileStatDto = {
         size: stat.size,
         modifiedMs: stat.mtime * 1000,
         isDir: stat.isDirectory()
-      });
+      };
+      return JSON.stringify(dto);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'statFileJson failed: %{private}s', String(err));
+      throw new Error(`statFileJson failed: ${String(err)}`);
     } finally {
-      await fs.close(file);
+      this.safeClose(file);
     }
   }
 
@@ -394,8 +542,11 @@ export class HarmonyBridge {
       if (readLen <= 0) return '';
       const helper = new util.Base64Helper();
       return helper.encodeToStringSync(new Uint8Array(buf, 0, readLen));
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'readFileSliceBase64 failed: %{private}s', String(err));
+      throw new Error(`readFileSliceBase64 failed: ${String(err)}`);
     } finally {
-      await fs.close(file);
+      this.safeClose(file);
     }
   }
 
@@ -419,11 +570,11 @@ export class HarmonyBridge {
       try {
         await fs.write(file.fd, payload);
       } finally {
-        await fs.close(file);
+        this.safeClose(file);
       }
       return true;
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'writeFileBase64 failed: %{public}s', String(err));
+      hilog.error(DOMAIN, TAG, 'writeFileBase64 failed: %{private}s', String(err));
       return false;
     }
   }
@@ -483,17 +634,21 @@ export class HarmonyBridge {
 
   private copyRecursiveSync(src: string, dst: string, depth: number): void {
     if (depth > 32) return;
-    const st = fs.lstatSync(src);
-    if (st.isSymbolicLink()) return;
-    if (st.isDirectory()) {
-      this.ensureDirRecursive(dst);
-      const names = fs.listFileSync(src);
-      for (const name of names) {
-        this.copyRecursiveSync(`${src}/${name}`, `${dst}/${name}`, depth + 1);
+    try {
+      const st = fs.lstatSync(src);
+      if (st.isSymbolicLink()) return;
+      if (st.isDirectory()) {
+        this.ensureDirRecursive(dst);
+        const names = fs.listFileSync(src);
+        for (const name of names) {
+          this.copyRecursiveSync(`${src}/${name}`, `${dst}/${name}`, depth + 1);
+        }
+      } else {
+        this.ensureParentDir(dst);
+        fs.copyFileSync(src, dst);
       }
-    } else {
-      this.ensureParentDir(dst);
-      fs.copyFileSync(src, dst);
+    } catch (err) {
+      throw new Error(String(err));
     }
   }
 
@@ -508,22 +663,26 @@ export class HarmonyBridge {
       this.copyRecursiveSync(src, dst, 0);
       return true;
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'copyFile failed: %{public}s', String(err));
+      hilog.error(DOMAIN, TAG, 'copyFile failed: %{private}s', String(err));
       return false;
     }
   }
 
   private deleteRecursiveSync(target: string, depth: number): void {
     if (depth > 32) return;
-    const st = fs.lstatSync(target);
-    if (st.isDirectory() && !st.isSymbolicLink()) {
-      const names = fs.listFileSync(target);
-      for (const name of names) {
-        this.deleteRecursiveSync(`${target}/${name}`, depth + 1);
+    try {
+      const st = fs.lstatSync(target);
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        const names = fs.listFileSync(target);
+        for (const name of names) {
+          this.deleteRecursiveSync(`${target}/${name}`, depth + 1);
+        }
+        fs.rmdirSync(target);
+      } else {
+        fs.unlinkSync(target);
       }
-      fs.rmdirSync(target);
-    } else {
-      fs.unlinkSync(target);
+    } catch (err) {
+      throw new Error(String(err));
     }
   }
 
@@ -534,8 +693,49 @@ export class HarmonyBridge {
       this.deleteRecursiveSync(target, 0);
       return true;
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'deletePath failed: %{public}s', String(err));
+      hilog.error(DOMAIN, TAG, 'deletePath failed: %{private}s', String(err));
       return false;
+    }
+  }
+
+  async renamePath(srcPath: string, newName: string): Promise<string> {
+    try {
+      const cleanName = this.validateSingleName(newName);
+      const src = this.resolveAuthorizedPath(srcPath);
+      const slashIdx = src.lastIndexOf('/');
+      if (slashIdx <= 0) {
+        throw new Error('Cannot rename root directory');
+      }
+      const parent = src.slice(0, slashIdx);
+      const dst = this.resolveAuthorizedPath(`${parent}/${cleanName}`);
+      const st = fs.lstatSync(src);
+      if (st.isSymbolicLink()) {
+        throw new Error('Refusing to rename symbolic link');
+      }
+      if (fs.accessSync(dst)) {
+        throw new Error('目标名称已存在 / Target name already exists');
+      }
+      fs.renameSync(src, dst);
+      return dst;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'renamePath failed: %{private}s', String(err));
+      throw new Error(String(err));
+    }
+  }
+
+  async createDir(parentPath: string, dirName: string): Promise<string> {
+    try {
+      const cleanName = this.validateSingleName(dirName);
+      const parent = this.resolveAuthorizedPath(parentPath);
+      const dst = this.resolveAuthorizedPath(`${parent}/${cleanName}`);
+      if (fs.accessSync(dst)) {
+        throw new Error('目标文件夹已存在 / Folder already exists');
+      }
+      fs.mkdirSync(dst);
+      return dst;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'createDir failed: %{private}s', String(err));
+      throw new Error(String(err));
     }
   }
 
@@ -566,11 +766,11 @@ export class HarmonyBridge {
       try {
         await fs.write(file.fd, payload);
       } finally {
-        await fs.close(file);
+        this.safeClose(file);
       }
       return targetUri;
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'saveFile failed: %{public}s', String(err));
+      hilog.error(DOMAIN, TAG, 'saveFile failed: %{private}s', String(err));
       return '';
     }
   }
@@ -601,7 +801,7 @@ export class HarmonyBridge {
       await sysPasteboard.setData(data);
       return true;
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'writeClipboardText failed: %{public}s', String(err));
+      hilog.warn(DOMAIN, TAG, 'writeClipboardText failed: %{private}s', String(err));
       return false;
     }
   }

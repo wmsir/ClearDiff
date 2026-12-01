@@ -7,9 +7,56 @@ const DOMAIN = 0x0000;
 const TAG = 'ClearDiffWeb';
 const APP_ORIGIN = 'https://app.cleardiff.local';
 const APP_ENTRY_URL = `${APP_ORIGIN}/index.html`;
-const GITHUB_RELEASES_API = 'https://api.github.com/repos/wmsir/ClearDiff/releases/latest';
+const JS_PROXY_PERMISSION =
+  '{"javascriptProxyPermission":{"urlPermissionList":[{"scheme":"https","host":"app.cleardiff.local","port":"","path":""}]}}';
+const MAX_RENDER_RETRIES = 3;
+const RENDER_RETRY_WINDOW_MS = 30000;
+
 const APP_CSP =
-  "default-src 'self' https://app.cleardiff.local; script-src 'self' https://app.cleardiff.local; style-src 'self' 'unsafe-inline' https://app.cleardiff.local; img-src 'self' data: blob: https://app.cleardiff.local; font-src 'self' data: https://app.cleardiff.local; connect-src 'self' https://app.cleardiff.local https://api.github.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'self' https://app.cleardiff.local; " +
+  "script-src 'self' https://app.cleardiff.local; " +
+  "style-src 'self' 'unsafe-inline' https://app.cleardiff.local; " +
+  "img-src 'self' data: blob: https://app.cleardiff.local; " +
+  "font-src 'self' data: https://app.cleardiff.local; " +
+  "connect-src 'self' https://app.cleardiff.local; " +
+  "object-src 'none'; " +
+  "base-uri 'self'; " +
+  "frame-ancestors 'none'";
+
+const PRIVACY_FULL_TEXT = `明镜比对 ClearDiff 鸿蒙 PC 版隐私政策（生效日期：2026 年 12 月 2 日）
+
+一、运营主体
+本应用（包名：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，主体备案号：陕ICP备2026025219号）开发与运营。
+
+二、纯本地离线声明（零个人信息收集、零网络通信）
+1. 本应用为纯本地离线文件与目录对比合并工具，所有文件夹对比、三方合并、文本差异分析、补丁应用、CSV/JSON 表格比对、十六进制字节比对、图片像素对比及重复文件 SHA-256 扫描均完全在您的鸿蒙电脑本地完成。
+2. 本应用不要求注册或登录账号，不收集、不上传、不存储、不共享任何个人身份信息、文件内容、目录路径、设备标识符（OAID/IMEI）或使用行为日志。
+3. 会话收藏与偏好设置（主题、语言、字号等）仅保存在本应用专属沙箱目录（filesDir/ClearDiff-data/sessions.json），绝不发送至任何外部服务器。
+
+三、系统权限与文件访问声明
+1. 零系统权限申请：本应用在 module.json5 中未申请网络访问（INTERNET）、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何系统权限。
+2. 单次用户授权文件访问：仅在您主动点击「浏览」「打开」「保存/导出」或在文件管理器中选择「打开方式 → 明镜比对 ClearDiff」时，通过鸿蒙系统原生 DocumentViewPicker 或文件关联访问您单次明确指定的文件或文件夹。
+3. 剪贴板写入：仅在您主动点击「复制」类按钮时调用系统 Pasteboard 写入所选内容，绝不在后台读取您的剪贴板。
+
+四、第三方 SDK 与广告声明
+本应用未集成任何第三方广告 SDK、统计分析 SDK、推送 SDK 或社交登录 SDK，零广告、无站外下载导流。应用更新仅通过华为应用市场官方渠道分发。
+
+五、您的权利与联系方式
+您可随时在应用内「关于与隐私合规」窗口中查阅完整《隐私政策》与《用户协议》，或点击「撤回隐私同意」（撤回后将立即清空全部本地会话配置、授权缓存、WebView 缓存与存储并退回首次启动确认页）。如您有任何疑问或建议，请联系：admin@fwpt.cn（15 个工作日内回复）。在线隐私政策地址：https://fwpt.cn/privacy`;
+
+const TERMS_FULL_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 2 日）
+
+1. 服务说明
+明镜比对 ClearDiff（cn.fwpt.cleardiff，由包头市青山区精诚科创网络科技工作室开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
+
+2. 本地文件操作提示
+文件夹同步、三方文件夹合并、原地编辑保存、重命名及删除操作会直接修改您主动授权选定的本地目录或文件。在执行批量同步、合并覆盖或删除前，请仔细核对预览清单并做好重要文件备份。
+
+3. 知识产权与责任边界
+本软件的代码、界面设计与文档归运营主体及对应开源许可权利人所有。在法律允许范围内，对于因用户误操作、硬件故障或不可抗力导致的本地数据损失，运营方提供合理技术说明但不承担间接损失赔偿责任。
+
+4. 法律适用与联系
+本协议适用中华人民共和国法律。在线条款地址：https://fwpt.cn/terms，技术支持邮箱：admin@fwpt.cn。`;
 
 @Entry
 @Component
@@ -17,20 +64,94 @@ struct Index {
   private controller: webview.WebviewController = new webview.WebviewController();
   private bridge: HarmonyBridge = new HarmonyBridge();
   private readyTimer: number = -1;
+  private renderRetryTimestamps: number[] = [];
+  @State private privacyAccepted: boolean = false;
+  @State private consentErrorText: string = '';
+  @State private legalTab: 'summary' | 'privacy' | 'terms' = 'summary';
   @State private pageReady: boolean = false;
+  @State private renderCrashed: boolean = false;
 
   aboutToAppear(): void {
     if (!HarmonyRuntimeHolder.getContext()) {
       const hostCtx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-      if (hostCtx) HarmonyRuntimeHolder.setContext(hostCtx);
+      if (hostCtx) {
+        HarmonyRuntimeHolder.setContext(hostCtx);
+      }
     }
     webview.WebviewController.setWebDebuggingAccess(false);
-    this.readyTimer = setTimeout(() => {
-      this.pageReady = true;
-    }, 3000);
+    this.privacyAccepted = this.bridge.readPrivacyAccepted();
+    HarmonyRuntimeHolder.setPrivacyChangedCallback((accepted: boolean) => {
+      if (!accepted) {
+        this.clearWebResidueAndResetController();
+        this.privacyAccepted = false;
+        this.pageReady = false;
+        this.renderCrashed = false;
+        this.legalTab = 'summary';
+      } else {
+        this.privacyAccepted = true;
+        this.renderCrashed = false;
+        this.armReadyTimer();
+      }
+    });
+    HarmonyRuntimeHolder.setOpenFileCallback(() => {
+      if (this.privacyAccepted && this.pageReady && !this.renderCrashed) {
+        this.controller
+          .runJavaScript("window.dispatchEvent(new CustomEvent('cleardiff-harmony-open-file'))")
+          .catch(() => {});
+      }
+    });
+    if (this.privacyAccepted) {
+      this.armReadyTimer();
+    }
   }
 
   aboutToDisappear(): void {
+    HarmonyRuntimeHolder.setPrivacyChangedCallback(null);
+    HarmonyRuntimeHolder.setOpenFileCallback(null);
+    this.clearReadyTimer();
+  }
+
+  onBackPress(): boolean {
+    if (this.privacyAccepted && !this.renderCrashed) {
+      try {
+        if (this.controller.accessBackward()) {
+          this.controller.backward();
+          return true;
+        }
+      } catch {
+        // ignore WebView history check error
+      }
+    }
+    return false;
+  }
+
+  private clearWebResidueAndResetController(): void {
+    try {
+      this.controller.removeCache(true);
+    } catch {
+      // ignore
+    }
+    try {
+      webview.WebCookieManager.clearAllCookiesSync();
+    } catch {
+      // ignore
+    }
+    try {
+      webview.WebStorage.deleteAllData();
+    } catch {
+      // ignore
+    }
+    this.controller = new webview.WebviewController();
+  }
+
+  private armReadyTimer(): void {
+    this.clearReadyTimer();
+    this.readyTimer = setTimeout(() => {
+      this.pageReady = true;
+    }, 3500);
+  }
+
+  private clearReadyTimer(): void {
     if (this.readyTimer !== -1) {
       clearTimeout(this.readyTimer);
       this.readyTimer = -1;
@@ -38,11 +159,35 @@ struct Index {
   }
 
   private markPageReady(): void {
-    if (this.readyTimer !== -1) {
-      clearTimeout(this.readyTimer);
-      this.readyTimer = -1;
+    this.clearReadyTimer();
+    if (!this.pageReady) {
+      this.pageReady = true;
     }
-    this.pageReady = true;
+  }
+
+  private acceptPrivacy(): void {
+    this.consentErrorText = '';
+    const saved = this.bridge.writePrivacyAcceptedInternal(true);
+    if (!saved) {
+      this.consentErrorText = '保存隐私协议确认状态失败，请检查设备存储空间后重试。';
+      return;
+    }
+    this.pageReady = false;
+    this.renderCrashed = false;
+    this.privacyAccepted = true;
+    this.armReadyTimer();
+  }
+
+  private declinePrivacy(): void {
+    void this.bridge.exitApp();
+  }
+
+  private recoverFromCrash(): void {
+    this.renderRetryTimestamps = [];
+    this.clearWebResidueAndResetController();
+    this.renderCrashed = false;
+    this.pageReady = false;
+    this.armReadyTimer();
   }
 
   private isAppOriginUrl(url: string): boolean {
@@ -83,7 +228,7 @@ struct Index {
 
   private getMimeType(rawPath: string): string {
     const lower = rawPath.toLowerCase();
-    if (lower.endsWith('.html')) return 'text/html';
+    if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
     if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'application/javascript';
     if (lower.endsWith('.css')) return 'text/css';
     if (lower.endsWith('.json')) return 'application/json';
@@ -91,9 +236,21 @@ struct Index {
     if (lower.endsWith('.png')) return 'image/png';
     if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
     if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.gif')) return 'image/gif';
     if (lower.endsWith('.ico')) return 'image/x-icon';
     if (lower.endsWith('.woff2')) return 'font/woff2';
+    if (lower.endsWith('.woff')) return 'font/woff';
+    if (lower.endsWith('.ttf')) return 'font/ttf';
     return 'application/octet-stream';
+  }
+
+  private isTextMime(mime: string): boolean {
+    return (
+      mime.startsWith('text/') ||
+      mime === 'application/javascript' ||
+      mime === 'application/json' ||
+      mime === 'image/svg+xml'
+    );
   }
 
   private buildStatusResponse(code: number, reason: string, body: string): WebResourceResponse {
@@ -103,6 +260,9 @@ struct Index {
     res.setResponseEncoding('utf-8');
     res.setResponseCode(code);
     res.setReasonMessage(reason);
+    res.setResponseHeader([
+      { headerKey: 'X-Content-Type-Options', headerValue: 'nosniff' }
+    ]);
     res.setResponseIsReady(true);
     return res;
   }
@@ -112,125 +272,384 @@ struct Index {
     try {
       const ctx = HarmonyRuntimeHolder.getContext() ?? (this.getUIContext().getHostContext() as common.UIAbilityContext);
       const bytes: Uint8Array = ctx.resourceManager.getRawFileContentSync(rawPath);
-      const buffer: ArrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const buffer = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(buffer).set(bytes);
       const mime = this.getMimeType(rawPath);
-      const isText = mime.startsWith('text/') || mime === 'application/javascript' || mime === 'application/json' || mime === 'image/svg+xml';
+      const headers: Array<Header> = [
+        { headerKey: 'Access-Control-Allow-Origin', headerValue: APP_ORIGIN },
+        { headerKey: 'X-Content-Type-Options', headerValue: 'nosniff' },
+        {
+          headerKey: 'Cache-Control',
+          headerValue: rawPath.startsWith('web/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache'
+        }
+      ];
+      if (mime === 'text/html') {
+        headers.push({ headerKey: 'Content-Security-Policy', headerValue: APP_CSP });
+        headers.push({ headerKey: 'X-Frame-Options', headerValue: 'DENY' });
+      }
       const res = new WebResourceResponse();
       res.setResponseData(buffer);
       res.setResponseMimeType(mime);
-      res.setResponseEncoding(isText ? 'utf-8' : '');
+      res.setResponseEncoding(this.isTextMime(mime) ? 'utf-8' : '');
       res.setResponseCode(200);
       res.setReasonMessage('OK');
-      res.setResponseHeader([
-        { headerKey: 'Access-Control-Allow-Origin', headerValue: APP_ORIGIN },
-        { headerKey: 'Content-Security-Policy', headerValue: APP_CSP },
-        { headerKey: 'X-Content-Type-Options', headerValue: 'nosniff' }
-      ]);
+      res.setResponseHeader(headers);
       res.setResponseIsReady(true);
       return res;
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'Asset not found: %{public}s (%{public}s)', rawPath, String(err));
+      hilog.warn(DOMAIN, TAG, 'Asset not found: %{private}s (%{private}s)', rawPath, String(err));
       return this.buildStatusResponse(404, 'Not Found', 'Not Found');
     }
   }
 
-  private isAllowedExternalApi(url: string): boolean {
-    return url === GITHUB_RELEASES_API || url.startsWith(`${GITHUB_RELEASES_API}?`);
-  }
+  @Builder
+  private PrivacyConsentGate() {
+    Column() {
+      Column({ space: 16 }) {
+        Row({ space: 12 }) {
+          Stack() {
+            Text('明')
+              .fontSize(22)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FFFFFF')
+          }
+          .width(44)
+          .height(44)
+          .borderRadius(12)
+          .linearGradient({
+            angle: 135,
+            colors: [['#2563EB', 0.0], ['#0EA5E9', 1.0]]
+          })
 
-  build() {
-    Stack() {
-      Web({ src: APP_ENTRY_URL, controller: this.controller })
-        .width('100%')
-        .height('100%')
-        .backgroundColor('#F4F6F9')
-        .javaScriptAccess(true)
-        .domStorageAccess(true)
-        .databaseAccess(false)
-        .geolocationAccess(false)
-        .fileAccess(false)
-        .imageAccess(true)
-        .mixedMode(MixedMode.None)
-        .onLoadIntercept((event) => {
-          const reqUrl = event?.data?.getRequestUrl() ?? '';
-          if (this.isAppOriginUrl(reqUrl)) {
-            return false;
+          Column({ space: 2 }) {
+            Text('欢迎使用 明镜比对 ClearDiff')
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#0F172A')
+            Text('鸿蒙 PC 专业纯本地离线文件与目录对比合并工作台')
+              .fontSize(13)
+              .fontColor('#64748B')
           }
-          if (
-            reqUrl.startsWith('https://') &&
-            event?.data?.isMainFrame() &&
-            event?.data?.isRequestGesture()
-          ) {
-            this.bridge.openExternalUrl(reqUrl);
-          }
-          return true;
-        })
-        .onInterceptRequest((event) => {
-          const reqUrl = event?.request?.getRequestUrl() ?? '';
-          const method = (event?.request?.getRequestMethod() ?? 'GET').toUpperCase();
-          const rawPath = this.resolveRawFilePath(reqUrl);
-          if (rawPath !== null) {
-            return this.serveLocalAsset(rawPath);
-          }
-          if (method === 'GET' && this.isAllowedExternalApi(reqUrl)) {
-            return null;
-          }
-          return this.buildStatusResponse(403, 'Forbidden', 'Blocked non-app origin');
-        })
-        .onPermissionRequest((event) => {
-          event?.request?.deny();
-        })
-        .onFirstContentfulPaint(() => this.markPageReady())
-        .onPageEnd(() => this.markPageReady())
-        .onErrorReceive(() => this.markPageReady())
-        .javaScriptProxy({
-          object: this.bridge,
-          name: '__CLEARDIFF_HARMONY__',
-          methodList: ['getPlatform', 'getAppVersion', 'readStorage', 'writeStorage'],
-          asyncMethodList: [
-            'pickFile',
-            'pickFolder',
-            'readFileBase64',
-            'statFileJson',
-            'readFileSliceBase64',
-            'writeFileBase64',
-            'listDirectoryJson',
-            'copyFile',
-            'deletePath',
-            'saveFile',
-            'openExternalUrl',
-            'writeClipboardText',
-            'windowAction'
-          ],
-          permission: JSON.stringify({
-            javascriptProxyPermission: {
-              urlPermissionList: [
-                {
-                  scheme: 'https',
-                  host: 'app.cleardiff.local',
-                  port: '',
-                  path: ''
-                }
-              ]
-            }
-          }),
-          controller: this.controller
-        })
-
-      if (!this.pageReady) {
-        Column({ space: 12 }) {
-          LoadingProgress().width(36).height(36).color('#2563EB')
-          Text('明镜比对 ClearDiff').fontSize(15).fontColor('#4B5565')
+          .alignItems(HorizontalAlign.Start)
         }
         .width('100%')
-        .height('100%')
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
-        .backgroundColor('#F4F6F9')
+
+        Row({ space: 8 }) {
+          Button('隐私保护摘要')
+            .type(ButtonType.Normal)
+            .fontSize(13)
+            .height(34)
+            .borderRadius(8)
+            .backgroundColor(this.legalTab === 'summary' ? '#EFF6FF' : '#F1F5F9')
+            .fontColor(this.legalTab === 'summary' ? '#1D4ED8' : '#475569')
+            .onClick(() => {
+              this.legalTab = 'summary';
+            })
+
+          Button('《隐私政策》全文')
+            .type(ButtonType.Normal)
+            .fontSize(13)
+            .height(34)
+            .borderRadius(8)
+            .backgroundColor(this.legalTab === 'privacy' ? '#EFF6FF' : '#F1F5F9')
+            .fontColor(this.legalTab === 'privacy' ? '#1D4ED8' : '#475569')
+            .onClick(() => {
+              this.legalTab = 'privacy';
+            })
+
+          Button('《用户协议》全文')
+            .type(ButtonType.Normal)
+            .fontSize(13)
+            .height(34)
+            .borderRadius(8)
+            .backgroundColor(this.legalTab === 'terms' ? '#EFF6FF' : '#F1F5F9')
+            .fontColor(this.legalTab === 'terms' ? '#1D4ED8' : '#475569')
+            .onClick(() => {
+              this.legalTab = 'terms';
+            })
+        }
+        .width('100%')
+
+        Scroll() {
+          Column({ space: 10 }) {
+            if (this.legalTab === 'summary') {
+              Text('在您开始使用前，请仔细阅读并充分理解《隐私政策》与《用户协议》。您点击「同意并继续」前，本应用不会加载工作区，也不会采集任何信息。')
+                .fontSize(13.5)
+                .lineHeight(22)
+                .fontColor('#334155')
+
+              Text('1. 纯本地离线运行、零权限申请：本应用未申请网络权限（INTERNET）及其他任何敏感系统权限，全部文本/目录/三路合并/表格/二进制/图片比对均在本地完成，绝不上传任何文件或隐私数据。')
+                .fontSize(13)
+                .lineHeight(21)
+                .fontColor('#475569')
+
+              Text('2. 系统原生单次授权文件访问：仅在您主动使用系统文件/目录选择器（DocumentViewPicker）或文件管理器打开方式时，访问您单次明确授权的指定文件或目录。')
+                .fontSize(13)
+                .lineHeight(21)
+                .fontColor('#475569')
+
+              Text('3. 零广告与随时撤回：未集成任何第三方广告或统计追踪 SDK。您可随时在应用右上角「关于与隐私合规」中再次查阅条款或一键「撤回隐私同意」（立即清空全部本地配置与缓存）。')
+                .fontSize(13)
+                .lineHeight(21)
+                .fontColor('#475569')
+            } else if (this.legalTab === 'privacy') {
+              Text(PRIVACY_FULL_TEXT)
+                .fontSize(13)
+                .lineHeight(22)
+                .fontColor('#334155')
+            } else {
+              Text(TERMS_FULL_TEXT)
+                .fontSize(13)
+                .lineHeight(22)
+                .fontColor('#334155')
+            }
+          }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .padding(14)
+        }
+        .width('100%')
+        .height(270)
+        .backgroundColor('#F8FAFC')
+        .borderRadius(10)
+        .border({ width: 1, color: '#E2E8F0' })
+
+        if (this.consentErrorText.length > 0) {
+          Text(this.consentErrorText)
+            .fontSize(12.5)
+            .fontColor('#DC2626')
+            .width('100%')
+        }
+
+        Row({ space: 12 }) {
+          Button('暂不同意并退出')
+            .type(ButtonType.Normal)
+            .layoutWeight(1)
+            .height(42)
+            .borderRadius(10)
+            .backgroundColor('#F1F5F9')
+            .fontColor('#475569')
+            .fontSize(14)
+            .onClick(() => {
+              this.declinePrivacy();
+            })
+
+          Button('同意并继续')
+            .type(ButtonType.Normal)
+            .layoutWeight(1)
+            .height(42)
+            .borderRadius(10)
+            .backgroundColor('#2563EB')
+            .fontColor('#FFFFFF')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .onClick(() => {
+              this.acceptPrivacy();
+            })
+        }
+        .width('100%')
+
+        Text('运营主体：包头市青山区精诚科创网络科技工作室 · 陕ICP备2026025219号 · admin@fwpt.cn')
+          .fontSize(11.5)
+          .fontColor('#94A3B8')
+      }
+      .width(660)
+      .padding(28)
+      .backgroundColor('#FFFFFF')
+      .borderRadius(16)
+      .border({ width: 1, color: '#E2E8F0' })
+      .shadow({ radius: 28, color: '#1A0F172A', offsetX: 0, offsetY: 12 })
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .backgroundColor('#F4F6F9')
+  }
+
+  @Builder
+  private RenderCrashFallback() {
+    Column({ space: 14 }) {
+      Text('渲染引擎发生异常中断')
+        .fontSize(18)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#0F172A')
+      Text('检测到工作台渲染进程连续异常退出，已暂停自动重载以保护系统资源。')
+        .fontSize(13.5)
+        .fontColor('#64748B')
+      Row({ space: 12 }) {
+        Button('清理缓存并重新加载')
+          .type(ButtonType.Normal)
+          .height(38)
+          .borderRadius(8)
+          .backgroundColor('#2563EB')
+          .fontColor('#FFFFFF')
+          .fontSize(13.5)
+          .onClick(() => {
+            this.recoverFromCrash();
+          })
+        Button('退出应用')
+          .type(ButtonType.Normal)
+          .height(38)
+          .borderRadius(8)
+          .backgroundColor('#F1F5F9')
+          .fontColor('#475569')
+          .fontSize(13.5)
+          .onClick(() => {
+            void this.bridge.exitApp();
+          })
       }
     }
     .width('100%')
     .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
     .backgroundColor('#F4F6F9')
+  }
+
+  build() {
+    if (!this.privacyAccepted) {
+      this.PrivacyConsentGate();
+    } else if (this.renderCrashed) {
+      this.RenderCrashFallback();
+    } else {
+      Stack() {
+        Web({ src: APP_ENTRY_URL, controller: this.controller })
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#F4F6F9')
+          .javaScriptAccess(true)
+          .domStorageAccess(true)
+          .databaseAccess(false)
+          .geolocationAccess(false)
+          .fileAccess(false)
+          .imageAccess(true)
+          .onlineImageAccess(false)
+          .zoomAccess(false)
+          .multiWindowAccess(false)
+          .mixedMode(MixedMode.None)
+          .onLoadIntercept((event) => {
+            const req = event?.data;
+            const reqUrl = req?.getRequestUrl() ?? '';
+            if (!reqUrl) return true;
+            if (this.isAppOriginUrl(reqUrl) || reqUrl === 'about:blank' || reqUrl.startsWith('blob:')) {
+              return false;
+            }
+            if (
+              reqUrl.startsWith('https://') &&
+              req?.isMainFrame() &&
+              req?.isRequestGesture()
+            ) {
+              void this.bridge.openExternalUrl(reqUrl);
+            }
+            return true;
+          })
+          .onInterceptRequest((event) => {
+            const reqUrl = event?.request?.getRequestUrl() ?? '';
+            const rawPath = this.resolveRawFilePath(reqUrl);
+            if (rawPath !== null) {
+              return this.serveLocalAsset(rawPath);
+            }
+            // 纯本地离线工具：阻断一切外部 HTTP/HTTPS 流量
+            if (/^https?:\/\//i.test(reqUrl)) {
+              hilog.warn(DOMAIN, TAG, 'Blocked direct external WebView request');
+              return this.buildStatusResponse(403, 'Forbidden', 'Offline mode: external requests are blocked');
+            }
+            return this.buildStatusResponse(403, 'Forbidden', 'Blocked non-app origin');
+          })
+          .onPermissionRequest((event) => {
+            event?.request?.deny();
+          })
+          .onFirstContentfulPaint(() => this.markPageReady())
+          .onPageEnd(() => this.markPageReady())
+          .onErrorReceive((event) => {
+            const errInfo = event?.error?.getErrorInfo() ?? '';
+            hilog.error(DOMAIN, TAG, 'Web error: %{private}s', errInfo);
+            this.markPageReady();
+          })
+          .onHttpErrorReceive((event) => {
+            const code = event?.response?.getResponseCode() ?? 0;
+            hilog.warn(DOMAIN, TAG, 'Web HTTP %{public}d', code);
+          })
+          .onConsole((event) => {
+            const msg = event?.message;
+            if (msg && msg.getMessageLevel() === MessageLevel.Error) {
+              hilog.error(DOMAIN, TAG, 'WebConsole error: %{private}s', msg.getMessage());
+            }
+            return false;
+          })
+          .onRenderExited((event) => {
+            const now = Date.now();
+            this.renderRetryTimestamps = this.renderRetryTimestamps.filter(
+              (ts: number) => now - ts < RENDER_RETRY_WINDOW_MS
+            );
+            this.renderRetryTimestamps.push(now);
+            hilog.error(
+              DOMAIN,
+              TAG,
+              'Web render exited (reason=%{public}d, retries=%{public}d)',
+              event?.renderExitReason ?? -1,
+              this.renderRetryTimestamps.length
+            );
+            if (this.renderRetryTimestamps.length > MAX_RENDER_RETRIES) {
+              this.renderCrashed = true;
+              return;
+            }
+            try {
+              this.controller.loadUrl(APP_ENTRY_URL);
+            } catch {
+              this.renderCrashed = true;
+            }
+          })
+          .javaScriptProxy({
+            object: this.bridge,
+            name: '__CLEARDIFF_HARMONY__',
+            methodList: [
+              'getPlatform',
+              'getAppVersion',
+              'readPrivacyAccepted',
+              'revokePrivacyConsent',
+              'consumePendingOpenFile',
+              'readStorage',
+              'writeStorage'
+            ],
+            asyncMethodList: [
+              'pickFile',
+              'pickFolder',
+              'readFileBase64',
+              'statFileJson',
+              'readFileSliceBase64',
+              'writeFileBase64',
+              'listDirectoryJson',
+              'copyFile',
+              'deletePath',
+              'renamePath',
+              'createDir',
+              'saveFile',
+              'openExternalUrl',
+              'writeClipboardText',
+              'windowAction',
+              'exitApp'
+            ],
+            permission: JS_PROXY_PERMISSION,
+            controller: this.controller
+          })
+
+        if (!this.pageReady) {
+          Column({ space: 12 }) {
+            LoadingProgress().width(36).height(36).color('#2563EB')
+            Text('明镜比对 ClearDiff').fontSize(15).fontColor('#4B5565')
+          }
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .backgroundColor('#F4F6F9')
+        }
+      }
+      .width('100%')
+      .height('100%')
+      .backgroundColor('#F4F6F9')
+    }
   }
 }

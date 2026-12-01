@@ -2,7 +2,14 @@
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
-import { deletePath, findDuplicateFiles, pickFolder, revealInExplorer } from '../api/ipc';
+import {
+  deletePath,
+  findDuplicateFiles,
+  isHarmonyRuntime,
+  pickFolder,
+  revealInExplorer,
+  revokeHarmonyPrivacyConsent,
+} from '../api/ipc';
 import type { AppInfoDto, AppPreferences, DuplicateGroup, SessionKind, ShellMenuStatus } from '../api/types';
 import { formatBytes } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
@@ -42,6 +49,71 @@ const paletteQuery = ref('');
 const activeCmdIndex = ref(0);
 const paletteInputRef = ref<HTMLInputElement | null>(null);
 const cmdListRef = ref<HTMLDivElement | null>(null);
+const isHarmony = computed(() => isHarmonyRuntime());
+const aboutLegalTab = ref<'summary' | 'privacy' | 'terms'>('summary');
+
+const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 鸿蒙 PC 版隐私政策（生效日期：2026 年 12 月 2 日）
+
+一、运营主体
+本应用（包名：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，主体备案号：陕ICP备2026025219号）开发与运营。
+
+二、纯本地离线声明（零个人信息收集、零网络通信）
+1. 本应用为纯本地离线文件与目录对比合并工具，所有文件夹对比、三方合并、文本差异分析、补丁应用、CSV/JSON 表格比对、十六进制字节比对、图片像素对比及重复文件 SHA-256 扫描均完全在您的鸿蒙电脑本地完成。
+2. 本应用不要求注册或登录账号，不收集、不上传、不存储、不共享任何个人身份信息、文件内容、目录路径、设备标识符（OAID/IMEI）或使用行为日志。
+3. 会话收藏与偏好设置仅保存在本应用专属沙箱目录（filesDir/ClearDiff-data/sessions.json），绝不发送至任何外部服务器。
+
+三、系统权限与文件访问声明
+1. 零系统权限申请：本应用未申请网络访问（INTERNET）、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何系统权限。
+2. 单次用户授权文件访问：仅在您主动调用系统 DocumentViewPicker 或文件管理器「打开方式」时访问您单次明确指定的文件或文件夹。
+3. 剪贴板写入：仅在您主动点击复制按钮时写入系统剪贴板，绝不在后台读取剪贴板。
+
+四、第三方 SDK 与广告声明
+本应用未集成任何第三方广告 SDK、统计分析 SDK 或推送 SDK，零广告、无站外下载导流。应用更新仅通过华为应用市场官方渠道分发。
+
+五、您的权利与联系方式
+您可随时在此处查阅完整条款或点击「撤回隐私同意」（立即清空全部本地会话配置、授权缓存、WebView 缓存并退回首次启动确认页）。联系邮箱：admin@fwpt.cn（15 个工作日内回复）。在线地址：https://fwpt.cn/privacy`;
+
+const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 2 日）
+
+1. 服务说明
+明镜比对 ClearDiff（cn.fwpt.cleardiff，由包头市青山区精诚科创网络科技工作室开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
+
+2. 本地文件操作提示
+文件夹同步、三方文件夹合并、原地编辑保存、重命名及删除操作会直接修改您主动授权选定的本地目录或文件。执行批量同步、覆盖或删除前，请仔细核对预览清单并做好重要文件备份。
+
+3. 知识产权与责任边界
+本软件的代码、界面设计与文档归运营主体及对应开源许可权利人所有。对于因用户误操作、硬件故障或不可抗力导致的本地数据损失，运营方提供合理技术说明但不承担间接损失赔偿责任。
+
+4. 法律适用与联系
+本协议适用中华人民共和国法律。在线条款地址：https://fwpt.cn/terms，技术支持邮箱：admin@fwpt.cn。`;
+
+async function handleRevokeHarmonyPrivacy() {
+  const isEn = activeLocale.value === 'en-US';
+  const ok = await appConfirm(
+    isEn
+      ? 'Revoking privacy consent will immediately clear all saved sessions, preferences, and local cache, and return to the startup privacy consent screen. Continue?'
+      : '撤回隐私同意后，将立即清除全部本地保存的会话、偏好设置与缓存，并退回首次启动隐私确认页。确定撤回同意吗？',
+    {
+      title: isEn ? 'Revoke Privacy Consent' : '撤回隐私同意',
+      confirmText: isEn ? 'Revoke & Reset' : '确认撤回并重置',
+      danger: true,
+    },
+  );
+  if (!ok) return;
+  try {
+    localStorage.clear();
+  } catch {
+    // ignore storage error
+  }
+  const revoked = revokeHarmonyPrivacyConsent();
+  if (!revoked) {
+    emit(
+      'notify',
+      isEn ? 'Failed to revoke consent state' : '撤回隐私同意失败，请重试',
+      'error',
+    );
+  }
+}
 
 const sessionName = ref('');
 const sessionFolder = ref('');
@@ -104,40 +176,47 @@ watch(
       sessionFolder.value = t('sessionFolderDefault');
     } else if (next === 'preferences') {
       localPrefs.value = buildLocalPrefs(props.preferences);
+    } else if (next === 'about') {
+      aboutLegalTab.value = 'summary';
     }
   },
 );
 
-const commands = computed(() => [
-  { id: 'new:folderCompare', label: `${t('cmdNewPrefix')}${t('folderCompare')}`, icon: 'folderCompare' },
-  { id: 'new:folderSync', label: `${t('cmdNewPrefix')}${t('folderSync')}`, icon: 'folderSync' },
-  { id: 'new:folderMerge', label: `${t('cmdNewPrefix')}${t('folderMerge')}`, icon: 'folderMerge' },
-  { id: 'new:textCompare', label: `${t('cmdNewPrefix')}${t('textCompare')}`, icon: 'textCompare' },
-  { id: 'new:textMerge', label: `${t('cmdNewPrefix')}${t('textMerge')}`, icon: 'textMerge' },
-  { id: 'new:patchApply', label: `${t('cmdNewPrefix')}${t('patchApply')}`, icon: 'patchApply' },
-  { id: 'new:tableCompare', label: `${t('cmdNewPrefix')}${t('tableCompare')}`, icon: 'tableCompare' },
-  { id: 'new:hexCompare', label: `${t('cmdNewPrefix')}${t('hexCompare')}`, icon: 'hexCompare' },
-  { id: 'new:pictureCompare', label: `${t('cmdNewPrefix')}${t('pictureCompare')}`, icon: 'pictureCompare' },
-  { id: 'new:gitCompare', label: `${t('cmdNewPrefix')}${t('gitCompare')}`, icon: 'gitCompare' },
-  { id: 'action:clipboardCompare', label: `${t('clipboardCompare')} (Ctrl+Shift+V)`, icon: 'clipboard' },
-  { id: 'modal:duplicates', label: `${t('cmdToolPrefix')}${t('duplicateFinder')} (SHA-256)`, icon: 'duplicate' },
-  { id: 'demo:folderCompare', label: `${t('cmdDemoPrefix')}${t('folderCompare')}`, icon: 'sparkle' },
-  { id: 'demo:folderMerge', label: `${t('cmdDemoPrefix')}${t('folderMerge')}`, icon: 'sparkle' },
-  { id: 'demo:textCompare', label: `${t('cmdDemoPrefix')}${t('textCompare')}`, icon: 'sparkle' },
-  { id: 'demo:textMerge', label: `${t('cmdDemoPrefix')}${t('textMerge')}`, icon: 'sparkle' },
-  { id: 'demo:patchApply', label: `${t('cmdDemoPrefix')}${t('patchApply')}`, icon: 'sparkle' },
-  { id: 'demo:tableCompare', label: `${t('cmdDemoPrefix')}${t('tableCompare')}`, icon: 'sparkle' },
-  { id: 'demo:hexCompare', label: `${t('cmdDemoPrefix')}${t('hexCompare')}`, icon: 'sparkle' },
-  { id: 'demo:pictureCompare', label: `${t('cmdDemoPrefix')}${t('pictureCompare')}`, icon: 'sparkle' },
-  { id: 'demo:gitCompare', label: `${t('cmdDemoPrefix')}${t('gitCompare')}`, icon: 'sparkle' },
-  { id: 'theme:light', label: `${t('cmdThemePrefix')}${t('themeLight')}`, icon: 'sun' },
-  { id: 'theme:dark', label: `${t('cmdThemePrefix')}${t('themeDark')}`, icon: 'sun' },
-  { id: 'theme:eyecare', label: `${t('cmdThemePrefix')}${t('themeEyecare')}`, icon: 'sun' },
-  { id: 'lang:toggle', label: t('cmdToggleLang'), icon: 'globe' },
-  { id: 'modal:preferences', label: t('cmdOpenPrefs'), icon: 'settings' },
-  { id: 'modal:shortcuts', label: t('cmdOpenShortcuts'), icon: 'keyboard' },
-  { id: 'action:checkUpdates', label: t('cmdCheckUpdates'), icon: 'update' },
-]);
+const commands = computed(() => {
+  const list = [
+    { id: 'new:folderCompare', label: `${t('cmdNewPrefix')}${t('folderCompare')}`, icon: 'folderCompare' },
+    { id: 'new:folderSync', label: `${t('cmdNewPrefix')}${t('folderSync')}`, icon: 'folderSync' },
+    { id: 'new:folderMerge', label: `${t('cmdNewPrefix')}${t('folderMerge')}`, icon: 'folderMerge' },
+    { id: 'new:textCompare', label: `${t('cmdNewPrefix')}${t('textCompare')}`, icon: 'textCompare' },
+    { id: 'new:textMerge', label: `${t('cmdNewPrefix')}${t('textMerge')}`, icon: 'textMerge' },
+    { id: 'new:patchApply', label: `${t('cmdNewPrefix')}${t('patchApply')}`, icon: 'patchApply' },
+    { id: 'new:tableCompare', label: `${t('cmdNewPrefix')}${t('tableCompare')}`, icon: 'tableCompare' },
+    { id: 'new:hexCompare', label: `${t('cmdNewPrefix')}${t('hexCompare')}`, icon: 'hexCompare' },
+    { id: 'new:pictureCompare', label: `${t('cmdNewPrefix')}${t('pictureCompare')}`, icon: 'pictureCompare' },
+    { id: 'new:gitCompare', label: `${t('cmdNewPrefix')}${t('gitCompare')}`, icon: 'gitCompare' },
+    { id: 'action:clipboardCompare', label: `${t('clipboardCompare')} (Ctrl+Shift+V)`, icon: 'clipboard' },
+    { id: 'modal:duplicates', label: `${t('cmdToolPrefix')}${t('duplicateFinder')} (SHA-256)`, icon: 'duplicate' },
+    { id: 'demo:folderCompare', label: `${t('cmdDemoPrefix')}${t('folderCompare')}`, icon: 'sparkle' },
+    { id: 'demo:folderMerge', label: `${t('cmdDemoPrefix')}${t('folderMerge')}`, icon: 'sparkle' },
+    { id: 'demo:textCompare', label: `${t('cmdDemoPrefix')}${t('textCompare')}`, icon: 'sparkle' },
+    { id: 'demo:textMerge', label: `${t('cmdDemoPrefix')}${t('textMerge')}`, icon: 'sparkle' },
+    { id: 'demo:patchApply', label: `${t('cmdDemoPrefix')}${t('patchApply')}`, icon: 'sparkle' },
+    { id: 'demo:tableCompare', label: `${t('cmdDemoPrefix')}${t('tableCompare')}`, icon: 'sparkle' },
+    { id: 'demo:hexCompare', label: `${t('cmdDemoPrefix')}${t('hexCompare')}`, icon: 'sparkle' },
+    { id: 'demo:pictureCompare', label: `${t('cmdDemoPrefix')}${t('pictureCompare')}`, icon: 'sparkle' },
+    { id: 'demo:gitCompare', label: `${t('cmdDemoPrefix')}${t('gitCompare')}`, icon: 'sparkle' },
+    { id: 'theme:light', label: `${t('cmdThemePrefix')}${t('themeLight')}`, icon: 'sun' },
+    { id: 'theme:dark', label: `${t('cmdThemePrefix')}${t('themeDark')}`, icon: 'sun' },
+    { id: 'theme:eyecare', label: `${t('cmdThemePrefix')}${t('themeEyecare')}`, icon: 'sun' },
+    { id: 'lang:toggle', label: t('cmdToggleLang'), icon: 'globe' },
+    { id: 'modal:preferences', label: t('cmdOpenPrefs'), icon: 'settings' },
+    { id: 'modal:shortcuts', label: t('cmdOpenShortcuts'), icon: 'keyboard' },
+  ];
+  if (!isHarmony.value) {
+    list.push({ id: 'action:checkUpdates', label: t('cmdCheckUpdates'), icon: 'update' });
+  }
+  return list;
+});
 
 const filteredCommands = computed(() => {
   const q = paletteQuery.value.trim().toLowerCase();
@@ -447,7 +526,7 @@ function applyPreferences() {
           <label class="form-check">
             <input v-model="localPrefs.autoRefresh" type="checkbox" /> {{ t('prefAutoRefresh') }}
           </label>
-          <label class="form-check">
+          <label v-if="!isHarmony" class="form-check">
             <input v-model="localPrefs.checkUpdates" type="checkbox" /> {{ t('prefCheckUpdates') }}
           </label>
         </div>
@@ -615,30 +694,88 @@ function applyPreferences() {
       </div>
     </div>
 
-    <!-- About Modal -->
-    <div v-else-if="modal === 'about'" class="modal-card">
+    <!-- About & Privacy Compliance Modal -->
+    <div v-else-if="modal === 'about'" class="modal-card" :class="{ 'modal-wide': isHarmony }">
       <div class="modal-header">
-        <span>{{ t('about') }}</span>
+        <span>{{ isHarmony ? (activeLocale === 'en-US' ? 'About & Privacy Compliance' : '关于与隐私合规') : t('about') }}</span>
         <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
           <Icon name="close" :size="14" />
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.6' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.7' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
-          {{ t('aboutDesc') }}
+          {{ isHarmony
+            ? (activeLocale === 'en-US'
+              ? 'Pure local offline file & directory compare and merge workbench tailored for HarmonyOS PC (2in1). Zero permissions, zero ads, zero data upload.'
+              : '专为华为鸿蒙电脑（HarmonyOS PC / 2in1）打造的纯本地离线文件与目录对比合并工作台，零权限申请、零广告、零数据上传，完整覆盖文件夹比较/同步/三方合并、文本比较与三路合并、补丁应用、表格/JSON、十六进制、图片像素对比与重复文件查找。')
+            : t('aboutDesc') }}
         </p>
         <div class="form-meta mono">
           <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform || 'desktop' }} ({{ appInfo?.arch || 'x64' }})</div>
           <div>{{ t('aboutWorkspace') }}: {{ appInfo?.workspaceDir || '-' }}</div>
-          <div>{{ t('aboutCliGui') }}: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
-          <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
+          <template v-if="!isHarmony">
+            <div>{{ t('aboutCliGui') }}: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
+            <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
+          </template>
+          <template v-else>
+            <div>运营主体 / Operator: 包头市青山区精诚科创网络科技工作室 (陕ICP备2026025219号)</div>
+            <div>系统权限 / Permissions: 零权限纯本地离线运行 (未申请 INTERNET 或任何敏感权限)</div>
+            <div>联系邮箱 / Contact: admin@fwpt.cn · https://fwpt.cn/privacy</div>
+          </template>
+        </div>
+
+        <div v-if="isHarmony" class="harmony-legal-box">
+          <div class="harmony-legal-tabs">
+            <button
+              type="button"
+              class="btn sm"
+              :class="aboutLegalTab === 'summary' ? 'primary' : ''"
+              @click="aboutLegalTab = 'summary'"
+            >
+              合规摘要
+            </button>
+            <button
+              type="button"
+              class="btn sm"
+              :class="aboutLegalTab === 'privacy' ? 'primary' : ''"
+              @click="aboutLegalTab = 'privacy'"
+            >
+              《隐私政策》全文
+            </button>
+            <button
+              type="button"
+              class="btn sm"
+              :class="aboutLegalTab === 'terms' ? 'primary' : ''"
+              @click="aboutLegalTab = 'terms'"
+            >
+              《用户协议》全文
+            </button>
+          </div>
+          <div class="harmony-legal-scroll">
+            <template v-if="aboutLegalTab === 'summary'">
+              <p style="margin: 0 0 6px 0">
+                <strong>1. 纯本地离线 · 零数据收集：</strong>全部文件、目录、三路合并、表格、二进制与图片比对均在本地完成，无账号注册、无网络请求、无第三方广告与统计 SDK。
+              </p>
+              <p style="margin: 0 0 6px 0">
+                <strong>2. 单次用户授权访问：</strong>仅在您主动选择文件/目录或通过文件管理器「打开方式」传入时，通过系统 DocumentViewPicker 访问指定目标。
+              </p>
+              <p style="margin: 0">
+                <strong>3. 随时撤回同意：</strong>点击下方「撤回隐私同意」将立即清除本地会话配置与缓存，并退回首次启动隐私确认页。
+              </p>
+            </template>
+            <pre v-else-if="aboutLegalTab === 'privacy'" class="harmony-legal-pre">{{ HARMONY_PRIVACY_TEXT }}</pre>
+            <pre v-else class="harmony-legal-pre">{{ HARMONY_TERMS_TEXT }}</pre>
+          </div>
         </div>
       </div>
       <div class="modal-footer" style="justify-content: space-between">
-        <button class="btn" :disabled="checkingUpdates" @click="emit('check-updates')">
+        <button v-if="!isHarmony" class="btn" :disabled="checkingUpdates" @click="emit('check-updates')">
           <Icon name="update" :size="13" />
           {{ checkingUpdates ? t('checkingUpdates') : t('checkUpdates') }}
+        </button>
+        <button v-else type="button" class="btn danger" @click="handleRevokeHarmonyPrivacy">
+          {{ activeLocale === 'en-US' ? 'Revoke Privacy Consent' : '撤回隐私同意' }}
         </button>
         <button class="btn primary" @click="emit('close')">{{ t('close') }}</button>
       </div>
@@ -754,6 +891,35 @@ kbd {
 }
 .modal-wide {
   width: 740px;
+}
+.harmony-legal-box {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.harmony-legal-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.harmony-legal-scroll {
+  max-height: 210px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.harmony-legal-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.65;
 }
 .dup-body {
   display: flex;

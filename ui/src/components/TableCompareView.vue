@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
-import { compareTableFiles, isTauriRuntime, pickFile, saveExportReport } from '../api/ipc';
-import type { TableAlignedRow, TableCompareOptions, TableCompareResult } from '../api/types';
+import {
+  compareTableFiles,
+  exportTableDiffHtml as exportTableDiffHtmlIpc,
+  pickFile,
+  saveExportReport,
+  saveTableCellEdits,
+} from '../api/ipc';
+import type { TableAlignedRow, TableCellEdit, TableCompareOptions, TableCompareResult } from '../api/types';
 import { appConfirm } from '../composables/useAppDialog';
 
 // ---------------------------------------------------------------------------
-// v1.0.3 IPC contract (declared locally until @platform wires ipc.ts / types.ts)
+// v1.0.3 IPC contract
 // ---------------------------------------------------------------------------
 interface TableColumnInfo {
   name: string;
@@ -19,26 +24,13 @@ interface TableColumnInfo {
 }
 type TableCompareOptionsV3 = TableCompareOptions & { alignByHeader: boolean; ignoredColumns: number[] };
 type TableCompareResultV3 = TableCompareResult & { columns?: TableColumnInfo[]; alignedByHeader?: boolean };
-interface TableCellEdit {
-  rowNo: number;
-  column: number;
-  value: string;
-}
-
-async function saveTableCellEdits(path: string, delimiter: string | null, hasHeader: boolean, edits: TableCellEdit[]): Promise<number> {
-  if (!isTauriRuntime()) throw new Error(tr('网页演示模式不支持写回文件', 'Saving edits is not available in the web demo'));
-  return invoke<number>('save_table_cell_edits_cmd', { path, delimiter, hasHeader, edits });
-}
 
 async function exportTableDiffHtml(res: TableCompareResult, leftLabel: string, rightLabel: string, onlyDiffs: boolean): Promise<string> {
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<string>('export_table_diff_html_cmd', { result: res, leftLabel, rightLabel, onlyDiffs });
-    } catch {
-      /* command not wired yet: fall back to the client-side renderer */
-    }
+  try {
+    return await exportTableDiffHtmlIpc(res, leftLabel, rightLabel, onlyDiffs);
+  } catch {
+    return buildHtmlReport(res as TableCompareResultV3, leftLabel, rightLabel, onlyDiffs);
   }
-  return buildHtmlReport(res as TableCompareResultV3, leftLabel, rightLabel, onlyDiffs);
 }
 
 const props = withDefaults(

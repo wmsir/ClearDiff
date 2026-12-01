@@ -1,7 +1,16 @@
 {
   "string": [
-    { "name": "module_desc", "value": "ClearDiff HarmonyOS PC Entry Module" },
-    { "name": "EntryAbility_desc", "value": "明镜比对 ClearDiff 专业文件与目录对比合并工具" },
-    { "name": "EntryAbility_label", "value": "ClearDiff" }
+    {
+      "name": "module_desc",
+      "value": "明镜比对 ClearDiff 鸿蒙 PC 主入口模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "明镜比对 ClearDiff 专业离线文件与目录对比合并工作台"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "明镜比对 ClearDiff"
+    }
   ]
 }

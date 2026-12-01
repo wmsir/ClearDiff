@@ -14,6 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TAURI_ICONS = os.path.join(ROOT, "src-tauri", "icons")
 HARMONY_APP_MEDIA = os.path.join(ROOT, "harmony-pc", "AppScope", "resources", "base", "media")
 HARMONY_ENTRY_MEDIA = os.path.join(ROOT, "harmony-pc", "entry", "src", "main", "resources", "base", "media")
+HARMONY_STORE_ASSETS = os.path.join(ROOT, "harmony-pc", "store-assets")
 UI_PUBLIC = os.path.join(ROOT, "ui", "public")
 
 
@@ -189,13 +190,13 @@ def render_harmony_bg(size: int = 512) -> Image.Image:
 
 
 def main() -> None:
-    for d in (TAURI_ICONS, HARMONY_APP_MEDIA, HARMONY_ENTRY_MEDIA, UI_PUBLIC):
+    for d in (TAURI_ICONS, HARMONY_APP_MEDIA, HARMONY_ENTRY_MEDIA, HARMONY_STORE_ASSETS, UI_PUBLIC):
         os.makedirs(d, exist_ok=True)
 
     master = render_master(1024, with_bg=True, padding_ratio=0.075)
     master_full = render_master(1024, with_bg=True, padding_ratio=0.02)
     fg_only = render_master(1024, with_bg=False, padding_ratio=0.14)
-    h_bg = render_harmony_bg(512)
+    h_bg = render_harmony_bg(1024)
 
     # Tauri icons
     master.resize((32, 32), Image.Resampling.LANCZOS).save(os.path.join(TAURI_ICONS, "32x32.png"))
@@ -216,13 +217,22 @@ def main() -> None:
     # UI favicon
     master.resize((64, 64), Image.Resampling.LANCZOS).save(os.path.join(UI_PUBLIC, "favicon.png"))
 
-    # HarmonyOS icons (AppScope + entry)
+    # HarmonyOS layered icons (1024x1024 per Huawei AGC spec; 256x256 cold-start icon)
     for target_dir in (HARMONY_APP_MEDIA, HARMONY_ENTRY_MEDIA):
-        h_bg.save(os.path.join(target_dir, "background.png"))
-        fg_only.resize((512, 512), Image.Resampling.LANCZOS).save(os.path.join(target_dir, "foreground.png"))
-        master.resize((256, 256), Image.Resampling.LANCZOS).save(os.path.join(target_dir, "start_icon.png"))
+        h_bg.convert("RGB").save(os.path.join(target_dir, "background.png"), optimize=True)
+        fg_only.save(os.path.join(target_dir, "foreground.png"), optimize=True)
+        master.resize((256, 256), Image.Resampling.LANCZOS).save(os.path.join(target_dir, "start_icon.png"), optimize=True)
 
-    print("Generated all ClearDiff icon assets successfully!")
+    # Huawei AppGallery Connect store icons (full-bleed opaque RGB square, no transparency, no pre-rounded corners)
+    store_fg = render_master(1024, with_bg=False, padding_ratio=0.06)
+    store_icon_1024 = Image.alpha_composite(h_bg, store_fg).convert("RGB")
+    store_icon_1024.save(os.path.join(HARMONY_STORE_ASSETS, "cleardiff_icon_1024x1024.png"), optimize=True)
+    store_icon_1024.resize((216, 216), Image.Resampling.LANCZOS).save(
+        os.path.join(HARMONY_STORE_ASSETS, "cleardiff_icon_216x216.png"),
+        optimize=True,
+    )
+
+    print("Generated all ClearDiff icon assets (including 1024x1024 HarmonyOS AGC icons) successfully!")
 
 
 if __name__ == "__main__":

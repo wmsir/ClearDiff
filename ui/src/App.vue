@@ -21,6 +21,7 @@ const Modals = defineAsyncComponent(() => import('./components/Modals.vue'));
 import { activeLocale, t } from './i18n';
 import {
   clearRecents,
+  consumeHarmonyPendingOpenFile,
   deleteRecent,
   deleteSession,
   detectSessionKind,
@@ -30,6 +31,7 @@ import {
   getCliLaunchArgs,
   getShellIntegrationStatus,
   inspectGitRepo,
+  isHarmonyRuntime,
   isTauriRuntime,
   loadSessionStore,
   openExternalUrl,
@@ -59,7 +61,8 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.6';
+const FALLBACK_VERSION = '1.0.7';
+const isHarmony = computed(() => isHarmonyRuntime());
 
 const appInfo = ref<AppInfoDto | null>(null);
 const store = ref<SessionStoreData>({
@@ -502,12 +505,15 @@ async function launchDemo(kind: SessionKind) {
     } else if (kind === 'folderSync') {
       openTab('folderSync', demo.folderLeft, demo.folderRight, `${prefix}${t('folderSync')}`);
     } else if (kind === 'folderMerge') {
+      const mergeLeft = isTauriRuntime() ? demo.folderLeft : 'demo://release-v1.0-hotfix';
+      const mergeOut = isTauriRuntime() ? undefined : 'demo://release-v1.1-merged';
       openTab(
         'folderMerge',
-        demo.folderLeft,
+        mergeLeft,
         demo.folderRight,
         `${prefix}${t('folderMerge')}`,
         demo.folderLeft,
+        mergeOut,
       );
     } else if (kind === 'textCompare') {
       openTab('textCompare', demo.textLeft, demo.textRight, `${prefix}service.ts`);
@@ -680,7 +686,7 @@ async function handleImportSessions() {
   const isEn = activeLocale.value === 'en-US';
   try {
     let rawJson = '';
-    if (isTauriRuntime()) {
+    if (isTauriRuntime() || isHarmonyRuntime()) {
       const picked = await pickFile(
         isEn ? 'Import Saved Sessions (.json)' : '导入已保存会话 (.json)',
         'JSON',
@@ -817,6 +823,7 @@ function toggleLocale() {
 }
 
 async function runUpdateCheck(manual: boolean) {
+  if (isHarmony.value) return;
   if (checkingUpdates.value) return;
   checkingUpdates.value = true;
   try {
@@ -1367,6 +1374,35 @@ watch(
   { deep: true, immediate: true },
 );
 
+async function openHarmonyPendingFileIfAny() {
+  if (!isHarmonyRuntime()) return;
+  const uri = consumeHarmonyPendingOpenFile();
+  if (!uri) return;
+  const isEn = activeLocale.value === 'en-US';
+  try {
+    const kind: SessionKind = /\.(patch|diff)$/i.test(uri)
+      ? 'patchApply'
+      : await detectSessionKind(uri, uri);
+    if (kind === 'patchApply') {
+      openTab('patchApply', '', uri);
+    } else {
+      openTab(kind, uri, '');
+    }
+    notify(
+      isEn
+        ? `Opened "${basename(uri)}" on Left — pick a Right target to compare`
+        : `已载入外部文件「${basename(uri)}」至左侧，选择右侧目标即可开始对比`,
+      'info',
+    );
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
+function handleHarmonyOpenFileEvent() {
+  void openHarmonyPendingFileIfAny();
+}
+
 onMounted(async () => {
   isUnmounted = false;
   applyPreferencesToDom(store.value.preferences);
@@ -1377,6 +1413,7 @@ onMounted(async () => {
   window.addEventListener('drop', handleWindowDrop);
   window.addEventListener('dragend', resetDragState);
   window.addEventListener('blur', resetDragState);
+  window.addEventListener('cleardiff-harmony-open-file', handleHarmonyOpenFileEvent);
 
   if (isTauriRuntime()) {
     try {
@@ -1519,7 +1556,9 @@ onMounted(async () => {
     if (cli) {
       openTab(cli.kind, cli.leftPath, cli.rightPath, undefined, cli.basePath ?? undefined, cli.outputPath ?? undefined);
     }
-    if (store.value.preferences.checkUpdates !== false && !isUnmounted) {
+    if (isHarmony.value) {
+      await openHarmonyPendingFileIfAny();
+    } else if (store.value.preferences.checkUpdates !== false && !isUnmounted) {
       startupUpdateTimer = window.setTimeout(() => {
         if (!isUnmounted) void runUpdateCheck(false);
       }, 1800);
@@ -1573,6 +1612,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('drop', handleWindowDrop);
   window.removeEventListener('dragend', resetDragState);
   window.removeEventListener('blur', resetDragState);
+  window.removeEventListener('cleardiff-harmony-open-file', handleHarmonyOpenFileEvent);
   if (unlistenDragDrop) {
     unlistenDragDrop();
     unlistenDragDrop = null;
@@ -1673,6 +1713,7 @@ onBeforeUnmount(() => {
           <Icon name="globe" :size="14" /> {{ store.preferences.locale === 'zh-CN' ? '中' : 'EN' }}
         </button>
         <button
+          v-if="!isHarmony"
           class="btn ghost sm"
           :title="t('checkUpdates')"
           :aria-label="t('checkUpdates')"
@@ -1691,11 +1732,11 @@ onBeforeUnmount(() => {
         </button>
         <button
           class="btn ghost sm"
-          :title="t('topbarAboutTitle')"
-          :aria-label="t('about')"
+          :title="isHarmony ? (activeLocale === 'en-US' ? 'About & Privacy Compliance' : '关于与隐私合规') : t('topbarAboutTitle')"
+          :aria-label="isHarmony ? (activeLocale === 'en-US' ? 'About & Privacy Compliance' : '关于与隐私合规') : t('about')"
           @click="activeModal = 'about'"
         >
-          ?
+          {{ isHarmony ? (activeLocale === 'en-US' ? 'Privacy' : '隐私与关于') : '?' }}
         </button>
       </div>
     </header>
@@ -2045,6 +2086,15 @@ onBeforeUnmount(() => {
         <span>{{ statusText || t('ready') }}</span>
       </div>
       <div style="display: flex; align-items: center; gap: 12px; flex-shrink: 0">
+        <button
+          v-if="isHarmony"
+          type="button"
+          class="btn ghost sm"
+          style="height: 20px; padding: 0 6px; font-size: 11px"
+          @click="activeModal = 'about'"
+        >
+          {{ activeLocale === 'en-US' ? 'Privacy & Terms' : '隐私政策与合规' }}
+        </button>
         <span>{{ activeTab.kind === 'home' ? t('home') : t(activeTab.kind) }}</span>
         <span>v{{ appInfo?.version || FALLBACK_VERSION }}</span>
         <span>{{ platformLabel }}</span>
