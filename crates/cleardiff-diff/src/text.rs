@@ -1318,11 +1318,11 @@ fn short_one() {}
         assert_eq!(enabled.stats.moved_lines, 5);
 
         // Verify per-row and hunk annotations
-        for r in mb.left_start_row..=mb.left_end_row {
-            assert_eq!(enabled.rows[r].left_moved_id, Some(0));
+        for row in &enabled.rows[mb.left_start_row..=mb.left_end_row] {
+            assert_eq!(row.left_moved_id, Some(0));
         }
-        for r in mb.right_start_row..=mb.right_end_row {
-            assert_eq!(enabled.rows[r].right_moved_id, Some(0));
+        for row in &enabled.rows[mb.right_start_row..=mb.right_end_row] {
+            assert_eq!(row.right_moved_id, Some(0));
         }
         assert!(enabled.hunks.iter().any(|h| h.moved_id == Some(0)));
 
