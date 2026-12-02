@@ -4,7 +4,7 @@
 >
 > - **工程目录**：`harmony-pc/`
 > - **一键编译签名脚本**：`../scripts/build_cleardiff_harmony_app.py`
-> - **当前版本**：`v1.0.7`（`versionCode: 10007`，`compatibleSdkVersion: 5.0.0(12)`，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证编译通过）
+> - **当前版本**：`v1.0.8`（`versionCode: 10008`，`compatibleSdkVersion: 5.0.0(12)`，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证编译通过）
 > - **华为 `CodeLinter` 静态扫描**：`No defects found in your code.`（0 Errors / 0 Warnings / 0 Suggestions）
 > - **华为 `hvigorw` ArkTS 严格编译**：0 Errors / 0 Warnings，产出轻量级 `.hap`（1.19 MB）/ `.app`（1.19 MB）
 > - **自动化安全与 E2E 校验**：严格离线 CSP（零外部网络请求）+ Playwright 鸿蒙桥接 17 项全功能与 `960×620` / `1400×900` / `1920×1080` 多窗口验收（0 控制台错误 / 0 CSP 违规 / 0 原生弹窗）
@@ -119,7 +119,7 @@
 
 | 表单字段 | 填写内容 |
 |---|---|
-| **版本号 / VersionCode** | `1.0.7` / `10007` |
+| **版本号 / VersionCode** | `1.0.8` / `10008` |
 | **收费模式** | `免费`（无内购 IAP） |
 | **是否包含广告** | `否`（无开屏/横幅/插屏广告） |
 | **发布国家/地区** | `中国大陆` |

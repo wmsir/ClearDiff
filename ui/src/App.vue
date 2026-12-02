@@ -61,7 +61,7 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.7';
+const FALLBACK_VERSION = '1.0.8';
 const isHarmony = computed(() => isHarmonyRuntime());
 
 const appInfo = ref<AppInfoDto | null>(null);

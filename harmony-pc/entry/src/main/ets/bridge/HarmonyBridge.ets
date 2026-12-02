@@ -94,10 +94,11 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.7';
+  readonly appVersion: string = '1.0.8';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
+  private posixToUri: Map<string, string> = new Map<string, string>();
 
   getPlatform(): string {
     return 'harmonyos-pc';
@@ -179,6 +180,7 @@ export class HarmonyBridge {
     this.authorizedRoots.clear();
     this.authorizedFiles.clear();
     this.authorizedUris.clear();
+    this.posixToUri.clear();
     const dataDir = this.getDataDir();
     if (dataDir) {
       const sessPath = `${dataDir}/sessions.json`;
@@ -208,8 +210,7 @@ export class HarmonyBridge {
   consumePendingOpenFile(): string {
     const uri = HarmonyRuntimeHolder.takePendingFileUri();
     if (!uri) return '';
-    this.grantFileAccess(uri);
-    return uri;
+    return this.grantFileAccess(uri);
   }
 
   private normalizePosixPath(raw: string): string {
@@ -265,22 +266,50 @@ export class HarmonyBridge {
     return false;
   }
 
-  private grantFileAccess(uriOrPath: string): void {
-    if (!uriOrPath) return;
+  private grantFileAccess(uriOrPath: string): string {
+    if (!uriOrPath) return '';
     this.authorizedUris.add(uriOrPath);
     const posix = this.normalizePosixPath(this.toFsPath(uriOrPath));
     if (posix && !this.isPrivateOrSystemPath(posix)) {
       this.authorizedFiles.add(posix);
+      if (uriOrPath.startsWith('file://')) {
+        this.posixToUri.set(posix, uriOrPath);
+      }
+      return posix;
     }
+    return uriOrPath;
   }
 
-  private grantFolderAccess(uriOrPath: string): void {
-    if (!uriOrPath) return;
+  private grantFolderAccess(uriOrPath: string): string {
+    if (!uriOrPath) return '';
     this.authorizedUris.add(uriOrPath);
     const posix = this.normalizePosixPath(this.toFsPath(uriOrPath));
     if (posix && !this.isPrivateOrSystemPath(posix)) {
       this.authorizedRoots.add(posix);
+      if (uriOrPath.startsWith('file://')) {
+        this.posixToUri.set(posix, uriOrPath);
+      }
+      return posix;
     }
+    return uriOrPath;
+  }
+
+  private resolveUriForPosix(posixPath: string): string {
+    const direct = this.posixToUri.get(posixPath);
+    if (direct) return direct;
+    let derived = '';
+    this.posixToUri.forEach((rootUri, rootPosix) => {
+      if (!derived && posixPath.startsWith(`${rootPosix}/`)) {
+        const rel = posixPath.slice(rootPosix.length + 1);
+        const encodedRel = rel
+          .split('/')
+          .map((seg) => encodeURIComponent(seg))
+          .join('/');
+        const base = rootUri.endsWith('/') ? rootUri.slice(0, -1) : rootUri;
+        derived = `${base}/${encodedRel}`;
+      }
+    });
+    return derived;
   }
 
   private resolveAuthorizedPath(uriOrPath: string): string {
@@ -302,7 +331,7 @@ export class HarmonyBridge {
       }
     });
     if (!matchedRoot) {
-      throw new Error('Access denied: path must be selected via system file/folder picker');
+      throw new Error('请点击「浏览...」通过系统文件/目录选择器授权该路径 / Access denied: please select via system picker');
     }
     // Walk relative segments under matchedRoot checking lstatSync to block symlink escape
     if (posix.length > matchedRoot.length) {
@@ -364,10 +393,10 @@ export class HarmonyBridge {
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris = await docPicker.select(opts);
       const picked = uris && uris.length > 0 ? uris[0] : '';
-      if (picked) {
-        this.grantFileAccess(picked);
-      }
-      return picked;
+      if (!picked) return '';
+      const displayPath = this.grantFileAccess(picked);
+      hilog.info(DOMAIN, TAG, 'pickFile selected: %{private}s', displayPath);
+      return displayPath;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'pickFile failed: %{private}s', String(err));
       return '';
@@ -384,10 +413,10 @@ export class HarmonyBridge {
       const docPicker = new picker.DocumentViewPicker(ctx);
       const uris = await docPicker.select(opts);
       const picked = uris && uris.length > 0 ? uris[0] : '';
-      if (picked) {
-        this.grantFolderAccess(picked);
-      }
-      return picked;
+      if (!picked) return '';
+      const displayPath = this.grantFolderAccess(picked);
+      hilog.info(DOMAIN, TAG, 'pickFolder selected: %{private}s', displayPath);
+      return displayPath;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'pickFolder failed: %{private}s', String(err));
       return '';
@@ -451,19 +480,22 @@ export class HarmonyBridge {
   }
 
   private openWithFallback(uriOrPath: string, mode: number): fs.File {
-    try {
-      return fs.openSync(uriOrPath, mode);
-    } catch (firstErr) {
-      const posix = this.toFsPath(uriOrPath);
-      if (posix && posix !== uriOrPath) {
-        try {
-          return fs.openSync(posix, mode);
-        } catch (secondErr) {
-          throw new Error(String(secondErr));
-        }
+    const posix = this.toFsPath(uriOrPath);
+    const mappedUri = posix ? this.resolveUriForPosix(posix) : '';
+    const candidates: string[] = [];
+    if (mappedUri) candidates.push(mappedUri);
+    if (uriOrPath && !candidates.includes(uriOrPath)) candidates.push(uriOrPath);
+    if (posix && !candidates.includes(posix)) candidates.push(posix);
+
+    let lastErr = 'Failed to open file';
+    for (const target of candidates) {
+      try {
+        return fs.openSync(target, mode);
+      } catch (err) {
+        lastErr = String(err);
       }
-      throw new Error(String(firstErr));
     }
+    throw new Error(lastErr);
   }
 
   private safeClose(file: fs.File): void {
@@ -593,7 +625,11 @@ export class HarmonyBridge {
     let names: string[];
     try {
       names = fs.listFileSync(target);
-    } catch {
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'listFileSync failed at depth=%{public}d: %{private}s', depth, String(err));
+      if (depth === 0) {
+        throw new Error(`无法读取目录内容（请重新通过系统选择器授权）: ${String(err)}`);
+      }
       return;
     }
     for (const name of names) {
@@ -755,7 +791,7 @@ export class HarmonyBridge {
       const uris = await docPicker.save(saveOpts);
       if (!uris || uris.length === 0) return '';
       const targetUri = uris[0];
-      this.grantFileAccess(targetUri);
+      const displayPath = this.grantFileAccess(targetUri);
       const helper = new util.Base64Helper();
       const bytes = helper.decodeSync(contentBase64);
       if (bytes.byteLength > MAX_BRIDGE_WRITE_BYTES) {
@@ -768,7 +804,7 @@ export class HarmonyBridge {
       } finally {
         this.safeClose(file);
       }
-      return targetUri;
+      return displayPath;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'saveFile failed: %{private}s', String(err));
       return '';

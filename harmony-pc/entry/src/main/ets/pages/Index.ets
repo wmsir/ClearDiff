@@ -604,6 +604,7 @@ struct Index {
           .javaScriptProxy({
             object: this.bridge,
             name: '__CLEARDIFF_HARMONY__',
+            // ArkWeb 规范：asyncMethodList 为单向无返回值调用，凡需向 JS 返回值或 Promise 的方法必须注册在 methodList 中
             methodList: [
               'getPlatform',
               'getAppVersion',
@@ -611,9 +612,7 @@ struct Index {
               'revokePrivacyConsent',
               'consumePendingOpenFile',
               'readStorage',
-              'writeStorage'
-            ],
-            asyncMethodList: [
+              'writeStorage',
               'pickFile',
               'pickFolder',
               'readFileBase64',
@@ -627,7 +626,9 @@ struct Index {
               'createDir',
               'saveFile',
               'openExternalUrl',
-              'writeClipboardText',
+              'writeClipboardText'
+            ],
+            asyncMethodList: [
               'windowAction',
               'exitApp'
             ],

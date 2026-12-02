@@ -122,14 +122,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.7',
+      version: harmony.getAppVersion() || '1.0.8',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: 'HarmonyOS Sandbox',
     };
   }
   return {
-    version: '1.0.7',
+    version: '1.0.8',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
