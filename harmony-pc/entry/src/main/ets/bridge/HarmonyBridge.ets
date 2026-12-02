@@ -27,10 +27,25 @@ interface FileStatDto {
   isDir: boolean;
 }
 
+export interface PendingOpenPayload {
+  uris: string[];
+  menuHandler: string;
+}
+
+interface ResolvedOpenItem {
+  path: string;
+  isDir: boolean;
+}
+
+interface ResolvedOpenPayloadDto {
+  items: ResolvedOpenItem[];
+  menuHandler: string;
+}
+
 export class HarmonyRuntimeHolder {
   private static abilityContext: common.UIAbilityContext | null = null;
   private static mainWindow: window.Window | null = null;
-  private static pendingFileUri: string | null = null;
+  private static pendingOpenPayload: PendingOpenPayload | null = null;
   private static privacyChangedCallback: ((accepted: boolean) => void) | null = null;
   private static openFileCallback: (() => void) | null = null;
 
@@ -51,13 +66,23 @@ export class HarmonyRuntimeHolder {
   }
 
   static setPendingFileUri(uri: string | null): void {
-    HarmonyRuntimeHolder.pendingFileUri = uri;
+    HarmonyRuntimeHolder.pendingOpenPayload = uri ? { uris: [uri], menuHandler: '' } : null;
+  }
+
+  static setPendingOpenPayload(uris: string[], menuHandler: string): void {
+    HarmonyRuntimeHolder.pendingOpenPayload = uris.length > 0 ? { uris, menuHandler } : null;
+  }
+
+  static takePendingOpenPayload(): PendingOpenPayload | null {
+    const payload = HarmonyRuntimeHolder.pendingOpenPayload;
+    HarmonyRuntimeHolder.pendingOpenPayload = null;
+    return payload;
   }
 
   static takePendingFileUri(): string | null {
-    const uri = HarmonyRuntimeHolder.pendingFileUri;
-    HarmonyRuntimeHolder.pendingFileUri = null;
-    return uri;
+    const payload = HarmonyRuntimeHolder.pendingOpenPayload;
+    HarmonyRuntimeHolder.pendingOpenPayload = null;
+    return payload && payload.uris.length > 0 ? payload.uris[0] : null;
   }
 
   static setPrivacyChangedCallback(cb: ((accepted: boolean) => void) | null): void {
@@ -83,18 +108,18 @@ export class HarmonyRuntimeHolder {
   static clearRuntimeRefs(): void {
     HarmonyRuntimeHolder.mainWindow = null;
     HarmonyRuntimeHolder.abilityContext = null;
-    HarmonyRuntimeHolder.pendingFileUri = null;
+    HarmonyRuntimeHolder.pendingOpenPayload = null;
     HarmonyRuntimeHolder.privacyChangedCallback = null;
     HarmonyRuntimeHolder.openFileCallback = null;
   }
 }
 
 /**
- * 注入到 ArkWeb 的 `window.__CLEARDIFF_HARMONY__` 鸿蒙 PC 原生文件/目录与隐私合规桥接对象
+ * 注入到 ArkWeb 的 `window.__CLEARDIFF_HARMONY__` 鸿蒙电脑原生文件/目录与隐私合规桥接对象
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.8';
+  readonly appVersion: string = '1.0.9';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -206,11 +231,73 @@ export class HarmonyBridge {
     }
   }
 
-  /** 消费并授权系统文件管理器「打开方式」传入的待对比文件 URI */
+  private detectIsDirectory(uri: string): boolean {
+    const posix = this.normalizePosixPath(this.toFsPath(uri));
+    if (posix) {
+      try {
+        const st = fs.statSync(posix);
+        return st.isDirectory();
+      } catch {
+        // Fallback to lstatSync / listFileSync probe
+      }
+      try {
+        const st = fs.lstatSync(posix);
+        return st.isDirectory();
+      } catch {
+        // Fallback to listFileSync probe
+      }
+      try {
+        fs.listFileSync(posix);
+        return true;
+      } catch {
+        // Fallback to URI open probe
+      }
+    }
+    if (uri.startsWith('file://')) {
+      let opened: fs.File | null = null;
+      try {
+        opened = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+        return fs.statSync(opened.fd).isDirectory();
+      } catch {
+        return false;
+      } finally {
+        if (opened) {
+          this.safeClose(opened);
+        }
+      }
+    }
+    return false;
+  }
+
+  /** 消费并授权右键菜单/分享/打开方式传入的单/多文件或文件夹列表 */
+  consumePendingOpenPayloadJson(): string {
+    const payload = HarmonyRuntimeHolder.takePendingOpenPayload();
+    if (!payload || payload.uris.length === 0) {
+      return '';
+    }
+    const items: ResolvedOpenItem[] = [];
+    for (let i = 0; i < payload.uris.length; i++) {
+      const uri = payload.uris[i];
+      const isDir = this.detectIsDirectory(uri);
+      const displayPath = isDir ? this.grantFolderAccess(uri) : this.grantFileAccess(uri);
+      if (displayPath) {
+        items.push({ path: displayPath, isDir });
+      }
+    }
+    if (items.length === 0) return '';
+    const dto: ResolvedOpenPayloadDto = {
+      items,
+      menuHandler: payload.menuHandler
+    };
+    return JSON.stringify(dto);
+  }
+
+  /** 消费并授权系统文件管理器「打开方式」传入的单个待对比文件 URI */
   consumePendingOpenFile(): string {
     const uri = HarmonyRuntimeHolder.takePendingFileUri();
     if (!uri) return '';
-    return this.grantFileAccess(uri);
+    const isDir = this.detectIsDirectory(uri);
+    return isDir ? this.grantFolderAccess(uri) : this.grantFileAccess(uri);
   }
 
   private normalizePosixPath(raw: string): string {

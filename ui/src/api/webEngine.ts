@@ -60,6 +60,7 @@ export interface HarmonyBridgeApi {
   getAppVersion(): string;
   readPrivacyAccepted?(): boolean;
   revokePrivacyConsent?(): boolean;
+  consumePendingOpenPayloadJson?(): string;
   consumePendingOpenFile?(): string;
   readStorage(): string;
   writeStorage(json: string): boolean;

@@ -52,26 +52,26 @@ const cmdListRef = ref<HTMLDivElement | null>(null);
 const isHarmony = computed(() => isHarmonyRuntime());
 const aboutLegalTab = ref<'summary' | 'privacy' | 'terms'>('summary');
 
-const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 鸿蒙 PC 版隐私政策（生效日期：2026 年 12 月 2 日）
+const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 2 日）
 
 一、运营主体
 本应用（包名：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，主体备案号：陕ICP备2026025219号）开发与运营。
 
 二、纯本地离线声明（零个人信息收集、零网络通信）
-1. 本应用为纯本地离线文件与目录对比合并工具，所有文件夹对比、三方合并、文本差异分析、补丁应用、CSV/JSON 表格比对、十六进制字节比对、图片像素对比及重复文件 SHA-256 扫描均完全在您的鸿蒙电脑本地完成。
-2. 本应用不要求注册或登录账号，不收集、不上传、不存储、不共享任何个人身份信息、文件内容、目录路径、设备标识符（OAID/IMEI）或使用行为日志。
-3. 会话收藏与偏好设置仅保存在本应用专属沙箱目录（filesDir/ClearDiff-data/sessions.json），绝不发送至任何外部服务器。
+1. 本应用为纯本地离线文件与目录对比合并工具，所有文件夹对比、三方合并、文本差异分析、补丁应用、CSV/JSON 表格比对、十六进制字节比对、图片像素对比及重复文件 SHA-256 扫描均完全在您的本机完成。
+2. 本应用不要求注册或登录账号，不收集、不上传、不存储、不共享任何个人身份信息、文件内容、目录路径、设备标识符或使用行为日志。
+3. 会话收藏与偏好设置仅保存在本机专属应用目录，绝不发送至任何外部服务器。
 
 三、系统权限与文件访问声明
-1. 零系统权限申请：本应用未申请网络访问（INTERNET）、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何系统权限。
-2. 单次用户授权文件访问：仅在您主动调用系统 DocumentViewPicker 或文件管理器「打开方式」时访问您单次明确指定的文件或文件夹。
+1. 零系统权限申请：本应用未申请网络访问、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何系统权限。
+2. 单次用户授权文件访问：仅在您主动调用系统文件/目录选择器、右键对比、分享或「打开方式」时，访问您单次明确指定的文件或文件夹。
 3. 剪贴板写入：仅在您主动点击复制按钮时写入系统剪贴板，绝不在后台读取剪贴板。
 
-四、第三方 SDK 与广告声明
-本应用未集成任何第三方广告 SDK、统计分析 SDK 或推送 SDK，零广告、无站外下载导流。应用更新仅通过华为应用市场官方渠道分发。
+四、第三方组件与广告声明
+本应用未集成任何第三方广告、统计分析或推送组件，零广告、无站外下载导流。应用更新仅通过华为应用市场官方渠道分发。
 
 五、您的权利与联系方式
-您可随时在此处查阅完整条款或点击「撤回隐私同意」（立即清空全部本地会话配置、授权缓存、WebView 缓存并退回首次启动确认页）。联系邮箱：admin@fwpt.cn（15 个工作日内回复）。在线地址：https://fwpt.cn/privacy`;
+您可随时在此处查阅完整条款或点击「撤回隐私同意」（立即清空全部本地会话配置、授权缓存与本地运行缓存并退回首次启动确认页）。联系邮箱：admin@fwpt.cn（15 个工作日内回复）。在线地址：https://fwpt.cn/privacy`;
 
 const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 2 日）
 
@@ -703,25 +703,25 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.8' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.9' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ isHarmony
             ? (activeLocale === 'en-US'
-              ? 'Pure local offline file & directory compare and merge workbench tailored for HarmonyOS PC (2in1). Zero permissions, zero ads, zero data upload.'
-              : '专为华为鸿蒙电脑（HarmonyOS PC / 2in1）打造的纯本地离线文件与目录对比合并工作台，零权限申请、零广告、零数据上传，完整覆盖文件夹比较/同步/三方合并、文本比较与三路合并、补丁应用、表格/JSON、十六进制、图片像素对比与重复文件查找。')
+              ? 'Pure local offline file & folder compare and merge workbench. Zero permissions, zero ads, zero data upload.'
+              : '纯本地离线文件与目录对比合并工作台，零权限申请、零广告、零数据上传，完整覆盖文件夹比较/同步/三方合并、文本比较与三路合并、补丁应用、表格/JSON、十六进制、图片像素对比与重复文件查找。')
             : t('aboutDesc') }}
         </p>
         <div class="form-meta mono">
-          <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform || 'desktop' }} ({{ appInfo?.arch || 'x64' }})</div>
-          <div>{{ t('aboutWorkspace') }}: {{ appInfo?.workspaceDir || '-' }}</div>
           <template v-if="!isHarmony">
+            <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? 'macOS' : appInfo?.platform === 'linux' ? 'Linux' : '离线工作台' }}</div>
+            <div>{{ t('aboutWorkspace') }}: {{ appInfo?.workspaceDir || '-' }}</div>
             <div>{{ t('aboutCliGui') }}: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
             <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
           </template>
           <template v-else>
-            <div>运营主体 / Operator: 包头市青山区精诚科创网络科技工作室 (陕ICP备2026025219号)</div>
-            <div>系统权限 / Permissions: 零权限纯本地离线运行 (未申请 INTERNET 或任何敏感权限)</div>
-            <div>联系邮箱 / Contact: admin@fwpt.cn · https://fwpt.cn/privacy</div>
+            <div>运行模式：纯本地离线运行（零系统权限申请）</div>
+            <div>运营主体：包头市青山区精诚科创网络科技工作室（陕ICP备2026025219号）</div>
+            <div>联系邮箱：admin@fwpt.cn · https://fwpt.cn/privacy</div>
           </template>
         </div>
 
@@ -755,10 +755,10 @@ function applyPreferences() {
           <div class="harmony-legal-scroll">
             <template v-if="aboutLegalTab === 'summary'">
               <p style="margin: 0 0 6px 0">
-                <strong>1. 纯本地离线 · 零数据收集：</strong>全部文件、目录、三路合并、表格、二进制与图片比对均在本地完成，无账号注册、无网络请求、无第三方广告与统计 SDK。
+                <strong>1. 纯本地离线 · 零数据收集：</strong>全部文件、目录、三路合并、表格、二进制与图片比对均在本地完成，无账号注册、无网络请求、无广告与数据追踪。
               </p>
               <p style="margin: 0 0 6px 0">
-                <strong>2. 单次用户授权访问：</strong>仅在您主动选择文件/目录或通过文件管理器「打开方式」传入时，通过系统 DocumentViewPicker 访问指定目标。
+                <strong>2. 单次用户授权访问：</strong>仅在您主动选择文件/目录、右键对比或通过「打开方式」传入时，访问您单次明确指定的目标。
               </p>
               <p style="margin: 0">
                 <strong>3. 随时撤回同意：</strong>点击下方「撤回隐私同意」将立即清除本地会话配置与缓存，并退回首次启动隐私确认页。

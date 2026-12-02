@@ -10,6 +10,7 @@
     "deliveryWithInstall": true,
     "installationFree": false,
     "pages": "$profile:main_pages",
+    "fileContextMenu": "$profile:menu",
     "abilities": [
       {
         "name": "EntryAbility",
@@ -20,6 +21,7 @@
         "startWindowIcon": "$media:start_icon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
+        "launchType": "singleton",
         "supportWindowMode": [
           "fullscreen",
           "split",
@@ -38,40 +40,59 @@
           },
           {
             "actions": [
-              "ohos.want.action.viewData"
+              "ohos.want.action.viewData",
+              "ohos.want.action.sendData"
             ],
             "uris": [
               {
                 "scheme": "file",
-                "type": "text/plain"
+                "utd": "general.folder",
+                "maxFileSupported": 3
               },
               {
                 "scheme": "file",
-                "type": "text/markdown"
+                "utd": "general.file",
+                "maxFileSupported": 3
               },
               {
                 "scheme": "file",
-                "type": "application/json"
+                "type": "text/plain",
+                "maxFileSupported": 3
               },
               {
                 "scheme": "file",
-                "type": "text/csv"
+                "type": "text/markdown",
+                "maxFileSupported": 3
               },
               {
                 "scheme": "file",
-                "type": "text/tab-separated-values"
+                "type": "application/json",
+                "maxFileSupported": 3
               },
               {
                 "scheme": "file",
-                "type": "text/x-diff"
+                "type": "text/csv",
+                "maxFileSupported": 3
               },
               {
                 "scheme": "file",
-                "type": "text/x-patch"
+                "type": "text/tab-separated-values",
+                "maxFileSupported": 3
               },
               {
                 "scheme": "file",
-                "type": "application/xml"
+                "type": "text/x-diff",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "type": "text/x-patch",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "type": "application/xml",
+                "maxFileSupported": 3
               }
             ]
           }

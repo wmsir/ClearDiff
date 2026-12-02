@@ -1,0 +1,40 @@
+{
+  "fileContextMenu": [
+    {
+      "abilityName": "EntryAbility",
+      "menuItem": "$string:context_menu_compare",
+      "menuHandler": "compareSelected",
+      "menuContext": [
+        {
+          "menuKind": 2,
+          "menuRule": "multi"
+        },
+        {
+          "menuKind": 1,
+          "menuRule": "multi",
+          "fileSupportType": [
+            "*"
+          ]
+        }
+      ]
+    },
+    {
+      "abilityName": "EntryAbility",
+      "menuItem": "$string:context_menu_set_left",
+      "menuHandler": "setAsLeftCompare",
+      "menuContext": [
+        {
+          "menuKind": 2,
+          "menuRule": "single"
+        },
+        {
+          "menuKind": 1,
+          "menuRule": "single",
+          "fileSupportType": [
+            "*"
+          ]
+        }
+      ]
+    }
+  ]
+}

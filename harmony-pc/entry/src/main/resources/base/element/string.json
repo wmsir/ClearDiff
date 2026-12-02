@@ -2,7 +2,7 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "明镜比对 ClearDiff 鸿蒙 PC 主入口模块"
+      "value": "明镜比对 ClearDiff 主模块"
     },
     {
       "name": "EntryAbility_desc",
@@ -11,6 +11,14 @@
     {
       "name": "EntryAbility_label",
       "value": "明镜比对 ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "使用明镜比对对比"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "设为明镜比对左侧对比项"
     }
   ]
 }

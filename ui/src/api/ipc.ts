@@ -98,6 +98,51 @@ export function isHarmonyRuntime(): boolean {
   return getHarmonyBridge() !== null;
 }
 
+export interface HarmonyPendingOpenItem {
+  path: string;
+  isDir: boolean;
+}
+
+export interface HarmonyPendingOpenPayload {
+  items: HarmonyPendingOpenItem[];
+  menuHandler: string;
+}
+
+export function consumeHarmonyPendingOpenPayload(): HarmonyPendingOpenPayload | null {
+  const harmony = getHarmonyBridge();
+  if (!harmony) return null;
+  if (typeof harmony.consumePendingOpenPayloadJson === 'function') {
+    const raw = harmony.consumePendingOpenPayloadJson();
+    if (typeof raw === 'string' && raw.trim()) {
+      try {
+        const parsed = JSON.parse(raw) as { items?: unknown[]; menuHandler?: unknown };
+        if (Array.isArray(parsed?.items)) {
+          const items: HarmonyPendingOpenItem[] = parsed.items
+            .filter(
+              (x): x is { path: string; isDir?: boolean } =>
+                Boolean(x) && typeof x === 'object' && typeof (x as { path?: unknown }).path === 'string',
+            )
+            .map((x) => ({ path: x.path.trim(), isDir: Boolean(x.isDir) }))
+            .filter((x) => Boolean(x.path));
+          if (items.length > 0) {
+            return {
+              items,
+              menuHandler: typeof parsed.menuHandler === 'string' ? parsed.menuHandler : '',
+            };
+          }
+        }
+      } catch {
+        // fallback below
+      }
+    }
+  }
+  const single = consumeHarmonyPendingOpenFile();
+  if (single) {
+    return { items: [{ path: single, isDir: false }], menuHandler: '' };
+  }
+  return null;
+}
+
 export function consumeHarmonyPendingOpenFile(): string | null {
   const harmony = getHarmonyBridge();
   if (harmony && typeof harmony.consumePendingOpenFile === 'function') {
@@ -122,14 +167,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.8',
+      version: harmony.getAppVersion() || '1.0.9',
       platform: 'harmonyos-pc',
       arch: 'arm64',
-      workspaceDir: 'HarmonyOS Sandbox',
+      workspaceDir: '本机离线工作区',
     };
   }
   return {
-    version: '1.0.8',
+    version: '1.0.9',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',

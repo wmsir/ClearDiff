@@ -1,16 +1,21 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { systemShare } from '@kit.ShareKit';
 import { display, window } from '@kit.ArkUI';
 import { HarmonyRuntimeHolder } from '../bridge/HarmonyBridge';
 
 const DOMAIN = 0x0000;
 const TAG = 'ClearDiffAbility';
+const MAX_INCOMING_URIS = 8;
 
 export default class EntryAbility extends UIAbility {
   private isSafeExternalFileUri(uri: string): boolean {
     const trimmed = uri.trim();
-    if (!trimmed || !trimmed.startsWith('file://') || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+      return false;
+    }
+    if (!trimmed.startsWith('file://') && !trimmed.startsWith('/storage/Users/')) {
       return false;
     }
     const lower = trimmed.toLowerCase();
@@ -25,26 +30,99 @@ export default class EntryAbility extends UIAbility {
     return true;
   }
 
-  private captureIncomingFile(want: Want): boolean {
-    const uri = want.uri;
-    if (typeof uri === 'string' && this.isSafeExternalFileUri(uri)) {
-      HarmonyRuntimeHolder.setPendingFileUri(uri.trim());
+  private appendSafeUris(candidate: Object | undefined, out: string[], seen: Set<string>): void {
+    if (!candidate) return;
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (this.isSafeExternalFileUri(trimmed) && !seen.has(trimmed) && out.length < MAX_INCOMING_URIS) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+      return;
+    }
+    if (Array.isArray(candidate)) {
+      for (let i = 0; i < candidate.length; i++) {
+        const item: Object = candidate[i];
+        if (typeof item === 'string') {
+          const trimmed = item.trim();
+          if (this.isSafeExternalFileUri(trimmed) && !seen.has(trimmed) && out.length < MAX_INCOMING_URIS) {
+            seen.add(trimmed);
+            out.push(trimmed);
+          }
+        }
+      }
+    }
+  }
+
+  private captureIncomingWant(want: Want, notifyWhenReady: boolean): boolean {
+    const uris: string[] = [];
+    const seen = new Set<string>();
+    let menuHandler = '';
+
+    if (want && want.parameters) {
+      const params = want.parameters;
+      const rawHandler = params['menuHandler'];
+      if (typeof rawHandler === 'string') {
+        menuHandler = rawHandler.trim();
+      }
+      this.appendSafeUris(params['uriList'], uris, seen);
+      this.appendSafeUris(params['fileUris'], uris, seen);
+      this.appendSafeUris(params['uris'], uris, seen);
+      this.appendSafeUris(params['ability.params.stream'], uris, seen);
+      this.appendSafeUris(params['fileUri'], uris, seen);
+      if (uris.length === 0 && menuHandler) {
+        const paramKeys = Object.keys(params);
+        for (let i = 0; i < paramKeys.length; i++) {
+          this.appendSafeUris(params[paramKeys[i]], uris, seen);
+        }
+      }
+    }
+    if (want && typeof want.uri === 'string') {
+      this.appendSafeUris(want.uri, uris, seen);
+    }
+
+    if (uris.length > 0) {
+      HarmonyRuntimeHolder.setPendingOpenPayload(uris, menuHandler);
+      hilog.info(DOMAIN, TAG, 'Captured %{public}d incoming URI(s), handler=%{public}s', uris.length, menuHandler || 'open');
+      if (notifyWhenReady) {
+        HarmonyRuntimeHolder.notifyOpenFile();
+      }
       return true;
+    }
+
+    // 兼容系统「分享」(Share Kit / ohos.want.action.sendData) 多文件夹/多文件传入
+    if (want && want.action === 'ohos.want.action.sendData') {
+      systemShare.getSharedData(want).then((sharedData: systemShare.SharedData) => {
+        const records = sharedData.getRecords();
+        const sharedUris: string[] = [];
+        const sharedSeen = new Set<string>();
+        for (let i = 0; i < records.length; i++) {
+          const recUri = records[i].uri;
+          if (typeof recUri === 'string') {
+            this.appendSafeUris(recUri, sharedUris, sharedSeen);
+          }
+        }
+        if (sharedUris.length > 0) {
+          HarmonyRuntimeHolder.setPendingOpenPayload(sharedUris, 'shareCompare');
+          hilog.info(DOMAIN, TAG, 'Captured %{public}d ShareKit URI(s)', sharedUris.length);
+          HarmonyRuntimeHolder.notifyOpenFile();
+        }
+      }).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'getSharedData skipped: %{private}s', String(err));
+      });
     }
     return false;
   }
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     HarmonyRuntimeHolder.setContext(this.context);
-    this.captureIncomingFile(want);
-    hilog.info(DOMAIN, TAG, 'ClearDiff HarmonyOS EntryAbility onCreate (deviceType=%{public}s)', deviceInfo.deviceType);
+    this.captureIncomingWant(want, false);
+    hilog.info(DOMAIN, TAG, 'ClearDiff EntryAbility onCreate (deviceType=%{public}s)', deviceInfo.deviceType);
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
-    if (this.captureIncomingFile(want)) {
-      HarmonyRuntimeHolder.notifyOpenFile();
-    }
-    hilog.info(DOMAIN, TAG, 'ClearDiff HarmonyOS EntryAbility onNewWant');
+    this.captureIncomingWant(want, true);
+    hilog.info(DOMAIN, TAG, 'ClearDiff EntryAbility onNewWant');
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -89,6 +167,6 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     HarmonyRuntimeHolder.clearRuntimeRefs();
-    hilog.info(DOMAIN, TAG, 'ClearDiff HarmonyOS EntryAbility onDestroy');
+    hilog.info(DOMAIN, TAG, 'ClearDiff EntryAbility onDestroy');
   }
 }

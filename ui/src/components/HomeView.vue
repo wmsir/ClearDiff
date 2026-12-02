@@ -31,7 +31,6 @@ const emit = defineEmits<{
 }>();
 
 const searchQuery = ref('');
-const isHarmony = computed(() => props.platformLabel.toLowerCase().startsWith('harmonyos'));
 
 interface SessionCardDef {
   kind: SessionKind;
@@ -293,22 +292,13 @@ function formatRelativeTime(iso: string): string {
         <div>
           <h1 class="hero-title">{{ t('appName') }}</h1>
           <p class="hero-sub">
-            <template v-if="isHarmony">
-              {{ activeLocale === 'en-US'
-                ? 'Professional Local Offline Compare & Merge Workbench · HarmonyOS PC (2in1)'
-                : '专业纯本地离线文件与目录对比合并工作台 · 鸿蒙电脑 (HarmonyOS PC / 2in1)' }}
-            </template>
-            <template v-else>
-              {{ t('appSubtitle') }} · {{ t('heroPlatforms') }} ({{ platformLabel }})
-            </template>
+            {{ activeLocale === 'en-US'
+              ? 'Professional Local Offline File & Folder Compare Suite'
+              : '专业纯本地离线文件与目录对比合并工作台' }}
           </p>
         </div>
         <div class="hero-badges">
-          <span class="stat-pill blue">
-            {{ isHarmony
-              ? (activeLocale === 'en-US' ? 'HarmonyOS ArkTS Native' : '鸿蒙 ArkTS 原生适配')
-              : t('heroBadgeRust') }}
-          </span>
+          <span class="stat-pill blue">{{ t('heroBadgeRust') }}</span>
           <span class="stat-pill green">{{ t('heroBadgeModes') }}</span>
           <span class="stat-pill purple">{{ t('heroBadgeOffline') }}</span>
         </div>

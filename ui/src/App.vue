@@ -21,7 +21,7 @@ const Modals = defineAsyncComponent(() => import('./components/Modals.vue'));
 import { activeLocale, t } from './i18n';
 import {
   clearRecents,
-  consumeHarmonyPendingOpenFile,
+  consumeHarmonyPendingOpenPayload,
   deleteRecent,
   deleteSession,
   detectSessionKind,
@@ -61,7 +61,7 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.8';
+const FALLBACK_VERSION = '1.0.9';
 const isHarmony = computed(() => isHarmonyRuntime());
 
 const appInfo = ref<AppInfoDto | null>(null);
@@ -1349,8 +1349,14 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
 }
 
 const platformLabel = computed(() => {
-  if (!appInfo.value) return 'Desktop';
-  return `${appInfo.value.platform}/${appInfo.value.arch}`;
+  if (isHarmony.value) {
+    return activeLocale.value === 'en-US' ? 'Local Offline' : '离线工作台';
+  }
+  const p = (appInfo.value?.platform || '').toLowerCase();
+  if (p.includes('win')) return 'Windows';
+  if (p.includes('mac') || p.includes('darwin')) return 'macOS';
+  if (p.includes('linux')) return 'Linux';
+  return activeLocale.value === 'en-US' ? 'Desktop' : '桌面版';
 });
 
 // Sync active tab's watched local paths with Rust `notify` file watcher
@@ -1376,22 +1382,88 @@ watch(
 
 async function openHarmonyPendingFileIfAny() {
   if (!isHarmonyRuntime()) return;
-  const uri = consumeHarmonyPendingOpenFile();
-  if (!uri) return;
+  const payload = consumeHarmonyPendingOpenPayload();
+  if (!payload || payload.items.length === 0) return;
   const isEn = activeLocale.value === 'en-US';
+  const items = payload.items;
+
   try {
-    const kind: SessionKind = /\.(patch|diff)$/i.test(uri)
-      ? 'patchApply'
-      : await detectSessionKind(uri, uri);
-    if (kind === 'patchApply') {
-      openTab('patchApply', '', uri);
+    // 3+ items: 3-Way Folder Merge (if all dirs) or 3-Way Text Merge
+    if (items.length >= 3) {
+      const [i0, i1, i2] = items;
+      if (i0.isDir && i1.isDir && i2.isDir) {
+        openTab('folderMerge', i0.path, i2.path, undefined, i1.path);
+        notify(
+          isEn
+            ? `Opened 3-Way Folder Merge: ${basename(i0.path)} / ${basename(i1.path)} / ${basename(i2.path)}`
+            : `已开启「三方文件夹合并」: ${basename(i0.path)} / ${basename(i1.path)} / ${basename(i2.path)}`,
+          'success',
+        );
+        return;
+      }
+      await handleDroppedPaths([i0.path, i1.path, i2.path], 'left');
+      return;
+    }
+
+    // 2 items: instant side-by-side compare (Folder Compare for 2 folders, auto-detect for 2 files)
+    if (items.length === 2) {
+      const [i0, i1] = items;
+      if (i0.isDir && i1.isDir) {
+        const existing = tabs.value.find(
+          (tab) => tab.kind === 'folderCompare' && tab.leftPath === i0.path && tab.rightPath === i1.path,
+        );
+        if (existing) {
+          activeTabId.value = existing.id;
+        } else {
+          openTab('folderCompare', i0.path, i1.path);
+        }
+        notify(
+          isEn
+            ? `Comparing folders: ${basename(i0.path)} ⇄ ${basename(i1.path)}`
+            : `已直接开启文件夹对比: ${basename(i0.path)} ⇄ ${basename(i1.path)}`,
+          'success',
+        );
+        return;
+      }
+      await handleDroppedPaths([i0.path, i1.path], 'left');
+      return;
+    }
+
+    // 1 item: if active tab already has a compatible Left item waiting for Right, fill Right & compare immediately!
+    const single = items[0];
+    const detectedKind: SessionKind = single.isDir
+      ? 'folderCompare'
+      : /\.(patch|diff)$/i.test(single.path)
+        ? 'patchApply'
+        : await detectSessionKind(single.path, single.path);
+    const cur = activeTab.value;
+    if (
+      cur &&
+      cur.kind !== 'home' &&
+      isItemCompatibleWithTab(cur.kind, detectedKind) &&
+      cur.leftPath.trim() &&
+      !cur.rightPath.trim() &&
+      cur.leftPath.trim() !== single.path
+    ) {
+      updateTabPaths(cur, cur.leftPath, single.path, cur.basePath, cur.outputPath);
+      notify(
+        isEn
+          ? `Placed "${basename(single.path)}" on Right — comparing now`
+          : `已放入右侧「${basename(single.path)}」并立即开始对比`,
+        'success',
+      );
+      return;
+    }
+
+    if (detectedKind === 'patchApply') {
+      openTab('patchApply', '', single.path);
     } else {
-      openTab(kind, uri, '');
+      openTab(detectedKind, single.path, '');
     }
     notify(
       isEn
-        ? `Opened "${basename(uri)}" on Left — pick a Right target to compare`
-        : `已载入外部文件「${basename(uri)}」至左侧，选择右侧目标即可开始对比`,
+        ? `Loaded "${basename(single.path)}" on Left — select or right-click a second item to compare`
+        : `已将「${basename(single.path)}」设为左侧对比项，再右键选择另一项即可立即对比`,
       'info',
     );
   } catch (err) {
