@@ -160,6 +160,16 @@ export function revokeHarmonyPrivacyConsent(): boolean {
   return false;
 }
 
+export function getHarmonySystemDarkMode(): boolean | null {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.isSystemDarkMode !== 'function') return null;
+  try {
+    return Boolean(harmony.isSystemDarkMode());
+  } catch {
+    return null;
+  }
+}
+
 export async function getAppInfo(): Promise<AppInfoDto> {
   if (isTauriRuntime()) {
     return invoke<AppInfoDto>('get_app_info_cmd');
@@ -167,14 +177,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.9',
+      version: harmony.getAppVersion() || '1.0.10',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: '本机离线工作区',
     };
   }
   return {
-    version: '1.0.9',
+    version: '1.0.10',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -195,9 +205,13 @@ export async function readClipboardText(): Promise<string> {
     return invoke<string>('read_clipboard_text_cmd');
   }
   const harmony = getHarmonyBridge();
-  if (harmony && typeof harmony.readClipboardText === 'function') {
-    const res = await harmony.readClipboardText();
-    return typeof res === 'string' ? res : '';
+  if (harmony) {
+    if (typeof harmony.readClipboardText === 'function') {
+      const res = await harmony.readClipboardText();
+      return typeof res === 'string' ? res : '';
+    }
+    // 零后台剪贴板权限模式：直接返回空串，由用户在工作区主动按 Ctrl+V 粘贴，不触发权限拒绝日志
+    return '';
   }
   if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
     return navigator.clipboard.readText();
@@ -318,10 +332,13 @@ export async function saveFileDialog(
   return defaultName || 'report.html';
 }
 
-export async function revealInExplorer(path: string): Promise<void> {
+export async function revealInExplorer(path: string): Promise<'opened' | 'copied'> {
   if (isTauriRuntime()) {
     await invoke('reveal_in_explorer_cmd', { path });
+    return 'opened';
   }
+  await writeClipboardText(path);
+  return 'copied';
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

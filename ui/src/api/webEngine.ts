@@ -58,6 +58,7 @@ import { annotateMovedBlocks } from '../utils/movedBlocks';
 export interface HarmonyBridgeApi {
   getPlatform(): string;
   getAppVersion(): string;
+  isSystemDarkMode?(): boolean;
   readPrivacyAccepted?(): boolean;
   revokePrivacyConsent?(): boolean;
   consumePendingOpenPayloadJson?(): string;

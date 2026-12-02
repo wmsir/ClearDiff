@@ -197,7 +197,7 @@ const LOCAL_I18N: Record<'zh-CN' | 'en-US', Record<string, string>> = {
     metadataBtn: 'Metadata / EXIF',
     metadataTitle: 'Metadata & EXIF Comparison',
     metadataOnlyDiff: 'Only differences',
-    metadataFallbackNote: 'Basic summary (full EXIF requires desktop)',
+    metadataFallbackNote: 'Basic image metadata summary',
     metadataProp: 'Property / Tag',
     metadataGroup: 'Group',
     metadataBasic: 'Basic',

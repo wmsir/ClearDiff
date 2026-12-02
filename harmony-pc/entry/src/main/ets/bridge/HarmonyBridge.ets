@@ -46,8 +46,10 @@ export class HarmonyRuntimeHolder {
   private static abilityContext: common.UIAbilityContext | null = null;
   private static mainWindow: window.Window | null = null;
   private static pendingOpenPayload: PendingOpenPayload | null = null;
+  private static systemDarkMode: boolean = false;
   private static privacyChangedCallback: ((accepted: boolean) => void) | null = null;
   private static openFileCallback: (() => void) | null = null;
+  private static colorModeChangedCallback: ((isDark: boolean) => void) | null = null;
 
   static setContext(ctx: common.UIAbilityContext | null): void {
     HarmonyRuntimeHolder.abilityContext = ctx;
@@ -63,6 +65,44 @@ export class HarmonyRuntimeHolder {
 
   static getMainWindow(): window.Window | null {
     return HarmonyRuntimeHolder.mainWindow;
+  }
+
+  static isSafeExternalFileUri(uri: string): boolean {
+    const trimmed = typeof uri === 'string' ? uri.trim() : '';
+    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+      return false;
+    }
+    if (!trimmed.startsWith('file://') && !trimmed.startsWith('/storage/Users/')) {
+      return false;
+    }
+    const lower = trimmed.toLowerCase();
+    if (lower.includes('..') || lower.includes('/data/storage/')) {
+      return false;
+    }
+    const ctx = HarmonyRuntimeHolder.abilityContext;
+    if (ctx) {
+      const filesDir = ctx.filesDir ? ctx.filesDir.toLowerCase() : '';
+      const cacheDir = ctx.cacheDir ? ctx.cacheDir.toLowerCase() : '';
+      if ((filesDir && lower.includes(filesDir)) || (cacheDir && lower.includes(cacheDir))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static setSystemDarkMode(isDark: boolean): void {
+    HarmonyRuntimeHolder.systemDarkMode = isDark;
+    if (HarmonyRuntimeHolder.colorModeChangedCallback) {
+      HarmonyRuntimeHolder.colorModeChangedCallback(isDark);
+    }
+  }
+
+  static getSystemDarkMode(): boolean {
+    return HarmonyRuntimeHolder.systemDarkMode;
+  }
+
+  static setColorModeChangedCallback(cb: ((isDark: boolean) => void) | null): void {
+    HarmonyRuntimeHolder.colorModeChangedCallback = cb;
   }
 
   static setPendingFileUri(uri: string | null): void {
@@ -111,6 +151,7 @@ export class HarmonyRuntimeHolder {
     HarmonyRuntimeHolder.pendingOpenPayload = null;
     HarmonyRuntimeHolder.privacyChangedCallback = null;
     HarmonyRuntimeHolder.openFileCallback = null;
+    HarmonyRuntimeHolder.colorModeChangedCallback = null;
   }
 }
 
@@ -119,7 +160,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.9';
+  readonly appVersion: string = '1.0.10';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -131,6 +172,10 @@ export class HarmonyBridge {
 
   getAppVersion(): string {
     return this.appVersion;
+  }
+
+  isSystemDarkMode(): boolean {
+    return HarmonyRuntimeHolder.getSystemDarkMode();
   }
 
   private getDataDir(): string | null {

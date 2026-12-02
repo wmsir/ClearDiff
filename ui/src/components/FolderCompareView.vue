@@ -1730,7 +1730,10 @@ async function touchSelected(direction: 'lr' | 'rl') {
 async function revealEntrySide(meta: SideFileMeta) {
   const target = meta.isArchiveEntry ? meta.fullPath.split('!/')[0] : meta.fullPath;
   try {
-    await revealInExplorer(target);
+    const mode = await revealInExplorer(target);
+    if (mode === 'copied') {
+      emit('notify', tr(`已复制路径，可在文件管理器中定位: ${target}`, `Copied path to clipboard: ${target}`), 'info');
+    }
   } catch (err) {
     emit('notify', String(err), 'error');
   }

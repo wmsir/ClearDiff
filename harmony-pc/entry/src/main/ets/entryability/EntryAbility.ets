@@ -1,4 +1,4 @@
-import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { systemShare } from '@kit.ShareKit';
@@ -10,31 +10,25 @@ const TAG = 'ClearDiffAbility';
 const MAX_INCOMING_URIS = 8;
 
 export default class EntryAbility extends UIAbility {
-  private isSafeExternalFileUri(uri: string): boolean {
-    const trimmed = uri.trim();
-    if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
-      return false;
+  private syncColorMode(colorMode: ConfigurationConstant.ColorMode | undefined): void {
+    const isDark = colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    AppStorage.setOrCreate<boolean>('isDarkMode', isDark);
+    HarmonyRuntimeHolder.setSystemDarkMode(isDark);
+    const win = HarmonyRuntimeHolder.getMainWindow();
+    if (win) {
+      try {
+        win.setWindowBackgroundColor(isDark ? '#1E1F22' : '#F4F6F9');
+      } catch {
+        // ignore unsupported background tint
+      }
     }
-    if (!trimmed.startsWith('file://') && !trimmed.startsWith('/storage/Users/')) {
-      return false;
-    }
-    const lower = trimmed.toLowerCase();
-    if (lower.includes('..') || lower.includes('/data/storage/')) {
-      return false;
-    }
-    const filesDir = this.context.filesDir ? this.context.filesDir.toLowerCase() : '';
-    const cacheDir = this.context.cacheDir ? this.context.cacheDir.toLowerCase() : '';
-    if ((filesDir && lower.includes(filesDir)) || (cacheDir && lower.includes(cacheDir))) {
-      return false;
-    }
-    return true;
   }
 
   private appendSafeUris(candidate: Object | undefined, out: string[], seen: Set<string>): void {
     if (!candidate) return;
     if (typeof candidate === 'string') {
       const trimmed = candidate.trim();
-      if (this.isSafeExternalFileUri(trimmed) && !seen.has(trimmed) && out.length < MAX_INCOMING_URIS) {
+      if (HarmonyRuntimeHolder.isSafeExternalFileUri(trimmed) && !seen.has(trimmed) && out.length < MAX_INCOMING_URIS) {
         seen.add(trimmed);
         out.push(trimmed);
       }
@@ -45,7 +39,7 @@ export default class EntryAbility extends UIAbility {
         const item: Object = candidate[i];
         if (typeof item === 'string') {
           const trimmed = item.trim();
-          if (this.isSafeExternalFileUri(trimmed) && !seen.has(trimmed) && out.length < MAX_INCOMING_URIS) {
+          if (HarmonyRuntimeHolder.isSafeExternalFileUri(trimmed) && !seen.has(trimmed) && out.length < MAX_INCOMING_URIS) {
             seen.add(trimmed);
             out.push(trimmed);
           }
@@ -116,6 +110,7 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     HarmonyRuntimeHolder.setContext(this.context);
+    this.syncColorMode(this.context.config?.colorMode);
     this.captureIncomingWant(want, false);
     hilog.info(DOMAIN, TAG, 'ClearDiff EntryAbility onCreate (deviceType=%{public}s)', deviceInfo.deviceType);
   }
@@ -125,10 +120,15 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, 'ClearDiff EntryAbility onNewWant');
   }
 
+  onConfigurationUpdate(newConfig: Configuration): void {
+    this.syncColorMode(newConfig.colorMode);
+  }
+
   onWindowStageCreate(windowStage: window.WindowStage): void {
     windowStage.getMainWindow().then((win: window.Window) => {
       HarmonyRuntimeHolder.setMainWindow(win);
       try {
+        win.setWindowBackgroundColor(HarmonyRuntimeHolder.getSystemDarkMode() ? '#1E1F22' : '#F4F6F9');
         if (deviceInfo.deviceType === '2in1' || deviceInfo.deviceType === 'tablet') {
           win.setWindowTitle('明镜比对 ClearDiff').catch(() => {});
         }

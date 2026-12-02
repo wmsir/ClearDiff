@@ -27,8 +27,8 @@
           "split",
           "floating"
         ],
-        "minWindowWidth": 960,
-        "minWindowHeight": 620,
+        "minWindowWidth": 800,
+        "minWindowHeight": 560,
         "skills": [
           {
             "entities": [

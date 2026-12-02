@@ -323,7 +323,16 @@ async function scanDuplicates() {
 
 async function handleRevealPath(p: string) {
   try {
-    await revealInExplorer(p);
+    const mode = await revealInExplorer(p);
+    if (mode === 'copied') {
+      emit(
+        'notify',
+        activeLocale.value === 'en-US'
+          ? `Copied path to clipboard: ${p}`
+          : `已复制路径至剪贴板，可在文件管理器中定位：${p}`,
+        'info',
+      );
+    }
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -520,10 +529,10 @@ function applyPreferences() {
           <label class="form-check">
             <input v-model="localPrefs.confirmBeforeDelete" type="checkbox" /> {{ t('prefConfirmBeforeDelete') }}
           </label>
-          <label class="form-check">
+          <label v-if="!isHarmony" class="form-check">
             <input v-model="localPrefs.permanentDelete" type="checkbox" /> {{ t('prefPermanentDelete') }}
           </label>
-          <label class="form-check">
+          <label v-if="!isHarmony" class="form-check">
             <input v-model="localPrefs.autoRefresh" type="checkbox" /> {{ t('prefAutoRefresh') }}
           </label>
           <label v-if="!isHarmony" class="form-check">
@@ -703,7 +712,7 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.9' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.10' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ isHarmony
             ? (activeLocale === 'en-US'

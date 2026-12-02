@@ -29,6 +29,7 @@ import {
   exportUnifiedPatch,
   getAppInfo,
   getCliLaunchArgs,
+  getHarmonySystemDarkMode,
   getShellIntegrationStatus,
   inspectGitRepo,
   isHarmonyRuntime,
@@ -61,7 +62,8 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.9';
+const FALLBACK_VERSION = '1.0.10';
+const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
 const isHarmony = computed(() => isHarmonyRuntime());
 
 const appInfo = ref<AppInfoDto | null>(null);
@@ -489,9 +491,13 @@ async function launchClipboardCompare() {
       ? isEn
         ? 'Loaded clipboard text into Left pane — paste target text on the Right to compare'
         : '已将剪贴板内容载入左侧，可在右侧粘贴目标文本立即对比'
-      : isEn
-        ? 'Opened Clipboard Quick Compare scratchpad — paste or type on both sides'
-        : '已打开剪贴板快速对比工作区，可直接粘贴或编辑两侧文本',
+      : isHarmony.value
+        ? isEn
+          ? 'Opened Clipboard Quick Compare — press Ctrl+V in Left & Right panes to compare instantly'
+          : '已打开剪贴板对比工作区，在左右两侧按 Ctrl+V 粘贴文本即可立即对比'
+        : isEn
+          ? 'Opened Clipboard Quick Compare scratchpad — paste or type on both sides'
+          : '已打开剪贴板快速对比工作区，可直接粘贴或编辑两侧文本',
     'info',
   );
 }
@@ -791,6 +797,14 @@ async function handleImportSessions() {
 
 async function updatePrefs(next: AppPreferences, silent = false) {
   const prevLocale = store.value.preferences.locale;
+  const prevTheme = store.value.preferences.theme;
+  if (isHarmony.value && next.theme !== prevTheme) {
+    try {
+      localStorage.setItem(HARMONY_THEME_OVERRIDE_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+  }
   store.value.preferences = await savePreferences(next);
   applyPreferencesToDom(store.value.preferences);
   if (
@@ -1475,6 +1489,27 @@ function handleHarmonyOpenFileEvent() {
   void openHarmonyPendingFileIfAny();
 }
 
+function applyHarmonySystemThemeIfAuto(isDark: boolean) {
+  if (!isHarmony.value) return;
+  try {
+    if (localStorage.getItem(HARMONY_THEME_OVERRIDE_KEY) === '1') return;
+  } catch {
+    // ignore storage errors
+  }
+  const target: AppPreferences['theme'] = isDark ? 'dark' : 'light';
+  if (store.value.preferences.theme !== target) {
+    store.value.preferences = { ...store.value.preferences, theme: target };
+    applyPreferencesToDom(store.value.preferences);
+  }
+}
+
+function handleHarmonyThemeChangeEvent(ev: Event) {
+  const detail = (ev as CustomEvent<{ dark?: boolean }>).detail;
+  if (typeof detail?.dark === 'boolean') {
+    applyHarmonySystemThemeIfAuto(detail.dark);
+  }
+}
+
 onMounted(async () => {
   isUnmounted = false;
   applyPreferencesToDom(store.value.preferences);
@@ -1486,6 +1521,7 @@ onMounted(async () => {
   window.addEventListener('dragend', resetDragState);
   window.addEventListener('blur', resetDragState);
   window.addEventListener('cleardiff-harmony-open-file', handleHarmonyOpenFileEvent);
+  window.addEventListener('cleardiff-harmony-theme-change', handleHarmonyThemeChangeEvent);
 
   if (isTauriRuntime()) {
     try {
@@ -1629,6 +1665,10 @@ onMounted(async () => {
       openTab(cli.kind, cli.leftPath, cli.rightPath, undefined, cli.basePath ?? undefined, cli.outputPath ?? undefined);
     }
     if (isHarmony.value) {
+      const sysDark = getHarmonySystemDarkMode();
+      if (sysDark !== null) {
+        applyHarmonySystemThemeIfAuto(sysDark);
+      }
       await openHarmonyPendingFileIfAny();
     } else if (store.value.preferences.checkUpdates !== false && !isUnmounted) {
       startupUpdateTimer = window.setTimeout(() => {
@@ -1685,6 +1725,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('dragend', resetDragState);
   window.removeEventListener('blur', resetDragState);
   window.removeEventListener('cleardiff-harmony-open-file', handleHarmonyOpenFileEvent);
+  window.removeEventListener('cleardiff-harmony-theme-change', handleHarmonyThemeChangeEvent);
   if (unlistenDragDrop) {
     unlistenDragDrop();
     unlistenDragDrop = null;

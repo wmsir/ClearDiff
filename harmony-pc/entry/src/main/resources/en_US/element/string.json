@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "ClearDiff Main Module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff Local Offline File and Folder Compare Suite"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "Compare with ClearDiff"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "Set as ClearDiff Left Side"
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
 import { HarmonyBridge, HarmonyRuntimeHolder } from '../bridge/HarmonyBridge';
@@ -11,6 +12,7 @@ const JS_PROXY_PERMISSION =
   '{"javascriptProxyPermission":{"urlPermissionList":[{"scheme":"https","host":"app.cleardiff.local","port":"","path":""}]}}';
 const MAX_RENDER_RETRIES = 3;
 const RENDER_RETRY_WINDOW_MS = 30000;
+const MAX_DROPPED_URIS = 8;
 
 const APP_CSP =
   "default-src 'self' https://app.cleardiff.local; " +
@@ -35,7 +37,7 @@ const PRIVACY_FULL_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：
 
 三、系统权限与文件访问声明
 1. 零系统权限申请：本应用未申请网络访问、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何系统权限。
-2. 单次用户授权文件访问：仅在您主动点击「浏览」「打开」「保存/导出」或在桌面与文件管理器中选择「使用明镜比对对比」「打开方式」「分享」时，通过系统文件/目录选择器或系统授权访问您单次明确指定的文件或文件夹。
+2. 单次用户授权文件访问：仅在您主动点击「浏览」「打开」「保存/导出」，或在桌面与文件管理器中选择「使用明镜比对对比」「打开方式」「分享」以及拖入文件/文件夹时，访问您单次明确指定的文件或文件夹。
 3. 剪贴板写入：仅在您主动点击「复制」类按钮时写入系统剪贴板，绝不在后台读取您的剪贴板。
 
 四、第三方组件与广告声明
@@ -65,6 +67,7 @@ struct Index {
   private bridge: HarmonyBridge = new HarmonyBridge();
   private readyTimer: number = -1;
   private renderRetryTimestamps: number[] = [];
+  @StorageProp('isDarkMode') isDarkMode: boolean = false;
   @State private privacyAccepted: boolean = false;
   @State private consentErrorText: string = '';
   @State private legalTab: 'summary' | 'privacy' | 'terms' = 'summary';
@@ -100,6 +103,12 @@ struct Index {
           .catch(() => {});
       }
     });
+    HarmonyRuntimeHolder.setColorModeChangedCallback((dark: boolean) => {
+      if (this.privacyAccepted && this.pageReady && !this.renderCrashed) {
+        const js = `window.dispatchEvent(new CustomEvent('cleardiff-harmony-theme-change',{detail:{dark:${dark ? 'true' : 'false'}}}))`;
+        this.controller.runJavaScript(js).catch(() => {});
+      }
+    });
     if (this.privacyAccepted) {
       this.armReadyTimer();
     }
@@ -108,6 +117,7 @@ struct Index {
   aboutToDisappear(): void {
     HarmonyRuntimeHolder.setPrivacyChangedCallback(null);
     HarmonyRuntimeHolder.setOpenFileCallback(null);
+    HarmonyRuntimeHolder.setColorModeChangedCallback(null);
     this.clearReadyTimer();
   }
 
@@ -119,7 +129,7 @@ struct Index {
           return true;
         }
       } catch {
-        // ignore WebView history check error
+        // ignore history check error
       }
     }
     return false;
@@ -188,6 +198,52 @@ struct Index {
     this.renderCrashed = false;
     this.pageReady = false;
     this.armReadyTimer();
+  }
+
+  private handleNativeDrop(event: DragEvent): void {
+    try {
+      const dragData = event.getData();
+      if (!dragData) return;
+      const records = dragData.getRecords();
+      if (!records || records.length === 0) return;
+      const uris: string[] = [];
+      const seen = new Set<string>();
+      for (let i = 0; i < records.length; i++) {
+        if (uris.length >= MAX_DROPPED_URIS) break;
+        const rec = records[i];
+        const recType = rec.getType();
+        let candidate = '';
+        if (
+          recType === uniformTypeDescriptor.UniformDataType.FOLDER ||
+          recType === uniformTypeDescriptor.UniformDataType.DIRECTORY
+        ) {
+          const folderRec = rec as unifiedDataChannel.Folder;
+          candidate = folderRec.folderUri || folderRec.uri || '';
+        } else if (
+          recType === uniformTypeDescriptor.UniformDataType.FILE ||
+          recType === 'general.file-uri' ||
+          recType === uniformTypeDescriptor.UniformDataType.IMAGE ||
+          recType === uniformTypeDescriptor.UniformDataType.VIDEO ||
+          recType === uniformTypeDescriptor.UniformDataType.AUDIO
+        ) {
+          const fileRec = rec as unifiedDataChannel.File;
+          candidate = fileRec.uri || '';
+        }
+        const trimmed = candidate.trim();
+        if (trimmed && HarmonyRuntimeHolder.isSafeExternalFileUri(trimmed) && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          uris.push(trimmed);
+        }
+      }
+      if (uris.length > 0) {
+        event.setResult(DragResult.DRAG_SUCCESSFUL);
+        HarmonyRuntimeHolder.setPendingOpenPayload(uris, 'dropCompare');
+        hilog.info(DOMAIN, TAG, 'Captured %{public}d dragged URI(s)', uris.length);
+        HarmonyRuntimeHolder.notifyOpenFile();
+      }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Native drop skipped: %{private}s', String(err));
+    }
   }
 
   private isAppOriginUrl(url: string): boolean {
@@ -304,167 +360,198 @@ struct Index {
 
   @Builder
   private PrivacyConsentGate() {
-    Column() {
-      Column({ space: 16 }) {
-        Row({ space: 12 }) {
-          Stack() {
-            Text('明')
-              .fontSize(22)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#FFFFFF')
-          }
-          .width(44)
-          .height(44)
-          .borderRadius(12)
-          .linearGradient({
-            angle: 135,
-            colors: [['#2563EB', 0.0], ['#0EA5E9', 1.0]]
-          })
-
-          Column({ space: 2 }) {
-            Text('欢迎使用 明镜比对 ClearDiff')
-              .fontSize(20)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#0F172A')
-            Text('专业纯本地离线文件与目录对比合并工作台')
-              .fontSize(13)
-              .fontColor('#64748B')
-          }
-          .alignItems(HorizontalAlign.Start)
-        }
-        .width('100%')
-
-        Row({ space: 8 }) {
-          Button('隐私保护摘要')
-            .type(ButtonType.Normal)
-            .fontSize(13)
-            .height(34)
-            .borderRadius(8)
-            .backgroundColor(this.legalTab === 'summary' ? '#EFF6FF' : '#F1F5F9')
-            .fontColor(this.legalTab === 'summary' ? '#1D4ED8' : '#475569')
-            .onClick(() => {
-              this.legalTab = 'summary';
-            })
-
-          Button('《隐私政策》全文')
-            .type(ButtonType.Normal)
-            .fontSize(13)
-            .height(34)
-            .borderRadius(8)
-            .backgroundColor(this.legalTab === 'privacy' ? '#EFF6FF' : '#F1F5F9')
-            .fontColor(this.legalTab === 'privacy' ? '#1D4ED8' : '#475569')
-            .onClick(() => {
-              this.legalTab = 'privacy';
-            })
-
-          Button('《用户协议》全文')
-            .type(ButtonType.Normal)
-            .fontSize(13)
-            .height(34)
-            .borderRadius(8)
-            .backgroundColor(this.legalTab === 'terms' ? '#EFF6FF' : '#F1F5F9')
-            .fontColor(this.legalTab === 'terms' ? '#1D4ED8' : '#475569')
-            .onClick(() => {
-              this.legalTab = 'terms';
-            })
-        }
-        .width('100%')
-
-        Scroll() {
-          Column({ space: 10 }) {
-            if (this.legalTab === 'summary') {
-              Text('在您开始使用前，请仔细阅读并充分理解《隐私政策》与《用户协议》。您点击「同意并继续」前，本应用不会加载工作区，也不会采集任何信息。')
-                .fontSize(13.5)
-                .lineHeight(22)
-                .fontColor('#334155')
-
-              Text('1. 纯本地离线运行、零权限申请：本应用未申请网络权限及其他任何敏感系统权限，全部文本、目录、三路合并、表格、二进制与图片比对均在本地完成，绝不上传任何文件或隐私数据。')
-                .fontSize(13)
-                .lineHeight(21)
-                .fontColor('#475569')
-
-              Text('2. 系统单次授权文件访问：仅在您主动通过系统文件/目录选择器、右键对比或打开方式指定目标时，才访问您单次明确授权的文件或文件夹。')
-                .fontSize(13)
-                .lineHeight(21)
-                .fontColor('#475569')
-
-              Text('3. 零广告与随时撤回：无任何广告与数据追踪。您可随时在应用右上角「隐私与关于」中再次查阅条款或一键「撤回隐私同意」（立即清空全部本地配置与缓存）。')
-                .fontSize(13)
-                .lineHeight(21)
-                .fontColor('#475569')
-            } else if (this.legalTab === 'privacy') {
-              Text(PRIVACY_FULL_TEXT)
-                .fontSize(13)
-                .lineHeight(22)
-                .fontColor('#334155')
-            } else {
-              Text(TERMS_FULL_TEXT)
-                .fontSize(13)
-                .lineHeight(22)
-                .fontColor('#334155')
+    Scroll() {
+      Column() {
+        Column({ space: 16 }) {
+          Row({ space: 12 }) {
+            Stack() {
+              Text('明')
+                .fontSize(22)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
             }
+            .width(44)
+            .height(44)
+            .borderRadius(12)
+            .linearGradient({
+              angle: 135,
+              colors: [['#2563EB', 0.0], ['#0EA5E9', 1.0]]
+            })
+
+            Column({ space: 2 }) {
+              Text('欢迎使用 明镜比对 ClearDiff')
+                .fontSize(20)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(this.isDarkMode ? '#F1F5F9' : '#0F172A')
+              Text('专业纯本地离线文件与目录对比合并工作台')
+                .fontSize(13)
+                .fontColor(this.isDarkMode ? '#94A3B8' : '#64748B')
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
           }
-          .alignItems(HorizontalAlign.Start)
           .width('100%')
-          .padding(14)
-        }
-        .width('100%')
-        .height(270)
-        .backgroundColor('#F8FAFC')
-        .borderRadius(10)
-        .border({ width: 1, color: '#E2E8F0' })
 
-        if (this.consentErrorText.length > 0) {
-          Text(this.consentErrorText)
-            .fontSize(12.5)
-            .fontColor('#DC2626')
+          Row({ space: 8 }) {
+            Button('隐私保护摘要')
+              .type(ButtonType.Normal)
+              .fontSize(13)
+              .height(34)
+              .borderRadius(8)
+              .backgroundColor(
+                this.legalTab === 'summary'
+                  ? (this.isDarkMode ? '#1E3A5F' : '#EFF6FF')
+                  : (this.isDarkMode ? '#2B2F38' : '#F1F5F9')
+              )
+              .fontColor(
+                this.legalTab === 'summary'
+                  ? (this.isDarkMode ? '#93C5FD' : '#1D4ED8')
+                  : (this.isDarkMode ? '#CBD5E1' : '#475569')
+              )
+              .onClick(() => {
+                this.legalTab = 'summary';
+              })
+
+            Button('《隐私政策》全文')
+              .type(ButtonType.Normal)
+              .fontSize(13)
+              .height(34)
+              .borderRadius(8)
+              .backgroundColor(
+                this.legalTab === 'privacy'
+                  ? (this.isDarkMode ? '#1E3A5F' : '#EFF6FF')
+                  : (this.isDarkMode ? '#2B2F38' : '#F1F5F9')
+              )
+              .fontColor(
+                this.legalTab === 'privacy'
+                  ? (this.isDarkMode ? '#93C5FD' : '#1D4ED8')
+                  : (this.isDarkMode ? '#CBD5E1' : '#475569')
+              )
+              .onClick(() => {
+                this.legalTab = 'privacy';
+              })
+
+            Button('《用户协议》全文')
+              .type(ButtonType.Normal)
+              .fontSize(13)
+              .height(34)
+              .borderRadius(8)
+              .backgroundColor(
+                this.legalTab === 'terms'
+                  ? (this.isDarkMode ? '#1E3A5F' : '#EFF6FF')
+                  : (this.isDarkMode ? '#2B2F38' : '#F1F5F9')
+              )
+              .fontColor(
+                this.legalTab === 'terms'
+                  ? (this.isDarkMode ? '#93C5FD' : '#1D4ED8')
+                  : (this.isDarkMode ? '#CBD5E1' : '#475569')
+              )
+              .onClick(() => {
+                this.legalTab = 'terms';
+              })
+          }
+          .width('100%')
+
+          Scroll() {
+            Column({ space: 10 }) {
+              if (this.legalTab === 'summary') {
+                Text('在您开始使用前，请仔细阅读并充分理解《隐私政策》与《用户协议》。您点击「同意并继续」前，本应用不会加载工作区，也不会采集任何信息。')
+                  .fontSize(13.5)
+                  .lineHeight(22)
+                  .fontColor(this.isDarkMode ? '#E2E8F0' : '#334155')
+
+                Text('1. 纯本地离线运行、零权限申请：本应用未申请网络权限及其他任何敏感系统权限，全部文本、目录、三路合并、表格、二进制与图片比对均在本地完成，绝不上传任何文件或隐私数据。')
+                  .fontSize(13)
+                  .lineHeight(21)
+                  .fontColor(this.isDarkMode ? '#CBD5E1' : '#475569')
+
+                Text('2. 系统单次授权文件访问：仅在您主动通过系统文件/目录选择器、右键对比、拖入文件或打开方式指定目标时，才访问您单次明确授权的文件或文件夹。')
+                  .fontSize(13)
+                  .lineHeight(21)
+                  .fontColor(this.isDarkMode ? '#CBD5E1' : '#475569')
+
+                Text('3. 零广告与随时撤回：无任何广告与数据追踪。您可随时在应用右上角「隐私与关于」中再次查阅条款或一键「撤回隐私同意」（立即清空全部本地配置与缓存）。')
+                  .fontSize(13)
+                  .lineHeight(21)
+                  .fontColor(this.isDarkMode ? '#CBD5E1' : '#475569')
+              } else if (this.legalTab === 'privacy') {
+                Text(PRIVACY_FULL_TEXT)
+                  .fontSize(13)
+                  .lineHeight(22)
+                  .fontColor(this.isDarkMode ? '#E2E8F0' : '#334155')
+              } else {
+                Text(TERMS_FULL_TEXT)
+                  .fontSize(13)
+                  .lineHeight(22)
+                  .fontColor(this.isDarkMode ? '#E2E8F0' : '#334155')
+              }
+            }
+            .alignItems(HorizontalAlign.Start)
             .width('100%')
+            .padding(14)
+          }
+          .width('100%')
+          .height(250)
+          .backgroundColor(this.isDarkMode ? '#181A1F' : '#F8FAFC')
+          .borderRadius(10)
+          .border({ width: 1, color: this.isDarkMode ? '#334155' : '#E2E8F0' })
+
+          if (this.consentErrorText.length > 0) {
+            Text(this.consentErrorText)
+              .fontSize(12.5)
+              .fontColor(this.isDarkMode ? '#F87171' : '#DC2626')
+              .width('100%')
+          }
+
+          Row({ space: 12 }) {
+            Button('暂不同意并退出')
+              .type(ButtonType.Normal)
+              .layoutWeight(1)
+              .height(42)
+              .borderRadius(10)
+              .backgroundColor(this.isDarkMode ? '#2B2F38' : '#F1F5F9')
+              .fontColor(this.isDarkMode ? '#CBD5E1' : '#475569')
+              .fontSize(14)
+              .onClick(() => {
+                this.declinePrivacy();
+              })
+
+            Button('同意并继续')
+              .type(ButtonType.Normal)
+              .layoutWeight(1)
+              .height(42)
+              .borderRadius(10)
+              .backgroundColor('#2563EB')
+              .fontColor('#FFFFFF')
+              .fontSize(14)
+              .fontWeight(FontWeight.Medium)
+              .onClick(() => {
+                this.acceptPrivacy();
+              })
+          }
+          .width('100%')
+
+          Text('运营主体：包头市青山区精诚科创网络科技工作室 · 陕ICP备2026025219号 · admin@fwpt.cn')
+            .fontSize(11.5)
+            .fontColor(this.isDarkMode ? '#64748B' : '#94A3B8')
         }
-
-        Row({ space: 12 }) {
-          Button('暂不同意并退出')
-            .type(ButtonType.Normal)
-            .layoutWeight(1)
-            .height(42)
-            .borderRadius(10)
-            .backgroundColor('#F1F5F9')
-            .fontColor('#475569')
-            .fontSize(14)
-            .onClick(() => {
-              this.declinePrivacy();
-            })
-
-          Button('同意并继续')
-            .type(ButtonType.Normal)
-            .layoutWeight(1)
-            .height(42)
-            .borderRadius(10)
-            .backgroundColor('#2563EB')
-            .fontColor('#FFFFFF')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .onClick(() => {
-              this.acceptPrivacy();
-            })
-        }
-        .width('100%')
-
-        Text('运营主体：包头市青山区精诚科创网络科技工作室 · 陕ICP备2026025219号 · admin@fwpt.cn')
-          .fontSize(11.5)
-          .fontColor('#94A3B8')
+        .width('92%')
+        .constraintSize({ maxWidth: 660 })
+        .padding(24)
+        .backgroundColor(this.isDarkMode ? '#22252B' : '#FFFFFF')
+        .borderRadius(16)
+        .border({ width: 1, color: this.isDarkMode ? '#334155' : '#E2E8F0' })
+        .shadow({ radius: 28, color: this.isDarkMode ? '#40000000' : '#1A0F172A', offsetX: 0, offsetY: 12 })
       }
-      .width(660)
-      .padding(28)
-      .backgroundColor('#FFFFFF')
-      .borderRadius(16)
-      .border({ width: 1, color: '#E2E8F0' })
-      .shadow({ radius: 28, color: '#1A0F172A', offsetX: 0, offsetY: 12 })
+      .width('100%')
+      .constraintSize({ minHeight: '100%' })
+      .padding({ top: 16, bottom: 16 })
+      .justifyContent(FlexAlign.Center)
+      .alignItems(HorizontalAlign.Center)
     }
     .width('100%')
     .height('100%')
-    .justifyContent(FlexAlign.Center)
-    .alignItems(HorizontalAlign.Center)
-    .backgroundColor('#F4F6F9')
+    .backgroundColor(this.isDarkMode ? '#14161A' : '#F4F6F9')
   }
 
   @Builder
@@ -473,10 +560,10 @@ struct Index {
       Text('工作台界面发生异常中断')
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
-        .fontColor('#0F172A')
+        .fontColor(this.isDarkMode ? '#F1F5F9' : '#0F172A')
       Text('检测到界面连续异常退出，已暂停自动重载以保护系统资源。')
         .fontSize(13.5)
-        .fontColor('#64748B')
+        .fontColor(this.isDarkMode ? '#94A3B8' : '#64748B')
       Row({ space: 12 }) {
         Button('清理缓存并重新加载')
           .type(ButtonType.Normal)
@@ -492,8 +579,8 @@ struct Index {
           .type(ButtonType.Normal)
           .height(38)
           .borderRadius(8)
-          .backgroundColor('#F1F5F9')
-          .fontColor('#475569')
+          .backgroundColor(this.isDarkMode ? '#2B2F38' : '#F1F5F9')
+          .fontColor(this.isDarkMode ? '#CBD5E1' : '#475569')
           .fontSize(13.5)
           .onClick(() => {
             void this.bridge.exitApp();
@@ -504,7 +591,7 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .alignItems(HorizontalAlign.Center)
-    .backgroundColor('#F4F6F9')
+    .backgroundColor(this.isDarkMode ? '#14161A' : '#F4F6F9')
   }
 
   build() {
@@ -517,7 +604,7 @@ struct Index {
         Web({ src: APP_ENTRY_URL, controller: this.controller })
           .width('100%')
           .height('100%')
-          .backgroundColor('#F4F6F9')
+          .backgroundColor(this.isDarkMode ? '#1E1F22' : '#F4F6F9')
           .javaScriptAccess(true)
           .domStorageAccess(true)
           .databaseAccess(false)
@@ -608,6 +695,7 @@ struct Index {
             methodList: [
               'getPlatform',
               'getAppVersion',
+              'isSystemDarkMode',
               'readPrivacyAccepted',
               'revokePrivacyConsent',
               'consumePendingOpenPayloadJson',
@@ -640,18 +728,28 @@ struct Index {
         if (!this.pageReady) {
           Column({ space: 12 }) {
             LoadingProgress().width(36).height(36).color('#2563EB')
-            Text('明镜比对 ClearDiff').fontSize(15).fontColor('#4B5565')
+            Text('明镜比对 ClearDiff')
+              .fontSize(15)
+              .fontColor(this.isDarkMode ? '#CBD5E1' : '#4B5565')
           }
           .width('100%')
           .height('100%')
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
-          .backgroundColor('#F4F6F9')
+          .backgroundColor(this.isDarkMode ? '#1E1F22' : '#F4F6F9')
         }
       }
       .width('100%')
       .height('100%')
-      .backgroundColor('#F4F6F9')
+      .backgroundColor(this.isDarkMode ? '#1E1F22' : '#F4F6F9')
+      .allowDrop([
+        uniformTypeDescriptor.UniformDataType.FILE,
+        uniformTypeDescriptor.UniformDataType.FOLDER,
+        uniformTypeDescriptor.UniformDataType.DIRECTORY
+      ])
+      .onDrop((event: DragEvent) => {
+        this.handleNativeDrop(event);
+      })
     }
   }
 }

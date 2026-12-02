@@ -2389,9 +2389,17 @@ async function copyFilePath(relPath: string) {
   }
 }
 
-function revealFileOnDisk(file: GitChangedFile) {
+async function revealFileOnDisk(file: GitChangedFile) {
   if (!result.value) return;
-  void revealInExplorer(joinRepoPath(result.value.repoRoot, file.path));
+  const full = joinRepoPath(result.value.repoRoot, file.path);
+  try {
+    const mode = await revealInExplorer(full);
+    if (mode === 'copied') {
+      emit('notify', tr(`已复制路径: ${full}`, `Copied path: ${full}`), 'info');
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
 }
 
 function setCommitAsRef(commit: GitCommitInfo, side: 'left' | 'right') {

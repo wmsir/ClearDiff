@@ -333,6 +333,12 @@ jobs:
             | **鸿蒙 PC (HarmonyOS 5 / API 12+)** | `ClearDiff-*-harmonyos-pc-project.zip` | 内置已编译前端与 ArkTS `@kit.CoreFileKit` 原生工程，DevEco Studio / hvigor 一键签出 `.hap` / `.app` |
             | **完整性校验** | `SHA256SUMS.txt` | 全平台安装包 SHA-256 校验清单 |
 
+            ### v1.0.10 版本亮点 / Highlights
+            - **华为应用市场（AGC）鸿蒙电脑全项发布标准专项完善与验收**：
+              - **全链路系统深色模式跟随**：新增深色启动页资源（`resources/dark/element/color.json`），`EntryAbility` 监听 `onConfigurationUpdate` 实时同步系统深浅色至原生《隐私政策》确认页、异常恢复页、窗口底色与主工作台界面；同时响应窗口尺寸变化，最小自由窗口下探至 `800 × 560` 流畅适配鸿蒙 PC 50% 左右分屏。
+              - **桌面原生拖拽对比 & 中英系统双语资源**：接入 `@kit.ArkData`（`allowDrop` / `onDrop`）支持从鸿蒙桌面/文件管理器直接拖入多文件或双文件夹开启对比；补齐 `en_US` 英文应用名与右键菜单资源。
+              - **键盘焦点导航与零死按钮体验**：为全部交互控件补齐清晰的 `:focus-visible` 键盘焦点环；修复鸿蒙离线沙箱下「在文件管理器中定位」与「剪贴板快速对比」反馈提示，隐藏仅传统桌面端生效的偏好开关，并通过华为官方 `CodeLinter`、`hvigorw` Release 编包与 `app_check_tool.jar` 静态扫描全项核验。
+
             ### v1.0.9 版本亮点 / Highlights
             - **鸿蒙 PC 桌面/文件管理器右键多选文件夹直接对比**：
               - 接入鸿蒙 PC 官方 `fileContextMenu` 右键扩展菜单（`resources/base/profile/menu.json`）及系统多选「分享 / 打开方式」能力：在桌面或文件管理器中同时选中 **2 个文件夹或 2 个文件** → 右键（或在「更多」菜单中）点击 **「使用明镜比对对比」** 即可一键启动并自动对比；选中 3 个文件夹自动开启三方文件夹合并；单选 1 项右键「设为明镜比对左侧对比项」支持两步跨目录对比。

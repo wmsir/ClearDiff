@@ -834,7 +834,10 @@ function openConflict(c: FolderMergeConflict) {
 async function reveal(path?: string | null) {
   if (!path) return;
   try {
-    await revealInExplorer(path);
+    const mode = await revealInExplorer(path);
+    if (mode === 'copied') {
+      emit('notify', tr(`已复制路径，可在文件管理器中定位: ${path}`, `Copied path to clipboard: ${path}`), 'info');
+    }
   } catch (err) {
     emit('notify', String(err), 'error');
   }
