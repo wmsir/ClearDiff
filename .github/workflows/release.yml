@@ -333,6 +333,12 @@ jobs:
             | **鸿蒙 PC (HarmonyOS 5 / API 12+)** | `ClearDiff-*-harmonyos-pc-project.zip` | 内置已编译前端与 ArkTS `@kit.CoreFileKit` 原生工程，DevEco Studio / hvigor 一键签出 `.hap` / `.app` |
             | **完整性校验** | `SHA256SUMS.txt` | 全平台安装包 SHA-256 校验清单 |
 
+            ### v1.0.11 版本亮点 / Highlights
+            - **公网独立合规页上线与端侧真文件能力全打通**：
+              - 官网正式发布明镜比对专属《隐私政策》（`https://fwpt.cn/cleardiff-privacy.html`）与《用户协议》（`https://fwpt.cn/cleardiff-terms.html`），端内条款与华为 AGC 审核链接 100% 一致（纯本地离线、零个人信息收集、零系统权限申请）。
+              - 鸿蒙 PC 原生接入 `fs.utimes` 打通文件夹对比「同步时间戳」；三方文件夹合并执行时真实创建输出空目录；图片对比升级真实魔数格式识别（PNG/JPEG/WebP/GIF/BMP/ICO/SVG/AVIF）与真实 SHA-256 哈希比对；表格/Git 离线边界提示更清晰。
+              - 原生首次隐私确认页、崩溃恢复页及主工作台支持自动跟随系统语言（简体中文 / English）。
+
             ### v1.0.10 版本亮点 / Highlights
             - **华为应用市场（AGC）鸿蒙电脑全项发布标准专项完善与验收**：
               - **全链路系统深色模式跟随**：新增深色启动页资源（`resources/dark/element/color.json`），`EntryAbility` 监听 `onConfigurationUpdate` 实时同步系统深浅色至原生《隐私政策》确认页、异常恢复页、窗口底色与主工作台界面；同时响应窗口尺寸变化，最小自由窗口下探至 `800 × 560` 流畅适配鸿蒙 PC 50% 左右分屏。

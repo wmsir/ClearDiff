@@ -30,6 +30,7 @@ import {
   getAppInfo,
   getCliLaunchArgs,
   getHarmonySystemDarkMode,
+  getHarmonySystemLanguage,
   getShellIntegrationStatus,
   inspectGitRepo,
   isHarmonyRuntime,
@@ -62,8 +63,9 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.10';
+const FALLBACK_VERSION = '1.0.11';
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
+const HARMONY_LOCALE_OVERRIDE_KEY = 'cleardiff.harmonyLocaleManual';
 const isHarmony = computed(() => isHarmonyRuntime());
 
 const appInfo = ref<AppInfoDto | null>(null);
@@ -801,6 +803,13 @@ async function updatePrefs(next: AppPreferences, silent = false) {
   if (isHarmony.value && next.theme !== prevTheme) {
     try {
       localStorage.setItem(HARMONY_THEME_OVERRIDE_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+  }
+  if (isHarmony.value && next.locale !== prevLocale) {
+    try {
+      localStorage.setItem(HARMONY_LOCALE_OVERRIDE_KEY, '1');
     } catch {
       // ignore storage errors
     }
@@ -1668,6 +1677,19 @@ onMounted(async () => {
       const sysDark = getHarmonySystemDarkMode();
       if (sysDark !== null) {
         applyHarmonySystemThemeIfAuto(sysDark);
+      }
+      const sysLang = getHarmonySystemLanguage();
+      if (sysLang) {
+        let localeManual = false;
+        try {
+          localeManual = localStorage.getItem(HARMONY_LOCALE_OVERRIDE_KEY) === '1';
+        } catch {
+          // ignore
+        }
+        if (!localeManual && store.value.preferences.locale !== sysLang) {
+          store.value.preferences = { ...store.value.preferences, locale: sysLang };
+          applyPreferencesToDom(store.value.preferences);
+        }
       }
       await openHarmonyPendingFileIfAny();
     } else if (store.value.preferences.checkUpdates !== false && !isUnmounted) {

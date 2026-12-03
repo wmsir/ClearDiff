@@ -982,6 +982,16 @@ async function loadRepo(autoCompare = true) {
   emit('status', tr('正在读取 Git 仓库信息...', 'Inspecting Git repository...'));
   try {
     const info = await inspectGitRepo(target);
+    if (!isTauriRuntime() && !target.startsWith('demo://')) {
+      emit(
+        'notify',
+        tr(
+          '当前 Git 审查工作台处于离线演示仓库模式；如需对比本机代码文件夹差异，请使用「文件夹比较」或「三方文件夹合并」',
+          'Git Review is running in offline sample-repository mode here. Use Folder Compare or 3-Way Folder Merge to diff local code directories.',
+        ),
+        'info',
+      );
+    }
     const repoChanged = !result.value || result.value.repoRoot !== info.repoRoot;
     repoInfo.value = info;
     repoInput.value = info.repoRoot;

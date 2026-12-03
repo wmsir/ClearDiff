@@ -170,6 +170,18 @@ export function getHarmonySystemDarkMode(): boolean | null {
   }
 }
 
+export function getHarmonySystemLanguage(): 'zh-CN' | 'en-US' | null {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.getSystemLanguage !== 'function') return null;
+  try {
+    const lang = String(harmony.getSystemLanguage() || '').trim().toLowerCase();
+    if (!lang) return null;
+    return lang.startsWith('en') ? 'en-US' : 'zh-CN';
+  } catch {
+    return null;
+  }
+}
+
 export async function getAppInfo(): Promise<AppInfoDto> {
   if (isTauriRuntime()) {
     return invoke<AppInfoDto>('get_app_info_cmd');
@@ -177,14 +189,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.10',
+      version: harmony.getAppVersion() || '1.0.11',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: '本机离线工作区',
     };
   }
   return {
-    version: '1.0.10',
+    version: '1.0.11',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -763,7 +775,10 @@ export async function deletePath(target: string, permanent?: boolean): Promise<v
 export async function touchPath(target: string, timestampMs?: number | null): Promise<void> {
   if (isTauriRuntime()) {
     await invoke('touch_path_cmd', { target, timestampMs: timestampMs ?? null });
+    return;
   }
+  const web = await loadWebEngine();
+  await web.touchPathWeb(target, timestampMs);
 }
 
 export async function exportFolderDiffHtml(
@@ -794,6 +809,12 @@ export async function compareTableFiles(
       rightPath,
       options,
     });
+  }
+  const isSpreadsheet = (p: string) => /\.(xlsx|xls|xlsm|xlsb|ods)$/i.test(p.trim());
+  if (isSpreadsheet(leftPath) || isSpreadsheet(rightPath)) {
+    throw new Error(
+      '当前离线工作台直接支持 CSV / TSV / JSON 表格对比；如需对比 Excel 工作簿，请先另存为 CSV 或 JSON 文件后载入 / CSV, TSV, and JSON files are supported directly here; please export Excel workbooks to CSV or JSON first.',
+    );
   }
   const web = await loadWebEngine();
   const [lDoc, rDoc] = await Promise.all([

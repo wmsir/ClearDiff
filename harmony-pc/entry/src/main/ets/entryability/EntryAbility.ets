@@ -24,6 +24,13 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private syncLocale(language: string | undefined): void {
+    const lang = typeof language === 'string' && language.trim() ? language.trim() : 'zh-CN';
+    const isEn = lang.toLowerCase().startsWith('en');
+    AppStorage.setOrCreate<boolean>('isEnglishLocale', isEn);
+    HarmonyRuntimeHolder.setSystemLanguage(isEn ? 'en-US' : 'zh-CN');
+  }
+
   private appendSafeUris(candidate: Object | undefined, out: string[], seen: Set<string>): void {
     if (!candidate) return;
     if (typeof candidate === 'string') {
@@ -111,6 +118,7 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     HarmonyRuntimeHolder.setContext(this.context);
     this.syncColorMode(this.context.config?.colorMode);
+    this.syncLocale(this.context.config?.language);
     this.captureIncomingWant(want, false);
     hilog.info(DOMAIN, TAG, 'ClearDiff EntryAbility onCreate (deviceType=%{public}s)', deviceInfo.deviceType);
   }
@@ -122,6 +130,7 @@ export default class EntryAbility extends UIAbility {
 
   onConfigurationUpdate(newConfig: Configuration): void {
     this.syncColorMode(newConfig.colorMode);
+    this.syncLocale(newConfig.language);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {

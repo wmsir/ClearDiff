@@ -59,6 +59,7 @@ export interface HarmonyBridgeApi {
   getPlatform(): string;
   getAppVersion(): string;
   isSystemDarkMode?(): boolean;
+  getSystemLanguage?(): string;
   readPrivacyAccepted?(): boolean;
   revokePrivacyConsent?(): boolean;
   consumePendingOpenPayloadJson?(): string;
@@ -77,6 +78,7 @@ export interface HarmonyBridgeApi {
   deletePath(targetPath: string): Promise<boolean>;
   renamePath?(srcPath: string, newName: string): Promise<string>;
   createDir?(parentPath: string, dirName: string): Promise<string>;
+  touchPath?(targetPath: string, timestampMs: number): Promise<boolean>;
   openExternalUrl(url: string): Promise<boolean>;
   windowAction(action: string): Promise<void>;
   exitApp?(): Promise<void>;
@@ -536,6 +538,22 @@ export async function createDirPathWeb(parent: string, dirName: string): Promise
   DEMO_FILES.set(`${dst}/.keep`, new Uint8Array());
   DEMO_MTIMES.set(`${dst}/.keep`, Date.now());
   return dst;
+}
+
+export async function touchPathWeb(target: string, timestampMs?: number | null): Promise<void> {
+  ensureDemoSeeded();
+  const safeMs = typeof timestampMs === 'number' && Number.isFinite(timestampMs) && timestampMs > 0 ? Math.floor(timestampMs) : Date.now();
+  const harmony = getHarmonyBridge();
+  if (harmony && !target.startsWith('demo://') && typeof harmony.touchPath === 'function') {
+    const ok = await harmony.touchPath(target, safeMs);
+    if (!ok) {
+      throw new Error(`无法更新文件时间戳: ${target}`);
+    }
+    return;
+  }
+  if (DEMO_FILES.has(target)) {
+    DEMO_MTIMES.set(target, safeMs);
+  }
 }
 
 function decodeTextWithEncoding(
@@ -1764,6 +1782,16 @@ export async function executeFolderMergeWeb(
           // ignore if absent in outputDir
         }
       } else {
+        const parts = e.relPath.split('/').filter(Boolean);
+        let curParent = cleanOut;
+        for (const part of parts) {
+          try {
+            await createDirPathWeb(curParent, part);
+          } catch {
+            // directory may already exist
+          }
+          curParent = `${curParent}/${part}`;
+        }
         report.createdDirs++;
       }
       continue;
@@ -2250,22 +2278,71 @@ function loadImg(url: string): Promise<HTMLImageElement> {
   });
 }
 
+function sniffImageFormatAndMime(path: string, bytes: Uint8Array): { format: string; mime: string } {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { format: 'PNG', mime: 'image/png' };
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { format: 'JPEG', mime: 'image/jpeg' };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return { format: 'WEBP', mime: 'image/webp' };
+  }
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    return { format: 'GIF', mime: 'image/gif' };
+  }
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return { format: 'BMP', mime: 'image/bmp' };
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00) {
+    return { format: 'ICO', mime: 'image/x-icon' };
+  }
+  const ext = (path.split('.').pop() || 'png').toLowerCase();
+  if (ext === 'jpg' || ext === 'jpeg') return { format: 'JPEG', mime: 'image/jpeg' };
+  if (ext === 'webp') return { format: 'WEBP', mime: 'image/webp' };
+  if (ext === 'gif') return { format: 'GIF', mime: 'image/gif' };
+  if (ext === 'bmp') return { format: 'BMP', mime: 'image/bmp' };
+  if (ext === 'ico') return { format: 'ICO', mime: 'image/x-icon' };
+  if (ext === 'svg') return { format: 'SVG', mime: 'image/svg+xml' };
+  if (ext === 'avif') return { format: 'AVIF', mime: 'image/avif' };
+  return { format: 'PNG', mime: 'image/png' };
+}
+
 export async function compareImagesWeb(
   leftPath: string,
   rightPath: string,
   tolerance: number,
   ignoreAlpha: boolean,
 ): Promise<ImageCompareResult> {
-  const resolveUrl = async (p: string, side: 'left' | 'right'): Promise<{ url: string; size: number }> => {
+  const resolveUrl = async (
+    p: string,
+    side: 'left' | 'right',
+  ): Promise<{ url: string; size: number; format: string; sha256: string }> => {
     if (p.startsWith('demo://images/')) {
       const url = makeDemoImageDataUrl(p.includes('before') || side === 'left' ? 'left' : 'right');
-      return { url, size: Math.round(url.length * 0.75) };
+      const b64Part = url.split(',')[1] || '';
+      const raw = base64ToBytes(b64Part);
+      return { url, size: raw.length, format: 'PNG', sha256: await sha256BytesWeb(raw) };
     }
-    if (p.startsWith('data:image/')) return { url: p, size: Math.round(p.length * 0.75) };
+    if (p.startsWith('data:image/')) {
+      const m = /^data:image\/([a-z0-9+.-]+);base64,/i.exec(p);
+      const b64Part = p.split(',')[1] || '';
+      const raw = base64ToBytes(b64Part);
+      return {
+        url: p,
+        size: raw.length,
+        format: (m?.[1] || 'PNG').toUpperCase(),
+        sha256: await sha256BytesWeb(raw),
+      };
+    }
     const bytes = await readRawBytesWeb(p);
-    const ext = (p.split('.').pop() || 'png').toLowerCase();
-    const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png';
-    return { url: `data:${mime};base64,${bytesToBase64(bytes)}`, size: bytes.length };
+    const { format, mime } = sniffImageFormatAndMime(p, bytes);
+    const sha256 = await sha256BytesWeb(bytes);
+    return { url: `data:${mime};base64,${bytesToBase64(bytes)}`, size: bytes.length, format, sha256 };
   };
 
   const [lRes, rRes] = await Promise.all([resolveUrl(leftPath, 'left'), resolveUrl(rightPath, 'right')]);
@@ -2360,11 +2437,11 @@ export async function compareImagesWeb(
   return {
     left: {
       path: leftPath, width: lImg.naturalWidth, height: lImg.naturalHeight,
-      format: 'PNG', colorType: 'Rgba8', fileSize: lRes.size, sha256: 'local-canvas', dataUrl: lRes.url,
+      format: lRes.format, colorType: lRes.format === 'JPEG' || lRes.format === 'BMP' ? 'Rgb8' : 'Rgba8', fileSize: lRes.size, sha256: lRes.sha256, dataUrl: lRes.url,
     },
     right: {
       path: rightPath, width: rImg.naturalWidth, height: rImg.naturalHeight,
-      format: 'PNG', colorType: 'Rgba8', fileSize: rRes.size, sha256: 'local-canvas', dataUrl: rRes.url,
+      format: rRes.format, colorType: rRes.format === 'JPEG' || rRes.format === 'BMP' ? 'Rgb8' : 'Rgba8', fileSize: rRes.size, sha256: rRes.sha256, dataUrl: rRes.url,
     },
     diffDataUrl: diffCanvas.toDataURL('image/png'),
     stats: {

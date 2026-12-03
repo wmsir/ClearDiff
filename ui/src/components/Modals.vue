@@ -52,7 +52,7 @@ const cmdListRef = ref<HTMLDivElement | null>(null);
 const isHarmony = computed(() => isHarmonyRuntime());
 const aboutLegalTab = ref<'summary' | 'privacy' | 'terms'>('summary');
 
-const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 2 日）
+const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 3 日）
 
 一、运营主体
 本应用（包名：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，主体备案号：陕ICP备2026025219号）开发与运营。
@@ -64,16 +64,16 @@ const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期
 
 三、系统权限与文件访问声明
 1. 零系统权限申请：本应用未申请网络访问、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何系统权限。
-2. 单次用户授权文件访问：仅在您主动调用系统文件/目录选择器、右键对比、分享或「打开方式」时，访问您单次明确指定的文件或文件夹。
-3. 剪贴板写入：仅在您主动点击复制按钮时写入系统剪贴板，绝不在后台读取剪贴板。
+2. 单次用户授权文件访问：仅在您主动调用系统文件/目录选择器、右键对比、拖入文件、分享或「打开方式」时，访问您单次明确指定的文件或文件夹。
+3. 剪贴板写入：仅在您主动点击复制或定位路径按钮时写入系统剪贴板，绝不在后台读取剪贴板。
 
 四、第三方组件与广告声明
 本应用未集成任何第三方广告、统计分析或推送组件，零广告、无站外下载导流。应用更新仅通过华为应用市场官方渠道分发。
 
 五、您的权利与联系方式
-您可随时在此处查阅完整条款或点击「撤回隐私同意」（立即清空全部本地会话配置、授权缓存与本地运行缓存并退回首次启动确认页）。联系邮箱：admin@fwpt.cn（15 个工作日内回复）。在线地址：https://fwpt.cn/privacy`;
+您可随时在此处查阅完整条款或点击「撤回隐私同意」（立即清空全部本地会话配置、授权缓存与本地运行缓存并退回首次启动确认页）。联系邮箱：admin@fwpt.cn（15 个工作日内回复）。在线隐私政策地址：https://fwpt.cn/cleardiff-privacy.html`;
 
-const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 2 日）
+const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 3 日）
 
 1. 服务说明
 明镜比对 ClearDiff（cn.fwpt.cleardiff，由包头市青山区精诚科创网络科技工作室开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
@@ -85,7 +85,7 @@ const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新�
 本软件的代码、界面设计与文档归运营主体及对应开源许可权利人所有。对于因用户误操作、硬件故障或不可抗力导致的本地数据损失，运营方提供合理技术说明但不承担间接损失赔偿责任。
 
 4. 法律适用与联系
-本协议适用中华人民共和国法律。在线条款地址：https://fwpt.cn/terms，技术支持邮箱：admin@fwpt.cn。`;
+本协议适用中华人民共和国法律。在线条款地址：https://fwpt.cn/cleardiff-terms.html，技术支持邮箱：admin@fwpt.cn。`;
 
 async function handleRevokeHarmonyPrivacy() {
   const isEn = activeLocale.value === 'en-US';
@@ -712,7 +712,7 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.10' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.11' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ isHarmony
             ? (activeLocale === 'en-US'
@@ -728,9 +728,9 @@ function applyPreferences() {
             <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
           </template>
           <template v-else>
-            <div>运行模式：纯本地离线运行（零系统权限申请）</div>
-            <div>运营主体：包头市青山区精诚科创网络科技工作室（陕ICP备2026025219号）</div>
-            <div>联系邮箱：admin@fwpt.cn · https://fwpt.cn/privacy</div>
+            <div>{{ activeLocale === 'en-US' ? 'Mode: 100% Local Offline (Zero System Permissions)' : '运行模式：纯本地离线运行（零系统权限申请）' }}</div>
+            <div>{{ activeLocale === 'en-US' ? 'Operator: Baotou Qingshan Jingcheng Kechuang Network Technology Studio (陕ICP备2026025219号)' : '运营主体：包头市青山区精诚科创网络科技工作室（陕ICP备2026025219号）' }}</div>
+            <div>{{ activeLocale === 'en-US' ? 'Contact: admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html' : '联系邮箱：admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html' }}</div>
           </template>
         </div>
 

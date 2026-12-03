@@ -47,6 +47,7 @@ export class HarmonyRuntimeHolder {
   private static mainWindow: window.Window | null = null;
   private static pendingOpenPayload: PendingOpenPayload | null = null;
   private static systemDarkMode: boolean = false;
+  private static systemLanguage: string = 'zh-CN';
   private static privacyChangedCallback: ((accepted: boolean) => void) | null = null;
   private static openFileCallback: (() => void) | null = null;
   private static colorModeChangedCallback: ((isDark: boolean) => void) | null = null;
@@ -99,6 +100,14 @@ export class HarmonyRuntimeHolder {
 
   static getSystemDarkMode(): boolean {
     return HarmonyRuntimeHolder.systemDarkMode;
+  }
+
+  static setSystemLanguage(lang: string): void {
+    HarmonyRuntimeHolder.systemLanguage = lang || 'zh-CN';
+  }
+
+  static getSystemLanguage(): string {
+    return HarmonyRuntimeHolder.systemLanguage;
   }
 
   static setColorModeChangedCallback(cb: ((isDark: boolean) => void) | null): void {
@@ -160,7 +169,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.10';
+  readonly appVersion: string = '1.0.11';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -176,6 +185,10 @@ export class HarmonyBridge {
 
   isSystemDarkMode(): boolean {
     return HarmonyRuntimeHolder.getSystemDarkMode();
+  }
+
+  getSystemLanguage(): string {
+    return HarmonyRuntimeHolder.getSystemLanguage();
   }
 
   private getDataDir(): string | null {
@@ -904,6 +917,23 @@ export class HarmonyBridge {
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'createDir failed: %{private}s', String(err));
       throw new Error(String(err));
+    }
+  }
+
+  async touchPath(targetPath: string, timestampMs: number): Promise<boolean> {
+    try {
+      const target = this.resolveAuthorizedPath(targetPath);
+      if (!target) return false;
+      const st = fs.lstatSync(target);
+      if (st.isSymbolicLink()) {
+        throw new Error('Refusing to modify symbolic link timestamp');
+      }
+      const safeMs = Number.isFinite(timestampMs) && timestampMs > 0 ? Math.floor(timestampMs) : Date.now();
+      fs.utimes(target, safeMs);
+      return true;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'touchPath failed: %{private}s', String(err));
+      return false;
     }
   }
 
