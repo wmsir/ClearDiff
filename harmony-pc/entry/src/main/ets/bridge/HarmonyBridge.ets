@@ -169,7 +169,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.11';
+  readonly appVersion: string = '1.0.12';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -1001,6 +1001,20 @@ export class HarmonyBridge {
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'writeClipboardText failed: %{private}s', String(err));
       return false;
+    }
+  }
+
+  setWindowTitle(title: string): void {
+    const win = HarmonyRuntimeHolder.getMainWindow();
+    if (!win) return;
+    const clean = typeof title === 'string'
+      ? title.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120)
+      : '';
+    if (!clean) return;
+    try {
+      win.setWindowTitle(clean).catch(() => {});
+    } catch {
+      // ignore unsupported window title update
     }
   }
 

@@ -182,6 +182,16 @@ export function getHarmonySystemLanguage(): 'zh-CN' | 'en-US' | null {
   }
 }
 
+export function setHarmonyWindowTitle(title: string): void {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.setWindowTitle !== 'function') return;
+  try {
+    void harmony.setWindowTitle(title);
+  } catch {
+    // ignore
+  }
+}
+
 export async function getAppInfo(): Promise<AppInfoDto> {
   if (isTauriRuntime()) {
     return invoke<AppInfoDto>('get_app_info_cmd');
@@ -189,14 +199,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.11',
+      version: harmony.getAppVersion() || '1.0.12',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: '本机离线工作区',
     };
   }
   return {
-    version: '1.0.11',
+    version: '1.0.12',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -810,19 +820,14 @@ export async function compareTableFiles(
       options,
     });
   }
-  const isSpreadsheet = (p: string) => /\.(xlsx|xls|xlsm|xlsb|ods)$/i.test(p.trim());
-  if (isSpreadsheet(leftPath) || isSpreadsheet(rightPath)) {
+  const isLegacyBinarySheet = (p: string) => /\.(xls|xlsb|ods)$/i.test(p.trim());
+  if (isLegacyBinarySheet(leftPath) || isLegacyBinarySheet(rightPath)) {
     throw new Error(
-      '当前离线工作台直接支持 CSV / TSV / JSON 表格对比；如需对比 Excel 工作簿，请先另存为 CSV 或 JSON 文件后载入 / CSV, TSV, and JSON files are supported directly here; please export Excel workbooks to CSV or JSON first.',
+      '当前离线工作台直接支持 .xlsx / CSV / TSV / JSON 表格对比；旧版二进制 .xls/.ods 请先另存为 .xlsx 或 CSV 后载入 / .xlsx, CSV, TSV, and JSON files are supported directly here; please save legacy .xls/.ods files as .xlsx or CSV first.',
     );
   }
   const web = await loadWebEngine();
-  const [lDoc, rDoc] = await Promise.all([
-    web.readTextFileWeb(leftPath),
-    web.readTextFileWeb(rightPath),
-  ]);
-  const isJson = leftPath.toLowerCase().endsWith('.json') || rightPath.toLowerCase().endsWith('.json');
-  return web.compareTableTextsWeb(lDoc.content, rDoc.content, isJson, options);
+  return web.compareTableFilesWeb(leftPath, rightPath, options);
 }
 
 export async function compareTableTexts(

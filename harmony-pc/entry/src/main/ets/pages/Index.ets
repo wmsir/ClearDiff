@@ -773,6 +773,7 @@ struct Index {
               'writeClipboardText'
             ],
             asyncMethodList: [
+              'setWindowTitle',
               'windowAction',
               'exitApp'
             ],

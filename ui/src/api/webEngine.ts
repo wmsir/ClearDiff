@@ -54,6 +54,14 @@ import type {
   ThreeWayMergeResult,
 } from './types';
 import { annotateMovedBlocks } from '../utils/movedBlocks';
+import {
+  extractZipEntry,
+  isXlsxPath,
+  isZipArchivePath,
+  parseXlsxSheet,
+  parseZipIndex,
+  type ZipArchiveIndex,
+} from './zipXlsxWeb';
 
 export interface HarmonyBridgeApi {
   getPlatform(): string;
@@ -80,6 +88,7 @@ export interface HarmonyBridgeApi {
   createDir?(parentPath: string, dirName: string): Promise<string>;
   touchPath?(targetPath: string, timestampMs: number): Promise<boolean>;
   openExternalUrl(url: string): Promise<boolean>;
+  setWindowTitle?(title: string): Promise<void> | void;
   windowAction(action: string): Promise<void>;
   exitApp?(): Promise<void>;
   readClipboardText?(): Promise<string>;
@@ -371,8 +380,33 @@ export function getWebDemoPaths(): DemoPathsDto {
   };
 }
 
+const ZIP_INDEX_CACHE = new Map<string, { rawLen: number; index: ZipArchiveIndex }>();
+const MAX_CACHED_ZIPS = 8;
+
+async function loadZipIndexWeb(archivePath: string): Promise<ZipArchiveIndex> {
+  const bytes = await readRawBytesWeb(archivePath);
+  const cached = ZIP_INDEX_CACHE.get(archivePath);
+  if (cached && cached.rawLen === bytes.byteLength) {
+    return cached.index;
+  }
+  const index = parseZipIndex(bytes);
+  if (ZIP_INDEX_CACHE.size >= MAX_CACHED_ZIPS) {
+    const oldest = ZIP_INDEX_CACHE.keys().next().value;
+    if (oldest) ZIP_INDEX_CACHE.delete(oldest);
+  }
+  ZIP_INDEX_CACHE.set(archivePath, { rawLen: bytes.byteLength, index });
+  return index;
+}
+
 export async function readRawBytesWeb(path: string): Promise<Uint8Array> {
   ensureDemoSeeded();
+  const bangIdx = path.indexOf('!/');
+  if (bangIdx > 0) {
+    const archivePath = path.slice(0, bangIdx);
+    const innerRel = path.slice(bangIdx + 2);
+    const idx = await loadZipIndexWeb(archivePath);
+    return extractZipEntry(idx, innerRel);
+  }
   if (path.startsWith('git::')) {
     const rest = path.slice('git::'.length);
     const first = rest.indexOf('::');
@@ -1137,11 +1171,43 @@ interface WebFsItem {
   size: number;
   modifiedMs: number;
   isDir: boolean;
+  isArchiveEntry?: boolean;
+  crc32?: number | null;
 }
 
 async function scanFolderWeb(root: string): Promise<Map<string, WebFsItem>> {
   ensureDemoSeeded();
   const map = new Map<string, WebFsItem>();
+  if (isZipArchivePath(root)) {
+    const zip = await loadZipIndexWeb(root);
+    for (const entry of zip.entries) {
+      const parts = entry.relPath.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        const dirRel = parts.slice(0, i).join('/');
+        if (!map.has(dirRel)) {
+          map.set(dirRel, {
+            relPath: dirRel,
+            fullPath: `${root}!/${dirRel}`,
+            size: 0,
+            modifiedMs: entry.modifiedMs,
+            isDir: true,
+            isArchiveEntry: true,
+            crc32: null,
+          });
+        }
+      }
+      map.set(entry.relPath, {
+        relPath: entry.relPath,
+        fullPath: `${root}!/${entry.relPath}`,
+        size: entry.size,
+        modifiedMs: entry.modifiedMs,
+        isDir: entry.isDir,
+        isArchiveEntry: true,
+        crc32: entry.isDir ? null : entry.crc32,
+      });
+    }
+    return map;
+  }
   if (root.startsWith('demo://')) {
     const prefix = root.endsWith('/') ? root : `${root}/`;
     for (const [fullPath, bytes] of DEMO_FILES.entries()) {
@@ -1262,6 +1328,8 @@ export async function compareFoldersWeb(
           } catch {
             sameContent = l.size === r.size;
           }
+        } else if (opts.criteria === 'crc32' && l.crc32 != null && r.crc32 != null) {
+          sameContent = l.size === r.size && l.crc32 === r.crc32;
         } else if (opts.criteria !== 'timestampSize') {
           try {
             const bl = await readRawBytesWeb(l.fullPath);
@@ -1305,10 +1373,28 @@ export async function compareFoldersWeb(
       parentRel,
       depth,
       isDir,
-      isArchive: !isDir && /\.(zip|jar|war|tar|tgz|gz|7z)$/i.test(name),
+      isArchive: !isDir && isZipArchivePath(name),
       status,
-      left: l ? { fullPath: l.fullPath, size: l.size, modifiedMs: l.modifiedMs, isDir: l.isDir, isArchiveEntry: false } : null,
-      right: r ? { fullPath: r.fullPath, size: r.size, modifiedMs: r.modifiedMs, isDir: r.isDir, isArchiveEntry: false } : null,
+      left: l
+        ? {
+            fullPath: l.fullPath,
+            size: l.size,
+            modifiedMs: l.modifiedMs,
+            isDir: l.isDir,
+            isArchiveEntry: Boolean(l.isArchiveEntry),
+            crc32: l.crc32 ?? null,
+          }
+        : null,
+      right: r
+        ? {
+            fullPath: r.fullPath,
+            size: r.size,
+            modifiedMs: r.modifiedMs,
+            isDir: r.isDir,
+            isArchiveEntry: Boolean(r.isArchiveEntry),
+            crc32: r.crc32 ?? null,
+          }
+        : null,
       detail,
       contentDiff,
       diffChildCount: 0,
@@ -1373,8 +1459,8 @@ export async function compareFoldersWeb(
   return {
     leftRoot,
     rightRoot,
-    leftIsArchive: false,
-    rightIsArchive: false,
+    leftIsArchive: isZipArchivePath(leftRoot),
+    rightIsArchive: isZipArchivePath(rightRoot),
     entries,
     stats,
   };
@@ -1886,48 +1972,61 @@ function parseCsvText(text: string, delimiter?: string | null): string[][] {
   return rows.filter((r) => !(r.length === 1 && r[0] === ''));
 }
 
-export function compareTableTextsWeb(
-  leftText: string,
-  rightText: string,
+interface ParsedTableMatrix {
+  headers: string[];
+  rows: string[][];
+  sheets: string[];
+  activeSheet: string | null;
+}
+
+function matrixFromGrid(all: string[][], hasHeader: boolean): { headers: string[]; rows: string[][] } {
+  if (all.length === 0) return { headers: [], rows: [] };
+  if (hasHeader) return { headers: all[0], rows: all.slice(1) };
+  const cols = Math.max(...all.map((r) => r.length));
+  return { headers: Array.from({ length: cols }, (_, i) => `Col ${i + 1}`), rows: all };
+}
+
+function parseTableTextToMatrix(
+  txt: string,
   isJson: boolean,
   opts: TableCompareOptions,
-): TableCompareResult {
-  const parse = (txt: string): { headers: string[]; rows: string[][] } => {
-    if (isJson) {
-      const parsed: unknown = JSON.parse(txt.trim() || '[]');
-      const arr: Array<Record<string, unknown>> = Array.isArray(parsed)
-        ? parsed.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object')
-        : parsed !== null && typeof parsed === 'object'
-          ? [parsed as Record<string, unknown>]
-          : [];
-      const headers: string[] = [];
-      const seen = new Set<string>();
-      for (const obj of arr) {
-        for (const k of Object.keys(obj)) {
-          if (!seen.has(k)) {
-            seen.add(k);
-            headers.push(k);
-          }
+): ParsedTableMatrix {
+  if (isJson) {
+    const parsed: unknown = JSON.parse(txt.trim() || '[]');
+    const arr: Array<Record<string, unknown>> = Array.isArray(parsed)
+      ? parsed.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object')
+      : parsed !== null && typeof parsed === 'object'
+        ? [parsed as Record<string, unknown>]
+        : [];
+    const headers: string[] = [];
+    const seen = new Set<string>();
+    for (const obj of arr) {
+      for (const k of Object.keys(obj)) {
+        if (!seen.has(k)) {
+          seen.add(k);
+          headers.push(k);
         }
       }
-      const rows = arr.map((obj) =>
-        headers.map((h) => {
-          const val = obj[h];
-          if (val == null) return '';
-          return typeof val === 'object' ? JSON.stringify(val) : String(val);
-        }),
-      );
-      return { headers, rows };
     }
-    const all = parseCsvText(txt, opts.delimiter);
-    if (all.length === 0) return { headers: [], rows: [] };
-    if (opts.hasHeader) return { headers: all[0], rows: all.slice(1) };
-    const cols = Math.max(...all.map((r) => r.length));
-    return { headers: Array.from({ length: cols }, (_, i) => `Col ${i + 1}`), rows: all };
-  };
+    const rows = arr.map((obj) =>
+      headers.map((h) => {
+        const val = obj[h];
+        if (val == null) return '';
+        return typeof val === 'object' ? JSON.stringify(val) : String(val);
+      }),
+    );
+    return { headers, rows, sheets: [], activeSheet: null };
+  }
+  const all = parseCsvText(txt, opts.delimiter);
+  const { headers, rows } = matrixFromGrid(all, opts.hasHeader);
+  return { headers, rows, sheets: [], activeSheet: null };
+}
 
-  const l = parse(leftText);
-  const r = parse(rightText);
+function compareTableMatricesWeb(
+  l: ParsedTableMatrix,
+  r: ParsedTableMatrix,
+  opts: TableCompareOptions,
+): TableCompareResult {
 
   const ignoredSet = new Set<number>(opts.ignoredColumns ?? []);
   const keySet = new Set<number>(opts.keyColumns ?? []);
@@ -2082,15 +2181,53 @@ export function compareTableTextsWeb(
   stats.totalRows = aligned.length;
   return {
     headers,
-    leftSheets: [],
-    rightSheets: [],
-    activeLeftSheet: null,
-    activeRightSheet: null,
+    leftSheets: l.sheets,
+    rightSheets: r.sheets,
+    activeLeftSheet: l.activeSheet,
+    activeRightSheet: r.activeSheet,
     rows: aligned,
     stats,
     columns,
     alignedByHeader,
   };
+}
+
+export function compareTableTextsWeb(
+  leftText: string,
+  rightText: string,
+  isJson: boolean,
+  opts: TableCompareOptions,
+): TableCompareResult {
+  const l = parseTableTextToMatrix(leftText, isJson, opts);
+  const r = parseTableTextToMatrix(rightText, isJson, opts);
+  return compareTableMatricesWeb(l, r, opts);
+}
+
+export async function compareTableFilesWeb(
+  leftPath: string,
+  rightPath: string,
+  opts: TableCompareOptions,
+): Promise<TableCompareResult> {
+  const loadSide = async (path: string, requestedSheet?: string | null): Promise<ParsedTableMatrix> => {
+    if (isXlsxPath(path)) {
+      const bytes = await readRawBytesWeb(path);
+      const parsed = await parseXlsxSheet(bytes, requestedSheet);
+      const { headers, rows } = matrixFromGrid(parsed.rows, opts.hasHeader);
+      return {
+        headers,
+        rows,
+        sheets: parsed.sheetNames,
+        activeSheet: parsed.activeSheet,
+      };
+    }
+    const doc = await readTextFileWeb(path);
+    return parseTableTextToMatrix(doc.content, path.toLowerCase().endsWith('.json'), opts);
+  };
+  const [l, r] = await Promise.all([
+    loadSide(leftPath, opts.leftSheet),
+    loadSide(rightPath, opts.rightSheet),
+  ]);
+  return compareTableMatricesWeb(l, r, opts);
 }
 
 export function exportTableDiffHtmlWeb(
@@ -2655,8 +2792,9 @@ export function exportTextHtmlWeb(
 export function detectSessionKindWeb(leftPath: string, rightPath: string, basePath?: string): SessionKind {
   if (basePath) return 'textMerge';
   const ext = ((leftPath || rightPath).split('.').pop() || '').toLowerCase();
-  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico'].includes(ext)) return 'pictureCompare';
-  if (['csv', 'tsv', 'xlsx', 'xls'].includes(ext)) return 'tableCompare';
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'avif'].includes(ext)) return 'pictureCompare';
+  if (['csv', 'tsv', 'xlsx', 'xlsm', 'xls'].includes(ext)) return 'tableCompare';
+  if (isZipArchivePath(leftPath) || isZipArchivePath(rightPath)) return 'folderCompare';
   if (['bin', 'exe', 'dll', 'so', 'dylib', 'wasm', 'dat', 'pdf'].includes(ext)) return 'hexCompare';
   if (!ext || leftPath.endsWith('/') || rightPath.endsWith('/')) return 'folderCompare';
   return 'textCompare';

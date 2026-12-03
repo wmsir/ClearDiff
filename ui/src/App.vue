@@ -44,6 +44,7 @@ import {
   registerShellIntegration,
   saveExportReport,
   savePreferences,
+  setHarmonyWindowTitle,
   unregisterShellIntegration,
   upsertSession,
   watchActivePaths,
@@ -63,7 +64,7 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.11';
+const FALLBACK_VERSION = '1.0.12';
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
 const HARMONY_LOCALE_OVERRIDE_KEY = 'cleardiff.harmonyLocaleManual';
 const isHarmony = computed(() => isHarmonyRuntime());
@@ -143,6 +144,27 @@ function notify(msg: string, level: 'info' | 'success' | 'error' = 'info') {
 }
 
 const activeTab = computed(() => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0]);
+
+watch(
+  () => {
+    const tab = activeTab.value;
+    return [tab?.kind ?? 'home', tab?.title ?? '', Boolean(tab?.dirty), activeLocale.value] as const;
+  },
+  ([kind, title, dirty]) => {
+    const brand = t('appName');
+    const fullTitle =
+      kind === 'home' || !title
+        ? brand
+        : `${dirty ? '● ' : ''}${title} — ${brand}`;
+    if (typeof document !== 'undefined') {
+      document.title = fullTitle;
+    }
+    if (isHarmony.value) {
+      setHarmonyWindowTitle(fullTitle);
+    }
+  },
+  { immediate: true },
+);
 
 const dropOverlayMode = computed<DropOverlayMode>(() => {
   if (dragItemCount.value >= 3) return 'merge';

@@ -1,0 +1,429 @@
+/**
+ * Zero-dependency, zip-bomb-hardened ZIP & Excel (.xlsx / .xlsm) parser for HarmonyOS PC & Web.
+ * Uses Web standard `DecompressionStream('deflate-raw')` and `DOMParser` (purely offline).
+ */
+
+const MAX_ZIP_ENTRIES = 10_000;
+const MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024; // 16 MiB per entry
+const MAX_ZIP_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB cumulative cap per archive
+const MAX_XLSX_ROWS = 100_000;
+const MAX_XLSX_COLS = 512;
+
+export interface ZipEntryMeta {
+  relPath: string;
+  isDir: boolean;
+  size: number;
+  compressedSize: number;
+  crc32: number;
+  modifiedMs: number;
+  method: number;
+  localHeaderOffset: number;
+}
+
+export interface ZipArchiveIndex {
+  raw: Uint8Array;
+  entries: ZipEntryMeta[];
+  byPath: Map<string, ZipEntryMeta>;
+}
+
+export interface ParsedXlsxSheet {
+  sheetNames: string[];
+  activeSheet: string;
+  rows: string[][];
+}
+
+export function isZipArchivePath(path: string): boolean {
+  const clean = path.trim();
+  if (!clean || clean.includes('!/')) return false;
+  return /\.(zip|jar|war|ear|hap|app|nupkg|vsix|whl)$/i.test(clean);
+}
+
+export function isXlsxPath(path: string): boolean {
+  return /\.(xlsx|xlsm)$/i.test(path.trim());
+}
+
+function readU16(view: DataView, off: number): number {
+  return view.getUint16(off, true);
+}
+
+function readU32(view: DataView, off: number): number {
+  return view.getUint32(off, true);
+}
+
+function dosDateTimeToMs(dosDate: number, dosTime: number): number {
+  const year = ((dosDate >> 9) & 0x7f) + 1980;
+  const month = Math.max(1, (dosDate >> 5) & 0x0f) - 1;
+  const day = Math.max(1, dosDate & 0x1f);
+  const hour = (dosTime >> 11) & 0x1f;
+  const minute = (dosTime >> 5) & 0x3f;
+  const second = (dosTime & 0x1f) * 2;
+  return new Date(year, month, day, hour, minute, second).getTime();
+}
+
+function normalizeZipRelPath(raw: string): string | null {
+  const normalized = raw.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!normalized || normalized.includes('\0')) return null;
+  const segs = normalized.split('/');
+  for (const seg of segs) {
+    if (!seg || seg === '.' || seg === '..') return null;
+  }
+  return segs.join('/');
+}
+
+function decodeZipFilename(bytes: Uint8Array, utf8Flag: boolean): string {
+  try {
+    return new TextDecoder(utf8Flag ? 'utf-8' : 'utf-8', { fatal: false }).decode(bytes);
+  } catch {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+    return out;
+  }
+}
+
+export function parseZipIndex(raw: Uint8Array): ZipArchiveIndex {
+  const len = raw.byteLength;
+  if (len < 22) {
+    throw new Error('无效的 ZIP 压缩包（文件过小）/ Invalid ZIP archive');
+  }
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+
+  // Locate End of Central Directory (0x06054b50) within trailing 65557 bytes
+  const minPos = Math.max(0, len - 65557);
+  let eocdPos = -1;
+  for (let i = len - 22; i >= minPos; i--) {
+    if (
+      raw[i] === 0x50 &&
+      raw[i + 1] === 0x4b &&
+      raw[i + 2] === 0x05 &&
+      raw[i + 3] === 0x06
+    ) {
+      const commentLen = readU16(view, i + 20);
+      if (i + 22 + commentLen <= len) {
+        eocdPos = i;
+        break;
+      }
+    }
+  }
+  if (eocdPos < 0) {
+    throw new Error('无效的 ZIP 压缩包（未找到目录尾签名）/ Invalid ZIP archive (EOCD not found)');
+  }
+
+  const totalEntries = readU16(view, eocdPos + 10);
+  const cdSize = readU32(view, eocdPos + 12);
+  const cdOffset = readU32(view, eocdPos + 16);
+
+  if (totalEntries > MAX_ZIP_ENTRIES) {
+    throw new Error(`压缩包条目数 (${totalEntries}) 超出安全上限 (${MAX_ZIP_ENTRIES})`);
+  }
+  if (cdOffset + cdSize > len) {
+    throw new Error('ZIP 中央目录偏移越界 / ZIP central directory out of bounds');
+  }
+
+  const entries: ZipEntryMeta[] = [];
+  const byPath = new Map<string, ZipEntryMeta>();
+  let pos = cdOffset;
+  let totalUncompressed = 0;
+
+  for (let idx = 0; idx < totalEntries && pos + 46 <= cdOffset + cdSize; idx++) {
+    const sig = readU32(view, pos);
+    if (sig !== 0x02014b50) break;
+
+    const flags = readU16(view, pos + 8);
+    const method = readU16(view, pos + 10);
+    const dosTime = readU16(view, pos + 12);
+    const dosDate = readU16(view, pos + 14);
+    const crc32 = readU32(view, pos + 16);
+    const compressedSize = readU32(view, pos + 20);
+    const uncompressedSize = readU32(view, pos + 24);
+    const nameLen = readU16(view, pos + 28);
+    const extraLen = readU16(view, pos + 30);
+    const commentLen = readU16(view, pos + 32);
+    const localHeaderOffset = readU32(view, pos + 42);
+
+    const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+    if (nextPos > len) break;
+
+    const nameBytes = raw.subarray(pos + 46, pos + 46 + nameLen);
+    const rawName = decodeZipFilename(nameBytes, (flags & 0x0800) !== 0);
+    const isDir = rawName.endsWith('/') || rawName.endsWith('\\');
+    const relPath = normalizeZipRelPath(rawName);
+    pos = nextPos;
+
+    if (!relPath) continue;
+    if (!isDir) {
+      totalUncompressed += uncompressedSize;
+      if (totalUncompressed > MAX_ZIP_TOTAL_BYTES) {
+        throw new Error(`压缩包解压总大小超出安全上限 (${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MB)`);
+      }
+    }
+
+    const meta: ZipEntryMeta = {
+      relPath,
+      isDir,
+      size: isDir ? 0 : uncompressedSize,
+      compressedSize,
+      crc32,
+      modifiedMs: dosDateTimeToMs(dosDate, dosTime),
+      method,
+      localHeaderOffset,
+    };
+    entries.push(meta);
+    byPath.set(relPath, meta);
+  }
+
+  return { raw, entries, byPath };
+}
+
+async function inflateRawBounded(compressed: Uint8Array, maxBytes: number): Promise<Uint8Array> {
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('当前运行环境不支持 deflate-raw 流解压');
+  }
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+
+  const copyBuf = new Uint8Array(compressed.byteLength);
+  copyBuf.set(compressed);
+  const writePromise = writer.write(copyBuf).then(() => writer.close());
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore cancel error
+          }
+          throw new Error(`压缩包单文件解压大小超出安全上限 (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+        }
+        chunks.push(value);
+      }
+    }
+    await writePromise;
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const ch of chunks) {
+    out.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  return out;
+}
+
+export async function extractZipEntry(index: ZipArchiveIndex, relPath: string): Promise<Uint8Array> {
+  const cleanRel = normalizeZipRelPath(relPath);
+  if (!cleanRel) throw new Error(`非法压缩包内路径: ${relPath}`);
+  const meta = index.byPath.get(cleanRel);
+  if (!meta) throw new Error(`压缩包内未找到条目: ${cleanRel}`);
+  if (meta.isDir) return new Uint8Array();
+  if (meta.size > MAX_ZIP_ENTRY_BYTES) {
+    throw new Error(`压缩包条目超过单文件大小上限 (${Math.round(MAX_ZIP_ENTRY_BYTES / (1024 * 1024))} MB): ${cleanRel}`);
+  }
+
+  const raw = index.raw;
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const off = meta.localHeaderOffset;
+  if (off + 30 > raw.byteLength || readU32(view, off) !== 0x04034b50) {
+    throw new Error(`ZIP 本地文件头损坏: ${cleanRel}`);
+  }
+  const localNameLen = readU16(view, off + 26);
+  const localExtraLen = readU16(view, off + 28);
+  const dataStart = off + 30 + localNameLen + localExtraLen;
+  const dataEnd = dataStart + meta.compressedSize;
+  if (dataEnd > raw.byteLength) {
+    throw new Error(`ZIP 数据区越界: ${cleanRel}`);
+  }
+  const payload = raw.subarray(dataStart, dataEnd);
+
+  if (meta.method === 0) {
+    return new Uint8Array(payload);
+  }
+  if (meta.method === 8) {
+    return inflateRawBounded(payload, MAX_ZIP_ENTRY_BYTES);
+  }
+  throw new Error(`不支持的 ZIP 压缩算法 (method=${meta.method}): ${cleanRel}`);
+}
+
+// ---------- Excel (.xlsx / .xlsm) Workbook Reader ----------
+
+function colLettersToIndex(ref: string): number {
+  let idx = 0;
+  for (let i = 0; i < ref.length; i++) {
+    const c = ref.charCodeAt(i);
+    if (c >= 65 && c <= 90) {
+      idx = idx * 26 + (c - 64);
+    } else if (c >= 97 && c <= 122) {
+      idx = idx * 26 + (c - 96);
+    } else {
+      break;
+    }
+  }
+  return idx > 0 ? idx - 1 : -1;
+}
+
+function parseXmlDocument(xmlText: string): Document {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(xmlText, 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length > 0) {
+    throw new Error('Excel 工作簿 XML 解析失败 / Failed to parse XLSX XML');
+  }
+  return doc;
+}
+
+function getElementsByLocalName(root: Document | Element, localName: string): Element[] {
+  const out: Element[] = [];
+  const all = root.getElementsByTagName('*');
+  for (let i = 0; i < all.length; i++) {
+    const el = all[i];
+    if (el.localName === localName || el.nodeName === localName || el.nodeName.endsWith(`:${localName}`)) {
+      out.push(el);
+    }
+  }
+  return out;
+}
+
+function resolveXlsxRelTarget(target: string): string {
+  const clean = target.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (clean.startsWith('xl/')) return clean;
+  if (clean.startsWith('../')) return clean.replace(/^\.\.\//, '');
+  return `xl/${clean}`;
+}
+
+export async function parseXlsxSheet(
+  bytes: Uint8Array,
+  requestedSheet?: string | null,
+): Promise<ParsedXlsxSheet> {
+  const zip = parseZipIndex(bytes);
+  const dec = new TextDecoder('utf-8', { fatal: false });
+
+  // 1. Parse xl/workbook.xml & xl/_rels/workbook.xml.rels
+  const sheetTargets = new Map<string, string>();
+  const sheetNames: string[] = [];
+
+  if (zip.byPath.has('xl/workbook.xml')) {
+    const relMap = new Map<string, string>();
+    if (zip.byPath.has('xl/_rels/workbook.xml.rels')) {
+      const relBytes = await extractZipEntry(zip, 'xl/_rels/workbook.xml.rels');
+      const relDoc = parseXmlDocument(dec.decode(relBytes));
+      for (const rel of getElementsByLocalName(relDoc, 'Relationship')) {
+        const id = rel.getAttribute('Id') || '';
+        const target = rel.getAttribute('Target') || '';
+        if (id && target) relMap.set(id, resolveXlsxRelTarget(target));
+      }
+    }
+    const wbBytes = await extractZipEntry(zip, 'xl/workbook.xml');
+    const wbDoc = parseXmlDocument(dec.decode(wbBytes));
+    let sheetIdx = 1;
+    for (const sh of getElementsByLocalName(wbDoc, 'sheet')) {
+      const name = (sh.getAttribute('name') || `Sheet${sheetIdx}`).trim();
+      const rId =
+        sh.getAttribute('r:id') ||
+        sh.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'id') ||
+        '';
+      const target = relMap.get(rId) || `xl/worksheets/sheet${sheetIdx}.xml`;
+      sheetNames.push(name);
+      sheetTargets.set(name, target);
+      sheetIdx++;
+    }
+  }
+
+  if (sheetNames.length === 0) {
+    // Fallback: locate any xl/worksheets/sheet*.xml
+    const fallbackSheets = zip.entries
+      .filter((e) => !e.isDir && /^xl\/worksheets\/sheet\d+\.xml$/i.test(e.relPath))
+      .sort((a, b) => a.relPath.localeCompare(b.relPath));
+    fallbackSheets.forEach((e, i) => {
+      const name = `Sheet${i + 1}`;
+      sheetNames.push(name);
+      sheetTargets.set(name, e.relPath);
+    });
+  }
+
+  if (sheetNames.length === 0) {
+    throw new Error('未在 Excel 工作簿中找到有效工作表 / No worksheets found in XLSX workbook');
+  }
+
+  const activeSheet =
+    requestedSheet && sheetTargets.has(requestedSheet) ? requestedSheet : sheetNames[0];
+  const targetPath = sheetTargets.get(activeSheet)!;
+
+  // 2. Parse optional xl/sharedStrings.xml
+  const sharedStrings: string[] = [];
+  if (zip.byPath.has('xl/sharedStrings.xml')) {
+    const sstBytes = await extractZipEntry(zip, 'xl/sharedStrings.xml');
+    const sstDoc = parseXmlDocument(dec.decode(sstBytes));
+    for (const si of getElementsByLocalName(sstDoc, 'si')) {
+      const tNodes = getElementsByLocalName(si, 't');
+      if (tNodes.length > 0) {
+        let joined = '';
+        for (const t of tNodes) joined += t.textContent ?? '';
+        sharedStrings.push(joined);
+      } else {
+        sharedStrings.push(si.textContent ?? '');
+      }
+    }
+  }
+
+  // 3. Parse target worksheet XML
+  const wsBytes = await extractZipEntry(zip, targetPath);
+  const wsDoc = parseXmlDocument(dec.decode(wsBytes));
+  const rowEls = getElementsByLocalName(wsDoc, 'row');
+  const rows: string[][] = [];
+  let maxCols = 0;
+
+  for (let rIdx = 0; rIdx < rowEls.length && rows.length < MAX_XLSX_ROWS; rIdx++) {
+    const rowEl = rowEls[rIdx];
+    const rowVals: string[] = [];
+    const cellEls = getElementsByLocalName(rowEl, 'c');
+    for (let cIdx = 0; cIdx < cellEls.length; cIdx++) {
+      const c = cellEls[cIdx];
+      const refAttr = c.getAttribute('r') || '';
+      const colIndex = refAttr ? colLettersToIndex(refAttr) : rowVals.length;
+      if (colIndex < 0 || colIndex >= MAX_XLSX_COLS) continue;
+
+      const cellType = (c.getAttribute('t') || '').trim();
+      let val = '';
+      if (cellType === 'inlineStr') {
+        const tNodes = getElementsByLocalName(c, 't');
+        for (const t of tNodes) val += t.textContent ?? '';
+      } else {
+        const vNodes = getElementsByLocalName(c, 'v');
+        const rawVal = vNodes.length > 0 ? (vNodes[0].textContent ?? '') : '';
+        if (cellType === 's') {
+          const sIdx = Number(rawVal);
+          val = Number.isInteger(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length ? sharedStrings[sIdx] : rawVal;
+        } else if (cellType === 'b') {
+          val = rawVal === '1' || rawVal.toLowerCase() === 'true' ? 'TRUE' : 'FALSE';
+        } else {
+          val = rawVal;
+        }
+      }
+      while (rowVals.length <= colIndex) rowVals.push('');
+      rowVals[colIndex] = val;
+    }
+    // Trim trailing empty cells
+    while (rowVals.length > 0 && rowVals[rowVals.length - 1] === '') {
+      rowVals.pop();
+    }
+    if (rowVals.length > maxCols) maxCols = rowVals.length;
+    if (rowVals.length > 0) {
+      rows.push(rowVals);
+    }
+  }
+
+  // Pad rectangular grid cleanly
+  for (const row of rows) {
+    while (row.length < maxCols) row.push('');
+  }
+
+  return { sheetNames, activeSheet, rows };
+}
