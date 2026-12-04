@@ -1289,19 +1289,47 @@ function matchesCompiledMasks(relPath: string, name: string, masks: CompiledMask
   return false;
 }
 
+export interface FolderCompareRunHooks {
+  signal?: AbortSignal;
+  onProgress?: (done: number, total: number, currentRel: string) => void;
+}
+
+function createAbortError(): Error {
+  const err = new Error('已取消扫描 / Comparison cancelled');
+  err.name = 'AbortError';
+  return err;
+}
+
 export async function compareFoldersWeb(
   leftRoot: string,
   rightRoot: string,
   opts: FolderCompareOptions,
+  hooks?: FolderCompareRunHooks,
 ): Promise<FolderCompareResult> {
   const t0 = performance.now();
+  if (hooks?.signal?.aborted) throw createAbortError();
   const [lm, rm] = await Promise.all([scanFolderWeb(leftRoot), scanFolderWeb(rightRoot)]);
+  if (hooks?.signal?.aborted) throw createAbortError();
+
   const keys = Array.from(new Set([...lm.keys(), ...rm.keys()])).sort();
   const tolMs = (opts.timestampToleranceSecs ?? 2) * 1000;
   const includeMasks = compileMaskList(opts.includeMasks ?? []);
   const excludeMasks = compileMaskList(opts.excludeMasks ?? []);
 
-  let entries: FolderEntryNode[] = [];
+  interface FilteredItem {
+    rel: string;
+    name: string;
+    parentRel: string;
+    depth: number;
+    isDir: boolean;
+    l?: WebFsItem;
+    r?: WebFsItem;
+    sameContent?: boolean;
+  }
+
+  const filtered: FilteredItem[] = [];
+  const asyncCandidates: FilteredItem[] = [];
+
   for (const rel of keys) {
     const l = lm.get(rel);
     const r = rm.get(rel);
@@ -1313,34 +1341,75 @@ export async function compareFoldersWeb(
     if (excludeMasks.length > 0 && matchesCompiledMasks(rel, name, excludeMasks)) continue;
     if (!isDir && includeMasks.length > 0 && !matchesCompiledMasks(rel, name, includeMasks)) continue;
     const parentRel = parts.slice(0, -1).join('/');
+    const item: FilteredItem = { rel, name, parentRel, depth, isDir, l, r };
+    filtered.push(item);
 
+    if (l && r && !isDir) {
+      if (opts.criteria === 'timestampSize') {
+        item.sameContent = l.size === r.size && Math.abs(l.modifiedMs - r.modifiedMs) <= tolMs;
+      } else if (opts.criteria === 'crc32' && l.crc32 != null && r.crc32 != null) {
+        item.sameContent = l.size === r.size && l.crc32 === r.crc32;
+      } else if (opts.criteria !== 'rulesBased' && l.size !== r.size) {
+        // Fast-path size pruning: differing byte sizes cannot have identical binary/hash content
+        item.sameContent = false;
+      } else if (l.size === 0 && r.size === 0) {
+        item.sameContent = true;
+      } else {
+        asyncCandidates.push(item);
+      }
+    }
+  }
+
+  // Concurrent bounded worker pool (6 workers) with progress & cancellation support
+  if (asyncCandidates.length > 0) {
+    const total = asyncCandidates.length;
+    let cursor = 0;
+    let completed = 0;
+    let lastEmit = 0;
+    const workerCount = Math.min(6, total);
+
+    const runWorker = async () => {
+      while (true) {
+        if (hooks?.signal?.aborted) throw createAbortError();
+        const idx = cursor++;
+        if (idx >= total) break;
+        const item = asyncCandidates[idx];
+        const l = item.l!;
+        const r = item.r!;
+        try {
+          if (opts.criteria === 'rulesBased') {
+            const [dl, dr] = await Promise.all([readTextFileWeb(l.fullPath), readTextFileWeb(r.fullPath)]);
+            const diff = diffTextsWeb(dl.content, dr.content, opts.textRules);
+            item.sameContent = diff.stats.changedLines + diff.stats.leftOnlyLines + diff.stats.rightOnlyLines === 0;
+          } else {
+            const [bl, br] = await Promise.all([readRawBytesWeb(l.fullPath), readRawBytesWeb(r.fullPath)]);
+            item.sameContent = bl.length === br.length && bl.every((v, i) => v === br[i]);
+          }
+        } catch {
+          item.sameContent = l.size === r.size;
+        }
+        completed++;
+        const now = performance.now();
+        if (hooks?.onProgress && (completed === total || now - lastEmit >= 48)) {
+          lastEmit = now;
+          hooks.onProgress(completed, total, item.rel);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    if (hooks?.signal?.aborted) throw createAbortError();
+  }
+
+  let entries: FolderEntryNode[] = [];
+  for (const item of filtered) {
+    const { rel, name, parentRel, depth, isDir, l, r } = item;
     let status: FolderDiffStatus = 'same';
     let detail: string | null = null;
     let contentDiff = false;
     if (l && r) {
       if (!isDir) {
-        let sameContent = false;
-        if (opts.criteria === 'rulesBased') {
-          try {
-            const [dl, dr] = await Promise.all([readTextFileWeb(l.fullPath), readTextFileWeb(r.fullPath)]);
-            const diff = diffTextsWeb(dl.content, dr.content, opts.textRules);
-            sameContent = diff.stats.changedLines + diff.stats.leftOnlyLines + diff.stats.rightOnlyLines === 0;
-          } catch {
-            sameContent = l.size === r.size;
-          }
-        } else if (opts.criteria === 'crc32' && l.crc32 != null && r.crc32 != null) {
-          sameContent = l.size === r.size && l.crc32 === r.crc32;
-        } else if (opts.criteria !== 'timestampSize') {
-          try {
-            const bl = await readRawBytesWeb(l.fullPath);
-            const br = await readRawBytesWeb(r.fullPath);
-            sameContent = bl.length === br.length && bl.every((v, i) => v === br[i]);
-          } catch {
-            sameContent = l.size === r.size;
-          }
-        } else {
-          sameContent = l.size === r.size && Math.abs(l.modifiedMs - r.modifiedMs) <= tolMs;
-        }
+        const sameContent = Boolean(item.sameContent);
         if (sameContent) {
           status = 'same';
         } else if (l.modifiedMs - r.modifiedMs > tolMs) {

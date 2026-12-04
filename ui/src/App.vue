@@ -64,7 +64,7 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.12';
+const FALLBACK_VERSION = '1.0.13';
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
 const HARMONY_LOCALE_OVERRIDE_KEY = 'cleardiff.harmonyLocaleManual';
 const isHarmony = computed(() => isHarmonyRuntime());
@@ -1450,10 +1450,12 @@ async function openHarmonyPendingFileIfAny() {
       return;
     }
 
-    // 2 items: instant side-by-side compare (Folder Compare for 2 folders, auto-detect for 2 files)
+    // 2 items: instant side-by-side compare (Folder Compare for 2 folders or folder+zip, auto-detect for 2 files)
     if (items.length === 2) {
       const [i0, i1] = items;
-      if (i0.isDir && i1.isDir) {
+      const isDirOrArchive = (it: { path: string; isDir: boolean }) =>
+        it.isDir || /\.(zip|jar|war|ear|hap|app|nupkg|vsix|whl)$/i.test(it.path.trim());
+      if (isDirOrArchive(i0) && isDirOrArchive(i1)) {
         const existing = tabs.value.find(
           (tab) => tab.kind === 'folderCompare' && tab.leftPath === i0.path && tab.rightPath === i1.path,
         );
@@ -1464,7 +1466,7 @@ async function openHarmonyPendingFileIfAny() {
         }
         notify(
           isEn
-            ? `Comparing folders: ${basename(i0.path)} ⇄ ${basename(i1.path)}`
+            ? `Comparing: ${basename(i0.path)} ⇄ ${basename(i1.path)}`
             : `已直接开启文件夹对比: ${basename(i0.path)} ⇄ ${basename(i1.path)}`,
           'success',
         );

@@ -298,6 +298,81 @@ function resolveXlsxRelTarget(target: string): string {
   return `xl/${clean}`;
 }
 
+type ExcelDateKind = 'date' | 'time' | 'datetime';
+
+const BUILTIN_DATE_IDS = new Set([14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58]);
+const BUILTIN_TIME_IDS = new Set([18, 19, 20, 21, 32, 33, 45, 46, 47]);
+const BUILTIN_DATETIME_IDS = new Set([22]);
+
+function classifyExcelFormatCode(formatCode: string): ExcelDateKind | null {
+  // Strip quoted literal strings, escaped characters, bracketed locale/color tags, and padding directives
+  const cleaned = formatCode
+    .replace(/"[^"]*"/g, '')
+    .replace(/\\./g, '')
+    .replace(/\[[^\]]*\]/g, '')
+    .replace(/[_*]./g, '')
+    .toLowerCase();
+  if (!cleaned) return null;
+  // Ignore formats that are clearly numeric/general even if stray text remains
+  const hasDate = /(?:yy|dd|mm[\/\-.\u5e74\u6708\u65e5]|[\/\-.\u5e74\u6708\u65e5]mm|\bd\b|\by\b)/.test(cleaned);
+  const hasTime = /(?:hh|ss|:m|m:|am\/pm|a\/p|\bh\b)/.test(cleaned);
+  if (hasDate && hasTime) return 'datetime';
+  if (hasDate) return 'date';
+  if (hasTime) return 'time';
+  return null;
+}
+
+function classifyNumFmtId(numFmtId: number, customFormats: Map<number, string>): ExcelDateKind | null {
+  if (BUILTIN_DATETIME_IDS.has(numFmtId)) return 'datetime';
+  if (BUILTIN_DATE_IDS.has(numFmtId)) return 'date';
+  if (BUILTIN_TIME_IDS.has(numFmtId)) return 'time';
+  const customCode = customFormats.get(numFmtId);
+  if (customCode) return classifyExcelFormatCode(customCode);
+  return null;
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function formatExcelSerial(serial: number, kind: ExcelDateKind, date1904: boolean): string | null {
+  if (!Number.isFinite(serial) || serial < 0) return null;
+  if (kind !== 'time' && serial > 2958466) return null;
+
+  let wholeDays = Math.floor(serial);
+  let secs = Math.round((serial - wholeDays) * 86400);
+  if (secs >= 86400) {
+    wholeDays += 1;
+    secs -= 86400;
+  }
+
+  const hh = Math.floor(secs / 3600);
+  const mm = Math.floor((secs % 3600) / 60);
+  const ss = secs % 60;
+  const timeStr = `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`;
+  if (kind === 'time') {
+    return timeStr;
+  }
+
+  let epochMs: number;
+  if (date1904) {
+    epochMs = Date.UTC(1904, 0, 1) + wholeDays * 86400000;
+  } else if (wholeDays >= 60) {
+    // Account for Excel's 1900 leap-year bug (serial 60 = 1900-02-29)
+    epochMs = Date.UTC(1899, 11, 30) + wholeDays * 86400000;
+  } else {
+    epochMs = Date.UTC(1899, 11, 31) + wholeDays * 86400000;
+  }
+
+  const dt = new Date(epochMs);
+  if (Number.isNaN(dt.getTime())) return null;
+  const dateStr = `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+  if (kind === 'datetime') {
+    return `${dateStr} ${timeStr}`;
+  }
+  return dateStr;
+}
+
 export async function parseXlsxSheet(
   bytes: Uint8Array,
   requestedSheet?: string | null,
@@ -308,6 +383,7 @@ export async function parseXlsxSheet(
   // 1. Parse xl/workbook.xml & xl/_rels/workbook.xml.rels
   const sheetTargets = new Map<string, string>();
   const sheetNames: string[] = [];
+  let date1904 = false;
 
   if (zip.byPath.has('xl/workbook.xml')) {
     const relMap = new Map<string, string>();
@@ -322,6 +398,12 @@ export async function parseXlsxSheet(
     }
     const wbBytes = await extractZipEntry(zip, 'xl/workbook.xml');
     const wbDoc = parseXmlDocument(dec.decode(wbBytes));
+    for (const pr of getElementsByLocalName(wbDoc, 'workbookPr')) {
+      const attr = (pr.getAttribute('date1904') || '').trim().toLowerCase();
+      if (attr === '1' || attr === 'true') {
+        date1904 = true;
+      }
+    }
     let sheetIdx = 1;
     for (const sh of getElementsByLocalName(wbDoc, 'sheet')) {
       const name = (sh.getAttribute('name') || `Sheet${sheetIdx}`).trim();
@@ -356,7 +438,35 @@ export async function parseXlsxSheet(
     requestedSheet && sheetTargets.has(requestedSheet) ? requestedSheet : sheetNames[0];
   const targetPath = sheetTargets.get(activeSheet)!;
 
-  // 2. Parse optional xl/sharedStrings.xml
+  // 2. Parse optional xl/styles.xml for Excel date/time number formats
+  const styleDateKinds: Array<ExcelDateKind | null> = [];
+  if (zip.byPath.has('xl/styles.xml')) {
+    try {
+      const stBytes = await extractZipEntry(zip, 'xl/styles.xml');
+      const stDoc = parseXmlDocument(dec.decode(stBytes));
+      const customFormats = new Map<number, string>();
+      for (const nf of getElementsByLocalName(stDoc, 'numFmt')) {
+        const id = Number(nf.getAttribute('numFmtId') ?? '');
+        const code = nf.getAttribute('formatCode') ?? '';
+        if (Number.isInteger(id) && code) customFormats.set(id, code);
+      }
+      const cellXfsList = getElementsByLocalName(stDoc, 'cellXfs');
+      if (cellXfsList.length > 0) {
+        const xfRoot = cellXfsList[0];
+        for (let i = 0; i < xfRoot.children.length; i++) {
+          const child = xfRoot.children[i];
+          if (child.localName === 'xf' || child.nodeName === 'xf' || child.nodeName.endsWith(':xf')) {
+            const numFmtId = Number(child.getAttribute('numFmtId') ?? '0');
+            styleDateKinds.push(Number.isInteger(numFmtId) ? classifyNumFmtId(numFmtId, customFormats) : null);
+          }
+        }
+      }
+    } catch {
+      // Malformed styles.xml should never break raw worksheet reading
+    }
+  }
+
+  // 3. Parse optional xl/sharedStrings.xml
   const sharedStrings: string[] = [];
   if (zip.byPath.has('xl/sharedStrings.xml')) {
     const sstBytes = await extractZipEntry(zip, 'xl/sharedStrings.xml');
@@ -373,7 +483,7 @@ export async function parseXlsxSheet(
     }
   }
 
-  // 3. Parse target worksheet XML
+  // 4. Parse target worksheet XML
   const wsBytes = await extractZipEntry(zip, targetPath);
   const wsDoc = parseXmlDocument(dec.decode(wsBytes));
   const rowEls = getElementsByLocalName(wsDoc, 'row');
@@ -405,6 +515,18 @@ export async function parseXlsxSheet(
           val = rawVal === '1' || rawVal.toLowerCase() === 'true' ? 'TRUE' : 'FALSE';
         } else {
           val = rawVal;
+          const styleAttr = c.getAttribute('s');
+          if ((cellType === '' || cellType === 'n') && styleAttr !== null && rawVal.trim() !== '') {
+            const styleIdx = Number(styleAttr);
+            const dateKind =
+              Number.isInteger(styleIdx) && styleIdx >= 0 && styleIdx < styleDateKinds.length
+                ? styleDateKinds[styleIdx]
+                : null;
+            if (dateKind) {
+              const formatted = formatExcelSerial(Number(rawVal), dateKind, date1904);
+              if (formatted !== null) val = formatted;
+            }
+          }
         }
       }
       while (rowVals.length <= colIndex) rowVals.push('');

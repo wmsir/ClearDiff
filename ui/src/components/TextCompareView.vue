@@ -15,6 +15,14 @@ import {
   writeClipboardText,
 } from '../api/ipc';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
+import {
+  clearDraftSnapshot,
+  formatDraftTime,
+  loadDraftSnapshot,
+  makeDraftKey,
+  saveDraftSnapshot,
+  type TextCompareDraftSnapshot,
+} from '../composables/useDraftRecovery';
 import type { DiffRowKind, InlineSpan } from '../api/types';
 import { basename, countLines, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
 import {
@@ -979,6 +987,7 @@ async function loadSide(
     if (!skipPostActions) {
       emit('update-paths', leftPathInput.value, rightPathInput.value);
       await computeDiff();
+      checkRecoverableDraft();
     }
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -1019,7 +1028,116 @@ async function loadBoth() {
     await Promise.all(tasks);
   }
   await computeDiff();
+  checkRecoverableDraft();
 }
+
+// ---------- Unsaved Draft Auto-Recovery ----------
+const pendingDraft = ref<TextCompareDraftSnapshot | null>(null);
+let draftSaveTimer: number | null = null;
+let savedDraftInSession = false;
+
+function currentDraftKey(): string | null {
+  return makeDraftKey('textCompare', leftPathInput.value, rightPathInput.value);
+}
+
+function flushDraftNow() {
+  if (draftSaveTimer !== null) {
+    window.clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  const key = currentDraftKey();
+  if (!key) return;
+  if (!leftDirty.value && !rightDirty.value) {
+    if (savedDraftInSession && !pendingDraft.value) {
+      clearDraftSnapshot(key);
+      savedDraftInSession = false;
+    }
+    return;
+  }
+  if (
+    saveDraftSnapshot<TextCompareDraftSnapshot>(key, {
+      leftText: leftText.value,
+      rightText: rightText.value,
+      leftDirty: leftDirty.value,
+      rightDirty: rightDirty.value,
+      savedAt: Date.now(),
+    })
+  ) {
+    savedDraftInSession = true;
+  }
+}
+
+function scheduleDraftSave() {
+  if (draftSaveTimer !== null) {
+    window.clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
+  if (!leftDirty.value && !rightDirty.value) {
+    if (savedDraftInSession && !pendingDraft.value) {
+      const key = currentDraftKey();
+      if (key) clearDraftSnapshot(key);
+      savedDraftInSession = false;
+    }
+    return;
+  }
+  draftSaveTimer = window.setTimeout(() => {
+    draftSaveTimer = null;
+    flushDraftNow();
+  }, 1200);
+}
+
+function checkRecoverableDraft() {
+  if (leftDirty.value || rightDirty.value) {
+    pendingDraft.value = null;
+    return;
+  }
+  const key = currentDraftKey();
+  if (!key) {
+    pendingDraft.value = null;
+    return;
+  }
+  const draft = loadDraftSnapshot<TextCompareDraftSnapshot>(key);
+  if (!draft) {
+    pendingDraft.value = null;
+    return;
+  }
+  const leftChanged = draft.leftDirty && draft.leftText !== leftText.value;
+  const rightChanged = draft.rightDirty && draft.rightText !== rightText.value;
+  if (!leftChanged && !rightChanged) {
+    clearDraftSnapshot(key);
+    pendingDraft.value = null;
+    return;
+  }
+  pendingDraft.value = draft;
+}
+
+async function restorePendingDraft() {
+  const draft = pendingDraft.value;
+  if (!draft) return;
+  pushUndo();
+  if (draft.leftDirty) {
+    leftText.value = draft.leftText;
+    leftDirty.value = true;
+  }
+  if (draft.rightDirty) {
+    rightText.value = draft.rightText;
+    rightDirty.value = true;
+  }
+  pendingDraft.value = null;
+  await computeDiff();
+  emit('notify', tr('已恢复上次未保存的草稿', 'Restored previous unsaved draft'), 'success');
+}
+
+function discardPendingDraft() {
+  const key = currentDraftKey();
+  pendingDraft.value = null;
+  if (key) clearDraftSnapshot(key);
+  emit('notify', tr('已丢弃未保存草稿', 'Discarded unsaved draft'), 'info');
+}
+
+watch([leftText, rightText, leftDirty, rightDirty], () => {
+  scheduleDraftSave();
+});
 
 async function browseSide(side: 'left' | 'right') {
   const picked = await pickFile(
@@ -1470,6 +1588,13 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
     await saveTextFile(path, content, enc, eol, bom);
     if (side === 'left') leftDirty.value = false;
     else rightDirty.value = false;
+    if (!leftDirty.value && !rightDirty.value) {
+      const key = currentDraftKey();
+      if (key) clearDraftSnapshot(key);
+      pendingDraft.value = null;
+    } else {
+      flushDraftNow();
+    }
     emit('notify', tr(`已保存 ${basename(path)} (${enc} / ${eol})`, `Saved ${basename(path)} (${enc} / ${eol})`), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -2718,6 +2843,11 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (leftDirty.value || rightDirty.value) flushDraftNow();
+  if (draftSaveTimer !== null) {
+    window.clearTimeout(draftSaveTimer);
+    draftSaveTimer = null;
+  }
   window.removeEventListener('keydown', handleKeydown);
   window.removeEventListener('click', handleDocumentClick);
   if (ribbonRafId != null) window.cancelAnimationFrame(ribbonRafId);
@@ -3052,6 +3182,26 @@ onBeforeUnmount(() => {
       >
         <Icon name="close" :size="13" />
       </button>
+    </div>
+
+    <!-- Unsaved Draft Recovery Banner -->
+    <div v-if="pendingDraft" class="draft-recovery-banner" role="status">
+      <span class="draft-banner-text">
+        {{
+          tr(
+            `检测到上次未保存的草稿（保存于 ${formatDraftTime(pendingDraft.savedAt)}），是否恢复？`,
+            `Unsaved draft found (saved at ${formatDraftTime(pendingDraft.savedAt)}). Restore it?`,
+          )
+        }}
+      </span>
+      <div class="draft-banner-actions">
+        <button class="btn sm primary" @click="restorePendingDraft">
+          {{ tr('恢复上次未保存草稿', 'Restore Draft') }}
+        </button>
+        <button class="btn sm" @click="discardPendingDraft">
+          {{ tr('丢弃草稿', 'Discard') }}
+        </button>
+      </div>
     </div>
 
     <!-- Dual Path & Encoding Bar -->
@@ -4715,5 +4865,25 @@ mark.find-hl {
   height: 1px;
   background: var(--border);
   margin: 3px 4px;
+}
+.draft-recovery-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--diff-amber-bg);
+  border-bottom: 1px solid var(--diff-amber);
+  color: var(--text-primary);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.draft-banner-text {
+  font-weight: 500;
+}
+.draft-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 </style>

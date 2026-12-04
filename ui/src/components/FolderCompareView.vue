@@ -485,10 +485,31 @@ async function removePreset(name: string) {
   emit('notify', tr(`已删除预设「${name}」`, `Deleted preset "${name}"`), 'info');
 }
 
+let compareAbortCtrl: AbortController | null = null;
+const compareProgress = ref<{ done: number; total: number; current: string } | null>(null);
+
+function cancelCompare() {
+  if (compareAbortCtrl) {
+    compareAbortCtrl.abort();
+    compareAbortCtrl = null;
+  }
+  compareSeq++;
+  loading.value = false;
+  compareProgress.value = null;
+  emit('status', tr('已取消文件夹扫描', 'Folder scan cancelled'));
+  emit('notify', tr('已取消当前文件夹扫描', 'Cancelled folder scan'), 'info');
+}
+
 async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> {
   const l = runOpts.silent && result.value ? result.value.leftRoot : leftInput.value.trim();
   const r = runOpts.silent && result.value ? result.value.rightRoot : rightInput.value.trim();
   if (!l || !r) return false;
+  if (compareAbortCtrl) {
+    compareAbortCtrl.abort();
+    compareAbortCtrl = null;
+  }
+  const abortCtrl = new AbortController();
+  compareAbortCtrl = abortCtrl;
   const rootsChanged =
     !result.value ||
     normPath(result.value.leftRoot) !== normPath(l) ||
@@ -496,6 +517,7 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
   if (!runOpts.silent) {
     emit('update-paths', l, r);
     loading.value = true;
+    compareProgress.value = null;
     emit('status', tr('正在对比文件夹...', 'Comparing folders...'));
   }
   const seq = ++compareSeq;
@@ -521,7 +543,15 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
         computeInline: false,
       },
     };
-    const nextRes = (await compareFolders(l, r, opts)) as unknown as ExtFolderCompareResult;
+    const nextRes = (await compareFolders(l, r, opts, {
+      signal: abortCtrl.signal,
+      onProgress: (done, total, currentRel) => {
+        if (seq !== compareSeq || runOpts.silent) return;
+        compareProgress.value = { done, total, current: currentRel };
+        const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+        emit('status', tr(`正在比对内容 ${done}/${total} (${pct}%) · ${currentRel}`, `Comparing ${done}/${total} (${pct}%) · ${currentRel}`));
+      },
+    })) as unknown as ExtFolderCompareResult;
     if (seq !== compareSeq) return false;
     result.value = nextRes;
     if (!runOpts.silent) {
@@ -584,14 +614,21 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
     }
     return true;
   } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError' || seq !== compareSeq) {
+      return false;
+    }
     if (seq === compareSeq) {
       if (rootsChanged) result.value = null;
       emit('notify', String(err), 'error');
     }
     return false;
   } finally {
+    if (compareAbortCtrl === abortCtrl) {
+      compareAbortCtrl = null;
+    }
     if (seq === compareSeq && !runOpts.silent) {
       loading.value = false;
+      compareProgress.value = null;
     }
   }
 }
@@ -1556,6 +1593,57 @@ function archiveTagLabel(name: string): string {
   return ext.toUpperCase();
 }
 
+const twoSelectedCompareTargets = computed<{
+  leftPath: string;
+  rightPath: string;
+  leftName: string;
+  rightName: string;
+  isDirPair: boolean;
+} | null>(() => {
+  if (selectedEntries.value.length !== 2) return null;
+  const [a, b] = selectedEntries.value;
+  if (!a || !b) return null;
+  const aLeft = a.left?.fullPath ?? '';
+  const aRight = a.right?.fullPath ?? '';
+  const bLeft = b.left?.fullPath ?? '';
+  const bRight = b.right?.fullPath ?? '';
+
+  let leftEntry = a;
+  let rightEntry = b;
+  let leftPath = aLeft || aRight;
+  let rightPath = bRight || bLeft;
+  if (!aLeft && aRight && bLeft && !bRight) {
+    leftEntry = b;
+    rightEntry = a;
+    leftPath = bLeft;
+    rightPath = aRight;
+  }
+  if (!leftPath || !rightPath || leftPath === rightPath) return null;
+  const isDirPair =
+    (isPureDir(leftEntry) || leftEntry.isArchive) &&
+    (isPureDir(rightEntry) || rightEntry.isArchive);
+  return {
+    leftPath,
+    rightPath,
+    leftName: leftEntry.name,
+    rightName: rightEntry.name,
+    isDirPair,
+  };
+});
+
+async function compareTwoSelectedEntries() {
+  const pair = twoSelectedCompareTargets.value;
+  if (!pair) return;
+  const title = `${pair.leftName} ⇄ ${pair.rightName}`;
+  if (pair.isDirPair) {
+    emit('open-tab', 'folderCompare', pair.leftPath, pair.rightPath, title);
+    return;
+  }
+  const kind = await detectSessionKind(pair.leftPath, pair.rightPath);
+  const finalKind: SessionKind = kind === 'folderCompare' ? 'textCompare' : kind;
+  emit('open-tab', finalKind, pair.leftPath, pair.rightPath, title);
+}
+
 async function openEntryDiff(entry: ExtFolderEntryNode) {
   if (isPureDir(entry)) {
     toggleDir(entry.relPath);
@@ -1848,6 +1936,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  compareAbortCtrl?.abort();
+  compareAbortCtrl = null;
   window.removeEventListener('keydown', onGlobalKeyDown);
   stopQuickPreviewResize?.();
   if (searchDebounceTimer !== null) {
@@ -1869,7 +1959,10 @@ onBeforeUnmount(() => {
     <div class="session-toolbar">
       <button class="btn primary" :disabled="loading || !leftInput || !rightInput" @click="runCompare()">
         <Icon name="refresh" :size="14" />
-        {{ t('compare') }}
+        {{ loading && compareProgress ? `${Math.round((compareProgress.done / Math.max(1, compareProgress.total)) * 100)}%` : t('compare') }}
+      </button>
+      <button v-if="loading" class="btn sm danger" :title="tr('中止正在进行的文件夹扫描', 'Cancel folder scan')" @click="cancelCompare">
+        <Icon name="close" :size="12" /> {{ tr('取消扫描', 'Cancel') }}
       </button>
       <button class="btn" @click="swapSides" :title="t('swap')">
         <Icon name="swap" :size="14" />
@@ -2597,6 +2690,14 @@ onBeforeUnmount(() => {
       :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
       @click.stop
     >
+      <button
+        v-if="twoSelectedCompareTargets"
+        class="fc-ctx-item"
+        style="font-weight: 600; color: var(--accent)"
+        @click="compareTwoSelectedEntries(); ctxMenu = null"
+      >
+        <Icon name="swap" :size="13" /> {{ tr(`对比选中的 2 项：${twoSelectedCompareTargets.leftName} ⇄ ${twoSelectedCompareTargets.rightName}`, `Compare 2 Selected: ${twoSelectedCompareTargets.leftName} ⇄ ${twoSelectedCompareTargets.rightName}`) }}
+      </button>
       <button v-if="!isPureDir(ctxMenu.entry)" class="fc-ctx-item" @click="openEntryDiff(ctxMenu.entry); ctxMenu = null">
         <Icon name="textCompare" :size="13" /> {{ t('openDiffTab') }}
       </button>

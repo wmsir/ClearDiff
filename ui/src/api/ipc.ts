@@ -199,14 +199,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.12',
+      version: harmony.getAppVersion() || '1.0.13',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: '本机离线工作区',
     };
   }
   return {
-    version: '1.0.12',
+    version: '1.0.13',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -693,16 +693,22 @@ export async function exportTextDiffHtml(
   return web.exportTextHtmlWeb(title, leftLabel, rightLabel, diff);
 }
 
+export interface FolderCompareRunHooks {
+  signal?: AbortSignal;
+  onProgress?: (done: number, total: number, currentRel: string) => void;
+}
+
 export async function compareFolders(
   leftRoot: string,
   rightRoot: string,
   options: FolderCompareOptions,
+  hooks?: FolderCompareRunHooks,
 ): Promise<FolderCompareResult> {
   if (isTauriRuntime()) {
     return invoke<FolderCompareResult>('compare_folders_cmd', { leftRoot, rightRoot, options });
   }
   const web = await loadWebEngine();
-  return web.compareFoldersWeb(leftRoot, rightRoot, options);
+  return web.compareFoldersWeb(leftRoot, rightRoot, options, hooks);
 }
 
 export async function planFolderSync(

@@ -314,6 +314,7 @@ const FIXED_W = 44 + 56 + 56;
 const OVERSCAN_ROWS = 10;
 const OVERSCAN_COLS = 2;
 
+const rootEl = ref<HTMLDivElement | null>(null);
 const scrollEl = ref<HTMLDivElement | null>(null);
 const scrollTop = ref(0);
 const scrollLeft = ref(0);
@@ -588,10 +589,126 @@ async function discardEdits() {
   clearEdits();
 }
 
+// ---------------------------------------------------------------------------
+// Cell search (Ctrl+F)
+// ---------------------------------------------------------------------------
+const searchOpen = ref(false);
+const searchQuery = ref('');
+const searchInputEl = ref<HTMLInputElement | null>(null);
+const activeMatchIdx = ref(0);
+const MAX_SEARCH_MATCHES = 10000;
+
+const searchMatches = computed<Array<{ rowIdx: number; colIdx: number }>>(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  if (!q || !result.value) return [];
+  const rows = visibleRows.value;
+  const cols = shownCols.value;
+  const out: Array<{ rowIdx: number; colIdx: number }> = [];
+  for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+    const row = rows[rIdx];
+    for (let k = 0; k < cols.length; k++) {
+      const ci = cols[k];
+      const v = cellView(row, ci);
+      const hit =
+        row.status === 'leftOnly'
+          ? v.l.toLowerCase().includes(q)
+          : row.status === 'rightOnly'
+            ? v.r.toLowerCase().includes(q)
+            : v.l.toLowerCase().includes(q) || v.r.toLowerCase().includes(q);
+      if (hit) {
+        out.push({ rowIdx: rIdx, colIdx: ci });
+        if (out.length >= MAX_SEARCH_MATCHES) return out;
+      }
+    }
+  }
+  return out;
+});
+
+const searchMatchKeySet = computed(() => {
+  const s = new Set<string>();
+  for (const m of searchMatches.value) s.add(`${m.rowIdx}:${m.colIdx}`);
+  return s;
+});
+
+const activeMatchKey = computed(() => {
+  const m = searchMatches.value[activeMatchIdx.value];
+  return m ? `${m.rowIdx}:${m.colIdx}` : '';
+});
+
+function scrollToSearchMatch(idx: number) {
+  const list = searchMatches.value;
+  if (list.length === 0) return;
+  const wrapped = ((idx % list.length) + list.length) % list.length;
+  activeMatchIdx.value = wrapped;
+  const target = list[wrapped];
+  const el = scrollEl.value;
+  if (!el || !target) return;
+
+  const rowTop = rowOffsets.value[target.rowIdx] ?? 0;
+  const rowBot = rowOffsets.value[target.rowIdx + 1] ?? rowTop + ROW_H;
+  const visTop = el.scrollTop;
+  const visH = Math.max(100, el.clientHeight - HEAD_H);
+  if (rowTop < visTop || rowBot > visTop + visH) {
+    el.scrollTop = Math.max(0, rowTop - Math.floor(visH / 3));
+  }
+
+  const colPos = shownCols.value.indexOf(target.colIdx);
+  if (colPos >= 0) {
+    const colLeft = colOffsets.value[colPos] ?? 0;
+    const colRight = colOffsets.value[colPos + 1] ?? colLeft + 120;
+    const visLeft = el.scrollLeft;
+    const visW = Math.max(160, el.clientWidth - FIXED_W);
+    if (colLeft < visLeft || colRight > visLeft + visW) {
+      el.scrollLeft = Math.max(0, colLeft - Math.floor(visW / 4));
+    }
+  }
+}
+
+function jumpSearchMatch(step: 1 | -1) {
+  if (searchMatches.value.length === 0) return;
+  scrollToSearchMatch(activeMatchIdx.value + step);
+}
+
+function openSearch() {
+  if (!result.value) return;
+  searchOpen.value = true;
+  void nextTick(() => {
+    searchInputEl.value?.focus();
+    searchInputEl.value?.select();
+  });
+}
+
+function closeSearch() {
+  searchQuery.value = '';
+  activeMatchIdx.value = 0;
+  searchOpen.value = false;
+}
+
+watch(searchMatches, (list) => {
+  if (list.length === 0) {
+    activeMatchIdx.value = 0;
+  } else {
+    scrollToSearchMatch(0);
+  }
+});
+
 function onKeydown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && pendingCount.value > 0) {
     e.preventDefault();
     void saveEdits();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && result.value) {
+    e.preventDefault();
+    openSearch();
+  }
+}
+
+function onWindowKeydown(e: KeyboardEvent) {
+  if (!rootEl.value || rootEl.value.offsetParent === null) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && result.value) {
+    e.preventDefault();
+    openSearch();
   }
 }
 
@@ -686,6 +803,7 @@ function statusSymbol(s: string): string {
 }
 
 onMounted(() => {
+  window.addEventListener('keydown', onWindowKeydown);
   measure();
   if (leftPathIn.value && rightPathIn.value) void runCompare();
 });
@@ -706,6 +824,7 @@ watch(
 );
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onWindowKeydown);
   resizeObs?.disconnect();
   resizeObs = null;
   if (scrollRafId !== null) {
@@ -717,7 +836,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="session-view" @keydown="onKeydown">
+  <div ref="rootEl" class="session-view" @keydown="onKeydown">
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
@@ -755,6 +874,15 @@ onUnmounted(() => {
         <button class="btn sm" @click="discardEdits">{{ tr('放弃', 'Discard') }}</button>
         <div class="toolbar-sep" />
       </template>
+      <button
+        class="btn sm"
+        :class="{ active: searchOpen }"
+        :disabled="!result"
+        :title="tr('查找单元格 (Ctrl+F)', 'Find in cells (Ctrl+F)')"
+        @click="searchOpen ? closeSearch() : openSearch()"
+      >
+        <Icon name="search" :size="13" /> {{ tr('查找', 'Find') }}
+      </button>
       <button class="btn sm" :disabled="!result" @click="exportDiffCsv">
         <Icon name="download" :size="13" /> {{ t('exportCsv') }}
       </button>
@@ -794,6 +922,38 @@ onUnmounted(() => {
       <span class="stat-pill purple">{{ tr('仅左侧', 'Left only') }}: {{ result.stats.leftOnlyRows }}</span>
       <span class="stat-pill blue">{{ tr('仅右侧', 'Right only') }}: {{ result.stats.rightOnlyRows }}</span>
       <span v-if="result.alignedByHeader" class="stat-pill">{{ tr('已按表头对齐', 'Aligned by header') }}</span>
+      <div v-if="searchOpen" class="tbl-search-bar">
+        <Icon name="search" :size="12" />
+        <input
+          ref="searchInputEl"
+          v-model="searchQuery"
+          class="input tbl-search-input"
+          :placeholder="tr('搜索单元格内容... (Enter 下一个 / Esc 关闭)', 'Search cell text... (Enter next / Esc close)')"
+          @keydown.enter.exact.prevent="jumpSearchMatch(1)"
+          @keydown.shift.enter.prevent="jumpSearchMatch(-1)"
+          @keydown.esc.stop="closeSearch"
+        />
+        <span class="tbl-search-count">
+          {{ searchQuery.trim() ? (searchMatches.length ? `${activeMatchIdx + 1}/${searchMatches.length}` : '0/0') : '' }}
+        </span>
+        <button
+          class="btn xs"
+          :disabled="searchMatches.length === 0"
+          :title="tr('上一个匹配 (Shift+Enter)', 'Previous match (Shift+Enter)')"
+          @click="jumpSearchMatch(-1)"
+        >↑</button>
+        <button
+          class="btn xs"
+          :disabled="searchMatches.length === 0"
+          :title="tr('下一个匹配 (Enter)', 'Next match (Enter)')"
+          @click="jumpSearchMatch(1)"
+        >↓</button>
+        <button
+          class="btn xs"
+          :title="tr('关闭查找 (Esc)', 'Close search (Esc)')"
+          @click="closeSearch"
+        >×</button>
+      </div>
     </div>
     <div v-if="result" class="tbl-keys">
       <span class="kb-label">🔑 {{ tr('主键列', 'Key columns') }}:</span>
@@ -883,6 +1043,8 @@ onUnmounted(() => {
                 'cell-diff': !v.equal && (item.row.status === 'diff' || v.edited),
                 'cell-edited': v.edited,
                 'cell-ign': v.ignored,
+                'cell-search-match': searchMatchKeySet.has(`${item.idx}:${ci}`),
+                'cell-search-active': activeMatchKey === `${item.idx}:${ci}`,
               }"
               :style="{ width: `${colWidths[ci] ?? 120}px` }"
               :title="item.row.status === 'diff' && !v.equal ? `L: ${v.l}\nR: ${v.r}` : undefined"
@@ -1167,6 +1329,42 @@ onUnmounted(() => {
 }
 .cell-ign {
   color: var(--text-muted);
+}
+.cell-search-match {
+  background: rgba(250, 204, 21, 0.24);
+  box-shadow: inset 0 0 0 1px rgba(202, 138, 4, 0.55);
+}
+.cell-search-active {
+  background: rgba(250, 204, 21, 0.48);
+  box-shadow: inset 0 0 0 2px #d97706;
+}
+.tbl-search-bar {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+.tbl-search-input {
+  width: 210px;
+  height: 22px;
+  font-size: 11.5px;
+  padding: 0 6px;
+  border: none;
+  background: transparent;
+}
+.tbl-search-input:focus {
+  outline: none;
+}
+.tbl-search-count {
+  min-width: 34px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 .cell-split {
   display: flex;

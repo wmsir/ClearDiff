@@ -6,6 +6,14 @@ import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } f
 import type { MergeHunk, MergeResolution, ThreeWayMergeResult } from '../api/types';
 import { basename, countLines } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
+import {
+  clearDraftSnapshot,
+  formatDraftTime,
+  loadDraftSnapshot,
+  makeDraftKey,
+  saveDraftSnapshot,
+  type TextMergeDraftSnapshot,
+} from '../composables/useDraftRecovery';
 
 function tr(zh: string, en: string): string {
   return activeLocale.value === 'en-US' ? en : zh;
@@ -236,10 +244,103 @@ async function recomputeMerge(existingSeq?: number) {
     hasManualResolutions.value = false;
     activeConflictIdx.value = -1;
     updateStatus();
+    checkRecoverableMergeDraft();
   } catch (err) {
     emit('notify', String(err), 'error');
   }
 }
+
+// ---------- Unsaved Merge Draft Auto-Recovery ----------
+const pendingMergeDraft = ref<TextMergeDraftSnapshot | null>(null);
+let mergeDraftTimer: number | null = null;
+let savedMergeDraftInSession = false;
+
+function currentMergeDraftKey(): string | null {
+  return makeDraftKey('textMerge', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
+}
+
+function flushMergeDraftNow() {
+  if (mergeDraftTimer !== null) {
+    window.clearTimeout(mergeDraftTimer);
+    mergeDraftTimer = null;
+  }
+  const key = currentMergeDraftKey();
+  if (!key) return;
+  if (!customOutputDirty.value) {
+    if (savedMergeDraftInSession && !pendingMergeDraft.value) {
+      clearDraftSnapshot(key);
+      savedMergeDraftInSession = false;
+    }
+    return;
+  }
+  if (
+    saveDraftSnapshot<TextMergeDraftSnapshot>(key, {
+      customOutputText: customOutputText.value,
+      savedAt: Date.now(),
+    })
+  ) {
+    savedMergeDraftInSession = true;
+  }
+}
+
+function scheduleMergeDraftSave() {
+  if (mergeDraftTimer !== null) {
+    window.clearTimeout(mergeDraftTimer);
+    mergeDraftTimer = null;
+  }
+  if (!customOutputDirty.value) {
+    if (savedMergeDraftInSession && !pendingMergeDraft.value) {
+      const key = currentMergeDraftKey();
+      if (key) clearDraftSnapshot(key);
+      savedMergeDraftInSession = false;
+    }
+    return;
+  }
+  mergeDraftTimer = window.setTimeout(() => {
+    mergeDraftTimer = null;
+    flushMergeDraftNow();
+  }, 1200);
+}
+
+function checkRecoverableMergeDraft() {
+  if (customOutputDirty.value) {
+    pendingMergeDraft.value = null;
+    return;
+  }
+  const key = currentMergeDraftKey();
+  if (!key) {
+    pendingMergeDraft.value = null;
+    return;
+  }
+  const draft = loadDraftSnapshot<TextMergeDraftSnapshot>(key);
+  if (!draft || draft.customOutputText === customOutputText.value) {
+    if (draft) clearDraftSnapshot(key);
+    pendingMergeDraft.value = null;
+    return;
+  }
+  pendingMergeDraft.value = draft;
+}
+
+function restorePendingMergeDraft() {
+  const draft = pendingMergeDraft.value;
+  if (!draft) return;
+  customOutputText.value = draft.customOutputText;
+  customOutputMode.value = true;
+  customOutputDirty.value = true;
+  pendingMergeDraft.value = null;
+  emit('notify', tr('已恢复上次未保存的合并草稿', 'Restored previous unsaved merge draft'), 'success');
+}
+
+function discardPendingMergeDraft() {
+  const key = currentMergeDraftKey();
+  pendingMergeDraft.value = null;
+  if (key) clearDraftSnapshot(key);
+  emit('notify', tr('已丢弃未保存草稿', 'Discarded unsaved draft'), 'info');
+}
+
+watch([customOutputText, customOutputDirty], () => {
+  scheduleMergeDraftSave();
+});
 
 function updateStatus() {
   if (!result.value) return;
@@ -389,6 +490,9 @@ async function saveMergedOutput() {
     await saveTextFile(target, finalContent, enc, eol, bom);
     customOutputDirty.value = false;
     hasManualResolutions.value = false;
+    pendingMergeDraft.value = null;
+    const draftKey = currentMergeDraftKey();
+    if (draftKey) clearDraftSnapshot(draftKey);
     emit(
       'notify',
       tr(
@@ -437,6 +541,11 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (customOutputDirty.value) flushMergeDraftNow();
+  if (mergeDraftTimer !== null) {
+    window.clearTimeout(mergeDraftTimer);
+    mergeDraftTimer = null;
+  }
   window.removeEventListener('keydown', handleKeydown);
 });
 </script>
@@ -498,6 +607,26 @@ onBeforeUnmount(() => {
       >
         <Icon name="pin" :size="13" /> {{ t('saveSession') }}
       </button>
+    </div>
+
+    <!-- Unsaved Merge Draft Recovery Banner -->
+    <div v-if="pendingMergeDraft" class="draft-recovery-banner" role="status">
+      <span class="draft-banner-text">
+        {{
+          tr(
+            `检测到上次未保存的三路合并草稿（保存于 ${formatDraftTime(pendingMergeDraft.savedAt)}），是否恢复？`,
+            `Unsaved 3-way merge draft found (saved at ${formatDraftTime(pendingMergeDraft.savedAt)}). Restore it?`,
+          )
+        }}
+      </span>
+      <div class="draft-banner-actions">
+        <button class="btn sm primary" @click="restorePendingMergeDraft">
+          {{ tr('恢复上次未保存草稿', 'Restore Draft') }}
+        </button>
+        <button class="btn sm" @click="discardPendingMergeDraft">
+          {{ tr('丢弃草稿', 'Discard') }}
+        </button>
+      </div>
     </div>
 
     <!-- Three-Way File Path Bar -->
@@ -774,5 +903,25 @@ onBeforeUnmount(() => {
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.55;
+}
+.draft-recovery-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--diff-amber-bg);
+  border-bottom: 1px solid var(--diff-amber);
+  color: var(--text-primary);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.draft-banner-text {
+  font-weight: 500;
+}
+.draft-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 </style>
