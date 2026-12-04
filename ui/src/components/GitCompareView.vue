@@ -974,24 +974,31 @@ function statusMeta(
 
 // Repository Inspection & Comparison
 async function loadRepo(autoCompare = true) {
-  const target = repoInput.value.trim();
+  let target = repoInput.value.trim();
   if (!target) return;
   if (!(await confirmDiscardUnsaved())) return;
+
+  if (!isTauriRuntime() && !target.startsWith('demo://')) {
+    // Never show sample history under the user's real folder path — be explicit instead
+    const useSample = await appConfirm(
+      tr(
+        '当前设备暂不支持读取本机 Git 仓库历史。\n\n如需对比本机代码文件夹差异，请使用「文件夹比较」或「三方文件夹合并」；也可以打开内置示例仓库体验 Git 审查功能。',
+        'Reading local Git history is not available on this device.\n\nTo diff local code folders, use Folder Compare or 3-Way Folder Merge. You can also open the built-in sample repository to try Git Review.',
+      ),
+      {
+        title: tr('Git 审查（示例模式）', 'Git Review (Sample Mode)'),
+        confirmText: tr('打开示例仓库', 'Open Sample Repository'),
+      },
+    );
+    if (!useSample) return;
+    target = 'demo://git/cleardiff-demo';
+    repoInput.value = target;
+  }
 
   loadingRepo.value = true;
   emit('status', tr('正在读取 Git 仓库信息...', 'Inspecting Git repository...'));
   try {
     const info = await inspectGitRepo(target);
-    if (!isTauriRuntime() && !target.startsWith('demo://')) {
-      emit(
-        'notify',
-        tr(
-          '当前 Git 审查工作台处于离线演示仓库模式；如需对比本机代码文件夹差异，请使用「文件夹比较」或「三方文件夹合并」',
-          'Git Review is running in offline sample-repository mode here. Use Folder Compare or 3-Way Folder Merge to diff local code directories.',
-        ),
-        'info',
-      );
-    }
     const repoChanged = !result.value || result.value.repoRoot !== info.repoRoot;
     repoInfo.value = info;
     repoInput.value = info.repoRoot;

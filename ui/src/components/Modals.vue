@@ -712,7 +712,7 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.13' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.14' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ isHarmony
             ? (activeLocale === 'en-US'

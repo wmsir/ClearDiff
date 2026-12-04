@@ -762,6 +762,7 @@ struct Index {
               'statFileJson',
               'readFileSliceBase64',
               'writeFileBase64',
+              'patchFileBytes',
               'listDirectoryJson',
               'copyFile',
               'deletePath',

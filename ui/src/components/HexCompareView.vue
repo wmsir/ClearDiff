@@ -292,6 +292,8 @@ watch(hasPendingPatches, (d) => emit('dirty-change', d), { immediate: true });
 const activeRangeIdx = ref(-1);
 const gotoHexInput = ref('0x00000000');
 const findInput = ref('');
+const hexRootEl = ref<HTMLDivElement | null>(null);
+const hexFindInputEl = ref<HTMLInputElement | null>(null);
 const findMode = ref<'hex' | 'ascii'>('hex');
 const findSide = ref<'left' | 'right'>('left');
 const copyFormat = ref<'hex' | 'c' | 'base64'>('hex');
@@ -1190,10 +1192,38 @@ async function savePatches(side: 'left' | 'right') {
 // ---------------------------------------------------------------------------
 // Keyboard navigation & inline hex editing
 // ---------------------------------------------------------------------------
+function focusHexFind() {
+  hexFindInputEl.value?.focus();
+  hexFindInputEl.value?.select();
+}
+
+function onHexWindowKeydown(e: KeyboardEvent) {
+  if (!hexRootEl.value || hexRootEl.value.offsetParent === null) return;
+  if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
+  if (hexRootEl.value.contains(document.activeElement)) return; // handled by the local onKeydown
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    focusHexFind();
+  } else if (e.key === 'F3' && findInput.value.trim() && hasLoadedData.value) {
+    e.preventDefault();
+    void doFindHex();
+  }
+}
+
 function onKeydown(e: KeyboardEvent) {
   const tag = (e.target as HTMLElement | null)?.tagName;
   const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    focusHexFind();
+    return;
+  }
+  if (e.key === 'F3' && findInput.value.trim() && hasLoadedData.value) {
+    e.preventDefault();
+    void doFindHex();
+    return;
+  }
   if (e.key === 'F7') {
     e.preventDefault();
     void jumpDiffRange(e.shiftKey ? -1 : 1);
@@ -1323,16 +1353,18 @@ const gridStyle = computed(() => {
 
 onMounted(() => {
   window.addEventListener('mouseup', stopDrag);
+  window.addEventListener('keydown', onHexWindowKeydown);
   if (leftPathIn.value.trim() && rightPathIn.value.trim()) void loadAll();
 });
 
 onUnmounted(() => {
   window.removeEventListener('mouseup', stopDrag);
+  window.removeEventListener('keydown', onHexWindowKeydown);
 });
 </script>
 
 <template>
-  <div class="session-view" tabindex="0" @keydown="onKeydown">
+  <div ref="hexRootEl" class="session-view" tabindex="0" @keydown="onKeydown">
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="loading" @click="loadAll()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
@@ -1396,10 +1428,13 @@ onUnmounted(() => {
         <option value="right">{{ tr('右', 'R') }}</option>
       </select>
       <input
+        ref="hexFindInputEl"
         v-model="findInput"
         class="input mono"
         style="width: 132px"
         :placeholder="findMode === 'hex' ? 'DE AD BE EF' : 'ASCII...'"
+        :aria-label="tr('查找字节序列 (Ctrl+F，F3 查找下一个)', 'Find byte sequence (Ctrl+F, F3 for next)')"
+        :title="tr('查找字节序列 (Ctrl+F，F3 查找下一个)', 'Find byte sequence (Ctrl+F, F3 for next)')"
         @keydown.enter="doFindHex"
       />
       <button class="btn sm" :disabled="!hasLoadedData" @click="doFindHex">{{ t('find') }}</button>

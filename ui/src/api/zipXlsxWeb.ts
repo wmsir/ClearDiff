@@ -298,24 +298,32 @@ function resolveXlsxRelTarget(target: string): string {
   return `xl/${clean}`;
 }
 
-type ExcelDateKind = 'date' | 'time' | 'datetime';
+type ExcelDateKind = 'date' | 'time' | 'datetime' | 'elapsed';
 
-const BUILTIN_DATE_IDS = new Set([14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58]);
-const BUILTIN_TIME_IDS = new Set([18, 19, 20, 21, 32, 33, 45, 46, 47]);
+// Built-in IDs per ECMA-376 §18.8.30 (+ East Asian 27-36 / 50-58; in zh-CN 32-35 & 55-56 are time formats)
+const BUILTIN_DATE_IDS = new Set([14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 52, 53, 54, 57, 58]);
+const BUILTIN_TIME_IDS = new Set([18, 19, 20, 21, 32, 33, 34, 35, 45, 47, 55, 56]);
+const BUILTIN_ELAPSED_IDS = new Set([46]);
 const BUILTIN_DATETIME_IDS = new Set([22]);
 
 function classifyExcelFormatCode(formatCode: string): ExcelDateKind | null {
-  // Strip quoted literal strings, escaped characters, bracketed locale/color tags, and padding directives
-  const cleaned = formatCode
-    .replace(/"[^"]*"/g, '')
-    .replace(/\\./g, '')
-    .replace(/\[[^\]]*\]/g, '')
-    .replace(/[_*]./g, '')
-    .toLowerCase();
-  if (!cleaned) return null;
-  // Ignore formats that are clearly numeric/general even if stray text remains
-  const hasDate = /(?:yy|dd|mm[\/\-.\u5e74\u6708\u65e5]|[\/\-.\u5e74\u6708\u65e5]mm|\bd\b|\by\b)/.test(cleaned);
-  const hasTime = /(?:hh|ss|:m|m:|am\/pm|a\/p|\bh\b)/.test(cleaned);
+  // Only the first (positive) section matters for date detection
+  const firstSection = formatCode.split(';')[0] ?? '';
+  // Elapsed-time tokens like [h]:mm:ss / [mm]:ss / [ss] must be detected before brackets are stripped
+  if (/\[(?:h+|m+|s+)\]/i.test(firstSection)) return 'elapsed';
+  // Replace (not delete) literals so neighbouring tokens don't glue together: m"月"d"日" -> m d
+  const cleaned = firstSection
+    .replace(/"[^"]*"/g, ' ')
+    .replace(/\\./g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[_*]./g, ' ')
+    .toLowerCase()
+    .replace(/general/g, ' ');
+  if (!cleaned.trim()) return null;
+  const hasAmPm = /am\/pm|a\/p/.test(cleaned);
+  const core = cleaned.replace(/am\/pm|a\/p/g, ' ');
+  const hasDate = /[dy年月日]|mmm|e(?![+-])/.test(core) || /m\s*[\/\-.]|[\/\-.]\s*m/.test(core);
+  const hasTime = hasAmPm || /[hs时分秒]|上午|下午/.test(core);
   if (hasDate && hasTime) return 'datetime';
   if (hasDate) return 'date';
   if (hasTime) return 'time';
@@ -323,11 +331,12 @@ function classifyExcelFormatCode(formatCode: string): ExcelDateKind | null {
 }
 
 function classifyNumFmtId(numFmtId: number, customFormats: Map<number, string>): ExcelDateKind | null {
+  const customCode = customFormats.get(numFmtId);
+  if (customCode) return classifyExcelFormatCode(customCode);
   if (BUILTIN_DATETIME_IDS.has(numFmtId)) return 'datetime';
   if (BUILTIN_DATE_IDS.has(numFmtId)) return 'date';
   if (BUILTIN_TIME_IDS.has(numFmtId)) return 'time';
-  const customCode = customFormats.get(numFmtId);
-  if (customCode) return classifyExcelFormatCode(customCode);
+  if (BUILTIN_ELAPSED_IDS.has(numFmtId)) return 'elapsed';
   return null;
 }
 
@@ -336,7 +345,16 @@ function pad2(n: number): string {
 }
 
 function formatExcelSerial(serial: number, kind: ExcelDateKind, date1904: boolean): string | null {
-  if (!Number.isFinite(serial) || serial < 0) return null;
+  if (!Number.isFinite(serial)) return null;
+  if (kind === 'elapsed') {
+    const neg = serial < 0;
+    const total = Math.round(Math.abs(serial) * 86400);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return `${neg ? '-' : ''}${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+  }
+  if (serial < 0) return null;
   if (kind !== 'time' && serial > 2958466) return null;
 
   let wholeDays = Math.floor(serial);
@@ -350,23 +368,30 @@ function formatExcelSerial(serial: number, kind: ExcelDateKind, date1904: boolea
   const mm = Math.floor((secs % 3600) / 60);
   const ss = secs % 60;
   const timeStr = `${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`;
-  if (kind === 'time') {
+  // Pure time values (0 < serial < 1) styled as date are really times of day
+  if (kind === 'time' || (serial > 0 && serial < 1)) {
     return timeStr;
   }
 
-  let epochMs: number;
-  if (date1904) {
-    epochMs = Date.UTC(1904, 0, 1) + wholeDays * 86400000;
-  } else if (wholeDays >= 60) {
-    // Account for Excel's 1900 leap-year bug (serial 60 = 1900-02-29)
-    epochMs = Date.UTC(1899, 11, 30) + wholeDays * 86400000;
+  let dateStr: string;
+  if (!date1904 && wholeDays === 60) {
+    // Excel's fictitious 1900-02-29 (Lotus 1-2-3 leap-year bug) — keep it distinct from 1900-02-28
+    dateStr = '1900-02-29';
+  } else if (!date1904 && wholeDays === 0) {
+    dateStr = '1900-01-00';
   } else {
-    epochMs = Date.UTC(1899, 11, 31) + wholeDays * 86400000;
+    let epochMs: number;
+    if (date1904) {
+      epochMs = Date.UTC(1904, 0, 1) + wholeDays * 86400000;
+    } else if (wholeDays > 60) {
+      epochMs = Date.UTC(1899, 11, 30) + wholeDays * 86400000;
+    } else {
+      epochMs = Date.UTC(1899, 11, 31) + wholeDays * 86400000;
+    }
+    const dt = new Date(epochMs);
+    if (Number.isNaN(dt.getTime())) return null;
+    dateStr = `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
   }
-
-  const dt = new Date(epochMs);
-  if (Number.isNaN(dt.getTime())) return null;
-  const dateStr = `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
   if (kind === 'datetime') {
     return `${dateStr} ${timeStr}`;
   }

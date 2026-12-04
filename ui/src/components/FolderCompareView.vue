@@ -486,6 +486,7 @@ async function removePreset(name: string) {
 }
 
 let compareAbortCtrl: AbortController | null = null;
+const searchInputEl = ref<HTMLInputElement | null>(null);
 const compareProgress = ref<{ done: number; total: number; current: string } | null>(null);
 
 function cancelCompare() {
@@ -501,6 +502,8 @@ function cancelCompare() {
 }
 
 async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> {
+  // A background refresh must never abort (and strand the spinner of) a foreground scan in progress
+  if (runOpts.silent && loading.value) return false;
   const l = runOpts.silent && result.value ? result.value.leftRoot : leftInput.value.trim();
   const r = runOpts.silent && result.value ? result.value.rightRoot : rightInput.value.trim();
   if (!l || !r) return false;
@@ -545,6 +548,10 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
     };
     const nextRes = (await compareFolders(l, r, opts, {
       signal: abortCtrl.signal,
+      onScanProgress: (scanned: number) => {
+        if (seq !== compareSeq || runOpts.silent) return;
+        emit('status', tr(`正在扫描文件夹，已发现 ${scanned} 项...`, `Scanning folders — ${scanned} item(s) found...`));
+      },
       onProgress: (done, total, currentRel) => {
         if (seq !== compareSeq || runOpts.silent) return;
         compareProgress.value = { done, total, current: currentRel };
@@ -1603,6 +1610,10 @@ const twoSelectedCompareTargets = computed<{
   if (selectedEntries.value.length !== 2) return null;
   const [a, b] = selectedEntries.value;
   if (!a || !b) return null;
+  const aIsDir = isPureDir(a) || Boolean(a.isArchive);
+  const bIsDir = isPureDir(b) || Boolean(b.isArchive);
+  // A folder can only be compared with a folder (or archive); a file only with a file
+  if (aIsDir !== bIsDir) return null;
   const aLeft = a.left?.fullPath ?? '';
   const aRight = a.right?.fullPath ?? '';
   const bLeft = b.left?.fullPath ?? '';
@@ -1610,18 +1621,28 @@ const twoSelectedCompareTargets = computed<{
 
   let leftEntry = a;
   let rightEntry = b;
-  let leftPath = aLeft || aRight;
-  let rightPath = bRight || bLeft;
-  if (!aLeft && aRight && bLeft && !bRight) {
+  let leftPath = '';
+  let rightPath = '';
+  if (aLeft && bLeft) {
+    // Prefer comparing two items from the SAME tree (left side) instead of mixing trees
+    leftPath = aLeft;
+    rightPath = bLeft;
+  } else if (aRight && bRight) {
+    leftPath = aRight;
+    rightPath = bRight;
+  } else if (aLeft && bRight) {
+    leftPath = aLeft;
+    rightPath = bRight;
+  } else if (aRight && bLeft) {
     leftEntry = b;
     rightEntry = a;
     leftPath = bLeft;
     rightPath = aRight;
   }
   if (!leftPath || !rightPath || leftPath === rightPath) return null;
-  const isDirPair =
-    (isPureDir(leftEntry) || leftEntry.isArchive) &&
-    (isPureDir(rightEntry) || rightEntry.isArchive);
+  // Folders nested inside an archive (x.zip!/sub) cannot be opened as a standalone folder compare
+  if (aIsDir && (leftPath.includes('!/') || rightPath.includes('!/'))) return null;
+  const isDirPair = aIsDir;
   return {
     leftPath,
     rightPath,
@@ -1924,6 +1945,11 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
   } else if (ev.key === 'F7' && result.value) {
     ev.preventDefault();
     void jumpDiffFile(ev.shiftKey ? -1 : 1);
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'f' && result.value) {
+    if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
+    ev.preventDefault();
+    searchInputEl.value?.focus();
+    searchInputEl.value?.select();
   }
 }
 
@@ -1964,7 +1990,7 @@ onBeforeUnmount(() => {
       <button v-if="loading" class="btn sm danger" :title="tr('中止正在进行的文件夹扫描', 'Cancel folder scan')" @click="cancelCompare">
         <Icon name="close" :size="12" /> {{ tr('取消扫描', 'Cancel') }}
       </button>
-      <button class="btn" @click="swapSides" :title="t('swap')">
+      <button class="btn" @click="swapSides" :title="t('swap')" :aria-label="t('swap')">
         <Icon name="swap" :size="14" />
       </button>
       <div class="toolbar-sep" />
@@ -2061,7 +2087,7 @@ onBeforeUnmount(() => {
             </button>
             <button
               class="fc-preset-del"
-              :title="tr('删除预设', 'Delete preset')"
+              :title="tr('删除预设', 'Delete preset')" :aria-label="tr('删除预设', 'Delete preset')"
               @click="removePreset(p.name)"
             >
               <Icon name="close" :size="11" />
@@ -2087,15 +2113,19 @@ onBeforeUnmount(() => {
       <div class="fc-search-box">
         <Icon name="search" :size="12" class="fc-search-icon" />
         <input
+          ref="searchInputEl"
           v-model="searchQuery"
           class="input fc-search-input"
-          :placeholder="tr('快速搜索文件名/路径...', 'Quick filter files...')"
+          :placeholder="tr('快速搜索文件名/路径... (Ctrl+F)', 'Quick filter files... (Ctrl+F)')"
+          :aria-label="tr('按文件名或路径过滤', 'Filter by filename or path')"
           :title="tr('实时按文件名或相对路径过滤列表', 'Filter entries live by filename or relative path')"
+          @keydown.esc.stop="searchQuery = ''; ($event.target as HTMLInputElement).blur()"
         />
         <button
           v-if="searchQuery"
           class="fc-search-clear"
           :title="tr('清除搜索', 'Clear search')"
+          :aria-label="tr('清除搜索', 'Clear search')"
           @click="searchQuery = ''"
         >
           <Icon name="close" :size="11" />
@@ -2201,11 +2231,11 @@ onBeforeUnmount(() => {
           @keydown.enter="runCompare()"
         />
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
-        <button class="btn sm ghost" :title="tr('选择压缩包文件', 'Pick archive file')" @click="browseArchive('left')">
+        <button class="btn sm ghost" :title="tr('选择压缩包文件', 'Pick archive file')" :aria-label="tr('选择压缩包文件', 'Pick archive file')" @click="browseArchive('left')">
           <Icon name="archive" :size="13" />
         </button>
       </div>
-      <button class="btn ghost sm" @click="swapSides" :title="t('swap')">
+      <button class="btn ghost sm" @click="swapSides" :title="t('swap')" :aria-label="t('swap')">
         <Icon name="swap" :size="14" />
       </button>
       <div class="path-box">
@@ -2217,7 +2247,7 @@ onBeforeUnmount(() => {
           @keydown.enter="runCompare()"
         />
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
-        <button class="btn sm ghost" :title="tr('选择压缩包文件', 'Pick archive file')" @click="browseArchive('right')">
+        <button class="btn sm ghost" :title="tr('选择压缩包文件', 'Pick archive file')" :aria-label="tr('选择压缩包文件', 'Pick archive file')" @click="browseArchive('right')">
           <Icon name="archive" :size="13" />
         </button>
       </div>
@@ -2646,7 +2676,7 @@ onBeforeUnmount(() => {
           >
             {{ tr('在新标签页展开完整对比', 'Open Full Diff Tab') }}
           </button>
-          <button class="btn sm ghost icon-only" :title="tr('收起预览', 'Close Preview')" @click="toggleQuickPreview">
+          <button class="btn sm ghost icon-only" :title="tr('收起预览', 'Close Preview')" :aria-label="tr('收起预览', 'Close Preview')" @click="toggleQuickPreview">
             <Icon name="close" :size="12" />
           </button>
         </div>

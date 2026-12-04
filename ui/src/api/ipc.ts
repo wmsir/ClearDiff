@@ -199,14 +199,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.13',
+      version: harmony.getAppVersion() || '1.0.14',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: '本机离线工作区',
     };
   }
   return {
-    version: '1.0.13',
+    version: '1.0.14',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -696,6 +696,8 @@ export async function exportTextDiffHtml(
 export interface FolderCompareRunHooks {
   signal?: AbortSignal;
   onProgress?: (done: number, total: number, currentRel: string) => void;
+  /** Optional (web/Harmony engine only): fired after each side's folder scan finishes */
+  onScanProgress?: (scanned: number, root: string, rootsDone: number) => void;
 }
 
 export async function compareFolders(

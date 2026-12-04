@@ -12,6 +12,24 @@ const MAX_BRIDGE_WRITE_BYTES = 64 * 1024 * 1024;
 const MAX_BRIDGE_SLICE_BYTES = 2 * 1024 * 1024;
 const MAX_STORAGE_BYTES = 5 * 1024 * 1024;
 const MAX_ENTRY_NAME_LEN = 255;
+const MAX_PENDING_OPEN_QUEUE = 8;
+const MAX_PATCH_RUNS = 100000;
+
+const MSG_CANNOT_READ = '无法读取文件，可能已被移动或访问授权已失效，请重新选择该文件 / Cannot read the file — it may have been moved or access has expired; please re-select it';
+const MSG_CANNOT_WRITE = '无法写入文件，可能已被移动、只读或访问授权已失效 / Cannot write the file — it may have been moved, be read-only, or access has expired';
+
+function formatMb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function tooLargeMessage(bytes: number): string {
+  return `文件过大（${formatMb(bytes)}），超出文本/表格/图片对比上限 64 MB，请改用十六进制对比 / File too large (${formatMb(bytes)}) — exceeds the 64 MB limit for text/table/image compare; please use Hex Compare`;
+}
+
+interface BytePatchDto {
+  offset: number;
+  bytesBase64: string;
+}
 
 interface DirScanEntry {
   relPath: string;
@@ -45,7 +63,7 @@ interface ResolvedOpenPayloadDto {
 export class HarmonyRuntimeHolder {
   private static abilityContext: common.UIAbilityContext | null = null;
   private static mainWindow: window.Window | null = null;
-  private static pendingOpenPayload: PendingOpenPayload | null = null;
+  private static pendingOpenQueue: PendingOpenPayload[] = [];
   private static systemDarkMode: boolean = false;
   private static systemLanguage: string = 'zh-CN';
   private static privacyChangedCallback: ((accepted: boolean) => void) | null = null;
@@ -114,23 +132,38 @@ export class HarmonyRuntimeHolder {
     HarmonyRuntimeHolder.colorModeChangedCallback = cb;
   }
 
+  private static enqueuePendingOpen(payload: PendingOpenPayload): void {
+    HarmonyRuntimeHolder.pendingOpenQueue.push(payload);
+    while (HarmonyRuntimeHolder.pendingOpenQueue.length > MAX_PENDING_OPEN_QUEUE) {
+      HarmonyRuntimeHolder.pendingOpenQueue.shift();
+    }
+  }
+
+  /** 传入 null 清空全部待打开队列；否则追加单文件待打开项 */
   static setPendingFileUri(uri: string | null): void {
-    HarmonyRuntimeHolder.pendingOpenPayload = uri ? { uris: [uri], menuHandler: '' } : null;
+    if (!uri) {
+      HarmonyRuntimeHolder.pendingOpenQueue = [];
+      return;
+    }
+    const payload: PendingOpenPayload = { uris: [uri], menuHandler: '' };
+    HarmonyRuntimeHolder.enqueuePendingOpen(payload);
   }
 
+  /** 追加一组待打开项到 FIFO 队列（上限 MAX_PENDING_OPEN_QUEUE，超出时丢弃最旧项） */
   static setPendingOpenPayload(uris: string[], menuHandler: string): void {
-    HarmonyRuntimeHolder.pendingOpenPayload = uris.length > 0 ? { uris, menuHandler } : null;
+    if (!uris || uris.length === 0) return;
+    const payload: PendingOpenPayload = { uris: uris.slice(), menuHandler: menuHandler || '' };
+    HarmonyRuntimeHolder.enqueuePendingOpen(payload);
   }
 
+  /** 取出并移除最旧的待打开项，无则返回 null */
   static takePendingOpenPayload(): PendingOpenPayload | null {
-    const payload = HarmonyRuntimeHolder.pendingOpenPayload;
-    HarmonyRuntimeHolder.pendingOpenPayload = null;
-    return payload;
+    const payload = HarmonyRuntimeHolder.pendingOpenQueue.shift();
+    return payload ? payload : null;
   }
 
   static takePendingFileUri(): string | null {
-    const payload = HarmonyRuntimeHolder.pendingOpenPayload;
-    HarmonyRuntimeHolder.pendingOpenPayload = null;
+    const payload = HarmonyRuntimeHolder.takePendingOpenPayload();
     return payload && payload.uris.length > 0 ? payload.uris[0] : null;
   }
 
@@ -157,7 +190,7 @@ export class HarmonyRuntimeHolder {
   static clearRuntimeRefs(): void {
     HarmonyRuntimeHolder.mainWindow = null;
     HarmonyRuntimeHolder.abilityContext = null;
-    HarmonyRuntimeHolder.pendingOpenPayload = null;
+    HarmonyRuntimeHolder.pendingOpenQueue = [];
     HarmonyRuntimeHolder.privacyChangedCallback = null;
     HarmonyRuntimeHolder.openFileCallback = null;
     HarmonyRuntimeHolder.colorModeChangedCallback = null;
@@ -169,7 +202,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.13';
+  readonly appVersion: string = '1.0.14';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -460,11 +493,11 @@ export class HarmonyBridge {
   private resolveAuthorizedPath(uriOrPath: string): string {
     const raw = typeof uriOrPath === 'string' ? uriOrPath.trim() : '';
     if (!raw || raw.includes('\0') || /[\u0000-\u001f\u007f]/.test(raw)) {
-      throw new Error('Rejected invalid or control-character path');
+      throw new Error('路径无效 / Invalid path');
     }
     const posix = this.normalizePosixPath(this.toFsPath(raw));
     if (!posix || this.isPrivateOrSystemPath(posix)) {
-      throw new Error('Access denied: protected app or system path');
+      throw new Error('该位置受系统保护，无法访问 / This location is protected and cannot be accessed');
     }
     if (this.authorizedUris.has(raw) || this.authorizedFiles.has(posix)) {
       return posix;
@@ -651,14 +684,26 @@ export class HarmonyBridge {
     }
   }
 
-  async readFileBase64(uriOrPath: string): Promise<string> {
+  /** 以只读方式打开已授权文件；失败时抛出双语友好提示 */
+  private openAuthorized(uriOrPath: string, mode: number, failMessage: string): fs.File {
     const posix = this.resolveAuthorizedPath(uriOrPath);
     const openTarget = uriOrPath.startsWith('file://') ? uriOrPath : posix;
-    const file = this.openWithFallback(openTarget, fs.OpenMode.READ_ONLY);
+    try {
+      return this.openWithFallback(openTarget, mode);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'open failed: %{private}s', String(err));
+      throw new Error(failMessage);
+    }
+  }
+
+  async readFileBase64(uriOrPath: string): Promise<string> {
+    const file = this.openAuthorized(uriOrPath, fs.OpenMode.READ_ONLY, MSG_CANNOT_READ);
+    let tooLarge = false;
     try {
       const stat = await fs.stat(file.fd);
       if (stat.size > MAX_BRIDGE_READ_BYTES) {
-        throw new Error(`File exceeds HarmonyOS bridge limit (${MAX_BRIDGE_READ_BYTES} bytes)`);
+        tooLarge = true;
+        throw new Error(tooLargeMessage(stat.size));
       }
       if (stat.size === 0) {
         return '';
@@ -677,16 +722,17 @@ export class HarmonyBridge {
       return helper.encodeToStringSync(out.subarray(0, offset));
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'readFileBase64 failed: %{private}s', String(err));
-      throw new Error(`readFileBase64 failed: ${String(err)}`);
+      if (tooLarge && err instanceof Error) {
+        throw err;
+      }
+      throw new Error(MSG_CANNOT_READ);
     } finally {
       this.safeClose(file);
     }
   }
 
   async statFileJson(uriOrPath: string): Promise<string> {
-    const posix = this.resolveAuthorizedPath(uriOrPath);
-    const openTarget = uriOrPath.startsWith('file://') ? uriOrPath : posix;
-    const file = this.openWithFallback(openTarget, fs.OpenMode.READ_ONLY);
+    const file = this.openAuthorized(uriOrPath, fs.OpenMode.READ_ONLY, MSG_CANNOT_READ);
     try {
       const stat = await fs.stat(file.fd);
       const dto: FileStatDto = {
@@ -697,19 +743,17 @@ export class HarmonyBridge {
       return JSON.stringify(dto);
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'statFileJson failed: %{private}s', String(err));
-      throw new Error(`statFileJson failed: ${String(err)}`);
+      throw new Error(MSG_CANNOT_READ);
     } finally {
       this.safeClose(file);
     }
   }
 
   async readFileSliceBase64(uriOrPath: string, offset: number, length: number): Promise<string> {
-    const posix = this.resolveAuthorizedPath(uriOrPath);
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const safeLen = Math.min(MAX_BRIDGE_SLICE_BYTES, Math.max(0, Math.floor(Number(length) || 0)));
     if (safeLen === 0) return '';
-    const openTarget = uriOrPath.startsWith('file://') ? uriOrPath : posix;
-    const file = this.openWithFallback(openTarget, fs.OpenMode.READ_ONLY);
+    const file = this.openAuthorized(uriOrPath, fs.OpenMode.READ_ONLY, MSG_CANNOT_READ);
     try {
       const stat = await fs.stat(file.fd);
       if (safeOffset >= stat.size) return '';
@@ -721,7 +765,81 @@ export class HarmonyBridge {
       return helper.encodeToStringSync(new Uint8Array(buf, 0, readLen));
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'readFileSliceBase64 failed: %{private}s', String(err));
-      throw new Error(`readFileSliceBase64 failed: ${String(err)}`);
+      throw new Error(MSG_CANNOT_READ);
+    } finally {
+      this.safeClose(file);
+    }
+  }
+
+  /**
+   * 就地修补文件字节（不截断、不整体重写）：patchesJson 为 [{offset, bytesBase64}] 数组。
+   * 写入位置超过文件末尾时按原语义扩展文件（与整体写回一致），但拒绝远超文件末尾的异常偏移。
+   */
+  async patchFileBytes(uriOrPath: string, patchesJson: string): Promise<boolean> {
+    if (typeof patchesJson !== 'string' || patchesJson.length > Math.ceil(MAX_BRIDGE_WRITE_BYTES * 4 / 3) * 2) {
+      throw new Error('修改内容过多，请分批保存 / Too many changes — please save in smaller batches');
+    }
+    let parsed: BytePatchDto[] = [];
+    try {
+      parsed = JSON.parse(patchesJson) as BytePatchDto[];
+    } catch {
+      throw new Error('修改内容格式无效 / Invalid change data');
+    }
+    if (!Array.isArray(parsed) || parsed.length > MAX_PATCH_RUNS) {
+      throw new Error('修改内容格式无效 / Invalid change data');
+    }
+    if (parsed.length === 0) return true;
+    const helper = new util.Base64Helper();
+    const offsets: number[] = [];
+    const buffers: ArrayBuffer[] = [];
+    let totalBytes = 0;
+    let maxEnd = 0;
+    for (let i = 0; i < parsed.length; i++) {
+      const item = parsed[i];
+      const off = Number(item.offset);
+      if (!Number.isFinite(off) || off < 0 || Math.floor(off) !== off || typeof item.bytesBase64 !== 'string') {
+        throw new Error('修改内容格式无效 / Invalid change data');
+      }
+      const bytes = helper.decodeSync(item.bytesBase64);
+      totalBytes += bytes.byteLength;
+      if (totalBytes > MAX_BRIDGE_WRITE_BYTES) {
+        throw new Error('修改内容过多，请分批保存 / Too many changes — please save in smaller batches');
+      }
+      if (bytes.byteLength === 0) continue;
+      offsets.push(off);
+      buffers.push(this.toArrayBufferView(bytes));
+      maxEnd = Math.max(maxEnd, off + bytes.byteLength);
+    }
+    const file = this.openAuthorized(uriOrPath, fs.OpenMode.READ_WRITE, MSG_CANNOT_WRITE);
+    try {
+      const stat = fs.statSync(file.fd);
+      if (maxEnd > stat.size + MAX_BRIDGE_WRITE_BYTES) {
+        throw new Error('修改位置超出文件范围 / Change position is beyond the end of the file');
+      }
+      for (let i = 0; i < buffers.length; i++) {
+        const buf = buffers[i];
+        let written = 0;
+        while (written < buf.byteLength) {
+          const n = fs.writeSync(file.fd, buf.slice(written), { offset: offsets[i] + written });
+          if (n <= 0) {
+            throw new Error(MSG_CANNOT_WRITE);
+          }
+          written += n;
+        }
+      }
+      try {
+        fs.fsyncSync(file.fd);
+      } catch {
+        // ignore fsync failure
+      }
+      return true;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'patchFileBytes failed: %{private}s', String(err));
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes(' / ')) {
+        throw new Error(msg);
+      }
+      throw new Error(MSG_CANNOT_WRITE);
     } finally {
       this.safeClose(file);
     }
@@ -773,7 +891,7 @@ export class HarmonyBridge {
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'listFileSync failed at depth=%{public}d: %{private}s', depth, String(err));
       if (depth === 0) {
-        throw new Error(`无法读取目录内容（请重新通过系统选择器授权）: ${String(err)}`);
+        throw new Error('无法读取文件夹内容，访问授权可能已失效，请重新选择该文件夹 / Cannot read the folder — access may have expired; please re-select it');
       }
       return;
     }

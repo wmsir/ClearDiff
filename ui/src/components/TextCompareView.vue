@@ -20,6 +20,7 @@ import {
   formatDraftTime,
   loadDraftSnapshot,
   makeDraftKey,
+  MAX_DRAFT_TEXT_CHARS,
   saveDraftSnapshot,
   type TextCompareDraftSnapshot,
 } from '../composables/useDraftRecovery';
@@ -1034,10 +1035,17 @@ async function loadBoth() {
 // ---------- Unsaved Draft Auto-Recovery ----------
 const pendingDraft = ref<TextCompareDraftSnapshot | null>(null);
 let draftSaveTimer: number | null = null;
-let savedDraftInSession = false;
+/** Key under which THIS view last stored a draft (so it can be moved/cleared when paths change). */
+let lastSavedDraftKey: string | null = null;
+let draftTooLargeNotified = false;
 
 function currentDraftKey(): string | null {
   return makeDraftKey('textCompare', leftPathInput.value, rightPathInput.value);
+}
+
+function clearOwnDraft() {
+  if (lastSavedDraftKey) clearDraftSnapshot(lastSavedDraftKey);
+  lastSavedDraftKey = null;
 }
 
 function flushDraftNow() {
@@ -1046,24 +1054,38 @@ function flushDraftNow() {
     draftSaveTimer = null;
   }
   const key = currentDraftKey();
+  if (lastSavedDraftKey && lastSavedDraftKey !== key) clearOwnDraft();
   if (!key) return;
   if (!leftDirty.value && !rightDirty.value) {
-    if (savedDraftInSession && !pendingDraft.value) {
-      clearDraftSnapshot(key);
-      savedDraftInSession = false;
+    if (!pendingDraft.value) clearOwnDraft();
+    return;
+  }
+  // Persist only the dirty side(s) to stay well within the per-draft budget
+  const lt = leftDirty.value ? leftText.value : '';
+  const rt = rightDirty.value ? rightText.value : '';
+  if (lt.length + rt.length > MAX_DRAFT_TEXT_CHARS) {
+    clearDraftSnapshot(key);
+    lastSavedDraftKey = null;
+    if (!draftTooLargeNotified) {
+      draftTooLargeNotified = true;
+      emit(
+        'notify',
+        tr('内容较大，已暂停自动草稿保护，请及时保存', 'Content is large — auto draft protection paused, please save regularly'),
+        'info',
+      );
     }
     return;
   }
   if (
     saveDraftSnapshot<TextCompareDraftSnapshot>(key, {
-      leftText: leftText.value,
-      rightText: rightText.value,
+      leftText: lt,
+      rightText: rt,
       leftDirty: leftDirty.value,
       rightDirty: rightDirty.value,
       savedAt: Date.now(),
     })
   ) {
-    savedDraftInSession = true;
+    lastSavedDraftKey = key;
   }
 }
 
@@ -1073,11 +1095,7 @@ function scheduleDraftSave() {
     draftSaveTimer = null;
   }
   if (!leftDirty.value && !rightDirty.value) {
-    if (savedDraftInSession && !pendingDraft.value) {
-      const key = currentDraftKey();
-      if (key) clearDraftSnapshot(key);
-      savedDraftInSession = false;
-    }
+    if (!pendingDraft.value) clearOwnDraft();
     return;
   }
   draftSaveTimer = window.setTimeout(() => {
@@ -1112,7 +1130,10 @@ function checkRecoverableDraft() {
 }
 
 async function restorePendingDraft() {
-  const draft = pendingDraft.value;
+  const key = currentDraftKey();
+  // Re-read from storage so we never restore an outdated in-memory copy
+  const draft = (key ? loadDraftSnapshot<TextCompareDraftSnapshot>(key) : null) ?? pendingDraft.value;
+  pendingDraft.value = null;
   if (!draft) return;
   pushUndo();
   if (draft.leftDirty) {
@@ -1123,7 +1144,7 @@ async function restorePendingDraft() {
     rightText.value = draft.rightText;
     rightDirty.value = true;
   }
-  pendingDraft.value = null;
+  if (key) lastSavedDraftKey = key;
   await computeDiff();
   emit('notify', tr('已恢复上次未保存的草稿', 'Restored previous unsaved draft'), 'success');
 }
@@ -1136,7 +1157,24 @@ function discardPendingDraft() {
 }
 
 watch([leftText, rightText, leftDirty, rightDirty], () => {
+  // Editing while the recovery banner is shown means the user chose to continue with the current text
+  if (pendingDraft.value && (leftDirty.value || rightDirty.value)) pendingDraft.value = null;
   scheduleDraftSave();
+});
+
+// When the file pair changes (browse / swap / clear / typed path), drop the draft bound to the old pair
+watch([leftPathInput, rightPathInput], () => {
+  const key = currentDraftKey();
+  if (lastSavedDraftKey && lastSavedDraftKey !== key) {
+    clearOwnDraft();
+    if (leftDirty.value || rightDirty.value) scheduleDraftSave();
+  }
+  if (pendingDraft.value && key !== null) {
+    const stillSame = loadDraftSnapshot<TextCompareDraftSnapshot>(key);
+    if (!stillSame) pendingDraft.value = null;
+  } else if (key === null) {
+    pendingDraft.value = null;
+  }
 });
 
 async function browseSide(side: 'left' | 'right') {

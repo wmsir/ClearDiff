@@ -11,6 +11,7 @@ import {
   formatDraftTime,
   loadDraftSnapshot,
   makeDraftKey,
+  MAX_DRAFT_TEXT_CHARS,
   saveDraftSnapshot,
   type TextMergeDraftSnapshot,
 } from '../composables/useDraftRecovery';
@@ -253,10 +254,15 @@ async function recomputeMerge(existingSeq?: number) {
 // ---------- Unsaved Merge Draft Auto-Recovery ----------
 const pendingMergeDraft = ref<TextMergeDraftSnapshot | null>(null);
 let mergeDraftTimer: number | null = null;
-let savedMergeDraftInSession = false;
+let lastSavedMergeDraftKey: string | null = null;
 
 function currentMergeDraftKey(): string | null {
   return makeDraftKey('textMerge', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
+}
+
+function clearOwnMergeDraft() {
+  if (lastSavedMergeDraftKey) clearDraftSnapshot(lastSavedMergeDraftKey);
+  lastSavedMergeDraftKey = null;
 }
 
 function flushMergeDraftNow() {
@@ -265,12 +271,15 @@ function flushMergeDraftNow() {
     mergeDraftTimer = null;
   }
   const key = currentMergeDraftKey();
+  if (lastSavedMergeDraftKey && lastSavedMergeDraftKey !== key) clearOwnMergeDraft();
   if (!key) return;
   if (!customOutputDirty.value) {
-    if (savedMergeDraftInSession && !pendingMergeDraft.value) {
-      clearDraftSnapshot(key);
-      savedMergeDraftInSession = false;
-    }
+    if (!pendingMergeDraft.value) clearOwnMergeDraft();
+    return;
+  }
+  if (customOutputText.value.length > MAX_DRAFT_TEXT_CHARS) {
+    clearDraftSnapshot(key);
+    lastSavedMergeDraftKey = null;
     return;
   }
   if (
@@ -279,7 +288,7 @@ function flushMergeDraftNow() {
       savedAt: Date.now(),
     })
   ) {
-    savedMergeDraftInSession = true;
+    lastSavedMergeDraftKey = key;
   }
 }
 
@@ -289,11 +298,7 @@ function scheduleMergeDraftSave() {
     mergeDraftTimer = null;
   }
   if (!customOutputDirty.value) {
-    if (savedMergeDraftInSession && !pendingMergeDraft.value) {
-      const key = currentMergeDraftKey();
-      if (key) clearDraftSnapshot(key);
-      savedMergeDraftInSession = false;
-    }
+    if (!pendingMergeDraft.value) clearOwnMergeDraft();
     return;
   }
   mergeDraftTimer = window.setTimeout(() => {
@@ -322,12 +327,14 @@ function checkRecoverableMergeDraft() {
 }
 
 function restorePendingMergeDraft() {
-  const draft = pendingMergeDraft.value;
+  const key = currentMergeDraftKey();
+  const draft = (key ? loadDraftSnapshot<TextMergeDraftSnapshot>(key) : null) ?? pendingMergeDraft.value;
+  pendingMergeDraft.value = null;
   if (!draft) return;
   customOutputText.value = draft.customOutputText;
   customOutputMode.value = true;
   customOutputDirty.value = true;
-  pendingMergeDraft.value = null;
+  if (key) lastSavedMergeDraftKey = key;
   emit('notify', tr('已恢复上次未保存的合并草稿', 'Restored previous unsaved merge draft'), 'success');
 }
 
@@ -339,7 +346,19 @@ function discardPendingMergeDraft() {
 }
 
 watch([customOutputText, customOutputDirty], () => {
+  if (pendingMergeDraft.value && customOutputDirty.value) pendingMergeDraft.value = null;
   scheduleMergeDraftSave();
+});
+
+watch([leftPathIn, rightPathIn, basePathIn, outputPathIn], () => {
+  const key = currentMergeDraftKey();
+  if (lastSavedMergeDraftKey && lastSavedMergeDraftKey !== key) {
+    clearOwnMergeDraft();
+    if (customOutputDirty.value) scheduleMergeDraftSave();
+  }
+  if (key === null || (pendingMergeDraft.value && !loadDraftSnapshot<TextMergeDraftSnapshot>(key))) {
+    pendingMergeDraft.value = null;
+  }
 });
 
 function updateStatus() {

@@ -24,6 +24,28 @@ interface StoredDraftEnvelope {
 
 type DraftStoreMap = Record<string, StoredDraftEnvelope>;
 
+/**
+ * Keys whose drafts the user explicitly discarded (e.g. "Discard & Close").
+ * Views must not re-save them while unmounting.
+ */
+const suppressedKeys = new Set<string>();
+
+export function discardDraftForSession(
+  kind: string,
+  leftPath: string,
+  rightPath: string,
+  basePath = '',
+  outputPath = '',
+): void {
+  if (kind !== 'textCompare' && kind !== 'textMerge') return;
+  const key = makeDraftKey(kind, leftPath, rightPath, basePath, outputPath);
+  if (!key) return;
+  suppressedKeys.add(key);
+  clearDraftSnapshot(key);
+  // Lift the suppression once the closing view has unmounted, so reopening & editing saves again
+  window.setTimeout(() => suppressedKeys.delete(key), 1500);
+}
+
 function normalizeKeyPart(raw: string): string {
   return raw.trim().replace(/\\/g, '/');
 }
@@ -95,13 +117,18 @@ function writeStore(store: DraftStoreMap): boolean {
 
 export function saveDraftSnapshot<T extends { savedAt: number }>(key: string, payload: T): boolean {
   if (!key) return false;
+  if (suppressedKeys.has(key)) return false;
   let serializedSize = 0;
   try {
     serializedSize = JSON.stringify(payload).length;
   } catch {
     return false;
   }
-  if (serializedSize > MAX_DRAFT_CHARS) return false;
+  if (serializedSize > MAX_DRAFT_CHARS) {
+    // Never leave an outdated snapshot behind when the current edit is too large to keep
+    clearDraftSnapshot(key);
+    return false;
+  }
   const store = readStore();
   store[key] = {
     savedAt: payload.savedAt,
@@ -126,6 +153,8 @@ export function clearDraftSnapshot(key: string): void {
   delete store[key];
   writeStore(store);
 }
+
+export const MAX_DRAFT_TEXT_CHARS = MAX_DRAFT_CHARS - 4096;
 
 export function formatDraftTime(ts: number): string {
   const d = new Date(ts);

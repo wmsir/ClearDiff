@@ -969,7 +969,7 @@ onBeforeUnmount(() => {
           class="input fm-search-input"
           :placeholder="tr('快速搜索文件名/路径...', 'Quick filter files...')"
         />
-        <button v-if="searchQuery" class="fm-search-clear" :title="tr('清除搜索', 'Clear search')" @click="searchQuery = ''">
+        <button v-if="searchQuery" class="fm-search-clear" :title="tr('清除搜索', 'Clear search')" :aria-label="tr('清除搜索', 'Clear search')" @click="searchQuery = ''">
           <Icon name="close" :size="11" />
         </button>
       </div>
@@ -1086,7 +1086,7 @@ onBeforeUnmount(() => {
         <button class="btn sm ghost" @click="reveal(report.outputRoot)">
           <Icon name="folder" :size="12" /> {{ t('openInExplorer') }}
         </button>
-        <button class="btn sm ghost" :title="tr('关闭报告', 'Dismiss report')" @click="report = null">
+        <button class="btn sm ghost" :title="tr('关闭报告', 'Dismiss report')" :aria-label="tr('关闭报告', 'Dismiss report')" @click="report = null">
           <Icon name="close" :size="12" />
         </button>
       </div>
@@ -1148,7 +1148,12 @@ onBeforeUnmount(() => {
           >
             <td class="fm-name-cell" :title="entry.relPath">
               <div class="fm-indent" :style="{ paddingLeft: `${entry.depth * 18 + 6}px` }">
-                <button v-if="entry.isDir" class="fm-twisty" @click.stop="toggleDir(entry.relPath)">
+                <button
+                  v-if="entry.isDir"
+                  class="fm-twisty"
+                  :aria-label="collapsedDirs.has(entry.relPath) ? tr('展开文件夹', 'Expand folder') : tr('收起文件夹', 'Collapse folder')"
+                  @click.stop="toggleDir(entry.relPath)"
+                >
                   <Icon :name="collapsedDirs.has(entry.relPath) ? 'chevronRight' : 'chevronDown'" :size="12" />
                 </button>
                 <span v-else class="fm-twisty-spacer" />
@@ -1302,7 +1307,7 @@ onBeforeUnmount(() => {
       <div class="modal-card fm-confirm">
         <div class="modal-header">
           <span>{{ tr('确认执行三方文件夹合并', 'Confirm 3-way folder merge') }}</span>
-          <button class="btn sm ghost" @click="confirmOpen = false"><Icon name="close" :size="12" /></button>
+          <button class="btn sm ghost" :aria-label="tr('关闭', 'Close')" :title="tr('关闭', 'Close')" @click="confirmOpen = false"><Icon name="close" :size="12" /></button>
         </div>
         <div class="modal-body fm-confirm-body">
           <div class="fm-confirm-target">

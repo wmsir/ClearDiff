@@ -539,7 +539,7 @@ onMounted(() => {
         <span>
           {{ tr(`上次同步出现 ${lastReport.errors.length} 个错误：`, `${lastReport.errors.length} error(s) in last sync:`) }}
         </span>
-        <button class="btn sm ghost" :title="tr('关闭错误面板', 'Dismiss errors')" @click="lastReport = null">
+        <button class="btn sm ghost" :title="tr('关闭错误面板', 'Dismiss errors')" :aria-label="tr('关闭错误面板', 'Dismiss errors')" @click="lastReport = null">
           <Icon name="close" :size="11" />
         </button>
       </div>

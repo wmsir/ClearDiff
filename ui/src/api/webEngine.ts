@@ -81,6 +81,8 @@ export interface HarmonyBridgeApi {
   statFileJson?(uriOrPath: string): Promise<string>;
   readFileSliceBase64?(uriOrPath: string, offset: number, length: number): Promise<string>;
   writeFileBase64(uriOrPath: string, contentBase64: string): Promise<boolean>;
+  /** In-place byte patch (no truncation). patchesJson = JSON [{offset:number, bytesBase64:string}] */
+  patchFileBytes?(uriOrPath: string, patchesJson: string): Promise<boolean>;
   listDirectoryJson(dirPath: string): Promise<string>;
   copyFile(srcPath: string, dstPath: string): Promise<boolean>;
   deletePath(targetPath: string): Promise<boolean>;
@@ -380,22 +382,211 @@ export function getWebDemoPaths(): DemoPathsDto {
   };
 }
 
-const ZIP_INDEX_CACHE = new Map<string, { rawLen: number; index: ZipArchiveIndex }>();
+// ---------- Large-file helpers (stat / slice reads / friendly errors) ----------
+
+/** Max bytes the native layer can return in one full read */
+const FULL_READ_LIMIT_BYTES = 64 * 1024 * 1024;
+/** Files above this size are compared / scanned in chunks instead of a full read */
+const LARGE_FILE_THRESHOLD_BYTES = 16 * 1024 * 1024;
+/** Chunk size for slice reads (native slice cap is 2 MB) */
+const SLICE_CHUNK_BYTES = 2 * 1024 * 1024;
+
+const MSG_CANNOT_READ_FILE =
+  '无法读取文件，可能已被移动或访问授权已失效，请重新选择该文件 / Cannot read the file — it may have been moved or access has expired; please re-select it';
+export const FOLDER_DETAIL_UNREADABLE = '无法读取，未能比较内容 / Unreadable — content not compared';
+
+function formatMbWeb(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function tooLargeForFullReadMessage(bytes: number): string {
+  const mb = formatMbWeb(bytes);
+  return `文件过大（${mb}），超出文本/表格/图片对比上限 64 MB，请改用十六进制对比 / File too large (${mb}) — exceeds the 64 MB limit for text/table/image compare; please use Hex Compare`;
+}
+
+/** Keep already-bilingual messages; replace raw/technical ones with a friendly bilingual message */
+function friendlyReadError(err: unknown): Error {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (err instanceof Error && err.name === 'AbortError') return err;
+  if (msg.includes(' / ')) return err instanceof Error ? err : new Error(msg);
+  return new Error(MSG_CANNOT_READ_FILE);
+}
+
+interface WebFileStat {
+  size: number;
+  modifiedMs: number;
+  isDir: boolean;
+}
+
+function isNativeFsPath(path: string): boolean {
+  return Boolean(path) && !path.startsWith('demo://') && !path.startsWith('git::') && !path.includes('!/');
+}
+
+/** True when the native layer can stat + slice-read this path */
+function canSliceReadWeb(path: string): boolean {
+  const harmony = getHarmonyBridge();
+  return Boolean(
+    harmony &&
+      isNativeFsPath(path) &&
+      typeof harmony.statFileJson === 'function' &&
+      typeof harmony.readFileSliceBase64 === 'function',
+  );
+}
+
+/**
+ * Stat a file. Returns null when stat is unavailable for this path (virtual paths, no native support).
+ * strict=true rethrows native stat failures as a friendly error; otherwise failures return null.
+ */
+async function statFileWeb(path: string, strict = false): Promise<WebFileStat | null> {
+  ensureDemoSeeded();
+  if (DEMO_FILES.has(path)) {
+    return { size: DEMO_FILES.get(path)!.length, modifiedMs: DEMO_MTIMES.get(path) ?? 0, isDir: false };
+  }
+  const harmony = getHarmonyBridge();
+  if (!harmony || !isNativeFsPath(path) || typeof harmony.statFileJson !== 'function') return null;
+  try {
+    const raw = await harmony.statFileJson(path);
+    const parsed = JSON.parse(raw || '{}') as Partial<WebFileStat>;
+    return {
+      size: Number(parsed.size) || 0,
+      modifiedMs: Number(parsed.modifiedMs) || 0,
+      isDir: Boolean(parsed.isDir),
+    };
+  } catch (err) {
+    if (strict) throw friendlyReadError(err);
+    return null;
+  }
+}
+
+/** Throws the friendly too-large message before attempting a full read; returns stat when available */
+async function assertFullReadableWeb(path: string): Promise<WebFileStat | null> {
+  const st = await statFileWeb(path);
+  if (st && !st.isDir && st.size > FULL_READ_LIMIT_BYTES) {
+    throw new Error(tooLargeForFullReadMessage(st.size));
+  }
+  return st;
+}
+
+async function readSliceNativeWeb(path: string, offset: number, length: number): Promise<Uint8Array> {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.readFileSliceBase64 !== 'function') {
+    throw new Error(MSG_CANNOT_READ_FILE);
+  }
+  const out = new Uint8Array(length);
+  let filled = 0;
+  while (filled < length) {
+    const want = Math.min(SLICE_CHUNK_BYTES, length - filled);
+    let b64: string;
+    try {
+      b64 = await harmony.readFileSliceBase64(path, offset + filled, want);
+    } catch (err) {
+      throw friendlyReadError(err);
+    }
+    const part = b64 ? base64ToBytes(b64) : new Uint8Array();
+    if (part.length === 0) break;
+    out.set(part.subarray(0, Math.min(part.length, length - filled)), filled);
+    filled += part.length;
+    if (part.length < want) break;
+  }
+  return filled === length ? out : out.subarray(0, filled);
+}
+
+interface ByteSourceWeb {
+  size: number;
+  read(offset: number, length: number): Promise<Uint8Array>;
+}
+
+/**
+ * Open a random-access byte source. Large native files (or preferSlice) are read lazily in slices;
+ * everything else is read fully once. Errors are surfaced (never converted into empty data).
+ */
+async function openByteSourceWeb(path: string, preferSlice = false): Promise<ByteSourceWeb> {
+  if (canSliceReadWeb(path)) {
+    const st = await statFileWeb(path, true);
+    const size = st ? st.size : 0;
+    if (preferSlice || size > LARGE_FILE_THRESHOLD_BYTES) {
+      return {
+        size,
+        read: (offset: number, length: number) => {
+          const len = Math.max(0, Math.min(length, size - offset));
+          return len > 0 ? readSliceNativeWeb(path, offset, len) : Promise.resolve(new Uint8Array());
+        },
+      };
+    }
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = await readRawBytesWeb(path);
+  } catch (err) {
+    throw friendlyReadError(err);
+  }
+  return {
+    size: bytes.length,
+    read: async (offset: number, length: number) => bytes.subarray(offset, Math.min(offset + length, bytes.length)),
+  };
+}
+
+/** Chunked equality check with early exit on the first mismatch */
+async function compareFilesChunkedWeb(leftPath: string, rightPath: string, signal?: AbortSignal): Promise<boolean> {
+  const [ls, rs] = await Promise.all([openByteSourceWeb(leftPath, true), openByteSourceWeb(rightPath, true)]);
+  if (ls.size !== rs.size) return false;
+  for (let off = 0; off < ls.size; off += SLICE_CHUNK_BYTES) {
+    if (signal?.aborted) throw createAbortError();
+    const [a, b] = await Promise.all([ls.read(off, SLICE_CHUNK_BYTES), rs.read(off, SLICE_CHUNK_BYTES)]);
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    if (a.length === 0) break;
+  }
+  return true;
+}
+
+interface ZipCacheEntry {
+  promise: Promise<ZipArchiveIndex>;
+  size: number | null;
+  checkedAt: number;
+}
+
+const ZIP_INDEX_CACHE = new Map<string, ZipCacheEntry>();
 const MAX_CACHED_ZIPS = 8;
+const ZIP_REVALIDATE_MS = 2000;
 
 async function loadZipIndexWeb(archivePath: string): Promise<ZipArchiveIndex> {
-  const bytes = await readRawBytesWeb(archivePath);
   const cached = ZIP_INDEX_CACHE.get(archivePath);
-  if (cached && cached.rawLen === bytes.byteLength) {
-    return cached.index;
+  if (cached) {
+    // Cheap staleness check (size only) at most every ZIP_REVALIDATE_MS, without re-reading the archive
+    const now = Date.now();
+    if (cached.size != null && now - cached.checkedAt > ZIP_REVALIDATE_MS) {
+      cached.checkedAt = now;
+      const st = await statFileWeb(archivePath);
+      if (st && st.size !== cached.size && ZIP_INDEX_CACHE.get(archivePath) === cached) {
+        ZIP_INDEX_CACHE.delete(archivePath);
+        return loadZipIndexWeb(archivePath);
+      }
+    }
+    // LRU refresh
+    ZIP_INDEX_CACHE.delete(archivePath);
+    ZIP_INDEX_CACHE.set(archivePath, cached);
+    return cached.promise;
   }
-  const index = parseZipIndex(bytes);
-  if (ZIP_INDEX_CACHE.size >= MAX_CACHED_ZIPS) {
+  const entry: ZipCacheEntry = { promise: Promise.resolve(null as unknown as ZipArchiveIndex), size: null, checkedAt: Date.now() };
+  entry.promise = (async () => {
+    const bytes = await readRawBytesWeb(archivePath);
+    entry.size = bytes.byteLength;
+    entry.checkedAt = Date.now();
+    return parseZipIndex(bytes);
+  })();
+  while (ZIP_INDEX_CACHE.size >= MAX_CACHED_ZIPS) {
     const oldest = ZIP_INDEX_CACHE.keys().next().value;
-    if (oldest) ZIP_INDEX_CACHE.delete(oldest);
+    if (oldest === undefined) break;
+    ZIP_INDEX_CACHE.delete(oldest);
   }
-  ZIP_INDEX_CACHE.set(archivePath, { rawLen: bytes.byteLength, index });
-  return index;
+  ZIP_INDEX_CACHE.set(archivePath, entry);
+  entry.promise.catch(() => {
+    if (ZIP_INDEX_CACHE.get(archivePath) === entry) ZIP_INDEX_CACHE.delete(archivePath);
+  });
+  return entry.promise;
 }
 
 export async function readRawBytesWeb(path: string): Promise<Uint8Array> {
@@ -424,10 +615,15 @@ export async function readRawBytesWeb(path: string): Promise<Uint8Array> {
   }
   const harmony = getHarmonyBridge();
   if (harmony) {
-    const b64 = await harmony.readFileBase64(path);
+    let b64: string;
+    try {
+      b64 = await harmony.readFileBase64(path);
+    } catch (err) {
+      throw friendlyReadError(err);
+    }
     if (typeof b64 === 'string') return b64 ? base64ToBytes(b64) : new Uint8Array();
   }
-  throw new Error(`无法读取文件: ${path}`);
+  throw new Error(`无法读取文件 / Cannot read the file: ${path}`);
 }
 
 export async function writeRawBytesWeb(path: string, bytes: Uint8Array): Promise<void> {
@@ -553,7 +749,7 @@ export async function renamePathWeb(src: string, newName: string): Promise<strin
       DEMO_MTIMES.set(nextKey, mtime);
     }
   }
-  if (!moved) throw new Error(`未找到目标路径: ${src}`);
+  if (!moved) throw new Error(`未找到目标路径 / Path not found: ${src}`);
   return dst;
 }
 
@@ -581,7 +777,7 @@ export async function touchPathWeb(target: string, timestampMs?: number | null):
   if (harmony && !target.startsWith('demo://') && typeof harmony.touchPath === 'function') {
     const ok = await harmony.touchPath(target, safeMs);
     if (!ok) {
-      throw new Error(`无法更新文件时间戳: ${target}`);
+      throw new Error(`无法更新文件时间戳 / Cannot update the file time: ${target}`);
     }
     return;
   }
@@ -696,6 +892,7 @@ export async function readTextFileWeb(
     const doc = readGitFileContentWeb('demo://git/cleardiff-demo', 'WORKING_TREE', relPath);
     return { ...doc, path, readOnly: false };
   }
+  const st = await assertFullReadableWeb(path);
   const bytes = await readRawBytesWeb(path);
   const decoded = decodeTextWithEncoding(bytes, encodingOverride);
   const content = decoded.text;
@@ -712,7 +909,7 @@ export async function readTextFileWeb(
     language: detectLanguage(path),
     isBinary: false,
     readOnly: false,
-    modifiedMs: DEMO_MTIMES.get(path) ?? Date.now(),
+    modifiedMs: DEMO_MTIMES.get(path) ?? (st && st.modifiedMs > 0 ? st.modifiedMs : Date.now()),
   };
 }
 
@@ -724,7 +921,7 @@ export async function saveTextFileWeb(
   withBom: boolean,
 ): Promise<TextFileStats> {
   if (path.startsWith('git::') || path.includes('!/')) {
-    throw new Error('无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目）');
+    throw new Error('无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目） / Cannot overwrite a read-only item (Git history version or archive entry)');
   }
   const formatted = lineEnding === 'CRLF' ? content.replace(/\n/g, '\r\n') : content;
   const bytes = encUtf8(formatted);
@@ -1175,12 +1372,34 @@ interface WebFsItem {
   crc32?: number | null;
 }
 
-async function scanFolderWeb(root: string): Promise<Map<string, WebFsItem>> {
+function raceAbortWeb<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) return Promise.reject(createAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(createAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
+async function scanFolderWeb(root: string, signal?: AbortSignal): Promise<Map<string, WebFsItem>> {
   ensureDemoSeeded();
+  if (signal?.aborted) throw createAbortError();
   const map = new Map<string, WebFsItem>();
   if (isZipArchivePath(root)) {
-    const zip = await loadZipIndexWeb(root);
+    const zip = await raceAbortWeb(loadZipIndexWeb(root), signal);
+    let n = 0;
     for (const entry of zip.entries) {
+      if ((++n & 2047) === 0 && signal?.aborted) throw createAbortError();
       const parts = entry.relPath.split('/');
       for (let i = 1; i < parts.length; i++) {
         const dirRel = parts.slice(0, i).join('/');
@@ -1239,7 +1458,9 @@ async function scanFolderWeb(root: string): Promise<Map<string, WebFsItem>> {
 
   const harmony = getHarmonyBridge();
   if (harmony) {
-    const raw = await harmony.listDirectoryJson(root);
+    // The native listing walks the whole tree in one call; race it against the abort signal
+    const raw = await raceAbortWeb(harmony.listDirectoryJson(root), signal);
+    if (signal?.aborted) throw createAbortError();
     const parsed = JSON.parse(raw || '[]') as WebFsItem[];
     for (const item of parsed) {
       map.set(item.relPath, item);
@@ -1292,6 +1513,8 @@ function matchesCompiledMasks(relPath: string, name: string, masks: CompiledMask
 export interface FolderCompareRunHooks {
   signal?: AbortSignal;
   onProgress?: (done: number, total: number, currentRel: string) => void;
+  /** Optional: fired after each side's folder scan finishes (scanned = item count of that side, rootsDone = 1|2) */
+  onScanProgress?: (scanned: number, root: string, rootsDone: number) => void;
 }
 
 function createAbortError(): Error {
@@ -1307,9 +1530,21 @@ export async function compareFoldersWeb(
   hooks?: FolderCompareRunHooks,
 ): Promise<FolderCompareResult> {
   const t0 = performance.now();
-  if (hooks?.signal?.aborted) throw createAbortError();
-  const [lm, rm] = await Promise.all([scanFolderWeb(leftRoot), scanFolderWeb(rightRoot)]);
-  if (hooks?.signal?.aborted) throw createAbortError();
+  const signal = hooks?.signal;
+  if (signal?.aborted) throw createAbortError();
+  let rootsDone = 0;
+  const scanSide = async (root: string): Promise<Map<string, WebFsItem>> => {
+    const m = await scanFolderWeb(root, signal);
+    rootsDone++;
+    try {
+      hooks?.onScanProgress?.(m.size, root, rootsDone);
+    } catch {
+      // ignore consumer callback errors
+    }
+    return m;
+  };
+  const [lm, rm] = await Promise.all([scanSide(leftRoot), scanSide(rightRoot)]);
+  if (signal?.aborted) throw createAbortError();
 
   const keys = Array.from(new Set([...lm.keys(), ...rm.keys()])).sort();
   const tolMs = (opts.timestampToleranceSecs ?? 2) * 1000;
@@ -1325,6 +1560,7 @@ export async function compareFoldersWeb(
     l?: WebFsItem;
     r?: WebFsItem;
     sameContent?: boolean;
+    unreadable?: boolean;
   }
 
   const filtered: FilteredItem[] = [];
@@ -1360,33 +1596,83 @@ export async function compareFoldersWeb(
     }
   }
 
-  // Concurrent bounded worker pool (6 workers) with progress & cancellation support
+  // Bounded worker pool with progress & cancellation support.
+  // Archives: 2 workers; otherwise 6. Bytes-in-flight capped at ~64 MB to limit memory pressure.
   if (asyncCandidates.length > 0) {
     const total = asyncCandidates.length;
     let cursor = 0;
     let completed = 0;
     let lastEmit = 0;
-    const workerCount = Math.min(6, total);
+    const archiveMode =
+      isZipArchivePath(leftRoot) ||
+      isZipArchivePath(rightRoot) ||
+      asyncCandidates.some((c) => Boolean(c.l?.isArchiveEntry || c.r?.isArchiveEntry || c.l?.fullPath.includes('!/') || c.r?.fullPath.includes('!/')));
+    const workerCount = Math.min(archiveMode ? 2 : 6, total);
+    const MAX_INFLIGHT_BYTES = 64 * 1024 * 1024;
+    let inflightBytes = 0;
+    let waiters: Array<() => void> = [];
+    const acquire = async (cost: number) => {
+      while (inflightBytes > 0 && inflightBytes + cost > MAX_INFLIGHT_BYTES) {
+        await new Promise<void>((resolve) => waiters.push(resolve));
+        if (signal?.aborted) throw createAbortError();
+      }
+      inflightBytes += cost;
+    };
+    const release = (cost: number) => {
+      inflightBytes -= cost;
+      const wake = waiters;
+      waiters = [];
+      for (const w of wake) w();
+    };
+
+    const compareOne = async (item: FilteredItem, l: WebFsItem, r: WebFsItem): Promise<void> => {
+      const big = Math.max(l.size, r.size) > LARGE_FILE_THRESHOLD_BYTES;
+      const sliceable = canSliceReadWeb(l.fullPath) && canSliceReadWeb(r.fullPath);
+      if (opts.criteria === 'rulesBased' && !big) {
+        const [dl, dr] = await Promise.all([readTextFileWeb(l.fullPath), readTextFileWeb(r.fullPath)]);
+        const diff = diffTextsWeb(dl.content, dr.content, opts.textRules);
+        item.sameContent = diff.stats.changedLines + diff.stats.leftOnlyLines + diff.stats.rightOnlyLines === 0;
+        return;
+      }
+      // binary / sha256 / crc32 (without index CRC) / huge rules-based files: byte equality
+      if (big && sliceable) {
+        item.sameContent = await compareFilesChunkedWeb(l.fullPath, r.fullPath, signal);
+        return;
+      }
+      try {
+        const [bl, br] = await Promise.all([readRawBytesWeb(l.fullPath), readRawBytesWeb(r.fullPath)]);
+        let same = bl.length === br.length;
+        for (let i = 0; same && i < bl.length; i++) {
+          if (bl[i] !== br[i]) same = false;
+        }
+        item.sameContent = same;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        if (!sliceable) throw err;
+        item.sameContent = await compareFilesChunkedWeb(l.fullPath, r.fullPath, signal);
+      }
+    };
 
     const runWorker = async () => {
       while (true) {
-        if (hooks?.signal?.aborted) throw createAbortError();
+        if (signal?.aborted) throw createAbortError();
         const idx = cursor++;
         if (idx >= total) break;
         const item = asyncCandidates[idx];
         const l = item.l!;
         const r = item.r!;
+        const big = Math.max(l.size, r.size) > LARGE_FILE_THRESHOLD_BYTES;
+        const sliceable = canSliceReadWeb(l.fullPath) && canSliceReadWeb(r.fullPath);
+        const cost = big && sliceable ? SLICE_CHUNK_BYTES * 2 : Math.max(1, l.size + r.size);
+        await acquire(cost);
         try {
-          if (opts.criteria === 'rulesBased') {
-            const [dl, dr] = await Promise.all([readTextFileWeb(l.fullPath), readTextFileWeb(r.fullPath)]);
-            const diff = diffTextsWeb(dl.content, dr.content, opts.textRules);
-            item.sameContent = diff.stats.changedLines + diff.stats.leftOnlyLines + diff.stats.rightOnlyLines === 0;
-          } else {
-            const [bl, br] = await Promise.all([readRawBytesWeb(l.fullPath), readRawBytesWeb(r.fullPath)]);
-            item.sameContent = bl.length === br.length && bl.every((v, i) => v === br[i]);
-          }
-        } catch {
-          item.sameContent = l.size === r.size;
+          await compareOne(item, l, r);
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') throw err;
+          item.sameContent = false;
+          item.unreadable = true;
+        } finally {
+          release(cost);
         }
         completed++;
         const now = performance.now();
@@ -1398,7 +1684,7 @@ export async function compareFoldersWeb(
     };
 
     await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-    if (hooks?.signal?.aborted) throw createAbortError();
+    if (signal?.aborted) throw createAbortError();
   }
 
   let entries: FolderEntryNode[] = [];
@@ -1410,23 +1696,27 @@ export async function compareFoldersWeb(
     if (l && r) {
       if (!isDir) {
         const sameContent = Boolean(item.sameContent);
-        if (sameContent) {
+        if (item.unreadable) {
+          status = 'diff';
+          detail = FOLDER_DETAIL_UNREADABLE;
+          contentDiff = false;
+        } else if (sameContent) {
           status = 'same';
         } else if (l.modifiedMs - r.modifiedMs > tolMs) {
           status = 'leftNewer';
           detail = opts.criteria === 'timestampSize'
-            ? (l.size !== r.size ? '大小不同 · 左侧较新' : '左侧较新')
-            : '二进制内容不同';
+            ? (l.size !== r.size ? '大小不同 · 左侧较新 / Size differs · left newer' : '左侧较新 / Left newer')
+            : '二进制内容不同 / Binary content differs';
           contentDiff = opts.criteria === 'timestampSize' ? l.size !== r.size : true;
         } else if (r.modifiedMs - l.modifiedMs > tolMs) {
           status = 'rightNewer';
           detail = opts.criteria === 'timestampSize'
-            ? (l.size !== r.size ? '大小不同 · 右侧较新' : '右侧较新')
-            : '二进制内容不同';
+            ? (l.size !== r.size ? '大小不同 · 右侧较新 / Size differs · right newer' : '右侧较新 / Right newer')
+            : '二进制内容不同 / Binary content differs';
           contentDiff = opts.criteria === 'timestampSize' ? l.size !== r.size : true;
         } else {
           status = 'diff';
-          detail = '内容不同';
+          detail = '内容不同 / Content differs';
           contentDiff = true;
         }
       }
@@ -1559,19 +1849,19 @@ export async function planFolderSyncWeb(
     let size = 0;
 
     if (preset === 'updateLeftToRight' && (e.status === 'leftOrphan' || e.status === 'leftNewer' || e.status === 'diff')) {
-      action = 'copyLeftToRight'; size = ls; reason = '更新右侧';
+      action = 'copyLeftToRight'; size = ls; reason = '更新右侧 / Update right';
     } else if (preset === 'updateRightToLeft' && (e.status === 'rightOrphan' || e.status === 'rightNewer' || e.status === 'diff')) {
-      action = 'copyRightToLeft'; size = rs; reason = '更新左侧';
+      action = 'copyRightToLeft'; size = rs; reason = '更新左侧 / Update left';
     } else if (preset === 'mirrorLeftToRight') {
-      if (e.status === 'rightOrphan') { action = 'deleteRight'; size = rs; reason = '镜像删除右侧'; }
-      else { action = 'copyLeftToRight'; size = ls; reason = '镜像同步到右侧'; }
+      if (e.status === 'rightOrphan') { action = 'deleteRight'; size = rs; reason = '镜像删除右侧 / Mirror: delete right'; }
+      else { action = 'copyLeftToRight'; size = ls; reason = '镜像同步到右侧 / Mirror to right'; }
     } else if (preset === 'mirrorRightToLeft') {
-      if (e.status === 'leftOrphan') { action = 'deleteLeft'; size = ls; reason = '镜像删除左侧'; }
-      else { action = 'copyRightToLeft'; size = rs; reason = '镜像同步到左侧'; }
+      if (e.status === 'leftOrphan') { action = 'deleteLeft'; size = ls; reason = '镜像删除左侧 / Mirror: delete left'; }
+      else { action = 'copyRightToLeft'; size = rs; reason = '镜像同步到左侧 / Mirror to left'; }
     } else if (preset === 'twoWayUpdate') {
-      if (e.status === 'leftOrphan' || e.status === 'leftNewer') { action = 'copyLeftToRight'; size = ls; reason = '双向同步 → 右侧'; }
-      else if (e.status === 'rightOrphan' || e.status === 'rightNewer') { action = 'copyRightToLeft'; size = rs; reason = '双向同步 → 左侧'; }
-      else { action = 'conflict'; size = Math.max(ls, rs); reason = '双方同时修改（冲突）'; }
+      if (e.status === 'leftOrphan' || e.status === 'leftNewer') { action = 'copyLeftToRight'; size = ls; reason = '双向同步 → 右侧 / Two-way sync → right'; }
+      else if (e.status === 'rightOrphan' || e.status === 'rightNewer') { action = 'copyRightToLeft'; size = rs; reason = '双向同步 → 左侧 / Two-way sync → left'; }
+      else { action = 'conflict'; size = Math.max(ls, rs); reason = '双方同时修改（冲突） / Changed on both sides (conflict)'; }
     }
     if (action) {
       if (action === 'copyLeftToRight') { copyToRightCount++; totalTransferBytes += size; }
@@ -1619,7 +1909,7 @@ export async function executeFolderSyncWeb(
       if (item.action === 'copyLeftToRight') {
         if (harmony && !lp.startsWith('demo://')) {
           const ok = await harmony.copyFile(lp, rp);
-          if (!ok) throw new Error('HarmonyOS copyFile returned false');
+          if (!ok) throw new Error('复制失败 / Copy failed');
         } else {
           const b = await readRawBytesWeb(lp);
           await writeRawBytesWeb(rp, b);
@@ -1629,7 +1919,7 @@ export async function executeFolderSyncWeb(
       } else if (item.action === 'copyRightToLeft') {
         if (harmony && !rp.startsWith('demo://')) {
           const ok = await harmony.copyFile(rp, lp);
-          if (!ok) throw new Error('HarmonyOS copyFile returned false');
+          if (!ok) throw new Error('复制失败 / Copy failed');
         } else {
           const b = await readRawBytesWeb(rp);
           await writeRawBytesWeb(lp, b);
@@ -1639,7 +1929,7 @@ export async function executeFolderSyncWeb(
       } else if (item.action === 'deleteLeft') {
         if (harmony && !lp.startsWith('demo://')) {
           const ok = await harmony.deletePath(lp);
-          if (!ok) throw new Error('HarmonyOS deletePath returned false');
+          if (!ok) throw new Error('删除失败 / Delete failed');
         } else {
           await deletePathWeb(lp);
         }
@@ -1647,14 +1937,14 @@ export async function executeFolderSyncWeb(
       } else if (item.action === 'deleteRight') {
         if (harmony && !rp.startsWith('demo://')) {
           const ok = await harmony.deletePath(rp);
-          if (!ok) throw new Error('HarmonyOS deletePath returned false');
+          if (!ok) throw new Error('删除失败 / Delete failed');
         } else {
           await deletePathWeb(rp);
         }
         report.deletedItems++;
       }
     } catch (err) {
-      report.errors.push(`${item.relPath}: ${String(err)}`);
+      report.errors.push(`${item.relPath}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   return report;
@@ -1773,7 +2063,13 @@ export async function compareFoldersThreeWayWeb(
       const sample = lb ?? rb ?? bb;
       isText = sample ? sample.length <= 4 * 1024 * 1024 && isLikelyTextBytes(sample) : false;
 
-      if (bb && lb && rb) {
+      if ((l && !lb) || (b && !bb) || (r && !rb)) {
+        // A side exists but could not be read: never treat it as missing (would plan a delete)
+        status = 'conflict';
+        autoMergeable = false;
+        action = 'unresolved';
+        detail = FOLDER_DETAIL_UNREADABLE;
+      } else if (bb && lb && rb) {
         const lEqB = bytesEqual(lb, bb);
         const rEqB = bytesEqual(rb, bb);
         const lEqR = bytesEqual(lb, rb);
@@ -1796,12 +2092,12 @@ export async function compareFoldersThreeWayWeb(
             autoMergeable = mergeRes.conflictCount === 0;
             action = autoMergeable ? 'mergeText' : 'unresolved';
             detail = autoMergeable
-              ? `可自动三路文本合并（${mergeRes.autoMergedCount} 处非重叠改动）`
-              : `存在 ${mergeRes.conflictCount} 处文本冲突`;
+              ? `可自动三路文本合并（${mergeRes.autoMergedCount} 处非重叠改动） / Auto-mergeable (${mergeRes.autoMergedCount} non-overlapping changes)`
+              : `存在 ${mergeRes.conflictCount} 处文本冲突 / ${mergeRes.conflictCount} text conflict(s)`;
           } else {
             autoMergeable = false;
             action = 'unresolved';
-            detail = '两侧二进制文件同时改动';
+            detail = '两侧二进制文件同时改动 / Binary file changed on both sides';
           }
         }
       } else if (!bb && lb && rb) {
@@ -1812,7 +2108,7 @@ export async function compareFoldersThreeWayWeb(
           status = 'conflict';
           autoMergeable = false;
           action = 'unresolved';
-          detail = '两侧同时新增同名但内容不同的文件';
+          detail = '两侧同时新增同名但内容不同的文件 / Added on both sides with different content';
         }
       } else if (!bb && lb && !rb) {
         status = 'addedLeft';
@@ -1831,7 +2127,7 @@ export async function compareFoldersThreeWayWeb(
           status = 'conflict';
           autoMergeable = false;
           action = 'unresolved';
-          detail = '左侧删除但右侧有修改';
+          detail = '左侧删除但右侧有修改 / Deleted on left, modified on right';
         }
       } else if (bb && lb && !rb) {
         if (bytesEqual(lb, bb)) {
@@ -1841,7 +2137,7 @@ export async function compareFoldersThreeWayWeb(
           status = 'conflict';
           autoMergeable = false;
           action = 'unresolved';
-          detail = '右侧删除但左侧有修改';
+          detail = '右侧删除但左侧有修改 / Deleted on right, modified on left';
         }
       }
 
@@ -1919,7 +2215,7 @@ export async function executeFolderMergeWeb(
     if (e.action === 'unresolved') {
       report.conflicts.push({
         relPath: e.relPath,
-        reason: e.detail || '未解决的三方合并冲突',
+        reason: e.detail || '未解决的三方合并冲突 / Unresolved three-way merge conflict',
         leftPath: e.left?.fullPath ?? null,
         basePath: e.base?.fullPath ?? null,
         rightPath: e.right?.fullPath ?? null,
@@ -1980,7 +2276,7 @@ export async function executeFolderMergeWeb(
         if (merged.conflictCount > 0) {
           report.conflicts.push({
             relPath: e.relPath,
-            reason: `自动合并存在 ${merged.conflictCount} 处冲突`,
+            reason: `自动合并存在 ${merged.conflictCount} 处冲突 / Auto-merge has ${merged.conflictCount} conflict(s)`,
             leftPath: e.left.fullPath,
             basePath: e.base.fullPath,
             rightPath: e.right.fullPath,
@@ -2279,6 +2575,7 @@ export async function compareTableFilesWeb(
 ): Promise<TableCompareResult> {
   const loadSide = async (path: string, requestedSheet?: string | null): Promise<ParsedTableMatrix> => {
     if (isXlsxPath(path)) {
+      await assertFullReadableWeb(path);
       const bytes = await readRawBytesWeb(path);
       const parsed = await parseXlsxSheet(bytes, requestedSheet);
       const { headers, rows } = matrixFromGrid(parsed.rows, opts.hasHeader);
@@ -2363,28 +2660,39 @@ export async function saveTableCellEditsWeb(
 
 // ---------- Hex Compare Engine ----------
 
+const MAX_HEX_DIFF_RANGES = 200000;
+
 export async function scanHexDiffWeb(leftPath: string, rightPath: string): Promise<HexScanSummary> {
-  const [lb, rb] = await Promise.all([
-    readRawBytesWeb(leftPath).catch(() => new Uint8Array()),
-    readRawBytesWeb(rightPath).catch(() => new Uint8Array()),
-  ]);
-  const maxSize = Math.max(lb.length, rb.length);
+  const [ls, rs] = await Promise.all([openByteSourceWeb(leftPath), openByteSourceWeb(rightPath)]);
+  const maxSize = Math.max(ls.size, rs.size);
   let diffBytes = 0;
   const diffRanges: HexDiffRange[] = [];
+  let truncatedRanges = false;
   let start: number | null = null;
-  for (let i = 0; i < maxSize; i++) {
-    const l = i < lb.length ? lb[i] : -1;
-    const r = i < rb.length ? rb[i] : -1;
-    if (l !== r) {
-      diffBytes++;
-      if (start === null) start = i;
-    } else if (start !== null) {
-      diffRanges.push({ startOffset: start, length: i - start });
-      start = null;
+  const pushRange = (s: number, len: number) => {
+    if (diffRanges.length < MAX_HEX_DIFF_RANGES) diffRanges.push({ startOffset: s, length: len });
+    else truncatedRanges = true;
+  };
+  for (let base = 0; base < maxSize; base += SLICE_CHUNK_BYTES) {
+    const len = Math.min(SLICE_CHUNK_BYTES, maxSize - base);
+    const [lb, rb] = await Promise.all([
+      base < ls.size ? ls.read(base, len) : Promise.resolve(new Uint8Array()),
+      base < rs.size ? rs.read(base, len) : Promise.resolve(new Uint8Array()),
+    ]);
+    for (let k = 0; k < len; k++) {
+      const l = k < lb.length ? lb[k] : -1;
+      const r = k < rb.length ? rb[k] : -1;
+      if (l !== r) {
+        diffBytes++;
+        if (start === null) start = base + k;
+      } else if (start !== null) {
+        pushRange(start, base + k - start);
+        start = null;
+      }
     }
   }
-  if (start !== null) diffRanges.push({ startOffset: start, length: maxSize - start });
-  return { leftSize: lb.length, rightSize: rb.length, maxSize, diffBytes, diffRanges, truncatedRanges: false };
+  if (start !== null) pushRange(start, maxSize - start);
+  return { leftSize: ls.size, rightSize: rs.size, maxSize, diffBytes, diffRanges, truncatedRanges };
 }
 
 export async function readHexPageWeb(
@@ -2448,27 +2756,87 @@ export async function findHexPatternWeb(
   startOffset: number,
 ): Promise<number | null> {
   if (!pattern || pattern.length === 0) return null;
-  const bytes = await readRawBytesWeb(path).catch(() => new Uint8Array());
-  const start = Math.max(0, startOffset);
-  for (let i = start; i <= bytes.length - pattern.length; i++) {
-    let ok = true;
-    for (let j = 0; j < pattern.length; j++) {
-      if (bytes[i + j] !== (pattern[j] & 0xff)) {
-        ok = false;
-        break;
+  const pat = pattern.map((b) => b & 0xff);
+  const src = await openByteSourceWeb(path);
+  const start = Math.max(0, Math.floor(startOffset) || 0);
+  const overlap = pat.length - 1;
+  for (let base = start; base + pat.length <= src.size; base += SLICE_CHUNK_BYTES) {
+    // Read chunk plus (pattern.length - 1) overlap bytes so matches spanning chunk boundaries are found
+    const bytes = await src.read(base, SLICE_CHUNK_BYTES + overlap);
+    const lastStart = Math.min(SLICE_CHUNK_BYTES - 1, bytes.length - pat.length);
+    for (let i = 0; i <= lastStart; i++) {
+      let ok = true;
+      for (let j = 0; j < pat.length; j++) {
+        if (bytes[i + j] !== pat[j]) {
+          ok = false;
+          break;
+        }
       }
+      if (ok) return base + i;
     }
-    if (ok) return i;
+    if (bytes.length < SLICE_CHUNK_BYTES + overlap) break;
   }
   return null;
 }
 
+function groupHexPatchRuns(patches: HexBytePatch[]): Array<{ offset: number; bytes: Uint8Array }> {
+  const byOffset = new Map<number, number>();
+  for (const p of patches) {
+    const off = Math.floor(Number(p.offset));
+    if (!Number.isFinite(off) || off < 0) continue;
+    byOffset.set(off, p.value & 0xff); // last write wins
+  }
+  const offsets = Array.from(byOffset.keys()).sort((a, b) => a - b);
+  const runs: Array<{ offset: number; bytes: Uint8Array }> = [];
+  let i = 0;
+  while (i < offsets.length) {
+    let j = i;
+    while (j + 1 < offsets.length && offsets[j + 1] === offsets[j] + 1) j++;
+    const bytes = new Uint8Array(j - i + 1);
+    for (let k = i; k <= j; k++) bytes[k - i] = byOffset.get(offsets[k])!;
+    runs.push({ offset: offsets[i], bytes });
+    i = j + 1;
+  }
+  return runs;
+}
+
 export async function patchHexFileWeb(path: string, patches: HexBytePatch[]): Promise<number> {
-  const orig = await readRawBytesWeb(path).catch(() => new Uint8Array());
-  const maxEnd = Math.max(orig.length, ...patches.map((p) => p.offset + 1));
+  if (path.startsWith('git::') || path.includes('!/')) {
+    throw new Error('无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目） / Cannot overwrite a read-only item (Git history version or archive entry)');
+  }
+  const runs = groupHexPatchRuns(patches || []);
+  const harmony = getHarmonyBridge();
+  if (harmony && isNativeFsPath(path) && typeof harmony.patchFileBytes === 'function') {
+    // In-place patch: never truncates or rewrites the whole file
+    const st = await statFileWeb(path, true);
+    const curSize = st ? st.size : 0;
+    if (runs.length === 0) return curSize;
+    const payload = runs.map((r) => ({ offset: r.offset, bytesBase64: bytesToBase64(r.bytes) }));
+    const ok = await harmony.patchFileBytes(path, JSON.stringify(payload));
+    if (!ok) {
+      throw new Error('保存失败，文件未被修改 / Save failed — the file was not changed');
+    }
+    const last = runs[runs.length - 1];
+    return Math.max(curSize, last.offset + last.bytes.length);
+  }
+  // Fallback: full read → modify → full write. Never write if the original could not be read completely.
+  let orig: Uint8Array;
+  try {
+    orig = await readRawBytesWeb(path);
+  } catch (err) {
+    const base = friendlyReadError(err).message;
+    throw new Error(`无法读取原文件，已取消保存以免损坏文件 / Cannot read the original file — save cancelled to protect it（${base}）`);
+  }
+  const st = await statFileWeb(path);
+  if (st && st.size !== orig.length) {
+    throw new Error('原文件读取不完整，已取消保存以免损坏文件 / The original file was not read completely — save cancelled to protect it');
+  }
+  if (runs.length === 0) return orig.length;
+  const last = runs[runs.length - 1];
+  const maxEnd = Math.max(orig.length, last.offset + last.bytes.length);
   const next = new Uint8Array(maxEnd);
   next.set(orig, 0);
-  for (const p of patches) next[p.offset] = p.value & 0xff;
+  for (const r of runs) next.set(r.bytes, r.offset);
   await writeRawBytesWeb(path, next);
   return next.length;
 }
@@ -2545,6 +2913,7 @@ export async function compareImagesWeb(
         sha256: await sha256BytesWeb(raw),
       };
     }
+    await assertFullReadableWeb(p);
     const bytes = await readRawBytesWeb(p);
     const { format, mime } = sniffImageFormatAndMime(p, bytes);
     const sha256 = await sha256BytesWeb(bytes);
@@ -2888,7 +3257,7 @@ export async function downloadOrSaveReportWeb(filename: string, content: string,
 
 function sortJsonKeysDeep(val: unknown, depth = 0): unknown {
   if (depth > 128) {
-    throw new Error('JSON 嵌套层级超过安全上限 (128)');
+    throw new Error('JSON 嵌套层级过深（上限 128） / JSON nesting too deep (limit 128)');
   }
   if (Array.isArray(val)) return val.map((item) => sortJsonKeysDeep(item, depth + 1));
   if (val && typeof val === 'object') {
@@ -3380,7 +3749,7 @@ export function readGitFileContentWeb(
 
 export function checkoutGitFileWeb(_repoRoot: string, sourceRef: string, relPath: string): void {
   if (sourceRef === 'WORKING_TREE') {
-    throw new Error('不能从工作区自身检出文件');
+    throw new Error('不能从工作区自身检出文件 / Cannot check out a file from the working tree itself');
   }
   const snap = getDemoGitSnapshot(sourceRef);
   if (relPath in snap) {

@@ -594,27 +594,53 @@ async function discardEdits() {
 // ---------------------------------------------------------------------------
 const searchOpen = ref(false);
 const searchQuery = ref('');
+/** Debounced, normalized query actually used for matching (avoids full-grid scans on every keystroke). */
+const effectiveQuery = ref('');
 const searchInputEl = ref<HTMLInputElement | null>(null);
 const activeMatchIdx = ref(0);
 const MAX_SEARCH_MATCHES = 10000;
+let searchDebounceTimer: number | null = null;
+
+watch(searchQuery, (q) => {
+  if (searchDebounceTimer !== null) window.clearTimeout(searchDebounceTimer);
+  const norm = q.trim().toLowerCase();
+  if (!norm) {
+    searchDebounceTimer = null;
+    effectiveQuery.value = '';
+    return;
+  }
+  searchDebounceTimer = window.setTimeout(() => {
+    searchDebounceTimer = null;
+    effectiveQuery.value = norm;
+  }, 180);
+});
+
+function cellHaystack(row: TableAlignedRow, ci: number, side: 'l' | 'r'): string {
+  const c = row.cells[ci];
+  const col = columns.value[ci];
+  if (side === 'l') {
+    const k = editKey(row.leftRowNo, col?.leftIndex);
+    return k != null && leftEdits.value.has(k) ? leftEdits.value.get(k)! : (c?.left ?? '');
+  }
+  const k = editKey(row.rightRowNo, col?.rightIndex);
+  return k != null && rightEdits.value.has(k) ? rightEdits.value.get(k)! : (c?.right ?? '');
+}
 
 const searchMatches = computed<Array<{ rowIdx: number; colIdx: number }>>(() => {
-  const q = searchQuery.value.trim().toLowerCase();
+  const q = effectiveQuery.value;
   if (!q || !result.value) return [];
   const rows = visibleRows.value;
   const cols = shownCols.value;
   const out: Array<{ rowIdx: number; colIdx: number }> = [];
   for (let rIdx = 0; rIdx < rows.length; rIdx++) {
     const row = rows[rIdx];
+    const checkL = row.status !== 'rightOnly';
+    const checkR = row.status !== 'leftOnly';
     for (let k = 0; k < cols.length; k++) {
       const ci = cols[k];
-      const v = cellView(row, ci);
       const hit =
-        row.status === 'leftOnly'
-          ? v.l.toLowerCase().includes(q)
-          : row.status === 'rightOnly'
-            ? v.r.toLowerCase().includes(q)
-            : v.l.toLowerCase().includes(q) || v.r.toLowerCase().includes(q);
+        (checkL && cellHaystack(row, ci, 'l').toLowerCase().includes(q)) ||
+        (checkR && cellHaystack(row, ci, 'r').toLowerCase().includes(q));
       if (hit) {
         out.push({ rowIdx: rIdx, colIdx: ci });
         if (out.length >= MAX_SEARCH_MATCHES) return out;
@@ -622,6 +648,15 @@ const searchMatches = computed<Array<{ rowIdx: number; colIdx: number }>>(() => 
     }
   }
   return out;
+});
+
+const searchCountLabel = computed(() => {
+  if (!searchQuery.value.trim()) return '';
+  if (effectiveQuery.value !== searchQuery.value.trim().toLowerCase()) return '…';
+  const n = searchMatches.value.length;
+  if (n === 0) return '0/0';
+  const total = n >= MAX_SEARCH_MATCHES ? `${MAX_SEARCH_MATCHES}+` : String(n);
+  return `${activeMatchIdx.value + 1}/${total}`;
 });
 
 const searchMatchKeySet = computed(() => {
@@ -679,36 +714,52 @@ function openSearch() {
 }
 
 function closeSearch() {
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
   searchQuery.value = '';
+  effectiveQuery.value = '';
   activeMatchIdx.value = 0;
   searchOpen.value = false;
 }
 
+// Jump to the first match only when the query itself changes; edits / filter changes merely clamp the index.
+watch(effectiveQuery, () => {
+  activeMatchIdx.value = 0;
+  void nextTick(() => {
+    if (searchMatches.value.length > 0) scrollToSearchMatch(0);
+  });
+});
 watch(searchMatches, (list) => {
-  if (list.length === 0) {
-    activeMatchIdx.value = 0;
-  } else {
-    scrollToSearchMatch(0);
-  }
+  if (list.length === 0) activeMatchIdx.value = 0;
+  else if (activeMatchIdx.value >= list.length) activeMatchIdx.value = list.length - 1;
 });
 
 function onKeydown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && pendingCount.value > 0) {
     e.preventDefault();
     void saveEdits();
-    return;
-  }
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && result.value) {
-    e.preventDefault();
-    openSearch();
   }
 }
 
+function isBlockedByOverlay(): boolean {
+  if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return true;
+  const ae = document.activeElement as HTMLElement | null;
+  if (!ae || !rootEl.value) return false;
+  const tag = ae.tagName;
+  return (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') && !rootEl.value.contains(ae);
+}
+
 function onWindowKeydown(e: KeyboardEvent) {
-  if (!rootEl.value || rootEl.value.offsetParent === null) return;
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && result.value) {
+  if (!rootEl.value || rootEl.value.offsetParent === null || !result.value) return;
+  if (isBlockedByOverlay()) return;
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
     e.preventDefault();
     openSearch();
+  } else if (e.key === 'F3' && searchOpen.value) {
+    e.preventDefault();
+    jumpSearchMatch(e.shiftKey ? -1 : 1);
   }
 }
 
@@ -825,6 +876,10 @@ watch(
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onWindowKeydown);
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
   resizeObs?.disconnect();
   resizeObs = null;
   if (scrollRafId !== null) {
@@ -933,9 +988,7 @@ onUnmounted(() => {
           @keydown.shift.enter.prevent="jumpSearchMatch(-1)"
           @keydown.esc.stop="closeSearch"
         />
-        <span class="tbl-search-count">
-          {{ searchQuery.trim() ? (searchMatches.length ? `${activeMatchIdx + 1}/${searchMatches.length}` : '0/0') : '' }}
-        </span>
+        <span class="tbl-search-count" aria-live="polite">{{ searchCountLabel }}</span>
         <button
           class="btn xs"
           :disabled="searchMatches.length === 0"

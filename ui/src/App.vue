@@ -50,6 +50,7 @@ import {
   watchActivePaths,
 } from './api/ipc';
 import { appConfirm } from './composables/useAppDialog';
+import { discardDraftForSession } from './composables/useDraftRecovery';
 import { checkForUpdates, GITHUB_RELEASES_PAGE, type UpdateCheckResult } from './api/updater';
 import type {
   AppInfoDto,
@@ -64,7 +65,7 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.13';
+const FALLBACK_VERSION = '1.0.14';
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
 const HARMONY_LOCALE_OVERRIDE_KEY = 'cleardiff.harmonyLocaleManual';
 const isHarmony = computed(() => isHarmonyRuntime());
@@ -367,6 +368,10 @@ async function closeTab(id: string, skipConfirm = false): Promise<boolean> {
       },
     );
     if (!ok) return false;
+  }
+  if (tab.dirty) {
+    // User explicitly chose "Discard & Close" — don't resurrect these edits as a recovery draft
+    discardDraftForSession(tab.kind, tab.leftPath, tab.rightPath, tab.basePath ?? '', tab.outputPath ?? '');
   }
   const latestIdx = tabs.value.findIndex((x) => x.id === id);
   if (latestIdx < 0) return false;
@@ -1425,10 +1430,32 @@ watch(
   { deep: true, immediate: true },
 );
 
+let harmonyDrainBusy = false;
+let harmonyDrainRerun = false;
+
+/** Drains every queued right-click / share / drop payload (the native side keeps a small FIFO queue). */
 async function openHarmonyPendingFileIfAny() {
   if (!isHarmonyRuntime()) return;
-  const payload = consumeHarmonyPendingOpenPayload();
-  if (!payload || payload.items.length === 0) return;
+  if (harmonyDrainBusy) {
+    harmonyDrainRerun = true;
+    return;
+  }
+  harmonyDrainBusy = true;
+  try {
+    do {
+      harmonyDrainRerun = false;
+      for (let i = 0; i < 8; i++) {
+        const payload = consumeHarmonyPendingOpenPayload();
+        if (!payload || payload.items.length === 0) break;
+        await processHarmonyOpenPayload(payload);
+      }
+    } while (harmonyDrainRerun);
+  } finally {
+    harmonyDrainBusy = false;
+  }
+}
+
+async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof consumeHarmonyPendingOpenPayload>>) {
   const isEn = activeLocale.value === 'en-US';
   const items = payload.items;
 
