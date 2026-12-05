@@ -4,7 +4,7 @@
 >
 > - **工程目录**：`harmony-pc/`
 > - **一键编译签名脚本**：`../scripts/build_cleardiff_harmony_app.py`
-> - **当前版本**：`v1.0.14`（`versionCode: 10014`，`compatibleSdkVersion: 5.0.0(12)`，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证 Release 编译及 `app_check_tool.jar` 静态扫描通过）
+> - **当前版本**：`v1.0.15`（`versionCode: 10015`，`compatibleSdkVersion: 5.0.3(15)`，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证 Release 编译及 `app_check_tool.jar` 静态扫描通过）
 > - **华为 `CodeLinter` 静态扫描**：`No defects found in your code.`（0 Errors / 0 Warnings / 0 Suggestions）
 > - **华为 `hvigorw` ArkTS 严格编译**：0 Errors / 0 Warnings，产出轻量级 `.hap`（1.19 MB）/ `.app`（1.19 MB）
 > - **自动化安全与 E2E 校验**：严格离线 CSP（零外部网络请求）+ Playwright 鸿蒙桥接 17 项全功能与 `960×620` / `1400×900` / `1920×1080` 多窗口验收（0 控制台错误 / 0 CSP 违规 / 0 原生弹窗）
@@ -21,7 +21,7 @@
 | **应用包名（Bundle Name）** | `cn.fwpt.cleardiff` | 与 `AppScope/app.json5`、`tauri.conf.json` 全端统一 |
 | **应用分类** | `应用` → 一级：`实用工具` → 二级：`效率`（若含「开发工具」可优先选） | 专业文件与代码比对效率工具 |
 | **默认语言** | `简体中文` | 内置简体中文 / English 双语切换 |
-| **Profile 名称** | `cleardiff_release`（类型：`发布`） | **不勾选任何受限 ACL 权限**（本应用零系统权限申请） |
+| **Profile 名称** | `cleardiff_release`（类型：`发布`） | **不勾选任何受限 ACL 权限**（仅声明常规系统授予权限 `FILE_ACCESS_PERSIST`，零网络与敏感权限） |
 
 ---
 
@@ -47,7 +47,7 @@
 ### 3. 应用详细介绍（无夸大违禁词、无竞品及站外导流，可直接复制）
 
 ```text
-明镜比对 ClearDiff 是一款专为华为鸿蒙电脑（HarmonyOS PC / 2in1）打造的纯本地离线文件、代码与目录对比合并工作台。免注册、免登录、零系统权限申请、零广告与第三方追踪 SDK，所有比对与合并计算均完全在本地完成。
+明镜比对 ClearDiff 是一款专为华为鸿蒙电脑（HarmonyOS PC / 2in1）打造的纯本地离线文件、代码与目录对比合并工作台。免注册、免登录、零网络与敏感权限申请、零广告与第三方追踪 SDK，所有比对与合并计算均完全在本地完成。
 
 【核心功能亮点】
 1. 文件夹比较、同步与三方合并
@@ -68,7 +68,7 @@
 
 4. 鸿蒙 PC 原生体验与极致隐私保护
 - 原生适配鸿蒙电脑自由窗口、分屏与全屏模式，支持在桌面或文件管理器选中 2 个文件夹或 2 个文件后右键「更多 → 使用明镜比对对比」（或「分享 → 明镜比对 ClearDiff」）一键启动对比，也支持单选设为左侧后跨目录右键另一项两步对比；
-- 严格遵循纯本地离线与最小化原则：未申请网络权限（INTERNET）及任何敏感权限，仅通过系统安全文件选择器或右键/分享传入访问您单次明确授权的文件或目录。
+- 严格遵循纯本地离线与最小化原则：未申请网络权限（INTERNET）及任何敏感权限，仅声明常规系统授予权限持久化记住您主动选择过的文件/目录授权，以便重启后直接打开最近记录。
 ```
 
 ### 4. 新版本更新说明（`v1.0.10`）
@@ -119,16 +119,16 @@
 
 | 表单字段 | 填写内容 |
 |---|---|
-| **版本号 / VersionCode** | `1.0.14` / `10014` |
+| **版本号 / VersionCode** | `1.0.15` / `10015` |
 | **收费模式** | `免费`（无内购 IAP） |
 | **是否包含广告** | `否`（无开屏/横幅/插屏广告） |
 | **发布国家/地区** | `中国大陆` |
 | **是否需要登录使用** | **否（全功能免登录离线可用）** |
 | **内容/年龄分级** | 所有敏感内容问卷均选「无」，建议分级 **`3+`（全年龄）** |
 
-### 2. 系统权限与个人信息收集声明（黄金标准：双零声明）
+### 2. 系统权限与个人信息收集声明（最小必要权限 + 零数据收集）
 
-- **系统权限声明**：**无任何系统权限申请**（`module.json5` 无 `requestPermissions` 节点，未申请 `ohos.permission.INTERNET`、剪贴板后台读取、通讯录、位置、相机、麦克风或全盘存储权限）。
+- **系统权限声明**：仅声明 1 项常规系统授予权限 `ohos.permission.FILE_ACCESS_PERSIST`（`system_grant`、`normal` 级别，无需受限 ACL 签名），专门用于持久化记住用户主动选择过的文件/文件夹授权以便重启后直接打开最近对比与已保存会话；未申请 `ohos.permission.INTERNET`、剪贴板后台读取、通讯录、位置、相机、麦克风或全盘存储权限。
 - **个人信息收集清单（隐私标签）**：**不收集任何个人信息**（纯本地离线工具，无账号体系、无服务器数据上传）。
 - **第三方 SDK 清单**：**无**。
 
@@ -142,7 +142,7 @@
 | 4 | 隐私政策与用户协议支持应用内随时离线复查 | `Index.ets` + `ui/src/components/Modals.vue` 均内置完整条款全文 | ✅ 已通过 |
 | 5 | 支持用户随时**撤回隐私同意**并清理本地数据 | 顶栏「隐私与关于」→「撤回隐私同意」清除 `localStorage`、`sessions.json`、授权句柄与 WebView 缓存并切回首次确认页 | ✅ 已通过 |
 | 6 | 不得含站外更新检测或第三方安装包（`.apk`/GitHub）导流 | 鸿蒙运行时彻底禁用更新检查与入口，CSP 与 `onInterceptRequest` 阻断一切外网 HTTP/HTTPS，`.hap` 静态扫描 0 `.apk` 残留 | ✅ 已通过 |
-| 7 | 仅申请最小必要权限，无冗余权限与受限 ACL | `module.json5` **零权限声明**（`requestPermissions` 为空） | ✅ 已通过 |
+| 7 | 仅申请最小必要权限，无冗余权限与受限 ACL | 仅声明 1 项 `system_grant` 常规权限 `ohos.permission.FILE_ACCESS_PERSIST`（零网络/零敏感权限/零受限 ACL），撤回同意自动撤销全部授权 | ✅ 已通过 |
 | 8 | 禁止 WebView 调试、明文外联、敏感日志泄露与 JS 桥越权 | `setWebDebuggingAccess(false)`、严格离线 CSP、`onlineImageAccess(false)`、`fileAccess(false)`、`hilog` 路径全量 `%{private}s`、`javaScriptProxy` 锁定 `https://app.cleardiff.local` | ✅ 已通过 |
 | 9 | 鸿蒙 PC（`2in1`）自由窗口/分屏/全屏与 HiDPI 适配 | `deviceTypes: ["2in1"]`、`supportWindowMode` 三模式、按 `densityPixels` 缩放初始窗口、`minWindowWidth: 960` / `minWindowHeight: 620`（实测零水平溢出） | ✅ 已通过 |
 | 10 | 本地文件访问使用系统原生 Picker 且防止沙箱/符号链接越权 | `@kit.CoreFileKit` `DocumentViewPicker` 单次授权 + `HarmonyBridge` 路径白名单与逐段 `lstatSync` 符号链接阻断 + 64 MB 读写上限 | ✅ 已通过 |
@@ -156,7 +156,7 @@
 ```text
 尊敬的华为应用市场审核老师，您好！
 
-「明镜比对 ClearDiff」鸿蒙电脑客户端为纯本地离线文件与目录对比合并工具，免注册、免登录、零系统权限申请（不申请网络权限）、零广告与第三方 SDK。方便您快速验收的核心路径如下：
+「明镜比对 ClearDiff」鸿蒙电脑客户端为纯本地离线文件与目录对比合并工具，免注册、免登录、零网络与敏感权限申请（仅声明系统常规权限 `FILE_ACCESS_PERSIST` 持久化记住用户主动选择过的文件/目录授权）、零广告与第三方 SDK。方便您快速验收的核心路径如下：
 
 1. 首次启动隐私合规验证：
 - 打开应用将首先展示原生《隐私政策》与《用户协议》确认页（可切换直接离线查阅完整全文）；点击「暂不同意并退出」将优雅退出应用。
@@ -182,11 +182,11 @@
      python C:\project\fwpt\scripts\build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools
      ```
    - 产物输出在 `C:\project\fwpt\secrets\harmony\cleardiff\release\`：
-     - `ClearDiff-v1.0.14-harmony-pc-signed.app`（上传华为 AGC 正式上架）
-     - `ClearDiff-v1.0.14-harmony-pc-signed.hap`（安装至真机/模拟器/AGC 云测试验收）
+     - `ClearDiff-v1.0.15-harmony-pc-signed.app`（上传华为 AGC 正式上架）
+     - `ClearDiff-v1.0.15-harmony-pc-signed.hap`（安装至真机/模拟器/AGC 云测试验收）
 2. **可选终验方式（三选一）**：
-   - **华为 AGC 云测试 / 云调试（免买设备、免装模拟器，推荐）**：登录 AppGallery Connect →「质量 → 云调试 / 云测试」选择 **MateBook / 2in1 鸿蒙 PC 云真机**，上传 `ClearDiff-v1.0.14-harmony-pc-signed.hap`，验证冷启动隐私页、深浅色切换、点同意进主页、体验示例、调起系统文件选择器、桌面多选文件夹右键/拖拽对比与撤回隐私同意。
-   - **DevEco Studio 本地 `Huawei_2in1` 模拟器**：在 DevEco Studio 的 `Device Manager` 中下载 HarmonyOS 5/6 `2in1` 系统镜像并启动虚拟设备，通过 `hdc install ClearDiff-v1.0.14-harmony-pc-signed.hap` 安装实测。
+   - **华为 AGC 云测试 / 云调试（免买设备、免装模拟器，推荐）**：登录 AppGallery Connect →「质量 → 云调试 / 云测试」选择 **MateBook / 2in1 鸿蒙 PC 云真机**，上传 `ClearDiff-v1.0.15-harmony-pc-signed.hap`，验证冷启动隐私页、深浅色切换、点同意进主页、体验示例、调起系统文件选择器、桌面多选文件夹右键/拖拽对比与撤回隐私同意。
+   - **DevEco Studio 本地 `Huawei_2in1` 模拟器**：在 DevEco Studio 的 `Device Manager` 中下载 HarmonyOS 5/6 `2in1` 系统镜像并启动虚拟设备，通过 `hdc install ClearDiff-v1.0.15-harmony-pc-signed.hap` 安装实测。
    - **华为鸿蒙 PC 真机**：开启开发者模式并用 `hdc install` 安装 `*-signed.hap` 实测。
 3. **工信部鸿蒙 APP 备案**：
    - 主体备案号 `陕ICP备2026025219号`，平台选 `HarmonyOS`，软件包名填 `cn.fwpt.cleardiff`；若复用现有发布证书，公钥与证书 MD5/SHA-256 指纹与现有已备案鸿蒙应用一致。

@@ -883,10 +883,22 @@ function saveSession() {
   );
 }
 
+const fmRootEl = ref<HTMLDivElement | null>(null);
+const fmSearchInputEl = ref<HTMLInputElement | null>(null);
+
 function onKeyDown(ev: KeyboardEvent) {
-  if (ev.key !== 'Escape') return;
-  if (ctxMenu.value) ctxMenu.value = null;
-  else if (confirmOpen.value) confirmOpen.value = false;
+  if (!fmRootEl.value || fmRootEl.value.offsetParent === null) return;
+  if (ev.key === 'Escape') {
+    if (ctxMenu.value) ctxMenu.value = null;
+    else if (confirmOpen.value) confirmOpen.value = false;
+    return;
+  }
+  if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'f') {
+    if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
+    ev.preventDefault();
+    fmSearchInputEl.value?.focus();
+    fmSearchInputEl.value?.select();
+  }
 }
 
 onMounted(() => {
@@ -900,7 +912,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="session-view fm-root" @click="ctxMenu = null">
+  <div ref="fmRootEl" class="session-view fm-root" @click="ctxMenu = null">
     <!-- Toolbar -->
     <div class="session-toolbar">
       <button class="btn" :disabled="loading || !allPathsSet" @click="runCompare()">
@@ -965,9 +977,12 @@ onBeforeUnmount(() => {
       <div class="fm-search-box">
         <Icon name="search" :size="12" class="fm-search-icon" />
         <input
+          ref="fmSearchInputEl"
           v-model="searchQuery"
           class="input fm-search-input"
-          :placeholder="tr('快速搜索文件名/路径...', 'Quick filter files...')"
+          :placeholder="tr('快速搜索文件名/路径... (Ctrl+F)', 'Quick filter files... (Ctrl+F)')"
+          :aria-label="tr('按文件名或路径过滤', 'Filter by filename or path')"
+          @keydown.esc.stop="searchQuery = ''; ($event.target as HTMLInputElement).blur()"
         />
         <button v-if="searchQuery" class="fm-search-clear" :title="tr('清除搜索', 'Clear search')" :aria-label="tr('清除搜索', 'Clear search')" @click="searchQuery = ''">
           <Icon name="close" :size="11" />

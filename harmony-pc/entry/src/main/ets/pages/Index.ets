@@ -36,8 +36,8 @@ const PRIVACY_FULL_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：
 3. 会话收藏与偏好设置（主题、语言、字号等）仅保存在本机专属应用目录，绝不发送至任何外部服务器。
 
 三、系统权限与文件访问声明
-1. 零系统权限申请：本应用未申请网络访问、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何系统权限。
-2. 单次用户授权文件访问：仅在您主动点击「浏览」「打开」「保存/导出」，或在桌面与文件管理器中选择「使用明镜比对对比」「打开方式」「分享」以及拖入文件/文件夹时，访问您单次明确指定的文件或文件夹。
+1. 最小必要权限原则：本应用未申请网络访问、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何敏感权限；仅声明 1 项系统授予的「持久化文件访问」权限（FILE_ACCESS_PERSIST），专门用于记住您主动选择过的文件或文件夹授权，使应用重启后仍可直接重新打开「最近对比」与「已保存会话」。
+2. 用户主动授权访问：本应用绝不主动扫描或读取未经您选择的任何目录；仅在您主动点击「浏览」「打开」「保存/导出」，或在桌面与文件管理器中选择「使用明镜比对对比」「打开方式」「分享」以及拖入文件/文件夹时，访问您明确指定的目标。
 3. 剪贴板写入：仅在您主动点击「复制」类按钮时写入系统剪贴板，绝不在后台读取您的剪贴板。
 
 四、第三方组件与广告声明
@@ -70,9 +70,9 @@ ClearDiff (cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingc
 - No account registration or sign-in is required. We do not collect, transmit, store, or share any personal data, device identifiers, file contents, or usage telemetry.
 - Saved sessions and preferences stay strictly inside the local app sandbox and are never uploaded.
 
-3. Zero System Permissions
-- This app requests zero system permissions (no network, contacts, location, camera, microphone, or background clipboard access).
-- Files and folders are accessed solely when explicitly chosen by you via system file picker, context menu, drag-and-drop, or Share / Open With.
+3. Minimal System Permissions
+- This app requests zero network or sensitive permissions (no internet, contacts, location, camera, microphone, or background clipboard access).
+- Only one system-granted permission (FILE_ACCESS_PERSIST) is declared solely to remember files and folders you explicitly chose via the system picker, context menu, drag-and-drop, or Share / Open With so your Recent Comparisons and Saved Sessions reopen cleanly after restart. Revoking privacy consent immediately revokes all persisted grants and erases local data.
 
 4. Your Rights & Contact
 You may review these policies anytime under "Privacy & About" or click "Revoke Privacy Consent" to erase all local settings/cache and return to this consent screen. Contact: admin@fwpt.cn. Online Policy: https://fwpt.cn/cleardiff-privacy.html`;
@@ -112,6 +112,9 @@ struct Index {
     }
     webview.WebviewController.setWebDebuggingAccess(false);
     this.privacyAccepted = this.bridge.readPrivacyAccepted();
+    if (this.privacyAccepted) {
+      this.bridge.restorePersistedGrants();
+    }
     HarmonyRuntimeHolder.setPrivacyChangedCallback((accepted: boolean) => {
       if (!accepted) {
         this.clearWebResidueAndResetController();
@@ -138,6 +141,13 @@ struct Index {
         this.controller.runJavaScript(js).catch(() => {});
       }
     });
+    HarmonyRuntimeHolder.setWindowCloseRequestCallback(() => {
+      if (this.privacyAccepted && this.pageReady && !this.renderCrashed) {
+        this.controller
+          .runJavaScript("window.dispatchEvent(new CustomEvent('cleardiff-harmony-window-close-request'))")
+          .catch(() => {});
+      }
+    });
     if (this.privacyAccepted) {
       this.armReadyTimer();
     }
@@ -147,11 +157,16 @@ struct Index {
     HarmonyRuntimeHolder.setPrivacyChangedCallback(null);
     HarmonyRuntimeHolder.setOpenFileCallback(null);
     HarmonyRuntimeHolder.setColorModeChangedCallback(null);
+    HarmonyRuntimeHolder.setWindowCloseRequestCallback(null);
     this.clearReadyTimer();
   }
 
   onBackPress(): boolean {
     if (this.privacyAccepted && !this.renderCrashed) {
+      if (HarmonyRuntimeHolder.getHasUnsavedChanges()) {
+        HarmonyRuntimeHolder.notifyWindowCloseRequested();
+        return true;
+      }
       try {
         if (this.controller.accessBackward()) {
           this.controller.backward();
@@ -214,6 +229,7 @@ struct Index {
     this.pageReady = false;
     this.renderCrashed = false;
     this.privacyAccepted = true;
+    this.bridge.restorePersistedGrants();
     this.armReadyTimer();
   }
 
@@ -495,8 +511,8 @@ struct Index {
 
                 Text(
                   this.isEnglishLocale
-                    ? '1. 100% Local Offline & Zero Permissions: No network or sensitive permissions are requested. All file, folder, merge, table, hex, and image comparisons run purely on your device.'
-                    : '1. 纯本地离线运行、零权限申请：本应用未申请网络权限及其他任何敏感系统权限，全部文本、目录、三路合并、表格、二进制与图片比对均在本地完成，绝不上传任何文件或隐私数据。'
+                    ? '1. 100% Local Offline & Zero Network Permissions: No network or sensitive permissions are requested. All file, folder, merge, table, hex, and image comparisons run purely on your device.'
+                    : '1. 纯本地离线运行、零网络与敏感权限：本应用未申请网络、定位、通讯录等任何敏感系统权限，全部文本、目录、三路合并、表格、二进制与图片比对均在本地完成，绝不上传任何文件或隐私数据。'
                 )
                   .fontSize(13)
                   .lineHeight(21)
@@ -504,8 +520,8 @@ struct Index {
 
                 Text(
                   this.isEnglishLocale
-                    ? '2. User-Authorized File Access: Files and folders are accessed only when explicitly chosen via system picker, context menu, drag-and-drop, or Open With.'
-                    : '2. 系统单次授权文件访问：仅在您主动通过系统文件/目录选择器、右键对比、拖入文件或打开方式指定目标时，才访问您单次明确授权的文件或文件夹。'
+                    ? '2. User-Authorized File Access: Files and folders are accessed only when explicitly chosen via system picker, context menu, drag-and-drop, or Open With, and persisted locally solely so Recent Comparisons reopen smoothly.'
+                    : '2. 用户主动授权文件访问：仅在您主动通过系统选择器、右键对比、拖入文件或打开方式指定目标时访问所选文件/文件夹，并仅持久化您选过的目标以便重启后打开最近记录；绝不扫描其他目录。'
                 )
                   .fontSize(13)
                   .lineHeight(21)
@@ -774,6 +790,7 @@ struct Index {
               'writeClipboardText'
             ],
             asyncMethodList: [
+              'setHasUnsavedChanges',
               'setWindowTitle',
               'windowAction',
               'exitApp'

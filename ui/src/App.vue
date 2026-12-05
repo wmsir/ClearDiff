@@ -26,6 +26,7 @@ import {
   deleteSession,
   detectSessionKind,
   ensureDemoWorkspace,
+  exitHarmonyApp,
   exportUnifiedPatch,
   getAppInfo,
   getCliLaunchArgs,
@@ -44,6 +45,7 @@ import {
   registerShellIntegration,
   saveExportReport,
   savePreferences,
+  setHarmonyUnsavedChanges,
   setHarmonyWindowTitle,
   unregisterShellIntegration,
   upsertSession,
@@ -65,7 +67,7 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.14';
+const FALLBACK_VERSION = '1.0.15';
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
 const HARMONY_LOCALE_OVERRIDE_KEY = 'cleardiff.harmonyLocaleManual';
 const isHarmony = computed(() => isHarmonyRuntime());
@@ -114,7 +116,11 @@ const shellMenuStatus = ref<ShellMenuStatus | null>(null);
 const shellMenuBusy = ref(false);
 let startupUpdateTimer: number | null = null;
 
-const toasts = ref<Array<{ id: number; msg: string; level: 'info' | 'success' | 'error' }>>([]);
+interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+const toasts = ref<Array<{ id: number; msg: string; level: 'info' | 'success' | 'error'; action?: ToastAction }>>([]);
 let toastSeq = 1;
 const toastTimers = new Set<number>();
 
@@ -134,17 +140,32 @@ let htmlDragDepth = 0;
 let lastDropSig = '';
 let lastDropAt = 0;
 
-function notify(msg: string, level: 'info' | 'success' | 'error' = 'info') {
+function dismissToast(id: number) {
+  toasts.value = toasts.value.filter((x) => x.id !== id);
+}
+
+function notify(msg: string, level: 'info' | 'success' | 'error' = 'info', action?: ToastAction) {
   const id = toastSeq++;
-  toasts.value.push({ id, msg, level });
+  toasts.value.push({ id, msg, level, action });
   const timerId = window.setTimeout(() => {
     toastTimers.delete(timerId);
-    toasts.value = toasts.value.filter((x) => x.id !== id);
-  }, 3600);
+    dismissToast(id);
+  }, action ? 6000 : 3600);
   toastTimers.add(timerId);
 }
 
 const activeTab = computed(() => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0]);
+const hasAnyDirtyTab = computed(() => tabs.value.some((tab) => Boolean(tab.dirty)));
+
+watch(
+  hasAnyDirtyTab,
+  (dirty) => {
+    if (isHarmony.value) {
+      setHarmonyUnsavedChanges(dirty);
+    }
+  },
+  { immediate: true },
+);
 
 watch(
   () => {
@@ -1519,12 +1540,25 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
       !cur.rightPath.trim() &&
       cur.leftPath.trim() !== single.path
     ) {
+      const prevLeft = cur.leftPath;
+      const targetTab = cur;
       updateTabPaths(cur, cur.leftPath, single.path, cur.basePath, cur.outputPath);
       notify(
         isEn
           ? `Placed "${basename(single.path)}" on Right — comparing now`
           : `已放入右侧「${basename(single.path)}」并立即开始对比`,
         'success',
+        {
+          label: isEn ? 'Open in new tab' : '改为新标签页打开',
+          onClick: () => {
+            updateTabPaths(targetTab, prevLeft, '', targetTab.basePath, targetTab.outputPath);
+            if (detectedKind === 'patchApply') {
+              openTab('patchApply', '', single.path);
+            } else {
+              openTab(detectedKind, single.path, '');
+            }
+          },
+        },
       );
       return;
     }
@@ -1570,6 +1604,47 @@ function handleHarmonyThemeChangeEvent(ev: Event) {
   }
 }
 
+let harmonyCloseConfirmBusy = false;
+async function handleHarmonyWindowCloseRequest() {
+  if (harmonyCloseConfirmBusy) return;
+  const dirtyTabs = tabs.value.filter((tab) => Boolean(tab.dirty));
+  if (dirtyTabs.length === 0) {
+    setHarmonyUnsavedChanges(false);
+    await exitHarmonyApp();
+    return;
+  }
+  harmonyCloseConfirmBusy = true;
+  try {
+    const isEn = activeLocale.value === 'en-US';
+    const names = dirtyTabs.slice(0, 5).map((tab) => `• ${tab.title || t(tab.kind)}`).join('\n');
+    const ok = await appConfirm(
+      isEn
+        ? `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nExit ClearDiff and discard unsaved changes?`
+        : `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定退出并放弃未保存的修改吗？`,
+      {
+        title: isEn ? 'Unsaved Changes' : '未保存修改提醒',
+        confirmText: isEn ? 'Discard & Exit' : '放弃并退出',
+        danger: true,
+      },
+    );
+    if (ok) {
+      for (const tab of dirtyTabs) {
+        discardDraftForSession(tab.kind, tab.leftPath, tab.rightPath, tab.basePath ?? '', tab.outputPath ?? '');
+      }
+      setHarmonyUnsavedChanges(false);
+      await exitHarmonyApp();
+    }
+  } finally {
+    harmonyCloseConfirmBusy = false;
+  }
+}
+
+function handleBeforeUnload(ev: BeforeUnloadEvent) {
+  if (!hasAnyDirtyTab.value) return;
+  ev.preventDefault();
+  ev.returnValue = '';
+}
+
 onMounted(async () => {
   isUnmounted = false;
   applyPreferencesToDom(store.value.preferences);
@@ -1582,6 +1657,8 @@ onMounted(async () => {
   window.addEventListener('blur', resetDragState);
   window.addEventListener('cleardiff-harmony-open-file', handleHarmonyOpenFileEvent);
   window.addEventListener('cleardiff-harmony-theme-change', handleHarmonyThemeChangeEvent);
+  window.addEventListener('cleardiff-harmony-window-close-request', handleHarmonyWindowCloseRequest);
+  window.addEventListener('beforeunload', handleBeforeUnload);
 
   if (isTauriRuntime()) {
     try {
@@ -1799,6 +1876,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', resetDragState);
   window.removeEventListener('cleardiff-harmony-open-file', handleHarmonyOpenFileEvent);
   window.removeEventListener('cleardiff-harmony-theme-change', handleHarmonyThemeChangeEvent);
+  window.removeEventListener('cleardiff-harmony-window-close-request', handleHarmonyWindowCloseRequest);
+  window.removeEventListener('beforeunload', handleBeforeUnload);
   if (unlistenDragDrop) {
     unlistenDragDrop();
     unlistenDragDrop = null;
@@ -2106,6 +2185,7 @@ onBeforeUnmount(() => {
             :confirm-before-delete="store.preferences.confirmBeforeDelete"
             :permanent-delete="store.preferences.permanentDelete"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
+            @open-tab="(k, l, r) => openTab(k as SessionKind, l, r)"
             @save-session="(l, r) => openSaveSessionModal('folderSync', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('folderSync', opts)"
             @notify="notify"
@@ -2173,6 +2253,7 @@ onBeforeUnmount(() => {
             :refresh-paths="tab.refreshPaths"
             :default-options="getViewDefaults('textMerge')"
             @update-paths="(l, r, b, o) => updateTabPaths(tab, l, r, b, o)"
+            @open-tab="(k, l, r) => openTab(k as SessionKind, l, r)"
             @save-session="(l, r, b) => openSaveSessionModal('textMerge', l, r, b)"
             @update-default-options="(opts) => handleUpdateViewDefaults('textMerge', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
@@ -2210,6 +2291,7 @@ onBeforeUnmount(() => {
             :refresh-paths="tab.refreshPaths"
             :default-options="getViewDefaults('tableCompare')"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
+            @open-tab="(k, l, r) => openTab(k as SessionKind, l, r)"
             @save-session="(l, r) => openSaveSessionModal('tableCompare', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('tableCompare', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
@@ -2225,6 +2307,7 @@ onBeforeUnmount(() => {
             :refresh-paths="tab.refreshPaths"
             :default-options="getViewDefaults('hexCompare')"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
+            @open-tab="(k, l, r) => openTab(k as SessionKind, l, r)"
             @save-session="(l, r) => openSaveSessionModal('hexCompare', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('hexCompare', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
@@ -2240,6 +2323,7 @@ onBeforeUnmount(() => {
             :refresh-paths="tab.refreshPaths"
             :default-options="getViewDefaults('pictureCompare')"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
+            @open-tab="(k, l, r) => openTab(k as SessionKind, l, r)"
             @save-session="(l, r) => openSaveSessionModal('pictureCompare', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('pictureCompare', opts)"
             @notify="notify"
@@ -2326,7 +2410,15 @@ onBeforeUnmount(() => {
     <!-- Toast Notifications -->
     <div class="toast-stack">
       <div v-for="toast in toasts" :key="toast.id" class="toast-item" :class="toast.level">
-        {{ toast.msg }}
+        <span>{{ toast.msg }}</span>
+        <button
+          v-if="toast.action"
+          type="button"
+          class="toast-action-btn"
+          @click="toast.action.onClick(); dismissToast(toast.id)"
+        >
+          {{ toast.action.label }}
+        </button>
       </div>
     </div>
   </div>

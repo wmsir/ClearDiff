@@ -90,6 +90,7 @@ export interface HarmonyBridgeApi {
   createDir?(parentPath: string, dirName: string): Promise<string>;
   touchPath?(targetPath: string, timestampMs: number): Promise<boolean>;
   openExternalUrl(url: string): Promise<boolean>;
+  setHasUnsavedChanges?(dirty: boolean): Promise<void> | void;
   setWindowTitle?(title: string): Promise<void> | void;
   windowAction(action: string): Promise<void>;
   exitApp?(): Promise<void>;
@@ -2708,8 +2709,9 @@ export async function readHexPageWeb(
     typeof harmony.readFileSliceBase64 === 'function'
   ) {
     const readSide = async (p: string): Promise<{ size: number; bytes: Uint8Array }> => {
-      if (!p || p.startsWith('demo://')) {
-        const full = await readRawBytesWeb(p).catch(() => new Uint8Array());
+      if (!p) return { size: 0, bytes: new Uint8Array() };
+      if (p.startsWith('demo://')) {
+        const full = await readRawBytesWeb(p);
         return { size: full.length, bytes: full.subarray(offset, offset + pageSize) };
       }
       try {
@@ -2722,8 +2724,8 @@ export async function readHexPageWeb(
           size: Number(stat.size) || 0,
           bytes: sliceB64 ? base64ToBytes(sliceB64) : new Uint8Array(),
         };
-      } catch {
-        return { size: 0, bytes: new Uint8Array() };
+      } catch (err) {
+        throw friendlyReadError(err);
       }
     };
     const [l, r] = await Promise.all([readSide(leftPath), readSide(rightPath)]);
@@ -2736,10 +2738,11 @@ export async function readHexPageWeb(
       rightBytes: Array.from(r.bytes),
     };
   }
-  const [lb, rb] = await Promise.all([
-    readRawBytesWeb(leftPath).catch(() => new Uint8Array()),
-    readRawBytesWeb(rightPath).catch(() => new Uint8Array()),
-  ]);
+  const readFallbackSide = async (p: string): Promise<Uint8Array> => {
+    if (!p) return new Uint8Array();
+    return readRawBytesWeb(p);
+  };
+  const [lb, rb] = await Promise.all([readFallbackSide(leftPath), readFallbackSide(rightPath)]);
   return {
     offset,
     pageSize,

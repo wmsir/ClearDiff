@@ -192,6 +192,41 @@ export function setHarmonyWindowTitle(title: string): void {
   }
 }
 
+export function setHarmonyUnsavedChanges(dirty: boolean): void {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.setHasUnsavedChanges !== 'function') return;
+  try {
+    void harmony.setHasUnsavedChanges(Boolean(dirty));
+  } catch {
+    // ignore
+  }
+}
+
+export async function exitHarmonyApp(): Promise<void> {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.exitApp !== 'function') return;
+  try {
+    await harmony.exitApp();
+  } catch {
+    // ignore
+  }
+}
+
+export async function getHarmonyFileSize(path: string): Promise<number | null> {
+  const p = path.trim();
+  if (!p || p.startsWith('demo://') || p.includes('!/')) return null;
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.statFileJson !== 'function') return null;
+  try {
+    const raw = await harmony.statFileJson(p);
+    const parsed = JSON.parse(raw) as { size?: number; isDir?: boolean };
+    if (parsed.isDir) return null;
+    return typeof parsed.size === 'number' && Number.isFinite(parsed.size) ? parsed.size : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getAppInfo(): Promise<AppInfoDto> {
   if (isTauriRuntime()) {
     return invoke<AppInfoDto>('get_app_info_cmd');
@@ -199,14 +234,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.14',
+      version: harmony.getAppVersion() || '1.0.15',
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: '本机离线工作区',
     };
   }
   return {
-    version: '1.0.14',
+    version: '1.0.15',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',

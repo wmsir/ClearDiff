@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
+import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
 import {
   compareTableFiles,
@@ -9,8 +10,16 @@ import {
   saveExportReport,
   saveTableCellEdits,
 } from '../api/ipc';
-import type { TableAlignedRow, TableCellEdit, TableCompareOptions, TableCompareResult } from '../api/types';
+import type { SessionKind, TableAlignedRow, TableCellEdit, TableCompareOptions, TableCompareResult } from '../api/types';
 import { appConfirm } from '../composables/useAppDialog';
+import {
+  clearDraftSnapshot,
+  formatDraftTime,
+  loadDraftSnapshot,
+  makeDraftKey,
+  saveDraftSnapshot,
+  type TableEditDraftSnapshot,
+} from '../composables/useDraftRecovery';
 
 // ---------------------------------------------------------------------------
 // v1.0.3 IPC contract
@@ -51,6 +60,7 @@ const emit = defineEmits<{
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
   (e: 'dirty-change', dirty: boolean): void;
+  (e: 'open-tab', kind: SessionKind, leftPath: string, rightPath: string): void;
 }>();
 
 const tr = (zh: string, en: string) => (activeLocale.value === 'en-US' ? en : zh);
@@ -169,6 +179,7 @@ async function runCompare() {
     ignoredCols.value = ignoredCols.value.filter((c) => c < colCount);
     autoSizeColumns();
     const s = res.stats;
+    checkRecoverableTableDraft();
     emit(
       'status',
       tr(
@@ -458,6 +469,116 @@ const leftEdits = ref<Map<string, string>>(new Map()); // key `${rowNo}:${srcCol
 const rightEdits = ref<Map<string, string>>(new Map());
 const pendingCount = computed(() => leftEdits.value.size + rightEdits.value.size);
 watch(pendingCount, (n) => emit('dirty-change', n > 0), { immediate: true });
+
+// Unsaved cell-edit draft auto-recovery
+const pendingTableDraft = ref<TableEditDraftSnapshot | null>(null);
+let tableDraftTimer: number | null = null;
+let lastSavedTableDraftKey: string | null = null;
+const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
+
+function currentTableDraftKey(): string | null {
+  return makeDraftKey('tableCompare', loadedLeftPath.value || leftPathIn.value, loadedRightPath.value || rightPathIn.value);
+}
+
+function clearOwnTableDraft() {
+  if (lastSavedTableDraftKey) clearDraftSnapshot(lastSavedTableDraftKey);
+  lastSavedTableDraftKey = null;
+}
+
+function flushTableDraftNow() {
+  if (tableDraftTimer !== null) {
+    window.clearTimeout(tableDraftTimer);
+    tableDraftTimer = null;
+  }
+  const key = currentTableDraftKey();
+  if (lastSavedTableDraftKey && lastSavedTableDraftKey !== key) clearOwnTableDraft();
+  if (!key) return;
+  if (pendingCount.value === 0) {
+    if (!pendingTableDraft.value) clearOwnTableDraft();
+    return;
+  }
+  if (
+    saveDraftSnapshot<TableEditDraftSnapshot>(key, {
+      leftEdits: Array.from(leftEdits.value.entries()),
+      rightEdits: Array.from(rightEdits.value.entries()),
+      savedAt: Date.now(),
+    })
+  ) {
+    lastSavedTableDraftKey = key;
+  }
+}
+
+function scheduleTableDraftSave() {
+  if (tableDraftTimer !== null) {
+    window.clearTimeout(tableDraftTimer);
+    tableDraftTimer = null;
+  }
+  if (pendingCount.value === 0) {
+    if (!pendingTableDraft.value) clearOwnTableDraft();
+    return;
+  }
+  if (pendingTableDraft.value) pendingTableDraft.value = null;
+  tableDraftTimer = window.setTimeout(() => {
+    tableDraftTimer = null;
+    flushTableDraftNow();
+  }, 1200);
+}
+
+function checkRecoverableTableDraft() {
+  if (pendingCount.value > 0) {
+    pendingTableDraft.value = null;
+    return;
+  }
+  const key = currentTableDraftKey();
+  if (!key) {
+    pendingTableDraft.value = null;
+    return;
+  }
+  const draft = loadDraftSnapshot<TableEditDraftSnapshot>(key);
+  if (!draft || (draft.leftEdits.length === 0 && draft.rightEdits.length === 0)) {
+    if (draft) clearDraftSnapshot(key);
+    pendingTableDraft.value = null;
+    return;
+  }
+  pendingTableDraft.value = draft;
+}
+
+function restorePendingTableDraft() {
+  const key = currentTableDraftKey();
+  const draft = (key ? loadDraftSnapshot<TableEditDraftSnapshot>(key) : null) ?? pendingTableDraft.value;
+  pendingTableDraft.value = null;
+  if (!draft) return;
+  leftEdits.value = new Map(draft.leftEdits);
+  rightEdits.value = new Map(draft.rightEdits);
+  if (key) lastSavedTableDraftKey = key;
+  emit('notify', tr(`已恢复 ${pendingCount.value} 处未保存的表格编辑`, `Restored ${pendingCount.value} unsaved table edit(s)`), 'success');
+}
+
+function discardPendingTableDraft() {
+  const key = currentTableDraftKey();
+  pendingTableDraft.value = null;
+  if (key) clearDraftSnapshot(key);
+  emit('notify', tr('已丢弃未保存的表格草稿', 'Discarded unsaved table draft'), 'info');
+}
+
+watch([leftEdits, rightEdits], () => {
+  scheduleTableDraftSave();
+});
+
+function swapSides() {
+  [leftPathIn.value, rightPathIn.value] = [rightPathIn.value, leftPathIn.value];
+  [leftSheet.value, rightSheet.value] = [rightSheet.value, leftSheet.value];
+  emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
+}
+
+function onViewContextMenu(ev: MouseEvent) {
+  const tag = (ev.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (!leftPathIn.value.trim() && !rightPathIn.value.trim()) return;
+  ev.preventDefault();
+  sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
+}
 const editor = ref<{
   rowIdx: number;
   col: number;
@@ -576,6 +697,10 @@ async function saveEdits() {
     let total = 0;
     for (const j of jobs) total += await saveTableCellEdits(j.path, delimiter.value || null, hasHeader.value, j.edits);
     clearEdits();
+    const key = currentTableDraftKey();
+    if (key) clearDraftSnapshot(key);
+    lastSavedTableDraftKey = null;
+    pendingTableDraft.value = null;
     emit('notify', tr(`已保存 ${total} 处单元格修改`, `Saved ${total} cell edit(s)`), 'success');
     await runCompare();
   } catch (err) {
@@ -587,6 +712,10 @@ async function discardEdits() {
   if (pendingCount.value === 0) return;
   if (!(await appConfirm(tr('放弃所有未保存的单元格编辑？', 'Discard all unsaved cell edits?'), { title: tr('放弃修改', 'Discard Edits'), danger: true }))) return;
   clearEdits();
+  const key = currentTableDraftKey();
+  if (key) clearDraftSnapshot(key);
+  lastSavedTableDraftKey = null;
+  pendingTableDraft.value = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -875,6 +1004,11 @@ watch(
 );
 
 onUnmounted(() => {
+  if (pendingCount.value > 0) flushTableDraftNow();
+  if (tableDraftTimer !== null) {
+    window.clearTimeout(tableDraftTimer);
+    tableDraftTimer = null;
+  }
   window.removeEventListener('keydown', onWindowKeydown);
   if (searchDebounceTimer !== null) {
     window.clearTimeout(searchDebounceTimer);
@@ -891,7 +1025,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="rootEl" class="session-view" @keydown="onKeydown">
+  <div ref="rootEl" class="session-view" @keydown="onKeydown" @contextmenu="onViewContextMenu">
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
@@ -947,6 +1081,26 @@ onUnmounted(() => {
       <button class="btn sm" :disabled="!leftPathIn || !rightPathIn" @click="emit('save-session', leftPathIn, rightPathIn)">
         <Icon name="save" :size="13" /> {{ t('saveSession') }}
       </button>
+    </div>
+
+    <!-- Unsaved Table Edit Draft Recovery Banner -->
+    <div v-if="pendingTableDraft" class="draft-recovery-banner" role="status">
+      <span class="draft-banner-text">
+        {{
+          tr(
+            `检测到上次未保存的表格单元格编辑（${pendingTableDraft.leftEdits.length + pendingTableDraft.rightEdits.length} 处，保存于 ${formatDraftTime(pendingTableDraft.savedAt)}），是否恢复？`,
+            `Unsaved table edits found (${pendingTableDraft.leftEdits.length + pendingTableDraft.rightEdits.length} cell(s), saved at ${formatDraftTime(pendingTableDraft.savedAt)}). Restore them?`,
+          )
+        }}
+      </span>
+      <div class="draft-banner-actions">
+        <button class="btn sm primary" @click="restorePendingTableDraft">
+          {{ tr('恢复上次未保存草稿', 'Restore Draft') }}
+        </button>
+        <button class="btn sm" @click="discardPendingTableDraft">
+          {{ tr('丢弃草稿', 'Discard') }}
+        </button>
+      </div>
     </div>
 
     <div class="path-bar-grid">
@@ -1148,6 +1302,18 @@ onUnmounted(() => {
       <div style="font-size: 14px; font-weight: 600">{{ t('tableCompare') }}</div>
       <div>{{ tr('支持 CSV / TSV / JSON 数组 / Excel (.xlsx / .xls)，可按表头对齐列、组合主键对齐无序行、忽略列并直接编辑保存 CSV', 'CSV / TSV / JSON arrays / Excel (.xlsx / .xls): align columns by header, match unordered rows by composite keys, ignore columns, and edit & save CSV cells') }}</div>
     </div>
+    <SessionContextMenu
+      :menu="sessionCtxMenu"
+      :left-path="leftPathIn"
+      :right-path="rightPathIn"
+      :can-swap="true"
+      :can-open-text="true"
+      :can-open-hex="true"
+      @close="sessionCtxMenu = null"
+      @swap="swapSides"
+      @open-tab="(kind, l, r) => emit('open-tab', kind, l, r)"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
   </div>
 </template>
 
@@ -1498,5 +1664,25 @@ onUnmounted(() => {
   text-align: center;
   color: var(--text-muted);
   font-size: 12.5px;
+}
+.draft-recovery-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--diff-amber-bg);
+  border-bottom: 1px solid var(--diff-amber);
+  color: var(--text-primary);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.draft-banner-text {
+  font-weight: 500;
+}
+.draft-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 </style>

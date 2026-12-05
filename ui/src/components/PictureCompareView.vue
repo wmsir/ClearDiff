@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
+import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
 import { compareImages, isTauriRuntime, pickFile } from '../api/ipc';
 import type { ImageCompareResult, ImageDiffStats, ImageMetaDto } from '../api/types';
@@ -111,6 +112,7 @@ const emit = defineEmits<{
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
+  (e: 'open-tab', kind: 'hexCompare' | 'textCompare', leftPath: string, rightPath: string): void;
 }>();
 
 // ---------- Bilingual i18n (zh-CN / en-US) ----------
@@ -276,6 +278,21 @@ function readOptBool(opts: Record<string, unknown> | undefined, key: string, fal
 
 const leftPathIn = ref(props.leftPath);
 const rightPathIn = ref(props.rightPath);
+const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
+
+function swapSides() {
+  [leftPathIn.value, rightPathIn.value] = [rightPathIn.value, leftPathIn.value];
+  emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
+}
+
+function onPicContextMenu(ev: MouseEvent) {
+  const tag = (ev.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (!leftPathIn.value.trim() && !rightPathIn.value.trim()) return;
+  ev.preventDefault();
+  sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
+}
 const result = shallowRef<ImageCompareResultExt | null>(null);
 const metaCompare = shallowRef<ImageMetadataCompare | null>(null);
 const metaSource = ref<'backend' | 'fallback'>('fallback');
@@ -1070,7 +1087,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="session-view">
+  <div class="session-view" @contextmenu="onPicContextMenu">
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
@@ -1715,6 +1732,17 @@ onUnmounted(() => {
       <div style="font-size: 14px; font-weight: 600">{{ t('pictureCompare') }}</div>
       <div>{{ tr('emptyHint') }}</div>
     </div>
+    <SessionContextMenu
+      :menu="sessionCtxMenu"
+      :left-path="leftPathIn"
+      :right-path="rightPathIn"
+      :can-swap="true"
+      :can-open-hex="true"
+      @close="sessionCtxMenu = null"
+      @swap="swapSides"
+      @open-tab="(kind, l, r) => emit('open-tab', kind as 'hexCompare', l, r)"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
   </div>
 </template>
 

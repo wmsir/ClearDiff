@@ -11,6 +11,11 @@
     "installationFree": false,
     "pages": "$profile:main_pages",
     "fileContextMenu": "$profile:menu",
+    "requestPermissions": [
+      {
+        "name": "ohos.permission.FILE_ACCESS_PERSIST"
+      }
+    ],
     "abilities": [
       {
         "name": "EntryAbility",

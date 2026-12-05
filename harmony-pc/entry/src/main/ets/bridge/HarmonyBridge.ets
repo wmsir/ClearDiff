@@ -1,6 +1,6 @@
 import { common, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
+import { fileIo as fs, fileShare, fileUri, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { util } from '@kit.ArkTS';
 import { window } from '@kit.ArkUI';
@@ -14,6 +14,7 @@ const MAX_STORAGE_BYTES = 5 * 1024 * 1024;
 const MAX_ENTRY_NAME_LEN = 255;
 const MAX_PENDING_OPEN_QUEUE = 8;
 const MAX_PATCH_RUNS = 100000;
+const MAX_PERSISTED_GRANTS = 64;
 
 const MSG_CANNOT_READ = '无法读取文件，可能已被移动或访问授权已失效，请重新选择该文件 / Cannot read the file — it may have been moved or access has expired; please re-select it';
 const MSG_CANNOT_WRITE = '无法写入文件，可能已被移动、只读或访问授权已失效 / Cannot write the file — it may have been moved, be read-only, or access has expired';
@@ -60,6 +61,19 @@ interface ResolvedOpenPayloadDto {
   menuHandler: string;
 }
 
+interface PersistedGrantDto {
+  uri: string;
+  posix: string;
+  isDir: boolean;
+  savedAt: number;
+}
+
+export interface WindowStateDto {
+  width: number;
+  height: number;
+  maximized: boolean;
+}
+
 export class HarmonyRuntimeHolder {
   private static abilityContext: common.UIAbilityContext | null = null;
   private static mainWindow: window.Window | null = null;
@@ -69,6 +83,8 @@ export class HarmonyRuntimeHolder {
   private static privacyChangedCallback: ((accepted: boolean) => void) | null = null;
   private static openFileCallback: (() => void) | null = null;
   private static colorModeChangedCallback: ((isDark: boolean) => void) | null = null;
+  private static windowCloseRequestCallback: (() => void) | null = null;
+  private static hasUnsavedChanges: boolean = false;
 
   static setContext(ctx: common.UIAbilityContext | null): void {
     HarmonyRuntimeHolder.abilityContext = ctx;
@@ -187,6 +203,77 @@ export class HarmonyRuntimeHolder {
     }
   }
 
+  static setHasUnsavedChanges(dirty: boolean): void {
+    HarmonyRuntimeHolder.hasUnsavedChanges = dirty;
+  }
+
+  static getHasUnsavedChanges(): boolean {
+    return HarmonyRuntimeHolder.hasUnsavedChanges;
+  }
+
+  static setWindowCloseRequestCallback(cb: (() => void) | null): void {
+    HarmonyRuntimeHolder.windowCloseRequestCallback = cb;
+  }
+
+  static notifyWindowCloseRequested(): void {
+    if (HarmonyRuntimeHolder.windowCloseRequestCallback) {
+      HarmonyRuntimeHolder.windowCloseRequestCallback();
+    }
+  }
+
+  static readWindowState(): WindowStateDto | null {
+    const ctx = HarmonyRuntimeHolder.abilityContext;
+    if (!ctx) return null;
+    const statePath = `${ctx.filesDir}/ClearDiff-data/window_state.json`;
+    try {
+      if (!fs.accessSync(statePath)) return null;
+      const raw = fs.readTextSync(statePath);
+      const parsed = JSON.parse(raw) as WindowStateDto;
+      if (
+        typeof parsed.width === 'number' &&
+        typeof parsed.height === 'number' &&
+        Number.isFinite(parsed.width) &&
+        Number.isFinite(parsed.height) &&
+        parsed.width >= 600 &&
+        parsed.height >= 400
+      ) {
+        return {
+          width: Math.round(parsed.width),
+          height: Math.round(parsed.height),
+          maximized: Boolean(parsed.maximized)
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  static writeWindowState(state: WindowStateDto): void {
+    const ctx = HarmonyRuntimeHolder.abilityContext;
+    if (!ctx) return;
+    const dataDir = `${ctx.filesDir}/ClearDiff-data`;
+    const flagPath = `${dataDir}/privacy.flag`;
+    try {
+      // Do not persist window geometry before the user agrees to the Privacy Policy
+      if (!fs.accessSync(flagPath) || fs.readTextSync(flagPath).trim() !== '1') {
+        return;
+      }
+      const statePath = `${dataDir}/window_state.json`;
+      const tmpPath = `${statePath}.tmp`;
+      const payload = JSON.stringify(state);
+      const file = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, payload);
+      } finally {
+        fs.closeSync(file);
+      }
+      fs.renameSync(tmpPath, statePath);
+    } catch {
+      // Ignore non-critical window geometry persistence errors
+    }
+  }
+
   static clearRuntimeRefs(): void {
     HarmonyRuntimeHolder.mainWindow = null;
     HarmonyRuntimeHolder.abilityContext = null;
@@ -194,6 +281,8 @@ export class HarmonyRuntimeHolder {
     HarmonyRuntimeHolder.privacyChangedCallback = null;
     HarmonyRuntimeHolder.openFileCallback = null;
     HarmonyRuntimeHolder.colorModeChangedCallback = null;
+    HarmonyRuntimeHolder.windowCloseRequestCallback = null;
+    HarmonyRuntimeHolder.hasUnsavedChanges = false;
   }
 }
 
@@ -202,11 +291,13 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.14';
+  readonly appVersion: string = '1.0.15';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
   private posixToUri: Map<string, string> = new Map<string, string>();
+  private persistedGrants: Map<string, PersistedGrantDto> = new Map<string, PersistedGrantDto>();
+  private persistedRestored: boolean = false;
 
   getPlatform(): string {
     return 'harmonyos-pc';
@@ -290,22 +381,175 @@ export class HarmonyBridge {
     return ok;
   }
 
-  /** 撤回隐私同意：清除本地会话配置、授权句柄缓存与待打开文件并切回首次启动隐私确认页 */
+  /** 同步前端是否存在未保存修改，用于主窗口关闭前拦截确认 */
+  setHasUnsavedChanges(dirty: boolean): void {
+    HarmonyRuntimeHolder.setHasUnsavedChanges(Boolean(dirty));
+  }
+
+  private hasFolderAuthorizationCap(): boolean {
+    try {
+      return canIUse('SystemCapability.FileManagement.AppFileService.FolderAuthorization');
+    } catch {
+      return false;
+    }
+  }
+
+  private persistUriPermissionAsync(uri: string): void {
+    if (!uri || !uri.startsWith('file://') || !this.hasFolderAuthorizationCap()) {
+      return;
+    }
+    const rwPolicy: fileShare.PolicyInfo = {
+      uri,
+      operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+    };
+    fileShare.persistPermission([rwPolicy]).catch(() => {
+      const roPolicy: fileShare.PolicyInfo = {
+        uri,
+        operationMode: fileShare.OperationMode.READ_MODE
+      };
+      fileShare.persistPermission([roPolicy]).catch(() => {
+        // Ignore if URI does not support persistent authorization (e.g. read-only virtual mount)
+      });
+    });
+  }
+
+  private activatePersistedPoliciesAsync(uris: string[]): void {
+    if (uris.length === 0 || !this.hasFolderAuthorizationCap()) {
+      return;
+    }
+    const rwPolicies: fileShare.PolicyInfo[] = [];
+    for (let i = 0; i < uris.length; i++) {
+      rwPolicies.push({
+        uri: uris[i],
+        operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+      });
+    }
+    fileShare.activatePermission(rwPolicies).catch(() => {
+      // Fallback per URI so one moved/deleted item never blocks activating remaining grants
+      for (let i = 0; i < uris.length; i++) {
+        const uri = uris[i];
+        const singleRw: fileShare.PolicyInfo = {
+          uri,
+          operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+        };
+        fileShare.activatePermission([singleRw]).catch(() => {
+          const singleRo: fileShare.PolicyInfo = {
+            uri,
+            operationMode: fileShare.OperationMode.READ_MODE
+          };
+          fileShare.activatePermission([singleRo]).catch(() => {});
+        });
+      }
+    });
+  }
+
+  private savePersistedGrantsManifest(): void {
+    if (!this.readPrivacyAccepted()) return;
+    const dataDir = this.getDataDir();
+    if (!dataDir) return;
+    const list: PersistedGrantDto[] = [];
+    this.persistedGrants.forEach((v) => list.push(v));
+    list.sort((a: PersistedGrantDto, b: PersistedGrantDto) => b.savedAt - a.savedAt);
+    const trimmed = list.slice(0, MAX_PERSISTED_GRANTS);
+    if (trimmed.length < list.length) {
+      this.persistedGrants.clear();
+      for (let i = 0; i < trimmed.length; i++) {
+        this.persistedGrants.set(trimmed[i].posix, trimmed[i]);
+      }
+    }
+    this.writeAtomicText(`${dataDir}/persisted_grants.json`, JSON.stringify(trimmed));
+  }
+
+  private recordPersistedGrant(uriOrPath: string, posix: string, isDir: boolean): void {
+    if (!uriOrPath.startsWith('file://') || !posix || this.isPrivateOrSystemPath(posix)) {
+      return;
+    }
+    const item: PersistedGrantDto = {
+      uri: uriOrPath,
+      posix,
+      isDir,
+      savedAt: Date.now()
+    };
+    this.persistedGrants.set(posix, item);
+    this.savePersistedGrantsManifest();
+    this.persistUriPermissionAsync(uriOrPath);
+  }
+
+  /** 启动后（用户已同意隐私政策）自动激活上次持久化的文件/目录访问授权，保障最近记录重启可用 */
+  restorePersistedGrants(): void {
+    if (this.persistedRestored || !this.readPrivacyAccepted()) {
+      return;
+    }
+    this.persistedRestored = true;
+    const dataDir = this.getDataDir();
+    if (!dataDir) return;
+    const manifestPath = `${dataDir}/persisted_grants.json`;
+    try {
+      if (!fs.accessSync(manifestPath)) return;
+      const raw = fs.readTextSync(manifestPath);
+      const parsed = JSON.parse(raw) as PersistedGrantDto[];
+      if (!Array.isArray(parsed) || parsed.length === 0) return;
+      const urisToActivate: string[] = [];
+      for (let i = 0; i < parsed.length && i < MAX_PERSISTED_GRANTS; i++) {
+        const g = parsed[i];
+        if (!g || typeof g.uri !== 'string' || typeof g.posix !== 'string') continue;
+        if (!g.uri.startsWith('file://')) continue;
+        const cleanPosix = this.normalizePosixPath(g.posix);
+        if (!cleanPosix || this.isPrivateOrSystemPath(cleanPosix)) continue;
+        this.persistedGrants.set(cleanPosix, {
+          uri: g.uri,
+          posix: cleanPosix,
+          isDir: Boolean(g.isDir),
+          savedAt: typeof g.savedAt === 'number' ? g.savedAt : Date.now()
+        });
+        this.authorizedUris.add(g.uri);
+        this.posixToUri.set(cleanPosix, g.uri);
+        if (g.isDir) {
+          this.authorizedRoots.add(cleanPosix);
+        } else {
+          this.authorizedFiles.add(cleanPosix);
+        }
+        urisToActivate.push(g.uri);
+      }
+      this.activatePersistedPoliciesAsync(urisToActivate);
+      hilog.info(DOMAIN, TAG, 'Restored %{public}d persisted file/folder grant(s)', urisToActivate.length);
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'restorePersistedGrants skipped: %{private}s', String(err));
+    }
+  }
+
+  /** 撤回隐私同意：撤销已持久化文件授权、清除本地会话与窗口状态并切回首次启动隐私确认页 */
   revokePrivacyConsent(): boolean {
     HarmonyRuntimeHolder.setPendingFileUri(null);
+    HarmonyRuntimeHolder.setHasUnsavedChanges(false);
+    if (this.persistedGrants.size > 0 && this.hasFolderAuthorizationCap()) {
+      const revokePolicies: fileShare.PolicyInfo[] = [];
+      this.persistedGrants.forEach((g) => {
+        revokePolicies.push({
+          uri: g.uri,
+          operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+        });
+      });
+      fileShare.revokePermission(revokePolicies).catch(() => {});
+    }
+    this.persistedGrants.clear();
+    this.persistedRestored = false;
     this.authorizedRoots.clear();
     this.authorizedFiles.clear();
     this.authorizedUris.clear();
     this.posixToUri.clear();
     const dataDir = this.getDataDir();
     if (dataDir) {
-      const sessPath = `${dataDir}/sessions.json`;
-      try {
-        if (fs.accessSync(sessPath)) {
-          fs.unlinkSync(sessPath);
+      const toRemove = ['sessions.json', 'persisted_grants.json', 'window_state.json'];
+      for (let i = 0; i < toRemove.length; i++) {
+        const target = `${dataDir}/${toRemove[i]}`;
+        try {
+          if (fs.accessSync(target)) {
+            fs.unlinkSync(target);
+          }
+        } catch {
+          // ignore cleanup error
         }
-      } catch {
-        // ignore cleanup error
       }
     }
     return this.writePrivacyAcceptedInternal(false);
@@ -452,6 +696,7 @@ export class HarmonyBridge {
       this.authorizedFiles.add(posix);
       if (uriOrPath.startsWith('file://')) {
         this.posixToUri.set(posix, uriOrPath);
+        this.recordPersistedGrant(uriOrPath, posix, false);
       }
       return posix;
     }
@@ -466,6 +711,7 @@ export class HarmonyBridge {
       this.authorizedRoots.add(posix);
       if (uriOrPath.startsWith('file://')) {
         this.posixToUri.set(posix, uriOrPath);
+        this.recordPersistedGrant(uriOrPath, posix, true);
       }
       return posix;
     }
@@ -491,6 +737,9 @@ export class HarmonyBridge {
   }
 
   private resolveAuthorizedPath(uriOrPath: string): string {
+    if (!this.persistedRestored) {
+      this.restorePersistedGrants();
+    }
     const raw = typeof uriOrPath === 'string' ? uriOrPath.trim() : '';
     if (!raw || raw.includes('\0') || /[\u0000-\u001f\u007f]/.test(raw)) {
       throw new Error('路径无效 / Invalid path');
@@ -1144,7 +1393,13 @@ export class HarmonyBridge {
       else if (action === 'toggleMaximize') {
         if (win.getWindowStatus() === window.WindowStatusType.MAXIMIZE) await win.recover();
         else await win.maximize();
-      } else if (action === 'close') await win.destroyWindow();
+      } else if (action === 'close') {
+        if (HarmonyRuntimeHolder.getHasUnsavedChanges()) {
+          HarmonyRuntimeHolder.notifyWindowCloseRequested();
+          return;
+        }
+        await win.destroyWindow();
+      }
     } catch {
       // ignore unsupported window action
     }

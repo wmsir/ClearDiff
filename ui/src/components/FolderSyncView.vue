@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
+import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
 import {
   executeFolderSync,
@@ -50,6 +51,7 @@ const emit = defineEmits<{
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
+  (e: 'open-tab', kind: 'folderCompare' | 'textCompare' | 'hexCompare', leftPath: string, rightPath: string): void;
 }>();
 
 function tr(zh: string, en: string): string {
@@ -63,6 +65,21 @@ function readEnumOpt<T>(key: string, allowed: readonly T[], fallback: T): T {
 
 const leftInput = ref(props.leftPath);
 const rightInput = ref(props.rightPath);
+const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
+
+function swapSides() {
+  [leftInput.value, rightInput.value] = [rightInput.value, leftInput.value];
+  emit('update-paths', leftInput.value.trim(), rightInput.value.trim());
+  if (leftInput.value.trim() && rightInput.value.trim()) void previewSync();
+}
+
+function onSyncContextMenu(ev: MouseEvent) {
+  const tag = (ev.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (!leftInput.value.trim() && !rightInput.value.trim()) return;
+  ev.preventDefault();
+  sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
+}
 const preset = ref<SyncPreset>(readEnumOpt('folderSync.preset', PRESET_VALUES, 'updateLeftToRight'));
 const criteria = ref<CompareCriteria>(readEnumOpt('folderSync.criteria', CRITERIA_VALUES, 'timestampSize'));
 const maskInput = ref(
@@ -418,7 +435,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="session-view">
+  <div class="session-view" @contextmenu="onSyncContextMenu">
     <div class="session-toolbar">
       <select v-model="preset" class="select" @change="previewSync()">
         <option value="updateLeftToRight">{{ t('presetUpdateLR') }}</option>
@@ -605,6 +622,17 @@ onMounted(() => {
         {{ tr(`选择左侧与右侧目录后，点击「${t('syncPreview')}」查看安全预演清单`, `Select Left and Right folders, then click "${t('syncPreview')}" to review planned actions`) }}
       </div>
     </div>
+    <SessionContextMenu
+      :menu="sessionCtxMenu"
+      :left-path="leftInput"
+      :right-path="rightInput"
+      :can-swap="true"
+      :can-open-folder="true"
+      @close="sessionCtxMenu = null"
+      @swap="swapSides"
+      @open-tab="(kind, l, r) => emit('open-tab', kind as 'folderCompare', l, r)"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
   </div>
 </template>
 

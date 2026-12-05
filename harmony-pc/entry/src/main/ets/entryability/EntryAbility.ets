@@ -3,13 +3,41 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { systemShare } from '@kit.ShareKit';
 import { display, window } from '@kit.ArkUI';
-import { HarmonyRuntimeHolder } from '../bridge/HarmonyBridge';
+import { HarmonyRuntimeHolder, WindowStateDto } from '../bridge/HarmonyBridge';
 
 const DOMAIN = 0x0000;
 const TAG = 'ClearDiffAbility';
 const MAX_INCOMING_URIS = 8;
 
 export default class EntryAbility extends UIAbility {
+  private windowStateSaveTimer: number = -1;
+  private isWindowMaximized: boolean = false;
+  private lastNormalWidth: number = 0;
+  private lastNormalHeight: number = 0;
+
+  private scheduleSaveWindowState(): void {
+    if (this.windowStateSaveTimer !== -1) {
+      clearTimeout(this.windowStateSaveTimer);
+    }
+    this.windowStateSaveTimer = setTimeout(() => {
+      this.windowStateSaveTimer = -1;
+      if (this.lastNormalWidth >= 600 && this.lastNormalHeight >= 400) {
+        const snapshot: WindowStateDto = {
+          width: this.lastNormalWidth,
+          height: this.lastNormalHeight,
+          maximized: this.isWindowMaximized
+        };
+        HarmonyRuntimeHolder.writeWindowState(snapshot);
+      }
+    }, 400);
+  }
+
+  private clearWindowStateTimer(): void {
+    if (this.windowStateSaveTimer !== -1) {
+      clearTimeout(this.windowStateSaveTimer);
+      this.windowStateSaveTimer = -1;
+    }
+  }
   private syncColorMode(colorMode: ConfigurationConstant.ColorMode | undefined): void {
     const isDark = colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     AppStorage.setOrCreate<boolean>('isDarkMode', isDark);
@@ -144,19 +172,73 @@ export default class EntryAbility extends UIAbility {
         if (deviceInfo.deviceType === '2in1') {
           let targetW = 1360;
           let targetH = 860;
+          let minW = 800;
+          let minH = 560;
+          let maxW = 0;
+          let maxH = 0;
+          let shouldMaximize = false;
           try {
             const disp = display.getDefaultDisplaySync();
             const density = disp.densityPixels > 0 ? disp.densityPixels : 1;
-            const maxW = Math.floor(disp.width * 0.92);
-            const maxH = Math.floor(disp.height * 0.90);
+            maxW = Math.floor(disp.width * 0.96);
+            maxH = Math.floor(disp.height * 0.94);
+            minW = Math.round(800 * density);
+            minH = Math.round(560 * density);
             const scaledW = Math.round(1360 * density);
             const scaledH = Math.round(860 * density);
-            targetW = maxW > 0 ? Math.min(scaledW, maxW) : scaledW;
-            targetH = maxH > 0 ? Math.min(scaledH, maxH) : scaledH;
+            targetW = maxW > 0 ? Math.min(scaledW, Math.floor(disp.width * 0.92)) : scaledW;
+            targetH = maxH > 0 ? Math.min(scaledH, Math.floor(disp.height * 0.90)) : scaledH;
           } catch {
             // Fallback to default dimensions if display metrics are unavailable
           }
-          win.resize(targetW, targetH).catch(() => {});
+          const savedState = HarmonyRuntimeHolder.readWindowState();
+          if (savedState) {
+            targetW = maxW > 0 ? Math.max(minW, Math.min(savedState.width, maxW)) : Math.max(minW, savedState.width);
+            targetH = maxH > 0 ? Math.max(minH, Math.min(savedState.height, maxH)) : Math.max(minH, savedState.height);
+            shouldMaximize = savedState.maximized;
+          }
+          this.lastNormalWidth = targetW;
+          this.lastNormalHeight = targetH;
+          this.isWindowMaximized = shouldMaximize;
+          win.resize(targetW, targetH).then(() => {
+            if (shouldMaximize) {
+              win.maximize().catch(() => {});
+            }
+          }).catch(() => {});
+
+          try {
+            win.on('windowSizeChange', (size: window.Size) => {
+              if (!this.isWindowMaximized && size.width >= 600 && size.height >= 400) {
+                this.lastNormalWidth = size.width;
+                this.lastNormalHeight = size.height;
+                this.scheduleSaveWindowState();
+              }
+            });
+          } catch {
+            // ignore unsupported windowSizeChange
+          }
+          try {
+            win.on('windowStatusChange', (status: window.WindowStatusType) => {
+              const nextMax = status === window.WindowStatusType.MAXIMIZE;
+              if (this.isWindowMaximized !== nextMax) {
+                this.isWindowMaximized = nextMax;
+                this.scheduleSaveWindowState();
+              }
+            });
+          } catch {
+            // ignore unsupported windowStatusChange
+          }
+          try {
+            win.on('windowWillClose', async (): Promise<boolean> => {
+              if (!HarmonyRuntimeHolder.getHasUnsavedChanges()) {
+                return false;
+              }
+              HarmonyRuntimeHolder.notifyWindowCloseRequested();
+              return true;
+            });
+          } catch {
+            // ignore unsupported windowWillClose
+          }
         }
       } catch {
         // Ignore restricted window sizing
@@ -171,6 +253,25 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    this.clearWindowStateTimer();
+    const win = HarmonyRuntimeHolder.getMainWindow();
+    if (win) {
+      try {
+        win.off('windowSizeChange');
+      } catch {
+        // ignore
+      }
+      try {
+        win.off('windowStatusChange');
+      } catch {
+        // ignore
+      }
+      try {
+        win.off('windowWillClose');
+      } catch {
+        // ignore
+      }
+    }
     HarmonyRuntimeHolder.setMainWindow(null);
   }
 

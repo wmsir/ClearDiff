@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
 import type { RecentComparison, SavedSession, SessionKind, ShellMenuStatus } from '../api/types';
+import { isTauriRuntime } from '../api/ipc';
 import { basename } from '../utils/format';
 
 const props = defineProps<{
@@ -31,6 +32,7 @@ const emit = defineEmits<{
 }>();
 
 const searchQuery = ref('');
+const isDesktopNative = isTauriRuntime();
 
 interface SessionCardDef {
   kind: SessionKind;
@@ -329,7 +331,12 @@ function formatRelativeTime(iso: string): string {
               <Icon name="sparkle" :size="12" /> {{ t('demoBtn') }}
             </button>
           </div>
-          <div class="sc-title">{{ t(card.titleKey) }}</div>
+          <div class="sc-title">
+            {{ t(card.titleKey) }}
+            <span v-if="card.kind === 'gitCompare' && !isDesktopNative" class="sc-sample-pill">
+              {{ activeLocale === 'en-US' ? 'Sample' : '示例' }}
+            </span>
+          </div>
           <div class="sc-desc">{{ t(card.descKey) }}</div>
         </div>
       </div>
@@ -656,6 +663,18 @@ function formatRelativeTime(iso: string): string {
 .sc-title {
   font-weight: 700;
   font-size: 14px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.sc-sample-pill {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+  border: 1px solid var(--diff-amber);
 }
 .sc-desc {
   font-size: 12px;

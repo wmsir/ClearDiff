@@ -63,8 +63,8 @@ const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期
 3. 会话收藏与偏好设置仅保存在本机专属应用目录，绝不发送至任何外部服务器。
 
 三、系统权限与文件访问声明
-1. 零系统权限申请：本应用未申请网络访问、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何系统权限。
-2. 单次用户授权文件访问：仅在您主动调用系统文件/目录选择器、右键对比、拖入文件、分享或「打开方式」时，访问您单次明确指定的文件或文件夹。
+1. 最小必要权限原则：本应用未申请网络访问、通讯录、位置、相机、麦克风、短信、后台剪贴板读取或全盘存储扫描等任何敏感权限；仅声明 1 项系统授予的「持久化文件访问」权限（FILE_ACCESS_PERSIST），专门用于记住您主动选择过的文件或文件夹授权，使应用重启后仍可直接重新打开「最近对比」与「已保存会话」。
+2. 用户主动授权访问：本应用绝不主动扫描或读取未经您选择的任何目录；仅在您主动调用系统文件/目录选择器、右键对比、拖入文件、分享或「打开方式」时，访问您明确指定的目标。
 3. 剪贴板写入：仅在您主动点击复制或定位路径按钮时写入系统剪贴板，绝不在后台读取剪贴板。
 
 四、第三方组件与广告声明
@@ -600,7 +600,8 @@ function applyPreferences() {
             <tr><td><kbd>Alt + ←</kbd> / <kbd>Alt + →</kbd></td><td>{{ t('scGitSwitchFile') }}</td></tr>
             <tr><td><kbd>F2</kbd> / <kbd>Shift + F2</kbd></td><td>{{ t('scBookmark') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + G</kbd></td><td>{{ t('scGotoLine') }}</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>{{ t('scFind') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>{{ activeLocale === 'en-US' ? 'Find / Filter in Text, Folder, Table, Hex, and Merge views' : '在文本、文件夹、表格、十六进制与合并视图中查找/过滤' }}</td></tr>
+            <tr><td><kbd>F3</kbd> / <kbd>Shift + F3</kbd></td><td>{{ activeLocale === 'en-US' ? 'Jump to next / previous search match' : '跳转到下一个 / 上一个搜索匹配' }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + Z</kbd> / <kbd>Ctrl/⌘ + Y</kbd></td><td>{{ t('scUndoRedo') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>{{ t('scSave') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + W</kbd> / <kbd>Middle Click</kbd></td><td>{{ t('scCloseTab') }}</td></tr>
@@ -712,12 +713,12 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.14' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.15' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ isHarmony
             ? (activeLocale === 'en-US'
-              ? 'Pure local offline file & folder compare and merge workbench. Zero permissions, zero ads, zero data upload.'
-              : '纯本地离线文件与目录对比合并工作台，零权限申请、零广告、零数据上传，完整覆盖文件夹比较/同步/三方合并、文本比较与三路合并、补丁应用、表格/JSON、十六进制、图片像素对比与重复文件查找。')
+              ? 'Pure local offline file & folder compare and merge workbench. Zero network permissions, zero ads, zero data upload.'
+              : '纯本地离线文件与目录对比合并工作台，零网络与敏感权限申请、零广告、零数据上传，完整覆盖文件夹比较/同步/三方合并、文本比较与三路合并、补丁应用、表格/JSON、十六进制、图片像素对比与重复文件查找。')
             : t('aboutDesc') }}
         </p>
         <div class="form-meta mono">
@@ -728,7 +729,7 @@ function applyPreferences() {
             <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
           </template>
           <template v-else>
-            <div>{{ activeLocale === 'en-US' ? 'Mode: 100% Local Offline (Zero System Permissions)' : '运行模式：纯本地离线运行（零系统权限申请）' }}</div>
+            <div>{{ activeLocale === 'en-US' ? 'Mode: 100% Local Offline (Zero Network Permissions)' : '运行模式：纯本地离线运行（零网络权限、仅持久化用户所选文件授权）' }}</div>
             <div>{{ activeLocale === 'en-US' ? 'Operator: Baotou Qingshan Jingcheng Kechuang Network Technology Studio (陕ICP备2026025219号)' : '运营主体：包头市青山区精诚科创网络科技工作室（陕ICP备2026025219号）' }}</div>
             <div>{{ activeLocale === 'en-US' ? 'Contact: admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html' : '联系邮箱：admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html' }}</div>
           </template>
@@ -767,10 +768,10 @@ function applyPreferences() {
                 <strong>1. 纯本地离线 · 零数据收集：</strong>全部文件、目录、三路合并、表格、二进制与图片比对均在本地完成，无账号注册、无网络请求、无广告与数据追踪。
               </p>
               <p style="margin: 0 0 6px 0">
-                <strong>2. 单次用户授权访问：</strong>仅在您主动选择文件/目录、右键对比或通过「打开方式」传入时，访问您单次明确指定的目标。
+                <strong>2. 用户主动授权访问：</strong>仅在您主动选择文件/目录、右键对比或通过「打开方式」传入时访问所选目标，并在本地记住该授权以便重启后直接打开最近记录；绝不扫描其他目录。
               </p>
               <p style="margin: 0">
-                <strong>3. 随时撤回同意：</strong>点击下方「撤回隐私同意」将立即清除本地会话配置与缓存，并退回首次启动隐私确认页。
+                <strong>3. 随时撤回同意：</strong>点击下方「撤回隐私同意」将立即撤销全部已持久化文件授权、清除本地会话配置与缓存，并退回首次启动隐私确认页。
               </p>
             </template>
             <pre v-else-if="aboutLegalTab === 'privacy'" class="harmony-legal-pre">{{ HARMONY_PRIVACY_TEXT }}</pre>

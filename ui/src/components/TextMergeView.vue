@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
 import Icon from './Icon.vue';
+import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
 import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
-import type { MergeHunk, MergeResolution, ThreeWayMergeResult } from '../api/types';
+import type { MergeHunk, MergeResolution, SessionKind, ThreeWayMergeResult } from '../api/types';
 import { basename, countLines } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
 import {
@@ -47,6 +48,7 @@ const emit = defineEmits<{
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
   (e: 'dirty-change', dirty: boolean): void;
+  (e: 'open-tab', kind: SessionKind, leftPath: string, rightPath: string): void;
 }>();
 
 const rootRef = ref<HTMLElement | null>(null);
@@ -525,8 +527,75 @@ async function saveMergedOutput() {
   }
 }
 
+// ---------- Search (Ctrl+F / F3) & Context Menu ----------
+const mergeSearchOpen = ref(false);
+const mergeSearchQuery = ref('');
+const mergeSearchInputEl = ref<HTMLInputElement | null>(null);
+const mergeSearchIdx = ref(0);
+const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
+
+const mergeSearchMatches = computed<number[]>(() => {
+  const q = mergeSearchQuery.value.trim().toLowerCase();
+  if (!q || !result.value) return [];
+  const ids: number[] = [];
+  for (const h of result.value.hunks) {
+    const joined = [...h.leftLines, ...h.baseLines, ...h.rightLines, ...h.mergedLines].join('\n').toLowerCase();
+    if (joined.includes(q)) ids.push(h.id);
+  }
+  return ids;
+});
+
+function scrollToMergeMatch(idx: number) {
+  const list = mergeSearchMatches.value;
+  if (list.length === 0) return;
+  const wrapped = ((idx % list.length) + list.length) % list.length;
+  mergeSearchIdx.value = wrapped;
+  const el = rootRef.value?.querySelector(`[data-merge-hunk="${list[wrapped]}"]`) as HTMLElement | null;
+  if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
+function jumpMergeSearch(step: 1 | -1) {
+  if (mergeSearchMatches.value.length === 0) return;
+  scrollToMergeMatch(mergeSearchIdx.value + step);
+}
+
+function openMergeSearch() {
+  mergeSearchOpen.value = true;
+  void nextTick(() => {
+    mergeSearchInputEl.value?.focus();
+    mergeSearchInputEl.value?.select();
+  });
+}
+
+function closeMergeSearch() {
+  mergeSearchQuery.value = '';
+  mergeSearchIdx.value = 0;
+  mergeSearchOpen.value = false;
+}
+
+watch(mergeSearchQuery, () => {
+  mergeSearchIdx.value = 0;
+  if (mergeSearchMatches.value.length > 0) scrollToMergeMatch(0);
+});
+
+function swapLeftRight() {
+  [leftPathIn.value, rightPathIn.value] = [rightPathIn.value, leftPathIn.value];
+  [leftText.value, rightText.value] = [rightText.value, leftText.value];
+  emit('update-paths', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
+  void recomputeMerge();
+}
+
+function onMergeContextMenu(ev: MouseEvent) {
+  const tag = (ev.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (!leftPathIn.value.trim() && !rightPathIn.value.trim() && !basePathIn.value.trim()) return;
+  ev.preventDefault();
+  sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
+}
+
 function handleKeydown(ev: KeyboardEvent) {
   if (!rootRef.value || rootRef.value.offsetParent === null) return;
+  if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
   const activeEl = document.activeElement;
   const inForeignInput =
     activeEl &&
@@ -537,6 +606,12 @@ function handleKeydown(ev: KeyboardEvent) {
   if (ev.key === 'F7') {
     ev.preventDefault();
     jumpConflict(ev.shiftKey ? -1 : 1);
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'f') {
+    ev.preventDefault();
+    openMergeSearch();
+  } else if (ev.key === 'F3' && mergeSearchOpen.value) {
+    ev.preventDefault();
+    jumpMergeSearch(ev.shiftKey ? -1 : 1);
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
     ev.preventDefault();
     void saveMergedOutput();
@@ -570,7 +645,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="session-view">
+  <div ref="rootRef" class="session-view" @contextmenu="onMergeContextMenu">
     <div class="session-toolbar">
       <button class="btn primary sm" @click="loadAllAndMerge(true)">
         <Icon name="refresh" :size="13" /> {{ tr('重新合并', 'Re-Merge') }}
@@ -617,6 +692,15 @@ onBeforeUnmount(() => {
       </span>
 
       <div style="flex: 1" />
+      <button
+        class="btn sm"
+        :class="{ active: mergeSearchOpen }"
+        :disabled="!result"
+        :title="tr('在合并块中查找 (Ctrl+F)', 'Find in merge hunks (Ctrl+F)')"
+        @click="mergeSearchOpen ? closeMergeSearch() : openMergeSearch()"
+      >
+        <Icon name="search" :size="13" /> {{ tr('查找', 'Find') }}
+      </button>
       <button class="btn primary sm" :title="tr('保存合并输出 (Ctrl+S)', 'Save Merged Output (Ctrl+S)')" @click="saveMergedOutput">
         <Icon name="save" :size="13" /> {{ tr('保存合并输出', 'Save Merged') }}
       </button>
@@ -626,6 +710,26 @@ onBeforeUnmount(() => {
       >
         <Icon name="pin" :size="13" /> {{ t('saveSession') }}
       </button>
+    </div>
+
+    <!-- Inline Search Bar (Ctrl+F) -->
+    <div v-if="mergeSearchOpen" class="merge-search-bar">
+      <Icon name="search" :size="13" />
+      <input
+        ref="mergeSearchInputEl"
+        v-model="mergeSearchQuery"
+        class="input merge-search-input"
+        :placeholder="tr('在左/基准/右及合并结果中搜索... (Enter / F3 下一个，Esc 关闭)', 'Find across left/base/right & merged output... (Enter / F3 next, Esc close)')"
+        @keydown.enter.exact.prevent="jumpMergeSearch(1)"
+        @keydown.shift.enter.prevent="jumpMergeSearch(-1)"
+        @keydown.esc.stop="closeMergeSearch"
+      />
+      <span class="merge-search-count" aria-live="polite">
+        {{ mergeSearchQuery.trim() ? (mergeSearchMatches.length ? `${mergeSearchIdx + 1}/${mergeSearchMatches.length}` : '0/0') : '' }}
+      </span>
+      <button class="btn xs" :disabled="mergeSearchMatches.length === 0" :aria-label="tr('上一个匹配', 'Previous match')" @click="jumpMergeSearch(-1)">↑</button>
+      <button class="btn xs" :disabled="mergeSearchMatches.length === 0" :aria-label="tr('下一个匹配', 'Next match')" @click="jumpMergeSearch(1)">↓</button>
+      <button class="btn xs" :aria-label="tr('关闭查找', 'Close search')" @click="closeMergeSearch">×</button>
     </div>
 
     <!-- Unsaved Merge Draft Recovery Banner -->
@@ -810,6 +914,18 @@ onBeforeUnmount(() => {
       <div style="font-size: 14px; font-weight: 600">{{ t('textMerge') }}</div>
       <div>{{ tr('选择左侧 (Left)、基准 (Base)、右侧 (Right) 三个文件即可启动三路合并', 'Select Left, Base, and Right files to start a 3-way merge') }}</div>
     </div>
+    <SessionContextMenu
+      :menu="sessionCtxMenu"
+      :left-path="leftPathIn"
+      :right-path="rightPathIn"
+      :base-path="basePathIn"
+      :can-swap="true"
+      :can-open-text="true"
+      @close="sessionCtxMenu = null"
+      @swap="swapLeftRight"
+      @open-tab="(kind, l, r) => emit('open-tab', kind, l, r)"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
   </div>
 </template>
 
@@ -942,5 +1058,27 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+.merge-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.merge-search-input {
+  width: 300px;
+  max-width: 55vw;
+  height: 24px;
+  font-size: 12px;
+}
+.merge-search-count {
+  min-width: 38px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 </style>

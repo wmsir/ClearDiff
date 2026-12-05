@@ -2,9 +2,10 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
+import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
 import { findHexPattern, isTauriRuntime, patchHexFile, pickFile, readHexPage, scanHexDiff, writeClipboardText } from '../api/ipc';
-import type { HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary } from '../api/types';
+import type { HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary, SessionKind } from '../api/types';
 import { formatBytes } from '../utils/format';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
@@ -224,6 +225,7 @@ const emit = defineEmits<{
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
   (e: 'dirty-change', dirty: boolean): void;
+  (e: 'open-tab', kind: SessionKind, leftPath: string, rightPath: string): void;
 }>();
 
 const tr = (zh: string, en: string) => (activeLocale.value === 'en-US' ? en : zh);
@@ -294,6 +296,21 @@ const gotoHexInput = ref('0x00000000');
 const findInput = ref('');
 const hexRootEl = ref<HTMLDivElement | null>(null);
 const hexFindInputEl = ref<HTMLInputElement | null>(null);
+const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
+
+function swapSides() {
+  [leftPathIn.value, rightPathIn.value] = [rightPathIn.value, leftPathIn.value];
+  emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void loadAll();
+}
+
+function onHexContextMenu(ev: MouseEvent) {
+  const tag = (ev.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (!leftPathIn.value.trim() && !rightPathIn.value.trim()) return;
+  ev.preventDefault();
+  sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
+}
 const findMode = ref<'hex' | 'ascii'>('hex');
 const findSide = ref<'left' | 'right'>('left');
 const copyFormat = ref<'hex' | 'c' | 'base64'>('hex');
@@ -1364,7 +1381,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="hexRootEl" class="session-view" tabindex="0" @keydown="onKeydown">
+  <div ref="hexRootEl" class="session-view" tabindex="0" @keydown="onKeydown" @contextmenu="onHexContextMenu">
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="loading" @click="loadAll()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
@@ -1643,6 +1660,17 @@ onUnmounted(() => {
         <template v-if="inspector.right.f32 != null"> · F32={{ inspector.right.f32 }}</template>
       </span>
     </div>
+    <SessionContextMenu
+      :menu="sessionCtxMenu"
+      :left-path="leftPathIn"
+      :right-path="rightPathIn"
+      :can-swap="true"
+      :can-open-text="true"
+      @close="sessionCtxMenu = null"
+      @swap="swapSides"
+      @open-tab="(kind, l, r) => emit('open-tab', kind, l, r)"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
   </div>
 </template>
 

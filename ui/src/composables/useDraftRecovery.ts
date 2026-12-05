@@ -16,6 +16,12 @@ export interface TextMergeDraftSnapshot {
   savedAt: number;
 }
 
+export interface TableEditDraftSnapshot {
+  leftEdits: Array<[string, string]>;
+  rightEdits: Array<[string, string]>;
+  savedAt: number;
+}
+
 interface StoredDraftEnvelope {
   savedAt: number;
   size: number;
@@ -37,7 +43,7 @@ export function discardDraftForSession(
   basePath = '',
   outputPath = '',
 ): void {
-  if (kind !== 'textCompare' && kind !== 'textMerge') return;
+  if (kind !== 'textCompare' && kind !== 'textMerge' && kind !== 'tableCompare') return;
   const key = makeDraftKey(kind, leftPath, rightPath, basePath, outputPath);
   if (!key) return;
   suppressedKeys.add(key);
@@ -51,7 +57,7 @@ function normalizeKeyPart(raw: string): string {
 }
 
 export function makeDraftKey(
-  kind: 'textCompare' | 'textMerge',
+  kind: 'textCompare' | 'textMerge' | 'tableCompare',
   leftPath: string,
   rightPath: string,
   basePath = '',
@@ -62,7 +68,9 @@ export function makeDraftKey(
   const b = normalizeKeyPart(basePath);
   const o = normalizeKeyPart(outputPath);
   if (!l && !r && !b && !o) return null;
-  return kind === 'textCompare' ? `tc|${l}|${r}` : `tm|${l}|${b}|${r}|${o}`;
+  if (kind === 'textCompare') return `tc|${l}|${r}`;
+  if (kind === 'tableCompare') return `tb|${l}|${r}`;
+  return `tm|${l}|${b}|${r}|${o}`;
 }
 
 function readStore(): DraftStoreMap {
@@ -101,15 +109,18 @@ function writeStore(store: DraftStoreMap): boolean {
     }
     return true;
   } catch {
-    // Quota fallback: keep only the newest entry if possible
-    try {
-      const first = Object.entries(trimmed)[0];
-      if (first) {
-        localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify({ [first[0]]: first[1] }));
+    // Quota fallback: evict oldest entries one-by-one so other tabs' newer drafts survive
+    const kept = Object.entries(trimmed);
+    while (kept.length > 1) {
+      kept.pop();
+      try {
+        const subset: DraftStoreMap = {};
+        for (const [k, v] of kept) subset[k] = v;
+        localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(subset));
         return true;
+      } catch {
+        // Keep evicting oldest until storage accepts it
       }
-    } catch {
-      // Storage unavailable or full
     }
     return false;
   }

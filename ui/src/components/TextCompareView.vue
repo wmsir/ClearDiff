@@ -6,6 +6,7 @@ import {
   diffTexts,
   exportTextDiffHtml,
   exportUnifiedPatch,
+  getHarmonyFileSize,
   pickFile,
   readClipboardText,
   readTextFile,
@@ -967,6 +968,39 @@ async function loadSide(
   const path = (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
   if (!path) return;
   try {
+    const fileSize = await getHarmonyFileSize(path);
+    if (fileSize !== null) {
+      const sizeMb = (fileSize / (1024 * 1024)).toFixed(1);
+      if (fileSize > 64 * 1024 * 1024) {
+        const openHex = await appConfirm(
+          tr(
+            `文件「${basename(path)}」体积为 ${sizeMb} MB，超出文本对比上限（64 MB）。\n是否改用「十六进制对比」打开以流畅查看大文件？`,
+            `"${basename(path)}" is ${sizeMb} MB, exceeding the 64 MB text compare limit.\nOpen in Hex Compare instead?`,
+          ),
+          {
+            title: tr('文件过大', 'File Too Large'),
+            confirmText: tr('用十六进制对比打开', 'Open in Hex Compare'),
+          },
+        );
+        if (openHex) {
+          emit('open-tab', 'hexCompare', leftPathInput.value.trim(), rightPathInput.value.trim());
+        }
+        return;
+      }
+      if (fileSize > 20 * 1024 * 1024) {
+        const proceed = await appConfirm(
+          tr(
+            `文件「${basename(path)}」较大（${sizeMb} MB），直接作为文本载入可能较慢。\n是否继续以文本模式打开？`,
+            `"${basename(path)}" is large (${sizeMb} MB) and may load slowly as text.\nContinue opening in Text Compare?`,
+          ),
+          {
+            title: tr('大文本文件提示', 'Large Text File'),
+            confirmText: tr('继续打开', 'Continue'),
+          },
+        );
+        if (!proceed) return;
+      }
+    }
     const doc = await readTextFile(path, encodingOverride);
     if (side === 'left') {
       leftText.value = doc.content;
