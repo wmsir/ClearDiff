@@ -85,6 +85,7 @@ export class HarmonyRuntimeHolder {
   private static colorModeChangedCallback: ((isDark: boolean) => void) | null = null;
   private static windowCloseRequestCallback: (() => void) | null = null;
   private static hasUnsavedChanges: boolean = false;
+  private static webCloseHandlerLive: boolean = false;
 
   static setContext(ctx: common.UIAbilityContext | null): void {
     HarmonyRuntimeHolder.abilityContext = ctx;
@@ -211,6 +212,14 @@ export class HarmonyRuntimeHolder {
     return HarmonyRuntimeHolder.hasUnsavedChanges;
   }
 
+  static setWebCloseHandlerLive(live: boolean): void {
+    HarmonyRuntimeHolder.webCloseHandlerLive = live;
+  }
+
+  static isWebCloseHandlerLive(): boolean {
+    return HarmonyRuntimeHolder.webCloseHandlerLive;
+  }
+
   static setWindowCloseRequestCallback(cb: (() => void) | null): void {
     HarmonyRuntimeHolder.windowCloseRequestCallback = cb;
   }
@@ -283,6 +292,7 @@ export class HarmonyRuntimeHolder {
     HarmonyRuntimeHolder.colorModeChangedCallback = null;
     HarmonyRuntimeHolder.windowCloseRequestCallback = null;
     HarmonyRuntimeHolder.hasUnsavedChanges = false;
+    HarmonyRuntimeHolder.webCloseHandlerLive = false;
   }
 }
 
@@ -291,13 +301,14 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.15';
+  readonly appVersion: string = '1.0.16';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
   private posixToUri: Map<string, string> = new Map<string, string>();
   private persistedGrants: Map<string, PersistedGrantDto> = new Map<string, PersistedGrantDto>();
   private persistedRestored: boolean = false;
+  private activationPromise: Promise<void> | null = null;
 
   getPlatform(): string {
     return 'harmonyos-pc';
@@ -413,34 +424,134 @@ export class HarmonyBridge {
     });
   }
 
-  private activatePersistedPoliciesAsync(uris: string[]): void {
+  private async activateSinglePolicyAsync(uri: string): Promise<void> {
+    const singleRw: fileShare.PolicyInfo = {
+      uri,
+      operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+    };
+    try {
+      await fileShare.activatePermission([singleRw]);
+    } catch {
+      const singleRo: fileShare.PolicyInfo = {
+        uri,
+        operationMode: fileShare.OperationMode.READ_MODE
+      };
+      try {
+        await fileShare.activatePermission([singleRo]);
+      } catch {
+        // Ignore moved, deleted, or revoked URI
+      }
+    }
+  }
+
+  private async activatePersistedPoliciesAsync(uris: string[]): Promise<void> {
     if (uris.length === 0 || !this.hasFolderAuthorizationCap()) {
       return;
     }
     const rwPolicies: fileShare.PolicyInfo[] = [];
     for (let i = 0; i < uris.length; i++) {
-      rwPolicies.push({
+      const policy: fileShare.PolicyInfo = {
         uri: uris[i],
         operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
-      });
+      };
+      rwPolicies.push(policy);
     }
-    fileShare.activatePermission(rwPolicies).catch(() => {
-      // Fallback per URI so one moved/deleted item never blocks activating remaining grants
+    try {
+      await fileShare.activatePermission(rwPolicies);
+    } catch {
+      // Fallback per URI so one moved/deleted or read-only item never blocks activating remaining grants
+      const tasks: Promise<void>[] = [];
       for (let i = 0; i < uris.length; i++) {
-        const uri = uris[i];
-        const singleRw: fileShare.PolicyInfo = {
-          uri,
-          operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
-        };
-        fileShare.activatePermission([singleRw]).catch(() => {
-          const singleRo: fileShare.PolicyInfo = {
-            uri,
-            operationMode: fileShare.OperationMode.READ_MODE
-          };
-          fileShare.activatePermission([singleRo]).catch(() => {});
-        });
+        tasks.push(this.activateSinglePolicyAsync(uris[i]));
       }
-    });
+      await Promise.allSettled(tasks);
+    }
+  }
+
+  private async revokeSinglePolicyAsync(uri: string): Promise<void> {
+    const singleRw: fileShare.PolicyInfo = {
+      uri,
+      operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+    };
+    try {
+      await fileShare.revokePermission([singleRw]);
+    } catch {
+      const singleRo: fileShare.PolicyInfo = {
+        uri,
+        operationMode: fileShare.OperationMode.READ_MODE
+      };
+      try {
+        await fileShare.revokePermission([singleRo]);
+      } catch {
+        // Ignore already-revoked or invalid URI
+      }
+    }
+  }
+
+  private async deactivateSinglePolicyAsync(uri: string): Promise<void> {
+    const singleRw: fileShare.PolicyInfo = {
+      uri,
+      operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+    };
+    try {
+      await fileShare.deactivatePermission([singleRw]);
+    } catch {
+      const singleRo: fileShare.PolicyInfo = {
+        uri,
+        operationMode: fileShare.OperationMode.READ_MODE
+      };
+      try {
+        await fileShare.deactivatePermission([singleRo]);
+      } catch {
+        // Ignore already-deactivated or invalid URI
+      }
+    }
+  }
+
+  private async revokePersistedPoliciesAsync(uris: string[]): Promise<void> {
+    if (uris.length === 0 || !this.hasFolderAuthorizationCap()) {
+      return;
+    }
+    const rwPolicies: fileShare.PolicyInfo[] = [];
+    for (let i = 0; i < uris.length; i++) {
+      const policy: fileShare.PolicyInfo = {
+        uri: uris[i],
+        operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+      };
+      rwPolicies.push(policy);
+    }
+    try {
+      await fileShare.revokePermission(rwPolicies);
+    } catch {
+      const revokeTasks: Promise<void>[] = [];
+      for (let i = 0; i < uris.length; i++) {
+        revokeTasks.push(this.revokeSinglePolicyAsync(uris[i]));
+      }
+      await Promise.allSettled(revokeTasks);
+    }
+    try {
+      await fileShare.deactivatePermission(rwPolicies);
+    } catch {
+      const deactivateTasks: Promise<void>[] = [];
+      for (let i = 0; i < uris.length; i++) {
+        deactivateTasks.push(this.deactivateSinglePolicyAsync(uris[i]));
+      }
+      await Promise.allSettled(deactivateTasks);
+    }
+  }
+
+  private async ensurePersistedGrantsActivated(): Promise<void> {
+    if (!this.persistedRestored) {
+      this.restorePersistedGrants();
+    }
+    const pending = this.activationPromise;
+    if (pending) {
+      try {
+        await pending;
+      } catch {
+        // Never block caller on persisted-grant activation failures
+      }
+    }
   }
 
   private savePersistedGrantsManifest(): void {
@@ -511,7 +622,9 @@ export class HarmonyBridge {
         }
         urisToActivate.push(g.uri);
       }
-      this.activatePersistedPoliciesAsync(urisToActivate);
+      if (urisToActivate.length > 0) {
+        this.activationPromise = this.activatePersistedPoliciesAsync(urisToActivate);
+      }
       hilog.info(DOMAIN, TAG, 'Restored %{public}d persisted file/folder grant(s)', urisToActivate.length);
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'restorePersistedGrants skipped: %{private}s', String(err));
@@ -522,15 +635,13 @@ export class HarmonyBridge {
   revokePrivacyConsent(): boolean {
     HarmonyRuntimeHolder.setPendingFileUri(null);
     HarmonyRuntimeHolder.setHasUnsavedChanges(false);
+    this.activationPromise = null;
     if (this.persistedGrants.size > 0 && this.hasFolderAuthorizationCap()) {
-      const revokePolicies: fileShare.PolicyInfo[] = [];
-      this.persistedGrants.forEach((g) => {
-        revokePolicies.push({
-          uri: g.uri,
-          operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
-        });
+      const urisToRevoke: string[] = [];
+      this.persistedGrants.forEach((g: PersistedGrantDto) => {
+        urisToRevoke.push(g.uri);
       });
-      fileShare.revokePermission(revokePolicies).catch(() => {});
+      void this.revokePersistedPoliciesAsync(urisToRevoke);
     }
     this.persistedGrants.clear();
     this.persistedRestored = false;
@@ -933,6 +1044,31 @@ export class HarmonyBridge {
     }
   }
 
+  private async writeAllFd(fd: number, payload: ArrayBuffer): Promise<void> {
+    if (payload.byteLength > 0) {
+      let written = 0;
+      while (written < payload.byteLength) {
+        const chunk: ArrayBuffer = written === 0 ? payload : payload.slice(written);
+        let n = 0;
+        try {
+          n = await fs.write(fd, chunk);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(`${MSG_CANNOT_WRITE} (${detail})`);
+        }
+        if (n <= 0) {
+          throw new Error(MSG_CANNOT_WRITE);
+        }
+        written += n;
+      }
+    }
+    try {
+      fs.fsyncSync(fd);
+    } catch {
+      // ignore fsync failure
+    }
+  }
+
   /** 以只读方式打开已授权文件；失败时抛出双语友好提示 */
   private openAuthorized(uriOrPath: string, mode: number, failMessage: string): fs.File {
     const posix = this.resolveAuthorizedPath(uriOrPath);
@@ -946,6 +1082,7 @@ export class HarmonyBridge {
   }
 
   async readFileBase64(uriOrPath: string): Promise<string> {
+    await this.ensurePersistedGrantsActivated();
     const file = this.openAuthorized(uriOrPath, fs.OpenMode.READ_ONLY, MSG_CANNOT_READ);
     let tooLarge = false;
     try {
@@ -981,6 +1118,7 @@ export class HarmonyBridge {
   }
 
   async statFileJson(uriOrPath: string): Promise<string> {
+    await this.ensurePersistedGrantsActivated();
     const file = this.openAuthorized(uriOrPath, fs.OpenMode.READ_ONLY, MSG_CANNOT_READ);
     try {
       const stat = await fs.stat(file.fd);
@@ -999,6 +1137,7 @@ export class HarmonyBridge {
   }
 
   async readFileSliceBase64(uriOrPath: string, offset: number, length: number): Promise<string> {
+    await this.ensurePersistedGrantsActivated();
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const safeLen = Math.min(MAX_BRIDGE_SLICE_BYTES, Math.max(0, Math.floor(Number(length) || 0)));
     if (safeLen === 0) return '';
@@ -1025,6 +1164,7 @@ export class HarmonyBridge {
    * 写入位置超过文件末尾时按原语义扩展文件（与整体写回一致），但拒绝远超文件末尾的异常偏移。
    */
   async patchFileBytes(uriOrPath: string, patchesJson: string): Promise<boolean> {
+    await this.ensurePersistedGrantsActivated();
     if (typeof patchesJson !== 'string' || patchesJson.length > Math.ceil(MAX_BRIDGE_WRITE_BYTES * 4 / 3) * 2) {
       throw new Error('修改内容过多，请分批保存 / Too many changes — please save in smaller batches');
     }
@@ -1095,6 +1235,7 @@ export class HarmonyBridge {
   }
 
   async writeFileBase64(uriOrPath: string, contentBase64: string): Promise<boolean> {
+    await this.ensurePersistedGrantsActivated();
     try {
       const posix = this.resolveAuthorizedPath(uriOrPath);
       if (typeof contentBase64 !== 'string' || contentBase64.length > Math.ceil(MAX_BRIDGE_WRITE_BYTES * 4 / 3) + 16) {
@@ -1112,7 +1253,7 @@ export class HarmonyBridge {
       const openTarget = uriOrPath.startsWith('file://') ? uriOrPath : posix;
       const file = this.openWithFallback(openTarget, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       try {
-        await fs.write(file.fd, payload);
+        await this.writeAllFd(file.fd, payload);
       } finally {
         this.safeClose(file);
       }
@@ -1171,6 +1312,7 @@ export class HarmonyBridge {
   }
 
   async listDirectoryJson(dirPath: string): Promise<string> {
+    await this.ensurePersistedGrantsActivated();
     const out: DirScanEntry[] = [];
     const clean = this.resolveAuthorizedPath(dirPath);
     if (clean) {
@@ -1201,6 +1343,7 @@ export class HarmonyBridge {
   }
 
   async copyFile(srcPath: string, dstPath: string): Promise<boolean> {
+    await this.ensurePersistedGrantsActivated();
     try {
       const src = this.resolveAuthorizedPath(srcPath);
       const dst = this.resolveAuthorizedPath(dstPath);
@@ -1235,6 +1378,7 @@ export class HarmonyBridge {
   }
 
   async deletePath(targetPath: string): Promise<boolean> {
+    await this.ensurePersistedGrantsActivated();
     try {
       const target = this.resolveAuthorizedPath(targetPath);
       if (!target) return false;
@@ -1247,6 +1391,7 @@ export class HarmonyBridge {
   }
 
   async renamePath(srcPath: string, newName: string): Promise<string> {
+    await this.ensurePersistedGrantsActivated();
     try {
       const cleanName = this.validateSingleName(newName);
       const src = this.resolveAuthorizedPath(srcPath);
@@ -1272,6 +1417,7 @@ export class HarmonyBridge {
   }
 
   async createDir(parentPath: string, dirName: string): Promise<string> {
+    await this.ensurePersistedGrantsActivated();
     try {
       const cleanName = this.validateSingleName(dirName);
       const parent = this.resolveAuthorizedPath(parentPath);
@@ -1288,6 +1434,7 @@ export class HarmonyBridge {
   }
 
   async touchPath(targetPath: string, timestampMs: number): Promise<boolean> {
+    await this.ensurePersistedGrantsActivated();
     try {
       const target = this.resolveAuthorizedPath(targetPath);
       if (!target) return false;
@@ -1329,7 +1476,7 @@ export class HarmonyBridge {
       const payload: ArrayBuffer = this.toArrayBufferView(bytes);
       const file = fs.openSync(targetUri, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       try {
-        await fs.write(file.fd, payload);
+        await this.writeAllFd(file.fd, payload);
       } finally {
         this.safeClose(file);
       }
@@ -1394,7 +1541,7 @@ export class HarmonyBridge {
         if (win.getWindowStatus() === window.WindowStatusType.MAXIMIZE) await win.recover();
         else await win.maximize();
       } else if (action === 'close') {
-        if (HarmonyRuntimeHolder.getHasUnsavedChanges()) {
+        if (HarmonyRuntimeHolder.getHasUnsavedChanges() && HarmonyRuntimeHolder.isWebCloseHandlerLive()) {
           HarmonyRuntimeHolder.notifyWindowCloseRequested();
           return;
         }

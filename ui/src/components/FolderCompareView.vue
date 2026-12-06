@@ -297,7 +297,12 @@ watch(
       leftInput.value = nextL;
       changed = true;
     }
-    if (nextR && nextR !== rightInput.value.trim()) {
+    if (r === '') {
+      if (rightInput.value.trim()) {
+        rightInput.value = '';
+        result.value = null;
+      }
+    } else if (nextR && nextR !== rightInput.value.trim()) {
       rightInput.value = nextR;
       changed = true;
     }

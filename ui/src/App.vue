@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './components/Icon.vue';
 import HomeView from './components/HomeView.vue';
 import DropZoneOverlay, { type DropOverlayMode, type DropSide } from './components/DropZoneOverlay.vue';
@@ -67,7 +67,7 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.15';
+const FALLBACK_VERSION = '1.0.16';
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
 const HARMONY_LOCALE_OVERRIDE_KEY = 'cleardiff.harmonyLocaleManual';
 const isHarmony = computed(() => isHarmonyRuntime());
@@ -156,6 +156,43 @@ function notify(msg: string, level: 'info' | 'success' | 'error' = 'info', actio
 
 const activeTab = computed(() => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0]);
 const hasAnyDirtyTab = computed(() => tabs.value.some((tab) => Boolean(tab.dirty)));
+const tabsBarRef = ref<HTMLElement | null>(null);
+
+const themeIconName = computed<'sun' | 'moon' | 'leaf'>(() => {
+  const th = store.value.preferences.theme;
+  if (th === 'dark') return 'moon';
+  if (th === 'eyecare') return 'leaf';
+  return 'sun';
+});
+
+const themeDisplayName = computed(() => {
+  const th = store.value.preferences.theme;
+  if (th === 'dark') return t('themeDark');
+  if (th === 'eyecare') return t('themeEyecare');
+  return t('themeLight');
+});
+
+const activeStatusText = computed(() => {
+  const tab = activeTab.value;
+  if (tab && tab.kind !== 'home' && tab.statusText) return tab.statusText;
+  return statusText.value || t('ready');
+});
+
+function onTabsBarWheel(ev: WheelEvent) {
+  const el = tabsBarRef.value;
+  if (!el || el.scrollWidth <= el.clientWidth) return;
+  if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX)) {
+    ev.preventDefault();
+    el.scrollLeft += ev.deltaY;
+  }
+}
+
+watch(activeTabId, () => {
+  void nextTick(() => {
+    const activeEl = tabsBarRef.value?.querySelector<HTMLElement>('.wb-tab.active');
+    activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
+  });
+});
 
 watch(
   hasAnyDirtyTab,
@@ -943,12 +980,30 @@ function handleCommand(cmdId: string) {
     void launchClipboardCompare();
   } else if (cmdId === 'action:checkUpdates') {
     void runUpdateCheck(true);
+  } else if (cmdId === 'tab:home') {
+    activeTabId.value = 'home';
+  } else if (cmdId === 'tab:reopenClosed') {
+    reopenLastClosedTab();
+  } else if (cmdId === 'tab:duplicateActive') {
+    if (activeTabId.value !== 'home') duplicateTab(activeTabId.value);
+  } else if (cmdId === 'tab:closeActive') {
+    if (activeTabId.value !== 'home') void closeTab(activeTabId.value);
+  } else if (cmdId === 'tab:closeOthers') {
+    closeOtherTabs(activeTabId.value);
+  } else if (cmdId === 'tab:closeAll') {
+    closeAllTabs();
+  } else if (cmdId === 'sessions:export') {
+    void handleExportSessions();
+  } else if (cmdId === 'sessions:import') {
+    void handleImportSessions();
   } else if (cmdId === 'modal:duplicates') {
     activeModal.value = 'duplicates';
   } else if (cmdId === 'modal:preferences') {
     activeModal.value = 'preferences';
   } else if (cmdId === 'modal:shortcuts') {
     activeModal.value = 'shortcuts';
+  } else if (cmdId === 'modal:about') {
+    activeModal.value = 'about';
   } else if (cmdId.startsWith('theme:')) {
     void updatePrefs({ ...store.value.preferences, theme: cmdId.slice(6) as AppPreferences['theme'] });
   } else if (cmdId === 'lang:toggle') {
@@ -1551,7 +1606,14 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
         {
           label: isEn ? 'Open in new tab' : '改为新标签页打开',
           onClick: () => {
-            updateTabPaths(targetTab, prevLeft, '', targetTab.basePath, targetTab.outputPath);
+            if (
+              tabs.value.includes(targetTab) &&
+              targetTab.leftPath === prevLeft &&
+              targetTab.rightPath === single.path &&
+              !targetTab.dirty
+            ) {
+              updateTabPaths(targetTab, prevLeft, '', targetTab.basePath, targetTab.outputPath);
+            }
             if (detectedKind === 'patchApply') {
               openTab('patchApply', '', single.path);
             } else {
@@ -1628,7 +1690,8 @@ async function handleHarmonyWindowCloseRequest() {
       },
     );
     if (ok) {
-      for (const tab of dirtyTabs) {
+      const latestDirtyTabs = tabs.value.filter((tab) => Boolean(tab.dirty));
+      for (const tab of latestDirtyTabs) {
         discardDraftForSession(tab.kind, tab.leftPath, tab.rightPath, tab.basePath ?? '', tab.outputPath ?? '');
       }
       setHarmonyUnsavedChanges(false);
@@ -1771,6 +1834,10 @@ onMounted(async () => {
           },
         );
         if (ok) {
+          const latestDirty = tabs.value.filter((x) => Boolean(x.dirty));
+          for (const tab of latestDirty) {
+            discardDraftForSession(tab.kind, tab.leftPath, tab.rightPath, tab.basePath ?? '', tab.outputPath ?? '');
+          }
           allowWindowCloseOnce = true;
           await win.close();
         }
@@ -1915,6 +1982,9 @@ onBeforeUnmount(() => {
         <button class="btn ghost sm" @click="openTab('folderCompare')">
           <Icon name="folderCompare" :size="13" /> {{ t('folderCompare') }}
         </button>
+        <button class="btn ghost sm" @click="openTab('folderSync')">
+          <Icon name="folderSync" :size="13" /> {{ t('folderSync') }}
+        </button>
         <button class="btn ghost sm" @click="openTab('folderMerge')">
           <Icon name="folderMerge" :size="13" /> {{ t('folderMerge') }}
         </button>
@@ -1964,11 +2034,11 @@ onBeforeUnmount(() => {
         </button>
         <button
           class="btn ghost sm"
-          :title="t('topbarThemeTitle')"
-          :aria-label="t('topbarThemeTitle')"
+          :title="`${t('topbarThemeTitle')} · ${themeDisplayName}`"
+          :aria-label="`${t('topbarThemeTitle')} (${themeDisplayName})`"
           @click="cycleTheme"
         >
-          <Icon name="sun" :size="14" />
+          <Icon :name="themeIconName" :size="14" />
         </button>
         <button
           class="btn ghost sm"
@@ -2036,7 +2106,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Multi-Session Tab Bar -->
-    <nav class="wb-tabs-bar">
+    <nav ref="tabsBarRef" class="wb-tabs-bar" @wheel="onTabsBarWheel">
       <div
         v-for="tab in tabs"
         :key="tab.id"
@@ -2171,7 +2241,7 @@ onBeforeUnmount(() => {
             @save-session="(l, r) => openSaveSessionModal('folderCompare', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('folderCompare', opts)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
 
           <FolderSyncView
@@ -2189,7 +2259,7 @@ onBeforeUnmount(() => {
             @save-session="(l, r) => openSaveSessionModal('folderSync', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('folderSync', opts)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
 
           <FolderMergeView
@@ -2206,7 +2276,7 @@ onBeforeUnmount(() => {
             @save-session="(l, r, b) => openSaveSessionModal('folderMerge', l, r, b)"
             @update-default-options="(opts) => handleUpdateViewDefaults('folderMerge', opts)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
 
           <TextCompareView
@@ -2232,7 +2302,7 @@ onBeforeUnmount(() => {
             @update-default-options="(opts) => handleUpdateViewDefaults('textCompare', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
 
           <TextMergeView
@@ -2258,7 +2328,7 @@ onBeforeUnmount(() => {
             @update-default-options="(opts) => handleUpdateViewDefaults('textMerge', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
 
           <PatchApplyView
@@ -2276,11 +2346,12 @@ onBeforeUnmount(() => {
             :refresh-paths="tab.refreshPaths"
             :default-options="getViewDefaults('patchApply')"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
+            @open-tab="(k, l, r) => openTab(k as SessionKind, l, r)"
             @save-session="(l, r) => openSaveSessionModal('patchApply', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('patchApply', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
 
           <TableCompareView
@@ -2296,7 +2367,7 @@ onBeforeUnmount(() => {
             @update-default-options="(opts) => handleUpdateViewDefaults('tableCompare', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
 
           <HexCompareView
@@ -2312,7 +2383,7 @@ onBeforeUnmount(() => {
             @update-default-options="(opts) => handleUpdateViewDefaults('hexCompare', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
 
           <PictureCompareView
@@ -2327,7 +2398,7 @@ onBeforeUnmount(() => {
             @save-session="(l, r) => openSaveSessionModal('pictureCompare', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('pictureCompare', opts)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
 
           <GitCompareView
@@ -2344,7 +2415,7 @@ onBeforeUnmount(() => {
             @update-default-options="(opts) => handleUpdateViewDefaults('gitCompare', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"
-            @status="(s) => (statusText = s)"
+            @status="(s) => (tab.statusText = s)"
           />
         </div>
       </template>
@@ -2352,22 +2423,45 @@ onBeforeUnmount(() => {
 
     <!-- Bottom Precision Status Bar -->
     <footer class="wb-statusbar">
-      <div style="display: flex; align-items: center; gap: 10px; overflow: hidden">
-        <span>{{ statusText || t('ready') }}</span>
+      <div style="display: flex; align-items: center; gap: 10px; overflow: hidden; min-width: 0">
+        <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ activeStatusText }}</span>
       </div>
-      <div style="display: flex; align-items: center; gap: 12px; flex-shrink: 0">
+      <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0">
+        <button
+          type="button"
+          class="wb-status-pill wb-status-pill-optional"
+          :title="`${t('topbarThemeTitle')} · ${themeDisplayName}`"
+          @click="cycleTheme"
+        >
+          <Icon :name="themeIconName" :size="11" /> {{ themeDisplayName }}
+        </button>
+        <button
+          type="button"
+          class="wb-status-pill wb-status-pill-optional"
+          :title="t('topbarLocaleTitle')"
+          @click="toggleLocale"
+        >
+          {{ store.preferences.locale === 'zh-CN' ? '简体中文' : 'English' }}
+        </button>
+        <button
+          type="button"
+          class="wb-status-pill wb-status-pill-optional"
+          :title="t('shortcuts')"
+          @click="activeModal = 'shortcuts'"
+        >
+          {{ activeLocale === 'en-US' ? 'Shortcuts' : '快捷键' }}
+        </button>
         <button
           v-if="isHarmony"
           type="button"
-          class="btn ghost sm"
-          style="height: 20px; padding: 0 6px; font-size: 11px"
+          class="wb-status-pill"
           @click="activeModal = 'about'"
         >
           {{ activeLocale === 'en-US' ? 'Privacy & Terms' : '隐私政策与合规' }}
         </button>
-        <span>{{ activeTab.kind === 'home' ? t('home') : t(activeTab.kind) }}</span>
-        <span>v{{ appInfo?.version || FALLBACK_VERSION }}</span>
-        <span>{{ platformLabel }}</span>
+        <span style="padding: 0 4px">{{ activeTab.kind === 'home' ? t('home') : t(activeTab.kind) }}</span>
+        <span style="padding: 0 2px">v{{ appInfo?.version || FALLBACK_VERSION }}</span>
+        <span style="padding: 0 2px">{{ platformLabel }}</span>
       </div>
     </footer>
 

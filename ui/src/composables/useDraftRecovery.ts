@@ -19,6 +19,8 @@ export interface TextMergeDraftSnapshot {
 export interface TableEditDraftSnapshot {
   leftEdits: Array<[string, string]>;
   rightEdits: Array<[string, string]>;
+  hasHeader?: boolean;
+  delimiter?: string;
   savedAt: number;
 }
 

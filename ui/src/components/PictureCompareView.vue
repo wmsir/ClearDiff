@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
-import { compareImages, isTauriRuntime, pickFile } from '../api/ipc';
+import { compareImages, isTauriRuntime, pickFile, saveBinaryDataUrl } from '../api/ipc';
 import type { ImageCompareResult, ImageDiffStats, ImageMetaDto } from '../api/types';
 import { formatBytes } from '../utils/format';
 
@@ -182,6 +182,10 @@ const LOCAL_I18N: Record<'zh-CN' | 'en-US', Record<string, string>> = {
     yes: '有',
     no: '无',
     externalReloaded: '文件已在外部修改，已刷新',
+    swapSidesTitle: '交换左右两侧图像',
+    exportDiffPng: '导出差异图',
+    exportDiffPngTitle: '将差异热力图保存为 PNG 文件',
+    exportDiffPngOk: '已导出差异图：',
   },
   'en-US': {
     leftPlaceholder: 'Left image path...',
@@ -247,6 +251,10 @@ const LOCAL_I18N: Record<'zh-CN' | 'en-US', Record<string, string>> = {
     yes: 'Yes',
     no: 'No',
     externalReloaded: 'File changed on disk — reloaded',
+    swapSidesTitle: 'Swap Left and Right images',
+    exportDiffPng: 'Export Diff PNG',
+    exportDiffPngTitle: 'Save the difference overlay as a PNG file',
+    exportDiffPngOk: 'Exported diff image: ',
   },
 };
 
@@ -289,9 +297,23 @@ function swapSides() {
 function onPicContextMenu(ev: MouseEvent) {
   const tag = (ev.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (window.getSelection()?.toString().trim()) return;
   if (!leftPathIn.value.trim() && !rightPathIn.value.trim()) return;
   ev.preventDefault();
   sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
+}
+
+async function exportDiffImage() {
+  const diffUrl = result.value?.diffDataUrl;
+  if (!diffUrl) return;
+  try {
+    const saved = await saveBinaryDataUrl('cleardiff-image-diff.png', diffUrl);
+    if (saved) {
+      emit('notify', `${tr('exportDiffPngOk')}${saved}`, 'success');
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
 }
 const result = shallowRef<ImageCompareResultExt | null>(null);
 const metaCompare = shallowRef<ImageMetadataCompare | null>(null);
@@ -1048,7 +1070,13 @@ watch(
       leftPathIn.value = nextL;
       changed = true;
     }
-    if (nextR && nextR !== rightPathIn.value.trim()) {
+    if (r === '') {
+      if (rightPathIn.value.trim()) {
+        rightPathIn.value = '';
+        clearVisualState();
+        lastLoadedKey = '';
+      }
+    } else if (nextR && nextR !== rightPathIn.value.trim()) {
       rightPathIn.value = nextR;
       changed = true;
     }
@@ -1176,6 +1204,14 @@ onUnmounted(() => {
       </button>
 
       <div style="flex: 1" />
+      <button
+        class="btn sm"
+        :disabled="!result?.diffDataUrl"
+        :title="tr('exportDiffPngTitle')"
+        @click="exportDiffImage"
+      >
+        <Icon name="export" :size="13" /> {{ tr('exportDiffPng') }}
+      </button>
       <button class="btn sm" :disabled="!leftPathIn || !rightPathIn" @click="emit('save-session', leftPathIn, rightPathIn)">
         <Icon name="save" :size="13" /> {{ t('saveSession') }}
       </button>
@@ -1187,7 +1223,16 @@ onUnmounted(() => {
         <input v-model="leftPathIn" class="input mono" :placeholder="tr('leftPlaceholder')" @keydown.enter="runCompare()" />
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
       </div>
-      <Icon name="pictureCompare" :size="15" />
+      <button
+        type="button"
+        class="btn ghost sm"
+        :disabled="!leftPathIn && !rightPathIn"
+        :title="tr('swapSidesTitle')"
+        :aria-label="tr('swapSidesTitle')"
+        @click="swapSides"
+      >
+        ⇄
+      </button>
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
         <input v-model="rightPathIn" class="input mono" :placeholder="tr('rightPlaceholder')" @keydown.enter="runCompare()" />

@@ -75,6 +75,8 @@ const leftPathIn = ref(props.leftPath);
 const rightPathIn = ref(props.rightPath);
 const loadedLeftPath = ref('');
 const loadedRightPath = ref('');
+const loadedDelimiter = ref<string>(pick('delimiter', ''));
+const loadedHasHeader = ref<boolean>(pick('hasHeader', true));
 let compareSeq = 0;
 const loading = ref(false);
 const result = shallowRef<TableCompareResultV3 | null>(null);
@@ -115,10 +117,16 @@ watch(
       leftSheet.value = '';
       changed = true;
     }
-    if (nextR && nextR !== rightPathIn.value.trim()) {
+    if (nextR !== rightPathIn.value.trim()) {
       rightPathIn.value = nextR;
       rightSheet.value = '';
-      changed = true;
+      if (!nextR) {
+        result.value = null;
+        loadedRightPath.value = '';
+        clearEdits();
+      } else {
+        changed = true;
+      }
     }
     if (changed && leftPathIn.value.trim() && rightPathIn.value.trim()) {
       void runCompare();
@@ -143,11 +151,32 @@ watch(
   },
 );
 
-async function runCompare() {
+async function confirmDiscardPendingEdits(): Promise<boolean> {
+  if (pendingCount.value === 0) return true;
+  const ok = await appConfirm(
+    tr('此操作将重新比较并丢弃未保存的单元格编辑，是否继续？', 'This will re-compare and discard unsaved cell edits. Continue?'),
+    { title: tr('丢弃未保存编辑', 'Discard Unsaved Edits'), danger: true },
+  );
+  if (ok) {
+    clearEdits();
+    const key = currentTableDraftKey();
+    if (key) clearDraftSnapshot(key);
+    lastSavedTableDraftKey = null;
+    pendingTableDraft.value = null;
+  }
+  return ok;
+}
+
+async function runCompare(skipConfirm = false) {
   const l = leftPathIn.value.trim();
   const r = rightPathIn.value.trim();
   if (!l || !r) return;
-  if (pendingCount.value > 0 && !(await appConfirm(tr('重新比较将丢弃未保存的单元格编辑，继续？', 'Re-comparing discards unsaved cell edits. Continue?'), { title: tr('丢弃未保存编辑', 'Discard Unsaved Edits'), danger: true }))) return;
+  if (!skipConfirm && !(await confirmDiscardPendingEdits())) {
+    // Revert delimiter/hasHeader back to the currently loaded snapshot so Save Edits stays consistent
+    delimiter.value = loadedDelimiter.value;
+    hasHeader.value = loadedHasHeader.value;
+    return;
+  }
   clearEdits();
   emit('update-paths', l, r);
   const seq = ++compareSeq;
@@ -172,6 +201,8 @@ async function runCompare() {
     result.value = res;
     loadedLeftPath.value = l;
     loadedRightPath.value = r;
+    loadedDelimiter.value = delimiter.value;
+    loadedHasHeader.value = hasHeader.value;
     if (res.activeLeftSheet) leftSheet.value = res.activeLeftSheet;
     if (res.activeRightSheet) rightSheet.value = res.activeRightSheet;
     const colCount = res.headers.length;
@@ -202,6 +233,7 @@ async function runCompare() {
 
 async function browseSide(side: 'left' | 'right') {
   try {
+    if (!(await confirmDiscardPendingEdits())) return;
     const picked = await pickFile(
       side === 'left' ? tr('选择左侧表格文件', 'Choose left table file') : tr('选择右侧表格文件', 'Choose right table file'),
       'Table Files',
@@ -216,7 +248,7 @@ async function browseSide(side: 'left' | 'right') {
       rightSheet.value = '';
     }
     emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
-    if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
+    if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare(true);
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -243,46 +275,55 @@ function colLabel(i: number): string {
   return columns.value[i]?.name || `#${i + 1}`;
 }
 
-function toggleKeyColumn(colIdx: number) {
+async function toggleKeyColumn(colIdx: number) {
+  if (!(await confirmDiscardPendingEdits())) return;
   keyCols.value = keyCols.value.includes(colIdx) ? keyCols.value.filter((c) => c !== colIdx) : [...keyCols.value, colIdx];
-  void runCompare();
+  void runCompare(true);
 }
 
-function addKeyColumn() {
+async function addKeyColumn() {
   const v = Number(addKeySelect.value);
   addKeySelect.value = '';
   if (Number.isNaN(v) || keyCols.value.includes(v)) return;
+  if (!(await confirmDiscardPendingEdits())) return;
   keyCols.value = [...keyCols.value, v];
-  void runCompare();
+  void runCompare(true);
 }
 
-function moveKey(idx: number, dir: -1 | 1) {
+async function moveKey(idx: number, dir: -1 | 1) {
   const next = [...keyCols.value];
   const j = idx + dir;
   if (j < 0 || j >= next.length) return;
+  if (!(await confirmDiscardPendingEdits())) return;
   [next[idx], next[j]] = [next[j], next[idx]];
   keyCols.value = next;
-  void runCompare();
+  void runCompare(true);
 }
 
-function clearKeys() {
+async function clearKeys() {
+  if (!(await confirmDiscardPendingEdits())) return;
   keyCols.value = [];
-  void runCompare();
+  void runCompare(true);
 }
 
-function toggleIgnored(colIdx: number) {
+async function toggleIgnored(colIdx: number) {
+  if (!(await confirmDiscardPendingEdits())) return;
   ignoredCols.value = ignoredCols.value.includes(colIdx)
     ? ignoredCols.value.filter((c) => c !== colIdx)
     : [...ignoredCols.value, colIdx];
-  void runCompare();
+  void runCompare(true);
 }
 
-function onAlignToggle() {
+async function onAlignToggle() {
+  if (!(await confirmDiscardPendingEdits())) {
+    alignByHeader.value = !alignByHeader.value;
+    return;
+  }
   // Indices of left columns are identical in both layouts; right-only columns are not, so reset them.
   const leftCount = columns.value.filter((c) => c.leftIndex != null).length;
   ignoredCols.value = ignoredCols.value.filter((c) => c < leftCount);
   keyCols.value = keyCols.value.filter((c) => c < leftCount);
-  void runCompare();
+  void runCompare(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +542,8 @@ function flushTableDraftNow() {
     saveDraftSnapshot<TableEditDraftSnapshot>(key, {
       leftEdits: Array.from(leftEdits.value.entries()),
       rightEdits: Array.from(rightEdits.value.entries()),
+      hasHeader: loadedHasHeader.value,
+      delimiter: loadedDelimiter.value,
       savedAt: Date.now(),
     })
   ) {
@@ -543,11 +586,20 @@ function checkRecoverableTableDraft() {
   pendingTableDraft.value = draft;
 }
 
-function restorePendingTableDraft() {
+async function restorePendingTableDraft() {
   const key = currentTableDraftKey();
   const draft = (key ? loadDraftSnapshot<TableEditDraftSnapshot>(key) : null) ?? pendingTableDraft.value;
   pendingTableDraft.value = null;
   if (!draft) return;
+  const needRecompare =
+    (typeof draft.hasHeader === 'boolean' && draft.hasHeader !== loadedHasHeader.value) ||
+    (typeof draft.delimiter === 'string' && draft.delimiter !== loadedDelimiter.value);
+  if (needRecompare) {
+    if (typeof draft.hasHeader === 'boolean') hasHeader.value = draft.hasHeader;
+    if (typeof draft.delimiter === 'string') delimiter.value = draft.delimiter;
+    await runCompare(true);
+    pendingTableDraft.value = null;
+  }
   leftEdits.value = new Map(draft.leftEdits);
   rightEdits.value = new Map(draft.rightEdits);
   if (key) lastSavedTableDraftKey = key;
@@ -565,16 +617,18 @@ watch([leftEdits, rightEdits], () => {
   scheduleTableDraftSave();
 });
 
-function swapSides() {
+async function swapSides() {
+  if (!(await confirmDiscardPendingEdits())) return;
   [leftPathIn.value, rightPathIn.value] = [rightPathIn.value, leftPathIn.value];
   [leftSheet.value, rightSheet.value] = [rightSheet.value, leftSheet.value];
   emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare();
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void runCompare(true);
 }
 
 function onViewContextMenu(ev: MouseEvent) {
   const tag = (ev.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (window.getSelection()?.toString().trim()) return;
   if (!leftPathIn.value.trim() && !rightPathIn.value.trim()) return;
   ev.preventDefault();
   sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
@@ -695,7 +749,7 @@ async function saveEdits() {
   if (!(await appConfirm(tr(`将单元格修改写回以下文件？\n${summary}`, `Write cell edits back to:\n${summary}`), { title: tr('保存表格修改', 'Save Table Edits') }))) return;
   try {
     let total = 0;
-    for (const j of jobs) total += await saveTableCellEdits(j.path, delimiter.value || null, hasHeader.value, j.edits);
+    for (const j of jobs) total += await saveTableCellEdits(j.path, loadedDelimiter.value || null, loadedHasHeader.value, j.edits);
     clearEdits();
     const key = currentTableDraftKey();
     if (key) clearDraftSnapshot(key);
@@ -932,18 +986,21 @@ function esc(s: string): string {
 function buildHtmlReport(res: TableCompareResultV3, leftLabel: string, rightLabel: string, onlyDiffs: boolean): string {
   const s = res.stats;
   const cols = res.columns ?? [];
+  const lang = activeLocale.value === 'en-US' ? 'en' : 'zh-CN';
+  const title = tr('明镜比对 · 表格对比报告', 'ClearDiff · Table Compare Report');
   const parts: string[] = [];
   parts.push(
-    `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>ClearDiff Table Report</title><style>` +
+    `<!DOCTYPE html><html lang="${lang}"><head><meta charset="utf-8"><title>${esc(title)}</title><style>` +
       `body{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;margin:24px;color:#1f2328;background:#fff}h1{font-size:18px;margin:0 0 6px}` +
       `.paths{font-family:Consolas,monospace;font-size:12px;color:#57606a;margin-bottom:12px}.stats span{display:inline-block;margin:0 8px 8px 0;padding:3px 10px;border-radius:12px;background:#f6f8fa;font-size:12px}` +
       `table{border-collapse:collapse;font-size:12px;width:100%}th,td{border:1px solid #d0d7de;padding:4px 8px;text-align:left;vertical-align:top}th{background:#f6f8fa;position:sticky;top:0}` +
       `th.ign{color:#8c959f;text-decoration:line-through}th.key{color:#0969da}tr.leftOnly{background:#fbefff}tr.rightOnly{background:#ddf4ff}td.c{background:#ffebe9}td.n{font-family:Consolas,monospace;color:#57606a;text-align:right}` +
-      `del{color:#cf222e;display:block}ins{color:#1a7f37;text-decoration:none;font-weight:600;display:block}</style></head><body>`,
+      `del{color:#cf222e;display:block}ins{color:#1a7f37;text-decoration:none;font-weight:600;display:block}` +
+      `@media (prefers-color-scheme:dark){body{color:#dfe1e5;background:#1e1f22}.paths,td.n{color:#9da3ae}.stats span,th{background:#2b2d30}th,td{border-color:#393c43}th.key{color:#6aa6ff}tr.leftOnly{background:rgba(168,85,247,.14)}tr.rightOnly{background:rgba(76,141,255,.14)}td.c{background:rgba(235,87,87,.16)}del{color:#f28b82}ins{color:#57c997}}</style></head><body>`,
   );
-  parts.push(`<h1>表格对比报告 · Table Compare Report</h1><div class="paths">L: ${esc(leftLabel)}<br>R: ${esc(rightLabel)}</div>`);
+  parts.push(`<h1>${esc(title)}</h1><div class="paths">L: ${esc(leftLabel)}<br>R: ${esc(rightLabel)}</div>`);
   parts.push(
-    `<div class="stats"><span>Total: ${s.totalRows}</span><span>Same: ${s.sameRows}</span><span>Diff: ${s.diffRows} (${s.diffCells} cells)</span><span>Left only: ${s.leftOnlyRows}</span><span>Right only: ${s.rightOnlyRows}</span></div>`,
+    `<div class="stats"><span>${tr('总行', 'Total')}: ${s.totalRows}</span><span>${tr('相同', 'Same')}: ${s.sameRows}</span><span>${tr('差异', 'Diff')}: ${s.diffRows} (${s.diffCells} ${tr('格', 'cells')})</span><span>${tr('仅左侧', 'Left only')}: ${s.leftOnlyRows}</span><span>${tr('仅右侧', 'Right only')}: ${s.rightOnlyRows}</span></div>`,
   );
   parts.push(`<table><thead><tr><th>${tr('状态', 'Status')}</th><th>L#</th><th>R#</th>`);
   res.headers.forEach((h, i) => {
@@ -1027,7 +1084,7 @@ onUnmounted(() => {
 <template>
   <div ref="rootEl" class="session-view" @keydown="onKeydown" @contextmenu="onViewContextMenu">
     <div class="session-toolbar">
-      <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare">
+      <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
       </button>
       <div class="toolbar-sep" />
@@ -1036,22 +1093,22 @@ onUnmounted(() => {
       <button class="btn sm" :class="{ active: filterMode === 'same' }" @click="filterMode = 'same'">{{ t('filterSame') }}</button>
 
       <div class="toolbar-sep" />
-      <select v-model="delimiter" class="select" :title="tr('分隔符', 'Delimiter')" @change="runCompare">
+      <select v-model="delimiter" class="select" :title="tr('分隔符', 'Delimiter')" @change="runCompare()">
         <option value="">{{ tr('自动分隔符', 'Auto delimiter') }}</option>
         <option value=",">{{ tr('逗号 (,)', 'Comma (,)') }}</option>
         <option value="\t">{{ tr('制表符 (TSV)', 'Tab (TSV)') }}</option>
         <option value=";">{{ tr('分号 (;)', 'Semicolon (;)') }}</option>
         <option value="|">{{ tr('竖线 (|)', 'Pipe (|)') }}</option>
       </select>
-      <label class="tbl-opt"><input v-model="hasHeader" type="checkbox" @change="runCompare" /> {{ tr('首行表头', 'Header row') }}</label>
+      <label class="tbl-opt"><input v-model="hasHeader" type="checkbox" @change="runCompare()" /> {{ tr('首行表头', 'Header row') }}</label>
       <label class="tbl-opt" :title="tr('列顺序不同时按表头名称匹配列', 'Match columns by header name when column order differs')">
         <input v-model="alignByHeader" type="checkbox" :disabled="!hasHeader" @change="onAlignToggle" /> {{ tr('按表头对齐列', 'Align columns by header') }}
       </label>
-      <label class="tbl-opt"><input v-model="ignoreCase" type="checkbox" @change="runCompare" /> {{ t('ignoreCase') }}</label>
-      <label class="tbl-opt"><input v-model="ignoreWhitespace" type="checkbox" @change="runCompare" /> {{ tr('忽略首尾空格', 'Trim whitespace') }}</label>
+      <label class="tbl-opt"><input v-model="ignoreCase" type="checkbox" @change="runCompare()" /> {{ t('ignoreCase') }}</label>
+      <label class="tbl-opt"><input v-model="ignoreWhitespace" type="checkbox" @change="runCompare()" /> {{ tr('忽略首尾空格', 'Trim whitespace') }}</label>
       <label class="tbl-opt">
         {{ t('numericTol') }}:
-        <input v-model="numericTol" class="input mono" style="width: 66px" placeholder="0.001" @change="runCompare" />
+        <input v-model="numericTol" class="input mono" style="width: 66px" placeholder="0.001" @change="runCompare()" />
       </label>
       <label class="tbl-opt"><input v-model="onlyDiffCols" type="checkbox" /> {{ tr('仅差异列', 'Diff columns only') }}</label>
 
@@ -1106,17 +1163,25 @@ onUnmounted(() => {
     <div class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / JSON...', 'Left CSV / TSV / XLSX / JSON...')" @keydown.enter="runCompare" />
-        <select v-if="result && result.leftSheets.length > 0" v-model="leftSheet" class="select" style="width: 110px" @change="runCompare">
+        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / JSON...', 'Left CSV / TSV / XLSX / JSON...')" @keydown.enter="runCompare()" />
+        <select v-if="result && result.leftSheets.length > 0" v-model="leftSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.leftSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
       </div>
-      <Icon name="tableCompare" :size="15" />
+      <button
+        class="btn ghost sm"
+        :title="t('swap')"
+        :aria-label="t('swap')"
+        :disabled="!leftPathIn && !rightPathIn"
+        @click="swapSides"
+      >
+        <Icon name="swap" :size="14" />
+      </button>
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / JSON...', 'Right CSV / TSV / XLSX / JSON...')" @keydown.enter="runCompare" />
-        <select v-if="result && result.rightSheets.length > 0" v-model="rightSheet" class="select" style="width: 110px" @change="runCompare">
+        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / JSON...', 'Right CSV / TSV / XLSX / JSON...')" @keydown.enter="runCompare()" />
+        <select v-if="result && result.rightSheets.length > 0" v-model="rightSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.rightSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
@@ -1550,12 +1615,14 @@ onUnmounted(() => {
   color: var(--text-muted);
 }
 .cell-search-match {
-  background: rgba(250, 204, 21, 0.24);
-  box-shadow: inset 0 0 0 1px rgba(202, 138, 4, 0.55);
+  background: var(--find-hit-bg);
+  color: var(--find-hit-fg);
+  box-shadow: inset 0 0 0 1px var(--find-active-border);
 }
 .cell-search-active {
-  background: rgba(250, 204, 21, 0.48);
-  box-shadow: inset 0 0 0 2px #d97706;
+  background: var(--find-active-bg);
+  color: var(--find-hit-fg);
+  box-shadow: inset 0 0 0 2px var(--find-active-border);
 }
 .tbl-search-bar {
   margin-left: auto;

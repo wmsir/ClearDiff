@@ -76,6 +76,7 @@ function swapSides() {
 function onSyncContextMenu(ev: MouseEvent) {
   const tag = (ev.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (window.getSelection()?.toString().trim()) return;
   if (!leftInput.value.trim() && !rightInput.value.trim()) return;
   ev.preventDefault();
   sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
@@ -140,7 +141,13 @@ watch(
       leftInput.value = nextL;
       changed = true;
     }
-    if (nextR && nextR !== rightInput.value.trim()) {
+    if (r === '') {
+      if (rightInput.value.trim()) {
+        rightInput.value = '';
+        plan.value = null;
+        lastReport.value = null;
+      }
+    } else if (nextR && nextR !== rightInput.value.trim()) {
       rightInput.value = nextR;
       changed = true;
     }
@@ -514,7 +521,16 @@ onMounted(() => {
         />
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
       </div>
-      <Icon name="folderSync" :size="16" />
+      <button
+        type="button"
+        class="btn ghost sm"
+        :disabled="!leftInput && !rightInput"
+        :title="tr('交换左右两侧文件夹', 'Swap Left and Right folders')"
+        :aria-label="tr('交换左右两侧文件夹', 'Swap Left and Right folders')"
+        @click="swapSides"
+      >
+        ⇄
+      </button>
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
         <input

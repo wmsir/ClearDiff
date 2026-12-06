@@ -438,13 +438,22 @@ watch(
     let needLeft = false;
     let needRight = false;
 
+    let clearedRight = false;
     if (l && l !== leftPathInput.value.trim()) {
       leftPathInput.value = l;
       needLeft = true;
     }
-    if (r && r !== rightPathInput.value.trim()) {
-      rightPathInput.value = r;
-      needRight = true;
+    if (r !== rightPathInput.value.trim()) {
+      if (r) {
+        rightPathInput.value = r;
+        needRight = true;
+      } else if (rightPathInput.value.trim()) {
+        rightPathInput.value = '';
+        rightText.value = '';
+        rightLabel.value = '';
+        rightDirty.value = false;
+        clearedRight = true;
+      }
     }
 
     if (needLeft && needRight) {
@@ -455,6 +464,8 @@ watch(
       await computeDiff();
     } else if (needRight) {
       await loadSide('right', null, true);
+      await computeDiff();
+    } else if (clearedRight) {
       await computeDiff();
     }
   },
@@ -2962,7 +2973,7 @@ onBeforeUnmount(() => {
         <button
           class="seg-btn"
           :class="{ active: viewMode === 'sideBySide' && !editRawMode }"
-          :title="tr('左右并排对比（含 IDEA 贝塞尔差异连线）', 'Side-by-side comparison with Bezier ribbons')"
+          :title="tr('左右并排对比（含贝塞尔差异连线）', 'Side-by-side comparison with Bezier ribbons')"
           @click="setViewMode('sideBySide')"
         >
           {{ tr('并排', 'Split') }}
@@ -4781,8 +4792,8 @@ onBeforeUnmount(() => {
 }
 :deep(mark.find-hl),
 mark.find-hl {
-  background: #fde047;
-  color: #111318;
+  background: var(--find-hit-bg);
+  color: var(--find-hit-fg);
   border-radius: 2px;
   padding: 0 1px;
   font-weight: 600;
@@ -4910,10 +4921,13 @@ mark.find-hl {
   border-radius: 8px;
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
-  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.22);
+  box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+:global(:root[data-theme='dark']) .td-ctx-menu {
+  background: var(--bg-elevated);
 }
 .td-ctx-item {
   width: 100%;

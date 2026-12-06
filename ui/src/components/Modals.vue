@@ -73,7 +73,7 @@ const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期
 五、您的权利与联系方式
 您可随时在此处查阅完整条款或点击「撤回隐私同意」（立即清空全部本地会话配置、授权缓存与本地运行缓存并退回首次启动确认页）。联系邮箱：admin@fwpt.cn（15 个工作日内回复）。在线隐私政策地址：https://fwpt.cn/cleardiff-privacy.html`;
 
-const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 3 日）
+const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 5 日）
 
 1. 服务说明
 明镜比对 ClearDiff（cn.fwpt.cleardiff，由包头市青山区精诚科创网络科技工作室开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
@@ -86,6 +86,34 @@ const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新�
 
 4. 法律适用与联系
 本协议适用中华人民共和国法律。在线条款地址：https://fwpt.cn/cleardiff-terms.html，技术支持邮箱：admin@fwpt.cn。`;
+
+const HARMONY_PRIVACY_TEXT_EN = `ClearDiff Privacy Policy (Effective: Dec 5, 2026)
+
+1. Operator
+ClearDiff (cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (USCC: 92150204MA7N301753, ICP: 陕ICP备2026025219号).
+
+2. 100% Local Offline & Zero Data Collection
+- All folder compare, sync, 3-way merge, text diff, patch apply, table, hex, image pixel compare, and duplicate scan computations run completely locally offline.
+- No account registration or sign-in is required. We do not collect, transmit, store, or share any personal data, device identifiers, file contents, or usage telemetry.
+- Saved sessions and preferences stay strictly inside the local app sandbox and are never uploaded.
+
+3. Minimal System Permissions
+- Zero network or sensitive permissions are requested (no internet, contacts, location, camera, microphone, or background clipboard access).
+- Only one system-granted permission (FILE_ACCESS_PERSIST) is declared solely to remember files and folders you explicitly chose via the system picker, context menu, drag-and-drop, or Share / Open With so Recent Comparisons and Saved Sessions reopen cleanly after restart.
+
+4. Your Rights & Contact
+You may review these policies anytime here or click "Revoke Privacy Consent" to immediately revoke all persisted grants, erase all local settings/cache, and return to the startup consent screen. Contact: admin@fwpt.cn. Online Policy: https://fwpt.cn/cleardiff-privacy.html`;
+
+const HARMONY_TERMS_TEXT_EN = `ClearDiff Terms of Service (Updated: Dec 5, 2026)
+
+1. Scope
+ClearDiff (cn.fwpt.cleardiff) provides a free, ad-free, 100% offline file and folder comparison and merge workbench.
+
+2. Local File Safety Notice
+Folder sync, 3-way folder merge, in-place save, rename, and delete modify the local files/folders you explicitly selected. Always review the dry-run preview and maintain backups of important files.
+
+3. Governing Law & Contact
+Governed by the laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-terms.html. Support: admin@fwpt.cn.`;
 
 async function handleRevokeHarmonyPrivacy() {
   const isEn = activeLocale.value === 'en-US';
@@ -183,7 +211,8 @@ watch(
 );
 
 const commands = computed(() => {
-  const list = [
+  const isEn = activeLocale.value === 'en-US';
+  const list: Array<{ id: string; label: string; icon: string; kbd?: string }> = [
     { id: 'new:folderCompare', label: `${t('cmdNewPrefix')}${t('folderCompare')}`, icon: 'folderCompare' },
     { id: 'new:folderSync', label: `${t('cmdNewPrefix')}${t('folderSync')}`, icon: 'folderSync' },
     { id: 'new:folderMerge', label: `${t('cmdNewPrefix')}${t('folderMerge')}`, icon: 'folderMerge' },
@@ -194,8 +223,16 @@ const commands = computed(() => {
     { id: 'new:hexCompare', label: `${t('cmdNewPrefix')}${t('hexCompare')}`, icon: 'hexCompare' },
     { id: 'new:pictureCompare', label: `${t('cmdNewPrefix')}${t('pictureCompare')}`, icon: 'pictureCompare' },
     { id: 'new:gitCompare', label: `${t('cmdNewPrefix')}${t('gitCompare')}`, icon: 'gitCompare' },
-    { id: 'action:clipboardCompare', label: `${t('clipboardCompare')} (Ctrl+Shift+V)`, icon: 'clipboard' },
+    { id: 'action:clipboardCompare', label: t('clipboardCompare'), icon: 'clipboard', kbd: 'Ctrl+Shift+V' },
     { id: 'modal:duplicates', label: `${t('cmdToolPrefix')}${t('duplicateFinder')} (SHA-256)`, icon: 'duplicate' },
+    { id: 'tab:home', label: isEn ? 'Go to Home Tab' : '切换到主页标签', icon: 'home' },
+    { id: 'tab:reopenClosed', label: isEn ? 'Reopen Recently Closed Tab' : '恢复刚关闭的标签页', icon: 'refresh', kbd: 'Ctrl+Shift+T' },
+    { id: 'tab:duplicateActive', label: isEn ? 'Duplicate Current Tab' : '复制当前标签页', icon: 'copy' },
+    { id: 'tab:closeActive', label: isEn ? 'Close Current Tab' : '关闭当前标签页', icon: 'close', kbd: 'Ctrl+W' },
+    { id: 'tab:closeOthers', label: isEn ? 'Close Other Tabs' : '关闭其他标签页', icon: 'close' },
+    { id: 'tab:closeAll', label: isEn ? 'Close All Tabs' : '关闭全部标签页', icon: 'close' },
+    { id: 'sessions:export', label: isEn ? 'Export Saved Sessions (.json)' : '导出已保存会话 (.json)', icon: 'download' },
+    { id: 'sessions:import', label: isEn ? 'Import Saved Sessions (.json)' : '导入会话配置 (.json)', icon: 'folder' },
     { id: 'demo:folderCompare', label: `${t('cmdDemoPrefix')}${t('folderCompare')}`, icon: 'sparkle' },
     { id: 'demo:folderMerge', label: `${t('cmdDemoPrefix')}${t('folderMerge')}`, icon: 'sparkle' },
     { id: 'demo:textCompare', label: `${t('cmdDemoPrefix')}${t('textCompare')}`, icon: 'sparkle' },
@@ -206,11 +243,12 @@ const commands = computed(() => {
     { id: 'demo:pictureCompare', label: `${t('cmdDemoPrefix')}${t('pictureCompare')}`, icon: 'sparkle' },
     { id: 'demo:gitCompare', label: `${t('cmdDemoPrefix')}${t('gitCompare')}`, icon: 'sparkle' },
     { id: 'theme:light', label: `${t('cmdThemePrefix')}${t('themeLight')}`, icon: 'sun' },
-    { id: 'theme:dark', label: `${t('cmdThemePrefix')}${t('themeDark')}`, icon: 'sun' },
-    { id: 'theme:eyecare', label: `${t('cmdThemePrefix')}${t('themeEyecare')}`, icon: 'sun' },
+    { id: 'theme:dark', label: `${t('cmdThemePrefix')}${t('themeDark')}`, icon: 'moon' },
+    { id: 'theme:eyecare', label: `${t('cmdThemePrefix')}${t('themeEyecare')}`, icon: 'leaf' },
     { id: 'lang:toggle', label: t('cmdToggleLang'), icon: 'globe' },
     { id: 'modal:preferences', label: t('cmdOpenPrefs'), icon: 'settings' },
-    { id: 'modal:shortcuts', label: t('cmdOpenShortcuts'), icon: 'keyboard' },
+    { id: 'modal:shortcuts', label: t('cmdOpenShortcuts'), icon: 'keyboard', kbd: 'F1' },
+    { id: 'modal:about', label: isHarmony.value ? (isEn ? 'About & Privacy Compliance' : '关于与隐私合规') : t('about'), icon: 'check' },
   ];
   if (!isHarmony.value) {
     list.push({ id: 'action:checkUpdates', label: t('cmdCheckUpdates'), icon: 'update' });
@@ -409,7 +447,8 @@ function applyPreferences() {
             @click="executePaletteCommand(c.id)"
           >
             <Icon :name="c.icon" :size="14" />
-            <span>{{ c.label }}</span>
+            <span style="flex: 1">{{ c.label }}</span>
+            <kbd v-if="c.kbd" class="cmd-kbd">{{ c.kbd }}</kbd>
           </button>
         </div>
       </div>
@@ -487,7 +526,7 @@ function applyPreferences() {
               <option v-for="p in FONT_PRESETS" :key="p.value" :value="p.value">
                 {{ p.labelKey ? t(p.labelKey) : p.label }}
               </option>
-              <option value="__custom__">Custom...</option>
+              <option value="__custom__">{{ activeLocale === 'en-US' ? 'Custom...' : '自定义...' }}</option>
             </select>
             <input
               v-model="localPrefs.editorFontFamily"
@@ -713,7 +752,7 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.15' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.16' }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ isHarmony
             ? (activeLocale === 'en-US'
@@ -723,7 +762,7 @@ function applyPreferences() {
         </p>
         <div class="form-meta mono">
           <template v-if="!isHarmony">
-            <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? 'macOS' : appInfo?.platform === 'linux' ? 'Linux' : '离线工作台' }}</div>
+            <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? 'macOS' : appInfo?.platform === 'linux' ? 'Linux' : (activeLocale === 'en-US' ? 'Offline Workbench' : '离线工作台') }}</div>
             <div>{{ t('aboutWorkspace') }}: {{ appInfo?.workspaceDir || '-' }}</div>
             <div>{{ t('aboutCliGui') }}: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
             <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
@@ -743,7 +782,7 @@ function applyPreferences() {
               :class="aboutLegalTab === 'summary' ? 'primary' : ''"
               @click="aboutLegalTab = 'summary'"
             >
-              合规摘要
+              {{ activeLocale === 'en-US' ? 'Privacy Summary' : '合规摘要' }}
             </button>
             <button
               type="button"
@@ -751,7 +790,7 @@ function applyPreferences() {
               :class="aboutLegalTab === 'privacy' ? 'primary' : ''"
               @click="aboutLegalTab = 'privacy'"
             >
-              《隐私政策》全文
+              {{ activeLocale === 'en-US' ? 'Privacy Policy' : '《隐私政策》全文' }}
             </button>
             <button
               type="button"
@@ -759,23 +798,36 @@ function applyPreferences() {
               :class="aboutLegalTab === 'terms' ? 'primary' : ''"
               @click="aboutLegalTab = 'terms'"
             >
-              《用户协议》全文
+              {{ activeLocale === 'en-US' ? 'Terms of Service' : '《用户协议》全文' }}
             </button>
           </div>
           <div class="harmony-legal-scroll">
             <template v-if="aboutLegalTab === 'summary'">
-              <p style="margin: 0 0 6px 0">
-                <strong>1. 纯本地离线 · 零数据收集：</strong>全部文件、目录、三路合并、表格、二进制与图片比对均在本地完成，无账号注册、无网络请求、无广告与数据追踪。
-              </p>
-              <p style="margin: 0 0 6px 0">
-                <strong>2. 用户主动授权访问：</strong>仅在您主动选择文件/目录、右键对比或通过「打开方式」传入时访问所选目标，并在本地记住该授权以便重启后直接打开最近记录；绝不扫描其他目录。
-              </p>
-              <p style="margin: 0">
-                <strong>3. 随时撤回同意：</strong>点击下方「撤回隐私同意」将立即撤销全部已持久化文件授权、清除本地会话配置与缓存，并退回首次启动隐私确认页。
-              </p>
+              <template v-if="activeLocale === 'en-US'">
+                <p style="margin: 0 0 6px 0">
+                  <strong>1. 100% Local Offline &amp; Zero Data Collection:</strong> All file, folder, 3-way merge, table, hex, and image comparisons run purely on your device with no account, network requests, ads, or telemetry.
+                </p>
+                <p style="margin: 0 0 6px 0">
+                  <strong>2. User-Authorized File Access:</strong> Files and folders are accessed only when explicitly chosen via picker, context menu, drag-and-drop, or Open With, and persisted locally solely so Recent Comparisons reopen smoothly.
+                </p>
+                <p style="margin: 0">
+                  <strong>3. Revoke Anytime:</strong> Click "Revoke Privacy Consent" below to immediately revoke all persisted file grants, erase local sessions and cache, and return to the startup consent screen.
+                </p>
+              </template>
+              <template v-else>
+                <p style="margin: 0 0 6px 0">
+                  <strong>1. 纯本地离线 · 零数据收集：</strong>全部文件、目录、三路合并、表格、二进制与图片比对均在本地完成，无账号注册、无网络请求、无广告与数据追踪。
+                </p>
+                <p style="margin: 0 0 6px 0">
+                  <strong>2. 用户主动授权访问：</strong>仅在您主动选择文件/目录、右键对比或通过「打开方式」传入时访问所选目标，并在本地记住该授权以便重启后直接打开最近记录；绝不扫描其他目录。
+                </p>
+                <p style="margin: 0">
+                  <strong>3. 随时撤回同意：</strong>点击下方「撤回隐私同意」将立即撤销全部已持久化文件授权、清除本地会话配置与缓存，并退回首次启动隐私确认页。
+                </p>
+              </template>
             </template>
-            <pre v-else-if="aboutLegalTab === 'privacy'" class="harmony-legal-pre">{{ HARMONY_PRIVACY_TEXT }}</pre>
-            <pre v-else class="harmony-legal-pre">{{ HARMONY_TERMS_TEXT }}</pre>
+            <pre v-else-if="aboutLegalTab === 'privacy'" class="harmony-legal-pre">{{ activeLocale === 'en-US' ? HARMONY_PRIVACY_TEXT_EN : HARMONY_PRIVACY_TEXT }}</pre>
+            <pre v-else class="harmony-legal-pre">{{ activeLocale === 'en-US' ? HARMONY_TERMS_TEXT_EN : HARMONY_TERMS_TEXT }}</pre>
           </div>
         </div>
       </div>
@@ -818,6 +870,10 @@ function applyPreferences() {
 .cmd-item.selected {
   background: var(--accent-soft);
   color: var(--accent);
+}
+.cmd-kbd {
+  margin-left: auto;
+  opacity: 0.78;
 }
 .form-stack {
   display: flex;

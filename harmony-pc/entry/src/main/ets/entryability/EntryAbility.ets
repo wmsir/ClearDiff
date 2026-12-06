@@ -14,6 +14,18 @@ export default class EntryAbility extends UIAbility {
   private isWindowMaximized: boolean = false;
   private lastNormalWidth: number = 0;
   private lastNormalHeight: number = 0;
+  private restoringWindowState: boolean = false;
+
+  private flushWindowState(): void {
+    if (this.lastNormalWidth >= 600 && this.lastNormalHeight >= 400) {
+      const snapshot: WindowStateDto = {
+        width: this.lastNormalWidth,
+        height: this.lastNormalHeight,
+        maximized: this.isWindowMaximized
+      };
+      HarmonyRuntimeHolder.writeWindowState(snapshot);
+    }
+  }
 
   private scheduleSaveWindowState(): void {
     if (this.windowStateSaveTimer !== -1) {
@@ -21,14 +33,7 @@ export default class EntryAbility extends UIAbility {
     }
     this.windowStateSaveTimer = setTimeout(() => {
       this.windowStateSaveTimer = -1;
-      if (this.lastNormalWidth >= 600 && this.lastNormalHeight >= 400) {
-        const snapshot: WindowStateDto = {
-          width: this.lastNormalWidth,
-          height: this.lastNormalHeight,
-          maximized: this.isWindowMaximized
-        };
-        HarmonyRuntimeHolder.writeWindowState(snapshot);
-      }
+      this.flushWindowState();
     }, 400);
   }
 
@@ -200,15 +205,39 @@ export default class EntryAbility extends UIAbility {
           this.lastNormalWidth = targetW;
           this.lastNormalHeight = targetH;
           this.isWindowMaximized = shouldMaximize;
-          win.resize(targetW, targetH).then(() => {
+          this.restoringWindowState = true;
+          win.resize(targetW, targetH).then((): Promise<void> => {
             if (shouldMaximize) {
-              win.maximize().catch(() => {});
+              return win.maximize();
             }
-          }).catch(() => {});
+            return Promise.resolve();
+          }).catch(() => {
+            // Ignore resize/maximize failure on restricted window states
+          }).finally(() => {
+            this.restoringWindowState = false;
+            try {
+              this.isWindowMaximized = win.getWindowStatus() === window.WindowStatusType.MAXIMIZE;
+            } catch {
+              // ignore unsupported status query
+            }
+          });
 
           try {
             win.on('windowSizeChange', (size: window.Size) => {
-              if (!this.isWindowMaximized && size.width >= 600 && size.height >= 400) {
+              if (this.restoringWindowState || this.isWindowMaximized) {
+                return;
+              }
+              let status: window.WindowStatusType = window.WindowStatusType.UNDEFINED;
+              try {
+                status = win.getWindowStatus();
+              } catch {
+                return;
+              }
+              if (
+                status === window.WindowStatusType.FLOATING &&
+                size.width >= 600 &&
+                size.height >= 400
+              ) {
                 this.lastNormalWidth = size.width;
                 this.lastNormalHeight = size.height;
                 this.scheduleSaveWindowState();
@@ -219,6 +248,9 @@ export default class EntryAbility extends UIAbility {
           }
           try {
             win.on('windowStatusChange', (status: window.WindowStatusType) => {
+              if (this.restoringWindowState) {
+                return;
+              }
               const nextMax = status === window.WindowStatusType.MAXIMIZE;
               if (this.isWindowMaximized !== nextMax) {
                 this.isWindowMaximized = nextMax;
@@ -230,7 +262,7 @@ export default class EntryAbility extends UIAbility {
           }
           try {
             win.on('windowWillClose', async (): Promise<boolean> => {
-              if (!HarmonyRuntimeHolder.getHasUnsavedChanges()) {
+              if (!HarmonyRuntimeHolder.getHasUnsavedChanges() || !HarmonyRuntimeHolder.isWebCloseHandlerLive()) {
                 return false;
               }
               HarmonyRuntimeHolder.notifyWindowCloseRequested();
@@ -253,7 +285,10 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
-    this.clearWindowStateTimer();
+    if (this.windowStateSaveTimer !== -1) {
+      this.clearWindowStateTimer();
+      this.flushWindowState();
+    }
     const win = HarmonyRuntimeHolder.getMainWindow();
     if (win) {
       try {

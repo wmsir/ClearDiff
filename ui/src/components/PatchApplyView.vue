@@ -2,8 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
+import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
 import { pickFile, readClipboardText, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
+import type { SessionKind } from '../api/types';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import { basename, countLines, detectLanguage } from '../utils/format';
 import {
@@ -43,10 +45,13 @@ const emit = defineEmits<{
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
   (e: 'dirty-change', dirty: boolean): void;
+  (e: 'open-tab', kind: SessionKind, leftPath: string, rightPath: string): void;
 }>();
 
 const rootRef = ref<HTMLElement | null>(null);
 const diffPaneRef = ref<InstanceType<typeof IdeaDiffPane> | null>(null);
+const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
+const LARGE_RAW_PREVIEW_THRESHOLD = 512 * 1024;
 
 const targetPathInput = ref(props.leftPath ?? '');
 const patchPathInput = ref(props.rightPath ?? '');
@@ -227,26 +232,43 @@ async function runPatchPreview() {
     parsedPatch.value = null;
     applyResult.value = null;
     previewOutputText.value = targetText.value;
+    outputDirty.value = false;
+    outputEditedManually.value = false;
     updateStatusBar();
   } finally {
     if (seq === applySeq) computing.value = false;
   }
 }
 
+async function confirmDiscardManualEdits(): Promise<boolean> {
+  if (!outputEditedManually.value) return true;
+  return appConfirm(
+    tr('你已手动编辑补丁预览输出，继续将覆盖未保存的手动修改，是否继续？', 'You have manual edits in the patched output. Continuing will overwrite them. Continue?'),
+    { title: tr('覆盖手动编辑', 'Overwrite Manual Edits'), danger: true },
+  );
+}
+
 function schedulePatchPreview() {
   if (debounceTimer != null) window.clearTimeout(debounceTimer);
+  // Avoid blocking the main thread on every keystroke when raw target/patch exceeds 512 KB
+  if (targetText.value.length + patchText.value.length > LARGE_RAW_PREVIEW_THRESHOLD) {
+    emit('status', tr('文本较大，已暂停实时重算，请点击「重新应用补丁」刷新预览', 'Large input — live auto-preview paused; click Re-apply Patch to refresh'));
+    return;
+  }
   debounceTimer = window.setTimeout(() => {
     void runPatchPreview();
   }, 160);
 }
 
-function onOptionsChange() {
+async function onOptionsChange() {
+  if (!(await confirmDiscardManualEdits())) return;
   emitDefaultOptions();
   void runPatchPreview();
 }
 
-function selectPatchFile(idx: number) {
+async function selectPatchFile(idx: number) {
   if (selectedFileIndex.value === idx) return;
+  if (!(await confirmDiscardManualEdits())) return;
   selectedFileIndex.value = idx;
   expandedRejected.value = new Set();
   void runPatchPreview();
@@ -298,6 +320,7 @@ async function loadBothFiles() {
 }
 
 async function browseTarget() {
+  if (!(await confirmDiscardManualEdits())) return;
   const picked = await pickFile(tr('选择目标文件', 'Select Target File'));
   if (!picked) return;
   targetPathInput.value = picked;
@@ -306,6 +329,7 @@ async function browseTarget() {
 }
 
 async function browsePatch() {
+  if (!(await confirmDiscardManualEdits())) return;
   const picked = await pickFile(tr('选择补丁文件 (.patch / .diff)', 'Select Patch File (.patch / .diff)'));
   if (!picked) return;
   patchPathInput.value = picked;
@@ -314,6 +338,7 @@ async function browsePatch() {
 }
 
 async function pasteInto(which: 'target' | 'patch') {
+  if (!(await confirmDiscardManualEdits())) return;
   let clip: string | null = null;
   try {
     clip = await readClipboardText();
@@ -348,7 +373,8 @@ async function pasteInto(which: 'target' | 'patch') {
   await runPatchPreview();
 }
 
-function loadSampleDemo() {
+async function loadSampleDemo() {
+  if (!(await confirmDiscardManualEdits())) return;
   targetPathInput.value = '';
   patchPathInput.value = '';
   targetText.value = [
@@ -472,6 +498,8 @@ async function savePatchedOutput(saveAs: boolean) {
       targetText.value = previewOutputText.value;
       outputDirty.value = false;
       outputEditedManually.value = false;
+      applyResult.value = null;
+      updateStatusBar();
     }
     emit(
       'notify',
@@ -496,9 +524,16 @@ watch(
       targetPathInput.value = tPath;
       changed = true;
     }
-    if (pPath && pPath !== patchPathInput.value.trim()) {
+    if (pPath !== patchPathInput.value.trim()) {
       patchPathInput.value = pPath;
-      changed = true;
+      if (!pPath) {
+        patchText.value = '';
+        parsedPatch.value = null;
+        applyResult.value = null;
+        outputDirty.value = false;
+      } else {
+        changed = true;
+      }
     }
     if (changed) {
       await loadBothFiles();
@@ -552,8 +587,19 @@ watch(
   },
 );
 
+function onPatchContextMenu(ev: MouseEvent) {
+  const tag = (ev.target as HTMLElement | null)?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (window.getSelection()?.toString().trim()) return;
+  if (!targetPathInput.value.trim() && !patchPathInput.value.trim()) return;
+  ev.preventDefault();
+  sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
+}
+
 function handleKeydown(ev: KeyboardEvent) {
   if (!rootRef.value || rootRef.value.offsetParent === null) return;
+  if (ev.defaultPrevented) return;
+  if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
   const activeEl = document.activeElement;
   const inForeignInput =
     activeEl &&
@@ -562,8 +608,17 @@ function handleKeydown(ev: KeyboardEvent) {
   if (inForeignInput) return;
 
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
-    ev.preventDefault();
-    void savePatchedOutput(ev.shiftKey);
+    // Ctrl+Shift+S always saves as; plain Ctrl+S is delegated to IdeaDiffPane's @save-right unless focus is outside IdeaDiffPane
+    if (ev.shiftKey) {
+      ev.preventDefault();
+      void savePatchedOutput(true);
+    } else {
+      const paneEl = (diffPaneRef.value as unknown as { $el?: HTMLElement } | null)?.$el;
+      if (!paneEl || !activeEl || !paneEl.contains(activeEl)) {
+        ev.preventDefault();
+        void savePatchedOutput(false);
+      }
+    }
   }
 }
 
@@ -585,7 +640,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="session-view">
+  <div ref="rootRef" class="session-view" @contextmenu="onPatchContextMenu">
     <!-- Top Patch Apply Toolbar -->
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="computing" @click="runPatchPreview">
@@ -862,6 +917,16 @@ onBeforeUnmount(() => {
         />
       </div>
     </div>
+    <SessionContextMenu
+      :menu="sessionCtxMenu"
+      :left-path="targetPathInput"
+      :right-path="patchPathInput"
+      :can-open-text="true"
+      :can-open-hex="true"
+      @close="sessionCtxMenu = null"
+      @open-tab="(kind, l, r) => emit('open-tab', kind, l, r)"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
   </div>
 </template>
 

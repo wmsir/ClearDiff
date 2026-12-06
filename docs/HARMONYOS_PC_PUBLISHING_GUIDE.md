@@ -4,7 +4,7 @@
 >
 > - **工程目录**：`harmony-pc/`
 > - **一键编译签名脚本**：`../scripts/build_cleardiff_harmony_app.py`
-> - **当前版本**：`v1.0.15`（`versionCode: 10015`，`compatibleSdkVersion: 5.0.3(15)`，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证 Release 编译及 `app_check_tool.jar` 静态扫描通过）
+> - **当前版本**：`v1.0.16`（`versionCode: 10016`，`compatibleSdkVersion: 5.0.3(15)`，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证 Release 编译及 `app_check_tool.jar` 静态扫描通过）
 > - **华为 `CodeLinter` 静态扫描**：`No defects found in your code.`（0 Errors / 0 Warnings / 0 Suggestions）
 > - **华为 `hvigorw` ArkTS 严格编译**：0 Errors / 0 Warnings，产出轻量级 `.hap`（1.19 MB）/ `.app`（1.19 MB）
 > - **自动化安全与 E2E 校验**：严格离线 CSP（零外部网络请求）+ Playwright 鸿蒙桥接 17 项全功能与 `960×620` / `1400×900` / `1920×1080` 多窗口验收（0 控制台错误 / 0 CSP 违规 / 0 原生弹窗）
@@ -119,7 +119,7 @@
 
 | 表单字段 | 填写内容 |
 |---|---|
-| **版本号 / VersionCode** | `1.0.15` / `10015` |
+| **版本号 / VersionCode** | `1.0.16` / `10016` |
 | **收费模式** | `免费`（无内购 IAP） |
 | **是否包含广告** | `否`（无开屏/横幅/插屏广告） |
 | **发布国家/地区** | `中国大陆` |
@@ -182,11 +182,11 @@
      python C:\project\fwpt\scripts\build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools
      ```
    - 产物输出在 `C:\project\fwpt\secrets\harmony\cleardiff\release\`：
-     - `ClearDiff-v1.0.15-harmony-pc-signed.app`（上传华为 AGC 正式上架）
-     - `ClearDiff-v1.0.15-harmony-pc-signed.hap`（安装至真机/模拟器/AGC 云测试验收）
+     - `ClearDiff-v1.0.16-harmony-pc-signed.app`（上传华为 AGC 正式上架）
+     - `ClearDiff-v1.0.16-harmony-pc-signed.hap`（安装至真机/模拟器/AGC 云测试验收）
 2. **可选终验方式（三选一）**：
-   - **华为 AGC 云测试 / 云调试（免买设备、免装模拟器，推荐）**：登录 AppGallery Connect →「质量 → 云调试 / 云测试」选择 **MateBook / 2in1 鸿蒙 PC 云真机**，上传 `ClearDiff-v1.0.15-harmony-pc-signed.hap`，验证冷启动隐私页、深浅色切换、点同意进主页、体验示例、调起系统文件选择器、桌面多选文件夹右键/拖拽对比与撤回隐私同意。
-   - **DevEco Studio 本地 `Huawei_2in1` 模拟器**：在 DevEco Studio 的 `Device Manager` 中下载 HarmonyOS 5/6 `2in1` 系统镜像并启动虚拟设备，通过 `hdc install ClearDiff-v1.0.15-harmony-pc-signed.hap` 安装实测。
+   - **华为 AGC 云测试 / 云调试（免买设备、免装模拟器，推荐）**：登录 AppGallery Connect →「质量 → 云调试 / 云测试」选择 **MateBook / 2in1 鸿蒙 PC 云真机**，上传 `ClearDiff-v1.0.16-harmony-pc-signed.hap`，验证冷启动隐私页、深浅色切换、点同意进主页、体验示例、调起系统文件选择器、桌面多选文件夹右键/拖拽对比与撤回隐私同意。
+   - **DevEco Studio 本地 `Huawei_2in1` 模拟器**：在 DevEco Studio 的 `Device Manager` 中下载 HarmonyOS 5/6 `2in1` 系统镜像并启动虚拟设备，通过 `hdc install ClearDiff-v1.0.16-harmony-pc-signed.hap` 安装实测。
    - **华为鸿蒙 PC 真机**：开启开发者模式并用 `hdc install` 安装 `*-signed.hap` 实测。
 3. **工信部鸿蒙 APP 备案**：
    - 主体备案号 `陕ICP备2026025219号`，平台选 `HarmonyOS`，软件包名填 `cn.fwpt.cleardiff`；若复用现有发布证书，公钥与证书 MD5/SHA-256 指纹与现有已备案鸿蒙应用一致。

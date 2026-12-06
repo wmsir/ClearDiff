@@ -901,6 +901,12 @@ function onKeyDown(ev: KeyboardEvent) {
   }
 }
 
+function swapLeftRight() {
+  [leftInput.value, rightInput.value] = [rightInput.value, leftInput.value];
+  emit('update-paths', leftInput.value.trim(), rightInput.value.trim(), baseInput.value.trim(), outputInput.value.trim());
+  if (allPathsSet.value) void runCompare();
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown);
   if (allPathsSet.value) void runCompare();
@@ -918,6 +924,15 @@ onBeforeUnmount(() => {
       <button class="btn" :disabled="loading || !allPathsSet" @click="runCompare()">
         <Icon name="refresh" :size="14" />
         {{ plan ? tr('重新对比', 'Recompare') : t('compare') }}
+      </button>
+      <button
+        type="button"
+        class="btn sm"
+        :disabled="loading || executing || (!leftInput.trim() && !rightInput.trim())"
+        :title="tr('交换左侧与右侧文件夹', 'Swap Left and Right folders')"
+        @click="swapLeftRight"
+      >
+        ⇄ {{ tr('交换左右', 'Swap L⇄R') }}
       </button>
       <button
         class="btn"

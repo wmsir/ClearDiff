@@ -165,10 +165,13 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   background: var(--bg-panel);
   border: 1px solid var(--border-strong);
-  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.22);
+  box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+:global(:root[data-theme='dark']) .scm-menu {
+  background: var(--bg-elevated);
 }
 .scm-item {
   width: 100%;

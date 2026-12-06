@@ -531,10 +531,11 @@ async function saveMergedOutput() {
 const mergeSearchOpen = ref(false);
 const mergeSearchQuery = ref('');
 const mergeSearchInputEl = ref<HTMLInputElement | null>(null);
+const customEditorEl = ref<HTMLTextAreaElement | null>(null);
 const mergeSearchIdx = ref(0);
 const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
 
-const mergeSearchMatches = computed<number[]>(() => {
+const mergeHunkMatches = computed<number[]>(() => {
   const q = mergeSearchQuery.value.trim().toLowerCase();
   if (!q || !result.value) return [];
   const ids: number[] = [];
@@ -545,12 +546,51 @@ const mergeSearchMatches = computed<number[]>(() => {
   return ids;
 });
 
+const mergeFreeEditMatches = computed<Array<{ start: number; end: number }>>(() => {
+  const q = mergeSearchQuery.value.trim().toLowerCase();
+  if (!q || !customOutputMode.value) return [];
+  const hay = customOutputText.value.toLowerCase();
+  const hits: Array<{ start: number; end: number }> = [];
+  let from = 0;
+  while (from <= hay.length && hits.length < 5000) {
+    const pos = hay.indexOf(q, from);
+    if (pos < 0) break;
+    hits.push({ start: pos, end: pos + q.length });
+    from = pos + Math.max(1, q.length);
+  }
+  return hits;
+});
+
+const mergeSearchMatches = computed(() =>
+  customOutputMode.value ? mergeFreeEditMatches.value : mergeHunkMatches.value,
+);
+
+const mergeSearchHunkSet = computed(() => new Set(mergeHunkMatches.value));
+const activeSearchHunkId = computed<number | null>(() => {
+  if (customOutputMode.value) return null;
+  const id = mergeHunkMatches.value[mergeSearchIdx.value];
+  return id !== undefined ? id : null;
+});
+
 function scrollToMergeMatch(idx: number) {
   const list = mergeSearchMatches.value;
   if (list.length === 0) return;
   const wrapped = ((idx % list.length) + list.length) % list.length;
   mergeSearchIdx.value = wrapped;
-  const el = rootRef.value?.querySelector(`[data-merge-hunk="${list[wrapped]}"]`) as HTMLElement | null;
+  if (customOutputMode.value) {
+    const hit = mergeFreeEditMatches.value[wrapped];
+    const ta = customEditorEl.value;
+    if (hit && ta) {
+      ta.focus();
+      ta.setSelectionRange(hit.start, hit.end);
+      // Approximate line scroll inside textarea
+      const lineIdx = customOutputText.value.slice(0, hit.start).split('\n').length - 1;
+      ta.scrollTop = Math.max(0, lineIdx * 20 - Math.floor(ta.clientHeight / 3));
+    }
+    return;
+  }
+  const hunkId = mergeHunkMatches.value[wrapped];
+  const el = rootRef.value?.querySelector(`[data-merge-hunk="${hunkId}"]`) as HTMLElement | null;
   if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
@@ -573,12 +613,28 @@ function closeMergeSearch() {
   mergeSearchOpen.value = false;
 }
 
-watch(mergeSearchQuery, () => {
+watch([mergeSearchQuery, customOutputMode], () => {
   mergeSearchIdx.value = 0;
   if (mergeSearchMatches.value.length > 0) scrollToMergeMatch(0);
 });
 
-function swapLeftRight() {
+watch(mergeSearchMatches, (list) => {
+  if (list.length === 0) mergeSearchIdx.value = 0;
+  else if (mergeSearchIdx.value >= list.length) mergeSearchIdx.value = list.length - 1;
+});
+
+watch(outputPathIn, (nextOut) => {
+  emit('update-paths', leftPathIn.value, rightPathIn.value, basePathIn.value, nextOut);
+});
+
+async function swapLeftRight() {
+  if (hasUnsavedWork()) {
+    const ok = await appConfirm(
+      tr('交换左右两侧将重新计算三路合并并放弃当前未保存修改，是否继续？', 'Swapping Left & Right will re-run the 3-way merge and discard unsaved edits. Continue?'),
+      { title: tr('交换左右两侧', 'Swap Left & Right'), danger: true },
+    );
+    if (!ok) return;
+  }
   [leftPathIn.value, rightPathIn.value] = [rightPathIn.value, leftPathIn.value];
   [leftText.value, rightText.value] = [rightText.value, leftText.value];
   emit('update-paths', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
@@ -588,6 +644,7 @@ function swapLeftRight() {
 function onMergeContextMenu(ev: MouseEvent) {
   const tag = (ev.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (window.getSelection()?.toString().trim()) return;
   if (!leftPathIn.value.trim() && !rightPathIn.value.trim() && !basePathIn.value.trim()) return;
   ev.preventDefault();
   sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
@@ -649,6 +706,15 @@ onBeforeUnmount(() => {
     <div class="session-toolbar">
       <button class="btn primary sm" @click="loadAllAndMerge(true)">
         <Icon name="refresh" :size="13" /> {{ tr('重新合并', 'Re-Merge') }}
+      </button>
+      <button
+        class="btn sm"
+        :title="t('swap')"
+        :aria-label="t('swap')"
+        :disabled="!leftPathIn && !rightPathIn && !leftText && !rightText"
+        @click="swapLeftRight"
+      >
+        <Icon name="swap" :size="13" /> {{ t('swap') }}
       </button>
       <div class="toolbar-sep" />
       <button
@@ -828,7 +894,14 @@ onBeforeUnmount(() => {
           :key="hunk.id"
           :data-merge-hunk="hunk.id"
           class="merge-hunk-block"
-          :class="[`mk-${hunk.kind}`, { resolved: hunk.kind === 'conflict' && hunk.resolution !== 'unresolved' }]"
+          :class="[
+            `mk-${hunk.kind}`,
+            {
+              resolved: hunk.kind === 'conflict' && hunk.resolution !== 'unresolved',
+              'merge-hunk-match': !customOutputMode && mergeSearchHunkSet.has(hunk.id),
+              'merge-hunk-match-active': activeSearchHunkId === hunk.id,
+            },
+          ]"
         >
           <!-- Conflict Action Bar -->
           <div v-if="hunk.kind !== 'equal'" class="mh-bar">
@@ -899,6 +972,7 @@ onBeforeUnmount(() => {
         </div>
         <textarea
           v-if="customOutputMode"
+          ref="customEditorEl"
           v-model="customOutputText"
           class="mo-editor"
           :style="codePaneStyle"
@@ -1080,5 +1154,13 @@ onBeforeUnmount(() => {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-secondary);
+}
+.merge-hunk-match {
+  box-shadow: inset 0 0 0 1px var(--find-active-border);
+  background: var(--find-hit-bg);
+}
+.merge-hunk-match-active {
+  box-shadow: inset 0 0 0 2px var(--find-active-border);
+  background: var(--find-active-bg);
 }
 </style>

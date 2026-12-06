@@ -234,14 +234,14 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.15',
+      version: harmony.getAppVersion() || '1.0.16',
       platform: 'harmonyos-pc',
       arch: 'arm64',
-      workspaceDir: '本机离线工作区',
+      workspaceDir: getHarmonySystemLanguage() === 'en-US' ? 'Local Offline Workspace' : '本机离线工作区',
     };
   }
   return {
-    version: '1.0.15',
+    version: '1.0.16',
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
@@ -1116,11 +1116,48 @@ export async function saveExportReport(
     ? 'text/csv'
     : extensions.includes('json')
       ? 'application/json'
-      : extensions.includes('patch') || extensions.includes('diff')
+      : extensions.includes('patch') || extensions.includes('diff') || extensions.includes('txt')
         ? 'text/plain'
         : 'text/html';
   const web = await loadWebEngine();
   return web.downloadOrSaveReportWeb(defaultFileName, content, mime);
+}
+
+export async function saveBinaryDataUrl(
+  defaultFileName: string,
+  dataUrl: string,
+): Promise<string | null> {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) {
+    throw new Error('无效的图像数据 / Invalid image data URL');
+  }
+  const header = dataUrl.slice(0, commaIdx);
+  const base64Body = dataUrl.slice(commaIdx + 1);
+  const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
+  const mime = mimeMatch?.[1] || 'application/octet-stream';
+
+  const harmony = getHarmonyBridge();
+  if (harmony) {
+    const saved = await harmony.saveFile(defaultFileName, base64Body, mime);
+    return saved || null;
+  }
+
+  const binStr = atob(base64Body);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = defaultFileName;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return defaultFileName;
 }
 
 export async function formatStructuredText(

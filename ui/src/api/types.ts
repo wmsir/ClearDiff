@@ -824,6 +824,7 @@ export interface WorkbenchTab {
   basePath?: string;
   outputPath?: string;
   dirty?: boolean;
+  statusText?: string;
   sessionId?: string;
   refreshNonce?: number;
   refreshPaths?: string[];

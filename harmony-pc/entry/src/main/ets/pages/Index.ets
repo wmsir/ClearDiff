@@ -112,6 +112,7 @@ struct Index {
     }
     webview.WebviewController.setWebDebuggingAccess(false);
     this.privacyAccepted = this.bridge.readPrivacyAccepted();
+    this.syncWebCloseHandlerLive();
     if (this.privacyAccepted) {
       this.bridge.restorePersistedGrants();
     }
@@ -122,9 +123,11 @@ struct Index {
         this.pageReady = false;
         this.renderCrashed = false;
         this.legalTab = 'summary';
+        this.syncWebCloseHandlerLive();
       } else {
         this.privacyAccepted = true;
         this.renderCrashed = false;
+        this.syncWebCloseHandlerLive();
         this.armReadyTimer();
       }
     });
@@ -158,12 +161,14 @@ struct Index {
     HarmonyRuntimeHolder.setOpenFileCallback(null);
     HarmonyRuntimeHolder.setColorModeChangedCallback(null);
     HarmonyRuntimeHolder.setWindowCloseRequestCallback(null);
+    HarmonyRuntimeHolder.setHasUnsavedChanges(false);
+    HarmonyRuntimeHolder.setWebCloseHandlerLive(false);
     this.clearReadyTimer();
   }
 
   onBackPress(): boolean {
     if (this.privacyAccepted && !this.renderCrashed) {
-      if (HarmonyRuntimeHolder.getHasUnsavedChanges()) {
+      if (HarmonyRuntimeHolder.getHasUnsavedChanges() && HarmonyRuntimeHolder.isWebCloseHandlerLive()) {
         HarmonyRuntimeHolder.notifyWindowCloseRequested();
         return true;
       }
@@ -198,10 +203,16 @@ struct Index {
     this.controller = new webview.WebviewController();
   }
 
+  private syncWebCloseHandlerLive(): void {
+    const live = this.privacyAccepted && this.pageReady && !this.renderCrashed;
+    HarmonyRuntimeHolder.setWebCloseHandlerLive(live);
+  }
+
   private armReadyTimer(): void {
     this.clearReadyTimer();
     this.readyTimer = setTimeout(() => {
       this.pageReady = true;
+      this.syncWebCloseHandlerLive();
     }, 3500);
   }
 
@@ -217,6 +228,7 @@ struct Index {
     if (!this.pageReady) {
       this.pageReady = true;
     }
+    this.syncWebCloseHandlerLive();
   }
 
   private acceptPrivacy(): void {
@@ -229,6 +241,7 @@ struct Index {
     this.pageReady = false;
     this.renderCrashed = false;
     this.privacyAccepted = true;
+    this.syncWebCloseHandlerLive();
     this.bridge.restorePersistedGrants();
     this.armReadyTimer();
   }
@@ -242,6 +255,7 @@ struct Index {
     this.clearWebResidueAndResetController();
     this.renderCrashed = false;
     this.pageReady = false;
+    this.syncWebCloseHandlerLive();
     this.armReadyTimer();
   }
 
@@ -747,14 +761,23 @@ struct Index {
               event?.renderExitReason ?? -1,
               this.renderRetryTimestamps.length
             );
+            HarmonyRuntimeHolder.setHasUnsavedChanges(false);
+            HarmonyRuntimeHolder.setWebCloseHandlerLive(false);
+            this.pageReady = false;
             if (this.renderRetryTimestamps.length > MAX_RENDER_RETRIES) {
+              this.clearReadyTimer();
               this.renderCrashed = true;
+              this.syncWebCloseHandlerLive();
               return;
             }
+            this.armReadyTimer();
             try {
               this.controller.loadUrl(APP_ENTRY_URL);
             } catch {
+              this.clearReadyTimer();
               this.renderCrashed = true;
+              HarmonyRuntimeHolder.setHasUnsavedChanges(false);
+              HarmonyRuntimeHolder.setWebCloseHandlerLive(false);
             }
           })
           .javaScriptProxy({
@@ -802,7 +825,7 @@ struct Index {
         if (!this.pageReady) {
           Column({ space: 12 }) {
             LoadingProgress().width(36).height(36).color('#2563EB')
-            Text('明镜比对 ClearDiff')
+            Text(this.isEnglishLocale ? 'ClearDiff' : '明镜比对 ClearDiff')
               .fontSize(15)
               .fontColor(this.isDarkMode ? '#CBD5E1' : '#4B5565')
           }

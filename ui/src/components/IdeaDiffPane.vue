@@ -1528,6 +1528,8 @@ function onRowHover(hunkId: number | null | undefined) {
 
 function handleKeydown(ev: KeyboardEvent) {
   if (!rootRef.value || rootRef.value.offsetParent === null) return;
+  if (ev.defaultPrevented) return;
+  if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
 
   const activeEl = document.activeElement;
   const inInput =
@@ -1549,10 +1551,13 @@ function handleKeydown(ev: KeyboardEvent) {
       ev.preventDefault();
       emit('next-file');
     }
-  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'f') {
     ev.preventDefault();
     openFindBar();
-  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+  } else if (ev.key === 'F3' && showFindBar.value) {
+    ev.preventDefault();
+    findStep(ev.shiftKey ? -1 : 1);
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 's') {
     if (props.rightEditable) {
       ev.preventDefault();
       emit('save-right');
@@ -1675,7 +1680,7 @@ defineExpose({
         <button
           class="seg-btn"
           :class="{ active: viewMode === 'sideBySide' }"
-          :title="tr('左右并排对比视图（带 IDEA 贝塞尔连线）', 'Side-by-side view with Bezier ribbons')"
+          :title="tr('左右并排对比视图（带贝塞尔差异连线）', 'Side-by-side view with Bezier ribbons')"
           @click="viewMode = 'sideBySide'"
         >
           {{ tr('并排', 'Split') }}
@@ -3331,8 +3336,8 @@ defineExpose({
 
 :deep(mark.find-hl),
 mark.find-hl {
-  background: #fde047;
-  color: #111318;
+  background: var(--find-hit-bg);
+  color: var(--find-hit-fg);
   border-radius: 2px;
   padding: 0 1px;
   font-weight: 600;

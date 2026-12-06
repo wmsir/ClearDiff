@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
-import { findHexPattern, isTauriRuntime, patchHexFile, pickFile, readHexPage, scanHexDiff, writeClipboardText } from '../api/ipc';
+import { findHexPattern, isTauriRuntime, patchHexFile, pickFile, readHexPage, saveExportReport, scanHexDiff, writeClipboardText } from '../api/ipc';
 import type { HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary, SessionKind } from '../api/types';
 import { formatBytes } from '../utils/format';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
@@ -307,6 +307,7 @@ function swapSides() {
 function onHexContextMenu(ev: MouseEvent) {
   const tag = (ev.target as HTMLElement | null)?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (window.getSelection()?.toString().trim()) return;
   if (!leftPathIn.value.trim() && !rightPathIn.value.trim()) return;
   ev.preventDefault();
   sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
@@ -416,15 +417,25 @@ watch(
   async ([l, r]) => {
     const nextL = (l ?? '').trim();
     const nextR = (r ?? '').trim();
-    const changed = (!!nextL && nextL !== leftPathIn.value.trim()) || (!!nextR && nextR !== rightPathIn.value.trim());
-    if (!changed) return;
+    const leftChanged = !!nextL && nextL !== leftPathIn.value.trim();
+    const rightChanged = r === '' ? rightPathIn.value.trim() !== '' : (!!nextR && nextR !== rightPathIn.value.trim());
+    if (!leftChanged && !rightChanged) return;
     if (hasPendingPatches.value && !(await appConfirm(tr('切换文件将丢弃未保存的字节修改，继续？', 'Switching files discards unsaved byte patches. Continue?'), { title: tr('丢弃未保存修改', 'Discard Unsaved Patches'), danger: true }))) {
       return;
     }
-    if (nextL) leftPathIn.value = nextL;
-    if (nextR) rightPathIn.value = nextR;
+    if (leftChanged) leftPathIn.value = nextL;
+    if (rightChanged) rightPathIn.value = r === '' ? '' : nextR;
     if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
       void loadAll({ forceDiscard: true });
+    } else if (r === '') {
+      summary.value = null;
+      alignedScan.value = null;
+      page.value = null;
+      dualSlice.value = null;
+      loadedLeftPath.value = '';
+      loadedRightPath.value = '';
+      pendingLeftPatches.value = new Map();
+      pendingRightPatches.value = new Map();
     }
   },
 );
@@ -1368,6 +1379,63 @@ const gridStyle = computed(() => {
   return { gridTemplateColumns: `82px auto ${asciiW} 8px auto ${asciiW}` };
 });
 
+async function exportHexSummary() {
+  if (!hasLoadedData.value) return;
+  const lines: string[] = [
+    tr('明镜比对 ClearDiff — 十六进制对比摘要', 'ClearDiff — Hex Compare Summary'),
+    '========================================',
+    `${tr('左侧文件', 'Left File')}:  ${loadedLeftPath.value || leftPathIn.value}`,
+    `${tr('右侧文件', 'Right File')}: ${loadedRightPath.value || rightPathIn.value}`,
+  ];
+  if (resyncEnabled.value && alignedScan.value) {
+    const a = alignedScan.value;
+    lines.push(
+      `${tr('对比模式', 'Mode')}:       ${tr('内容重同步', 'Content Resync')}`,
+      `${tr('文件大小', 'Sizes')}:      L=${formatBytes(a.leftSize)} (${a.leftSize} B)  |  R=${formatBytes(a.rightSize)} (${a.rightSize} B)`,
+      `${tr('差异统计', 'Diff Stats')}: ${a.diffSegments} ${tr('段差异', 'diff segment(s)')}, L=${a.leftDiffBytes} B, R=${a.rightDiffBytes} B, ${tr('重同步点', 'resync points')}=${a.resyncPoints}`,
+      '',
+      tr('--- 差异段列表 (最多显示前 200 条) ---', '--- Diff Segments (up to 200) ---'),
+    );
+    let shown = 0;
+    for (const seg of a.segments) {
+      if (seg.kind === 'equal') continue;
+      if (shown >= 200) {
+        lines.push(tr(`... 其余 ${a.diffSegments - shown} 段已省略`, `... ${a.diffSegments - shown} more segment(s) omitted`));
+        break;
+      }
+      lines.push(
+        `#${shown + 1} [${seg.kind.toUpperCase()}] L:0x${toOffsetHex(seg.leftOffset)} (${seg.leftLen} B)  ⇄  R:0x${toOffsetHex(seg.rightOffset)} (${seg.rightLen} B)`,
+      );
+      shown++;
+    }
+  } else if (summary.value) {
+    const s = summary.value;
+    lines.push(
+      `${tr('对比模式', 'Mode')}:       ${tr('按偏移逐字节对比', 'Offset Positional Compare')}`,
+      `${tr('文件大小', 'Sizes')}:      L=${formatBytes(s.leftSize)} (${s.leftSize} B)  |  R=${formatBytes(s.rightSize)} (${s.rightSize} B)`,
+      `${tr('差异统计', 'Diff Stats')}: ${s.diffBytes} ${tr('字节不同', 'differing byte(s)')}, ${s.diffRanges.length} ${tr('段差异区间', 'diff range(s)')}`,
+      '',
+      tr('--- 差异区间列表 (最多显示前 200 条) ---', '--- Diff Ranges (up to 200) ---'),
+    );
+    const cap = Math.min(s.diffRanges.length, 200);
+    for (let i = 0; i < cap; i++) {
+      const r = s.diffRanges[i];
+      lines.push(`#${i + 1} 0x${toOffsetHex(r.startOffset)} .. 0x${toOffsetHex(r.startOffset + r.length - 1)} (${r.length} B)`);
+    }
+    if (s.diffRanges.length > cap) {
+      lines.push(tr(`... 其余 ${s.diffRanges.length - cap} 段已省略`, `... ${s.diffRanges.length - cap} more range(s) omitted`));
+    }
+  }
+  try {
+    const saved = await saveExportReport('hex-diff-summary.txt', `${lines.join('\n')}\n`, 'Text Report', ['txt']);
+    if (saved) {
+      emit('notify', tr(`已导出十六进制差异摘要：${saved}`, `Exported hex diff summary: ${saved}`), 'success');
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
 onMounted(() => {
   window.addEventListener('mouseup', stopDrag);
   window.addEventListener('keydown', onHexWindowKeydown);
@@ -1470,6 +1538,22 @@ onUnmounted(() => {
       >
         {{ tr('下一页', 'Next') }}
       </button>
+      <div class="toolbar-sep" />
+      <button
+        class="btn sm"
+        :disabled="!hasLoadedData"
+        :title="tr('导出十六进制差异摘要 (.txt)', 'Export hex diff summary (.txt)')"
+        @click="exportHexSummary"
+      >
+        <Icon name="export" :size="13" /> {{ t('exportReport') }}
+      </button>
+      <button
+        class="btn sm"
+        :disabled="!leftPathIn || !rightPathIn"
+        @click="emit('save-session', leftPathIn, rightPathIn)"
+      >
+        <Icon name="save" :size="13" /> {{ t('saveSession') }}
+      </button>
     </div>
 
     <!-- Secondary action bar: selection copy, bookmarks, byte copy & save -->
@@ -1515,7 +1599,16 @@ onUnmounted(() => {
         <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧二进制文件路径...', 'Left binary file path...')" @keydown.enter="loadAll()" />
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
       </div>
-      <Icon name="hexCompare" :size="15" />
+      <button
+        type="button"
+        class="btn ghost sm"
+        :disabled="!leftPathIn && !rightPathIn"
+        :title="tr('交换左右两侧文件', 'Swap Left and Right files')"
+        :aria-label="tr('交换左右两侧文件', 'Swap Left and Right files')"
+        @click="swapSides"
+      >
+        ⇄
+      </button>
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
         <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧二进制文件路径...', 'Right binary file path...')" @keydown.enter="loadAll()" />
@@ -1526,17 +1619,17 @@ onUnmounted(() => {
     <!-- Dual Hex + ASCII Grid -->
     <div v-if="hasLoadedData" ref="scrollEl" class="hex-scroll" :class="{ 'no-select': isDragging }">
       <div class="hex-row header" :style="gridStyle">
-        <div class="hx-off">{{ resyncEnabled ? 'L Offset' : 'Offset' }}</div>
+        <div class="hx-off">{{ resyncEnabled ? tr('左偏移', 'L Offset') : tr('偏移', 'Offset') }}</div>
         <div class="hx-bytes">
           <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: i > 0 && i % 8 === 0 }">{{ h }}</span>
         </div>
-        <div class="hx-ascii">ASCII (L)</div>
+        <div class="hx-ascii">{{ tr('ASCII (左)', 'ASCII (L)') }}</div>
         <div class="hx-div" />
-        <div v-if="resyncEnabled" class="hx-off">R Offset</div>
+        <div v-if="resyncEnabled" class="hx-off">{{ tr('右偏移', 'R Offset') }}</div>
         <div class="hx-bytes">
           <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: i > 0 && i % 8 === 0 }">{{ h }}</span>
         </div>
-        <div class="hx-ascii">ASCII (R)</div>
+        <div class="hx-ascii">{{ tr('ASCII (右)', 'ASCII (R)') }}</div>
       </div>
 
       <div v-for="row in rows" :key="row.visStart" :data-row-vis="row.visStart" class="hex-row" :style="gridStyle">

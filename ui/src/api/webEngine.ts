@@ -636,9 +636,17 @@ export async function writeRawBytesWeb(path: string, bytes: Uint8Array): Promise
   }
   const harmony = getHarmonyBridge();
   if (harmony) {
-    const ok = await harmony.writeFileBase64(path, bytesToBase64(bytes));
+    const b64 = bytesToBase64(bytes);
+    const ok = await harmony.writeFileBase64(path, b64);
     if (!ok) {
-      await harmony.saveFile(path.split(/[\\/]/).pop() || 'cleardiff.txt', bytesToBase64(bytes), 'application/octet-stream');
+      const saved = await harmony.saveFile(
+        path.split(/[\\/]/).pop() || 'cleardiff.txt',
+        b64,
+        'application/octet-stream',
+      );
+      if (!saved || !saved.trim()) {
+        throw new Error('保存已取消或写入失败，原文件未被修改 / Save cancelled or failed — file was not written');
+      }
     }
     return;
   }
@@ -3421,7 +3429,7 @@ const DEMO_GIT_COMMITS: GitCommitInfo[] = [
     shortHash: 'e8c41a2',
     author: 'FWPT Team',
     date: '2026-12-01 14:10',
-    subject: 'feat: IntelliJ IDEA-grade Git compare, Bezier ribbons, Blame & conflict resolver',
+    subject: 'feat: Git compare with Bezier ribbons and merge-base diff',
   },
   {
     hash: 'a4f90b17c2e83d4a6b9c1234567890abcdef0002',
