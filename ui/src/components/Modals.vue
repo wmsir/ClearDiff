@@ -6,6 +6,7 @@ import {
   deletePath,
   findDuplicateFiles,
   isHarmonyRuntime,
+  openExternalUrl,
   pickFolder,
   revealInExplorer,
   revokeHarmonyPrivacyConsent,
@@ -40,6 +41,7 @@ const emit = defineEmits<{
   (e: 'save-preferences', prefs: AppPreferences): void;
   (e: 'reset-view-defaults'): void;
   (e: 'check-updates'): void;
+  (e: 'export-diagnostics'): void;
   (e: 'toggle-shell-menu'): void;
   (e: 'open-compare', leftPath: string, rightPath: string): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
@@ -50,9 +52,10 @@ const activeCmdIndex = ref(0);
 const paletteInputRef = ref<HTMLInputElement | null>(null);
 const cmdListRef = ref<HTMLDivElement | null>(null);
 const isHarmony = computed(() => isHarmonyRuntime());
-const aboutLegalTab = ref<'summary' | 'privacy' | 'terms'>('summary');
+const APP_VERSION = __APP_VERSION__;
+const aboutLegalTab = ref<'summary' | 'privacy' | 'terms' | 'notices'>('summary');
 
-const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 3 日）
+const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 7 日）
 
 一、运营主体
 本应用（包名：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，主体备案号：陕ICP备2026025219号）开发与运营。
@@ -73,7 +76,7 @@ const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期
 五、您的权利与联系方式
 您可随时在此处查阅完整条款或点击「撤回隐私同意」（立即清空全部本地会话配置、授权缓存与本地运行缓存并退回首次启动确认页）。联系邮箱：admin@fwpt.cn（15 个工作日内回复）。在线隐私政策地址：https://fwpt.cn/cleardiff-privacy.html`;
 
-const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 5 日）
+const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 7 日）
 
 1. 服务说明
 明镜比对 ClearDiff（cn.fwpt.cleardiff，由包头市青山区精诚科创网络科技工作室开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
@@ -87,7 +90,7 @@ const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新�
 4. 法律适用与联系
 本协议适用中华人民共和国法律。在线条款地址：https://fwpt.cn/cleardiff-terms.html，技术支持邮箱：admin@fwpt.cn。`;
 
-const HARMONY_PRIVACY_TEXT_EN = `ClearDiff Privacy Policy (Effective: Dec 5, 2026)
+const HARMONY_PRIVACY_TEXT_EN = `ClearDiff Privacy Policy (Effective: Dec 7, 2026)
 
 1. Operator
 ClearDiff (cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (USCC: 92150204MA7N301753, ICP: 陕ICP备2026025219号).
@@ -104,7 +107,7 @@ ClearDiff (cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingc
 4. Your Rights & Contact
 You may review these policies anytime here or click "Revoke Privacy Consent" to immediately revoke all persisted grants, erase all local settings/cache, and return to the startup consent screen. Contact: admin@fwpt.cn. Online Policy: https://fwpt.cn/cleardiff-privacy.html`;
 
-const HARMONY_TERMS_TEXT_EN = `ClearDiff Terms of Service (Updated: Dec 5, 2026)
+const HARMONY_TERMS_TEXT_EN = `ClearDiff Terms of Service (Updated: Dec 7, 2026)
 
 1. Scope
 ClearDiff (cn.fwpt.cleardiff) provides a free, ad-free, 100% offline file and folder comparison and merge workbench.
@@ -114,6 +117,113 @@ Folder sync, 3-way folder merge, in-place save, rename, and delete modify the lo
 
 3. Governing Law & Contact
 Governed by the laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-terms.html. Support: admin@fwpt.cn.`;
+
+const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生效日期：2026 年 12 月 7 日）
+
+一、运营主体
+本软件（Windows / macOS / Linux 桌面版，标识：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，品牌：FWPT.CN）独立开发与运营。
+
+二、纯本地计算与零文件内容上传
+1. 所有文件夹比较/同步/三方合并、文本差异与三路合并、补丁、表格/Excel、十六进制、图片、Git 仓库审查及无头 CLI 报告均完全在您的本地设备离线执行。
+2. 本软件无需登录账号，不收集、不上传任何个人身份信息、文件内容、目录路径、Git 凭据或行为遥测统计。
+3. 会话收藏、过滤预设与偏好设置仅存储于本机应用数据目录（或便携模式同目录 cleardiff-workspace/）。
+
+三、唯一可选网络请求：版本更新检查
+1. 仅在您未关闭「偏好设置 → 启动时自动检查新版本」或您主动点击「检查更新」时，桌面端会向 https://fwpt.cn/downloads/cleardiff/latest.json（优先国内镜像）及回退源 https://api.github.com 发起只读 HTTPS GET 请求以获取公开版本号与发布页链接。
+2. 该请求不携带账号、设备指纹、文件内容或用户数据；您可随时在「偏好设置」中关闭自动检查更新，实现 100% 物理断网运行。
+
+四、本地运行日志与手动诊断导出
+为协助排查偶发崩溃或异常，桌面端会在本地 logs/ 目录保存滚动运行日志与崩溃堆栈（不包含您的对比文件内容），绝不自动上报。仅当您主动点击「导出诊断信息」并自行发送给技术支持（admin@fwpt.cn）时，相关报告才会离开本机。
+
+五、联系与在线全文
+完整跨平台隐私政策：https://fwpt.cn/cleardiff-privacy.html ｜ 支持邮箱：admin@fwpt.cn`;
+
+const DESKTOP_PRIVACY_TEXT_EN = `ClearDiff Desktop Privacy Policy (Effective: Dec 7, 2026)
+
+1. Operator
+ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN, USCC: 92150204MA7N301753).
+
+2. 100% Local Computation & Zero Telemetry
+- All folder, text, 3-way merge, patch, table/Excel, hex, image, Git review, and headless CLI operations run entirely locally on your machine.
+- No account sign-in is required. We never collect or transmit file contents, directory paths, Git credentials, device IDs, or usage telemetry.
+
+3. Single Optional Network Call: Update Check
+- Only when "Automatically check for updates on startup" is enabled (opt-out anytime in Preferences) or when you manually click "Check for Updates", ClearDiff sends a read-only HTTPS GET request to https://fwpt.cn/downloads/cleardiff/latest.json (with fallback to https://api.github.com) solely to retrieve public release metadata.
+
+4. Local Logs & User-Initiated Diagnostics
+- Lightweight rolling logs and crash backtraces (containing zero user file content) are stored locally under <workspace>/logs/ and are NEVER uploaded automatically. Reports leave your machine only if you explicitly click "Export Diagnostics" and choose to share them.
+
+5. Contact & Online Policy
+https://fwpt.cn/cleardiff-privacy.html · Support: admin@fwpt.cn`;
+
+const DESKTOP_EULA_TEXT = `明镜比对 ClearDiff 最终用户许可协议 EULA（更新日期：2026 年 12 月 7 日）
+
+1. 授权模式与版本范围
+- 非商业免费使用：依据 PolyForm Noncommercial License 1.0.0，个人学习、学术研究及非营利机构可在严格非商业目的下免费使用。（v1.0.16 及此前历史版本保留发布时的 MIT 许可。）
+- 商业使用与企业授权：企业内部生产、商业交付、CI/CD 无头流水线、商用分发、OEM 或变现用途须事先向版权方取得书面商业授权或签署收益分成协议（详见 COMMERCIAL-LICENSE.md）。未经书面同意不得转售、出租或擅自转让商业授权。
+
+2. 本地文件操作与责任上限
+文件夹同步、三方合并、原地编辑保存、重命名及删除会直接修改您选定的本地目录或文件。执行批量写操作前请务必核对预览并备份重要数据。软件按“现状 (AS IS)”提供；对付费商业授权的累计赔偿责任上限不超过您就当前授权周期实际支付的授权费用。
+
+3. 升级与退款政策
+- 同主版本（v1.x）内修复与常规迭代免费；跨大版本升级按授权维护期政策执行。
+- 若因本软件自身重大缺陷导致在受支持系统上无法安装或启动且 7 个工作日内无法解决，自付款起 14 个自然日内可凭订单向 admin@fwpt.cn 申请全额退款。
+
+4. 在线全文与法律适用
+适用中华人民共和国法律。在线条款：https://fwpt.cn/cleardiff-terms.html ｜ 商业与支持：admin@fwpt.cn`;
+
+const DESKTOP_EULA_TEXT_EN = `ClearDiff End User License Agreement (Updated: Dec 7, 2026)
+
+1. License Scope
+- Noncommercial personal, academic, and nonprofit use is free under PolyForm Noncommercial License 1.0.0 (versions v1.0.16 and earlier remain under MIT).
+- Commercial, enterprise internal production, CI/CD CLI automation, OEM, or monetized use requires a written Commercial License or Revenue-Sharing Agreement (see COMMERCIAL-LICENSE.md). Commercial licenses are non-transferable without written consent.
+
+2. Local Safety & Limitation of Liability
+Sync, 3-way merge, save, rename, and delete modify local files you choose. Always verify previews and keep backups. Software is provided "AS IS"; aggregate liability for paid licenses is capped at fees paid for the current term.
+
+3. Upgrades & Refunds
+Minor/patch updates within the same major version (v1.x) are free; major upgrades follow active upgrade protection. Full refund within 14 calendar days if a verified critical defect prevents core operation on a supported OS and cannot be resolved within 7 business days.
+
+4. Governing Law & Contact
+Laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-terms.html · admin@fwpt.cn`;
+
+const THIRD_PARTY_NOTICES_SUMMARY = `明镜比对 ClearDiff 第三方开源组件声明摘要
+
+本软件集成并感谢以下核心开源项目（完整 535 个 Rust Crates 与 114 个 npm 依赖版权声明见仓库根目录 THIRD-PARTY-NOTICES.md）：
+• Tauri v2 (MIT / Apache-2.0) — 跨平台桌面原生宿主框架
+• Vue 3 & Vite (MIT) — 响应式工作台界面与前端构建
+• similar (Apache-2.0) — Myers / Patience 差异比对算法
+• rayon (MIT / Apache-2.0) — 多核并行扫描与图像处理
+• encoding_rs & chardetng (MIT / Apache-2.0) — 多编码自动侦测与无损转码
+• calamine (MIT) — Excel (.xlsx/.xls/.ods) 原生工作表解析
+• image & kamadak-exif (MIT / Apache-2.0 / BSD-2-Clause) — 图像解码与 EXIF 元数据
+• zip / tar / flate2 / sevenz-rust (MIT / Apache-2.0) — 压缩包虚拟目录引擎
+• notify / trash / arboard (CC0 / MIT / Apache-2.0) — 文件监听、回收站与剪贴板
+
+所有第三方组件版权均归原权利人所有，并遵循其原始开源许可证。`;
+
+const THIRD_PARTY_NOTICES_SUMMARY_EN = `ClearDiff Third-Party Open-Source Notices Summary
+
+ClearDiff builds upon outstanding open-source components (full inventory of 535 Rust crates & 114 npm packages in THIRD-PARTY-NOTICES.md):
+• Tauri v2 (MIT / Apache-2.0) — Cross-platform native desktop shell
+• Vue 3 & Vite (MIT) — Reactive workbench UI & build tooling
+• similar (Apache-2.0) — Myers / Patience diff engine
+• rayon (MIT / Apache-2.0) — Data-parallel directory & pixel processing
+• encoding_rs & chardetng (MIT / Apache-2.0) — Charset detection & transcoding
+• calamine (MIT) — Native Excel (.xlsx/.xls/.ods) workbook parser
+• image & kamadak-exif (MIT / Apache-2.0 / BSD-2-Clause) — Image & EXIF inspection
+• zip / tar / flate2 / sevenz-rust (MIT / Apache-2.0) — Virtual archive browsing
+• notify / trash / arboard (CC0 / MIT / Apache-2.0) — Watcher, Trash & Clipboard
+
+All third-party copyrights belong to their respective authors under their original licenses.`;
+
+async function handleOpenLink(url: string) {
+  try {
+    await openExternalUrl(url);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
 
 async function handleRevokeHarmonyPrivacy() {
   const isEn = activeLocale.value === 'en-US';
@@ -160,6 +270,8 @@ function buildLocalPrefs(src: AppPreferences): AppPreferences {
     timestampToleranceSecs: src.timestampToleranceSecs ?? 2,
     editorFontFamily: src.editorFontFamily ?? '',
     checkUpdates: src.checkUpdates ?? true,
+    updateChannel: src.updateChannel === 'beta' ? 'beta' : 'stable',
+    desktopPrivacyAck: src.desktopPrivacyAck ?? false,
     autoRefresh: src.autoRefresh ?? true,
     viewDefaults: src.viewDefaults ?? {},
     skippedUpdateVersion: src.skippedUpdateVersion ?? '',
@@ -252,6 +364,7 @@ const commands = computed(() => {
   ];
   if (!isHarmony.value) {
     list.push({ id: 'action:checkUpdates', label: t('cmdCheckUpdates'), icon: 'update' });
+    list.push({ id: 'action:exportDiagnostics', label: t('cmdExportDiagnostics'), icon: 'download' });
   }
   return list;
 });
@@ -577,6 +690,13 @@ function applyPreferences() {
           <label v-if="!isHarmony" class="form-check">
             <input v-model="localPrefs.checkUpdates" type="checkbox" /> {{ t('prefCheckUpdates') }}
           </label>
+          <div v-if="!isHarmony" class="pref-channel-row">
+            <span>{{ t('prefUpdateChannel') }}</span>
+            <select v-model="localPrefs.updateChannel" class="select" style="width: 190px">
+              <option value="stable">{{ t('prefChannelStable') }}</option>
+              <option value="beta">{{ t('prefChannelBeta') }}</option>
+            </select>
+          </div>
         </div>
 
         <div v-if="shellMenuStatus?.supported" class="pref-shell-card">
@@ -744,7 +864,7 @@ function applyPreferences() {
     </div>
 
     <!-- About & Privacy Compliance Modal -->
-    <div v-else-if="modal === 'about'" class="modal-card" :class="{ 'modal-wide': isHarmony }">
+    <div v-else-if="modal === 'about'" class="modal-card modal-wide">
       <div class="modal-header">
         <span>{{ isHarmony ? (activeLocale === 'en-US' ? 'About & Privacy Compliance' : '关于与隐私合规') : t('about') }}</span>
         <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
@@ -752,7 +872,7 @@ function applyPreferences() {
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
-        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || '1.0.16' }}</h3>
+        <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || APP_VERSION }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ isHarmony
             ? (activeLocale === 'en-US'
@@ -762,8 +882,10 @@ function applyPreferences() {
         </p>
         <div class="form-meta mono">
           <template v-if="!isHarmony">
-            <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? 'macOS' : appInfo?.platform === 'linux' ? 'Linux' : (activeLocale === 'en-US' ? 'Offline Workbench' : '离线工作台') }}</div>
+            <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? 'macOS' : appInfo?.platform === 'linux' ? 'Linux' : (activeLocale === 'en-US' ? 'Offline Workbench' : '离线工作台') }} ({{ appInfo?.arch || '-' }})</div>
+            <div>{{ t('aboutStorageMode') }}: {{ appInfo?.portable ? t('aboutPortableOn') : t('aboutPortableOff') }}</div>
             <div>{{ t('aboutWorkspace') }}: {{ appInfo?.workspaceDir || '-' }}</div>
+            <div>{{ activeLocale === 'en-US' ? 'Operator: Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN) · admin@fwpt.cn' : '运营主体：包头市青山区精诚科创网络科技工作室（FWPT.CN）· admin@fwpt.cn' }}</div>
             <div>{{ t('aboutCliGui') }}: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
             <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
           </template>
@@ -774,7 +896,22 @@ function applyPreferences() {
           </template>
         </div>
 
-        <div v-if="isHarmony" class="harmony-legal-box">
+        <div v-if="!isHarmony" class="about-links-row">
+          <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html')">
+            <Icon name="externalLink" :size="12" /> {{ t('aboutWebsite') }}
+          </button>
+          <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html#guide')">
+            <Icon name="externalLink" :size="12" /> {{ t('aboutDocs') }}
+          </button>
+          <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff-privacy.html')">
+            <Icon name="externalLink" :size="12" /> {{ activeLocale === 'en-US' ? 'Online Privacy' : '在线隐私政策' }}
+          </button>
+          <button type="button" class="btn sm" @click="handleOpenLink('https://github.com/wmsir/ClearDiff/issues')">
+            <Icon name="externalLink" :size="12" /> {{ t('aboutFeedback') }}
+          </button>
+        </div>
+
+        <div class="harmony-legal-box">
           <div class="harmony-legal-tabs">
             <button
               type="button"
@@ -782,7 +919,7 @@ function applyPreferences() {
               :class="aboutLegalTab === 'summary' ? 'primary' : ''"
               @click="aboutLegalTab = 'summary'"
             >
-              {{ activeLocale === 'en-US' ? 'Privacy Summary' : '合规摘要' }}
+              {{ activeLocale === 'en-US' ? 'Compliance Summary' : '合规摘要' }}
             </button>
             <button
               type="button"
@@ -798,44 +935,89 @@ function applyPreferences() {
               :class="aboutLegalTab === 'terms' ? 'primary' : ''"
               @click="aboutLegalTab = 'terms'"
             >
-              {{ activeLocale === 'en-US' ? 'Terms of Service' : '《用户协议》全文' }}
+              {{ activeLocale === 'en-US' ? (isHarmony ? 'Terms of Service' : 'EULA & Terms') : (isHarmony ? '《用户协议》全文' : '《许可协议 EULA》') }}
+            </button>
+            <button
+              type="button"
+              class="btn sm"
+              :class="aboutLegalTab === 'notices' ? 'primary' : ''"
+              @click="aboutLegalTab = 'notices'"
+            >
+              {{ t('aboutOpenSourceNotices') }}
             </button>
           </div>
           <div class="harmony-legal-scroll">
             <template v-if="aboutLegalTab === 'summary'">
-              <template v-if="activeLocale === 'en-US'">
-                <p style="margin: 0 0 6px 0">
-                  <strong>1. 100% Local Offline &amp; Zero Data Collection:</strong> All file, folder, 3-way merge, table, hex, and image comparisons run purely on your device with no account, network requests, ads, or telemetry.
-                </p>
-                <p style="margin: 0 0 6px 0">
-                  <strong>2. User-Authorized File Access:</strong> Files and folders are accessed only when explicitly chosen via picker, context menu, drag-and-drop, or Open With, and persisted locally solely so Recent Comparisons reopen smoothly.
-                </p>
-                <p style="margin: 0">
-                  <strong>3. Revoke Anytime:</strong> Click "Revoke Privacy Consent" below to immediately revoke all persisted file grants, erase local sessions and cache, and return to the startup consent screen.
-                </p>
+              <template v-if="isHarmony">
+                <template v-if="activeLocale === 'en-US'">
+                  <p style="margin: 0 0 6px 0">
+                    <strong>1. 100% Local Offline &amp; Zero Data Collection:</strong> All file, folder, 3-way merge, table, hex, and image comparisons run purely on your device with no account, network requests, ads, or telemetry.
+                  </p>
+                  <p style="margin: 0 0 6px 0">
+                    <strong>2. User-Authorized File Access:</strong> Files and folders are accessed only when explicitly chosen via picker, context menu, drag-and-drop, or Open With, and persisted locally solely so Recent Comparisons reopen smoothly.
+                  </p>
+                  <p style="margin: 0">
+                    <strong>3. Revoke Anytime:</strong> Click "Revoke Privacy Consent" below to immediately revoke all persisted file grants, erase local sessions and cache, and return to the startup consent screen.
+                  </p>
+                </template>
+                <template v-else>
+                  <p style="margin: 0 0 6px 0">
+                    <strong>1. 纯本地离线 · 零数据收集：</strong>全部文件、目录、三路合并、表格、二进制与图片比对均在本地完成，无账号注册、无网络请求、无广告与数据追踪。
+                  </p>
+                  <p style="margin: 0 0 6px 0">
+                    <strong>2. 用户主动授权访问：</strong>仅在您主动选择文件/目录、右键对比或通过「打开方式」传入时访问所选目标，并在本地记住该授权以便重启后直接打开最近记录；绝不扫描其他目录。
+                  </p>
+                  <p style="margin: 0">
+                    <strong>3. 随时撤回同意：</strong>点击下方「撤回隐私同意」将立即撤销全部已持久化文件授权、清除本地会话配置与缓存，并退回首次启动隐私确认页。
+                  </p>
+                </template>
               </template>
               <template v-else>
-                <p style="margin: 0 0 6px 0">
-                  <strong>1. 纯本地离线 · 零数据收集：</strong>全部文件、目录、三路合并、表格、二进制与图片比对均在本地完成，无账号注册、无网络请求、无广告与数据追踪。
-                </p>
-                <p style="margin: 0 0 6px 0">
-                  <strong>2. 用户主动授权访问：</strong>仅在您主动选择文件/目录、右键对比或通过「打开方式」传入时访问所选目标，并在本地记住该授权以便重启后直接打开最近记录；绝不扫描其他目录。
-                </p>
-                <p style="margin: 0">
-                  <strong>3. 随时撤回同意：</strong>点击下方「撤回隐私同意」将立即撤销全部已持久化文件授权、清除本地会话配置与缓存，并退回首次启动隐私确认页。
-                </p>
+                <template v-if="activeLocale === 'en-US'">
+                  <p style="margin: 0 0 6px 0">
+                    <strong>1. 100% Local Processing · Zero Upload:</strong> All comparisons, merges, and CLI reports run locally on your machine with zero file uploads, accounts, or analytics.
+                  </p>
+                  <p style="margin: 0 0 6px 0">
+                    <strong>2. Optional Update Checks &amp; Local Diagnostics:</strong> Update checks (fwpt.cn mirror + GitHub fallback) can be turned off in Preferences. Crash &amp; app logs stay local unless you click "Export Diagnostics".
+                  </p>
+                  <p style="margin: 0">
+                    <strong>3. Dual Licensing:</strong> Free for noncommercial personal/academic use under PolyForm Noncommercial 1.0.0; commercial/enterprise/CI use requires a written Commercial License (admin@fwpt.cn).
+                  </p>
+                </template>
+                <template v-else>
+                  <p style="margin: 0 0 6px 0">
+                    <strong>1. 纯本地离线计算 · 零内容上传：</strong>全部对比、合并与无头 CLI 报告均在本机完成，无账号体系、无广告、零文件内容上传与遥测上报。
+                  </p>
+                  <p style="margin: 0 0 6px 0">
+                    <strong>2. 可选更新检查与本地诊断：</strong>版本检查（优先国内镜像 fwpt.cn）可在「偏好设置」随时关闭；崩溃与运行日志仅存于本地，需您主动点击「导出诊断信息」才导出。
+                  </p>
+                  <p style="margin: 0">
+                    <strong>3. 双许可授权：</strong>非商业个人/学术使用遵循 PolyForm Noncommercial 1.0.0 免费开放；企业商用、CI 自动化与二次分发须取得书面商业授权（admin@fwpt.cn）。
+                  </p>
+                </template>
               </template>
             </template>
-            <pre v-else-if="aboutLegalTab === 'privacy'" class="harmony-legal-pre">{{ activeLocale === 'en-US' ? HARMONY_PRIVACY_TEXT_EN : HARMONY_PRIVACY_TEXT }}</pre>
-            <pre v-else class="harmony-legal-pre">{{ activeLocale === 'en-US' ? HARMONY_TERMS_TEXT_EN : HARMONY_TERMS_TEXT }}</pre>
+            <pre v-else-if="aboutLegalTab === 'privacy'" class="harmony-legal-pre">{{ isHarmony
+              ? (activeLocale === 'en-US' ? HARMONY_PRIVACY_TEXT_EN : HARMONY_PRIVACY_TEXT)
+              : (activeLocale === 'en-US' ? DESKTOP_PRIVACY_TEXT_EN : DESKTOP_PRIVACY_TEXT) }}</pre>
+            <pre v-else-if="aboutLegalTab === 'terms'" class="harmony-legal-pre">{{ isHarmony
+              ? (activeLocale === 'en-US' ? HARMONY_TERMS_TEXT_EN : HARMONY_TERMS_TEXT)
+              : (activeLocale === 'en-US' ? DESKTOP_EULA_TEXT_EN : DESKTOP_EULA_TEXT) }}</pre>
+            <pre v-else class="harmony-legal-pre">{{ activeLocale === 'en-US' ? THIRD_PARTY_NOTICES_SUMMARY_EN : THIRD_PARTY_NOTICES_SUMMARY }}</pre>
           </div>
         </div>
       </div>
       <div class="modal-footer" style="justify-content: space-between">
-        <button v-if="!isHarmony" class="btn" :disabled="checkingUpdates" @click="emit('check-updates')">
-          <Icon name="update" :size="13" />
-          {{ checkingUpdates ? t('checkingUpdates') : t('checkUpdates') }}
-        </button>
+        <div v-if="!isHarmony" style="display: flex; gap: 8px; flex-wrap: wrap">
+          <button class="btn" :disabled="checkingUpdates" @click="emit('check-updates')">
+            <Icon name="update" :size="13" />
+            {{ checkingUpdates ? t('checkingUpdates') : t('checkUpdates') }}
+          </button>
+          <button class="btn" @click="emit('export-diagnostics')">
+            <Icon name="download" :size="13" />
+            {{ t('aboutExportDiagnostics') }}
+          </button>
+        </div>
         <button v-else type="button" class="btn danger" @click="handleRevokeHarmonyPrivacy">
           {{ activeLocale === 'en-US' ? 'Revoke Privacy Consent' : '撤回隐私同意' }}
         </button>
@@ -912,6 +1094,22 @@ function applyPreferences() {
   display: flex;
   justify-content: flex-start;
   padding-top: 4px;
+}
+.pref-channel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-left: 20px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.about-links-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 10px;
 }
 .form-check {
   display: flex;

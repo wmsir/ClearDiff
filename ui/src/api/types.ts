@@ -46,6 +46,8 @@ export interface AppPreferences {
   timestampToleranceSecs: number;
   editorFontFamily?: string;
   checkUpdates?: boolean;
+  updateChannel?: 'stable' | 'beta';
+  desktopPrivacyAck?: boolean;
   autoRefresh?: boolean;
   viewDefaults?: Record<string, Record<string, unknown>>;
   skippedUpdateVersion?: string;
@@ -71,6 +73,7 @@ export interface AppInfoDto {
   platform: string;
   arch: string;
   workspaceDir: string;
+  portable?: boolean;
 }
 
 export interface ShellMenuStatus {

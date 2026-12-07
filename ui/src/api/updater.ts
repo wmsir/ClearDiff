@@ -1,5 +1,10 @@
+export const DOMESTIC_UPDATE_MANIFEST = 'https://fwpt.cn/downloads/cleardiff/latest.json';
+export const DOMESTIC_DOWNLOAD_PAGE = 'https://fwpt.cn/cleardiff.html';
 export const GITHUB_RELEASES_API = 'https://api.github.com/repos/wmsir/ClearDiff/releases/latest';
+export const GITHUB_RELEASES_ALL_API = 'https://api.github.com/repos/wmsir/ClearDiff/releases?per_page=10';
 export const GITHUB_RELEASES_PAGE = 'https://github.com/wmsir/ClearDiff/releases';
+
+export type UpdateChannel = 'stable' | 'beta';
 
 export interface UpdateCheckResult {
   currentVersion: string;
@@ -9,6 +14,8 @@ export interface UpdateCheckResult {
   releaseName: string;
   releaseNotes: string;
   publishedAt: string;
+  source: 'fwpt' | 'github';
+  channel: UpdateChannel;
 }
 
 interface ParsedSemver {
@@ -72,56 +79,153 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-function sanitizeReleaseUrl(raw: unknown): string {
+export function sanitizeReleaseUrl(raw: unknown, fallback: string = DOMESTIC_DOWNLOAD_PAGE): string {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
-    if (trimmed.startsWith('https://github.com/wmsir/ClearDiff/')) {
+    if (
+      trimmed.startsWith('https://fwpt.cn/') ||
+      trimmed === 'https://fwpt.cn' ||
+      trimmed.startsWith('https://github.com/wmsir/ClearDiff/')
+    ) {
       return trimmed;
     }
   }
-  return GITHUB_RELEASES_PAGE;
+  return fallback;
 }
 
-export async function checkForUpdates(
+export interface DomesticManifestPayload {
+  version?: string;
+  betaVersion?: string;
+  releaseUrl?: string;
+  betaReleaseUrl?: string;
+  releaseName?: string;
+  notes?: string;
+  publishedAt?: string;
+}
+
+export function parseDomesticManifest(
+  data: DomesticManifestPayload,
   currentVersion: string,
-  timeoutMs = 9000,
-): Promise<UpdateCheckResult> {
+  channel: UpdateChannel = 'stable',
+): UpdateCheckResult | null {
+  const rawVer =
+    channel === 'beta' && data.betaVersion && compareSemver(data.betaVersion, data.version || '0.0.0') >= 0
+      ? data.betaVersion
+      : data.version;
+  const latestVersion = normalizeVersion(rawVer || '');
+  if (!latestVersion) return null;
+  const currentNorm = normalizeVersion(currentVersion);
+  const rawUrl = channel === 'beta' && data.betaReleaseUrl ? data.betaReleaseUrl : data.releaseUrl;
+  return {
+    currentVersion: currentNorm,
+    latestVersion,
+    hasUpdate: compareSemver(latestVersion, currentNorm) > 0,
+    releaseUrl: sanitizeReleaseUrl(rawUrl, DOMESTIC_DOWNLOAD_PAGE),
+    releaseName: (data.releaseName || `v${latestVersion}`).trim(),
+    releaseNotes: (data.notes || '').trim(),
+    publishedAt: (data.publishedAt || '').trim(),
+    source: 'fwpt',
+    channel,
+  };
+}
+
+export interface GithubReleasePayload {
+  tag_name?: string;
+  name?: string;
+  html_url?: string;
+  body?: string;
+  published_at?: string;
+  draft?: boolean;
+  prerelease?: boolean;
+}
+
+export function parseGithubRelease(
+  data: GithubReleasePayload,
+  currentVersion: string,
+  channel: UpdateChannel = 'stable',
+): UpdateCheckResult | null {
+  const latestVersion = normalizeVersion(data.tag_name || data.name || '');
+  if (!latestVersion) return null;
+  const currentNorm = normalizeVersion(currentVersion);
+  return {
+    currentVersion: currentNorm,
+    latestVersion,
+    hasUpdate: compareSemver(latestVersion, currentNorm) > 0,
+    releaseUrl: sanitizeReleaseUrl(data.html_url, GITHUB_RELEASES_PAGE),
+    releaseName: (data.name || `v${latestVersion}`).trim(),
+    releaseNotes: (data.body || '').trim(),
+    publishedAt: (data.published_at || '').trim(),
+    source: 'github',
+    channel,
+  };
+}
+
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<T> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(GITHUB_RELEASES_API, {
+    const resp = await fetch(url, {
       method: 'GET',
-      headers: {
-        Accept: 'application/vnd.github+json',
-      },
+      headers,
       cache: 'no-store',
       signal: controller.signal,
     });
     if (!resp.ok) {
       throw new Error(`HTTP ${resp.status}`);
     }
-    const data = (await resp.json()) as {
-      tag_name?: string;
-      name?: string;
-      html_url?: string;
-      body?: string;
-      published_at?: string;
-    };
-    const latestVersion = normalizeVersion(data.tag_name || data.name || '');
-    if (!latestVersion) {
-      throw new Error('Invalid release payload');
-    }
-    const currentNorm = normalizeVersion(currentVersion);
-    return {
-      currentVersion: currentNorm,
-      latestVersion,
-      hasUpdate: compareSemver(latestVersion, currentNorm) > 0,
-      releaseUrl: sanitizeReleaseUrl(data.html_url),
-      releaseName: (data.name || `v${latestVersion}`).trim(),
-      releaseNotes: (data.body || '').trim(),
-      publishedAt: (data.published_at || '').trim(),
-    };
+    return (await resp.json()) as T;
   } finally {
-    window.clearTimeout(timer);
+    globalThis.clearTimeout(timer);
   }
+}
+
+/**
+ * Checks for updates with domestic mirror priority (`fwpt.cn`) and automatic fallback
+ * to GitHub Releases when the mirror manifest is unavailable.
+ */
+export async function checkForUpdates(
+  currentVersion: string,
+  channel: UpdateChannel = 'stable',
+  timeoutMs = 8000,
+): Promise<UpdateCheckResult> {
+  // 1. Primary: domestic mirror manifest on fwpt.cn (fast & reliable in Mainland China)
+  try {
+    const manifest = await fetchJsonWithTimeout<DomesticManifestPayload>(
+      DOMESTIC_UPDATE_MANIFEST,
+      { Accept: 'application/json' },
+      Math.min(timeoutMs, 5000),
+    );
+    const parsed = parseDomesticManifest(manifest, currentVersion, channel);
+    if (parsed) return parsed;
+  } catch {
+    // Fall through cleanly to GitHub Releases API
+  }
+
+  // 2. Fallback: GitHub Releases API
+  if (channel === 'beta') {
+    const releases = await fetchJsonWithTimeout<GithubReleasePayload[]>(
+      GITHUB_RELEASES_ALL_API,
+      { Accept: 'application/vnd.github+json' },
+      timeoutMs,
+    );
+    const candidate = (Array.isArray(releases) ? releases : []).find((r) => !r.draft);
+    if (candidate) {
+      const parsed = parseGithubRelease(candidate, currentVersion, 'beta');
+      if (parsed) return parsed;
+    }
+  } else {
+    const data = await fetchJsonWithTimeout<GithubReleasePayload>(
+      GITHUB_RELEASES_API,
+      { Accept: 'application/vnd.github+json' },
+      timeoutMs,
+    );
+    const parsed = parseGithubRelease(data, currentVersion, 'stable');
+    if (parsed) return parsed;
+  }
+
+  throw new Error('Invalid release payload');
 }

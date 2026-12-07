@@ -3471,7 +3471,7 @@ const DEMO_GIT_MID_FILES: Record<string, string> = {
 };
 
 const DEMO_GIT_FEATURE_FILES: Record<string, string> = {
-  'README.md': `# ClearDiff Demo Repository\n\nVersion: 1.0.2\nSupported views:\n- Folder Compare (Flatten / Sort / Quick Search / CSV)\n- Text Compare (Bezier Ribbons, Collapse Unchanged, Unified Mode) & 3-Way Merge\n- Table, Hex & Picture Compare\n- IDEA-Style Git Compare (Tree, Blame, File History, Stashes, 3-Way Conflicts)\n`,
+  'README.md': `# ClearDiff Demo Repository\n\nVersion: 1.0.2\nSupported views:\n- Folder Compare (Flatten / Sort / Quick Search / CSV)\n- Text Compare (Bezier Ribbons, Collapse Unchanged, Unified Mode) & 3-Way Merge\n- Table, Hex & Picture Compare\n- Advanced Git Compare (Tree, Blame, File History, Stashes, 3-Way Conflicts)\n`,
   'src/router.ts': `export type SessionRoute = 'home' | 'folder' | 'text' | 'merge' | 'git';\n\nexport function normalizeRoute(input: string): SessionRoute {\n  if (input === 'folder' || input === 'text' || input === 'merge' || input === 'git') {\n    return input;\n  }\n  return 'home';\n}\n`,
   'config/release.json': `{\n  "version": "1.0.2",\n  "channel": "stable",\n  "defaultTheme": "light",\n  "features": {\n    "gitCompare": true,\n    "clipboardQuickCompare": true,\n    "duplicateFinder": true,\n    "ideaDiffRibbons": true\n  }\n}\n`,
   'src/git_compare.ts': `export interface GitDiffPreview {\n  leftRef: string;\n  rightRef: string;\n  filesChanged: number;\n  blameEnabled: boolean;\n}\n\nexport function formatRefPair(leftRef: string, rightRef: string): string {\n  return \`\${leftRef}..\${rightRef}\`;\n}\n`,

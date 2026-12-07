@@ -234,18 +234,25 @@ export async function getAppInfo(): Promise<AppInfoDto> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     return {
-      version: harmony.getAppVersion() || '1.0.16',
+      version: harmony.getAppVersion() || __APP_VERSION__,
       platform: 'harmonyos-pc',
       arch: 'arm64',
       workspaceDir: getHarmonySystemLanguage() === 'en-US' ? 'Local Offline Workspace' : '本机离线工作区',
+      portable: false,
     };
   }
   return {
-    version: '1.0.16',
+    version: __APP_VERSION__,
     platform: 'web',
     arch: 'browser',
     workspaceDir: 'browser-storage',
+    portable: false,
   };
+}
+
+export async function exportDiagnostics(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>('export_diagnostics_cmd');
 }
 
 export async function getCliLaunchArgs(): Promise<CliLaunchArgs | null> {

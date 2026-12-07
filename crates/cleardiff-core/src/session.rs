@@ -105,8 +105,12 @@ pub struct AppPreferences {
     pub timestamp_tolerance_secs: i64,
     /// Editor font family override (empty = theme default monospace stack).
     pub editor_font_family: String,
-    /// Query GitHub releases for a newer version on startup.
+    /// Query domestic mirror (fwpt.cn) / GitHub releases for a newer version on startup.
     pub check_updates: bool,
+    /// Preferred update channel (`"stable"` or `"beta"`).
+    pub update_channel: String,
+    /// Whether the user has acknowledged the Desktop first-launch privacy & EULA notice.
+    pub desktop_privacy_ack: bool,
     /// Reload the active tab when its files change on disk.
     pub auto_refresh: bool,
     /// Per-view default options keyed by session kind (opaque JSON object owned by the UI).
@@ -131,6 +135,8 @@ impl Default for AppPreferences {
             timestamp_tolerance_secs: 2,
             editor_font_family: String::new(),
             check_updates: true,
+            update_channel: "stable".into(),
+            desktop_privacy_ack: false,
             auto_refresh: true,
             view_defaults: serde_json::Value::Object(serde_json::Map::new()),
             skipped_update_version: String::new(),

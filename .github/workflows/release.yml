@@ -7,9 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.0.0)'
+        description: 'Release tag name (e.g. v1.0.17)'
         required: false
         default: ''
+      include_offline_installer:
+        description: 'Also build Windows offline WebView2 enterprise installers (+~127 MB)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -45,10 +50,14 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
-      - name: Install UI dependencies & build
+      - name: Verify version synchronization across all targets
+        run: python3 scripts/bump_version.py --check
+
+      - name: Install UI dependencies, run unit tests & build
         working-directory: ui
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Install Linux system libraries
@@ -64,8 +73,8 @@ jobs:
         with:
           shared-key: cleardiff-verify
 
-      - name: Run Rust workspace tests
-        run: cargo test --workspace --exclude cleardiff-app
+      - name: Run full Rust workspace tests (including cleardiff-app)
+        run: cargo test --workspace
 
       - name: Run Clippy strict check
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -114,6 +123,21 @@ jobs:
           Copy-Item "$rel/bundle/nsis/*.exe" "dist-release/"
           Copy-Item "$rel/bundle/msi/*.msi" "dist-release/"
           Get-ChildItem dist-release | ForEach-Object { "{0}: {1:N2} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      - name: Build optional enterprise offline WebView2 Windows installers
+        if: ${{ inputs.include_offline_installer == true }}
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
+        run: |
+          .\ui\node_modules\.bin\tauri.cmd build --target x86_64-pc-windows-msvc --bundles nsis,msi -c src-tauri/tauri.enterprise-offline.conf.json
+          $rel = "target/x86_64-pc-windows-msvc/release"
+          Get-ChildItem "$rel/bundle/nsis/*.exe" | ForEach-Object {
+            Copy-Item $_.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline-setup.exe"
+          }
+          Get-ChildItem "$rel/bundle/msi/*.msi" | ForEach-Object {
+            Copy-Item $_.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline.msi"
+          }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -254,7 +278,7 @@ jobs:
           if-no-files-found: error
 
   build-harmony:
-    name: Package HarmonyOS PC Project (HarmonyOS 5 / API 12+)
+    name: Package HarmonyOS PC Project (HarmonyOS 5 / API 15+)
     needs: verify
     runs-on: ubuntu-22.04
     env:
@@ -290,11 +314,18 @@ jobs:
       VERSION: ${{ needs.verify.outputs.version }}
       TAG: ${{ needs.verify.outputs.tag }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Include legal & open-source notice documents
+        shell: bash
+        run: |
+          cp LICENSE EULA.md COMMERCIAL-LICENSE.md THIRD-PARTY-NOTICES.md release-assets/
 
       - name: Generate unified SHA256SUMS.txt
         shell: bash
@@ -304,6 +335,44 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
+
+      - name: Build dynamic release body from CHANGELOG.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          HIGHLIGHTS=$(python3 scripts/extract_changelog.py "$VERSION")
+          cat <<EOF > release-body.md
+          ## 明镜比对 ClearDiff \`${TAG}\` — 跨平台专业文件与目录对比合并工具
+
+          基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 独立打造，由 **包头市青山区精诚科创网络科技工作室（FWPT.CN）** 研发与维护，一次发布覆盖 **Windows / macOS / Linux / 鸿蒙 PC** 四大桌面平台与无头 CI 命令行。
+
+          > 产品官网与国内镜像下载：https://fwpt.cn/cleardiff.html ｜ 隐私政策：https://fwpt.cn/cleardiff-privacy.html ｜ 许可协议：\`EULA.md\` / \`COMMERCIAL-LICENSE.md\`
+
+          ### 全平台安装包下载 / Downloads
+
+          | 目标平台 / Platform | 安装包 / Artifact | 说明 / Notes |
+          | :--- | :--- | :--- |
+          | **Windows x64（安装版）** | \`ClearDiff_*_x64-setup.exe\` / \`*.msi\` | NSIS（简中/英文向导，支持当前用户/所有用户与 EULA）与企业级静默 MSI 安装包 |
+          | **Windows x64（绿色便携版）** | \`ClearDiff-*-windows-x64-portable.exe\` | 免安装单文件绿色版，数据自动存于程序旁 \`cleardiff-workspace/\` |
+          | **macOS Apple Silicon (M1–M4)** | \`ClearDiff-*-macos-arm64.dmg\` | 原生 ARM64 \`.app\` 镜像，拖入「应用程序」即可，数据固定存于系统 Application Support |
+          | **macOS Intel (x86_64)** | \`ClearDiff-*-macos-x64.dmg\` | Intel Mac 原生镜像 |
+          | **Linux x86_64** | \`*_amd64.deb\` / \`*.x86_64.rpm\` / \`*_amd64.AppImage\` | 基于 Ubuntu 22.04（\`glibc 2.35+\` / \`webkit2gtk-4.1\`）构建 |
+          | **Linux ARM64** | \`*_arm64.deb\` / \`*.aarch64.rpm\` / \`*_arm64.AppImage\` | ARM64 Linux 桌面发行版（基于 Ubuntu 22.04 基线） |
+          | **鸿蒙 PC (HarmonyOS 5 / API 15+)** | \`ClearDiff-*-harmonyos-pc-project.zip\` | 内置已编译前端与 ArkTS \`@kit.CoreFileKit\` 原生工程源码包，支持 \`hvigorw\` / DevEco Studio 签出 \`.hap\` / \`.app\` |
+          | **完整性校验与合规声明** | \`SHA256SUMS.txt\` / \`EULA.md\` / \`THIRD-PARTY-NOTICES.md\` | 全平台 SHA-256 校验清单、最终用户许可协议与第三方开源声明 |
+
+          ### ${TAG} 更新亮点 / Highlights
+
+          ${HIGHLIGHTS}
+
+          ### 核心能力矩阵 / Feature Matrix
+          - **文件夹比较 / 同步 / 三方合并**：多核递归对比、压缩包虚拟目录展开、重命名检测、过滤预设、安全回收站删除与三路目录合并。
+          - **文本比较 / 三路合并 / 补丁应用**：100k+ 行虚拟滚动、移动块检测、SVG 连接带、多编码无损转换、草稿自动防丢与 Unified Patch 模糊匹配（支持双击 \`.diff\`/\`.patch\` 直接打开）。
+          - **表格 / 十六进制 / 图片 / Git 工作台**：CSV/TSV/JSON/Excel 多表对比编辑、流式大文件原位二进制编辑与重同步、像素级容差差异图与 EXIF 对比、Git 分支/提交/Blame/冲突审查与无头 CLI 报告。
+
+          > 完整历史更新日志见仓库 [CHANGELOG.md](https://github.com/wmsir/ClearDiff/blob/main/CHANGELOG.md)；企业内网静默部署与离线 WebView2 指引见 [ENTERPRISE_DEPLOYMENT.md](https://github.com/wmsir/ClearDiff/blob/main/docs/ENTERPRISE_DEPLOYMENT.md)。
+          > **macOS 首次启动提示**：当前开源社区构建尚未接入 Apple Developer ID 公证，若 macOS 提示“无法验证开发者”，请在终端执行 \`xattr -cr /Applications/ClearDiff.app\` 后打开。
+          EOF
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -315,44 +384,6 @@ jobs:
           make_latest: true
           generate_release_notes: true
           files: release-assets/*
-          body: |
-            ## 明镜比对 ClearDiff `${{ env.TAG }}` — 跨平台商业级文件与目录对比合并工具
-
-            基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 打造，完整复刻 Beyond Compare 核心实用功能，一次发布覆盖 **Windows / macOS / Linux / 鸿蒙 PC** 四大桌面生态。
-
-            ### 全平台安装包下载 / Downloads
-
-            | 目标平台 / Platform | 安装包 / Artifact | 说明 / Notes |
-            | :--- | :--- | :--- |
-            | **Windows x64（安装版）** | `ClearDiff_*_x64-setup.exe` / `*.msi` | NSIS（简中/英文向导）与企业级 MSI 安装包 |
-            | **Windows x64（绿色便携版）** | `ClearDiff-*-windows-x64-portable.exe` | 免安装单文件绿色版，双击即用 |
-            | **macOS Apple Silicon (M1–M4)** | `ClearDiff-*-macos-arm64.dmg` | 原生 ARM64 `.app` 镜像，拖入「应用程序」即可 |
-            | **macOS Intel (x86_64)** | `ClearDiff-*-macos-x64.dmg` | Intel Mac 原生镜像 |
-            | **Linux x86_64** | `*_amd64.deb` / `*.x86_64.rpm` / `*_amd64.AppImage` | 支持 Ubuntu / Debian / Fedora / 统信 UOS / 银河麒麟 |
-            | **Linux ARM64** | `*_arm64.deb` / `*.aarch64.rpm` / `*_arm64.AppImage` | 支持飞腾 / 鲲鹏 / ARM64 信创发行版 |
-            | **鸿蒙 PC (HarmonyOS 5 / API 15+)** | `ClearDiff-*-harmonyos-pc-project.zip` | 内置已编译前端与 ArkTS `@kit.CoreFileKit` 原生工程，DevEco Studio / hvigor 一键签出 `.hap` / `.app` |
-            | **完整性校验** | `SHA256SUMS.txt` | 全平台安装包 SHA-256 校验清单 |
-
-            ### v1.0.16 版本亮点 / Highlights
-            - **鸿蒙 PC 底层稳定性与数据落盘安全**：
-              - 启动期持久化文件授权（`FILE_ACCESS_PERSIST`）改为全异步等待激活，彻底消除冷启动瞬间访问「最近对比 / 已保存会话」可能触发 `EACCES` 的竞态；撤回隐私同意时逐项兼容 RW→RO 撤销并停用临时授权。
-              - 文件写入升级为循环补写全量字节 + `fsync` 落盘，彻底杜绝短写与取消保存时的静默丢稿；加固窗口尺寸记忆（仅浮动状态记录、销毁前立即刷盘）并在渲染异常退出时自动解除关窗拦截锁死。
-            - **编辑安全、深色模式质感与工作台全局打磨**：
-              - 修复补丁应用 `Ctrl+Shift+S` 另存为误覆盖原文件、大补丁（>512 KB）卡顿与手动编辑误丢失；修复表格切换分隔符/表头设置导致写回错乱，草稿同步记忆表格选项；统一 `TextMergeView` 搜索高亮、自由编辑区搜索与放弃关闭草稿清理。
-              - 修复深色模式边框反转与搜索高亮刺眼问题；顶部导航补齐「文件夹同步」与动态主题图标（日/月/护眼叶），状态栏升级为单标签独立状态 + 快捷切换胶囊；全视图补齐「交换左右」、十六进制差异摘要（`.txt`）与图片差异图（`.png`）导出、命令面板标签/会话全指令与完整英文隐私协议。
-
-            ### v1.0.15 版本亮点 / Highlights
-            - **鸿蒙 PC 持久化文件授权、窗口状态记忆与未保存关窗保护**：声明 `ohos.permission.FILE_ACCESS_PERSIST` 自动持久化/激活并在撤回隐私同意时撤销授权；记忆窗口尺寸与最大化状态；接入 `windowWillClose` 未保存关窗拦截；补齐表格草稿恢复、多视图 `Ctrl+F` / 右键快捷菜单与大文件安全引导。
-
-            ### v1.0.14 版本亮点 / Highlights
-            - **数据安全与性能稳定性**：十六进制原位安全写入、超 16 MB 大文件分块比对与冲突保护、压缩包索引去重缓存与可取消并发扫描、Excel 中文/时长日期解析、全引擎双语提示。
-
-            ### 核心功能矩阵 / Feature Matrix
-            - **文件夹比较 / 同步 / 三方合并**：多核递归对比、压缩包虚拟目录展开、重命名检测、过滤预设、安全回收站删除与三路目录合并。
-            - **文本比较 / 三路合并 / 补丁应用**：100k+ 行虚拟滚动、移动块检测、SVG 连接带、多编码无损转换、草稿自动防丢与 Unified Patch 模糊匹配。
-            - **表格 / 十六进制 / 图片 / Git 工作台**：CSV/TSV/JSON/Excel 多表对比编辑、流式大文件原位二进制编辑与重同步、像素级容差差异图与 EXIF 对比、Git 分支/提交/Blame/冲突审查与无头 CLI 报告。
-
-            > 完整历史更新日志请查看 GitHub Releases 历史版本记录。
-            > **macOS 首次启动提示**：开源构建未经 Apple 公证，如系统提示无法验证开发者，请在终端执行 `xattr -cr /Applications/ClearDiff.app` 后打开。
+          body_path: release-body.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

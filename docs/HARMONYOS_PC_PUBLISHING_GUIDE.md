@@ -3,11 +3,11 @@
 > 本文档面向 **华为 AppGallery Connect（AGC）** 鸿蒙电脑应用发布与 **工信部鸿蒙 APP 备案**，提供可直接复制填写的商店资料、12 项最新上架红线自检结果、自动化验证报告以及实机/云测验收步骤。
 >
 > - **工程目录**：`harmony-pc/`
-> - **一键编译签名脚本**：`../scripts/build_cleardiff_harmony_app.py`
-> - **当前版本**：`v1.0.16`（`versionCode: 10016`，`compatibleSdkVersion: 5.0.3(15)`，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证 Release 编译及 `app_check_tool.jar` 静态扫描通过）
+> - **标准构建命令**：`cd ui && npm run build && cd .. && node scripts/build-harmony.mjs` 后在 `harmony-pc/` 中运行 `hvigorw assembleApp`（维护者本地多仓自动化封装脚本位于上级工作区 `../scripts/build_cleardiff_harmony_app.py`，不在独立开源仓库内）
+> - **当前版本**：`v1.0.16`（`versionCode: 10016`，`compatibleSdkVersion: 5.0.3(15)` 即 **HarmonyOS 5 / API 15+**，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证 Release 编译及 `app_check_tool.jar` 静态扫描通过）
 > - **华为 `CodeLinter` 静态扫描**：`No defects found in your code.`（0 Errors / 0 Warnings / 0 Suggestions）
 > - **华为 `hvigorw` ArkTS 严格编译**：0 Errors / 0 Warnings，产出轻量级 `.hap`（1.19 MB）/ `.app`（1.19 MB）
-> - **自动化安全与 E2E 校验**：严格离线 CSP（零外部网络请求）+ Playwright 鸿蒙桥接 17 项全功能与 `960×620` / `1400×900` / `1920×1080` 多窗口验收（0 控制台错误 / 0 CSP 违规 / 0 原生弹窗）
+> - **自动化安全与离线回归校验**：严格离线 CSP（零外部网络请求），并通过维护者本地 Playwright 鸿蒙桥接冒烟验证（`960×620` / `1400×900` / `1920×1080` 多窗口零控制台错误 / 零 CSP 违规；该回归脚本位于维护者私有测试夹具中）
 
 ---
 
@@ -31,7 +31,7 @@
 
 | 表单字段 | 直接复制填写 |
 |---|---|
-| **官方网站** | `https://fwpt.cn` |
+| **官方网站** | `https://fwpt.cn/cleardiff.html` |
 | **隐私政策网址** | `https://fwpt.cn/cleardiff-privacy.html` |
 | **用户协议 / 服务条款网址** | `https://fwpt.cn/cleardiff-terms.html` |
 | **客服 / 技术支持邮箱** | `admin@fwpt.cn` |

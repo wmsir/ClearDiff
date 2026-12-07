@@ -1,6 +1,6 @@
-# 明镜比对 ClearDiff · 鸿蒙 PC 原生工程（HarmonyOS 5+ / API 12+ `2in1`）
+# 明镜比对 ClearDiff · 鸿蒙 PC 原生工程（HarmonyOS 5+ / API 15+ `2in1`）
 
-本目录为 **HarmonyOS 5+ (API 12+) Stage Model (`2in1`)** 原生工程，基于 **ArkTS + ArkWeb + `@kit.CoreFileKit`** 构建，严格遵循 **华为应用市场（AppGallery Connect）最新鸿蒙 PC 审核与隐私合规规范**。
+本目录为 **HarmonyOS 5+ (API 15+ / `5.0.3(15)`) Stage Model (`2in1`)** 原生工程，基于 **ArkTS + ArkWeb + `@kit.CoreFileKit`** 构建，严格遵循 **华为应用市场（AppGallery Connect）最新鸿蒙 PC 审核与隐私合规规范**。
 
 ## 已落实的鸿蒙 PC 原生与 AGC 合规特性
 
@@ -11,16 +11,33 @@
 - **10 大比对合并工作台全功能打通**：完整支持文件夹比较（含重命名/新建文件夹）、文件夹同步、三方文件夹合并、文本比较、三路文本合并、补丁应用、表格比较（含原地编辑写回）、十六进制比较、图片比较、Git 演示工作台与 SHA-256 重复文件查找。
 - **1024×1024 分层图标与商店视觉素材**：`AppScope` 与 `entry` 均配备 `1024×1024` 分层前景/背景图标及 `256×256` 冷启动图标，`store-assets/` 预置 AGC 标准无圆角直角纯底色 `1024×1024` / `216×216` 商店图标与 `1920×1080` PC 商店截图。
 
-## 一键命令行编译、合规扫描与签名（推荐）
+## 命令行编译、合规扫描与签名（推荐）
 
-使用华为官方 Command Line Tools（免安装 DevEco Studio）即可完成 `CodeLinter` 静态检查、`hvigorw` 正式 Release 编译及 `.app`/`.hap` 签名验签：
+### 方式 A：独立仓库标准 `hvigorw` 编译（任何环境可用）
+
+在安装华为 DevEco Studio 或官方 Command Line Tools 后，先构建前端并同步至 `harmony-pc/entry/src/main/resources/rawfile/web/`，再调用 `hvigorw`：
+
+```bash
+# 1. 构建前端并同步至鸿蒙工程 rawfile/web
+cd ui && npm ci && npm run build && cd ..
+node scripts/build-harmony.mjs
+
+# 2. 在 DevEco Studio 打开 harmony-pc/ 配置 AGC 签名后构建 Release .app/.hap
+#    或使用命令行 hvigorw（需配置好 ohpm / hvigor 环境变量）
+cd harmony-pc
+hvigorw assembleApp --mode project -p product=default -p buildMode=release --no-daemon
+```
+
+### 方式 B：FWPT 主工作区一键自动化封装脚本（维护者内部环境）
+
+在包含上级维护工作区（`../scripts/build_cleardiff_harmony_app.py`，该脚本位于维护者本地 monorepo，不随独立开源仓库分发）的环境中，可执行：
 
 ```powershell
 # 1. 编译并验证未签名 Release .app / .hap（含 CodeLinter 0 缺陷检查）
-python C:\project\fwpt\scripts\build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools --allow-unsigned
+python ../scripts/build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools --allow-unsigned
 
-# 2. 将 AGC 发布的 .p7b/.cer/.p12 放入 C:\project\fwpt\secrets\harmony\cleardiff\ 后一键签出正式上架包
-python C:\project\fwpt\scripts\build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools
+# 2. 将 AGC 发布的 .p7b/.cer/.p12 放入上级 secrets/harmony/cleardiff/ 后一键签出正式上架包
+python ../scripts/build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools
 ```
 
 完整 AGC 上架表单填写、工信部鸿蒙 APP 备案与 12 项审核红线清单见 [`docs/HARMONYOS_PC_PUBLISHING_GUIDE.md`](../docs/HARMONYOS_PC_PUBLISHING_GUIDE.md)。

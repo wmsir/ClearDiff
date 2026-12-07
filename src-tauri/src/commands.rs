@@ -68,10 +68,12 @@ pub struct AppInfoDto {
     pub platform: String,
     pub arch: String,
     pub workspace_dir: String,
+    pub portable: bool,
 }
 
 pub struct AppState {
     pub workspace_dir: PathBuf,
+    pub portable: bool,
     pub store: RwLock<SessionStoreData>,
     pub cli_launch: RwLock<Option<CliLaunchArgs>>,
     pub watcher: WatcherManager,
@@ -79,10 +81,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(workspace_dir: PathBuf, cli_launch: Option<CliLaunchArgs>) -> Self {
+    pub fn new(workspace_dir: PathBuf, portable: bool, cli_launch: Option<CliLaunchArgs>) -> Self {
         let store = SessionStoreData::load(&workspace_dir);
         Self {
             workspace_dir,
+            portable,
             store: RwLock::new(store),
             cli_launch: RwLock::new(cli_launch),
             watcher: WatcherManager::new(),
@@ -603,7 +606,44 @@ pub fn get_app_info_cmd(state: State<'_, AppState>) -> AppInfoDto {
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         workspace_dir: clean_display_path(&state.workspace_dir),
+        portable: state.portable,
     }
+}
+
+#[tauri::command]
+pub async fn export_diagnostics_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let default_name = format!(
+        "cleardiff-diagnostics-{}.txt",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let builder = app
+        .dialog()
+        .file()
+        .set_title(brand_dialog_title(Some(
+            "导出本地诊断信息 / Export Diagnostics".into(),
+        )))
+        .set_file_name(default_name)
+        .add_filter("Diagnostics Report", &["txt", "log"]);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.save_file(move |p| {
+        let _ = tx.send(p.and_then(|fp| fp.into_path().ok()));
+    });
+    let Some(picked) = rx.await.map_err(map_err)? else {
+        return Ok(None);
+    };
+    let workspace_dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || {
+        let report = crate::diagnostics::build_diagnostics_report(&workspace_dir, portable);
+        std::fs::write(&picked, report.as_bytes()).map_err(map_err)?;
+        crate::diagnostics::log_event("INFO", "User exported local diagnostics report");
+        Ok(Some(clean_display_path(&picked)))
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]

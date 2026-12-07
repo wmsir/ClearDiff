@@ -10,11 +10,32 @@ on:
     branches: [main]
 
 jobs:
-  verify:
-    name: Verify UI, Rust Tests & Clippy
-    runs-on: ubuntu-22.04
+  verify-cross-platform:
+    name: Verify UI & Rust Tests (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux Ubuntu 22.04
+            os: ubuntu-22.04
+            run_clippy: true
+          - label: Windows x64
+            os: windows-latest
+            run_clippy: false
+          - label: macOS ARM64
+            os: macos-15
+            run_clippy: false
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify version synchronization across all targets
+        run: python3 scripts/bump_version.py --check
+        if: runner.os != 'Windows'
+
+      - name: Verify version synchronization across all targets (Windows)
+        run: python scripts/bump_version.py --check
+        if: runner.os == 'Windows'
 
       - uses: actions/setup-node@v4
         with:
@@ -22,13 +43,15 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
-      - name: Install UI dependencies & Typecheck + Build
+      - name: Install UI dependencies, run unit tests & Typecheck + Build
         working-directory: ui
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Install Linux Tauri system libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
@@ -38,9 +61,12 @@ jobs:
           components: clippy
 
       - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: cleardiff-ci-${{ runner.os }}
 
-      - name: Run Rust workspace unit & integration tests
-        run: cargo test --workspace --exclude cleardiff-app
+      - name: Run full Rust workspace tests (including cleardiff-app)
+        run: cargo test --workspace
 
       - name: Run Clippy static analysis (-D warnings)
+        if: matrix.run_clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

@@ -25,7 +25,7 @@ const APP_CSP =
   "base-uri 'self'; " +
   "frame-ancestors 'none'";
 
-const PRIVACY_FULL_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 3 日）
+const PRIVACY_FULL_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 7 日）
 
 一、运营主体
 本应用（包名：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，主体备案号：陕ICP备2026025219号）开发与运营。
@@ -46,7 +46,7 @@ const PRIVACY_FULL_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：
 五、您的权利与联系方式
 您可随时在应用内「关于与隐私合规」窗口中查阅完整《隐私政策》与《用户协议》，或点击「撤回隐私同意」（撤回后将立即清空全部本地会话配置、授权缓存与本地运行缓存并退回首次启动确认页）。如您有任何疑问或建议，请联系：admin@fwpt.cn（15 个工作日内回复）。在线隐私政策地址：https://fwpt.cn/cleardiff-privacy.html`;
 
-const TERMS_FULL_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 3 日）
+const TERMS_FULL_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 7 日）
 
 1. 服务说明
 明镜比对 ClearDiff（cn.fwpt.cleardiff，由包头市青山区精诚科创网络科技工作室开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
@@ -60,7 +60,7 @@ const TERMS_FULL_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日�
 4. 法律适用与联系
 本协议适用中华人民共和国法律。在线条款地址：https://fwpt.cn/cleardiff-terms.html，技术支持邮箱：admin@fwpt.cn。`;
 
-const PRIVACY_FULL_TEXT_EN = `ClearDiff Privacy Policy (Effective: Dec 3, 2026)
+const PRIVACY_FULL_TEXT_EN = `ClearDiff Privacy Policy (Effective: Dec 7, 2026)
 
 1. Operator
 ClearDiff (cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (USCC: 92150204MA7N301753, ICP: 陕ICP备2026025219号).
@@ -77,7 +77,7 @@ ClearDiff (cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingc
 4. Your Rights & Contact
 You may review these policies anytime under "Privacy & About" or click "Revoke Privacy Consent" to erase all local settings/cache and return to this consent screen. Contact: admin@fwpt.cn. Online Policy: https://fwpt.cn/cleardiff-privacy.html`;
 
-const TERMS_FULL_TEXT_EN = `ClearDiff Terms of Service (Updated: Dec 3, 2026)
+const TERMS_FULL_TEXT_EN = `ClearDiff Terms of Service (Updated: Dec 7, 2026)
 
 1. Scope
 ClearDiff (cn.fwpt.cleardiff) provides a free, ad-free, 100% offline file and folder comparison and merge workbench.

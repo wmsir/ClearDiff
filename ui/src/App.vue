@@ -27,6 +27,7 @@ import {
   detectSessionKind,
   ensureDemoWorkspace,
   exitHarmonyApp,
+  exportDiagnostics,
   exportUnifiedPatch,
   getAppInfo,
   getCliLaunchArgs,
@@ -53,7 +54,11 @@ import {
 } from './api/ipc';
 import { appConfirm } from './composables/useAppDialog';
 import { discardDraftForSession } from './composables/useDraftRecovery';
-import { checkForUpdates, GITHUB_RELEASES_PAGE, type UpdateCheckResult } from './api/updater';
+import {
+  checkForUpdates,
+  DOMESTIC_DOWNLOAD_PAGE,
+  type UpdateCheckResult,
+} from './api/updater';
 import type {
   AppInfoDto,
   AppPreferences,
@@ -67,10 +72,11 @@ import type {
 } from './api/types';
 import { basename } from './utils/format';
 
-const FALLBACK_VERSION = '1.0.16';
+const FALLBACK_VERSION = __APP_VERSION__;
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
 const HARMONY_LOCALE_OVERRIDE_KEY = 'cleardiff.harmonyLocaleManual';
 const isHarmony = computed(() => isHarmonyRuntime());
+const storeLoaded = ref(false);
 
 const appInfo = ref<AppInfoDto | null>(null);
 const store = ref<SessionStoreData>({
@@ -88,6 +94,8 @@ const store = ref<SessionStoreData>({
     timestampToleranceSecs: 2,
     editorFontFamily: '',
     checkUpdates: true,
+    updateChannel: 'stable',
+    desktopPrivacyAck: false,
     autoRefresh: true,
     viewDefaults: {},
     skippedUpdateVersion: '',
@@ -936,7 +944,8 @@ async function runUpdateCheck(manual: boolean) {
   checkingUpdates.value = true;
   try {
     const currentVer = appInfo.value?.version || FALLBACK_VERSION;
-    const res = await checkForUpdates(currentVer);
+    const channel = store.value.preferences.updateChannel === 'beta' ? 'beta' : 'stable';
+    const res = await checkForUpdates(currentVer, channel);
     if (res.hasUpdate) {
       const skipped = (store.value.preferences.skippedUpdateVersion ?? '').trim();
       if (manual || res.latestVersion !== skipped) {
@@ -956,11 +965,62 @@ async function runUpdateCheck(manual: boolean) {
 }
 
 async function handleOpenReleaseNotes() {
-  const url = updateBanner.value?.releaseUrl || GITHUB_RELEASES_PAGE;
+  const url = updateBanner.value?.releaseUrl || DOMESTIC_DOWNLOAD_PAGE;
   try {
     await openExternalUrl(url);
   } catch (err) {
     notify(String(err), 'error');
+  }
+}
+
+async function handleExportDiagnostics() {
+  const isEn = activeLocale.value === 'en-US';
+  if (!isTauriRuntime()) {
+    notify(
+      isEn
+        ? 'Local diagnostics export is available in the Desktop edition'
+        : '本地诊断报告导出仅适用于桌面版客户端',
+      'info',
+    );
+    return;
+  }
+  try {
+    const saved = await exportDiagnostics();
+    if (saved) {
+      notify(
+        isEn
+          ? `Diagnostics report saved: ${saved}`
+          : `诊断报告已导出至：${saved}（仅存本地，未自动上传）`,
+        'success',
+      );
+    }
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
+const showDesktopPrivacyNotice = computed(
+  () =>
+    !isHarmony.value &&
+    isTauriRuntime() &&
+    storeLoaded.value &&
+    store.value.preferences.desktopPrivacyAck !== true,
+);
+
+async function acknowledgeDesktopPrivacy(disableAutoUpdate = false) {
+  const nextPrefs: AppPreferences = {
+    ...store.value.preferences,
+    desktopPrivacyAck: true,
+    checkUpdates: disableAutoUpdate ? false : store.value.preferences.checkUpdates,
+  };
+  await updatePrefs(nextPrefs, true);
+  if (disableAutoUpdate) {
+    notify(
+      activeLocale.value === 'en-US'
+        ? 'Disabled startup update checks — ClearDiff now runs 100% offline'
+        : '已关闭自动检查更新，ClearDiff 将 100% 纯离线运行',
+      'info',
+    );
   }
 }
 
@@ -980,6 +1040,8 @@ function handleCommand(cmdId: string) {
     void launchClipboardCompare();
   } else if (cmdId === 'action:checkUpdates') {
     void runUpdateCheck(true);
+  } else if (cmdId === 'action:exportDiagnostics') {
+    void handleExportDiagnostics();
   } else if (cmdId === 'tab:home') {
     activeTabId.value = 'home';
   } else if (cmdId === 'tab:reopenClosed') {
@@ -1859,6 +1921,7 @@ onMounted(async () => {
     const loadedStore = await loadSessionStore();
     if (isUnmounted) return;
     store.value = loadedStore;
+    storeLoaded.value = true;
     applyPreferencesToDom(store.value.preferences);
     const shellStatus = await getShellIntegrationStatus().catch(() => null);
     if (isUnmounted) return;
@@ -2075,6 +2138,32 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </header>
+
+    <!-- Desktop First-Launch Privacy & Update Check Notice -->
+    <div v-if="showDesktopPrivacyNotice" class="wb-update-banner" role="region" aria-label="Privacy Notice">
+      <div class="wb-update-banner-left">
+        <Icon name="check" :size="14" style="color: var(--diff-green, #16a34a)" />
+        <span class="wb-update-banner-text">
+          <template v-if="activeLocale === 'en-US'">
+            <strong>Privacy Notice:</strong> ClearDiff runs 100% locally offline with zero file upload or telemetry. Only optional startup update checks query public release metadata (opt-out anytime).
+          </template>
+          <template v-else>
+            <strong>隐私与离线声明：</strong>明镜比对 ClearDiff 100% 本地离线计算、零文件内容上传与遥测；仅在未关闭时查询公开版本元信息检查更新，继续使用即表示同意《隐私政策》与《EULA》。
+          </template>
+        </span>
+      </div>
+      <div class="wb-update-banner-actions">
+        <button class="btn ghost sm" @click="activeModal = 'about'">
+          {{ activeLocale === 'en-US' ? 'View Policy & EULA' : '查看条款' }}
+        </button>
+        <button class="btn ghost sm" @click="acknowledgeDesktopPrivacy(true)">
+          {{ activeLocale === 'en-US' ? 'Disable Update Check' : '关闭更新检查' }}
+        </button>
+        <button class="btn primary sm" @click="acknowledgeDesktopPrivacy(false)">
+          {{ activeLocale === 'en-US' ? 'Got It' : '我知道了' }}
+        </button>
+      </div>
+    </div>
 
     <!-- Calm Update Available Banner -->
     <div v-if="updateBanner" class="wb-update-banner" role="status">
@@ -2452,12 +2541,13 @@ onBeforeUnmount(() => {
           {{ activeLocale === 'en-US' ? 'Shortcuts' : '快捷键' }}
         </button>
         <button
-          v-if="isHarmony"
           type="button"
           class="wb-status-pill"
           @click="activeModal = 'about'"
         >
-          {{ activeLocale === 'en-US' ? 'Privacy & Terms' : '隐私政策与合规' }}
+          {{ isHarmony
+            ? (activeLocale === 'en-US' ? 'Privacy & Terms' : '隐私政策与合规')
+            : (activeLocale === 'en-US' ? 'Help & Compliance' : '关于与合规') }}
         </button>
         <span style="padding: 0 4px">{{ activeTab.kind === 'home' ? t('home') : t(activeTab.kind) }}</span>
         <span style="padding: 0 2px">v{{ appInfo?.version || FALLBACK_VERSION }}</span>
@@ -2480,6 +2570,7 @@ onBeforeUnmount(() => {
       @save-preferences="(p) => updatePrefs(p)"
       @reset-view-defaults="handleResetViewDefaults"
       @check-updates="runUpdateCheck(true)"
+      @export-diagnostics="handleExportDiagnostics"
       @toggle-shell-menu="toggleShellMenuIntegration"
       @open-compare="handleOpenDuplicateCompare"
       @notify="notify"

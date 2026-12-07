@@ -3,7 +3,7 @@
   "version": "1.0.16",
   "description": "明镜比对 ClearDiff 鸿蒙 PC 主入口模块",
   "main": "",
-  "author": "FWPT",
-  "license": "MIT",
+  "author": "包头市青山区精诚科创网络科技工作室 (FWPT.CN)",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "dependencies": {}
 }

@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod commands;
 pub mod demo;
+pub mod diagnostics;
 pub mod shell_integration;
 pub mod watcher;
 
@@ -22,7 +23,6 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn is_restricted_macos_bundle_parent(bundle_parent: &Path) -> bool {
     let norm = bundle_parent.to_string_lossy().replace('\\', "/");
     norm == "/Applications"
@@ -38,7 +38,6 @@ fn is_restricted_macos_bundle_parent(bundle_parent: &Path) -> bool {
         || norm.contains("/AppTranslocation/")
 }
 
-#[cfg(target_os = "macos")]
 fn resolve_macos_bundle_parent(exe_dir: &Path) -> Option<PathBuf> {
     let is_macos_dir = exe_dir
         .file_name()
@@ -135,30 +134,55 @@ fn build_macos_menu<R: tauri::Runtime>(
     Menu::with_items(app_handle, &[&app_menu, &edit_menu, &view_menu, &window_menu])
 }
 
-fn resolve_workspace_dir(fallback_app_data: &Path) -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
+fn is_portable_exe_name(exe_path: &Path) -> bool {
+    exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("portable"))
+}
+
+fn resolve_workspace_dir_for_exe(
+    exe_path: Option<&Path>,
+    fallback_app_data: &Path,
+    is_macos: bool,
+) -> (PathBuf, bool) {
+    if let Some(exe) = exe_path {
         if let Some(exe_dir) = exe.parent() {
-            #[cfg(target_os = "macos")]
-            {
-                if let Some(bundle_parent) = resolve_macos_bundle_parent(exe_dir) {
-                    if !is_restricted_macos_bundle_parent(&bundle_parent) {
-                        let portable = bundle_parent.join("cleardiff-workspace");
-                        if is_dir_writable(&portable) {
-                            return portable;
-                        }
+            if is_macos {
+                // On macOS, ALWAYS default to ~/Library/Application Support so moving ClearDiff.app
+                // (e.g. from ~/Downloads to /Applications) never causes settings/sessions to drift.
+                // Portable mode on macOS requires an explicit `.cleardiff-portable` opt-in marker.
+                let anchor = resolve_macos_bundle_parent(exe_dir)
+                    .unwrap_or_else(|| exe_dir.to_path_buf());
+                if !is_restricted_macos_bundle_parent(&anchor)
+                    && anchor.join(".cleardiff-portable").is_file()
+                {
+                    let portable = anchor.join("cleardiff-workspace");
+                    if is_dir_writable(&portable) {
+                        return (portable, true);
                     }
-                    let _ = std::fs::create_dir_all(fallback_app_data);
-                    return fallback_app_data.to_path_buf();
                 }
+                let _ = std::fs::create_dir_all(fallback_app_data);
+                return (fallback_app_data.to_path_buf(), false);
             }
+
+            // On Windows / Linux, activate portable mode automatically for `*-portable.exe`
+            // binaries OR when an explicit `.cleardiff-portable` marker sits next to the executable.
             let portable = exe_dir.join("cleardiff-workspace");
-            if exe_dir.join(".cleardiff-portable").is_file() && is_dir_writable(&portable) {
-                return portable;
+            if (exe_dir.join(".cleardiff-portable").is_file() || is_portable_exe_name(exe))
+                && is_dir_writable(&portable)
+            {
+                return (portable, true);
             }
         }
     }
     let _ = std::fs::create_dir_all(fallback_app_data);
-    fallback_app_data.to_path_buf()
+    (fallback_app_data.to_path_buf(), false)
+}
+
+fn resolve_workspace_dir(fallback_app_data: &Path) -> (PathBuf, bool) {
+    let exe = std::env::current_exe().ok();
+    resolve_workspace_dir_for_exe(exe.as_deref(), fallback_app_data, cfg!(target_os = "macos"))
 }
 
 /// Lexically normalizes `.` and `..` segments against `cwd` so relative CLI paths
@@ -237,10 +261,28 @@ fn collect_gui_positional_args(args: &[String], cwd: Option<&Path>) -> Vec<Strin
     positional
 }
 
-fn parse_cli_args() -> Option<CliLaunchArgs> {
-    let raw: Vec<String> = std::env::args().skip(1).collect();
-    let cwd = std::env::current_dir().ok();
-    let raw_args = collect_gui_positional_args(&raw, cwd.as_deref());
+fn is_patch_file_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("patch") || e.eq_ignore_ascii_case("diff"))
+}
+
+fn parse_cli_args_from(raw: &[String], cwd: Option<&Path>) -> Option<CliLaunchArgs> {
+    let raw_args = collect_gui_positional_args(raw, cwd);
+    if raw_args.len() == 1 {
+        let single = &raw_args[0];
+        if is_patch_file_path(single) {
+            return Some(CliLaunchArgs {
+                kind: cleardiff_core::SessionKind::PatchApply,
+                left_path: String::new(),
+                right_path: single.clone(),
+                base_path: None,
+                output_path: None,
+            });
+        }
+        return None;
+    }
     if raw_args.len() < 2 {
         return None;
     }
@@ -248,11 +290,18 @@ fn parse_cli_args() -> Option<CliLaunchArgs> {
     let right_path = raw_args[1].clone();
     let base_path = raw_args.get(2).cloned();
     let output_path = raw_args.get(3).cloned();
-    let detected_kind = cleardiff_core::detect_session_kind(
-        Path::new(&left_path),
-        Path::new(&right_path),
-        base_path.as_deref().map(Path::new),
-    );
+    let detected_kind = if base_path.is_none()
+        && is_patch_file_path(&right_path)
+        && !is_patch_file_path(&left_path)
+    {
+        cleardiff_core::SessionKind::PatchApply
+    } else {
+        cleardiff_core::detect_session_kind(
+            Path::new(&left_path),
+            Path::new(&right_path),
+            base_path.as_deref().map(Path::new),
+        )
+    };
     Some(CliLaunchArgs {
         kind: detected_kind,
         left_path,
@@ -260,6 +309,12 @@ fn parse_cli_args() -> Option<CliLaunchArgs> {
         base_path,
         output_path,
     })
+}
+
+fn parse_cli_args() -> Option<CliLaunchArgs> {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let cwd = std::env::current_dir().ok();
+    parse_cli_args_from(&raw, cwd.as_deref())
 }
 
 #[cfg(target_os = "windows")]
@@ -349,13 +404,15 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("cleardiff"));
-            let workspace_dir = resolve_workspace_dir(&fallback_app_data);
+            let (workspace_dir, portable) = resolve_workspace_dir(&fallback_app_data);
             let _ = std::fs::create_dir_all(workspace_dir.join("reports"));
-            app.manage(AppState::new(workspace_dir, cli_launch));
+            diagnostics::init(&workspace_dir, portable);
+            app.manage(AppState::new(workspace_dir, portable, cli_launch));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info_cmd,
+            commands::export_diagnostics_cmd,
             commands::get_cli_launch_args_cmd,
             commands::read_clipboard_text_cmd,
             commands::write_clipboard_text_cmd,
@@ -443,4 +500,70 @@ pub fn run() {
             commands::cleanup_virtual_blob_cache();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_defaults_to_app_data_without_portable_marker() {
+        let base = std::env::temp_dir().join(format!("cd-ws-mac-{}", uuid::Uuid::new_v4()));
+        let exe_dir = base.join("Downloads").join("ClearDiff.app").join("Contents").join("MacOS");
+        let fallback = base.join("AppSupport");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("ClearDiff");
+
+        let (ws, portable) = resolve_workspace_dir_for_exe(Some(&exe), &fallback, true);
+        assert!(!portable);
+        assert_eq!(ws, fallback);
+
+        // Explicit `.cleardiff-portable` beside `.app` opts into portable mode
+        let bundle_parent = base.join("Downloads");
+        std::fs::write(bundle_parent.join(".cleardiff-portable"), b"").unwrap();
+        let (ws_opt_in, portable_opt_in) =
+            resolve_workspace_dir_for_exe(Some(&exe), &fallback, true);
+        assert!(portable_opt_in);
+        assert_eq!(ws_opt_in, bundle_parent.join("cleardiff-workspace"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_portable_filename_activates_portable_workspace_automatically() {
+        let base = std::env::temp_dir().join(format!("cd-ws-win-{}", uuid::Uuid::new_v4()));
+        let bin_dir = base.join("usb-drive");
+        let fallback = base.join("AppData");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let normal_exe = bin_dir.join("ClearDiff.exe");
+        let (ws_normal, is_port_normal) =
+            resolve_workspace_dir_for_exe(Some(&normal_exe), &fallback, false);
+        assert!(!is_port_normal);
+        assert_eq!(ws_normal, fallback);
+
+        let portable_exe = bin_dir.join("ClearDiff-1.0.16-windows-x64-portable.exe");
+        let (ws_portable, is_port) =
+            resolve_workspace_dir_for_exe(Some(&portable_exe), &fallback, false);
+        assert!(is_port);
+        assert_eq!(ws_portable, bin_dir.join("cleardiff-workspace"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_patch_or_diff_arg_launches_patch_apply() {
+        let cwd = std::env::temp_dir();
+        let res = parse_cli_args_from(&["fix-bug.patch".to_string()], Some(&cwd))
+            .expect("single .patch arg should open PatchApply");
+        assert_eq!(res.kind, cleardiff_core::SessionKind::PatchApply);
+        assert!(res.left_path.is_empty());
+        assert!(res.right_path.ends_with("fix-bug.patch"));
+
+        let diff_res = parse_cli_args_from(&["changes.DIFF".to_string()], Some(&cwd))
+            .expect("single .DIFF arg should open PatchApply");
+        assert_eq!(diff_res.kind, cleardiff_core::SessionKind::PatchApply);
+
+        assert!(parse_cli_args_from(&["notes.txt".to_string()], Some(&cwd)).is_none());
+    }
 }

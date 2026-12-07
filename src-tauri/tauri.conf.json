@@ -28,15 +28,29 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost https://api.github.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost https://fwpt.cn https://api.github.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "包头市青山区精诚科创网络科技工作室 (FWPT.CN)",
+    "homepage": "https://fwpt.cn/cleardiff.html",
+    "copyright": "Copyright © 2026 包头市青山区精诚科创网络科技工作室 (FWPT.CN). All rights reserved.",
+    "license": "PolyForm-Noncommercial-1.0.0",
+    "licenseFile": "../EULA.txt",
     "category": "DeveloperTool",
-    "shortDescription": "Cross-platform commercial file, folder, table, hex, and picture compare & merge tool.",
-    "longDescription": "ClearDiff is a native desktop comparison and synchronization suite supporting Folder Compare, Folder Sync, Text Compare, 3-Way Text Merge, Table/Excel Compare, Hex Binary Compare, Picture Compare, and Git Branch/Commit Compare.",
+    "shortDescription": "Cross-platform offline file, folder, table, hex, picture, and Git compare & merge tool.",
+    "longDescription": "ClearDiff is a native desktop comparison and synchronization suite supporting Folder Compare, Folder Sync, 3-Way Folder Merge, Text Compare, 3-Way Text Merge, Patch Apply, Table/Excel Compare, Hex Binary Compare, Picture Compare, and Git Branch/Commit Compare.",
+    "fileAssociations": [
+      {
+        "ext": ["diff", "patch"],
+        "name": "Unified Diff / Patch File",
+        "description": "ClearDiff Unified Diff / Git Patch File",
+        "role": "Editor",
+        "mimeType": "text/x-diff"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -49,10 +63,11 @@
     },
     "windows": {
       "webviewInstallMode": {
-        "type": "downloadBootstrapper"
+        "type": "embedBootstrapper",
+        "silent": true
       },
       "nsis": {
-        "installMode": "currentUser",
+        "installMode": "both",
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": true,
         "installerHooks": "windows/hooks.nsh"
