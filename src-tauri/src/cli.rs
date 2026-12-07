@@ -308,12 +308,23 @@ fn esc(s: &str) -> String {
     out
 }
 
+fn is_plain_negative_number(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && rest.bytes().filter(|&b| b == b'.').count() <= 1
+        && rest.bytes().any(|b| b.is_ascii_digit())
+}
+
 fn csv_cell(s: &str) -> String {
     let trimmed = s.trim_start_matches(' ');
-    let needs_formula_guard = trimmed
-        .chars()
-        .next()
-        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n'));
+    let needs_formula_guard = !is_plain_negative_number(trimmed)
+        && trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n'));
     let guarded: std::borrow::Cow<'_, str> = if needs_formula_guard {
         std::borrow::Cow::Owned(format!("'{s}"))
     } else {

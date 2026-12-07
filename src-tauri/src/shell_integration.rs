@@ -239,10 +239,10 @@ fn normalize_shell_path(raw: &str) -> String {
 }
 
 fn basename_for_menu(path: &str) -> String {
-    let p = Path::new(path);
-    let name = p
-        .file_name()
-        .and_then(|s| s.to_str())
+    let trimmed = path.trim_end_matches(['/', '\\']);
+    let name = trimmed
+        .rsplit(['/', '\\'])
+        .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(path);
     let chars: Vec<char> = name.chars().collect();
