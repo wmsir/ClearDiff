@@ -298,10 +298,19 @@ const hexRootEl = ref<HTMLDivElement | null>(null);
 const hexFindInputEl = ref<HTMLInputElement | null>(null);
 const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
 
-function swapSides() {
+async function swapSides() {
+  if (
+    hasPendingPatches.value &&
+    !(await appConfirm(
+      tr('交换文件将丢弃未保存的字节修改，继续？', 'Swapping files discards unsaved byte patches. Continue?'),
+      { title: tr('丢弃未保存修改', 'Discard Unsaved Patches'), danger: true },
+    ))
+  ) {
+    return;
+  }
   [leftPathIn.value, rightPathIn.value] = [rightPathIn.value, leftPathIn.value];
   emit('update-paths', leftPathIn.value.trim(), rightPathIn.value.trim());
-  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void loadAll();
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) void loadAll({ forceDiscard: true });
 }
 
 function onHexContextMenu(ev: MouseEvent) {
@@ -1247,6 +1256,14 @@ function onKeydown(e: KeyboardEvent) {
     focusHexFind();
     return;
   }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's' && hasPendingPatches.value) {
+    e.preventDefault();
+    void (async () => {
+      if (pendingLeftPatches.value.size > 0) await savePatches('left');
+      if (pendingRightPatches.value.size > 0) await savePatches('right');
+    })();
+    return;
+  }
   if (e.key === 'F3' && findInput.value.trim() && hasLoadedData.value) {
     e.preventDefault();
     void doFindHex();
@@ -1582,6 +1599,13 @@ onUnmounted(() => {
       <div style="flex: 1" />
       <span v-if="resyncEnabled && alignedScan" class="stat-pill blue">
         {{ tr(`重同步: ${alignedScan.resyncPoints} 次 · ${alignedScan.diffSegments} 差异段`, `Resync: ${alignedScan.resyncPoints} · ${alignedScan.diffSegments} diff segs`) }}
+      </span>
+      <span
+        v-if="resyncEnabled && alignedScan?.truncated"
+        class="stat-pill amber"
+        :title="tr('文件超出重同步预览窗口，已仅对齐前部区间；关闭重同步可按偏移浏览完整文件', 'File exceeded resync window — only leading region aligned; disable Resync for full offset browsing')"
+      >
+        ⚠ {{ tr('重同步已截断', 'Resync Truncated') }}
       </span>
       <button class="btn xs" @click="copySelectedBytesAcross('lr')">{{ tr('复制字节 →', 'Copy →') }}</button>
       <button class="btn xs" @click="copySelectedBytesAcross('rl')">{{ tr('← 复制字节', '← Copy') }}</button>

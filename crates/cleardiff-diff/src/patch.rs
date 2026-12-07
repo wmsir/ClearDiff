@@ -728,15 +728,14 @@ pub fn apply_unified_patch_with(
             0
         };
 
-        // Base 0-based start line for the untrimmed hunk (saturating to avoid isize overflow).
+        // Base 0-based start line for the untrimmed hunk (clamped & saturating to avoid isize overflow).
         let raw_start = if hunk.old_count == 0 {
             hunk.old_start
         } else {
             hunk.old_start.saturating_sub(1)
-        };
-        let base_expected: isize = isize::try_from(raw_start)
-            .unwrap_or(isize::MAX / 2)
-            .saturating_add(running_delta);
+        }
+        .min((isize::MAX / 4) as usize);
+        let base_expected: isize = (raw_start as isize).saturating_add(running_delta);
 
         struct HunkMatch<'a> {
             pos: usize,
@@ -787,7 +786,7 @@ pub fn apply_unified_patch_with(
                 continue;
             }
 
-            let expected_trimmed = base_expected + trim_lead as isize;
+            let expected_trimmed = base_expected.saturating_add(trim_lead as isize);
             if let Some(pos) = search_match_position(
                 &work_lines,
                 &old_pat,
@@ -849,22 +848,23 @@ pub fn apply_unified_patch_with(
                 }
             }
 
-            let logical_start = match_idx as isize - trim_lead as isize;
-            let offset = logical_start - base_expected;
-            if offset.abs() > max_offset.abs() {
+            let logical_start = (match_idx as isize).saturating_sub(trim_lead as isize);
+            let offset = logical_start.saturating_sub(base_expected);
+            if offset.unsigned_abs() > max_offset.unsigned_abs() {
                 max_offset = offset;
             }
             if fuzz_used > max_fuzz {
                 max_fuzz = fuzz_used;
             }
 
-            running_delta += new_pat_len as isize - old_pat_len as isize;
-            min_allowed = match_idx + new_pat_len;
+            let delta = (new_pat_len as isize).saturating_sub(old_pat_len as isize);
+            running_delta = running_delta.saturating_add(delta);
+            min_allowed = match_idx.saturating_add(new_pat_len);
 
             applied_hunks.push(AppliedHunk {
                 index: hunk_idx,
                 old_start: hunk.old_start,
-                applied_at: (logical_start.max(0) as usize) + 1,
+                applied_at: (logical_start.max(0) as usize).saturating_add(1),
                 offset,
                 fuzz: fuzz_used,
                 output_start: match_idx + 1,

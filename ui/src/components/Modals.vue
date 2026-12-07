@@ -6,6 +6,7 @@ import {
   deletePath,
   findDuplicateFiles,
   isHarmonyRuntime,
+  isTauriRuntime,
   openExternalUrl,
   pickFolder,
   revealInExplorer,
@@ -28,7 +29,7 @@ const props = defineProps<{
   modal: ActiveModal;
   preferences: AppPreferences;
   appInfo: AppInfoDto | null;
-  saveDraft: { kind: SessionKind; leftPath: string; rightPath: string; basePath?: string };
+  saveDraft: { kind: SessionKind; leftPath: string; rightPath: string; basePath?: string; outputPath?: string };
   checkingUpdates?: boolean;
   shellMenuStatus?: ShellMenuStatus | null;
   shellMenuBusy?: boolean;
@@ -187,6 +188,16 @@ Minor/patch updates within the same major version (v1.x) are free; major upgrade
 4. Governing Law & Contact
 Laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-terms.html · admin@fwpt.cn`;
 
+const HARMONY_NOTICES_SUMMARY = `明镜比对 ClearDiff 开源与第三方组件声明
+
+本应用严格遵守所使用全部开源与标准组件的原始许可协议，不包含任何第三方商业广告、数据追踪、统计分析或推送组件。
+所有组件版权均归原权利人所有，完整版权清单与许可条款可查阅官方服务条款页面（https://fwpt.cn/cleardiff-terms.html）及随附文档。`;
+
+const HARMONY_NOTICES_SUMMARY_EN = `ClearDiff Open-Source & Third-Party Notices
+
+ClearDiff complies with the original open-source licenses of all included standard components and contains zero third-party advertising, analytics, tracking, or push components.
+All third-party copyrights belong to their respective authors. Full attribution notices are available at https://fwpt.cn/cleardiff-terms.html and in the accompanying documentation.`;
+
 const THIRD_PARTY_NOTICES_SUMMARY = `明镜比对 ClearDiff 第三方开源组件声明摘要
 
 本软件集成并感谢以下核心开源项目（完整 535 个 Rust Crates 与 114 个 npm 依赖版权声明见仓库根目录 THIRD-PARTY-NOTICES.md）：
@@ -256,6 +267,7 @@ async function handleRevokeHarmonyPrivacy() {
 const sessionName = ref('');
 const sessionFolder = ref('');
 const sessionNotes = ref('');
+const sessionNameInputRef = ref<HTMLInputElement | null>(null);
 
 function buildLocalPrefs(src: AppPreferences): AppPreferences {
   return {
@@ -314,6 +326,8 @@ watch(
       paletteInputRef.value?.focus();
     } else if (next === 'saveSession') {
       sessionFolder.value = t('sessionFolderDefault');
+      await nextTick();
+      sessionNameInputRef.value?.focus();
     } else if (next === 'preferences') {
       localPrefs.value = buildLocalPrefs(props.preferences);
     } else if (next === 'about') {
@@ -490,15 +504,24 @@ async function handleRevealPath(p: string) {
 }
 
 async function removeDuplicateFile(groupSha: string, filePath: string) {
-  if (props.preferences.confirmBeforeDelete !== false) {
-    const ok = await appConfirm(`${t('dupDeleteConfirm')}\n${filePath}`, {
-      title: activeLocale.value === 'en-US' ? 'Delete Duplicate File' : '删除重复文件',
+  const permanent = isHarmony.value || !isTauriRuntime() || Boolean(props.preferences.permanentDelete);
+  if (props.preferences.confirmBeforeDelete !== false || permanent) {
+    const isEn = activeLocale.value === 'en-US';
+    const warnMsg = permanent
+      ? (isEn
+          ? `Permanently delete this duplicate file? (Cannot be undone)\n${filePath}`
+          : `确定要永久删除此重复文件吗？（不可恢复，不会移入回收站）\n${filePath}`)
+      : `${t('dupDeleteConfirm')}\n${filePath}`;
+    const ok = await appConfirm(warnMsg, {
+      title: permanent
+        ? (isEn ? 'Confirm Permanent Delete' : '永久删除重复文件确认')
+        : (isEn ? 'Delete Duplicate File' : '删除重复文件'),
       danger: true,
     });
     if (!ok) return;
   }
   try {
-    await deletePath(filePath, props.preferences.permanentDelete);
+    await deletePath(filePath, permanent);
     dupGroups.value = dupGroups.value
       .map((g) => (g.sha256 === groupSha ? { ...g, paths: g.paths.filter((p) => p !== filePath) } : g))
       .filter((g) => g.paths.length >= 2);
@@ -530,9 +553,9 @@ function applyPreferences() {
 </script>
 
 <template>
-  <div v-if="modal" class="modal-backdrop" @click.self="emit('close')">
+  <div v-if="modal" class="modal-backdrop" @mousedown.self="emit('close')">
     <!-- Command Palette -->
-    <div v-if="modal === 'palette'" class="modal-card">
+    <div v-if="modal === 'palette'" class="modal-card" role="dialog" aria-modal="true">
       <div class="modal-header">
         <span><Icon name="search" :size="15" /> {{ t('commandPalette') }} (Ctrl+K)</span>
         <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
@@ -568,7 +591,7 @@ function applyPreferences() {
     </div>
 
     <!-- Save Session Modal -->
-    <div v-else-if="modal === 'saveSession'" class="modal-card">
+    <div v-else-if="modal === 'saveSession'" class="modal-card" role="dialog" aria-modal="true">
       <div class="modal-header">
         <span>{{ t('saveSession') }}</span>
         <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
@@ -579,10 +602,10 @@ function applyPreferences() {
         <label class="form-row">
           <span>{{ t('sessionNameLabel') }}</span>
           <input
+            ref="sessionNameInputRef"
             v-model="sessionName"
             class="input"
             :placeholder="t('sessionNamePlaceholder')"
-            autofocus
           />
         </label>
         <label class="form-row">
@@ -593,6 +616,7 @@ function applyPreferences() {
           <div>{{ t('leftSide') }}: {{ saveDraft.leftPath || '-' }}</div>
           <div>{{ t('rightSide') }}: {{ saveDraft.rightPath || '-' }}</div>
           <div v-if="saveDraft.basePath">{{ t('baseSide') }}: {{ saveDraft.basePath }}</div>
+          <div v-if="saveDraft.outputPath">{{ t('outputSide') }}: {{ saveDraft.outputPath }}</div>
         </div>
         <label class="form-row">
           <span>{{ t('sessionNotesLabel') }}</span>
@@ -606,7 +630,7 @@ function applyPreferences() {
     </div>
 
     <!-- Preferences Modal -->
-    <div v-else-if="modal === 'preferences'" class="modal-card modal-prefs">
+    <div v-else-if="modal === 'preferences'" class="modal-card modal-prefs" role="dialog" aria-modal="true">
       <div class="modal-header">
         <span><Icon name="settings" :size="15" /> {{ t('preferences') }}</span>
         <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
@@ -743,7 +767,7 @@ function applyPreferences() {
     </div>
 
     <!-- Shortcuts Modal -->
-    <div v-else-if="modal === 'shortcuts'" class="modal-card modal-wide">
+    <div v-else-if="modal === 'shortcuts'" class="modal-card modal-wide" role="dialog" aria-modal="true">
       <div class="modal-header">
         <span><Icon name="keyboard" :size="15" /> {{ t('shortcuts') }}</span>
         <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
@@ -778,7 +802,7 @@ function applyPreferences() {
     </div>
 
     <!-- Duplicate File Finder Modal -->
-    <div v-else-if="modal === 'duplicates'" class="modal-card modal-wide">
+    <div v-else-if="modal === 'duplicates'" class="modal-card modal-wide" role="dialog" aria-modal="true">
       <div class="modal-header">
         <span><Icon name="duplicate" :size="15" /> {{ t('duplicateFinder') }}</span>
         <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
@@ -864,7 +888,7 @@ function applyPreferences() {
     </div>
 
     <!-- About & Privacy Compliance Modal -->
-    <div v-else-if="modal === 'about'" class="modal-card modal-wide">
+    <div v-else-if="modal === 'about'" class="modal-card modal-wide" role="dialog" aria-modal="true">
       <div class="modal-header">
         <span>{{ isHarmony ? (activeLocale === 'en-US' ? 'About & Privacy Compliance' : '关于与隐私合规') : t('about') }}</span>
         <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
@@ -1003,7 +1027,9 @@ function applyPreferences() {
             <pre v-else-if="aboutLegalTab === 'terms'" class="harmony-legal-pre">{{ isHarmony
               ? (activeLocale === 'en-US' ? HARMONY_TERMS_TEXT_EN : HARMONY_TERMS_TEXT)
               : (activeLocale === 'en-US' ? DESKTOP_EULA_TEXT_EN : DESKTOP_EULA_TEXT) }}</pre>
-            <pre v-else class="harmony-legal-pre">{{ activeLocale === 'en-US' ? THIRD_PARTY_NOTICES_SUMMARY_EN : THIRD_PARTY_NOTICES_SUMMARY }}</pre>
+            <pre v-else class="harmony-legal-pre">{{ isHarmony
+              ? (activeLocale === 'en-US' ? HARMONY_NOTICES_SUMMARY_EN : HARMONY_NOTICES_SUMMARY)
+              : (activeLocale === 'en-US' ? THIRD_PARTY_NOTICES_SUMMARY_EN : THIRD_PARTY_NOTICES_SUMMARY) }}</pre>
           </div>
         </div>
       </div>

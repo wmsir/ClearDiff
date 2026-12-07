@@ -4,24 +4,28 @@
 
 ---
 
-## [Unreleased]
+## [1.1.0] - 2026-12-08
 
 ### 商业化、法律合规与品牌规范
-- **统一版权与运营主体**：将 `Cargo.toml`、`tauri.conf.json`（`publisher` / `homepage` / `copyright`）、`COMMERCIAL-LICENSE.md`、`EULA.md`、`harmony-pc/AppScope/app.json5`、`harmony-pc/entry/oh-package.json5` 与官网法律文档全部统一为 **包头市青山区精诚科创网络科技工作室（FWPT.CN）**。
-- **安装包 EULA、CLA 与第三方开源声明**：新增 `EULA.txt` / `EULA.md`（覆盖授权范围、不可转让、本地安全与责任上限、升级政策及 14 日退款政策）并接入 Tauri v2 `bundle.licenseFile`（NSIS / MSI 安装向导直接展示）；新增贡献者许可协议 `CLA.md` 与由锁文件自动生成的 `THIRD-PARTY-NOTICES.md`（覆盖 535 个 Rust Crates 与 114 个 npm 依赖）。
-- **清理对外竞品文案与统一隐私政策**：全面移除 `README.md`、`release.yml` 与内置示例中的竞品商标表述；将桌面端（Windows / macOS / Linux）正式纳入隐私政策，统一所有端生效日期为 `2026 年 12 月 7 日`，并在桌面端新增首次启动隐私与更新检查告知条，以及「关于」窗口内置《隐私政策》《EULA》《第三方开源声明》与官网/文档/反馈入口。
+- **统一版权与运营主体**：将 `Cargo.toml`、`tauri.conf.json`、`COMMERCIAL-LICENSE.md`、`EULA.md`、`harmony-pc/AppScope/app.json5`、`harmony-pc/entry/oh-package.json5` 与官网法律文档全部统一为 **包头市青山区精诚科创网络科技工作室（FWPT.CN）**。
+- **安装包 EULA、CLA 与第三方开源声明**：新增 `EULA.rtf` / `EULA.txt` / `EULA.md`（覆盖授权范围、不可转让、本地安全与责任上限、升级政策及 14 日退款政策）并接入 Tauri v2 `bundle.licenseFile`（解决 Windows WiX MSI 编码页 `LGHT0311` 与 NSIS 中文乱码问题）；新增 `CLA.md` 与 `THIRD-PARTY-NOTICES.md`（覆盖 535 个 Rust Crates 与 114 个 npm 依赖），鸿蒙端提供精准无冗余的离线合规声明。
+- **清理对外竞品文案与统一隐私政策**：全面移除代码注释、文档与界面中的竞品商标表述；统一全平台隐私政策生效日期为 `2026 年 12 月 7 日`，桌面端新增首次启动隐私与更新检查告知条（用户确认前不发起任何后台更新请求），「关于」窗口内置《隐私政策》《EULA》《第三方开源声明》与官网/文档/反馈入口。
 
-### 分发、安装与数据路径修复
-- **修复 Windows 绿色便携版与 macOS 数据目录漂移**：
-  - Windows / Linux 凡运行文件名含 `portable` 的单文件绿色版（如 `ClearDiff-*-windows-x64-portable.exe`）或同目录存在 `.cleardiff-portable` 标记，均自动将数据存放在程序旁 `cleardiff-workspace/`，不再误写 `%APPDATA%`；
-  - macOS 默认固定使用 `~/Library/Application Support/cn.fwpt.cleardiff`，移动 `.app` 位置不再丢失会话与设置（仅在显式放置 `.cleardiff-portable` 时启用便携模式）。
-- **国内更新源优先 + 更新通道**：升级 `updater.ts` 优先请求国内镜像 `https://fwpt.cn/downloads/cleardiff/latest.json`，不可达时自动回退 GitHub Releases，并支持在偏好设置中切换 `Stable` / `Beta` 通道。
-- **企业安装与 `.diff` / `.patch` 文件关联**：NSIS 安装模式升级为 `both`（支持当前用户/所有用户），WebView2 默认改为 `embedBootstrapper` 并提供 `tauri.enterprise-offline.conf.json` 离线包配置与 `docs/ENTERPRISE_DEPLOYMENT.md`（静默安装 / GPO / SCCM 文档）；新增 `.diff` / `.patch` 系统文件关联及单参数直接打开「补丁应用」视图。
-- **版本单一数据源与鸿蒙文档对齐**：新增 `scripts/bump_version.py` 一步同步 6 处版本号并接入 CI 校验，前端通过 Vite `__APP_VERSION__` 消除写死兜底版本号；全仓统一鸿蒙 PC 最低版本表述为 **HarmonyOS 5 / API 15+ (`5.0.3(15)`)**，明确说明标准 `hvigorw` 构建路径。
+### 数据安全、引擎可靠性与全平台修复
+- **全引擎原子落盘与防数据损坏**：新增 `cleardiff_core::atomic_write_bytes`（同目录临时文件 + `sync_all` + 原子重命名），全量覆盖文本保存、表格写回、压缩包提取、文件夹复制/同步/三方合并、报告导出及会话存储；十六进制原位编辑支持写入失败自动回滚；损坏的 `sessions.json` 自动备份 `.corrupt.<ts>.bak` 再恢复，全部会话存储写命令改为事务化提交；鸿蒙 PC `writeFileBase64` 同步升级原子写盘并严格区分取消保存与 I/O 失败。
+- **修复 Windows OneDrive / 云文件 / WOF 误拦**：修正 Windows `is_symlink_or_reparse` 误把所有 `FILE_ATTRIBUTE_REPARSE_POINT` 视为符号链接的问题，彻底恢复 Windows 10/11 OneDrive 桌面/文档目录、iCloud 与 WOF 压缩文件在目录对比、同步、合并与 Git 审查中的正常访问。
+- **防 OOM 与死循环加固**：表格引擎新增 `.xlsb` 压缩预算校验与列数/总单元格上限（4,096 列 / 1,000 万格），限制虚拟路径与 Git `blame`/blob 输出读取上限，为图片解码缓存增加 256 MB 内存上限；修复十六进制重同步扫描在文件并发截断时的死循环与 `parse_tz_offset_secs` / `apply_unified_patch_with` 边界溢出风险；补齐压缩包目标符号链接校验与文件夹同步永久删除策略强校验。
+- **无头 CLI 与系统集成升级**：修复 CLI 相对路径（`../` 与 `~/`）、`--rules strict-eol`、Git 三点合并基 `A...B` 及表格 HTML/CSV 报告；修复 Linux AppImage 菜单与 Git 工具临时挂载路径失效、Windows 根目录 `D:\` 转义、NSIS/右键菜单中英语言同步、macOS `pbs -flush` 刷新、Linux KDE5/KDE6 双路径菜单，以及单实例启动期 IPC 缓冲防丢与 `instance.json` 防误删。
+- **前端工作台与鸿蒙 PC 关键体验修复**：
+  - 危险操作确认框默认聚焦「取消」且不拦截按钮上的回车键，杜绝误按回车确认删除，并补齐 `Tab` 焦点陷阱与无障碍对话框属性；
+  - 鸿蒙 PC / 离线端目录视图诚实标注「永久删除（无回收站）」，50,000 条/32 层截断显式告警并自动禁用镜像同步删除防误删；
+  - 修复鸿蒙 PC 桌面右键「设为左侧对比项（`setAsLeftCompare`）」、图片/媒体拖放 `.allowDrop`、剪贴板「粘贴」弹窗、UTF-16/BOM/CR 文本保存、另存为 URI 回绑、GB18030 中文 ZIP 文件名、`./` 路径与 CJK 拼音 `<rPh>` Excel 解析、`ignoreBlankLines`、深层优先删除、CSV 未加引号双引号与图片差异图桌面原生另存；
+  - 补齐 `exportReport` 国际化键与图标、文本/三路合并/补丁/表格/十六进制/三方目录合并的切换防丢确认与 `Ctrl+S`/`F3`/`Esc` 快捷键细节。
 
-### 稳定性、诊断与跨平台测试
-- **崩溃报告、本地滚动日志与一键导出诊断信息**：将 Release `panic` 策略调整为 `unwind`（让 `cleardiff-git` 等线程 `catch_unwind` 兜底真正生效）、启用 `release_max_level_info`；新增 `src-tauri/src/diagnostics.rs`（2 MB 滚动日志 + panic 钩子写本地崩溃堆栈，不含任何用户文件内容）与「关于 → 导出诊断信息」按钮（零自动上报）。
-- **补齐 CI 全量测试与跨平台矩阵**：在 `ci.yml` / `release.yml` 中移除 `--exclude cleardiff-app`（让 `src-tauri` 全部 CLI/命令/监听/右键/诊断/路径单测真正运行），升级 `ci.yml` 为 **Ubuntu / Windows / macOS 三端测试矩阵**，并新增前端原生 `node:test` 单元测试覆盖更新器与格式化核心逻辑。
+### 分发、安装、诊断与跨平台 CI
+- **修复 Windows 绿色便携版与 macOS 数据目录漂移**：便携版自动写入同目录 `cleardiff-workspace/`，macOS 固定存入 `~/Library/Application Support/cn.fwpt.cleardiff`。
+- **国内更新源优先 + 更新通道**：`updater.ts` 优先请求 `https://fwpt.cn/downloads/cleardiff/latest.json`（自动回退 GitHub Releases），支持 `Stable` / `Beta` 通道切换；提供企业离线 WebView2 配置与 `docs/ENTERPRISE_DEPLOYMENT.md`，支持 `.diff` / `.patch` 文件关联。
+- **崩溃日志、一键导出诊断信息与 3 端严格 CI**：Release 启用 `panic = "unwind"` 与本地 2 MB 滚动日志/崩溃栈记录（零自动上报）及「关于 → 导出诊断信息」；全平台 CI 在 Ubuntu / Windows / macOS 三端全部运行 `cargo test --workspace` + `cargo clippy --all-targets -- -D warnings` + `scripts/bump_version.py --check` + `npm test`。
 
 ---
 

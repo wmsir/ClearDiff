@@ -398,8 +398,6 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             install_webview2_permission_guard(app);
 
-            shell_integration::start_instance_ipc_server(app.handle().clone());
-
             let fallback_app_data = app
                 .path()
                 .app_data_dir()
@@ -408,12 +406,16 @@ pub fn run() {
             let _ = std::fs::create_dir_all(workspace_dir.join("reports"));
             diagnostics::init(&workspace_dir, portable);
             app.manage(AppState::new(workspace_dir, portable, cli_launch));
+            // Start IPC listener after AppState is managed so incoming early OpenCompare
+            // launches can always buffer into `AppState::pending_open_compares`.
+            shell_integration::start_instance_ipc_server(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info_cmd,
             commands::export_diagnostics_cmd,
             commands::get_cli_launch_args_cmd,
+            commands::drain_pending_open_compares_cmd,
             commands::read_clipboard_text_cmd,
             commands::write_clipboard_text_cmd,
             commands::get_shell_integration_status_cmd,
@@ -468,6 +470,7 @@ pub fn run() {
             commands::compare_images_cmd,
             commands::compare_image_metadata_cmd,
             commands::write_report_file_cmd,
+            commands::write_binary_file_cmd,
             commands::format_structured_text_cmd,
             commands::rename_path_cmd,
             commands::create_dir_path_cmd,

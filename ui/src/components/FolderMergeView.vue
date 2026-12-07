@@ -6,11 +6,13 @@ import {
   compareFoldersThreeWay,
   detectSessionKind,
   executeFolderMerge,
+  isTauriRuntime,
   pickFolder,
   revealInExplorer,
 } from '../api/ipc';
 import type { CompareCriteria, FolderCompareOptions, SessionKind, SideFileMeta } from '../api/types';
 import { basename, formatBytes, formatTime } from '../utils/format';
+import { appConfirm } from '../composables/useAppDialog';
 
 // ---------------------------------------------------------------------------
 // Local IPC contract (not yet wired into ui/src/api/**)
@@ -67,6 +69,7 @@ interface FolderMergePlan {
   entries: FolderMergeEntry[];
   stats: FolderMergeStats;
   permanentDelete: boolean;
+  truncated?: boolean;
 }
 interface FolderMergeConflict {
   relPath: string;
@@ -267,7 +270,33 @@ function buildOptions(): FolderCompareOptions {
   };
 }
 
-async function runCompare(opts: { silent?: boolean } = {}): Promise<boolean> {
+const forcePermanentDelete = computed(() => !isTauriRuntime());
+
+const manualOverrideCount = computed(() => {
+  if (!plan.value) return 0;
+  let count = 0;
+  for (const e of plan.value.entries) {
+    const def = defaultActions.value.get(e.relPath);
+    if (def && e.action !== def) count++;
+  }
+  return count;
+});
+
+async function confirmDiscardOverrides(): Promise<boolean> {
+  if (manualOverrideCount.value === 0) return true;
+  return appConfirm(
+    tr(
+      `当前有 ${manualOverrideCount.value} 项手动调整的合并动作，重新对比将清除这些覆盖设置，确定继续吗？`,
+      `${manualOverrideCount.value} manual merge action override(s) will be cleared on recompare. Continue?`,
+    ),
+    {
+      title: tr('清除手动合并覆盖', 'Discard Manual Overrides'),
+      danger: true,
+    },
+  );
+}
+
+async function runCompare(opts: { silent?: boolean; forceDiscard?: boolean } = {}): Promise<boolean> {
   const l = opts.silent && plan.value ? plan.value.leftRoot : leftInput.value.trim();
   const b = opts.silent && plan.value ? plan.value.baseRoot : baseInput.value.trim();
   const r = opts.silent && plan.value ? plan.value.rightRoot : rightInput.value.trim();
@@ -275,6 +304,9 @@ async function runCompare(opts: { silent?: boolean } = {}): Promise<boolean> {
     if (!opts.silent) {
       emit('notify', tr('请先设置左侧、基准与右侧三个文件夹', 'Set the Left, Base and Right folders first'), 'info');
     }
+    return false;
+  }
+  if (!opts.silent && !opts.forceDiscard && !(await confirmDiscardOverrides())) {
     return false;
   }
   if (!opts.silent) {
@@ -360,6 +392,7 @@ watch(
 );
 
 async function browseSide(side: Side | 'output') {
+  if (side !== 'output' && !(await confirmDiscardOverrides())) return;
   const titles: Record<Side | 'output', string> = {
     left: tr('选择左侧文件夹', 'Select left folder'),
     base: tr('选择基准（共同祖先）文件夹', 'Select base (ancestor) folder'),
@@ -379,7 +412,7 @@ async function browseSide(side: Side | 'output') {
   else if (side === 'right') rightInput.value = dir;
   else outputInput.value = dir;
   emitPaths();
-  if (side !== 'output' && allPathsSet.value) void runCompare();
+  if (side !== 'output' && allPathsSet.value) void runCompare({ forceDiscard: true });
 }
 
 function outputSameAsLeft() {
@@ -901,10 +934,11 @@ function onKeyDown(ev: KeyboardEvent) {
   }
 }
 
-function swapLeftRight() {
+async function swapLeftRight() {
+  if (!(await confirmDiscardOverrides())) return;
   [leftInput.value, rightInput.value] = [rightInput.value, leftInput.value];
   emit('update-paths', leftInput.value.trim(), rightInput.value.trim(), baseInput.value.trim(), outputInput.value.trim());
-  if (allPathsSet.value) void runCompare();
+  if (allPathsSet.value) void runCompare({ forceDiscard: true });
 }
 
 onMounted(() => {
@@ -937,7 +971,7 @@ onBeforeUnmount(() => {
       <button
         class="btn"
         :disabled="!plan || executing"
-        :title="tr('将每一项恢复为后端自动合并方案（清除手动覆盖）', 'Reset every row to the automatic merge plan (clears manual overrides)')"
+        :title="tr('将每一项恢复为默认自动合并方案（清除手动覆盖）', 'Reset every row to the automatic merge plan (clears manual overrides)')"
         @click="autoMerge"
       >
         <Icon name="sparkle" :size="13" />
@@ -1083,6 +1117,13 @@ onBeforeUnmount(() => {
       </span>
       <span class="stat-pill blue">{{ tr('左增', 'Added L') }}: {{ plan.stats.addedLeft }}</span>
       <span class="stat-pill green">{{ tr('右增', 'Added R') }}: {{ plan.stats.addedRight }}</span>
+      <span
+        v-if="plan?.truncated"
+        class="stat-pill amber"
+        :title="tr('目录条目超过上限已截断，请检查子目录后再执行删除类操作', 'Directory listing was truncated; verify subfolders before executing deletions')"
+      >
+        ⚠ {{ tr('目录已截断', 'Truncated') }}
+      </span>
       <span v-if="plan.stats.addedBothSame" class="stat-pill purple">{{ tr('同增', 'Added both') }}: {{ plan.stats.addedBothSame }}</span>
       <span class="stat-pill amber">
         {{ tr('删除', 'Deleted') }} L/R/{{ tr('双', 'both') }}: {{ plan.stats.deletedLeft }}/{{ plan.stats.deletedRight }}/{{ plan.stats.deletedBoth }}
@@ -1333,8 +1374,8 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Confirm dialog -->
-    <div v-if="confirmOpen && plan" class="modal-backdrop" @click.self="confirmOpen = false">
-      <div class="modal-card fm-confirm">
+    <div v-if="confirmOpen && plan" class="modal-backdrop" @mousedown.self="confirmOpen = false">
+      <div class="modal-card fm-confirm" role="dialog" aria-modal="true">
         <div class="modal-header">
           <span>{{ tr('确认执行三方文件夹合并', 'Confirm 3-way folder merge') }}</span>
           <button class="btn sm ghost" :aria-label="tr('关闭', 'Close')" :title="tr('关闭', 'Close')" @click="confirmOpen = false"><Icon name="close" :size="12" /></button>
@@ -1367,7 +1408,18 @@ onBeforeUnmount(() => {
           <div v-if="actionSummary.unresolved" class="fm-warn-box">
             {{ tr('未解决的冲突不会被自动写入，执行后会列在报告中，可逐个打开三方文本合并手动解决。', 'Unresolved conflicts are not written automatically; they will be listed in the report so you can resolve each in the 3-way text merge.') }}
           </div>
-          <label v-if="actionSummary.deleteFiles + actionSummary.deleteDirs > 0" class="fm-check">
+          <div
+            v-if="forcePermanentDelete && actionSummary.deleteFiles + actionSummary.deleteDirs > 0"
+            class="fm-warn-box"
+          >
+            {{
+              tr(
+                '注意：当前平台不支持系统回收站，上述删除项将被永久删除且不可恢复，请仔细核对后再执行。',
+                'Warning: Deletions on this platform bypass Recycle Bin and are PERMANENT (cannot be undone).',
+              )
+            }}
+          </div>
+          <label v-else-if="actionSummary.deleteFiles + actionSummary.deleteDirs > 0" class="fm-check">
             <input v-model="plan.permanentDelete" type="checkbox" />
             {{ tr('永久删除（不移入回收站）', 'Delete permanently (skip Recycle Bin)') }}
           </label>

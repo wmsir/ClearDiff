@@ -71,13 +71,26 @@ function normalizeZipRelPath(raw: string): string | null {
 }
 
 function decodeZipFilename(bytes: Uint8Array, utf8Flag: boolean): string {
-  try {
-    return new TextDecoder(utf8Flag ? 'utf-8' : 'utf-8', { fatal: false }).decode(bytes);
-  } catch {
-    let out = '';
-    for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
-    return out;
+  if (utf8Flag) {
+    try {
+      return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    } catch {
+      // fall through to byte fallback
+    }
+  } else {
+    try {
+      return new TextDecoder('gb18030', { fatal: false }).decode(bytes);
+    } catch {
+      try {
+        return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      } catch {
+        // fall through to byte fallback
+      }
+    }
   }
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+  return out;
 }
 
 export function parseZipIndex(raw: Uint8Array): ZipArchiveIndex {
@@ -113,7 +126,9 @@ export function parseZipIndex(raw: Uint8Array): ZipArchiveIndex {
   const cdOffset = readU32(view, eocdPos + 16);
 
   if (totalEntries > MAX_ZIP_ENTRIES) {
-    throw new Error(`压缩包条目数 (${totalEntries}) 超出安全上限 (${MAX_ZIP_ENTRIES})`);
+    throw new Error(
+      `压缩包条目数 (${totalEntries}) 超出安全上限 (${MAX_ZIP_ENTRIES}) / Archive entry count (${totalEntries}) exceeds safety limit (${MAX_ZIP_ENTRIES})`,
+    );
   }
   if (cdOffset + cdSize > len) {
     throw new Error('ZIP 中央目录偏移越界 / ZIP central directory out of bounds');
@@ -153,7 +168,10 @@ export function parseZipIndex(raw: Uint8Array): ZipArchiveIndex {
     if (!isDir) {
       totalUncompressed += uncompressedSize;
       if (totalUncompressed > MAX_ZIP_TOTAL_BYTES) {
-        throw new Error(`压缩包解压总大小超出安全上限 (${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MB)`);
+        const limitMb = Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024));
+        throw new Error(
+          `压缩包解压总大小超出安全上限 (${limitMb} MB) / Archive total uncompressed size exceeds safety limit (${limitMb} MB)`,
+        );
       }
     }
 
@@ -176,7 +194,7 @@ export function parseZipIndex(raw: Uint8Array): ZipArchiveIndex {
 
 async function inflateRawBounded(compressed: Uint8Array, maxBytes: number): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
-    throw new Error('当前运行环境不支持 deflate-raw 流解压');
+    throw new Error('当前运行环境不支持 deflate-raw 流解压 / Current runtime does not support deflate-raw stream decompression');
   }
   const ds = new DecompressionStream('deflate-raw');
   const writer = ds.writable.getWriter();
@@ -200,7 +218,10 @@ async function inflateRawBounded(compressed: Uint8Array, maxBytes: number): Prom
           } catch {
             // ignore cancel error
           }
-          throw new Error(`压缩包单文件解压大小超出安全上限 (${Math.round(maxBytes / (1024 * 1024))} MB)`);
+          const limitMb = Math.round(maxBytes / (1024 * 1024));
+          throw new Error(
+            `压缩包单文件解压大小超出安全上限 (${limitMb} MB) / Archive entry uncompressed size exceeds safety limit (${limitMb} MB)`,
+          );
         }
         chunks.push(value);
       }
@@ -221,26 +242,29 @@ async function inflateRawBounded(compressed: Uint8Array, maxBytes: number): Prom
 
 export async function extractZipEntry(index: ZipArchiveIndex, relPath: string): Promise<Uint8Array> {
   const cleanRel = normalizeZipRelPath(relPath);
-  if (!cleanRel) throw new Error(`非法压缩包内路径: ${relPath}`);
+  if (!cleanRel) throw new Error(`非法压缩包内路径 / Invalid archive entry path: ${relPath}`);
   const meta = index.byPath.get(cleanRel);
-  if (!meta) throw new Error(`压缩包内未找到条目: ${cleanRel}`);
+  if (!meta) throw new Error(`压缩包内未找到条目 / Archive entry not found: ${cleanRel}`);
   if (meta.isDir) return new Uint8Array();
   if (meta.size > MAX_ZIP_ENTRY_BYTES) {
-    throw new Error(`压缩包条目超过单文件大小上限 (${Math.round(MAX_ZIP_ENTRY_BYTES / (1024 * 1024))} MB): ${cleanRel}`);
+    const limitMb = Math.round(MAX_ZIP_ENTRY_BYTES / (1024 * 1024));
+    throw new Error(
+      `压缩包条目超过单文件大小上限 (${limitMb} MB) / Archive entry exceeds per-file size limit (${limitMb} MB): ${cleanRel}`,
+    );
   }
 
   const raw = index.raw;
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const off = meta.localHeaderOffset;
   if (off + 30 > raw.byteLength || readU32(view, off) !== 0x04034b50) {
-    throw new Error(`ZIP 本地文件头损坏: ${cleanRel}`);
+    throw new Error(`ZIP 本地文件头损坏 / Corrupted ZIP local file header: ${cleanRel}`);
   }
   const localNameLen = readU16(view, off + 26);
   const localExtraLen = readU16(view, off + 28);
   const dataStart = off + 30 + localNameLen + localExtraLen;
   const dataEnd = dataStart + meta.compressedSize;
   if (dataEnd > raw.byteLength) {
-    throw new Error(`ZIP 数据区越界: ${cleanRel}`);
+    throw new Error(`ZIP 数据区越界 / ZIP entry data out of bounds: ${cleanRel}`);
   }
   const payload = raw.subarray(dataStart, dataEnd);
 
@@ -250,7 +274,9 @@ export async function extractZipEntry(index: ZipArchiveIndex, relPath: string): 
   if (meta.method === 8) {
     return inflateRawBounded(payload, MAX_ZIP_ENTRY_BYTES);
   }
-  throw new Error(`不支持的 ZIP 压缩算法 (method=${meta.method}): ${cleanRel}`);
+  throw new Error(
+    `不支持的 ZIP 压缩算法 (method=${meta.method}) / Unsupported ZIP compression method (method=${meta.method}): ${cleanRel}`,
+  );
 }
 
 // ---------- Excel (.xlsx / .xlsm) Workbook Reader ----------
@@ -279,23 +305,68 @@ function parseXmlDocument(xmlText: string): Document {
   return doc;
 }
 
+function isElementLocalName(el: Element, localName: string): boolean {
+  return el.localName === localName || el.nodeName === localName || el.nodeName.endsWith(`:${localName}`);
+}
+
 function getElementsByLocalName(root: Document | Element, localName: string): Element[] {
   const out: Element[] = [];
   const all = root.getElementsByTagName('*');
   for (let i = 0; i < all.length; i++) {
     const el = all[i];
-    if (el.localName === localName || el.nodeName === localName || el.nodeName.endsWith(`:${localName}`)) {
+    if (isElementLocalName(el, localName)) {
       out.push(el);
     }
   }
   return out;
 }
 
+function extractTextIgnoringPhonetic(root: Element): string {
+  const tNodes = getElementsByLocalName(root, 't');
+  if (tNodes.length > 0) {
+    let joined = '';
+    for (const t of tNodes) {
+      let insideRPh = false;
+      let cur: Element | null = t.parentElement;
+      while (cur && cur !== root) {
+        if (isElementLocalName(cur, 'rPh')) {
+          insideRPh = true;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      if (!insideRPh) {
+        joined += t.textContent ?? '';
+      }
+    }
+    return joined;
+  }
+  return root.textContent ?? '';
+}
+
+function parseSharedStringsXml(xmlText: string): string[] {
+  const sstDoc = parseXmlDocument(xmlText);
+  const sharedStrings: string[] = [];
+  for (const si of getElementsByLocalName(sstDoc, 'si')) {
+    sharedStrings.push(extractTextIgnoringPhonetic(si));
+  }
+  return sharedStrings;
+}
+
 function resolveXlsxRelTarget(target: string): string {
-  const clean = target.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (clean.startsWith('xl/')) return clean;
-  if (clean.startsWith('../')) return clean.replace(/^\.\.\//, '');
-  return `xl/${clean}`;
+  const raw = target.replace(/\\/g, '/').trim();
+  const isAbs = raw.startsWith('/');
+  const stripped = raw.replace(/^\/+/, '');
+  const out: string[] = isAbs || stripped.startsWith('xl/') ? [] : ['xl'];
+  for (const seg of stripped.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0) out.pop();
+      continue;
+    }
+    out.push(seg);
+  }
+  return out.join('/');
 }
 
 type ExcelDateKind = 'date' | 'time' | 'datetime' | 'elapsed';
@@ -491,21 +562,11 @@ export async function parseXlsxSheet(
     }
   }
 
-  // 3. Parse optional xl/sharedStrings.xml
-  const sharedStrings: string[] = [];
+  // 3. Parse optional xl/sharedStrings.xml (ignoring <rPh> CJK phonetic ruby runs)
+  let sharedStrings: string[] = [];
   if (zip.byPath.has('xl/sharedStrings.xml')) {
     const sstBytes = await extractZipEntry(zip, 'xl/sharedStrings.xml');
-    const sstDoc = parseXmlDocument(dec.decode(sstBytes));
-    for (const si of getElementsByLocalName(sstDoc, 'si')) {
-      const tNodes = getElementsByLocalName(si, 't');
-      if (tNodes.length > 0) {
-        let joined = '';
-        for (const t of tNodes) joined += t.textContent ?? '';
-        sharedStrings.push(joined);
-      } else {
-        sharedStrings.push(si.textContent ?? '');
-      }
-    }
+    sharedStrings = parseSharedStringsXml(dec.decode(sstBytes));
   }
 
   // 4. Parse target worksheet XML
@@ -528,8 +589,7 @@ export async function parseXlsxSheet(
       const cellType = (c.getAttribute('t') || '').trim();
       let val = '';
       if (cellType === 'inlineStr') {
-        const tNodes = getElementsByLocalName(c, 't');
-        for (const t of tNodes) val += t.textContent ?? '';
+        val = extractTextIgnoringPhonetic(c);
       } else {
         const vNodes = getElementsByLocalName(c, 'v');
         const rawVal = vNodes.length > 0 ? (vNodes[0].textContent ?? '') : '';

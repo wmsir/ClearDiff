@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { activeLocale } from '../i18n';
 import type {
   AppInfoDto,
   AppPreferences,
@@ -258,6 +259,23 @@ export async function exportDiagnostics(): Promise<string | null> {
 export async function getCliLaunchArgs(): Promise<CliLaunchArgs | null> {
   if (!isTauriRuntime()) return null;
   return invoke<CliLaunchArgs | null>('get_cli_launch_args_cmd');
+}
+
+export async function drainPendingOpenCompares(): Promise<CliLaunchArgs[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<CliLaunchArgs[]>('drain_pending_open_compares_cmd');
+}
+
+/**
+ * Returns false when the current runtime intentionally withholds background OS clipboard read
+ * (e.g. HarmonyOS PC zero-clipboard-permission mode), so views can show a manual Ctrl+V prompt.
+ */
+export function canReadClipboard(): boolean {
+  const harmony = getHarmonyBridge();
+  if (harmony) {
+    return typeof harmony.readClipboardText === 'function';
+  }
+  return true;
 }
 
 /**
@@ -848,14 +866,46 @@ export async function exportFolderDiffHtml(
   if (isTauriRuntime()) {
     return invoke<string>('export_folder_diff_html_cmd', { title, result });
   }
+  const isEn = activeLocale.value === 'en-US';
+  const lang = isEn ? 'en' : 'zh-CN';
+  const colName = isEn ? 'Name' : '名称';
+  const colLeftSize = isEn ? 'Left Size' : '左侧大小';
+  const colStatus = isEn ? 'Status' : '状态';
+  const colRightSize = isEn ? 'Right Size' : '右侧大小';
+  const statusLabel = (s: string): string => {
+    if (isEn) {
+      const map: Record<string, string> = {
+        same: 'Same',
+        diff: 'Diff',
+        leftNewer: 'Left Newer',
+        rightNewer: 'Right Newer',
+        leftOrphan: 'Left Only',
+        rightOrphan: 'Right Only',
+        renamed: 'Renamed',
+        error: 'Error',
+      };
+      return map[s] ?? s;
+    }
+    const map: Record<string, string> = {
+      same: '相同',
+      diff: '差异',
+      leftNewer: '左侧较新',
+      rightNewer: '右侧较新',
+      leftOrphan: '仅左侧',
+      rightOrphan: '仅右侧',
+      renamed: '重命名',
+      error: '错误',
+    };
+    return map[s] ?? s;
+  };
   const safeTitle = escapeHtmlBasic(title);
   const rows = result.entries
     .map(
       (e) =>
-        `<tr><td style="padding-left:${e.depth * 18 + 8}px">${e.isDir ? '📁' : '📄'} ${escapeHtmlBasic(e.name)}</td><td>${e.left?.size ?? ''}</td><td>${escapeHtmlBasic(e.status)}</td><td>${e.right?.size ?? ''}</td></tr>`,
+        `<tr><td style="padding-left:${e.depth * 18 + 8}px">${e.isDir ? '📁' : '📄'} ${escapeHtmlBasic(e.name)}</td><td>${e.left?.size ?? ''}</td><td>${escapeHtmlBasic(statusLabel(e.status))}</td><td>${e.right?.size ?? ''}</td></tr>`,
     )
     .join('\n');
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>${safeTitle}</title><style>body{background:#1e1f22;color:#dfe1e5;font-family:sans-serif;margin:0}table{width:100%;border-collapse:collapse}th,td{padding:6px 10px;border-bottom:1px solid #323438;text-align:left}</style></head><body><h2 style="padding:14px">${safeTitle}</h2><table><thead><tr><th>名称</th><th>左侧大小</th><th>状态</th><th>右侧大小</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+  return `<!DOCTYPE html><html lang="${lang}"><head><meta charset="UTF-8"><title>${safeTitle}</title><style>body{background:#f7f9fc;color:#1e2430;font-family:sans-serif;margin:0}h2{padding:14px 16px;margin:0;background:#eef2f7;border-bottom:1px solid #dfe4ee}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:6px 10px;border-bottom:1px solid #e5e9f0;text-align:left;font-size:13px}th{background:#f1f5f9}@media (prefers-color-scheme:dark){body{background:#1e1f22;color:#dfe1e5}h2{background:#2b2d30;border-bottom-color:#323438}table{background:#1e1f22}th{background:#26282e}th,td{border-bottom-color:#323438}}</style></head><body><h2>${safeTitle}</h2><table><thead><tr><th>${colName}</th><th>${colLeftSize}</th><th>${colStatus}</th><th>${colRightSize}</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
 }
 
 export async function compareTableFiles(
@@ -1142,6 +1192,20 @@ export async function saveBinaryDataUrl(
   const base64Body = dataUrl.slice(commaIdx + 1);
   const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
   const mime = mimeMatch?.[1] || 'application/octet-stream';
+
+  if (isTauriRuntime()) {
+    const target = await saveFileDialog(
+      '导出图片 / Export Image',
+      defaultFileName,
+      'PNG Image',
+      ['png'],
+    );
+    if (!target) return null;
+    return invoke<string>('write_binary_file_cmd', {
+      path: target,
+      base64Content: base64Body,
+    });
+  }
 
   const harmony = getHarmonyBridge();
   if (harmony) {

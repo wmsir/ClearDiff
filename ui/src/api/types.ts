@@ -445,6 +445,7 @@ export interface FolderMergePlan {
   entries: FolderMergeEntry[];
   stats: FolderMergeStats;
   permanentDelete: boolean;
+  truncated?: boolean;
 }
 
 export interface FolderMergeConflict {
@@ -476,6 +477,7 @@ export interface FolderCompareResult {
   rightIsArchive: boolean;
   entries: FolderEntryNode[];
   stats: FolderCompareStats;
+  truncated?: boolean;
 }
 
 export type SyncPreset =
@@ -513,6 +515,7 @@ export interface SyncPlan {
   deleteRightCount: number;
   conflictCount: number;
   totalTransferBytes: number;
+  truncated?: boolean;
 }
 
 export interface SyncExecutionReport {

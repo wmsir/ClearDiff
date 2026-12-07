@@ -1,5 +1,7 @@
-use std::io::Write as _;
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cleardiff_core::{
@@ -76,6 +78,8 @@ pub struct AppState {
     pub portable: bool,
     pub store: RwLock<SessionStoreData>,
     pub cli_launch: RwLock<Option<CliLaunchArgs>>,
+    pub pending_open_compares: Mutex<Vec<CliLaunchArgs>>,
+    pub open_compare_listener_ready: AtomicBool,
     pub watcher: WatcherManager,
     pub clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
 }
@@ -88,6 +92,8 @@ impl AppState {
             portable,
             store: RwLock::new(store),
             cli_launch: RwLock::new(cli_launch),
+            pending_open_compares: Mutex::new(Vec::new()),
+            open_compare_listener_ready: AtomicBool::new(false),
             watcher: WatcherManager::new(),
             clipboard: Arc::new(Mutex::new(None)),
         }
@@ -436,6 +442,38 @@ fn run_git_command(repo_root: &Path, args: &[&str]) -> std::io::Result<std::proc
         .output()
 }
 
+static GIT_INDEX_PATH_CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+
+fn resolve_git_index_path(repo_root: &Path) -> PathBuf {
+    let cache = GIT_INDEX_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(p) = guard.get(repo_root) {
+            return p.clone();
+        }
+    }
+    let resolved = run_git_command(repo_root, &["rev-parse", "--git-path", "index"])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            }
+        })
+        .unwrap_or_else(|| repo_root.join(".git").join("index"));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(repo_root.to_path_buf(), resolved.clone());
+    }
+    resolved
+}
+
 fn read_git_blob_bytes_bounded(
     repo_root: &Path,
     git_ref: &str,
@@ -461,13 +499,14 @@ fn read_git_blob_bytes_bounded(
             }
         }
     }
-    let output = run_git_command(repo_root, &["show", "--no-textconv", spec.as_str()])?;
+    let output = cleardiff_git::repo::run_git_bounded(
+        Some(repo_root),
+        &[],
+        &["show", "--no-textconv", spec.as_str()],
+        MAX_VIRTUAL_BLOB_BYTES as u64,
+        rel_norm,
+    )?;
     if output.status.success() {
-        if output.stdout.len() > MAX_VIRTUAL_BLOB_BYTES {
-            return Err(cleardiff_core::CoreError::FileTooLarge(
-                "Git 对象体积超过 64 MB 限制 / Git object exceeds 64 MB limit".into(),
-            ));
-        }
         Ok(output.stdout)
     } else if allow_missing_as_empty {
         Ok(Vec::new())
@@ -533,7 +572,8 @@ fn materialize_maybe_git_path(
         }
 
         let cache_key = if ref_trimmed == REF_INDEX {
-            let idx_tok = file_mtime_token(&repo_root.join(".git").join("index"));
+            let idx_path = resolve_git_index_path(&repo_root);
+            let idx_tok = file_mtime_token(&idx_path);
             format!("git:{raw}:{allow_missing_as_empty}:idx={idx_tok}")
         } else {
             format!("git:{raw}:{allow_missing_as_empty}")
@@ -638,7 +678,7 @@ pub async fn export_diagnostics_cmd(
     let portable = state.portable;
     tokio::task::spawn_blocking(move || {
         let report = crate::diagnostics::build_diagnostics_report(&workspace_dir, portable);
-        std::fs::write(&picked, report.as_bytes()).map_err(map_err)?;
+        cleardiff_core::atomic_write_bytes(&picked, report.as_bytes()).map_err(map_err)?;
         crate::diagnostics::log_event("INFO", "User exported local diagnostics report");
         Ok(Some(clean_display_path(&picked)))
     })
@@ -649,6 +689,20 @@ pub async fn export_diagnostics_cmd(
 #[tauri::command]
 pub fn get_cli_launch_args_cmd(state: State<'_, AppState>) -> Option<CliLaunchArgs> {
     state.cli_launch.write().ok().and_then(|mut g| g.take())
+}
+
+#[tauri::command]
+pub fn drain_pending_open_compares_cmd(state: State<'_, AppState>) -> Vec<CliLaunchArgs> {
+    let Ok(mut pending) = state.pending_open_compares.lock() else {
+        state
+            .open_compare_listener_ready
+            .store(true, Ordering::Release);
+        return Vec::new();
+    };
+    state
+        .open_compare_listener_ready
+        .store(true, Ordering::Release);
+    std::mem::take(&mut *pending)
 }
 
 #[tauri::command]
@@ -809,16 +863,20 @@ pub fn upsert_session_cmd(
     session: SavedSession,
 ) -> Result<SavedSession, String> {
     let mut guard = state.store.write().map_err(map_err)?;
-    let saved = guard.upsert_session(session);
-    guard.save(&state.workspace_dir).map_err(map_err)?;
+    let mut staged = guard.clone();
+    let saved = staged.upsert_session(session);
+    staged.save(&state.workspace_dir).map_err(map_err)?;
+    *guard = staged;
     Ok(saved)
 }
 
 #[tauri::command]
 pub fn delete_session_cmd(state: State<'_, AppState>, id: String) -> Result<bool, String> {
     let mut guard = state.store.write().map_err(map_err)?;
-    let removed = guard.delete_session(&id);
-    guard.save(&state.workspace_dir).map_err(map_err)?;
+    let mut staged = guard.clone();
+    let removed = staged.delete_session(&id);
+    staged.save(&state.workspace_dir).map_err(map_err)?;
+    *guard = staged;
     Ok(removed)
 }
 
@@ -831,8 +889,10 @@ pub fn record_recent_cmd(
     base_path: Option<String>,
 ) -> Result<SessionStoreData, String> {
     let mut guard = state.store.write().map_err(map_err)?;
-    guard.record_recent(kind, left_path, right_path, base_path);
-    guard.save(&state.workspace_dir).map_err(map_err)?;
+    let mut staged = guard.clone();
+    staged.record_recent(kind, left_path, right_path, base_path);
+    staged.save(&state.workspace_dir).map_err(map_err)?;
+    *guard = staged;
     Ok(guard.clone())
 }
 
@@ -842,16 +902,20 @@ pub fn delete_recent_cmd(
     id: String,
 ) -> Result<SessionStoreData, String> {
     let mut guard = state.store.write().map_err(map_err)?;
-    guard.delete_recent(&id);
-    guard.save(&state.workspace_dir).map_err(map_err)?;
+    let mut staged = guard.clone();
+    staged.delete_recent(&id);
+    staged.save(&state.workspace_dir).map_err(map_err)?;
+    *guard = staged;
     Ok(guard.clone())
 }
 
 #[tauri::command]
 pub fn clear_recents_cmd(state: State<'_, AppState>) -> Result<SessionStoreData, String> {
     let mut guard = state.store.write().map_err(map_err)?;
-    guard.clear_recents();
-    guard.save(&state.workspace_dir).map_err(map_err)?;
+    let mut staged = guard.clone();
+    staged.clear_recents();
+    staged.save(&state.workspace_dir).map_err(map_err)?;
+    *guard = staged;
     Ok(guard.clone())
 }
 
@@ -861,8 +925,10 @@ pub fn save_preferences_cmd(
     preferences: AppPreferences,
 ) -> Result<AppPreferences, String> {
     let mut guard = state.store.write().map_err(map_err)?;
-    guard.preferences = preferences.clone();
-    guard.save(&state.workspace_dir).map_err(map_err)?;
+    let mut staged = guard.clone();
+    staged.preferences = preferences.clone();
+    staged.save(&state.workspace_dir).map_err(map_err)?;
+    *guard = staged;
     Ok(preferences)
 }
 
@@ -872,8 +938,10 @@ pub fn upsert_filter_preset_cmd(
     preset: FolderFilterPreset,
 ) -> Result<Vec<FolderFilterPreset>, String> {
     let mut guard = state.store.write().map_err(map_err)?;
-    let list = guard.upsert_filter_preset(preset).map_err(map_err)?;
-    guard.save(&state.workspace_dir).map_err(map_err)?;
+    let mut staged = guard.clone();
+    let list = staged.upsert_filter_preset(preset).map_err(map_err)?;
+    staged.save(&state.workspace_dir).map_err(map_err)?;
+    *guard = staged;
     Ok(list)
 }
 
@@ -883,9 +951,12 @@ pub fn delete_filter_preset_cmd(
     name: String,
 ) -> Result<Vec<FolderFilterPreset>, String> {
     let mut guard = state.store.write().map_err(map_err)?;
-    guard.delete_filter_preset(&name);
-    guard.save(&state.workspace_dir).map_err(map_err)?;
-    Ok(guard.folder_filter_presets.clone())
+    let mut staged = guard.clone();
+    staged.delete_filter_preset(&name);
+    staged.save(&state.workspace_dir).map_err(map_err)?;
+    let out = staged.folder_filter_presets.clone();
+    *guard = staged;
+    Ok(out)
 }
 
 #[tauri::command]
@@ -911,7 +982,10 @@ pub async fn read_text_file_cmd(
                 .filter(|s| !s.is_empty())
             {
                 let materialized = materialize_maybe_git_path(&path, true)?;
-                let raw = std::fs::read(materialized.as_path())?;
+                let file = std::fs::File::open(materialized.as_path())?;
+                let mut raw = Vec::new();
+                file.take(MAX_VIRTUAL_BLOB_BYTES as u64 + 1)
+                    .read_to_end(&mut raw)?;
                 if raw.len() > MAX_VIRTUAL_BLOB_BYTES {
                     return Err(cleardiff_core::CoreError::FileTooLarge(
                         "Git 文件体积超过 64 MB 限制 / Git file exceeds 64 MB limit".into(),
@@ -1160,13 +1234,12 @@ pub async fn execute_folder_sync_cmd(
     items: Vec<SyncActionItem>,
     permanent_delete: Option<bool>,
 ) -> Result<SyncExecutionReport, String> {
-    let perm = permanent_delete.unwrap_or_else(|| {
-        state
-            .store
-            .read()
-            .map(|g| g.preferences.permanent_delete)
-            .unwrap_or(false)
-    });
+    let pref_perm = state
+        .store
+        .read()
+        .map(|g| g.preferences.permanent_delete)
+        .unwrap_or(false);
+    let perm = permanent_delete.unwrap_or(pref_perm) && pref_perm;
     if let Ok(l) = resolve_user_path(&left_root) {
         state.watcher.mark_self_write_dir(&l);
     }
@@ -1608,12 +1681,35 @@ pub async fn write_report_file_cmd(
     }
     let res = tokio::task::spawn_blocking(move || {
         let p = resolve_user_path(&path)?;
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        cleardiff_core::atomic_write_bytes(&p, content.as_bytes())?;
+        Ok::<String, cleardiff_core::CoreError>(clean_display_path(&p))
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&res));
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn write_binary_file_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    base64_content: String,
+) -> Result<String, String> {
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
+            return Err(cleardiff_core::CoreError::PermissionDenied(
+                "无法直接覆盖只读虚拟路径 / Cannot overwrite read-only virtual path".into(),
+            ));
         }
-        std::fs::write(&p, content.as_bytes())?;
+        let p = resolve_user_path(&path)?;
+        let bytes =
+            cleardiff_media::decode_base64_bounded(&base64_content, MAX_VIRTUAL_BLOB_BYTES)?;
+        cleardiff_core::atomic_write_bytes(&p, &bytes)?;
         Ok::<String, cleardiff_core::CoreError>(clean_display_path(&p))
     })
     .await
@@ -1855,7 +1951,7 @@ pub async fn configure_git_external_tool_cmd(_exe_path: Option<String>) -> Resul
     // Always resolve current executable path in Rust; never accept an untrusted frontend exe_path
     // for writing global `~/.gitconfig` difftool/mergetool commands.
     tokio::task::spawn_blocking(move || {
-        let cur = std::env::current_exe()?;
+        let cur = crate::shell_integration::current_app_exe_path()?;
         let resolved_exe = clean_display_path(&cur);
         configure_git_external_tool(&resolved_exe)
     })

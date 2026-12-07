@@ -36,6 +36,10 @@ jobs:
           VER=$(node -p "require('./ui/package.json').version")
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             TAG="${{ github.ref_name }}"
+            if [[ "$TAG" != "v${VER}" ]]; then
+              echo "::error::Git tag '${TAG}' does not match synchronized package version 'v${VER}'"
+              exit 1
+            fi
           elif [[ -n "${{ inputs.tag }}" ]]; then
             TAG="${{ inputs.tag }}"
           else
@@ -132,11 +136,23 @@ jobs:
         run: |
           .\ui\node_modules\.bin\tauri.cmd build --target x86_64-pc-windows-msvc --bundles nsis,msi -c src-tauri/tauri.enterprise-offline.conf.json
           $rel = "target/x86_64-pc-windows-msvc/release"
-          Get-ChildItem "$rel/bundle/nsis/*.exe" | ForEach-Object {
-            Copy-Item $_.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline-setup.exe"
+          $offlineNsis = @(Get-ChildItem "$rel/bundle/nsis/*.exe")
+          foreach ($item in $offlineNsis) {
+            if ($offlineNsis.Count -eq 1) {
+              Copy-Item $item.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline-setup.exe"
+            } else {
+              $destName = [System.IO.Path]::GetFileNameWithoutExtension($item.Name) + "-offline" + $item.Extension
+              Copy-Item $item.FullName "dist-release/$destName"
+            }
           }
-          Get-ChildItem "$rel/bundle/msi/*.msi" | ForEach-Object {
-            Copy-Item $_.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline.msi"
+          $offlineMsi = @(Get-ChildItem "$rel/bundle/msi/*.msi")
+          foreach ($item in $offlineMsi) {
+            if ($offlineMsi.Count -eq 1) {
+              Copy-Item $item.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline.msi"
+            } else {
+              $destName = [System.IO.Path]::GetFileNameWithoutExtension($item.Name) + "-offline" + $item.Extension
+              Copy-Item $item.FullName "dist-release/$destName"
+            }
           }
 
       - uses: actions/upload-artifact@v4

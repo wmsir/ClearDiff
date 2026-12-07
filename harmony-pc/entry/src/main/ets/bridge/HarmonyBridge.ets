@@ -15,9 +15,12 @@ const MAX_ENTRY_NAME_LEN = 255;
 const MAX_PENDING_OPEN_QUEUE = 8;
 const MAX_PATCH_RUNS = 100000;
 const MAX_PERSISTED_GRANTS = 64;
+const MAX_WALK_DEPTH = 32;
+const MAX_WALK_ENTRIES = 50000;
 
 const MSG_CANNOT_READ = '无法读取文件，可能已被移动或访问授权已失效，请重新选择该文件 / Cannot read the file — it may have been moved or access has expired; please re-select it';
 const MSG_CANNOT_WRITE = '无法写入文件，可能已被移动、只读或访问授权已失效 / Cannot write the file — it may have been moved, be read-only, or access has expired';
+const MSG_WRITE_TOO_LARGE = '文件内容超过 64 MB 写入上限 / File content exceeds the 64 MB write limit';
 
 function formatMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
@@ -38,6 +41,15 @@ interface DirScanEntry {
   size: number;
   modifiedMs: number;
   isDir: boolean;
+}
+
+interface DirWalkState {
+  truncated: boolean;
+}
+
+interface DirListResultDto {
+  entries: DirScanEntry[];
+  truncated: boolean;
 }
 
 interface FileStatDto {
@@ -83,6 +95,7 @@ export class HarmonyRuntimeHolder {
   private static privacyChangedCallback: ((accepted: boolean) => void) | null = null;
   private static openFileCallback: (() => void) | null = null;
   private static colorModeChangedCallback: ((isDark: boolean) => void) | null = null;
+  private static localeChangedCallback: ((locale: string) => void) | null = null;
   private static windowCloseRequestCallback: (() => void) | null = null;
   private static hasUnsavedChanges: boolean = false;
   private static webCloseHandlerLive: boolean = false;
@@ -137,8 +150,12 @@ export class HarmonyRuntimeHolder {
     return HarmonyRuntimeHolder.systemDarkMode;
   }
 
-  static setSystemLanguage(lang: string): void {
-    HarmonyRuntimeHolder.systemLanguage = lang || 'zh-CN';
+  static setSystemLanguage(lang: string, notify: boolean = false): void {
+    const normalized = lang || 'zh-CN';
+    HarmonyRuntimeHolder.systemLanguage = normalized;
+    if (notify && HarmonyRuntimeHolder.localeChangedCallback) {
+      HarmonyRuntimeHolder.localeChangedCallback(normalized);
+    }
   }
 
   static getSystemLanguage(): string {
@@ -147,6 +164,10 @@ export class HarmonyRuntimeHolder {
 
   static setColorModeChangedCallback(cb: ((isDark: boolean) => void) | null): void {
     HarmonyRuntimeHolder.colorModeChangedCallback = cb;
+  }
+
+  static setLocaleChangedCallback(cb: ((locale: string) => void) | null): void {
+    HarmonyRuntimeHolder.localeChangedCallback = cb;
   }
 
   private static enqueuePendingOpen(payload: PendingOpenPayload): void {
@@ -290,6 +311,7 @@ export class HarmonyRuntimeHolder {
     HarmonyRuntimeHolder.privacyChangedCallback = null;
     HarmonyRuntimeHolder.openFileCallback = null;
     HarmonyRuntimeHolder.colorModeChangedCallback = null;
+    HarmonyRuntimeHolder.localeChangedCallback = null;
     HarmonyRuntimeHolder.windowCloseRequestCallback = null;
     HarmonyRuntimeHolder.hasUnsavedChanges = false;
     HarmonyRuntimeHolder.webCloseHandlerLive = false;
@@ -301,7 +323,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.0.16';
+  readonly appVersion: string = '1.1.0';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -309,6 +331,7 @@ export class HarmonyBridge {
   private persistedGrants: Map<string, PersistedGrantDto> = new Map<string, PersistedGrantDto>();
   private persistedRestored: boolean = false;
   private activationPromise: Promise<void> | null = null;
+  private pendingRevokePromise: Promise<void> | null = null;
 
   getPlatform(): string {
     return 'harmonyos-pc';
@@ -405,23 +428,52 @@ export class HarmonyBridge {
     }
   }
 
+  /** 等待任何进行中的权限撤销完成，避免重新同意隐私或激活授权时发生竞态 */
+  async awaitPendingRevoke(): Promise<void> {
+    const revoking = this.pendingRevokePromise;
+    if (revoking) {
+      try {
+        await revoking;
+      } catch {
+        // ignore revocation completion error
+      }
+    }
+  }
+
+  private cleanErrorMessage(raw: string, fallback: string): string {
+    const clean = raw.replace(/^(?:Error:\s*)+/i, '').trim();
+    if (!clean) return fallback;
+    if (clean.includes(' / ')) return clean;
+    return `${fallback} (${clean})`;
+  }
+
   private persistUriPermissionAsync(uri: string): void {
     if (!uri || !uri.startsWith('file://') || !this.hasFolderAuthorizationCap()) {
       return;
     }
-    const rwPolicy: fileShare.PolicyInfo = {
-      uri,
-      operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
-    };
-    fileShare.persistPermission([rwPolicy]).catch(() => {
-      const roPolicy: fileShare.PolicyInfo = {
+    const executePersist = (): void => {
+      const rwPolicy: fileShare.PolicyInfo = {
         uri,
-        operationMode: fileShare.OperationMode.READ_MODE
+        operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
       };
-      fileShare.persistPermission([roPolicy]).catch(() => {
-        // Ignore if URI does not support persistent authorization (e.g. read-only virtual mount)
+      fileShare.persistPermission([rwPolicy]).catch(() => {
+        const roPolicy: fileShare.PolicyInfo = {
+          uri,
+          operationMode: fileShare.OperationMode.READ_MODE
+        };
+        fileShare.persistPermission([roPolicy]).catch(() => {
+          // Ignore if URI does not support persistent authorization (e.g. read-only virtual mount)
+        });
       });
-    });
+    };
+    const revoking = this.pendingRevokePromise;
+    if (revoking) {
+      revoking.catch(() => {}).then(() => {
+        executePersist();
+      });
+    } else {
+      executePersist();
+    }
   }
 
   private async activateSinglePolicyAsync(uri: string): Promise<void> {
@@ -541,6 +593,7 @@ export class HarmonyBridge {
   }
 
   private async ensurePersistedGrantsActivated(): Promise<void> {
+    await this.awaitPendingRevoke();
     if (!this.persistedRestored) {
       this.restorePersistedGrants();
     }
@@ -623,7 +676,10 @@ export class HarmonyBridge {
         urisToActivate.push(g.uri);
       }
       if (urisToActivate.length > 0) {
-        this.activationPromise = this.activatePersistedPoliciesAsync(urisToActivate);
+        const revoking = this.pendingRevokePromise;
+        this.activationPromise = revoking
+          ? revoking.catch(() => {}).then((): Promise<void> => this.activatePersistedPoliciesAsync(urisToActivate))
+          : this.activatePersistedPoliciesAsync(urisToActivate);
       }
       hilog.info(DOMAIN, TAG, 'Restored %{public}d persisted file/folder grant(s)', urisToActivate.length);
     } catch (err) {
@@ -641,7 +697,18 @@ export class HarmonyBridge {
       this.persistedGrants.forEach((g: PersistedGrantDto) => {
         urisToRevoke.push(g.uri);
       });
-      void this.revokePersistedPoliciesAsync(urisToRevoke);
+      const prevRevoke = this.pendingRevokePromise;
+      const revokeTask: Promise<void> = (prevRevoke ? prevRevoke.catch(() => {}) : Promise.resolve())
+        .then((): Promise<void> => this.revokePersistedPoliciesAsync(urisToRevoke))
+        .catch(() => {
+          // ignore revocation error
+        });
+      this.pendingRevokePromise = revokeTask;
+      revokeTask.finally(() => {
+        if (this.pendingRevokePromise === revokeTask) {
+          this.pendingRevokePromise = null;
+        }
+      });
     }
     this.persistedGrants.clear();
     this.persistedRestored = false;
@@ -772,7 +839,7 @@ export class HarmonyBridge {
       clean.includes('\\') ||
       /[\u0000-\u001f\u007f]/.test(clean)
     ) {
-      throw new Error('名称不合法（不得为空、包含路径分隔符或控制字符）');
+      throw new Error('名称不合法（不得为空、包含路径分隔符或控制字符） / Invalid name (must not be empty or contain path separators or control characters)');
     }
     return clean;
   }
@@ -881,11 +948,11 @@ export class HarmonyBridge {
         try {
           const st = fs.lstatSync(cur);
           if (st.isSymbolicLink()) {
-            throw new Error('Access denied: symlink traversal blocked');
+            throw new Error('访问被拒绝：已阻止符号链接越权访问 / Access denied: symlink traversal blocked');
           }
         } catch (err) {
           if (String(err).includes('symlink')) {
-            throw new Error('Access denied: symlink traversal blocked');
+            throw new Error('访问被拒绝：已阻止符号链接越权访问 / Access denied: symlink traversal blocked');
           }
           // Non-existent target leaf (e.g., copy destination) — stop walking
           break;
@@ -902,6 +969,7 @@ export class HarmonyBridge {
   }
 
   readStorage(): string {
+    if (!this.readPrivacyAccepted()) return '';
     const dataDir = this.getDataDir();
     if (!dataDir) return '';
     const filePath = `${dataDir}/sessions.json`;
@@ -914,6 +982,7 @@ export class HarmonyBridge {
   }
 
   writeStorage(json: string): boolean {
+    if (!this.readPrivacyAccepted()) return false;
     if (typeof json !== 'string' || json.length > MAX_STORAGE_BYTES) {
       return false;
     }
@@ -1025,7 +1094,7 @@ export class HarmonyBridge {
     if (uriOrPath && !candidates.includes(uriOrPath)) candidates.push(uriOrPath);
     if (posix && !candidates.includes(posix)) candidates.push(posix);
 
-    let lastErr = 'Failed to open file';
+    let lastErr = '无法打开文件 / Failed to open file';
     for (const target of candidates) {
       try {
         return fs.openSync(target, mode);
@@ -1234,19 +1303,61 @@ export class HarmonyBridge {
     }
   }
 
+  private hasAuthorizedParentDir(posix: string): boolean {
+    const slashIdx = posix.lastIndexOf('/');
+    if (slashIdx <= 0) return false;
+    const parent = posix.slice(0, slashIdx);
+    let matched = false;
+    this.authorizedRoots.forEach((root: string) => {
+      if (!matched && (parent === root || parent.startsWith(`${root}/`))) {
+        matched = true;
+      }
+    });
+    return matched;
+  }
+
   async writeFileBase64(uriOrPath: string, contentBase64: string): Promise<boolean> {
     await this.ensurePersistedGrantsActivated();
     try {
       const posix = this.resolveAuthorizedPath(uriOrPath);
       if (typeof contentBase64 !== 'string' || contentBase64.length > Math.ceil(MAX_BRIDGE_WRITE_BYTES * 4 / 3) + 16) {
-        throw new Error('Payload exceeds HarmonyOS bridge write limit (64 MB)');
+        throw new Error(MSG_WRITE_TOO_LARGE);
       }
       const helper = new util.Base64Helper();
       const bytes = helper.decodeSync(contentBase64);
       if (bytes.byteLength > MAX_BRIDGE_WRITE_BYTES) {
-        throw new Error('Decoded payload exceeds HarmonyOS bridge write limit (64 MB)');
+        throw new Error(MSG_WRITE_TOO_LARGE);
       }
       const payload: ArrayBuffer = this.toArrayBufferView(bytes);
+      if (this.hasAuthorizedParentDir(posix)) {
+        this.ensureParentDir(posix);
+        const slashIdx = posix.lastIndexOf('/');
+        const parentDir = posix.slice(0, slashIdx);
+        const tmpPath = `${parentDir}/.cleardiff-tmp-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
+        let tmpFile: fs.File | null = null;
+        try {
+          tmpFile = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          await this.writeAllFd(tmpFile.fd, payload);
+          this.safeClose(tmpFile);
+          tmpFile = null;
+          fs.renameSync(tmpPath, posix);
+          return true;
+        } catch (atomicErr) {
+          if (tmpFile) {
+            this.safeClose(tmpFile);
+            tmpFile = null;
+          }
+          try {
+            if (fs.accessSync(tmpPath)) {
+              fs.unlinkSync(tmpPath);
+            }
+          } catch {
+            // ignore temp cleanup error
+          }
+          const atomicRaw = atomicErr instanceof Error ? atomicErr.message : String(atomicErr);
+          throw new Error(this.cleanErrorMessage(atomicRaw, MSG_CANNOT_WRITE));
+        }
+      }
       if (!uriOrPath.startsWith('file://') && posix) {
         this.ensureParentDir(posix);
       }
@@ -1260,7 +1371,8 @@ export class HarmonyBridge {
       return true;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'writeFileBase64 failed: %{private}s', String(err));
-      return false;
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, MSG_CANNOT_WRITE));
     }
   }
 
@@ -1270,8 +1382,16 @@ export class HarmonyBridge {
     out: DirScanEntry[],
     depth: number,
     visited: Set<string>,
+    state: DirWalkState,
   ): void {
-    if (depth > 32 || out.length > 50000) return;
+    if (depth > MAX_WALK_DEPTH) {
+      state.truncated = true;
+      return;
+    }
+    if (out.length >= MAX_WALK_ENTRIES) {
+      state.truncated = true;
+      return;
+    }
     const target = curRel ? `${rootDir}/${curRel}` : rootDir;
     if (visited.has(target)) return;
     visited.add(target);
@@ -1286,7 +1406,10 @@ export class HarmonyBridge {
       return;
     }
     for (const name of names) {
-      if (out.length > 50000) break;
+      if (out.length >= MAX_WALK_ENTRIES) {
+        state.truncated = true;
+        break;
+      }
       const relPath = curRel ? `${curRel}/${name}` : name;
       const fullPath = `${rootDir}/${relPath}`;
       try {
@@ -1303,7 +1426,7 @@ export class HarmonyBridge {
           isDir
         });
         if (isDir) {
-          this.walkDir(rootDir, relPath, out, depth + 1, visited);
+          this.walkDir(rootDir, relPath, out, depth + 1, visited, state);
         }
       } catch {
         // skip inaccessible entry
@@ -1314,12 +1437,17 @@ export class HarmonyBridge {
   async listDirectoryJson(dirPath: string): Promise<string> {
     await this.ensurePersistedGrantsActivated();
     const out: DirScanEntry[] = [];
+    const state: DirWalkState = { truncated: false };
     const clean = this.resolveAuthorizedPath(dirPath);
     if (clean) {
       const visited = new Set<string>();
-      this.walkDir(clean, '', out, 0, visited);
+      this.walkDir(clean, '', out, 0, visited, state);
     }
-    return JSON.stringify(out);
+    const dto: DirListResultDto = {
+      entries: out,
+      truncated: state.truncated
+    };
+    return JSON.stringify(dto);
   }
 
   private copyRecursiveSync(src: string, dst: string, depth: number): void {
@@ -1338,7 +1466,8 @@ export class HarmonyBridge {
         fs.copyFileSync(src, dst);
       }
     } catch (err) {
-      throw new Error(String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, '复制失败 / Copy failed'));
     }
   }
 
@@ -1349,7 +1478,7 @@ export class HarmonyBridge {
       const dst = this.resolveAuthorizedPath(dstPath);
       if (!src || !dst) return false;
       if (dst === src || dst.startsWith(`${src}/`)) {
-        throw new Error('Cannot copy directory into itself or its descendant');
+        throw new Error('无法将文件夹复制到其自身或子目录中 / Cannot copy a folder into itself or its subfolder');
       }
       this.copyRecursiveSync(src, dst, 0);
       return true;
@@ -1373,7 +1502,8 @@ export class HarmonyBridge {
         fs.unlinkSync(target);
       }
     } catch (err) {
-      throw new Error(String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, '删除失败 / Delete failed'));
     }
   }
 
@@ -1397,13 +1527,13 @@ export class HarmonyBridge {
       const src = this.resolveAuthorizedPath(srcPath);
       const slashIdx = src.lastIndexOf('/');
       if (slashIdx <= 0) {
-        throw new Error('Cannot rename root directory');
+        throw new Error('无法重命名根目录 / Cannot rename root directory');
       }
       const parent = src.slice(0, slashIdx);
       const dst = this.resolveAuthorizedPath(`${parent}/${cleanName}`);
       const st = fs.lstatSync(src);
       if (st.isSymbolicLink()) {
-        throw new Error('Refusing to rename symbolic link');
+        throw new Error('出于安全原因，不支持重命名符号链接 / Refusing to rename symbolic link');
       }
       if (fs.accessSync(dst)) {
         throw new Error('目标名称已存在 / Target name already exists');
@@ -1412,7 +1542,8 @@ export class HarmonyBridge {
       return dst;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'renamePath failed: %{private}s', String(err));
-      throw new Error(String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, '重命名失败 / Rename failed'));
     }
   }
 
@@ -1429,7 +1560,8 @@ export class HarmonyBridge {
       return dst;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'createDir failed: %{private}s', String(err));
-      throw new Error(String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, '创建文件夹失败 / Failed to create folder'));
     }
   }
 
@@ -1440,7 +1572,7 @@ export class HarmonyBridge {
       if (!target) return false;
       const st = fs.lstatSync(target);
       if (st.isSymbolicLink()) {
-        throw new Error('Refusing to modify symbolic link timestamp');
+        throw new Error('出于安全原因，不支持修改符号链接时间戳 / Refusing to modify symbolic link timestamp');
       }
       const safeMs = Number.isFinite(timestampMs) && timestampMs > 0 ? Math.floor(timestampMs) : Date.now();
       fs.utimes(target, safeMs);
@@ -1453,37 +1585,59 @@ export class HarmonyBridge {
 
   async saveFile(filename: string, contentBase64: string, _mimeType: string): Promise<string> {
     const ctx = HarmonyRuntimeHolder.getContext();
-    if (!ctx) return '';
+    if (!ctx) {
+      throw new Error('无法访问应用上下文，无法保存文件 / Cannot access application context to save file');
+    }
+    if (typeof contentBase64 !== 'string' || contentBase64.length > Math.ceil(MAX_BRIDGE_WRITE_BYTES * 4 / 3) + 16) {
+      throw new Error(MSG_WRITE_TOO_LARGE);
+    }
+    let bytes: Uint8Array;
     try {
-      if (typeof contentBase64 !== 'string' || contentBase64.length > Math.ceil(MAX_BRIDGE_WRITE_BYTES * 4 / 3) + 16) {
-        throw new Error('Payload exceeds HarmonyOS bridge save limit (64 MB)');
-      }
-      const cleanName = (filename || 'cleardiff-report.html')
-        .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_')
-        .slice(0, 120);
-      const saveOpts = new picker.DocumentSaveOptions();
-      saveOpts.newFileNames = [cleanName];
-      const docPicker = new picker.DocumentViewPicker(ctx);
-      const uris = await docPicker.save(saveOpts);
-      if (!uris || uris.length === 0) return '';
-      const targetUri = uris[0];
-      const displayPath = this.grantFileAccess(targetUri);
       const helper = new util.Base64Helper();
-      const bytes = helper.decodeSync(contentBase64);
-      if (bytes.byteLength > MAX_BRIDGE_WRITE_BYTES) {
-        throw new Error('Decoded payload exceeds HarmonyOS bridge save limit (64 MB)');
+      bytes = helper.decodeSync(contentBase64);
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'saveFile base64 decode failed: %{private}s', String(err));
+      throw new Error('保存内容编码无效 / Invalid file content encoding');
+    }
+    if (bytes.byteLength > MAX_BRIDGE_WRITE_BYTES) {
+      throw new Error(MSG_WRITE_TOO_LARGE);
+    }
+    const cleanName = (filename || 'cleardiff-report.html')
+      .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_')
+      .slice(0, 120);
+    const saveOpts = new picker.DocumentSaveOptions();
+    saveOpts.newFileNames = [cleanName];
+    let uris: string[];
+    try {
+      const docPicker = new picker.DocumentViewPicker(ctx);
+      uris = await docPicker.save(saveOpts);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      if (/cancel/i.test(raw)) {
+        return '';
       }
-      const payload: ArrayBuffer = this.toArrayBufferView(bytes);
-      const file = fs.openSync(targetUri, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      try {
-        await this.writeAllFd(file.fd, payload);
-      } finally {
-        this.safeClose(file);
-      }
+      hilog.error(DOMAIN, TAG, 'saveFile picker failed: %{private}s', raw);
+      throw new Error(this.cleanErrorMessage(raw, '无法打开系统保存对话框 / Failed to open system save dialog'));
+    }
+    if (!uris || uris.length === 0 || !uris[0]) {
+      return '';
+    }
+    const targetUri = uris[0];
+    const displayPath = this.grantFileAccess(targetUri);
+    const payload: ArrayBuffer = this.toArrayBufferView(bytes);
+    let file: fs.File | null = null;
+    try {
+      file = fs.openSync(targetUri, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      await this.writeAllFd(file.fd, payload);
       return displayPath;
     } catch (err) {
-      hilog.error(DOMAIN, TAG, 'saveFile failed: %{private}s', String(err));
-      return '';
+      hilog.error(DOMAIN, TAG, 'saveFile write failed: %{private}s', String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, MSG_CANNOT_WRITE));
+    } finally {
+      if (file) {
+        this.safeClose(file);
+      }
     }
   }
 

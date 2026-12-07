@@ -4,7 +4,7 @@ import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
-import { pickFile, readClipboardText, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
+import { isHarmonyRuntime, pickFile, readClipboardText, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
 import type { SessionKind } from '../api/types';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import { basename, countLines, detectLanguage } from '../utils/format';
@@ -260,9 +260,20 @@ function schedulePatchPreview() {
   }, 160);
 }
 
+let lastAppliedOptions: PatchApplyOptions = { ...options.value };
+
 async function onOptionsChange() {
-  if (!(await confirmDiscardManualEdits())) return;
+  if (!(await confirmDiscardManualEdits())) {
+    options.value = { ...lastAppliedOptions };
+    return;
+  }
+  lastAppliedOptions = { ...options.value };
   emitDefaultOptions();
+  void runPatchPreview();
+}
+
+async function onManualPreviewClick() {
+  if (!(await confirmDiscardManualEdits())) return;
   void runPatchPreview();
 }
 
@@ -340,10 +351,12 @@ async function browsePatch() {
 async function pasteInto(which: 'target' | 'patch') {
   if (!(await confirmDiscardManualEdits())) return;
   let clip: string | null = null;
-  try {
-    clip = await readClipboardText();
-  } catch {
-    clip = null;
+  if (!isHarmonyRuntime()) {
+    try {
+      clip = await readClipboardText();
+    } catch {
+      clip = null;
+    }
   }
   if (clip === null) {
     const manual = await appPrompt(
@@ -474,7 +487,8 @@ async function savePatchedOutput(saveAs: boolean) {
 
   let outPath = saveAs ? '' : targetPathInput.value.trim();
   const isVirtual = outPath.startsWith('git::') || outPath.includes('!/');
-  if (!outPath || isVirtual) {
+  const needDialog = !outPath || isVirtual;
+  if (needDialog) {
     const suggested =
       basename(targetPathInput.value.trim()) ||
       basename(activeFilePatch.value?.newPath || '') ||
@@ -485,16 +499,17 @@ async function savePatchedOutput(saveAs: boolean) {
     );
     if (!picked) return;
     outPath = picked;
-    if (!saveAs) {
-      targetPathInput.value = outPath;
-      emit('update-paths', targetPathInput.value, patchPathInput.value);
-    }
   }
 
   try {
     const bom = targetEncoding.value === 'UTF-8 BOM' || targetBom.value;
-    await saveTextFile(outPath, previewOutputText.value, targetEncoding.value, targetEol.value, bom);
-    if (outPath === targetPathInput.value.trim()) {
+    const saved = await saveTextFile(outPath, previewOutputText.value, targetEncoding.value, targetEol.value, bom);
+    const finalPath = saved.path || outPath;
+    if (needDialog && !saveAs && finalPath) {
+      targetPathInput.value = finalPath;
+      emit('update-paths', targetPathInput.value, patchPathInput.value);
+    }
+    if (finalPath === targetPathInput.value.trim()) {
       targetText.value = previewOutputText.value;
       outputDirty.value = false;
       outputEditedManually.value = false;
@@ -504,8 +519,8 @@ async function savePatchedOutput(saveAs: boolean) {
     emit(
       'notify',
       tr(
-        `补丁结果已保存至 ${basename(outPath)} (${targetEncoding.value} / ${targetEol.value})`,
-        `Saved patched output to ${basename(outPath)} (${targetEncoding.value} / ${targetEol.value})`,
+        `补丁结果已保存至 ${basename(finalPath)} (${targetEncoding.value} / ${targetEol.value})`,
+        `Saved patched output to ${basename(finalPath)} (${targetEncoding.value} / ${targetEol.value})`,
       ),
       'success',
     );
@@ -519,12 +534,16 @@ watch(
   async ([nextTarget, nextPatch]) => {
     const tPath = (nextTarget ?? '').trim();
     const pPath = (nextPatch ?? '').trim();
+    const willChangeTarget = Boolean(tPath && tPath !== targetPathInput.value.trim());
+    const willChangePatch = pPath !== patchPathInput.value.trim();
+    if (!willChangeTarget && !willChangePatch) return;
+    if (!(await confirmDiscardManualEdits())) return;
     let changed = false;
-    if (tPath && tPath !== targetPathInput.value.trim()) {
+    if (willChangeTarget) {
       targetPathInput.value = tPath;
       changed = true;
     }
-    if (pPath !== patchPathInput.value.trim()) {
+    if (willChangePatch) {
       patchPathInput.value = pPath;
       if (!pPath) {
         patchText.value = '';
@@ -643,7 +662,7 @@ onBeforeUnmount(() => {
   <div ref="rootRef" class="session-view" @contextmenu="onPatchContextMenu">
     <!-- Top Patch Apply Toolbar -->
     <div class="session-toolbar">
-      <button class="btn primary sm" :disabled="computing" @click="runPatchPreview">
+      <button class="btn primary sm" :disabled="computing" @click="onManualPreviewClick">
         <Icon name="refresh" :size="13" /> {{ tr('预览补丁', 'Preview Patch') }}
       </button>
 

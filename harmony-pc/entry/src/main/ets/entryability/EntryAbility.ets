@@ -57,11 +57,21 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  private syncLocale(language: string | undefined): void {
+  private syncLocale(language: string | undefined, notifyWeb: boolean = false): void {
     const lang = typeof language === 'string' && language.trim() ? language.trim() : 'zh-CN';
     const isEn = lang.toLowerCase().startsWith('en');
+    const nextLocale = isEn ? 'en-US' : 'zh-CN';
+    const prevLocale = HarmonyRuntimeHolder.getSystemLanguage();
     AppStorage.setOrCreate<boolean>('isEnglishLocale', isEn);
-    HarmonyRuntimeHolder.setSystemLanguage(isEn ? 'en-US' : 'zh-CN');
+    HarmonyRuntimeHolder.setSystemLanguage(nextLocale, notifyWeb && nextLocale !== prevLocale);
+    const win = HarmonyRuntimeHolder.getMainWindow();
+    if (win && (deviceInfo.deviceType === '2in1' || deviceInfo.deviceType === 'tablet')) {
+      try {
+        win.setWindowTitle(isEn ? 'ClearDiff' : '明镜比对 ClearDiff').catch(() => {});
+      } catch {
+        // ignore unsupported window title update
+      }
+    }
   }
 
   private appendSafeUris(candidate: Object | undefined, out: string[], seen: Set<string>): void {
@@ -162,8 +172,12 @@ export default class EntryAbility extends UIAbility {
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
-    this.syncColorMode(newConfig.colorMode);
-    this.syncLocale(newConfig.language);
+    if (newConfig.colorMode !== undefined) {
+      this.syncColorMode(newConfig.colorMode);
+    }
+    if (typeof newConfig.language === 'string' && newConfig.language.trim()) {
+      this.syncLocale(newConfig.language, true);
+    }
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -172,7 +186,10 @@ export default class EntryAbility extends UIAbility {
       try {
         win.setWindowBackgroundColor(HarmonyRuntimeHolder.getSystemDarkMode() ? '#1E1F22' : '#F4F6F9');
         if (deviceInfo.deviceType === '2in1' || deviceInfo.deviceType === 'tablet') {
-          win.setWindowTitle('明镜比对 ClearDiff').catch(() => {});
+          const initialTitle = HarmonyRuntimeHolder.getSystemLanguage().toLowerCase().startsWith('en')
+            ? 'ClearDiff'
+            : '明镜比对 ClearDiff';
+          win.setWindowTitle(initialTitle).catch(() => {});
         }
         if (deviceInfo.deviceType === '2in1') {
           let targetW = 1360;

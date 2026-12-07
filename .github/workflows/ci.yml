@@ -22,10 +22,10 @@ jobs:
             run_clippy: true
           - label: Windows x64
             os: windows-latest
-            run_clippy: false
+            run_clippy: true
           - label: macOS ARM64
             os: macos-15
-            run_clippy: false
+            run_clippy: true
     steps:
       - uses: actions/checkout@v4
 

@@ -1,4 +1,4 @@
-//! Headless command-line automation (Beyond Compare scripting parity).
+//! Headless command-line automation for CI/CD and batch scripting.
 //!
 //! ```text
 //! ClearDiff --report <out.(html|patch|diff|csv)|-> [--kind text|folder|table|hex|picture|git]
@@ -12,11 +12,13 @@
 //! When none of the headless flags are present the GUI starts as before.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::io::{Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 
+use cleardiff_core::encoding::MAX_TEXT_FILE_BYTES;
 use cleardiff_core::{
-    clean_display_path, detect_session_kind, read_text_file, resolve_user_path, SessionKind,
+    atomic_write_bytes, clean_display_path, decode_bytes_raw, detect_session_kind, read_text_file,
+    resolve_user_path, validate_path, SessionKind,
 };
 use cleardiff_diff::{
     diff_texts, export_text_diff_html, export_unified_patch, DiffAlgorithmKind, DiffRowKind,
@@ -26,10 +28,15 @@ use cleardiff_fs::{
     compare_folders, export_folder_diff_csv, export_folder_diff_html, CompareCriteria,
     FolderCompareOptions, FolderDiffStatus,
 };
-use cleardiff_git::{compare_git_refs, export_git_diff_html, export_git_diff_patch, REF_WORKING_TREE};
+use cleardiff_git::{
+    compare_git_refs, compare_git_refs_merge_base, export_git_diff_html, export_git_diff_patch,
+    REF_WORKING_TREE,
+};
 use cleardiff_hex::scan_hex_diff;
 use cleardiff_media::compare_images;
-use cleardiff_table::{compare_table_files, TableCompareOptions, TableRowStatus};
+use cleardiff_table::{
+    compare_table_files, export_table_diff_csv, export_table_diff_html, TableCompareOptions,
+};
 
 pub const EXIT_IDENTICAL: i32 = 0;
 pub const EXIT_DIFFERENT: i32 = 1;
@@ -376,13 +383,77 @@ fn read_text(path: &Path) -> Result<String, String> {
     Ok(doc.content)
 }
 
+fn read_text_strict_eol(path: &Path) -> Result<String, String> {
+    validate_path(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+    if !path.is_file() {
+        return Err(format!("file not found: {}", clean_display_path(path)));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+    if meta.len() > MAX_TEXT_FILE_BYTES {
+        return Err(format!(
+            "{}: exceeds 64 MB text limit",
+            clean_display_path(path)
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+    file.take(MAX_TEXT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+    if raw.len() as u64 > MAX_TEXT_FILE_BYTES {
+        return Err(format!(
+            "{}: exceeds 64 MB text limit",
+            clean_display_path(path)
+        ));
+    }
+    let (content, _, _, _) = decode_bytes_raw(&raw, None);
+    Ok(content)
+}
+
+/// Normalizes a CLI path argument against the current working directory (collapsing `.` and `..`
+/// components) before passing through `resolve_user_path`.
+fn resolve_cli_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err("路径不能为空 / Path cannot be empty".into());
+    }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return resolve_user_path(trimmed).map_err(|e| e.to_string());
+    }
+    let p = Path::new(trimmed);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(p)
+    } else {
+        p.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let clean = clean_display_path(&normalized);
+    resolve_user_path(&clean).map_err(|e| e.to_string())
+}
+
 fn display(path: &Path) -> String {
     clean_display_path(path)
 }
 
 fn run_text(left: &Path, right: &Path, rules: &Rules, format: Option<ReportFormat>) -> Result<(bool, String, Option<String>), String> {
-    let l = read_text(left)?;
-    let r = read_text(right)?;
+    let (l, r) = if rules.text.ignore_line_endings {
+        (read_text(left)?, read_text(right)?)
+    } else {
+        (read_text_strict_eol(left)?, read_text_strict_eol(right)?)
+    };
     let diff = diff_texts(&l, &r, &rules.text);
     let s = &diff.stats;
     let identical = s.changed_lines + s.left_only_lines + s.right_only_lines == 0;
@@ -537,6 +608,13 @@ fn run_folder(
     Ok((identical, summary, report))
 }
 
+fn is_binary_spreadsheet(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|e| matches!(e.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "ods"))
+}
+
 fn run_table(left: &Path, right: &Path, rules: &Rules, format: Option<ReportFormat>) -> Result<(bool, String, Option<String>), String> {
     let opts = TableCompareOptions {
         ignore_case: rules.text.ignore_case,
@@ -552,54 +630,23 @@ fn run_table(left: &Path, right: &Path, rules: &Rules, format: Option<ReportForm
         "{} row(s): {} same, {} different ({} cell(s)), {} left-only, {} right-only",
         st.total_rows, st.same_rows, st.diff_rows, st.diff_cells, st.left_only_rows, st.right_only_rows
     );
-    let status_label = |s: TableRowStatus| match s {
-        TableRowStatus::Same => "same",
-        TableRowStatus::Diff => "diff",
-        TableRowStatus::LeftOnly => "leftOnly",
-        TableRowStatus::RightOnly => "rightOnly",
-    };
-    let mut head: Vec<String> = vec!["status".into(), "left_row".into(), "right_row".into(), "key".into()];
-    head.extend(result.headers.iter().cloned());
-    let rows: Vec<Vec<String>> = result
-        .rows
-        .iter()
-        .filter(|r| r.status != TableRowStatus::Same)
-        .map(|r| {
-            let mut cells = vec![
-                status_label(r.status).to_string(),
-                r.left_row_no.map(|n| n.to_string()).unwrap_or_default(),
-                r.right_row_no.map(|n| n.to_string()).unwrap_or_default(),
-                r.key_label.clone().unwrap_or_default(),
-            ];
-            for c in &r.cells {
-                let l = c.left.clone().unwrap_or_default();
-                let rr = c.right.clone().unwrap_or_default();
-                cells.push(if c.equal { l } else { format!("{l} => {rr}") });
-            }
-            cells
-        })
-        .collect();
     let report = match format {
         None => None,
-        Some(ReportFormat::Csv) => {
-            let mut out = csv_row(&head);
-            for r in &rows {
-                out.push_str(&csv_row(r));
-            }
-            Some(out)
-        }
-        Some(ReportFormat::Html) => {
-            let head_refs: Vec<&str> = head.iter().map(String::as_str).collect();
-            Some(simple_html(
-                &format!("ClearDiff Table Report: {} ⇄ {}", display(left), display(right)),
-                &summary,
-                &head_refs,
-                &rows,
-            ))
-        }
+        Some(ReportFormat::Csv) => Some(export_table_diff_csv(&result, true)),
+        Some(ReportFormat::Html) => Some(export_table_diff_html(
+            &result,
+            &display(left),
+            &display(right),
+            true,
+        )),
         Some(ReportFormat::Patch) => {
-            let l = read_text(left).unwrap_or_default();
-            let r = read_text(right).unwrap_or_default();
+            if is_binary_spreadsheet(left) || is_binary_spreadsheet(right) {
+                return Err(
+                    "table compare cannot produce a .patch report for binary spreadsheets (.xlsx/.xls/.xlsb/.ods); use .html or .csv".into(),
+                );
+            }
+            let l = read_text(left)?;
+            let r = read_text(right)?;
             Some(export_unified_patch(&display(left), &display(right), &l, &r, 3))
         }
     };
@@ -728,34 +775,42 @@ fn run_git(
     right_ref_arg: Option<&str>,
     format: Option<ReportFormat>,
 ) -> Result<(bool, String, Option<String>), String> {
-    let (left_ref, right_ref) = if let Some(rr) = right_ref_arg {
-        (refs.trim().to_string(), rr.trim().to_string())
+    let (left_ref, right_ref, three_dot) = if let Some(rr) = right_ref_arg {
+        (refs.trim().to_string(), rr.trim().to_string(), false)
     } else if let Some((l, r)) = refs.split_once("...") {
         (
             if l.trim().is_empty() { "HEAD" } else { l.trim() }.to_string(),
             if r.trim().is_empty() { REF_WORKING_TREE } else { r.trim() }.to_string(),
+            true,
         )
     } else if let Some((l, r)) = refs.split_once("..") {
         (
             if l.trim().is_empty() { "HEAD" } else { l.trim() }.to_string(),
             if r.trim().is_empty() { REF_WORKING_TREE } else { r.trim() }.to_string(),
+            false,
         )
     } else {
-        (refs.trim().to_string(), REF_WORKING_TREE.to_string())
+        (refs.trim().to_string(), REF_WORKING_TREE.to_string(), false)
     };
-    let result = compare_git_refs(repo, &left_ref, &right_ref).map_err(|e| e.to_string())?;
+    let result = if three_dot {
+        compare_git_refs_merge_base(repo, &left_ref, &right_ref).map_err(|e| e.to_string())?
+    } else {
+        compare_git_refs(repo, &left_ref, &right_ref).map_err(|e| e.to_string())?
+    };
     let st = &result.stats;
     let identical = result.files.is_empty();
+    let sep = if three_dot { "..." } else { ".." };
     let summary = format!(
-        "{left_ref}..{right_ref}: {} file(s) changed (+{} / -{}), {} added, {} modified, {} deleted, {} renamed",
+        "{left_ref}{sep}{right_ref}: {} file(s) changed (+{} / -{}), {} added, {} modified, {} deleted, {} renamed",
         st.total_files, st.total_additions, st.total_deletions, st.added, st.modified, st.deleted, st.renamed
     );
     let report = match format {
         None => None,
         Some(ReportFormat::Html) => Some(export_git_diff_html(repo, &result)),
-        Some(ReportFormat::Patch) => {
-            Some(export_git_diff_patch(repo, &left_ref, &right_ref).map_err(|e| e.to_string())?)
-        }
+        Some(ReportFormat::Patch) => Some(
+            export_git_diff_patch(repo, &result.left_ref, &result.right_ref)
+                .map_err(|e| e.to_string())?,
+        ),
         Some(ReportFormat::Csv) => {
             let mut out = csv_row(&[
                 "status".into(),
@@ -800,16 +855,15 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         (None, None) => None,
     };
 
+    let left: PathBuf = resolve_cli_path(left_raw)?;
     let kind = match &opts.kind {
         Some(k) => CliKind::parse(k)?,
         None => {
-            let l = resolve_user_path(left_raw).map_err(|e| e.to_string())?;
-            let r = resolve_user_path(right_raw).map_err(|e| e.to_string())?;
-            CliKind::from_session(detect_session_kind(&l, &r, None))
+            let r = resolve_cli_path(right_raw)?;
+            CliKind::from_session(detect_session_kind(&left, &r, None))
         }
     };
 
-    let left: PathBuf = resolve_user_path(left_raw).map_err(|e| e.to_string())?;
     if !left.exists() {
         return Err(format!("left path not found: {left_raw}"));
     }
@@ -817,7 +871,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         let extra_ref = opts.positional.get(2).map(String::as_str);
         run_git(&left, right_raw, extra_ref, format)?
     } else {
-        let right: PathBuf = resolve_user_path(right_raw).map_err(|e| e.to_string())?;
+        let right: PathBuf = resolve_cli_path(right_raw)?;
         if !right.exists() {
             return Err(format!("right path not found: {right_raw}"));
         }
@@ -841,13 +895,8 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             let _ = out.flush();
             written = Some("-".to_string());
         } else {
-            let p = PathBuf::from(path);
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent).map_err(|e| format!("{path}: {e}"))?;
-                }
-            }
-            std::fs::write(&p, content.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+            let p = resolve_cli_path(path)?;
+            atomic_write_bytes(&p, content.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
             written = Some(clean_display_path(&p));
         }
     }
@@ -1055,5 +1104,39 @@ mod tests {
         assert_eq!(csv_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
         assert_eq!(csv_cell("+1+1"), "'+1+1");
         assert_eq!(csv_cell("-42.5"), "-42.5");
+    }
+
+    #[test]
+    fn strict_eol_detects_crlf_vs_lf_and_rejects_binary_sheet_patch() {
+        let dir = std::env::temp_dir().join(format!(
+            "cleardiff_cli_eol_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lf = dir.join("lf.txt");
+        let crlf = dir.join("crlf.txt");
+        std::fs::write(&lf, b"alpha\nbeta\n").unwrap();
+        std::fs::write(&crlf, b"alpha\r\nbeta\r\n").unwrap();
+
+        let default_opts = CliOptions {
+            positional: vec![
+                lf.to_string_lossy().into_owned(),
+                crlf.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        assert!(run_compare(&default_opts).unwrap().identical);
+
+        let strict_opts = CliOptions {
+            rules: vec!["strict-eol".into()],
+            positional: default_opts.positional.clone(),
+            ..Default::default()
+        };
+        assert!(!run_compare(&strict_opts).unwrap().identical);
+        assert!(is_binary_spreadsheet(Path::new("sheet.xlsx")));
+        assert!(is_binary_spreadsheet(Path::new("sheet.XLSB")));
+        assert!(!is_binary_spreadsheet(Path::new("sheet.csv")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

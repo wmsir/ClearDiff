@@ -5,7 +5,9 @@ import { activeLocale } from '../i18n';
 import { activeAppDialog, resolveActiveAppDialog } from '../composables/useAppDialog';
 
 const inputValue = ref('');
+const cardRef = ref<HTMLElement | null>(null);
 const inputRef = ref<HTMLInputElement | HTMLTextAreaElement | null>(null);
+const cancelBtnRef = ref<HTMLButtonElement | null>(null);
 const confirmBtnRef = ref<HTMLButtonElement | null>(null);
 
 const isEn = computed(() => activeLocale.value === 'en-US');
@@ -46,6 +48,8 @@ watch(
       if (!dlg.multiline && inputRef.value instanceof HTMLInputElement) {
         inputRef.value.select();
       }
+    } else if (dlg.danger && dlg.kind !== 'alert' && cancelBtnRef.value) {
+      cancelBtnRef.value.focus();
     } else if (confirmBtnRef.value) {
       confirmBtnRef.value.focus();
     }
@@ -84,7 +88,31 @@ function onKeyDown(ev: KeyboardEvent) {
     ev.preventDefault();
     ev.stopPropagation();
     handleCancel();
+  } else if (ev.key === 'Tab' && cardRef.value) {
+    const focusables = Array.from(
+      cardRef.value.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((el) => el.offsetParent !== null);
+    if (focusables.length > 0) {
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const cur = document.activeElement as HTMLElement | null;
+      if (ev.shiftKey) {
+        if (!cur || cur === first || !cardRef.value.contains(cur)) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (!cur || cur === last || !cardRef.value.contains(cur)) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
   } else if (ev.key === 'Enter') {
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl.tagName === 'BUTTON' && cardRef.value?.contains(activeEl)) {
+      return;
+    }
     if (dlg.kind === 'prompt' && dlg.multiline && !(ev.ctrlKey || ev.metaKey)) {
       return;
     }
@@ -107,6 +135,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown, true));
       @mousedown.self="handleCancel"
     >
       <div
+        ref="cardRef"
         class="app-dialog-card"
         :class="{ danger: activeAppDialog.danger }"
         role="alertdialog"
@@ -161,6 +190,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown, true));
         <div class="app-dialog-footer">
           <button
             v-if="activeAppDialog.kind !== 'alert'"
+            ref="cancelBtnRef"
             class="btn"
             @click="handleCancel"
           >

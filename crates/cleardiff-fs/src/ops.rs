@@ -131,16 +131,16 @@ pub fn copy_path(src: &Path, dst: &Path) -> CoreResult<u64> {
     // Support copying/extracting a single file out of an archive virtual path (`pkg.tar.gz!/a.txt`)
     let src_str = src.to_string_lossy();
     if let Some((arch, inner)) = split_archive_virtual_path(&src_str) {
-        let bytes = read_archive_entry_bytes(Path::new(arch), inner)?;
-        if let Some(parent) = dst.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+        if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
+            if is_symlink_or_reparse(&dst_meta) {
+                return Err(CoreError::PermissionDenied(format!(
+                    "拒绝通过目标符号链接覆盖外部文件 / Refusing to overwrite through destination symlink: {}",
+                    clean_display_path(dst)
+                )));
             }
         }
-        if dst.exists() {
-            let _ = set_readonly(dst, false);
-        }
-        std::fs::write(dst, &bytes)?;
+        let bytes = read_archive_entry_bytes(Path::new(arch), inner)?;
+        cleardiff_core::atomic_write_bytes(dst, &bytes)?;
         return Ok(bytes.len() as u64);
     }
 
@@ -168,19 +168,10 @@ pub fn copy_path(src: &Path, dst: &Path) -> CoreResult<u64> {
     copy_single_file(src, dst)
 }
 
-/// Returns `true` if `meta` is a Unix symlink or a Windows NTFS reparse point (symlink / junction).
+/// Returns `true` if `meta` is a symlink (including Windows symlinks and NTFS junctions,
+/// while allowing OneDrive / Cloud Files / WOF reparse points).
 pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+    meta.file_type().is_symlink()
 }
 
 /// Resolves a validated relative path under `root`, rejecting any symlink or NTFS junction
@@ -333,12 +324,17 @@ fn copy_dir_recursive(src: &Path, dst: &Path, visited: &mut HashSet<PathBuf>) ->
     Ok(total)
 }
 
+static COPY_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 fn copy_single_file(src: &Path, dst: &Path) -> CoreResult<u64> {
-    if let Some(parent) = dst.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+    let parent = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
         }
-    }
+        _ => Path::new("."),
+    };
+    let mut dst_was_readonly = false;
     if let Ok(dst_meta) = std::fs::symlink_metadata(dst) {
         if is_symlink_or_reparse(&dst_meta) {
             return Err(CoreError::PermissionDenied(format!(
@@ -346,22 +342,77 @@ fn copy_single_file(src: &Path, dst: &Path) -> CoreResult<u64> {
                 clean_display_path(dst)
             )));
         }
+        dst_was_readonly = dst_meta.permissions().readonly();
+    }
+
+    let mut src_file = File::open(src)?;
+    let meta = src_file.metadata()?;
+    let mtime_opt = meta.modified().ok();
+
+    let pid = std::process::id();
+    let mut tmp_path = PathBuf::new();
+    let mut tmp_file = None;
+    for _ in 0..32 {
+        let seq = COPY_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".cleardiff-copy-{pid}-{seq}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => {
+                tmp_path = candidate;
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut out_file = tmp_file.ok_or_else(|| {
+        CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file for copy",
+        ))
+    })?;
+
+    let copy_res: std::io::Result<u64> = (|| {
+        let bytes = std::io::copy(&mut src_file, &mut out_file)?;
+        out_file.sync_all()?;
+        if let Some(mtime) = mtime_opt {
+            let _ = out_file.set_modified(mtime);
+        }
+        Ok(bytes)
+    })();
+    drop(out_file);
+    drop(src_file);
+
+    let bytes = match copy_res {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+    }
+
+    if dst_was_readonly {
         let _ = set_readonly(dst, false);
     }
-    let meta = std::fs::metadata(src)?;
-    let src_readonly = meta.permissions().readonly();
-    let bytes = std::fs::copy(src, dst)?;
-    // If source was read-only, std::fs::copy may have copied the read-only attribute onto dst;
-    // temporarily clear it before updating modified timestamp, then restore it cleanly.
-    if src_readonly {
-        let _ = set_readonly(dst, false);
+
+    if let Err(err) = std::fs::rename(&tmp_path, dst) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if dst_was_readonly {
+            let _ = set_readonly(dst, true);
+        }
+        return Err(err.into());
     }
-    if let Ok(mtime) = meta.modified() {
-        let _ = set_modified_time(dst, mtime);
-    }
-    if src_readonly {
+
+    #[cfg(not(unix))]
+    if meta.permissions().readonly() {
         let _ = set_readonly(dst, true);
     }
+
     Ok(bytes)
 }
 
@@ -490,7 +541,7 @@ pub(crate) fn delete_empty_dir_with_mode(target: &Path, permanent: bool) -> Core
     Ok(true)
 }
 
-/// Updates the modification timestamp of a file (Beyond Compare "Touch" action).
+/// Updates the modification timestamp of a file ("Touch" action).
 pub fn touch_path(target: &Path, timestamp_ms: Option<i64>) -> CoreResult<()> {
     validate_path(target)?;
     reject_archive_virtual(target, "修改时间戳")?;

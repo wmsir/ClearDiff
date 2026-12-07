@@ -134,7 +134,7 @@ const LOCAL_I18N: Record<'zh-CN' | 'en-US', Record<string, string>> = {
     metadataBtn: '元数据 / EXIF',
     metadataTitle: '元数据与 EXIF 对比',
     metadataOnlyDiff: '仅显示差异',
-    metadataFallbackNote: '基础元数据摘要（完整 EXIF 需桌面端）',
+    metadataFallbackNote: '基础图像元数据摘要',
     metadataProp: '属性 / 标签',
     metadataGroup: '分组',
     metadataBasic: '基础',

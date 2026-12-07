@@ -488,7 +488,7 @@ fn classify_entry(
     }
 }
 
-/// Performs a Beyond Compare Pro-style 3-way folder comparison against a common `base_root`,
+/// Performs a 3-way folder comparison against a common `base_root`,
 /// classifying every path and assigning safe automatic merge actions where unambiguous.
 pub fn compare_folders_three_way(
     left_root: &Path,
@@ -793,12 +793,7 @@ pub fn execute_folder_merge_with_options(
                         } else {
                             let encoded =
                                 encode_text(&merged.merged_text, &enc, eol.as_str(), bom);
-                            if let Some(parent) = out_path.parent() {
-                                if !parent.as_os_str().is_empty() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                            }
-                            match std::fs::write(&out_path, &encoded) {
+                            match cleardiff_core::atomic_write_bytes(&out_path, &encoded) {
                                 Ok(()) => {
                                     report.written_files += 1;
                                     report.auto_merged_files += 1;

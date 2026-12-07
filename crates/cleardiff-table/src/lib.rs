@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_TABLE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_TABLE_ROWS: usize = 500_000;
+pub const MAX_TABLE_COLS: usize = 4_096;
+pub const MAX_TABLE_CELLS: usize = 10_000_000;
 const MAX_SPREADSHEET_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SPREADSHEET_ZIP_ENTRIES: usize = 50_000;
 
@@ -222,6 +224,7 @@ pub fn load_table_from_text(
 
     let mut all_rows: Vec<Vec<String>> = Vec::new();
     let row_limit = MAX_TABLE_ROWS + usize::from(has_header);
+    let mut total_cells = 0usize;
     for rec in rdr.records() {
         if all_rows.len() >= row_limit {
             return Err(CoreError::FileTooLarge(format!(
@@ -229,6 +232,18 @@ pub fn load_table_from_text(
             )));
         }
         let rec = rec.map_err(|e| CoreError::ParseError(format!("CSV 解析失败: {e}")))?;
+        if rec.len() > MAX_TABLE_COLS {
+            return Err(CoreError::FileTooLarge(format!(
+                "表格列数 ({}) 超过上限 {MAX_TABLE_COLS} 列 (Table exceeds {MAX_TABLE_COLS} columns)",
+                rec.len()
+            )));
+        }
+        total_cells = total_cells.saturating_add(rec.len());
+        if total_cells > MAX_TABLE_CELLS {
+            return Err(CoreError::FileTooLarge(format!(
+                "表格单元格总数超过上限 {MAX_TABLE_CELLS} (Table exceeds {MAX_TABLE_CELLS} cells)"
+            )));
+        }
         all_rows.push(rec.iter().map(String::from).collect());
     }
 
@@ -276,14 +291,38 @@ fn load_json_table(text: &str) -> CoreResult<LoadedTable> {
         if let Some(obj) = item.as_object() {
             for k in obj.keys() {
                 if header_seen.insert(k.clone()) {
+                    if header_order.len() >= MAX_TABLE_COLS {
+                        return Err(CoreError::FileTooLarge(format!(
+                            "JSON 表格列数超过上限 {MAX_TABLE_COLS} 列 (Table exceeds {MAX_TABLE_COLS} columns)"
+                        )));
+                    }
                     header_order.push(k.clone());
                 }
             }
         }
     }
+    if header_order.len() > MAX_TABLE_COLS {
+        return Err(CoreError::FileTooLarge(format!(
+            "JSON 表格列数 ({}) 超过上限 {MAX_TABLE_COLS} 列 (Table exceeds {MAX_TABLE_COLS} columns)",
+            header_order.len()
+        )));
+    }
+    let est_obj_cells = arr.len().saturating_mul(header_order.len());
+    if est_obj_cells > MAX_TABLE_CELLS {
+        return Err(CoreError::FileTooLarge(format!(
+            "JSON 表格单元格总数 ({est_obj_cells}) 超过上限 {MAX_TABLE_CELLS} (Table exceeds {MAX_TABLE_CELLS} cells)"
+        )));
+    }
+    let mut total_cells = 0usize;
     let mut rows = Vec::with_capacity(arr.len());
     for item in arr {
         if let Some(obj) = item.as_object() {
+            total_cells = total_cells.saturating_add(header_order.len());
+            if total_cells > MAX_TABLE_CELLS {
+                return Err(CoreError::FileTooLarge(format!(
+                    "JSON 表格单元格总数超过上限 {MAX_TABLE_CELLS} (Table exceeds {MAX_TABLE_CELLS} cells)"
+                )));
+            }
             let row = header_order
                 .iter()
                 .map(|k| match obj.get(k) {
@@ -294,6 +333,18 @@ fn load_json_table(text: &str) -> CoreResult<LoadedTable> {
                 .collect();
             rows.push(row);
         } else if let Some(sub) = item.as_array() {
+            if sub.len() > MAX_TABLE_COLS {
+                return Err(CoreError::FileTooLarge(format!(
+                    "JSON 表格列数 ({}) 超过上限 {MAX_TABLE_COLS} 列 (Table exceeds {MAX_TABLE_COLS} columns)",
+                    sub.len()
+                )));
+            }
+            total_cells = total_cells.saturating_add(sub.len());
+            if total_cells > MAX_TABLE_CELLS {
+                return Err(CoreError::FileTooLarge(format!(
+                    "JSON 表格单元格总数超过上限 {MAX_TABLE_CELLS} (Table exceeds {MAX_TABLE_CELLS} cells)"
+                )));
+            }
             rows.push(
                 sub.iter()
                     .map(|v| match v {
@@ -331,7 +382,7 @@ fn read_table_file_bounded(path: &Path, label: &str) -> CoreResult<Vec<u8>> {
     Ok(raw)
 }
 
-/// Guards ZIP-based spreadsheet containers (`.xlsx`, `.xlsm`, `.ods`) against compressed XML bombs
+/// Guards ZIP-based spreadsheet containers (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) against compressed bombs
 /// by checking central-directory entry count and total uncompressed size before `calamine` allocates.
 fn verify_zip_spreadsheet_budget(path: &Path) -> CoreResult<()> {
     let file = std::fs::File::open(path)?;
@@ -383,7 +434,7 @@ pub fn load_table_file(
         .to_ascii_lowercase();
 
     if matches!(ext.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "ods") {
-        if matches!(ext.as_str(), "xlsx" | "xlsm" | "ods") {
+        if matches!(ext.as_str(), "xlsx" | "xlsm" | "xlsb" | "ods") {
             verify_zip_spreadsheet_budget(path)?;
         }
         let mut wb = open_workbook_auto(path)
@@ -411,6 +462,18 @@ pub fn load_table_file(
             return Err(CoreError::FileTooLarge(format!(
                 "工作表 {target_sheet} 行数 ({}) 超过上限 {MAX_TABLE_ROWS} 行",
                 range.height()
+            )));
+        }
+        if range.width() > MAX_TABLE_COLS {
+            return Err(CoreError::FileTooLarge(format!(
+                "工作表 {target_sheet} 列数 ({}) 超过上限 {MAX_TABLE_COLS} 列",
+                range.width()
+            )));
+        }
+        let total_cells = range.height().saturating_mul(range.width());
+        if total_cells > MAX_TABLE_CELLS {
+            return Err(CoreError::FileTooLarge(format!(
+                "工作表 {target_sheet} 单元格总数 ({total_cells}) 超过上限 {MAX_TABLE_CELLS}"
             )));
         }
 
@@ -621,7 +684,7 @@ pub fn compare_tables(
     let mut stats = TableCompareStats::default();
 
     if !key_infos.is_empty() {
-        // Key-column aligned comparison (supports unsorted matching like Beyond Compare Data Compare)
+        // Key-column aligned comparison (supports unsorted row matching by key columns)
         let mut left_buckets: HashMap<String, Vec<(usize, &Vec<String>)>> = HashMap::new();
         let mut right_buckets: HashMap<String, Vec<(usize, &Vec<String>)>> = HashMap::new();
         let mut key_order: Vec<String> = Vec::new();

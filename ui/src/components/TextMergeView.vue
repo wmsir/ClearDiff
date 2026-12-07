@@ -93,12 +93,23 @@ watch([customOutputDirty, hasManualResolutions], () => emit('dirty-change', hasU
 
 watch(
   () => [props.leftPath, props.basePath, props.rightPath, props.outputPath],
-  ([l, b, r, o]) => {
-    let changed = false;
+  async ([l, b, r, o]) => {
     const nextL = (l ?? '').trim();
     const nextB = (b ?? '').trim();
     const nextR = (r ?? '').trim();
     const nextO = (o ?? '').trim();
+    const sourceChanged =
+      (Boolean(nextL) && nextL !== leftPathIn.value.trim()) ||
+      (Boolean(nextB) && nextB !== basePathIn.value.trim()) ||
+      (Boolean(nextR) && nextR !== rightPathIn.value.trim());
+    if (sourceChanged && hasUnsavedWork()) {
+      const ok = await appConfirm(
+        tr('切换源文件将丢失当前未保存的合并修改或冲突选择，确定继续吗？', 'Switching source files discards unsaved merge edits and conflict choices. Continue?'),
+        { title: tr('丢弃未保存合并修改', 'Discard Unsaved Merge'), danger: true },
+      );
+      if (!ok) return;
+    }
+    let changed = false;
     if (nextL && nextL !== leftPathIn.value.trim()) {
       leftPathIn.value = nextL;
       changed = true;
@@ -275,18 +286,19 @@ function flushMergeDraftNow() {
   const key = currentMergeDraftKey();
   if (lastSavedMergeDraftKey && lastSavedMergeDraftKey !== key) clearOwnMergeDraft();
   if (!key) return;
-  if (!customOutputDirty.value) {
+  if (!hasUnsavedWork()) {
     if (!pendingMergeDraft.value) clearOwnMergeDraft();
     return;
   }
-  if (customOutputText.value.length > MAX_DRAFT_TEXT_CHARS) {
+  const snapshotText = customOutputMode.value || customOutputDirty.value ? customOutputText.value : rebuildMergedText();
+  if (snapshotText.length > MAX_DRAFT_TEXT_CHARS) {
     clearDraftSnapshot(key);
     lastSavedMergeDraftKey = null;
     return;
   }
   if (
     saveDraftSnapshot<TextMergeDraftSnapshot>(key, {
-      customOutputText: customOutputText.value,
+      customOutputText: snapshotText,
       savedAt: Date.now(),
     })
   ) {
@@ -299,7 +311,7 @@ function scheduleMergeDraftSave() {
     window.clearTimeout(mergeDraftTimer);
     mergeDraftTimer = null;
   }
-  if (!customOutputDirty.value) {
+  if (!hasUnsavedWork()) {
     if (!pendingMergeDraft.value) clearOwnMergeDraft();
     return;
   }
@@ -347,8 +359,8 @@ function discardPendingMergeDraft() {
   emit('notify', tr('已丢弃未保存草稿', 'Discarded unsaved draft'), 'info');
 }
 
-watch([customOutputText, customOutputDirty], () => {
-  if (pendingMergeDraft.value && customOutputDirty.value) pendingMergeDraft.value = null;
+watch([customOutputText, customOutputDirty, hasManualResolutions], () => {
+  if (pendingMergeDraft.value && hasUnsavedWork()) pendingMergeDraft.value = null;
   scheduleMergeDraftSave();
 });
 
@@ -356,7 +368,7 @@ watch([leftPathIn, rightPathIn, basePathIn, outputPathIn], () => {
   const key = currentMergeDraftKey();
   if (lastSavedMergeDraftKey && lastSavedMergeDraftKey !== key) {
     clearOwnMergeDraft();
-    if (customOutputDirty.value) scheduleMergeDraftSave();
+    if (hasUnsavedWork()) scheduleMergeDraftSave();
   }
   if (key === null || (pendingMergeDraft.value && !loadDraftSnapshot<TextMergeDraftSnapshot>(key))) {
     pendingMergeDraft.value = null;
@@ -471,6 +483,13 @@ function jumpConflict(step: 1 | -1) {
 }
 
 async function browse(which: 'left' | 'base' | 'right') {
+  if (hasUnsavedWork()) {
+    const ok = await appConfirm(
+      tr('切换文件将丢失当前未保存的合并修改或冲突选择，确定继续吗？', 'Changing files discards unsaved merge edits and conflict choices. Continue?'),
+      { title: tr('丢弃未保存合并修改', 'Discard Unsaved Merge'), danger: true },
+    );
+    if (!ok) return;
+  }
   const title =
     which === 'left'
       ? tr('选择左侧文件', 'Select Left File')
@@ -497,18 +516,23 @@ async function saveMergedOutput() {
     if (!ok) return;
   }
   let target = outputPathIn.value.trim();
-  if (!target) {
+  const needDialog = !target;
+  if (needDialog) {
     const picked = await saveFileDialog(tr('保存三路合并结果', 'Save 3-Way Merge Result'), 'merged.txt');
     if (!picked) return;
     target = picked;
-    outputPathIn.value = target;
   }
   const finalContent = customOutputMode.value || customOutputDirty.value ? customOutputText.value : rebuildMergedText();
   try {
     const enc = outputEncoding.value;
     const eol = outputEol.value;
     const bom = enc === 'UTF-8 BOM' || outputBom.value;
-    await saveTextFile(target, finalContent, enc, eol, bom);
+    const saved = await saveTextFile(target, finalContent, enc, eol, bom);
+    const resolvedTarget = saved.path || target;
+    if (needDialog && resolvedTarget) {
+      outputPathIn.value = resolvedTarget;
+      emit('update-paths', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
+    }
     customOutputDirty.value = false;
     hasManualResolutions.value = false;
     pendingMergeDraft.value = null;
@@ -517,8 +541,8 @@ async function saveMergedOutput() {
     emit(
       'notify',
       tr(
-        `合并结果已保存至 ${basename(target)} (${enc} / ${eol})`,
-        `Merged result saved to ${basename(target)} (${enc} / ${eol})`,
+        `合并结果已保存至 ${basename(resolvedTarget)} (${enc} / ${eol})`,
+        `Merged result saved to ${basename(resolvedTarget)} (${enc} / ${eol})`,
       ),
       'success',
     );
@@ -672,6 +696,9 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
     ev.preventDefault();
     void saveMergedOutput();
+  } else if (ev.key === 'Escape' && mergeSearchOpen.value) {
+    ev.preventDefault();
+    mergeSearchOpen.value = false;
   }
 }
 
@@ -692,7 +719,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  if (customOutputDirty.value) flushMergeDraftNow();
+  if (hasUnsavedWork()) flushMergeDraftNow();
   if (mergeDraftTimer !== null) {
     window.clearTimeout(mergeDraftTimer);
     mergeDraftTimer = null;

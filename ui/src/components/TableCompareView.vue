@@ -108,28 +108,35 @@ watch([delimiter, hasHeader, alignByHeader, ignoreCase, ignoreWhitespace, numeri
 
 watch(
   () => [props.leftPath, props.rightPath],
-  ([l, r]) => {
-    let changed = false;
+  async ([l, r]) => {
     const nextL = (l ?? '').trim();
     const nextR = (r ?? '').trim();
-    if (nextL && nextL !== leftPathIn.value.trim()) {
+    const leftChanged = Boolean(nextL && nextL !== leftPathIn.value.trim());
+    const rightChanged = nextR !== rightPathIn.value.trim();
+    if (!leftChanged && !rightChanged) return;
+    if (pendingCount.value > 0 && !(await confirmDiscardPendingEdits())) return;
+    let changed = false;
+    if (leftChanged) {
       leftPathIn.value = nextL;
       leftSheet.value = '';
       changed = true;
     }
-    if (nextR !== rightPathIn.value.trim()) {
+    if (rightChanged) {
       rightPathIn.value = nextR;
       rightSheet.value = '';
       if (!nextR) {
         result.value = null;
         loadedRightPath.value = '';
         clearEdits();
+        const key = currentTableDraftKey();
+        if (key) clearDraftSnapshot(key);
+        lastSavedTableDraftKey = null;
       } else {
         changed = true;
       }
     }
     if (changed && leftPathIn.value.trim() && rightPathIn.value.trim()) {
-      void runCompare();
+      void runCompare(true);
     }
   },
 );
@@ -647,7 +654,10 @@ function extOf(p: string): string {
   return (p.split('.').pop() || '').toLowerCase();
 }
 function isEditablePath(p: string): boolean {
-  return !!p.trim() && !['xlsx', 'xls', 'xlsm', 'xlsb', 'ods', 'json'].includes(extOf(p));
+  const trimmed = p.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('!/') || trimmed.startsWith('git::') || trimmed.startsWith('demo://')) return false;
+  return !['xlsx', 'xls', 'xlsm', 'xlsb', 'ods', 'json'].includes(extOf(trimmed));
 }
 const leftEditable = computed(() => isEditablePath(loadedLeftPath.value));
 const rightEditable = computed(() => isEditablePath(loadedRightPath.value));
@@ -741,23 +751,28 @@ function buildEdits(map: Map<string, string>): TableCellEdit[] {
 
 async function saveEdits() {
   if (pendingCount.value === 0) return;
-  const jobs: Array<{ path: string; edits: TableCellEdit[] }> = [];
-  if (leftEdits.value.size && loadedLeftPath.value) jobs.push({ path: loadedLeftPath.value, edits: buildEdits(leftEdits.value) });
-  if (rightEdits.value.size && loadedRightPath.value) jobs.push({ path: loadedRightPath.value, edits: buildEdits(rightEdits.value) });
+  const jobs: Array<{ side: 'left' | 'right'; path: string; edits: TableCellEdit[] }> = [];
+  if (leftEdits.value.size && loadedLeftPath.value) jobs.push({ side: 'left', path: loadedLeftPath.value, edits: buildEdits(leftEdits.value) });
+  if (rightEdits.value.size && loadedRightPath.value) jobs.push({ side: 'right', path: loadedRightPath.value, edits: buildEdits(rightEdits.value) });
   if (jobs.length === 0) return;
   const summary = jobs.map((j) => `• ${j.path} (${j.edits.length})`).join('\n');
   if (!(await appConfirm(tr(`将单元格修改写回以下文件？\n${summary}`, `Write cell edits back to:\n${summary}`), { title: tr('保存表格修改', 'Save Table Edits') }))) return;
+  let total = 0;
   try {
-    let total = 0;
-    for (const j of jobs) total += await saveTableCellEdits(j.path, loadedDelimiter.value || null, loadedHasHeader.value, j.edits);
-    clearEdits();
+    for (const j of jobs) {
+      total += await saveTableCellEdits(j.path, loadedDelimiter.value || null, loadedHasHeader.value, j.edits);
+      if (j.side === 'left') leftEdits.value = new Map();
+      else rightEdits.value = new Map();
+    }
+    editor.value = null;
     const key = currentTableDraftKey();
     if (key) clearDraftSnapshot(key);
     lastSavedTableDraftKey = null;
     pendingTableDraft.value = null;
     emit('notify', tr(`已保存 ${total} 处单元格修改`, `Saved ${total} cell edit(s)`), 'success');
-    await runCompare();
+    await runCompare(true);
   } catch (err) {
+    flushTableDraftNow();
     emit('notify', String(err), 'error');
   }
 }
@@ -943,6 +958,9 @@ function onWindowKeydown(e: KeyboardEvent) {
   } else if (e.key === 'F3' && searchOpen.value) {
     e.preventDefault();
     jumpSearchMatch(e.shiftKey ? -1 : 1);
+  } else if (e.key === 'Escape' && searchOpen.value) {
+    e.preventDefault();
+    closeSearch();
   }
 }
 

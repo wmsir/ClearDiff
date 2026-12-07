@@ -95,6 +95,7 @@ struct Index {
   private bridge: HarmonyBridge = new HarmonyBridge();
   private readyTimer: number = -1;
   private renderRetryTimestamps: number[] = [];
+  private acceptingPrivacy: boolean = false;
   @StorageProp('isDarkMode') isDarkMode: boolean = false;
   @StorageProp('isEnglishLocale') isEnglishLocale: boolean = false;
   @State private privacyAccepted: boolean = false;
@@ -144,6 +145,13 @@ struct Index {
         this.controller.runJavaScript(js).catch(() => {});
       }
     });
+    HarmonyRuntimeHolder.setLocaleChangedCallback((locale: string) => {
+      if (this.privacyAccepted && this.pageReady && !this.renderCrashed) {
+        const safeLocale = locale.toLowerCase().startsWith('en') ? 'en-US' : 'zh-CN';
+        const js = `window.dispatchEvent(new CustomEvent('cleardiff-harmony-locale-change',{detail:{locale:'${safeLocale}'}}))`;
+        this.controller.runJavaScript(js).catch(() => {});
+      }
+    });
     HarmonyRuntimeHolder.setWindowCloseRequestCallback(() => {
       if (this.privacyAccepted && this.pageReady && !this.renderCrashed) {
         this.controller
@@ -160,6 +168,7 @@ struct Index {
     HarmonyRuntimeHolder.setPrivacyChangedCallback(null);
     HarmonyRuntimeHolder.setOpenFileCallback(null);
     HarmonyRuntimeHolder.setColorModeChangedCallback(null);
+    HarmonyRuntimeHolder.setLocaleChangedCallback(null);
     HarmonyRuntimeHolder.setWindowCloseRequestCallback(null);
     HarmonyRuntimeHolder.setHasUnsavedChanges(false);
     HarmonyRuntimeHolder.setWebCloseHandlerLive(false);
@@ -231,19 +240,28 @@ struct Index {
     this.syncWebCloseHandlerLive();
   }
 
-  private acceptPrivacy(): void {
+  private async acceptPrivacy(): Promise<void> {
+    if (this.acceptingPrivacy) return;
+    this.acceptingPrivacy = true;
     this.consentErrorText = '';
-    const saved = this.bridge.writePrivacyAcceptedInternal(true);
-    if (!saved) {
-      this.consentErrorText = '保存隐私协议确认状态失败，请检查设备存储空间后重试。';
-      return;
+    try {
+      await this.bridge.awaitPendingRevoke();
+      const saved = this.bridge.writePrivacyAcceptedInternal(true);
+      if (!saved) {
+        this.consentErrorText = this.isEnglishLocale
+          ? 'Failed to save privacy consent status. Please check available storage space and try again.'
+          : '保存隐私协议确认状态失败，请检查设备存储空间后重试。';
+        return;
+      }
+      this.pageReady = false;
+      this.renderCrashed = false;
+      this.privacyAccepted = true;
+      this.syncWebCloseHandlerLive();
+      this.bridge.restorePersistedGrants();
+      this.armReadyTimer();
+    } finally {
+      this.acceptingPrivacy = false;
     }
-    this.pageReady = false;
-    this.renderCrashed = false;
-    this.privacyAccepted = true;
-    this.syncWebCloseHandlerLive();
-    this.bridge.restorePersistedGrants();
-    this.armReadyTimer();
   }
 
   private declinePrivacy(): void {
@@ -280,6 +298,7 @@ struct Index {
           candidate = folderRec.folderUri || folderRec.uri || '';
         } else if (
           recType === uniformTypeDescriptor.UniformDataType.FILE ||
+          recType === uniformTypeDescriptor.UniformDataType.FILE_URI ||
           recType === 'general.file-uri' ||
           recType === uniformTypeDescriptor.UniformDataType.IMAGE ||
           recType === uniformTypeDescriptor.UniformDataType.VIDEO ||
@@ -424,8 +443,8 @@ struct Index {
         Column({ space: 16 }) {
           Row({ space: 12 }) {
             Stack() {
-              Text('明')
-                .fontSize(22)
+              Text(this.isEnglishLocale ? 'CD' : '明')
+                .fontSize(this.isEnglishLocale ? 18 : 22)
                 .fontWeight(FontWeight.Bold)
                 .fontColor('#FFFFFF')
             }
@@ -601,7 +620,7 @@ struct Index {
               .fontSize(14)
               .fontWeight(FontWeight.Medium)
               .onClick(() => {
-                this.acceptPrivacy();
+                void this.acceptPrivacy();
               })
           }
           .width('100%')
@@ -841,8 +860,12 @@ struct Index {
       .backgroundColor(this.isDarkMode ? '#1E1F22' : '#F4F6F9')
       .allowDrop([
         uniformTypeDescriptor.UniformDataType.FILE,
+        uniformTypeDescriptor.UniformDataType.FILE_URI,
         uniformTypeDescriptor.UniformDataType.FOLDER,
-        uniformTypeDescriptor.UniformDataType.DIRECTORY
+        uniformTypeDescriptor.UniformDataType.DIRECTORY,
+        uniformTypeDescriptor.UniformDataType.IMAGE,
+        uniformTypeDescriptor.UniformDataType.VIDEO,
+        uniformTypeDescriptor.UniformDataType.AUDIO
       ])
       .onDrop((event: DragEvent) => {
         this.handleNativeDrop(event);

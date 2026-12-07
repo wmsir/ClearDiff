@@ -53,6 +53,7 @@ import type {
   TextFileStats,
   ThreeWayMergeResult,
 } from './types';
+import { activeLocale } from '../i18n';
 import { annotateMovedBlocks } from '../utils/movedBlocks';
 import {
   extractZipEntry,
@@ -627,30 +628,50 @@ export async function readRawBytesWeb(path: string): Promise<Uint8Array> {
   throw new Error(`无法读取文件 / Cannot read the file: ${path}`);
 }
 
-export async function writeRawBytesWeb(path: string, bytes: Uint8Array): Promise<void> {
+export async function writeRawBytesWeb(
+  path: string,
+  bytes: Uint8Array,
+  allowSaveAsFallback = true,
+): Promise<string> {
   ensureDemoSeeded();
   if (path.startsWith('demo://')) {
     DEMO_FILES.set(path, bytes);
     DEMO_MTIMES.set(path, Date.now());
-    return;
+    return path;
   }
   const harmony = getHarmonyBridge();
   if (harmony) {
     const b64 = bytesToBase64(bytes);
-    const ok = await harmony.writeFileBase64(path, b64);
-    if (!ok) {
-      const saved = await harmony.saveFile(
-        path.split(/[\\/]/).pop() || 'cleardiff.txt',
-        b64,
-        'application/octet-stream',
-      );
-      if (!saved || !saved.trim()) {
-        throw new Error('保存已取消或写入失败，原文件未被修改 / Save cancelled or failed — file was not written');
-      }
+    let writeErr: unknown = null;
+    let ok = false;
+    try {
+      ok = await harmony.writeFileBase64(path, b64);
+    } catch (err) {
+      writeErr = err;
     }
-    return;
+    if (ok) return path;
+    const writeErrMsg = writeErr instanceof Error ? writeErr.message : writeErr ? String(writeErr) : '';
+    const isTooLarge = bytes.byteLength > FULL_READ_LIMIT_BYTES || /64\s*MB/i.test(writeErrMsg);
+    if (!allowSaveAsFallback || isTooLarge) {
+      if (writeErr instanceof Error) throw writeErr;
+      throw new Error(
+        writeErrMsg ||
+          '无法写入文件，可能已被移动、只读或访问授权已失效 / Cannot write the file — it may have been moved, be read-only, or access has expired',
+      );
+    }
+    const saved = await harmony.saveFile(
+      path.split(/[\\/]/).pop() || 'cleardiff.txt',
+      b64,
+      'application/octet-stream',
+    );
+    if (!saved || !saved.trim()) {
+      throw new Error('保存已取消，原文件未被修改 / Save cancelled — file was not written');
+    }
+    return saved.trim();
   }
   DEMO_FILES.set(path, bytes);
+  DEMO_MTIMES.set(path, Date.now());
+  return path;
 }
 
 export function detectLanguage(path: string): string {
@@ -679,7 +700,7 @@ export async function copyPathWeb(src: string, dst: string): Promise<number> {
   const cleanDst = dst.replace(/\/+$/, '');
   if (DEMO_FILES.has(cleanSrc)) {
     const bytes = new Uint8Array(DEMO_FILES.get(cleanSrc)!);
-    await writeRawBytesWeb(cleanDst, bytes);
+    await writeRawBytesWeb(cleanDst, bytes, false);
     return bytes.length;
   }
   const prefix = `${cleanSrc}/`;
@@ -690,13 +711,13 @@ export async function copyPathWeb(src: string, dst: string): Promise<number> {
       matched = true;
       const rel = k.slice(prefix.length);
       const copy = new Uint8Array(v);
-      await writeRawBytesWeb(`${cleanDst}/${rel}`, copy);
+      await writeRawBytesWeb(`${cleanDst}/${rel}`, copy, false);
       total += copy.length;
     }
   }
   if (matched) return total;
   const raw = await readRawBytesWeb(src);
-  await writeRawBytesWeb(dst, raw);
+  await writeRawBytesWeb(dst, raw, false);
   return raw.length;
 }
 
@@ -922,6 +943,90 @@ export async function readTextFileWeb(
   };
 }
 
+function encodeTextWithEncodingWeb(
+  content: string,
+  encoding: string,
+  lineEnding: string,
+  withBom: boolean,
+): { bytes: Uint8Array; encoding: string; hasBom: boolean; lineEnding: string; canonicalLf: string } {
+  const canonicalLf = content.includes('\r')
+    ? content.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    : content;
+  const upperEol = (lineEnding || 'LF').trim().toUpperCase();
+  let resolvedEol = 'LF';
+  let formatted = canonicalLf;
+  if (upperEol === 'CRLF' || upperEol === 'WINDOWS') {
+    resolvedEol = 'CRLF';
+    formatted = canonicalLf.replace(/\n/g, '\r\n');
+  } else if (upperEol === 'CR' || upperEol === 'MAC') {
+    resolvedEol = 'CR';
+    formatted = canonicalLf.replace(/\n/g, '\r');
+  }
+
+  const rawEnc = (encoding || 'UTF-8').trim();
+  const upperEnc = rawEnc.toUpperCase();
+  if (
+    !upperEnc ||
+    upperEnc === 'UTF-8' ||
+    upperEnc === 'UTF8' ||
+    upperEnc === 'UTF-8 BOM' ||
+    upperEnc === 'UTF-8-BOM' ||
+    upperEnc === 'UTF8-BOM' ||
+    upperEnc === 'ASCII' ||
+    upperEnc === 'US-ASCII'
+  ) {
+    const emitBom = Boolean(withBom || upperEnc.includes('BOM'));
+    const body = encUtf8(formatted);
+    if (emitBom) {
+      const out = new Uint8Array(3 + body.length);
+      out[0] = 0xef;
+      out[1] = 0xbb;
+      out[2] = 0xbf;
+      out.set(body, 3);
+      return { bytes: out, encoding: 'UTF-8 BOM', hasBom: true, lineEnding: resolvedEol, canonicalLf };
+    }
+    return { bytes: body, encoding: 'UTF-8', hasBom: false, lineEnding: resolvedEol, canonicalLf };
+  }
+
+  if (
+    upperEnc === 'UTF-16 LE' ||
+    upperEnc === 'UTF-16LE' ||
+    upperEnc === 'UTF16LE' ||
+    upperEnc === 'UTF16-LE'
+  ) {
+    const out = new Uint8Array(2 + formatted.length * 2);
+    out[0] = 0xff;
+    out[1] = 0xfe;
+    for (let i = 0; i < formatted.length; i++) {
+      const code = formatted.charCodeAt(i);
+      out[2 + i * 2] = code & 0xff;
+      out[2 + i * 2 + 1] = (code >> 8) & 0xff;
+    }
+    return { bytes: out, encoding: 'UTF-16 LE', hasBom: true, lineEnding: resolvedEol, canonicalLf };
+  }
+
+  if (
+    upperEnc === 'UTF-16 BE' ||
+    upperEnc === 'UTF-16BE' ||
+    upperEnc === 'UTF16BE' ||
+    upperEnc === 'UTF16-BE'
+  ) {
+    const out = new Uint8Array(2 + formatted.length * 2);
+    out[0] = 0xfe;
+    out[1] = 0xff;
+    for (let i = 0; i < formatted.length; i++) {
+      const code = formatted.charCodeAt(i);
+      out[2 + i * 2] = (code >> 8) & 0xff;
+      out[2 + i * 2 + 1] = code & 0xff;
+    }
+    return { bytes: out, encoding: 'UTF-16 BE', hasBom: true, lineEnding: resolvedEol, canonicalLf };
+  }
+
+  throw new Error(
+    `当前离线环境不支持以 ${rawEnc} 编码保存，请先将编码切换为 UTF-8（或 UTF-16）后再保存 / Saving in ${rawEnc} encoding is not supported in this runtime; please switch the encoding to UTF-8 (or UTF-16) before saving`,
+  );
+}
+
 export async function saveTextFileWeb(
   path: string,
   content: string,
@@ -932,22 +1037,22 @@ export async function saveTextFileWeb(
   if (path.startsWith('git::') || path.includes('!/')) {
     throw new Error('无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目） / Cannot overwrite a read-only item (Git history version or archive entry)');
   }
-  const formatted = lineEnding === 'CRLF' ? content.replace(/\n/g, '\r\n') : content;
-  const bytes = encUtf8(formatted);
+  const encoded = encodeTextWithEncodingWeb(content, encoding, lineEnding, withBom);
   const demoGitPrefix = 'demo://git/cleardiff-demo/';
+  let savedPath = path;
   if (path.startsWith(demoGitPrefix)) {
     const relPath = path.slice(demoGitPrefix.length);
-    DEMO_GIT_WORKING_TREE[relPath] = content;
+    DEMO_GIT_WORKING_TREE[relPath] = encoded.canonicalLf;
   } else {
-    await writeRawBytesWeb(path, bytes);
+    savedPath = await writeRawBytesWeb(path, encoded.bytes);
   }
   return {
-    path,
-    byteSize: bytes.length,
-    lineCount: content === '' ? 0 : content.split('\n').length,
-    encoding,
-    hasBom: withBom,
-    lineEnding,
+    path: savedPath,
+    byteSize: encoded.bytes.length,
+    lineCount: encoded.canonicalLf === '' ? 0 : encoded.canonicalLf.split('\n').length,
+    encoding: encoded.encoding,
+    hasBom: encoded.hasBom,
+    lineEnding: encoded.lineEnding,
   };
 }
 
@@ -962,6 +1067,7 @@ function normalizeLine(line: string, opts: TextDiffOptions, regexes: RegExp[]): 
   }
   for (const re of regexes) s = s.replace(re, '');
   if (opts.ignoreNumbers) s = s.replace(/\d+(?:\.\d+)?/g, '');
+  if (opts.ignoreBlankLines && s.trim() === '') return '';
   if (opts.whitespace === 'ignoreLeading') s = s.trimStart();
   else if (opts.whitespace === 'ignoreTrailing') s = s.trimEnd();
   else if (opts.whitespace === 'ignoreChanges') s = s.replace(/\s+/g, ' ').trim();
@@ -978,7 +1084,7 @@ interface DiffOp {
   b1: number;
 }
 
-function lcsDiffOps(a: string[], b: string[]): DiffOp[] {
+function lcsDiffOps(a: string[], b: string[]): { ops: DiffOp[]; approximate: boolean } {
   // Trim common prefix & suffix for O(1) speedup on mostly identical files
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start++;
@@ -990,6 +1096,7 @@ function lcsDiffOps(a: string[], b: string[]): DiffOp[] {
   }
 
   const ops: DiffOp[] = [];
+  let approximate = false;
   if (start > 0) ops.push({ type: 'equal', a0: 0, a1: start, b0: 0, b1: start });
 
   const midA = a.slice(start, endA);
@@ -1057,6 +1164,7 @@ function lcsDiffOps(a: string[], b: string[]): DiffOp[] {
         });
       }
     } else {
+      approximate = true;
       ops.push({ type: 'replace', a0: start, a1: endA, b0: start, b1: endB });
     }
   }
@@ -1064,7 +1172,7 @@ function lcsDiffOps(a: string[], b: string[]): DiffOp[] {
   if (endA < a.length) {
     ops.push({ type: 'equal', a0: endA, a1: a.length, b0: endB, b1: b.length });
   }
-  return ops;
+  return { ops, approximate };
 }
 
 function tokenizeInlineWords(text: string): string[] {
@@ -1081,7 +1189,7 @@ function computeInlineWeb(
   }
   const a = wordLevel ? tokenizeInlineWords(left) : Array.from(left);
   const b = wordLevel ? tokenizeInlineWords(right) : Array.from(right);
-  const ops = lcsDiffOps(a, b);
+  const { ops } = lcsDiffOps(a, b);
   const ls: InlineSpan[] = [];
   const rs: InlineSpan[] = [];
   const push = (arr: InlineSpan[], text: string, changed: boolean) => {
@@ -1118,7 +1226,7 @@ export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions)
   }
   const lk = leftRaw.map((l) => normalizeLine(l, opts, regexes));
   const rk = rightRaw.map((r) => normalizeLine(r, opts, regexes));
-  const ops = lcsDiffOps(lk, rk);
+  const { ops, approximate } = lcsDiffOps(lk, rk);
 
   const rows: AlignedDiffRow[] = [];
   const hunks: DiffHunkSummary[] = [];
@@ -1155,66 +1263,144 @@ export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions)
         });
       }
     } else {
-      const lenA = op.a1 - op.a0;
-      const lenB = op.b1 - op.b0;
-      const pair = Math.max(lenA, lenB);
-      const hunkId = hunks.length;
-      const hunkKind: DiffRowKind =
-        lenA > 0 && lenB > 0 ? 'changed' : lenA > 0 ? 'leftOnly' : 'rightOnly';
-      hunks.push({
-        id: hunkId,
-        startRow: rows.length,
-        endRow: rows.length + pair - 1,
-        leftStartLine: op.a0 + 1,
-        leftLineCount: lenA,
-        rightStartLine: op.b0 + 1,
-        rightLineCount: lenB,
-        kind: hunkKind,
-      });
-      for (let k = 0; k < pair; k++) {
-        const hasL = k < lenA;
-        const hasR = k < lenB;
-        if (hasL && hasR) {
-          const lt = leftRaw[op.a0 + k].replace(/\r$/, '');
-          const rt = rightRaw[op.b0 + k].replace(/\r$/, '');
-          const [ls, rs] = opts.computeInline
-            ? computeInlineWeb(lt, rt, Boolean(opts.wordLevelInline))
-            : [null, null];
-          stats.changedLines++;
+      let lStart = op.a0;
+      let lEnd = op.a1;
+      let rStart = op.b0;
+      let rEnd = op.b1;
+
+      if (opts.ignoreBlankLines) {
+        while (lStart < lEnd && leftRaw[lStart].trim() === '') {
+          stats.unimportantLines++;
           rows.push({
             rowIndex: rows.length,
-            kind: 'changed',
-            hunkId,
-            leftLineNo: op.a0 + k + 1,
-            rightLineNo: op.b0 + k + 1,
-            leftText: lt,
-            rightText: rt,
-            leftSpans: ls,
-            rightSpans: rs,
-          });
-        } else if (hasL) {
-          stats.leftOnlyLines++;
-          rows.push({
-            rowIndex: rows.length,
-            kind: 'leftOnly',
-            hunkId,
-            leftLineNo: op.a0 + k + 1,
+            kind: 'unimportant',
+            hunkId: null,
+            leftLineNo: lStart + 1,
             rightLineNo: null,
-            leftText: leftRaw[op.a0 + k].replace(/\r$/, ''),
+            leftText: leftRaw[lStart].replace(/\r$/, ''),
             rightText: null,
             leftSpans: null,
             rightSpans: null,
           });
-        } else {
-          stats.rightOnlyLines++;
+          lStart++;
+        }
+        while (rStart < rEnd && rightRaw[rStart].trim() === '') {
+          stats.unimportantLines++;
           rows.push({
             rowIndex: rows.length,
-            kind: 'rightOnly',
-            hunkId,
+            kind: 'unimportant',
+            hunkId: null,
             leftLineNo: null,
-            rightLineNo: op.b0 + k + 1,
+            rightLineNo: rStart + 1,
             leftText: null,
-            rightText: rightRaw[op.b0 + k].replace(/\r$/, ''),
+            rightText: rightRaw[rStart].replace(/\r$/, ''),
+            leftSpans: null,
+            rightSpans: null,
+          });
+          rStart++;
+        }
+        while (lEnd > lStart && leftRaw[lEnd - 1].trim() === '') {
+          lEnd--;
+        }
+        while (rEnd > rStart && rightRaw[rEnd - 1].trim() === '') {
+          rEnd--;
+        }
+      }
+
+      const lenA = lEnd - lStart;
+      const lenB = rEnd - rStart;
+      const pair = Math.max(lenA, lenB);
+
+      if (pair > 0) {
+        const hunkId = hunks.length;
+        const hunkKind: DiffRowKind =
+          lenA > 0 && lenB > 0 ? 'changed' : lenA > 0 ? 'leftOnly' : 'rightOnly';
+        hunks.push({
+          id: hunkId,
+          startRow: rows.length,
+          endRow: rows.length + pair - 1,
+          leftStartLine: lStart + 1,
+          leftLineCount: lenA,
+          rightStartLine: rStart + 1,
+          rightLineCount: lenB,
+          kind: hunkKind,
+        });
+        for (let k = 0; k < pair; k++) {
+          const hasL = k < lenA;
+          const hasR = k < lenB;
+          if (hasL && hasR) {
+            const lt = leftRaw[lStart + k].replace(/\r$/, '');
+            const rt = rightRaw[rStart + k].replace(/\r$/, '');
+            const [ls, rs] = opts.computeInline
+              ? computeInlineWeb(lt, rt, Boolean(opts.wordLevelInline))
+              : [null, null];
+            stats.changedLines++;
+            rows.push({
+              rowIndex: rows.length,
+              kind: 'changed',
+              hunkId,
+              leftLineNo: lStart + k + 1,
+              rightLineNo: rStart + k + 1,
+              leftText: lt,
+              rightText: rt,
+              leftSpans: ls,
+              rightSpans: rs,
+            });
+          } else if (hasL) {
+            stats.leftOnlyLines++;
+            rows.push({
+              rowIndex: rows.length,
+              kind: 'leftOnly',
+              hunkId,
+              leftLineNo: lStart + k + 1,
+              rightLineNo: null,
+              leftText: leftRaw[lStart + k].replace(/\r$/, ''),
+              rightText: null,
+              leftSpans: null,
+              rightSpans: null,
+            });
+          } else {
+            stats.rightOnlyLines++;
+            rows.push({
+              rowIndex: rows.length,
+              kind: 'rightOnly',
+              hunkId,
+              leftLineNo: null,
+              rightLineNo: rStart + k + 1,
+              leftText: null,
+              rightText: rightRaw[rStart + k].replace(/\r$/, ''),
+              leftSpans: null,
+              rightSpans: null,
+            });
+          }
+        }
+      }
+
+      if (opts.ignoreBlankLines) {
+        for (let li = lEnd; li < op.a1; li++) {
+          stats.unimportantLines++;
+          rows.push({
+            rowIndex: rows.length,
+            kind: 'unimportant',
+            hunkId: null,
+            leftLineNo: li + 1,
+            rightLineNo: null,
+            leftText: leftRaw[li].replace(/\r$/, ''),
+            rightText: null,
+            leftSpans: null,
+            rightSpans: null,
+          });
+        }
+        for (let ri = rEnd; ri < op.b1; ri++) {
+          stats.unimportantLines++;
+          rows.push({
+            rowIndex: rows.length,
+            kind: 'unimportant',
+            hunkId: null,
+            leftLineNo: null,
+            rightLineNo: ri + 1,
+            leftText: null,
+            rightText: rightRaw[ri].replace(/\r$/, ''),
             leftSpans: null,
             rightSpans: null,
           });
@@ -1224,7 +1410,7 @@ export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions)
   }
   stats.totalRows = rows.length;
   stats.totalHunks = hunks.length;
-  const result: TextDiffResult = { rows, hunks, stats };
+  const result: TextDiffResult = approximate ? { rows, hunks, stats, approximate: true } : { rows, hunks, stats };
   if (opts.detectMoved) {
     return annotateMovedBlocks(result, opts);
   }
@@ -1238,8 +1424,8 @@ export function mergeThreeWayWeb(left: string, base: string, right: string): Thr
   const bl = base === '' ? [] : base.replace(/\r\n/g, '\n').split('\n');
   const rl = right === '' ? [] : right.replace(/\r\n/g, '\n').split('\n');
 
-  const lOps = lcsDiffOps(bl, ll).filter((o) => o.type !== 'equal');
-  const rOps = lcsDiffOps(bl, rl).filter((o) => o.type !== 'equal');
+  const lOps = lcsDiffOps(bl, ll).ops.filter((o) => o.type !== 'equal');
+  const rOps = lcsDiffOps(bl, rl).ops.filter((o) => o.type !== 'equal');
 
   const hunks: MergeHunk[] = [];
   let conflictCount = 0;
@@ -1400,10 +1586,16 @@ function raceAbortWeb<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-async function scanFolderWeb(root: string, signal?: AbortSignal): Promise<Map<string, WebFsItem>> {
+interface WebFolderScanResult {
+  entries: Map<string, WebFsItem>;
+  truncated: boolean;
+}
+
+async function scanFolderWeb(root: string, signal?: AbortSignal): Promise<WebFolderScanResult> {
   ensureDemoSeeded();
   if (signal?.aborted) throw createAbortError();
   const map = new Map<string, WebFsItem>();
+  let truncated = false;
   if (isZipArchivePath(root)) {
     const zip = await raceAbortWeb(loadZipIndexWeb(root), signal);
     let n = 0;
@@ -1434,7 +1626,7 @@ async function scanFolderWeb(root: string, signal?: AbortSignal): Promise<Map<st
         crc32: entry.isDir ? null : entry.crc32,
       });
     }
-    return map;
+    return { entries: map, truncated };
   }
   if (root.startsWith('demo://')) {
     const prefix = root.endsWith('/') ? root : `${root}/`;
@@ -1462,7 +1654,7 @@ async function scanFolderWeb(root: string, signal?: AbortSignal): Promise<Map<st
         isDir: false,
       });
     }
-    return map;
+    return { entries: map, truncated };
   }
 
   const harmony = getHarmonyBridge();
@@ -1470,12 +1662,23 @@ async function scanFolderWeb(root: string, signal?: AbortSignal): Promise<Map<st
     // The native listing walks the whole tree in one call; race it against the abort signal
     const raw = await raceAbortWeb(harmony.listDirectoryJson(root), signal);
     if (signal?.aborted) throw createAbortError();
-    const parsed = JSON.parse(raw || '[]') as WebFsItem[];
-    for (const item of parsed) {
+    const parsed = JSON.parse(raw || '[]') as
+      | WebFsItem[]
+      | { entries?: WebFsItem[]; truncated?: boolean };
+    let list: WebFsItem[];
+    if (Array.isArray(parsed)) {
+      list = parsed;
+    } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.entries)) {
+      list = parsed.entries;
+      if (parsed.truncated) truncated = true;
+    } else {
+      list = [];
+    }
+    for (const item of list) {
       map.set(item.relPath, item);
     }
   }
-  return map;
+  return { entries: map, truncated };
 }
 
 function globToRegex(mask: string): RegExp {
@@ -1542,17 +1745,20 @@ export async function compareFoldersWeb(
   const signal = hooks?.signal;
   if (signal?.aborted) throw createAbortError();
   let rootsDone = 0;
-  const scanSide = async (root: string): Promise<Map<string, WebFsItem>> => {
-    const m = await scanFolderWeb(root, signal);
+  const scanSide = async (root: string): Promise<WebFolderScanResult> => {
+    const res = await scanFolderWeb(root, signal);
     rootsDone++;
     try {
-      hooks?.onScanProgress?.(m.size, root, rootsDone);
+      hooks?.onScanProgress?.(res.entries.size, root, rootsDone);
     } catch {
       // ignore consumer callback errors
     }
-    return m;
+    return res;
   };
-  const [lm, rm] = await Promise.all([scanSide(leftRoot), scanSide(rightRoot)]);
+  const [lScan, rScan] = await Promise.all([scanSide(leftRoot), scanSide(rightRoot)]);
+  const lm = lScan.entries;
+  const rm = rScan.entries;
+  const truncated = Boolean(lScan.truncated || rScan.truncated);
   if (signal?.aborted) throw createAbortError();
 
   const keys = Array.from(new Set([...lm.keys(), ...rm.keys()])).sort();
@@ -1831,6 +2037,7 @@ export async function compareFoldersWeb(
     rightIsArchive: isZipArchivePath(rightRoot),
     entries,
     stats,
+    ...(truncated ? { truncated: true } : {}),
   };
 }
 
@@ -1841,6 +2048,7 @@ export async function planFolderSyncWeb(
   opts: FolderCompareOptions,
 ): Promise<SyncPlan> {
   const cmp = await compareFoldersWeb(leftRoot, rightRoot, opts);
+  const isTruncated = Boolean(cmp.truncated);
   const items: SyncActionItem[] = [];
   let copyToRightCount = 0;
   let copyToLeftCount = 0;
@@ -1848,6 +2056,9 @@ export async function planFolderSyncWeb(
   let deleteRightCount = 0;
   let conflictCount = 0;
   let totalTransferBytes = 0;
+
+  const truncatedSkipReason =
+    '目录扫描因条目或深度上限被截断，出于安全已禁用镜像删除 / Directory listing was truncated — mirror deletion disabled for safety';
 
   for (const e of cmp.entries) {
     if (e.isDir || e.status === 'same') continue;
@@ -1862,11 +2073,25 @@ export async function planFolderSyncWeb(
     } else if (preset === 'updateRightToLeft' && (e.status === 'rightOrphan' || e.status === 'rightNewer' || e.status === 'diff')) {
       action = 'copyRightToLeft'; size = rs; reason = '更新左侧 / Update left';
     } else if (preset === 'mirrorLeftToRight') {
-      if (e.status === 'rightOrphan') { action = 'deleteRight'; size = rs; reason = '镜像删除右侧 / Mirror: delete right'; }
-      else { action = 'copyLeftToRight'; size = ls; reason = '镜像同步到右侧 / Mirror to right'; }
+      if (e.status === 'rightOrphan') {
+        if (isTruncated) {
+          action = 'skip'; size = rs; reason = truncatedSkipReason;
+        } else {
+          action = 'deleteRight'; size = rs; reason = '镜像删除右侧 / Mirror: delete right';
+        }
+      } else {
+        action = 'copyLeftToRight'; size = ls; reason = '镜像同步到右侧 / Mirror to right';
+      }
     } else if (preset === 'mirrorRightToLeft') {
-      if (e.status === 'leftOrphan') { action = 'deleteLeft'; size = ls; reason = '镜像删除左侧 / Mirror: delete left'; }
-      else { action = 'copyRightToLeft'; size = rs; reason = '镜像同步到左侧 / Mirror to left'; }
+      if (e.status === 'leftOrphan') {
+        if (isTruncated) {
+          action = 'skip'; size = ls; reason = truncatedSkipReason;
+        } else {
+          action = 'deleteLeft'; size = ls; reason = '镜像删除左侧 / Mirror: delete left';
+        }
+      } else {
+        action = 'copyRightToLeft'; size = rs; reason = '镜像同步到左侧 / Mirror to left';
+      }
     } else if (preset === 'twoWayUpdate') {
       if (e.status === 'leftOrphan' || e.status === 'leftNewer') { action = 'copyLeftToRight'; size = ls; reason = '双向同步 → 右侧 / Two-way sync → right'; }
       else if (e.status === 'rightOrphan' || e.status === 'rightNewer') { action = 'copyRightToLeft'; size = rs; reason = '双向同步 → 左侧 / Two-way sync → left'; }
@@ -1878,12 +2103,20 @@ export async function planFolderSyncWeb(
       else if (action === 'deleteLeft') deleteLeftCount++;
       else if (action === 'deleteRight') deleteRightCount++;
       else if (action === 'conflict') conflictCount++;
-      items.push({ relPath: e.relPath, isDir: false, action, enabled: action !== 'conflict', size, reason });
+      items.push({
+        relPath: e.relPath,
+        isDir: false,
+        action,
+        enabled: action !== 'conflict' && action !== 'skip',
+        size,
+        reason,
+      });
     }
   }
   return {
     preset, leftRoot, rightRoot, items,
     copyToRightCount, copyToLeftCount, deleteLeftCount, deleteRightCount, conflictCount, totalTransferBytes,
+    ...(isTruncated ? { truncated: true } : {}),
   };
 }
 
@@ -1921,7 +2154,7 @@ export async function executeFolderSyncWeb(
           if (!ok) throw new Error('复制失败 / Copy failed');
         } else {
           const b = await readRawBytesWeb(lp);
-          await writeRawBytesWeb(rp, b);
+          await writeRawBytesWeb(rp, b, false);
         }
         report.copiedFiles++;
         report.bytesTransferred += item.size;
@@ -1931,7 +2164,7 @@ export async function executeFolderSyncWeb(
           if (!ok) throw new Error('复制失败 / Copy failed');
         } else {
           const b = await readRawBytesWeb(rp);
-          await writeRawBytesWeb(lp, b);
+          await writeRawBytesWeb(lp, b, false);
         }
         report.copiedFiles++;
         report.bytesTransferred += item.size;
@@ -1994,11 +2227,15 @@ export async function compareFoldersThreeWayWeb(
   opts: FolderCompareOptions,
 ): Promise<FolderMergePlan> {
   const t0 = performance.now();
-  const [lm, bm, rm] = await Promise.all([
+  const [lScan, bScan, rScan] = await Promise.all([
     scanFolderWeb(leftRoot),
     scanFolderWeb(baseRoot),
     scanFolderWeb(rightRoot),
   ]);
+  const lm = lScan.entries;
+  const bm = bScan.entries;
+  const rm = rScan.entries;
+  const truncated = Boolean(lScan.truncated || bScan.truncated || rScan.truncated);
   const keys = Array.from(new Set([...lm.keys(), ...bm.keys(), ...rm.keys()])).sort();
   const includeMasks = compileMaskList(opts.includeMasks ?? []);
   const excludeMasks = compileMaskList(opts.excludeMasks ?? []);
@@ -2191,6 +2428,7 @@ export async function compareFoldersThreeWayWeb(
     entries,
     stats,
     permanentDelete: false,
+    ...(truncated ? { truncated: true } : {}),
   };
 }
 
@@ -2211,6 +2449,16 @@ export async function executeFolderMergeWeb(
     errors: [],
   };
 
+  const pendingDeletes: FolderMergeEntry[] = [];
+  const retainedDirs = new Set<string>();
+  const markRetainedAncestors = (rel: string) => {
+    let cur = rel;
+    while (cur.includes('/')) {
+      cur = cur.slice(0, cur.lastIndexOf('/'));
+      retainedDirs.add(cur);
+    }
+  };
+
   for (const e of plan.entries) {
     if (!isSafeRelPath(e.relPath)) {
       report.errors.push(`非法相对路径 / Unsafe relative path: ${e.relPath}`);
@@ -2221,6 +2469,13 @@ export async function executeFolderMergeWeb(
       report.skippedItems++;
       continue;
     }
+    if (e.action === 'delete') {
+      pendingDeletes.push(e);
+      continue;
+    }
+    markRetainedAncestors(e.relPath);
+    if (e.isDir) retainedDirs.add(e.relPath);
+
     if (e.action === 'unresolved') {
       report.conflicts.push({
         relPath: e.relPath,
@@ -2234,45 +2489,33 @@ export async function executeFolderMergeWeb(
       continue;
     }
     if (e.isDir) {
-      if (e.action === 'delete') {
+      const parts = e.relPath.split('/').filter(Boolean);
+      let curParent = cleanOut;
+      for (const part of parts) {
         try {
-          await deletePathWeb(targetPath);
-          report.deletedItems++;
+          await createDirPathWeb(curParent, part);
         } catch {
-          // ignore if absent in outputDir
+          // directory may already exist
         }
-      } else {
-        const parts = e.relPath.split('/').filter(Boolean);
-        let curParent = cleanOut;
-        for (const part of parts) {
-          try {
-            await createDirPathWeb(curParent, part);
-          } catch {
-            // directory may already exist
-          }
-          curParent = `${curParent}/${part}`;
-        }
-        report.createdDirs++;
+        curParent = `${curParent}/${part}`;
       }
+      report.createdDirs++;
       continue;
     }
     try {
-      if (e.action === 'delete') {
-        await deletePathWeb(targetPath);
-        report.deletedItems++;
-      } else if (e.action === 'takeLeft' && e.left) {
+      if (e.action === 'takeLeft' && e.left) {
         const bytes = await readRawBytesWeb(e.left.fullPath);
-        await writeRawBytesWeb(targetPath, bytes);
+        await writeRawBytesWeb(targetPath, bytes, false);
         report.writtenFiles++;
         report.bytesWritten += bytes.length;
       } else if (e.action === 'takeRight' && e.right) {
         const bytes = await readRawBytesWeb(e.right.fullPath);
-        await writeRawBytesWeb(targetPath, bytes);
+        await writeRawBytesWeb(targetPath, bytes, false);
         report.writtenFiles++;
         report.bytesWritten += bytes.length;
       } else if (e.action === 'takeBase' && e.base) {
         const bytes = await readRawBytesWeb(e.base.fullPath);
-        await writeRawBytesWeb(targetPath, bytes);
+        await writeRawBytesWeb(targetPath, bytes, false);
         report.writtenFiles++;
         report.bytesWritten += bytes.length;
       } else if (e.action === 'mergeText' && e.left && e.base && e.right) {
@@ -2294,7 +2537,7 @@ export async function executeFolderMergeWeb(
           });
         } else {
           const bytes = encUtf8(merged.mergedText);
-          await writeRawBytesWeb(targetPath, bytes);
+          await writeRawBytesWeb(targetPath, bytes, false);
           report.writtenFiles++;
           report.autoMergedFiles++;
           report.bytesWritten += bytes.length;
@@ -2303,9 +2546,59 @@ export async function executeFolderMergeWeb(
         report.skippedItems++;
       }
     } catch (err) {
-      report.errors.push(`${e.relPath}: ${String(err)}`);
+      report.errors.push(`${e.relPath}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+
+  // Execute deletions deepest-first so children are removed before parents and already-deleted subtrees are skipped
+  const slashCount = (p: string): number => {
+    let n = 0;
+    for (let i = 0; i < p.length; i++) if (p[i] === '/') n++;
+    return n;
+  };
+  pendingDeletes.sort(
+    (a, b) =>
+      slashCount(b.relPath) - slashCount(a.relPath) ||
+      Number(a.isDir) - Number(b.isDir) ||
+      b.relPath.length - a.relPath.length ||
+      b.relPath.localeCompare(a.relPath),
+  );
+  const deletedDirs = new Set<string>();
+  const hasDeletedAncestor = (rel: string): boolean => {
+    let cur = rel;
+    while (cur.includes('/')) {
+      cur = cur.slice(0, cur.lastIndexOf('/'));
+      if (deletedDirs.has(cur)) return true;
+    }
+    return false;
+  };
+  for (const e of pendingDeletes) {
+    if (hasDeletedAncestor(e.relPath)) {
+      continue;
+    }
+    if (e.isDir && retainedDirs.has(e.relPath)) {
+      report.skippedItems++;
+      continue;
+    }
+    const targetPath = `${cleanOut}/${e.relPath}`;
+    if (e.isDir) {
+      try {
+        await deletePathWeb(targetPath);
+        deletedDirs.add(e.relPath);
+        report.deletedItems++;
+      } catch {
+        // ignore if absent in outputDir
+      }
+    } else {
+      try {
+        await deletePathWeb(targetPath);
+        report.deletedItems++;
+      } catch (err) {
+        report.errors.push(`${e.relPath}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
   return report;
 }
 
@@ -2323,7 +2616,7 @@ function parseCsvText(text: string, delimiter?: string | null): string[][] {
       if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
       else if (ch === '"') inQuotes = false;
       else field += ch;
-    } else if (ch === '"') {
+    } else if (ch === '"' && field.length === 0) {
       inQuotes = true;
     } else if (ch === delim) {
       row.push(field);
@@ -2613,8 +2906,20 @@ export function exportTableDiffHtmlWeb(
 ): string {
   const esc = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const isEn = activeLocale.value === 'en-US';
+  const lang = isEn ? 'en' : 'zh-CN';
+  const docTitle = isEn ? 'ClearDiff Table Compare Report' : '明镜比对 ClearDiff 表格对比报告';
+  const headingPrefix = isEn ? 'Table Compare' : '表格对比';
+  const statusMap: Record<string, string> = isEn
+    ? { same: 'Same', diff: 'Diff', leftOnly: 'Left Only', rightOnly: 'Right Only' }
+    : { same: '相同', diff: '差异', leftOnly: '仅左侧', rightOnly: '仅右侧' };
   const rows = onlyDiffs ? result.rows.filter((r) => r.status !== 'same') : result.rows;
-  const ths = ['Status', 'L#', 'R#', ...result.headers].map((h) => `<th>${esc(h)}</th>`).join('');
+  const baseHeaders = isEn ? ['Status', 'L#', 'R#'] : ['状态', '左行号', '右行号'];
+  const ths = [...baseHeaders, ...result.headers].map((h) => `<th>${esc(h)}</th>`).join('');
+  const s = result.stats;
+  const summaryHtml = isEn
+    ? `<div class="summary"><span>Total Rows: <strong>${s.totalRows}</strong></span><span>Same: <strong>${s.sameRows}</strong></span><span>Diff Rows: <strong>${s.diffRows}</strong></span><span>Left Only: <strong>${s.leftOnlyRows}</strong></span><span>Right Only: <strong>${s.rightOnlyRows}</strong></span><span>Diff Cells: <strong>${s.diffCells}</strong></span></div>`
+    : `<div class="summary"><span>总行数：<strong>${s.totalRows}</strong></span><span>相同：<strong>${s.sameRows}</strong></span><span>差异行：<strong>${s.diffRows}</strong></span><span>仅左侧：<strong>${s.leftOnlyRows}</strong></span><span>仅右侧：<strong>${s.rightOnlyRows}</strong></span><span>差异单元格：<strong>${s.diffCells}</strong></span></div>`;
   const trs = rows
     .map((r) => {
       const tds = r.cells
@@ -2623,10 +2928,11 @@ export function exportTableDiffHtmlWeb(
           return `<td class="${c.equal ? '' : 'diff'}">${esc(val)}</td>`;
         })
         .join('');
-      return `<tr class="${esc(r.status)}"><td>${esc(r.status)}</td><td>${r.leftRowNo ?? ''}</td><td>${r.rightRowNo ?? ''}</td>${tds}</tr>`;
+      const stLabel = statusMap[r.status] ?? r.status;
+      return `<tr class="${esc(r.status)}"><td>${esc(stLabel)}</td><td>${r.leftRowNo ?? ''}</td><td>${r.rightRowNo ?? ''}</td>${tds}</tr>`;
     })
     .join('\n');
-  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><title>ClearDiff Table Report</title><style>body{font-family:sans-serif;background:#f7f9fc;color:#1e2430;margin:0;padding:16px}table{width:100%;border-collapse:collapse;background:#fff}th,td{border:1px solid #dfe4ee;padding:5px 8px;font-size:12px;text-align:left}th{background:#eef2f7}td.diff{background:#ffeff1;color:#cf222e}</style></head><body><h2>Table Compare: ${esc(leftLabel)} ⇄ ${esc(rightLabel)}</h2><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></body></html>`;
+  return `<!DOCTYPE html><html lang="${lang}"><head><meta charset="UTF-8"><title>${esc(docTitle)}</title><style>body{font-family:sans-serif;background:#f7f9fc;color:#1e2430;margin:0;padding:16px}h2{margin:0 0 10px 0;font-size:18px}.summary{display:flex;flex-wrap:wrap;gap:14px;margin-bottom:12px;padding:8px 12px;background:#eef2f7;border:1px solid #dfe4ee;border-radius:6px;font-size:12.5px}table{width:100%;border-collapse:collapse;background:#fff}th,td{border:1px solid #dfe4ee;padding:5px 8px;font-size:12px;text-align:left}th{background:#eef2f7}td.diff{background:#ffeff1;color:#cf222e}tr.leftOnly td{background:#fff8e6}tr.rightOnly td{background:#eafaf1}@media (prefers-color-scheme:dark){body{background:#181a1f;color:#e2e8f0}.summary{background:#23262e;border-color:#323642}table{background:#1e2028}th,td{border-color:#323642}th{background:#262933;color:#f1f5f9}td.diff{background:rgba(239,68,68,.22);color:#fca5a5}tr.leftOnly td{background:rgba(245,158,11,.14)}tr.rightOnly td{background:rgba(16,185,129,.14)}}</style></head><body><h2>${esc(headingPrefix)}: ${esc(leftLabel)} ⇄ ${esc(rightLabel)}</h2>${summaryHtml}<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></body></html>`;
 }
 
 export async function saveTableCellEditsWeb(
@@ -2718,7 +3024,7 @@ export async function readHexPageWeb(
   ) {
     const readSide = async (p: string): Promise<{ size: number; bytes: Uint8Array }> => {
       if (!p) return { size: 0, bytes: new Uint8Array() };
-      if (p.startsWith('demo://')) {
+      if (!isNativeFsPath(p)) {
         const full = await readRawBytesWeb(p);
         return { size: full.length, bytes: full.subarray(offset, offset + pageSize) };
       }
@@ -2854,13 +3160,178 @@ export async function patchHexFileWeb(path: string, patches: HexBytePatch[]): Pr
 
 // ---------- Picture Compare Engine (Canvas 2D Pixel Diff) ----------
 
-function loadImg(url: string): Promise<HTMLImageElement> {
+function loadImg(url: string, label = ''): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);
-    img.onerror = reject;
+    img.onerror = () => {
+      const suffix = label ? ` (${label})` : '';
+      reject(
+        new Error(
+          activeLocale.value === 'en-US'
+            ? `Failed to decode image${suffix}: file may be corrupted or an unsupported format`
+            : `图片解码失败${suffix}：文件可能已损坏或格式不受支持`,
+        ),
+      );
+    };
     img.src = url;
   });
+}
+
+function inspectImagePixelProps(
+  format: string,
+  rawBytes: Uint8Array | null,
+  pixels: ImageData,
+): { colorType: string; bitsPerPixel: number; hasAlpha: boolean } {
+  const fmt = format.toUpperCase();
+  if (fmt === 'JPEG' || fmt === 'JPG' || fmt === 'BMP') {
+    return { colorType: 'Rgb8', bitsPerPixel: 24, hasAlpha: false };
+  }
+  // Scan rendered alpha channel for actual transparency
+  let hasTransparentPixel = false;
+  const data = pixels.data;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] < 255) {
+      hasTransparentPixel = true;
+      break;
+    }
+  }
+  if (
+    fmt === 'PNG' &&
+    rawBytes &&
+    rawBytes.length >= 26 &&
+    rawBytes[0] === 0x89 &&
+    rawBytes[1] === 0x50 &&
+    rawBytes[2] === 0x4e &&
+    rawBytes[3] === 0x47 &&
+    rawBytes[12] === 0x49 &&
+    rawBytes[13] === 0x48 &&
+    rawBytes[14] === 0x44 &&
+    rawBytes[15] === 0x52
+  ) {
+    const bitDepth = rawBytes[24] || 8;
+    const pngColorType = rawBytes[25];
+    if (pngColorType === 0) {
+      return {
+        colorType: bitDepth === 16 ? 'L16' : 'L8',
+        bitsPerPixel: hasTransparentPixel ? 32 : bitDepth,
+        hasAlpha: hasTransparentPixel,
+      };
+    }
+    if (pngColorType === 2) {
+      return {
+        colorType: hasTransparentPixel ? 'Rgba8' : bitDepth === 16 ? 'Rgb16' : 'Rgb8',
+        bitsPerPixel: hasTransparentPixel ? bitDepth * 4 : bitDepth * 3,
+        hasAlpha: hasTransparentPixel,
+      };
+    }
+    if (pngColorType === 4) {
+      return {
+        colorType: bitDepth === 16 ? 'La16' : 'La8',
+        bitsPerPixel: bitDepth * 2,
+        hasAlpha: true,
+      };
+    }
+    if (pngColorType === 6) {
+      return {
+        colorType: bitDepth === 16 ? 'Rgba16' : 'Rgba8',
+        bitsPerPixel: bitDepth * 4,
+        hasAlpha: true,
+      };
+    }
+  }
+  return {
+    colorType: hasTransparentPixel ? 'Rgba8' : 'Rgb8',
+    bitsPerPixel: hasTransparentPixel ? 32 : 24,
+    hasAlpha: hasTransparentPixel,
+  };
+}
+
+interface LoadedImageInfo {
+  path: string;
+  url: string;
+  size: number;
+  format: string;
+  sha256: string;
+  img: HTMLImageElement;
+  pixels: ImageData;
+  colorType: string;
+  bitsPerPixel: number;
+  hasAlpha: boolean;
+}
+
+async function loadImageForCompareWeb(
+  p: string,
+  side: 'left' | 'right',
+): Promise<LoadedImageInfo> {
+  let url: string;
+  let size: number;
+  let format: string;
+  let sha256: string;
+  let rawBytes: Uint8Array | null = null;
+
+  if (p.startsWith('demo://images/')) {
+    url = makeDemoImageDataUrl(p.includes('before') || side === 'left' ? 'left' : 'right');
+    const b64Part = url.split(',')[1] || '';
+    rawBytes = base64ToBytes(b64Part);
+    size = rawBytes.length;
+    format = 'PNG';
+    sha256 = await sha256BytesWeb(rawBytes);
+  } else if (p.startsWith('data:image/')) {
+    const m = /^data:image\/([a-z0-9+.-]+);base64,/i.exec(p);
+    const b64Part = p.split(',')[1] || '';
+    rawBytes = base64ToBytes(b64Part);
+    url = p;
+    size = rawBytes.length;
+    format = (m?.[1] || 'PNG').toUpperCase();
+    sha256 = await sha256BytesWeb(rawBytes);
+  } else {
+    await assertFullReadableWeb(p);
+    rawBytes = await readRawBytesWeb(p);
+    const sniffed = sniffImageFormatAndMime(p, rawBytes);
+    format = sniffed.format;
+    sha256 = await sha256BytesWeb(rawBytes);
+    url = `data:${sniffed.mime};base64,${bytesToBase64(rawBytes)}`;
+    size = rawBytes.length;
+  }
+
+  const label = p.startsWith('data:') ? side : p.split(/[\\/]/).pop() || p;
+  const img = await loadImg(url, label);
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+  if (!(w > 0 && h > 0)) {
+    throw new Error(
+      activeLocale.value === 'en-US'
+        ? `Invalid image dimensions (${w} × ${h}) for ${label}`
+        : `图片尺寸无效（${w} × ${h}）：${label}`,
+    );
+  }
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  if (!ctx) {
+    throw new Error(
+      activeLocale.value === 'en-US'
+        ? 'Failed to initialize 2D canvas context for image comparison'
+        : '无法初始化 2D 画布上下文以进行图片对比',
+    );
+  }
+  ctx.drawImage(img, 0, 0);
+  const pixels = ctx.getImageData(0, 0, w, h);
+  const props = inspectImagePixelProps(format, rawBytes, pixels);
+  return {
+    path: p,
+    url,
+    size,
+    format,
+    sha256,
+    img,
+    pixels,
+    colorType: props.colorType,
+    bitsPerPixel: props.bitsPerPixel,
+    hasAlpha: props.hasAlpha,
+  };
 }
 
 function sniffImageFormatAndMime(path: string, bytes: Uint8Array): { format: string; mime: string } {
@@ -2903,55 +3374,29 @@ export async function compareImagesWeb(
   tolerance: number,
   ignoreAlpha: boolean,
 ): Promise<ImageCompareResult> {
-  const resolveUrl = async (
-    p: string,
-    side: 'left' | 'right',
-  ): Promise<{ url: string; size: number; format: string; sha256: string }> => {
-    if (p.startsWith('demo://images/')) {
-      const url = makeDemoImageDataUrl(p.includes('before') || side === 'left' ? 'left' : 'right');
-      const b64Part = url.split(',')[1] || '';
-      const raw = base64ToBytes(b64Part);
-      return { url, size: raw.length, format: 'PNG', sha256: await sha256BytesWeb(raw) };
-    }
-    if (p.startsWith('data:image/')) {
-      const m = /^data:image\/([a-z0-9+.-]+);base64,/i.exec(p);
-      const b64Part = p.split(',')[1] || '';
-      const raw = base64ToBytes(b64Part);
-      return {
-        url: p,
-        size: raw.length,
-        format: (m?.[1] || 'PNG').toUpperCase(),
-        sha256: await sha256BytesWeb(raw),
-      };
-    }
-    await assertFullReadableWeb(p);
-    const bytes = await readRawBytesWeb(p);
-    const { format, mime } = sniffImageFormatAndMime(p, bytes);
-    const sha256 = await sha256BytesWeb(bytes);
-    return { url: `data:${mime};base64,${bytesToBase64(bytes)}`, size: bytes.length, format, sha256 };
-  };
-
-  const [lRes, rRes] = await Promise.all([resolveUrl(leftPath, 'left'), resolveUrl(rightPath, 'right')]);
-  const [lImg, rImg] = await Promise.all([loadImg(lRes.url), loadImg(rRes.url)]);
+  const [lInfo, rInfo] = await Promise.all([
+    loadImageForCompareWeb(leftPath, 'left'),
+    loadImageForCompareWeb(rightPath, 'right'),
+  ]);
+  const lImg = lInfo.img;
+  const rImg = rInfo.img;
+  const lData = lInfo.pixels;
+  const rData = rInfo.pixels;
 
   const outW = Math.max(lImg.naturalWidth, rImg.naturalWidth, 1);
   const outH = Math.max(lImg.naturalHeight, rImg.naturalHeight, 1);
 
-  const readPixels = (img: HTMLImageElement) => {
-    const c = document.createElement('canvas');
-    c.width = img.naturalWidth;
-    c.height = img.naturalHeight;
-    const ctx = c.getContext('2d')!;
-    ctx.drawImage(img, 0, 0);
-    return ctx.getImageData(0, 0, img.naturalWidth, img.naturalHeight);
-  };
-
-  const lData = readPixels(lImg);
-  const rData = readPixels(rImg);
   const diffCanvas = document.createElement('canvas');
   diffCanvas.width = outW;
   diffCanvas.height = outH;
-  const dCtx = diffCanvas.getContext('2d')!;
+  const dCtx = diffCanvas.getContext('2d');
+  if (!dCtx) {
+    throw new Error(
+      activeLocale.value === 'en-US'
+        ? 'Failed to initialize 2D canvas context for diff image rendering'
+        : '无法初始化 2D 画布上下文以生成差异图',
+    );
+  }
   const out = dCtx.createImageData(outW, outH);
 
   let mismatched = 0;
@@ -3022,12 +3467,24 @@ export async function compareImagesWeb(
       : null;
   return {
     left: {
-      path: leftPath, width: lImg.naturalWidth, height: lImg.naturalHeight,
-      format: lRes.format, colorType: lRes.format === 'JPEG' || lRes.format === 'BMP' ? 'Rgb8' : 'Rgba8', fileSize: lRes.size, sha256: lRes.sha256, dataUrl: lRes.url,
+      path: leftPath,
+      width: lImg.naturalWidth,
+      height: lImg.naturalHeight,
+      format: lInfo.format,
+      colorType: lInfo.colorType,
+      fileSize: lInfo.size,
+      sha256: lInfo.sha256,
+      dataUrl: lInfo.url,
     },
     right: {
-      path: rightPath, width: rImg.naturalWidth, height: rImg.naturalHeight,
-      format: rRes.format, colorType: rRes.format === 'JPEG' || rRes.format === 'BMP' ? 'Rgb8' : 'Rgba8', fileSize: rRes.size, sha256: rRes.sha256, dataUrl: rRes.url,
+      path: rightPath,
+      width: rImg.naturalWidth,
+      height: rImg.naturalHeight,
+      format: rInfo.format,
+      colorType: rInfo.colorType,
+      fileSize: rInfo.size,
+      sha256: rInfo.sha256,
+      dataUrl: rInfo.url,
     },
     diffDataUrl: diffCanvas.toDataURL('image/png'),
     stats: {
@@ -3046,21 +3503,24 @@ export async function compareImageMetadataWeb(
   leftPath: string,
   rightPath: string,
 ): Promise<ImageMetadataCompare> {
-  const cmp = await compareImagesWeb(leftPath, rightPath, 0, false);
-  const toMeta = (m: ImageCompareResult['left']): ImageMetadataDto => ({
+  const [lInfo, rInfo] = await Promise.all([
+    loadImageForCompareWeb(leftPath, 'left'),
+    loadImageForCompareWeb(rightPath, 'right'),
+  ]);
+  const toMeta = (m: LoadedImageInfo): ImageMetadataDto => ({
     path: m.path,
     format: m.format,
-    width: m.width,
-    height: m.height,
+    width: m.img.naturalWidth,
+    height: m.img.naturalHeight,
     colorType: m.colorType,
-    bitsPerPixel: 32,
-    hasAlpha: true,
-    fileSize: m.fileSize,
+    bitsPerPixel: m.bitsPerPixel,
+    hasAlpha: m.hasAlpha,
+    fileSize: m.size,
     sha256: m.sha256,
     exif: [],
   });
-  const left = toMeta(cmp.left);
-  const right = toMeta(cmp.right);
+  const left = toMeta(lInfo);
+  const right = toMeta(rInfo);
   const specs: Array<[string, string, string, string]> = [
     ['format', 'Format', left.format, right.format],
     ['dimensions', 'Dimensions', `${left.width} × ${left.height}`, `${right.width} × ${right.height}`],
@@ -3380,7 +3840,7 @@ async function sha256BytesWeb(bytes: Uint8Array): Promise<string> {
 }
 
 export async function findDuplicateFilesWeb(root: string): Promise<DuplicateGroup[]> {
-  const map = await scanFolderWeb(root);
+  const { entries: map } = await scanFolderWeb(root);
   const bySize = new Map<number, WebFsItem[]>();
   for (const item of map.values()) {
     if (item.isDir || item.size === 0) continue;

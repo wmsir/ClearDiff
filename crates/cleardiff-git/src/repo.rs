@@ -77,7 +77,7 @@ pub(crate) fn run_git_env(
 }
 
 /// Runs `git` while strictly bounding stdout bytes to prevent unbounded RAM growth / OOM.
-pub(crate) fn run_git_bounded(
+pub fn run_git_bounded(
     repo_root: Option<&Path>,
     envs: &[(&str, &str)],
     args: &[&str],
@@ -144,6 +144,8 @@ pub(crate) fn run_git_with_stdin_owned(
     envs: &[(&str, &str)],
     args: &[&str],
     stdin_owned: Vec<u8>,
+    max_stdout_bytes: u64,
+    label: &str,
 ) -> CoreResult<Output> {
     let mut cmd = git_command(repo_root);
     for (key, value) in envs {
@@ -161,25 +163,58 @@ pub(crate) fn run_git_with_stdin_owned(
             let _ = stdin.write_all(&stdin_owned);
         })
     });
-    let output = child.wait_with_output().map_err(CoreError::Io)?;
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::Internal("无法捕获 git 标准输出".to_string()))?;
+    let stderr_handle = child.stderr.take().map(|stderr_pipe| {
+        std::thread::spawn(move || {
+            let mut err_buf = Vec::new();
+            let _ = stderr_pipe.take(1024 * 1024).read_to_end(&mut err_buf);
+            err_buf
+        })
+    });
+
+    let mut stdout = Vec::new();
+    let limit = max_stdout_bytes.saturating_add(1);
+    stdout_pipe
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut stdout)
+        .map_err(CoreError::Io)?;
+
+    if stdout.len() as u64 > max_stdout_bytes {
+        drop(stdout_pipe);
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = writer {
+            let _ = h.join();
+        }
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
+        return Err(CoreError::FileTooLarge(format!(
+            "{label} 超过大小上限 ({} MB) / Exceeds output size limit",
+            max_stdout_bytes / (1024 * 1024)
+        )));
+    }
+
+    let status = child.wait().map_err(CoreError::Io)?;
     if let Some(handle) = writer {
         let _ = handle.join();
     }
-    Ok(output)
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_type().is_symlink()
-            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
+    meta.file_type().is_symlink()
 }
 
 /// Resolves a validated relative path inside `repo_root`, rejecting any symlink or NTFS junction
@@ -608,7 +643,7 @@ pub fn build_git_external_tool_entries(exe_path: &str) -> CoreResult<Vec<(String
     }
     if trimmed.chars().any(|c| {
         c.is_control()
-            || matches!(c, '"' | '\'' | '$' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')')
+            || matches!(c, '"' | '\'' | '$' | '`' | ';' | '|' | '&' | '<' | '>')
     }) {
         return Err(CoreError::InvalidInput(
             "可执行文件路径包含非法或潜在 Shell 注入字符 / Executable path contains illegal or unsafe shell characters".to_string(),

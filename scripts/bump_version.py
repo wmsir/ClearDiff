@@ -2,13 +2,14 @@
 """
 Single-source version synchronization tool for ClearDiff.
 
-Keeps all 6 version files in lockstep:
+Keeps all 7 version files in lockstep:
   1. Cargo.toml                           ([workspace.package] version)
   2. src-tauri/tauri.conf.json            (version)
   3. ui/package.json                      (version)
   4. ui/package-lock.json                 (version & packages[""].version)
   5. harmony-pc/AppScope/app.json5        (versionName & versionCode)
   6. harmony-pc/entry/oh-package.json5    (version)
+  7. harmony-pc/entry/src/main/ets/bridge/HarmonyBridge.ets (appVersion)
 
 Usage:
   python scripts/bump_version.py --check
@@ -65,6 +66,12 @@ def read_versions() -> dict[str, str]:
     entry_oh = (ROOT / "harmony-pc" / "entry" / "oh-package.json5").read_text(encoding="utf-8")
     ev = re.search(r'"version"\s*:\s*"([^"]+)"', entry_oh)
     versions["harmony-pc/entry/oh-package.json5"] = ev.group(1) if ev else "<missing>"
+
+    bridge_ets = (
+        ROOT / "harmony-pc" / "entry" / "src" / "main" / "ets" / "bridge" / "HarmonyBridge.ets"
+    ).read_text(encoding="utf-8")
+    bv = re.search(r"readonly\s+appVersion\s*:\s*string\s*=\s*'([^']+)'", bridge_ets)
+    versions["harmony-pc/.../HarmonyBridge.ets"] = bv.group(1) if bv else "<missing>"
 
     return versions
 
@@ -178,7 +185,20 @@ def write_versions(new_version: str) -> int:
         raise RuntimeError("Failed to update version in harmony-pc/entry/oh-package.json5")
     entry_path.write_text(entry_text, encoding="utf-8", newline="\n")
 
-    print(f"Updated all 6 version files to v{new_version} (HarmonyOS versionCode={new_code}).")
+    # 7. harmony-pc/entry/src/main/ets/bridge/HarmonyBridge.ets
+    bridge_path = ROOT / "harmony-pc" / "entry" / "src" / "main" / "ets" / "bridge" / "HarmonyBridge.ets"
+    bridge_text = bridge_path.read_text(encoding="utf-8")
+    bridge_text, n = re.subn(
+        r"(readonly\s+appVersion\s*:\s*string\s*=\s*')([^']+)(')",
+        rf"\g<1>{new_version}\g<3>",
+        bridge_text,
+        count=1,
+    )
+    if n != 1:
+        raise RuntimeError("Failed to update appVersion in HarmonyBridge.ets")
+    bridge_path.write_text(bridge_text, encoding="utf-8", newline="\n")
+
+    print(f"Updated all 7 version files to v{new_version} (HarmonyOS versionCode={new_code}).")
     return check_versions()
 
 

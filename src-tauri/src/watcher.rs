@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -151,6 +152,7 @@ struct ActiveWatch {
 pub struct WatcherManager {
     active: Arc<Mutex<Option<ActiveWatch>>>,
     self_writes: Arc<Mutex<SelfWriteLedger>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl Default for WatcherManager {
@@ -164,6 +166,7 @@ impl WatcherManager {
         Self {
             active: Arc::new(Mutex::new(None)),
             self_writes: Arc::new(Mutex::new(SelfWriteLedger::default())),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -191,12 +194,18 @@ impl WatcherManager {
     }
 
     /// Replaces the active watch set for `tab_id`. Passing empty `tab_id` or `paths` stops watching.
+    /// Builds and registers OS watchers outside `self.active` using a monotonic generation counter
+    /// so superseded calls exit cleanly without blocking or installing stale watches.
     pub fn watch_paths(
         &self,
         app: AppHandle,
         tab_id: String,
         raw_paths: Vec<String>,
     ) -> Result<(), String> {
+        const LOCK_ERR: &str =
+            "文件监听器状态异常，请重新切换标签页 / File watcher state unavailable; please retry";
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
         let mut targets: Vec<WatchTarget> = Vec::new();
         let mut watch_roots: Vec<(PathBuf, RecursiveMode)> = Vec::new();
         let mut seen_roots: HashSet<(String, bool)> = HashSet::new();
@@ -238,25 +247,26 @@ impl WatcherManager {
         watched_keys.sort();
         watched_keys.dedup();
 
-        let mut guard = self
-            .active
-            .lock()
-            .map_err(|_| "watcher state lock poisoned".to_string())?;
-
-        // Skip rebuilding if the exact same tab + watch set is already active.
-        if let Some(existing) = guard.as_ref() {
-            if existing.tab_id == tab_id && existing.watched_keys == watched_keys {
+        {
+            let mut guard = self.active.lock().map_err(|_| LOCK_ERR.to_string())?;
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return Ok(());
+            }
+            // Skip rebuilding if the exact same tab + watch set is already active.
+            if let Some(existing) = guard.as_ref() {
+                if existing.tab_id == tab_id && existing.watched_keys == watched_keys {
+                    return Ok(());
+                }
+            }
+            if tab_id.trim().is_empty() || targets.is_empty() || watch_roots.is_empty() {
+                let old = guard.take();
+                drop(guard);
+                drop(old);
                 return Ok(());
             }
         }
 
-        // Drop previous watcher (closes channel & stops old debounce thread).
-        *guard = None;
-
-        if tab_id.trim().is_empty() || targets.is_empty() || watch_roots.is_empty() {
-            return Ok(());
-        }
-
+        // Build and register OS watcher handles outside `self.active.lock()`.
         let (tx, rx) = mpsc::channel::<Vec<String>>();
         let self_writes = Arc::clone(&self.self_writes);
         let targets = Arc::new(targets);
@@ -308,56 +318,66 @@ impl WatcherManager {
                 let _ = tx.send(matched);
             }
         })
-        .map_err(|e| format!("failed to create file watcher: {e}"))?;
+        .map_err(|e| format!("无法初始化文件监听器 / Failed to create file watcher: {e}"))?;
 
         let mut any_registered = false;
         for (root, mode) in watch_roots {
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return Ok(());
+            }
             if watcher.watch(&root, mode).is_ok() {
                 any_registered = true;
             }
         }
-        if !any_registered {
-            return Ok(());
-        }
 
-        let emit_tab_id = tab_id.clone();
-        let _ = std::thread::Builder::new()
-            .name("cleardiff-fs-watch".into())
-            .spawn(move || {
-                while let Ok(first) = rx.recv() {
-                    let mut pending: BTreeSet<String> = first.into_iter().collect();
-                    let burst_start = Instant::now();
-                    loop {
-                        match rx.recv_timeout(DEBOUNCE_WINDOW) {
-                            Ok(more) => {
-                                pending.extend(more);
-                                if burst_start.elapsed() >= MAX_COALESCE_WINDOW {
-                                    break;
+        let old = {
+            let mut guard = self.active.lock().map_err(|_| LOCK_ERR.to_string())?;
+            if self.generation.load(Ordering::SeqCst) != my_gen {
+                return Ok(());
+            }
+            if !any_registered {
+                guard.take()
+            } else {
+                let emit_tab_id = tab_id.clone();
+                let _ = std::thread::Builder::new()
+                    .name("cleardiff-fs-watch".into())
+                    .spawn(move || {
+                        while let Ok(first) = rx.recv() {
+                            let mut pending: BTreeSet<String> = first.into_iter().collect();
+                            let burst_start = Instant::now();
+                            loop {
+                                match rx.recv_timeout(DEBOUNCE_WINDOW) {
+                                    Ok(more) => {
+                                        pending.extend(more);
+                                        if burst_start.elapsed() >= MAX_COALESCE_WINDOW {
+                                            break;
+                                        }
+                                    }
+                                    Err(RecvTimeoutError::Timeout) => break,
+                                    Err(RecvTimeoutError::Disconnected) => return,
                                 }
                             }
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => return,
+                            let paths: Vec<String> =
+                                pending.into_iter().take(MAX_REPORTED_PATHS).collect();
+                            if !paths.is_empty() {
+                                let _ = app.emit(
+                                    EXTERNAL_CHANGE_EVENT,
+                                    ExternalChangePayload {
+                                        tab_id: emit_tab_id.clone(),
+                                        paths,
+                                    },
+                                );
+                            }
                         }
-                    }
-                    let paths: Vec<String> =
-                        pending.into_iter().take(MAX_REPORTED_PATHS).collect();
-                    if !paths.is_empty() {
-                        let _ = app.emit(
-                            EXTERNAL_CHANGE_EVENT,
-                            ExternalChangePayload {
-                                tab_id: emit_tab_id.clone(),
-                                paths,
-                            },
-                        );
-                    }
-                }
-            });
-
-        *guard = Some(ActiveWatch {
-            _watcher: watcher,
-            tab_id,
-            watched_keys,
-        });
+                    });
+                guard.replace(ActiveWatch {
+                    _watcher: watcher,
+                    tab_id,
+                    watched_keys,
+                })
+            }
+        };
+        drop(old);
         Ok(())
     }
 }

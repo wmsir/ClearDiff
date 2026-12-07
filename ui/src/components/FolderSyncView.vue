@@ -99,8 +99,9 @@ const storeConfirmDelete = ref(true);
 const storeTimestampTolerance = ref(2);
 const localPermanentOverride = ref<boolean | null>(null);
 
+const forcePermanentDelete = computed(() => !isTauriRuntime());
 const effectivePermanentDelete = computed(
-  () => localPermanentOverride.value ?? props.permanentDelete ?? storePermanentDelete.value,
+  () => forcePermanentDelete.value || (localPermanentOverride.value ?? props.permanentDelete ?? storePermanentDelete.value),
 );
 const effectiveConfirmDelete = computed(() => props.confirmBeforeDelete ?? storeConfirmDelete.value);
 const effectiveToleranceSecs = computed(() => props.timestampToleranceSecs ?? storeTimestampTolerance.value);
@@ -492,6 +493,7 @@ onMounted(() => {
       <button class="btn sm" :disabled="!plan" @click="toggleAll(false)">{{ tr('全不选', 'Select None') }}</button>
 
       <label
+        v-if="!forcePermanentDelete"
         class="sync-del-mode"
         :title="tr('默认将删除的文件移入系统回收站；勾选后改为永久删除', 'Deletions go to OS Recycle Bin / Trash by default; check to delete permanently')"
       >
@@ -550,8 +552,21 @@ onMounted(() => {
       <span class="stat-pill red">{{ tr('删除右侧', 'Delete R') }}: {{ plan.deleteRightCount }}</span>
       <span v-if="plan.conflictCount" class="stat-pill amber">{{ tr('冲突', 'Conflicts') }}: {{ plan.conflictCount }}</span>
       <span class="stat-pill">{{ tr('预计传输', 'Est. Transfer') }}: {{ formatBytes(plan.totalTransferBytes) }}</span>
-      <span class="stat-pill">
-        {{ effectivePermanentDelete ? tr('删除模式: 永久', 'Delete: Permanent') : tr('删除模式: 回收站', 'Delete: Trash') }}
+      <span class="stat-pill" :class="forcePermanentDelete ? 'amber' : ''">
+        {{
+          forcePermanentDelete
+            ? tr('删除模式: 永久（无回收站）', 'Delete: Permanent (no Trash)')
+            : effectivePermanentDelete
+              ? tr('删除模式: 永久', 'Delete: Permanent')
+              : tr('删除模式: 回收站', 'Delete: Trash')
+        }}
+      </span>
+      <span
+        v-if="plan?.truncated"
+        class="stat-pill amber"
+        :title="tr('目录条目过多已截断；为防止误删，镜像删除操作已自动禁用', 'Directory listing was truncated; mirror deletions were automatically disabled for safety')"
+      >
+        ⚠ {{ tr('目录已截断 · 已保护禁用镜像删除', 'Truncated · Mirror Deletes Disabled') }}
       </span>
       <span
         v-if="lastReport"

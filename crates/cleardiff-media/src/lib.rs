@@ -192,7 +192,70 @@ struct DecodedCacheEntry {
     rgba: Arc<RgbaImage>,
 }
 
+impl DecodedCacheEntry {
+    fn approx_bytes(&self) -> usize {
+        self.rgba
+            .as_raw()
+            .len()
+            .saturating_add(self.meta.data_url.len())
+    }
+}
+
 const DECODED_IMAGE_CACHE_CAP: usize = 4;
+const DECODED_IMAGE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Decodes standard Base64 (supporting optional `data:...;base64,` prefix and ASCII whitespace)
+/// while strictly bounding the decoded byte length to `max_bytes`.
+pub fn decode_base64_bounded(input: &str, max_bytes: usize) -> CoreResult<Vec<u8>> {
+    let trimmed = input.trim();
+    let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
+        rest.split_once(";base64,")
+            .map(|(_, b64)| b64)
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let max_encoded = (max_bytes / 3 + 2).saturating_mul(4);
+    let max_raw_len = max_encoded.saturating_add(max_encoded / 8).saturating_add(64);
+    if payload.len() > max_raw_len {
+        return Err(CoreError::FileTooLarge(format!(
+            "二进制内容超过大小上限 ({} MB) / Binary payload exceeds size limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    let decoded = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        let compact: Vec<u8> = payload
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        if compact.len() > max_encoded {
+            return Err(CoreError::FileTooLarge(format!(
+                "二进制内容超过大小上限 ({} MB) / Binary payload exceeds size limit",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(&compact)
+            .map_err(|e| CoreError::InvalidInput(format!("无效的 Base64 数据 / Invalid Base64 payload: {e}")))?
+    } else {
+        if payload.len() > max_encoded {
+            return Err(CoreError::FileTooLarge(format!(
+                "二进制内容超过大小上限 ({} MB) / Binary payload exceeds size limit",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|e| CoreError::InvalidInput(format!("无效的 Base64 数据 / Invalid Base64 payload: {e}")))?
+    };
+    if decoded.len() > max_bytes {
+        return Err(CoreError::FileTooLarge(format!(
+            "二进制内容超过大小上限 ({} MB) / Binary payload exceeds size limit",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(decoded)
+}
 
 fn decoded_image_cache() -> &'static Mutex<VecDeque<DecodedCacheEntry>> {
     static CACHE: OnceLock<Mutex<VecDeque<DecodedCacheEntry>>> = OnceLock::new();
@@ -281,15 +344,30 @@ fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>)> {
     };
 
     if let Some(key) = key_opt {
-        if let Ok(mut guard) = decoded_image_cache().lock() {
-            if guard.len() >= DECODED_IMAGE_CACHE_CAP {
-                guard.pop_back();
+        let entry = DecodedCacheEntry {
+            key,
+            meta: meta.clone(),
+            rgba: Arc::clone(&rgba),
+        };
+        let entry_bytes = entry.approx_bytes();
+        if entry_bytes <= DECODED_IMAGE_CACHE_MAX_BYTES {
+            if let Ok(mut guard) = decoded_image_cache().lock() {
+                if let Some(pos) = guard.iter().position(|e| e.key == entry.key) {
+                    guard.remove(pos);
+                }
+                let mut total_bytes: usize = guard
+                    .iter()
+                    .fold(0usize, |acc, e| acc.saturating_add(e.approx_bytes()));
+                while !guard.is_empty()
+                    && (guard.len() >= DECODED_IMAGE_CACHE_CAP
+                        || total_bytes.saturating_add(entry_bytes) > DECODED_IMAGE_CACHE_MAX_BYTES)
+                {
+                    if let Some(evicted) = guard.pop_back() {
+                        total_bytes = total_bytes.saturating_sub(evicted.approx_bytes());
+                    }
+                }
+                guard.push_front(entry);
             }
-            guard.push_front(DecodedCacheEntry {
-                key,
-                meta: meta.clone(),
-                rgba: Arc::clone(&rgba),
-            });
         }
     }
 
@@ -478,7 +556,7 @@ pub fn diff_rgba_images(
 }
 
 /// Compares two raster images pixel-by-pixel with configurable RGB tolerance & alpha handling,
-/// returning rich metadata + Beyond Compare-style visual mismatch PNG overlay.
+/// returning rich metadata and a visual mismatch PNG overlay.
 pub fn compare_images(
     left_path: &Path,
     right_path: &Path,
@@ -903,5 +981,15 @@ mod tests {
         assert!(check_image_dimensions(MAX_IMAGE_DIMENSION + 1, 10, "wide").is_err());
         assert!(check_image_dimensions(10_000, 10_000, "canvas").is_err()); // 100 MP > 64 MP
         assert!(check_image_dimensions(8_000, 8_000, "ok").is_ok()); // 64 MP == cap
+    }
+
+    #[test]
+    fn decodes_base64_bounded_and_enforces_limit() {
+        let raw = decode_base64_bounded("data:image/png;base64,SGVsbG8gV29ybGQ=", 64).unwrap();
+        assert_eq!(raw, b"Hello World");
+        let with_ws = decode_base64_bounded("SGVs\nbG8=", 64).unwrap();
+        assert_eq!(with_ws, b"Hello");
+        assert!(decode_base64_bounded("SGVsbG8gV29ybGQ=", 5).is_err());
+        assert!(decode_base64_bounded("!!!not-base64!!!", 64).is_err());
     }
 }

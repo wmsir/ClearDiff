@@ -2236,8 +2236,8 @@ async function confirmStageAction() {
         mode === 'backend'
           ? tr(`已暂存文件: ${relPath}`, `Staged file: ${relPath}`)
           : tr(
-              `[演示预览] 已标记暂存: ${relPath}（桌面端将执行 git add）`,
-              `[Demo Preview] Marked staged: ${relPath} (desktop executes git add)`,
+              `[示例预览] 已模拟暂存: ${relPath}`,
+              `[Sample Preview] Simulated staging: ${relPath}`,
             ),
         'success',
       );
@@ -2247,8 +2247,8 @@ async function confirmStageAction() {
         mode === 'backend'
           ? tr(`已取消暂存: ${relPath}`, `Unstaged file: ${relPath}`)
           : tr(
-              `[演示预览] 已取消暂存: ${relPath}（桌面端将执行 git restore --staged）`,
-              `[Demo Preview] Unstaged: ${relPath} (desktop executes git restore --staged)`,
+              `[示例预览] 已模拟取消暂存: ${relPath}`,
+              `[Sample Preview] Simulated unstaging: ${relPath}`,
             ),
         'success',
       );
@@ -2697,7 +2697,7 @@ onBeforeUnmount(() => {
           <Icon name="download" :size="13" />
           HTML
         </button>
-        <button class="btn sm" @click="showDifftoolModal = true" :title="gt('gitDifftoolTitle')">
+        <button v-if="isTauriRuntime()" class="btn sm" @click="showDifftoolModal = true" :title="gt('gitDifftoolTitle')">
           <Icon name="settings" :size="13" />
           {{ gt('gitDifftoolConfig') }}
         </button>
@@ -3729,7 +3729,11 @@ onBeforeUnmount(() => {
                     <Icon name="hexCompare" :size="14" />
                     {{ gt('gitOpenHex') }}
                   </button>
-                  <button class="btn ghost" @click="revealFileOnDisk(activeFile)">
+                  <button
+                    v-if="result && !result.repoRoot.startsWith('demo://')"
+                    class="btn ghost"
+                    @click="revealFileOnDisk(activeFile)"
+                  >
                     <Icon name="folder" :size="14" />
                     {{ t('openInExplorer') }}
                   </button>
@@ -3946,6 +3950,7 @@ onBeforeUnmount(() => {
         {{ gt('gitCopyPath') }}
       </button>
       <button
+        v-if="result && !result.repoRoot.startsWith('demo://')"
         class="git-ctx-item"
         @click="revealFileOnDisk(ctxMenu.file); ctxMenu = null"
       >
@@ -3958,9 +3963,9 @@ onBeforeUnmount(() => {
     <div
       v-if="stageConfirm"
       class="modal-backdrop"
-      @click.self="cancelStageAction"
+      @mousedown.self="cancelStageAction"
     >
-      <div class="modal-card" style="width: 500px">
+      <div class="modal-card" style="width: 500px" role="dialog" aria-modal="true">
         <div class="modal-header">
           <div style="display: flex; align-items: center; gap: 8px">
             <Icon :name="stageConfirm.action === 'stage' ? 'plus' : 'gitBranch'" :size="15" />
@@ -4032,9 +4037,9 @@ onBeforeUnmount(() => {
     <div
       v-if="revisionViewer"
       class="modal-backdrop"
-      @click.self="closeRevisionViewer"
+      @mousedown.self="closeRevisionViewer"
     >
-      <div class="modal-card git-rev-modal">
+      <div class="modal-card git-rev-modal" role="dialog" aria-modal="true">
         <div class="modal-header">
           <div class="git-rev-head-left">
             <Icon name="file" :size="15" />
@@ -4150,9 +4155,9 @@ onBeforeUnmount(() => {
     <div
       v-if="showDifftoolModal"
       class="modal-backdrop"
-      @click.self="showDifftoolModal = false"
+      @mousedown.self="showDifftoolModal = false"
     >
-      <div class="modal-card" style="width: 620px">
+      <div class="modal-card" style="width: 620px" role="dialog" aria-modal="true">
         <div class="modal-header">
           <div style="display: flex; align-items: center; gap: 8px">
             <Icon name="settings" :size="15" />

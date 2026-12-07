@@ -132,7 +132,7 @@ defineProps<{
     <template v-else-if="name === 'trash'">
       <path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3" />
     </template>
-    <template v-else-if="name === 'download'">
+    <template v-else-if="name === 'download' || name === 'export'">
       <path d="M12 4v11m0 0-4-4m4 4 4-4M4 19h16" />
     </template>
     <template v-else-if="name === 'plus'">

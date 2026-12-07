@@ -194,8 +194,28 @@ fn read_ipc_line_bounded(stream: &mut TcpStream, max_bytes: usize, deadline: Ins
     String::from_utf8(buf).ok()
 }
 
+/// Resolves the stable user-facing executable path.
+/// On Linux AppImage launches, `std::env::current_exe()` points inside a transient `/tmp/.mount_*`
+/// FUSE directory; prefer the `APPIMAGE` environment variable when it points to an existing file.
+pub fn current_app_exe_path() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        if !appimage.is_empty() {
+            let p = PathBuf::from(appimage);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+    std::env::current_exe()
+}
+
 fn instance_info_path() -> PathBuf {
     shell_ipc_dir().join("instance.json")
+}
+
+fn menu_locale_file() -> PathBuf {
+    shell_ipc_dir().join("menu-locale.txt")
 }
 
 fn saved_left_path_file() -> PathBuf {
@@ -210,6 +230,29 @@ fn batch_lock_path() -> PathBuf {
     shell_ipc_dir().join("shell_batch.lock")
 }
 
+fn read_saved_menu_locale() -> String {
+    std::fs::read_to_string(menu_locale_file())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zh-CN".to_string())
+}
+
+fn write_saved_menu_locale(locale: &str) {
+    let norm = if locale.trim().to_ascii_lowercase().starts_with("en") {
+        "en-US"
+    } else {
+        "zh-CN"
+    };
+    let _ = write_private_file_atomic(&menu_locale_file(), norm.as_bytes());
+}
+
+fn is_saved_menu_english() -> bool {
+    read_saved_menu_locale()
+        .to_ascii_lowercase()
+        .starts_with("en")
+}
+
 fn read_saved_left_path() -> Option<String> {
     let raw = std::fs::read_to_string(saved_left_path_file()).ok()?;
     let trimmed = raw.trim();
@@ -221,12 +264,30 @@ fn read_saved_left_path() -> Option<String> {
 }
 
 fn write_saved_left_path(path: &str) {
-    let _ = std::fs::write(saved_left_path_file(), path);
+    let _ = write_private_file_atomic(&saved_left_path_file(), path.as_bytes());
+}
+
+/// Handles Windows Explorer `"%1"` expansion on drive roots (`D:\`), where `"D:\""` is parsed by
+/// Win32 argv rules into `D:"` (with trailing quote instead of backslash).
+fn strip_shell_quotes_and_drive_root(raw: &str) -> String {
+    let s = raw.trim();
+    let had_trailing_quote = s.ends_with('"');
+    let unquoted = s.trim_matches('"');
+    let b = unquoted.as_bytes();
+    if b.len() == 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (had_trailing_quote || cfg!(windows))
+    {
+        format!("{unquoted}\\")
+    } else {
+        unquoted.to_string()
+    }
 }
 
 fn normalize_shell_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"');
-    let p = Path::new(trimmed);
+    let trimmed = strip_shell_quotes_and_drive_root(raw);
+    let p = Path::new(&trimmed);
     let joined = if p.is_absolute() {
         p.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
@@ -449,9 +510,28 @@ fn try_notify_running_instance(message: String) -> bool {
     try_send_instance_message(|token| InstanceMessage::ShellNotice { token, message })
 }
 
+fn is_existing_instance_alive(info_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(info_path) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<InstanceInfo>(&raw) else {
+        return false;
+    };
+    if info.pid == std::process::id() {
+        return false;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
+}
+
 /// Starts a lightweight localhost IPC listener so right-click shell invocations open tabs
 /// directly inside an already-running ClearDiff window instead of spawning duplicate windows.
 pub fn start_instance_ipc_server(app: tauri::AppHandle) {
+    let info_path = instance_info_path();
+    if is_existing_instance_alive(&info_path) {
+        // Keep the primary instance's `instance.json` untouched so exiting a 2nd window never strands it.
+        return;
+    }
     let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
         return;
     };
@@ -464,7 +544,6 @@ pub fn start_instance_ipc_server(app: tauri::AppHandle) {
         token: token.clone(),
         pid: std::process::id(),
     };
-    let info_path = instance_info_path();
     if let Ok(json) = serde_json::to_string(&info) {
         let _ = write_private_file_atomic(&info_path, json.as_bytes());
     }
@@ -513,7 +592,20 @@ pub fn start_instance_ipc_server(app: tauri::AppHandle) {
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
-                        let _ = app_clone.emit("cleardiff://open-compare", &args);
+                        let mut should_emit = true;
+                        if let Some(state) = app_clone.try_state::<crate::commands::AppState>() {
+                            if let Ok(mut pending) = state.pending_open_compares.lock() {
+                                if !state.open_compare_listener_ready.load(Ordering::Acquire) {
+                                    if pending.len() < 64 {
+                                        pending.push(args.clone());
+                                    }
+                                    should_emit = false;
+                                }
+                            }
+                        }
+                        if should_emit {
+                            let _ = app_clone.emit("cleardiff://open-compare", &args);
+                        }
                     }
                     InstanceMessage::ShellNotice {
                         token: req_token,
@@ -573,9 +665,16 @@ pub fn handle_shell_cli_early() -> ShellEarlyAction {
                 write_saved_left_path(&norm);
                 let _ = update_compare_with_left_menu(&norm);
                 let name = basename_for_menu(&norm);
-                let _ = try_notify_running_instance(format!(
-                    "已设为左侧对比项：{name}（右键另一个文件或文件夹选择「与「{name}」对比」）"
-                ));
+                let notice = if is_saved_menu_english() {
+                    format!(
+                        "Selected left side for compare: {name} (right-click another file or folder and choose \"Compare to {name}\")"
+                    )
+                } else {
+                    format!(
+                        "已设为左侧对比项：{name}（右键另一个文件或文件夹选择「与「{name}」对比」）"
+                    )
+                };
+                let _ = try_notify_running_instance(notice);
             }
             ShellEarlyAction::Exit(0)
         }
@@ -640,7 +739,7 @@ mod platform_menu {
         r"Software\Classes\AllFilesystemObjects\shell\ClearDiffCompareWithLeft";
 
     fn current_exe_str() -> Result<String, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = current_app_exe_path().map_err(|e| e.to_string())?;
         Ok(clean_display_path(&exe))
     }
 
@@ -667,7 +766,7 @@ mod platform_menu {
                 .map_err(|e| e.to_string())?;
         }
 
-        // Verb 2: Select Left Side (Beyond Compare 2-step cross-folder workflow)
+        // Verb 2: Select Left Side (2-step cross-folder comparison workflow)
         {
             let (key, _) = hkcu
                 .create_subkey(KEY_SELECT_LEFT)
@@ -762,8 +861,17 @@ mod platform_menu {
             .replace('"', "&quot;")
     }
 
+    fn flush_macos_services_cache() {
+        let _ = std::process::Command::new("/System/Library/CoreServices/pbs")
+            .arg("-flush")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+
     pub fn register(_locale: &str) -> Result<ShellMenuStatus, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = current_app_exe_path().map_err(|e| e.to_string())?;
         let exe_str = clean_display_path(&exe).replace('\'', "'\\''");
         let wf = workflow_dir()?;
         let contents = wf.join("Contents");
@@ -849,6 +957,7 @@ mod platform_menu {
         );
         std::fs::write(contents.join("Info.plist"), info_plist).map_err(|e| e.to_string())?;
         std::fs::write(contents.join("document.wflow"), doc_wflow).map_err(|e| e.to_string())?;
+        flush_macos_services_cache();
         Ok(status())
     }
 
@@ -860,6 +969,7 @@ mod platform_menu {
         if let Ok(wf) = workflow_dir() {
             let _ = std::fs::remove_dir_all(wf);
         }
+        flush_macos_services_cache();
         Ok(status())
     }
 
@@ -895,8 +1005,14 @@ mod platform_menu {
             .join(".local/share/kio/servicemenus/cleardiff-compare.desktop"))
     }
 
+    fn kde5_servicemenu_path() -> Result<PathBuf, String> {
+        let home = std::env::var_os("HOME").ok_or_else(|| "HOME not set".to_string())?;
+        Ok(PathBuf::from(home)
+            .join(".local/share/kservices5/ServiceMenus/cleardiff-compare.desktop"))
+    }
+
     pub fn register(locale: &str) -> Result<ShellMenuStatus, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe = current_app_exe_path().map_err(|e| e.to_string())?;
         let exe_str = clean_display_path(&exe).replace('\'', "'\\''");
         let is_en = locale.to_ascii_lowercase().starts_with("en");
 
@@ -911,7 +1027,7 @@ mod platform_menu {
         std::fs::write(&nautilus, script).map_err(|e| e.to_string())?;
         let _ = std::fs::set_permissions(&nautilus, std::fs::Permissions::from_mode(0o755));
 
-        // 2. KDE Dolphin / UOS / Kylin service menu
+        // 2. KDE Dolphin (Plasma 6 + Plasma 5) / UOS / Kylin service menus
         let kde = kde_servicemenu_path()?;
         if let Some(p) = kde.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
@@ -937,11 +1053,21 @@ mod platform_menu {
                 _ => desktop_exe.push(ch),
             }
         }
-        let desktop = format!(
+        let desktop6 = format!(
             "[Desktop Entry]\nType=Service\nMimeType=all/all;\nActions=ClearDiffCompare;\n\n[Desktop Action ClearDiffCompare]\nName={label}\nName[zh_CN]=使用 ClearDiff 对比\nName[en]=Compare with ClearDiff\nIcon=cleardiff\nExec=\"{desktop_exe}\" --shell-compare %F\n"
         );
-        std::fs::write(&kde, desktop).map_err(|e| e.to_string())?;
+        std::fs::write(&kde, desktop6).map_err(|e| e.to_string())?;
         let _ = std::fs::set_permissions(&kde, std::fs::Permissions::from_mode(0o755));
+
+        let kde5 = kde5_servicemenu_path()?;
+        if let Some(p) = kde5.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let desktop5 = format!(
+            "[Desktop Entry]\nType=Service\nX-KDE-ServiceTypes=KonqPopupMenu/Plugin\nMimeType=all/all;\nActions=ClearDiffCompare;\n\n[Desktop Action ClearDiffCompare]\nName={label}\nName[zh_CN]=使用 ClearDiff 对比\nName[en]=Compare with ClearDiff\nIcon=cleardiff\nExec=\"{desktop_exe}\" --shell-compare %F\n"
+        );
+        std::fs::write(&kde5, desktop5).map_err(|e| e.to_string())?;
+        let _ = std::fs::set_permissions(&kde5, std::fs::Permissions::from_mode(0o755));
 
         Ok(status())
     }
@@ -957,23 +1083,28 @@ mod platform_menu {
         if let Ok(p) = kde_servicemenu_path() {
             let _ = std::fs::remove_file(p);
         }
+        if let Ok(p) = kde5_servicemenu_path() {
+            let _ = std::fs::remove_file(p);
+        }
         Ok(status())
     }
 
     pub fn status() -> ShellMenuStatus {
         let registered = nautilus_script_path().is_ok_and(|p| p.is_file())
-            || kde_servicemenu_path().is_ok_and(|p| p.is_file());
+            || kde_servicemenu_path().is_ok_and(|p| p.is_file())
+            || kde5_servicemenu_path().is_ok_and(|p| p.is_file());
         ShellMenuStatus {
             supported: true,
             registered,
             platform: "linux".into(),
-            detail: "~/.local/share/nautilus/scripts & ~/.local/share/kio/servicemenus".into(),
+            detail: "~/.local/share/nautilus/scripts, ~/.local/share/kio/servicemenus & ~/.local/share/kservices5/ServiceMenus".into(),
             saved_left_path: read_saved_left_path(),
         }
     }
 }
 
 pub fn register_context_menu(locale: &str) -> Result<ShellMenuStatus, String> {
+    write_saved_menu_locale(locale);
     platform_menu::register(locale)
 }
 
@@ -986,7 +1117,7 @@ pub fn get_context_menu_status() -> ShellMenuStatus {
 }
 
 fn update_compare_with_left_menu(left_path: &str) -> Result<(), String> {
-    platform_menu::update_compare_with_left(left_path, false)
+    platform_menu::update_compare_with_left(left_path, is_saved_menu_english())
 }
 
 #[cfg(test)]
@@ -1045,5 +1176,12 @@ mod tests {
         let long = basename_for_menu("/tmp/a_very_very_long_folder_name_that_exceeds_thirty_six_characters_total");
         assert!(long.ends_with("..."));
         assert!(long.chars().count() <= 36);
+    }
+
+    #[test]
+    fn fixes_windows_drive_root_quote_escaping() {
+        assert_eq!(strip_shell_quotes_and_drive_root("D:\""), "D:\\");
+        assert_eq!(strip_shell_quotes_and_drive_root("\"D:\\\""), "D:\\");
+        assert_eq!(strip_shell_quotes_and_drive_root("C:\\work\\a.txt"), "C:\\work\\a.txt");
     }
 }

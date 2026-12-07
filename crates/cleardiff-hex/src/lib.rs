@@ -317,15 +317,17 @@ pub fn find_hex_pattern(path: &Path, pattern: &[u8], start_offset: u64) -> CoreR
 }
 
 /// Applies surgical byte patches to an existing binary file (extending up to 16 MB past EOF if needed).
+/// Snapshots overwritten ranges beforehand and rolls back best-effort if any write or `sync_data` fails.
 pub fn patch_hex_file(path: &Path, patches: &[HexBytePatch]) -> CoreResult<u64> {
     validate_path(path)?;
     if !path.is_file() {
         return Err(CoreError::NotFound(path.display().to_string()));
     }
-    let current_len = std::fs::metadata(path)?.len();
     if patches.is_empty() {
-        return Ok(current_len);
+        return Ok(std::fs::metadata(path)?.len());
     }
+    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
+    let current_len = f.metadata()?.len();
     const MAX_PATCH_EXTEND_BYTES: u64 = 16 * 1024 * 1024;
     let max_allowed = current_len.saturating_add(MAX_PATCH_EXTEND_BYTES);
     for p in patches {
@@ -336,37 +338,55 @@ pub fn patch_hex_file(path: &Path, patches: &[HexBytePatch]) -> CoreResult<u64> 
             )));
         }
     }
-    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
     // Coalesce contiguous byte patches (last write wins on duplicate offset) to minimize syscalls.
     let mut by_offset: std::collections::BTreeMap<u64, u8> = std::collections::BTreeMap::new();
     for p in patches {
         by_offset.insert(p.offset, p.value);
     }
-    let mut run_start: Option<u64> = None;
-    let mut run_buf: Vec<u8> = Vec::new();
+    let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
     for (off, val) in by_offset {
-        match run_start {
-            Some(start) if start + run_buf.len() as u64 == off => {
-                run_buf.push(val);
-            }
-            Some(start) => {
-                f.seek(SeekFrom::Start(start))?;
-                f.write_all(&run_buf)?;
-                run_start = Some(off);
-                run_buf.clear();
-                run_buf.push(val);
-            }
-            None => {
-                run_start = Some(off);
-                run_buf.push(val);
+        if let Some((start, buf)) = runs.last_mut() {
+            if *start + buf.len() as u64 == off {
+                buf.push(val);
+                continue;
             }
         }
+        runs.push((off, vec![val]));
     }
-    if let Some(start) = run_start {
-        f.seek(SeekFrom::Start(start))?;
-        f.write_all(&run_buf)?;
+
+    // Snapshot original bytes for every run overlapping `[0, current_len)` before modifying disk.
+    let mut snapshots: Vec<(u64, Vec<u8>)> = Vec::with_capacity(runs.len());
+    for (start, data) in &runs {
+        if *start < current_len {
+            let orig_len = (current_len - *start).min(data.len() as u64) as usize;
+            let mut orig_buf = vec![0u8; orig_len];
+            f.seek(SeekFrom::Start(*start))?;
+            let got = read_up_to(&mut f, &mut orig_buf)?;
+            orig_buf.truncate(got);
+            snapshots.push((*start, orig_buf));
+        }
     }
-    f.flush()?;
+
+    let apply_res: std::io::Result<()> = (|| {
+        for (start, data) in &runs {
+            f.seek(SeekFrom::Start(*start))?;
+            f.write_all(data)?;
+        }
+        f.sync_data()?;
+        Ok(())
+    })();
+
+    if let Err(err) = apply_res {
+        for (start, orig) in &snapshots {
+            if f.seek(SeekFrom::Start(*start)).is_ok() {
+                let _ = f.write_all(orig);
+            }
+        }
+        let _ = f.set_len(current_len);
+        let _ = f.sync_data();
+        return Err(err.into());
+    }
+
     Ok(f.metadata()?.len())
 }
 
@@ -622,8 +642,13 @@ impl StreamWindow {
         if have_end < want_end {
             let read_len = ((want_end - have_end) as usize).max(STREAM_CHUNK);
             let mut block = Vec::new();
-            read_block_into(&mut self.file, self.size, have_end, read_len, &mut block)?;
-            self.buf.extend_from_slice(&block);
+            let got = read_block_into(&mut self.file, self.size, have_end, read_len, &mut block)?;
+            if got == 0 {
+                // File was truncated concurrently on disk; clamp logical size so readers never spin.
+                self.size = have_end;
+            } else {
+                self.buf.extend_from_slice(&block);
+            }
         }
         Ok(())
     }
@@ -784,14 +809,13 @@ pub fn scan_hex_aligned(
     let m = opts.min_match.clamp(2, 256);
     let mut lw = StreamWindow::open(left_path)?;
     let mut rw = StreamWindow::open(right_path)?;
-    let (ls, rs) = (lw.size, rw.size);
 
     let mut segs: Vec<HexAlignSegment> = Vec::new();
     let mut resync_points = 0usize;
     let mut truncated = false;
     let (mut i, mut j) = (0u64, 0u64);
 
-    while i < ls && j < rs {
+    while i < lw.size && j < rw.size {
         if segs.len() >= MAX_ALIGN_SEGMENTS {
             truncated = true;
             break;
@@ -800,7 +824,7 @@ pub fn scan_hex_aligned(
         lw.ensure(i, STREAM_CHUNK)?;
         rw.ensure(j, STREAM_CHUNK)?;
         let start = (i, j);
-        while i < ls && j < rs {
+        while i < lw.size && j < rw.size {
             match (lw.get(i), rw.get(j)) {
                 (Some(a), Some(b)) if a == b => {
                     i += 1;
@@ -810,16 +834,22 @@ pub fn scan_hex_aligned(
                 _ => {
                     lw.ensure(i, STREAM_CHUNK)?;
                     rw.ensure(j, STREAM_CHUNK)?;
+                    if lw.get(i).is_none() || rw.get(j).is_none() {
+                        break;
+                    }
                 }
             }
         }
         push_segment(&mut segs, HexSegmentKind::Equal, start.0, i - start.0, start.1, j - start.1);
-        if i >= ls || j >= rs {
+        if i >= lw.size || j >= rw.size {
             break;
         }
         // Mismatch at (i, j): search for a resync point.
         lw.ensure(i, window + m + 1)?;
         rw.ensure(j, window + m + 1)?;
+        if i >= lw.size || j >= rw.size {
+            break;
+        }
         match find_resync(&lw, &rw, i, j, window, m) {
             Some((a, b)) => {
                 push_segment(&mut segs, HexSegmentKind::Replace, i, a, j, b);
@@ -830,7 +860,10 @@ pub fn scan_hex_aligned(
             None => {
                 // No anchor within the window on either side: consume a window-sized substitution so
                 // the total work stays linear (O(window) search per `window` bytes consumed).
-                let step = (window as u64).min(ls - i).min(rs - j).max(1);
+                let step = (window as u64)
+                    .min(lw.size.saturating_sub(i))
+                    .min(rw.size.saturating_sub(j))
+                    .max(1);
                 push_segment(&mut segs, HexSegmentKind::Replace, i, step, j, step);
                 i += step;
                 j += step;
@@ -838,10 +871,31 @@ pub fn scan_hex_aligned(
         }
     }
     if truncated {
-        push_segment(&mut segs, HexSegmentKind::Replace, i, ls - i, j, rs - j);
+        push_segment(
+            &mut segs,
+            HexSegmentKind::Replace,
+            i,
+            lw.size.saturating_sub(i),
+            j,
+            rw.size.saturating_sub(j),
+        );
     } else {
-        push_segment(&mut segs, HexSegmentKind::Delete, i, ls - i, j, 0);
-        push_segment(&mut segs, HexSegmentKind::Insert, i, 0, j, rs - j);
+        push_segment(
+            &mut segs,
+            HexSegmentKind::Delete,
+            i,
+            lw.size.saturating_sub(i),
+            j,
+            0,
+        );
+        push_segment(
+            &mut segs,
+            HexSegmentKind::Insert,
+            i,
+            0,
+            j,
+            rw.size.saturating_sub(j),
+        );
     }
     let segs = coalesce_noise(segs, m as u64);
 
@@ -854,8 +908,8 @@ pub fn scan_hex_aligned(
         right_diff_bytes += s.right_len;
     }
     Ok(HexAlignedScan {
-        left_size: ls,
-        right_size: rs,
+        left_size: lw.size,
+        right_size: rw.size,
         segments: segs,
         diff_segments,
         left_diff_bytes,

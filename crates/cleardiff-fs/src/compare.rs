@@ -592,7 +592,7 @@ fn cmp_case_insensitive_zero_alloc(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Strictly transitive Beyond Compare tree comparator: directories before files within each
+/// Strictly transitive folder-tree comparator: directories before files within each
 /// parent directory, case-insensitive name ordering with exact tie-breaker so case-colliding
 /// siblings (`Docs/`, `docs/`, `Docs/a.txt`) never violate `Ord` transitivity.
 /// Uses streaming `split('/')` with zero heap allocations per comparison.

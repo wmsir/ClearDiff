@@ -7,6 +7,7 @@ import {
   exportTextDiffHtml,
   exportUnifiedPatch,
   getHarmonyFileSize,
+  isHarmonyRuntime,
   pickFile,
   readClipboardText,
   readTextFile,
@@ -430,20 +431,97 @@ watch(findQuery, (q) => {
   }, delay);
 });
 
+const lastLoadedLeftEncoding = ref('UTF-8');
+const lastLoadedRightEncoding = ref('UTF-8');
+
+async function confirmDiscardSideDirty(side: 'left' | 'right' | 'both'): Promise<boolean> {
+  const dirty =
+    side === 'left'
+      ? leftDirty.value
+      : side === 'right'
+        ? rightDirty.value
+        : leftDirty.value || rightDirty.value;
+  if (!dirty) return true;
+  const label =
+    side === 'left'
+      ? tr('左侧', 'Left')
+      : side === 'right'
+        ? tr('右侧', 'Right')
+        : tr('当前', 'current');
+  return appConfirm(
+    tr(
+      `${label}包含未保存修改，继续操作将丢弃这些修改，确定继续吗？`,
+      `${label} pane has unsaved edits that will be discarded. Continue?`,
+    ),
+    {
+      title: tr('丢弃未保存修改', 'Discard Unsaved Edits'),
+      danger: true,
+    },
+  );
+}
+
+async function onEncodingChange(side: 'left' | 'right') {
+  const path = (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
+  if (!path) {
+    if (side === 'left') leftDirty.value = true;
+    else rightDirty.value = true;
+    return;
+  }
+  if (!(await confirmDiscardSideDirty(side))) {
+    if (side === 'left') leftEncoding.value = lastLoadedLeftEncoding.value;
+    else rightEncoding.value = lastLoadedRightEncoding.value;
+    return;
+  }
+  await loadSide(side, side === 'left' ? leftEncoding.value : rightEncoding.value);
+}
+
+function onEolChange(side: 'left' | 'right') {
+  if (side === 'left' && !leftLocked.value) leftDirty.value = true;
+  if (side === 'right' && !rightLocked.value) rightDirty.value = true;
+}
+
+let rawLeftUndoCaptured = false;
+let rawRightUndoCaptured = false;
+
+function onRawInput(side: 'left' | 'right') {
+  if (side === 'left') {
+    if (leftLocked.value) return;
+    if (!rawLeftUndoCaptured) {
+      pushUndo();
+      rawLeftUndoCaptured = true;
+    }
+    leftDirty.value = true;
+  } else {
+    if (rightLocked.value) return;
+    if (!rawRightUndoCaptured) {
+      pushUndo();
+      rawRightUndoCaptured = true;
+    }
+    rightDirty.value = true;
+  }
+  scheduleRecompute();
+}
+
 watch(
   () => [props.leftPath, props.rightPath],
   async ([nextLeft, nextRight]) => {
     const l = (nextLeft ?? '').trim();
     const r = (nextRight ?? '').trim();
+    const willLoadLeft = Boolean(l && l !== leftPathInput.value.trim());
+    const willChangeRight = r !== rightPathInput.value.trim() && (Boolean(r) || Boolean(rightPathInput.value.trim()));
+    if (!willLoadLeft && !willChangeRight) return;
+    const dirtySide: 'left' | 'right' | 'both' | null =
+      willLoadLeft && willChangeRight ? 'both' : willLoadLeft ? 'left' : 'right';
+    if (dirtySide && !(await confirmDiscardSideDirty(dirtySide))) return;
+
     let needLeft = false;
     let needRight = false;
-
     let clearedRight = false;
-    if (l && l !== leftPathInput.value.trim()) {
+    if (willLoadLeft) {
       leftPathInput.value = l;
       needLeft = true;
     }
-    if (r !== rightPathInput.value.trim()) {
+    if (willChangeRight) {
       if (r) {
         rightPathInput.value = r;
         needRight = true;
@@ -1016,6 +1094,7 @@ async function loadSide(
     if (side === 'left') {
       leftText.value = doc.content;
       leftEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
+      lastLoadedLeftEncoding.value = leftEncoding.value;
       leftEol.value = doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding;
       leftBom.value = doc.hasBom;
       leftLang.value = doc.language;
@@ -1024,6 +1103,7 @@ async function loadSide(
     } else {
       rightText.value = doc.content;
       rightEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
+      lastLoadedRightEncoding.value = rightEncoding.value;
       rightEol.value = doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding;
       rightBom.value = doc.hasBom;
       rightLang.value = doc.language;
@@ -1223,6 +1303,7 @@ watch([leftPathInput, rightPathInput], () => {
 });
 
 async function browseSide(side: 'left' | 'right') {
+  if (!(await confirmDiscardSideDirty(side))) return;
   const picked = await pickFile(
     side === 'left' ? tr('选择左侧文件', 'Select Left File') : tr('选择右侧文件', 'Select Right File'),
   );
@@ -1245,16 +1326,18 @@ async function browseSide(side: 'left' | 'right') {
 async function pasteFromClipboard(side: 'left' | 'right') {
   if (!guardWritable(side)) return;
   let clipText: string | null = null;
-  try {
-    clipText = await readClipboardText();
-  } catch {
-    clipText = null;
+  if (!isHarmonyRuntime()) {
+    try {
+      clipText = await readClipboardText();
+    } catch {
+      clipText = null;
+    }
   }
   if (clipText === null) {
     const manual = await appPrompt(
       side === 'left'
-        ? tr('无法自动读取剪贴板，请按 Ctrl+V 粘贴左侧文本：', 'Unable to read clipboard automatically — paste Left text below:')
-        : tr('无法自动读取剪贴板，请按 Ctrl+V 粘贴右侧文本：', 'Unable to read clipboard automatically — paste Right text below:'),
+        ? tr('请按 Ctrl+V 粘贴左侧文本：', 'Press Ctrl+V to paste Left text below:')
+        : tr('请按 Ctrl+V 粘贴右侧文本：', 'Press Ctrl+V to paste Right text below:'),
       {
         title: tr('从剪贴板粘贴', 'Paste from Clipboard'),
         multiline: true,
@@ -1622,7 +1705,8 @@ function extractVirtualFileName(path: string): string {
 async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
   let path = forceSaveAs ? '' : (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
   const isVirtual = !forceSaveAs && isVirtualReadOnlyPath(path);
-  if (!path || isVirtual) {
+  const needDialog = !path || isVirtual || forceSaveAs;
+  if (needDialog) {
     const labelHint = side === 'left' ? leftLabel.value : rightLabel.value;
     const labelName = basename(labelHint.includes(':') ? (labelHint.split(':').pop() ?? '') : labelHint);
     const existingName = basename((side === 'left' ? leftPathInput.value : rightPathInput.value).trim());
@@ -1654,23 +1738,31 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
       return;
     }
     path = picked;
-    if (side === 'left') {
-      leftPathInput.value = path;
-      leftLabel.value = '';
-    } else {
-      rightPathInput.value = path;
-      rightLabel.value = '';
-    }
-    emit('update-paths', leftPathInput.value, rightPathInput.value);
   }
   try {
     const content = side === 'left' ? leftText.value : rightText.value;
     const enc = side === 'left' ? leftEncoding.value : rightEncoding.value;
     const eol = side === 'left' ? leftEol.value : rightEol.value;
     const bom = enc === 'UTF-8 BOM' || (side === 'left' ? leftBom.value : rightBom.value);
-    await saveTextFile(path, content, enc, eol, bom);
-    if (side === 'left') leftDirty.value = false;
-    else rightDirty.value = false;
+    const saved = await saveTextFile(path, content, enc, eol, bom);
+    const finalPath = saved.path || path;
+    if (needDialog && finalPath) {
+      if (side === 'left') {
+        leftPathInput.value = finalPath;
+        leftLabel.value = '';
+      } else {
+        rightPathInput.value = finalPath;
+        rightLabel.value = '';
+      }
+      emit('update-paths', leftPathInput.value, rightPathInput.value);
+    }
+    if (side === 'left') {
+      leftDirty.value = false;
+      lastLoadedLeftEncoding.value = enc;
+    } else {
+      rightDirty.value = false;
+      lastLoadedRightEncoding.value = enc;
+    }
     if (!leftDirty.value && !rightDirty.value) {
       const key = currentDraftKey();
       if (key) clearDraftSnapshot(key);
@@ -2857,13 +2949,18 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
     ev.preventDefault();
     openFindBar();
+  } else if (ev.key === 'F3' && showFind.value) {
+    ev.preventDefault();
+    findStep(ev.shiftKey ? -1 : 1);
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'g') {
     ev.preventDefault();
     toggleGotoBar();
-  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 's') {
     ev.preventDefault();
-    if (leftDirty.value) void saveSide('left');
-    if (rightDirty.value) void saveSide('right');
+    void (async () => {
+      if (leftDirty.value) await saveSide('left');
+      if (rightDirty.value) await saveSide('right');
+    })();
   } else if ((ev.ctrlKey || ev.metaKey) && !inInput && ev.key.toLowerCase() === 'z') {
     ev.preventDefault();
     if (ev.shiftKey) redo();
@@ -3325,11 +3422,11 @@ onBeforeUnmount(() => {
           class="select"
           style="width: 94px"
           :aria-label="tr('左侧文件编码', 'Left encoding')"
-          @change="loadSide('left', leftEncoding)"
+          @change="onEncodingChange('left')"
         >
           <option v-for="e in ENCODINGS" :key="e" :value="e">{{ e }}</option>
         </select>
-        <select v-model="leftEol" class="select" style="width: 64px" :aria-label="tr('左侧换行符', 'Left EOL')">
+        <select v-model="leftEol" class="select" style="width: 64px" :aria-label="tr('左侧换行符', 'Left EOL')" @change="onEolChange('left')">
           <option value="LF">LF</option>
           <option value="CRLF">CRLF</option>
           <option value="CR">CR</option>
@@ -3379,11 +3476,11 @@ onBeforeUnmount(() => {
           class="select"
           style="width: 94px"
           :aria-label="tr('右侧文件编码', 'Right encoding')"
-          @change="loadSide('right', rightEncoding)"
+          @change="onEncodingChange('right')"
         >
           <option v-for="e in ENCODINGS" :key="e" :value="e">{{ e }}</option>
         </select>
-        <select v-model="rightEol" class="select" style="width: 64px" :aria-label="tr('右侧换行符', 'Right EOL')">
+        <select v-model="rightEol" class="select" style="width: 64px" :aria-label="tr('右侧换行符', 'Right EOL')" @change="onEolChange('right')">
           <option value="LF">LF</option>
           <option value="CRLF">CRLF</option>
           <option value="CR">CR</option>
@@ -3401,7 +3498,8 @@ onBeforeUnmount(() => {
         :readonly="leftLocked"
         spellcheck="false"
         :placeholder="tr('在此直接编辑或粘贴左侧文本...', 'Type or paste Left text directly...')"
-        @input="!leftLocked && ((leftDirty = true), scheduleRecompute())"
+        @blur="rawLeftUndoCaptured = false"
+        @input="onRawInput('left')"
       />
       <textarea
         v-model="rightText"
@@ -3411,7 +3509,8 @@ onBeforeUnmount(() => {
         :readonly="rightLocked"
         spellcheck="false"
         :placeholder="tr('在此直接编辑或粘贴右侧文本...', 'Type or paste Right text directly...')"
-        @input="!rightLocked && ((rightDirty = true), scheduleRecompute())"
+        @blur="rawRightUndoCaptured = false"
+        @input="onRawInput('right')"
       />
     </div>
 

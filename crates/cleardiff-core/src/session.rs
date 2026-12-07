@@ -19,7 +19,7 @@ pub enum SessionKind {
     GitCompare,
     /// Apply a unified `.patch` / `.diff` file to a file or folder (v1.0.3).
     PatchApply,
-    /// Beyond Compare Pro style 3-way Folder Merge (v1.0.3).
+    /// Three-way Folder Merge against a common ancestor directory (v1.0.3).
     FolderMerge,
 }
 
@@ -145,7 +145,7 @@ impl Default for AppPreferences {
     }
 }
 
-/// A named include/exclude mask preset for Folder Compare (Beyond Compare "Filters" presets).
+/// A named include/exclude mask preset for Folder Compare.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FolderFilterPreset {
@@ -180,9 +180,18 @@ fn clean_masks(masks: Vec<String>) -> Vec<String> {
 impl SessionStoreData {
     pub fn load(workspace_dir: &Path) -> Self {
         let path = workspace_dir.join("sessions.json");
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
-                return parsed;
+        if let Ok(raw) = std::fs::read(&path) {
+            match serde_json::from_slice::<Self>(&raw) {
+                Ok(parsed) => return parsed,
+                Err(_) => {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let backup =
+                        workspace_dir.join(format!("sessions.json.corrupt.{secs}.bak"));
+                    let _ = std::fs::copy(&path, &backup);
+                }
             }
         }
         Self::default()
@@ -191,10 +200,8 @@ impl SessionStoreData {
     pub fn save(&self, workspace_dir: &Path) -> CoreResult<()> {
         std::fs::create_dir_all(workspace_dir)?;
         let path = workspace_dir.join("sessions.json");
-        let tmp = workspace_dir.join("sessions.json.tmp");
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&tmp, json.as_bytes())?;
-        std::fs::rename(tmp, path)?;
+        crate::atomic_write_bytes(&path, json.as_bytes())?;
         Ok(())
     }
 
@@ -409,5 +416,32 @@ mod tests {
         assert_eq!(data.recents.len(), 1);
         data.clear_recents();
         assert!(data.recents.is_empty());
+    }
+
+    #[test]
+    fn corrupt_sessions_json_is_backed_up_before_reset() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_corrupt_session_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("sessions.json"), b"{ not valid json").unwrap();
+
+        let loaded = SessionStoreData::load(&tmp);
+        assert!(loaded.sessions.is_empty());
+
+        let backups: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("sessions.json.corrupt.") && name.ends_with(".bak")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(backups[0].path()).unwrap(), b"{ not valid json");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

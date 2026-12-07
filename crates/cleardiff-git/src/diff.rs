@@ -340,12 +340,18 @@ pub fn compare_git_refs(
                     Vec::new()
                 }
             });
-            let ns_res = h_ns
-                .join()
-                .unwrap_or_else(|_| Err(CoreError::Internal("git diff thread panicked".into())));
-            let num_res = h_num
-                .join()
-                .unwrap_or_else(|_| Err(CoreError::Internal("git diff thread panicked".into())));
+            let ns_res = h_ns.join().unwrap_or_else(|_| {
+                Err(CoreError::Internal(
+                    "Git 差异计算线程异常中断，请重试 / Git diff worker terminated unexpectedly"
+                        .into(),
+                ))
+            });
+            let num_res = h_num.join().unwrap_or_else(|_| {
+                Err(CoreError::Internal(
+                    "Git 差异计算线程异常中断，请重试 / Git diff worker terminated unexpectedly"
+                        .into(),
+                ))
+            });
             let untracked = h_untracked.join().unwrap_or_default();
             let commits = h_commits.join().unwrap_or_default();
             (Some((ns_res, num_res)), untracked, commits)
@@ -495,7 +501,7 @@ pub fn get_git_file_history(
 
 fn parse_tz_offset_secs(tz: &str) -> Option<i32> {
     let trimmed = tz.trim();
-    if trimmed.len() != 5 {
+    if trimmed.len() != 5 || !trimmed.is_ascii() {
         return None;
     }
     let sign = match trimmed.as_bytes()[0] {
@@ -666,6 +672,8 @@ pub fn get_git_file_blame(
                 norm_rel.as_str(),
             ],
             staged.stdout,
+            MAX_BLAME_OUTPUT_BYTES,
+            &norm_rel,
         )?
     } else {
         run_git_bounded(
@@ -742,9 +750,24 @@ pub fn read_git_conflict_stages(
         let h2 = s.spawn(|| read_conflict_stage_content(&root, 2, &norm_rel));
         let h3 = s.spawn(|| read_conflict_stage_content(&root, 3, &norm_rel));
         (
-            h1.join().unwrap_or_else(|_| Err(CoreError::Internal("conflict stage thread panicked".into()))),
-            h2.join().unwrap_or_else(|_| Err(CoreError::Internal("conflict stage thread panicked".into()))),
-            h3.join().unwrap_or_else(|_| Err(CoreError::Internal("conflict stage thread panicked".into()))),
+            h1.join().unwrap_or_else(|_| {
+                Err(CoreError::Internal(
+                    "读取 Git 冲突版本线程异常中断，请重试 / Git conflict stage worker terminated unexpectedly"
+                        .into(),
+                ))
+            }),
+            h2.join().unwrap_or_else(|_| {
+                Err(CoreError::Internal(
+                    "读取 Git 冲突版本线程异常中断，请重试 / Git conflict stage worker terminated unexpectedly"
+                        .into(),
+                ))
+            }),
+            h3.join().unwrap_or_else(|_| {
+                Err(CoreError::Internal(
+                    "读取 Git 冲突版本线程异常中断，请重试 / Git conflict stage worker terminated unexpectedly"
+                        .into(),
+                ))
+            }),
         )
     });
 

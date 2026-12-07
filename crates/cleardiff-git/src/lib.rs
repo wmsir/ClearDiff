@@ -389,6 +389,10 @@ mod tests {
                 "false".to_string()
             )
         );
+        assert!(build_git_external_tool_entries(
+            r"C:\Program Files (x86)\ClearDiff\ClearDiff.exe"
+        )
+        .is_ok());
         assert!(build_git_external_tool_entries("").is_err());
         assert!(build_git_external_tool_entries("bad\"quote.exe").is_err());
         assert!(build_git_external_tool_entries("bad'quote.exe").is_err());

@@ -216,7 +216,10 @@ const storePermanentDelete = ref(false);
 const storeConfirmDelete = ref(true);
 const storeTimestampTolerance = ref(2);
 
-const effectivePermanentDelete = computed(() => props.permanentDelete ?? storePermanentDelete.value);
+const forcePermanentDelete = computed(() => !isTauriRuntime());
+const effectivePermanentDelete = computed(
+  () => forcePermanentDelete.value || (props.permanentDelete ?? storePermanentDelete.value),
+);
 const effectiveConfirmDelete = computed(() => props.confirmBeforeDelete ?? storeConfirmDelete.value);
 const effectiveToleranceSecs = computed(() => props.timestampToleranceSecs ?? storeTimestampTolerance.value);
 
@@ -2383,6 +2386,13 @@ onBeforeUnmount(() => {
         </template>
       </div>
       <div class="fc-diff-banner-actions">
+        <span
+          v-if="result?.truncated"
+          class="stat-pill amber"
+          :title="tr('目录条目超过 50,000 项或嵌套深度超过 32 层，已截断部分结果', 'Directory exceeded 50,000 entries or depth 32; results are truncated')"
+        >
+          ⚠ {{ tr('目录结果已截断', 'Listing Truncated') }}
+        </span>
         <span v-if="pinnedCompareSource" class="fc-pin-banner-chip">
           {{ tr(`手动对比起点: ${pinnedCompareSource.name}`, `Pinned: ${pinnedCompareSource.name}`) }}
           <button type="button" class="fc-pin-clear" @click="pinnedCompareSource = null">×</button>

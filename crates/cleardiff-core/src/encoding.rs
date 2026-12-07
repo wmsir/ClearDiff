@@ -336,14 +336,9 @@ pub fn write_text_file(
     with_bom: bool,
 ) -> CoreResult<TextFileStats> {
     validate_path(path)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let (_, resolved_label, _) = resolve_encoding(encoding);
     let bytes = encode_text(content, encoding, line_ending, with_bom);
-    std::fs::write(path, &bytes)?;
+    crate::atomic_write_bytes(path, &bytes)?;
     let line_count = count_text_lines_fast(content);
     Ok(TextFileStats {
         path: clean_display_path(path),

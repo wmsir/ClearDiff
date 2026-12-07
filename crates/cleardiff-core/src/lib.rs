@@ -2,7 +2,9 @@ pub mod encoding;
 pub mod error;
 pub mod session;
 
+use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use encoding::{
     decode_bytes, decode_bytes_raw, detect_line_ending, encode_text, is_probably_binary,
@@ -101,18 +103,123 @@ pub fn clean_display_path(path: &Path) -> String {
     }
 }
 
-/// Resolves a user-supplied path (expanding `~` on Unix/macOS when appropriate).
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolves a user-supplied path, expanding a leading `~` / `~/` / `~\` via `HOME` or `USERPROFILE`.
 pub fn resolve_user_path(raw: &str) -> CoreResult<PathBuf> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
         return Err(CoreError::InvalidInput("路径不能为空".into()));
     }
-    let path = PathBuf::from(trimmed);
+    let path = if trimmed == "~" {
+        user_home_dir().unwrap_or_else(|| PathBuf::from(trimmed))
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        match user_home_dir() {
+            Some(home) => home.join(rest),
+            None => PathBuf::from(trimmed),
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
     validate_path(&path)?;
     Ok(path)
 }
 
-/// Detects the most appropriate Beyond Compare-style session kind from 1–3 paths.
+static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Atomically writes `data` to `path` via a unique sibling temp file, `sync_all()`, handle close,
+/// and atomic rename. Preserves non-readonly permissions on Unix and safely replaces read-only
+/// targets on Windows. Removes the temporary file on any failure.
+pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write as _;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    #[cfg(any(unix, windows))]
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+
+    let pid = std::process::id();
+    let mut tmp_path = PathBuf::new();
+    let mut tmp_file = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".cleardiff-tmp-{pid}-{seq}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => {
+                tmp_path = candidate;
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let mut file = tmp_file.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file for atomic write",
+        )
+    })?;
+
+    if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    // Close file handle before rename (required on Windows).
+    drop(file);
+
+    #[cfg(unix)]
+    if let Some(perms) = existing_perms.as_ref() {
+        if !perms.readonly() {
+            let _ = fs::set_permissions(&tmp_path, perms.clone());
+        }
+    }
+
+    #[cfg(windows)]
+    let cleared_readonly = if let Some(ref perms) = existing_perms {
+        if perms.readonly() {
+            let mut writable = perms.clone();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            fs::set_permissions(path, writable).is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        #[cfg(windows)]
+        if cleared_readonly {
+            if let Some(perms) = existing_perms {
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+/// Detects the most appropriate ClearDiff comparison/merge session kind from 1–3 paths.
 pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> SessionKind {
     let l_dir = left.is_dir() || is_archive_path(left);
     let r_dir = right.is_dir() || is_archive_path(right);
@@ -274,5 +381,47 @@ mod tests {
         assert_eq!(detect_language_from_path("app.tsx"), "tsx");
         assert_eq!(detect_language_from_path("data.json"), "json");
         assert_eq!(detect_language_from_path("notes.txt"), "plaintext");
+    }
+
+    #[test]
+    fn atomic_write_creates_overwrites_and_replaces_readonly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_atomic_write_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let target = tmp.join("nested").join("data.txt");
+
+        atomic_write_bytes(&target, b"first version").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first version");
+
+        // Mark target read-only, then overwrite atomically.
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&target, perms).unwrap();
+
+        atomic_write_bytes(&target, b"second version").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second version");
+
+        // Ensure no leftover .cleardiff-tmp-* files remain.
+        let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".cleardiff-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn expands_leading_tilde_and_still_rejects_traversal() {
+        if let Some(home) = user_home_dir() {
+            let expanded = resolve_user_path("~/docs/readme.txt").unwrap();
+            assert_eq!(expanded, home.join("docs/readme.txt"));
+            let bare = resolve_user_path("~").unwrap();
+            assert_eq!(bare, home);
+            assert!(resolve_user_path("~/../escape.txt").is_err());
+        }
     }
 }

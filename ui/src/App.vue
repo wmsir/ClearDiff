@@ -25,6 +25,7 @@ import {
   deleteRecent,
   deleteSession,
   detectSessionKind,
+  drainPendingOpenCompares,
   ensureDemoWorkspace,
   exitHarmonyApp,
   exportDiagnostics,
@@ -112,7 +113,7 @@ const tabCtxMenu = ref<{ x: number; y: number; tabId: string } | null>(null);
 const activeTabId = ref('home');
 const statusText = ref('');
 const activeModal = ref<ActiveModal>(null);
-const saveDraft = ref<{ kind: SessionKind; leftPath: string; rightPath: string; basePath?: string }>({
+const saveDraft = ref<{ kind: SessionKind; leftPath: string; rightPath: string; basePath?: string; outputPath?: string }>({
   kind: 'textCompare',
   leftPath: '',
   rightPath: '',
@@ -644,8 +645,8 @@ async function launchDemo(kind: SessionKind) {
   }
 }
 
-function openSaveSessionModal(kind: SessionKind, leftPath: string, rightPath: string, basePath?: string) {
-  saveDraft.value = { kind, leftPath, rightPath, basePath };
+function openSaveSessionModal(kind: SessionKind, leftPath: string, rightPath: string, basePath?: string, outputPath?: string) {
+  saveDraft.value = { kind, leftPath, rightPath, basePath, outputPath };
   activeModal.value = 'saveSession';
 }
 
@@ -662,7 +663,7 @@ async function handleSaveSessionConfirm(name: string, folder: string, notes: str
     leftPath: saveDraft.value.leftPath,
     rightPath: saveDraft.value.rightPath,
     basePath: saveDraft.value.basePath ?? null,
-    outputPath: null,
+    outputPath: saveDraft.value.outputPath?.trim() || null,
     pinned: false,
     notes,
     updatedAt: new Date().toISOString(),
@@ -1015,12 +1016,20 @@ async function acknowledgeDesktopPrivacy(disableAutoUpdate = false) {
   };
   await updatePrefs(nextPrefs, true);
   if (disableAutoUpdate) {
+    if (startupUpdateTimer !== null) {
+      window.clearTimeout(startupUpdateTimer);
+      startupUpdateTimer = null;
+    }
     notify(
       activeLocale.value === 'en-US'
         ? 'Disabled startup update checks — ClearDiff now runs 100% offline'
         : '已关闭自动检查更新，ClearDiff 将 100% 纯离线运行',
       'info',
     );
+  } else if (nextPrefs.checkUpdates !== false && !isUnmounted) {
+    startupUpdateTimer = window.setTimeout(() => {
+      if (!isUnmounted) void runUpdateCheck(false);
+    }, 1200);
   }
 }
 
@@ -1277,8 +1286,29 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       }
     }
 
-    // Compatible open compare tab -> populate chosen side immediately without creating duplicate tabs
+    // Compatible open compare tab -> populate chosen side immediately (guard unsaved edits!)
     if (cur && isItemCompatibleWithTab(cur.kind, detectedKind)) {
+      if (cur.dirty) {
+        const ok = await appConfirm(
+          isEn
+            ? `Current tab "${cur.title}" has unsaved edits. Open dropped item in a new tab instead?`
+            : `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开拖入项？`,
+          {
+            title: isEn ? 'Unsaved Edits in Current Tab' : '当前标签页有未保存修改',
+            confirmText: isEn ? 'Open in New Tab' : '在新标签页打开',
+            cancelText: isEn ? 'Cancel Drop' : '取消拖入',
+          },
+        );
+        if (!ok) return;
+        if (detectedKind === 'patchApply') {
+          openTab('patchApply', '', single);
+        } else if (side === 'left') {
+          openTab(detectedKind, single, '');
+        } else {
+          openTab(detectedKind, '', single);
+        }
+        return;
+      }
       if (side === 'left') {
         cur.initialLeftText = undefined;
         cur.initialLeftLabel = undefined;
@@ -1641,7 +1671,7 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
       return;
     }
 
-    // 1 item: if active tab already has a compatible Left item waiting for Right, fill Right & compare immediately!
+    // 1 item: respect explicit "Set as Left Side" (setAsLeftCompare) first!
     const single = items[0];
     const detectedKind: SessionKind = single.isDir
       ? 'folderCompare'
@@ -1649,9 +1679,32 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
         ? 'patchApply'
         : await detectSessionKind(single.path, single.path);
     const cur = activeTab.value;
+    if (payload.menuHandler === 'setAsLeftCompare') {
+      if (
+        cur &&
+        cur.kind !== 'home' &&
+        !cur.dirty &&
+        isItemCompatibleWithTab(cur.kind, detectedKind) &&
+        !cur.rightPath.trim()
+      ) {
+        updateTabPaths(cur, single.path, '', cur.basePath, cur.outputPath);
+      } else if (detectedKind === 'patchApply') {
+        openTab('patchApply', single.path, '');
+      } else {
+        openTab(detectedKind, single.path, '');
+      }
+      notify(
+        isEn
+          ? `Set "${basename(single.path)}" as Left side — select or right-click a second item to compare`
+          : `已将「${basename(single.path)}」设为左侧对比项，再右键选择另一项即可立即对比`,
+        'info',
+      );
+      return;
+    }
     if (
       cur &&
       cur.kind !== 'home' &&
+      !cur.dirty &&
       isItemCompatibleWithTab(cur.kind, detectedKind) &&
       cur.leftPath.trim() &&
       !cur.rightPath.trim() &&
@@ -1728,6 +1781,22 @@ function handleHarmonyThemeChangeEvent(ev: Event) {
   }
 }
 
+function handleHarmonyLocaleChangeEvent(ev: Event) {
+  if (!isHarmony.value) return;
+  try {
+    if (localStorage.getItem(HARMONY_LOCALE_OVERRIDE_KEY) === '1') return;
+  } catch {
+    // ignore storage errors
+  }
+  const detail = (ev as CustomEvent<{ locale?: string }>).detail;
+  const target: AppPreferences['locale'] | null =
+    detail?.locale === 'en-US' ? 'en-US' : detail?.locale === 'zh-CN' ? 'zh-CN' : null;
+  if (target && store.value.preferences.locale !== target) {
+    store.value.preferences = { ...store.value.preferences, locale: target };
+    applyPreferencesToDom(store.value.preferences);
+  }
+}
+
 let harmonyCloseConfirmBusy = false;
 async function handleHarmonyWindowCloseRequest() {
   if (harmonyCloseConfirmBusy) return;
@@ -1782,6 +1851,7 @@ onMounted(async () => {
   window.addEventListener('blur', resetDragState);
   window.addEventListener('cleardiff-harmony-open-file', handleHarmonyOpenFileEvent);
   window.addEventListener('cleardiff-harmony-theme-change', handleHarmonyThemeChangeEvent);
+  window.addEventListener('cleardiff-harmony-locale-change', handleHarmonyLocaleChangeEvent);
   window.addEventListener('cleardiff-harmony-window-close-request', handleHarmonyWindowCloseRequest);
   window.addEventListener('beforeunload', handleBeforeUnload);
 
@@ -1931,6 +2001,14 @@ onMounted(async () => {
     if (cli) {
       openTab(cli.kind, cli.leftPath, cli.rightPath, undefined, cli.basePath ?? undefined, cli.outputPath ?? undefined);
     }
+    if (isTauriRuntime()) {
+      const queued = await drainPendingOpenCompares().catch(() => []);
+      if (!isUnmounted) {
+        for (const item of queued) {
+          openTab(item.kind, item.leftPath, item.rightPath, undefined, item.basePath ?? undefined, item.outputPath ?? undefined);
+        }
+      }
+    }
     if (isHarmony.value) {
       const sysDark = getHarmonySystemDarkMode();
       if (sysDark !== null) {
@@ -1950,7 +2028,11 @@ onMounted(async () => {
         }
       }
       await openHarmonyPendingFileIfAny();
-    } else if (store.value.preferences.checkUpdates !== false && !isUnmounted) {
+    } else if (
+      store.value.preferences.desktopPrivacyAck === true &&
+      store.value.preferences.checkUpdates !== false &&
+      !isUnmounted
+    ) {
       startupUpdateTimer = window.setTimeout(() => {
         if (!isUnmounted) void runUpdateCheck(false);
       }, 1800);
@@ -2006,6 +2088,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('blur', resetDragState);
   window.removeEventListener('cleardiff-harmony-open-file', handleHarmonyOpenFileEvent);
   window.removeEventListener('cleardiff-harmony-theme-change', handleHarmonyThemeChangeEvent);
+  window.removeEventListener('cleardiff-harmony-locale-change', handleHarmonyLocaleChangeEvent);
   window.removeEventListener('cleardiff-harmony-window-close-request', handleHarmonyWindowCloseRequest);
   window.removeEventListener('beforeunload', handleBeforeUnload);
   if (unlistenDragDrop) {
@@ -2362,7 +2445,7 @@ onBeforeUnmount(() => {
             :default-options="getViewDefaults('folderMerge')"
             @update-paths="(l, r, b, o) => updateTabPaths(tab, l, r, b, o)"
             @open-tab="(k, l, r, title, b, o) => openTab(k as SessionKind, l, r, title, b, o)"
-            @save-session="(l, r, b) => openSaveSessionModal('folderMerge', l, r, b)"
+            @save-session="(l, r, b, o) => openSaveSessionModal('folderMerge', l, r, b, o)"
             @update-default-options="(opts) => handleUpdateViewDefaults('folderMerge', opts)"
             @notify="notify"
             @status="(s) => (tab.statusText = s)"
@@ -2413,7 +2496,7 @@ onBeforeUnmount(() => {
             :default-options="getViewDefaults('textMerge')"
             @update-paths="(l, r, b, o) => updateTabPaths(tab, l, r, b, o)"
             @open-tab="(k, l, r) => openTab(k as SessionKind, l, r)"
-            @save-session="(l, r, b) => openSaveSessionModal('textMerge', l, r, b)"
+            @save-session="(l, r, b, o) => openSaveSessionModal('textMerge', l, r, b, o)"
             @update-default-options="(opts) => handleUpdateViewDefaults('textMerge', opts)"
             @dirty-change="(d) => (tab.dirty = d)"
             @notify="notify"

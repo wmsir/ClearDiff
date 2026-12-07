@@ -1,4 +1,4 @@
-//! Higher-level Git operations used by the IDEA-style Git workbench:
+//! Higher-level Git operations used by the Git workbench:
 //! three-dot (merge-base) branch compare, commit search, porcelain status,
 //! and single-file stage / unstage.
 
@@ -81,7 +81,7 @@ pub fn find_git_merge_base(repo_root: &Path, left_ref: &str, right_ref: &str) ->
     merge_base_in(&root, left, right)
 }
 
-/// IntelliJ IDEA-style three-dot compare (`left...right`): diffs `merge-base(left, right)`
+/// Three-dot merge-base compare (`left...right`): diffs `merge-base(left, right)`
 /// against `right`, so only the changes introduced on `right` since it forked are shown.
 /// The returned `left_ref` is the merge-base SHA (so blob reads keep working), `merge_base`
 /// holds the same SHA and `requested_left_ref` the original left ref name.
