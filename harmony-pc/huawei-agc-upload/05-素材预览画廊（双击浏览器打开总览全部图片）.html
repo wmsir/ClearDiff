@@ -1,0 +1,890 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>明镜比对 ClearDiff v1.1.0 · 华为 AGC 鸿蒙电脑上架素材画廊与一键复制助手</title>
+<style>
+  :root {
+    --bg: #f4f7fc;
+    --surface: #ffffff;
+    --surface-soft: #f8fafd;
+    --border: #dfe7f3;
+    --text: #0f172a;
+    --muted: #52627a;
+    --primary: #1e66f5;
+    --primary-dark: #1553cc;
+    --primary-soft: #eaf1ff;
+    --green: #15803d;
+    --green-soft: #dcfce7;
+    --shadow: 0 12px 32px -14px rgba(15, 32, 68, 0.14);
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Microsoft YaHei UI", "PingFang SC", "HarmonyOS Sans SC", "Segoe UI", sans-serif;
+    line-height: 1.6;
+  }
+  a { color: var(--primary); text-decoration: none; }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    background: rgba(255, 255, 255, 0.88);
+    backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1380px;
+    margin: 0 auto;
+    padding: 14px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand img {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    box-shadow: 0 6px 14px rgba(30, 102, 245, 0.25);
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+  }
+  .brand p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .nav-pills {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .nav-pill {
+    padding: 7px 14px;
+    border-radius: 999px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #334155;
+    background: #eef3fb;
+    transition: all 0.16s ease;
+  }
+  .nav-pill:hover {
+    background: var(--primary);
+    color: #fff;
+  }
+  .progress-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: var(--green-soft);
+    color: var(--green);
+    font-size: 13px;
+    font-weight: 700;
+  }
+
+  .container {
+    max-width: 1380px;
+    margin: 0 auto;
+    padding: 28px 24px 72px;
+    display: flex;
+    flex-direction: column;
+    gap: 32px;
+  }
+  .hero {
+    background: linear-gradient(135deg, #0d2153 0%, #163d8f 55%, #1e66f5 100%);
+    color: #fff;
+    border-radius: 20px;
+    padding: 28px 32px;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 24px;
+    align-items: center;
+    box-shadow: 0 22px 44px -18px rgba(21, 83, 204, 0.42);
+  }
+  .hero h2 {
+    margin: 0 0 8px;
+    font-size: 26px;
+    font-weight: 800;
+  }
+  .hero p {
+    margin: 0;
+    color: rgba(255, 255, 255, 0.86);
+    font-size: 14.5px;
+    max-width: 780px;
+  }
+  .hero-badges {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 14px;
+  }
+  .hero-badge {
+    padding: 4px 12px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+  }
+  .hero-stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+  }
+  .stat {
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 14px;
+    padding: 12px 16px;
+    text-align: center;
+    min-width: 112px;
+  }
+  .stat strong {
+    display: block;
+    font-size: 22px;
+    font-weight: 800;
+  }
+  .stat span {
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.82);
+  }
+
+  .section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 24px 26px;
+    box-shadow: var(--shadow);
+  }
+  .sec-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid #edf2f8;
+  }
+  .sec-head h3 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 800;
+  }
+  .sec-head p {
+    margin: 4px 0 0;
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+
+  /* Icon grid */
+  .icon-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 16px;
+  }
+  .icon-card {
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+  }
+  .icon-card.recommended {
+    border-color: rgba(30, 102, 245, 0.45);
+    background: linear-gradient(180deg, #f3f7ff 0%, #ffffff 100%);
+  }
+  .icon-preview {
+    width: 124px;
+    height: 124px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: repeating-conic-gradient(#e2e8f0 0% 25%, #f8fafc 0% 50%) 50% / 16px 16px;
+    border-radius: 12px;
+    padding: 10px;
+    cursor: zoom-in;
+  }
+  .icon-preview img {
+    max-width: 100%;
+    max-height: 100%;
+    border-radius: 4px;
+    box-shadow: 0 8px 18px rgba(15, 23, 42, 0.14);
+  }
+  .icon-preview.rounded-demo img {
+    border-radius: 24px;
+  }
+  .tag {
+    display: inline-block;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .tag-blue { background: var(--primary-soft); color: var(--primary-dark); }
+  .tag-green { background: var(--green-soft); color: var(--green); }
+  .tag-gray { background: #e8eef7; color: #475569; }
+  .file-mono {
+    font-family: Consolas, "JetBrains Mono", monospace;
+    font-size: 12px;
+    color: #334155;
+    background: #eef3fb;
+    padding: 3px 8px;
+    border-radius: 6px;
+    word-break: break-all;
+  }
+
+  /* Poster switcher & grid */
+  .seg-tabs {
+    display: inline-flex;
+    background: #edf2fa;
+    padding: 4px;
+    border-radius: 12px;
+    gap: 4px;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    padding: 8px 14px;
+    border-radius: 9px;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #475569;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .seg-btn.active {
+    background: #ffffff;
+    color: var(--primary);
+    box-shadow: 0 4px 10px rgba(15, 23, 42, 0.08);
+  }
+  .poster-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 20px;
+  }
+  .poster-card {
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    transition: transform 0.16s ease, box-shadow 0.16s ease;
+  }
+  .poster-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 18px 34px -18px rgba(15, 32, 68, 0.25);
+  }
+  .poster-thumb {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    background: #0f172a;
+    overflow: hidden;
+    cursor: zoom-in;
+  }
+  .poster-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .poster-order {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.78);
+    color: #fff;
+    font-size: 12.5px;
+    font-weight: 700;
+    backdrop-filter: blur(8px);
+  }
+  .poster-meta {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .poster-meta strong {
+    font-size: 15px;
+    color: var(--text);
+  }
+  .poster-meta span {
+    font-size: 13px;
+    color: var(--muted);
+  }
+
+  /* Copy fields */
+  .field-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(480px, 1fr));
+    gap: 14px;
+  }
+  .field-box {
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .field-box.full {
+    grid-column: 1 / -1;
+  }
+  .field-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .field-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .field-label input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--primary);
+    cursor: pointer;
+  }
+  .field-hint {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .copy-btn {
+    border: 1px solid rgba(30, 102, 245, 0.28);
+    background: #fff;
+    color: var(--primary);
+    padding: 5px 12px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    flex-shrink: 0;
+  }
+  .copy-btn:hover {
+    background: var(--primary);
+    color: #fff;
+    border-color: var(--primary);
+  }
+  .copy-btn.copied {
+    background: var(--green);
+    color: #fff;
+    border-color: var(--green);
+  }
+  .field-val {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: #ffffff;
+    border: 1px solid #e5ecf6;
+    font-size: 13.5px;
+    color: #1e293b;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  }
+  .field-val.mono {
+    font-family: Consolas, "JetBrains Mono", monospace;
+    font-size: 13px;
+  }
+
+  /* Lightbox */
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    background: rgba(6, 12, 26, 0.88);
+    backdrop-filter: blur(8px);
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 28px;
+    gap: 14px;
+  }
+  .lightbox.open { display: flex; }
+  .lightbox img {
+    max-width: 94vw;
+    max-height: 82vh;
+    border-radius: 12px;
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.65);
+    background: #fff;
+  }
+  .lb-bar {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    color: #f8fafc;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .lb-btn {
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.12);
+    color: #fff;
+    padding: 6px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .lb-btn:hover { background: rgba(255, 255, 255, 0.24); }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img src="01-应用图标（上传AGC商店主图标）/01-AGC商店主图标_216x216.png" alt="ClearDiff" />
+        <div>
+          <h1>明镜比对 ClearDiff · 华为 AGC 鸿蒙电脑上架总控台</h1>
+          <p>v1.1.0（versionCode 10100）· 包名 cn.fwpt.cleardiff · 纯离线打开，边看边复制</p>
+        </div>
+      </div>
+      <nav class="nav-pills">
+        <a class="nav-pill" href="#icons">1. 应用图标</a>
+        <a class="nav-pill" href="#posters">2. 5 张 PC 截图</a>
+        <a class="nav-pill" href="#basic">3. 新建应用信息</a>
+        <a class="nav-pill" href="#store-copy">4. 商店文案与网址</a>
+        <a class="nav-pill" href="#review">5. 版本合规与审核备注</a>
+        <span class="progress-chip" id="progressChip">填写进度：0 / 19</span>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <div>
+        <h2>全部上架素材已按华为 AGC 鸿蒙电脑规范就绪</h2>
+        <p>所有图片均已通过严格 RGB 无透明通道与体积校验；点击任意图片可放大细看，勾选每个字段前的复选框可记录填写进度，点击右侧「一键复制」即可直接粘贴到 AppGallery Connect 后台。</p>
+        <div class="hero-badges">
+          <span class="hero-badge">HarmonyOS应用 · PC/2in1</span>
+          <span class="hero-badge">v1.1.0 / 10100</span>
+          <span class="hero-badge">零网络权限 · 免登录 · 零广告</span>
+          <span class="hero-badge">全部 PNG 已过 RGB 严检</span>
+        </div>
+      </div>
+      <div class="hero-stats">
+        <div class="stat"><strong>3 套</strong><span>商店图标尺寸</span></div>
+        <div class="stat"><strong>5 张</strong><span>精修海报截图</span></div>
+        <div class="stat"><strong>100%</strong><span>RGB 合规通过</span></div>
+      </div>
+    </section>
+
+    <!-- 1. Icons -->
+    <section class="section" id="icons">
+      <div class="sec-head">
+        <div>
+          <h3>一、应用图标（上传目录：<code>01-应用图标（上传AGC商店主图标）</code>）</h3>
+          <p>华为 AGC 商店主图标要求：直角正方形纯 RGB PNG（无透明通道、无预裁圆角，系统会自动裁切圆角），文件小于 500 KB。</p>
+        </div>
+        <span class="tag tag-green">全部已通过 RGB 无透明通道与体积校验</span>
+      </div>
+      <div class="icon-grid">
+        <div class="icon-card recommended">
+          <span class="tag tag-blue">AGC 商店首选上传</span>
+          <div class="icon-preview" onclick="openLightbox('01-应用图标（上传AGC商店主图标）/01-AGC商店主图标_216x216.png', 'AGC 商店主图标 216×216 RGB PNG (13.2 KB)')">
+            <img src="01-应用图标（上传AGC商店主图标）/01-AGC商店主图标_216x216.png" alt="216x216" />
+          </div>
+          <strong>216 × 216 px（13.2 KB）</strong>
+          <span class="file-mono">01-AGC商店主图标_216x216.png</span>
+          <span class="field-hint">AGC 控制台官方标准图标规格</span>
+        </div>
+        <div class="icon-card">
+          <span class="tag tag-gray">高清备用</span>
+          <div class="icon-preview" onclick="openLightbox('01-应用图标（上传AGC商店主图标）/02-AGC高清备用图标_512x512.png', 'AGC 高清备用图标 512×512 RGB PNG (32.7 KB)')">
+            <img src="01-应用图标（上传AGC商店主图标）/02-AGC高清备用图标_512x512.png" alt="512x512" />
+          </div>
+          <strong>512 × 512 px（32.7 KB）</strong>
+          <span class="file-mono">02-AGC高清备用图标_512x512.png</span>
+          <span class="field-hint">高分辨率商店/官网备用</span>
+        </div>
+        <div class="icon-card">
+          <span class="tag tag-gray">原始母版</span>
+          <div class="icon-preview" onclick="openLightbox('01-应用图标（上传AGC商店主图标）/03-原始高清主图标_1024x1024.png', '原始高清主图标 1024×1024 RGB PNG (29.9 KB)')">
+            <img src="01-应用图标（上传AGC商店主图标）/03-原始高清主图标_1024x1024.png" alt="1024x1024" />
+          </div>
+          <strong>1024 × 1024 px（29.9 KB）</strong>
+          <span class="file-mono">03-原始高清主图标_1024x1024.png</span>
+          <span class="field-hint">高清推广物料与存档母版</span>
+        </div>
+        <div class="icon-card">
+          <span class="tag tag-green">鸿蒙桌面圆角预览</span>
+          <div class="icon-preview rounded-demo" onclick="openLightbox('01-应用图标（上传AGC商店主图标）/02-AGC高清备用图标_512x512.png', '鸿蒙桌面自动裁切圆角效果模拟')">
+            <img src="01-应用图标（上传AGC商店主图标）/02-AGC高清备用图标_512x512.png" alt="Rounded preview" />
+          </div>
+          <strong>桌面圆角裁切效果模拟</strong>
+          <span class="field-hint">视觉重心居中、四角留白均衡，系统自动裁切后无切边。分层图标已自动打包至安装包内。</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Posters -->
+    <section class="section" id="posters">
+      <div class="sec-head">
+        <div>
+          <h3>二、PC / 2in1 应用截图（5 张，按 01 → 05 顺序上传）</h3>
+          <p>点击任意截图可全屏灯箱预览；上方按钮可随时在「1920×1080 精美海报」「1280×720 严检版」「纯界面原图」三套之间切换查看。</p>
+        </div>
+        <div class="seg-tabs" id="galleryTabs">
+          <button class="seg-btn active" data-mode="p1080">精美海报 1920×1080（推荐）</button>
+          <button class="seg-btn" data-mode="p720">标准严检 1280×720</button>
+          <button class="seg-btn" data-mode="raw">纯真实界面原图</button>
+        </div>
+      </div>
+      <div class="poster-grid" id="posterGrid"></div>
+    </section>
+
+    <!-- 3. Basic Info -->
+    <section class="section" id="basic">
+      <div class="sec-head">
+        <div>
+          <h3>三、AGC「新建应用」基础信息（直接一键复制）</h3>
+          <p>包名、应用名称与支持设备类型必须与已编译的 <code>.app</code> 安装包严格一致。</p>
+        </div>
+      </div>
+      <div class="field-grid" id="basicFields"></div>
+    </section>
+
+    <!-- 4. Store Copy & Links -->
+    <section class="section" id="store-copy">
+      <div class="sec-head">
+        <div>
+          <h3>四、AGC「应用信息」网址、简介与详细介绍</h3>
+          <p>已全面规避违禁夸大词、技术栈术语、竞品名与站外导流，可直接整段复制提交。</p>
+        </div>
+      </div>
+      <div class="field-grid" id="storeFields"></div>
+    </section>
+
+    <!-- 5. Version, Privacy & Review -->
+    <section class="section" id="review">
+      <div class="sec-head">
+        <div>
+          <h3>五、AGC「版本信息」、权限说明、审核备注与签包命令</h3>
+          <p>免费、无内购、无广告、免登录、不收集任何个人信息、零第三方 SDK，建议年龄分级 3+。</p>
+        </div>
+      </div>
+      <div class="field-grid" id="reviewFields"></div>
+    </section>
+  </main>
+
+  <div class="lightbox" id="lightbox" onclick="if(event.target===this) closeLightbox()">
+    <img id="lbImg" alt="Preview" />
+    <div class="lb-bar">
+      <button class="lb-btn" id="lbPrev" onclick="stepLightbox(-1)">← 上一张</button>
+      <span id="lbCaption"></span>
+      <button class="lb-btn" id="lbNext" onclick="stepLightbox(1)">下一张 →</button>
+      <button class="lb-btn" onclick="closeLightbox()">关闭 (Esc)</button>
+    </div>
+  </div>
+
+<script>
+const GALLERY_SETS = {
+  p1080: {
+    dir: "02-PC应用截图-精美海报版_1920x1080（推荐直接上传）",
+    items: [
+      { file: "01-工作台全景_10大专业对比模式_1920x1080.png", title: "图 1 · 工作台全景与 10 大专业对比模式", desc: "1920×1080 RGB PNG (539 KB) · 展示完整离线工作台、已保存会话与快捷入口" },
+      { file: "02-文件夹与压缩包对比_实时行级预览_1920x1080.png", title: "图 2 · 文件夹与 ZIP 压缩包对比 + 实时预览", desc: "1920×1080 RGB PNG (496 KB) · 展示差异高亮、目录冒泡角标与底部实时行级预览" },
+      { file: "03-代码文本比对与三路合并_深色护眼主题_1920x1080.png", title: "图 3 · 代码文本比对与三路合并（深色主题）", desc: "1920×1080 RGB PNG (567 KB) · 展示深色极客主题、字符级高亮与贝塞尔差异连接带" },
+      { file: "04-Excel表格与图片像素_多格式全能比对_1920x1080.png", title: "图 4 · 多工作表 Excel 核对与像素级图片差异图", desc: "1920×1080 RGB PNG (552 KB) · 双场景同框展示多表 Excel 数值容差与图片像素差异" },
+      { file: "05-纯本地离线运行_隐私合规透明可控_1920x1080.png", title: "图 5 · 100% 纯本地离线与隐私合规透明可控", desc: "1920×1080 RGB PNG (618 KB) · 三大隐私承诺 + 实机离线协议与一键撤回同意弹窗" }
+    ]
+  },
+  p720: {
+    dir: "03-PC应用截图-标准尺寸版_1280x720（兼容严检尺寸）",
+    items: [
+      { file: "01-工作台全景_10大专业对比模式_1280x720.png", title: "图 1 · 工作台全景（1280×720 严检版）", desc: "1280×720 RGB PNG (459 KB) · 兼容 AGC 严检尺寸栏位" },
+      { file: "02-文件夹与压缩包对比_实时行级预览_1280x720.png", title: "图 2 · 文件夹与压缩包对比（1280×720 严检版）", desc: "1280×720 RGB PNG (427 KB) · 兼容 AGC 严检尺寸栏位" },
+      { file: "03-代码文本比对与三路合并_深色护眼主题_1280x720.png", title: "图 3 · 代码文本比对深色主题（1280×720 严检版）", desc: "1280×720 RGB PNG (488 KB) · 兼容 AGC 严检尺寸栏位" },
+      { file: "04-Excel表格与图片像素_多格式全能比对_1280x720.png", title: "图 4 · Excel 与图片像素比对（1280×720 严检版）", desc: "1280×720 RGB PNG (454 KB) · 兼容 AGC 严检尺寸栏位" },
+      { file: "05-纯本地离线运行_隐私合规透明可控_1280x720.png", title: "图 5 · 纯本地离线与隐私合规（1280×720 严检版）", desc: "1280×720 RGB PNG (479 KB) · 兼容 AGC 严检尺寸栏位" }
+    ]
+  },
+  raw: {
+    dir: "04-纯真实界面原图_1920x1080（无外框纯截图备用）",
+    items: [
+      { file: "01-主页工作台原图_1920x1080.png", title: "原图 1 · 主页工作台纯界面", desc: "1920×1080 RGB PNG (147 KB) · 无外框无文案纯实机截图" },
+      { file: "02-文件夹对比原图_1920x1080.png", title: "原图 2 · 文件夹对比与预览纯界面", desc: "1920×1080 RGB PNG (118 KB) · 无外框无文案纯实机截图" },
+      { file: "03-深色代码对比原图_1920x1080.png", title: "原图 3 · 深色代码对比纯界面", desc: "1920×1080 RGB PNG (129 KB) · 无外框无文案纯实机截图" },
+      { file: "04-Excel表格对比原图_1920x1080.png", title: "原图 4 · Excel 多表核对纯界面", desc: "1920×1080 RGB PNG (87 KB) · 无外框无文案纯实机截图" },
+      { file: "05-离线隐私合规原图_1920x1080.png", title: "原图 5 · 离线隐私合规弹窗纯界面", desc: "1920×1080 RGB PNG (242 KB) · 无外框无文案纯实机截图" }
+    ]
+  }
+};
+
+const BASIC_FIELDS = [
+  { id: "f_name_zh", label: "应用名称（简体中文）", hint: "与安装包一致", val: "明镜比对 ClearDiff" },
+  { id: "f_name_en", label: "英文名称（如需）", hint: "国际/英文栏位", val: "ClearDiff" },
+  { id: "f_bundle", label: "应用包名（Bundle Name）", hint: "全端与备案统一", val: "cn.fwpt.cleardiff", mono: true },
+  { id: "f_device", label: "应用类型 / 支持设备 / 分类", hint: "新建应用选项", val: "HarmonyOS应用 ｜ 支持设备：PC/2in1 ｜ 分类：应用 → 实用工具 → 效率" },
+  { id: "f_profile", label: "发布 Profile 名称", hint: "勿勾选任何受限 ACL", val: "cleardiff_release", mono: true },
+  { id: "f_version", label: "版本号 / VersionCode", hint: "当前商用正式版", val: "1.1.0 / 10100", mono: true }
+];
+
+const STORE_FIELDS = [
+  { id: "f_web", label: "官方网站", hint: "HTTP 200 已验证", val: "https://fwpt.cn/cleardiff.html", mono: true },
+  { id: "f_privacy_url", label: "隐私政策网址", hint: "HTTP 200 已验证", val: "https://fwpt.cn/cleardiff-privacy.html", mono: true },
+  { id: "f_terms_url", label: "用户协议网址", hint: "HTTP 200 已验证", val: "https://fwpt.cn/cleardiff-terms.html", mono: true },
+  { id: "f_email", label: "客服 / 技术支持邮箱", hint: "官方联系邮箱", val: "admin@fwpt.cn", mono: true },
+  { id: "f_entity", label: "开发者 / 运营主体与备案号", hint: "工商与工信部核对", val: "包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753 ｜ 陕ICP备2026025219号）" },
+  { id: "f_keywords", label: "搜索关键词 / 标签", hint: "英文逗号分隔", val: "文件对比,目录比较,文本对比,代码合并,三路合并,差异对比,表格对比,Excel对比,图片对比,十六进制,效率工具" },
+  { id: "f_short80", label: "一句话简介（55 字标准版 · 推荐）", hint: "适用 80 字以内栏位", full: true, val: "纯本地离线专业文件、代码与目录对比合并工作台，覆盖文件夹、三方合并、文本、Excel 表格、二进制与图片像素比对。" },
+  { id: "f_short30", label: "一句话简介（29 字精炼版）", hint: "适用 30 字极简栏位", full: true, val: "纯本地离线专业文件与代码对比合并工具，支持目录、表格与图片比对。" },
+  { id: "f_desc", label: "应用详细介绍（整段直接复制）", hint: "0 违禁词 / 0 技术栈词 / 0 竞品导流", full: true, val: `明镜比对 ClearDiff 是一款专为鸿蒙电脑打造的纯本地离线文件、代码与目录对比合并工作台。免注册、免登录、零网络权限、零广告与数据追踪，所有比对与合并计算均完全在您的本机完成，守护商业文档与源代码隐私安全。
+
+【十大专业对比合并工作台】
+1. 文件夹比较、双向同步与三方文件夹合并
+- 高速递归扫描双侧目录，支持时间戳+大小、二进制内容、CRC32 与 SHA-256 校验规则，直观高亮内容差异文件与含差异子目录；
+- 内置底部实时行级快速预览，单击差异文件即可立刻浏览改动详情，无需频繁切换窗口；
+- 支持 ZIP 压缩包虚拟展开直接对比，提供单向更新、镜像同步与双向智能同步（同步前生成可勾选的完整动作预览清单）；
+- 支持左 / 基准 / 右三方文件夹合并，自动合并无冲突文本变更并醒目提示冲突项。
+
+2. 文本与代码对比、三路合并及补丁应用
+- 支持并排与统一双视图、字符级内联差异高亮、语法着色、平滑差异连接带与代码块移动检测，支持单块一键同步、只读防误改锁、多编码无损读写与未保存草稿自动防丢恢复；
+- 三路文本合并同屏呈现左侧、基准、右侧与实时合并结果，支持冲突块一键裁决；
+- 支持解析常见补丁（Patch / Diff）文件，提供模糊上下文匹配与应用预览导出。
+
+3. 多工作表 Excel 表格、图片像素与十六进制对比
+- 表格比较：支持 Excel（多工作表切换）、CSV、TSV 与 JSON，支持主键对齐、表头对齐、日期识别、数值容差、单元格原地编辑写回及导出对比报告；
+- 图片比较：支持像素级容差差异图、左右同步缩放、卷帘对比、透明度叠加以及尺寸与文件哈希元数据核对；
+- 十六进制比较：支持大文件分页二进制字节级检视、差异跳转与安全修改；
+- 内置 SHA-256 重复文件查找器、剪贴板快速对比（Ctrl+Shift+V）及会话收藏导入导出。
+
+4. 专为鸿蒙电脑打磨的桌面效率与隐私体验
+- 原生适配自由窗口、50% 分屏、全屏、深浅色与护眼主题及全键盘导航，实时跟随系统深浅色切换；
+- 支持在桌面或文件管理器选中 2 个文件夹或 2 个文件后右键「更多 → 使用明镜比对对比」（或「分享 → 明镜比对 ClearDiff」），也支持直接拖入窗口一键发起对比；
+- 严格遵循纯本地离线与最小化原则：不申请网络权限与任何敏感隐私权限，应用内随时离线查阅《隐私政策》与《用户协议》，并支持一键撤回隐私同意与清空本地记录。` }
+];
+
+const REVIEW_FIELDS = [
+  { id: "f_whatsnew", label: "v1.1.0 新版本更新说明", hint: "版本信息页填写", full: true, val: `明镜比对 ClearDiff v1.1.0 鸿蒙电脑正式版更新亮点：
+1. 全面增强多格式专业比对：新增多工作表 Excel 表格对比与日期数值容差核对、ZIP 压缩包虚拟目录展开对比，以及文本未保存草稿自动防丢恢复；
+2. 鸿蒙电脑多任务体验升级：启动页、隐私确认页与工作台全面支持实时跟随系统深浅色主题，支持 800×560 起自由窗口、50% 分屏与全键盘焦点导航；
+3. 桌面极速直达对比：支持在文件管理器多选 2 个文件夹或文件后右键「更多 / 分享 → 明镜比对 ClearDiff」或直接拖入窗口一键启动对比，也支持跨目录单选两步配对；
+4. 极致离线隐私合规：全程纯本地离线计算，零网络与敏感权限、免登录、零广告，支持应用内离线复查协议及一键撤回隐私同意并清理全部本地缓存。` },
+  { id: "f_perm", label: "系统权限使用说明（仅 1 项常规权限）", hint: "无网络权限、无敏感权限、无第三方 SDK", full: true, val: "ohos.permission.FILE_ACCESS_PERSIST（系统授予常规权限）：仅用于持久化保存用户通过系统文件选择器主动授权过的文件或文件夹访问权限，以便应用重启后直接打开「最近使用」或「已保存会话」中的项目。若用户撤回隐私同意或清空记录，应用将立即自动撤销所有持久化授权。" },
+  { id: "f_reviewer", label: "给华为审核人员的备注（直接复制）", hint: "免登录零准备验收指引", full: true, val: `尊敬的华为应用市场审核老师，您好！
+
+「明镜比对 ClearDiff」鸿蒙电脑客户端为纯本地离线文件、代码与目录对比合并工具，免注册、免登录、零网络权限、零敏感隐私权限、零广告与第三方统计组件（仅声明常规系统授予权限 ohos.permission.FILE_ACCESS_PERSIST，用于持久化记住用户主动选择过的文件/目录授权以便重启后快捷重开）。方便您快速验收的核心操作路径如下：
+
+1. 首次启动隐私合规验证：
+- 首次打开应用即弹出《隐私政策》与《用户协议》明示确认页（支持直接切换完整离线条款全文，无默认勾选）；点击「暂不同意并退出」将优雅退出应用，同意前不加载工作台且无任何联网或本地数据写入。
+- 进入工作台后，点击右上角「隐私与关于」或底部状态栏「隐私政策与合规」，可随时复查完整协议并测试「撤回隐私同意」（立即清空全部本地会话、草稿与持久化授权并退回首次确认页）。
+
+2. 零准备一键体验全部 10 大比对合并功能：
+- 主页 10 个核心工作台卡片（文件夹比较、文件夹同步、三方文件夹合并、文本比较、三路文本合并、补丁应用、表格比较、十六进制比较、图片比较、Git 演示工作台）右上角均内置【示例】按钮，无需手动准备测试文件即可一键加载完整对比演示。
+- 在任意会话点击「浏览...」即可调用鸿蒙系统原生文件/目录选择器比对本机真实文件与文件夹；亦可在桌面或文件管理器中多选 2 个文件夹或文件后右键「更多 / 分享 → 明镜比对 ClearDiff」直接载入对比，或直接拖入应用窗口发起对比。
+
+如有任何审核疑问，欢迎随时联系：admin@fwpt.cn，感谢您的审核与支持！` },
+  { id: "f_sign_cmd", label: "签出正式 .app / .hap 命令（放好 .p7b 后执行）", hint: "输出到 secrets\\harmony\\cleardiff\\release\\", full: true, mono: true, val: "python C:\\project\\fwpt\\scripts\\build_cleardiff_harmony_app.py --tools-dir C:\\harmony-tools" }
+];
+
+const CHECK_KEY = "cleardiff_agc_v110_checks";
+let checkedMap = {};
+try { checkedMap = JSON.parse(localStorage.getItem(CHECK_KEY) || "{}"); } catch {}
+
+function saveChecks() {
+  try { localStorage.setItem(CHECK_KEY, JSON.stringify(checkedMap)); } catch {}
+  updateProgress();
+}
+
+function updateProgress() {
+  const all = [...BASIC_FIELDS, ...STORE_FIELDS, ...REVIEW_FIELDS];
+  const done = all.filter(f => checkedMap[f.id]).length;
+  document.getElementById("progressChip").textContent = `填写进度：${done} / ${all.length}`;
+}
+
+function copyText(text, btn) {
+  const onOk = () => {
+    btn.classList.add("copied");
+    const old = btn.textContent;
+    btn.textContent = "已复制 ✓";
+    setTimeout(() => { btn.classList.remove("copied"); btn.textContent = old; }, 1600);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(onOk).catch(() => fallbackCopy(text, onOk));
+  } else {
+    fallbackCopy(text, onOk);
+  }
+}
+
+function fallbackCopy(text, onOk) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); onOk(); } catch {}
+  document.body.removeChild(ta);
+}
+
+function renderFields(containerId, items) {
+  const el = document.getElementById(containerId);
+  el.innerHTML = "";
+  items.forEach(item => {
+    const box = document.createElement("div");
+    box.className = "field-box" + (item.full ? " full" : "");
+
+    const top = document.createElement("div");
+    top.className = "field-top";
+
+    const lbl = document.createElement("label");
+    lbl.className = "field-label";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = !!checkedMap[item.id];
+    cb.onchange = () => { checkedMap[item.id] = cb.checked; saveChecks(); };
+    lbl.appendChild(cb);
+    const titleSpan = document.createElement("span");
+    titleSpan.textContent = item.label;
+    lbl.appendChild(titleSpan);
+    if (item.hint) {
+      const h = document.createElement("span");
+      h.className = "field-hint";
+      h.textContent = "· " + item.hint;
+      lbl.appendChild(h);
+    }
+
+    const btn = document.createElement("button");
+    btn.className = "copy-btn";
+    btn.type = "button";
+    btn.textContent = "一键复制";
+    btn.onclick = () => copyText(item.val, btn);
+
+    top.appendChild(lbl);
+    top.appendChild(btn);
+
+    const pre = document.createElement("pre");
+    pre.className = "field-val" + (item.mono ? " mono" : "");
+    pre.textContent = item.val;
+
+    box.appendChild(top);
+    box.appendChild(pre);
+    el.appendChild(box);
+  });
+}
+
+let activeMode = "p1080";
+let lbList = [];
+let lbIdx = -1;
+
+function renderPosters(mode) {
+  activeMode = mode;
+  const set = GALLERY_SETS[mode];
+  const grid = document.getElementById("posterGrid");
+  grid.innerHTML = "";
+  lbList = set.items.map(it => ({
+    src: `${set.dir}/${it.file}`,
+    caption: `${it.title} — ${it.file}`
+  }));
+
+  set.items.forEach((it, idx) => {
+    const src = `${set.dir}/${it.file}`;
+    const card = document.createElement("div");
+    card.className = "poster-card";
+    card.innerHTML = `
+      <div class="poster-thumb">
+        <span class="poster-order">第 ${idx + 1} / 5 张</span>
+        <img src="${src}" alt="${it.title}" />
+      </div>
+      <div class="poster-meta">
+        <strong>${it.title}</strong>
+        <span>${it.desc}</span>
+        <span class="file-mono">${set.dir}\\${it.file}</span>
+      </div>
+    `;
+    card.querySelector(".poster-thumb").onclick = () => openGalleryLightbox(idx);
+    grid.appendChild(card);
+  });
+}
+
+function openLightbox(src, caption) {
+  lbList = [{ src, caption }];
+  lbIdx = 0;
+  showLightbox();
+}
+
+function openGalleryLightbox(idx) {
+  lbIdx = idx;
+  showLightbox();
+}
+
+function showLightbox() {
+  const cur = lbList[lbIdx];
+  if (!cur) return;
+  document.getElementById("lbImg").src = cur.src;
+  document.getElementById("lbCaption").textContent = cur.caption;
+  const multi = lbList.length > 1;
+  document.getElementById("lbPrev").style.display = multi ? "" : "none";
+  document.getElementById("lbNext").style.display = multi ? "" : "none";
+  document.getElementById("lightbox").classList.add("open");
+}
+
+function stepLightbox(delta) {
+  if (lbList.length <= 1) return;
+  lbIdx = (lbIdx + delta + lbList.length) % lbList.length;
+  showLightbox();
+}
+
+function closeLightbox() {
+  document.getElementById("lightbox").classList.remove("open");
+}
+
+document.addEventListener("keydown", e => {
+  if (!document.getElementById("lightbox").classList.contains("open")) return;
+  if (e.key === "Escape") closeLightbox();
+  if (e.key === "ArrowLeft") stepLightbox(-1);
+  if (e.key === "ArrowRight") stepLightbox(1);
+});
+
+document.querySelectorAll("#galleryTabs .seg-btn").forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll("#galleryTabs .seg-btn").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    renderPosters(btn.dataset.mode);
+  };
+});
+
+renderPosters("p1080");
+renderFields("basicFields", BASIC_FIELDS);
+renderFields("storeFields", STORE_FIELDS);
+renderFields("reviewFields", REVIEW_FIELDS);
+updateProgress();
+</script>
+</body>
+</html>
