@@ -859,7 +859,7 @@ mod tests {
 
     #[test]
     fn rtf_unicode_and_codepage_bytes() {
-        let rtf = br#"{\rtf1\ansi\ansicpg1252\uc1 Hello \u20320? world\par Next \{\ok\}}"#;
+        let rtf = br#"{\rtf1\ansi\ansicpg1252\uc1 Hello \u20320? world\par Next \{ok\}}"#;
         let doc = extract_document_bytes("memo.rtf", rtf).unwrap().unwrap();
         assert!(doc.text.contains("Hello"), "{}", doc.text);
         assert!(doc.text.contains('你'), "{}", doc.text);
