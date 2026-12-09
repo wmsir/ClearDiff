@@ -59,7 +59,7 @@ const aboutLegalTab = ref<'summary' | 'privacy' | 'terms' | 'notices'>('summary'
 const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 7 日）
 
 一、运营主体
-本应用（包名：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，主体备案号：陕ICP备2026025219号）开发与运营。
+本应用（包名：cn.fwpt.cleardiff）由 FWPT.CN（主体备案号：陕ICP备2026025219号-1）开发与运营。
 
 二、纯本地离线声明（零个人信息收集、零网络通信）
 1. 本应用为纯本地离线文件与目录对比合并工具，所有文件夹对比、三方合并、文本差异分析、补丁应用、CSV/JSON 表格比对、十六进制字节比对、图片像素对比及重复文件 SHA-256 扫描均完全在您的本机完成。
@@ -80,7 +80,7 @@ const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期
 const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 7 日）
 
 1. 服务说明
-明镜比对 ClearDiff（cn.fwpt.cleardiff，由包头市青山区精诚科创网络科技工作室开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
+明镜比对 ClearDiff（cn.fwpt.cleardiff，由 FWPT.CN 开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
 
 2. 本地文件操作提示
 文件夹同步、三方文件夹合并、原地编辑保存、重命名及删除操作会直接修改您主动授权选定的本地目录或文件。执行批量同步、覆盖或删除前，请仔细核对预览清单并做好重要文件备份。
@@ -94,7 +94,7 @@ const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新�
 const HARMONY_PRIVACY_TEXT_EN = `ClearDiff Privacy Policy (Effective: Dec 7, 2026)
 
 1. Operator
-ClearDiff (cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (USCC: 92150204MA7N301753, ICP: 陕ICP备2026025219号).
+ClearDiff (cn.fwpt.cleardiff) is developed and operated by FWPT.CN (ICP: 陕ICP备2026025219号-1).
 
 2. 100% Local Offline & Zero Data Collection
 - All folder compare, sync, 3-way merge, text diff, patch apply, table, hex, image pixel compare, and duplicate scan computations run completely locally offline.
@@ -122,7 +122,7 @@ Governed by the laws of the People's Republic of China. Online Terms: https://fw
 const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生效日期：2026 年 12 月 7 日）
 
 一、运营主体
-本软件（Windows / macOS / Linux 桌面版，标识：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，品牌：FWPT.CN）独立开发与运营。
+本软件（Windows / macOS / Linux 桌面版，标识：cn.fwpt.cleardiff）由 FWPT.CN（主体备案号：陕ICP备2026025219号-1）独立开发与运营。
 
 二、纯本地计算与零文件内容上传
 1. 所有文件夹比较/同步/三方合并、文本差异与三路合并、补丁、表格/Excel、十六进制、图片、Git 仓库审查及无头 CLI 报告均完全在您的本地设备离线执行。
@@ -142,7 +142,7 @@ const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生
 const DESKTOP_PRIVACY_TEXT_EN = `ClearDiff Desktop Privacy Policy (Effective: Dec 7, 2026)
 
 1. Operator
-ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN, USCC: 92150204MA7N301753).
+ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is developed and operated by FWPT.CN (ICP: 陕ICP备2026025219号-1).
 
 2. 100% Local Computation & Zero Telemetry
 - All folder, text, 3-way merge, patch, table/Excel, hex, image, Git review, and headless CLI operations run entirely locally on your machine.
@@ -909,13 +909,13 @@ function applyPreferences() {
             <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? 'macOS' : appInfo?.platform === 'linux' ? 'Linux' : (activeLocale === 'en-US' ? 'Offline Workbench' : '离线工作台') }} ({{ appInfo?.arch || '-' }})</div>
             <div>{{ t('aboutStorageMode') }}: {{ appInfo?.portable ? t('aboutPortableOn') : t('aboutPortableOff') }}</div>
             <div>{{ t('aboutWorkspace') }}: {{ appInfo?.workspaceDir || '-' }}</div>
-            <div>{{ activeLocale === 'en-US' ? 'Operator: Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN) · admin@fwpt.cn' : '运营主体：包头市青山区精诚科创网络科技工作室（FWPT.CN）· admin@fwpt.cn' }}</div>
+            <div>{{ activeLocale === 'en-US' ? 'Operator: FWPT.CN (陕ICP备2026025219号-1) · admin@fwpt.cn' : '运营主体：FWPT.CN（陕ICP备2026025219号-1）· admin@fwpt.cn' }}</div>
             <div>{{ t('aboutCliGui') }}: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
             <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
           </template>
           <template v-else>
             <div>{{ activeLocale === 'en-US' ? 'Mode: 100% Local Offline (Zero Network Permissions)' : '运行模式：纯本地离线运行（零网络权限、仅持久化用户所选文件授权）' }}</div>
-            <div>{{ activeLocale === 'en-US' ? 'Operator: Baotou Qingshan Jingcheng Kechuang Network Technology Studio (陕ICP备2026025219号)' : '运营主体：包头市青山区精诚科创网络科技工作室（陕ICP备2026025219号）' }}</div>
+            <div>{{ activeLocale === 'en-US' ? 'Operator: FWPT.CN (陕ICP备2026025219号-1)' : '运营主体：FWPT.CN（陕ICP备2026025219号-1）' }}</div>
             <div>{{ activeLocale === 'en-US' ? 'Contact: admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html' : '联系邮箱：admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html' }}</div>
           </template>
         </div>
@@ -926,9 +926,6 @@ function applyPreferences() {
           </button>
           <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html#guide')">
             <Icon name="externalLink" :size="12" /> {{ t('aboutDocs') }}
-          </button>
-          <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff-privacy.html')">
-            <Icon name="externalLink" :size="12" /> {{ activeLocale === 'en-US' ? 'Online Privacy' : '在线隐私政策' }}
           </button>
           <button type="button" class="btn sm" @click="handleOpenLink('https://github.com/wmsir/ClearDiff/issues')">
             <Icon name="externalLink" :size="12" /> {{ t('aboutFeedback') }}
