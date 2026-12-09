@@ -601,7 +601,11 @@ function decodePdfHex(hex: string): string {
 }
 
 async function inflateZlib(payload: Uint8Array): Promise<Uint8Array> {
-  const stream = new Blob([payload]).stream().pipeThrough(new DecompressionStream('deflate'));
+  // A fresh ArrayBuffer is a BlobPart. A Uint8Array parameter is Uint8Array<ArrayBufferLike>
+  // and is rejected by the DOM lib used in `vue-tsc`.
+  const copy = new ArrayBuffer(payload.byteLength);
+  new Uint8Array(copy).set(payload);
+  const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('deflate'));
   const buf = await new Response(stream).arrayBuffer();
   return new Uint8Array(buf);
 }

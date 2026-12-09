@@ -308,6 +308,7 @@ fn attr_u32(tag: &str, key: &str) -> Option<u32> {
 }
 
 /// WordprocessingML / DrawingML body text. Deletions are dropped; insertions are kept.
+#[allow(clippy::cognitive_complexity)]
 fn extract_ooxml(xml: &str) -> String {
     let mut out = String::new();
     let mut rest = xml.trim_start_matches('\u{feff}');
@@ -410,6 +411,7 @@ fn plain_inner(inner: &str) -> String {
     xml_unescape(inner.trim_matches('\u{feff}'))
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn extract_odf(xml: &str) -> String {
     let mut out = String::new();
     let mut rest = xml.trim_start_matches('\u{feff}');
@@ -494,6 +496,7 @@ fn extract_odf(xml: &str) -> String {
     out
 }
 
+#[allow(clippy::cognitive_complexity)]
 fn extract_pdf(raw: &[u8]) -> CoreResult<String> {
     if raw.len() < 5 || !raw.starts_with(b"%PDF") {
         return Err(CoreError::ParseError(
@@ -674,6 +677,7 @@ fn extract_rtf(data: &[u8]) -> CoreResult<String> {
     Ok(out)
 }
 
+#[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
 fn consume_rtf_control(
     data: &[u8],
     i: usize,
