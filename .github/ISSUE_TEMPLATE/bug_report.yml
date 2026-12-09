@@ -1,0 +1,37 @@
+name: 缺陷 / Bug
+description: 对比结果、崩溃、安装或数据安全问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 发生了什么
+      description: 期望行为与实际行为
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: ClearDiff 版本
+      placeholder: 1.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - HarmonyOS PC
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请不要附上合同、源码或其他敏感文件正文。可以用少量虚构样例说明。
+    validations:
+      required: true

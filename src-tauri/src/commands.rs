@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cleardiff_core::{
-    clean_display_path, decode_bytes, detect_language_from_path, detect_session_kind,
-    is_probably_binary, read_text_file, resolve_user_path, split_archive_virtual_path,
-    write_text_file, AppPreferences, FolderFilterPreset, SavedSession, SessionKind,
-    SessionStoreData, TextFileDocument, TextFileStats,
+    apply_document_extraction, clean_display_path, decode_bytes, detect_language_from_path,
+    detect_session_kind, is_probably_binary, read_text_file, resolve_user_path,
+    split_archive_virtual_path, write_text_file, AppPreferences, FolderFilterPreset, SavedSession,
+    SessionKind, SessionStoreData, TextFileDocument, TextFileStats,
 };
 use cleardiff_diff::{
     apply_patch_text, diff_texts, export_text_diff_html, export_unified_patch,
@@ -1001,7 +1001,7 @@ pub async fn read_text_file_cmd(
                 let rel_norm = rel.replace('\\', "/");
                 let file_name = rel_norm.rsplit('/').next().unwrap_or(&rel_norm).to_string();
                 let read_only = git_ref.trim() != REF_WORKING_TREE;
-                return Ok(TextFileDocument {
+                let mut doc = TextFileDocument {
                     language: detect_language_from_path(&rel_norm),
                     path,
                     file_name,
@@ -1014,7 +1014,11 @@ pub async fn read_text_file_cmd(
                     is_binary,
                     read_only,
                     modified_ms: None,
-                });
+                    source_format: String::new(),
+                    extraction_note: String::new(),
+                };
+                apply_document_extraction(&mut doc, &raw)?;
+                return Ok(doc);
             }
             return read_git_file_content(Path::new(repo), git_ref, rel);
         }
@@ -1041,7 +1045,7 @@ pub async fn read_text_file_cmd(
                 .next()
                 .unwrap_or(&inner_norm)
                 .to_string();
-            return Ok(TextFileDocument {
+            let mut doc = TextFileDocument {
                 language: detect_language_from_path(&inner_norm),
                 path,
                 file_name,
@@ -1054,7 +1058,11 @@ pub async fn read_text_file_cmd(
                 is_binary,
                 read_only: true,
                 modified_ms: None,
-            });
+                source_format: String::new(),
+                extraction_note: String::new(),
+            };
+            apply_document_extraction(&mut doc, &raw)?;
+            return Ok(doc);
         }
         let resolved = resolve_user_path(&path)?;
         read_text_file(&resolved, encoding_override.as_deref())

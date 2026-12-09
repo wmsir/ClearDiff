@@ -1,3 +1,4 @@
+pub mod document;
 pub mod encoding;
 pub mod error;
 pub mod session;
@@ -6,9 +7,11 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use document::document_format_of_path;
 pub use encoding::{
-    decode_bytes, decode_bytes_raw, detect_line_ending, encode_text, is_probably_binary,
-    read_text_file, write_text_file, LineEnding, TextFileDocument, TextFileStats,
+    apply_document_extraction, decode_bytes, decode_bytes_raw, detect_line_ending, encode_text,
+    is_probably_binary, read_text_file, write_text_file, LineEnding, TextFileDocument,
+    TextFileStats,
 };
 pub use error::{CoreError, CoreResult};
 pub use session::{
@@ -254,9 +257,11 @@ pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> Se
             SessionKind::PictureCompare
         }
         "csv" | "tsv" | "xlsx" | "xls" | "xlsm" | "ods" => SessionKind::TableCompare,
+        "docx" | "docm" | "dotx" | "dotm" | "odt" | "ott" | "rtf" | "pdf" | "pptx" | "pptm"
+        | "potx" | "odp" | "otp" => SessionKind::TextCompare,
         "exe" | "dll" | "so" | "dylib" | "bin" | "dat" | "o" | "obj" | "a" | "lib" | "wasm"
-        | "class" | "pyc" | "pdf" | "mp3" | "mp4" | "mkv" | "wav" | "flac" | "sqlite" | "db"
-        | "tar" | "gz" | "7z" | "rar" => SessionKind::HexCompare,
+        | "class" | "pyc" | "mp3" | "mp4" | "mkv" | "wav" | "flac" | "sqlite" | "db" | "tar"
+        | "gz" | "7z" | "rar" => SessionKind::HexCompare,
         _ => {
             // Peek first 4KB if file exists to detect binary files
             if let Ok(bytes) = read_head_bytes(left, 4096) {

@@ -17,8 +17,8 @@ use std::path::{Component, Path, PathBuf};
 
 use cleardiff_core::encoding::MAX_TEXT_FILE_BYTES;
 use cleardiff_core::{
-    atomic_write_bytes, clean_display_path, decode_bytes_raw, detect_session_kind, read_text_file,
-    resolve_user_path, validate_path, SessionKind,
+    atomic_write_bytes, clean_display_path, decode_bytes_raw, detect_session_kind,
+    document_format_of_path, read_text_file, resolve_user_path, validate_path, SessionKind,
 };
 use cleardiff_diff::{
     diff_texts, export_text_diff_html, export_unified_patch, DiffAlgorithmKind, DiffRowKind,
@@ -384,6 +384,9 @@ fn read_text(path: &Path) -> Result<String, String> {
 }
 
 fn read_text_strict_eol(path: &Path) -> Result<String, String> {
+    if document_format_of_path(path).is_some() {
+        return read_text(path);
+    }
     validate_path(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
     if !path.is_file() {
         return Err(format!("file not found: {}", clean_display_path(path)));

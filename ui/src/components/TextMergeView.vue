@@ -4,6 +4,7 @@ import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
 import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
+import { isDocumentPath } from '../utils/documentText';
 import type { MergeHunk, MergeResolution, SessionKind, ThreeWayMergeResult } from '../api/types';
 import { basename, countLines } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
@@ -516,7 +517,18 @@ async function saveMergedOutput() {
     if (!ok) return;
   }
   let target = outputPathIn.value.trim();
-  const needDialog = !target;
+  const blockedDocument = isDocumentPath(target);
+  const needDialog = !target || blockedDocument;
+  if (blockedDocument) {
+    emit(
+      'notify',
+      tr(
+        '提取出的正文不能写回 Word / PDF / 演示文稿，请另存为文本',
+        'Extracted text cannot overwrite Word, PDF, or presentation files. Save as text.',
+      ),
+      'info',
+    );
+  }
   if (needDialog) {
     const picked = await saveFileDialog(tr('保存三路合并结果', 'Save 3-Way Merge Result'), 'merged.txt');
     if (!picked) return;

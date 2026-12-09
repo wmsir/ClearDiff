@@ -53,6 +53,12 @@ pub struct TextFileDocument {
     pub is_binary: bool,
     pub read_only: bool,
     pub modified_ms: Option<i64>,
+    /// `docx` / `pdf` / `pptx` / `odt` / `odp` / `rtf` when `content` is extracted body text.
+    #[serde(default)]
+    pub source_format: String,
+    /// Bilingual note describing what the extraction included and left out.
+    #[serde(default)]
+    pub extraction_note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,7 +318,7 @@ pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResul
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64);
 
-    Ok(TextFileDocument {
+    let mut doc = TextFileDocument {
         language: detect_language_from_path(&display),
         path: display,
         file_name,
@@ -325,7 +331,35 @@ pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResul
         is_binary,
         read_only: meta.permissions().readonly(),
         modified_ms,
-    })
+        source_format: String::new(),
+        extraction_note: String::new(),
+    };
+    apply_document_extraction(&mut doc, &raw)?;
+    Ok(doc)
+}
+
+/// Replaces decoded bytes with extracted document body text when `file_name` is Word, PDF,
+/// PowerPoint, ODT/ODP, or RTF. Extracted documents are forced read-only so plain text cannot
+/// be written back over the original package.
+pub fn apply_document_extraction(doc: &mut TextFileDocument, raw: &[u8]) -> CoreResult<()> {
+    let Some(extracted) = crate::document::extract_document_bytes(&doc.file_name, raw)? else {
+        return Ok(());
+    };
+    doc.content = extracted.text;
+    doc.encoding = "UTF-8".to_string();
+    doc.has_bom = false;
+    doc.line_ending = LineEnding::Lf.as_str().to_string();
+    doc.line_count = if doc.content.is_empty() {
+        0
+    } else {
+        doc.content.split('\n').count()
+    };
+    doc.is_binary = false;
+    doc.read_only = true;
+    doc.language = "plaintext".to_string();
+    doc.source_format = extracted.format_id.to_string();
+    doc.extraction_note = extracted.note;
+    Ok(())
 }
 
 pub fn write_text_file(
@@ -336,6 +370,12 @@ pub fn write_text_file(
     with_bom: bool,
 ) -> CoreResult<TextFileStats> {
     validate_path(path)?;
+    if crate::document::document_format_of_path(path).is_some() {
+        return Err(CoreError::PermissionDenied(
+            "不能把提取出的纯文本覆盖回 Word / PDF / 演示文稿原文件，请另存为 .txt 或 .md / Cannot overwrite the original document with extracted plain text; save as .txt or .md"
+                .into(),
+        ));
+    }
     let (_, resolved_label, _) = resolve_encoding(encoding);
     let bytes = encode_text(content, encoding, line_ending, with_bom);
     crate::atomic_write_bytes(path, &bytes)?;

@@ -123,6 +123,9 @@ export interface TextFileDocument {
   isBinary: boolean;
   readOnly: boolean;
   modifiedMs?: number | null;
+  /** `docx` / `pdf` / `pptx` / `odt` / `odp` / `rtf` when content is extracted body text. */
+  sourceFormat?: string;
+  extractionNote?: string;
 }
 
 export interface TextFileStats {

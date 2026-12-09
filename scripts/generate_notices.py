@@ -100,6 +100,7 @@ def main() -> int:
         "| **calamine** | Excel (`.xlsx`/`.xls`/`.ods`) 原生解析引擎 | MIT | https://crates.io/crates/calamine |",
         "| **image & kamadak-exif** | 图像解码、像素比对与 EXIF 元数据解析 | MIT / Apache-2.0 / BSD-2-Clause | https://crates.io/crates/image |",
         "| **zip / tar / flate2 / sevenz-rust** | 全格式压缩包虚拟目录只读引擎 | MIT / Apache-2.0 | https://crates.io/crates/zip |",
+        "| **pdf-extract & lopdf** | PDF 文本层提取（正文比对，不含页面渲染） | MIT | https://crates.io/crates/pdf-extract |",
         "| **notify & trash & arboard** | 外部文件监听、系统回收站与原生剪贴板 | CC0 / MIT / Apache-2.0 | https://crates.io/crates/notify |",
         "",
         f"## 二、前端 npm 依赖清单 ({len(npm_pkgs)} packages from `ui/package-lock.json`)",

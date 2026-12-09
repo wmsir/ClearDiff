@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私下报告 / Report a vulnerability privately
+    url: https://github.com/wmsir/ClearDiff/blob/main/SECURITY.md
+    about: 请不要在公开 Issue 中贴出利用细节。也可邮件 admin@fwpt.cn，主题以 [ClearDiff Security] 开头。

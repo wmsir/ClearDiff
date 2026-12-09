@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
+import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentText';
 import {
   diffTexts,
   exportTextDiffHtml,
@@ -123,6 +124,8 @@ interface UndoSnapshot {
   rightBom: boolean;
   leftLang: string;
   rightLang: string;
+  leftSourceFormat: string;
+  rightSourceFormat: string;
   bookmarks: BookmarkAnchor[];
 }
 
@@ -189,6 +192,38 @@ const leftBom = ref(false);
 const rightBom = ref(false);
 const leftDirty = ref(false);
 const rightDirty = ref(false);
+const leftSourceFormat = ref('');
+const rightSourceFormat = ref('');
+const leftExtractionNote = ref('');
+const rightExtractionNote = ref('');
+
+function formatDisplay(id: string): string {
+  switch (id) {
+    case 'docx':
+      return 'Word';
+    case 'pdf':
+      return 'PDF';
+    case 'pptx':
+      return 'PowerPoint';
+    case 'odt':
+      return 'ODT';
+    case 'odp':
+      return 'ODP';
+    case 'rtf':
+      return 'RTF';
+    default:
+      return id.toUpperCase();
+  }
+}
+
+const extractionBanner = computed(() => {
+  const ids = [...new Set([leftSourceFormat.value, rightSourceFormat.value].filter(Boolean))];
+  if (ids.length === 0) return '';
+  return t('docExtractBanner').replace('{format}', ids.map(formatDisplay).join(' / '));
+});
+const extractionTitle = computed(() =>
+  [leftExtractionNote.value, rightExtractionNote.value].filter(Boolean).join('\n'),
+);
 const leftLocked = ref(false);
 const rightLocked = ref(false);
 const rowCtxMenu = ref<{ x: number; y: number; row: ExtendedDiffRow } | null>(null);
@@ -1093,6 +1128,8 @@ async function loadSide(
     const doc = await readTextFile(path, encodingOverride);
     if (side === 'left') {
       leftText.value = doc.content;
+      leftSourceFormat.value = doc.sourceFormat || '';
+      leftExtractionNote.value = doc.extractionNote || '';
       leftEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
       lastLoadedLeftEncoding.value = leftEncoding.value;
       leftEol.value = doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding;
@@ -1102,6 +1139,8 @@ async function loadSide(
       leftDirty.value = false;
     } else {
       rightText.value = doc.content;
+      rightSourceFormat.value = doc.sourceFormat || '';
+      rightExtractionNote.value = doc.extractionNote || '';
       rightEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
       lastLoadedRightEncoding.value = rightEncoding.value;
       rightEol.value = doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding;
@@ -1396,6 +1435,10 @@ function clearBoth() {
   rightLabel.value = '';
   leftLang.value = 'plaintext';
   rightLang.value = 'plaintext';
+  leftSourceFormat.value = '';
+  rightSourceFormat.value = '';
+  leftExtractionNote.value = '';
+  rightExtractionNote.value = '';
   leftDirty.value = false;
   rightDirty.value = false;
   bookmarkAnchors.value = [];
@@ -1427,6 +1470,8 @@ function captureSnapshot(): UndoSnapshot {
     rightBom: rightBom.value,
     leftLang: leftLang.value,
     rightLang: rightLang.value,
+    leftSourceFormat: leftSourceFormat.value,
+    rightSourceFormat: rightSourceFormat.value,
     bookmarks: bookmarkAnchors.value.map((b) => ({ ...b })),
   };
 }
@@ -1449,6 +1494,8 @@ function restoreSnapshot(snap: UndoSnapshot) {
   rightBom.value = snap.rightBom;
   leftLang.value = snap.leftLang;
   rightLang.value = snap.rightLang;
+  leftSourceFormat.value = snap.leftSourceFormat;
+  rightSourceFormat.value = snap.rightSourceFormat;
   bookmarkAnchors.value = snap.bookmarks.map((b) => ({ ...b }));
   if (pathsChanged) {
     emit('update-paths', leftPathInput.value, rightPathInput.value);
@@ -1504,6 +1551,8 @@ function swapSides() {
   [leftEol.value, rightEol.value] = [rightEol.value, leftEol.value];
   [leftBom.value, rightBom.value] = [rightBom.value, leftBom.value];
   [leftLang.value, rightLang.value] = [rightLang.value, leftLang.value];
+  [leftSourceFormat.value, rightSourceFormat.value] = [rightSourceFormat.value, leftSourceFormat.value];
+  [leftExtractionNote.value, rightExtractionNote.value] = [rightExtractionNote.value, leftExtractionNote.value];
   [leftDirty.value, rightDirty.value] = [rightDirty.value, leftDirty.value];
   bookmarkAnchors.value = bookmarkAnchors.value.map((b) => ({
     side: b.side === 'left' ? 'right' : 'left',
@@ -1703,14 +1752,18 @@ function extractVirtualFileName(path: string): string {
 }
 
 async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
+  const extracted = side === 'left' ? leftSourceFormat.value : rightSourceFormat.value;
+  if (extracted) forceSaveAs = true;
   let path = forceSaveAs ? '' : (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
   const isVirtual = !forceSaveAs && isVirtualReadOnlyPath(path);
-  const needDialog = !path || isVirtual || forceSaveAs;
+  const needDialog = !path || isVirtual || forceSaveAs || isDocumentPath(path);
   if (needDialog) {
     const labelHint = side === 'left' ? leftLabel.value : rightLabel.value;
     const labelName = basename(labelHint.includes(':') ? (labelHint.split(':').pop() ?? '') : labelHint);
     const existingName = basename((side === 'left' ? leftPathInput.value : rightPathInput.value).trim());
+    const sourcePath = (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
     const defaultName =
+      (extracted ? plainExportName(sourcePath) : '') ||
       (isVirtual ? extractVirtualFileName(path) : '') ||
       existingName ||
       labelName ||
@@ -1758,9 +1811,11 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
     }
     if (side === 'left') {
       leftDirty.value = false;
+      leftSourceFormat.value = documentKindFromPath(finalPath) || '';
       lastLoadedLeftEncoding.value = enc;
     } else {
       rightDirty.value = false;
+      rightSourceFormat.value = documentKindFromPath(finalPath) || '';
       lastLoadedRightEncoding.value = enc;
     }
     if (!leftDirty.value && !rightDirty.value) {
@@ -3231,6 +3286,17 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <div v-if="extractionBanner" class="doc-extract-banner" role="note" :title="extractionTitle">
+      <span>{{ extractionBanner }}</span>
+      <button
+        class="btn sm ghost"
+        type="button"
+        @click="emit('open-tab', 'hexCompare', leftPathInput, rightPathInput)"
+      >
+        {{ t('docOpenHex') }}
+      </button>
+    </div>
+
     <!-- Rules Drawer -->
     <div v-if="showRules" class="rules-bar">
       <label class="rule-check"><input v-model="diffOptions.ignoreCase" type="checkbox" @change="onRuleChange" /> {{ t('ignoreCase') }}</label>
@@ -4253,6 +4319,21 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.doc-extract-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--accent-soft);
+  color: var(--text-secondary);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.doc-extract-banner span {
+  flex: 1;
+  min-width: 0;
+}
 .rules-bar {
   display: flex;
   align-items: center;

@@ -55,6 +55,7 @@ import type {
 } from './types';
 import { activeLocale } from '../i18n';
 import { annotateMovedBlocks } from '../utils/movedBlocks';
+import { documentKindFromPath, extractDocumentFromBytes } from '../utils/documentText';
 import {
   extractZipEntry,
   isXlsxPath,
@@ -924,6 +925,29 @@ export async function readTextFileWeb(
   }
   const st = await assertFullReadableWeb(path);
   const bytes = await readRawBytesWeb(path);
+  const fileName = path.split(/[\\/]/).pop() || path;
+  if (documentKindFromPath(fileName)) {
+    const extracted = await extractDocumentFromBytes(fileName, bytes);
+    if (extracted) {
+      const content = extracted.text;
+      return {
+        path,
+        fileName,
+        content,
+        encoding: 'UTF-8',
+        hasBom: false,
+        lineEnding: 'LF',
+        byteSize: bytes.length,
+        lineCount: content === '' ? 0 : content.split('\n').length,
+        language: 'plaintext',
+        isBinary: false,
+        readOnly: true,
+        modifiedMs: DEMO_MTIMES.get(path) ?? (st && st.modifiedMs > 0 ? st.modifiedMs : Date.now()),
+        sourceFormat: extracted.format,
+        extractionNote: '',
+      };
+    }
+  }
   const decoded = decodeTextWithEncoding(bytes, encodingOverride);
   const content = decoded.text;
   const lines = content === '' ? 0 : content.split('\n').length;
@@ -3700,11 +3724,12 @@ export function exportTextHtmlWeb(
 
 export function detectSessionKindWeb(leftPath: string, rightPath: string, basePath?: string): SessionKind {
   if (basePath) return 'textMerge';
+  if (documentKindFromPath(leftPath) || documentKindFromPath(rightPath)) return 'textCompare';
   const ext = ((leftPath || rightPath).split('.').pop() || '').toLowerCase();
   if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'avif'].includes(ext)) return 'pictureCompare';
   if (['csv', 'tsv', 'xlsx', 'xlsm', 'xls'].includes(ext)) return 'tableCompare';
   if (isZipArchivePath(leftPath) || isZipArchivePath(rightPath)) return 'folderCompare';
-  if (['bin', 'exe', 'dll', 'so', 'dylib', 'wasm', 'dat', 'pdf'].includes(ext)) return 'hexCompare';
+  if (['bin', 'exe', 'dll', 'so', 'dylib', 'wasm', 'dat'].includes(ext)) return 'hexCompare';
   if (!ext || leftPath.endsWith('/') || rightPath.endsWith('/')) return 'folderCompare';
   return 'textCompare';
 }
