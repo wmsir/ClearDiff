@@ -436,6 +436,30 @@ fn is_virtual_archive_path(raw: &str) -> Option<(&str, &str)> {
     Some(pair)
 }
 
+fn is_readonly_virtual_path(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"');
+    parse_git_virtual_path(trimmed).is_some() || is_virtual_archive_path(trimmed).is_some()
+}
+
+fn validate_report_output_path(path: &str) -> cleardiff_core::CoreResult<PathBuf> {
+    if is_readonly_virtual_path(path) {
+        return Err(cleardiff_core::CoreError::PermissionDenied(
+            "无法直接将报告写入只读虚拟路径（Git 历史版本或压缩包条目） / Cannot write report to read-only virtual path"
+                .into(),
+        ));
+    }
+    let resolved = resolve_user_path(path)?;
+    if cleardiff_core::document::document_format_of_path(&resolved).is_some()
+        || cleardiff_core::document::document_format_of_name(path).is_some()
+    {
+        return Err(cleardiff_core::CoreError::PermissionDenied(
+            "不能将报告覆盖写入 Word / PDF / 演示文稿 / RTF 文档原文件，请使用 .html / .csv / .patch / .txt / .md / Cannot overwrite an Office, PDF, or RTF document with a report"
+                .into(),
+        ));
+    }
+    Ok(resolved)
+}
+
 fn run_git_command(repo_root: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
     cleardiff_git::repo::git_command(Some(repo_root))
         .args(args)
@@ -991,6 +1015,29 @@ pub async fn read_text_file_cmd(
                         "Git 文件体积超过 64 MB 限制 / Git file exceeds 64 MB limit".into(),
                     ));
                 }
+                let rel_norm = rel.replace('\\', "/");
+                let file_name = rel_norm.rsplit('/').next().unwrap_or(&rel_norm).to_string();
+                let read_only = git_ref.trim() != REF_WORKING_TREE;
+                if cleardiff_core::document::document_format_of_name(&file_name).is_some() {
+                    let mut doc = TextFileDocument {
+                        language: "plaintext".to_string(),
+                        path,
+                        file_name,
+                        content: String::new(),
+                        encoding: "UTF-8".to_string(),
+                        has_bom: false,
+                        line_ending: "LF".to_string(),
+                        byte_size: raw.len() as u64,
+                        line_count: 0,
+                        is_binary: false,
+                        read_only: true,
+                        modified_ms: None,
+                        source_format: String::new(),
+                        extraction_note: String::new(),
+                    };
+                    apply_document_extraction(&mut doc, &raw)?;
+                    return Ok(doc);
+                }
                 let is_binary = is_probably_binary(&raw);
                 let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, Some(enc_ovr));
                 let line_count = if content.is_empty() {
@@ -998,10 +1045,7 @@ pub async fn read_text_file_cmd(
                 } else {
                     content.split('\n').count()
                 };
-                let rel_norm = rel.replace('\\', "/");
-                let file_name = rel_norm.rsplit('/').next().unwrap_or(&rel_norm).to_string();
-                let read_only = git_ref.trim() != REF_WORKING_TREE;
-                let mut doc = TextFileDocument {
+                return Ok(TextFileDocument {
                     language: detect_language_from_path(&rel_norm),
                     path,
                     file_name,
@@ -1016,9 +1060,7 @@ pub async fn read_text_file_cmd(
                     modified_ms: None,
                     source_format: String::new(),
                     extraction_note: String::new(),
-                };
-                apply_document_extraction(&mut doc, &raw)?;
-                return Ok(doc);
+                });
             }
             return read_git_file_content(Path::new(repo), git_ref, rel);
         }
@@ -1032,6 +1074,31 @@ pub async fn read_text_file_cmd(
                     "压缩包条目体积超过 64 MB 限制 / Archive entry exceeds 64 MB limit".into(),
                 ));
             }
+            let file_name = inner_norm
+                .rsplit('/')
+                .next()
+                .unwrap_or(&inner_norm)
+                .to_string();
+            if cleardiff_core::document::document_format_of_name(&file_name).is_some() {
+                let mut doc = TextFileDocument {
+                    language: "plaintext".to_string(),
+                    path,
+                    file_name,
+                    content: String::new(),
+                    encoding: "UTF-8".to_string(),
+                    has_bom: false,
+                    line_ending: "LF".to_string(),
+                    byte_size: raw.len() as u64,
+                    line_count: 0,
+                    is_binary: false,
+                    read_only: true,
+                    modified_ms: None,
+                    source_format: String::new(),
+                    extraction_note: String::new(),
+                };
+                apply_document_extraction(&mut doc, &raw)?;
+                return Ok(doc);
+            }
             let is_binary = is_probably_binary(&raw);
             let (content, encoding, has_bom, line_ending) =
                 decode_bytes(&raw, encoding_override.as_deref());
@@ -1040,12 +1107,7 @@ pub async fn read_text_file_cmd(
             } else {
                 content.split('\n').count()
             };
-            let file_name = inner_norm
-                .rsplit('/')
-                .next()
-                .unwrap_or(&inner_norm)
-                .to_string();
-            let mut doc = TextFileDocument {
+            return Ok(TextFileDocument {
                 language: detect_language_from_path(&inner_norm),
                 path,
                 file_name,
@@ -1060,9 +1122,7 @@ pub async fn read_text_file_cmd(
                 modified_ms: None,
                 source_format: String::new(),
                 extraction_note: String::new(),
-            };
-            apply_document_extraction(&mut doc, &raw)?;
-            return Ok(doc);
+            });
         }
         let resolved = resolve_user_path(&path)?;
         read_text_file(&resolved, encoding_override.as_deref())
@@ -1095,7 +1155,7 @@ pub async fn save_text_file_cmd(
         state.watcher.mark_self_write(&p);
     }
     let res = tokio::task::spawn_blocking(move || {
-        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
+        if is_readonly_virtual_path(&path) {
             return Err(cleardiff_core::CoreError::PermissionDenied(
                 "无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目），请使用另存为 / Cannot overwrite read-only virtual path".into(),
             ));
@@ -1456,7 +1516,7 @@ pub async fn save_table_cell_edits_cmd(
     }
     let p_after = path.clone();
     let res = tokio::task::spawn_blocking(move || {
-        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
+        if is_readonly_virtual_path(&path) {
             return Err(cleardiff_core::CoreError::PermissionDenied(
                 "无法直接修改只读虚拟路径表格 / Cannot save edits to read-only virtual path"
                     .into(),
@@ -1546,7 +1606,7 @@ pub async fn patch_hex_file_cmd(
     }
     let p_after = path.clone();
     let res = tokio::task::spawn_blocking(move || {
-        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
+        if is_readonly_virtual_path(&path) {
             return Err(cleardiff_core::CoreError::PermissionDenied(
                 "无法直接修改只读 Git 历史版本或压缩包二进制文件 / Cannot patch read-only Git or archive blob"
                     .into(),
@@ -1684,11 +1744,11 @@ pub async fn write_report_file_cmd(
     path: String,
     content: String,
 ) -> Result<String, String> {
-    if let Ok(p) = resolve_user_path(&path) {
+    if let Ok(p) = validate_report_output_path(&path) {
         state.watcher.mark_self_write(&p);
     }
     let res = tokio::task::spawn_blocking(move || {
-        let p = resolve_user_path(&path)?;
+        let p = validate_report_output_path(&path)?;
         cleardiff_core::atomic_write_bytes(&p, content.as_bytes())?;
         Ok::<String, cleardiff_core::CoreError>(clean_display_path(&p))
     })
@@ -1709,7 +1769,7 @@ pub async fn write_binary_file_cmd(
         state.watcher.mark_self_write(&p);
     }
     let res = tokio::task::spawn_blocking(move || {
-        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
+        if is_readonly_virtual_path(&path) {
             return Err(cleardiff_core::CoreError::PermissionDenied(
                 "无法直接覆盖只读虚拟路径 / Cannot overwrite read-only virtual path".into(),
             ));
@@ -2056,7 +2116,10 @@ pub async fn unstage_git_file_cmd(repo_root: String, rel_path: String) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{is_virtual_archive_path, validate_https_url, validate_virtual_rel_path};
+    use super::{
+        is_virtual_archive_path, validate_https_url, validate_report_output_path,
+        validate_virtual_rel_path,
+    };
 
     #[test]
     fn validates_https_urls_strictly() {
@@ -2103,5 +2166,19 @@ mod tests {
             is_virtual_archive_path("/tmp/app.tar.gz!/README.md"),
             Some(("/tmp/app.tar.gz", "README.md"))
         );
+    }
+
+    #[test]
+    fn report_output_rejects_virtual_paths_and_document_formats() {
+        assert!(validate_report_output_path("git::/repo::HEAD::report.html").is_err());
+        assert!(validate_report_output_path("C:/tmp/bundle.zip!/report.html").is_err());
+        assert!(validate_report_output_path("contract.docx").is_err());
+        assert!(validate_report_output_path("spec.PDF").is_err());
+        assert!(validate_report_output_path("deck.pptx").is_err());
+        assert!(validate_report_output_path("memo.rtf").is_err());
+        assert!(validate_report_output_path("notes.odt").is_err());
+        assert!(validate_report_output_path("report.html").is_ok());
+        assert!(validate_report_output_path("diff.patch").is_ok());
+        assert!(validate_report_output_path("summary.csv").is_ok());
     }
 }

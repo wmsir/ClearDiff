@@ -98,6 +98,71 @@
                 "scheme": "file",
                 "type": "application/xml",
                 "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "com.adobe.pdf",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "org.openxmlformats.wordprocessingml.document",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "com.microsoft.word.doc",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "general.rich-text",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "type": "application/rtf",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "org.openxmlformats.presentationml.presentation",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "org.openxmlformats.spreadsheetml.sheet",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "org.oasis.opendocument.text",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "org.oasis.opendocument.presentation",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "org.oasis.opendocument.spreadsheet",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "general.zip-archive",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "general.image",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "general.source-code",
+                "maxFileSupported": 3
               }
             ]
           }

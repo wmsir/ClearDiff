@@ -5,6 +5,7 @@ import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
 import {
+  detectSessionKind,
   executeFolderSync,
   isTauriRuntime,
   loadSessionStore,
@@ -14,12 +15,13 @@ import {
 import type {
   CompareCriteria,
   FolderCompareOptions,
+  SessionKind,
   SyncActionItem,
   SyncExecutionReport,
   SyncPlan,
   SyncPreset,
 } from '../api/types';
-import { formatBytes } from '../utils/format';
+import { basename, formatBytes } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
 
 const CRITERIA_VALUES: readonly CompareCriteria[] = ['timestampSize', 'binary', 'crc32', 'sha256', 'rulesBased'];
@@ -51,7 +53,7 @@ const emit = defineEmits<{
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
   (e: 'status', text: string): void;
   (e: 'update-default-options', opts: Record<string, unknown>): void;
-  (e: 'open-tab', kind: 'folderCompare' | 'textCompare' | 'hexCompare', leftPath: string, rightPath: string): void;
+  (e: 'open-tab', kind: SessionKind, leftPath: string, rightPath: string, title?: string): void;
 }>();
 
 function tr(zh: string, en: string): string {
@@ -276,7 +278,7 @@ async function previewSync(opts: { silent?: boolean; preserveReport?: boolean } 
 
 async function runSyncNow() {
   if (!plan.value) return;
-  const enabledItems = plan.value.items.filter((i) => i.enabled);
+  const enabledItems = plan.value.items.filter((i) => i.enabled && isActionSelectable(i.action));
   if (enabledItems.length === 0) {
     emit('notify', tr('没有勾选任何同步项', 'No sync actions selected'), 'info');
     return;
@@ -357,11 +359,15 @@ async function browseSide(side: 'left' | 'right') {
   if (leftInput.value.trim() && rightInput.value.trim()) void previewSync();
 }
 
+function isActionSelectable(action: SyncActionItem['action']): boolean {
+  return action !== 'conflict' && action !== 'skip';
+}
+
 function toggleAll(val: boolean) {
   if (!plan.value) return;
   let changed = false;
   for (const item of plan.value.items) {
-    if (item.action !== 'conflict' && item.enabled !== val) {
+    if (isActionSelectable(item.action) && item.enabled !== val) {
       item.enabled = val;
       changed = true;
     }
@@ -370,20 +376,58 @@ function toggleAll(val: boolean) {
 }
 
 function toggleItemRow(item: SyncActionItem) {
-  if (item.action !== 'conflict') {
+  if (isActionSelectable(item.action)) {
     item.enabled = !item.enabled;
     triggerRef(plan);
   }
 }
 
 function setItemEnabled(item: SyncActionItem, enabled: boolean) {
-  if (item.action !== 'conflict' && item.enabled !== enabled) {
+  if (isActionSelectable(item.action) && item.enabled !== enabled) {
     item.enabled = enabled;
     triggerRef(plan);
   }
 }
 
-const activeItemsCount = computed(() => plan.value?.items.filter((i) => i.enabled).length ?? 0);
+const activeItemsCount = computed(
+  () => plan.value?.items.filter((i) => i.enabled && isActionSelectable(i.action)).length ?? 0,
+);
+
+function joinRootAndRel(root: string, rel: string): string {
+  const cleanRel = rel.replace(/^[/\\]+/, '');
+  if (!root) return cleanRel;
+  if (root.includes('\\') && !root.startsWith('demo://')) {
+    return `${root.replace(/[\\/]+$/, '')}\\${cleanRel.replace(/\//g, '\\')}`;
+  }
+  return `${root.replace(/\/+$/, '')}/${cleanRel.replace(/\\/g, '/')}`;
+}
+
+async function inspectSyncItem(item: SyncActionItem) {
+  if (!plan.value || item.isDir) return;
+  if (/文件\s*vs\s*文件夹|file\s*vs\s*folder/i.test(item.reason)) {
+    emit('notify', tr('类型冲突（文件与文件夹同名），无法直接对比内容', 'Type conflict (file vs folder) — cannot open file diff'), 'info');
+    return;
+  }
+  const fullL = joinRootAndRel(plan.value.leftRoot, item.relPath);
+  const fullR = joinRootAndRel(plan.value.rightRoot, item.relPath);
+  let lPath = fullL;
+  let rPath = fullR;
+  const reason = item.reason || '';
+  if (item.action === 'deleteLeft') {
+    rPath = '';
+  } else if (item.action === 'deleteRight') {
+    lPath = '';
+  } else if (item.action === 'copyLeftToRight' && /仅左侧|镜像新增|left\s*only/i.test(reason)) {
+    rPath = '';
+  } else if (item.action === 'copyRightToLeft' && /仅右侧|镜像新增|right\s*only/i.test(reason)) {
+    lPath = '';
+  }
+  const probeL = lPath || rPath;
+  const probeR = rPath || lPath;
+  const detected = await detectSessionKind(probeL, probeR);
+  const finalKind: SessionKind = detected === 'folderCompare' ? 'textCompare' : detected;
+  emit('open-tab', finalKind, lPath, rPath, basename(item.relPath));
+}
 
 // Virtual windowing for large sync plans (> 250 items)
 const planItems = computed(() => plan.value?.items ?? []);
@@ -615,13 +659,16 @@ onMounted(() => {
             v-for="item in renderedItems"
             :key="item.relPath + item.action"
             tabindex="0"
+            :class="{ 'sync-file-row': !item.isDir }"
+            :title="!item.isDir ? t('syncRowDblClickTip') : undefined"
             @keydown.space.prevent="toggleItemRow(item)"
+            @dblclick="inspectSyncItem(item)"
           >
-            <td style="text-align: center">
+            <td style="text-align: center" @dblclick.stop>
               <input
                 :checked="item.enabled"
                 type="checkbox"
-                :disabled="item.action === 'conflict'"
+                :disabled="!isActionSelectable(item.action)"
                 @change="setItemEnabled(item, ($event.target as HTMLInputElement).checked)"
               />
             </td>
@@ -743,6 +790,9 @@ onMounted(() => {
 }
 .sync-table tr:hover {
   background: var(--bg-hover);
+}
+.sync-table tr.sync-file-row {
+  cursor: pointer;
 }
 .sync-table tbody tr:focus-visible {
   outline: 1.5px solid var(--accent);

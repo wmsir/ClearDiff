@@ -235,7 +235,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown, true));
 }
 
 .app-dialog-card.danger .app-dialog-logo {
-  color: var(--danger);
+  color: var(--diff-red, #dc2626);
 }
 
 @keyframes app-dialog-pop {

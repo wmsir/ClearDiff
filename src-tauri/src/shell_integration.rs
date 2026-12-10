@@ -42,6 +42,7 @@ struct InstanceInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum InstanceMessage {
+    Ping,
     OpenCompare {
         token: String,
         args: CliLaunchArgs,
@@ -315,12 +316,29 @@ fn basename_for_menu(path: &str) -> String {
     }
 }
 
+fn is_patch_file_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("patch") || e.eq_ignore_ascii_case("diff"))
+}
+
 pub fn build_launch_args_from_paths(paths: &[String]) -> Option<CliLaunchArgs> {
     if paths.is_empty() {
         return None;
     }
     if paths.len() == 1 {
-        let left_path = paths[0].clone();
+        let single = &paths[0];
+        if is_patch_file_path(single) {
+            return Some(CliLaunchArgs {
+                kind: SessionKind::PatchApply,
+                left_path: String::new(),
+                right_path: single.clone(),
+                base_path: None,
+                output_path: None,
+            });
+        }
+        let left_path = single.clone();
         let lp = Path::new(&left_path);
         let kind = if lp.is_dir() || is_archive_path(lp) {
             SessionKind::FolderCompare
@@ -338,10 +356,19 @@ pub fn build_launch_args_from_paths(paths: &[String]) -> Option<CliLaunchArgs> {
     let left_path = paths[0].clone();
     let right_path = paths[1].clone();
     let base_path = paths.get(2).cloned();
+    let output_path = paths.get(3).cloned();
     let lp = Path::new(&left_path);
     let rp = Path::new(&right_path);
     let bp = base_path.as_deref().map(Path::new);
-    let kind = if bp.is_some() && lp.is_dir() && rp.is_dir() {
+    let kind = if bp.is_none()
+        && is_patch_file_path(&right_path)
+        && !is_patch_file_path(&left_path)
+    {
+        SessionKind::PatchApply
+    } else if bp.is_some()
+        && (lp.is_dir() || is_archive_path(lp))
+        && (rp.is_dir() || is_archive_path(rp))
+    {
         SessionKind::FolderMerge
     } else {
         detect_session_kind(lp, rp, bp)
@@ -351,7 +378,7 @@ pub fn build_launch_args_from_paths(paths: &[String]) -> Option<CliLaunchArgs> {
         left_path,
         right_path,
         base_path,
-        output_path: None,
+        output_path,
     })
 }
 
@@ -470,6 +497,32 @@ fn collect_batched_shell_paths(initial: Vec<String>) -> Option<Vec<String>> {
     Some(final_paths)
 }
 
+/// Verifies that the process listening on `info.port` is genuinely the ClearDiff IPC server
+/// (matching `info.pid`) before trusting the port or transmitting auth tokens / file paths.
+fn probe_instance_ping(info: &InstanceInfo, timeout: Duration) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(timeout));
+    if stream.write_all(b"{\"kind\":\"ping\"}\n").is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    let Some(reply) = read_ipc_line_bounded(&mut stream, 64, deadline) else {
+        return false;
+    };
+    let trimmed = reply.trim();
+    if trimmed == "CLEARDIFF_PONG" {
+        return true;
+    }
+    if let Some(pid_str) = trimmed.strip_prefix("CLEARDIFF_PONG ") {
+        return pid_str.trim().parse::<u32>().ok() == Some(info.pid);
+    }
+    false
+}
+
 fn try_send_instance_message(msg_builder: impl FnOnce(String) -> InstanceMessage) -> bool {
     let Ok(raw) = std::fs::read_to_string(instance_info_path()) else {
         return false;
@@ -477,6 +530,9 @@ fn try_send_instance_message(msg_builder: impl FnOnce(String) -> InstanceMessage
     let Ok(info) = serde_json::from_str::<InstanceInfo>(&raw) else {
         return false;
     };
+    if !probe_instance_ping(&info, Duration::from_millis(200)) {
+        return false;
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
         return false;
@@ -520,8 +576,31 @@ fn is_existing_instance_alive(info_path: &Path) -> bool {
     if info.pid == std::process::id() {
         return false;
     }
-    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok()
+    probe_instance_ping(&info, Duration::from_millis(150))
+}
+
+/// Focuses the main window and dispatches a compare request either directly to the frontend event
+/// listener or into `AppState::pending_open_compares` if the webview has not finished mounting yet.
+pub fn dispatch_open_compare(app: &tauri::AppHandle, args: CliLaunchArgs) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    let mut should_emit = true;
+    if let Some(state) = app.try_state::<crate::commands::AppState>() {
+        if let Ok(mut pending) = state.pending_open_compares.lock() {
+            if !state.open_compare_listener_ready.load(Ordering::Acquire) {
+                if pending.len() < 64 {
+                    pending.push(args.clone());
+                }
+                should_emit = false;
+            }
+        }
+    }
+    if should_emit {
+        let _ = app.emit("cleardiff://open-compare", &args);
+    }
 }
 
 /// Starts a lightweight localhost IPC listener so right-click shell invocations open tabs
@@ -574,10 +653,21 @@ pub fn start_instance_ipc_server(app: tauri::AppHandle) {
                 let Some(line) = read_ipc_line_bounded(&mut stream, 65_536, deadline) else {
                     return;
                 };
-                let Ok(msg) = serde_json::from_str::<InstanceMessage>(line.trim()) else {
+                let trimmed = line.trim();
+                if trimmed == "PING" {
+                    let _ = stream
+                        .write_all(format!("CLEARDIFF_PONG {}\n", std::process::id()).as_bytes());
+                    return;
+                }
+                let Ok(msg) = serde_json::from_str::<InstanceMessage>(trimmed) else {
                     return;
                 };
                 match msg {
+                    InstanceMessage::Ping => {
+                        let _ = stream.write_all(
+                            format!("CLEARDIFF_PONG {}\n", std::process::id()).as_bytes(),
+                        );
+                    }
                     InstanceMessage::OpenCompare {
                         token: req_token,
                         args,
@@ -587,25 +677,7 @@ pub fn start_instance_ipc_server(app: tauri::AppHandle) {
                             return;
                         }
                         let _ = stream.write_all(b"OK\n");
-                        if let Some(win) = app_clone.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
-                        let mut should_emit = true;
-                        if let Some(state) = app_clone.try_state::<crate::commands::AppState>() {
-                            if let Ok(mut pending) = state.pending_open_compares.lock() {
-                                if !state.open_compare_listener_ready.load(Ordering::Acquire) {
-                                    if pending.len() < 64 {
-                                        pending.push(args.clone());
-                                    }
-                                    should_emit = false;
-                                }
-                            }
-                        }
-                        if should_emit {
-                            let _ = app_clone.emit("cleardiff://open-compare", &args);
-                        }
+                        dispatch_open_compare(&app_clone, args);
                     }
                     InstanceMessage::ShellNotice {
                         token: req_token,
@@ -707,7 +779,7 @@ pub fn handle_shell_cli_early() -> ShellEarlyAction {
             let Some(collected) = collect_batched_shell_paths(raw_paths) else {
                 return ShellEarlyAction::Exit(0);
             };
-            if collected.len() == 1 {
+            if collected.len() == 1 && !is_patch_file_path(&collected[0]) {
                 write_saved_left_path(&collected[0]);
                 let _ = update_compare_with_left_menu(&collected[0]);
             }
@@ -1183,5 +1255,55 @@ mod tests {
         assert_eq!(strip_shell_quotes_and_drive_root("D:\""), "D:\\");
         assert_eq!(strip_shell_quotes_and_drive_root("\"D:\\\""), "D:\\");
         assert_eq!(strip_shell_quotes_and_drive_root("C:\\work\\a.txt"), "C:\\work\\a.txt");
+    }
+
+    #[test]
+    fn instance_ping_rejects_foreign_ports_and_accepts_matching_pong() {
+        let spawn_responder = |response: &'static [u8]| -> u16 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 256];
+                    let _ = stream.read(&mut buf);
+                    if !response.is_empty() {
+                        let _ = stream.write_all(response);
+                    }
+                }
+            });
+            port
+        };
+
+        let foreign_port = spawn_responder(b"HTTP/1.1 400 Bad Request\r\n");
+        let foreign = InstanceInfo {
+            port: foreign_port,
+            token: "secret".into(),
+            pid: 999_999,
+        };
+        assert!(!probe_instance_ping(&foreign, Duration::from_millis(250)));
+
+        let silent_port = spawn_responder(b"");
+        let silent = InstanceInfo {
+            port: silent_port,
+            token: "secret".into(),
+            pid: 999_999,
+        };
+        assert!(!probe_instance_ping(&silent, Duration::from_millis(250)));
+
+        let wrong_pid_port = spawn_responder(b"CLEARDIFF_PONG 12345\n");
+        let wrong_pid = InstanceInfo {
+            port: wrong_pid_port,
+            token: "secret".into(),
+            pid: 54321,
+        };
+        assert!(!probe_instance_ping(&wrong_pid, Duration::from_millis(250)));
+
+        let valid_port = spawn_responder(b"CLEARDIFF_PONG 54321\n");
+        let valid = InstanceInfo {
+            port: valid_port,
+            token: "secret".into(),
+            pid: 54321,
+        };
+        assert!(probe_instance_ping(&valid, Duration::from_millis(250)));
     }
 }

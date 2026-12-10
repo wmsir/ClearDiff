@@ -812,11 +812,31 @@ fn build_text_document(
             "{rel_path} 超过文本对比上限 64MB / Exceeds 64MB text compare limit"
         )));
     }
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+    if cleardiff_core::document::document_format_of_name(&file_name).is_some() {
+        let mut doc = TextFileDocument {
+            language: "plaintext".to_string(),
+            path: display_path,
+            file_name,
+            content: String::new(),
+            encoding: "UTF-8".to_string(),
+            has_bom: false,
+            line_ending: "LF".to_string(),
+            byte_size: raw.len() as u64,
+            line_count: 0,
+            is_binary: false,
+            read_only: true,
+            modified_ms,
+            source_format: String::new(),
+            extraction_note: String::new(),
+        };
+        apply_document_extraction(&mut doc, raw)?;
+        return Ok(doc);
+    }
     let is_binary = is_probably_binary(raw);
     let (content, encoding, has_bom, line_ending) = decode_bytes(raw, None);
     let line_count = count_lines(&content);
-    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
-    let mut doc = TextFileDocument {
+    Ok(TextFileDocument {
         language: detect_language_from_path(rel_path),
         path: display_path,
         file_name,
@@ -831,9 +851,7 @@ fn build_text_document(
         modified_ms,
         source_format: String::new(),
         extraction_note: String::new(),
-    };
-    apply_document_extraction(&mut doc, raw)?;
-    Ok(doc)
+    })
 }
 
 /// Reads a single file from `WORKING_TREE`, `INDEX`, or any commit/branch/tag ref and decodes it

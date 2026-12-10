@@ -72,6 +72,7 @@ import type {
   WorkbenchTab,
 } from './api/types';
 import { basename } from './utils/format';
+import { extractDocumentFromBytes, isDocumentPath } from './utils/documentText';
 
 const FALLBACK_VERSION = __APP_VERSION__;
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
@@ -1227,9 +1228,14 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
 
     // 2 items: instant L ⇄ R compare (reuse blank matching tab or deduplicate identical tab)
     if (cleanPaths.length === 2) {
-      const [p0, p1] = cleanPaths;
-      const isSecondPatch = /\.(patch|diff)$/i.test(p1) && !/\.(patch|diff)$/i.test(p0);
-      const kind: SessionKind = isSecondPatch ? 'patchApply' : await detectSessionKind(p0, p1);
+      let [p0, p1] = cleanPaths;
+      const isP0Patch = /\.(patch|diff)$/i.test(p0);
+      const isP1Patch = /\.(patch|diff)$/i.test(p1);
+      const isPatchPair = isP0Patch !== isP1Patch;
+      if (isP0Patch && !isP1Patch) {
+        [p0, p1] = [p1, p0];
+      }
+      const kind: SessionKind = isPatchPair ? 'patchApply' : await detectSessionKind(p0, p1);
       const existing = tabs.value.find(
         (tab) => tab.kind === kind && tab.leftPath === p0 && tab.rightPath === p1,
       );
@@ -1352,6 +1358,17 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
 }
 
 const MAX_BROWSER_DROP_TEXT_BYTES = 32 * 1024 * 1024;
+const BROWSER_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|svg|avif)$/i;
+const BROWSER_BINARY_EXT_RE =
+  /\.(xlsx|xls|xlsm|xlsb|ods|zip|jar|war|ear|apk|aar|nupkg|vsix|whl|tar|gz|tgz|7z|rar|exe|dll|so|dylib|bin|wasm|class|pyc|o|obj|a|lib|mp3|mp4|mov|avi|mkv|wav|flac|ttf|otf|woff2?)$/i;
+
+function isBrowserImageFile(file: File): boolean {
+  return file.type.startsWith('image/') || BROWSER_IMAGE_EXT_RE.test(file.name);
+}
+
+function isBrowserPatchFile(file: File): boolean {
+  return /\.(patch|diff)$/i.test(file.name);
+}
 
 function readBrowserFileAsText(file: File): Promise<string> {
   if (file.size > MAX_BROWSER_DROP_TEXT_BYTES) {
@@ -1363,6 +1380,54 @@ function readBrowserFileAsText(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
     reader.readAsText(file);
   });
+}
+
+function readBrowserFileAsDataUrl(file: File): Promise<string> {
+  if (file.size > MAX_BROWSER_DROP_TEXT_BYTES) {
+    return Promise.reject(new Error(`File "${file.name}" exceeds the 32 MB browser drop limit`));
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error ?? new Error(`Failed to read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function hasBinaryNullBytes(file: File): Promise<boolean> {
+  const headBuf = await file.slice(0, 8192).arrayBuffer();
+  const bytes = new Uint8Array(headBuf);
+  if (bytes.length >= 2) {
+    // Allow UTF-16 LE / BE BOM text files
+    if ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff)) {
+      return false;
+    }
+  }
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+}
+
+async function readBrowserDropTextOrDoc(
+  file: File,
+): Promise<{ text: string; unsupportedBinary: false } | { text: ''; unsupportedBinary: true }> {
+  if (file.size > MAX_BROWSER_DROP_TEXT_BYTES) {
+    throw new Error(`File "${file.name}" exceeds the 32 MB browser drop limit`);
+  }
+  if (isDocumentPath(file.name)) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const extracted = await extractDocumentFromBytes(file.name, bytes);
+    if (!extracted) {
+      return { text: '', unsupportedBinary: true };
+    }
+    return { text: extracted.text, unsupportedBinary: false };
+  }
+  if (BROWSER_BINARY_EXT_RE.test(file.name) || (await hasBinaryNullBytes(file))) {
+    return { text: '', unsupportedBinary: true };
+  }
+  const text = await readBrowserFileAsText(file);
+  return { text, unsupportedBinary: false };
 }
 
 async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
@@ -1383,24 +1448,100 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
   const cur = activeTab.value;
 
   try {
+    // 2+ images -> Picture Compare via data URLs
+    if (files.length >= 2 && isBrowserImageFile(files[0]) && isBrowserImageFile(files[1])) {
+      const [leftImg, rightImg] = await Promise.all([
+        readBrowserFileAsDataUrl(files[0]),
+        readBrowserFileAsDataUrl(files[1]),
+      ]);
+      const title = `${files[0].name} ⇄ ${files[1].name}`;
+      if (cur && cur.kind === 'pictureCompare' && isTabEmpty(cur)) {
+        updateTabPaths(cur, leftImg, rightImg);
+        cur.title = title;
+      } else {
+        openTab('pictureCompare', leftImg, rightImg, title);
+      }
+      notify(
+        isEn
+          ? `Loaded images ${title} for comparison`
+          : `已载入图片 ${title} 并立即对比`,
+        'success',
+      );
+      return;
+    }
+
+    // 2 files where exactly one is a .patch/.diff -> Apply Patch (regardless of order)
+    if (files.length === 2 && isBrowserPatchFile(files[0]) !== isBrowserPatchFile(files[1])) {
+      const targetFile = isBrowserPatchFile(files[0]) ? files[1] : files[0];
+      const patchFile = isBrowserPatchFile(files[0]) ? files[0] : files[1];
+      const [targetRes, patchRes] = await Promise.all([
+        readBrowserDropTextOrDoc(targetFile),
+        readBrowserDropTextOrDoc(patchFile),
+      ]);
+      if (targetRes.unsupportedBinary || patchRes.unsupportedBinary) {
+        notify(t('browserDropBinaryHint'), 'info');
+        return;
+      }
+      const title = `${targetFile.name} + ${patchFile.name}`;
+      openTab('patchApply', '', '', title, undefined, undefined, {
+        initialLeftText: targetRes.text,
+        initialRightText: patchRes.text,
+      });
+      notify(
+        isEn
+          ? `Loaded target "${targetFile.name}" + patch "${patchFile.name}"`
+          : `已载入目标「${targetFile.name}」与补丁「${patchFile.name}」`,
+        'success',
+      );
+      return;
+    }
+
+    // 3+ text/doc files -> 3-way Text Merge
+    if (files.length >= 3 && !files.slice(0, 3).some((f) => isBrowserImageFile(f))) {
+      const [lRes, bRes, rRes] = await Promise.all([
+        readBrowserDropTextOrDoc(files[0]),
+        readBrowserDropTextOrDoc(files[1]),
+        readBrowserDropTextOrDoc(files[2]),
+      ]);
+      if (lRes.unsupportedBinary || bRes.unsupportedBinary || rRes.unsupportedBinary) {
+        notify(t('browserDropBinaryHint'), 'info');
+        return;
+      }
+      const title = `${files[0].name} / ${files[1].name} / ${files[2].name}`;
+      openTab('textMerge', '', '', title, undefined, undefined, {
+        initialLeftText: lRes.text,
+        initialBaseText: bRes.text,
+        initialRightText: rRes.text,
+      });
+      notify(
+        isEn ? `Opened 3-Way Merge: ${title}` : `已开启三路合并: ${title}`,
+        'success',
+      );
+      return;
+    }
+
     if (files.length >= 2) {
       const [leftFile, rightFile] = files;
-      const [leftContent, rightContent] = await Promise.all([
-        readBrowserFileAsText(leftFile),
-        readBrowserFileAsText(rightFile),
+      const [leftRes, rightRes] = await Promise.all([
+        readBrowserDropTextOrDoc(leftFile),
+        readBrowserDropTextOrDoc(rightFile),
       ]);
+      if (leftRes.unsupportedBinary || rightRes.unsupportedBinary) {
+        notify(t('browserDropBinaryHint'), 'info');
+        return;
+      }
       if (cur && cur.kind === 'textCompare' && isTabEmpty(cur)) {
         cur.leftPath = '';
         cur.rightPath = '';
-        cur.initialLeftText = leftContent;
-        cur.initialRightText = rightContent;
+        cur.initialLeftText = leftRes.text;
+        cur.initialRightText = rightRes.text;
         cur.initialLeftLabel = leftFile.name;
         cur.initialRightLabel = rightFile.name;
         cur.title = `${leftFile.name} ⇄ ${rightFile.name}`;
       } else {
         openTab('textCompare', '', '', `${leftFile.name} ⇄ ${rightFile.name}`, undefined, undefined, {
-          initialLeftText: leftContent,
-          initialRightText: rightContent,
+          initialLeftText: leftRes.text,
+          initialRightText: rightRes.text,
           initialLeftLabel: leftFile.name,
           initialRightLabel: rightFile.name,
         });
@@ -1415,11 +1556,89 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
     }
 
     const file = files[0];
-    const content = await readBrowserFileAsText(file);
     const sideLabelZh = side === 'left' ? '左侧' : '右侧';
     const sideLabelEn = side === 'left' ? 'Left' : 'Right';
 
+    // Single image file -> Picture Compare
+    if (isBrowserImageFile(file)) {
+      const dataUrl = await readBrowserFileAsDataUrl(file);
+      if (cur && cur.kind === 'pictureCompare') {
+        if (side === 'left') updateTabPaths(cur, dataUrl, cur.rightPath);
+        else updateTabPaths(cur, cur.leftPath, dataUrl);
+      } else {
+        openTab(
+          'pictureCompare',
+          side === 'left' ? dataUrl : '',
+          side === 'right' ? dataUrl : '',
+          side === 'left' ? `${file.name} ⇄ …` : `… ⇄ ${file.name}`,
+        );
+      }
+      notify(
+        isEn
+          ? `Loaded image "${file.name}" on ${sideLabelEn}`
+          : `已载入图片「${file.name}」到${sideLabelZh}`,
+        'info',
+      );
+      return;
+    }
+
+    // Single .patch/.diff file -> Apply Patch
+    if (isBrowserPatchFile(file)) {
+      const patchRes = await readBrowserDropTextOrDoc(file);
+      if (patchRes.unsupportedBinary) {
+        notify(t('browserDropBinaryHint'), 'info');
+        return;
+      }
+      if (cur && cur.kind === 'patchApply' && !cur.dirty) {
+        cur.rightPath = '';
+        cur.initialRightText = patchRes.text;
+      } else {
+        openTab('patchApply', '', '', file.name, undefined, undefined, {
+          initialRightText: patchRes.text,
+        });
+      }
+      notify(
+        isEn
+          ? `Loaded patch "${file.name}" into Apply Patch`
+          : `已载入补丁「${file.name}」到应用补丁视图`,
+        'info',
+      );
+      return;
+    }
+
+    const res = await readBrowserDropTextOrDoc(file);
+    if (res.unsupportedBinary) {
+      notify(t('browserDropBinaryHint'), 'info');
+      return;
+    }
+    const content = res.text;
+
     if (cur && cur.kind === 'textCompare') {
+      if (cur.dirty) {
+        const ok = await appConfirm(
+          isEn
+            ? `Current tab "${cur.title}" has unsaved edits. Open dropped file "${file.name}" in a new tab instead?`
+            : `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开「${file.name}」？`,
+          {
+            title: isEn ? 'Unsaved Edits in Current Tab' : '当前标签页有未保存修改',
+            confirmText: isEn ? 'Open in New Tab' : '在新标签页打开',
+            cancelText: isEn ? 'Cancel Drop' : '取消拖入',
+          },
+        );
+        if (!ok) return;
+        openTab(
+          'textCompare',
+          '',
+          '',
+          side === 'left' ? `${file.name} ⇄ …` : `… ⇄ ${file.name}`,
+          undefined,
+          undefined,
+          side === 'left'
+            ? { initialLeftText: content, initialLeftLabel: file.name }
+            : { initialRightText: content, initialRightLabel: file.name },
+        );
+        return;
+      }
       if (side === 'left') {
         cur.leftPath = '';
         cur.initialLeftLabel = file.name;
@@ -2427,7 +2646,7 @@ onBeforeUnmount(() => {
             :confirm-before-delete="store.preferences.confirmBeforeDelete"
             :permanent-delete="store.preferences.permanentDelete"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
-            @open-tab="(k, l, r) => openTab(k as SessionKind, l, r)"
+            @open-tab="(k, l, r, title) => openTab(k as SessionKind, l, r, title)"
             @save-session="(l, r) => openSaveSessionModal('folderSync', l, r)"
             @update-default-options="(opts) => handleUpdateViewDefaults('folderSync', opts)"
             @notify="notify"
@@ -2644,11 +2863,15 @@ onBeforeUnmount(() => {
       :preferences="store.preferences"
       :app-info="appInfo"
       :save-draft="saveDraft"
+      :sessions="store.sessions"
+      :recents="store.recents"
       :checking-updates="checkingUpdates"
       :shell-menu-status="shellMenuStatus"
       :shell-menu-busy="shellMenuBusy"
       @close="activeModal = null"
       @run-command="handleCommand"
+      @open-saved="openSavedSession"
+      @open-recent="openRecentSession"
       @save-session-confirm="handleSaveSessionConfirm"
       @save-preferences="(p) => updatePrefs(p)"
       @reset-view-defaults="handleResetViewDefaults"

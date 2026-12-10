@@ -141,6 +141,9 @@ fn sniff_is_text(item: &ScannedItem) -> bool {
     if item.meta.is_dir || item.meta.size > MAX_MERGE_TEXT_BYTES {
         return false;
     }
+    if cleardiff_core::document::document_format_of_name(&item.meta.full_path).is_some() {
+        return false;
+    }
     if item.meta.size == 0 {
         return true;
     }
@@ -324,40 +327,60 @@ fn classify_entry(
                     Some("两侧修改结果一致 / Identical change on both sides".into()),
                 )
             } else {
-                // Both sides modified differently — test whether 3-way text merge succeeds cleanly
-                let can_try_text = l.meta.size <= MAX_MERGE_TEXT_BYTES
-                    && b.meta.size <= MAX_MERGE_TEXT_BYTES
-                    && r.meta.size <= MAX_MERGE_TEXT_BYTES;
-                if can_try_text {
-                    if let (Ok(bl), Ok(bb), Ok(br)) =
-                        (read_item_bytes(l), read_item_bytes(b), read_item_bytes(r))
-                    {
-                        if !is_probably_binary(&bl)
-                            && !is_probably_binary(&bb)
-                            && !is_probably_binary(&br)
+                // Office/PDF/RTF documents must never be auto-merged as plain text; require explicit
+                // TakeLeft / TakeRight / TakeBase so structured packages and RTF markup are preserved.
+                if cleardiff_core::document::document_format_of_name(rel).is_some() {
+                    (
+                        FolderMergeStatus::Conflict,
+                        FolderMergeAction::Unresolved,
+                        false,
+                        Some(false),
+                        Some("文档格式不支持自动文本合并，请手动选择左侧、右侧或基准 / Document format cannot auto-merge as text; choose Left, Right, or Base".into()),
+                    )
+                } else {
+                    // Both sides modified differently — test whether 3-way text merge succeeds cleanly
+                    let can_try_text = l.meta.size <= MAX_MERGE_TEXT_BYTES
+                        && b.meta.size <= MAX_MERGE_TEXT_BYTES
+                        && r.meta.size <= MAX_MERGE_TEXT_BYTES;
+                    if can_try_text {
+                        if let (Ok(bl), Ok(bb), Ok(br)) =
+                            (read_item_bytes(l), read_item_bytes(b), read_item_bytes(r))
                         {
-                            let (tl, _, _, _) = decode_bytes(&bl, None);
-                            let (tb, _, _, _) = decode_bytes(&bb, None);
-                            let (tr, _, _, _) = decode_bytes(&br, None);
-                            let merged = merge_three_way(&tl, &tb, &tr);
-                            if merged.conflict_count == 0 {
-                                (
-                                    FolderMergeStatus::Conflict,
-                                    FolderMergeAction::MergeText,
-                                    true,
-                                    Some(true),
-                                    Some("无重叠文本修改，可自动合并 / Auto-mergeable text".into()),
-                                )
+                            if !is_probably_binary(&bl)
+                                && !is_probably_binary(&bb)
+                                && !is_probably_binary(&br)
+                            {
+                                let (tl, _, _, _) = decode_bytes(&bl, None);
+                                let (tb, _, _, _) = decode_bytes(&bb, None);
+                                let (tr, _, _, _) = decode_bytes(&br, None);
+                                let merged = merge_three_way(&tl, &tb, &tr);
+                                if merged.conflict_count == 0 {
+                                    (
+                                        FolderMergeStatus::Conflict,
+                                        FolderMergeAction::MergeText,
+                                        true,
+                                        Some(true),
+                                        Some("无重叠文本修改，可自动合并 / Auto-mergeable text".into()),
+                                    )
+                                } else {
+                                    (
+                                        FolderMergeStatus::Conflict,
+                                        FolderMergeAction::Unresolved,
+                                        true,
+                                        Some(false),
+                                        Some(format!(
+                                            "{} 处文本冲突 / {} text conflict(s)",
+                                            merged.conflict_count, merged.conflict_count
+                                        )),
+                                    )
+                                }
                             } else {
                                 (
                                     FolderMergeStatus::Conflict,
                                     FolderMergeAction::Unresolved,
-                                    true,
+                                    false,
                                     Some(false),
-                                    Some(format!(
-                                        "{} 处文本冲突 / {} text conflict(s)",
-                                        merged.conflict_count, merged.conflict_count
-                                    )),
+                                    Some("二进制文件双方均已修改 / Binary conflict".into()),
                                 )
                             }
                         } else {
@@ -366,7 +389,7 @@ fn classify_entry(
                                 FolderMergeAction::Unresolved,
                                 false,
                                 Some(false),
-                                Some("二进制文件双方均已修改 / Binary conflict".into()),
+                                Some("无法读取文件以检测自动合并 / Read error during conflict check".into()),
                             )
                         }
                     } else {
@@ -375,17 +398,9 @@ fn classify_entry(
                             FolderMergeAction::Unresolved,
                             false,
                             Some(false),
-                            Some("无法读取文件以检测自动合并 / Read error during conflict check".into()),
+                            Some("大文件冲突（>16MB）/ Large file conflict".into()),
                         )
                     }
-                } else {
-                    (
-                        FolderMergeStatus::Conflict,
-                        FolderMergeAction::Unresolved,
-                        false,
-                        Some(false),
-                        Some("大文件冲突（>16MB）/ Large file conflict".into()),
-                    )
                 }
             }
         }
@@ -752,6 +767,19 @@ pub fn execute_folder_merge_with_options(
                 }
             }
             FolderMergeAction::MergeText => {
+                if cleardiff_core::document::document_format_of_name(&entry.rel_path).is_some() {
+                    report.skipped_items += 1;
+                    report.conflicts.push(FolderMergeConflict {
+                        rel_path: entry.rel_path.clone(),
+                        reason: "文档格式不支持自动文本合并，请手动选择左侧、右侧或基准 / Document format cannot auto-merge as text; choose Left, Right, or Base".into(),
+                        left_path: entry.left.as_ref().map(|m| m.full_path.clone()),
+                        base_path: entry.base.as_ref().map(|m| m.full_path.clone()),
+                        right_path: entry.right.as_ref().map(|m| m.full_path.clone()),
+                        output_path: clean_display_path(&out_path),
+                        is_text: false,
+                    });
+                    continue;
+                }
                 let left_bytes = if entry.left.is_some() {
                     resolve_merge_side_source(left_root, left_is_arch, &safe_rel, &entry.rel_path)
                         .and_then(|p| read_side_bytes(&p.to_string_lossy()))
@@ -1026,6 +1054,45 @@ mod tests {
             std::fs::read_to_string(left.join("shared.txt")).unwrap(),
             "v2-from-right"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn document_formats_are_excluded_from_auto_text_three_way_merge() {
+        let tmp = make_temp("doc_no_automerge");
+        let left = tmp.join("left");
+        let base = tmp.join("base");
+        let right = tmp.join("right");
+        let out = tmp.join("out");
+        for d in [&left, &base, &right] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // RTF is plain ASCII, so naive binary sniffing would treat it as auto-mergeable text!
+        std::fs::write(base.join("memo.rtf"), "{\\rtf1\nline1\nline2\nline3\n}\n").unwrap();
+        std::fs::write(left.join("memo.rtf"), "{\\rtf1\nLEFT1\nline2\nline3\n}\n").unwrap();
+        std::fs::write(right.join("memo.rtf"), "{\\rtf1\nline1\nline2\nRIGHT3\n}\n").unwrap();
+
+        let mut plan =
+            compare_folders_three_way(&left, &base, &right, &FolderCompareOptions::default())
+                .unwrap();
+        let rtf_entry = plan.entries.iter().find(|e| e.rel_path == "memo.rtf").unwrap();
+        assert_eq!(rtf_entry.status, FolderMergeStatus::Conflict);
+        assert_eq!(rtf_entry.action, FolderMergeAction::Unresolved);
+        assert!(!rtf_entry.is_text);
+        assert_eq!(rtf_entry.auto_mergeable, Some(false));
+        assert_eq!(plan.stats.auto_mergeable_conflicts, 0);
+
+        // Even if a caller forces MergeText on a document format, execution must refuse it.
+        for e in &mut plan.entries {
+            if e.rel_path == "memo.rtf" {
+                e.action = FolderMergeAction::MergeText;
+            }
+        }
+        let report = execute_folder_merge(&plan, &out).unwrap();
+        assert_eq!(report.auto_merged_files, 0);
+        assert_eq!(report.conflicts.len(), 1);
+        assert!(!out.join("memo.rtf").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

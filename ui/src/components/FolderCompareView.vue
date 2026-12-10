@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import { activeLocale, t } from '../i18n';
 import {
   compareFolders,
   copyPath,
   createDirPath,
+  deleteFilterPreset,
   deletePath,
   detectSessionKind,
   diffTexts,
@@ -21,6 +21,7 @@ import {
   revealInExplorer,
   saveExportReport,
   touchPath,
+  upsertFilterPreset,
   writeClipboardText,
 } from '../api/ipc';
 import type {
@@ -31,10 +32,12 @@ import type {
   FolderCompareStats,
   FolderDiffStatus,
   FolderEntryNode,
+  FolderFilterPreset,
   SessionKind,
   SideFileMeta,
 } from '../api/types';
 import { basename, formatBytes, formatTime } from '../utils/format';
+import { isDocumentPath } from '../utils/documentText';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
 // ---------------------------------------------------------------------------
@@ -63,14 +66,17 @@ interface ExtFolderCompareResult extends Omit<FolderCompareResult, 'entries' | '
   stats: ExtFolderCompareStats;
 }
 
-interface FolderFilterPreset {
-  name: string;
-  includeMasks: string[];
-  excludeMasks: string[];
-  updatedAt?: string;
-}
-
-type FilterMode = 'all' | 'diffs' | 'contentDiff' | 'same' | 'leftOrphan' | 'rightOrphan' | 'newer' | 'renamed';
+type FilterMode =
+  | 'all'
+  | 'diffs'
+  | 'contentDiff'
+  | 'same'
+  | 'leftOrphan'
+  | 'rightOrphan'
+  | 'newer'
+  | 'leftNewer'
+  | 'rightNewer'
+  | 'renamed';
 type SortKey =
   | 'default'
   | 'leftName'
@@ -94,7 +100,6 @@ const STATUS_ORDER: Record<ExtFolderDiffStatus, number> = {
 };
 
 const DEFAULT_SYSTEM_EXCLUDES = ['.git', '.DS_Store', 'Thumbs.db'];
-const PRESETS_STORAGE_KEY = 'cleardiff.folderFilterPresets.v1';
 const ARCHIVE_EXTENSIONS = ['zip', 'jar', 'war', 'ear', 'apk', 'aar', 'nupkg', 'vsix', 'whl', 'tar', 'gz', 'tgz', '7z'];
 const CRITERIA_VALUES: readonly CompareCriteria[] = ['timestampSize', 'binary', 'crc32', 'sha256', 'rulesBased'];
 const ROW_HEIGHT = 28;
@@ -233,12 +238,15 @@ interface QuickPreviewState {
   relPath: string;
   loading: boolean;
   error: string | null;
-  kind: 'text' | 'binary' | 'orphan' | 'same' | 'archive';
+  kind: 'text' | 'binary' | 'orphan' | 'same' | 'archive' | 'docError';
   changedCount: number;
   leftOnlyCount: number;
   rightOnlyCount: number;
   rows: AlignedDiffRow[];
   summary: string;
+  sourceFormat?: string;
+  leftPath?: string;
+  rightPath?: string;
 }
 const quickPreviewEnabled = ref(true);
 const quickPreview = shallowRef<QuickPreviewState | null>(null);
@@ -371,25 +379,6 @@ function formatMasksToInput(include: string[], exclude: string[]): string {
   return parts.join(';');
 }
 
-function loadLocalPresets(): FolderFilterPreset[] {
-  try {
-    const raw = localStorage.getItem(PRESETS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalPresets(list: FolderFilterPreset[]) {
-  try {
-    localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(list));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
 async function hydrateStoreMetadata() {
   try {
     const store = await loadSessionStore();
@@ -403,16 +392,9 @@ async function hydrateStoreMetadata() {
     if (typeof prefs.timestampToleranceSecs === 'number') {
       storeTimestampTolerance.value = prefs.timestampToleranceSecs;
     }
-    const storePresets = (store as unknown as { folderFilterPresets?: FolderFilterPreset[] })
-      .folderFilterPresets;
-    if (Array.isArray(storePresets) && storePresets.length > 0) {
-      savedPresets.value = storePresets;
-      saveLocalPresets(storePresets);
-    } else {
-      savedPresets.value = loadLocalPresets();
-    }
+    savedPresets.value = Array.isArray(store.folderFilterPresets) ? store.folderFilterPresets : [];
   } catch {
-    savedPresets.value = loadLocalPresets();
+    savedPresets.value = [];
   }
 }
 
@@ -445,52 +427,23 @@ async function saveCurrentPreset() {
   };
   savingPreset.value = true;
   try {
-    if (isTauriRuntime()) {
-      try {
-        const list = await invoke<FolderFilterPreset[]>('upsert_filter_preset_cmd', { preset });
-        savedPresets.value = list;
-        saveLocalPresets(list);
-      } catch {
-        // Fallback if backend command is not wired yet
-        const lower = name.toLowerCase();
-        const next = savedPresets.value.filter((p) => p.name.trim().toLowerCase() !== lower);
-        next.push(preset);
-        next.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-        savedPresets.value = next;
-        saveLocalPresets(next);
-      }
-    } else {
-      const lower = name.toLowerCase();
-      const next = savedPresets.value.filter((p) => p.name.trim().toLowerCase() !== lower);
-      next.push(preset);
-      next.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-      savedPresets.value = next;
-      saveLocalPresets(next);
-    }
+    savedPresets.value = await upsertFilterPreset(preset);
     newPresetName.value = '';
     emit('notify', tr(`已保存筛选预设「${name}」`, `Saved filter preset "${name}"`), 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
   } finally {
     savingPreset.value = false;
   }
 }
 
 async function removePreset(name: string) {
-  if (isTauriRuntime()) {
-    try {
-      const list = await invoke<FolderFilterPreset[]>('delete_filter_preset_cmd', { name });
-      savedPresets.value = list;
-      saveLocalPresets(list);
-      emit('notify', tr(`已删除预设「${name}」`, `Deleted preset "${name}"`), 'info');
-      return;
-    } catch {
-      // Fallback below
-    }
+  try {
+    savedPresets.value = await deleteFilterPreset(name);
+    emit('notify', tr(`已删除预设「${name}」`, `Deleted preset "${name}"`), 'info');
+  } catch (err) {
+    emit('notify', String(err), 'error');
   }
-  const lower = name.trim().toLowerCase();
-  const next = savedPresets.value.filter((p) => p.name.trim().toLowerCase() !== lower);
-  savedPresets.value = next;
-  saveLocalPresets(next);
-  emit('notify', tr(`已删除预设「${name}」`, `Deleted preset "${name}"`), 'info');
 }
 
 let compareAbortCtrl: AbortController | null = null;
@@ -1069,8 +1022,16 @@ function matchesLeafFilterMode(e: ExtFolderEntryNode, fm: FilterMode): boolean {
   if (fm === 'leftOrphan') return e.status === 'leftOrphan';
   if (fm === 'rightOrphan') return e.status === 'rightOrphan';
   if (fm === 'newer') return e.status === 'leftNewer' || e.status === 'rightNewer' || e.status === 'diff';
+  if (fm === 'leftNewer') return e.status === 'leftNewer';
+  if (fm === 'rightNewer') return e.status === 'rightNewer';
   if (fm === 'renamed') return e.status === 'renamed';
   return true;
+}
+
+function clearActiveFilters() {
+  filterMode.value = 'all';
+  searchQuery.value = '';
+  debouncedSearchQuery.value = '';
 }
 
 const entryByRel = computed(() => {
@@ -1323,9 +1284,24 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
     quickPreview.value = null;
     return;
   }
+  let leftMeta: SideFileMeta | null | undefined = entry.left;
+  let rightMeta: SideFileMeta | null | undefined = entry.right;
+  let displayRelPath = entry.relPath;
+  if (entry.status === 'renamed' && entry.pairedRelPath) {
+    const partner = entryByRel.value.get(entry.pairedRelPath);
+    if (partner) {
+      if (!leftMeta && partner.left) {
+        leftMeta = partner.left;
+        displayRelPath = `${partner.relPath} ↔ ${entry.relPath}`;
+      } else if (!rightMeta && partner.right) {
+        rightMeta = partner.right;
+        displayRelPath = `${entry.relPath} ↔ ${partner.relPath}`;
+      }
+    }
+  }
   if (entry.isArchive) {
     quickPreview.value = {
-      relPath: entry.relPath,
+      relPath: displayRelPath,
       loading: false,
       error: null,
       kind: 'archive',
@@ -1337,11 +1313,11 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
     };
     return;
   }
-  if (!entry.left || !entry.right) {
-    const onlySide = entry.left ? tr('仅存在于左侧目录', 'Exists only in Left folder') : tr('仅存在于右侧目录', 'Exists only in Right folder');
-    const meta = entry.left || entry.right;
+  if (!leftMeta || !rightMeta) {
+    const onlySide = leftMeta ? tr('仅存在于左侧目录', 'Exists only in Left folder') : tr('仅存在于右侧目录', 'Exists only in Right folder');
+    const meta = leftMeta || rightMeta;
     quickPreview.value = {
-      relPath: entry.relPath,
+      relPath: displayRelPath,
       loading: false,
       error: null,
       kind: 'orphan',
@@ -1355,7 +1331,7 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
   }
   if (entry.status === 'same') {
     quickPreview.value = {
-      relPath: entry.relPath,
+      relPath: displayRelPath,
       loading: false,
       error: null,
       kind: 'same',
@@ -1363,14 +1339,18 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
       leftOnlyCount: 0,
       rightOnlyCount: 0,
       rows: [],
-      summary: tr(`两侧文件内容完全一致 (${formatBytes(entry.left.size)})`, `Both files are identical (${formatBytes(entry.left.size)})`),
+      summary: tr(`两侧文件内容完全一致 (${formatBytes(leftMeta.size)})`, `Both files are identical (${formatBytes(leftMeta.size)})`),
     };
     return;
   }
-  const MAX_PREVIEW_BYTES = 512 * 1024;
-  if (entry.left.size > MAX_PREVIEW_BYTES || entry.right.size > MAX_PREVIEW_BYTES) {
+  const isDoc =
+    isDocumentPath(entry.relPath) ||
+    isDocumentPath(leftMeta.fullPath) ||
+    isDocumentPath(rightMeta.fullPath);
+  const MAX_PREVIEW_BYTES = isDoc ? 16 * 1024 * 1024 : 512 * 1024;
+  if (leftMeta.size > MAX_PREVIEW_BYTES || rightMeta.size > MAX_PREVIEW_BYTES) {
     quickPreview.value = {
-      relPath: entry.relPath,
+      relPath: displayRelPath,
       loading: false,
       error: null,
       kind: 'binary',
@@ -1378,16 +1358,18 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
       leftOnlyCount: 0,
       rightOnlyCount: 0,
       rows: [],
+      leftPath: leftMeta.fullPath,
+      rightPath: rightMeta.fullPath,
       summary: tr(
-        `文件较大（左 ${formatBytes(entry.left.size)} / 右 ${formatBytes(entry.right.size)}），请点击「展开完整对比」查看全部差异`,
-        `Large file (L ${formatBytes(entry.left.size)} / R ${formatBytes(entry.right.size)}) — click "Open Full Diff" to inspect`,
+        `文件较大（左 ${formatBytes(leftMeta.size)} / 右 ${formatBytes(rightMeta.size)}），请点击「展开完整对比」查看全部差异`,
+        `Large file (L ${formatBytes(leftMeta.size)} / R ${formatBytes(rightMeta.size)}) — click "Open Full Diff" to inspect`,
       ),
     };
     return;
   }
 
   quickPreview.value = {
-    relPath: entry.relPath,
+    relPath: displayRelPath,
     loading: true,
     error: null,
     kind: 'text',
@@ -1395,18 +1377,20 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
     leftOnlyCount: 0,
     rightOnlyCount: 0,
     rows: [],
+    leftPath: leftMeta.fullPath,
+    rightPath: rightMeta.fullPath,
     summary: tr('正在加载差异预览...', 'Loading quick diff preview...'),
   };
 
   try {
     const [docL, docR] = await Promise.all([
-      readTextFile(entry.left.fullPath),
-      readTextFile(entry.right.fullPath),
+      readTextFile(leftMeta.fullPath),
+      readTextFile(rightMeta.fullPath),
     ]);
     if (seq !== previewSeq) return;
     if (docL.isBinary || docR.isBinary) {
       quickPreview.value = {
-        relPath: entry.relPath,
+        relPath: displayRelPath,
         loading: false,
         error: null,
         kind: 'binary',
@@ -1414,9 +1398,11 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
         leftOnlyCount: 0,
         rightOnlyCount: 0,
         rows: [],
+        leftPath: leftMeta.fullPath,
+        rightPath: rightMeta.fullPath,
         summary: tr(
-          `二进制/图片文件存在差异（左 ${formatBytes(entry.left.size)} / 右 ${formatBytes(entry.right.size)}）— 点击「展开完整对比」查看`,
-          `Binary/media file differs (L ${formatBytes(entry.left.size)} / R ${formatBytes(entry.right.size)}) — click "Open Full Diff"`,
+          `二进制/图片文件存在差异（左 ${formatBytes(leftMeta.size)} / 右 ${formatBytes(rightMeta.size)}）— 点击「展开完整对比」查看`,
+          `Binary/media file differs (L ${formatBytes(leftMeta.size)} / R ${formatBytes(rightMeta.size)}) — click "Open Full Diff"`,
         ),
       };
       return;
@@ -1447,8 +1433,9 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
       if (keepIdx.has(i)) previewRows.push(allRows[i]);
     }
     const st = diffRes.stats;
+    const sourceFormat = docL.sourceFormat || docR.sourceFormat || '';
     quickPreview.value = {
-      relPath: entry.relPath,
+      relPath: displayRelPath,
       loading: false,
       error: null,
       kind: 'text',
@@ -1456,6 +1443,9 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
       leftOnlyCount: st.leftOnlyLines,
       rightOnlyCount: st.rightOnlyLines,
       rows: previewRows,
+      sourceFormat,
+      leftPath: leftMeta.fullPath,
+      rightPath: rightMeta.fullPath,
       summary: tr(
         `共 ${st.totalHunks} 处差异块 · 修改 ${st.changedLines} 行 · 仅左 ${st.leftOnlyLines} 行 · 仅右 ${st.rightOnlyLines} 行`,
         `${st.totalHunks} hunk(s) · ${st.changedLines} changed · ${st.leftOnlyLines} left-only · ${st.rightOnlyLines} right-only`,
@@ -1463,8 +1453,24 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
     };
   } catch (err) {
     if (seq !== previewSeq) return;
+    if (isDoc) {
+      quickPreview.value = {
+        relPath: displayRelPath,
+        loading: false,
+        error: String(err),
+        kind: 'docError',
+        changedCount: 0,
+        leftOnlyCount: 0,
+        rightOnlyCount: 0,
+        rows: [],
+        leftPath: leftMeta.fullPath,
+        rightPath: rightMeta.fullPath,
+        summary: `${t('fcDocExtractFailed')} (${String(err)})`,
+      };
+      return;
+    }
     quickPreview.value = {
-      relPath: entry.relPath,
+      relPath: displayRelPath,
       loading: false,
       error: String(err),
       kind: 'text',
@@ -1472,9 +1478,18 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
       leftOnlyCount: 0,
       rightOnlyCount: 0,
       rows: [],
+      leftPath: leftMeta.fullPath,
+      rightPath: rightMeta.fullPath,
       summary: String(err),
     };
   }
+}
+
+function openQuickPreviewHex() {
+  const qp = quickPreview.value;
+  if (!qp?.leftPath && !qp?.rightPath) return;
+  const title = activeEntry.value?.name || basename(qp.leftPath || qp.rightPath || qp.relPath);
+  emit('open-tab', 'hexCompare', qp.leftPath || '', qp.rightPath || '', title);
 }
 
 function toggleQuickPreview() {
@@ -1521,6 +1536,43 @@ async function openActiveOrFirstDiff() {
   await openEntryDiff(candidate);
 }
 
+async function focusRowByRel(relPath: string, rowIdx?: number) {
+  if (tableWrapRef.value && useVirtual.value && typeof rowIdx === 'number' && rowIdx >= 0) {
+    const y = rowIdx * ROW_HEIGHT;
+    const top = tableWrapRef.value.scrollTop;
+    const viewH = tableWrapRef.value.clientHeight;
+    if (y < top) {
+      tableWrapRef.value.scrollTop = y;
+      scrollTop.value = y;
+    } else if (y + ROW_HEIGHT > top + viewH) {
+      const nextTop = Math.max(0, y + ROW_HEIGHT - viewH);
+      tableWrapRef.value.scrollTop = nextTop;
+      scrollTop.value = nextTop;
+    }
+  }
+  await nextTick();
+  const wrap = tableWrapRef.value;
+  if (!wrap) return;
+  const rows = wrap.querySelectorAll<HTMLTableRowElement>('tbody tr.fc-row[data-rel]');
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].dataset.rel === relPath) {
+      rows[i].focus({ preventScroll: useVirtual.value });
+      rows[i].scrollIntoView({ block: 'nearest' });
+      break;
+    }
+  }
+}
+
+function selectAndFocusEntry(target: ExtFolderEntryNode, targetIdx: number) {
+  activeRel.value = target.relPath;
+  selectedRels.value = new Set([target.relPath]);
+  void focusRowByRel(target.relPath, targetIdx);
+  if (quickPreviewEnabled.value) {
+    if (!isPureDir(target)) void loadQuickPreview(target);
+    else quickPreview.value = null;
+  }
+}
+
 function onRowKeyDown(entry: ExtFolderEntryNode, ev: KeyboardEvent) {
   if (ev.key === 'Enter') {
     ev.preventDefault();
@@ -1544,14 +1596,38 @@ function onRowKeyDown(entry: ExtFolderEntryNode, ev: KeyboardEvent) {
     const nextIdx = ev.key === 'ArrowDown' ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
     const target = list[nextIdx];
     if (target) {
-      activeRel.value = target.relPath;
-      selectedRels.value = new Set([target.relPath]);
-      if (tableWrapRef.value && useVirtual.value) {
-        const y = nextIdx * ROW_HEIGHT;
-        if (y < tableWrapRef.value.scrollTop || y + ROW_HEIGHT > tableWrapRef.value.scrollTop + tableWrapRef.value.clientHeight) {
-          tableWrapRef.value.scrollTop = Math.max(0, y - tableWrapRef.value.clientHeight / 2);
-          scrollTop.value = tableWrapRef.value.scrollTop;
+      selectAndFocusEntry(target, nextIdx);
+    }
+    return;
+  }
+  if (ev.key === 'ArrowRight' && !flattenView.value) {
+    if (isPureDir(entry)) {
+      ev.preventDefault();
+      if (collapsedDirs.value.has(entry.relPath)) {
+        toggleDir(entry.relPath);
+      } else {
+        const list = visibleEntries.value;
+        const idx = list.findIndex((e) => e.relPath === entry.relPath);
+        const child = idx >= 0 ? list[idx + 1] : undefined;
+        if (child && (child.parentRel === entry.relPath || child.relPath.startsWith(`${entry.relPath}/`))) {
+          selectAndFocusEntry(child, idx + 1);
         }
+      }
+    }
+    return;
+  }
+  if (ev.key === 'ArrowLeft' && !flattenView.value) {
+    if (isPureDir(entry) && !collapsedDirs.value.has(entry.relPath)) {
+      ev.preventDefault();
+      toggleDir(entry.relPath);
+      return;
+    }
+    if (entry.parentRel) {
+      const list = visibleEntries.value;
+      const parentIdx = list.findIndex((e) => e.relPath === entry.parentRel);
+      if (parentIdx >= 0) {
+        ev.preventDefault();
+        selectAndFocusEntry(list[parentIdx], parentIdx);
       }
     }
   }
@@ -2293,18 +2369,18 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="stat-pill amber fc-stat-btn"
-        :class="{ 'is-active': filterMode === 'newer' }"
-        :title="tr('点击筛选较新/差异文件', 'Click to filter newer/changed files')"
-        @click="filterMode = filterMode === 'newer' ? 'all' : 'newer'"
+        :class="{ 'is-active': filterMode === 'leftNewer' }"
+        :title="t('fcFilterLeftNewer')"
+        @click="filterMode = filterMode === 'leftNewer' ? 'all' : 'leftNewer'"
       >
         {{ tr('左侧较新', 'Left Newer') }}: {{ result.stats.leftNewerFiles }}
       </button>
       <button
         type="button"
         class="stat-pill blue fc-stat-btn"
-        :class="{ 'is-active': filterMode === 'newer' }"
-        :title="tr('点击筛选较新/差异文件', 'Click to filter newer/changed files')"
-        @click="filterMode = filterMode === 'newer' ? 'all' : 'newer'"
+        :class="{ 'is-active': filterMode === 'rightNewer' }"
+        :title="t('fcFilterRightNewer')"
+        @click="filterMode = filterMode === 'rightNewer' ? 'all' : 'rightNewer'"
       >
         {{ tr('右侧较新', 'Right Newer') }}: {{ result.stats.rightNewerFiles }}
       </button>
@@ -2517,6 +2593,7 @@ onBeforeUnmount(() => {
           <tr
             v-for="entry in renderedEntries"
             :key="entry.relPath"
+            :data-rel="entry.relPath"
             class="fc-row"
             :class="[
               `st-${entry.status}`,
@@ -2650,6 +2727,18 @@ onBeforeUnmount(() => {
           </tr>
         </tbody>
       </table>
+      <div v-if="visibleEntries.length === 0" class="fc-empty-filter">
+        <Icon name="search" :size="26" />
+        <div class="fc-empty-filter-title">{{ t('fcNoMatchingItems') }}</div>
+        <button
+          v-if="filterMode !== 'all' || searchQuery.trim()"
+          type="button"
+          class="btn sm primary"
+          @click="clearActiveFilters"
+        >
+          {{ t('fcClearFilter') }}
+        </button>
+      </div>
     </div>
 
     <!-- Embedded Live Bottom Quick-Diff Preview Drawer (Resizable) -->
@@ -2667,6 +2756,7 @@ onBeforeUnmount(() => {
         <div class="fc-qp-title">
           <Icon name="textCompare" :size="13" />
           <span class="mono fc-qp-path">{{ quickPreview.relPath }}</span>
+          <span v-if="quickPreview.sourceFormat" class="stat-pill blue">{{ t('fcExtractedBodyBadge') }}</span>
           <span class="fc-qp-summary">{{ quickPreview.summary }}</span>
         </div>
         <div class="fc-qp-actions">
@@ -2701,7 +2791,15 @@ onBeforeUnmount(() => {
         {{ tr('正在分析文件内容差异...', 'Analyzing file content diff...') }}
       </div>
       <div v-else-if="quickPreview.rows.length === 0" class="fc-qp-empty">
-        {{ quickPreview.summary }}
+        <span>{{ quickPreview.summary }}</span>
+        <button
+          v-if="quickPreview.kind === 'docError' && (quickPreview.leftPath || quickPreview.rightPath)"
+          type="button"
+          class="btn sm"
+          @click="openQuickPreviewHex"
+        >
+          {{ t('docOpenHex') }}
+        </button>
       </div>
       <div v-else class="fc-qp-body mono">
         <div
@@ -3483,9 +3581,25 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
   font-size: 12.5px;
   color: var(--text-secondary);
   padding: 12px;
+}
+.fc-empty-filter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 44px 16px;
+  color: var(--text-muted);
+}
+.fc-empty-filter-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
 .fc-qp-body {
   flex: 1;

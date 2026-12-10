@@ -548,12 +548,31 @@ const hunkRowSpans = computed<HunkRowSpan[]>(() => {
   return out;
 });
 
-const maxLineChars = computed<number>(() => {
+function visualLineColumns(text: string | null | undefined, tabSize = 4): number {
+  if (!text) return 0;
+  let cols = 0;
+  const tab = Math.max(1, tabSize);
+  for (let i = 0; i < text.length; i++) {
+    const cp = text.codePointAt(i)!;
+    if (cp > 0xffff) i++;
+    if (cp === 9) {
+      cols += tab - (cols % tab);
+    } else if (cp > 0x2e7f) {
+      cols += 2;
+    } else {
+      cols += 1;
+    }
+  }
+  return cols;
+}
+
+const maxLineCols = computed<number>(() => {
   const rows = diffResult.value?.rows ?? [];
+  const tabSz = props.tabSize ?? 4;
   let max = 0;
   for (let i = 0; i < rows.length; i++) {
-    const l = rows[i].leftText?.length ?? 0;
-    const r = rows[i].rightText?.length ?? 0;
+    const l = visualLineColumns(rows[i].leftText, tabSz);
+    const r = visualLineColumns(rows[i].rightText, tabSz);
     if (l > max) max = l;
     if (r > max) max = r;
   }
@@ -574,7 +593,7 @@ const codeColumnWidth = computed<number>(() => {
 
 const hScrollOverflowPx = computed<number>(() => {
   const charPx = resolvedFontSize.value * 0.62;
-  const needed = Math.round(maxLineChars.value * charPx + 36);
+  const needed = Math.round(maxLineCols.value * charPx + 36);
   return Math.max(0, needed - codeColumnWidth.value);
 });
 

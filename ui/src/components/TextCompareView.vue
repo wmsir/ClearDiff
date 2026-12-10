@@ -235,11 +235,14 @@ function isSideLocked(side: 'left' | 'right'): boolean {
 
 function guardWritable(side: 'left' | 'right'): boolean {
   if (!isSideLocked(side)) return true;
+  const sourceFmt = side === 'left' ? leftSourceFormat.value : rightSourceFormat.value;
   emit(
     'notify',
-    side === 'left'
-      ? tr('左侧已开启只读锁定，请先点击锁图标解锁后再修改', 'Left pane is locked (read-only). Unlock it first to edit.')
-      : tr('右侧已开启只读锁定，请先点击锁图标解锁后再修改', 'Right pane is locked (read-only). Unlock it first to edit.'),
+    sourceFmt
+      ? t('docReadOnlyAutoLocked')
+      : side === 'left'
+        ? tr('左侧已开启只读锁定，请先点击锁图标解锁后再修改', 'Left pane is locked (read-only). Unlock it first to edit.')
+        : tr('右侧已开启只读锁定，请先点击锁图标解锁后再修改', 'Right pane is locked (read-only). Unlock it first to edit.'),
     'info',
   );
   return false;
@@ -315,7 +318,11 @@ const showFormatMenu = ref(false);
 const findQuery = ref('');
 const debouncedFindQuery = ref('');
 const findCaseSensitive = ref(false);
+const findWholeWord = ref(false);
+const findRegex = ref(false);
 const replaceQuery = ref('');
+const replaceTargetSide = ref<'left' | 'right'>('right');
+const activeMatchIndex = ref(-1);
 const gotoLineInput = ref('');
 const gotoSide = ref<'left' | 'right'>('left');
 const showWhitespaceLocal = ref(Boolean(props.showWhitespace));
@@ -327,6 +334,7 @@ const computing = ref(false);
 const flashMovedId = ref<number | null>(null);
 
 const findInputRef = ref<HTMLInputElement | null>(null);
+const replaceInputRef = ref<HTMLInputElement | null>(null);
 const gotoInputRef = ref<HTMLInputElement | null>(null);
 const formatMenuRef = ref<HTMLElement | null>(null);
 const scrollContainer = ref<HTMLElement | null>(null);
@@ -454,15 +462,15 @@ watch(
 
 watch(findQuery, (q) => {
   if (findDebounceTimer != null) window.clearTimeout(findDebounceTimer);
-  const trimmed = q.trim();
-  if (!trimmed) {
+  if (!q) {
     debouncedFindQuery.value = '';
+    activeMatchIndex.value = -1;
     return;
   }
   const rowCount = diffResult.value?.rows.length ?? 0;
   const delay = rowCount > 5000 ? 150 : 60;
   findDebounceTimer = window.setTimeout(() => {
-    debouncedFindQuery.value = trimmed;
+    debouncedFindQuery.value = q;
   }, delay);
 });
 
@@ -1130,6 +1138,7 @@ async function loadSide(
       leftText.value = doc.content;
       leftSourceFormat.value = doc.sourceFormat || '';
       leftExtractionNote.value = doc.extractionNote || '';
+      leftLocked.value = Boolean(doc.readOnly || doc.sourceFormat);
       leftEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
       lastLoadedLeftEncoding.value = leftEncoding.value;
       leftEol.value = doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding;
@@ -1141,6 +1150,7 @@ async function loadSide(
       rightText.value = doc.content;
       rightSourceFormat.value = doc.sourceFormat || '';
       rightExtractionNote.value = doc.extractionNote || '';
+      rightLocked.value = Boolean(doc.readOnly || doc.sourceFormat);
       rightEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
       lastLoadedRightEncoding.value = rightEncoding.value;
       rightEol.value = doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding;
@@ -1790,7 +1800,15 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
       }
       return;
     }
+    if (isDocumentPath(picked)) {
+      emit('notify', t('docOverwriteBlocked'), 'error');
+      return;
+    }
     path = picked;
+  }
+  if (isDocumentPath(path)) {
+    emit('notify', t('docOverwriteBlocked'), 'error');
+    return;
   }
   try {
     const content = side === 'left' ? leftText.value : rightText.value;
@@ -1812,10 +1830,18 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
     if (side === 'left') {
       leftDirty.value = false;
       leftSourceFormat.value = documentKindFromPath(finalPath) || '';
+      if (!leftSourceFormat.value) {
+        leftExtractionNote.value = '';
+        if (extracted) leftLocked.value = false;
+      }
       lastLoadedLeftEncoding.value = enc;
     } else {
       rightDirty.value = false;
       rightSourceFormat.value = documentKindFromPath(finalPath) || '';
+      if (!rightSourceFormat.value) {
+        rightExtractionNote.value = '';
+        if (extracted) rightLocked.value = false;
+      }
       lastLoadedRightEncoding.value = enc;
     }
     if (!leftDirty.value && !rightDirty.value) {
@@ -1825,7 +1851,7 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
     } else {
       flushDraftNow();
     }
-    emit('notify', tr(`已保存 ${basename(path)} (${enc} / ${eol})`, `Saved ${basename(path)} (${enc} / ${eol})`), 'success');
+    emit('notify', tr(`已保存 ${basename(finalPath)} (${enc} / ${eol})`, `Saved ${basename(finalPath)} (${enc} / ${eol})`), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -1931,12 +1957,31 @@ const hunkRowSpans = computed<HunkRowSpan[]>(() => {
   return out;
 });
 
-const maxLineChars = computed<number>(() => {
+function visualLineColumns(text: string | null | undefined, tabSize = 4): number {
+  if (!text) return 0;
+  let cols = 0;
+  const tab = Math.max(1, tabSize);
+  for (let i = 0; i < text.length; i++) {
+    const cp = text.codePointAt(i)!;
+    if (cp > 0xffff) i++;
+    if (cp === 9) {
+      cols += tab - (cols % tab);
+    } else if (cp > 0x2e7f) {
+      cols += 2;
+    } else {
+      cols += 1;
+    }
+  }
+  return cols;
+}
+
+const maxLineCols = computed<number>(() => {
   const rows = diffResult.value?.rows ?? [];
+  const tabSz = props.tabSize || 4;
   let max = 0;
   for (let i = 0; i < rows.length; i++) {
-    const l = rows[i].leftText?.length ?? 0;
-    const r = rows[i].rightText?.length ?? 0;
+    const l = visualLineColumns(rows[i].leftText, tabSz);
+    const r = visualLineColumns(rows[i].rightText, tabSz);
     if (l > max) max = l;
     if (r > max) max = r;
   }
@@ -1955,7 +2000,7 @@ const codeColumnWidth = computed<number>(() => {
 
 const hScrollOverflowPx = computed<number>(() => {
   const charPx = resolvedFontSize.value * 0.62;
-  const needed = Math.round(maxLineChars.value * charPx + 36);
+  const needed = Math.round(maxLineCols.value * charPx + 36);
   return Math.max(0, needed - codeColumnWidth.value);
 });
 
@@ -2458,55 +2503,124 @@ const activeRow = computed<ExtendedDiffRow | null>(() => {
   return diffResult.value.rows[activeRowIndex.value] ?? null;
 });
 
-function countOccurrences(haystack: string, needle: string): number {
-  if (!needle) return 0;
-  let count = 0;
-  let pos = 0;
-  while (pos <= haystack.length - needle.length) {
-    const found = haystack.indexOf(needle, pos);
-    if (found < 0) break;
-    count += 1;
-    pos = found + needle.length;
+interface TextFindMatch {
+  rowIndex: number;
+  side: 'left' | 'right';
+  lineNo: number;
+  start: number;
+  end: number;
+}
+const MAX_FIND_MATCHES = 50000;
+
+function buildRawSearchRegex(
+  query: string,
+  opts: { caseSensitive: boolean; wholeWord: boolean; regex: boolean },
+): { re: RegExp | null; error: string | null } {
+  if (!query) return { re: null, error: null };
+  try {
+    let pattern = opts.regex ? query : escapeRegExp(query);
+    if (opts.wholeWord) {
+      pattern = `\\b(?:${pattern})\\b`;
+    }
+    const flags = opts.caseSensitive ? 'g' : 'gi';
+    return { re: new RegExp(pattern, flags), error: null };
+  } catch (err) {
+    return { re: null, error: err instanceof Error ? err.message : String(err) };
   }
-  return count;
 }
 
-function rowMatchesFind(r: ExtendedDiffRow, q: string): boolean {
-  if (!q) return false;
-  if (findCaseSensitive.value) {
-    return Boolean((r.leftText && r.leftText.includes(q)) || (r.rightText && r.rightText.includes(q)));
+const rawFindRegexState = computed(() =>
+  buildRawSearchRegex(debouncedFindQuery.value, {
+    caseSensitive: findCaseSensitive.value,
+    wholeWord: findWholeWord.value,
+    regex: findRegex.value,
+  }),
+);
+
+const findRegexError = computed<string | null>(() => rawFindRegexState.value.error);
+
+const allFindMatches = computed<TextFindMatch[]>(() => {
+  const reSrc = rawFindRegexState.value.re;
+  if (!reSrc || !diffResult.value) return [];
+  const re = new RegExp(reSrc.source, reSrc.flags);
+  const out: TextFindMatch[] = [];
+  const rows = diffResult.value.rows;
+  for (let i = 0; i < rows.length && out.length < MAX_FIND_MATCHES; i++) {
+    const r = rows[i];
+    if (r.leftText && r.leftLineNo != null) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(r.leftText)) !== null) {
+        out.push({
+          rowIndex: r.rowIndex,
+          side: 'left',
+          lineNo: r.leftLineNo,
+          start: m.index,
+          end: m.index + m[0].length,
+        });
+        if (out.length >= MAX_FIND_MATCHES) break;
+        if (m[0].length === 0) {
+          re.lastIndex += 1;
+          if (re.lastIndex > r.leftText.length) break;
+        }
+      }
+    }
+    if (out.length < MAX_FIND_MATCHES && r.rightText && r.rightLineNo != null) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(r.rightText)) !== null) {
+        out.push({
+          rowIndex: r.rowIndex,
+          side: 'right',
+          lineNo: r.rightLineNo,
+          start: m.index,
+          end: m.index + m[0].length,
+        });
+        if (out.length >= MAX_FIND_MATCHES) break;
+        if (m[0].length === 0) {
+          re.lastIndex += 1;
+          if (re.lastIndex > r.rightText.length) break;
+        }
+      }
+    }
   }
-  const ql = q.toLowerCase();
-  return Boolean(
-    (r.leftText && r.leftText.toLowerCase().includes(ql)) ||
-      (r.rightText && r.rightText.toLowerCase().includes(ql)),
-  );
-}
+  return out;
+});
 
 const matchedRowSet = computed<Set<number>>(() => {
-  const q = debouncedFindQuery.value;
   const set = new Set<number>();
-  if (!q || !diffResult.value) return set;
-  for (const r of diffResult.value.rows) {
-    if (rowMatchesFind(r, q)) set.add(r.rowIndex);
-  }
+  for (const m of allFindMatches.value) set.add(m.rowIndex);
   return set;
 });
 
-const totalMatchCount = computed<number>(() => {
-  const q = debouncedFindQuery.value;
-  if (!q || !diffResult.value) return 0;
-  const needle = findCaseSensitive.value ? q : q.toLowerCase();
-  let count = 0;
-  for (const r of diffResult.value.rows) {
-    if (r.leftText) {
-      count += countOccurrences(findCaseSensitive.value ? r.leftText : r.leftText.toLowerCase(), needle);
-    }
-    if (r.rightText) {
-      count += countOccurrences(findCaseSensitive.value ? r.rightText : r.rightText.toLowerCase(), needle);
-    }
+const totalMatchCount = computed<number>(() => allFindMatches.value.length);
+
+const findMatchCounterText = computed<string>(() => {
+  if (findRegexError.value) return t('findInvalidRegex');
+  const total = totalMatchCount.value;
+  if (total === 0) return '0 / 0';
+  const totalLabel = total >= MAX_FIND_MATCHES ? `${MAX_FIND_MATCHES}+` : String(total);
+  const cur = activeMatchIndex.value >= 0 && activeMatchIndex.value < total ? activeMatchIndex.value + 1 : 0;
+  return `${cur} / ${totalLabel}`;
+});
+
+watch([debouncedFindQuery, findCaseSensitive, findWholeWord, findRegex], () => {
+  const list = allFindMatches.value;
+  if (list.length === 0) {
+    activeMatchIndex.value = -1;
+    return;
   }
-  return count;
+  let idx = list.findIndex((m) => m.rowIndex >= activeRowIndex.value);
+  if (idx < 0) idx = 0;
+  activeMatchIndex.value = idx;
+  if (showFind.value && document.activeElement !== replaceInputRef.value) {
+    jumpToRow(list[idx].rowIndex);
+  }
+});
+
+watch(allFindMatches, (list) => {
+  if (list.length === 0) activeMatchIndex.value = -1;
+  else if (activeMatchIndex.value >= list.length) activeMatchIndex.value = list.length - 1;
 });
 
 const sortedBookmarks = computed<number[]>(() =>
@@ -2746,40 +2860,170 @@ function onMinimapClick(ev: MouseEvent) {
   scheduleRibbonUpdate();
 }
 
-function openFindBar() {
+function openFindBar(focusReplace = false) {
   showFind.value = true;
   void nextTick(() => {
-    findInputRef.value?.focus();
-    findInputRef.value?.select();
+    if (focusReplace && findQuery.value.length > 0 && replaceInputRef.value) {
+      replaceInputRef.value.focus();
+      replaceInputRef.value.select();
+    } else {
+      findInputRef.value?.focus();
+      findInputRef.value?.select();
+    }
   });
 }
 
 function findStep(step: 1 | -1) {
-  const q = findQuery.value.trim();
+  const q = findQuery.value;
   if (!q || !diffResult.value || diffResult.value.rows.length === 0) return;
-  debouncedFindQuery.value = q;
-  const rows = diffResult.value.rows;
-  const n = rows.length;
-  for (let offset = 1; offset <= n; offset++) {
-    const idx = (activeRowIndex.value + step * offset + n) % n;
-    if (rowMatchesFind(rows[idx], q)) {
-      jumpToRow(idx);
+  if (debouncedFindQuery.value !== q) {
+    debouncedFindQuery.value = q;
+  }
+  if (findRegexError.value) {
+    emit('notify', `${t('findInvalidRegex')}: ${findRegexError.value}`, 'error');
+    return;
+  }
+  const list = allFindMatches.value;
+  if (list.length === 0) {
+    activeMatchIndex.value = -1;
+    emit('notify', tr(`未找到 "${q}"`, `Not found: "${q}"`), 'info');
+    return;
+  }
+  let nextIdx: number;
+  if (activeMatchIndex.value >= 0 && activeMatchIndex.value < list.length) {
+    nextIdx = (activeMatchIndex.value + step + list.length) % list.length;
+  } else if (step === 1) {
+    nextIdx = list.findIndex((m) => m.rowIndex >= activeRowIndex.value);
+    if (nextIdx < 0) nextIdx = 0;
+  } else {
+    nextIdx = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].rowIndex <= activeRowIndex.value) {
+        nextIdx = i;
+        break;
+      }
+    }
+    if (nextIdx < 0) nextIdx = list.length - 1;
+  }
+  activeMatchIndex.value = nextIdx;
+  jumpToRow(list[nextIdx].rowIndex);
+}
+
+async function replaceCurrentMatch(advanceAfter: boolean) {
+  const side = replaceTargetSide.value;
+  if (!guardWritable(side) || computing.value) return;
+  const q = findQuery.value;
+  if (!q) return;
+  if (debouncedFindQuery.value !== q) {
+    debouncedFindQuery.value = q;
+  }
+  const compiled = buildRawSearchRegex(q, {
+    caseSensitive: findCaseSensitive.value,
+    wholeWord: findWholeWord.value,
+    regex: findRegex.value,
+  });
+  if (compiled.error || !compiled.re) {
+    emit('notify', `${t('findInvalidRegex')}${compiled.error ? `: ${compiled.error}` : ''}`, 'error');
+    return;
+  }
+  const list = allFindMatches.value;
+  if (list.length === 0) {
+    emit('notify', tr(`未找到 "${q}"`, `Not found: "${q}"`), 'info');
+    return;
+  }
+  let matchIdx = activeMatchIndex.value;
+  if (matchIdx < 0 || matchIdx >= list.length || list[matchIdx].side !== side) {
+    const startSearch = matchIdx >= 0 ? matchIdx : 0;
+    let picked = -1;
+    for (let offset = 0; offset < list.length; offset++) {
+      const idx = (startSearch + offset) % list.length;
+      if (list[idx].side === side) {
+        picked = idx;
+        break;
+      }
+    }
+    if (picked < 0) {
+      emit(
+        'notify',
+        tr(
+          `${side === 'left' ? '左侧' : '右侧'}未找到 "${q}"`,
+          `No matches for "${q}" on ${side === 'left' ? 'Left' : 'Right'}`,
+        ),
+        'info',
+      );
       return;
     }
+    matchIdx = picked;
+    activeMatchIndex.value = matchIdx;
   }
-  emit('notify', tr(`未找到 "${q}"`, `Not found: "${q}"`), 'info');
+
+  const target = list[matchIdx];
+  const src = side === 'left' ? leftText.value : rightText.value;
+  const lines = src.split('\n');
+  const lineIdx = target.lineNo - 1;
+  if (lineIdx < 0 || lineIdx >= lines.length) return;
+  const line = lines[lineIdx];
+  const matchedSlice = line.slice(target.start, target.end);
+  let replacement = replaceQuery.value;
+  if (findRegex.value) {
+    const singleFlags = findCaseSensitive.value ? '' : 'i';
+    const singleRe = new RegExp(compiled.re.source, singleFlags);
+    replacement = matchedSlice.replace(singleRe, replaceQuery.value);
+  }
+  lines[lineIdx] = `${line.slice(0, target.start)}${replacement}${line.slice(target.end)}`;
+  pushUndo();
+  if (side === 'left') {
+    leftText.value = lines.join('\n');
+    leftDirty.value = true;
+  } else {
+    rightText.value = lines.join('\n');
+    rightDirty.value = true;
+  }
+  await computeDiff();
+
+  const updatedList = allFindMatches.value;
+  if (updatedList.length === 0) {
+    activeMatchIndex.value = -1;
+    return;
+  }
+  const cursorCol = target.start + replacement.length;
+  let nextIdx = updatedList.findIndex(
+    (m) =>
+      m.side === side &&
+      (m.lineNo > target.lineNo || (m.lineNo === target.lineNo && m.start >= cursorCol)),
+  );
+  if (nextIdx < 0) {
+    nextIdx = updatedList.findIndex((m) => m.side === side);
+  }
+  if (nextIdx < 0) {
+    nextIdx = Math.min(matchIdx, updatedList.length - 1);
+  }
+  activeMatchIndex.value = nextIdx;
+  if (advanceAfter && nextIdx >= 0) {
+    jumpToRow(updatedList[nextIdx].rowIndex);
+  }
 }
 
 function replaceAll(side: 'left' | 'right') {
   if (!guardWritable(side)) return;
-  const q = findQuery.value.trim();
+  const q = findQuery.value;
   if (!q || computing.value) return;
+  const compiled = buildRawSearchRegex(q, {
+    caseSensitive: findCaseSensitive.value,
+    wholeWord: findWholeWord.value,
+    regex: findRegex.value,
+  });
+  if (compiled.error || !compiled.re) {
+    emit('notify', `${t('findInvalidRegex')}${compiled.error ? `: ${compiled.error}` : ''}`, 'error');
+    return;
+  }
   const src = side === 'left' ? leftText.value : rightText.value;
-  const re = new RegExp(escapeRegExp(q), findCaseSensitive.value ? 'g' : 'gi');
   let replacements = 0;
-  const next = src.replace(re, () => {
+  const singleFlags = findCaseSensitive.value ? '' : 'i';
+  const singleRe = findRegex.value ? new RegExp(compiled.re.source, singleFlags) : null;
+  const next = src.replace(compiled.re, (match) => {
     replacements += 1;
-    return replaceQuery.value;
+    return singleRe ? match.replace(singleRe, replaceQuery.value) : replaceQuery.value;
   });
   if (replacements === 0) {
     emit(
@@ -2885,18 +3129,23 @@ const compiledFindInfo = computed<{
 } | null>(() => {
   const rawQuery = debouncedFindQuery.value;
   if (!rawQuery) return null;
-  const displayQuery = formatDisplayText(rawQuery);
-  const flags = findCaseSensitive.value ? 'g' : 'gi';
+  const displayQuery = findRegex.value ? rawQuery : formatDisplayText(rawQuery);
+  const built = buildRawSearchRegex(displayQuery, {
+    caseSensitive: findCaseSensitive.value,
+    wholeWord: findWholeWord.value,
+    regex: findRegex.value,
+  });
+  if (!built.re) return null;
   return {
-    re: new RegExp(escapeRegExp(displayQuery), flags),
-    hasHtmlMeta: /[&<>"']/.test(displayQuery),
+    re: built.re,
+    hasHtmlMeta: findRegex.value || findWholeWord.value || /[&<>"']/.test(displayQuery),
   };
 });
 
 const highlightLineCache = new Map<string, string>();
 const MAX_HIGHLIGHT_CACHE = 1000;
 
-watch([showWhitespaceLocal, debouncedFindQuery, findCaseSensitive], () => {
+watch([showWhitespaceLocal, debouncedFindQuery, findCaseSensitive, findWholeWord, findRegex], () => {
   highlightLineCache.clear();
 });
 
@@ -2952,29 +3201,28 @@ interface HighlightSegment {
 
 function splitSpanForFind(span: InlineSpan): HighlightSegment[] {
   const display = formatDisplayText(span.text);
-  const rawQuery = debouncedFindQuery.value;
-  if (!rawQuery) return [{ text: display, matched: false }];
+  const findInfo = compiledFindInfo.value;
+  if (!findInfo || !display) return [{ text: display, matched: false }];
 
-  const displayQuery = formatDisplayText(rawQuery);
-  const hay = findCaseSensitive.value ? display : display.toLowerCase();
-  const needle = findCaseSensitive.value ? displayQuery : displayQuery.toLowerCase();
-  if (!needle || !hay.includes(needle)) {
-    return [{ text: display, matched: false }];
-  }
-
+  const re = new RegExp(findInfo.re.source, findInfo.re.flags);
   const parts: HighlightSegment[] = [];
   let pos = 0;
-  while (pos < display.length) {
-    const idx = hay.indexOf(needle, pos);
-    if (idx < 0) {
-      parts.push({ text: display.slice(pos), matched: false });
-      break;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(display)) !== null) {
+    if (m[0].length === 0) {
+      re.lastIndex += 1;
+      if (re.lastIndex > display.length) break;
+      continue;
     }
-    if (idx > pos) {
-      parts.push({ text: display.slice(pos, idx), matched: false });
+    if (m.index > pos) {
+      parts.push({ text: display.slice(pos, m.index), matched: false });
     }
-    parts.push({ text: display.slice(idx, idx + displayQuery.length), matched: true });
-    pos = idx + displayQuery.length;
+    parts.push({ text: m[0], matched: true });
+    pos = m.index + m[0].length;
+  }
+  if (parts.length === 0) return [{ text: display, matched: false }];
+  if (pos < display.length) {
+    parts.push({ text: display.slice(pos), matched: false });
   }
   return parts;
 }
@@ -3001,10 +3249,13 @@ function handleKeydown(ev: KeyboardEvent) {
     } else {
       jumpBookmark(ev.shiftKey ? -1 : 1);
     }
-  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'f') {
     ev.preventDefault();
-    openFindBar();
-  } else if (ev.key === 'F3' && showFind.value) {
+    openFindBar(false);
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'h') {
+    ev.preventDefault();
+    openFindBar(true);
+  } else if (ev.key === 'F3' && findQuery.value.length > 0) {
     ev.preventDefault();
     findStep(ev.shiftKey ? -1 : 1);
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'g') {
@@ -3356,7 +3607,7 @@ onBeforeUnmount(() => {
         ref="findInputRef"
         v-model="findQuery"
         class="input"
-        style="width: 210px"
+        style="width: 196px"
         :placeholder="tr('查找文本 (Enter 下一个 / Shift+Enter 上一个)...', 'Find text (Enter next / Shift+Enter prev)...')"
         @keydown.enter.prevent="findStep($event.shiftKey ? -1 : 1)"
       />
@@ -3368,23 +3619,62 @@ onBeforeUnmount(() => {
       >
         Aa
       </button>
+      <button
+        class="btn sm mono"
+        :class="{ active: findWholeWord }"
+        :title="t('findWholeWord')"
+        @click="findWholeWord = !findWholeWord"
+      >
+        \b
+      </button>
+      <button
+        class="btn sm mono"
+        :class="{ active: findRegex }"
+        :title="t('findRegex')"
+        @click="findRegex = !findRegex"
+      >
+        .*
+      </button>
       <span
         v-if="debouncedFindQuery"
         class="stat-pill"
-        :class="totalMatchCount > 0 ? 'amber' : 'red'"
-        :title="tr(`共分布在 ${matchedRowSet.size} 行`, `Across ${matchedRowSet.size} rows`)"
+        :class="!findRegexError && totalMatchCount > 0 ? 'amber' : 'red'"
+        :title="findRegexError || tr(`共分布在 ${matchedRowSet.size} 行`, `Across ${matchedRowSet.size} rows`)"
       >
-        {{ tr(`${totalMatchCount} 处匹配`, `${totalMatchCount} matches`) }}
+        {{ findMatchCounterText }}
       </span>
-      <button class="btn sm" @click="findStep(-1)" :title="tr('查找上一个 (Shift+Enter)', 'Previous match (Shift+Enter)')">
+      <button class="btn sm" @click="findStep(-1)" :title="tr('查找上一个 (Shift+Enter / Shift+F3)', 'Previous match (Shift+Enter / Shift+F3)')">
         {{ tr('上一个', 'Prev') }}
       </button>
-      <button class="btn sm" @click="findStep(1)" :title="tr('查找下一个 (Enter)', 'Next match (Enter)')">
+      <button class="btn sm" @click="findStep(1)" :title="tr('查找下一个 (Enter / F3)', 'Next match (Enter / F3)')">
         {{ tr('下一个', 'Next') }}
       </button>
-      <input v-model="replaceQuery" class="input" style="width: 180px" :placeholder="tr('替换为...', 'Replace with...')" />
-      <button class="btn sm" :disabled="computing" @click="replaceAll('left')">{{ tr('全部替换(左)', 'Replace All (L)') }}</button>
-      <button class="btn sm" :disabled="computing" @click="replaceAll('right')">{{ tr('全部替换(右)', 'Replace All (R)') }}</button>
+      <input
+        ref="replaceInputRef"
+        v-model="replaceQuery"
+        class="input"
+        style="width: 155px"
+        :placeholder="tr('替换为...', 'Replace with...')"
+        @keydown.enter.prevent="replaceCurrentMatch(true)"
+      />
+      <select
+        v-model="replaceTargetSide"
+        class="select"
+        style="width: 72px"
+        :aria-label="t('replaceSideLabel')"
+        :title="t('replaceSideLabel')"
+      >
+        <option value="left">{{ t('leftSide') }}</option>
+        <option value="right">{{ t('rightSide') }}</option>
+      </select>
+      <button class="btn sm" :disabled="computing || !!findRegexError || totalMatchCount === 0" @click="replaceCurrentMatch(false)">
+        {{ t('replaceOne') }}
+      </button>
+      <button class="btn sm" :disabled="computing || !!findRegexError || totalMatchCount === 0" @click="replaceCurrentMatch(true)">
+        {{ t('replaceAndNext') }}
+      </button>
+      <button class="btn sm" :disabled="computing || !!findRegexError" @click="replaceAll('left')">{{ tr('全部替换(左)', 'Replace All (L)') }}</button>
+      <button class="btn sm" :disabled="computing || !!findRegexError" @click="replaceAll('right')">{{ tr('全部替换(右)', 'Replace All (R)') }}</button>
       <button
         class="btn ghost sm"
         style="margin-left: auto"

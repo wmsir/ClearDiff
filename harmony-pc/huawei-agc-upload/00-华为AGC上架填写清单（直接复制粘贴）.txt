@@ -4,14 +4,14 @@
 ======================================================================
 
 提示：双击同目录「05-素材预览画廊（双击浏览器打开总览全部图片）.html」
-      可在浏览器中总览全部精修图标/海报，并一键复制下方每个字段！
+      可在浏览器中总览全部精修图标/海报，并一键复制下方每个中英文表单字段！
 
 ----------------------------------------------------------------------
 【一、图片素材上传对应表】
 ----------------------------------------------------------------------
 1. 应用图标（AGC 应用信息页）：
    优先上传：01-应用图标（上传AGC商店主图标）\01-AGC商店主图标_216x216.png
-            （216x216 纯 RGB 直角 PNG，13.2 KB，无透明、无预裁圆角）
+            （216x216 纯 RGB 直角 PNG，无透明、无预裁圆角，<= 500 KB）
    高清备用：02-AGC高清备用图标_512x512.png / 03-原始高清主图标_1024x1024.png
 
 2. PC / 2in1 应用截图（共 5 张，按 01 -> 05 顺序上传）：
@@ -37,57 +37,56 @@
 发布 Profile      ：cleardiff_release（不勾选任何受限 ACL 权限）
 
 ----------------------------------------------------------------------
-【三、AGC「应用信息」网址与主体】
+【三、AGC「应用信息」网址与品牌】
 ----------------------------------------------------------------------
 官方网站          ：https://fwpt.cn/cleardiff.html
 隐私政策网址      ：https://fwpt.cn/cleardiff-privacy.html
 用户协议网址      ：https://fwpt.cn/cleardiff-terms.html
 客服/技术支持邮箱 ：admin@fwpt.cn
-开发者/运营主体   ：包头市青山区精诚科创网络科技工作室
-统一社会信用代码  ：92150204MA7N301753
-ICP 主体备案号    ：陕ICP备2026025219号
+应用内公示品牌    ：FWPT.CN（陕ICP备2026025219号-1）
 
 ----------------------------------------------------------------------
-【四、一句话简介（二选一直接复制）】
+【四、一句话简介（中文二选一）】
 ----------------------------------------------------------------------
-[标准版 - 55字，推荐用于 80 字以内栏位]
-纯本地离线专业文件、代码与目录对比合并工作台，覆盖文件夹、三方合并、文本、Excel 表格、二进制与图片像素比对。
+[标准版 - 60字，推荐用于 80 字以内栏位]
+纯本地离线专业文件、代码与目录对比合并工作台，覆盖文件夹、三方合并、Word/PDF/PPT 文档、Excel 表格、二进制与图片比对。
 
 [精炼版 - 29字，适用于 30 字以内极简栏位]
-纯本地离线专业文件与代码对比合并工具，支持目录、表格与图片比对。
+纯本地离线文件与代码对比合并工具，支持目录、Word/PDF、表格与图片。
 
 ----------------------------------------------------------------------
-【五、应用详细介绍（整段直接复制）】
+【五、应用详细介绍（中文整段复制）】
 ----------------------------------------------------------------------
 明镜比对 ClearDiff 是一款专为鸿蒙电脑打造的纯本地离线文件、代码与目录对比合并工作台。免注册、免登录、零网络权限、零广告与数据追踪，所有比对与合并计算均完全在您的本机完成，守护商业文档与源代码隐私安全。
 
-【十大专业对比合并工作台】
+【十大专业对比合并工作台（含 Git 审查演示工作台）】
 1. 文件夹比较、双向同步与三方文件夹合并
-- 高速递归扫描双侧目录，支持时间戳+大小、二进制内容、CRC32 与 SHA-256 校验规则，直观高亮内容差异文件与含差异子目录；
-- 内置底部实时行级快速预览，单击差异文件即可立刻浏览改动详情，无需频繁切换窗口；
-- 支持 ZIP 压缩包虚拟展开直接对比，提供单向更新、镜像同步与双向智能同步（同步前生成可勾选的完整动作预览清单）；
+- 高速递归扫描双侧目录，支持时间戳+大小、二进制内容、CRC32 与 SHA-256 校验规则，支持智能重命名检测，直观高亮内容差异文件与含差异子目录；
+- 内置底部实时行级快速预览，单击差异文件（含 Word / PDF / PPT 文档正文）即可立刻浏览改动详情，支持全键盘上下左右键展开与切换；
+- 支持 ZIP / JAR / APK 等压缩包虚拟展开直接对比，提供单向更新、镜像同步与双向智能同步（同步前可双击预览任意条目差异并逐项勾选动作）；
 - 支持左 / 基准 / 右三方文件夹合并，自动合并无冲突文本变更并醒目提示冲突项。
 
-2. 文本与代码对比、三路合并及补丁应用
-- 支持并排与统一双视图、字符级内联差异高亮、语法着色、平滑差异连接带与代码块移动检测，支持单块一键同步、只读防误改锁、多编码无损读写与未保存草稿自动防丢恢复；
-- 三路文本合并同屏呈现左侧、基准、右侧与实时合并结果，支持冲突块一键裁决；
+2. 代码文本比对、Word/PDF/PPT 文档对比、三路合并及补丁应用
+- 支持并排与统一双视图、字符级内联差异高亮、20+ 主流编程语言与配置语法着色、正则与全词查找替换、平滑差异连接带与代码块移动检测，支持单块一键同步、只读防误改锁、GB18030/UTF-8 多编码无损读写与未保存草稿自动防丢恢复；
+- 支持直接对比 Word（DOCX/ODT/RTF）、PDF 与幻灯片（PPTX/ODP）正文文本差异（只读提取保护原文件，并支持随时切换十六进制检视）；
+- 三路文本合并同屏呈现左侧、基准、右侧与实时合并结果，支持冲突块一键裁决、未解决冲突快速跳转与撤销/重做；
 - 支持解析常见补丁（Patch / Diff）文件，提供模糊上下文匹配与应用预览导出。
 
 3. 多工作表 Excel 表格、图片像素与十六进制对比
 - 表格比较：支持 Excel（多工作表切换）、CSV、TSV 与 JSON，支持主键对齐、表头对齐、日期识别、数值容差、单元格原地编辑写回及导出对比报告；
 - 图片比较：支持像素级容差差异图、左右同步缩放、卷帘对比、透明度叠加以及尺寸与文件哈希元数据核对；
-- 十六进制比较：支持大文件分页二进制字节级检视、差异跳转与安全修改；
-- 内置 SHA-256 重复文件查找器、剪贴板快速对比（Ctrl+Shift+V）及会话收藏导入导出。
+- 十六进制比较：支持大文件分页二进制字节级检视、差异跳转、偏移直达与安全修改；
+- 内置支持大文件流式校验的 SHA-256 重复文件查找器、剪贴板快速对比（Ctrl+Shift+V）、命令面板一键检索历史与会话，以及内置 Git 审查演示工作台。
 
 4. 专为鸿蒙电脑打磨的桌面效率与隐私体验
 - 原生适配自由窗口、50% 分屏、全屏、深浅色与护眼主题及全键盘导航，实时跟随系统深浅色切换；
-- 支持在桌面或文件管理器选中 2 个文件夹或 2 个文件后右键「更多 → 使用明镜比对对比」（或「分享 → 明镜比对 ClearDiff」），也支持直接拖入窗口一键发起对比；
+- 支持在桌面或文件管理器选中 2 个文件夹或 2 个文件后右键「更多 → 使用明镜比对对比」（或「分享 → 明镜比对 ClearDiff」），也支持将文档、代码、图片或压缩包直接拖入窗口一键发起对比；
 - 严格遵循纯本地离线与最小化原则：不申请网络权限与任何敏感隐私权限，应用内随时离线查阅《隐私政策》与《用户协议》，并支持一键撤回隐私同意与清空本地记录。
 
 ----------------------------------------------------------------------
-【六、搜索关键词 / 标签】
+【六、搜索关键词 / 标签（中文）】
 ----------------------------------------------------------------------
-文件对比,目录比较,文本对比,代码合并,三路合并,差异对比,表格对比,Excel对比,图片对比,十六进制,效率工具
+文件对比,目录比较,文本对比,代码合并,三路合并,Word对比,PDF对比,文档对比,表格对比,Excel对比,图片对比,十六进制,效率工具
 
 ----------------------------------------------------------------------
 【七、AGC「版本信息」与更新说明】
@@ -103,9 +102,9 @@ ICP 主体备案号    ：陕ICP备2026025219号
 
 [v1.1.0 新版本更新说明（整段复制）]
 明镜比对 ClearDiff v1.1.0 鸿蒙电脑正式版更新亮点：
-1. 全面增强多格式专业比对：新增多工作表 Excel 表格对比与日期数值容差核对、ZIP 压缩包虚拟目录展开对比，以及文本未保存草稿自动防丢恢复；
-2. 鸿蒙电脑多任务体验升级：启动页、隐私确认页与工作台全面支持实时跟随系统深浅色主题，支持 800×560 起自由窗口、50% 分屏与全键盘焦点导航；
-3. 桌面极速直达对比：支持在文件管理器多选 2 个文件夹或文件后右键「更多 / 分享 → 明镜比对 ClearDiff」或直接拖入窗口一键启动对比，也支持跨目录单选两步配对；
+1. 新增办公文档与多格式深度比对：支持直接对比 Word（DOCX/ODT/RTF）、PDF（含中文离线正文提取）与幻灯片（PPTX/ODP）正文文本，以及多工作表 Excel 数值容差核对与 ZIP 压缩包虚拟展开对比；
+2. 全面升级大文件比对引擎与编辑效率：万行级代码精准对比与三路合并、自动识别 GB18030/UTF-8 编码、20+ 语言语法着色、正则/全词逐项查找替换、三路合并撤销重做与未保存草稿自动防丢；
+3. 鸿蒙电脑原生交互升级：启动页、隐私页与工作台实时跟随系统深浅色，支持 800×560 起自由窗口与 50% 分屏，支持文件管理器多选右键「更多 / 分享 → 明镜比对 ClearDiff」或直接拖入文档/文件夹一键发起对比；
 4. 极致离线隐私合规：全程纯本地离线计算，零网络与敏感权限、免登录、零广告，支持应用内离线复查协议及一键撤回隐私同意并清理全部本地缓存。
 
 [权限说明（整段复制）]
@@ -122,14 +121,55 @@ ohos.permission.FILE_ACCESS_PERSIST（系统授予常规权限）：仅用于持
 - 首次打开应用即弹出《隐私政策》与《用户协议》明示确认页（支持直接切换完整离线条款全文，无默认勾选）；点击「暂不同意并退出」将优雅退出应用，同意前不加载工作台且无任何联网或本地数据写入。
 - 进入工作台后，点击右上角「隐私与关于」或底部状态栏「隐私政策与合规」，可随时复查完整协议并测试「撤回隐私同意」（立即清空全部本地会话、草稿与持久化授权并退回首次确认页）。
 
-2. 零准备一键体验全部 10 大比对合并功能：
-- 主页 10 个核心工作台卡片（文件夹比较、文件夹同步、三方文件夹合并、文本比较、三路文本合并、补丁应用、表格比较、十六进制比较、图片比较、Git 演示工作台）右上角均内置【示例】按钮，无需手动准备测试文件即可一键加载完整对比演示。
-- 在任意会话点击「浏览...」即可调用鸿蒙系统原生文件/目录选择器比对本机真实文件与文件夹；亦可在桌面或文件管理器中多选 2 个文件夹或文件后右键「更多 / 分享 → 明镜比对 ClearDiff」直接载入对比，或直接拖入应用窗口发起对比。
+2. 零准备一键体验全部核心比对合并功能：
+- 主页 10 个核心工作台卡片（文件夹比较、文件夹同步、三方文件夹合并、文本与 Word/PDF/PPT 文档比较、三路文本合并、补丁应用、表格与 Excel 比较、十六进制比较、图片比较、Git 演示工作台）右上角均内置【示例】按钮，无需手动准备测试文件即可一键加载完整对比演示。
+- 在任意会话点击「浏览...」即可调用鸿蒙系统原生文件/目录选择器比对本机真实文件与文件夹（含 DOCX/PDF/PPTX/RTF/XLSX/ZIP）；亦可在桌面或文件管理器中多选 2 个文件夹或文件后右键「更多 / 分享 → 明镜比对 ClearDiff」直接载入对比，或直接拖入应用窗口发起对比。
 
 如有任何审核疑问，欢迎随时联系：admin@fwpt.cn，感谢您的审核与支持！
 
 ----------------------------------------------------------------------
-【九、本地签出正式 .app/.hap 命令与备案核对】
+【九、English Store Listing Copy（英文栏位直接复制）】
+----------------------------------------------------------------------
+App Name       : ClearDiff
+One-liner (80) : Offline file, folder, code, Word/PDF, Excel, hex & image diff and merge workbench.
+Short (30)     : Offline file & code diff tool.
+Keywords       : file compare,folder diff,text diff,code merge,3-way merge,Word diff,PDF compare,Excel compare,hex diff,image diff,productivity
+
+[Full Description (English)]
+ClearDiff is a 100% local, offline file, code, document, and directory comparison and merge workbench crafted for HarmonyOS PC. No account login, zero network permissions, zero ads, and zero telemetry—every diff and merge calculation runs strictly on your device to protect your source code and confidential documents.
+
+[Core Workbenches]
+1. Folder Compare, Sync & 3-Way Folder Merge
+- Fast recursive directory comparison by timestamp/size, binary content, CRC32, or SHA-256 with rename detection and an instant bottom line-level quick preview drawer;
+- Virtual inspection inside ZIP/JAR/APK archives, plus Update, Mirror, and Smart Bidirectional Sync with full pre-execution action previews;
+- 3-Way Folder Merge (Left / Base / Right) with automatic non-conflicting text merge and clear conflict triage.
+
+2. Code, Text & Word/PDF/PPT Document Compare, 3-Way Merge & Patch Apply
+- Side-by-side and unified views with character-level inline highlights, 20+ language syntax highlighting, Regex/Whole-Word Find & Replace, moved-block detection, GB18030/UTF-8 encoding support, and crash-safe draft recovery;
+- Read-only body text extraction and comparison for Word (DOCX/ODT/RTF), PDF, and slide decks (PPTX/ODP), protecting original files from accidental overwrite;
+- 3-Way Text Merge with one-click conflict resolution, Undo/Redo, and next-unresolved jump, plus fuzzy Unified Diff / Git patch preview and export.
+
+3. Multi-Sheet Excel Table, Image Pixel & Hex Compare
+- Multi-sheet Excel, CSV, TSV, and JSON comparison with primary-key alignment, numeric tolerance, inline editing, and HTML/CSV report export;
+- Pixel-level tolerance diff maps, synchronized zoom, swipe curtain, opacity overlay, and file metadata checks for images;
+- Paginated binary Hex comparison with byte editing, offset jump, plus a streaming SHA-256 duplicate file finder and interactive Git review demo workbench.
+
+4. Built for HarmonyOS PC & Strict Privacy
+- Real-time light/dark/eye-care theme sync, freeform window resizing from 800x560, 50% split-screen, drag-and-drop, and right-click multi-select compare from File Manager;
+- Zero network or sensitive permissions; offline Privacy Policy & Terms built in with one-click consent withdrawal and local data cleanup.
+
+[What's New v1.1.0 (English)]
+ClearDiff v1.1.0 for HarmonyOS PC:
+1. Added read-only body text comparison for Word (DOCX/ODT/RTF), PDF (including offline CJK text extraction), and slide decks (PPTX/ODP), alongside multi-sheet Excel numeric tolerance and ZIP archive browsing;
+2. Upgraded large-file diff & 3-way merge engine for smooth multi-thousand-line accuracy, GB18030/UTF-8 auto-detection, 20+ language syntax highlighting, Regex/Whole-Word Find & Replace, and 3-way merge Undo/Redo;
+3. Enhanced HarmonyOS PC multitasking with real-time system dark mode, 800x560 freeform & split-screen layout, File Manager right-click multi-select compare, and drag-and-drop for documents, folders, and archives;
+4. Strict 100% offline privacy with zero network permissions, built-in offline legal docs, and one-click consent withdrawal.
+
+[Permission Justification (English)]
+ohos.permission.FILE_ACCESS_PERSIST (system-granted normal permission): Used solely to persist user-granted file or folder handles chosen through the system file picker so Recent Comparisons and Saved Sessions can reopen seamlessly after restart. All persisted grants are revoked immediately if the user clears history or withdraws privacy consent.
+
+----------------------------------------------------------------------
+【十、本地签出正式 .app/.hap 命令与备案核对】
 ----------------------------------------------------------------------
 1. 将 AGC 下载的 cn.fwpt.cleardiff 发布 Profile (.p7b) 放入：
    C:\project\fwpt\secrets\harmony\cleardiff\
@@ -138,5 +178,5 @@ ohos.permission.FILE_ACCESS_PERSIST（系统授予常规权限）：仅用于持
 3. 输出正式包路径：
    上架用：C:\project\fwpt\secrets\harmony\cleardiff\release\ClearDiff-v1.1.0-harmony-pc-signed.app
    测试用：C:\project\fwpt\secrets\harmony\cleardiff\release\ClearDiff-v1.1.0-harmony-pc-signed.hap
-4. 工信部鸿蒙 APP 备案：
-   主体备案号：陕ICP备2026025219号 ｜ 平台：HarmonyOS ｜ 包名：cn.fwpt.cleardiff
+4. 工信部备案 / 单机免备案：
+   平台：HarmonyOS ｜ 包名：cn.fwpt.cleardiff（零网络权限纯单机可按 AGC 提示申报单机不联网应用，或同步办理鸿蒙 APP 备案）

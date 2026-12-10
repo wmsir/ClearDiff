@@ -35,7 +35,7 @@ export interface ParsedXlsxSheet {
 export function isZipArchivePath(path: string): boolean {
   const clean = path.trim();
   if (!clean || clean.includes('!/')) return false;
-  return /\.(zip|jar|war|ear|hap|app|nupkg|vsix|whl)$/i.test(clean);
+  return /\.(zip|jar|war|ear|apk|aar|hap|app|nupkg|vsix|whl)$/i.test(clean);
 }
 
 export function isXlsxPath(path: string): boolean {
@@ -203,6 +203,8 @@ async function inflateRawBounded(compressed: Uint8Array, maxBytes: number): Prom
   const copyBuf = new Uint8Array(compressed.byteLength);
   copyBuf.set(compressed);
   const writePromise = writer.write(copyBuf).then(() => writer.close());
+  // Prevent unhandled rejection if reader cancels early (e.g., zip bomb abort).
+  writePromise.catch(() => {});
 
   const chunks: Uint8Array[] = [];
   let total = 0;

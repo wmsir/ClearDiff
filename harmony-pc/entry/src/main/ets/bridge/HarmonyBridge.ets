@@ -17,6 +17,7 @@ const MAX_PATCH_RUNS = 100000;
 const MAX_PERSISTED_GRANTS = 64;
 const MAX_WALK_DEPTH = 32;
 const MAX_WALK_ENTRIES = 50000;
+const WALK_YIELD_BATCH = 200;
 
 const MSG_CANNOT_READ = '无法读取文件，可能已被移动或访问授权已失效，请重新选择该文件 / Cannot read the file — it may have been moved or access has expired; please re-select it';
 const MSG_CANNOT_WRITE = '无法写入文件，可能已被移动、只读或访问授权已失效 / Cannot write the file — it may have been moved, be read-only, or access has expired';
@@ -45,6 +46,7 @@ interface DirScanEntry {
 
 interface DirWalkState {
   truncated: boolean;
+  sinceYield: number;
 }
 
 interface DirListResultDto {
@@ -1333,10 +1335,33 @@ export class HarmonyBridge {
         this.ensureParentDir(posix);
         const slashIdx = posix.lastIndexOf('/');
         const parentDir = posix.slice(0, slashIdx);
-        const tmpPath = `${parentDir}/.cleardiff-tmp-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
+        let tmpPath = '';
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const candidate = `${parentDir}/.cleardiff-tmp-${util.generateRandomUUID(false)}`;
+          let exists = false;
+          try {
+            fs.lstatSync(candidate);
+            exists = true;
+          } catch {
+            exists = false;
+          }
+          if (!exists) {
+            tmpPath = candidate;
+            break;
+          }
+        }
+        if (!tmpPath) {
+          throw new Error(MSG_CANNOT_WRITE);
+        }
         let tmpFile: fs.File | null = null;
+        let tmpCreated = false;
         try {
-          tmpFile = fs.openSync(tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          // HarmonyOS SDK OpenMode has no O_EXCL; combine CSPRNG UUID + lstatSync pre-check + NOFOLLOW + WRITE_ONLY
+          tmpFile = fs.openSync(
+            tmpPath,
+            fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.NOFOLLOW
+          );
+          tmpCreated = true;
           await this.writeAllFd(tmpFile.fd, payload);
           this.safeClose(tmpFile);
           tmpFile = null;
@@ -1347,12 +1372,12 @@ export class HarmonyBridge {
             this.safeClose(tmpFile);
             tmpFile = null;
           }
-          try {
-            if (fs.accessSync(tmpPath)) {
+          if (tmpCreated) {
+            try {
               fs.unlinkSync(tmpPath);
+            } catch {
+              // ignore temp cleanup error
             }
-          } catch {
-            // ignore temp cleanup error
           }
           const atomicRaw = atomicErr instanceof Error ? atomicErr.message : String(atomicErr);
           throw new Error(this.cleanErrorMessage(atomicRaw, MSG_CANNOT_WRITE));
@@ -1376,14 +1401,22 @@ export class HarmonyBridge {
     }
   }
 
-  private walkDir(
+  private async yieldToEventLoop(): Promise<void> {
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        resolve();
+      }, 0);
+    });
+  }
+
+  private async walkDir(
     rootDir: string,
     curRel: string,
     out: DirScanEntry[],
     depth: number,
     visited: Set<string>,
     state: DirWalkState,
-  ): void {
+  ): Promise<void> {
     if (depth > MAX_WALK_DEPTH) {
       state.truncated = true;
       return;
@@ -1397,19 +1430,25 @@ export class HarmonyBridge {
     visited.add(target);
     let names: string[];
     try {
-      names = fs.listFileSync(target);
+      names = await fs.listFile(target);
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'listFileSync failed at depth=%{public}d: %{private}s', depth, String(err));
+      hilog.warn(DOMAIN, TAG, 'listFile failed at depth=%{public}d: %{private}s', depth, String(err));
       if (depth === 0) {
         throw new Error('无法读取文件夹内容，访问授权可能已失效，请重新选择该文件夹 / Cannot read the folder — access may have expired; please re-select it');
       }
       return;
     }
-    for (const name of names) {
+    for (let i = 0; i < names.length; i++) {
       if (out.length >= MAX_WALK_ENTRIES) {
         state.truncated = true;
         break;
       }
+      state.sinceYield++;
+      if (state.sinceYield >= WALK_YIELD_BATCH) {
+        state.sinceYield = 0;
+        await this.yieldToEventLoop();
+      }
+      const name = names[i];
       const relPath = curRel ? `${curRel}/${name}` : name;
       const fullPath = `${rootDir}/${relPath}`;
       try {
@@ -1426,7 +1465,7 @@ export class HarmonyBridge {
           isDir
         });
         if (isDir) {
-          this.walkDir(rootDir, relPath, out, depth + 1, visited, state);
+          await this.walkDir(rootDir, relPath, out, depth + 1, visited, state);
         }
       } catch {
         // skip inaccessible entry
@@ -1437,11 +1476,11 @@ export class HarmonyBridge {
   async listDirectoryJson(dirPath: string): Promise<string> {
     await this.ensurePersistedGrantsActivated();
     const out: DirScanEntry[] = [];
-    const state: DirWalkState = { truncated: false };
+    const state: DirWalkState = { truncated: false, sinceYield: 0 };
     const clean = this.resolveAuthorizedPath(dirPath);
     if (clean) {
       const visited = new Set<string>();
-      this.walkDir(clean, '', out, 0, visited, state);
+      await this.walkDir(clean, '', out, 0, visited, state);
     }
     const dto: DirListResultDto = {
       entries: out,
@@ -1451,7 +1490,9 @@ export class HarmonyBridge {
   }
 
   private copyRecursiveSync(src: string, dst: string, depth: number): void {
-    if (depth > 32) return;
+    if (depth > MAX_WALK_DEPTH) {
+      throw new Error('目录层级过深（超过 32 层），已中止复制 / Directory nesting exceeds 32 levels; copy aborted');
+    }
     try {
       const st = fs.lstatSync(src);
       if (st.isSymbolicLink()) return;
@@ -1476,7 +1517,9 @@ export class HarmonyBridge {
     try {
       const src = this.resolveAuthorizedPath(srcPath);
       const dst = this.resolveAuthorizedPath(dstPath);
-      if (!src || !dst) return false;
+      if (!src || !dst) {
+        throw new Error('路径无效 / Invalid path');
+      }
       if (dst === src || dst.startsWith(`${src}/`)) {
         throw new Error('无法将文件夹复制到其自身或子目录中 / Cannot copy a folder into itself or its subfolder');
       }
@@ -1484,12 +1527,27 @@ export class HarmonyBridge {
       return true;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'copyFile failed: %{private}s', String(err));
-      return false;
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, '复制失败 / Copy failed'));
     }
   }
 
+  private isAuthorizedRoot(posixPath: string): boolean {
+    const normalizedTarget = this.normalizePosixPath(posixPath);
+    if (!normalizedTarget) return false;
+    let isRoot = false;
+    this.authorizedRoots.forEach((root: string) => {
+      if (!isRoot && normalizedTarget === this.normalizePosixPath(root)) {
+        isRoot = true;
+      }
+    });
+    return isRoot;
+  }
+
   private deleteRecursiveSync(target: string, depth: number): void {
-    if (depth > 32) return;
+    if (depth > MAX_WALK_DEPTH) {
+      throw new Error('目录层级过深（超过 32 层），已中止删除 / Directory nesting exceeds 32 levels; delete aborted');
+    }
     try {
       const st = fs.lstatSync(target);
       if (st.isDirectory() && !st.isSymbolicLink()) {
@@ -1511,12 +1569,19 @@ export class HarmonyBridge {
     await this.ensurePersistedGrantsActivated();
     try {
       const target = this.resolveAuthorizedPath(targetPath);
-      if (!target) return false;
-      this.deleteRecursiveSync(target, 0);
+      const normalizedTarget = this.normalizePosixPath(target);
+      if (!normalizedTarget) {
+        throw new Error('路径无效 / Invalid path');
+      }
+      if (normalizedTarget === '/' || this.isAuthorizedRoot(normalizedTarget)) {
+        throw new Error('出于安全原因，禁止直接删除已授权的根目录 / Refusing to delete an authorized root folder');
+      }
+      this.deleteRecursiveSync(normalizedTarget, 0);
       return true;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'deletePath failed: %{private}s', String(err));
-      return false;
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, '删除失败 / Delete failed'));
     }
   }
 

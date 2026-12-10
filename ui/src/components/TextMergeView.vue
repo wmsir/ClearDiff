@@ -4,7 +4,7 @@ import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
 import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
-import { isDocumentPath } from '../utils/documentText';
+import { isDocumentPath, plainExportName } from '../utils/documentText';
 import type { MergeHunk, MergeResolution, SessionKind, ThreeWayMergeResult } from '../api/types';
 import { basename, countLines } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
@@ -61,6 +61,51 @@ const outputPathIn = ref(props.outputPath || '');
 const leftText = ref('');
 const baseText = ref('');
 const rightText = ref('');
+const leftSourceFormat = ref('');
+const baseSourceFormat = ref('');
+const rightSourceFormat = ref('');
+const leftExtractionNote = ref('');
+const baseExtractionNote = ref('');
+const rightExtractionNote = ref('');
+
+function formatDisplay(id: string): string {
+  switch (id) {
+    case 'docx':
+      return 'Word';
+    case 'pdf':
+      return 'PDF';
+    case 'pptx':
+      return 'PowerPoint';
+    case 'odt':
+      return 'ODT';
+    case 'odp':
+      return 'ODP';
+    case 'rtf':
+      return 'RTF';
+    default:
+      return id.toUpperCase();
+  }
+}
+
+const extractionBanner = computed(() => {
+  const ids = [
+    ...new Set([leftSourceFormat.value, baseSourceFormat.value, rightSourceFormat.value].filter(Boolean)),
+  ];
+  if (ids.length === 0) return '';
+  return t('docExtractBanner').replace('{format}', ids.map(formatDisplay).join(' / '));
+});
+const extractionTitle = computed(() =>
+  [leftExtractionNote.value, baseExtractionNote.value, rightExtractionNote.value].filter(Boolean).join('\n'),
+);
+
+const localWordWrap = ref(Boolean(props.wordWrap));
+const showLineNums = computed(() => props.showLineNumbers !== false);
+watch(
+  () => props.wordWrap,
+  (v) => {
+    if (v != null) localWordWrap.value = v;
+  },
+);
 
 // Preserved encoding / EOL / BOM from source files (prefer Left -> Base -> Right)
 const outputEncoding = ref('UTF-8');
@@ -72,7 +117,127 @@ const customOutputMode = ref(false);
 const customOutputText = ref('');
 const customOutputDirty = ref(false);
 const hasManualResolutions = ref(false);
-const activeConflictIdx = ref(-1);
+const activeConflictHunkId = ref<number | null>(null);
+
+interface MergeUndoSnapshot {
+  hunkStates: Array<{ id: number; resolution: MergeResolution; mergedLines: string[] }>;
+  customOutputMode: boolean;
+  customOutputText: string;
+  customOutputDirty: boolean;
+  hasManualResolutions: boolean;
+}
+
+const undoStack = shallowRef<MergeUndoSnapshot[]>([]);
+const redoStack = shallowRef<MergeUndoSnapshot[]>([]);
+const MAX_UNDO_STEPS = 50;
+let customUndoCaptured = false;
+let customUndoResetTimer: number | null = null;
+const customGutterEl = ref<HTMLElement | null>(null);
+
+function captureMergeSnapshot(): MergeUndoSnapshot {
+  const hunks = result.value?.hunks ?? [];
+  return {
+    hunkStates: hunks.map((h) => ({
+      id: h.id,
+      resolution: h.resolution,
+      mergedLines: [...h.mergedLines],
+    })),
+    customOutputMode: customOutputMode.value,
+    customOutputText: customOutputText.value,
+    customOutputDirty: customOutputDirty.value,
+    hasManualResolutions: hasManualResolutions.value,
+  };
+}
+
+function restoreMergeSnapshot(snap: MergeUndoSnapshot) {
+  if (result.value) {
+    const byId = new Map(snap.hunkStates.map((s) => [s.id, s]));
+    for (const h of result.value.hunks) {
+      const saved = byId.get(h.id);
+      if (saved) {
+        h.resolution = saved.resolution;
+        h.mergedLines = [...saved.mergedLines];
+      }
+    }
+    result.value.mergedText = rebuildMergedText();
+    triggerRef(result);
+  }
+  customOutputMode.value = snap.customOutputMode;
+  customOutputText.value = snap.customOutputText;
+  customOutputDirty.value = snap.customOutputDirty;
+  hasManualResolutions.value = snap.hasManualResolutions;
+  customUndoCaptured = false;
+  updateStatus();
+}
+
+function pushMergeUndo() {
+  const next = [...undoStack.value, captureMergeSnapshot()].slice(-MAX_UNDO_STEPS);
+  undoStack.value = next;
+  redoStack.value = [];
+}
+
+function undoMerge() {
+  const list = undoStack.value;
+  if (list.length === 0) return;
+  const prev = list[list.length - 1];
+  undoStack.value = list.slice(0, -1);
+  redoStack.value = [...redoStack.value, captureMergeSnapshot()].slice(-MAX_UNDO_STEPS);
+  restoreMergeSnapshot(prev);
+}
+
+function redoMerge() {
+  const list = redoStack.value;
+  if (list.length === 0) return;
+  const next = list[list.length - 1];
+  redoStack.value = list.slice(0, -1);
+  undoStack.value = [...undoStack.value, captureMergeSnapshot()].slice(-MAX_UNDO_STEPS);
+  restoreMergeSnapshot(next);
+}
+
+function onCustomEditorBeforeEdit() {
+  if (!customUndoCaptured) {
+    pushMergeUndo();
+    customUndoCaptured = true;
+  }
+  if (customUndoResetTimer !== null) {
+    window.clearTimeout(customUndoResetTimer);
+  }
+  customUndoResetTimer = window.setTimeout(() => {
+    customUndoResetTimer = null;
+    customUndoCaptured = false;
+  }, 850);
+}
+
+function onCustomEditorInput(ev: Event) {
+  const val = (ev.target as HTMLTextAreaElement).value;
+  if (!customUndoCaptured) {
+    pushMergeUndo();
+    customUndoCaptured = true;
+  }
+  customOutputText.value = val;
+  customOutputDirty.value = true;
+  if (customUndoResetTimer !== null) {
+    window.clearTimeout(customUndoResetTimer);
+  }
+  customUndoResetTimer = window.setTimeout(() => {
+    customUndoResetTimer = null;
+    customUndoCaptured = false;
+  }, 850);
+}
+
+function onCustomEditorBlur() {
+  customUndoCaptured = false;
+  if (customUndoResetTimer !== null) {
+    window.clearTimeout(customUndoResetTimer);
+    customUndoResetTimer = null;
+  }
+}
+
+function onCustomEditorScroll() {
+  if (customEditorEl.value && customGutterEl.value) {
+    customGutterEl.value.scrollTop = customEditorEl.value.scrollTop;
+  }
+}
 
 let mergeSeq = 0;
 
@@ -202,16 +367,23 @@ async function loadAllAndMerge(promptIfDirty = false) {
       const doc = await readTextFile(lPath);
       if (seq !== mergeSeq) return;
       leftText.value = doc.content;
+      leftSourceFormat.value = doc.sourceFormat || '';
+      leftExtractionNote.value = doc.extractionNote || '';
       detectedMeta = {
         encoding: doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding,
         eol: doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding,
         bom: doc.hasBom,
       };
+    } else {
+      leftSourceFormat.value = '';
+      leftExtractionNote.value = '';
     }
     if (bPath) {
       const doc = await readTextFile(bPath);
       if (seq !== mergeSeq) return;
       baseText.value = doc.content;
+      baseSourceFormat.value = doc.sourceFormat || '';
+      baseExtractionNote.value = doc.extractionNote || '';
       if (!detectedMeta) {
         detectedMeta = {
           encoding: doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding,
@@ -219,11 +391,16 @@ async function loadAllAndMerge(promptIfDirty = false) {
           bom: doc.hasBom,
         };
       }
+    } else {
+      baseSourceFormat.value = '';
+      baseExtractionNote.value = '';
     }
     if (rPath) {
       const doc = await readTextFile(rPath);
       if (seq !== mergeSeq) return;
       rightText.value = doc.content;
+      rightSourceFormat.value = doc.sourceFormat || '';
+      rightExtractionNote.value = doc.extractionNote || '';
       if (!detectedMeta) {
         detectedMeta = {
           encoding: doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding,
@@ -231,6 +408,9 @@ async function loadAllAndMerge(promptIfDirty = false) {
           bom: doc.hasBom,
         };
       }
+    } else {
+      rightSourceFormat.value = '';
+      rightExtractionNote.value = '';
     }
 
     if (detectedMeta) {
@@ -257,7 +437,10 @@ async function recomputeMerge(existingSeq?: number) {
     customOutputText.value = merged.mergedText;
     customOutputDirty.value = false;
     hasManualResolutions.value = false;
-    activeConflictIdx.value = -1;
+    activeConflictHunkId.value = null;
+    undoStack.value = [];
+    redoStack.value = [];
+    customUndoCaptured = false;
     updateStatus();
     checkRecoverableMergeDraft();
   } catch (err) {
@@ -346,6 +529,7 @@ function restorePendingMergeDraft() {
   const draft = (key ? loadDraftSnapshot<TextMergeDraftSnapshot>(key) : null) ?? pendingMergeDraft.value;
   pendingMergeDraft.value = null;
   if (!draft) return;
+  pushMergeUndo();
   customOutputText.value = draft.customOutputText;
   customOutputMode.value = true;
   customOutputDirty.value = true;
@@ -378,12 +562,14 @@ watch([leftPathIn, rightPathIn, basePathIn, outputPathIn], () => {
 
 function updateStatus() {
   if (!result.value) return;
+  const total = allConflictHunks.value.length;
   const unresolved = unresolvedConflicts.value.length;
+  const resolved = total - unresolved;
   emit(
     'status',
     tr(
-      `三路合并 · 自动合并 ${result.value.autoMergedCount} 块 · 未解决冲突 ${unresolved} 处`,
-      `3-Way Merge · Auto-merged ${result.value.autoMergedCount} · Unresolved conflicts ${unresolved}`,
+      `三路合并 · 自动合并 ${result.value.autoMergedCount} 块 · 冲突已解决 ${resolved}/${total} · 未解决 ${unresolved} 处`,
+      `3-Way Merge · Auto-merged ${result.value.autoMergedCount} · Resolved ${resolved}/${total} · Unresolved ${unresolved}`,
     ),
   );
 }
@@ -395,6 +581,20 @@ const unresolvedConflicts = computed(() =>
 const allConflictHunks = computed(() =>
   (result.value?.hunks ?? []).filter((h) => h.kind === 'conflict'),
 );
+
+const resolvedConflictsCount = computed(
+  () => allConflictHunks.value.length - unresolvedConflicts.value.length,
+);
+
+const mergedPreviewLines = computed<string[]>(() => {
+  const txt = mergedPreviewText.value;
+  return txt === '' ? [''] : txt.split('\n');
+});
+
+const customOutputLineNumbers = computed<number[]>(() => {
+  const total = Math.max(1, countLines(customOutputText.value));
+  return Array.from({ length: total }, (_, i) => i + 1);
+});
 
 function rebuildMergedText(): string {
   if (!result.value) return '';
@@ -433,6 +633,7 @@ function applyHunkChoice(hunk: MergeHunk, choice: MergeResolution) {
 
 async function resolveHunk(hunk: MergeHunk, choice: MergeResolution, skipConfirm = false) {
   if (!skipConfirm && !(await confirmOverwriteFreeEdit())) return;
+  pushMergeUndo();
   applyHunkChoice(hunk, choice);
   hasManualResolutions.value = true;
   if (result.value) {
@@ -448,6 +649,7 @@ async function resolveAllConflicts(choice: 'takeLeft' | 'takeRight' | 'takeBase'
   if (!(await confirmOverwriteFreeEdit())) return;
   const conflicts = allConflictHunks.value;
   if (conflicts.length === 0) return;
+  pushMergeUndo();
   for (const h of conflicts) {
     applyHunkChoice(h, choice);
   }
@@ -473,13 +675,21 @@ async function resolveAllConflicts(choice: 'takeLeft' | 'takeRight' | 'takeBase'
 }
 
 function jumpConflict(step: 1 | -1) {
-  const list = allConflictHunks.value;
-  if (list.length === 0) return;
-  let next = activeConflictIdx.value + step;
-  if (next >= list.length) next = 0;
-  if (next < 0) next = list.length - 1;
-  activeConflictIdx.value = next;
-  const el = rootRef.value?.querySelector(`[data-merge-hunk="${list[next].id}"]`) as HTMLElement | null;
+  const all = allConflictHunks.value;
+  if (all.length === 0) return;
+  const unresolved = unresolvedConflicts.value;
+  const list = unresolved.length > 0 ? unresolved : all;
+  const curId = activeConflictHunkId.value;
+  let target: MergeHunk;
+  if (curId === null) {
+    target = step === 1 ? list[0] : list[list.length - 1];
+  } else if (step === 1) {
+    target = list.find((h) => h.id > curId) ?? list[0];
+  } else {
+    target = [...list].reverse().find((h) => h.id < curId) ?? list[list.length - 1];
+  }
+  activeConflictHunkId.value = target.id;
+  const el = rootRef.value?.querySelector(`[data-merge-hunk="${target.id}"]`) as HTMLElement | null;
   if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
@@ -517,22 +727,36 @@ async function saveMergedOutput() {
     if (!ok) return;
   }
   let target = outputPathIn.value.trim();
+  const hasExtractedSource = Boolean(
+    leftSourceFormat.value || baseSourceFormat.value || rightSourceFormat.value,
+  );
   const blockedDocument = isDocumentPath(target);
   const needDialog = !target || blockedDocument;
   if (blockedDocument) {
-    emit(
-      'notify',
-      tr(
-        '提取出的正文不能写回 Word / PDF / 演示文稿，请另存为文本',
-        'Extracted text cannot overwrite Word, PDF, or presentation files. Save as text.',
-      ),
-      'info',
-    );
+    emit('notify', t('mergeDocSaveBlocked'), 'info');
   }
   if (needDialog) {
-    const picked = await saveFileDialog(tr('保存三路合并结果', 'Save 3-Way Merge Result'), 'merged.txt');
+    const docCandidate = [outputPathIn.value, leftPathIn.value, basePathIn.value, rightPathIn.value]
+      .map((p) => p.trim())
+      .find((p) => p && isDocumentPath(p));
+    const anyCandidate = [outputPathIn.value, leftPathIn.value, basePathIn.value, rightPathIn.value]
+      .map((p) => p.trim())
+      .find(Boolean);
+    const defaultName =
+      docCandidate
+        ? plainExportName(docCandidate)
+        : hasExtractedSource && anyCandidate
+          ? plainExportName(anyCandidate)
+          : anyCandidate
+            ? `${basename(anyCandidate).replace(/\.[^.]+$/, '') || 'merged'}.txt`
+            : 'merged.txt';
+    const picked = await saveFileDialog(tr('保存三路合并结果', 'Save 3-Way Merge Result'), defaultName);
     if (!picked) return;
     target = picked;
+  }
+  if (isDocumentPath(target)) {
+    emit('notify', t('mergeDocSaveBlocked'), 'error');
+    return;
   }
   const finalContent = customOutputMode.value || customOutputDirty.value ? customOutputText.value : rebuildMergedText();
   try {
@@ -608,7 +832,7 @@ const activeSearchHunkId = computed<number | null>(() => {
   return id !== undefined ? id : null;
 });
 
-function scrollToMergeMatch(idx: number) {
+function scrollToMergeMatch(idx: number, focusEditor = false) {
   const list = mergeSearchMatches.value;
   if (list.length === 0) return;
   const wrapped = ((idx % list.length) + list.length) % list.length;
@@ -617,11 +841,17 @@ function scrollToMergeMatch(idx: number) {
     const hit = mergeFreeEditMatches.value[wrapped];
     const ta = customEditorEl.value;
     if (hit && ta) {
-      ta.focus();
-      ta.setSelectionRange(hit.start, hit.end);
-      // Approximate line scroll inside textarea
+      // Approximate line scroll inside textarea without stealing focus from the Find input
       const lineIdx = customOutputText.value.slice(0, hit.start).split('\n').length - 1;
-      ta.scrollTop = Math.max(0, lineIdx * 20 - Math.floor(ta.clientHeight / 3));
+      const lineH = Math.max(18, Math.round((props.fontSize || 12.5) * 1.55));
+      ta.scrollTop = Math.max(0, lineIdx * lineH - Math.floor(ta.clientHeight / 3));
+      if (customGutterEl.value) {
+        customGutterEl.value.scrollTop = ta.scrollTop;
+      }
+      if (focusEditor) {
+        ta.focus();
+        ta.setSelectionRange(hit.start, hit.end);
+      }
     }
     return;
   }
@@ -630,9 +860,9 @@ function scrollToMergeMatch(idx: number) {
   if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
 
-function jumpMergeSearch(step: 1 | -1) {
+function jumpMergeSearch(step: 1 | -1, focusEditor = false) {
   if (mergeSearchMatches.value.length === 0) return;
-  scrollToMergeMatch(mergeSearchIdx.value + step);
+  scrollToMergeMatch(mergeSearchIdx.value + step, focusEditor);
 }
 
 function openMergeSearch() {
@@ -643,15 +873,28 @@ function openMergeSearch() {
   });
 }
 
-function closeMergeSearch() {
+function closeMergeSearch(focusActiveMatch = false) {
+  const hit =
+    focusActiveMatch && customOutputMode.value
+      ? mergeFreeEditMatches.value[mergeSearchIdx.value] ?? null
+      : null;
   mergeSearchQuery.value = '';
   mergeSearchIdx.value = 0;
   mergeSearchOpen.value = false;
+  if (focusActiveMatch && customOutputMode.value && customEditorEl.value) {
+    const ta = customEditorEl.value;
+    void nextTick(() => {
+      ta.focus();
+      if (hit) {
+        ta.setSelectionRange(hit.start, hit.end);
+      }
+    });
+  }
 }
 
 watch([mergeSearchQuery, customOutputMode], () => {
   mergeSearchIdx.value = 0;
-  if (mergeSearchMatches.value.length > 0) scrollToMergeMatch(0);
+  if (mergeSearchMatches.value.length > 0) scrollToMergeMatch(0, false);
 });
 
 watch(mergeSearchMatches, (list) => {
@@ -673,6 +916,8 @@ async function swapLeftRight() {
   }
   [leftPathIn.value, rightPathIn.value] = [rightPathIn.value, leftPathIn.value];
   [leftText.value, rightText.value] = [rightText.value, leftText.value];
+  [leftSourceFormat.value, rightSourceFormat.value] = [rightSourceFormat.value, leftSourceFormat.value];
+  [leftExtractionNote.value, rightExtractionNote.value] = [rightExtractionNote.value, leftExtractionNote.value];
   emit('update-paths', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
   void recomputeMerge();
 }
@@ -690,10 +935,10 @@ function handleKeydown(ev: KeyboardEvent) {
   if (!rootRef.value || rootRef.value.offsetParent === null) return;
   if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
   const activeEl = document.activeElement;
-  const inForeignInput =
+  const inInput =
     activeEl &&
-    (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT') &&
-    !rootRef.value.contains(activeEl);
+    (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'SELECT');
+  const inForeignInput = inInput && !rootRef.value.contains(activeEl);
   if (inForeignInput) return;
 
   if (ev.key === 'F7') {
@@ -702,15 +947,22 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'f') {
     ev.preventDefault();
     openMergeSearch();
-  } else if (ev.key === 'F3' && mergeSearchOpen.value) {
+  } else if (ev.key === 'F3' && mergeSearchQuery.value.trim()) {
     ev.preventDefault();
-    jumpMergeSearch(ev.shiftKey ? -1 : 1);
+    jumpMergeSearch(ev.shiftKey ? -1 : 1, !inInput);
   } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
     ev.preventDefault();
     void saveMergedOutput();
+  } else if ((ev.ctrlKey || ev.metaKey) && !inInput && ev.key.toLowerCase() === 'z') {
+    ev.preventDefault();
+    if (ev.shiftKey) redoMerge();
+    else undoMerge();
+  } else if ((ev.ctrlKey || ev.metaKey) && !inInput && ev.key.toLowerCase() === 'y') {
+    ev.preventDefault();
+    redoMerge();
   } else if (ev.key === 'Escape' && mergeSearchOpen.value) {
     ev.preventDefault();
-    mergeSearchOpen.value = false;
+    closeMergeSearch(true);
   }
 }
 
@@ -735,6 +987,10 @@ onBeforeUnmount(() => {
   if (mergeDraftTimer !== null) {
     window.clearTimeout(mergeDraftTimer);
     mergeDraftTimer = null;
+  }
+  if (customUndoResetTimer !== null) {
+    window.clearTimeout(customUndoResetTimer);
+    customUndoResetTimer = null;
   }
   window.removeEventListener('keydown', handleKeydown);
 });
@@ -773,20 +1029,57 @@ onBeforeUnmount(() => {
         <Icon name="arrowDown" :size="13" /> {{ t('nextConflict') }}
       </button>
 
-      <span class="stat-pill" :class="unresolvedConflicts.length > 0 ? 'red' : 'green'">
-        {{
-          unresolvedConflicts.length > 0
-            ? tr(`${unresolvedConflicts.length} 处未解决冲突`, `${unresolvedConflicts.length} unresolved`)
-            : tr('✓ 无未解决冲突', '✓ No conflicts')
-        }}
+      <span v-if="allConflictHunks.length === 0" class="stat-pill green">
+        {{ tr('✓ 无冲突', '✓ No conflicts') }}
+      </span>
+      <template v-else-if="unresolvedConflicts.length > 0">
+        <span class="stat-pill red">
+          {{ t('mergeUnresolvedProgress').replace('{unresolved}', String(unresolvedConflicts.length)) }}
+        </span>
+        <span class="stat-pill green">
+          {{
+            t('mergeResolvedProgress')
+              .replace('{resolved}', String(resolvedConflictsCount))
+              .replace('{total}', String(allConflictHunks.length))
+          }}
+        </span>
+      </template>
+      <span v-else class="stat-pill green">
+        {{ t('mergeAllConflictsResolved').replace('{total}', String(allConflictHunks.length)) }}
       </span>
 
       <div class="toolbar-sep" />
+      <button
+        class="btn sm"
+        :disabled="undoStack.length === 0"
+        :title="`${t('mergeUndo')} (Ctrl+Z)`"
+        :aria-label="t('mergeUndo')"
+        @click="undoMerge"
+      >
+        ↶
+      </button>
+      <button
+        class="btn sm"
+        :disabled="redoStack.length === 0"
+        :title="`${t('mergeRedo')} (Ctrl+Y)`"
+        :aria-label="t('mergeRedo')"
+        @click="redoMerge"
+      >
+        ↷
+      </button>
       <button class="btn sm" :disabled="allConflictHunks.length === 0" @click="resolveAllConflicts('takeLeft')">
         {{ tr('全部采用左侧', 'All Left') }}
       </button>
       <button class="btn sm" :disabled="allConflictHunks.length === 0" @click="resolveAllConflicts('takeRight')">
         {{ tr('全部采用右侧', 'All Right') }}
+      </button>
+      <button
+        class="btn sm"
+        :class="{ active: localWordWrap }"
+        :title="tr('切换长行自动软换行', 'Toggle soft line wrap')"
+        @click="localWordWrap = !localWordWrap"
+      >
+        ↩ {{ tr('软换行', 'Wrap') }}
       </button>
       <button class="btn sm" :class="{ active: customOutputMode }" @click="customOutputMode = !customOutputMode">
         <Icon name="edit" :size="13" />
@@ -817,6 +1110,19 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <!-- Extracted Document Read-Only Banner -->
+    <div v-if="extractionBanner" class="doc-extract-banner" role="note" :title="extractionTitle">
+      <span>{{ extractionBanner }}</span>
+      <button
+        v-if="leftPathIn.trim() && rightPathIn.trim()"
+        class="btn sm ghost"
+        type="button"
+        @click="emit('open-tab', 'hexCompare', leftPathIn.trim(), rightPathIn.trim())"
+      >
+        {{ t('docOpenHex') }}
+      </button>
+    </div>
+
     <!-- Inline Search Bar (Ctrl+F) -->
     <div v-if="mergeSearchOpen" class="merge-search-bar">
       <Icon name="search" :size="13" />
@@ -825,16 +1131,16 @@ onBeforeUnmount(() => {
         v-model="mergeSearchQuery"
         class="input merge-search-input"
         :placeholder="tr('在左/基准/右及合并结果中搜索... (Enter / F3 下一个，Esc 关闭)', 'Find across left/base/right & merged output... (Enter / F3 next, Esc close)')"
-        @keydown.enter.exact.prevent="jumpMergeSearch(1)"
-        @keydown.shift.enter.prevent="jumpMergeSearch(-1)"
-        @keydown.esc.stop="closeMergeSearch"
+        @keydown.enter.exact.prevent="jumpMergeSearch(1, false)"
+        @keydown.shift.enter.prevent="jumpMergeSearch(-1, false)"
+        @keydown.esc.stop="closeMergeSearch(true)"
       />
       <span class="merge-search-count" aria-live="polite">
         {{ mergeSearchQuery.trim() ? (mergeSearchMatches.length ? `${mergeSearchIdx + 1}/${mergeSearchMatches.length}` : '0/0') : '' }}
       </span>
-      <button class="btn xs" :disabled="mergeSearchMatches.length === 0" :aria-label="tr('上一个匹配', 'Previous match')" @click="jumpMergeSearch(-1)">↑</button>
-      <button class="btn xs" :disabled="mergeSearchMatches.length === 0" :aria-label="tr('下一个匹配', 'Next match')" @click="jumpMergeSearch(1)">↓</button>
-      <button class="btn xs" :aria-label="tr('关闭查找', 'Close search')" @click="closeMergeSearch">×</button>
+      <button class="btn xs" :disabled="mergeSearchMatches.length === 0" :aria-label="tr('上一个匹配', 'Previous match')" @click="jumpMergeSearch(-1, true)">↑</button>
+      <button class="btn xs" :disabled="mergeSearchMatches.length === 0" :aria-label="tr('下一个匹配', 'Next match')" @click="jumpMergeSearch(1, true)">↓</button>
+      <button class="btn xs" :aria-label="tr('关闭查找', 'Close search')" @click="closeMergeSearch(false)">×</button>
     </div>
 
     <!-- Unsaved Merge Draft Recovery Banner -->
@@ -937,6 +1243,7 @@ onBeforeUnmount(() => {
             `mk-${hunk.kind}`,
             {
               resolved: hunk.kind === 'conflict' && hunk.resolution !== 'unresolved',
+              'merge-hunk-active': activeConflictHunkId === hunk.id,
               'merge-hunk-match': !customOutputMode && mergeSearchHunkSet.has(hunk.id),
               'merge-hunk-match-active': activeSearchHunkId === hunk.id,
             },
@@ -966,9 +1273,42 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="mh-cols">
-            <pre class="mh-pane left selectable" :style="codePaneStyle">{{ hunk.leftLines.join('\n') || ' ' }}</pre>
-            <pre class="mh-pane base selectable" :style="codePaneStyle">{{ hunk.baseLines.join('\n') || ' ' }}</pre>
-            <pre class="mh-pane right selectable" :style="codePaneStyle">{{ hunk.rightLines.join('\n') || ' ' }}</pre>
+            <div class="mh-pane left selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
+              <template v-if="hunk.leftLines.length > 0">
+                <div v-for="(line, li) in hunk.leftLines" :key="li" class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                  <span v-if="showLineNums" class="mh-ln">{{ hunk.leftStart + li }}</span>
+                  <span class="mh-code">{{ line || ' ' }}</span>
+                </div>
+              </template>
+              <div v-else class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                <span v-if="showLineNums" class="mh-ln" />
+                <span class="mh-code">&nbsp;</span>
+              </div>
+            </div>
+            <div class="mh-pane base selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
+              <template v-if="hunk.baseLines.length > 0">
+                <div v-for="(line, bi) in hunk.baseLines" :key="bi" class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                  <span v-if="showLineNums" class="mh-ln">{{ hunk.baseStart + bi }}</span>
+                  <span class="mh-code">{{ line || ' ' }}</span>
+                </div>
+              </template>
+              <div v-else class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                <span v-if="showLineNums" class="mh-ln" />
+                <span class="mh-code">&nbsp;</span>
+              </div>
+            </div>
+            <div class="mh-pane right selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
+              <template v-if="hunk.rightLines.length > 0">
+                <div v-for="(line, ri) in hunk.rightLines" :key="ri" class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                  <span v-if="showLineNums" class="mh-ln">{{ hunk.rightStart + ri }}</span>
+                  <span class="mh-code">{{ line || ' ' }}</span>
+                </div>
+              </template>
+              <div v-else class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                <span v-if="showLineNums" class="mh-ln" />
+                <span class="mh-code">&nbsp;</span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1009,16 +1349,46 @@ onBeforeUnmount(() => {
             {{ tr(`共 ${mergedLineCount} 行`, `${mergedLineCount} lines`) }}
           </span>
         </div>
-        <textarea
-          v-if="customOutputMode"
-          ref="customEditorEl"
-          v-model="customOutputText"
-          class="mo-editor"
+        <div v-if="customOutputMode" class="mo-editor-wrap">
+          <div
+            v-if="showLineNums && !localWordWrap"
+            ref="customGutterEl"
+            class="mo-editor-gutter"
+            :style="codePaneStyle"
+            aria-hidden="true"
+          >
+            <div v-for="ln in customOutputLineNumbers" :key="ln">{{ ln }}</div>
+          </div>
+          <textarea
+            ref="customEditorEl"
+            :value="customOutputText"
+            class="mo-editor"
+            :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }"
+            :style="codePaneStyle"
+            spellcheck="false"
+            @beforeinput="onCustomEditorBeforeEdit"
+            @input="onCustomEditorInput"
+            @blur="onCustomEditorBlur"
+            @scroll="onCustomEditorScroll"
+          />
+        </div>
+        <div
+          v-else-if="showLineNums"
+          class="mo-preview mo-preview-lines selectable"
+          :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }"
           :style="codePaneStyle"
-          spellcheck="false"
-          @input="customOutputDirty = true"
-        />
-        <pre v-else class="mo-preview selectable" :style="codePaneStyle">{{ mergedPreviewText }}</pre>
+        >
+          <div v-for="(line, idx) in mergedPreviewLines" :key="idx" class="mo-line">
+            <span class="mo-ln">{{ idx + 1 }}</span>
+            <span class="mo-code">{{ line || ' ' }}</span>
+          </div>
+        </div>
+        <pre
+          v-else
+          class="mo-preview selectable"
+          :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }"
+          :style="codePaneStyle"
+        >{{ mergedPreviewText }}</pre>
       </div>
     </div>
 
@@ -1091,13 +1461,60 @@ onBeforeUnmount(() => {
 }
 .mh-pane {
   margin: 0;
-  padding: 4px 10px;
+  padding: 4px 0;
+  min-width: 0;
   background: var(--bg-panel);
   font-family: var(--font-mono);
   font-size: 12.2px;
   line-height: 1.5;
+}
+.mh-pane.no-wrap {
+  overflow-x: auto;
+}
+.mh-line {
+  display: grid;
+  grid-template-columns: 38px 1fr;
+  min-height: 1.5em;
+}
+.mh-line.no-ln {
+  grid-template-columns: 1fr;
+}
+.mh-ln {
+  padding: 0 6px 0 4px;
+  text-align: right;
+  color: var(--text-muted);
+  user-select: none;
+  border-right: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  font-size: 0.9em;
+}
+.mh-code {
+  padding: 0 10px;
+  min-width: 0;
+}
+.mh-pane.wrap .mh-code {
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.mh-pane.no-wrap .mh-code {
+  white-space: pre;
+}
+.merge-hunk-active {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.doc-extract-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--diff-blue-bg);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  flex-shrink: 0;
 }
 .mk-leftChanged .mh-pane.left {
   background: var(--diff-purple-bg);
@@ -1137,9 +1554,31 @@ onBeforeUnmount(() => {
   gap: 6px;
   flex-wrap: wrap;
 }
+.mo-editor-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--bg-panel);
+}
+.mo-editor-gutter {
+  width: 44px;
+  padding: 8px 6px 8px 4px;
+  text-align: right;
+  color: var(--text-muted);
+  background: var(--bg-gutter);
+  border-right: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow: hidden;
+  user-select: none;
+  flex-shrink: 0;
+}
 .mo-editor,
 .mo-preview {
   flex: 1;
+  min-width: 0;
   margin: 0;
   padding: 8px 12px;
   overflow: auto;
@@ -1151,6 +1590,44 @@ onBeforeUnmount(() => {
   font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.55;
+}
+.mo-editor.wrap,
+.mo-preview.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mo-editor.no-wrap,
+.mo-preview.no-wrap {
+  white-space: pre;
+  overflow-x: auto;
+}
+.mo-preview-lines {
+  padding: 6px 0;
+}
+.mo-line {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  min-height: 1.55em;
+}
+.mo-ln {
+  padding: 0 8px 0 4px;
+  text-align: right;
+  color: var(--text-muted);
+  background: var(--bg-gutter);
+  border-right: 1px solid var(--border-subtle);
+  user-select: none;
+  font-size: 0.9em;
+}
+.mo-code {
+  padding: 0 12px;
+  min-width: 0;
+}
+.mo-preview.wrap .mo-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mo-preview.no-wrap .mo-code {
+  white-space: pre;
 }
 .draft-recovery-banner {
   display: flex;

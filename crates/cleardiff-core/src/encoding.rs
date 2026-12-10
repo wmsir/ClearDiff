@@ -299,13 +299,6 @@ pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResul
             path.display()
         )));
     }
-    let is_binary = is_probably_binary(&raw);
-    let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, encoding_override);
-    let line_count = if content.is_empty() {
-        0
-    } else {
-        content.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1
-    };
     let display = clean_display_path(path);
     let file_name = path
         .file_name()
@@ -318,7 +311,38 @@ pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResul
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64);
 
-    let mut doc = TextFileDocument {
+    // Extract Office/PDF/RTF documents directly from raw bytes without wasting RAM
+    // running encoding detection and decoding binary containers into garbage UTF-8.
+    if crate::document::document_format_of_name(&file_name).is_some() {
+        let mut doc = TextFileDocument {
+            language: "plaintext".to_string(),
+            path: display,
+            file_name,
+            content: String::new(),
+            encoding: "UTF-8".to_string(),
+            has_bom: false,
+            line_ending: LineEnding::Lf.as_str().to_string(),
+            byte_size: raw.len() as u64,
+            line_count: 0,
+            is_binary: false,
+            read_only: true,
+            modified_ms,
+            source_format: String::new(),
+            extraction_note: String::new(),
+        };
+        apply_document_extraction(&mut doc, &raw)?;
+        return Ok(doc);
+    }
+
+    let is_binary = is_probably_binary(&raw);
+    let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, encoding_override);
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1
+    };
+
+    Ok(TextFileDocument {
         language: detect_language_from_path(&display),
         path: display,
         file_name,
@@ -333,9 +357,7 @@ pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResul
         modified_ms,
         source_format: String::new(),
         extraction_note: String::new(),
-    };
-    apply_document_extraction(&mut doc, &raw)?;
-    Ok(doc)
+    })
 }
 
 /// Replaces decoded bytes with extracted document body text when `file_name` is Word, PDF,

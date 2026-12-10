@@ -557,35 +557,33 @@ fn run_folder(
         Some(ReportFormat::Csv) => Some(export_folder_diff_csv(&result)),
         Some(ReportFormat::Patch) => {
             let mut out = String::new();
-            for e in result.entries.iter().filter(|e| !e.is_dir) {
-                if matches!(e.status, FolderDiffStatus::Same | FolderDiffStatus::Error) {
-                    continue;
-                }
-                let side_text = |meta: &Option<cleardiff_fs::SideFileMeta>| -> Option<String> {
-                    let m = meta.as_ref()?;
+            let load_patch_side =
+                |meta: &Option<cleardiff_fs::SideFileMeta>| -> Option<String> {
+                    let Some(m) = meta.as_ref() else {
+                        return Some(String::new());
+                    };
                     if m.is_archive_entry {
                         return None;
                     }
-                    let doc = read_text_file(Path::new(&m.full_path), None).ok()?;
-                    if doc.is_binary {
+                    let path = Path::new(&m.full_path);
+                    if document_format_of_path(path).is_some() {
+                        return None;
+                    }
+                    let doc = read_text_file(path, None).ok()?;
+                    if doc.is_binary || !doc.source_format.is_empty() {
                         return None;
                     }
                     Some(doc.content)
                 };
-                let binary_side = |meta: &Option<cleardiff_fs::SideFileMeta>| {
-                    meta.as_ref().is_some_and(|m| m.is_archive_entry)
-                        || meta.as_ref().is_some_and(|m| {
-                            read_text_file(Path::new(&m.full_path), None)
-                                .map(|d| d.is_binary)
-                                .unwrap_or(true)
-                        })
-                };
-                if binary_side(&e.left) || binary_side(&e.right) {
-                    let _ = writeln!(out, "Binary files a/{0} and b/{0} differ", e.rel_path);
+            for e in result.entries.iter().filter(|e| !e.is_dir) {
+                if matches!(e.status, FolderDiffStatus::Same | FolderDiffStatus::Error) {
                     continue;
                 }
-                let l = side_text(&e.left).unwrap_or_default();
-                let r = side_text(&e.right).unwrap_or_default();
+                let (Some(l), Some(r)) = (load_patch_side(&e.left), load_patch_side(&e.right))
+                else {
+                    let _ = writeln!(out, "Binary files a/{0} and b/{0} differ", e.rel_path);
+                    continue;
+                };
                 let l_label = if e.left.is_some() {
                     format!("a/{}", e.rel_path)
                 } else {
@@ -1140,6 +1138,40 @@ mod tests {
         assert!(is_binary_spreadsheet(Path::new("sheet.xlsx")));
         assert!(is_binary_spreadsheet(Path::new("sheet.XLSB")));
         assert!(!is_binary_spreadsheet(Path::new("sheet.csv")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_patch_export_treats_documents_as_binary_and_diffs_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "cleardiff_cli_folder_patch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("note.txt"), "old\n").unwrap();
+        std::fs::write(right.join("note.txt"), "new\n").unwrap();
+        std::fs::write(left.join("memo.rtf"), "{\\rtf1 Hello}").unwrap();
+        std::fs::write(right.join("memo.rtf"), "{\\rtf1 World}").unwrap();
+
+        let out = dir.join("folder.patch");
+        let opts = CliOptions {
+            report: Some(out.to_string_lossy().into_owned()),
+            positional: vec![
+                left.to_string_lossy().into_owned(),
+                right.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        let res = run_compare(&opts).unwrap();
+        assert!(!res.identical);
+        let patch = std::fs::read_to_string(&out).unwrap();
+        assert!(patch.contains("Binary files a/memo.rtf and b/memo.rtf differ"), "{patch}");
+        assert!(!patch.contains("+++ b/memo.rtf"), "{patch}");
+        assert!(patch.contains("-old") && patch.contains("+new"), "{patch}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

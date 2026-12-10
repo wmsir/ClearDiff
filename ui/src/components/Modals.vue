@@ -12,8 +12,16 @@ import {
   revealInExplorer,
   revokeHarmonyPrivacyConsent,
 } from '../api/ipc';
-import type { AppInfoDto, AppPreferences, DuplicateGroup, SessionKind, ShellMenuStatus } from '../api/types';
-import { formatBytes } from '../utils/format';
+import type {
+  AppInfoDto,
+  AppPreferences,
+  DuplicateGroup,
+  RecentComparison,
+  SavedSession,
+  SessionKind,
+  ShellMenuStatus,
+} from '../api/types';
+import { basename, formatBytes } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
 
 export type ActiveModal =
@@ -30,6 +38,8 @@ const props = defineProps<{
   preferences: AppPreferences;
   appInfo: AppInfoDto | null;
   saveDraft: { kind: SessionKind; leftPath: string; rightPath: string; basePath?: string; outputPath?: string };
+  sessions?: SavedSession[];
+  recents?: RecentComparison[];
   checkingUpdates?: boolean;
   shellMenuStatus?: ShellMenuStatus | null;
   shellMenuBusy?: boolean;
@@ -38,6 +48,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'run-command', cmdId: string): void;
+  (e: 'open-saved', session: SavedSession): void;
+  (e: 'open-recent', recent: RecentComparison): void;
   (e: 'save-session-confirm', name: string, folder: string, notes: string): void;
   (e: 'save-preferences', prefs: AppPreferences): void;
   (e: 'reset-view-defaults'): void;
@@ -383,12 +395,97 @@ const commands = computed(() => {
   return list;
 });
 
-const filteredCommands = computed(() => {
+type PaletteEntry =
+  | {
+      kind: 'command';
+      key: string;
+      id: string;
+      label: string;
+      subtitle?: string;
+      icon: string;
+      badge?: string;
+      kbd?: string;
+      searchText: string;
+    }
+  | {
+      kind: 'saved';
+      key: string;
+      session: SavedSession;
+      label: string;
+      subtitle: string;
+      icon: string;
+      badge: string;
+      kbd?: string;
+      searchText: string;
+    }
+  | {
+      kind: 'recent';
+      key: string;
+      recent: RecentComparison;
+      label: string;
+      subtitle: string;
+      icon: string;
+      badge: string;
+      kbd?: string;
+      searchText: string;
+    };
+
+const cmdItems = computed<PaletteEntry[]>(() => {
+  const entries: PaletteEntry[] = commands.value.map((c) => ({
+    kind: 'command',
+    key: `cmd:${c.id}`,
+    id: c.id,
+    label: c.label,
+    icon: c.icon,
+    kbd: c.kbd,
+    searchText: `${c.label} ${c.id}`.toLowerCase(),
+  }));
+
+  for (const s of props.sessions ?? []) {
+    const pair = [s.leftPath, s.rightPath].filter(Boolean).join(' ⇄ ');
+    const subtitle = s.folder ? `${s.folder} · ${pair}` : pair;
+    entries.push({
+      kind: 'saved',
+      key: `saved:${s.id}`,
+      session: s,
+      label: s.name || pair || t(s.kind),
+      subtitle,
+      icon: s.kind,
+      badge: t('cmdSavedBadge'),
+      searchText: `${s.name} ${s.folder} ${s.notes} ${s.kind} ${t(s.kind)} ${s.leftPath} ${s.rightPath} ${s.basePath ?? ''}`.toLowerCase(),
+    });
+  }
+
+  for (const r of props.recents ?? []) {
+    const leftName = basename(r.leftPath) || r.leftPath;
+    const rightName = basename(r.rightPath) || r.rightPath;
+    const label = [leftName, rightName].filter(Boolean).join(' ⇄ ') || t(r.kind);
+    const subtitle = [r.leftPath, r.rightPath].filter(Boolean).join(' ⇄ ');
+    entries.push({
+      kind: 'recent',
+      key: `recent:${r.id}`,
+      recent: r,
+      label,
+      subtitle,
+      icon: r.kind,
+      badge: t('cmdRecentBadge'),
+      searchText: `${r.kind} ${t(r.kind)} ${r.leftPath} ${r.rightPath} ${r.basePath ?? ''}`.toLowerCase(),
+    });
+  }
+
+  return entries;
+});
+
+const filteredCommands = computed<PaletteEntry[]>(() => {
   const q = paletteQuery.value.trim().toLowerCase();
-  if (!q) return commands.value;
-  return commands.value.filter(
-    (c) => c.label.toLowerCase().includes(q) || c.id.toLowerCase().includes(q),
-  );
+  if (!q) {
+    const cmds = cmdItems.value.filter((item) => item.kind === 'command');
+    const saved = cmdItems.value.filter((item) => item.kind === 'saved').slice(0, 6);
+    const recents = cmdItems.value.filter((item) => item.kind === 'recent').slice(0, 6);
+    return [...cmds, ...saved, ...recents];
+  }
+  const tokens = q.split(/\s+/).filter(Boolean);
+  return cmdItems.value.filter((item) => tokens.every((tok) => item.searchText.includes(tok)));
 });
 
 watch(filteredCommands, (list) => {
@@ -404,9 +501,15 @@ function scrollActiveCmdIntoView() {
   });
 }
 
-function executePaletteCommand(cmdId: string) {
+function executePaletteEntry(entry: PaletteEntry) {
   emit('close');
-  emit('run-command', cmdId);
+  if (entry.kind === 'command') {
+    emit('run-command', entry.id);
+  } else if (entry.kind === 'saved') {
+    emit('open-saved', entry.session);
+  } else {
+    emit('open-recent', entry.recent);
+  }
 }
 
 function handlePaletteKeydown(ev: KeyboardEvent) {
@@ -432,7 +535,7 @@ function handlePaletteKeydown(ev: KeyboardEvent) {
     ev.preventDefault();
     const chosen = filteredCommands.value[activeCmdIndex.value];
     if (chosen) {
-      executePaletteCommand(chosen.id);
+      executePaletteEntry(chosen);
     }
   }
 }
@@ -574,18 +677,23 @@ function applyPreferences() {
         <div ref="cmdListRef" class="cmd-list" role="listbox">
           <button
             v-for="(c, idx) in filteredCommands"
-            :key="c.id"
+            :key="c.key"
             class="cmd-item"
             :class="{ selected: idx === activeCmdIndex }"
             role="option"
             :aria-selected="idx === activeCmdIndex"
             @mouseenter="activeCmdIndex = idx"
-            @click="executePaletteCommand(c.id)"
+            @click="executePaletteEntry(c)"
           >
-            <Icon :name="c.icon" :size="14" />
-            <span style="flex: 1">{{ c.label }}</span>
+            <Icon :name="c.icon" :size="14" style="flex-shrink: 0" />
+            <span class="cmd-main">
+              <span class="cmd-title">{{ c.label }}</span>
+              <span v-if="c.subtitle" class="cmd-sub mono">{{ c.subtitle }}</span>
+            </span>
+            <span v-if="c.badge" class="cmd-badge" :class="c.kind">{{ c.badge }}</span>
             <kbd v-if="c.kbd" class="cmd-kbd">{{ c.kbd }}</kbd>
           </button>
+          <div v-if="filteredCommands.length === 0" class="cmd-empty">{{ t('cmdNoMatches') }}</div>
         </div>
       </div>
     </div>
@@ -900,8 +1008,8 @@ function applyPreferences() {
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
           {{ isHarmony
             ? (activeLocale === 'en-US'
-              ? 'Pure local offline file & folder compare and merge workbench. Zero network permissions, zero ads, zero data upload.'
-              : '纯本地离线文件与目录对比合并工作台，零网络与敏感权限申请、零广告、零数据上传，完整覆盖文件夹比较/同步/三方合并、文本比较与三路合并、补丁应用、表格/JSON、十六进制、图片像素对比与重复文件查找。')
+              ? 'Pure local offline file, folder & document (Word / PDF / PPT) compare and merge workbench. Zero network permissions, zero ads, zero data upload.'
+              : '纯本地离线文件与目录对比合并工作台，零网络与敏感权限申请、零广告、零数据上传，完整覆盖文件夹比较/同步/三方合并、文本与 Word/PDF/PPT 文档正文比较及三路合并、补丁应用、表格/JSON、十六进制、图片像素对比与重复文件查找。')
             : t('aboutDesc') }}
         </p>
         <div class="form-meta mono">
@@ -1079,6 +1187,47 @@ function applyPreferences() {
 .cmd-kbd {
   margin-left: auto;
   opacity: 0.78;
+  flex-shrink: 0;
+}
+.cmd-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cmd-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmd-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmd-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 10px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+.cmd-badge.saved {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.cmd-empty {
+  padding: 18px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 .form-stack {
   display: flex;

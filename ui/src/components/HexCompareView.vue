@@ -295,6 +295,7 @@ const activeRangeIdx = ref(-1);
 const gotoHexInput = ref('0x00000000');
 const findInput = ref('');
 const hexRootEl = ref<HTMLDivElement | null>(null);
+const hexGotoInputEl = ref<HTMLInputElement | null>(null);
 const hexFindInputEl = ref<HTMLInputElement | null>(null);
 const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
 
@@ -1000,10 +1001,14 @@ async function navigateToVisualRange(visStart: number, visLen = 1) {
 }
 
 async function jumpDiffRange(step: 1 | -1) {
+  const cur =
+    step === 1
+      ? (selRange.value ? selRange.value.end : selFocus.value)
+      : (selRange.value ? selRange.value.start : selFocus.value);
+
   if (resyncEnabled.value && alignedScan.value) {
     const diffs = visualSegments.value.filter((vs) => vs.seg.kind !== 'equal');
     if (diffs.length === 0) return;
-    const cur = selFocus.value;
     let idx: number;
     if (step === 1) {
       idx = diffs.findIndex((d) => d.visStart > cur);
@@ -1034,7 +1039,6 @@ async function jumpDiffRange(step: 1 | -1) {
 
   // Use streaming Rust search when ranges are truncated (large files with >20k diff segments)
   if (s.truncatedRanges) {
-    const cur = selFocus.value;
     let hit = await findNextHexDiffIpc(loadedLeftPath.value, loadedRightPath.value, cur, step === -1);
     if (!hit) {
       hit = await findNextHexDiffIpc(loadedLeftPath.value, loadedRightPath.value, null, step === -1);
@@ -1048,7 +1052,6 @@ async function jumpDiffRange(step: 1 | -1) {
 
   const ranges = s.diffRanges;
   if (ranges.length === 0) return;
-  const cur = selFocus.value;
   let nextIdx = -1;
   if (step === 1) {
     nextIdx = ranges.findIndex((r) => r.startOffset > cur);
@@ -1234,39 +1237,29 @@ function focusHexFind() {
   hexFindInputEl.value?.select();
 }
 
+function focusHexGoto() {
+  hexGotoInputEl.value?.focus();
+  hexGotoInputEl.value?.select();
+}
+
 function onHexWindowKeydown(e: KeyboardEvent) {
   if (!hexRootEl.value || hexRootEl.value.offsetParent === null) return;
   if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
-  if (hexRootEl.value.contains(document.activeElement)) return; // handled by the local onKeydown
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
-    e.preventDefault();
-    focusHexFind();
-  } else if (e.key === 'F3' && findInput.value.trim() && hasLoadedData.value) {
-    e.preventDefault();
-    void doFindHex();
-  }
-}
-
-function onKeydown(e: KeyboardEvent) {
-  const tag = (e.target as HTMLElement | null)?.tagName;
+  const targetEl = (e.target as HTMLElement | null) ?? (document.activeElement as HTMLElement | null);
+  const tag = targetEl?.tagName;
   const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  const inForeignInput = inInput && (!targetEl || !hexRootEl.value.contains(targetEl));
+  if (inForeignInput) return;
 
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
-    e.preventDefault();
-    focusHexFind();
-    return;
-  }
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's' && hasPendingPatches.value) {
-    e.preventDefault();
-    void (async () => {
-      if (pendingLeftPatches.value.size > 0) await savePatches('left');
-      if (pendingRightPatches.value.size > 0) await savePatches('right');
-    })();
-    return;
-  }
-  if (e.key === 'F3' && findInput.value.trim() && hasLoadedData.value) {
-    e.preventDefault();
-    void doFindHex();
+  const key = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 's') {
+    if (hasPendingPatches.value) {
+      e.preventDefault();
+      void (async () => {
+        if (pendingLeftPatches.value.size > 0) await savePatches('left');
+        if (pendingRightPatches.value.size > 0) await savePatches('right');
+      })();
+    }
     return;
   }
   if (e.key === 'F7') {
@@ -1274,16 +1267,36 @@ function onKeydown(e: KeyboardEvent) {
     void jumpDiffRange(e.shiftKey ? -1 : 1);
     return;
   }
-  if (e.key === 'F2') {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'g') {
+    e.preventDefault();
+    focusHexGoto();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'f') {
+    e.preventDefault();
+    focusHexFind();
+    return;
+  }
+  if (e.key === 'F3' && findInput.value.trim() && hasLoadedData.value) {
+    e.preventDefault();
+    void doFindHex();
+    return;
+  }
+  if (inInput) return;
+  if (e.key === 'F2' && hasLoadedData.value) {
     e.preventDefault();
     void jumpBookmarkStep(e.shiftKey ? -1 : 1);
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b' && !inInput) {
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'b' && hasLoadedData.value) {
     e.preventDefault();
     toggleBookmarkAtCursor();
-    return;
   }
+}
+
+function onKeydown(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement | null)?.tagName;
+  const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
   if (inInput || !hasLoadedData.value) return;
 
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
@@ -1513,11 +1526,13 @@ onUnmounted(() => {
       </select>
       <div class="toolbar-sep" />
       <input
+        ref="hexGotoInputEl"
         v-model="gotoHexInput"
         class="input mono"
         style="width: 100px"
         placeholder="0x00000000"
-        :title="tr('十六进制偏移 (0x100) 或 #十进制', 'Hex offset (0x100) or #decimal')"
+        :aria-label="t('hexGotoOffset')"
+        :title="t('hexGotoOffset')"
         @keydown.enter="doGotoOffset"
       />
       <button class="btn sm" :disabled="!hasLoadedData" @click="doGotoOffset">{{ tr('跳转', 'Go') }}</button>

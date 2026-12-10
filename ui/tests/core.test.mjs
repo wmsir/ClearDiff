@@ -127,3 +127,58 @@ test('format utilities: bytes, basename, line counting, and safe HTML highlighti
   assert.equal(rustLine.includes('<span class="tok-kw">pub</span>'), true);
   assert.equal(rustLine.includes('<span class="tok-kw">fn</span>'), true);
 });
+
+test('format utilities: expanded language detection and safe single-pass syntax highlighting', () => {
+  const stripSpans = (html) => html.replace(/<\/?span(?:\s+class="tok-[a-z]+")?>/g, '');
+
+  const langChecks = [
+    ['index.html', 'html'],
+    ['App.vue', 'vue'],
+    ['icon.svg', 'xml'],
+    ['theme.scss', 'scss'],
+    ['vars.less', 'less'],
+    ['ci.yml', 'yaml'],
+    ['Cargo.toml', 'toml'],
+    ['.env', 'ini'],
+    ['settings.conf', 'ini'],
+    ['README.md', 'markdown'],
+    ['deploy.sh', 'shell'],
+    ['build.ps1', 'powershell'],
+    ['run.cmd', 'batch'],
+    ['Program.cs', 'csharp'],
+    ['Main.kt', 'kotlin'],
+    ['View.swift', 'swift'],
+    ['Index.ets', 'arkts'],
+  ];
+  for (const [file, expected] of langChecks) {
+    assert.equal(fmt.detectLanguage(file), expected, `detectLanguage(${file})`);
+  }
+
+  const samples = [
+    ['html', '<div class="card" data-x="a&b"><!-- note --></div>', ['tok-kw', 'tok-key', 'tok-str', 'tok-comment']],
+    ['css', '  border-color: #ff00aa; /* accent */', ['tok-key', 'tok-num', 'tok-comment']],
+    ['yaml', '  timeout: 30 # seconds', ['tok-key', 'tok-num', 'tok-comment']],
+    ['toml', 'enabled = true # flag', ['tok-key', 'tok-kw', 'tok-comment']],
+    ['markdown', '- [x] See **docs** `npm test` [link](https://fwpt.cn)', ['tok-kw', 'tok-key', 'tok-str']],
+    ['shell', 'export PATH="$HOME/bin" # add bin', ['tok-kw', 'tok-str', 'tok-comment']],
+    ['powershell', 'foreach ($item in $list) { return 42 }', ['tok-kw', 'tok-key', 'tok-num']],
+    ['csharp', 'public async Task<string> Run() => "ok"; // hi', ['tok-kw', 'tok-str', 'tok-comment']],
+    ['kotlin', '@JvmStatic suspend fun load(id: Int) = 12', ['tok-key', 'tok-kw', 'tok-num']],
+    ['swift', '@MainActor struct CardView { let count = 3 }', ['tok-key', 'tok-kw', 'tok-num']],
+    ['arkts', '@Component struct MainPage { @State count: number = 1 }', ['tok-key', 'tok-kw', 'tok-num']],
+  ];
+
+  for (const [lang, line, expectedClasses] of samples) {
+    const out = fmt.highlightCodeLine(line, lang);
+    // Strip-tags roundtrip invariant: highlighting never drops, duplicates, or corrupts characters
+    assert.equal(stripSpans(out), fmt.escapeHtml(line), `roundtrip failed for ${lang}`);
+    for (const cls of expectedClasses) {
+      assert.equal(out.includes(`class="${cls}"`), true, `${lang} should contain ${cls}: ${out}`);
+    }
+  }
+
+  // XSS check even in HTML highlighting mode
+  const xssHtml = fmt.highlightCodeLine('<script>alert("xss")</script>', 'html');
+  assert.equal(xssHtml.includes('<script>'), false);
+  assert.equal(stripSpans(xssHtml), fmt.escapeHtml('<script>alert("xss")</script>'));
+});

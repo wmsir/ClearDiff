@@ -82,6 +82,25 @@ function makeUuid(): string {
   return `cd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function trIpc(zh: string, en: string): string {
+  return activeLocale.value === 'en-US' ? en : zh;
+}
+
+function isHarmonyCancelError(err: unknown): boolean {
+  if (!err) return false;
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code === '13900042' ||
+    code === '14000011' ||
+    /\b(cancel(?:led|ed)?|user[_\s-]*cancel|aborted)\b/i.test(msg) ||
+    /已取消|用户取消/.test(msg)
+  );
+}
+
 function escapeHtmlBasic(s: string): string {
   return s
     .replace(/&/g, '&amp;')
@@ -238,7 +257,7 @@ export async function getAppInfo(): Promise<AppInfoDto> {
       version: harmony.getAppVersion() || __APP_VERSION__,
       platform: 'harmonyos-pc',
       arch: 'arm64',
-      workspaceDir: getHarmonySystemLanguage() === 'en-US' ? 'Local Offline Workspace' : '本机离线工作区',
+      workspaceDir: trIpc('本机离线工作区', 'Local Offline Workspace'),
       portable: false,
     };
   }
@@ -379,8 +398,13 @@ export async function pickFile(
   }
   const harmony = getHarmonyBridge();
   if (harmony) {
-    const uri = await harmony.pickFile(title || '选择文件');
-    return uri || null;
+    try {
+      const uri = await harmony.pickFile(title || trIpc('选择文件', 'Select File'));
+      return uri && uri.trim() ? uri.trim() : null;
+    } catch (err) {
+      if (isHarmonyCancelError(err)) return null;
+      throw err;
+    }
   }
   return null;
 }
@@ -391,8 +415,13 @@ export async function pickFolder(title?: string): Promise<string | null> {
   }
   const harmony = getHarmonyBridge();
   if (harmony) {
-    const uri = await harmony.pickFolder(title || '选择文件夹');
-    return uri || null;
+    try {
+      const uri = await harmony.pickFolder(title || trIpc('选择文件夹', 'Select Folder'));
+      return uri && uri.trim() ? uri.trim() : null;
+    } catch (err) {
+      if (isHarmonyCancelError(err)) return null;
+      throw err;
+    }
   }
   return null;
 }
@@ -411,7 +440,10 @@ export async function saveFileDialog(
       extensions: extensions ?? null,
     });
   }
-  return defaultName || 'report.html';
+  const cleanDefault = defaultName?.trim();
+  if (cleanDefault) return cleanDefault;
+  const ext = extensions?.[0]?.trim().replace(/^\./, '');
+  return ext ? `cleardiff.${ext}` : 'cleardiff.txt';
 }
 
 export async function revealInExplorer(path: string): Promise<'opened' | 'copied'> {
@@ -426,16 +458,16 @@ export async function revealInExplorer(path: string): Promise<'opened' | 'copied
 export async function openExternalUrl(url: string): Promise<void> {
   const trimmed = url.trim();
   if (!trimmed || trimmed.length > 2048 || /[\u0000-\u001f\u007f]/.test(trimmed)) {
-    throw new Error('无效的链接 / Invalid URL');
+    throw new Error(trIpc('无效的链接', 'Invalid URL'));
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('无效的链接 / Invalid URL');
+    throw new Error(trIpc('无效的链接', 'Invalid URL'));
   }
   if (parsed.protocol !== 'https:' || !parsed.hostname) {
-    throw new Error('仅允许打开 https:// 链接 / Only https:// URLs are allowed');
+    throw new Error(trIpc('仅允许打开 https:// 链接', 'Only https:// URLs are allowed'));
   }
   const safeUrl = parsed.toString();
   if (isTauriRuntime()) {
@@ -445,7 +477,7 @@ export async function openExternalUrl(url: string): Promise<void> {
   const harmony = getHarmonyBridge();
   if (harmony) {
     const ok = await harmony.openExternalUrl(safeUrl);
-    if (!ok) throw new Error('无法打开外部链接 / Failed to open external URL');
+    if (!ok) throw new Error(trIpc('无法打开外部链接', 'Failed to open external URL'));
     return;
   }
   window.open(safeUrl, '_blank', 'noopener,noreferrer');
@@ -587,7 +619,7 @@ export async function upsertFilterPreset(preset: FolderFilterPreset): Promise<Fo
   const store = web.loadStoreWeb();
   const list = store.folderFilterPresets ?? [];
   const cleanName = preset.name.trim();
-  if (!cleanName) throw new Error('预设名称不能为空 / Preset name cannot be empty');
+  if (!cleanName) throw new Error(trIpc('预设名称不能为空', 'Preset name cannot be empty'));
   const next: FolderFilterPreset = {
     name: cleanName,
     includeMasks: preset.includeMasks.map((s) => s.trim()).filter(Boolean),
@@ -923,7 +955,10 @@ export async function compareTableFiles(
   const isLegacyBinarySheet = (p: string) => /\.(xls|xlsb|ods)$/i.test(p.trim());
   if (isLegacyBinarySheet(leftPath) || isLegacyBinarySheet(rightPath)) {
     throw new Error(
-      '当前离线工作台直接支持 .xlsx / CSV / TSV / JSON 表格对比；旧版二进制 .xls/.ods 请先另存为 .xlsx 或 CSV 后载入 / .xlsx, CSV, TSV, and JSON files are supported directly here; please save legacy .xls/.ods files as .xlsx or CSV first.',
+      trIpc(
+        '当前离线工作台直接支持 .xlsx / CSV / TSV / JSON 表格对比；旧版二进制 .xls/.ods 请先另存为 .xlsx 或 CSV 后载入',
+        '.xlsx, CSV, TSV, and JSON files are supported directly here; please save legacy .xls/.ods files as .xlsx or CSV first.',
+      ),
     );
   }
   const web = await loadWebEngine();
@@ -1165,7 +1200,15 @@ export async function saveExportReport(
   extensions = ['html'],
 ): Promise<string | null> {
   if (isTauriRuntime()) {
-    const target = await saveFileDialog('导出对比报告 / Export Report', defaultFileName, filterName, extensions);
+    const dialogTitle =
+      extensions.includes('patch') || extensions.includes('diff')
+        ? trIpc('导出补丁', 'Export Patch')
+        : extensions.includes('html') || extensions.includes('htm')
+          ? trIpc('导出 HTML 报告', 'Export HTML Report')
+          : extensions.includes('csv')
+            ? trIpc('导出 CSV 报告', 'Export CSV Report')
+            : trIpc('导出对比报告', 'Export Report');
+    const target = await saveFileDialog(dialogTitle, defaultFileName, filterName, extensions);
     if (!target) return null;
     return invoke<string>('write_report_file_cmd', { path: target, content });
   }
@@ -1186,7 +1229,7 @@ export async function saveBinaryDataUrl(
 ): Promise<string | null> {
   const commaIdx = dataUrl.indexOf(',');
   if (commaIdx < 0) {
-    throw new Error('无效的图像数据 / Invalid image data URL');
+    throw new Error(trIpc('无效的图像数据', 'Invalid image data URL'));
   }
   const header = dataUrl.slice(0, commaIdx);
   const base64Body = dataUrl.slice(commaIdx + 1);
@@ -1195,7 +1238,7 @@ export async function saveBinaryDataUrl(
 
   if (isTauriRuntime()) {
     const target = await saveFileDialog(
-      '导出图片 / Export Image',
+      trIpc('导出图片', 'Export Image'),
       defaultFileName,
       'PNG Image',
       ['png'],
@@ -1209,8 +1252,13 @@ export async function saveBinaryDataUrl(
 
   const harmony = getHarmonyBridge();
   if (harmony) {
-    const saved = await harmony.saveFile(defaultFileName, base64Body, mime);
-    return saved || null;
+    try {
+      const saved = await harmony.saveFile(defaultFileName, base64Body, mime);
+      return saved && saved.trim() ? saved.trim() : null;
+    } catch (err) {
+      if (isHarmonyCancelError(err)) return null;
+      throw err;
+    }
   }
 
   const binStr = atob(base64Body);

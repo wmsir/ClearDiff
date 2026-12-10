@@ -261,54 +261,9 @@ fn collect_gui_positional_args(args: &[String], cwd: Option<&Path>) -> Vec<Strin
     positional
 }
 
-fn is_patch_file_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("patch") || e.eq_ignore_ascii_case("diff"))
-}
-
 fn parse_cli_args_from(raw: &[String], cwd: Option<&Path>) -> Option<CliLaunchArgs> {
     let raw_args = collect_gui_positional_args(raw, cwd);
-    if raw_args.len() == 1 {
-        let single = &raw_args[0];
-        if is_patch_file_path(single) {
-            return Some(CliLaunchArgs {
-                kind: cleardiff_core::SessionKind::PatchApply,
-                left_path: String::new(),
-                right_path: single.clone(),
-                base_path: None,
-                output_path: None,
-            });
-        }
-        return None;
-    }
-    if raw_args.len() < 2 {
-        return None;
-    }
-    let left_path = raw_args[0].clone();
-    let right_path = raw_args[1].clone();
-    let base_path = raw_args.get(2).cloned();
-    let output_path = raw_args.get(3).cloned();
-    let detected_kind = if base_path.is_none()
-        && is_patch_file_path(&right_path)
-        && !is_patch_file_path(&left_path)
-    {
-        cleardiff_core::SessionKind::PatchApply
-    } else {
-        cleardiff_core::detect_session_kind(
-            Path::new(&left_path),
-            Path::new(&right_path),
-            base_path.as_deref().map(Path::new),
-        )
-    };
-    Some(CliLaunchArgs {
-        kind: detected_kind,
-        left_path,
-        right_path,
-        base_path,
-        output_path,
-    })
+    shell_integration::build_launch_args_from_paths(&raw_args)
 }
 
 fn parse_cli_args() -> Option<CliLaunchArgs> {
@@ -497,10 +452,26 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building ClearDiff application");
 
-    app.run(|_app_handle, event| {
-        if matches!(event, tauri::RunEvent::Exit) {
-            shell_integration::cleanup_instance_ipc_file();
-            commands::cleanup_virtual_blob_cache();
+    app.run(|app_handle, event| {
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = app_handle;
+        match event {
+            tauri::RunEvent::Exit => {
+                shell_integration::cleanup_instance_ipc_file();
+                commands::cleanup_virtual_blob_cache();
+            }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            tauri::RunEvent::Opened { urls } => {
+                let paths: Vec<String> = urls
+                    .into_iter()
+                    .filter_map(|url| url.to_file_path().ok())
+                    .map(|p| cleardiff_core::clean_display_path(&p))
+                    .collect();
+                if let Some(args) = shell_integration::build_launch_args_from_paths(&paths) {
+                    shell_integration::dispatch_open_compare(app_handle, args);
+                }
+            }
+            _ => {}
         }
     });
 }
@@ -555,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn single_patch_or_diff_arg_launches_patch_apply() {
+    fn single_arg_launches_patch_or_prefills_left_side() {
         let cwd = std::env::temp_dir();
         let res = parse_cli_args_from(&["fix-bug.patch".to_string()], Some(&cwd))
             .expect("single .patch arg should open PatchApply");
@@ -567,6 +538,31 @@ mod tests {
             .expect("single .DIFF arg should open PatchApply");
         assert_eq!(diff_res.kind, cleardiff_core::SessionKind::PatchApply);
 
-        assert!(parse_cli_args_from(&["notes.txt".to_string()], Some(&cwd)).is_none());
+        let doc_res = parse_cli_args_from(&["contract.docx".to_string()], Some(&cwd))
+            .expect("single .docx arg should pre-fill left side");
+        assert_eq!(doc_res.kind, cleardiff_core::SessionKind::TextCompare);
+        assert!(doc_res.left_path.ends_with("contract.docx"));
+        assert!(doc_res.right_path.is_empty());
+
+        let pdf_res = parse_cli_args_from(&["spec.pdf".to_string()], Some(&cwd))
+            .expect("single .pdf arg should pre-fill left side");
+        assert_eq!(pdf_res.kind, cleardiff_core::SessionKind::TextCompare);
+        assert!(pdf_res.left_path.ends_with("spec.pdf"));
+
+        let table_res = parse_cli_args_from(&["metrics.csv".to_string()], Some(&cwd))
+            .expect("single .csv arg should open TableCompare");
+        assert_eq!(table_res.kind, cleardiff_core::SessionKind::TableCompare);
+        assert!(table_res.left_path.ends_with("metrics.csv"));
+        assert!(table_res.right_path.is_empty());
+
+        let dir_res = parse_cli_args_from(
+            &[cleardiff_core::clean_display_path(&cwd)],
+            Some(&cwd),
+        )
+        .expect("single folder arg should open FolderCompare");
+        assert_eq!(dir_res.kind, cleardiff_core::SessionKind::FolderCompare);
+        assert!(dir_res.right_path.is_empty());
+
+        assert!(parse_cli_args_from(&[], Some(&cwd)).is_none());
     }
 }

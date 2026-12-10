@@ -13,6 +13,7 @@ use crate::{CoreError, CoreResult};
 
 const MAX_ZIP_ENTRIES: usize = 20_000;
 const MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TOTAL_XML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED_CHARS: usize = 8_000_000;
 
 #[derive(Debug, Clone)]
@@ -111,31 +112,49 @@ fn normalize_extracted(text: &str) -> String {
 
 fn extract_ooxml_package(raw: &[u8], single: &str, slides: bool) -> CoreResult<String> {
     let mut archive = open_zip(raw)?;
+    let mut total_xml_bytes = 0u64;
     if slides {
-        let mut found: Vec<(u32, String)> = Vec::new();
+        let mut slide_entries: Vec<(u32, usize, String)> = Vec::new();
         for i in 0..archive.len() {
-            let mut file = archive.by_index(i).map_err(zip_err)?;
-            let name = file.name().replace('\\', "/");
+            let Some(raw_name) = archive.name_for_index(i) else {
+                continue;
+            };
+            let name = raw_name.replace('\\', "/");
             let Some(idx) = slide_index(&name) else {
                 continue;
             };
-            let bytes = read_limited(&mut file, &name)?;
-            let xml = String::from_utf8_lossy(&bytes);
-            found.push((idx, extract_ooxml(&xml)));
+            slide_entries.push((idx, i, name));
         }
-        if found.is_empty() {
+        if slide_entries.is_empty() {
             return Err(CoreError::ParseError(
                 "演示文稿中没有幻灯片正文 / Presentation has no slide text".into(),
             ));
         }
-        found.sort_by_key(|(idx, _)| *idx);
-        return Ok(found
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join("\n"));
+        slide_entries.sort_by_key(|(idx, _, _)| *idx);
+        let mut out = String::new();
+        let mut total_chars = 0usize;
+        for (_, zip_idx, name) in slide_entries {
+            let remaining = MAX_TOTAL_XML_BYTES.saturating_sub(total_xml_bytes);
+            let mut file = archive.by_index(zip_idx).map_err(zip_err)?;
+            let bytes = read_limited(&mut file, &name, remaining)?;
+            total_xml_bytes = total_xml_bytes.saturating_add(bytes.len() as u64);
+            let xml = String::from_utf8_lossy(&bytes);
+            let slide_text = normalize_extracted(&extract_ooxml(&xml));
+            if !slide_text.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                    total_chars += 1;
+                }
+                total_chars = total_chars.saturating_add(slide_text.chars().count());
+                out.push_str(&slide_text);
+                if total_chars > MAX_EXTRACTED_CHARS {
+                    break;
+                }
+            }
+        }
+        return Ok(out);
     }
-    let xml = read_zip_named(&mut archive, single)?.ok_or_else(|| {
+    let xml = read_zip_named(&mut archive, single, &mut total_xml_bytes)?.ok_or_else(|| {
         CoreError::ParseError(format!(
             "压缩包中缺少 {single} / Office package is missing {single}"
         ))
@@ -145,7 +164,8 @@ fn extract_ooxml_package(raw: &[u8], single: &str, slides: bool) -> CoreResult<S
 
 fn extract_odf_package(raw: &[u8]) -> CoreResult<String> {
     let mut archive = open_zip(raw)?;
-    let xml = read_zip_named(&mut archive, "content.xml")?.ok_or_else(|| {
+    let mut total_xml_bytes = 0u64;
+    let xml = read_zip_named(&mut archive, "content.xml", &mut total_xml_bytes)?.ok_or_else(|| {
         CoreError::ParseError("ODF 压缩包中缺少 content.xml / ODF package is missing content.xml".into())
     })?;
     Ok(extract_odf(&String::from_utf8_lossy(&xml)))
@@ -180,24 +200,42 @@ fn zip_err(err: zip::result::ZipError) -> CoreError {
 fn read_zip_named(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     want: &str,
+    total_xml_bytes: &mut u64,
 ) -> CoreResult<Option<Vec<u8>>> {
+    let mut matched: Option<(usize, String)> = None;
     for i in 0..archive.len() {
-        let mut file = archive.by_index(i).map_err(zip_err)?;
-        let name = file.name().replace('\\', "/");
+        let Some(raw_name) = archive.name_for_index(i) else {
+            continue;
+        };
+        let name = raw_name.replace('\\', "/");
         if name.eq_ignore_ascii_case(want) {
-            return Ok(Some(read_limited(&mut file, &name)?));
+            matched = Some((i, name));
+            break;
         }
     }
-    Ok(None)
+    let Some((idx, name)) = matched else {
+        return Ok(None);
+    };
+    let remaining = MAX_TOTAL_XML_BYTES.saturating_sub(*total_xml_bytes);
+    let mut file = archive.by_index(idx).map_err(zip_err)?;
+    let bytes = read_limited(&mut file, &name, remaining)?;
+    *total_xml_bytes = total_xml_bytes.saturating_add(bytes.len() as u64);
+    Ok(Some(bytes))
 }
 
-fn read_limited<R: Read>(reader: &mut R, label: &str) -> CoreResult<Vec<u8>> {
-    let mut limited = reader.take(MAX_ENTRY_BYTES + 1);
+fn read_limited<R: Read>(reader: &mut R, label: &str, remaining_total: u64) -> CoreResult<Vec<u8>> {
+    let limit = MAX_ENTRY_BYTES.min(remaining_total);
+    let mut limited = reader.take(limit.saturating_add(1));
     let mut buf = Vec::new();
     limited.read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_ENTRY_BYTES {
         return Err(CoreError::FileTooLarge(format!(
             "文档内部文件超过 32MB: {label} / Document entry exceeds 32MB: {label}"
+        )));
+    }
+    if buf.len() as u64 > remaining_total {
+        return Err(CoreError::FileTooLarge(format!(
+            "文档解压后 XML 总大小超过 64MB 安全上限 ({label}) / Total decompressed XML exceeds 64MB limit ({label})"
         )));
     }
     Ok(buf)
@@ -257,7 +295,8 @@ fn xml_unescape(input: &str) -> String {
     while let Some(start) = rest.find('&') {
         out.push_str(&rest[..start]);
         rest = &rest[start..];
-        let Some(end) = rest.find(';') else {
+        let window = &rest.as_bytes()[..rest.len().min(16)];
+        let Some(end) = window.iter().position(|&b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -265,12 +304,11 @@ fn xml_unescape(input: &str) -> String {
         let ent = &rest[1..end];
         if let Some(ch) = decode_entity(ent) {
             out.push(ch);
+            rest = &rest[end + 1..];
         } else {
             out.push('&');
-            out.push_str(ent);
-            out.push(';');
+            rest = &rest[1..];
         }
-        rest = &rest[end + 1..];
     }
     out.push_str(rest);
     out
@@ -307,17 +345,25 @@ fn attr_u32(tag: &str, key: &str) -> Option<u32> {
     None
 }
 
-/// WordprocessingML / DrawingML body text. Deletions are dropped; insertions are kept.
+/// WordprocessingML / DrawingML body text. Deletions and `mc:Fallback` blocks are dropped; insertions are kept.
 #[allow(clippy::cognitive_complexity)]
 fn extract_ooxml(xml: &str) -> String {
     let mut out = String::new();
     let mut rest = xml.trim_start_matches('\u{feff}');
     let mut del_depth = 0i32;
+    let mut fallback_depth = 0i32;
     let mut cell_depth = 0i32;
     while !rest.is_empty() {
         if rest.starts_with("<!--") {
             if let Some(end) = rest.find("-->") {
                 rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<![CDATA[") {
+            if let Some(end) = rest[9..].find("]]>") {
+                rest = &rest[9 + end + 3..];
                 continue;
             }
             break;
@@ -343,10 +389,18 @@ fn extract_ooxml(xml: &str) -> String {
             }
             continue;
         }
+        if tag.local == "Fallback" {
+            if tag.closing {
+                fallback_depth = (fallback_depth - 1).max(0);
+            } else if !tag.self_closing {
+                fallback_depth += 1;
+            }
+            continue;
+        }
         if tag.local == "tc" || tag.local == "table-cell" {
             if tag.closing {
                 cell_depth = (cell_depth - 1).max(0);
-                if del_depth == 0 {
+                if del_depth == 0 && fallback_depth == 0 {
                     pop_trailing_spaces(&mut out);
                     out.push('\t');
                 }
@@ -355,7 +409,7 @@ fn extract_ooxml(xml: &str) -> String {
             }
             continue;
         }
-        if del_depth > 0 {
+        if del_depth > 0 || fallback_depth > 0 {
             continue;
         }
         if tag.closing && (tag.local == "tr" || tag.local == "table-row") {
@@ -384,6 +438,13 @@ fn take_until_close_t(rest: &str) -> (&str, &str) {
     let bytes = rest.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(end) = rest[i + 9..].find("]]>") {
+                i = i + 9 + end + 3;
+                continue;
+            }
+            return (rest, "");
+        }
         if bytes[i] == b'<' && bytes[i + 1] == b'/' {
             if let Some((raw, after)) = split_tag(&rest[i..]) {
                 if local_name(raw.trim().trim_start_matches('/')) == "t" {
@@ -403,12 +464,29 @@ fn pop_trailing_spaces(out: &mut String) {
 }
 
 fn plain_inner(inner: &str) -> String {
-    if let Some(start) = inner.find("<![CDATA[") {
-        if let Some(rel_end) = inner[start..].find("]]>") {
-            return inner[start + 9..start + rel_end].to_string();
+    let mut rest = inner.trim_matches('\u{feff}');
+    if !rest.contains("<![CDATA[") {
+        return xml_unescape(rest);
+    }
+    let mut out = String::with_capacity(rest.len());
+    while let Some(start) = rest.find("<![CDATA[") {
+        if start > 0 {
+            out.push_str(&xml_unescape(&rest[..start]));
+        }
+        let after_open = &rest[start + 9..];
+        if let Some(end) = after_open.find("]]>") {
+            out.push_str(&after_open[..end]);
+            rest = &after_open[end + 3..];
+        } else {
+            out.push_str(after_open);
+            rest = "";
+            break;
         }
     }
-    xml_unescape(inner.trim_matches('\u{feff}'))
+    if !rest.is_empty() {
+        out.push_str(&xml_unescape(rest));
+    }
+    out
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -423,6 +501,20 @@ fn extract_odf(xml: &str) -> String {
             if let Some(end) = rest.find("-->") {
                 rest = &rest[end + 3..];
                 continue;
+            }
+            break;
+        }
+        if rest.starts_with("<![CDATA[") {
+            let after_open = &rest[9..];
+            if let Some(end) = after_open.find("]]>") {
+                if block_depth > 0 && del_depth == 0 {
+                    out.push_str(&after_open[..end]);
+                }
+                rest = &after_open[end + 3..];
+                continue;
+            }
+            if block_depth > 0 && del_depth == 0 {
+                out.push_str(after_open);
             }
             break;
         }
@@ -498,14 +590,24 @@ fn extract_odf(xml: &str) -> String {
 
 #[allow(clippy::cognitive_complexity)]
 fn extract_pdf(raw: &[u8]) -> CoreResult<String> {
-    if raw.len() < 5 || !raw.starts_with(b"%PDF") {
+    let head = &raw[..raw.len().min(1024)];
+    let Some(pdf_pos) = head.windows(5).position(|w| w == b"%PDF-") else {
         return Err(CoreError::ParseError(
             "不是有效的 PDF / Not a valid PDF".into(),
         ));
+    };
+    let try_extract = |slice: &[u8]| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pdf_extract::extract_text_from_mem(slice)
+        }))
+    };
+    let mut caught = try_extract(&raw[pdf_pos..]);
+    if pdf_pos > 0 && !matches!(caught, Ok(Ok(_))) {
+        let fallback = try_extract(raw);
+        if matches!(fallback, Ok(Ok(_))) {
+            caught = fallback;
+        }
     }
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pdf_extract::extract_text_from_mem(raw)
-    }));
     let text = match caught {
         Ok(Ok(text)) => text.replace('\u{c}', "\n\n"),
         Ok(Err(err)) => {
@@ -558,7 +660,6 @@ fn is_skip_destination(word: &str) -> bool {
             | "colorschememapping"
             | "wgrffmtfilter"
             | "pnseclvl"
-            | "field"
             | "fldinst"
             | "generator"
             | "header"
@@ -630,6 +731,67 @@ fn flush_pending(out: &mut String, pending: &mut Vec<u8>, cp: &'static Encoding)
     pending.clear();
 }
 
+fn skip_rtf_replacement_chars(bytes: &[u8], pos: usize, uc: usize) -> usize {
+    let mut j = pos;
+    let mut skipped = 0usize;
+    while skipped < uc && j < bytes.len() {
+        match bytes[j] {
+            b'{' | b'}' => break,
+            b'\r' | b'\n' => {
+                j += 1;
+            }
+            b'\\' => {
+                if j + 1 >= bytes.len() {
+                    return bytes.len();
+                }
+                let next = bytes[j + 1];
+                if next == b'\'' {
+                    j = (j + 4).min(bytes.len());
+                    skipped += 1;
+                } else if matches!(next, b'\\' | b'{' | b'}' | b'~' | b'-' | b'_') {
+                    j += 2;
+                    skipped += 1;
+                } else if next.is_ascii_alphabetic() {
+                    let word_start = j + 1;
+                    let mut k = word_start;
+                    while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                        k += 1;
+                    }
+                    let word = &bytes[word_start..k];
+                    let is_unicode_escape = word == b"u"
+                        && k < bytes.len()
+                        && (bytes[k].is_ascii_digit()
+                            || (bytes[k] == b'-'
+                                && k + 1 < bytes.len()
+                                && bytes[k + 1].is_ascii_digit()));
+                    if is_unicode_escape {
+                        break;
+                    }
+                    if k < bytes.len() && bytes[k] == b'-' {
+                        k += 1;
+                    }
+                    while k < bytes.len() && bytes[k].is_ascii_digit() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b' ' {
+                        k += 1;
+                    }
+                    j = k;
+                    skipped += 1;
+                } else {
+                    j += 2;
+                    skipped += 1;
+                }
+            }
+            _ => {
+                j += 1;
+                skipped += 1;
+            }
+        }
+    }
+    j
+}
+
 fn extract_rtf(data: &[u8]) -> CoreResult<String> {
     if !data.starts_with(b"{\\rtf") {
         return Err(CoreError::ParseError(
@@ -639,6 +801,7 @@ fn extract_rtf(data: &[u8]) -> CoreResult<String> {
     let cp = rtf_codepage(data);
     let mut out = String::new();
     let mut pending: Vec<u8> = Vec::new();
+    let mut pending_high_surrogate: Option<u16> = None;
     let mut stack: Vec<(bool, usize)> = Vec::new();
     let mut skipping = false;
     let mut uc = 1usize;
@@ -646,12 +809,21 @@ fn extract_rtf(data: &[u8]) -> CoreResult<String> {
     while i < data.len() {
         match data[i] {
             b'\\' => {
-                let (next, next_uc) =
-                    consume_rtf_control(data, i, skipping, uc, &mut pending, &mut out, cp);
+                let (next, next_uc) = consume_rtf_control(
+                    data,
+                    i,
+                    skipping,
+                    uc,
+                    &mut pending,
+                    &mut pending_high_surrogate,
+                    &mut out,
+                    cp,
+                );
                 i = next;
                 uc = next_uc;
             }
             b'{' => {
+                pending_high_surrogate = None;
                 stack.push((skipping, uc));
                 i += 1;
                 if peek_skip_group(data, i) {
@@ -659,6 +831,7 @@ fn extract_rtf(data: &[u8]) -> CoreResult<String> {
                 }
             }
             b'}' => {
+                pending_high_surrogate = None;
                 if let Some((prev_skip, prev_uc)) = stack.pop() {
                     skipping = prev_skip;
                     uc = prev_uc;
@@ -667,6 +840,7 @@ fn extract_rtf(data: &[u8]) -> CoreResult<String> {
             }
             b'\r' | b'\n' => i += 1,
             _ if !skipping => {
+                pending_high_surrogate = None;
                 pending.push(data[i]);
                 i += 1;
             }
@@ -684,6 +858,7 @@ fn consume_rtf_control(
     skipping: bool,
     uc: usize,
     pending: &mut Vec<u8>,
+    pending_high_surrogate: &mut Option<u16>,
     out: &mut String,
     cp: &'static Encoding,
 ) -> (usize, usize) {
@@ -697,6 +872,7 @@ fn consume_rtf_control(
             return (data.len(), uc);
         }
         if !skipping {
+            *pending_high_surrogate = None;
             if let Ok(byte) = u8::from_str_radix(
                 std::str::from_utf8(&data[j + 1..j + 3]).unwrap_or(""),
                 16,
@@ -709,14 +885,25 @@ fn consume_rtf_control(
     if !sym.is_ascii_alphabetic() {
         if !skipping {
             match sym {
-                b'\\' => pending.push(b'\\'),
-                b'{' => pending.push(b'{'),
-                b'}' => pending.push(b'}'),
+                b'\\' => {
+                    *pending_high_surrogate = None;
+                    pending.push(b'\\');
+                }
+                b'{' => {
+                    *pending_high_surrogate = None;
+                    pending.push(b'{');
+                }
+                b'}' => {
+                    *pending_high_surrogate = None;
+                    pending.push(b'}');
+                }
                 b'~' => {
+                    *pending_high_surrogate = None;
                     flush_pending(out, pending, cp);
                     out.push('\u{00a0}');
                 }
                 b'-' | b'_' => {
+                    *pending_high_surrogate = None;
                     flush_pending(out, pending, cp);
                     out.push('-');
                 }
@@ -749,7 +936,7 @@ fn consume_rtf_control(
         0
     };
     if negative {
-        number = -number;
+        number = number.saturating_neg();
     }
     if j < data.len() && data[j] == b' ' {
         j += 1;
@@ -766,24 +953,50 @@ fn consume_rtf_control(
     }
     match word {
         "par" | "line" | "row" => {
+            *pending_high_surrogate = None;
             flush_pending(out, pending, cp);
             out.push('\n');
         }
         "tab" => {
+            *pending_high_surrogate = None;
             flush_pending(out, pending, cp);
             out.push('\t');
         }
         "u" if has_num => {
             flush_pending(out, pending, cp);
-            let code = if number < 0 { number + 65536 } else { number };
-            if let Some(ch) = char::from_u32(code as u32) {
-                out.push(ch);
+            let code = if number < 0 {
+                number.saturating_add(65536)
+            } else {
+                number
+            };
+            if (0..=0xFFFF).contains(&code) {
+                let u = code as u16;
+                if (0xD800..=0xDBFF).contains(&u) {
+                    *pending_high_surrogate = Some(u);
+                } else if (0xDC00..=0xDFFF).contains(&u) {
+                    if let Some(hi) = pending_high_surrogate.take() {
+                        let scalar = 0x10000
+                            + (((hi as u32) - 0xD800) << 10)
+                            + ((u as u32) - 0xDC00);
+                        if let Some(ch) = char::from_u32(scalar) {
+                            out.push(ch);
+                        }
+                    }
+                } else {
+                    *pending_high_surrogate = None;
+                    if let Some(ch) = char::from_u32(u as u32) {
+                        out.push(ch);
+                    }
+                }
+            } else {
+                *pending_high_surrogate = None;
+                if let Ok(u) = u32::try_from(code) {
+                    if let Some(ch) = char::from_u32(u) {
+                        out.push(ch);
+                    }
+                }
             }
-            let mut skipped = 0usize;
-            while skipped < uc && j < data.len() {
-                j += 1;
-                skipped += 1;
-            }
+            j = skip_rtf_replacement_chars(data, j, uc);
             return (j, uc);
         }
         _ => {}
@@ -894,6 +1107,89 @@ mod tests {
         assert_eq!(doc.format_id, "pdf");
         assert!(
             doc.text.contains("Hello PDF"),
+            "extracted={:?}",
+            doc.text
+        );
+    }
+
+    #[test]
+    fn rtf_cjk_fallback_surrogate_pairs_and_field_results() {
+        // CJK with \uc2 and two \'xx hex fallback characters must not leak raw hex text.
+        let cjk = br#"{\rtf1\ansi\ansicpg936\uc2\u20013\'d6\'d0\u25991\'ce\'c4}"#;
+        let doc_cjk = extract_document_bytes("cn.rtf", cjk).unwrap().unwrap();
+        assert_eq!(doc_cjk.text, "中文");
+
+        // UTF-16 surrogate pair (U+1F600 😀 = 0xD83D 0xDE00 = -10179 / -8704).
+        let emoji = br#"{\rtf1\ansi\uc1 Hi \u-10179?\u-8704?!}"#;
+        let doc_emoji = extract_document_bytes("emoji.rtf", emoji).unwrap().unwrap();
+        assert_eq!(doc_emoji.text, "Hi 😀!");
+
+        // Also support unsigned surrogate code units with \uc0.
+        let emoji_uc0 = br#"{\rtf1\ansi\uc0\u55357\u56832}"#;
+        let doc_emoji_uc0 = extract_document_bytes("emoji0.rtf", emoji_uc0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc_emoji_uc0.text, "😀");
+
+        // RTF field destination preserves \fldrslt while still skipping \fldinst.
+        let field = br#"{\rtf1\ansi See {\field{\*\fldinst HYPERLINK "https://a"}{\fldrslt Click}} here}"#;
+        let doc_field = extract_document_bytes("link.rtf", field).unwrap().unwrap();
+        assert!(doc_field.text.contains("Click"), "{}", doc_field.text);
+        assert!(!doc_field.text.contains("HYPERLINK"), "{}", doc_field.text);
+        assert!(!doc_field.text.contains("https://a"), "{}", doc_field.text);
+        assert_eq!(doc_field.text, "See Click here");
+    }
+
+    #[test]
+    fn ooxml_skips_mc_fallback_to_avoid_duplicate_text() {
+        let xml = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+  <w:body>
+    <w:p>
+      <mc:AlternateContent>
+        <mc:Choice Requires="wps"><w:r><w:t>SmartArt Primary</w:t></w:r></mc:Choice>
+        <mc:Fallback><w:r><w:t>SmartArt Fallback Duplicate</w:t></w:r></mc:Fallback>
+      </mc:AlternateContent>
+    </w:p>
+    <w:p><w:r><w:t>Prefix <![CDATA[A & B]]> &amp; <![CDATA[C < D]]> Suffix</w:t></w:r></w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = zip_stored(&[("word/document.xml", xml)]);
+        let doc = extract_document_bytes("textbox.docx", &bytes).unwrap().unwrap();
+        assert!(doc.text.contains("SmartArt Primary"), "{}", doc.text);
+        assert!(
+            !doc.text.contains("SmartArt Fallback Duplicate"),
+            "{}",
+            doc.text
+        );
+        assert!(
+            doc.text.contains("Prefix A & B & C < D Suffix"),
+            "{}",
+            doc.text
+        );
+    }
+
+    #[test]
+    fn odf_preserves_cdata_and_plain_inner_mixes_text_with_cdata() {
+        let odt = r#"<office:document><office:body><text:p>Before <![CDATA[a < b & c]]> after &amp; <![CDATA[x > y]]></text:p></office:body></office:document>"#;
+        let bytes = zip_stored(&[("content.xml", odt)]);
+        let doc = extract_document_bytes("cdata.odt", &bytes).unwrap().unwrap();
+        assert_eq!(doc.text, "Before a < b & c after & x > y");
+        assert_eq!(
+            plain_inner("L &lt; <![CDATA[<mid&>]]> &gt; R"),
+            "L < <mid&> > R"
+        );
+        assert_eq!(xml_unescape("&unclosed &amp; &中文测试测试"), "&unclosed & &中文测试测试");
+    }
+
+    #[test]
+    fn pdf_with_leading_whitespace_before_header_extracts_cleanly() {
+        let mut pdf = b"  \r\n\t  ".to_vec();
+        pdf.extend_from_slice(&build_simple_pdf("Leading WS PDF"));
+        let doc = extract_document_bytes("padded.pdf", &pdf).unwrap().unwrap();
+        assert_eq!(doc.format_id, "pdf");
+        assert!(
+            doc.text.contains("Leading WS PDF"),
             "extracted={:?}",
             doc.text
         );

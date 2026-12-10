@@ -37,6 +37,7 @@ import type {
   TextFileDocument,
 } from '../api/types';
 import { basename, detectLanguage, formatBytes } from '../utils/format';
+import { isDocumentPath } from '../utils/documentText';
 
 export interface GitMergeConflictPayload {
   repoRoot: string;
@@ -508,6 +509,7 @@ const stageConfirm = ref<{
 // Context Menu & Difftool Modal
 const ctxMenu = ref<{ x: number; y: number; file: GitChangedFile } | null>(null);
 const conflictsExpanded = ref(true);
+const stagingConflictPath = ref<string | null>(null);
 const showDifftoolModal = ref(false);
 const difftoolExeInput = ref('');
 const difftoolBusy = ref(false);
@@ -1622,10 +1624,17 @@ function clearActiveDiff() {
 
 const isActiveFileBinary = computed<boolean>(() => {
   if (!activeFile.value) return false;
+  if (isDocumentPath(activeFile.value.path)) {
+    return Boolean(activeLeftDoc.value?.isBinary || activeRightDoc.value?.isBinary);
+  }
   return Boolean(
     activeFile.value.isBinary || activeLeftDoc.value?.isBinary || activeRightDoc.value?.isBinary,
   );
 });
+
+const isActiveDocExtracted = computed<boolean>(() =>
+  Boolean(activeLeftDoc.value?.sourceFormat || activeRightDoc.value?.sourceFormat),
+);
 
 const isActiveFileImage = computed<boolean>(() => {
   return activeFile.value ? isImagePath(activeFile.value.path) : false;
@@ -1663,7 +1672,10 @@ const isRightEditable = computed<boolean>(() => {
       activeFile.value &&
       !historySnapshot.value &&
       result.value.rightRef === REF_WORKING_TREE &&
-      !isActiveFileBinary.value,
+      !isActiveFileBinary.value &&
+      !activeRightDoc.value?.readOnly &&
+      !activeRightDoc.value?.sourceFormat &&
+      !isDocumentPath(activeFile.value.path),
   );
 });
 
@@ -1681,7 +1693,7 @@ async function loadBlobsForActiveFile(
   const root = result.value.repoRoot;
 
   try {
-    if (file.isBinary) {
+    if (file.isBinary && !isDocumentPath(file.path)) {
       if (seq !== fileLoadSeq) return;
       activeLeftDoc.value = null;
       activeRightDoc.value = null;
@@ -2084,11 +2096,13 @@ function compareRevisionWithWorkingTree() {
   const lPath = `git::${root}::${rv.commit.hash}::${rv.resolvedPath}`;
   const rPath = joinRepoPath(root, rv.relPath);
   const title = `${basename(rv.relPath)} (${rv.commit.shortHash} ⇄ ${formatRefBadge(REF_WORKING_TREE)})`;
-  const kind = rv.doc?.isBinary
-    ? isImagePath(rv.relPath)
-      ? 'pictureCompare'
-      : 'hexCompare'
-    : 'textCompare';
+  const kind = isDocumentPath(rv.relPath)
+    ? 'textCompare'
+    : rv.doc?.isBinary
+      ? isImagePath(rv.relPath)
+        ? 'pictureCompare'
+        : 'hexCompare'
+      : 'textCompare';
   emit('open-tab', kind, lPath, rPath, title);
   closeRevisionViewer();
 }
@@ -2288,6 +2302,67 @@ async function resolveConflictFile(relPath: string) {
   } finally {
     resolvingConflictPath.value = null;
   }
+}
+
+async function markConflictResolvedAndStage(relPath: string) {
+  ctxMenu.value = null;
+  const root = (repoInfo.value?.repoRoot || result.value?.repoRoot || repoInput.value).trim();
+  if (!root || stagingConflictPath.value) return;
+  if (hasUnsafeRelPath(relPath)) {
+    emit(
+      'notify',
+      tr(`拒绝不安全的文件路径: ${relPath}`, `Rejected unsafe file path: ${relPath}`),
+      'error',
+    );
+    return;
+  }
+  if (rightDirty.value && activeFile.value?.path === relPath) {
+    const okUnsaved = await appConfirm(gt('gitStageUnsavedWarn'), {
+      title: t('gitMarkResolvedStage'),
+      danger: true,
+    });
+    if (!okUnsaved) return;
+  }
+
+  stagingConflictPath.value = relPath;
+  try {
+    try {
+      const wtDoc = await readGitFileContent(root, REF_WORKING_TREE, relPath);
+      if (!wtDoc.isBinary && wtDoc.content.includes('<<<<<<<')) {
+        const proceed = await appConfirm(
+          t('gitConflictMarkersWarn').replace('{path}', relPath),
+          {
+            title: t('gitConflictMarkersTitle'),
+            danger: true,
+          },
+        );
+        if (!proceed) return;
+      }
+    } catch {
+      // If working-tree text check cannot read the file (e.g. deleted/binary conflict), proceed to stage.
+    }
+
+    const mode = await stageGitFileLocal(root, relPath);
+    if (mode === 'demo' && repoInfo.value) {
+      repoInfo.value = {
+        ...repoInfo.value,
+        conflictFiles: (repoInfo.value.conflictFiles ?? []).filter((p) => p !== relPath),
+      };
+    }
+    const toast = t('gitMarkedResolvedToast').replace('{path}', relPath);
+    emit('notify', mode === 'backend' ? toast : `[Demo] ${toast}`, 'success');
+    await softRefreshAfterFileMutation(!rightDirty.value || activeFile.value?.path !== relPath);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    stagingConflictPath.value = null;
+  }
+}
+
+function defaultStandaloneKind(file: GitChangedFile): 'textCompare' | 'hexCompare' | 'pictureCompare' {
+  if (isDocumentPath(file.path)) return 'textCompare';
+  if (file.isBinary) return isImagePath(file.path) ? 'pictureCompare' : 'hexCompare';
+  return 'textCompare';
 }
 
 // External Tab Openers & File Operations
@@ -2929,6 +3004,15 @@ onBeforeUnmount(() => {
             <Icon name="textMerge" :size="12" />
             {{ resolvingConflictPath === cPath ? gt('gitLoading') : gt('gitResolveConflict') }}
           </button>
+          <button
+            class="btn sm git-stage-btn"
+            :disabled="stagingConflictPath === cPath"
+            :title="t('gitMarkResolvedStage')"
+            @click="markConflictResolvedAndStage(cPath)"
+          >
+            <Icon name="check" :size="12" />
+            {{ stagingConflictPath === cPath ? gt('gitLoading') : t('gitMarkResolvedStage') }}
+          </button>
         </div>
       </div>
     </div>
@@ -3162,7 +3246,7 @@ onBeforeUnmount(() => {
                   @click="selectFile(row.fileNode.file)"
                   @keydown.enter.prevent="selectFile(row.fileNode.file)"
                   @keydown.space.prevent="selectFile(row.fileNode.file)"
-                  @dblclick="openFileInStandalone(row.fileNode.file, row.fileNode.file.isBinary ? (isImagePath(row.fileNode.file.path) ? 'pictureCompare' : 'hexCompare') : 'textCompare')"
+                  @dblclick="openFileInStandalone(row.fileNode.file, defaultStandaloneKind(row.fileNode.file))"
                   @contextmenu="openContextMenu(row.fileNode.file, $event)"
                 >
                   <span class="git-st-letter" :class="statusMeta(row.fileNode.file).cls">
@@ -3201,7 +3285,7 @@ onBeforeUnmount(() => {
 
                   <span class="git-file-stats">
                     <template v-if="row.fileNode.file.isBinary">
-                      <span class="git-bin-tag">{{ isImagePath(row.fileNode.file.path) ? 'IMG' : 'BIN' }}</span>
+                      <span class="git-bin-tag">{{ isDocumentPath(row.fileNode.file.path) ? 'DOC' : isImagePath(row.fileNode.file.path) ? 'IMG' : 'BIN' }}</span>
                     </template>
                     <template v-else>
                       <span v-if="row.fileNode.file.additions > 0" class="git-s-add">+{{ row.fileNode.file.additions }}</span>
@@ -3219,6 +3303,16 @@ onBeforeUnmount(() => {
                       @click="resolveConflictFile(row.fileNode.file.path)"
                     >
                       <Icon name="textMerge" :size="11" />
+                    </button>
+                    <button
+                      v-if="row.fileNode.isConflict"
+                      class="git-mini-act stage"
+                      :disabled="stagingConflictPath === row.fileNode.file.path"
+                      :title="t('gitMarkResolvedStage')"
+                      :aria-label="t('gitMarkResolvedStage')"
+                      @click="markConflictResolvedAndStage(row.fileNode.file.path)"
+                    >
+                      <Icon name="check" :size="11" />
                     </button>
                     <button
                       v-if="canStageFile(row.fileNode.file)"
@@ -3262,7 +3356,7 @@ onBeforeUnmount(() => {
                       class="git-mini-act"
                       :title="gt('gitOpenStandalone')"
                       :aria-label="gt('gitOpenStandalone')"
-                      @click="openFileInStandalone(row.fileNode.file, row.fileNode.file.isBinary ? (isImagePath(row.fileNode.file.path) ? 'pictureCompare' : 'hexCompare') : 'textCompare')"
+                      @click="openFileInStandalone(row.fileNode.file, defaultStandaloneKind(row.fileNode.file))"
                     >
                       <Icon name="textCompare" :size="11" />
                     </button>
@@ -3286,7 +3380,7 @@ onBeforeUnmount(() => {
                 @click="selectFile(file)"
                 @keydown.enter.prevent="selectFile(file)"
                 @keydown.space.prevent="selectFile(file)"
-                @dblclick="openFileInStandalone(file, file.isBinary ? (isImagePath(file.path) ? 'pictureCompare' : 'hexCompare') : 'textCompare')"
+                @dblclick="openFileInStandalone(file, defaultStandaloneKind(file))"
                 @contextmenu="openContextMenu(file, $event)"
               >
                 <span class="git-st-letter" :class="statusMeta(file).cls">
@@ -3321,7 +3415,7 @@ onBeforeUnmount(() => {
                     </span>
                     <span class="git-file-stats">
                       <template v-if="file.isBinary">
-                        <span class="git-bin-tag">{{ isImagePath(file.path) ? 'IMG' : 'BIN' }}</span>
+                        <span class="git-bin-tag">{{ isDocumentPath(file.path) ? 'DOC' : isImagePath(file.path) ? 'IMG' : 'BIN' }}</span>
                       </template>
                       <template v-else>
                         <span v-if="file.additions > 0" class="git-s-add">+{{ file.additions }}</span>
@@ -3344,6 +3438,16 @@ onBeforeUnmount(() => {
                     @click="resolveConflictFile(file.path)"
                   >
                     <Icon name="textMerge" :size="11" />
+                  </button>
+                  <button
+                    v-if="isFileConflicted(file)"
+                    class="git-mini-act stage"
+                    :disabled="stagingConflictPath === file.path"
+                    :title="t('gitMarkResolvedStage')"
+                    :aria-label="t('gitMarkResolvedStage')"
+                    @click="markConflictResolvedAndStage(file.path)"
+                  >
+                    <Icon name="check" :size="11" />
                   </button>
                   <button
                     v-if="canStageFile(file)"
@@ -3387,7 +3491,7 @@ onBeforeUnmount(() => {
                     class="git-mini-act"
                     :title="gt('gitOpenStandalone')"
                     :aria-label="gt('gitOpenStandalone')"
-                    @click="openFileInStandalone(file, file.isBinary ? (isImagePath(file.path) ? 'pictureCompare' : 'hexCompare') : 'textCompare')"
+                    @click="openFileInStandalone(file, defaultStandaloneKind(file))"
                   >
                     <Icon name="textCompare" :size="11" />
                   </button>
@@ -3564,14 +3668,24 @@ onBeforeUnmount(() => {
               )
             }}
           </span>
-          <button
-            class="btn sm git-conflict-btn"
-            :disabled="resolvingConflictPath === activeFile.path"
-            @click="resolveConflictFile(activeFile.path)"
-          >
-            <Icon name="textMerge" :size="12" />
-            {{ gt('gitResolveConflict') }}
-          </button>
+          <div class="git-inline-conflict-actions">
+            <button
+              class="btn sm git-conflict-btn"
+              :disabled="resolvingConflictPath === activeFile.path"
+              @click="resolveConflictFile(activeFile.path)"
+            >
+              <Icon name="textMerge" :size="12" />
+              {{ gt('gitResolveConflict') }}
+            </button>
+            <button
+              class="btn sm git-stage-btn"
+              :disabled="stagingConflictPath === activeFile.path"
+              @click="markConflictResolvedAndStage(activeFile.path)"
+            >
+              <Icon name="check" :size="12" />
+              {{ stagingConflictPath === activeFile.path ? gt('gitLoading') : t('gitMarkResolvedStage') }}
+            </button>
+          </div>
         </div>
 
         <!-- Compact Single-File Stage / Unstage Strip (only when working with Working Tree / Index) -->
@@ -3743,29 +3857,44 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Embedded IntelliJ IDEA Diff Pane -->
-          <IdeaDiffPane
-            v-else
-            :left-text="activeLeftText"
-            :right-text="editableRightText"
-            :left-label="activeLeftLabel"
-            :right-label="activeRightLabel"
-            :language="activeLanguage"
-            :right-editable="isRightEditable"
-            :right-dirty="rightDirty"
-            :blame-lines="blameLines"
-            :show-blame="showBlame"
-            :show-history="showFileHistory"
-            :loading="diffPaneLoading || blameLoading"
-            :file-index="activeFileIndex >= 0 ? activeFileIndex : undefined"
-            :total-files="orderedVisibleFiles.length"
-            @update:right-text="handleRightTextChange"
-            @save-right="handleSaveRightWorkingTree"
-            @prev-file="navigateFile(-1)"
-            @next-file="navigateFile(1)"
-            @open-external="openActiveFileExternal"
-            @toggle-blame="toggleBlame"
-            @toggle-history="toggleFileHistory"
-          />
+          <template v-else>
+            <div v-if="isActiveDocExtracted && activeFile" class="git-doc-extract-bar" role="status">
+              <span class="stat-pill blue">{{ t('fcExtractedBodyBadge') }}</span>
+              <span>{{ t('gitDocExtractedNotice') }}</span>
+              <button
+                type="button"
+                class="btn xs"
+                style="margin-left: auto"
+                @click="openFileInStandalone(activeFile, 'hexCompare')"
+              >
+                <Icon name="hexCompare" :size="12" />
+                {{ gt('gitOpenHex') }}
+              </button>
+            </div>
+            <IdeaDiffPane
+              style="flex: 1; min-height: 0"
+              :left-text="activeLeftText"
+              :right-text="editableRightText"
+              :left-label="activeLeftLabel"
+              :right-label="activeRightLabel"
+              :language="activeLanguage"
+              :right-editable="isRightEditable"
+              :right-dirty="rightDirty"
+              :blame-lines="blameLines"
+              :show-blame="showBlame"
+              :show-history="showFileHistory"
+              :loading="diffPaneLoading || blameLoading"
+              :file-index="activeFileIndex >= 0 ? activeFileIndex : undefined"
+              :total-files="orderedVisibleFiles.length"
+              @update:right-text="handleRightTextChange"
+              @save-right="handleSaveRightWorkingTree"
+              @prev-file="navigateFile(-1)"
+              @next-file="navigateFile(1)"
+              @open-external="openActiveFileExternal"
+              @toggle-blame="toggleBlame"
+              @toggle-history="toggleFileHistory"
+            />
+          </template>
         </div>
 
         <!-- Per-File Commit History Drawer (Collapsible Bottom Dock) -->
@@ -3895,6 +4024,15 @@ onBeforeUnmount(() => {
       >
         <Icon name="textMerge" :size="13" />
         {{ gt('gitResolveConflict') }}
+      </button>
+      <button
+        v-if="isFileConflicted(ctxMenu.file)"
+        class="git-ctx-item"
+        :disabled="stagingConflictPath === ctxMenu.file.path"
+        @click="markConflictResolvedAndStage(ctxMenu.file.path)"
+      >
+        <Icon name="check" :size="13" />
+        {{ t('gitMarkResolvedStage') }}
       </button>
       <template v-if="canStageFile(ctxMenu.file) || canUnstageFile(ctxMenu.file)">
         <div class="git-ctx-sep" />
@@ -5183,6 +5321,25 @@ onBeforeUnmount(() => {
   color: var(--diff-red);
   font-size: 12px;
   flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.git-inline-conflict-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.git-doc-extract-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  background: var(--diff-blue-bg);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-primary);
+  font-size: 11.8px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 
 .git-diff-host {

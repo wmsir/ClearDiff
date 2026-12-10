@@ -55,7 +55,12 @@ import type {
 } from './types';
 import { activeLocale } from '../i18n';
 import { annotateMovedBlocks } from '../utils/movedBlocks';
-import { documentKindFromPath, extractDocumentFromBytes } from '../utils/documentText';
+import {
+  documentExtractionNote,
+  documentKindFromPath,
+  extractDocumentFromBytes,
+} from '../utils/documentText';
+import { detectLanguage } from '../utils/format';
 import {
   extractZipEntry,
   isXlsxPath,
@@ -64,6 +69,70 @@ import {
   parseZipIndex,
   type ZipArchiveIndex,
 } from './zipXlsxWeb';
+
+export { detectLanguage };
+
+function trWeb(zh: string, en: string): string {
+  return activeLocale.value === 'en-US' ? en : zh;
+}
+
+export function isHarmonyCancelError(err: unknown): boolean {
+  if (!err) return false;
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code ?? '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    code === '13900042' ||
+    code === '14000011' ||
+    /\b(cancel(?:led|ed)?|user[_\s-]*cancel|aborted)\b/i.test(msg) ||
+    /已取消|用户取消/.test(msg)
+  );
+}
+
+function guessMimeFromPath(path: string): string {
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  if (ext === 'html' || ext === 'htm') return 'text/html;charset=utf-8';
+  if (ext === 'csv') return 'text/csv;charset=utf-8';
+  if (ext === 'json') return 'application/json;charset=utf-8';
+  if (ext === 'xml' || ext === 'svg') return 'application/xml;charset=utf-8';
+  if (ext === 'bin' || ext === 'dat') return 'application/octet-stream';
+  return 'text/plain;charset=utf-8';
+}
+
+function triggerBrowserBlobDownload(
+  filename: string,
+  bytes: Uint8Array,
+  mime = 'application/octet-stream',
+): boolean {
+  if (
+    typeof document === 'undefined' ||
+    typeof Blob === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return false;
+  }
+  const cleanName = filename.split(/[\\/]/).pop() || 'cleardiff.txt';
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const blob = new Blob([copy], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = cleanName;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } else {
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+  return true;
+}
 
 export interface HarmonyBridgeApi {
   getPlatform(): string;
@@ -660,31 +729,34 @@ export async function writeRawBytesWeb(
           '无法写入文件，可能已被移动、只读或访问授权已失效 / Cannot write the file — it may have been moved, be read-only, or access has expired',
       );
     }
-    const saved = await harmony.saveFile(
-      path.split(/[\\/]/).pop() || 'cleardiff.txt',
-      b64,
-      'application/octet-stream',
-    );
+    let saved = '';
+    try {
+      saved = await harmony.saveFile(
+        path.split(/[\\/]/).pop() || 'cleardiff.txt',
+        b64,
+        'application/octet-stream',
+      );
+    } catch (err) {
+      if (isHarmonyCancelError(err)) {
+        throw new Error(
+          trWeb('保存已取消，原文件未被修改', 'Save cancelled — file was not written'),
+        );
+      }
+      throw err;
+    }
     if (!saved || !saved.trim()) {
-      throw new Error('保存已取消，原文件未被修改 / Save cancelled — file was not written');
+      throw new Error(
+        trWeb('保存已取消，原文件未被修改', 'Save cancelled — file was not written'),
+      );
     }
     return saved.trim();
   }
   DEMO_FILES.set(path, bytes);
   DEMO_MTIMES.set(path, Date.now());
+  if (allowSaveAsFallback) {
+    triggerBrowserBlobDownload(path, bytes, guessMimeFromPath(path));
+  }
   return path;
-}
-
-export function detectLanguage(path: string): string {
-  const ext = (path.split('.').pop() || '').toLowerCase();
-  const map: Record<string, string> = {
-    rs: 'rust', ts: 'typescript', tsx: 'tsx', js: 'javascript', jsx: 'jsx',
-    vue: 'html', html: 'html', css: 'css', json: 'json', xml: 'xml',
-    yml: 'yaml', yaml: 'yaml', toml: 'toml', py: 'python', java: 'java',
-    go: 'go', c: 'cpp', cpp: 'cpp', h: 'cpp', sql: 'sql', md: 'markdown',
-    sh: 'shell', ini: 'ini',
-  };
-  return map[ext] || 'plaintext';
 }
 
 export async function copyPathWeb(src: string, dst: string): Promise<number> {
@@ -817,7 +889,32 @@ export async function touchPathWeb(target: string, timestampMs?: number | null):
   }
 }
 
-function decodeTextWithEncoding(
+/**
+ * Checks the first 8 KB for NUL bytes (excluding UTF-16 LE/BE BOM) or >30% non-printable
+ * control bytes (matching Rust `cleardiff-core::is_probably_binary`).
+ */
+export function isProbablyBinary(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return false;
+  // UTF-16 BOM legitimately contains NUL bytes.
+  if (
+    bytes.length >= 2 &&
+    ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))
+  ) {
+    return false;
+  }
+  const sampleLen = Math.min(bytes.length, 8192);
+  let ctrlCount = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) return true;
+    if (b < 0x09 || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
+      ctrlCount++;
+    }
+  }
+  return ctrlCount * 100 > sampleLen * 30;
+}
+
+export function decodeTextWithEncoding(
   bytes: Uint8Array,
   encodingOverride?: string | null,
 ): { text: string; encoding: string; hasBom: boolean; lineEnding: string } {
@@ -825,8 +922,9 @@ function decodeTextWithEncoding(
   let encoding = 'UTF-8';
   let slice = bytes;
 
-  if (encodingOverride && encodingOverride.trim()) {
-    const raw = encodingOverride.trim();
+  const trimmedOverride = encodingOverride?.trim() ?? '';
+  if (trimmedOverride && trimmedOverride.toLowerCase() !== 'auto') {
+    const raw = trimmedOverride;
     const upper = raw.toUpperCase();
     let label = 'utf-8';
     if (upper.includes('GB18030') || upper.includes('GBK') || upper.includes('GB2312')) {
@@ -876,23 +974,37 @@ function decodeTextWithEncoding(
     };
   }
 
-  let label = 'utf-8';
+  let decoded: string;
   if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
     hasBom = true;
     encoding = 'UTF-8 BOM';
     slice = bytes.subarray(3);
+    decoded = new TextDecoder('utf-8', { fatal: false }).decode(slice);
   } else if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
     hasBom = true;
     encoding = 'UTF-16 LE';
-    label = 'utf-16le';
     slice = bytes.subarray(2);
+    decoded = new TextDecoder('utf-16le', { fatal: false }).decode(slice);
   } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
     hasBom = true;
     encoding = 'UTF-16 BE';
-    label = 'utf-16be';
     slice = bytes.subarray(2);
+    decoded = new TextDecoder('utf-16be', { fatal: false }).decode(slice);
+  } else {
+    // Auto-detect: try strict UTF-8 first; on invalid UTF-8 fall back to GB18030 (covers GBK/GB2312).
+    try {
+      decoded = new TextDecoder('utf-8', { fatal: true }).decode(slice);
+      encoding = 'UTF-8';
+    } catch {
+      try {
+        decoded = new TextDecoder('gb18030', { fatal: false }).decode(slice);
+        encoding = 'GB18030';
+      } catch {
+        decoded = decUtf8(slice);
+        encoding = 'UTF-8';
+      }
+    }
   }
-  const decoded = new TextDecoder(label, { fatal: false }).decode(slice);
   const lineEnding = decoded.includes('\r\n') ? 'CRLF' : decoded.includes('\r') ? 'CR' : 'LF';
   return {
     text: decoded.replace(/\r\n/g, '\n').replace(/\r/g, '\n'),
@@ -926,7 +1038,8 @@ export async function readTextFileWeb(
   const st = await assertFullReadableWeb(path);
   const bytes = await readRawBytesWeb(path);
   const fileName = path.split(/[\\/]/).pop() || path;
-  if (documentKindFromPath(fileName)) {
+  const docKind = documentKindFromPath(fileName);
+  if (docKind) {
     const extracted = await extractDocumentFromBytes(fileName, bytes);
     if (extracted) {
       const content = extracted.text;
@@ -944,16 +1057,34 @@ export async function readTextFileWeb(
         readOnly: true,
         modifiedMs: DEMO_MTIMES.get(path) ?? (st && st.modifiedMs > 0 ? st.modifiedMs : Date.now()),
         sourceFormat: extracted.format,
-        extractionNote: '',
+        extractionNote: documentExtractionNote(docKind, activeLocale.value === 'en-US'),
       };
     }
+  }
+  const upperOverride = (encodingOverride || '').trim().toUpperCase();
+  const explicitUtf16 = upperOverride.includes('UTF-16') || upperOverride.includes('UTF16');
+  if (!explicitUtf16 && isProbablyBinary(bytes)) {
+    return {
+      path,
+      fileName,
+      content: '',
+      encoding: 'Binary',
+      hasBom: false,
+      lineEnding: 'LF',
+      byteSize: bytes.length,
+      lineCount: 0,
+      language: 'plaintext',
+      isBinary: true,
+      readOnly: true,
+      modifiedMs: DEMO_MTIMES.get(path) ?? (st && st.modifiedMs > 0 ? st.modifiedMs : Date.now()),
+    };
   }
   const decoded = decodeTextWithEncoding(bytes, encodingOverride);
   const content = decoded.text;
   const lines = content === '' ? 0 : content.split('\n').length;
   return {
     path,
-    fileName: path.split(/[\\/]/).pop() || path,
+    fileName,
     content,
     encoding: decoded.encoding,
     hasBom: decoded.hasBom,
@@ -1058,8 +1189,21 @@ export async function saveTextFileWeb(
   lineEnding: string,
   withBom: boolean,
 ): Promise<TextFileStats> {
+  if (documentKindFromPath(path)) {
+    throw new Error(
+      trWeb(
+        '不能把提取出的纯文本覆盖回 Word / PDF / 演示文稿原文件，请另存为 .txt 或 .md',
+        'Cannot overwrite the original document with extracted plain text; save as .txt or .md',
+      ),
+    );
+  }
   if (path.startsWith('git::') || path.includes('!/')) {
-    throw new Error('无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目） / Cannot overwrite a read-only item (Git history version or archive entry)');
+    throw new Error(
+      trWeb(
+        '无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目）',
+        'Cannot overwrite a read-only item (Git history version or archive entry)',
+      ),
+    );
   }
   const encoded = encodeTextWithEncodingWeb(content, encoding, lineEnding, withBom);
   const demoGitPrefix = 'demo://git/cleardiff-demo/';
@@ -1080,7 +1224,7 @@ export async function saveTextFileWeb(
   };
 }
 
-// ---------- Text Diff Engine (LCS + Inline Diff) ----------
+// ---------- Text Diff Engine (Linear-Space Myers O(ND) + Patience + Inline Diff) ----------
 
 function normalizeLine(line: string, opts: TextDiffOptions, regexes: RegExp[]): string {
   let s = opts.ignoreLineEndings ? line.replace(/\r$/, '') : line;
@@ -1108,94 +1252,429 @@ interface DiffOp {
   b1: number;
 }
 
-function lcsDiffOps(a: string[], b: string[]): { ops: DiffOp[]; approximate: boolean } {
-  // Trim common prefix & suffix for O(1) speedup on mostly identical files
-  let start = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) start++;
-  let endA = a.length;
-  let endB = b.length;
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
-    endA--;
-    endB--;
+const MAX_MYERS_D = 4096;
+const MAX_MYERS_STEP_BUDGET = 12_000_000;
+
+/** Finds Patience unique-line anchors (exact 1-to-1 lines in Longest Increasing Subsequence order). */
+function findPatienceAnchors(
+  a: string[],
+  b: string[],
+  a0: number,
+  a1: number,
+  b0: number,
+  b1: number,
+): Array<[number, number]> {
+  const aPos = new Map<string, number>();
+  for (let i = a0; i < a1; i++) {
+    const line = a[i];
+    aPos.set(line, aPos.has(line) ? -1 : i);
+  }
+  const bPos = new Map<string, number>();
+  for (let j = b0; j < b1; j++) {
+    const line = b[j];
+    if (aPos.get(line) == null || aPos.get(line) === -1) continue;
+    bPos.set(line, bPos.has(line) ? -1 : j);
   }
 
+  const pairs: Array<[number, number]> = [];
+  for (let i = a0; i < a1; i++) {
+    const line = a[i];
+    if (aPos.get(line) !== i) continue;
+    const j = bPos.get(line);
+    if (j != null && j >= 0) {
+      pairs.push([i, j]);
+    }
+  }
+  if (pairs.length === 0) return pairs;
+
+  // O(U log U) Longest Increasing Subsequence on b-indices
+  const tails: number[] = []; // indices into `pairs`
+  const prev = new Int32Array(pairs.length).fill(-1);
+  for (let i = 0; i < pairs.length; i++) {
+    const bj = pairs[i][1];
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (pairs[tails[mid]][1] < bj) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[i] = tails[lo - 1];
+    tails[lo] = i;
+  }
+
+  const lis: Array<[number, number]> = [];
+  let cur = tails[tails.length - 1];
+  while (cur >= 0) {
+    lis.push(pairs[cur]);
+    cur = prev[cur];
+  }
+  lis.reverse();
+  return lis;
+}
+
+interface MyersMiddleSplit {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+function findMyersMiddleSnake(
+  a: string[],
+  b: string[],
+  a0: number,
+  a1: number,
+  b0: number,
+  b1: number,
+  vf: Int32Array,
+  vb: Int32Array,
+  vOffset: number,
+  budget: { remaining: number },
+): MyersMiddleSplit | null {
+  const N = a1 - a0;
+  const M = b1 - b0;
+  const maxD = Math.ceil((N + M) / 2);
+  const dLimit = Math.min(maxD, vOffset - 1);
+  const delta = N - M;
+  const front = (delta & 1) !== 0;
+
+  vf[vOffset + 1] = 0;
+  vb[vOffset + 1] = 0;
+
+  let dReached = 0;
+  let result: MyersMiddleSplit | null = null;
+
+  for (let d = 0; d <= dLimit; d++) {
+    dReached = d;
+    if (budget.remaining <= 0) break;
+
+    // Forward pass (k1 = x1 - y1, clamped to [-M, N])
+    let k1Lo = -d;
+    if (k1Lo < -M) k1Lo = -M + (((-M ^ d) & 1) !== 0 ? 1 : 0);
+    const k1Hi = Math.min(d, N);
+
+    for (let k1 = k1Lo; k1 <= k1Hi; k1 += 2) {
+      budget.remaining--;
+      const leftVal = k1 > -d ? vf[vOffset + k1 - 1] : -1;
+      const rightVal = k1 < d || d === 0 ? vf[vOffset + k1 + 1] : -1;
+      if (leftVal === -1 && rightVal === -1) {
+        vf[vOffset + k1] = -1;
+        continue;
+      }
+      let x1: number;
+      if (leftVal === -1 || (rightVal !== -1 && leftVal < rightVal)) {
+        x1 = rightVal;
+      } else {
+        x1 = leftVal + 1;
+      }
+      let y1 = x1 - k1;
+      if (x1 > N || y1 > M || x1 < 0 || y1 < 0) {
+        vf[vOffset + k1] = -1;
+        continue;
+      }
+      const xStart = x1;
+      const yStart = y1;
+      while (x1 < N && y1 < M && a[a0 + x1] === b[b0 + y1]) {
+        x1++;
+        y1++;
+      }
+      vf[vOffset + k1] = x1;
+
+      if (front) {
+        const k2 = delta - k1;
+        if (k2 >= -(d - 1) && k2 <= d - 1) {
+          const x2 = vb[vOffset + k2];
+          if (x2 !== -1 && x1 >= N - x2) {
+            result = { x0: xStart, y0: yStart, x1, y1 };
+            break;
+          }
+        }
+      }
+    }
+    if (result) break;
+
+    // Backward pass (k2 = x2 - y2 where x2 = N - x, y2 = M - y)
+    let k2Lo = -d;
+    if (k2Lo < -M) k2Lo = -M + (((-M ^ d) & 1) !== 0 ? 1 : 0);
+    const k2Hi = Math.min(d, N);
+
+    for (let k2 = k2Lo; k2 <= k2Hi; k2 += 2) {
+      budget.remaining--;
+      const leftVal = k2 > -d ? vb[vOffset + k2 - 1] : -1;
+      const rightVal = k2 < d || d === 0 ? vb[vOffset + k2 + 1] : -1;
+      if (leftVal === -1 && rightVal === -1) {
+        vb[vOffset + k2] = -1;
+        continue;
+      }
+      let x2: number;
+      if (leftVal === -1 || (rightVal !== -1 && leftVal < rightVal)) {
+        x2 = rightVal;
+      } else {
+        x2 = leftVal + 1;
+      }
+      let y2 = x2 - k2;
+      if (x2 > N || y2 > M || x2 < 0 || y2 < 0) {
+        vb[vOffset + k2] = -1;
+        continue;
+      }
+      const x2Start = x2;
+      const y2Start = y2;
+      while (x2 < N && y2 < M && a[a1 - 1 - x2] === b[b1 - 1 - y2]) {
+        x2++;
+        y2++;
+      }
+      vb[vOffset + k2] = x2;
+
+      if (!front) {
+        const k1 = delta - k2;
+        if (k1 >= -d && k1 <= d) {
+          const x1 = vf[vOffset + k1];
+          if (x1 !== -1 && x1 >= N - x2) {
+            result = {
+              x0: N - x2,
+              y0: M - y2,
+              x1: N - x2Start,
+              y1: M - y2Start,
+            };
+            break;
+          }
+        }
+      }
+    }
+    if (result) break;
+  }
+
+  // Clean only the touched diagonal range back to -1 in O(dReached).
+  const resetStart = Math.max(0, vOffset - dReached - 1);
+  const resetEnd = Math.min(vf.length, vOffset + dReached + 2);
+  vf.fill(-1, resetStart, resetEnd);
+  vb.fill(-1, resetStart, resetEnd);
+  return result;
+}
+
+function pushCoalescedOp(ops: DiffOp[], next: DiffOp): void {
+  if (next.a0 === next.a1 && next.b0 === next.b1) return;
+  const prev = ops[ops.length - 1];
+  if (!prev) {
+    ops.push(next);
+    return;
+  }
+  if (prev.type === 'equal' && next.type === 'equal' && prev.a1 === next.a0 && prev.b1 === next.b0) {
+    prev.a1 = next.a1;
+    prev.b1 = next.b1;
+    return;
+  }
+  if (prev.type !== 'equal' && next.type !== 'equal' && prev.a1 === next.a0 && prev.b1 === next.b0) {
+    prev.a1 = next.a1;
+    prev.b1 = next.b1;
+    const hasA = prev.a1 > prev.a0;
+    const hasB = prev.b1 > prev.b0;
+    prev.type = hasA && hasB ? 'replace' : hasA ? 'delete' : 'insert';
+    return;
+  }
+  ops.push(next);
+}
+
+/**
+ * Exact O((N+M)D) linear-space Myers divide-and-conquer diff with optional Patience
+ * unique-line anchoring. Handles 5,000–30,000+ line files accurately without O(N*M) memory.
+ */
+function lcsDiffOps(
+  a: string[],
+  b: string[],
+  algorithm: 'myers' | 'patience' = 'myers',
+): { ops: DiffOp[]; approximate: boolean } {
   const ops: DiffOp[] = [];
   let approximate = false;
-  if (start > 0) ops.push({ type: 'equal', a0: 0, a1: start, b0: 0, b1: start });
+  if (a.length === 0 && b.length === 0) return { ops, approximate };
 
-  const midA = a.slice(start, endA);
-  const midB = b.slice(start, endB);
+  const maxCap = Math.min(Math.ceil((a.length + b.length) / 2), MAX_MYERS_D);
+  const vOffset = maxCap + 1;
+  const vf = new Int32Array(vOffset * 2 + 1).fill(-1);
+  const vb = new Int32Array(vOffset * 2 + 1).fill(-1);
+  const budget = { remaining: MAX_MYERS_STEP_BUDGET };
 
-  if (midA.length === 0 && midB.length > 0) {
-    ops.push({ type: 'insert', a0: start, a1: start, b0: start, b1: endB });
-  } else if (midB.length === 0 && midA.length > 0) {
-    ops.push({ type: 'delete', a0: start, a1: endA, b0: start, b1: start });
-  } else if (midA.length > 0 && midB.length > 0) {
-    const n = midA.length;
-    const m = midB.length;
-    if (n * m <= 2_500_000) {
-      const dp = new Int32Array((n + 1) * (m + 1));
-      const stride = m + 1;
-      for (let i = n - 1; i >= 0; i--) {
-        for (let j = m - 1; j >= 0; j--) {
-          if (midA[i] === midB[j]) dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1;
-          else dp[i * stride + j] = Math.max(dp[(i + 1) * stride + j], dp[i * stride + (j + 1)]);
+  // Explicit iterative task stack avoids call-stack overflow on deep diffs.
+  type DiffTask =
+    | { kind: 'emit'; op: DiffOp }
+    | { kind: 'diff'; a0: number; a1: number; b0: number; b1: number; tryPatience: boolean };
+
+  const stack: DiffTask[] = [
+    { kind: 'diff', a0: 0, a1: a.length, b0: 0, b1: b.length, tryPatience: algorithm === 'patience' },
+  ];
+
+  while (stack.length > 0) {
+    const task = stack.pop()!;
+    if (task.kind === 'emit') {
+      pushCoalescedOp(ops, task.op);
+      continue;
+    }
+
+    let { a0, a1, b0, b1 } = task;
+    // Trim common prefix
+    const origA0 = a0;
+    const origB0 = b0;
+    while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) {
+      a0++;
+      b0++;
+    }
+    if (a0 > origA0) {
+      pushCoalescedOp(ops, { type: 'equal', a0: origA0, a1: a0, b0: origB0, b1: b0 });
+    }
+
+    // Trim common suffix
+    const origA1 = a1;
+    const origB1 = b1;
+    while (a1 > a0 && b1 > b0 && a[a1 - 1] === b[b1 - 1]) {
+      a1--;
+      b1--;
+    }
+    if (origA1 > a1) {
+      stack.push({
+        kind: 'emit',
+        op: { type: 'equal', a0: a1, a1: origA1, b0: b1, b1: origB1 },
+      });
+    }
+
+    const n = a1 - a0;
+    const m = b1 - b0;
+    if (n === 0 && m === 0) continue;
+    if (n === 0) {
+      pushCoalescedOp(ops, { type: 'insert', a0, a1: a0, b0, b1 });
+      continue;
+    }
+    if (m === 0) {
+      pushCoalescedOp(ops, { type: 'delete', a0, a1, b0, b1: b0 });
+      continue;
+    }
+
+    // Optional Patience pass: split large regions at unique-line LIS anchors first.
+    if (task.tryPatience && n + m >= 8) {
+      const anchors = findPatienceAnchors(a, b, a0, a1, b0, b1);
+      if (anchors.length > 0) {
+        // Push segments in reverse order onto LIFO stack so they execute left-to-right.
+        let prevA = a1;
+        let prevB = b1;
+        for (let idx = anchors.length - 1; idx >= 0; idx--) {
+          const [ai, bi] = anchors[idx];
+          if (ai + 1 < prevA || bi + 1 < prevB) {
+            stack.push({
+              kind: 'diff',
+              a0: ai + 1,
+              a1: prevA,
+              b0: bi + 1,
+              b1: prevB,
+              tryPatience: true,
+            });
+          }
+          stack.push({
+            kind: 'emit',
+            op: { type: 'equal', a0: ai, a1: ai + 1, b0: bi, b1: bi + 1 },
+          });
+          prevA = ai;
+          prevB = bi;
         }
-      }
-      let i = 0;
-      let j = 0;
-      const raw: Array<{ eq: boolean; ai: number; bi: number }> = [];
-      while (i < n && j < m) {
-        if (midA[i] === midB[j]) {
-          raw.push({ eq: true, ai: start + i, bi: start + j });
-          i++;
-          j++;
-        } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
-          i++;
-        } else {
-          j++;
-        }
-      }
-      let curA = start;
-      let curB = start;
-      for (const anchor of raw) {
-        if (anchor.ai > curA || anchor.bi > curB) {
-          ops.push({
-            type: anchor.ai > curA && anchor.bi > curB ? 'replace' : anchor.ai > curA ? 'delete' : 'insert',
-            a0: curA,
-            a1: anchor.ai,
-            b0: curB,
-            b1: anchor.bi,
+        if (a0 < prevA || b0 < prevB) {
+          stack.push({
+            kind: 'diff',
+            a0,
+            a1: prevA,
+            b0,
+            b1: prevB,
+            tryPatience: true,
           });
         }
-        const prev = ops[ops.length - 1];
-        if (prev && prev.type === 'equal' && prev.a1 === anchor.ai && prev.b1 === anchor.bi) {
-          prev.a1++;
-          prev.b1++;
-        } else {
-          ops.push({ type: 'equal', a0: anchor.ai, a1: anchor.ai + 1, b0: anchor.bi, b1: anchor.bi + 1 });
+        continue;
+      }
+    }
+
+    const split = findMyersMiddleSnake(a, b, a0, a1, b0, b1, vf, vb, vOffset, budget);
+    if (!split) {
+      // Edit distance exceeded safety cap; try unique-line anchor fallback before giving up.
+      const fallbackAnchors = findPatienceAnchors(a, b, a0, a1, b0, b1);
+      if (fallbackAnchors.length > 0) {
+        let prevA = a1;
+        let prevB = b1;
+        for (let idx = fallbackAnchors.length - 1; idx >= 0; idx--) {
+          const [ai, bi] = fallbackAnchors[idx];
+          if (ai + 1 < prevA || bi + 1 < prevB) {
+            stack.push({
+              kind: 'diff',
+              a0: ai + 1,
+              a1: prevA,
+              b0: bi + 1,
+              b1: prevB,
+              tryPatience: false,
+            });
+          }
+          stack.push({
+            kind: 'emit',
+            op: { type: 'equal', a0: ai, a1: ai + 1, b0: bi, b1: bi + 1 },
+          });
+          prevA = ai;
+          prevB = bi;
         }
-        curA = anchor.ai + 1;
-        curB = anchor.bi + 1;
+        if (a0 < prevA || b0 < prevB) {
+          stack.push({
+            kind: 'diff',
+            a0,
+            a1: prevA,
+            b0,
+            b1: prevB,
+            tryPatience: false,
+          });
+        }
+        continue;
       }
-      if (endA > curA || endB > curB) {
-        ops.push({
-          type: endA > curA && endB > curB ? 'replace' : endA > curA ? 'delete' : 'insert',
-          a0: curA,
-          a1: endA,
-          b0: curB,
-          b1: endB,
-        });
-      }
-    } else {
       approximate = true;
-      ops.push({ type: 'replace', a0: start, a1: endA, b0: start, b1: endB });
+      pushCoalescedOp(ops, { type: 'replace', a0, a1, b0, b1 });
+      continue;
+    }
+
+    const midA0 = a0 + split.x0;
+    const midB0 = b0 + split.y0;
+    const midA1 = a0 + split.x1;
+    const midB1 = b0 + split.y1;
+
+    // Guarantee strict shrinkage on both halves (prevents any degenerate cycle).
+    const leftShrank = (midA0 - a0) + (midB0 - b0) < n + m;
+    const rightShrank = (a1 - midA1) + (b1 - midB1) < n + m;
+    if (!leftShrank || !rightShrank) {
+      approximate = true;
+      pushCoalescedOp(ops, { type: 'replace', a0, a1, b0, b1 });
+      continue;
+    }
+
+    // Push right half, middle equal snake, then left half (LIFO executes left -> snake -> right).
+    if (midA1 < a1 || midB1 < b1) {
+      stack.push({
+        kind: 'diff',
+        a0: midA1,
+        a1,
+        b0: midB1,
+        b1,
+        tryPatience: false,
+      });
+    }
+    if (midA1 > midA0) {
+      stack.push({
+        kind: 'emit',
+        op: { type: 'equal', a0: midA0, a1: midA1, b0: midB0, b1: midB1 },
+      });
+    }
+    if (midA0 > a0 || midB0 > b0) {
+      stack.push({
+        kind: 'diff',
+        a0,
+        a1: midA0,
+        b0,
+        b1: midB0,
+        tryPatience: false,
+      });
     }
   }
 
-  if (endA < a.length) {
-    ops.push({ type: 'equal', a0: endA, a1: a.length, b0: endB, b1: b.length });
-  }
   return { ops, approximate };
 }
 
@@ -1250,7 +1729,7 @@ export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions)
   }
   const lk = leftRaw.map((l) => normalizeLine(l, opts, regexes));
   const rk = rightRaw.map((r) => normalizeLine(r, opts, regexes));
-  const { ops, approximate } = lcsDiffOps(lk, rk);
+  const { ops, approximate } = lcsDiffOps(lk, rk, opts.algorithm === 'patience' ? 'patience' : 'myers');
 
   const rows: AlignedDiffRow[] = [];
   const hunks: DiffHunkSummary[] = [];
@@ -1937,25 +2416,31 @@ export async function compareFoldersWeb(
         const sameContent = Boolean(item.sameContent);
         if (item.unreadable) {
           status = 'diff';
-          detail = FOLDER_DETAIL_UNREADABLE;
+          detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
           contentDiff = false;
         } else if (sameContent) {
           status = 'same';
         } else if (l.modifiedMs - r.modifiedMs > tolMs) {
           status = 'leftNewer';
-          detail = opts.criteria === 'timestampSize'
-            ? (l.size !== r.size ? '大小不同 · 左侧较新 / Size differs · left newer' : '左侧较新 / Left newer')
-            : '二进制内容不同 / Binary content differs';
+          detail =
+            opts.criteria === 'timestampSize'
+              ? l.size !== r.size
+                ? trWeb('大小不同 · 左侧较新', 'Size differs · left newer')
+                : trWeb('左侧较新', 'Left newer')
+              : trWeb('二进制内容不同', 'Binary content differs');
           contentDiff = opts.criteria === 'timestampSize' ? l.size !== r.size : true;
         } else if (r.modifiedMs - l.modifiedMs > tolMs) {
           status = 'rightNewer';
-          detail = opts.criteria === 'timestampSize'
-            ? (l.size !== r.size ? '大小不同 · 右侧较新 / Size differs · right newer' : '右侧较新 / Right newer')
-            : '二进制内容不同 / Binary content differs';
+          detail =
+            opts.criteria === 'timestampSize'
+              ? l.size !== r.size
+                ? trWeb('大小不同 · 右侧较新', 'Size differs · right newer')
+                : trWeb('右侧较新', 'Right newer')
+              : trWeb('二进制内容不同', 'Binary content differs');
           contentDiff = opts.criteria === 'timestampSize' ? l.size !== r.size : true;
         } else {
           status = 'diff';
-          detail = '内容不同 / Content differs';
+          detail = trWeb('内容不同', 'Content differs');
           contentDiff = true;
         }
       }
@@ -1994,6 +2479,7 @@ export async function compareFoldersWeb(
           }
         : null,
       detail,
+      pairedRelPath: null,
       contentDiff,
       diffChildCount: 0,
     });
@@ -2011,6 +2497,9 @@ export async function compareFoldersWeb(
     }
     entries = entries.filter((e) => !e.isDir || nonEmptyDirs.has(e.relPath));
   }
+
+  // Optional renamed/moved file detection before directory status bubbling
+  const renamedPairs = opts.detectRenames ? await detectRenamesWeb(entries, signal) : 0;
 
   // Bubble child status, contentDiff & diffChildCount to parent dirs
   const dirAgg = new Map<string, FolderDiffStatus>();
@@ -2036,8 +2525,17 @@ export async function compareFoldersWeb(
   }
 
   const stats = {
-    totalItems: 0, sameFiles: 0, diffFiles: 0, contentDiffFiles: 0, leftNewerFiles: 0, rightNewerFiles: 0,
-    leftOrphanFiles: 0, rightOrphanFiles: 0, totalLeftBytes: 0, totalRightBytes: 0,
+    totalItems: 0,
+    sameFiles: 0,
+    diffFiles: 0,
+    contentDiffFiles: 0,
+    leftNewerFiles: 0,
+    rightNewerFiles: 0,
+    leftOrphanFiles: 0,
+    rightOrphanFiles: 0,
+    renamedFiles: renamedPairs,
+    totalLeftBytes: 0,
+    totalRightBytes: 0,
     elapsedMs: Math.round(performance.now() - t0),
   };
   for (const e of entries) {
@@ -2051,7 +2549,9 @@ export async function compareFoldersWeb(
     else if (e.status === 'rightNewer') stats.rightNewerFiles++;
     else if (e.status === 'leftOrphan') stats.leftOrphanFiles++;
     else if (e.status === 'rightOrphan') stats.rightOrphanFiles++;
-    else stats.diffFiles++;
+    else if (e.status === 'renamed') {
+      // Pair count is tracked in `stats.renamedFiles` (matching Rust core).
+    } else stats.diffFiles++;
   }
 
   return {
@@ -2081,8 +2581,10 @@ export async function planFolderSyncWeb(
   let conflictCount = 0;
   let totalTransferBytes = 0;
 
-  const truncatedSkipReason =
-    '目录扫描因条目或深度上限被截断，出于安全已禁用镜像删除 / Directory listing was truncated — mirror deletion disabled for safety';
+  const truncatedSkipReason = trWeb(
+    '目录扫描因条目或深度上限被截断，出于安全已禁用镜像删除',
+    'Directory listing was truncated — mirror deletion disabled for safety',
+  );
 
   for (const e of cmp.entries) {
     if (e.isDir || e.status === 'same') continue;
@@ -2093,33 +2595,37 @@ export async function planFolderSyncWeb(
     let size = 0;
 
     if (preset === 'updateLeftToRight' && (e.status === 'leftOrphan' || e.status === 'leftNewer' || e.status === 'diff')) {
-      action = 'copyLeftToRight'; size = ls; reason = '更新右侧 / Update right';
+      action = 'copyLeftToRight'; size = ls; reason = trWeb('更新右侧', 'Update right');
     } else if (preset === 'updateRightToLeft' && (e.status === 'rightOrphan' || e.status === 'rightNewer' || e.status === 'diff')) {
-      action = 'copyRightToLeft'; size = rs; reason = '更新左侧 / Update left';
+      action = 'copyRightToLeft'; size = rs; reason = trWeb('更新左侧', 'Update left');
     } else if (preset === 'mirrorLeftToRight') {
       if (e.status === 'rightOrphan') {
         if (isTruncated) {
           action = 'skip'; size = rs; reason = truncatedSkipReason;
         } else {
-          action = 'deleteRight'; size = rs; reason = '镜像删除右侧 / Mirror: delete right';
+          action = 'deleteRight'; size = rs; reason = trWeb('镜像删除右侧', 'Mirror: delete right');
         }
       } else {
-        action = 'copyLeftToRight'; size = ls; reason = '镜像同步到右侧 / Mirror to right';
+        action = 'copyLeftToRight'; size = ls; reason = trWeb('镜像同步到右侧', 'Mirror to right');
       }
     } else if (preset === 'mirrorRightToLeft') {
       if (e.status === 'leftOrphan') {
         if (isTruncated) {
           action = 'skip'; size = ls; reason = truncatedSkipReason;
         } else {
-          action = 'deleteLeft'; size = ls; reason = '镜像删除左侧 / Mirror: delete left';
+          action = 'deleteLeft'; size = ls; reason = trWeb('镜像删除左侧', 'Mirror: delete left');
         }
       } else {
-        action = 'copyRightToLeft'; size = rs; reason = '镜像同步到左侧 / Mirror to left';
+        action = 'copyRightToLeft'; size = rs; reason = trWeb('镜像同步到左侧', 'Mirror to left');
       }
     } else if (preset === 'twoWayUpdate') {
-      if (e.status === 'leftOrphan' || e.status === 'leftNewer') { action = 'copyLeftToRight'; size = ls; reason = '双向同步 → 右侧 / Two-way sync → right'; }
-      else if (e.status === 'rightOrphan' || e.status === 'rightNewer') { action = 'copyRightToLeft'; size = rs; reason = '双向同步 → 左侧 / Two-way sync → left'; }
-      else { action = 'conflict'; size = Math.max(ls, rs); reason = '双方同时修改（冲突） / Changed on both sides (conflict)'; }
+      if (e.status === 'leftOrphan' || e.status === 'leftNewer') {
+        action = 'copyLeftToRight'; size = ls; reason = trWeb('双向同步 → 右侧', 'Two-way sync → right');
+      } else if (e.status === 'rightOrphan' || e.status === 'rightNewer') {
+        action = 'copyRightToLeft'; size = rs; reason = trWeb('双向同步 → 左侧', 'Two-way sync → left');
+      } else {
+        action = 'conflict'; size = Math.max(ls, rs); reason = trWeb('双方同时修改（冲突）', 'Changed on both sides (conflict)');
+      }
     }
     if (action) {
       if (action === 'copyLeftToRight') { copyToRightCount++; totalTransferBytes += size; }
@@ -2219,11 +2725,7 @@ export async function executeFolderSyncWeb(
 // ---------- 3-Way Folder Merge Engine (Demo + HarmonyOS FS) ----------
 
 function isLikelyTextBytes(bytes: Uint8Array): boolean {
-  const sampleLen = Math.min(bytes.length, 8192);
-  for (let i = 0; i < sampleLen; i++) {
-    if (bytes[i] === 0) return false;
-  }
-  return true;
+  return !isProbablyBinary(bytes);
 }
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -2331,14 +2833,15 @@ export async function compareFoldersThreeWayWeb(
         r ? readRawBytesWeb(r.fullPath).catch(() => null) : Promise.resolve(null),
       ]);
       const sample = lb ?? rb ?? bb;
-      isText = sample ? sample.length <= 4 * 1024 * 1024 && isLikelyTextBytes(sample) : false;
+      const isDocContainer = documentKindFromPath(rel) !== null;
+      isText = !isDocContainer && sample ? sample.length <= 4 * 1024 * 1024 && isLikelyTextBytes(sample) : false;
 
       if ((l && !lb) || (b && !bb) || (r && !rb)) {
         // A side exists but could not be read: never treat it as missing (would plan a delete)
         status = 'conflict';
         autoMergeable = false;
         action = 'unresolved';
-        detail = FOLDER_DETAIL_UNREADABLE;
+        detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
       } else if (bb && lb && rb) {
         const lEqB = bytesEqual(lb, bb);
         const rEqB = bytesEqual(rb, bb);
@@ -2362,12 +2865,23 @@ export async function compareFoldersThreeWayWeb(
             autoMergeable = mergeRes.conflictCount === 0;
             action = autoMergeable ? 'mergeText' : 'unresolved';
             detail = autoMergeable
-              ? `可自动三路文本合并（${mergeRes.autoMergedCount} 处非重叠改动） / Auto-mergeable (${mergeRes.autoMergedCount} non-overlapping changes)`
-              : `存在 ${mergeRes.conflictCount} 处文本冲突 / ${mergeRes.conflictCount} text conflict(s)`;
+              ? trWeb(
+                  `可自动三路文本合并（${mergeRes.autoMergedCount} 处非重叠改动）`,
+                  `Auto-mergeable (${mergeRes.autoMergedCount} non-overlapping changes)`,
+                )
+              : trWeb(
+                  `存在 ${mergeRes.conflictCount} 处文本冲突`,
+                  `${mergeRes.conflictCount} text conflict(s)`,
+                );
           } else {
             autoMergeable = false;
             action = 'unresolved';
-            detail = '两侧二进制文件同时改动 / Binary file changed on both sides';
+            detail = isDocContainer
+              ? trWeb(
+                  '两侧文档文件同时改动，请手动选择保留版本',
+                  'Document file changed on both sides; choose a version to keep',
+                )
+              : trWeb('两侧二进制文件同时改动', 'Binary file changed on both sides');
           }
         }
       } else if (!bb && lb && rb) {
@@ -2378,7 +2892,10 @@ export async function compareFoldersThreeWayWeb(
           status = 'conflict';
           autoMergeable = false;
           action = 'unresolved';
-          detail = '两侧同时新增同名但内容不同的文件 / Added on both sides with different content';
+          detail = trWeb(
+            '两侧同时新增同名但内容不同的文件',
+            'Added on both sides with different content',
+          );
         }
       } else if (!bb && lb && !rb) {
         status = 'addedLeft';
@@ -2397,7 +2914,7 @@ export async function compareFoldersThreeWayWeb(
           status = 'conflict';
           autoMergeable = false;
           action = 'unresolved';
-          detail = '左侧删除但右侧有修改 / Deleted on left, modified on right';
+          detail = trWeb('左侧删除但右侧有修改', 'Deleted on left, modified on right');
         }
       } else if (bb && lb && !rb) {
         if (bytesEqual(lb, bb)) {
@@ -2407,7 +2924,7 @@ export async function compareFoldersThreeWayWeb(
           status = 'conflict';
           autoMergeable = false;
           action = 'unresolved';
-          detail = '右侧删除但左侧有修改 / Deleted on right, modified on left';
+          detail = trWeb('右侧删除但左侧有修改', 'Deleted on right, modified on left');
         }
       }
 
@@ -2503,7 +3020,7 @@ export async function executeFolderMergeWeb(
     if (e.action === 'unresolved') {
       report.conflicts.push({
         relPath: e.relPath,
-        reason: e.detail || '未解决的三方合并冲突 / Unresolved three-way merge conflict',
+        reason: e.detail || trWeb('未解决的三方合并冲突', 'Unresolved three-way merge conflict'),
         leftPath: e.left?.fullPath ?? null,
         basePath: e.base?.fullPath ?? null,
         rightPath: e.right?.fullPath ?? null,
@@ -2543,6 +3060,21 @@ export async function executeFolderMergeWeb(
         report.writtenFiles++;
         report.bytesWritten += bytes.length;
       } else if (e.action === 'mergeText' && e.left && e.base && e.right) {
+        if (documentKindFromPath(e.relPath)) {
+          report.conflicts.push({
+            relPath: e.relPath,
+            reason: trWeb(
+              '文档容器文件不支持自动纯文本合并，请显式选择保留左侧、右侧或基准版本',
+              'Document container files cannot be auto-merged as plain text; choose Take Left, Take Right, or Take Base',
+            ),
+            leftPath: e.left.fullPath,
+            basePath: e.base.fullPath,
+            rightPath: e.right.fullPath,
+            outputPath: targetPath,
+            isText: false,
+          });
+          continue;
+        }
         const [ld, bd, rd] = await Promise.all([
           readTextFileWeb(e.left.fullPath),
           readTextFileWeb(e.base.fullPath),
@@ -2552,7 +3084,10 @@ export async function executeFolderMergeWeb(
         if (merged.conflictCount > 0) {
           report.conflicts.push({
             relPath: e.relPath,
-            reason: `自动合并存在 ${merged.conflictCount} 处冲突 / Auto-merge has ${merged.conflictCount} conflict(s)`,
+            reason: trWeb(
+              `自动合并存在 ${merged.conflictCount} 处冲突`,
+              `Auto-merge has ${merged.conflictCount} conflict(s)`,
+            ),
             leftPath: e.left.fullPath,
             basePath: e.base.fullPath,
             rightPath: e.right.fullPath,
@@ -2948,7 +3483,7 @@ export function exportTableDiffHtmlWeb(
     .map((r) => {
       const tds = r.cells
         .map((c) => {
-          const val = c.equal ? (c.left ?? '') : `${c.left ?? ''} ⇒ ${c.right ?? ''}`;
+          const val = c.equal ? (c.left ?? c.right ?? '') : `${c.left ?? ''} ⇒ ${c.right ?? ''}`;
           return `<td class="${c.equal ? '' : 'diff'}">${esc(val)}</td>`;
         })
         .join('');
@@ -3545,13 +4080,14 @@ export async function compareImageMetadataWeb(
   });
   const left = toMeta(lInfo);
   const right = toMeta(rInfo);
+  const yesNo = (v: boolean) => (v ? trWeb('是', 'Yes') : trWeb('否', 'No'));
   const specs: Array<[string, string, string, string]> = [
-    ['format', 'Format', left.format, right.format],
-    ['dimensions', 'Dimensions', `${left.width} × ${left.height}`, `${right.width} × ${right.height}`],
-    ['colorType', 'Color Type', left.colorType, right.colorType],
-    ['bitsPerPixel', 'Bits/Pixel', String(left.bitsPerPixel), String(right.bitsPerPixel)],
-    ['hasAlpha', 'Alpha Channel', String(left.hasAlpha), String(right.hasAlpha)],
-    ['fileSize', 'File Size', String(left.fileSize), String(right.fileSize)],
+    ['format', trWeb('格式', 'Format'), left.format, right.format],
+    ['dimensions', trWeb('尺寸', 'Dimensions'), `${left.width} × ${left.height}`, `${right.width} × ${right.height}`],
+    ['colorType', trWeb('色彩类型', 'Color Type'), left.colorType, right.colorType],
+    ['bitsPerPixel', trWeb('色深 (位/像素)', 'Bits/Pixel'), String(left.bitsPerPixel), String(right.bitsPerPixel)],
+    ['hasAlpha', trWeb('Alpha 通道', 'Alpha Channel'), yesNo(left.hasAlpha), yesNo(right.hasAlpha)],
+    ['fileSize', trWeb('文件大小', 'File Size'), String(left.fileSize), String(right.fileSize)],
   ];
   const rows: MetadataRow[] = specs.map(([key, label, lv, rv]) => ({
     key,
@@ -3712,14 +4248,28 @@ export function exportTextHtmlWeb(
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  const isEn = activeLocale.value === 'en-US';
+  const lang = isEn ? 'en' : 'zh-CN';
+  const renderCell = (text: string | null | undefined, spans: InlineSpan[] | null | undefined): string => {
+    if (spans && spans.length > 0) {
+      return spans
+        .map((sp) => (sp.changed ? `<mark>${esc(sp.text)}</mark>` : esc(sp.text)))
+        .join('');
+    }
+    return esc(text ?? '');
+  };
+  const s = diff.stats;
+  const summaryHtml = isEn
+    ? `<div class="summary"><span>Total Rows: <strong>${s.totalRows}</strong></span><span>Same: <strong>${s.sameLines}</strong></span><span>Changed: <strong>${s.changedLines}</strong></span><span>Left Only: <strong>${s.leftOnlyLines}</strong></span><span>Right Only: <strong>${s.rightOnlyLines}</strong></span><span>Hunks: <strong>${s.totalHunks}</strong></span></div>`
+    : `<div class="summary"><span>总行数：<strong>${s.totalRows}</strong></span><span>相同：<strong>${s.sameLines}</strong></span><span>变更：<strong>${s.changedLines}</strong></span><span>仅左侧：<strong>${s.leftOnlyLines}</strong></span><span>仅右侧：<strong>${s.rightOnlyLines}</strong></span><span>差异块：<strong>${s.totalHunks}</strong></span></div>`;
   const rowsHtml = diff.rows
     .map((r) => {
       const lc = r.kind === 'changed' || r.kind === 'leftOnly' ? 'del' : r.kind === 'rightOnly' ? 'empty' : '';
       const rc = r.kind === 'changed' || r.kind === 'rightOnly' ? 'add' : r.kind === 'leftOnly' ? 'empty' : '';
-      return `<tr><td class="ln">${r.leftLineNo ?? ''}</td><td class="${lc}"><pre>${esc(r.leftText ?? '')}</pre></td><td class="ln">${r.rightLineNo ?? ''}</td><td class="${rc}"><pre>${esc(r.rightText ?? '')}</pre></td></tr>`;
+      return `<tr><td class="ln">${r.leftLineNo ?? ''}</td><td class="${lc}"><pre>${renderCell(r.leftText, r.leftSpans)}</pre></td><td class="ln">${r.rightLineNo ?? ''}</td><td class="${rc}"><pre>${renderCell(r.rightText, r.rightSpans)}</pre></td></tr>`;
     })
     .join('\n');
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>${esc(title)}</title><style>body{margin:0;background:#1e1f22;color:#dfe1e5;font-family:sans-serif}table{width:100%;border-collapse:collapse;font-family:monospace;font-size:12px}td{border-bottom:1px solid #2c2e33;padding:2px 6px}pre{margin:0;white-space:pre-wrap}.ln{width:48px;text-align:right;color:#6f737a;background:#24262b}.del{background:rgba(239,68,68,.18)}.add{background:rgba(16,185,129,.18)}.empty{background:#23252a}</style></head><body><h2 style="padding:12px 16px;margin:0;background:#2b2d30">${esc(title)} (${esc(leftLabel)} vs ${esc(rightLabel)})</h2><table><tbody>${rowsHtml}</tbody></table></body></html>`;
+  return `<!DOCTYPE html><html lang="${lang}"><head><meta charset="UTF-8"><title>${esc(title)}</title><style>body{margin:0;background:#f7f9fc;color:#1e2430;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}header{padding:14px 16px;background:#eef2f7;border-bottom:1px solid #dfe4ee}h2{margin:0 0 8px 0;font-size:17px}.summary{display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;color:#475569}table{width:100%;border-collapse:collapse;background:#fff;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}th{background:#f1f5f9;border-bottom:1px solid #dfe4ee;padding:6px 8px;text-align:left;font-weight:600}td{border-bottom:1px solid #e5e9f0;padding:2px 6px;vertical-align:top}pre{margin:0;white-space:pre-wrap;word-break:break-word}.ln{width:48px;text-align:right;color:#64748b;background:#f8fafc;user-select:none}.del{background:#ffeff1}.add{background:#eafaf1}.empty{background:#f8fafc}mark{background:rgba(245,158,11,.32);color:inherit;border-radius:2px}@media (prefers-color-scheme:dark){body{background:#181a1f;color:#dfe1e5}header{background:#23262e;border-bottom-color:#323642}.summary{color:#94a3b8}table{background:#1e1f22}th{background:#262933;border-bottom-color:#323642;color:#f1f5f9}td{border-bottom-color:#2c2e33}.ln{color:#6f737a;background:#24262b}.del{background:rgba(239,68,68,.18)}.add{background:rgba(16,185,129,.18)}.empty{background:#23252a}mark{background:rgba(250,204,21,.28)}}@media print{body{background:#fff;color:#000}header{background:#fff;border-bottom:1px solid #ccc}table{background:#fff}th{background:#f3f4f6}.ln{background:#f9fafb;color:#555}.del{background:#fee2e2}.add{background:#dcfce7}}</style></head><body><header><h2>${esc(title)}</h2>${summaryHtml}</header><table><thead><tr><th class="ln">#</th><th>${esc(leftLabel)}</th><th class="ln">#</th><th>${esc(rightLabel)}</th></tr></thead><tbody>${rowsHtml}</tbody></table></body></html>`;
 }
 
 export function detectSessionKindWeb(leftPath: string, rightPath: string, basePath?: string): SessionKind {
@@ -3734,18 +4284,22 @@ export function detectSessionKindWeb(leftPath: string, rightPath: string, basePa
   return 'textCompare';
 }
 
-export async function downloadOrSaveReportWeb(filename: string, content: string, mime = 'text/html'): Promise<string> {
+export async function downloadOrSaveReportWeb(
+  filename: string,
+  content: string,
+  mime = 'text/html',
+): Promise<string | null> {
   const harmony = getHarmonyBridge();
   if (harmony) {
-    return harmony.saveFile(filename, bytesToBase64(encUtf8(content)), mime);
+    try {
+      const saved = await harmony.saveFile(filename, bytesToBase64(encUtf8(content)), mime);
+      return saved && saved.trim() ? saved.trim() : null;
+    } catch (err) {
+      if (isHarmonyCancelError(err)) return null;
+      throw err;
+    }
   }
-  const blob = new Blob([content], { type: `${mime};charset=utf-8` });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  triggerBrowserBlobDownload(filename, encUtf8(content), `${mime};charset=utf-8`);
   return filename;
 }
 
@@ -3845,6 +4399,131 @@ export function exportFolderDiffCsvWeb(result: FolderCompareResult): string {
   return `\uFEFF${lines.join('\n')}\n`;
 }
 
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/**
+ * Incremental FIPS 180-4 SHA-256 hasher so files larger than 64 MB can be hashed
+ * chunk-by-chunk via `readFileSliceBase64` without loading the entire file into RAM.
+ */
+export class StreamingSha256 {
+  private h0 = 0x6a09e667;
+  private h1 = 0xbb67ae85;
+  private h2 = 0x3c6ef372;
+  private h3 = 0xa54ff53a;
+  private h4 = 0x510e527f;
+  private h5 = 0x9b05688c;
+  private h6 = 0x1f83d9ab;
+  private h7 = 0x5be0cd19;
+  private readonly block = new Uint8Array(64);
+  private readonly w = new Uint32Array(64);
+  private blockLen = 0;
+  private totalBytes = 0;
+
+  update(data: Uint8Array): void {
+    const len = data.length;
+    if (len === 0) return;
+    this.totalBytes += len;
+    let offset = 0;
+    if (this.blockLen > 0) {
+      const take = Math.min(64 - this.blockLen, len);
+      this.block.set(data.subarray(0, take), this.blockLen);
+      this.blockLen += take;
+      offset += take;
+      if (this.blockLen === 64) {
+        this.compress(this.block, 0);
+        this.blockLen = 0;
+      }
+    }
+    while (offset + 64 <= len) {
+      this.compress(data, offset);
+      offset += 64;
+    }
+    if (offset < len) {
+      this.block.set(data.subarray(offset), 0);
+      this.blockLen = len - offset;
+    }
+  }
+
+  private compress(buf: Uint8Array, off: number): void {
+    const w = this.w;
+    for (let i = 0; i < 16; i++) {
+      const p = off + i * 4;
+      w[i] = ((buf[p] << 24) | (buf[p + 1] << 16) | (buf[p + 2] << 8) | buf[p + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const v15 = w[i - 15];
+      const s0 = ((v15 >>> 7) | (v15 << 25)) ^ ((v15 >>> 18) | (v15 << 14)) ^ (v15 >>> 3);
+      const v2 = w[i - 2];
+      const s1 = ((v2 >>> 17) | (v2 << 15)) ^ ((v2 >>> 19) | (v2 << 13)) ^ (v2 >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = this.h0;
+    let b = this.h1;
+    let c = this.h2;
+    let d = this.h3;
+    let e = this.h4;
+    let f = this.h5;
+    let g = this.h6;
+    let h = this.h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + t1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) >>> 0;
+    }
+    this.h0 = (this.h0 + a) >>> 0;
+    this.h1 = (this.h1 + b) >>> 0;
+    this.h2 = (this.h2 + c) >>> 0;
+    this.h3 = (this.h3 + d) >>> 0;
+    this.h4 = (this.h4 + e) >>> 0;
+    this.h5 = (this.h5 + f) >>> 0;
+    this.h6 = (this.h6 + g) >>> 0;
+    this.h7 = (this.h7 + h) >>> 0;
+  }
+
+  digestHex(): string {
+    const pad = new Uint8Array(this.blockLen < 56 ? 64 : 128);
+    pad.set(this.block.subarray(0, this.blockLen), 0);
+    pad[this.blockLen] = 0x80;
+    const bitLenOffset = pad.length - 8;
+    const hi = Math.floor(this.totalBytes / 0x20000000) >>> 0;
+    const lo = ((this.totalBytes & 0x1fffffff) * 8) >>> 0;
+    pad[bitLenOffset] = (hi >>> 24) & 0xff;
+    pad[bitLenOffset + 1] = (hi >>> 16) & 0xff;
+    pad[bitLenOffset + 2] = (hi >>> 8) & 0xff;
+    pad[bitLenOffset + 3] = hi & 0xff;
+    pad[bitLenOffset + 4] = (lo >>> 24) & 0xff;
+    pad[bitLenOffset + 5] = (lo >>> 16) & 0xff;
+    pad[bitLenOffset + 6] = (lo >>> 8) & 0xff;
+    pad[bitLenOffset + 7] = lo & 0xff;
+
+    this.compress(pad, 0);
+    if (pad.length === 128) this.compress(pad, 64);
+
+    const words = [this.h0, this.h1, this.h2, this.h3, this.h4, this.h5, this.h6, this.h7];
+    return words.map((x) => x.toString(16).padStart(8, '0')).join('');
+  }
+}
+
 async function sha256BytesWeb(bytes: Uint8Array): Promise<string> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
     const copy = new Uint8Array(bytes.byteLength);
@@ -3854,14 +4533,357 @@ async function sha256BytesWeb(bytes: Uint8Array): Promise<string> {
       .map((b) => b.toString(16).padStart(2, '0'))
       .join('');
   }
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < bytes.length; i++) {
-    h1 ^= bytes[i];
-    h1 = Math.imul(h1, 0x01000193);
-    h2 = Math.imul(h2 ^ bytes[i], 0x85ebca6b);
+  const hasher = new StreamingSha256();
+  hasher.update(bytes);
+  return hasher.digestHex();
+}
+
+const FINGERPRINT_SLICE_BYTES = 8192;
+const FINGERPRINT_THRESHOLD_BYTES = 64 * 1024;
+
+/** Fast 24 KB head + mid + tail pre-filter hash for large files. */
+async function quickFingerprintFileWeb(
+  path: string,
+  size: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) throw createAbortError();
+  const src = await openByteSourceWeb(path, true);
+  const effectiveSize = src.size || size;
+  const sampleLen = Math.min(FINGERPRINT_SLICE_BYTES, effectiveSize);
+  const midOff = Math.max(0, Math.floor((effectiveSize - sampleLen) / 2));
+  const tailOff = Math.max(0, effectiveSize - sampleLen);
+  const [head, mid, tail] = await Promise.all([
+    src.read(0, sampleLen),
+    src.read(midOff, sampleLen),
+    src.read(tailOff, sampleLen),
+  ]);
+  const combined = new Uint8Array(head.length + mid.length + tail.length);
+  combined.set(head, 0);
+  combined.set(mid, head.length);
+  combined.set(tail, head.length + mid.length);
+  return `${effectiveSize}:${await sha256BytesWeb(combined)}`;
+}
+
+/**
+ * Computes full SHA-256 for any file size, using streaming 2 MB slice reads for
+ * files exceeding `LARGE_FILE_THRESHOLD_BYTES` (including >64 MB files on HarmonyOS PC).
+ */
+async function hashFileStreamingWeb(
+  path: string,
+  size: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (signal?.aborted) throw createAbortError();
+  if (size <= LARGE_FILE_THRESHOLD_BYTES && !canSliceReadWeb(path)) {
+    const bytes = await readRawBytesWeb(path);
+    return sha256BytesWeb(bytes);
   }
-  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+  if (size <= LARGE_FILE_THRESHOLD_BYTES) {
+    const bytes = await readRawBytesWeb(path);
+    return sha256BytesWeb(bytes);
+  }
+  const src = await openByteSourceWeb(path, true);
+  const hasher = new StreamingSha256();
+  for (let off = 0; off < src.size; off += SLICE_CHUNK_BYTES) {
+    if (signal?.aborted) throw createAbortError();
+    const chunk = await src.read(off, SLICE_CHUNK_BYTES);
+    if (chunk.length === 0) break;
+    hasher.update(chunk);
+  }
+  return hasher.digestHex();
+}
+
+const RENAME_TEXT_SIMILARITY_MAX_BYTES = 256 * 1024;
+const RENAME_TEXT_SIMILARITY_MAX_CANDIDATES = 64;
+const RENAME_TEXT_SIMILARITY_THRESHOLD = 0.7;
+
+function buildLineMultiset(text: string): { counts: Map<string, number>; total: number } {
+  const counts = new Map<string, number>();
+  let total = 0;
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    counts.set(line, (counts.get(line) ?? 0) + 1);
+    total++;
+  }
+  return { counts, total };
+}
+
+function lineMultisetSimilarity(
+  a: { counts: Map<string, number>; total: number },
+  b: { counts: Map<string, number>; total: number },
+): number {
+  if (a.total === 0 || b.total === 0) return 0;
+  const [small, large] = a.counts.size <= b.counts.size ? [a.counts, b.counts] : [b.counts, a.counts];
+  let common = 0;
+  for (const [k, ca] of small.entries()) {
+    const cb = large.get(k);
+    if (cb) common += Math.min(ca, cb);
+  }
+  return (2 * common) / (a.total + b.total);
+}
+
+/**
+ * Pairs `leftOrphan` and `rightOrphan` files with matching size & SHA-256 hash
+ * (plus high-similarity small text files) into `status: 'renamed'` linked rows.
+ */
+async function detectRenamesWeb(
+  entries: FolderEntryNode[],
+  signal?: AbortSignal,
+): Promise<number> {
+  const leftBySize = new Map<number, number[]>();
+  const rightBySize = new Map<number, number[]>();
+  const leftOrphans: number[] = [];
+  const rightOrphans: number[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.isDir) continue;
+    if (e.status === 'leftOrphan' && e.left) {
+      leftOrphans.push(i);
+      const list = leftBySize.get(e.left.size);
+      if (list) list.push(i);
+      else leftBySize.set(e.left.size, [i]);
+    } else if (e.status === 'rightOrphan' && e.right) {
+      rightOrphans.push(i);
+      const list = rightBySize.get(e.right.size);
+      if (list) list.push(i);
+      else rightBySize.set(e.right.size, [i]);
+    }
+  }
+  if (leftOrphans.length === 0 || rightOrphans.length === 0) return 0;
+
+  const matchedLeft = new Set<number>();
+  const matchedRight = new Set<number>();
+  let totalPairs = 0;
+
+  const linkPair = (li: number, ri: number, similarityPct?: number) => {
+    const lNode = entries[li];
+    const rNode = entries[ri];
+    lNode.status = 'renamed';
+    lNode.pairedRelPath = rNode.relPath;
+    rNode.status = 'renamed';
+    rNode.pairedRelPath = lNode.relPath;
+    if (similarityPct != null && similarityPct < 100) {
+      lNode.contentDiff = true;
+      rNode.contentDiff = true;
+      lNode.detail = trWeb(
+        `重命名/移动 (相似 ${similarityPct}%) → ${rNode.relPath}`,
+        `Renamed/Moved (${similarityPct}% similar) → ${rNode.relPath}`,
+      );
+      rNode.detail = trWeb(
+        `重命名/移动 (相似 ${similarityPct}%) ← ${lNode.relPath}`,
+        `Renamed/Moved (${similarityPct}% similar) ← ${lNode.relPath}`,
+      );
+    } else {
+      lNode.contentDiff = false;
+      rNode.contentDiff = false;
+      lNode.detail = trWeb(`重命名/移动 → ${rNode.relPath}`, `Renamed/Moved → ${rNode.relPath}`);
+      rNode.detail = trWeb(`重命名/移动 ← ${lNode.relPath}`, `Renamed/Moved ← ${lNode.relPath}`);
+    }
+    matchedLeft.add(li);
+    matchedRight.add(ri);
+    totalPairs++;
+  };
+
+  // Stage 1: Exact matching size + SHA-256 content hash
+  for (const [size, lIndices] of leftBySize.entries()) {
+    const rIndices = rightBySize.get(size);
+    if (!rIndices || rIndices.length === 0) continue;
+    if (signal?.aborted) throw createAbortError();
+
+    let lSurviving = lIndices;
+    let rSurviving = rIndices;
+
+    // Fast pre-filter for large files before full hashing
+    if (size > FINGERPRINT_THRESHOLD_BYTES) {
+      const lFp = new Map<string, number[]>();
+      const rFpSet = new Set<string>();
+      const rFp = new Map<string, number[]>();
+      for (const ri of rIndices) {
+        try {
+          const fp = await quickFingerprintFileWeb(entries[ri].right!.fullPath, size, signal);
+          rFpSet.add(fp);
+          const arr = rFp.get(fp);
+          if (arr) arr.push(ri);
+          else rFp.set(fp, [ri]);
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') throw err;
+        }
+      }
+      const nextL: number[] = [];
+      const matchedFps = new Set<string>();
+      for (const li of lIndices) {
+        try {
+          const fp = await quickFingerprintFileWeb(entries[li].left!.fullPath, size, signal);
+          if (rFpSet.has(fp)) {
+            matchedFps.add(fp);
+            nextL.push(li);
+            const arr = lFp.get(fp);
+            if (arr) arr.push(li);
+            else lFp.set(fp, [li]);
+          }
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') throw err;
+        }
+      }
+      const nextR: number[] = [];
+      for (const fp of matchedFps) {
+        const arr = rFp.get(fp);
+        if (arr) nextR.push(...arr);
+      }
+      lSurviving = nextL;
+      rSurviving = nextR;
+      if (lSurviving.length === 0 || rSurviving.length === 0) continue;
+    }
+
+    const leftBuckets = new Map<string, number[]>();
+    const rightBuckets = new Map<string, number[]>();
+    for (const li of lSurviving) {
+      try {
+        const hash =
+          size === 0 ? '0' : await hashFileStreamingWeb(entries[li].left!.fullPath, size, signal);
+        const arr = leftBuckets.get(hash);
+        if (arr) arr.push(li);
+        else leftBuckets.set(hash, [li]);
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+      }
+    }
+    for (const ri of rSurviving) {
+      try {
+        const hash =
+          size === 0 ? '0' : await hashFileStreamingWeb(entries[ri].right!.fullPath, size, signal);
+        const arr = rightBuckets.get(hash);
+        if (arr) arr.push(ri);
+        else rightBuckets.set(hash, [ri]);
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+      }
+    }
+
+    for (const [hash, lList] of leftBuckets.entries()) {
+      const rList = rightBuckets.get(hash);
+      if (!rList || rList.length === 0) continue;
+      lList.sort((a, b) => entries[a].relPath.localeCompare(entries[b].relPath));
+      rList.sort((a, b) => entries[a].relPath.localeCompare(entries[b].relPath));
+      const rUsed = new Uint8Array(rList.length);
+      const lUnmatched: number[] = [];
+
+      // Pass 1: prefer identical filename (pure directory move)
+      for (const li of lList) {
+        const name = entries[li].name;
+        const pos = rList.findIndex((ri, idx) => !rUsed[idx] && entries[ri].name === name);
+        if (pos >= 0) {
+          rUsed[pos] = 1;
+          linkPair(li, rList[pos]);
+        } else {
+          lUnmatched.push(li);
+        }
+      }
+      // Pass 2: deterministic pairing for non-empty renamed files
+      if (size > 0) {
+        const rRem = rList.filter((_, idx) => !rUsed[idx]);
+        const count = Math.min(lUnmatched.length, rRem.length);
+        for (let k = 0; k < count; k++) {
+          linkPair(lUnmatched[k], rRem[k]);
+        }
+      }
+    }
+  }
+
+  // Stage 2: High-similarity text pairing for remaining small text orphans (renamed + edited)
+  const remLeft = leftOrphans
+    .filter(
+      (idx) =>
+        !matchedLeft.has(idx) &&
+        (entries[idx].left?.size ?? 0) > 0 &&
+        (entries[idx].left?.size ?? 0) <= RENAME_TEXT_SIMILARITY_MAX_BYTES &&
+        !documentKindFromPath(entries[idx].name),
+    )
+    .slice(0, RENAME_TEXT_SIMILARITY_MAX_CANDIDATES);
+  const remRight = rightOrphans
+    .filter(
+      (idx) =>
+        !matchedRight.has(idx) &&
+        (entries[idx].right?.size ?? 0) > 0 &&
+        (entries[idx].right?.size ?? 0) <= RENAME_TEXT_SIMILARITY_MAX_BYTES &&
+        !documentKindFromPath(entries[idx].name),
+    )
+    .slice(0, RENAME_TEXT_SIMILARITY_MAX_CANDIDATES);
+
+  if (remLeft.length > 0 && remRight.length > 0) {
+    interface TextCand {
+      idx: number;
+      size: number;
+      ext: string;
+      lines: { counts: Map<string, number>; total: number };
+    }
+    const extOf = (name: string) => {
+      const dot = name.lastIndexOf('.');
+      return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+    };
+    const loadTextCand = async (idx: number, side: 'left' | 'right'): Promise<TextCand | null> => {
+      if (signal?.aborted) throw createAbortError();
+      const meta = side === 'left' ? entries[idx].left : entries[idx].right;
+      if (!meta) return null;
+      try {
+        const bytes = await readRawBytesWeb(meta.fullPath);
+        if (isProbablyBinary(bytes)) return null;
+        const decoded = decodeTextWithEncoding(bytes);
+        const lines = buildLineMultiset(decoded.text);
+        if (lines.total < 2) return null;
+        return { idx, size: meta.size, ext: extOf(entries[idx].name), lines };
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        return null;
+      }
+    };
+
+    const lCands: TextCand[] = [];
+    for (const idx of remLeft) {
+      const c = await loadTextCand(idx, 'left');
+      if (c) lCands.push(c);
+    }
+    const rCands: TextCand[] = [];
+    for (const idx of remRight) {
+      const c = await loadTextCand(idx, 'right');
+      if (c) rCands.push(c);
+    }
+
+    const scored: Array<{ li: number; ri: number; sim: number; sameName: number; sameExt: number }> = [];
+    for (const lc of lCands) {
+      for (const rc of rCands) {
+        const maxSz = Math.max(lc.size, rc.size);
+        const minSz = Math.min(lc.size, rc.size);
+        if (minSz * 2 < maxSz) continue;
+        const sim = lineMultisetSimilarity(lc.lines, rc.lines);
+        if (sim >= RENAME_TEXT_SIMILARITY_THRESHOLD) {
+          scored.push({
+            li: lc.idx,
+            ri: rc.idx,
+            sim,
+            sameName: entries[lc.idx].name === entries[rc.idx].name ? 1 : 0,
+            sameExt: lc.ext && lc.ext === rc.ext ? 1 : 0,
+          });
+        }
+      }
+    }
+    scored.sort(
+      (a, b) =>
+        b.sim - a.sim ||
+        b.sameName - a.sameName ||
+        b.sameExt - a.sameExt ||
+        entries[a.li].relPath.localeCompare(entries[b.li].relPath),
+    );
+    for (const pair of scored) {
+      if (matchedLeft.has(pair.li) || matchedRight.has(pair.ri)) continue;
+      linkPair(pair.li, pair.ri, Math.min(99, Math.round(pair.sim * 100)));
+    }
+  }
+
+  return totalPairs;
 }
 
 export async function findDuplicateFilesWeb(root: string): Promise<DuplicateGroup[]> {
@@ -3876,11 +4898,33 @@ export async function findDuplicateFilesWeb(root: string): Promise<DuplicateGrou
   const groups: DuplicateGroup[] = [];
   for (const [size, items] of bySize.entries()) {
     if (items.length < 2) continue;
+
+    // Stage 1: For large files (>64 KB), pre-filter by 24 KB head+mid+tail fingerprint
+    let candidates = items;
+    if (size > FINGERPRINT_THRESHOLD_BYTES) {
+      const byFp = new Map<string, WebFsItem[]>();
+      for (const item of items) {
+        try {
+          const fp = await quickFingerprintFileWeb(item.fullPath, size);
+          const arr = byFp.get(fp);
+          if (arr) arr.push(item);
+          else byFp.set(fp, [item]);
+        } catch {
+          // skip unreadable file
+        }
+      }
+      candidates = [];
+      for (const bucket of byFp.values()) {
+        if (bucket.length >= 2) candidates.push(...bucket);
+      }
+      if (candidates.length < 2) continue;
+    }
+
+    // Stage 2: Full streaming SHA-256 (supports >64 MB files cleanly via readFileSliceBase64)
     const byHash = new Map<string, string[]>();
-    for (const item of items) {
+    for (const item of candidates) {
       try {
-        const bytes = await readRawBytesWeb(item.fullPath);
-        const hash = await sha256BytesWeb(bytes);
+        const hash = await hashFileStreamingWeb(item.fullPath, size);
         const arr = byHash.get(hash);
         if (arr) arr.push(item.fullPath);
         else byHash.set(hash, [item.fullPath]);
@@ -4283,13 +5327,26 @@ export function exportGitDiffHtmlWeb(repoRoot: string, result: GitCompareResult)
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  const isEn = activeLocale.value === 'en-US';
+  const lang = isEn ? 'en' : 'zh-CN';
+  const docTitle = isEn ? 'ClearDiff Git Diff Report' : '明镜比对 ClearDiff Git 对比报告';
+  const heading = isEn ? 'Git Diff' : 'Git 差异对比';
+  const colStatus = isEn ? 'Status' : '状态';
+  const colPath = isEn ? 'Path' : '路径';
+  const statusMap: Record<string, string> = isEn
+    ? { added: 'Added', modified: 'Modified', deleted: 'Deleted', renamed: 'Renamed', typeChanged: 'Type Changed' }
+    : { added: '新增', modified: '修改', deleted: '删除', renamed: '重命名', typeChanged: '类型变更' };
+  const s = result.stats;
+  const summaryHtml = isEn
+    ? `<div class="summary"><span>Files: <strong>${s.totalFiles}</strong></span><span>Added: <strong>${s.added}</strong></span><span>Modified: <strong>${s.modified}</strong></span><span>Deleted: <strong>${s.deleted}</strong></span><span>Renamed: <strong>${s.renamed}</strong></span><span class="add">+${s.totalAdditions}</span><span class="del">-${s.totalDeletions}</span></div>`
+    : `<div class="summary"><span>变更文件：<strong>${s.totalFiles}</strong></span><span>新增：<strong>${s.added}</strong></span><span>修改：<strong>${s.modified}</strong></span><span>删除：<strong>${s.deleted}</strong></span><span>重命名：<strong>${s.renamed}</strong></span><span class="add">+${s.totalAdditions}</span><span class="del">-${s.totalDeletions}</span></div>`;
   const rows = result.files
     .map(
       (f) =>
-        `<tr><td>${esc(f.status)}</td><td>${esc(f.path)}</td><td style="color:#34d399">+${f.additions}</td><td style="color:#f87171">-${f.deletions}</td></tr>`,
+        `<tr><td><span class="badge ${esc(f.status)}">${esc(statusMap[f.status] ?? f.status)}</span></td><td>${esc(f.oldPath ? `${f.oldPath} → ${f.path}` : f.path)}</td><td class="add">+${f.additions}</td><td class="del">-${f.deletions}</td></tr>`,
     )
     .join('\n');
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>ClearDiff Git Report</title><style>body{background:#1e1f22;color:#dfe1e5;font-family:sans-serif;margin:0}table{width:100%;border-collapse:collapse}th,td{padding:7px 12px;border-bottom:1px solid #323438;text-align:left}</style></head><body><h2 style="padding:14px 16px;margin:0;background:#2b2d30">ClearDiff Git Diff: ${esc(repoRoot)} (${esc(result.leftRef)} ⇄ ${esc(result.rightRef)})</h2><table><thead><tr><th>Status</th><th>Path</th><th>+</th><th>-</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+  return `<!DOCTYPE html><html lang="${lang}"><head><meta charset="UTF-8"><title>${esc(docTitle)}</title><style>body{background:#f7f9fc;color:#1e2430;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin:0}header{padding:14px 16px;background:#eef2f7;border-bottom:1px solid #dfe4ee}h2{margin:0 0 8px 0;font-size:17px}.summary{display:flex;flex-wrap:wrap;gap:14px;font-size:12.5px;color:#475569}table{width:100%;border-collapse:collapse;background:#fff;font-size:13px}th,td{padding:7px 12px;border-bottom:1px solid #e5e9f0;text-align:left}th{background:#f1f5f9}.add{color:#15803d;font-weight:600}.del{color:#dc2626;font-weight:600}.badge{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11.5px;background:#e2e8f0;color:#334155}.badge.added{background:#dcfce7;color:#166534}.badge.modified{background:#dbeafe;color:#1e40af}.badge.deleted{background:#fee2e2;color:#991b1b}.badge.renamed{background:#f3e8ff;color:#6b21a8}@media (prefers-color-scheme:dark){body{background:#181a1f;color:#dfe1e5}header{background:#23262e;border-bottom-color:#323642}.summary{color:#94a3b8}table{background:#1e1f22}th{background:#262933;color:#f1f5f9}th,td{border-bottom-color:#323438}.add{color:#34d399}.del{color:#f87171}.badge{background:#2e323d;color:#cbd5e1}.badge.added{background:rgba(16,185,129,.22);color:#6ee7b7}.badge.modified{background:rgba(59,130,246,.22);color:#93c5fd}.badge.deleted{background:rgba(239,68,68,.22);color:#fca5a5}.badge.renamed{background:rgba(168,85,247,.22);color:#d8b4fe}}@media print{body{background:#fff;color:#000}header{background:#fff;border-bottom:1px solid #ccc}table{background:#fff}th{background:#f3f4f6}}</style></head><body><header><h2>${esc(heading)}: ${esc(repoRoot)} (${esc(result.leftRef)} ⇄ ${esc(result.rightRef)})</h2>${summaryHtml}</header><table><thead><tr><th>${esc(colStatus)}</th><th>${esc(colPath)}</th><th>+</th><th>-</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
 }
 
 export function configureGitExternalToolWeb(exePath?: string | null): string {

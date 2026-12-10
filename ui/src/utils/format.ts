@@ -20,16 +20,75 @@ export function basename(path: string): string {
   return parts[parts.length - 1] || clean;
 }
 
+const EXT_LANGUAGE_MAP: Record<string, string> = {
+  rs: 'rust',
+  ets: 'arkts',
+  ts: 'typescript',
+  mts: 'typescript',
+  cts: 'typescript',
+  tsx: 'tsx',
+  js: 'javascript',
+  mjs: 'javascript',
+  cjs: 'javascript',
+  jsx: 'jsx',
+  vue: 'vue',
+  html: 'html',
+  htm: 'html',
+  xml: 'xml',
+  svg: 'xml',
+  plist: 'xml',
+  csproj: 'xml',
+  xaml: 'xml',
+  css: 'css',
+  scss: 'scss',
+  less: 'less',
+  json: 'json',
+  jsonc: 'json',
+  json5: 'json',
+  yml: 'yaml',
+  yaml: 'yaml',
+  toml: 'toml',
+  ini: 'ini',
+  conf: 'ini',
+  cfg: 'ini',
+  env: 'ini',
+  properties: 'ini',
+  py: 'python',
+  pyw: 'python',
+  java: 'java',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  swift: 'swift',
+  cs: 'csharp',
+  go: 'go',
+  c: 'cpp',
+  cpp: 'cpp',
+  cc: 'cpp',
+  cxx: 'cpp',
+  h: 'cpp',
+  hpp: 'cpp',
+  hh: 'cpp',
+  sql: 'sql',
+  md: 'markdown',
+  markdown: 'markdown',
+  sh: 'shell',
+  bash: 'shell',
+  zsh: 'shell',
+  ps1: 'powershell',
+  psm1: 'powershell',
+  bat: 'batch',
+  cmd: 'batch',
+};
+
 export function detectLanguage(path: string): string {
-  const ext = (path.split('.').pop() || '').toLowerCase();
-  const map: Record<string, string> = {
-    rs: 'rust', ts: 'typescript', tsx: 'tsx', js: 'javascript', jsx: 'jsx',
-    vue: 'html', html: 'html', css: 'css', json: 'json', xml: 'xml',
-    yml: 'yaml', yaml: 'yaml', toml: 'toml', py: 'python', java: 'java',
-    go: 'go', c: 'cpp', cpp: 'cpp', h: 'cpp', sql: 'sql', md: 'markdown',
-    sh: 'shell', ini: 'ini',
-  };
-  return map[ext] || 'plaintext';
+  const base = basename(path);
+  if (!base) return 'plaintext';
+  const lower = base.toLowerCase();
+  if (lower === '.env' || lower.startsWith('.env.')) return 'ini';
+  const dot = lower.lastIndexOf('.');
+  if (dot <= 0) return 'plaintext';
+  const ext = lower.slice(dot + 1);
+  return EXT_LANGUAGE_MAP[ext] || 'plaintext';
 }
 
 export function countLines(text: string): number {
@@ -50,20 +109,398 @@ export function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const TS_KEYWORDS = [
+  'export', 'import', 'from', 'as', 'default', 'interface', 'type', 'enum', 'namespace',
+  'const', 'let', 'var', 'function', 'async', 'await', 'return', 'yield',
+  'if', 'else', 'for', 'of', 'in', 'while', 'do', 'switch', 'case', 'break', 'continue',
+  'new', 'class', 'extends', 'implements', 'super', 'this', 'constructor',
+  'throw', 'try', 'catch', 'finally', 'typeof', 'instanceof', 'keyof', 'readonly',
+  'public', 'private', 'protected', 'static', 'abstract', 'override', 'declare', 'satisfies',
+  'true', 'false', 'null', 'undefined', 'void', 'never', 'unknown', 'any',
+];
+
 const KEYWORD_SETS: Record<string, Set<string>> = {
-  rust: new Set(['fn','let','mut','pub','struct','enum','impl','trait','match','if','else','for','while','loop','return','use','mod','async','await','const','static','where','type','crate','self','Self','Ok','Err','Some','None','true','false']),
-  typescript: new Set(['export','import','from','interface','type','const','let','var','function','async','await','return','if','else','for','while','switch','case','break','new','class','extends','implements','throw','try','catch','finally','public','private','readonly','true','false','null','undefined']),
-  javascript: new Set(['export','import','from','const','let','var','function','async','await','return','if','else','for','while','switch','case','break','new','class','extends','throw','try','catch','finally','true','false','null','undefined']),
-  python: new Set(['def','class','import','from','as','return','if','elif','else','for','while','in','not','and','or','try','except','finally','with','yield','async','await','True','False','None','pass','raise']),
-  java: new Set(['public','private','protected','class','interface','extends','implements','static','final','void','return','if','else','for','while','new','try','catch','throw','import','package','true','false','null']),
-  go: new Set(['func','package','import','type','struct','interface','var','const','if','else','for','range','return','go','defer','select','case','switch','chan','map','true','false','nil']),
-  cpp: new Set(['int','long','float','double','char','void','bool','auto','const','static','struct','class','namespace','template','typename','return','if','else','for','while','switch','case','include','public','private','virtual','override','nullptr','true','false']),
-  sql: new Set(['SELECT','FROM','WHERE','JOIN','LEFT','RIGHT','INNER','ON','GROUP','BY','ORDER','LIMIT','INSERT','INTO','VALUES','UPDATE','SET','DELETE','CREATE','TABLE','ALTER','DROP','AS','AND','OR','NOT','NULL','DISTINCT','COUNT','SUM']),
+  rust: new Set([
+    'fn', 'let', 'mut', 'pub', 'struct', 'enum', 'impl', 'trait', 'match', 'if', 'else',
+    'for', 'in', 'while', 'loop', 'break', 'continue', 'return', 'use', 'mod', 'as', 'async',
+    'await', 'const', 'static', 'where', 'type', 'crate', 'super', 'self', 'Self', 'ref',
+    'move', 'unsafe', 'extern', 'dyn', 'Ok', 'Err', 'Some', 'None', 'true', 'false',
+  ]),
+  typescript: new Set(TS_KEYWORDS),
+  arkts: new Set([
+    ...TS_KEYWORDS,
+    'struct', 'build', 'aboutToAppear', 'aboutToDisappear', 'onPageShow', 'onPageHide',
+    'onBackPress', 'ForEach', 'LazyForEach', 'Resource',
+  ]),
+  javascript: new Set([
+    'export', 'import', 'from', 'as', 'default', 'const', 'let', 'var', 'function',
+    'async', 'await', 'return', 'yield', 'if', 'else', 'for', 'of', 'in', 'while', 'do',
+    'switch', 'case', 'break', 'continue', 'new', 'class', 'extends', 'super', 'this',
+    'throw', 'try', 'catch', 'finally', 'typeof', 'instanceof', 'static', 'true', 'false',
+    'null', 'undefined', 'void',
+  ]),
+  python: new Set([
+    'def', 'class', 'import', 'from', 'as', 'return', 'if', 'elif', 'else', 'for', 'while',
+    'break', 'continue', 'in', 'is', 'not', 'and', 'or', 'try', 'except', 'finally', 'with',
+    'yield', 'async', 'await', 'lambda', 'global', 'nonlocal', 'assert', 'del', 'match',
+    'case', 'True', 'False', 'None', 'pass', 'raise', 'self',
+  ]),
+  java: new Set([
+    'public', 'private', 'protected', 'class', 'interface', 'enum', 'record', 'extends',
+    'implements', 'static', 'final', 'abstract', 'synchronized', 'volatile', 'transient',
+    'void', 'return', 'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default',
+    'break', 'continue', 'new', 'this', 'super', 'try', 'catch', 'finally', 'throw',
+    'throws', 'import', 'package', 'instanceof', 'var', 'true', 'false', 'null',
+  ]),
+  csharp: new Set([
+    'public', 'private', 'protected', 'internal', 'class', 'struct', 'record', 'interface',
+    'enum', 'namespace', 'using', 'static', 'readonly', 'const', 'virtual', 'override',
+    'abstract', 'sealed', 'partial', 'async', 'await', 'var', 'void', 'return', 'yield',
+    'if', 'else', 'for', 'foreach', 'in', 'while', 'do', 'switch', 'case', 'default',
+    'break', 'continue', 'new', 'this', 'base', 'try', 'catch', 'finally', 'throw',
+    'is', 'as', 'ref', 'out', 'params', 'get', 'set', 'init', 'where', 'select', 'from',
+    'true', 'false', 'null', 'string', 'int', 'long', 'bool', 'double', 'decimal', 'object',
+  ]),
+  kotlin: new Set([
+    'package', 'import', 'fun', 'val', 'var', 'class', 'interface', 'object', 'data',
+    'sealed', 'enum', 'open', 'abstract', 'override', 'private', 'protected', 'public',
+    'internal', 'companion', 'suspend', 'inline', 'lateinit', 'const', 'typealias',
+    'return', 'if', 'else', 'when', 'for', 'in', 'while', 'do', 'break', 'continue',
+    'try', 'catch', 'finally', 'throw', 'is', 'as', 'this', 'super', 'by', 'where',
+    'true', 'false', 'null', 'Unit', 'Any', 'Nothing',
+  ]),
+  swift: new Set([
+    'import', 'func', 'let', 'var', 'class', 'struct', 'enum', 'protocol', 'extension',
+    'actor', 'typealias', 'associatedtype', 'init', 'deinit', 'subscript', 'static',
+    'public', 'private', 'fileprivate', 'internal', 'open', 'final', 'override', 'mutating',
+    'async', 'await', 'throws', 'rethrows', 'try', 'catch', 'throw', 'defer', 'guard',
+    'if', 'else', 'switch', 'case', 'default', 'for', 'in', 'while', 'repeat', 'break',
+    'continue', 'return', 'where', 'self', 'Self', 'super', 'is', 'as', 'some', 'any',
+    'true', 'false', 'nil',
+  ]),
+  go: new Set([
+    'func', 'package', 'import', 'type', 'struct', 'interface', 'var', 'const', 'if', 'else',
+    'for', 'range', 'break', 'continue', 'return', 'go', 'defer', 'select', 'case', 'default',
+    'switch', 'chan', 'map', 'fallthrough', 'goto', 'true', 'false', 'nil', 'iota',
+  ]),
+  cpp: new Set([
+    'int', 'long', 'short', 'unsigned', 'signed', 'float', 'double', 'char', 'void', 'bool',
+    'size_t', 'auto', 'const', 'constexpr', 'static', 'extern', 'inline', 'struct', 'class',
+    'enum', 'union', 'namespace', 'using', 'typedef', 'template', 'typename', 'return',
+    'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'break', 'continue',
+    'new', 'delete', 'try', 'catch', 'throw', 'public', 'private', 'protected', 'virtual',
+    'override', 'final', 'noexcept', 'explicit', 'nullptr', 'this', 'true', 'false', 'include',
+  ]),
+  sql: new Set([
+    'SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'FULL', 'CROSS',
+    'ON', 'GROUP', 'BY', 'HAVING', 'ORDER', 'ASC', 'DESC', 'LIMIT', 'OFFSET', 'INSERT',
+    'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE', 'TABLE', 'INDEX', 'VIEW', 'ALTER',
+    'DROP', 'AS', 'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'LIKE', 'BETWEEN', 'EXISTS',
+    'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'UNION', 'ALL', 'DISTINCT', 'COUNT', 'SUM',
+    'AVG', 'MIN', 'MAX', 'PRIMARY', 'KEY', 'FOREIGN', 'REFERENCES', 'DEFAULT', 'BEGIN',
+    'COMMIT', 'ROLLBACK', 'TRUE', 'FALSE',
+  ]),
+  shell: new Set([
+    'if', 'then', 'else', 'elif', 'fi', 'for', 'in', 'do', 'done', 'while', 'until',
+    'case', 'esac', 'function', 'return', 'export', 'local', 'readonly', 'declare', 'unset',
+    'set', 'shift', 'exit', 'echo', 'printf', 'cd', 'pwd', 'source', 'exec', 'eval',
+    'trap', 'true', 'false',
+  ]),
+  powershell: new Set([
+    'function', 'filter', 'param', 'begin', 'process', 'end', 'if', 'elseif', 'else',
+    'switch', 'for', 'foreach', 'in', 'while', 'do', 'until', 'break', 'continue', 'return',
+    'try', 'catch', 'finally', 'throw', 'class', 'enum', 'using', 'exit', 'true', 'false',
+    'null',
+  ]),
+  batch: new Set([
+    'ECHO', 'SET', 'SETLOCAL', 'ENDLOCAL', 'IF', 'ELSE', 'EXIST', 'DEFINED', 'NOT', 'EQU',
+    'NEQ', 'LSS', 'LEQ', 'GTR', 'GEQ', 'FOR', 'IN', 'DO', 'GOTO', 'CALL', 'EXIT', 'PAUSE',
+    'REM', 'OFF', 'ON', 'SHIFT', 'START', 'CD', 'DIR', 'COPY', 'DEL', 'MKDIR', 'RMDIR',
+  ]),
 };
 
-// Single-pass escaped-HTML tokenizer: avoids placeholder sentinel collisions and protects strings from keyword highlighting.
-const ESCAPED_CODE_TOKEN_RE =
-  /(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(&#?\w+;)|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+/** Splits an escaped HTML line into `[codePart, commentPart]` at the first unquoted comment delimiter. */
+function splitEscapedInlineComment(
+  esc: string,
+  markers: string[],
+  requireLeadingSpace = true,
+): [string, string] {
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < esc.length; i++) {
+    if (esc.startsWith('&quot;', i) && !inSingle) {
+      inDouble = !inDouble;
+      i += 5;
+      continue;
+    }
+    if (esc.startsWith('&#39;', i) && !inDouble) {
+      inSingle = !inSingle;
+      i += 4;
+      continue;
+    }
+    if (inDouble || inSingle) continue;
+    for (const marker of markers) {
+      if (esc.startsWith(marker, i)) {
+        if (!requireLeadingSpace || i === 0 || /\s/.test(esc[i - 1])) {
+          return [esc.slice(0, i), esc.slice(i)];
+        }
+      }
+    }
+  }
+  return [esc, ''];
+}
+
+const MARKUP_ATTR_RE =
+  /(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(&#?\w+;)|([A-Za-z_:@.#-][\w:@.#-]*)(?=\s*=)/g;
+
+function highlightMarkupLine(esc: string, allowSlashComment: boolean): string {
+  const trimmed = esc.trimStart();
+  if (allowSlashComment && trimmed.startsWith('//')) {
+    return `<span class="tok-comment">${esc}</span>`;
+  }
+  return esc.replace(
+    /(&lt;!--[\s\S]*?(?:--&gt;|$))|(&lt;\/?[A-Za-z_?!:][\w.:-]*)([\s\S]*?)(\/?&gt;)/g,
+    (_m, comment: string | undefined, openTag: string, attrs: string, closeTag: string) => {
+      if (comment) return `<span class="tok-comment">${comment}</span>`;
+      if (!attrs) {
+        return `<span class="tok-kw">${openTag}${closeTag}</span>`;
+      }
+      const hiAttrs = attrs.replace(
+        MARKUP_ATTR_RE,
+        (am, strTok: string | undefined, entTok: string | undefined, attrTok: string | undefined) => {
+          if (strTok) return `<span class="tok-str">${strTok}</span>`;
+          if (entTok) return entTok;
+          if (attrTok) return `<span class="tok-key">${attrTok}</span>`;
+          return am;
+        },
+      );
+      return `<span class="tok-kw">${openTag}</span>${hiAttrs}<span class="tok-kw">${closeTag}</span>`;
+    },
+  );
+}
+
+const CSS_VALUE_RE =
+  /(\/\*[\s\S]*?(?:\*\/|$)|\/\/.*$)|(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(&#?\w+;)|(#[0-9a-fA-F]{3,8}\b)|(!important\b)|(--[\w-]+|\$[\w-]+|@[\w-]+)|((?:^|[\s:(,])(?:-?\d+(?:\.\d+)?(?:px|rem|em|vh|vw|vmin|vmax|%|ms|s|deg|rad|fr|ch|pt)?)\b)/g;
+
+const CSS_SELECTOR_RE =
+  /(\/\*[\s\S]*?(?:\*\/|$)|\/\/.*$)|(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(&#?\w+;)|(@[a-zA-Z_-][\w-]*)|(--[\w-]+|\$[\w-]+)|(#[0-9a-fA-F]{3,8}\b)|([.#][a-zA-Z_-][\w-]*|::?[a-zA-Z_-][\w-]*)/g;
+
+function highlightCssLine(esc: string): string {
+  const trimmed = esc.trimStart();
+  if (trimmed.startsWith('/*') || trimmed.startsWith('*/') || trimmed.startsWith('//') || /^\*(?:\s|$)/.test(trimmed)) {
+    return `<span class="tok-comment">${esc}</span>`;
+  }
+  const prop = /^(\s*)(--[\w-]+|\$[\w-]+|@[\w-]+|[a-zA-Z_-][\w-]*)(\s*:\s*)(.*)$/.exec(esc);
+  if (prop && !esc.includes('{') && !prop[2].startsWith('@media') && !prop[2].startsWith('@supports')) {
+    const [, indent, name, sep, val] = prop;
+    const hiVal = val.replace(
+      CSS_VALUE_RE,
+      (
+        m,
+        comment: string | undefined,
+        strTok: string | undefined,
+        entTok: string | undefined,
+        hexTok: string | undefined,
+        impTok: string | undefined,
+        varTok: string | undefined,
+        numTok: string | undefined,
+      ) => {
+        if (comment) return `<span class="tok-comment">${comment}</span>`;
+        if (strTok) return `<span class="tok-str">${strTok}</span>`;
+        if (entTok) return entTok;
+        if (hexTok) return `<span class="tok-num">${hexTok}</span>`;
+        if (impTok) return `<span class="tok-kw">${impTok}</span>`;
+        if (varTok) return `<span class="tok-key">${varTok}</span>`;
+        if (numTok) {
+          const lead = /^[\s:(,]/.test(numTok) ? numTok[0] : '';
+          const body = lead ? numTok.slice(1) : numTok;
+          return `${lead}<span class="tok-num">${body}</span>`;
+        }
+        return m;
+      },
+    );
+    return `${indent}<span class="tok-key">${name}</span>${sep}${hiVal}`;
+  }
+  return esc.replace(
+    CSS_SELECTOR_RE,
+    (
+      m,
+      comment: string | undefined,
+      strTok: string | undefined,
+      entTok: string | undefined,
+      atTok: string | undefined,
+      varTok: string | undefined,
+      hexTok: string | undefined,
+      selTok: string | undefined,
+    ) => {
+      if (comment) return `<span class="tok-comment">${comment}</span>`;
+      if (strTok) return `<span class="tok-str">${strTok}</span>`;
+      if (entTok) return entTok;
+      if (atTok) return `<span class="tok-kw">${atTok}</span>`;
+      if (varTok) return `<span class="tok-key">${varTok}</span>`;
+      if (hexTok) return `<span class="tok-num">${hexTok}</span>`;
+      if (selTok) return `<span class="tok-kw">${selTok}</span>`;
+      return m;
+    },
+  );
+}
+
+const CONFIG_VALUE_RE =
+  /(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(&#?\w+;)|(!![\w-]+|[&*][A-Za-z_][\w-]*)|\b(true|false|null|yes|no|on|off)\b|\b(0x[0-9a-fA-F]+|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})?)?|\d+(?:\.\d+)?)\b/gi;
+
+function highlightConfigValue(val: string, yamlMode: boolean): string {
+  return val.replace(
+    CONFIG_VALUE_RE,
+    (
+      m,
+      strTok: string | undefined,
+      entTok: string | undefined,
+      tagTok: string | undefined,
+      kwTok: string | undefined,
+      numTok: string | undefined,
+    ) => {
+      if (strTok) return `<span class="tok-str">${strTok}</span>`;
+      if (entTok) return entTok;
+      if (tagTok) return yamlMode ? `<span class="tok-kw">${tagTok}</span>` : m;
+      if (kwTok) {
+        if (!yamlMode && !/^(?:true|false)$/i.test(kwTok)) return m;
+        return `<span class="tok-kw">${kwTok}</span>`;
+      }
+      if (numTok) return `<span class="tok-num">${numTok}</span>`;
+      return m;
+    },
+  );
+}
+
+function highlightYamlLine(esc: string): string {
+  const trimmed = esc.trimStart();
+  if (trimmed.startsWith('#')) return `<span class="tok-comment">${esc}</span>`;
+  if (/^(?:---|\.\.\.)\s*$/.test(trimmed)) return `<span class="tok-kw">${esc}</span>`;
+  const [codePart, commentPart] = splitEscapedInlineComment(esc, ['#'], true);
+  const commentHtml = commentPart ? `<span class="tok-comment">${commentPart}</span>` : '';
+  const kv = /^(\s*(?:-\s+)?)([^:\s][^:]*?)(\s*:)(\s+.*|$)$/.exec(codePart);
+  if (kv) {
+    const [, prefix, key, colon, rest] = kv;
+    const prefixHtml = prefix.includes('-')
+      ? prefix.replace('-', '<span class="tok-kw">-</span>')
+      : prefix;
+    return `${prefixHtml}<span class="tok-key">${key}</span>${colon}${highlightConfigValue(rest, true)}${commentHtml}`;
+  }
+  const listItem = /^(\s*)(-)(\s+)(.*)$/.exec(codePart);
+  if (listItem) {
+    const [, indent, dash, sp, rest] = listItem;
+    return `${indent}<span class="tok-kw">${dash}</span>${sp}${highlightConfigValue(rest, true)}${commentHtml}`;
+  }
+  return `${highlightConfigValue(codePart, true)}${commentHtml}`;
+}
+
+function highlightTomlIniLine(esc: string, lang: string): string {
+  const trimmed = esc.trimStart();
+  if (trimmed.startsWith('#') || (lang !== 'toml' && trimmed.startsWith(';'))) {
+    return `<span class="tok-comment">${esc}</span>`;
+  }
+  const markers = lang === 'toml' ? ['#'] : ['#', ';'];
+  const [codePart, commentPart] = splitEscapedInlineComment(esc, markers, true);
+  const commentHtml = commentPart ? `<span class="tok-comment">${commentPart}</span>` : '';
+  if (/^\s*\[.+\]\s*$/.test(codePart)) {
+    return `<span class="tok-kw">${codePart}</span>${commentHtml}`;
+  }
+  const kv = /^(\s*)(export\s+)?([A-Za-z0-9_.\-/]+)(\s*=\s*)(.*)$/.exec(codePart);
+  if (kv) {
+    const [, indent, exp, key, eq, val] = kv;
+    const expHtml = exp ? `<span class="tok-kw">${exp}</span>` : '';
+    return `${indent}${expHtml}<span class="tok-key">${key}</span>${eq}${highlightConfigValue(val, false)}${commentHtml}`;
+  }
+  return `${highlightConfigValue(codePart, false)}${commentHtml}`;
+}
+
+const MD_INLINE_RE =
+  /(`[^`]+`)|(\[[^\]]+\])(\([^)]+\))|(\*\*[^*]+\*\*|__[^_]+__)|(&#?\w+;)/g;
+
+function highlightMarkdownLine(esc: string): string {
+  const trimmed = esc.trimStart();
+  if (/^#{1,6}\s/.test(trimmed)) return `<span class="tok-kw">${esc}</span>`;
+  if (/^(?:```|~~~)/.test(trimmed)) return `<span class="tok-comment">${esc}</span>`;
+  if (trimmed.startsWith('&gt;')) return `<span class="tok-comment">${esc}</span>`;
+  if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) return `<span class="tok-comment">${esc}</span>`;
+
+  let prefixHtml = '';
+  let body = esc;
+  const list = /^(\s*(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?)(.*)$/.exec(esc);
+  if (list) {
+    prefixHtml = `<span class="tok-kw">${list[1]}</span>`;
+    body = list[2];
+  }
+  const hiBody = body.replace(
+    MD_INLINE_RE,
+    (
+      m,
+      codeTok: string | undefined,
+      linkLabel: string | undefined,
+      linkHref: string | undefined,
+      boldTok: string | undefined,
+      entTok: string | undefined,
+    ) => {
+      if (codeTok) return `<span class="tok-str">${codeTok}</span>`;
+      if (linkLabel && linkHref) {
+        return `<span class="tok-key">${linkLabel}</span><span class="tok-str">${linkHref}</span>`;
+      }
+      if (boldTok) return `<span class="tok-key">${boldTok}</span>`;
+      if (entTok) return entTok;
+      return m;
+    },
+  );
+  return `${prefixHtml}${hiBody}`;
+}
+
+const SHELL_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;|`[^`]*`)|(&#?\w+;)|(\$\{[^}]+\}|\$[A-Za-z_][\w:]*|\$[0-9@*?#!-]|%[A-Za-z0-9_]+%)|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_-]*)\b/g;
+
+function highlightShellLine(esc: string, kind: 'shell' | 'powershell' | 'batch'): string {
+  const trimmed = esc.trimStart();
+  if (kind === 'batch') {
+    if (/^(?:rem\b|::)/i.test(trimmed)) return `<span class="tok-comment">${esc}</span>`;
+  } else if (trimmed.startsWith('#')) {
+    return `<span class="tok-comment">${esc}</span>`;
+  }
+  const [codePart, commentPart] =
+    kind === 'batch' ? [esc, ''] : splitEscapedInlineComment(esc, ['#'], true);
+  const commentHtml = commentPart ? `<span class="tok-comment">${commentPart}</span>` : '';
+  const kwSet = KEYWORD_SETS[kind];
+  const ci = kind === 'powershell' || kind === 'batch';
+  const hiCode = codePart.replace(
+    SHELL_TOKEN_RE,
+    (
+      m,
+      strTok: string | undefined,
+      entTok: string | undefined,
+      varTok: string | undefined,
+      numTok: string | undefined,
+      identTok: string | undefined,
+    ) => {
+      if (strTok) return `<span class="tok-str">${strTok}</span>`;
+      if (entTok) return entTok;
+      if (varTok) return `<span class="tok-key">${varTok}</span>`;
+      if (numTok) return `<span class="tok-num">${numTok}</span>`;
+      if (identTok) {
+        const lookup = kind === 'batch' ? identTok.toUpperCase() : ci ? identTok.toLowerCase() : identTok;
+        if (kwSet.has(lookup)) return `<span class="tok-kw">${identTok}</span>`;
+      }
+      return m;
+    },
+  );
+  return `${hiCode}${commentHtml}`;
+}
+
+// Single-pass escaped-HTML tokenizers: avoid placeholder sentinel collisions and protect strings/entities.
+const ESCAPED_CLIKE_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&\\]|&(?!#39;))*?&#39;|`[^`]*`)|(\/\/.*$|\/\*[\s\S]*?(?:\*\/|$))|(&#?\w+;)|(@[A-Za-z_][A-Za-z0-9_]*|#\s*(?:include|define|ifdef|ifndef|endif|pragma|if|else|elif|region|endregion)\b)|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+const ESCAPED_PYTHON_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&\\]|&(?!#39;))*?&#39;)|(#.*$)|(&#?\w+;)|(@[A-Za-z_][A-Za-z0-9_.]*)|\b(0x[0-9a-fA-F]+|\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+const ESCAPED_SQL_TOKEN_RE =
+  /(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(--.*$)|(&#?\w+;)|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
 
 /**
  * Lightweight, safe single-pass syntax highlighter for diff code lines (runs only on visible virtual rows).
@@ -71,28 +508,86 @@ const ESCAPED_CODE_TOKEN_RE =
 export function highlightCodeLine(text: string, lang: string): string {
   const esc = escapeHtml(text);
   if (!text || lang === 'plaintext') return esc;
-  const trimmed = text.trimStart();
-  if (trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('--')) {
-    return `<span class="tok-comment">${esc}</span>`;
+
+  if (lang === 'html' || lang === 'xml' || lang === 'svg' || lang === 'vue') {
+    return highlightMarkupLine(esc, lang === 'vue');
+  }
+  if (lang === 'css' || lang === 'scss' || lang === 'less') {
+    return highlightCssLine(esc);
+  }
+  if (lang === 'yaml') {
+    return highlightYamlLine(esc);
+  }
+  if (lang === 'toml' || lang === 'ini' || lang === 'conf' || lang === 'env') {
+    return highlightTomlIniLine(esc, lang);
+  }
+  if (lang === 'markdown') {
+    return highlightMarkdownLine(esc);
+  }
+  if (lang === 'shell' || lang === 'powershell' || lang === 'batch') {
+    return highlightShellLine(esc, lang);
   }
   if (lang === 'json') {
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith('//')) return `<span class="tok-comment">${esc}</span>`;
     return esc
       .replace(/(&quot;(?:[^&]|&(?!quot;))*&quot;)(\s*:)/g, '<span class="tok-key">$1</span>$2')
       .replace(/(:\s*)(&quot;(?:[^&]|&(?!quot;))*&quot;)/g, '$1<span class="tok-str">$2</span>')
       .replace(/\b(true|false|null)\b/g, '<span class="tok-kw">$1</span>')
       .replace(/(:\s*)(-?\d+(?:\.\d+)?)/g, '$1<span class="tok-num">$2</span>');
   }
+
+  const trimmed = text.trimStart();
   const resolvedLang = lang === 'tsx' || lang === 'jsx' ? 'typescript' : lang;
   const kwSet = KEYWORD_SETS[resolvedLang];
   if (!kwSet) return esc;
-  const isSql = resolvedLang === 'sql';
-  return esc.replace(ESCAPED_CODE_TOKEN_RE, (match, strTok, entityTok, numTok, identTok) => {
-    if (strTok) return `<span class="tok-str">${strTok}</span>`;
-    if (entityTok) return entityTok;
-    if (numTok) return `<span class="tok-num">${numTok}</span>`;
-    if (identTok && kwSet.has(isSql ? identTok.toUpperCase() : identTok)) {
-      return `<span class="tok-kw">${identTok}</span>`;
-    }
-    return match;
-  });
+
+  if (resolvedLang === 'python') {
+    if (trimmed.startsWith('#')) return `<span class="tok-comment">${esc}</span>`;
+    return esc.replace(
+      ESCAPED_PYTHON_TOKEN_RE,
+      (match, strTok, commentTok, entityTok, decoTok, numTok, identTok) => {
+        if (strTok) return `<span class="tok-str">${strTok}</span>`;
+        if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+        if (entityTok) return entityTok;
+        if (decoTok) return `<span class="tok-key">${decoTok}</span>`;
+        if (numTok) return `<span class="tok-num">${numTok}</span>`;
+        if (identTok && kwSet.has(identTok)) return `<span class="tok-kw">${identTok}</span>`;
+        return match;
+      },
+    );
+  }
+
+  if (resolvedLang === 'sql') {
+    if (trimmed.startsWith('--')) return `<span class="tok-comment">${esc}</span>`;
+    return esc.replace(
+      ESCAPED_SQL_TOKEN_RE,
+      (match, strTok, commentTok, entityTok, numTok, identTok) => {
+        if (strTok) return `<span class="tok-str">${strTok}</span>`;
+        if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+        if (entityTok) return entityTok;
+        if (numTok) return `<span class="tok-num">${numTok}</span>`;
+        if (identTok && kwSet.has(identTok.toUpperCase())) {
+          return `<span class="tok-kw">${identTok}</span>`;
+        }
+        return match;
+      },
+    );
+  }
+
+  if (trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*/')) {
+    return `<span class="tok-comment">${esc}</span>`;
+  }
+  return esc.replace(
+    ESCAPED_CLIKE_TOKEN_RE,
+    (match, strTok, commentTok, entityTok, decoTok, numTok, identTok) => {
+      if (strTok) return `<span class="tok-str">${strTok}</span>`;
+      if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+      if (entityTok) return entityTok;
+      if (decoTok) return `<span class="tok-key">${decoTok}</span>`;
+      if (numTok) return `<span class="tok-num">${numTok}</span>`;
+      if (identTok && kwSet.has(identTok)) return `<span class="tok-kw">${identTok}</span>`;
+      return match;
+    },
+  );
 }

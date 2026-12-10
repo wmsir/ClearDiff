@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
+import { unifiedDataChannel, uniformDataStruct, uniformTypeDescriptor } from '@kit.ArkData';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
 import { HarmonyBridge, HarmonyRuntimeHolder } from '../bridge/HarmonyBridge';
@@ -13,6 +13,44 @@ const JS_PROXY_PERMISSION =
 const MAX_RENDER_RETRIES = 3;
 const RENDER_RETRY_WINDOW_MS = 30000;
 const MAX_DROPPED_URIS = 8;
+const ALLOWED_DROP_TYPES: Array<uniformTypeDescriptor.UniformDataType> = [
+  uniformTypeDescriptor.UniformDataType.FILE,
+  uniformTypeDescriptor.UniformDataType.FILE_URI,
+  uniformTypeDescriptor.UniformDataType.FOLDER,
+  uniformTypeDescriptor.UniformDataType.DIRECTORY,
+  uniformTypeDescriptor.UniformDataType.COMPOSITE_OBJECT,
+  uniformTypeDescriptor.UniformDataType.PDF,
+  uniformTypeDescriptor.UniformDataType.WORD_DOC,
+  uniformTypeDescriptor.UniformDataType.EXCEL,
+  uniformTypeDescriptor.UniformDataType.PPT,
+  uniformTypeDescriptor.UniformDataType.OPENXML,
+  uniformTypeDescriptor.UniformDataType.WORDPROCESSINGML_DOCUMENT,
+  uniformTypeDescriptor.UniformDataType.SPREADSHEETML_SHEET,
+  uniformTypeDescriptor.UniformDataType.PRESENTATIONML_PRESENTATION,
+  uniformTypeDescriptor.UniformDataType.OPENDOCUMENT,
+  uniformTypeDescriptor.UniformDataType.OPENDOCUMENT_TEXT,
+  uniformTypeDescriptor.UniformDataType.OPENDOCUMENT_SPREADSHEET,
+  uniformTypeDescriptor.UniformDataType.OPENDOCUMENT_PRESENTATION,
+  uniformTypeDescriptor.UniformDataType.TEXT,
+  uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
+  uniformTypeDescriptor.UniformDataType.RICH_TEXT,
+  uniformTypeDescriptor.UniformDataType.SOURCE_CODE,
+  uniformTypeDescriptor.UniformDataType.MARKDOWN,
+  uniformTypeDescriptor.UniformDataType.XML,
+  uniformTypeDescriptor.UniformDataType.HTML,
+  uniformTypeDescriptor.UniformDataType.DELIMITED_VALUES_TEXT,
+  uniformTypeDescriptor.UniformDataType.COMMA_SEPARATED_VALUES_TEXT,
+  uniformTypeDescriptor.UniformDataType.TAB_SEPARATED_VALUES_TEXT,
+  uniformTypeDescriptor.UniformDataType.ARCHIVE,
+  uniformTypeDescriptor.UniformDataType.ZIP_ARCHIVE,
+  uniformTypeDescriptor.UniformDataType.TAR_ARCHIVE,
+  uniformTypeDescriptor.UniformDataType.GNU_ZIP_ARCHIVE,
+  uniformTypeDescriptor.UniformDataType.OCTET_STREAM,
+  uniformTypeDescriptor.UniformDataType.MEDIA,
+  uniformTypeDescriptor.UniformDataType.IMAGE,
+  uniformTypeDescriptor.UniformDataType.VIDEO,
+  uniformTypeDescriptor.UniformDataType.AUDIO
+];
 
 const APP_CSP =
   "default-src 'self' https://app.cleardiff.local; " +
@@ -277,6 +315,180 @@ struct Index {
     this.armReadyTimer();
   }
 
+  private isUtdMatch(utd: string, baseType: string): boolean {
+    if (!utd) return false;
+    if (utd === baseType) return true;
+    try {
+      const desc = uniformTypeDescriptor.getTypeDescriptor(utd);
+      return desc ? desc.belongsTo(baseType) : false;
+    } catch {
+      return false;
+    }
+  }
+
+  private extractDroppedUri(rec: unifiedDataChannel.UnifiedRecord): string {
+    const types: string[] = [];
+    const primaryType = rec.getType();
+    if (primaryType) {
+      types.push(primaryType);
+    }
+    try {
+      const allTypes = rec.getTypes();
+      if (allTypes) {
+        for (let i = 0; i < allTypes.length; i++) {
+          const t = allTypes[i];
+          if (t && !types.includes(t)) {
+            types.push(t);
+          }
+        }
+      }
+    } catch {
+      // Fallback to primaryType when getTypes() is unavailable
+    }
+
+    let isFolder = false;
+    let isFileLike = false;
+    let hasFileUriEntry = false;
+    let isPlainText = false;
+
+    for (let i = 0; i < types.length; i++) {
+      const t = types[i];
+      if (
+        t === uniformTypeDescriptor.UniformDataType.FOLDER ||
+        t === uniformTypeDescriptor.UniformDataType.DIRECTORY ||
+        this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.FOLDER) ||
+        this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.DIRECTORY)
+      ) {
+        isFolder = true;
+        isFileLike = true;
+      }
+      if (t === uniformTypeDescriptor.UniformDataType.FILE_URI || t === 'general.file-uri') {
+        hasFileUriEntry = true;
+        isFileLike = true;
+      }
+      if (
+        !isFileLike &&
+        (
+          this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.FILE) ||
+          this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.FILE_URI) ||
+          this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.COMPOSITE_OBJECT) ||
+          this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.ARCHIVE) ||
+          this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.MEDIA) ||
+          this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.OCTET_STREAM) ||
+          this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.ENTITY) ||
+          this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.TEXT)
+        )
+      ) {
+        isFileLike = true;
+      }
+      if (
+        t === uniformTypeDescriptor.UniformDataType.PLAIN_TEXT ||
+        this.isUtdMatch(t, uniformTypeDescriptor.UniformDataType.TEXT)
+      ) {
+        isPlainText = true;
+      }
+    }
+
+    if (isFolder) {
+      try {
+        const folderRec = rec as unifiedDataChannel.Folder;
+        if (typeof folderRec.folderUri === 'string' && folderRec.folderUri.trim()) {
+          return folderRec.folderUri.trim();
+        }
+        if (typeof folderRec.uri === 'string' && folderRec.uri.trim()) {
+          return folderRec.uri.trim();
+        }
+      } catch {
+        // Continue to remaining extraction paths
+      }
+    }
+
+    if (hasFileUriEntry) {
+      try {
+        const entry = rec.getEntry(uniformTypeDescriptor.UniformDataType.FILE_URI);
+        if (typeof entry === 'string' && entry.trim()) {
+          return entry.trim();
+        }
+        if (entry && typeof entry === 'object') {
+          const fileUriObj = entry as uniformDataStruct.FileUri;
+          if (typeof fileUriObj.oriUri === 'string' && fileUriObj.oriUri.trim()) {
+            return fileUriObj.oriUri.trim();
+          }
+        }
+      } catch {
+        // Continue to getValue / File.uri fallbacks
+      }
+      try {
+        const val = rec.getValue();
+        if (typeof val === 'string' && val.trim()) {
+          return val.trim();
+        }
+        if (val && typeof val === 'object') {
+          const fileUriVal = val as uniformDataStruct.FileUri;
+          if (typeof fileUriVal.oriUri === 'string' && fileUriVal.oriUri.trim()) {
+            return fileUriVal.oriUri.trim();
+          }
+        }
+      } catch {
+        // Continue to File.uri fallback
+      }
+    }
+
+    if (isFileLike || types.length > 0) {
+      try {
+        const fileRec = rec as unifiedDataChannel.File;
+        if (typeof fileRec.uri === 'string' && fileRec.uri.trim()) {
+          return fileRec.uri.trim();
+        }
+      } catch {
+        // Continue to folder / plain text fallbacks
+      }
+      try {
+        const folderFallback = rec as unifiedDataChannel.Folder;
+        if (typeof folderFallback.folderUri === 'string' && folderFallback.folderUri.trim()) {
+          return folderFallback.folderUri.trim();
+        }
+      } catch {
+        // Continue
+      }
+    }
+
+    if (isPlainText) {
+      try {
+        const textRec = rec as unifiedDataChannel.PlainText;
+        if (typeof textRec.textContent === 'string' && textRec.textContent.trim()) {
+          const textCandidate = textRec.textContent.trim();
+          if (HarmonyRuntimeHolder.isSafeExternalFileUri(textCandidate)) {
+            return textCandidate;
+          }
+        }
+      } catch {
+        // Continue
+      }
+      try {
+        const textEntry = rec.getEntry(uniformTypeDescriptor.UniformDataType.PLAIN_TEXT);
+        if (typeof textEntry === 'string' && textEntry.trim()) {
+          const textCandidate = textEntry.trim();
+          if (HarmonyRuntimeHolder.isSafeExternalFileUri(textCandidate)) {
+            return textCandidate;
+          }
+        } else if (textEntry && typeof textEntry === 'object') {
+          const plainObj = textEntry as uniformDataStruct.PlainText;
+          if (typeof plainObj.textContent === 'string' && plainObj.textContent.trim()) {
+            const textCandidate = plainObj.textContent.trim();
+            if (HarmonyRuntimeHolder.isSafeExternalFileUri(textCandidate)) {
+              return textCandidate;
+            }
+          }
+        }
+      } catch {
+        // Ignore plain-text fallback failure
+      }
+    }
+
+    return '';
+  }
+
   private handleNativeDrop(event: DragEvent): void {
     try {
       const dragData = event.getData();
@@ -287,26 +499,7 @@ struct Index {
       const seen = new Set<string>();
       for (let i = 0; i < records.length; i++) {
         if (uris.length >= MAX_DROPPED_URIS) break;
-        const rec = records[i];
-        const recType = rec.getType();
-        let candidate = '';
-        if (
-          recType === uniformTypeDescriptor.UniformDataType.FOLDER ||
-          recType === uniformTypeDescriptor.UniformDataType.DIRECTORY
-        ) {
-          const folderRec = rec as unifiedDataChannel.Folder;
-          candidate = folderRec.folderUri || folderRec.uri || '';
-        } else if (
-          recType === uniformTypeDescriptor.UniformDataType.FILE ||
-          recType === uniformTypeDescriptor.UniformDataType.FILE_URI ||
-          recType === 'general.file-uri' ||
-          recType === uniformTypeDescriptor.UniformDataType.IMAGE ||
-          recType === uniformTypeDescriptor.UniformDataType.VIDEO ||
-          recType === uniformTypeDescriptor.UniformDataType.AUDIO
-        ) {
-          const fileRec = rec as unifiedDataChannel.File;
-          candidate = fileRec.uri || '';
-        }
+        const candidate = this.extractDroppedUri(records[i]);
         const trimmed = candidate.trim();
         if (trimmed && HarmonyRuntimeHolder.isSafeExternalFileUri(trimmed) && !seen.has(trimmed)) {
           seen.add(trimmed);
@@ -858,15 +1051,7 @@ struct Index {
       .width('100%')
       .height('100%')
       .backgroundColor(this.isDarkMode ? '#1E1F22' : '#F4F6F9')
-      .allowDrop([
-        uniformTypeDescriptor.UniformDataType.FILE,
-        uniformTypeDescriptor.UniformDataType.FILE_URI,
-        uniformTypeDescriptor.UniformDataType.FOLDER,
-        uniformTypeDescriptor.UniformDataType.DIRECTORY,
-        uniformTypeDescriptor.UniformDataType.IMAGE,
-        uniformTypeDescriptor.UniformDataType.VIDEO,
-        uniformTypeDescriptor.UniformDataType.AUDIO
-      ])
+      .allowDrop(ALLOWED_DROP_TYPES)
       .onDrop((event: DragEvent) => {
         this.handleNativeDrop(event);
       })

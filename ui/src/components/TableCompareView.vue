@@ -656,7 +656,7 @@ function extOf(p: string): string {
 function isEditablePath(p: string): boolean {
   const trimmed = p.trim();
   if (!trimmed) return false;
-  if (trimmed.includes('!/') || trimmed.startsWith('git::') || trimmed.startsWith('demo://')) return false;
+  if (trimmed.includes('!/') || trimmed.startsWith('git::')) return false;
   return !['xlsx', 'xls', 'xlsm', 'xlsb', 'ods', 'json'].includes(extOf(trimmed));
 }
 const leftEditable = computed(() => isEditablePath(loadedLeftPath.value));
@@ -684,12 +684,31 @@ function cellView(row: TableAlignedRow, ci: number) {
   const r = rEdited ? rightEdits.value.get(rk!)! : (c?.right ?? '');
   let equal = c?.equal ?? true;
   if ((lEdited || rEdited) && row.status !== 'leftOnly' && row.status !== 'rightOnly') {
-    const norm = (s: string) => {
-      let v = ignoreWhitespace.value ? s.trim() : s;
-      if (ignoreCase.value) v = v.toLowerCase();
-      return v;
-    };
-    equal = !!col?.ignored || norm(l) === norm(r);
+    if (col?.ignored) {
+      equal = true;
+    } else {
+      const norm = (s: string) => {
+        let v = ignoreWhitespace.value ? s.trim() : s;
+        if (ignoreCase.value) v = v.toLowerCase();
+        return v;
+      };
+      equal = norm(l) === norm(r);
+      if (!equal) {
+        const tolRaw = numericTol.value.trim();
+        if (tolRaw !== '') {
+          const tol = Number(tolRaw);
+          const lTrim = l.trim();
+          const rTrim = r.trim();
+          if (Number.isFinite(tol) && tol >= 0 && lTrim !== '' && rTrim !== '') {
+            const ln = Number(lTrim);
+            const rn = Number(rTrim);
+            if (Number.isFinite(ln) && Number.isFinite(rn) && Math.abs(ln - rn) <= tol) {
+              equal = true;
+            }
+          }
+        }
+      }
+    }
   }
   return { l, r, equal, edited: lEdited || rEdited, ignored: !!col?.ignored };
 }
@@ -934,10 +953,65 @@ watch(searchMatches, (list) => {
   else if (activeMatchIdx.value >= list.length) activeMatchIdx.value = list.length - 1;
 });
 
-function onKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && pendingCount.value > 0) {
-    e.preventDefault();
-    void saveEdits();
+// Diff-row navigation (F7 / Shift+F7)
+const activeDiffRowIdx = ref<number>(-1);
+const diffRowIndices = computed<number[]>(() => {
+  const rows = visibleRows.value;
+  const out: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].status !== 'same') out.push(i);
+  }
+  return out;
+});
+
+watch([result, filterMode], () => {
+  activeDiffRowIdx.value = -1;
+});
+
+function jumpDiffRow(step: 1 | -1) {
+  const list = diffRowIndices.value;
+  if (list.length === 0) {
+    emit('notify', t('tblNoDiffRows'), 'info');
+    return;
+  }
+  let nextRowIdx: number;
+  const cur = activeDiffRowIdx.value;
+  if (step === 1) {
+    const found = list.find((idx) => idx > cur);
+    if (found !== undefined) {
+      nextRowIdx = found;
+    } else {
+      nextRowIdx = list[0];
+      if (cur >= 0 && list.length > 1) {
+        emit('notify', tr('已回到首个差异行', 'Wrapped to first diff row'), 'info');
+      }
+    }
+  } else {
+    let found = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i] < cur) {
+        found = list[i];
+        break;
+      }
+    }
+    if (found >= 0) {
+      nextRowIdx = found;
+    } else {
+      nextRowIdx = list[list.length - 1];
+      if (cur >= 0 && list.length > 1) {
+        emit('notify', tr('已回到末尾差异行', 'Wrapped to last diff row'), 'info');
+      }
+    }
+  }
+  activeDiffRowIdx.value = nextRowIdx;
+  const el = scrollEl.value;
+  if (!el) return;
+  const rowTop = rowOffsets.value[nextRowIdx] ?? 0;
+  const rowBot = rowOffsets.value[nextRowIdx + 1] ?? rowTop + ROW_H;
+  const visTop = el.scrollTop;
+  const visH = Math.max(100, el.clientHeight - HEAD_H);
+  if (rowTop < visTop || rowBot > visTop + visH) {
+    el.scrollTop = Math.max(0, rowTop - Math.floor(visH / 3));
   }
 }
 
@@ -952,7 +1026,21 @@ function isBlockedByOverlay(): boolean {
 function onWindowKeydown(e: KeyboardEvent) {
   if (!rootEl.value || rootEl.value.offsetParent === null || !result.value) return;
   if (isBlockedByOverlay()) return;
-  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+  const key = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 's') {
+    if (editor.value) applyEditor();
+    if (pendingCount.value > 0) {
+      e.preventDefault();
+      void saveEdits();
+    }
+    return;
+  }
+  if (e.key === 'F7') {
+    e.preventDefault();
+    jumpDiffRow(e.shiftKey ? -1 : 1);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'f') {
     e.preventDefault();
     openSearch();
   } else if (e.key === 'F3' && searchOpen.value) {
@@ -976,7 +1064,17 @@ function csvField(v: string): string {
 async function exportDiffCsv() {
   if (!result.value) return;
   try {
-    const headerLine = ['Status', 'LeftRow', 'RightRow', 'Key', ...result.value.headers.flatMap((h) => [`${h} (L)`, `${h} (R)`])]
+    const cols = shownCols.value;
+    const headerLine = [
+      'Status',
+      'LeftRow',
+      'RightRow',
+      'Key',
+      ...cols.flatMap((ci) => {
+        const h = columns.value[ci]?.name ?? result.value!.headers[ci] ?? `#${ci + 1}`;
+        return [`${h} (L)`, `${h} (R)`];
+      }),
+    ]
       .map(csvField)
       .join(',');
     const lines = [headerLine];
@@ -986,7 +1084,10 @@ async function exportDiffCsv() {
         String(r.leftRowNo ?? ''),
         String(r.rightRowNo ?? ''),
         r.keyLabel ?? '',
-        ...r.cells.flatMap((c) => [c.left ?? '', c.right ?? '']),
+        ...cols.flatMap((ci) => {
+          const v = cellView(r, ci);
+          return [r.status === 'rightOnly' ? '' : v.l, r.status === 'leftOnly' ? '' : v.r];
+        }),
       ];
       lines.push(vals.map(csvField).join(','));
     }
@@ -1100,10 +1201,27 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="rootEl" class="session-view" @keydown="onKeydown" @contextmenu="onViewContextMenu">
+  <div ref="rootEl" class="session-view" @contextmenu="onViewContextMenu">
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
+      </button>
+      <div class="toolbar-sep" />
+      <button
+        class="btn sm"
+        :disabled="!result || diffRowIndices.length === 0"
+        :title="`${t('tblPrevDiffRow')} (Shift+F7)`"
+        @click="jumpDiffRow(-1)"
+      >
+        <Icon name="arrowUp" :size="13" />
+      </button>
+      <button
+        class="btn sm"
+        :disabled="!result || diffRowIndices.length === 0"
+        :title="`${t('tblNextDiffRow')} (F7)`"
+        @click="jumpDiffRow(1)"
+      >
+        <Icon name="arrowDown" :size="13" />
       </button>
       <div class="toolbar-sep" />
       <button class="btn sm" :class="{ active: filterMode === 'all' }" @click="filterMode = 'all'">{{ t('filterAll') }}</button>
@@ -1313,7 +1431,7 @@ onUnmounted(() => {
           v-for="item in renderRows"
           :key="item.row.rowIndex"
           class="t-row"
-          :class="`tr-${item.row.status}`"
+          :class="[`tr-${item.row.status}`, { 'tr-active-diff': item.idx === activeDiffRowIdx }]"
           :style="{ top: `${item.top}px`, height: `${item.h}px`, width: `${totalWidth}px` }"
         >
           <div class="fx">
@@ -1685,6 +1803,10 @@ onUnmounted(() => {
 .val-r {
   color: var(--diff-green);
   font-weight: 600;
+}
+.t-row.tr-active-diff {
+  box-shadow: inset 0 0 0 2px var(--accent);
+  z-index: 2;
 }
 .st-dot {
   display: inline-block;

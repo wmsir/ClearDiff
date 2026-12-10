@@ -8,6 +8,7 @@ import { isHarmonyRuntime, pickFile, readClipboardText, readTextFile, saveFileDi
 import type { SessionKind } from '../api/types';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import { basename, countLines, detectLanguage } from '../utils/format';
+import { isDocumentPath, plainExportName } from '../utils/documentText';
 import {
   invokeApplyPatchText,
   invokeParseUnifiedPatch,
@@ -487,10 +488,16 @@ async function savePatchedOutput(saveAs: boolean) {
 
   let outPath = saveAs ? '' : targetPathInput.value.trim();
   const isVirtual = outPath.startsWith('git::') || outPath.includes('!/');
-  const needDialog = !outPath || isVirtual;
+  const isDocTarget = isDocumentPath(outPath);
+  if (isDocTarget) {
+    emit('notify', t('docOverwriteBlocked'), 'info');
+    outPath = '';
+  }
+  const needDialog = !outPath || isVirtual || isDocTarget;
   if (needDialog) {
+    const rawTarget = targetPathInput.value.trim();
     const suggested =
-      basename(targetPathInput.value.trim()) ||
+      (rawTarget && isDocumentPath(rawTarget) ? plainExportName(rawTarget) : basename(rawTarget)) ||
       basename(activeFilePatch.value?.newPath || '') ||
       'patched.txt';
     const picked = await saveFileDialog(
@@ -498,7 +505,16 @@ async function savePatchedOutput(saveAs: boolean) {
       suggested,
     );
     if (!picked) return;
+    if (isDocumentPath(picked)) {
+      emit('notify', t('docOverwriteBlocked'), 'error');
+      return;
+    }
     outPath = picked;
+  }
+
+  if (isDocumentPath(outPath)) {
+    emit('notify', t('docOverwriteBlocked'), 'error');
+    return;
   }
 
   try {
