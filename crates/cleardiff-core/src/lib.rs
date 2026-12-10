@@ -239,6 +239,19 @@ pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> Se
     // Support virtual archive entry paths (`archive.zip!/inner/file.png`) by inspecting the inner name.
     let effective_left = left.to_string_lossy();
     let effective_right = right.to_string_lossy();
+    fn effective_name(raw: &str) -> &str {
+        split_archive_virtual_path(raw)
+            .map(|(_, inner)| inner)
+            .unwrap_or(raw)
+    }
+    // Route to TextCompare whenever either side is a supported document format (including
+    // cross-format comparisons like `notes.txt` vs `contract.pdf` or `draft.doc`) before
+    // binary head-byte sniffing can misclassify the document container as HexCompare.
+    if document::document_format_of_name(effective_name(&effective_left)).is_some()
+        || document::document_format_of_name(effective_name(&effective_right)).is_some()
+    {
+        return SessionKind::TextCompare;
+    }
     let ext_from = |raw: &str, p: &Path| -> Option<String> {
         let target = split_archive_virtual_path(raw)
             .map(|(_, inner)| Path::new(inner))
@@ -257,8 +270,10 @@ pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> Se
             SessionKind::PictureCompare
         }
         "csv" | "tsv" | "xlsx" | "xls" | "xlsm" | "ods" => SessionKind::TableCompare,
-        "docx" | "docm" | "dotx" | "dotm" | "odt" | "ott" | "rtf" | "pdf" | "pptx" | "pptm"
-        | "potx" | "odp" | "otp" => SessionKind::TextCompare,
+        "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" | "odt" | "ott" | "rtf" | "pdf"
+        | "pptx" | "pptm" | "potx" | "ppt" | "pps" | "pot" | "odp" | "otp" => {
+            SessionKind::TextCompare
+        }
         "exe" | "dll" | "so" | "dylib" | "bin" | "dat" | "o" | "obj" | "a" | "lib" | "wasm"
         | "class" | "pyc" | "mp3" | "mp4" | "mkv" | "wav" | "flac" | "sqlite" | "db" | "tar"
         | "gz" | "7z" | "rar" => SessionKind::HexCompare,
@@ -428,5 +443,50 @@ mod tests {
             assert_eq!(bare, home);
             assert!(resolve_user_path("~/../escape.txt").is_err());
         }
+    }
+
+    #[test]
+    fn routes_cross_format_and_legacy_office_documents_to_text_compare() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_session_kind_doc_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let txt_path = tmp.join("notes.txt");
+        let pdf_path = tmp.join("contract.pdf");
+        let doc_path = tmp.join("legacy.doc");
+        std::fs::write(&txt_path, b"Plain text notes\n").unwrap();
+        // Write realistic binary bytes (including NUL) so head-byte sniffing would see binary.
+        std::fs::write(&pdf_path, b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\x00\x00\x01\x02").unwrap();
+        std::fs::write(&doc_path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00\x00\x00").unwrap();
+
+        assert_eq!(
+            detect_session_kind(&txt_path, &pdf_path, None),
+            SessionKind::TextCompare
+        );
+        assert_eq!(
+            detect_session_kind(&txt_path, &doc_path, None),
+            SessionKind::TextCompare
+        );
+        assert_eq!(
+            detect_session_kind(Path::new("a.doc"), Path::new("b.doc"), None),
+            SessionKind::TextCompare
+        );
+        assert_eq!(
+            detect_session_kind(Path::new("a.ppt"), Path::new("b.ppt"), None),
+            SessionKind::TextCompare
+        );
+        assert_eq!(
+            detect_session_kind(
+                Path::new("notes.txt"),
+                Path::new("bundle.zip!/docs/contract.doc"),
+                None
+            ),
+            SessionKind::TextCompare
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

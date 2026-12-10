@@ -5,10 +5,11 @@
  */
 import { extractZipEntry, parseZipIndex } from '../api/zipXlsxWeb';
 
-export type DocumentFormatId = 'docx' | 'odt' | 'pptx' | 'odp' | 'rtf' | 'pdf';
+export type DocumentFormatId = 'docx' | 'doc' | 'odt' | 'pptx' | 'ppt' | 'odp' | 'rtf' | 'pdf';
 export type DocumentFormat = DocumentFormatId;
 
 const MAX_DOC_DECOMPRESSED_BYTES = 48 * 1024 * 1024; // 48 MiB cumulative XML / PDF budget
+const MAX_CFBF_STREAM_BYTES = 32 * 1024 * 1024; // 32 MiB per OLE2 / CFBF stream
 const MAX_PDF_STREAM_BYTES = 16 * 1024 * 1024; // 16 MiB per PDF FlateDecode stream
 const MAX_EXTRACTED_CHARS = 8_000_000;
 const MAX_BFRANGE_SPAN = 65_536;
@@ -18,11 +19,16 @@ const DOCUMENT_EXT: Record<string, DocumentFormatId> = {
   docm: 'docx',
   dotx: 'docx',
   dotm: 'docx',
+  doc: 'doc',
+  dot: 'doc',
   odt: 'odt',
   ott: 'odt',
   pptx: 'pptx',
   pptm: 'pptx',
   potx: 'pptx',
+  ppt: 'ppt',
+  pps: 'ppt',
+  pot: 'ppt',
   odp: 'odp',
   otp: 'odp',
   rtf: 'rtf',
@@ -42,7 +48,7 @@ export function isDocumentPath(path: string): boolean {
 
 export function plainExportName(path: string): string {
   const base = (path.split(/[\\/]/).pop() || 'document').replace(
-    /\.(docx|docm|dotx|dotm|odt|ott|pptx|pptm|potx|odp|otp|rtf|pdf)$/i,
+    /\.(docx|docm|dotx|dotm|doc|dot|odt|ott|pptx|pptm|potx|ppt|pps|pot|odp|otp|rtf|pdf)$/i,
     '',
   );
   return `${base || 'document'}.txt`;
@@ -54,10 +60,18 @@ export function documentExtractionNote(kind: DocumentFormat, isEn = false): stri
       return isEn
         ? 'Word body text extracted read-only (revisions accepted; headers, footers, and images are not included)'
         : '已提取 Word 正文（只读，按接受全部修订处理，不含页眉页脚与图片）';
+    case 'doc':
+      return isEn
+        ? 'Legacy Word (.doc) body text extracted read-only (headers, footers, and images are not included)'
+        : '已提取旧版 Word (.doc) 正文（只读，不含页眉页脚与图片）';
     case 'pptx':
       return isEn
         ? 'PowerPoint slide text extracted read-only (pictures and layout are not included)'
         : '已提取演示文稿幻灯片正文（只读，不含图片与版式）';
+    case 'ppt':
+      return isEn
+        ? 'Legacy PowerPoint (.ppt) slide text extracted read-only (pictures and layout are not included)'
+        : '已提取旧版 PowerPoint (.ppt) 幻灯片正文（只读，不含图片与版式）';
     case 'odt':
       return isEn
         ? 'ODT body text extracted read-only (images are not included)'
@@ -77,6 +91,46 @@ export function documentExtractionNote(kind: DocumentFormat, isEn = false): stri
   }
 }
 
+async function extractOoxmlPackage(
+  bytes: Uint8Array,
+  singleEntry: string,
+  slides: boolean,
+): Promise<string> {
+  if (!slides) {
+    return extractWordprocessingXml(await readZipText(bytes, singleEntry));
+  }
+  const index = parseZipIndex(bytes);
+  const slideEntries = index.entries
+    .map((entry) => entry.relPath)
+    .filter((rel) => /^ppt\/slides\/slide\d+\.xml$/i.test(rel))
+    .sort((a, b) => slideNum(a) - slideNum(b));
+  if (slideEntries.length === 0) {
+    throw new Error('演示文稿中没有幻灯片正文 / Presentation has no slide text');
+  }
+  const parts: string[] = [];
+  let totalXmlBytes = 0;
+  let totalChars = 0;
+  const dec = new TextDecoder('utf-8');
+  for (const rel of slideEntries) {
+    const slideBytes = await extractZipEntry(index, rel);
+    totalXmlBytes += slideBytes.byteLength;
+    if (totalXmlBytes > MAX_DOC_DECOMPRESSED_BYTES) {
+      throw new Error(
+        '演示文稿解压体积超出安全上限 (48 MB) / Presentation decompressed XML size exceeds safety limit (48 MB)',
+      );
+    }
+    const slideText = extractWordprocessingXml(dec.decode(slideBytes));
+    if (totalChars + slideText.length > MAX_EXTRACTED_CHARS) {
+      parts.push(slideText.slice(0, Math.max(0, MAX_EXTRACTED_CHARS - totalChars)));
+      totalChars = MAX_EXTRACTED_CHARS + 1;
+      break;
+    }
+    parts.push(slideText);
+    totalChars += slideText.length;
+  }
+  return parts.join('\n');
+}
+
 export async function extractDocumentFromBytes(
   fileName: string,
   bytes: Uint8Array,
@@ -85,42 +139,17 @@ export async function extractDocumentFromBytes(
   if (!format) return null;
   let text = '';
   if (format === 'docx') {
-    text = extractWordprocessingXml(await readZipText(bytes, 'word/document.xml'));
+    text = await extractOoxmlPackage(bytes, 'word/document.xml', false);
+  } else if (format === 'doc') {
+    text = await extractLegacyDoc(bytes);
   } else if (format === 'pptx') {
-    const index = parseZipIndex(bytes);
-    const slides = index.entries
-      .map((entry) => entry.relPath)
-      .filter((rel) => /^ppt\/slides\/slide\d+\.xml$/i.test(rel))
-      .sort((a, b) => slideNum(a) - slideNum(b));
-    if (slides.length === 0) {
-      throw new Error('演示文稿中没有幻灯片正文 / Presentation has no slide text');
-    }
-    const parts: string[] = [];
-    let totalXmlBytes = 0;
-    let totalChars = 0;
-    const dec = new TextDecoder('utf-8');
-    for (const rel of slides) {
-      const slideBytes = await extractZipEntry(index, rel);
-      totalXmlBytes += slideBytes.byteLength;
-      if (totalXmlBytes > MAX_DOC_DECOMPRESSED_BYTES) {
-        throw new Error(
-          '演示文稿解压体积超出安全上限 (48 MB) / Presentation decompressed XML size exceeds safety limit (48 MB)',
-        );
-      }
-      const slideText = extractWordprocessingXml(dec.decode(slideBytes));
-      if (totalChars + slideText.length > MAX_EXTRACTED_CHARS) {
-        parts.push(slideText.slice(0, Math.max(0, MAX_EXTRACTED_CHARS - totalChars)));
-        totalChars = MAX_EXTRACTED_CHARS + 1;
-        break;
-      }
-      parts.push(slideText);
-      totalChars += slideText.length;
-    }
-    text = parts.join('\n');
+    text = await extractOoxmlPackage(bytes, '', true);
+  } else if (format === 'ppt') {
+    text = await extractLegacyPpt(bytes);
   } else if (format === 'odt' || format === 'odp') {
     text = extractOdfXml(await readZipText(bytes, 'content.xml'));
   } else if (format === 'rtf') {
-    text = extractRtf(bytes);
+    text = extractRtfText(bytes);
   } else {
     text = await extractPdfText(bytes);
     if (!text.trim()) {
@@ -558,6 +587,10 @@ interface RtfState {
 }
 
 export function extractRtf(data: Uint8Array): string {
+  return extractRtfText(data);
+}
+
+export function extractRtfText(data: Uint8Array): string {
   if (data.length < 5 || data[0] !== 0x7b || data[1] !== 0x5c) {
     throw new Error('不是有效的 RTF / Not a valid RTF document');
   }
@@ -1803,4 +1836,1037 @@ async function inflateZlib(
     offset += ch.byteLength;
   }
   return out;
+}
+
+// ---------- OLE2 / CFBF (Compound File Binary Format) + Legacy .doc / .ppt Extractors ----------
+
+const CFBF_SIGNATURE = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1] as const;
+const CFBF_MAX_REG_SECT = 0xfffffffa;
+const CFBF_END_OF_CHAIN = 0xfffffffe;
+const CFBF_FREE_SECT = 0xffffffff;
+const CFBF_NO_STREAM = 0xffffffff;
+
+function readU16LE(buf: Uint8Array, off: number): number {
+  return buf[off] | (buf[off + 1] << 8);
+}
+
+function readU32LE(buf: Uint8Array, off: number): number {
+  return (
+    (buf[off] |
+      (buf[off + 1] << 8) |
+      (buf[off + 2] << 16) |
+      (buf[off + 3] << 24)) >>>
+    0
+  );
+}
+
+function isZipSignature(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04
+  );
+}
+
+function isCfbfSignature(bytes: Uint8Array): boolean {
+  if (bytes.length < 512) return false;
+  for (let i = 0; i < CFBF_SIGNATURE.length; i++) {
+    if (bytes[i] !== CFBF_SIGNATURE[i]) return false;
+  }
+  return true;
+}
+
+interface CfbfDirEntry {
+  name: string;
+  objectType: number;
+  leftSibling: number;
+  rightSibling: number;
+  childId: number;
+  startSector: number;
+  size: number;
+}
+
+export interface CfbfReader {
+  getStream(name: string): Uint8Array | null;
+  hasStream(name: string): boolean;
+}
+
+export function parseCfbf(bytes: Uint8Array): CfbfReader {
+  if (!isCfbfSignature(bytes)) {
+    throw new Error('不是有效的 OLE2 / CFBF 复合文档 / Not a valid OLE2 / CFBF compound file');
+  }
+  const majorVersion = readU16LE(bytes, 0x1a);
+  const byteOrder = readU16LE(bytes, 0x1c);
+  if (byteOrder !== 0xfffe) {
+    throw new Error('不支持的 OLE2 / CFBF 字节序 / Unsupported CFBF byte order');
+  }
+  const sectorShift = readU16LE(bytes, 0x1e);
+  if (sectorShift !== 9 && sectorShift !== 12) {
+    throw new Error(`无效的 CFBF 扇区大小移位 (${sectorShift}) / Invalid CFBF sector shift (${sectorShift})`);
+  }
+  const miniSectorShift = readU16LE(bytes, 0x20);
+  if (miniSectorShift < 4 || miniSectorShift >= sectorShift) {
+    throw new Error(
+      `无效的 CFBF Mini 扇区移位 (${miniSectorShift}) / Invalid CFBF mini-sector shift (${miniSectorShift})`,
+    );
+  }
+  const sectorSize = 1 << sectorShift;
+  const miniSectorSize = 1 << miniSectorShift;
+  const numFatSectors = readU32LE(bytes, 0x2c);
+  const firstDirSector = readU32LE(bytes, 0x30);
+  const miniStreamCutoff = readU32LE(bytes, 0x38);
+  const firstMiniFatSector = readU32LE(bytes, 0x3c);
+  const numMiniFatSectors = readU32LE(bytes, 0x40);
+  const firstDifatSector = readU32LE(bytes, 0x44);
+  const numDifatSectors = readU32LE(bytes, 0x48);
+
+  const sectorSlice = (sid: number): Uint8Array | null => {
+    if (sid > CFBF_MAX_REG_SECT) return null;
+    const start = (sid + 1) * sectorSize;
+    if (start < 0 || start >= bytes.length) return null;
+    const end = Math.min(bytes.length, start + sectorSize);
+    return bytes.subarray(start, end);
+  };
+
+  const totalFileSectors = Math.ceil(Math.max(0, bytes.length - sectorSize) / sectorSize) + 1;
+  const maxFatSectors = Math.min(Math.max(109, totalFileSectors + 2), 131_072);
+  const fatSectorLimit =
+    numFatSectors > 0 ? Math.min(numFatSectors, maxFatSectors) : maxFatSectors;
+
+  // 1. Collect FAT sector IDs from header DIFAT (109 slots) + chained DIFAT sectors.
+  const fatSectorIds: number[] = [];
+  for (let i = 0; i < 109 && fatSectorIds.length < fatSectorLimit; i++) {
+    const sid = readU32LE(bytes, 0x4c + i * 4);
+    if (sid <= CFBF_MAX_REG_SECT) {
+      fatSectorIds.push(sid);
+    }
+  }
+  if (
+    firstDifatSector <= CFBF_MAX_REG_SECT &&
+    numDifatSectors > 0 &&
+    fatSectorIds.length < fatSectorLimit
+  ) {
+    const visitedDifat = new Set<number>();
+    const entriesPerDifat = (sectorSize >>> 2) - 1;
+    let difatSid = firstDifatSector;
+    let difatSteps = 0;
+    const maxDifatSteps = Math.min(numDifatSectors, totalFileSectors + 2, 65_536);
+    while (
+      difatSid <= CFBF_MAX_REG_SECT &&
+      difatSteps < maxDifatSteps &&
+      fatSectorIds.length < fatSectorLimit
+    ) {
+      if (visitedDifat.has(difatSid)) {
+        throw new Error('OLE2/CFBF DIFAT 链表存在循环 / Cycle detected in CFBF DIFAT chain');
+      }
+      visitedDifat.add(difatSid);
+      difatSteps += 1;
+      const sec = sectorSlice(difatSid);
+      if (!sec) break;
+      for (let i = 0; i < entriesPerDifat && fatSectorIds.length < fatSectorLimit; i++) {
+        const off = i * 4;
+        if (off + 4 > sec.length) break;
+        const sid = readU32LE(sec, off);
+        if (sid <= CFBF_MAX_REG_SECT) {
+          fatSectorIds.push(sid);
+        }
+      }
+      const nextOff = entriesPerDifat * 4;
+      if (nextOff + 4 > sec.length) break;
+      difatSid = readU32LE(sec, nextOff);
+    }
+  }
+
+  // 2. Build FAT table.
+  const entriesPerSector = sectorSize >>> 2;
+  const fat = new Uint32Array(fatSectorIds.length * entriesPerSector);
+  fat.fill(CFBF_FREE_SECT);
+  for (let f = 0; f < fatSectorIds.length; f++) {
+    const sec = sectorSlice(fatSectorIds[f]);
+    if (!sec) continue;
+    const base = f * entriesPerSector;
+    for (let j = 0; j < entriesPerSector; j++) {
+      const off = j * 4;
+      if (off + 4 > sec.length) break;
+      fat[base + j] = readU32LE(sec, off);
+    }
+  }
+
+  const readFatChain = (
+    startSector: number,
+    expectedSize: number | null,
+    maxBytes = MAX_CFBF_STREAM_BYTES,
+  ): Uint8Array => {
+    if (expectedSize !== null && expectedSize > maxBytes) {
+      throw new Error(
+        'OLE2/CFBF 流体积超出安全上限 (32 MB) / CFBF stream size exceeds safety limit (32 MB)',
+      );
+    }
+    if (
+      expectedSize === 0 ||
+      startSector === CFBF_END_OF_CHAIN ||
+      startSector === CFBF_FREE_SECT ||
+      startSector > CFBF_MAX_REG_SECT
+    ) {
+      return new Uint8Array(0);
+    }
+    const visited = new Set<number>();
+    const chunks: Uint8Array[] = [];
+    let totalRead = 0;
+    let sid = startSector;
+    while (sid !== CFBF_END_OF_CHAIN && sid !== CFBF_FREE_SECT) {
+      if (sid > CFBF_MAX_REG_SECT) break;
+      if (visited.has(sid)) {
+        throw new Error('OLE2/CFBF FAT 链表存在循环 / Cycle detected in CFBF FAT chain');
+      }
+      visited.add(sid);
+      const sec = sectorSlice(sid);
+      if (!sec) break;
+      if (expectedSize !== null) {
+        const remaining = expectedSize - totalRead;
+        if (remaining <= 0) break;
+        const take = Math.min(sec.length, remaining);
+        chunks.push(sec.subarray(0, take));
+        totalRead += take;
+        if (totalRead >= expectedSize) break;
+      } else {
+        if (totalRead + sec.length > maxBytes) {
+          throw new Error(
+            'OLE2/CFBF 流体积超出安全上限 (32 MB) / CFBF stream size exceeds safety limit (32 MB)',
+          );
+        }
+        chunks.push(sec);
+        totalRead += sec.length;
+      }
+      sid = sid < fat.length ? fat[sid] : CFBF_END_OF_CHAIN;
+    }
+    const out = new Uint8Array(totalRead);
+    let pos = 0;
+    for (const ch of chunks) {
+      out.set(ch, pos);
+      pos += ch.byteLength;
+    }
+    return out;
+  };
+
+  // 3. Parse Directory Entries.
+  const dirBytes = readFatChain(firstDirSector, null, MAX_CFBF_STREAM_BYTES);
+  const dirEntries: Array<CfbfDirEntry | null> = [];
+  for (let off = 0; off + 128 <= dirBytes.length; off += 128) {
+    const objectType = dirBytes[off + 0x42];
+    if (objectType === 0) {
+      dirEntries.push(null);
+      continue;
+    }
+    const rawNameLen = Math.min(64, readU16LE(dirBytes, off + 0x40));
+    let name = '';
+    const charUnits = Math.floor(Math.max(0, rawNameLen) / 2);
+    for (let c = 0; c < charUnits; c++) {
+      const unit = readU16LE(dirBytes, off + c * 2);
+      if (unit === 0) break;
+      name += String.fromCharCode(unit);
+    }
+    const leftSibling = readU32LE(dirBytes, off + 0x44);
+    const rightSibling = readU32LE(dirBytes, off + 0x48);
+    const childId = readU32LE(dirBytes, off + 0x4c);
+    const startSector = readU32LE(dirBytes, off + 0x74);
+    const sizeLo = readU32LE(dirBytes, off + 0x78);
+    const sizeHi = majorVersion >= 4 ? readU32LE(dirBytes, off + 0x7c) : 0;
+    const size = sizeLo + sizeHi * 0x100000000;
+    dirEntries.push({
+      name,
+      objectType,
+      leftSibling,
+      rightSibling,
+      childId,
+      startSector,
+      size,
+    });
+  }
+
+  const rootEntry = dirEntries.find((e) => e !== null && e.objectType === 5) ?? null;
+
+  // 4. Lazily build MiniFAT and Root mini-stream.
+  let miniFatCache: Uint32Array | null = null;
+  let miniStreamCache: Uint8Array | null = null;
+
+  const ensureMiniStream = (): { miniFat: Uint32Array; miniStream: Uint8Array } => {
+    if (!miniFatCache) {
+      if (firstMiniFatSector <= CFBF_MAX_REG_SECT && numMiniFatSectors > 0) {
+        const mfBytes = readFatChain(firstMiniFatSector, null, MAX_CFBF_STREAM_BYTES);
+        const count = mfBytes.length >>> 2;
+        miniFatCache = new Uint32Array(count);
+        for (let i = 0; i < count; i++) {
+          miniFatCache[i] = readU32LE(mfBytes, i * 4);
+        }
+      } else {
+        miniFatCache = new Uint32Array(0);
+      }
+    }
+    if (!miniStreamCache) {
+      if (rootEntry && rootEntry.size > 0 && rootEntry.startSector <= CFBF_MAX_REG_SECT) {
+        miniStreamCache = readFatChain(rootEntry.startSector, rootEntry.size, MAX_CFBF_STREAM_BYTES);
+      } else {
+        miniStreamCache = new Uint8Array(0);
+      }
+    }
+    return { miniFat: miniFatCache, miniStream: miniStreamCache };
+  };
+
+  const readMiniChain = (startMiniSector: number, expectedSize: number): Uint8Array => {
+    if (expectedSize > MAX_CFBF_STREAM_BYTES) {
+      throw new Error(
+        'OLE2/CFBF 流体积超出安全上限 (32 MB) / CFBF stream size exceeds safety limit (32 MB)',
+      );
+    }
+    if (
+      expectedSize === 0 ||
+      startMiniSector === CFBF_END_OF_CHAIN ||
+      startMiniSector === CFBF_FREE_SECT ||
+      startMiniSector > CFBF_MAX_REG_SECT
+    ) {
+      return new Uint8Array(0);
+    }
+    const { miniFat, miniStream } = ensureMiniStream();
+    const visited = new Set<number>();
+    const chunks: Uint8Array[] = [];
+    let totalRead = 0;
+    let msid = startMiniSector;
+    while (msid !== CFBF_END_OF_CHAIN && msid !== CFBF_FREE_SECT) {
+      if (msid > CFBF_MAX_REG_SECT) break;
+      if (visited.has(msid)) {
+        throw new Error('OLE2/CFBF MiniFAT 链表存在循环 / Cycle detected in CFBF MiniFAT chain');
+      }
+      visited.add(msid);
+      const start = msid * miniSectorSize;
+      if (start >= miniStream.length) break;
+      const take = Math.min(miniSectorSize, miniStream.length - start, expectedSize - totalRead);
+      if (take <= 0) break;
+      chunks.push(miniStream.subarray(start, start + take));
+      totalRead += take;
+      if (totalRead >= expectedSize) break;
+      msid = msid < miniFat.length ? miniFat[msid] : CFBF_END_OF_CHAIN;
+    }
+    const out = new Uint8Array(totalRead);
+    let pos = 0;
+    for (const ch of chunks) {
+      out.set(ch, pos);
+      pos += ch.byteLength;
+    }
+    return out;
+  };
+
+  const findEntry = (name: string): CfbfDirEntry | null => {
+    const target = name.toLowerCase();
+    // Prefer direct children of Root Storage (avoids matching streams inside embedded sub-storages).
+    if (rootEntry && rootEntry.childId !== CFBF_NO_STREAM && rootEntry.childId < dirEntries.length) {
+      const stack: number[] = [rootEntry.childId];
+      const visited = new Set<number>();
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        if (id === CFBF_NO_STREAM || id >= dirEntries.length || visited.has(id)) continue;
+        visited.add(id);
+        const entry = dirEntries[id];
+        if (!entry) continue;
+        if (entry.objectType === 2 && entry.name.toLowerCase() === target) {
+          return entry;
+        }
+        if (entry.leftSibling !== CFBF_NO_STREAM) stack.push(entry.leftSibling);
+        if (entry.rightSibling !== CFBF_NO_STREAM) stack.push(entry.rightSibling);
+      }
+    }
+    // Fallback linear scan for minimal CFBF files without sibling tree pointers.
+    for (const entry of dirEntries) {
+      if (entry && entry.objectType === 2 && entry.name.toLowerCase() === target) {
+        return entry;
+      }
+    }
+    return null;
+  };
+
+  return {
+    hasStream(name: string): boolean {
+      return findEntry(name) !== null;
+    },
+    getStream(name: string): Uint8Array | null {
+      const entry = findEntry(name);
+      if (!entry) return null;
+      if (entry.size === 0) return new Uint8Array(0);
+      if (entry.size > MAX_CFBF_STREAM_BYTES) {
+        throw new Error(
+          'OLE2/CFBF 流体积超出安全上限 (32 MB) / CFBF stream size exceeds safety limit (32 MB)',
+        );
+      }
+      const useMini =
+        entry.size < miniStreamCutoff &&
+        rootEntry !== null &&
+        rootEntry.size > 0 &&
+        rootEntry.startSector <= CFBF_MAX_REG_SECT;
+      return useMini
+        ? readMiniChain(entry.startSector, entry.size)
+        : readFatChain(entry.startSector, entry.size, MAX_CFBF_STREAM_BYTES);
+    },
+  };
+}
+
+const HTML_SKIP_TAGS = new Set([
+  'script',
+  'style',
+  'head',
+  'noscript',
+  'template',
+  'fonts',
+  'styles',
+  'bindata',
+  'documentproperties',
+  'del',
+]);
+
+const HTML_BLOCK_CLOSE_TAGS = new Set([
+  'p',
+  'div',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'li',
+  'tr',
+  'blockquote',
+  'pre',
+  'section',
+  'article',
+  'header',
+  'footer',
+  'table',
+  'dt',
+  'dd',
+  'h',
+]);
+
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ensp: ' ',
+  emsp: ' ',
+  mdash: '\u2014',
+  ndash: '\u2013',
+  hellip: '\u2026',
+  copy: '\u00a9',
+  reg: '\u00ae',
+  trade: '\u2122',
+  ldquo: '\u201c',
+  rdquo: '\u201d',
+  lsquo: '\u2018',
+  rsquo: '\u2019',
+  middot: '\u00b7',
+};
+
+function htmlUnescape(input: string): string {
+  return input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (all, ent: string) => {
+    if (ent.startsWith('#x') || ent.startsWith('#X')) {
+      const code = Number.parseInt(ent.slice(2), 16);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : all;
+    }
+    if (ent.startsWith('#')) {
+      const code = Number.parseInt(ent.slice(1), 10);
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : all;
+    }
+    const mapped = HTML_NAMED_ENTITIES[ent.toLowerCase()];
+    return mapped !== undefined ? mapped : all;
+  });
+}
+
+function decodeHtmlXmlBytes(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le', { fatal: false }).decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be', { fatal: false }).decode(bytes.subarray(2));
+  }
+  const slice =
+    bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+      ? bytes.subarray(3)
+      : bytes;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(slice);
+  } catch {
+    try {
+      return new TextDecoder('gb18030', { fatal: false }).decode(slice);
+    } catch {
+      return new TextDecoder('windows-1252', { fatal: false }).decode(slice);
+    }
+  }
+}
+
+function findTagEnd(src: string, lt: number): number {
+  let quote = '';
+  for (let i = lt + 1; i < src.length; i++) {
+    const ch = src[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findRawCloseTag(src: string, from: number, tagName: string): number {
+  const needleLen = tagName.length;
+  let i = from;
+  while (i < src.length) {
+    const lt = src.indexOf('</', i);
+    if (lt < 0) return -1;
+    if (
+      lt + 2 + needleLen <= src.length &&
+      src.slice(lt + 2, lt + 2 + needleLen).toLowerCase() === tagName
+    ) {
+      const after = src[lt + 2 + needleLen] ?? '';
+      if (after === '>' || after === ' ' || after === '\t' || after === '\r' || after === '\n') {
+        const gt = src.indexOf('>', lt + 2 + needleLen);
+        return gt >= 0 ? gt + 1 : src.length;
+      }
+    }
+    i = lt + 2;
+  }
+  return -1;
+}
+
+function extractHtmlOrXmlText(bytes: Uint8Array): string {
+  const src = decodeHtmlXmlBytes(bytes).replace(/^\uFEFF/, '');
+  let pos = 0;
+  let out = '';
+  const skipStack: string[] = [];
+  let preDepth = 0;
+  let cellDepth = 0;
+
+  const appendText = (rawText: string) => {
+    if (!rawText || skipStack.length > 0 || out.length >= MAX_EXTRACTED_CHARS) return;
+    const unescaped = htmlUnescape(rawText);
+    if (preDepth > 0) {
+      out += unescaped;
+      return;
+    }
+    const collapsed = unescaped.replace(/[\t\r\n ]+/g, ' ');
+    if (collapsed === ' ') {
+      if (out.length === 0 || out.endsWith('\n') || out.endsWith('\t') || out.endsWith(' ')) return;
+      out += ' ';
+      return;
+    }
+    const cleaned =
+      out.length === 0 || out.endsWith('\n') || out.endsWith('\t') || out.endsWith(' ')
+        ? collapsed.replace(/^ +/, '')
+        : collapsed;
+    out += cleaned;
+  };
+
+  while (pos < src.length && out.length < MAX_EXTRACTED_CHARS) {
+    // When inside raw <script> or <style>, jump directly to its matching closing tag.
+    if (skipStack.length > 0) {
+      const top = skipStack[skipStack.length - 1];
+      if (top === 'script' || top === 'style') {
+        const nextPos = findRawCloseTag(src, pos, top);
+        if (nextPos < 0) break;
+        skipStack.pop();
+        pos = nextPos;
+        continue;
+      }
+    }
+
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) {
+      appendText(src.slice(pos));
+      break;
+    }
+    if (lt > pos) {
+      appendText(src.slice(pos, lt));
+    }
+    if (src.startsWith('<!--', lt)) {
+      const end = src.indexOf('-->', lt + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', lt)) {
+      const end = src.indexOf(']]>', lt + 9);
+      const body = end < 0 ? src.slice(lt + 9) : src.slice(lt + 9, end);
+      if (skipStack.length === 0) out += body;
+      pos = end < 0 ? src.length : end + 3;
+      continue;
+    }
+    const gt = findTagEnd(src, lt);
+    if (gt < 0) break;
+    const rawTag = src.slice(lt + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
+    const name = tag.local.toLowerCase();
+    if (!name) continue;
+
+    if (HTML_SKIP_TAGS.has(name)) {
+      if (tag.closing) {
+        const idx = skipStack.lastIndexOf(name);
+        if (idx >= 0) skipStack.splice(idx);
+      } else if (!tag.selfClosing) {
+        skipStack.push(name);
+      }
+      continue;
+    }
+    if (skipStack.length > 0) continue;
+
+    if (name === 'pre') {
+      if (tag.closing) preDepth = Math.max(0, preDepth - 1);
+      else if (!tag.selfClosing) preDepth += 1;
+    }
+
+    if (name === 'td' || name === 'th' || name === 'tc') {
+      if (tag.closing) {
+        cellDepth = Math.max(0, cellDepth - 1);
+        out = `${trimTrailingSpaces(out)}\t`;
+      } else if (!tag.selfClosing) {
+        cellDepth += 1;
+      }
+      continue;
+    }
+
+    if (!tag.closing && (name === 'br' || name === 'hr' || name === 'cr')) {
+      out = `${trimTrailingSpaces(out)}\n`;
+      continue;
+    }
+    if (!tag.closing && name === 'tab') {
+      out += '\t';
+      continue;
+    }
+    if (tag.closing && HTML_BLOCK_CLOSE_TAGS.has(name)) {
+      if (name === 'p' && cellDepth > 0) {
+        out = `${trimTrailingSpaces(out)} `;
+      } else {
+        out = `${out.replace(/[ \t]+$/g, '')}\n`;
+      }
+    }
+  }
+  return normalizeExtracted(out);
+}
+
+function cleanWordDocText(raw: string): string {
+  const out: string[] = [];
+  const fieldStack: Array<'inst' | 'result'> = [];
+  let i = 0;
+  let emitted = 0;
+  while (i < raw.length && emitted < MAX_EXTRACTED_CHARS) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x13) {
+      fieldStack.push('inst');
+      i += 1;
+      continue;
+    }
+    if (code === 0x14) {
+      if (fieldStack.length > 0) {
+        fieldStack[fieldStack.length - 1] = 'result';
+      }
+      i += 1;
+      continue;
+    }
+    if (code === 0x15) {
+      if (fieldStack.length > 0) {
+        fieldStack.pop();
+      }
+      i += 1;
+      continue;
+    }
+    // Skip any character while any enclosing field frame is still in instruction mode.
+    if (fieldStack.includes('inst')) {
+      i += 1;
+      continue;
+    }
+    if (code === 0x07) {
+      // Count consecutive table markers: trailing \x07\x07 ends a row (\n); single \x07 ends a cell (\t).
+      let run = 1;
+      while (i + run < raw.length && raw.charCodeAt(i + run) === 0x07) {
+        run += 1;
+      }
+      if (run === 1) {
+        out.push('\t');
+        emitted += 1;
+      } else {
+        for (let t = 0; t < run - 2; t++) {
+          out.push('\t');
+          emitted += 1;
+        }
+        out.push('\n');
+        emitted += 1;
+      }
+      i += run;
+      continue;
+    }
+    if (code === 0x0d) {
+      out.push('\n');
+      emitted += 1;
+      i += i + 1 < raw.length && raw.charCodeAt(i + 1) === 0x0a ? 2 : 1;
+      continue;
+    }
+    if (code === 0x0b || code === 0x0c || code === 0x0a) {
+      out.push('\n');
+      emitted += 1;
+      i += 1;
+      continue;
+    }
+    if (code === 0x09) {
+      out.push('\t');
+      emitted += 1;
+      i += 1;
+      continue;
+    }
+    if (code === 0x1e) {
+      out.push('-');
+      emitted += 1;
+      i += 1;
+      continue;
+    }
+    if (code < 0x20 || code === 0xfffc) {
+      i += 1;
+      continue;
+    }
+    out.push(raw[i]);
+    emitted += 1;
+    i += 1;
+  }
+  return normalizeExtracted(out.join(''));
+}
+
+function sniffDisguisedTextOffset(bytes: Uint8Array): number {
+  let pos = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    pos = 3;
+  }
+  while (
+    pos < bytes.length &&
+    (bytes[pos] === 0x20 || bytes[pos] === 0x09 || bytes[pos] === 0x0a || bytes[pos] === 0x0d)
+  ) {
+    pos += 1;
+  }
+  return pos;
+}
+
+function matchesAsciiPrefix(bytes: Uint8Array, offset: number, prefix: string): boolean {
+  if (offset + prefix.length > bytes.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (bytes[offset + i] !== prefix.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+export async function extractLegacyDoc(bytes: Uint8Array): Promise<string> {
+  if (bytes.length === 0) return '';
+
+  // 1. Sniff disguised formats commonly saved with a .doc extension.
+  if (isZipSignature(bytes)) {
+    return extractOoxmlPackage(bytes, 'word/document.xml', false);
+  }
+  const textStart = sniffDisguisedTextOffset(bytes);
+  if (matchesAsciiPrefix(bytes, textStart, '{\\rtf')) {
+    return extractRtfText(textStart > 0 ? bytes.subarray(textStart) : bytes);
+  }
+  const headText = decodeHtmlXmlBytes(bytes.subarray(0, Math.min(bytes.length, 512)))
+    .replace(/^\uFEFF/, '')
+    .trimStart()
+    .toLowerCase();
+  if (
+    headText.startsWith('<html') ||
+    headText.startsWith('<!doctype') ||
+    headText.startsWith('<w:worddocument') ||
+    headText.startsWith('<?xml')
+  ) {
+    const decoded = decodeHtmlXmlBytes(bytes);
+    const lowerDecoded = decoded.toLowerCase();
+    if (
+      lowerDecoded.includes('<w:worddocument') ||
+      (headText.startsWith('<?xml') && lowerDecoded.includes('<w:t'))
+    ) {
+      const ooxml = normalizeExtracted(extractWordprocessingXml(decoded));
+      if (ooxml) return ooxml;
+    }
+    return extractHtmlOrXmlText(bytes);
+  }
+
+  // 2. Real OLE2 / CFBF Word 97-2003 (.doc) binary document.
+  if (!isCfbfSignature(bytes)) {
+    throw new Error('不是有效的 Word (.doc) 文档 / Not a valid Word (.doc) document');
+  }
+  const cfbf = parseCfbf(bytes);
+  const wordStream = cfbf.getStream('WordDocument');
+  if (!wordStream || wordStream.length < 0x01aa) {
+    throw new Error(
+      'Word (.doc) 文档缺少有效的 WordDocument 流 / Word (.doc) is missing a valid WordDocument stream',
+    );
+  }
+
+  const wIdent = readU16LE(wordStream, 0x0000);
+  if (wIdent === 0xa5dc) {
+    throw new Error(
+      '不支持 Word 6.0/95 旧版格式，请另存为 .docx / Word 6.0/95 format is not supported; please save as .docx',
+    );
+  }
+  if (wIdent !== 0xa5ec) {
+    throw new Error(
+      `不支持的旧版 Word (.doc) 格式标识 (0x${wIdent.toString(16)}) / Unsupported legacy Word (.doc) FIB signature (0x${wIdent.toString(16)})`,
+    );
+  }
+  const flags = readU16LE(wordStream, 0x000a);
+  if ((flags & 0x0100) !== 0) {
+    throw new Error(
+      '加密 Word (.doc) 文档，无法提取正文 / Encrypted Word (.doc) document cannot be extracted',
+    );
+  }
+
+  const tableName = (flags & 0x0200) !== 0 ? '1Table' : '0Table';
+  const tableStream = cfbf.getStream(tableName);
+  if (!tableStream) {
+    throw new Error(
+      `Word (.doc) 文档缺少 ${tableName} 流 / Word (.doc) is missing ${tableName} stream`,
+    );
+  }
+
+  const ccpText = readU32LE(wordStream, 0x004c);
+  const fcClx = readU32LE(wordStream, 0x01a2);
+  const lcbClx = readU32LE(wordStream, 0x01a6);
+  if (ccpText === 0) return '';
+  if (lcbClx === 0 || fcClx >= tableStream.length) {
+    throw new Error(
+      'Word (.doc) 文档缺少有效的 Clx 正文索引 / Word (.doc) is missing a valid Clx piece table',
+    );
+  }
+
+  const clx = tableStream.subarray(fcClx, Math.min(tableStream.length, fcClx + lcbClx));
+  let pcdtPos = -1;
+  let pos = 0;
+  while (pos < clx.length) {
+    const clxt = clx[pos];
+    if (clxt === 0x01) {
+      if (pos + 3 > clx.length) break;
+      const cbGrpprl = readU16LE(clx, pos + 1);
+      pos += 3 + cbGrpprl;
+    } else if (clxt === 0x02) {
+      pcdtPos = pos;
+      break;
+    } else {
+      break;
+    }
+  }
+  if (pcdtPos < 0 || pcdtPos + 5 > clx.length) {
+    throw new Error(
+      'Word (.doc) 文档缺少 Pcdt 文本块表 / Word (.doc) is missing Pcdt piece descriptor table',
+    );
+  }
+
+  const lcbPlcPcd = readU32LE(clx, pcdtPos + 1);
+  const plcStart = pcdtPos + 5;
+  const plcEnd = Math.min(clx.length, plcStart + lcbPlcPcd);
+  const plc = clx.subarray(plcStart, plcEnd);
+  if (plc.length < 16) return '';
+
+  const pieceCount = Math.floor((plc.length - 4) / 12);
+  const pcdBase = (pieceCount + 1) * 4;
+  const cp1252Dec = new TextDecoder('windows-1252', { fatal: false });
+  const utf16LeDec = new TextDecoder('utf-16le', { fatal: false });
+  const chunks: string[] = [];
+  let totalChars = 0;
+
+  for (let i = 0; i < pieceCount && totalChars < MAX_EXTRACTED_CHARS; i++) {
+    const cpStart = readU32LE(plc, i * 4);
+    const cpEnd = readU32LE(plc, (i + 1) * 4);
+    if (cpStart >= ccpText) break;
+    const effectiveEnd = Math.min(cpEnd, ccpText);
+    if (effectiveEnd <= cpStart) continue;
+    const charCount = Math.min(effectiveEnd - cpStart, MAX_EXTRACTED_CHARS - totalChars);
+    const pcdOff = pcdBase + i * 8;
+    if (pcdOff + 8 > plc.length) break;
+    const fcRaw = readU32LE(plc, pcdOff + 2);
+    const isCompressed = (fcRaw & 0x40000000) !== 0;
+
+    if (isCompressed) {
+      const byteOff = (fcRaw & 0x3fffffff) >>> 1;
+      if (byteOff >= wordStream.length) continue;
+      const byteEnd = Math.min(wordStream.length, byteOff + charCount);
+      const decoded = cp1252Dec.decode(wordStream.subarray(byteOff, byteEnd));
+      chunks.push(decoded);
+      totalChars += decoded.length;
+    } else {
+      const byteOff = fcRaw & 0x3fffffff;
+      if (byteOff >= wordStream.length) continue;
+      const byteEnd = Math.min(wordStream.length, byteOff + charCount * 2);
+      const alignedEnd = byteOff + ((byteEnd - byteOff) & ~1);
+      const decoded = utf16LeDec.decode(wordStream.subarray(byteOff, alignedEnd));
+      chunks.push(decoded);
+      totalChars += decoded.length;
+    }
+  }
+
+  return cleanWordDocText(chunks.join(''));
+}
+
+const PPT_REC_SLIDE = 0x03ee;
+const PPT_REC_SLIDE_PERSIST = 0x03f3;
+const PPT_REC_MAIN_MASTER = 0x03f8;
+const PPT_REC_PPDRAWING = 0x040c;
+const PPT_REC_OFFICE_ART_CLIENT_TEXTBOX = 0xf00d;
+const PPT_REC_TEXT_CHARS_ATOM = 0x0fa0;
+const PPT_REC_TEXT_BYTES_ATOM = 0x0fa8;
+const PPT_REC_CRYPT_SESSION_10 = 0x2f14;
+const PPT_MAX_DEPTH = 32;
+
+function cleanPptAtomText(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code === 0x0d) {
+      out += '\n';
+      if (i + 1 < raw.length && raw.charCodeAt(i + 1) === 0x0a) i += 1;
+    } else if (code === 0x0b || code === 0x0c || code === 0x0a) {
+      out += '\n';
+    } else if (code === 0x09) {
+      out += '\t';
+    } else if (code >= 0x20 && code !== 0xfffc) {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+
+function formatPptSlideGroup(group: string[]): string {
+  if (group.length <= 1) return group[0] ?? '';
+  return group.map((text, idx) => `--- Slide ${idx + 1} ---\n${text}`).join('\n\n');
+}
+
+export async function extractLegacyPpt(bytes: Uint8Array): Promise<string> {
+  if (bytes.length === 0) return '';
+
+  const textStart = sniffDisguisedTextOffset(bytes);
+  const trimmed = textStart > 0 ? bytes.subarray(textStart) : bytes;
+  if (isZipSignature(trimmed)) {
+    return extractOoxmlPackage(trimmed, '', true);
+  }
+  if (!isCfbfSignature(bytes)) {
+    throw new Error(
+      '不是有效的 PowerPoint (.ppt) 文档 / Not a valid PowerPoint (.ppt) document',
+    );
+  }
+
+  const cfbf = parseCfbf(bytes);
+  const pptStream = cfbf.getStream('PowerPoint Document');
+  if (!pptStream) {
+    if (cfbf.hasStream('EncryptedPackage') || cfbf.hasStream('EncryptedSummary')) {
+      throw new Error(
+        '加密 PowerPoint (.ppt) 文档，无法提取正文 / Encrypted PowerPoint (.ppt) document cannot be extracted',
+      );
+    }
+    throw new Error(
+      'PowerPoint (.ppt) 缺少 PowerPoint Document 流 / PowerPoint (.ppt) is missing PowerPoint Document stream',
+    );
+  }
+
+  const utf16LeDec = new TextDecoder('utf-16le', { fatal: false });
+  const cp1252Dec = new TextDecoder('windows-1252', { fatal: false });
+  const slides: string[] = [];
+  const fallbackSlides: string[] = [];
+  let fallbackCur: string[] = [];
+  let totalChars = 0;
+  let sawEncryption = false;
+
+  const pushAtomText = (bucket: string[] | null, decoded: string) => {
+    const cleaned = cleanPptAtomText(decoded);
+    if (!cleaned.trim() || totalChars >= MAX_EXTRACTED_CHARS) return;
+    const remaining = MAX_EXTRACTED_CHARS - totalChars;
+    const piece = cleaned.length > remaining ? cleaned.slice(0, remaining) : cleaned;
+    (bucket ?? fallbackCur).push(piece);
+    totalChars += piece.length;
+  };
+
+  const walkRecords = (
+    start: number,
+    end: number,
+    depth: number,
+    bucket: string[] | null,
+  ) => {
+    if (depth > PPT_MAX_DEPTH || totalChars >= MAX_EXTRACTED_CHARS) return;
+    let pos = start;
+    while (pos + 8 <= end && totalChars < MAX_EXTRACTED_CHARS) {
+      const verInst = readU16LE(pptStream, pos);
+      const recVer = verInst & 0x000f;
+      const recType = readU16LE(pptStream, pos + 2);
+      const recLen = readU32LE(pptStream, pos + 4);
+      const payloadStart = pos + 8;
+      const payloadEnd = Math.min(end, payloadStart + recLen);
+      pos = payloadEnd;
+
+      if (recType === PPT_REC_CRYPT_SESSION_10) {
+        sawEncryption = true;
+        continue;
+      }
+      // Skip slide master template placeholders ("Click to edit Master title style").
+      if (recType === PPT_REC_MAIN_MASTER) {
+        continue;
+      }
+      if (recType === PPT_REC_SLIDE) {
+        const slideBucket: string[] = [];
+        walkRecords(payloadStart, payloadEnd, depth + 1, slideBucket);
+        const slideText = normalizeExtracted(slideBucket.join('\n'));
+        if (slideText) {
+          slides.push(slideText);
+        }
+        continue;
+      }
+      if (recType === PPT_REC_SLIDE_PERSIST && bucket === null) {
+        const norm = normalizeExtracted(fallbackCur.join('\n'));
+        if (norm) fallbackSlides.push(norm);
+        fallbackCur = [];
+        continue;
+      }
+      // Container record (recVer === 0xF), PPDrawing (0x040C), or OfficeArtClientTextbox (0xF00D) which carry recVer === 0x0.
+      if (recVer === 0x0f || recType === PPT_REC_PPDRAWING || recType === PPT_REC_OFFICE_ART_CLIENT_TEXTBOX) {
+        walkRecords(payloadStart, payloadEnd, depth + 1, bucket);
+        continue;
+      }
+      if (recType === PPT_REC_TEXT_CHARS_ATOM) {
+        const alignedEnd = payloadStart + ((payloadEnd - payloadStart) & ~1);
+        pushAtomText(bucket, utf16LeDec.decode(pptStream.subarray(payloadStart, alignedEnd)));
+      } else if (recType === PPT_REC_TEXT_BYTES_ATOM) {
+        pushAtomText(bucket, cp1252Dec.decode(pptStream.subarray(payloadStart, payloadEnd)));
+      }
+    }
+  };
+
+  walkRecords(0, pptStream.length, 0, null);
+  const fallbackTail = normalizeExtracted(fallbackCur.join('\n'));
+  if (fallbackTail) fallbackSlides.push(fallbackTail);
+
+  const parts: string[] = [];
+  if (fallbackSlides.length > 0) parts.push(formatPptSlideGroup(fallbackSlides));
+  if (slides.length > 0) parts.push(formatPptSlideGroup(slides));
+  const normalized = normalizeExtracted(parts.join('\n\n'));
+  if (!normalized) {
+    if (sawEncryption || cfbf.hasStream('EncryptedSummary')) {
+      throw new Error(
+        '加密 PowerPoint (.ppt) 文档，无法提取正文 / Encrypted PowerPoint (.ppt) document cannot be extracted',
+      );
+    }
+    throw new Error(
+      '演示文稿 (.ppt) 中没有可提取的幻灯片正文 / Legacy presentation (.ppt) has no extractable slide text',
+    );
+  }
+  return normalized;
 }

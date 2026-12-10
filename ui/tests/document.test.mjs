@@ -36,16 +36,35 @@ const WORD_XML = `<?xml version="1.0"?>
 
 test('document kind routes office files to text extraction and returns localized notes', () => {
   assert.equal(docs.documentKindFromPath('C:/contracts/A.DOCX'), 'docx');
+  assert.equal(docs.documentKindFromPath('C:/contracts/legacy.DOC'), 'doc');
+  assert.equal(docs.documentKindFromPath('template.dot'), 'doc');
+  assert.equal(docs.documentKindFromPath('slides/deck.PPT'), 'ppt');
+  assert.equal(docs.documentKindFromPath('show.pps'), 'ppt');
+  assert.equal(docs.documentKindFromPath('theme.pot'), 'ppt');
   assert.equal(docs.documentKindFromPath('/tmp/scan.pdf'), 'pdf');
   assert.equal(docs.documentKindFromPath('notes.txt'), null);
   assert.equal(docs.isDocumentPath('deck.pptx'), true);
+  assert.equal(docs.isDocumentPath('legacy.doc'), true);
+  assert.equal(docs.isDocumentPath('legacy.ppt'), true);
   assert.equal(docs.plainExportName('Contract.docx'), 'Contract.txt');
+  assert.equal(docs.plainExportName('Legacy.doc'), 'Legacy.txt');
+  assert.equal(docs.plainExportName('Slides.ppt'), 'Slides.txt');
 
   const zhDocx = docs.documentExtractionNote('docx', false);
   const enDocx = docs.documentExtractionNote('docx', true);
   assert.match(zhDocx, /Word/);
   assert.match(zhDocx, /只读/);
   assert.match(enDocx, /read-only/i);
+
+  const zhDoc = docs.documentExtractionNote('doc', false);
+  const enDoc = docs.documentExtractionNote('doc', true);
+  assert.match(zhDoc, /\.doc/);
+  assert.match(enDoc, /Legacy Word/i);
+
+  const zhPpt = docs.documentExtractionNote('ppt', false);
+  const enPpt = docs.documentExtractionNote('ppt', true);
+  assert.match(zhPpt, /\.ppt/);
+  assert.match(enPpt, /Legacy PowerPoint/i);
 
   const enPdf = docs.documentExtractionNote('pdf', true);
   assert.match(enPdf, /PDF text layer/i);
@@ -193,4 +212,425 @@ test('pdf rejects decompression bomb stream exceeding 16 MB limit', async () => 
     ]),
   );
   await assert.rejects(() => docs.extractPdfText(pdf), /safety limit|安全上限/i);
+});
+
+// ---------- Legacy Office (.doc / .ppt) CFBF Test Helpers & Tests ----------
+
+function writeU16LE(buf, off, val) {
+  buf[off] = val & 0xff;
+  buf[off + 1] = (val >>> 8) & 0xff;
+}
+
+function writeU32LE(buf, off, val) {
+  buf[off] = val & 0xff;
+  buf[off + 1] = (val >>> 8) & 0xff;
+  buf[off + 2] = (val >>> 16) & 0xff;
+  buf[off + 3] = (val >>> 24) & 0xff;
+}
+
+function buildTestCfbf(streams) {
+  const SECTOR_SIZE = 512;
+  const MINI_SECTOR_SIZE = 64;
+  const MINI_CUTOFF = 4096;
+  const ENDOFCHAIN = 0xfffffffe;
+  const FREESECT = 0xffffffff;
+  const FATSECT = 0xfffffffd;
+  const NOSTREAM = 0xffffffff;
+
+  const sectors = [];
+  const fat = [];
+  const allocChain = (data) => {
+    if (data.length === 0) return ENDOFCHAIN;
+    const count = Math.ceil(data.length / SECTOR_SIZE);
+    const first = sectors.length;
+    for (let i = 0; i < count; i++) {
+      const sec = new Uint8Array(SECTOR_SIZE);
+      const start = i * SECTOR_SIZE;
+      sec.set(data.subarray(start, Math.min(data.length, start + SECTOR_SIZE)), 0);
+      sectors.push(sec);
+      fat.push(i + 1 < count ? first + i + 1 : ENDOFCHAIN);
+    }
+    return first;
+  };
+
+  // Separate small (<4096) streams into MiniStream/MiniFAT and >=4096 streams into regular FAT
+  const miniChunks = [];
+  const miniFat = [];
+  let miniSectorCursor = 0;
+  const streamMeta = [];
+
+  for (const s of streams) {
+    const data = s.data instanceof Uint8Array ? s.data : new Uint8Array(s.data);
+    if (data.length > 0 && data.length < MINI_CUTOFF) {
+      const count = Math.ceil(data.length / MINI_SECTOR_SIZE);
+      const startMini = miniSectorCursor;
+      const padded = new Uint8Array(count * MINI_SECTOR_SIZE);
+      padded.set(data, 0);
+      miniChunks.push(padded);
+      for (let i = 0; i < count; i++) {
+        miniFat.push(i + 1 < count ? startMini + i + 1 : ENDOFCHAIN);
+      }
+      miniSectorCursor += count;
+      streamMeta.push({ name: s.name, startSector: startMini, size: data.length });
+    } else {
+      const startSect = allocChain(data);
+      streamMeta.push({ name: s.name, startSector: startSect, size: data.length });
+    }
+  }
+
+  let miniStreamStart = ENDOFCHAIN;
+  let miniStreamSize = 0;
+  let firstMiniFatSector = ENDOFCHAIN;
+  let numMiniFatSectors = 0;
+
+  if (miniChunks.length > 0) {
+    miniStreamSize = miniChunks.reduce((sum, c) => sum + c.length, 0);
+    const miniStreamBuf = new Uint8Array(miniStreamSize);
+    let pos = 0;
+    for (const c of miniChunks) {
+      miniStreamBuf.set(c, pos);
+      pos += c.length;
+    }
+    miniStreamStart = allocChain(miniStreamBuf);
+
+    const miniFatSects = Math.ceil((miniFat.length * 4) / SECTOR_SIZE);
+    const miniFatBuf = new Uint8Array(miniFatSects * SECTOR_SIZE);
+    miniFatBuf.fill(0xff);
+    for (let i = 0; i < miniFat.length; i++) {
+      writeU32LE(miniFatBuf, i * 4, miniFat[i]);
+    }
+    firstMiniFatSector = allocChain(miniFatBuf);
+    numMiniFatSectors = miniFatSects;
+  }
+
+  // Build Directory Stream (Root Entry + stream entries)
+  const dirEntryCount = 1 + streamMeta.length;
+  const dirSectors = Math.ceil((dirEntryCount * 128) / SECTOR_SIZE);
+  const dirBuf = new Uint8Array(dirSectors * SECTOR_SIZE);
+  const writeDirEntry = (idx, name, objectType, leftSib, rightSib, childId, startSector, size) => {
+    const base = idx * 128;
+    for (let i = 0; i < name.length; i++) {
+      writeU16LE(dirBuf, base + i * 2, name.charCodeAt(i));
+    }
+    writeU16LE(dirBuf, base + name.length * 2, 0);
+    writeU16LE(dirBuf, base + 0x40, (name.length + 1) * 2);
+    dirBuf[base + 0x42] = objectType;
+    dirBuf[base + 0x43] = 1; // black node
+    writeU32LE(dirBuf, base + 0x44, leftSib);
+    writeU32LE(dirBuf, base + 0x48, rightSib);
+    writeU32LE(dirBuf, base + 0x4c, childId);
+    writeU32LE(dirBuf, base + 0x74, startSector);
+    writeU32LE(dirBuf, base + 0x78, size);
+  };
+
+  writeDirEntry(
+    0,
+    'Root Entry',
+    5,
+    NOSTREAM,
+    NOSTREAM,
+    streamMeta.length > 0 ? 1 : NOSTREAM,
+    miniStreamStart,
+    miniStreamSize,
+  );
+  for (let i = 0; i < streamMeta.length; i++) {
+    const m = streamMeta[i];
+    writeDirEntry(
+      i + 1,
+      m.name,
+      2,
+      NOSTREAM,
+      i + 1 < streamMeta.length ? i + 2 : NOSTREAM,
+      NOSTREAM,
+      m.startSector,
+      m.size,
+    );
+  }
+  const firstDirSector = allocChain(dirBuf);
+
+  // Allocate FAT sectors
+  const entriesPerFat = SECTOR_SIZE / 4;
+  let numFatSectors = Math.max(1, Math.ceil(sectors.length / entriesPerFat));
+  while (Math.ceil((sectors.length + numFatSectors) / entriesPerFat) > numFatSectors) {
+    numFatSectors += 1;
+  }
+  const fatSectorIds = [];
+  for (let i = 0; i < numFatSectors; i++) {
+    const sid = sectors.length;
+    fatSectorIds.push(sid);
+    sectors.push(new Uint8Array(SECTOR_SIZE));
+    fat.push(FATSECT);
+  }
+  for (let f = 0; f < numFatSectors; f++) {
+    const sec = sectors[fatSectorIds[f]];
+    sec.fill(0xff);
+    const base = f * entriesPerFat;
+    for (let j = 0; j < entriesPerFat; j++) {
+      const val = base + j < fat.length ? fat[base + j] : FREESECT;
+      writeU32LE(sec, j * 4, val);
+    }
+  }
+
+  // Build 512-byte CFBF Header
+  const header = new Uint8Array(SECTOR_SIZE);
+  header.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], 0);
+  writeU16LE(header, 0x18, 0x003e);
+  writeU16LE(header, 0x1a, 0x0003); // v3
+  writeU16LE(header, 0x1c, 0xfffe); // little-endian
+  writeU16LE(header, 0x1e, 9); // 512-byte sectors
+  writeU16LE(header, 0x20, 6); // 64-byte mini-sectors
+  writeU32LE(header, 0x2c, numFatSectors);
+  writeU32LE(header, 0x30, firstDirSector);
+  writeU32LE(header, 0x38, MINI_CUTOFF);
+  writeU32LE(header, 0x3c, firstMiniFatSector);
+  writeU32LE(header, 0x40, numMiniFatSectors);
+  writeU32LE(header, 0x44, ENDOFCHAIN);
+  writeU32LE(header, 0x48, 0);
+  for (let i = 0; i < 109; i++) {
+    writeU32LE(header, 0x4c + i * 4, i < fatSectorIds.length ? fatSectorIds[i] : FREESECT);
+  }
+
+  const out = new Uint8Array(SECTOR_SIZE * (1 + sectors.length));
+  out.set(header, 0);
+  for (let i = 0; i < sectors.length; i++) {
+    out.set(sectors[i], SECTOR_SIZE * (i + 1));
+  }
+  return out;
+}
+
+function encodeUtf16LE(str) {
+  const buf = new Uint8Array(str.length * 2);
+  for (let i = 0; i < str.length; i++) {
+    writeU16LE(buf, i * 2, str.charCodeAt(i));
+  }
+  return buf;
+}
+
+function encodeAsciiBytes(str) {
+  const buf = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) {
+    buf[i] = str.charCodeAt(i) & 0xff;
+  }
+  return buf;
+}
+
+function buildTestWordDoc({ pieces, encrypted = false, use1Table = true, headerFooterText = '' }) {
+  const fibSize = 0x0200;
+  const bodyChunks = [];
+  const pcdRecords = [];
+  const cps = [0];
+  let cpCursor = 0;
+  let byteCursor = fibSize;
+
+  for (const piece of pieces) {
+    const rawBytes = piece.compressed ? encodeAsciiBytes(piece.text) : encodeUtf16LE(piece.text);
+    const fcRaw = piece.compressed ? ((byteCursor * 2) | 0x40000000) >>> 0 : byteCursor >>> 0;
+    bodyChunks.push(rawBytes);
+    pcdRecords.push(fcRaw);
+    cpCursor += piece.text.length;
+    cps.push(cpCursor);
+    byteCursor += rawBytes.length;
+  }
+  const ccpText = cpCursor;
+  if (headerFooterText) {
+    const rawBytes = encodeAsciiBytes(headerFooterText);
+    const fcRaw = ((byteCursor * 2) | 0x40000000) >>> 0;
+    bodyChunks.push(rawBytes);
+    pcdRecords.push(fcRaw);
+    cpCursor += headerFooterText.length;
+    cps.push(cpCursor);
+    byteCursor += rawBytes.length;
+  }
+
+  // Build Clx with a Prc record (0x01) followed by Pcdt (0x02) + PlcPcd
+  const plcLen = cps.length * 4 + pcdRecords.length * 8;
+  const prcLen = 1 + 2 + 2; // clxt=0x01, cbGrpprl=2, 2 dummy bytes
+  const clx = new Uint8Array(prcLen + 1 + 4 + plcLen);
+  clx[0] = 0x01;
+  writeU16LE(clx, 1, 2);
+  clx[3] = 0xaa;
+  clx[4] = 0xbb;
+  clx[prcLen] = 0x02;
+  writeU32LE(clx, prcLen + 1, plcLen);
+  let p = prcLen + 5;
+  for (const cp of cps) {
+    writeU32LE(clx, p, cp);
+    p += 4;
+  }
+  for (const fcRaw of pcdRecords) {
+    writeU16LE(clx, p, 0); // AB
+    writeU32LE(clx, p + 2, fcRaw);
+    writeU16LE(clx, p + 6, 0); // prm
+    p += 8;
+  }
+
+  const wordStream = new Uint8Array(byteCursor);
+  writeU16LE(wordStream, 0x0000, 0xa5ec); // wIdent
+  writeU16LE(wordStream, 0x0002, 0x00c1); // nFib
+  const flags = (encrypted ? 0x0100 : 0) | (use1Table ? 0x0200 : 0);
+  writeU16LE(wordStream, 0x000a, flags);
+  writeU16LE(wordStream, 0x0020, 14); // csw
+  writeU16LE(wordStream, 0x003e, 22); // cslw
+  writeU32LE(wordStream, 0x004c, ccpText);
+  writeU32LE(wordStream, 0x01a2, 0); // fcClx
+  writeU32LE(wordStream, 0x01a6, clx.length); // lcbClx
+
+  let wPos = fibSize;
+  for (const ch of bodyChunks) {
+    wordStream.set(ch, wPos);
+    wPos += ch.length;
+  }
+
+  return buildTestCfbf([
+    { name: 'WordDocument', data: wordStream },
+    { name: use1Table ? '1Table' : '0Table', data: clx },
+  ]);
+}
+
+function buildPptRecord(recVer, recInst, recType, payload) {
+  const out = new Uint8Array(8 + payload.length);
+  writeU16LE(out, 0, ((recInst & 0x0fff) << 4) | (recVer & 0x0f));
+  writeU16LE(out, 2, recType);
+  writeU32LE(out, 4, payload.length);
+  out.set(payload, 8);
+  return out;
+}
+
+function concatBytes(arrs) {
+  const total = arrs.reduce((s, a) => s + a.length, 0);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const a of arrs) {
+    out.set(a, pos);
+    pos += a.length;
+  }
+  return out;
+}
+
+test('legacy .doc extracts Chinese UTF-16LE, compressed ANSI, visible field results, and table markers', async () => {
+  const docBytes = buildTestWordDoc({
+    pieces: [
+      { text: '合同正文：第一条\r', compressed: false },
+      {
+        text: 'See \x13 HYPERLINK "https://fwpt.cn" \x14Visible Link\x15 now!\rA1\x07B1\x07\x07Line2\x0BSoftBreak',
+        compressed: true,
+      },
+    ],
+    headerFooterText: 'SECRET HEADER TEXT SHOULD BE EXCLUDED',
+  });
+  const res = await docs.extractDocumentFromBytes('contract.doc', docBytes);
+  assert.equal(res.format, 'doc');
+  assert.match(res.text, /合同正文：第一条/);
+  assert.match(res.text, /See Visible Link now!/);
+  assert.doesNotMatch(res.text, /HYPERLINK/);
+  assert.doesNotMatch(res.text, /fwpt\.cn/);
+  assert.match(res.text, /A1\tB1/);
+  assert.match(res.text, /Line2\nSoftBreak/);
+  assert.doesNotMatch(res.text, /SECRET HEADER/);
+});
+
+test('encrypted legacy .doc throws descriptive bilingual error', async () => {
+  const encDoc = buildTestWordDoc({
+    pieces: [{ text: 'Secret', compressed: true }],
+    encrypted: true,
+  });
+  await assert.rejects(
+    () => docs.extractDocumentFromBytes('locked.doc', encDoc),
+    /Encrypted Word \(\.doc\)|加密 Word \(\.doc\)/,
+  );
+});
+
+test('disguised RTF-as-.doc and HTML-as-.doc extract body text cleanly', async () => {
+  const rtfAsDoc = new TextEncoder().encode(
+    "{\\rtf1\\ansi\\ansicpg936\\uc2\\u20013\\'d6\\'d0\\u25991\\'ce\\'c4 \\par Disguised RTF}",
+  );
+  const rtfRes = await docs.extractDocumentFromBytes('exported.doc', rtfAsDoc);
+  assert.equal(rtfRes.format, 'doc');
+  assert.match(rtfRes.text, /中文/);
+  assert.match(rtfRes.text, /Disguised RTF/);
+
+  const htmlAsDoc = new TextEncoder().encode(
+    '<!DOCTYPE html><html><head><title>Hidden</title><style>p{color:red}</style><script>alert("x")</script></head>' +
+      '<body><h1>年度报告</h1><p>甲方 &amp; 乙方&nbsp;签字</p><table><tr><td>项目</td><td>金额</td></tr></table></body></html>',
+  );
+  const htmlRes = await docs.extractDocumentFromBytes('report.doc', htmlAsDoc);
+  assert.equal(htmlRes.format, 'doc');
+  assert.match(htmlRes.text, /年度报告/);
+  assert.match(htmlRes.text, /甲方 & 乙方 签字/);
+  assert.match(htmlRes.text, /项目\t金额/);
+  assert.doesNotMatch(htmlRes.text, /Hidden|color:red|alert/);
+});
+
+test('legacy .ppt extracts 2 slides with Chinese TextCharsAtom and ANSI TextBytesAtom', async () => {
+  const masterPlaceholder = buildPptRecord(
+    0x0f,
+    0,
+    0x03f8,
+    buildPptRecord(0x00, 0, 0x0fa8, encodeAsciiBytes('Click to edit Master title style')),
+  );
+  const slide1 = buildPptRecord(
+    0x0f,
+    0,
+    0x03ee,
+    // Wrap inside real-world PPDrawing (recVer=0x0, recType=0x040C) -> OfficeArtDgContainer (0xF002) -> ClientTextbox (0xF00D)
+    buildPptRecord(
+      0x00,
+      0,
+      0x040c,
+      buildPptRecord(
+        0x0f,
+        0,
+        0xf002,
+        buildPptRecord(
+          0x0f,
+          0,
+          0xf00d,
+          concatBytes([
+            buildPptRecord(0x00, 0, 0x0fa0, encodeUtf16LE('第一页：项目概述')),
+            buildPptRecord(0x00, 0, 0x0fa8, encodeAsciiBytes('Agenda Item 1\rAgenda Item 2')),
+          ]),
+        ),
+      ),
+    ),
+  );
+  const slide2 = buildPptRecord(
+    0x0f,
+    0,
+    0x03ee,
+    buildPptRecord(
+      0x0f,
+      0,
+      0xf00d,
+      concatBytes([
+        buildPptRecord(0x00, 0, 0x0fa0, encodeUtf16LE('第二页：结论总结')),
+        buildPptRecord(0x00, 0, 0x0fa8, encodeAsciiBytes('Thank you!')),
+      ]),
+    ),
+  );
+  const pptStream = concatBytes([masterPlaceholder, slide1, slide2]);
+  const pptBytes = buildTestCfbf([{ name: 'PowerPoint Document', data: pptStream }]);
+
+  const res = await docs.extractDocumentFromBytes('deck.ppt', pptBytes);
+  assert.equal(res.format, 'ppt');
+  assert.match(res.text, /--- Slide 1 ---/);
+  assert.match(res.text, /第一页：项目概述/);
+  assert.match(res.text, /Agenda Item 1\nAgenda Item 2/);
+  assert.match(res.text, /--- Slide 2 ---/);
+  assert.match(res.text, /第二页：结论总结/);
+  assert.match(res.text, /Thank you!/);
+  assert.doesNotMatch(res.text, /Master title style/);
+});
+
+test('CFBF reader detects FAT chain cycles safely', () => {
+  // Build a regular 5120-byte stream (> 4096 mini-stream cutoff) and corrupt its FAT chain into a loop
+  const big = new Uint8Array(5120).fill(0x41);
+  const cfbf = buildTestCfbf([{ name: 'WordDocument', data: big }]);
+  // First FAT sector ID is stored at header offset 0x4C
+  const fatSid =
+    (cfbf[0x4c] | (cfbf[0x4d] << 8) | (cfbf[0x4e] << 16) | (cfbf[0x4f] << 24)) >>> 0;
+  const fatOff = (fatSid + 1) * 512;
+  // Sector 0 normally points to 1; point sector 1 back to 0 to create a 0 -> 1 -> 0 cycle
+  writeU32LE(cfbf, fatOff + 1 * 4, 0);
+  const reader = docs.parseCfbf(cfbf);
+  assert.throws(() => reader.getStream('WordDocument'), /Cycle|循环/);
 });

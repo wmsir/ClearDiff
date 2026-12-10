@@ -475,3 +475,77 @@ test('readTextFileWeb populates localized extractionNote for documents and pure 
     else globalThis.document = prevDoc;
   }
 });
+
+test('detectSessionKindWeb routes legacy .doc/.ppt and .pdf pairs to textCompare and save blocks overwrite', async () => {
+  assert.equal(web.detectSessionKindWeb('notes.txt', 'contract.doc'), 'textCompare');
+  assert.equal(web.detectSessionKindWeb('notes.txt', 'deck.ppt'), 'textCompare');
+  assert.equal(web.detectSessionKindWeb('notes.txt', 'contract.pdf'), 'textCompare');
+  assert.equal(web.detectSessionKindWeb('contract.doc', 'notes.txt'), 'textCompare');
+  assert.equal(web.detectSessionKindWeb('deck.ppt', 'other.ppt'), 'textCompare');
+
+  await assert.rejects(
+    () => web.saveTextFileWeb('demo://docs/legacy.doc', 'plain text', 'UTF-8', 'LF', false),
+    /Cannot overwrite|不能把提取出的纯文本覆盖/,
+  );
+  await assert.rejects(
+    () => web.saveTextFileWeb('demo://docs/slides.ppt', 'plain text', 'UTF-8', 'LF', false),
+    /Cannot overwrite|不能把提取出的纯文本覆盖/,
+  );
+});
+
+test('compareFoldersWeb rulesBased compares document body text and falls back to binary on extraction failure', async () => {
+  const enc = (s) => new TextEncoder().encode(s);
+
+  // 1. Two RTF files with different metadata/raw bytes but identical body text -> 'same'
+  const rtfLeft = enc('{\\rtf1\\ansi{\\info{\\author Alice}}Contract Body Line 1\\par Line 2}');
+  const rtfRight = enc('{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}{\\info{\\author Bob}}Contract Body Line 1\\par Line 2}');
+  await web.writeRawBytesWeb('demo://doc-rules-l/same_body.rtf', rtfLeft, false);
+  await web.writeRawBytesWeb('demo://doc-rules-r/same_body.rtf', rtfRight, false);
+
+  // 2. Two disguised HTML-as-.doc files with different styles/raw bytes and differing body text -> diff / newer
+  const docDiffLeft = enc('<html><head><style>body{color:black}</style></head><body><p>Clause A</p><p>Amount: 100</p></body></html>');
+  const docDiffRight = enc('<html><head><style>body{color:blue}</style></head><body><p>Clause A</p><p>Amount: 200</p></body></html>');
+  await web.writeRawBytesWeb('demo://doc-rules-l/changed.doc', docDiffLeft, false);
+  await web.writeRawBytesWeb('demo://doc-rules-r/changed.doc', docDiffRight, false);
+
+  // 3. Two identical-body HTML-as-.doc files with different <head> metadata -> 'same'
+  const docSameLeft = enc('<html><head><title>v1</title></head><body><p>合同一致</p></body></html>');
+  const docSameRight = enc('<html><head><title>v2</title><style>p{margin:0}</style></head><body><p>合同一致</p></body></html>');
+  await web.writeRawBytesWeb('demo://doc-rules-l/same_doc.doc', docSameLeft, false);
+  await web.writeRawBytesWeb('demo://doc-rules-r/same_doc.doc', docSameRight, false);
+
+  // 4. Two corrupt/unextractable PDFs with different raw bytes -> falls back cleanly to binary comparison (not unreadable)
+  await web.writeRawBytesWeb('demo://doc-rules-l/scanned.pdf', enc('%PDF-1.4\n%%EOF\nA'), false);
+  await web.writeRawBytesWeb('demo://doc-rules-r/scanned.pdf', enc('%PDF-1.4\n%%EOF\nBB'), false);
+
+  // 5. Two byte-identical documents -> fast-path 'same'
+  await web.writeRawBytesWeb('demo://doc-rules-l/exact.rtf', rtfLeft, false);
+  await web.writeRawBytesWeb('demo://doc-rules-r/exact.rtf', rtfLeft, false);
+
+  const res = await web.compareFoldersWeb('demo://doc-rules-l', 'demo://doc-rules-r', {
+    ...BASE_FOLDER_OPTS,
+    criteria: 'rulesBased',
+  });
+  const byRel = new Map(res.entries.map((e) => [e.relPath, e]));
+
+  const sameRtf = byRel.get('same_body.rtf');
+  assert.equal(sameRtf.status, 'same');
+  assert.match(sameRtf.detail || '', /文档正文按规则一致|Document body matches by rules/);
+
+  const sameDoc = byRel.get('same_doc.doc');
+  assert.equal(sameDoc.status, 'same');
+  assert.match(sameDoc.detail || '', /文档正文按规则一致|Document body matches by rules/);
+
+  const exactRtf = byRel.get('exact.rtf');
+  assert.equal(exactRtf.status, 'same');
+
+  const changedDoc = byRel.get('changed.doc');
+  assert.ok(['diff', 'leftNewer', 'rightNewer'].includes(changedDoc.status));
+  assert.equal(changedDoc.contentDiff, true);
+  assert.match(changedDoc.detail || '', /1 处文档正文差异|1 document body diff/);
+
+  const scannedPdf = byRel.get('scanned.pdf');
+  assert.ok(['diff', 'leftNewer', 'rightNewer'].includes(scannedPdf.status));
+  assert.equal(scannedPdf.contentDiff, true);
+  assert.match(scannedPdf.detail || '', /二进制内容不同|Binary content differs/);
+});

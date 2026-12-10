@@ -1,9 +1,9 @@
-# 明镜比对 ClearDiff（v1.1.0）华为 AGC 鸿蒙电脑上架填写清单
+# 明镜比对 ClearDiff（v1.2.0）华为 AGC 鸿蒙电脑上架填写清单
 
 > 本文件夹已按 **华为 AppGallery Connect（AGC）鸿蒙电脑（HarmonyOS PC / 2in1）** 最新上架规范，将**中英双语填写文案、网址、合规说明与精修图标/海报截图**一站式整理完毕。
 >
 > - **可视化预览与一键复制**：双击同目录下的 **`05-素材预览画廊（双击浏览器打开总览全部图片）.html`**，可在浏览器直观预览全部图标、5 张精美海报与纯原图，并一键复制下方每个表单字段（含中/英双语）。
-> - **当前发布版本**：`v1.1.0`（`versionCode: 10100`）
+> - **当前发布版本**：`v1.2.0`（`versionCode: 10200`）
 > - **支持设备与系统**：鸿蒙电脑 `PC/2in1`（兼容 `HarmonyOS 5.0.3 (API 15)` 及以上）
 
 ---
@@ -74,7 +74,7 @@
 
 2. 代码文本比对、Word/PDF/PPT 文档对比、三路合并及补丁应用
 - 支持并排与统一双视图、字符级内联差异高亮、20+ 主流编程语言与配置语法着色、正则与全词查找替换、平滑差异连接带与代码块移动检测，支持单块一键同步、只读防误改锁、GB18030/UTF-8 多编码无损读写与未保存草稿自动防丢恢复；
-- 支持直接对比 Word（DOCX/ODT/RTF）、PDF 与幻灯片（PPTX/ODP）正文文本差异（只读提取保护原文件，并支持随时切换十六进制检视）；
+- 支持直接对比 Word（DOCX/DOC/ODT/RTF）、PDF 与幻灯片（PPTX/PPT/ODP）正文文本差异（只读提取保护原文件，并支持随时切换十六进制检视）；
 - 三路文本合并同屏呈现左侧、基准、右侧与实时合并结果，支持冲突块一键裁决、未解决冲突快速跳转与撤销/重做；
 - 支持解析常见补丁（Patch / Diff）文件，提供模糊上下文匹配与应用预览导出。
 
@@ -104,18 +104,18 @@
 
 | AGC 表单字段 | 填写选择 |
 |---|---|
-| **版本号 / VersionCode** | `1.1.0` / `10100` |
+| **版本号 / VersionCode** | `1.2.0` / `10200` |
 | **付费模式** | `免费`（无应用内购买 IAP） |
 | **是否包含广告** | `否`（无开屏、横幅、插屏或推送广告） |
 | **发布国家 / 地区** | `中国大陆` |
 | **是否需要登录 / 测试账号** | **不需要登录**（全功能离线免登录即开即用） |
 | **内容 / 年龄分级问卷** | 全部敏感内容均选「无」，分级结果 **`3+`（全年龄）** |
 
-### 2. 新版本更新说明（v1.1.0，直接复制）
+### 2. 新版本更新说明（v1.2.0，直接复制）
 
 ```text
-明镜比对 ClearDiff v1.1.0 鸿蒙电脑正式版更新亮点：
-1. 新增办公文档与多格式深度比对：支持直接对比 Word（DOCX/ODT/RTF）、PDF（含中文离线正文提取）与幻灯片（PPTX/ODP）正文文本，以及多工作表 Excel 数值容差核对与 ZIP 压缩包虚拟展开对比；
+明镜比对 ClearDiff v1.2.0 鸿蒙电脑正式版更新亮点：
+1. 新增全格式办公文档深度比对：支持直接对比 Word（DOCX/DOC/ODT/RTF）、PDF（含中文离线正文提取）与演示文稿（PPTX/PPT/ODP）正文文本，以及多工作表 Excel 数值容差核对、文件夹按规则文档正文对比与 ZIP 压缩包虚拟展开对比；
 2. 全面升级大文件比对引擎与编辑效率：万行级代码精准对比与三路合并、自动识别 GB18030/UTF-8 编码、20+ 语言语法着色、正则/全词逐项查找替换、三路合并撤销重做与未保存草稿自动防丢；
 3. 鸿蒙电脑原生交互升级：启动页、隐私页与工作台实时跟随系统深浅色，支持 800×560 起自由窗口与 50% 分屏，支持文件管理器多选右键「更多 / 分享 → 明镜比对 ClearDiff」或直接拖入文档/文件夹一键发起对比；
 4. 极致离线隐私合规：全程纯本地离线计算，零网络与敏感权限、免登录、零广告，支持应用内离线复查协议及一键撤回隐私同意并清理全部本地缓存。
@@ -143,7 +143,7 @@
 
 2. 零准备一键体验全部核心比对合并功能：
 - 主页 10 个核心工作台卡片（文件夹比较、文件夹同步、三方文件夹合并、文本与 Word/PDF/PPT 文档比较、三路文本合并、补丁应用、表格与 Excel 比较、十六进制比较、图片比较、Git 演示工作台）右上角均内置【示例】按钮，无需手动准备测试文件即可一键加载完整对比演示。
-- 在任意会话点击「浏览...」即可调用鸿蒙系统原生文件/目录选择器比对本机真实文件与文件夹（含 DOCX/PDF/PPTX/RTF/XLSX/ZIP）；亦可在桌面或文件管理器中多选 2 个文件夹或文件后右键「更多 / 分享 → 明镜比对 ClearDiff」直接载入对比，或直接拖入应用窗口发起对比。
+- 在任意会话点击「浏览...」即可调用鸿蒙系统原生文件/目录选择器比对本机真实文件与文件夹（含 DOCX/DOC/PDF/PPTX/PPT/RTF/XLSX/ZIP）；亦可在桌面或文件管理器中多选 2 个文件夹或文件后右键「更多 / 分享 → 明镜比对 ClearDiff」直接载入对比，或直接拖入应用窗口发起对比。
 
 如有任何审核疑问，欢迎随时联系：admin@fwpt.cn，感谢您的审核与支持！
 ```
@@ -177,7 +177,7 @@
 
   2. Code, Text & Word/PDF/PPT Document Compare, 3-Way Merge & Patch Apply
   - Side-by-side and unified views with character-level inline highlights, 20+ language syntax highlighting, Regex/Whole-Word Find & Replace, moved-block detection, GB18030/UTF-8 encoding support, and crash-safe draft recovery;
-  - Read-only body text extraction and comparison for Word (DOCX/ODT/RTF), PDF, and slide decks (PPTX/ODP), protecting original files from accidental overwrite;
+  - Read-only body text extraction and comparison for Word (DOCX/DOC/ODT/RTF), PDF, and slide decks (PPTX/PPT/ODP), protecting original files from accidental overwrite;
   - 3-Way Text Merge with one-click conflict resolution, Undo/Redo, and next-unresolved jump, plus fuzzy Unified Diff / Git patch preview and export.
 
   3. Multi-Sheet Excel Table, Image Pixel & Hex Compare
@@ -189,10 +189,10 @@
   - Real-time light/dark/eye-care theme sync, freeform window resizing from 800×560, 50% split-screen, drag-and-drop, and right-click multi-select compare from File Manager;
   - Zero network or sensitive permissions; offline Privacy Policy & Terms built in with one-click consent withdrawal and local data cleanup.
   ```
-- **What's New in v1.1.0 (English)**：
+- **What's New in v1.2.0 (English)**：
   ```text
-  ClearDiff v1.1.0 for HarmonyOS PC:
-  1. Added read-only body text comparison for Word (DOCX/ODT/RTF), PDF (including offline CJK text extraction), and slide decks (PPTX/ODP), alongside multi-sheet Excel numeric tolerance and ZIP archive browsing;
+  ClearDiff v1.2.0 for HarmonyOS PC:
+  1. Added read-only body text comparison for Word (DOCX/DOC/ODT/RTF), PDF (including offline CJK text extraction), and slide decks (PPTX/PPT/ODP), alongside Rules-Based document folder diff, multi-sheet Excel numeric tolerance, and ZIP archive browsing;
   2. Upgraded large-file diff & 3-way merge engine for smooth multi-thousand-line accuracy, GB18030/UTF-8 auto-detection, 20+ language syntax highlighting, Regex/Whole-Word Find & Replace, and 3-way merge Undo/Redo;
   3. Enhanced HarmonyOS PC multitasking with real-time system dark mode, 800×560 freeform & split-screen layout, File Manager right-click multi-select compare, and drag-and-drop for documents, folders, and archives;
   4. Strict 100% offline privacy with zero network permissions, built-in offline legal docs, and one-click consent withdrawal.
@@ -224,8 +224,8 @@
      ```powershell
      python C:\project\fwpt\scripts\build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools
      ```
-   - 上传 AGC 的正式上架包：`C:\project\fwpt\secrets\harmony\cleardiff\release\ClearDiff-v1.1.0-harmony-pc-signed.app`
-   - 用于 AGC 云调试/云测试或真机实测的安装包：`C:\project\fwpt\secrets\harmony\cleardiff\release\ClearDiff-v1.1.0-harmony-pc-signed.hap`
+   - 上传 AGC 的正式上架包：`C:\project\fwpt\secrets\harmony\cleardiff\release\ClearDiff-v1.2.0-harmony-pc-signed.app`
+   - 用于 AGC 云调试/云测试或真机实测的安装包：`C:\project\fwpt\secrets\harmony\cleardiff\release\ClearDiff-v1.2.0-harmony-pc-signed.hap`
 2. **工信部鸿蒙 APP 备案 / 单机免备案核对**：
    - 软件包名：`cn.fwpt.cleardiff` ｜ 平台：`HarmonyOS`
    - 若走纯本地单机无联网应用声明：本应用未申请 `ohos.permission.INTERNET` 且零外网通信，可按 AGC 控制台引导勾选单机不联网应用声明；若同步办理工信部鸿蒙 APP 备案，复用现有华为发布证书即可与现有主体备案证书指纹保持一致。

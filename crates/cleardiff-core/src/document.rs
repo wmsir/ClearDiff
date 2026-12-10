@@ -23,7 +23,7 @@ pub struct ExtractedDocument {
     pub text: String,
 }
 
-/// Returns `docx`, `odt`, `pptx`, `odp`, `rtf`, or `pdf` when the path should open as extracted text.
+/// Returns `docx`, `doc`, `odt`, `pptx`, `ppt`, `odp`, `rtf`, or `pdf` when the path should open as extracted text.
 pub fn document_format_of_path(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
     document_format_of_name(name)
@@ -34,8 +34,10 @@ pub fn document_format_of_name(name: &str) -> Option<&'static str> {
     let ext = base.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {
         "docx" | "docm" | "dotx" | "dotm" => Some("docx"),
+        "doc" | "dot" => Some("doc"),
         "odt" | "ott" => Some("odt"),
         "pptx" | "pptm" | "potx" => Some("pptx"),
+        "ppt" | "pps" | "pot" => Some("ppt"),
         "odp" | "otp" => Some("odp"),
         "rtf" => Some("rtf"),
         "pdf" => Some("pdf"),
@@ -50,7 +52,9 @@ pub fn extract_document_bytes(file_name: &str, raw: &[u8]) -> CoreResult<Option<
     };
     let text = match format_id {
         "docx" => extract_ooxml_package(raw, "word/document.xml", false)?,
+        "doc" => extract_legacy_doc(raw)?,
         "pptx" => extract_ooxml_package(raw, "", true)?,
+        "ppt" => extract_legacy_ppt(raw)?,
         "odt" | "odp" => extract_odf_package(raw)?,
         "rtf" => extract_rtf(raw)?,
         "pdf" => extract_pdf(raw)?,
@@ -81,7 +85,9 @@ fn finish_text(format_id: &'static str, raw: String) -> ExtractedDocument {
 fn note_for(format_id: &str) -> String {
     match format_id {
         "docx" => "Word 正文（已按接受全部修订处理，不含页眉页脚与图片） / Word body with revisions accepted; headers, footers, and images are not included".into(),
+        "doc" => "Word 97-2003 (.doc) 正文（不含页眉页脚、批注与图片） / Legacy Word (.doc) body text; headers, footers, comments, and images are not included".into(),
         "pptx" => "演示文稿幻灯片正文（不含图片与版式） / Slide text only; pictures and layout are not included".into(),
+        "ppt" => "PowerPoint 97-2003 (.ppt) 幻灯片正文（不含图片与版式） / Legacy PowerPoint (.ppt) slide text; pictures and layout are not included".into(),
         "odt" => "ODT 正文（不含图片） / ODT body text; images are not included".into(),
         "odp" => "ODP 幻灯片正文（不含图片） / ODP slide text; images are not included".into(),
         "rtf" => "RTF 正文（不含图片与页眉页脚） / RTF body text; images and headers are not included".into(),
@@ -1004,6 +1010,1037 @@ fn consume_rtf_control(
     (j, uc)
 }
 
+const CFBF_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+const CFBF_MAX_REG_SECT: u32 = 0xFFFF_FFFA;
+const CFBF_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+const CFBF_FREE_SECT: u32 = 0xFFFF_FFFF;
+const CFBF_MAX_DIFAT_SECTORS: usize = 4096;
+const PPT_MAX_RECORD_DEPTH: usize = 32;
+
+#[inline]
+fn u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+fn u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+struct SectorBitSet(Vec<u64>);
+
+impl SectorBitSet {
+    fn new(len: usize) -> Self {
+        Self(vec![0u64; len.div_ceil(64)])
+    }
+
+    /// Marks `idx` as visited; returns `false` if already visited or out of bounds.
+    fn mark(&mut self, idx: usize) -> bool {
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        let Some(slot) = self.0.get_mut(word) else {
+            return false;
+        };
+        if (*slot & bit) != 0 {
+            return false;
+        }
+        *slot |= bit;
+        true
+    }
+}
+
+struct CfbfDirEntry {
+    name: String,
+    obj_type: u8,
+    start_sector: u32,
+    size: u64,
+}
+
+/// Pure-Rust, cycle-checked and size-capped OLE2 / CFBF (Compound File Binary Format) reader.
+struct CfbfArchive<'a> {
+    raw: &'a [u8],
+    sector_size: usize,
+    mini_sector_shift: u16,
+    mini_stream_cutoff: u32,
+    first_mini_fat_sector: u32,
+    num_mini_fat_sectors: u32,
+    total_sectors: usize,
+    fat: Vec<u32>,
+    entries: Vec<CfbfDirEntry>,
+}
+
+fn cfbf_sector_exact(raw: &[u8], sector_size: usize, sid: u32) -> CoreResult<&[u8]> {
+    let off = (sid as usize)
+        .checked_add(1)
+        .and_then(|s| s.checked_mul(sector_size))
+        .ok_or_else(|| {
+            CoreError::ParseError("OLE2 扇区偏移溢出 / OLE2 sector offset overflow".into())
+        })?;
+    let end = off.checked_add(sector_size).ok_or_else(|| {
+        CoreError::ParseError("OLE2 扇区偏移溢出 / OLE2 sector offset overflow".into())
+    })?;
+    raw.get(off..end).ok_or_else(|| {
+        CoreError::ParseError("OLE2 文件被截断或扇区越界 / Truncated OLE2 compound file".into())
+    })
+}
+
+impl<'a> CfbfArchive<'a> {
+    fn parse(raw: &'a [u8]) -> CoreResult<Self> {
+        if raw.len() < 512 || !raw.starts_with(&CFBF_MAGIC) {
+            return Err(CoreError::ParseError(
+                "不是有效的 OLE2/CFBF 复合文档 / Not a valid OLE2/CFBF compound file".into(),
+            ));
+        }
+        if u16_le(raw, 0x1C) != 0xFFFE {
+            return Err(CoreError::ParseError(
+                "不支持的 OLE2 字节序 / Unsupported OLE2 byte order".into(),
+            ));
+        }
+        let sector_shift = u16_le(raw, 0x1E);
+        if sector_shift != 9 && sector_shift != 12 {
+            return Err(CoreError::ParseError(format!(
+                "无效的 OLE2 扇区大小位移: {sector_shift} / Invalid OLE2 sector shift: {sector_shift}"
+            )));
+        }
+        let sector_size = 1usize << sector_shift;
+        if raw.len() < sector_size {
+            return Err(CoreError::ParseError(
+                "OLE2 文件头不完整 / Incomplete OLE2 header".into(),
+            ));
+        }
+        let mini_sector_shift = u16_le(raw, 0x20);
+        if !(4..sector_shift).contains(&mini_sector_shift) {
+            return Err(CoreError::ParseError(format!(
+                "无效的 OLE2 Mini 扇区位移: {mini_sector_shift} / Invalid OLE2 mini-sector shift: {mini_sector_shift}"
+            )));
+        }
+
+        let num_fat_sectors = u32_le(raw, 0x2C) as usize;
+        let dir_first_sector = u32_le(raw, 0x30);
+        let mini_stream_cutoff = u32_le(raw, 0x38);
+        let first_mini_fat_sector = u32_le(raw, 0x3C);
+        let num_mini_fat_sectors = u32_le(raw, 0x40);
+        let first_difat_sector = u32_le(raw, 0x44);
+        let num_difat_sectors = u32_le(raw, 0x48) as usize;
+
+        let total_sectors = raw.len().saturating_sub(sector_size).div_ceil(sector_size);
+        let mut fat_sector_ids: Vec<u32> = Vec::new();
+        for i in 0..109 {
+            let sid = u32_le(raw, 0x4C + i * 4);
+            if sid <= CFBF_MAX_REG_SECT {
+                fat_sector_ids.push(sid);
+            }
+        }
+
+        if first_difat_sector <= CFBF_MAX_REG_SECT && num_difat_sectors > 0 {
+            let max_difat = num_difat_sectors
+                .min(CFBF_MAX_DIFAT_SECTORS)
+                .min(total_sectors);
+            let entries_per_difat = (sector_size / 4) - 1;
+            let mut visited_difat = SectorBitSet::new(total_sectors);
+            let mut cur = first_difat_sector;
+            let mut steps = 0usize;
+            while cur <= CFBF_MAX_REG_SECT && steps < max_difat {
+                if (cur as usize) >= total_sectors {
+                    return Err(CoreError::ParseError(
+                        "OLE2 DIFAT 扇区越界 / OLE2 DIFAT sector out of bounds".into(),
+                    ));
+                }
+                if !visited_difat.mark(cur as usize) {
+                    return Err(CoreError::ParseError(
+                        "OLE2 DIFAT 链存在循环 / Cycle detected in OLE2 DIFAT chain".into(),
+                    ));
+                }
+                let sec = cfbf_sector_exact(raw, sector_size, cur)?;
+                for i in 0..entries_per_difat {
+                    let fsid = u32_le(sec, i * 4);
+                    if fsid <= CFBF_MAX_REG_SECT {
+                        fat_sector_ids.push(fsid);
+                        if fat_sector_ids.len() > total_sectors {
+                            return Err(CoreError::ParseError(
+                                "OLE2 FAT 扇区数量超过文件上限 / OLE2 FAT sector count exceeds file size".into(),
+                            ));
+                        }
+                    }
+                }
+                cur = u32_le(sec, entries_per_difat * 4);
+                steps += 1;
+            }
+        }
+
+        if num_fat_sectors > 0 && fat_sector_ids.len() > num_fat_sectors {
+            fat_sector_ids.truncate(num_fat_sectors);
+        }
+        if fat_sector_ids.is_empty() || fat_sector_ids.len() > total_sectors {
+            return Err(CoreError::ParseError(
+                "OLE2 FAT 扇区表无效 / Invalid OLE2 FAT sector table".into(),
+            ));
+        }
+
+        let entries_per_fat = sector_size / 4;
+        let mut fat = Vec::with_capacity(fat_sector_ids.len().saturating_mul(entries_per_fat));
+        for fsid in fat_sector_ids {
+            let sec = cfbf_sector_exact(raw, sector_size, fsid)?;
+            for chunk in sec.chunks_exact(4) {
+                fat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+
+        let mut archive = Self {
+            raw,
+            sector_size,
+            mini_sector_shift,
+            mini_stream_cutoff,
+            first_mini_fat_sector,
+            num_mini_fat_sectors,
+            total_sectors,
+            fat,
+            entries: Vec::new(),
+        };
+
+        let dir_bytes =
+            archive.read_fat_chain(dir_first_sector, None, MAX_ENTRY_BYTES as usize)?;
+        let mut entries = Vec::with_capacity(dir_bytes.len() / 128);
+        for chunk in dir_bytes.chunks_exact(128) {
+            let obj_type = chunk[0x42];
+            if obj_type == 0 {
+                continue;
+            }
+            let name_bytes = (u16_le(chunk, 0x40) as usize).min(64) & !1;
+            let utf16_iter = chunk[..name_bytes]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]));
+            let mut name: String = char::decode_utf16(utf16_iter)
+                .map(|r| r.unwrap_or('\u{FFFD}'))
+                .collect();
+            while name.ends_with('\0') {
+                name.pop();
+            }
+            let start_sector = u32_le(chunk, 0x74);
+            let size = if sector_shift == 9 {
+                u32_le(chunk, 0x78) as u64
+            } else {
+                u64_le(chunk, 0x78)
+            };
+            entries.push(CfbfDirEntry {
+                name,
+                obj_type,
+                start_sector,
+                size,
+            });
+        }
+        archive.entries = entries;
+        Ok(archive)
+    }
+
+    fn read_fat_chain(
+        &self,
+        start_sector: u32,
+        expected_len: Option<usize>,
+        max_bytes: usize,
+    ) -> CoreResult<Vec<u8>> {
+        if start_sector == CFBF_END_OF_CHAIN || start_sector == CFBF_FREE_SECT {
+            return Ok(Vec::new());
+        }
+        if let Some(exp) = expected_len {
+            if exp > max_bytes {
+                return Err(CoreError::FileTooLarge(
+                    "OLE2 内部流超过 32MB 安全上限 / OLE2 stream exceeds 32MB limit".into(),
+                ));
+            }
+            if exp == 0 {
+                return Ok(Vec::new());
+            }
+        }
+        let mut visited = SectorBitSet::new(self.total_sectors);
+        let init_cap = expected_len
+            .unwrap_or(self.sector_size)
+            .min(4 * 1024 * 1024);
+        let mut out = Vec::with_capacity(init_cap);
+        let mut cur = start_sector;
+        while cur != CFBF_END_OF_CHAIN && cur != CFBF_FREE_SECT {
+            if cur > CFBF_MAX_REG_SECT || (cur as usize) >= self.total_sectors {
+                return Err(CoreError::ParseError(
+                    "OLE2 扇区索引越界 / OLE2 sector index out of bounds".into(),
+                ));
+            }
+            if !visited.mark(cur as usize) {
+                return Err(CoreError::ParseError(
+                    "OLE2 FAT 扇区链存在循环 / Cycle detected in OLE2 FAT chain".into(),
+                ));
+            }
+            let off = (cur as usize + 1)
+                .checked_mul(self.sector_size)
+                .ok_or_else(|| {
+                    CoreError::ParseError("OLE2 扇区偏移溢出 / OLE2 sector offset overflow".into())
+                })?;
+            if off >= self.raw.len() {
+                return Err(CoreError::ParseError(
+                    "OLE2 扇区数据被截断 / Truncated OLE2 sector data".into(),
+                ));
+            }
+            let end = off.saturating_add(self.sector_size).min(self.raw.len());
+            let chunk = &self.raw[off..end];
+            if let Some(exp) = expected_len {
+                let take = chunk.len().min(exp.saturating_sub(out.len()));
+                out.extend_from_slice(&chunk[..take]);
+                if out.len() >= exp {
+                    break;
+                }
+            } else {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(CoreError::FileTooLarge(
+                        "OLE2 内部流超过 32MB 安全上限 / OLE2 stream exceeds 32MB limit".into(),
+                    ));
+                }
+                out.extend_from_slice(chunk);
+            }
+            cur = self
+                .fat
+                .get(cur as usize)
+                .copied()
+                .unwrap_or(CFBF_END_OF_CHAIN);
+        }
+        Ok(out)
+    }
+
+    fn read_mini_stream_entry(&self, start_mini: u32, size: usize) -> CoreResult<Vec<u8>> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let root = self
+            .entries
+            .iter()
+            .find(|e| e.obj_type == 5)
+            .ok_or_else(|| {
+                CoreError::ParseError("OLE2 缺少 Root Entry / Missing OLE2 Root Entry".into())
+            })?;
+        let minifat_expected = if self.num_mini_fat_sectors > 0 {
+            Some(
+                (self.num_mini_fat_sectors as usize)
+                    .saturating_mul(self.sector_size)
+                    .min(MAX_ENTRY_BYTES as usize),
+            )
+        } else {
+            None
+        };
+        let minifat_bytes = self.read_fat_chain(
+            self.first_mini_fat_sector,
+            minifat_expected,
+            MAX_ENTRY_BYTES as usize,
+        )?;
+        let mini_fat: Vec<u32> = minifat_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let root_size = usize::try_from(root.size).map_err(|_| {
+            CoreError::FileTooLarge(
+                "OLE2 Mini-Stream 超过安全上限 / OLE2 mini-stream exceeds size limit".into(),
+            )
+        })?;
+        let mini_stream = self.read_fat_chain(
+            root.start_sector,
+            Some(root_size),
+            MAX_ENTRY_BYTES as usize,
+        )?;
+        let mini_sector_size = 1usize << self.mini_sector_shift;
+        let total_mini = mini_stream.len().div_ceil(mini_sector_size);
+        let mut visited = SectorBitSet::new(total_mini);
+        let mut out = Vec::with_capacity(size.min(4 * 1024 * 1024));
+        let mut cur = start_mini;
+        while out.len() < size && cur != CFBF_END_OF_CHAIN && cur != CFBF_FREE_SECT {
+            if cur > CFBF_MAX_REG_SECT || (cur as usize) >= total_mini {
+                return Err(CoreError::ParseError(
+                    "OLE2 MiniFAT 扇区越界 / OLE2 MiniFAT sector out of bounds".into(),
+                ));
+            }
+            if !visited.mark(cur as usize) {
+                return Err(CoreError::ParseError(
+                    "OLE2 MiniFAT 链存在循环 / Cycle detected in OLE2 MiniFAT chain".into(),
+                ));
+            }
+            let off = (cur as usize).saturating_mul(mini_sector_size);
+            let end = off
+                .saturating_add(mini_sector_size)
+                .min(mini_stream.len());
+            let need = size - out.len();
+            let take = end.saturating_sub(off).min(need);
+            out.extend_from_slice(&mini_stream[off..off + take]);
+            cur = mini_fat
+                .get(cur as usize)
+                .copied()
+                .unwrap_or(CFBF_END_OF_CHAIN);
+        }
+        Ok(out)
+    }
+
+    fn read_stream(&self, name: &str) -> CoreResult<Vec<u8>> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.obj_type == 2 && e.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                CoreError::ParseError(format!(
+                    "OLE2 容器中缺少 {name} 流 / OLE2 container is missing the {name} stream"
+                ))
+            })?;
+        if entry.size > MAX_ENTRY_BYTES {
+            return Err(CoreError::FileTooLarge(format!(
+                "OLE2 内部流超过 32MB: {name} / OLE2 stream exceeds 32MB: {name}"
+            )));
+        }
+        let size = entry.size as usize;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        if entry.size < self.mini_stream_cutoff as u64 {
+            self.read_mini_stream_entry(entry.start_sector, size)
+        } else {
+            self.read_fat_chain(entry.start_sector, Some(size), MAX_ENTRY_BYTES as usize)
+        }
+    }
+}
+
+fn trim_bom_and_ascii_ws(mut raw: &[u8]) -> &[u8] {
+    loop {
+        if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            raw = rest;
+            continue;
+        }
+        let trimmed = raw.trim_ascii_start();
+        if trimmed.len() == raw.len() {
+            return raw;
+        }
+        raw = trimmed;
+    }
+}
+
+fn starts_with_ascii_ci(bytes: &[u8], prefix: &[u8]) -> bool {
+    bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn decode_html_entity(ent: &str) -> Option<char> {
+    if let Some(ch) = decode_entity(ent) {
+        return Some(ch);
+    }
+    match ent {
+        "nbsp" => Some(' '),
+        "mdash" => Some('—'),
+        "ndash" => Some('–'),
+        "hellip" => Some('…'),
+        "lsquo" => Some('‘'),
+        "rsquo" => Some('’'),
+        "ldquo" => Some('“'),
+        "rdquo" => Some('”'),
+        "copy" => Some('©'),
+        "reg" => Some('®'),
+        "times" => Some('×'),
+        "divide" => Some('÷'),
+        "middot" => Some('·'),
+        _ => None,
+    }
+}
+
+fn html_unescape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let window = &rest.as_bytes()[..rest.len().min(16)];
+        let Some(end) = window.iter().position(|&b| b == b';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let ent = &rest[1..end];
+        if let Some(ch) = decode_html_entity(ent) {
+            out.push(ch);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn extract_html_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 2);
+    let mut rest = html.trim_start_matches('\u{feff}');
+    let mut skip_depth = 0i32;
+    let mut in_head = false;
+    let mut pre_depth = 0i32;
+    while !rest.is_empty() {
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<![CDATA[") {
+            let after_open = &rest[9..];
+            if let Some(end) = after_open.find("]]>") {
+                if skip_depth == 0 && !in_head {
+                    out.push_str(&after_open[..end]);
+                }
+                rest = &after_open[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            if skip_depth == 0 && !in_head {
+                let decoded = html_unescape(&rest[..end]);
+                if pre_depth > 0 {
+                    out.push_str(&decoded);
+                } else {
+                    let mut pending_ws = false;
+                    for ch in decoded.chars() {
+                        if ch.is_ascii_whitespace() {
+                            pending_ws = true;
+                        } else {
+                            if pending_ws
+                                && !out.is_empty()
+                                && !out.ends_with(['\n', '\t', ' '])
+                            {
+                                out.push(' ');
+                            }
+                            pending_ws = false;
+                            out.push(ch);
+                        }
+                    }
+                    if pending_ws && !out.is_empty() && !out.ends_with(['\n', '\t', ' ']) {
+                        out.push(' ');
+                    }
+                }
+            }
+            rest = &rest[end..];
+            continue;
+        }
+        let Some((raw, after)) = split_tag(rest) else {
+            break;
+        };
+        rest = after;
+        if raw.starts_with('?') || raw.starts_with('!') {
+            continue;
+        }
+        let tag = parse_tag(raw);
+        let lower = tag.local.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "script" | "style" | "noscript" | "template" | "xml"
+        ) {
+            if tag.closing {
+                skip_depth = (skip_depth - 1).max(0);
+            } else if !tag.self_closing {
+                skip_depth += 1;
+            }
+            continue;
+        }
+        if lower == "head" {
+            if tag.closing {
+                in_head = false;
+            } else if !tag.self_closing {
+                in_head = true;
+            }
+            continue;
+        }
+        if lower == "body" && !tag.closing {
+            in_head = false;
+            continue;
+        }
+        if lower == "pre" {
+            if tag.closing {
+                pre_depth = (pre_depth - 1).max(0);
+                if skip_depth == 0 && !in_head {
+                    out.push('\n');
+                }
+            } else if !tag.self_closing {
+                pre_depth += 1;
+            }
+            continue;
+        }
+        if skip_depth > 0 || in_head {
+            continue;
+        }
+        if !tag.closing && matches!(lower.as_str(), "br" | "hr") {
+            pop_trailing_spaces(&mut out);
+            out.push('\n');
+            continue;
+        }
+        if tag.closing && matches!(lower.as_str(), "td" | "th") {
+            pop_trailing_spaces(&mut out);
+            out.push('\t');
+            continue;
+        }
+        if tag.closing
+            && matches!(
+                lower.as_str(),
+                "p" | "div"
+                    | "tr"
+                    | "li"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "blockquote"
+                    | "section"
+                    | "article"
+                    | "dt"
+                    | "dd"
+            )
+        {
+            pop_trailing_spaces(&mut out);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn clean_word_doc_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut field_stack: Vec<bool> = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{0013}' => {
+                field_stack.push(false);
+                continue;
+            }
+            '\u{0014}' => {
+                if let Some(top) = field_stack.last_mut() {
+                    *top = true;
+                }
+                continue;
+            }
+            '\u{0015}' => {
+                field_stack.pop();
+                continue;
+            }
+            _ => {}
+        }
+        if !field_stack.iter().all(|&in_result| in_result) {
+            continue;
+        }
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\u{000B}' | '\u{000C}' => out.push('\n'),
+            '\u{0007}' => {
+                if chars.peek() == Some(&'\u{0007}') {
+                    chars.next();
+                    out.push('\n');
+                } else if chars.peek().is_none() {
+                    out.push('\n');
+                } else {
+                    out.push('\t');
+                }
+            }
+            '\u{001E}' => out.push('-'),
+            '\u{0000}'..='\u{0008}' | '\u{000E}'..='\u{001F}' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[allow(clippy::cognitive_complexity)]
+fn extract_legacy_doc(raw: &[u8]) -> CoreResult<String> {
+    // Disguised format sniffing first (common for Chinese OA/WPS exports saved as `.doc`).
+    let trimmed = trim_bom_and_ascii_ws(raw);
+    if trimmed.starts_with(b"{\\rtf") {
+        return extract_rtf(trimmed);
+    }
+    if trimmed.starts_with(b"PK\x03\x04") {
+        return extract_ooxml_package(trimmed, "word/document.xml", false);
+    }
+    if starts_with_ascii_ci(trimmed, b"<html")
+        || starts_with_ascii_ci(trimmed, b"<!doctype")
+        || starts_with_ascii_ci(trimmed, b"<w:worddocument")
+        || starts_with_ascii_ci(trimmed, b"<?xml")
+    {
+        let (decoded, _, _, _) = crate::decode_bytes(trimmed, None);
+        if contains_ascii_ci(&decoded, "<w:worddocument")
+            || (starts_with_ascii_ci(trimmed, b"<?xml") && contains_ascii_ci(&decoded, "<w:t"))
+        {
+            let ooxml = normalize_extracted(&extract_ooxml(&decoded));
+            if !ooxml.is_empty() {
+                return Ok(ooxml);
+            }
+        }
+        return Ok(normalize_extracted(&extract_html_text(&decoded)));
+    }
+
+    let cfbf = CfbfArchive::parse(raw)?;
+    let word_doc = cfbf.read_stream("WordDocument")?;
+    if word_doc.len() < 0x01AA {
+        return Err(CoreError::ParseError(
+            "Word (.doc) FIB 文件头不完整 / Word (.doc) FIB header is truncated".into(),
+        ));
+    }
+    let w_ident = u16_le(&word_doc, 0x00);
+    if w_ident == 0xA5DC {
+        return Err(CoreError::ParseError(
+            "不支持 Word 6.0/95 旧版格式，请另存为 .docx / Word 6.0/95 format is not supported; please save as .docx"
+                .into(),
+        ));
+    }
+    if w_ident != 0xA5EC {
+        return Err(CoreError::ParseError(
+            "不是有效的 Word 97-2003 (.doc) 文档 / Not a valid Word 97-2003 (.doc) document".into(),
+        ));
+    }
+    let flags = u16_le(&word_doc, 0x0A);
+    if (flags & 0x0100) != 0 {
+        return Err(CoreError::ParseError(
+            "加密 Word (.doc) 文档，无法提取正文 / Encrypted Word (.doc) document cannot be extracted"
+                .into(),
+        ));
+    }
+    let table_name = if (flags & 0x0200) != 0 {
+        "1Table"
+    } else {
+        "0Table"
+    };
+    let ccp_text = u32_le(&word_doc, 0x004C) as usize;
+    let fc_clx = u32_le(&word_doc, 0x01A2) as usize;
+    let lcb_clx = u32_le(&word_doc, 0x01A6) as usize;
+
+    let table_stream = cfbf.read_stream(table_name)?;
+    let clx_end = fc_clx.checked_add(lcb_clx).ok_or_else(|| {
+        CoreError::ParseError("Word (.doc) Clx 偏移溢出 / Word (.doc) Clx offset overflow".into())
+    })?;
+    if clx_end > table_stream.len() {
+        return Err(CoreError::ParseError(
+            "Word (.doc) Clx 文本表超出流长度 / Word (.doc) Clx table exceeds table stream".into(),
+        ));
+    }
+    let clx = &table_stream[fc_clx..clx_end];
+
+    let mut pos = 0usize;
+    let mut pcd_slice: Option<&[u8]> = None;
+    while pos < clx.len() {
+        match clx[pos] {
+            0x01 => {
+                if pos + 3 > clx.len() {
+                    return Err(CoreError::ParseError(
+                        "Word (.doc) Clx Prc 结构被截断 / Truncated Word (.doc) Clx Prc entry"
+                            .into(),
+                    ));
+                }
+                let prc_len = u16_le(clx, pos + 1) as usize;
+                let next = pos
+                    .checked_add(3)
+                    .and_then(|p| p.checked_add(prc_len))
+                    .ok_or_else(|| {
+                        CoreError::ParseError(
+                            "Word (.doc) Clx Prc 长度溢出 / Word (.doc) Clx Prc length overflow"
+                                .into(),
+                        )
+                    })?;
+                if next > clx.len() {
+                    return Err(CoreError::ParseError(
+                        "Word (.doc) Clx Prc 超出边界 / Word (.doc) Clx Prc out of bounds".into(),
+                    ));
+                }
+                pos = next;
+            }
+            0x02 => {
+                if pos + 5 > clx.len() {
+                    return Err(CoreError::ParseError(
+                        "Word (.doc) Clx Pcdt 结构被截断 / Truncated Word (.doc) Clx Pcdt header"
+                            .into(),
+                    ));
+                }
+                let lcb = u32_le(clx, pos + 1) as usize;
+                let pcd_start = pos + 5;
+                let pcd_end = pcd_start.checked_add(lcb).ok_or_else(|| {
+                    CoreError::ParseError(
+                        "Word (.doc) PlcPcd 长度溢出 / Word (.doc) PlcPcd length overflow".into(),
+                    )
+                })?;
+                if pcd_end > clx.len() || lcb < 4 || (lcb - 4) % 12 != 0 {
+                    return Err(CoreError::ParseError(
+                        "Word (.doc) PlcPcd 文本片表格式无效 / Invalid Word (.doc) PlcPcd piece table"
+                            .into(),
+                    ));
+                }
+                pcd_slice = Some(&clx[pcd_start..pcd_end]);
+                break;
+            }
+            _ => {
+                return Err(CoreError::ParseError(
+                    "Word (.doc) Clx 文本表结构损坏 / Corrupt Word (.doc) Clx structure".into(),
+                ));
+            }
+        }
+    }
+
+    let plc_pcd = pcd_slice.ok_or_else(|| {
+        CoreError::ParseError(
+            "Word (.doc) 中缺少文本片表 (Pcdt) / Missing piece table (Pcdt) in Word (.doc)".into(),
+        )
+    })?;
+    if ccp_text == 0 {
+        return Ok(String::new());
+    }
+
+    let piece_count = (plc_pcd.len() - 4) / 12;
+    let pcd_array_off = (piece_count + 1) * 4;
+    let mut raw_text = String::with_capacity(ccp_text.min(256 * 1024));
+    let mut emitted_chars = 0usize;
+
+    for i in 0..piece_count {
+        let cp_start = u32_le(plc_pcd, i * 4) as usize;
+        let cp_end = u32_le(plc_pcd, (i + 1) * 4) as usize;
+        if cp_start >= ccp_text {
+            break;
+        }
+        if cp_end <= cp_start {
+            continue;
+        }
+        let clipped_end = cp_end.min(ccp_text);
+        let budget = MAX_EXTRACTED_CHARS.saturating_sub(emitted_chars);
+        if budget == 0 {
+            break;
+        }
+        let cp_len = clipped_end.saturating_sub(cp_start).min(budget);
+        let fc_raw = u32_le(plc_pcd, pcd_array_off + i * 8 + 2);
+        let is_compressed = (fc_raw & 0x4000_0000) != 0;
+        let fc_val = (fc_raw & 0x3FFF_FFFF) as usize;
+
+        if is_compressed {
+            let byte_off = fc_val / 2;
+            if byte_off >= word_doc.len() {
+                continue;
+            }
+            let byte_end = byte_off.saturating_add(cp_len).min(word_doc.len());
+            let (decoded, _, _) = WINDOWS_1252.decode(&word_doc[byte_off..byte_end]);
+            emitted_chars = emitted_chars.saturating_add(byte_end - byte_off);
+            raw_text.push_str(&decoded);
+        } else {
+            let byte_off = fc_val;
+            if byte_off >= word_doc.len() {
+                continue;
+            }
+            let byte_len = cp_len.saturating_mul(2);
+            let byte_end = byte_off.saturating_add(byte_len).min(word_doc.len());
+            let slice = &word_doc[byte_off..byte_end];
+            let iter = slice
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]));
+            for decoded_ch in char::decode_utf16(iter) {
+                if let Ok(ch) = decoded_ch {
+                    raw_text.push(ch);
+                    emitted_chars += 1;
+                }
+            }
+        }
+    }
+
+    Ok(normalize_extracted(&clean_word_doc_text(&raw_text)))
+}
+
+struct PptExtractState {
+    slides: Vec<String>,
+    fallback_slides: Vec<String>,
+    fallback_cur: String,
+    total_chars: usize,
+}
+
+fn append_ppt_atom_text(dst: &mut String, text: &str, total_chars: &mut usize) {
+    let cleaned = text.replace(['\r', '\u{000B}'], "\n").replace('\0', "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !dst.is_empty() && !dst.ends_with('\n') {
+        dst.push('\n');
+    }
+    let remaining = MAX_EXTRACTED_CHARS.saturating_sub(*total_chars);
+    if remaining == 0 {
+        return;
+    }
+    let count = cleaned.chars().count();
+    if count <= remaining {
+        dst.push_str(&cleaned);
+        *total_chars = total_chars.saturating_add(count);
+    } else {
+        dst.extend(cleaned.chars().take(remaining));
+        *total_chars = MAX_EXTRACTED_CHARS;
+    }
+}
+
+fn walk_ppt_records(
+    data: &[u8],
+    depth: usize,
+    active_slide_buf: Option<&mut String>,
+    state: &mut PptExtractState,
+) {
+    if depth > PPT_MAX_RECORD_DEPTH || state.total_chars >= MAX_EXTRACTED_CHARS {
+        return;
+    }
+    let mut slide_buf = active_slide_buf;
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() && state.total_chars < MAX_EXTRACTED_CHARS {
+        let ver_inst = u16_le(data, pos);
+        let rec_type = u16_le(data, pos + 2);
+        let rec_len = u32_le(data, pos + 4) as usize;
+        let payload_start = pos + 8;
+        let Some(payload_end) = payload_start.checked_add(rec_len) else {
+            break;
+        };
+        if payload_end > data.len() {
+            break;
+        }
+        let payload = &data[payload_start..payload_end];
+        pos = payload_end;
+
+        // Skip slide master (0x03F8), notes (0x03F0), and non-slide SlideListWithText (master/notes).
+        if rec_type == 0x03F8
+            || rec_type == 0x03F0
+            || (rec_type == 0x0FF0 && (ver_inst >> 4) != 0)
+        {
+            continue;
+        }
+        if rec_type == 0x03EE {
+            let mut local_buf = String::new();
+            walk_ppt_records(payload, depth + 1, Some(&mut local_buf), state);
+            let norm = normalize_extracted(&local_buf);
+            if !norm.is_empty() {
+                state.slides.push(norm);
+            }
+            continue;
+        }
+        if rec_type == 0x03F3 && slide_buf.is_none() {
+            let norm = normalize_extracted(&state.fallback_cur);
+            if !norm.is_empty() {
+                state.fallback_slides.push(norm);
+            }
+            state.fallback_cur.clear();
+            continue;
+        }
+        // Container record (recVer == 0xF), PPDrawing (0x040C), or OfficeArt ClientTextbox (0xF00D,
+        // which MS PowerPoint encodes with recVer == 0x0 despite holding child text atoms).
+        if (ver_inst & 0x000F) == 0x000F || rec_type == 0x040C || rec_type == 0xF00D {
+            walk_ppt_records(payload, depth + 1, slide_buf.as_deref_mut(), state);
+            continue;
+        }
+        match rec_type {
+            0x0FA0 => {
+                // TextCharsAtom (UTF-16LE)
+                let max_units = MAX_EXTRACTED_CHARS
+                    .saturating_sub(state.total_chars)
+                    .saturating_mul(2);
+                let slice = &payload[..payload.len().min(max_units)];
+                let iter = slice
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]));
+                let decoded: String = char::decode_utf16(iter).filter_map(Result::ok).collect();
+                let target = slide_buf.as_deref_mut().unwrap_or(&mut state.fallback_cur);
+                append_ppt_atom_text(target, &decoded, &mut state.total_chars);
+            }
+            0x0FA8 => {
+                // TextBytesAtom (CP1252 / Latin-1)
+                let max_bytes = MAX_EXTRACTED_CHARS.saturating_sub(state.total_chars);
+                let slice = &payload[..payload.len().min(max_bytes)];
+                let (decoded, _, _) = WINDOWS_1252.decode(slice);
+                let target = slide_buf.as_deref_mut().unwrap_or(&mut state.fallback_cur);
+                append_ppt_atom_text(target, &decoded, &mut state.total_chars);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_ppt_slide_group(slides: &[String]) -> String {
+    if slides.len() <= 1 {
+        return slides.first().cloned().unwrap_or_default();
+    }
+    let mut out = String::new();
+    for (idx, text) in slides.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("--- Slide {} ---\n", idx + 1));
+        out.push_str(text);
+    }
+    out
+}
+
+fn extract_legacy_ppt(raw: &[u8]) -> CoreResult<String> {
+    let trimmed = trim_bom_and_ascii_ws(raw);
+    if trimmed.starts_with(b"PK\x03\x04") {
+        return extract_ooxml_package(trimmed, "", true);
+    }
+    let cfbf = CfbfArchive::parse(raw)?;
+    let ppt_stream = cfbf.read_stream("PowerPoint Document")?;
+    let mut state = PptExtractState {
+        slides: Vec::new(),
+        fallback_slides: Vec::new(),
+        fallback_cur: String::new(),
+        total_chars: 0,
+    };
+    walk_ppt_records(&ppt_stream, 0, None, &mut state);
+    let tail = normalize_extracted(&state.fallback_cur);
+    if !tail.is_empty() {
+        state.fallback_slides.push(tail);
+    }
+
+    let mut out = String::new();
+    if !state.fallback_slides.is_empty() {
+        out.push_str(&format_ppt_slide_group(&state.fallback_slides));
+    }
+    if !state.slides.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format_ppt_slide_group(&state.slides));
+    }
+    let normalized = normalize_extracted(&out);
+    if normalized.is_empty() {
+        return Err(CoreError::ParseError(
+            "演示文稿 (.ppt) 中没有可提取的幻灯片正文 / Legacy presentation (.ppt) has no extractable slide text"
+                .into(),
+        ));
+    }
+    Ok(normalized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1224,5 +2261,373 @@ mod tests {
             objects.len() + 1
         ));
         body.into_bytes()
+    }
+
+    fn build_test_cfbf(streams: &[(&str, &[u8])]) -> Vec<u8> {
+        const SECTOR_SIZE: usize = 512;
+        const MINI_SECTOR_SIZE: usize = 64;
+        const MINI_CUTOFF: usize = 4096;
+        const FAT_SECT: u32 = 0xFFFF_FFFD;
+
+        let mut sectors: Vec<[u8; SECTOR_SIZE]> = Vec::new();
+        let mut fat: Vec<u32> = Vec::new();
+
+        let alloc_chain = |data: &[u8],
+                           sectors: &mut Vec<[u8; SECTOR_SIZE]>,
+                           fat: &mut Vec<u32>|
+         -> u32 {
+            if data.is_empty() {
+                return CFBF_END_OF_CHAIN;
+            }
+            let first = sectors.len() as u32;
+            let count = data.len().div_ceil(SECTOR_SIZE);
+            for i in 0..count {
+                let mut sec = [0u8; SECTOR_SIZE];
+                let start = i * SECTOR_SIZE;
+                let end = (start + SECTOR_SIZE).min(data.len());
+                sec[..end - start].copy_from_slice(&data[start..end]);
+                sectors.push(sec);
+                let next = if i + 1 < count {
+                    first + (i as u32) + 1
+                } else {
+                    CFBF_END_OF_CHAIN
+                };
+                fat.push(next);
+            }
+            first
+        };
+
+        // Pack streams smaller than MINI_CUTOFF into the mini-stream + MiniFAT.
+        let mut mini_stream_buf: Vec<u8> = Vec::new();
+        let mut mini_fat: Vec<u32> = Vec::new();
+        let mut entry_locs: Vec<(u32, usize)> = Vec::with_capacity(streams.len());
+
+        for &(_, data) in streams {
+            if data.is_empty() {
+                entry_locs.push((CFBF_END_OF_CHAIN, 0));
+            } else if data.len() < MINI_CUTOFF {
+                let first_mini = mini_fat.len() as u32;
+                let count = data.len().div_ceil(MINI_SECTOR_SIZE);
+                for i in 0..count {
+                    let start = i * MINI_SECTOR_SIZE;
+                    let end = (start + MINI_SECTOR_SIZE).min(data.len());
+                    mini_stream_buf.extend_from_slice(&data[start..end]);
+                    mini_stream_buf.resize(mini_stream_buf.len() + MINI_SECTOR_SIZE - (end - start), 0);
+                    let next = if i + 1 < count {
+                        first_mini + (i as u32) + 1
+                    } else {
+                        CFBF_END_OF_CHAIN
+                    };
+                    mini_fat.push(next);
+                }
+                entry_locs.push((first_mini, data.len()));
+            } else {
+                let first = alloc_chain(data, &mut sectors, &mut fat);
+                entry_locs.push((first, data.len()));
+            }
+        }
+
+        let root_mini_start = alloc_chain(&mini_stream_buf, &mut sectors, &mut fat);
+        let root_mini_size = mini_stream_buf.len();
+
+        let (first_mini_fat_sector, num_mini_fat_sectors) = if mini_fat.is_empty() {
+            (CFBF_END_OF_CHAIN, 0u32)
+        } else {
+            let padded_len = mini_fat.len().div_ceil(SECTOR_SIZE / 4) * (SECTOR_SIZE / 4);
+            mini_fat.resize(padded_len, CFBF_FREE_SECT);
+            let mut bytes = Vec::with_capacity(padded_len * 4);
+            for v in &mini_fat {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let first = alloc_chain(&bytes, &mut sectors, &mut fat);
+            (first, (bytes.len() / SECTOR_SIZE) as u32)
+        };
+
+        // Directory entries (128 bytes each): Root Entry + each stream.
+        let mut dir_bytes: Vec<u8> = Vec::new();
+        let push_dir = |dir_bytes: &mut Vec<u8>,
+                        name: &str,
+                        obj_type: u8,
+                        child_did: u32,
+                        right_did: u32,
+                        start_sector: u32,
+                        size: usize| {
+            let mut ent = [0u8; 128];
+            let units: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = (units.len() * 2).min(64);
+            for (idx, u) in units.iter().take(32).enumerate() {
+                ent[idx * 2..idx * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            ent[0x40..0x42].copy_from_slice(&(byte_len as u16).to_le_bytes());
+            ent[0x42] = obj_type;
+            ent[0x43] = 1; // black
+            ent[0x44..0x48].copy_from_slice(&CFBF_FREE_SECT.to_le_bytes());
+            ent[0x48..0x4C].copy_from_slice(&right_did.to_le_bytes());
+            ent[0x4C..0x50].copy_from_slice(&child_did.to_le_bytes());
+            ent[0x74..0x78].copy_from_slice(&start_sector.to_le_bytes());
+            ent[0x78..0x7C].copy_from_slice(&(size as u32).to_le_bytes());
+            dir_bytes.extend_from_slice(&ent);
+        };
+
+        let root_child = if streams.is_empty() { CFBF_FREE_SECT } else { 1 };
+        push_dir(
+            &mut dir_bytes,
+            "Root Entry",
+            5,
+            root_child,
+            CFBF_FREE_SECT,
+            root_mini_start,
+            root_mini_size,
+        );
+        for (i, &(name, _)) in streams.iter().enumerate() {
+            let (start_sec, size) = entry_locs[i];
+            let right_did = if i + 1 < streams.len() {
+                (i + 2) as u32
+            } else {
+                CFBF_FREE_SECT
+            };
+            push_dir(
+                &mut dir_bytes,
+                name,
+                2,
+                CFBF_FREE_SECT,
+                right_did,
+                start_sec,
+                size,
+            );
+        }
+        let dir_first_sector = alloc_chain(&dir_bytes, &mut sectors, &mut fat);
+
+        let mut n_fat = 1usize;
+        while n_fat * (SECTOR_SIZE / 4) < sectors.len() + n_fat {
+            n_fat += 1;
+        }
+        let fat_sector_ids: Vec<u32> = (sectors.len()..sectors.len() + n_fat)
+            .map(|i| i as u32)
+            .collect();
+        for _ in 0..n_fat {
+            fat.push(FAT_SECT);
+        }
+        fat.resize(n_fat * (SECTOR_SIZE / 4), CFBF_FREE_SECT);
+        for chunk in fat.chunks_exact(SECTOR_SIZE / 4) {
+            let mut sec = [0u8; SECTOR_SIZE];
+            for (idx, v) in chunk.iter().enumerate() {
+                sec[idx * 4..idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            sectors.push(sec);
+        }
+
+        let mut header = [0u8; SECTOR_SIZE];
+        header[0..8].copy_from_slice(&CFBF_MAGIC);
+        header[0x18..0x1A].copy_from_slice(&0x003Eu16.to_le_bytes());
+        header[0x1A..0x1C].copy_from_slice(&0x0003u16.to_le_bytes());
+        header[0x1C..0x1E].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        header[0x1E..0x20].copy_from_slice(&9u16.to_le_bytes());
+        header[0x20..0x22].copy_from_slice(&6u16.to_le_bytes());
+        header[0x2C..0x30].copy_from_slice(&(n_fat as u32).to_le_bytes());
+        header[0x30..0x34].copy_from_slice(&dir_first_sector.to_le_bytes());
+        header[0x38..0x3C].copy_from_slice(&(MINI_CUTOFF as u32).to_le_bytes());
+        header[0x3C..0x40].copy_from_slice(&first_mini_fat_sector.to_le_bytes());
+        header[0x40..0x44].copy_from_slice(&num_mini_fat_sectors.to_le_bytes());
+        header[0x44..0x48].copy_from_slice(&CFBF_END_OF_CHAIN.to_le_bytes());
+        header[0x48..0x4C].copy_from_slice(&0u32.to_le_bytes());
+        for i in 0..109 {
+            let val = fat_sector_ids.get(i).copied().unwrap_or(CFBF_FREE_SECT);
+            header[0x4C + i * 4..0x4C + i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+        }
+
+        let mut out = Vec::with_capacity(SECTOR_SIZE * (1 + sectors.len()));
+        out.extend_from_slice(&header);
+        for sec in sectors {
+            out.extend_from_slice(&sec);
+        }
+        out
+    }
+
+    fn build_ppt_record(ver_inst: u16, rec_type: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&ver_inst.to_le_bytes());
+        out.extend_from_slice(&rec_type.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn legacy_doc_extracts_utf16_chinese_ansi_cp1252_fields_and_tables() {
+        // WordDocument >= 4096 bytes exercises regular FAT; 1Table < 4096 bytes exercises MiniFAT.
+        let mut word_doc = vec![0u8; 4096];
+        word_doc[0x00..0x02].copy_from_slice(&0xA5ECu16.to_le_bytes());
+        word_doc[0x02..0x04].copy_from_slice(&0x00C1u16.to_le_bytes());
+        word_doc[0x0A..0x0C].copy_from_slice(&0x0200u16.to_le_bytes()); // fWhichTblStm -> 1Table
+
+        let p1_text = "合同正文：你好世界\r";
+        let p1_utf16: Vec<u16> = p1_text.encode_utf16().collect();
+        let p1_off = 0x0400usize;
+        for (i, u) in p1_utf16.iter().enumerate() {
+            word_doc[p1_off + i * 2..p1_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+
+        let p2_ansi: &[u8] =
+            b"Clause 1 \x97 \x13 HYPERLINK \"https://example.com\" \x14Visible Link\x15\rA1\x07B1\x07\x07";
+        let p2_off = 0x0600usize;
+        word_doc[p2_off..p2_off + p2_ansi.len()].copy_from_slice(p2_ansi);
+
+        let cp1 = p1_utf16.len() as u32;
+        let cp2 = cp1 + p2_ansi.len() as u32;
+        word_doc[0x004C..0x0050].copy_from_slice(&cp2.to_le_bytes());
+
+        // Build Clx with a Prc prefix (0x01) followed by Pcdt (0x02).
+        let mut clx: Vec<u8> = Vec::new();
+        clx.push(0x01);
+        clx.extend_from_slice(&2u16.to_le_bytes());
+        clx.extend_from_slice(&[0xAA, 0xBB]);
+        clx.push(0x02);
+        let lcb = (3 * 4 + 2 * 8) as u32;
+        clx.extend_from_slice(&lcb.to_le_bytes());
+        clx.extend_from_slice(&0u32.to_le_bytes());
+        clx.extend_from_slice(&cp1.to_le_bytes());
+        clx.extend_from_slice(&cp2.to_le_bytes());
+        // PCD 0: UTF-16LE at p1_off
+        clx.extend_from_slice(&[0, 0]);
+        clx.extend_from_slice(&(p1_off as u32).to_le_bytes());
+        clx.extend_from_slice(&[0, 0]);
+        // PCD 1: Compressed CP1252 at p2_off (fc = byte_off * 2 | 0x4000_0000)
+        clx.extend_from_slice(&[0, 0]);
+        let fc2 = ((p2_off as u32) * 2) | 0x4000_0000;
+        clx.extend_from_slice(&fc2.to_le_bytes());
+        clx.extend_from_slice(&[0, 0]);
+
+        let mut table_stream = vec![0u8; 16];
+        let fc_clx = table_stream.len() as u32;
+        table_stream.extend_from_slice(&clx);
+        word_doc[0x01A2..0x01A6].copy_from_slice(&fc_clx.to_le_bytes());
+        word_doc[0x01A6..0x01AA].copy_from_slice(&(clx.len() as u32).to_le_bytes());
+
+        let cfbf_bytes = build_test_cfbf(&[
+            ("WordDocument", &word_doc),
+            ("1Table", &table_stream),
+        ]);
+        let doc = extract_document_bytes("legacy_contract.doc", &cfbf_bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc.format_id, "doc");
+        assert!(doc.text.contains("合同正文：你好世界"), "{}", doc.text);
+        assert!(doc.text.contains("Clause 1 — Visible Link"), "{}", doc.text);
+        assert!(!doc.text.contains("HYPERLINK"), "{}", doc.text);
+        assert!(!doc.text.contains("https://example.com"), "{}", doc.text);
+        assert!(doc.text.contains("A1\tB1"), "{}", doc.text);
+    }
+
+    #[test]
+    fn legacy_doc_rejects_encrypted_document_with_friendly_error() {
+        let mut word_doc = vec![0u8; 512];
+        word_doc[0x00..0x02].copy_from_slice(&0xA5ECu16.to_le_bytes());
+        word_doc[0x0A..0x0C].copy_from_slice(&0x0100u16.to_le_bytes()); // fEncrypted
+        let cfbf_bytes = build_test_cfbf(&[("WordDocument", &word_doc)]);
+        let err = extract_document_bytes("secret.doc", &cfbf_bytes).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("加密") && msg.contains("Encrypted"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn legacy_doc_handles_disguised_rtf_html_and_docx() {
+        let rtf_doc = br#"  {\rtf1\ansi\ansicpg936\uc1 OA \u20844?\u25991? \par Second line}"#;
+        let extracted_rtf = extract_document_bytes("oa_notice.doc", rtf_doc)
+            .unwrap()
+            .unwrap();
+        assert_eq!(extracted_rtf.format_id, "doc");
+        assert!(extracted_rtf.text.contains("OA 公文"), "{}", extracted_rtf.text);
+        assert!(extracted_rtf.text.contains("Second line"), "{}", extracted_rtf.text);
+
+        let html_doc = concat!(
+            "\u{feff}<!DOCTYPE html><html><head><title>Hidden</title>",
+            "<style>body{font:12px}</style><script>alert('x')</script></head>",
+            "<body><h1>审批单</h1><p>部门：研发部<br/>状态：通过 &amp; 归档</p>",
+            "<table><tr><td>项目A</td><td>100&nbsp;元</td></tr></table></body></html>"
+        );
+        let extracted_html = extract_document_bytes("wps_export.doc", html_doc.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert_eq!(extracted_html.format_id, "doc");
+        assert!(extracted_html.text.contains("审批单"), "{}", extracted_html.text);
+        assert!(extracted_html.text.contains("部门：研发部"), "{}", extracted_html.text);
+        assert!(extracted_html.text.contains("状态：通过 & 归档"), "{}", extracted_html.text);
+        assert!(extracted_html.text.contains("项目A\t100 元"), "{}", extracted_html.text);
+        assert!(!extracted_html.text.contains("Hidden"), "{}", extracted_html.text);
+        assert!(!extracted_html.text.contains("alert"), "{}", extracted_html.text);
+        assert!(!extracted_html.text.contains("font:12px"), "{}", extracted_html.text);
+
+        let docx_bytes = zip_stored(&[(
+            "word/document.xml",
+            r#"<w:document><w:body><w:p><w:r><w:t>Renamed DOCX</w:t></w:r></w:p></w:body></w:document>"#,
+        )]);
+        let extracted_docx = extract_document_bytes("renamed.doc", &docx_bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(extracted_docx.format_id, "doc");
+        assert_eq!(extracted_docx.text, "Renamed DOCX");
+    }
+
+    #[test]
+    fn legacy_ppt_extracts_multislide_utf16_and_ansi_text() {
+        let utf16_bytes = |s: &str| -> Vec<u8> {
+            s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+        };
+
+        let mut slide1_body = Vec::new();
+        slide1_body.extend_from_slice(&build_ppt_record(
+            0x0000,
+            0x0FA0,
+            &utf16_bytes("第一页标题\r核心指标"),
+        ));
+        slide1_body.extend_from_slice(&build_ppt_record(0x0000, 0x0FA8, b"Revenue +20%"));
+        let slide1 = build_ppt_record(0x000F, 0x03EE, &slide1_body);
+
+        let mut slide2_inner = Vec::new();
+        slide2_inner.extend_from_slice(&build_ppt_record(
+            0x0000,
+            0x0FA0,
+            &utf16_bytes("第二页总结\u{000B}下一步计划"),
+        ));
+        // Nest inside a PPDrawing (0x040C) -> ClientTextbox (0xF00D, recVer=0x0) to match real PPTs.
+        let textbox = build_ppt_record(0x0000, 0xF00D, &slide2_inner);
+        let drawing = build_ppt_record(0x0000, 0x040C, &textbox);
+        let slide2 = build_ppt_record(0x000F, 0x03EE, &drawing);
+
+        let mut ppt_stream = Vec::new();
+        ppt_stream.extend_from_slice(&slide1);
+        ppt_stream.extend_from_slice(&slide2);
+
+        let cfbf_bytes = build_test_cfbf(&[("PowerPoint Document", &ppt_stream)]);
+        let doc = extract_document_bytes("quarterly.ppt", &cfbf_bytes)
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc.format_id, "ppt");
+        let s1 = doc.text.find("--- Slide 1 ---").unwrap();
+        let s2 = doc.text.find("--- Slide 2 ---").unwrap();
+        assert!(s1 < s2, "{}", doc.text);
+        assert!(doc.text.contains("第一页标题\n核心指标"), "{}", doc.text);
+        assert!(doc.text.contains("Revenue +20%"), "{}", doc.text);
+        assert!(doc.text.contains("第二页总结\n下一步计划"), "{}", doc.text);
+    }
+
+    #[test]
+    fn cfbf_rejects_fat_cycle_without_hanging() {
+        let mut bytes = build_test_cfbf(&[("WordDocument", &vec![0u8; 4096])]);
+        // Corrupt sector 0's FAT entry to point back to itself (cycle).
+        // Locate the FAT sector from header DIFAT[0].
+        let fat_sid = u32_le(&bytes, 0x4C) as usize;
+        let fat_off = (fat_sid + 1) * 512;
+        bytes[fat_off..fat_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        let err = extract_document_bytes("cyclic.doc", &bytes).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("循环") || msg.contains("Cycle"),
+            "unexpected error: {msg}"
+        );
     }
 }

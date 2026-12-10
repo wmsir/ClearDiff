@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>明镜比对 ClearDiff v1.1.0 · 华为 AGC 鸿蒙电脑上架素材画廊与一键复制助手</title>
+<title>明镜比对 ClearDiff v1.2.0 · 华为 AGC 鸿蒙电脑上架素材画廊与一键复制助手</title>
 <style>
   :root {
     --bg: #f4f7fc;
@@ -471,7 +471,7 @@
         <img src="01-应用图标（上传AGC商店主图标）/01-AGC商店主图标_216x216.png" alt="ClearDiff" />
         <div>
           <h1>明镜比对 ClearDiff · 华为 AGC 鸿蒙电脑上架总控台</h1>
-          <p>v1.1.0（versionCode 10100）· 包名 cn.fwpt.cleardiff · 纯离线打开，边看边复制</p>
+          <p>v1.2.0（versionCode 10200）· 包名 cn.fwpt.cleardiff · 纯离线打开，边看边复制</p>
         </div>
       </div>
       <nav class="nav-pills">
@@ -493,7 +493,7 @@
         <p>所有图片均已通过严格 RGB 无透明通道与体积校验；点击任意图片可放大细看，勾选每个字段前的复选框可记录填写进度，点击右侧「一键复制」即可直接粘贴到 AppGallery Connect 后台。</p>
         <div class="hero-badges">
           <span class="hero-badge">HarmonyOS应用 · PC/2in1</span>
-          <span class="hero-badge">v1.1.0 / 10100</span>
+          <span class="hero-badge">v1.2.0 / 10200</span>
           <span class="hero-badge">零网络权限 · 免登录 · 零广告</span>
           <span class="hero-badge">全部 PNG 已过 RGB 严检</span>
         </div>
@@ -664,7 +664,7 @@ const BASIC_FIELDS = [
   { id: "f_bundle", label: "应用包名（Bundle Name）", hint: "全端与备案统一", val: "cn.fwpt.cleardiff", mono: true },
   { id: "f_device", label: "应用类型 / 支持设备 / 分类", hint: "新建应用选项", val: "HarmonyOS应用 ｜ 支持设备：PC/2in1 ｜ 分类：应用 → 实用工具 → 效率" },
   { id: "f_profile", label: "发布 Profile 名称", hint: "勿勾选任何受限 ACL", val: "cleardiff_release", mono: true },
-  { id: "f_version", label: "版本号 / VersionCode", hint: "当前商用正式版", val: "1.1.0 / 10100", mono: true }
+  { id: "f_version", label: "版本号 / VersionCode", hint: "当前商用正式版", val: "1.2.0 / 10200", mono: true }
 ];
 
 const STORE_FIELDS = [
@@ -687,7 +687,7 @@ const STORE_FIELDS = [
 
 2. 代码文本比对、Word/PDF/PPT 文档对比、三路合并及补丁应用
 - 支持并排与统一双视图、字符级内联差异高亮、20+ 主流编程语言与配置语法着色、正则与全词查找替换、平滑差异连接带与代码块移动检测，支持单块一键同步、只读防误改锁、GB18030/UTF-8 多编码无损读写与未保存草稿自动防丢恢复；
-- 支持直接对比 Word（DOCX/ODT/RTF）、PDF 与幻灯片（PPTX/ODP）正文文本差异（只读提取保护原文件，并支持随时切换十六进制检视）；
+- 支持直接对比 Word（DOCX/DOC/ODT/RTF）、PDF 与幻灯片（PPTX/PPT/ODP）正文文本差异（只读提取保护原文件，并支持随时切换十六进制检视）；
 - 三路文本合并同屏呈现左侧、基准、右侧与实时合并结果，支持冲突块一键裁决、未解决冲突快速跳转与撤销/重做；
 - 支持解析常见补丁（Patch / Diff）文件，提供模糊上下文匹配与应用预览导出。
 
@@ -704,8 +704,8 @@ const STORE_FIELDS = [
 ];
 
 const REVIEW_FIELDS = [
-  { id: "f_whatsnew", label: "v1.1.0 新版本更新说明", hint: "版本信息页填写", full: true, val: `明镜比对 ClearDiff v1.1.0 鸿蒙电脑正式版更新亮点：
-1. 新增办公文档与多格式深度比对：支持直接对比 Word（DOCX/ODT/RTF）、PDF（含中文离线正文提取）与幻灯片（PPTX/ODP）正文文本，以及多工作表 Excel 数值容差核对与 ZIP 压缩包虚拟展开对比；
+  { id: "f_whatsnew", label: "v1.2.0 新版本更新说明", hint: "版本信息页填写", full: true, val: `明镜比对 ClearDiff v1.2.0 鸿蒙电脑正式版更新亮点：
+1. 新增全格式办公文档深度比对：支持直接对比 Word（DOCX/DOC/ODT/RTF）、PDF（含中文离线正文提取）与演示文稿（PPTX/PPT/ODP）正文文本，以及多工作表 Excel 数值容差核对、文件夹按规则文档正文对比与 ZIP 压缩包虚拟展开对比；
 2. 全面升级大文件比对引擎与编辑效率：万行级代码精准对比与三路合并、自动识别 GB18030/UTF-8 编码、20+ 语言语法着色、正则/全词逐项查找替换、三路合并撤销重做与未保存草稿自动防丢；
 3. 鸿蒙电脑原生交互升级：启动页、隐私页与工作台实时跟随系统深浅色，支持 800×560 起自由窗口与 50% 分屏，支持文件管理器多选右键「更多 / 分享 → 明镜比对 ClearDiff」或直接拖入文档/文件夹一键发起对比；
 4. 极致离线隐私合规：全程纯本地离线计算，零网络与敏感权限、免登录、零广告，支持应用内离线复查协议及一键撤回隐私同意并清理全部本地缓存。` },
@@ -720,7 +720,7 @@ const REVIEW_FIELDS = [
 
 2. 零准备一键体验全部核心比对合并功能：
 - 主页 10 个核心工作台卡片（文件夹比较、文件夹同步、三方文件夹合并、文本与 Word/PDF/PPT 文档比较、三路文本合并、补丁应用、表格与 Excel 比较、十六进制比较、图片比较、Git 演示工作台）右上角均内置【示例】按钮，无需手动准备测试文件即可一键加载完整对比演示。
-- 在任意会话点击「浏览...」即可调用鸿蒙系统原生文件/目录选择器比对本机真实文件与文件夹（含 DOCX/PDF/PPTX/RTF/XLSX/ZIP）；亦可在桌面或文件管理器中多选 2 个文件夹或文件后右键「更多 / 分享 → 明镜比对 ClearDiff」直接载入对比，或直接拖入应用窗口发起对比。
+- 在任意会话点击「浏览...」即可调用鸿蒙系统原生文件/目录选择器比对本机真实文件与文件夹（含 DOCX/DOC/PDF/PPTX/PPT/RTF/XLSX/ZIP）；亦可在桌面或文件管理器中多选 2 个文件夹或文件后右键「更多 / 分享 → 明镜比对 ClearDiff」直接载入对比，或直接拖入应用窗口发起对比。
 
 如有任何审核疑问，欢迎随时联系：admin@fwpt.cn，感谢您的审核与支持！` },
   { id: "f_sign_cmd", label: "签出正式 .app / .hap 命令（放好 .p7b 后执行）", hint: "输出到 secrets\\harmony\\cleardiff\\release\\", full: true, mono: true, val: "python C:\\project\\fwpt\\scripts\\build_cleardiff_harmony_app.py --tools-dir C:\\harmony-tools" }
@@ -739,7 +739,7 @@ const EN_FIELDS = [
 
 2. Code, Text & Word/PDF/PPT Document Compare, 3-Way Merge & Patch Apply
 - Side-by-side and unified views with character-level inline highlights, 20+ language syntax highlighting, Regex/Whole-Word Find & Replace, moved-block detection, GB18030/UTF-8 encoding support, and crash-safe draft recovery;
-- Read-only body text extraction and comparison for Word (DOCX/ODT/RTF), PDF, and slide decks (PPTX/ODP), protecting original files from accidental overwrite;
+- Read-only body text extraction and comparison for Word (DOCX/DOC/ODT/RTF), PDF, and slide decks (PPTX/PPT/ODP), protecting original files from accidental overwrite;
 - 3-Way Text Merge with one-click conflict resolution, Undo/Redo, and next-unresolved jump, plus fuzzy Unified Diff / Git patch preview and export.
 
 3. Multi-Sheet Excel Table, Image Pixel & Hex Compare
@@ -750,15 +750,15 @@ const EN_FIELDS = [
 4. Built for HarmonyOS PC & Strict Privacy
 - Real-time light/dark/eye-care theme sync, freeform window resizing from 800×560, 50% split-screen, drag-and-drop, and right-click multi-select compare from File Manager;
 - Zero network or sensitive permissions; offline Privacy Policy & Terms built in with one-click consent withdrawal and local data cleanup.` },
-  { id: "f_en_whatsnew", label: "What's New v1.1.0 (English)", hint: "Release notes EN", full: true, val: `ClearDiff v1.1.0 for HarmonyOS PC:
-1. Added read-only body text comparison for Word (DOCX/ODT/RTF), PDF (including offline CJK text extraction), and slide decks (PPTX/ODP), alongside multi-sheet Excel numeric tolerance and ZIP archive browsing;
+  { id: "f_en_whatsnew", label: "What's New v1.2.0 (English)", hint: "Release notes EN", full: true, val: `ClearDiff v1.2.0 for HarmonyOS PC:
+1. Added read-only body text comparison for Word (DOCX/DOC/ODT/RTF), PDF (including offline CJK text extraction), and slide decks (PPTX/PPT/ODP), alongside Rules-Based document folder diff, multi-sheet Excel numeric tolerance, and ZIP archive browsing;
 2. Upgraded large-file diff & 3-way merge engine for smooth multi-thousand-line accuracy, GB18030/UTF-8 auto-detection, 20+ language syntax highlighting, Regex/Whole-Word Find & Replace, and 3-way merge Undo/Redo;
 3. Enhanced HarmonyOS PC multitasking with real-time system dark mode, 800×560 freeform & split-screen layout, File Manager right-click multi-select compare, and drag-and-drop for documents, folders, and archives;
 4. Strict 100% offline privacy with zero network permissions, built-in offline legal docs, and one-click consent withdrawal.` },
   { id: "f_en_perm", label: "Permission Justification (English)", hint: "FILE_ACCESS_PERSIST EN", full: true, val: "ohos.permission.FILE_ACCESS_PERSIST (system-granted normal permission): Used solely to persist user-granted file or folder handles chosen through the system file picker so Recent Comparisons and Saved Sessions can reopen seamlessly after restart. All persisted grants are revoked immediately if the user clears history or withdraws privacy consent." }
 ];
 
-const CHECK_KEY = "cleardiff_agc_v110_checks";
+const CHECK_KEY = "cleardiff_agc_v120_checks";
 let checkedMap = {};
 try { checkedMap = JSON.parse(localStorage.getItem(CHECK_KEY) || "{}"); } catch {}
 

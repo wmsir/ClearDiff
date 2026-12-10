@@ -131,6 +131,11 @@
               },
               {
                 "scheme": "file",
+                "utd": "com.microsoft.powerpoint.ppt",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
                 "utd": "org.openxmlformats.spreadsheetml.sheet",
                 "maxFileSupported": 3
               },

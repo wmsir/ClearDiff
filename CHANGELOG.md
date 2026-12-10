@@ -4,15 +4,20 @@
 
 ---
 
-## [Unreleased]
+## [1.2.0] - 2026-12-10
 
-### 办公文档与 PDF 正文比对
-- **Word / ODT / RTF / PowerPoint / PDF 直接进入文本对比**，不再把合同和演示文稿当成十六进制。Word 修订按接受后的正文参与对比，不含图片、页眉页脚和版式。
-- **提取结果只读保护**：不能把纯文本覆盖回原文档，保存时改为另存为 `.txt`。桌面端、无头 CLI、Git 历史与压缩包条目、鸿蒙 PC / 浏览器引擎使用同一规则。
-- **PDF 失败可解释**：扫描件、加密文件和当前引擎不支持的中文编码会给出明确错误，界面提供改用十六进制对比的入口；引擎内部的解析 panic 不会打垮应用。
+### 全格式办公文档与 PDF 正文比对（含老旧 `.doc`/`.ppt`）
+- **Word / PDF / 演示文稿直接进入正文对比**：完整支持 `.docx` / `.docm` / `.doc` / `.dot` / `.odt` / `.rtf`、`.pdf`、`.pptx` / `.pptm` / `.ppt` / `.odp` 合同、标书与修订稿按正文看逐行与字符级差异，不再误送进十六进制；纯离线支持 OLE2/CFBF 老旧 `.doc`（Word 97–2003 含中文 UTF-16LE 与伪装为 `.doc` 的 RTF/HTML/DOCX）和 `.ppt` 幻灯片正文提取。
+- **跨格式与文件夹按规则正文比对**：修复 `.txt` 与 `.pdf`/`.doc` 跨格式打开误判二进制的问题；文件夹「按规则对比（Rules-Based）」自动提取双侧办公文档正文参与对比，忽略纯保存时间与 ZIP/RTF 元数据变动；文件夹快捷预览文档上限提升至 16 MB，Git 审查同步支持办公文档正文查看。
+- **提取精度、安全与只读防误覆**：修复中文 RTF `\uN` 回退乱码、UTF-16 代理对与 `\field{\fldrslt}` 超链接丢失，跳过 Word `<mc:Fallback>` 重复文本框并保留 ODF CDATA；新增鸿蒙/Web 端 PDF `/ToUnicode` 中文 CMap 解析与 16 MB/48 MB/64 MB 防解压炸弹上限；全端严格禁止将纯文本覆盖写回原办公文档（三方文件夹合并与 `.patch` 导出同步保护）。
 
-### 商业发布入口
-- 新增安全漏洞报告渠道 `SECURITY.md`、GitHub Issue 模板，以及 macOS 公证 / Windows 签名操作说明 `docs/RELEASE_SIGNING.md`。
+### 引擎稳定性、桌面端、鸿蒙 PC 与工作台全面打磨
+- **鸿蒙/Web 引擎跃进**：以线性空间 Myers O(ND) + Patience 差异算法替代 O(N×M) 矩阵，消除 3,000–30,000+ 行大文件对比与三路合并退化；新增 `isProbablyBinary` 嗅探、GB18030/GBK 自动识别、真实目录重命名检测、>64 MB 流式 SHA-256 查重与 20+ 语言语法高亮。
+- **鸿蒙 PC 原生体验加固**：升级 `handleNativeDrop` UTD 继承链识别与 `module.json5` 24 项文件关联（涵盖 PDF/Word/PPT/Excel/ZIP），目录扫描改为异步分批让出防 `THREAD_BLOCK_6S` 卡死，禁止误删已授权根目录并加固 UUID 原子写盘。
+- **桌面端与工作台 P0/P1 修复**：补齐 macOS `RunEvent::Opened` 文件关联、单文件启动自动预填、单实例 IPC `PING/PONG` 校验；修复三路合并 `Ctrl+F` 抢焦点写坏输出与新增撤销/重做及未解决冲突跳转；修复十六进制 `Shift+F7` 死循环与窗口级快捷键；支持 Git 冲突一键「标记已解决并暂存」；修复文件夹键盘上下左右键导航与中文行横向滚动截断；文本对比新增 `Ctrl+H`、正则/全词与逐项替换，命令面板支持检索已保存会话与历史记录。
+
+### 商业发布与合规入口
+- 新增安全漏洞报告渠道 `SECURITY.md`、GitHub Issue 模板、macOS 公证 / Windows 签名说明 `docs/RELEASE_SIGNING.md` 及中英双语华为 AGC 鸿蒙电脑一键上架素材包。
 
 ---
 

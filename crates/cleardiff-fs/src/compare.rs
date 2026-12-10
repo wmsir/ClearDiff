@@ -510,9 +510,74 @@ pub(crate) fn compare_file_pair(
             }
         }
         CompareCriteria::RulesBased => {
+            const MAX_RULES_BYTES: u64 = 16 * 1024 * 1024;
+            fn doc_name_of(item: &ScannedItem) -> &str {
+                if !item.rel_path.is_empty() {
+                    item.rel_path.as_str()
+                } else {
+                    cleardiff_core::split_archive_virtual_path(&item.meta.full_path)
+                        .map(|(_, inner)| inner)
+                        .unwrap_or(item.meta.full_path.as_str())
+                }
+            }
+            let left_doc_name = doc_name_of(left);
+            let right_doc_name = doc_name_of(right);
+            let both_documents =
+                cleardiff_core::document::document_format_of_name(left_doc_name).is_some()
+                    && cleardiff_core::document::document_format_of_name(right_doc_name).is_some();
+
+            if both_documents
+                && left.meta.size <= MAX_RULES_BYTES
+                && right.meta.size <= MAX_RULES_BYTES
+            {
+                // Fast-path byte-identical documents using precomputed digests before extraction.
+                if left.meta.size == right.meta.size {
+                    if let (Some(hl), Some(hr)) = (left.sha256, right.sha256) {
+                        if hl == hr {
+                            return (FolderDiffStatus::Same, None);
+                        }
+                    }
+                }
+                return match (read_item_bytes(left), read_item_bytes(right)) {
+                    (Ok(bl), Ok(br)) => {
+                        if bl == br {
+                            return (FolderDiffStatus::Same, None);
+                        }
+                        let ext_l = cleardiff_core::document::extract_document_bytes(
+                            left_doc_name,
+                            &bl,
+                        );
+                        let ext_r = cleardiff_core::document::extract_document_bytes(
+                            right_doc_name,
+                            &br,
+                        );
+                        match (ext_l, ext_r) {
+                            (Ok(Some(dl)), Ok(Some(dr))) => {
+                                let mut fast_opts = opts.text_rules.clone();
+                                fast_opts.compute_inline = false;
+                                let diff = diff_texts(&dl.text, &dr.text, &fast_opts);
+                                if diff.stats.total_hunks == 0 {
+                                    (FolderDiffStatus::Same, Some("文档正文按规则一致".into()))
+                                } else {
+                                    (
+                                        newer_status,
+                                        Some(format!(
+                                            "{} 处文档正文差异",
+                                            diff.stats.total_hunks
+                                        )),
+                                    )
+                                }
+                            }
+                            _ => (newer_status, Some("二进制不同".into())),
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => (FolderDiffStatus::Error, Some(e.to_string())),
+                };
+            }
+
             // Fall back to binary comparison for files > 16MB or binary files (sniffing 8KB first!)
-            if left.meta.size > 16 * 1024 * 1024
-                || right.meta.size > 16 * 1024 * 1024
+            if left.meta.size > MAX_RULES_BYTES
+                || right.meta.size > MAX_RULES_BYTES
                 || sniff_item_is_binary(left) == Some(true)
                 || sniff_item_is_binary(right) == Some(true)
             {
@@ -1747,6 +1812,126 @@ mod tests {
         let dir = res.entries.iter().find(|e| e.rel_path == "plugins").unwrap();
         assert!(dir.content_diff);
         assert_eq!(dir.diff_child_count, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rules_based_compares_documents_by_extracted_body_text() {
+        use std::io::Write as _;
+
+        let make_docx = |doc_xml: &str, core_xml: &str| -> Vec<u8> {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            {
+                let mut w = zip::ZipWriter::new(&mut cur);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                w.start_file("word/document.xml", opts).unwrap();
+                w.write_all(doc_xml.as_bytes()).unwrap();
+                w.start_file("docProps/core.xml", opts).unwrap();
+                w.write_all(core_xml.as_bytes()).unwrap();
+                w.finish().unwrap();
+            }
+            cur.into_inner()
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_rules_doc_compare_{}",
+            std::process::id()
+        ));
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        // RTF with different metadata/author but identical body text -> Same
+        std::fs::write(
+            left.join("memo.rtf"),
+            br#"{\rtf1\ansi{\info{\author Alice}} Contract body\par Section 1}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            right.join("memo.rtf"),
+            br#"{\rtf1\ansi{\info{\author Bob}{\title Rev 2}} Contract body\par Section 1}"#,
+        )
+        .unwrap();
+
+        // RTF with differing body text -> Diff / LeftNewer / RightNewer
+        std::fs::write(
+            left.join("changed.rtf"),
+            br#"{\rtf1\ansi Line A\par Version 1}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            right.join("changed.rtf"),
+            br#"{\rtf1\ansi Line A\par Version 2}"#,
+        )
+        .unwrap();
+
+        // DOCX with different binary container & core metadata (plus deleted revision) -> Same
+        let docx_l = make_docx(
+            r#"<w:document><w:body><w:p><w:r><w:t>Agreement Text</w:t></w:r></w:p></w:body></w:document>"#,
+            r#"<cp:coreProperties><dc:creator>Alice</dc:creator></cp:coreProperties>"#,
+        );
+        let docx_r = make_docx(
+            r#"<w:document><w:body><w:p><w:r><w:t>Agreement Text</w:t></w:r><w:del><w:r><w:delText>Old</w:delText></w:r></w:del></w:p></w:body></w:document>"#,
+            r#"<cp:coreProperties><dc:creator>Bob</dc:creator></cp:coreProperties>"#,
+        );
+        assert_ne!(docx_l, docx_r);
+        std::fs::write(left.join("agreement.docx"), &docx_l).unwrap();
+        std::fs::write(right.join("agreement.docx"), &docx_r).unwrap();
+
+        // Unextractable / scanned PDF falls back cleanly to binary diff
+        std::fs::write(left.join("scan.pdf"), b"%PDF-1.4\nnot-real-a\x00\x01").unwrap();
+        std::fs::write(right.join("scan.pdf"), b"%PDF-1.4\nnot-real-b\x00\x02").unwrap();
+
+        let opts = FolderCompareOptions {
+            criteria: CompareCriteria::RulesBased,
+            ..Default::default()
+        };
+        let res = compare_folders(&left, &right, &opts).unwrap();
+
+        let memo = res.entries.iter().find(|e| e.rel_path == "memo.rtf").unwrap();
+        assert_eq!(memo.status, FolderDiffStatus::Same);
+        assert!(!memo.content_diff);
+        assert_eq!(memo.detail.as_deref(), Some("文档正文按规则一致"));
+
+        let docx = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "agreement.docx")
+            .unwrap();
+        assert_eq!(docx.status, FolderDiffStatus::Same);
+        assert!(!docx.content_diff);
+        assert_eq!(docx.detail.as_deref(), Some("文档正文按规则一致"));
+
+        let changed = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "changed.rtf")
+            .unwrap();
+        assert!(matches!(
+            changed.status,
+            FolderDiffStatus::Diff | FolderDiffStatus::LeftNewer | FolderDiffStatus::RightNewer
+        ));
+        assert!(changed.content_diff);
+        assert!(
+            changed
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("处文档正文差异")),
+            "detail={:?}",
+            changed.detail
+        );
+
+        let scan = res.entries.iter().find(|e| e.rel_path == "scan.pdf").unwrap();
+        assert!(matches!(
+            scan.status,
+            FolderDiffStatus::Diff | FolderDiffStatus::LeftNewer | FolderDiffStatus::RightNewer
+        ));
+        assert!(scan.content_diff);
+        assert_eq!(scan.detail.as_deref(), Some("二进制不同"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

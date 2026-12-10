@@ -2279,6 +2279,7 @@ export async function compareFoldersWeb(
     r?: WebFsItem;
     sameContent?: boolean;
     unreadable?: boolean;
+    detail?: string | null;
   }
 
   const filtered: FilteredItem[] = [];
@@ -2347,9 +2348,63 @@ export async function compareFoldersWeb(
       const big = Math.max(l.size, r.size) > LARGE_FILE_THRESHOLD_BYTES;
       const sliceable = canSliceReadWeb(l.fullPath) && canSliceReadWeb(r.fullPath);
       if (opts.criteria === 'rulesBased' && !big) {
-        const [dl, dr] = await Promise.all([readTextFileWeb(l.fullPath), readTextFileWeb(r.fullPath)]);
-        const diff = diffTextsWeb(dl.content, dr.content, opts.textRules);
-        item.sameContent = diff.stats.changedLines + diff.stats.leftOnlyLines + diff.stats.rightOnlyLines === 0;
+        const bothDocs = Boolean(
+          documentKindFromPath(l.fullPath) && documentKindFromPath(r.fullPath),
+        );
+        const [bl, br] = await Promise.all([
+          readRawBytesWeb(l.fullPath),
+          readRawBytesWeb(r.fullPath),
+        ]);
+        let bytesSame = bl.length === br.length;
+        for (let i = 0; bytesSame && i < bl.length; i++) {
+          if (bl[i] !== br[i]) bytesSame = false;
+        }
+        if (bytesSame) {
+          item.sameContent = true;
+          return;
+        }
+        const rulesOpts: TextDiffOptions = { ...opts.textRules, computeInline: false };
+        if (bothDocs) {
+          try {
+            const [el, er] = await Promise.all([
+              extractDocumentFromBytes(l.fullPath, bl),
+              extractDocumentFromBytes(r.fullPath, br),
+            ]);
+            if (el && er) {
+              const diff = diffTextsWeb(el.text, er.text, rulesOpts);
+              const hunks = diff.stats.totalHunks;
+              if (hunks === 0) {
+                item.sameContent = true;
+                item.detail = trWeb('文档正文按规则一致', 'Document body matches by rules');
+              } else {
+                item.sameContent = false;
+                item.detail = trWeb(`${hunks} 处文档正文差异`, `${hunks} document body diff(s)`);
+              }
+              return;
+            }
+          } catch {
+            // Fall back to binary comparison when extraction fails (e.g. encrypted/scanned PDF or .doc)
+          }
+          item.sameContent = false;
+          item.detail = trWeb('二进制内容不同', 'Binary content differs');
+          return;
+        }
+        if (isProbablyBinary(bl) || isProbablyBinary(br)) {
+          item.sameContent = false;
+          item.detail = trWeb('二进制内容不同', 'Binary content differs');
+          return;
+        }
+        const tl = decodeTextWithEncoding(bl).text;
+        const tr = decodeTextWithEncoding(br).text;
+        const diff = diffTextsWeb(tl, tr, rulesOpts);
+        const hunks = diff.stats.totalHunks;
+        if (hunks === 0) {
+          item.sameContent = true;
+          item.detail = trWeb('按规则一致', 'Matches by rules');
+        } else {
+          item.sameContent = false;
+          item.detail = trWeb(`${hunks} 处文本差异`, `${hunks} text diff(s)`);
+        }
         return;
       }
       // binary / sha256 / crc32 (without index CRC) / huge rules-based files: byte equality
@@ -2420,27 +2475,30 @@ export async function compareFoldersWeb(
           contentDiff = false;
         } else if (sameContent) {
           status = 'same';
+          detail = item.detail ?? null;
         } else if (l.modifiedMs - r.modifiedMs > tolMs) {
           status = 'leftNewer';
           detail =
-            opts.criteria === 'timestampSize'
+            item.detail ??
+            (opts.criteria === 'timestampSize'
               ? l.size !== r.size
                 ? trWeb('大小不同 · 左侧较新', 'Size differs · left newer')
                 : trWeb('左侧较新', 'Left newer')
-              : trWeb('二进制内容不同', 'Binary content differs');
+              : trWeb('二进制内容不同', 'Binary content differs'));
           contentDiff = opts.criteria === 'timestampSize' ? l.size !== r.size : true;
         } else if (r.modifiedMs - l.modifiedMs > tolMs) {
           status = 'rightNewer';
           detail =
-            opts.criteria === 'timestampSize'
+            item.detail ??
+            (opts.criteria === 'timestampSize'
               ? l.size !== r.size
                 ? trWeb('大小不同 · 右侧较新', 'Size differs · right newer')
                 : trWeb('右侧较新', 'Right newer')
-              : trWeb('二进制内容不同', 'Binary content differs');
+              : trWeb('二进制内容不同', 'Binary content differs'));
           contentDiff = opts.criteria === 'timestampSize' ? l.size !== r.size : true;
         } else {
           status = 'diff';
-          detail = trWeb('内容不同', 'Content differs');
+          detail = item.detail ?? trWeb('内容不同', 'Content differs');
           contentDiff = true;
         }
       }
