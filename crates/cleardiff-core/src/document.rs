@@ -1195,8 +1195,8 @@ impl<'a> CfbfArchive<'a> {
         let mut fat = Vec::with_capacity(fat_sector_ids.len().saturating_mul(entries_per_fat));
         for fsid in fat_sector_ids {
             let sec = cfbf_sector_exact(raw, sector_size, fsid)?;
-            for chunk in sec.chunks_exact(4) {
-                fat.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            for chunk in sec.as_chunks::<4>().0 {
+                fat.push(u32::from_le_bytes(*chunk));
             }
         }
 
@@ -1215,15 +1215,17 @@ impl<'a> CfbfArchive<'a> {
         let dir_bytes =
             archive.read_fat_chain(dir_first_sector, None, MAX_ENTRY_BYTES as usize)?;
         let mut entries = Vec::with_capacity(dir_bytes.len() / 128);
-        for chunk in dir_bytes.chunks_exact(128) {
+        for chunk in dir_bytes.as_chunks::<128>().0 {
             let obj_type = chunk[0x42];
             if obj_type == 0 {
                 continue;
             }
             let name_bytes = (u16_le(chunk, 0x40) as usize).min(64) & !1;
             let utf16_iter = chunk[..name_bytes]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]));
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c));
             let mut name: String = char::decode_utf16(utf16_iter)
                 .map(|r| r.unwrap_or('\u{FFFD}'))
                 .collect();
@@ -1344,8 +1346,10 @@ impl<'a> CfbfArchive<'a> {
             MAX_ENTRY_BYTES as usize,
         )?;
         let mini_fat: Vec<u32> = minifat_bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         let root_size = usize::try_from(root.size).map_err(|_| {
             CoreError::FileTooLarge(
@@ -1793,7 +1797,7 @@ fn extract_legacy_doc(raw: &[u8]) -> CoreResult<String> {
                         "Word (.doc) PlcPcd 长度溢出 / Word (.doc) PlcPcd length overflow".into(),
                     )
                 })?;
-                if pcd_end > clx.len() || lcb < 4 || (lcb - 4) % 12 != 0 {
+                if pcd_end > clx.len() || lcb < 4 || !(lcb - 4).is_multiple_of(12) {
                     return Err(CoreError::ParseError(
                         "Word (.doc) PlcPcd 文本片表格式无效 / Invalid Word (.doc) PlcPcd piece table"
                             .into(),
@@ -1861,13 +1865,13 @@ fn extract_legacy_doc(raw: &[u8]) -> CoreResult<String> {
             let byte_end = byte_off.saturating_add(byte_len).min(word_doc.len());
             let slice = &word_doc[byte_off..byte_end];
             let iter = slice
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]));
-            for decoded_ch in char::decode_utf16(iter) {
-                if let Ok(ch) = decoded_ch {
-                    raw_text.push(ch);
-                    emitted_chars += 1;
-                }
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c));
+            for ch in char::decode_utf16(iter).flatten() {
+                raw_text.push(ch);
+                emitted_chars += 1;
             }
         }
     }
@@ -1968,8 +1972,10 @@ fn walk_ppt_records(
                     .saturating_mul(2);
                 let slice = &payload[..payload.len().min(max_units)];
                 let iter = slice
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]));
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c));
                 let decoded: String = char::decode_utf16(iter).filter_map(Result::ok).collect();
                 let target = slide_buf.as_deref_mut().unwrap_or(&mut state.fallback_cur);
                 append_ppt_atom_text(target, &decoded, &mut state.total_chars);
@@ -2405,11 +2411,9 @@ mod tests {
         let fat_sector_ids: Vec<u32> = (sectors.len()..sectors.len() + n_fat)
             .map(|i| i as u32)
             .collect();
-        for _ in 0..n_fat {
-            fat.push(FAT_SECT);
-        }
+        fat.extend(std::iter::repeat_n(FAT_SECT, n_fat));
         fat.resize(n_fat * (SECTOR_SIZE / 4), CFBF_FREE_SECT);
-        for chunk in fat.chunks_exact(SECTOR_SIZE / 4) {
+        for chunk in fat.as_chunks::<{ SECTOR_SIZE / 4 }>().0 {
             let mut sec = [0u8; SECTOR_SIZE];
             for (idx, v) in chunk.iter().enumerate() {
                 sec[idx * 4..idx * 4 + 4].copy_from_slice(&v.to_le_bytes());
