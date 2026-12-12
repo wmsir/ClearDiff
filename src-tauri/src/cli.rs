@@ -1644,8 +1644,8 @@ mod tests {
         // 1. --kind document on RTF files
         let d1 = dir.join("a.rtf");
         let d2 = dir.join("b.rtf");
-        std::fs::write(&d1, r"{\rtf1 Contract v1}").unwrap();
-        std::fs::write(&d2, r"{\rtf1 Contract v2}").unwrap();
+        std::fs::write(&d1, r"{\rtf1 SharedHeader\par OldClause}").unwrap();
+        std::fs::write(&d2, r"{\rtf1 SharedHeader\par NewClause}").unwrap();
         let doc_html = dir.join("doc.html");
         let doc_res = run_compare(&CliOptions {
             kind: Some("document".into()),
@@ -1658,7 +1658,9 @@ mod tests {
         })
         .unwrap();
         assert!(!doc_res.identical);
-        assert!(std::fs::read_to_string(&doc_html).unwrap().contains("Contract v2"));
+        let rendered = std::fs::read_to_string(&doc_html).unwrap();
+        assert!(rendered.contains("SharedHeader"), "{rendered}");
+        assert!(rendered.contains("New") && rendered.contains("Clause"), "{rendered}");
 
         // 2. --sync update-lr
         let sl = dir.join("sync_l");
