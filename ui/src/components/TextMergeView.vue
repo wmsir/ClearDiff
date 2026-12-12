@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
-import { activeLocale, t } from '../i18n';
+import { t, tr } from '../i18n';
 import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
 import { isDocumentPath, plainExportName } from '../utils/documentText';
 import type { MergeHunk, MergeResolution, SessionKind, ThreeWayMergeResult } from '../api/types';
@@ -18,9 +18,7 @@ import {
   type TextMergeDraftSnapshot,
 } from '../composables/useDraftRecovery';
 
-function tr(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
-}
+
 
 const ENCODINGS = ['UTF-8', 'UTF-8 BOM', 'GB18030', 'UTF-16 LE', 'UTF-16 BE', 'Windows-1252'];
 

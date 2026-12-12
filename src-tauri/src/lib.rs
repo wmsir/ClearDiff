@@ -343,6 +343,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .enable_macos_default_menu(false)
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             {
@@ -448,6 +449,14 @@ pub fn run() {
             commands::get_git_status_entries_cmd,
             commands::stage_git_file_cmd,
             commands::unstage_git_file_cmd,
+            commands::get_license_status_cmd,
+            commands::activate_license_cmd,
+            commands::remove_license_cmd,
+            commands::get_enterprise_policy_cmd,
+            commands::get_audit_log_cmd,
+            commands::verify_audit_log_cmd,
+            commands::import_external_config_cmd,
+            commands::get_ide_integration_snippets_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ClearDiff application");

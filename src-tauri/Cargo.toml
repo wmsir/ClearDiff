@@ -26,6 +26,7 @@ cleardiff-media = { path = "../crates/cleardiff-media" }
 cleardiff-git = { path = "../crates/cleardiff-git" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

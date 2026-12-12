@@ -5,10 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cleardiff_core::{
-    apply_document_extraction, clean_display_path, decode_bytes, detect_language_from_path,
-    detect_session_kind, is_probably_binary, read_text_file, resolve_user_path,
-    split_archive_virtual_path, write_text_file, AppPreferences, FolderFilterPreset, SavedSession,
-    SessionKind, SessionStoreData, TextFileDocument, TextFileStats,
+    append_audit_event, apply_document_extraction_with_options, clean_display_path, decode_bytes,
+    detect_language_from_path, detect_session_kind, effective_text_limit_bytes,
+    enforce_policy_on_preferences, import_external_config, install_license, is_probably_binary,
+    load_enterprise_policy, load_license_status, read_recent_audit_entries,
+    read_text_file_with_options, remove_workspace_license, resolve_user_path,
+    split_archive_virtual_path, verify_audit_log, write_text_file, AppPreferences, AuditLogEntry,
+    AuditVerifyReport, DocumentExtractOptions, EffectivePolicyDto, FolderFilterPreset,
+    LicenseStatusDto, SavedSession, SessionKind, SessionStoreData, TextFileDocument,
+    TextFileStats, TextReadOptions,
 };
 use cleardiff_diff::{
     apply_patch_text, diff_texts, export_text_diff_html, export_unified_patch,
@@ -76,6 +81,7 @@ pub struct AppInfoDto {
 pub struct AppState {
     pub workspace_dir: PathBuf,
     pub portable: bool,
+    pub policy: EffectivePolicyDto,
     pub store: RwLock<SessionStoreData>,
     pub cli_launch: RwLock<Option<CliLaunchArgs>>,
     pub pending_open_compares: Mutex<Vec<CliLaunchArgs>>,
@@ -86,10 +92,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(workspace_dir: PathBuf, portable: bool, cli_launch: Option<CliLaunchArgs>) -> Self {
-        let store = SessionStoreData::load(&workspace_dir);
+        let policy = load_enterprise_policy();
+        let mut store = SessionStoreData::load(&workspace_dir);
+        enforce_policy_on_preferences(&mut store.preferences, &policy);
         Self {
             workspace_dir,
             portable,
+            policy,
             store: RwLock::new(store),
             cli_launch: RwLock::new(cli_launch),
             pending_open_compares: Mutex::new(Vec::new()),
@@ -97,6 +106,32 @@ impl AppState {
             watcher: WatcherManager::new(),
             clipboard: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn record_audit(
+        &self,
+        action: &str,
+        outcome: &str,
+        targets: Vec<String>,
+        detail: impl Into<String>,
+    ) {
+        let enabled = self.policy.enable_audit_log
+            || self
+                .store
+                .read()
+                .map(|g| g.preferences.enable_audit_log)
+                .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+        let _ = append_audit_event(
+            &self.workspace_dir,
+            self.policy.audit_log_path.as_deref(),
+            action,
+            outcome,
+            targets,
+            detail,
+        );
     }
 }
 
@@ -946,8 +981,9 @@ pub fn clear_recents_cmd(state: State<'_, AppState>) -> Result<SessionStoreData,
 #[tauri::command]
 pub fn save_preferences_cmd(
     state: State<'_, AppState>,
-    preferences: AppPreferences,
+    mut preferences: AppPreferences,
 ) -> Result<AppPreferences, String> {
+    enforce_policy_on_preferences(&mut preferences, &state.policy);
     let mut guard = state.store.write().map_err(map_err)?;
     let mut staged = guard.clone();
     staged.preferences = preferences.clone();
@@ -994,10 +1030,30 @@ pub async fn ensure_demo_workspace_cmd(state: State<'_, AppState>) -> Result<Dem
 
 #[tauri::command]
 pub async fn read_text_file_cmd(
+    state: State<'_, AppState>,
     path: String,
     encoding_override: Option<String>,
+    pdf_password: Option<String>,
+) -> Result<TextFileDocument, String> {
+    let max_bytes = state
+        .store
+        .read()
+        .map(|g| effective_text_limit_bytes(&g.preferences, &state.policy))
+        .unwrap_or(cleardiff_core::encoding::MAX_TEXT_FILE_BYTES);
+    read_text_file_inner(path, encoding_override, pdf_password, max_bytes).await
+}
+
+async fn read_text_file_inner(
+    path: String,
+    encoding_override: Option<String>,
+    pdf_password: Option<String>,
+    max_bytes: u64,
 ) -> Result<TextFileDocument, String> {
     tokio::task::spawn_blocking(move || {
+        let doc_opts = DocumentExtractOptions {
+            pdf_password: pdf_password.clone(),
+            ..Default::default()
+        };
         // Support virtual Git blob paths formatted as `git::<repo>::<ref>::<rel_path>`
         if let Some((repo, git_ref, rel)) = parse_git_virtual_path(&path) {
             if let Some(enc_ovr) = encoding_override
@@ -1035,7 +1091,7 @@ pub async fn read_text_file_cmd(
                         source_format: String::new(),
                         extraction_note: String::new(),
                     };
-                    apply_document_extraction(&mut doc, &raw)?;
+                    apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)?;
                     return Ok(doc);
                 }
                 let is_binary = is_probably_binary(&raw);
@@ -1096,7 +1152,7 @@ pub async fn read_text_file_cmd(
                     source_format: String::new(),
                     extraction_note: String::new(),
                 };
-                apply_document_extraction(&mut doc, &raw)?;
+                apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)?;
                 return Ok(doc);
             }
             let is_binary = is_probably_binary(&raw);
@@ -1125,7 +1181,12 @@ pub async fn read_text_file_cmd(
             });
         }
         let resolved = resolve_user_path(&path)?;
-        read_text_file(&resolved, encoding_override.as_deref())
+        let read_opts = TextReadOptions {
+            encoding_override,
+            max_bytes: Some(max_bytes),
+            pdf_password,
+        };
+        read_text_file_with_options(&resolved, &read_opts)
     })
     .await
     .map_err(map_err)?
@@ -1134,12 +1195,14 @@ pub async fn read_text_file_cmd(
 
 #[tauri::command]
 pub async fn read_archive_text_entry_cmd(
+    state: State<'_, AppState>,
     archive_path: String,
     entry_rel: String,
     encoding_override: Option<String>,
+    pdf_password: Option<String>,
 ) -> Result<TextFileDocument, String> {
     let combined = format!("{archive_path}!/{entry_rel}");
-    read_text_file_cmd(combined, encoding_override).await
+    read_text_file_cmd(state, combined, encoding_override, pdf_password).await
 }
 
 #[tauri::command]
@@ -1167,6 +1230,12 @@ pub async fn save_text_file_cmd(
     .map_err(map_err)?
     .map_err(map_err)?;
     state.watcher.mark_self_write(Path::new(&res.path));
+    state.record_audit(
+        "save_text",
+        "ok",
+        vec![res.path.clone()],
+        format!("bytes={}, lines={}", res.byte_size, res.line_count),
+    );
     Ok(res)
 }
 
@@ -1330,6 +1399,15 @@ pub async fn execute_folder_sync_cmd(
     if let Ok(r) = resolve_user_path(&r_after) {
         state.watcher.mark_self_write_dir(&r);
     }
+    state.record_audit(
+        "folder_sync",
+        if res.errors.is_empty() { "ok" } else { "partial" },
+        vec![l_after, r_after],
+        format!(
+            "copied={}, deleted={}, skipped={}, bytes={}, permanent={}",
+            res.copied_files, res.deleted_items, res.skipped_items, res.bytes_transferred, perm
+        ),
+    );
     Ok(res)
 }
 
@@ -1372,7 +1450,8 @@ pub async fn execute_folder_merge_cmd(
         .map(|g| g.preferences.permanent_delete)
         .unwrap_or(false);
     let watcher = state.watcher.clone();
-    tokio::task::spawn_blocking(move || {
+    let out_audit = output_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
         let out = resolve_user_path(&output_dir)?;
         watcher.mark_self_write_dir(&out);
         let res = execute_folder_merge_with_options(&plan, &out, perm);
@@ -1381,7 +1460,20 @@ pub async fn execute_folder_merge_cmd(
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    state.record_audit(
+        "folder_merge",
+        if res.errors.is_empty() { "ok" } else { "partial" },
+        vec![out_audit],
+        format!(
+            "written={}, auto_merged={}, deleted={}, conflicts={}",
+            res.written_files,
+            res.auto_merged_files,
+            res.deleted_items,
+            res.conflicts.len()
+        ),
+    );
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1424,6 +1516,7 @@ pub async fn delete_path_cmd(
         .unwrap_or(false);
     let perm = permanent.unwrap_or(pref_perm) && pref_perm;
     let watcher = state.watcher.clone();
+    let target_audit = target.clone();
     tokio::task::spawn_blocking(move || {
         let t = resolve_user_path(&target)?;
         watcher.mark_self_write(&t);
@@ -1436,7 +1529,14 @@ pub async fn delete_path_cmd(
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+    .map_err(map_err)?;
+    state.record_audit(
+        "delete_path",
+        "ok",
+        vec![target_audit],
+        format!("permanent={perm}"),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -2112,6 +2212,172 @@ pub async fn unstage_git_file_cmd(repo_root: String, rel_path: String) -> Result
     .await
     .map_err(map_err)?
     .map_err(map_err)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalImportSummaryDto {
+    pub source_format: String,
+    pub imported_sessions: usize,
+    pub imported_presets: usize,
+    pub warnings: Vec<String>,
+    pub store: SessionStoreData,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdeIntegrationSnippetDto {
+    pub id: String,
+    pub tool_name: String,
+    pub diff_command: String,
+    pub merge_command: String,
+    pub notes_zh: String,
+    pub notes_en: String,
+}
+
+#[tauri::command]
+pub fn get_license_status_cmd(state: State<'_, AppState>) -> LicenseStatusDto {
+    load_license_status(&state.workspace_dir)
+}
+
+#[tauri::command]
+pub async fn activate_license_cmd(
+    state: State<'_, AppState>,
+    raw_or_path: String,
+) -> Result<LicenseStatusDto, String> {
+    let trimmed = raw_or_path.trim().to_string();
+    let content = if !trimmed.starts_with("CLEARDIFF1.")
+        && !trimmed.starts_with('{')
+        && !trimmed.starts_with("-----BEGIN")
+        && Path::new(&trimmed).is_file()
+    {
+        let p = resolve_user_path(&trimmed).map_err(map_err)?;
+        std::fs::read_to_string(&p).map_err(map_err)?
+    } else {
+        trimmed
+    };
+    let status = install_license(&state.workspace_dir, &content).map_err(map_err)?;
+    state.record_audit(
+        "license_activate",
+        "ok",
+        vec![status.license_id.clone().unwrap_or_default()],
+        format!("edition={:?}, seats={}", status.edition, status.seats),
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn remove_license_cmd(state: State<'_, AppState>) -> Result<LicenseStatusDto, String> {
+    let status = remove_workspace_license(&state.workspace_dir).map_err(map_err)?;
+    state.record_audit("license_remove", "ok", vec![], "removed workspace license");
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn get_enterprise_policy_cmd(state: State<'_, AppState>) -> EffectivePolicyDto {
+    state.policy.clone()
+}
+
+#[tauri::command]
+pub fn get_audit_log_cmd(state: State<'_, AppState>, limit: Option<usize>) -> Vec<AuditLogEntry> {
+    read_recent_audit_entries(
+        &state.workspace_dir,
+        state.policy.audit_log_path.as_deref(),
+        limit.unwrap_or(100).clamp(1, 500),
+    )
+}
+
+#[tauri::command]
+pub fn verify_audit_log_cmd(state: State<'_, AppState>) -> AuditVerifyReport {
+    verify_audit_log(&state.workspace_dir, state.policy.audit_log_path.as_deref())
+}
+
+#[tauri::command]
+pub async fn import_external_config_cmd(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<ExternalImportSummaryDto, String> {
+    let path = resolve_user_path(&file_path).map_err(map_err)?;
+    let raw = std::fs::read_to_string(&path).map_err(map_err)?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.xml")
+        .to_string();
+    let parsed = import_external_config(&file_name, &raw);
+    let mut guard = state.store.write().map_err(map_err)?;
+    let mut staged = guard.clone();
+    let mut imported_sessions = 0usize;
+    for s in parsed.sessions {
+        staged.upsert_session(s);
+        imported_sessions += 1;
+    }
+    let mut imported_presets = 0usize;
+    for p in parsed.filter_presets {
+        if staged.upsert_filter_preset(p).is_ok() {
+            imported_presets += 1;
+        }
+    }
+    staged.save(&state.workspace_dir).map_err(map_err)?;
+    *guard = staged.clone();
+    state.record_audit(
+        "import_external_config",
+        "ok",
+        vec![clean_display_path(&path)],
+        format!(
+            "format={}, sessions={}, presets={}",
+            parsed.source_format, imported_sessions, imported_presets
+        ),
+    );
+    Ok(ExternalImportSummaryDto {
+        source_format: parsed.source_format,
+        imported_sessions,
+        imported_presets,
+        warnings: parsed.warnings,
+        store: staged,
+    })
+}
+
+#[tauri::command]
+pub fn get_ide_integration_snippets_cmd() -> Result<Vec<IdeIntegrationSnippetDto>, String> {
+    let exe = crate::shell_integration::current_app_exe_path()
+        .map(|p| clean_display_path(&p))
+        .unwrap_or_else(|_| "ClearDiff".to_string());
+    let quoted = format!("\"{exe}\"");
+    Ok(vec![
+        IdeIntegrationSnippetDto {
+            id: "vscode".into(),
+            tool_name: "VS Code".into(),
+            diff_command: format!("{quoted} \"$1\" \"$2\""),
+            merge_command: format!("{quoted} \"$LOCAL\" \"$REMOTE\" \"$BASE\" \"$MERGED\""),
+            notes_zh: "在 VS Code 中配合「Open in External Diff Tool」或终端任务使用，可直接把当前对比文件送入 ClearDiff。".into(),
+            notes_en: "Use with VS Code external diff extensions or tasks to open side-by-side or 3-way merges in ClearDiff.".into(),
+        },
+        IdeIntegrationSnippetDto {
+            id: "jetbrains".into(),
+            tool_name: "JetBrains IDEs (IDEA / WebStorm / PyCharm / CLion)".into(),
+            diff_command: format!("Program: {exe}\nParameters: %1 %2"),
+            merge_command: format!("Program: {exe}\nParameters: %1 %2 %3 %4"),
+            notes_zh: "打开 Settings → Tools → Diff & Merge → External Diff Tools，填入上方程序路径与参数即可替换默认差异/合并器。".into(),
+            notes_en: "Open Settings → Tools → Diff & Merge → External Diff Tools and paste the executable path and parameters.".into(),
+        },
+        IdeIntegrationSnippetDto {
+            id: "tortoisegit".into(),
+            tool_name: "TortoiseGit".into(),
+            diff_command: format!("{quoted} %base %mine"),
+            merge_command: format!("{quoted} %mine %theirs %base %merged"),
+            notes_zh: "在 TortoiseGit Settings → Diff Viewer / Merge Tool 选择 External 并粘贴上方命令行。".into(),
+            notes_en: "Select External under TortoiseGit Settings → Diff Viewer / Merge Tool and paste the command line.".into(),
+        },
+        IdeIntegrationSnippetDto {
+            id: "svn".into(),
+            tool_name: "Subversion (SVN / TortoiseSVN)".into(),
+            diff_command: format!("svn diff --diff-cmd {quoted}"),
+            merge_command: format!("{quoted} %mine %theirs %base %merged"),
+            notes_zh: "TortoiseSVN 在 Settings → External Programs → Diff Viewer / Merge Tool 选 External 填入参数；命令行 SVN 使用 --diff-cmd。".into(),
+            notes_en: "In TortoiseSVN, configure External Programs → Diff Viewer / Merge Tool; CLI SVN accepts --diff-cmd.".into(),
+        },
+    ])
 }
 
 #[cfg(test)]

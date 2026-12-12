@@ -3,8 +3,8 @@
 > 本文档面向 **华为 AppGallery Connect（AGC）** 鸿蒙电脑应用发布与 **工信部鸿蒙 APP 备案**，提供可直接复制填写的商店资料、12 项最新上架红线自检结果、自动化验证报告以及实机/云测验收步骤。
 >
 > - **工程目录**：`harmony-pc/`
-> - **标准构建命令**：`cd ui && npm run build && cd .. && node scripts/build-harmony.mjs` 后在 `harmony-pc/` 中运行 `hvigorw assembleApp`（维护者本地多仓自动化封装脚本位于上级工作区 `../scripts/build_cleardiff_harmony_app.py`，不在独立开源仓库内）
-> - **当前版本**：`v1.2.0`（`versionCode: 10200`，`compatibleSdkVersion: 5.0.3(15)` 即 **HarmonyOS 5 / API 15+**，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证 Release 编译及 `app_check_tool.jar` 静态扫描通过）
+> - **标准构建命令**：本仓库内置一键构建、合规扫描与签名脚本 `scripts/build_cleardiff_harmony_app.py`（亦可手动运行 `cd ui && npm run build && cd .. && node scripts/build-harmony.mjs` 后在 `harmony-pc/` 中运行 `hvigorw assembleApp`）
+> - **当前版本**：`v1.3.0`（`versionCode: 10300`，`compatibleSdkVersion: 5.0.3(15)` 即 **HarmonyOS 5 / API 15+**，基于 **HarmonyOS 6.1.1 / API 24** 官方工具链验证 Release 编译及 `app_check_tool.jar` 静态扫描通过）
 > - **华为 `CodeLinter` 静态扫描**：`No defects found in your code.`（0 Errors / 0 Warnings / 0 Suggestions）
 > - **华为 `hvigorw` ArkTS 严格编译**：0 Errors / 0 Warnings，产出轻量级 `.hap`（1.19 MB）/ `.app`（1.19 MB）
 > - **自动化安全与离线回归校验**：严格离线 CSP（零外部网络请求），并通过维护者本地 Playwright 鸿蒙桥接冒烟验证（`800×560` / `1400×900` / `1920×1080` 多窗口零控制台错误 / 零 CSP 违规；该回归脚本位于维护者私有测试夹具中）
@@ -71,13 +71,13 @@
 - 严格遵循纯本地离线与最小化原则：未申请网络权限（INTERNET）及任何敏感权限，仅声明常规系统授予权限持久化记住您主动选择过的文件/目录授权，以便重启后直接打开最近记录。
 ```
 
-### 4. 新版本更新说明（`v1.2.0`）
+### 4. 新版本更新说明（`v1.3.0`）
 
 ```text
-明镜比对 ClearDiff v1.2.0 鸿蒙电脑正式版更新亮点：
-1. 新增全格式办公文档深度比对：支持直接对比 Word（DOCX/DOC/ODT/RTF）、PDF（含中文离线正文提取）与演示文稿（PPTX/PPT/ODP）正文文本，以及多工作表 Excel 数值容差核对、文件夹按规则文档正文对比与 ZIP 压缩包虚拟展开对比；
-2. 全面升级大文件比对引擎与编辑效率：万行级代码精准对比与三路合并、自动识别 GB18030/UTF-8 编码、20+ 语言语法着色、正则/全词逐项查找替换、三路合并撤销重做与未保存草稿自动防丢；
-3. 鸿蒙电脑原生交互升级：启动页、隐私页与工作台实时跟随系统深浅色，支持 800×560 起自由窗口与 50% 分屏，支持文件管理器多选右键「更多 / 分享 → 明镜比对 ClearDiff」或直接拖入文档/文件夹一键发起对比；
+明镜比对 ClearDiff v1.3.0 鸿蒙电脑正式版更新亮点：
+1. 办公文档深度对比再升级：Word（.docx）新增页眉、页脚与修订批注提取，演示文稿（.pptx）新增演讲者备注正文提取，并与桌面端共享黄金样本一致性校验，确保跨端比对结果高度一致；
+2. 商业合规离线证书支持：鸿蒙 PC 版继续坚持「免费、无应用内购买（无 IAP）、零网络权限」定位，同时在「关于」窗口支持纯离线导入官网签发的 Ed25519 数字签名商业证书（.cdlic / CLEARDIFF1. 令牌），方便企业用户本地核验采购入账凭证；
+3. 完整双语国际化与工程质量加固：全面消除界面内联语言硬编码，中英文词典 100% 键对齐，新增迁移配置兼容体验与多项细节优化；
 4. 极致离线隐私合规：全程纯本地离线计算，零网络与敏感权限、免登录、零广告，支持应用内离线复查协议及一键撤回隐私同意并清理全部本地缓存。
 ```
 
@@ -122,8 +122,8 @@
 
 | 表单字段 | 填写内容 |
 |---|---|
-| **版本号 / VersionCode** | `1.2.0` / `10200` |
-| **收费模式** | `免费`（无内购 IAP） |
+| **版本号 / VersionCode** | `1.3.0` / `10300` |
+| **收费模式与商业定位** | `免费（无应用内购买 IAP）` — 鸿蒙版定位为免费引流与普惠版（零网络权限、免接华为 IAP）；企业商用时可在「关于」页通过 WebCrypto Ed25519 纯离线导入官网 `.cdlic` 商业合规证书 |
 | **是否包含广告** | `否`（无开屏/横幅/插屏广告） |
 | **发布国家/地区** | `中国大陆` |
 | **是否需要登录使用** | **否（全功能免登录离线可用）** |
@@ -179,17 +179,21 @@
 > **环境说明**：本机已安装华为官方 Command Line Tools `6.1.1.460`（SDK API 24），已完成 `CodeLinter` 静态检查、`hvigorw` 真实 ArkTS 严格编译打包与包体结构核验，但本机未下载鸿蒙 PC 虚拟机系统镜像（`Emulator.exe -list` 为空）。提交 AGC 审核前，建议通过下方任意一种方式完成 1 次最终实机/云端点击冒烟测试：
 
 1. **签出正式 `.app` 与 `.hap`**：
-   - 在华为 AGC 创建 `cn.fwpt.cleardiff` 应用并申请发布 Profile（`.p7b`，**不勾选任何 ACL**），放入 `C:\project\fwpt\secrets\harmony\cleardiff\`（可自动复用上级目录 `secrets\harmony\` 中已有的发布 `.p12` 与 `.cer`）。
-   - 执行一键构建签名脚本：
-     ```powershell
-     python C:\project\fwpt\scripts\build_cleardiff_harmony_app.py --tools-dir C:\harmony-tools
+   - 在华为 AGC 创建 `cn.fwpt.cleardiff` 应用并申请发布 Profile（`.p7b`，**不勾选任何 ACL**），放入签名凭据目录（通过 `--secrets-dir` 或环境变量 `CLEARDIFF_HARMONY_SECRETS_DIR` 指定，默认自动探测同级工作区 `../secrets/harmony/cleardiff/` 或本地 `.harmony-signing/`）。
+   - 执行本仓库内置的一键构建签名脚本：
+     ```bash
+     # 仅验证未签名构建与 CodeLinter / app_check_tool.jar 扫描
+     python scripts/build_cleardiff_harmony_app.py --tools-dir /path/to/command-line-tools --allow-unsigned
+
+     # 使用 AGC 正式凭据一键签出并验签 .app / .hap
+     python scripts/build_cleardiff_harmony_app.py --tools-dir /path/to/command-line-tools --secrets-dir /path/to/harmony-secrets
      ```
-   - 产物输出在 `C:\project\fwpt\secrets\harmony\cleardiff\release\`：
-     - `ClearDiff-v1.2.0-harmony-pc-signed.app`（上传华为 AGC 正式上架）
-     - `ClearDiff-v1.2.0-harmony-pc-signed.hap`（安装至真机/模拟器/AGC 云测试验收）
+   - 产物输出在 `<secrets-dir>/release/`（或 `--out-dir` 指定路径）：
+     - `ClearDiff-v1.3.0-harmony-pc-signed.app`（上传华为 AGC 正式上架）
+     - `ClearDiff-v1.3.0-harmony-pc-signed.hap`（安装至真机/模拟器/AGC 云测试验收）
 2. **可选终验方式（三选一）**：
-   - **华为 AGC 云测试 / 云调试（免买设备、免装模拟器，推荐）**：登录 AppGallery Connect →「质量 → 云调试 / 云测试」选择 **MateBook / 2in1 鸿蒙 PC 云真机**，上传 `ClearDiff-v1.2.0-harmony-pc-signed.hap`，验证冷启动隐私页、深浅色切换、点同意进主页、体验示例、调起系统文件选择器、桌面多选文件夹右键/拖拽对比与撤回隐私同意。
-   - **DevEco Studio 本地 `Huawei_2in1` 模拟器**：在 DevEco Studio 的 `Device Manager` 中下载 HarmonyOS 5/6 `2in1` 系统镜像并启动虚拟设备，通过 `hdc install ClearDiff-v1.2.0-harmony-pc-signed.hap` 安装实测。
+   - **华为 AGC 云测试 / 云调试（免买设备、免装模拟器，推荐）**：登录 AppGallery Connect →「质量 → 云调试 / 云测试」选择 **MateBook / 2in1 鸿蒙 PC 云真机**，上传 `ClearDiff-v1.3.0-harmony-pc-signed.hap`，验证冷启动隐私页、深浅色切换、点同意进主页、体验示例、调起系统文件选择器、桌面多选文件夹右键/拖拽对比与撤回隐私同意。
+   - **DevEco Studio 本地 `Huawei_2in1` 模拟器**：在 DevEco Studio 的 `Device Manager` 中下载 HarmonyOS 5/6 `2in1` 系统镜像并启动虚拟设备，通过 `hdc install ClearDiff-v1.3.0-harmony-pc-signed.hap` 安装实测。
    - **华为鸿蒙 PC 真机**：开启开发者模式并用 `hdc install` 安装 `*-signed.hap` 实测。
 3. **工信部鸿蒙 APP 备案**：
    - 主体备案号 `陕ICP备2026025219号`，平台选 `HarmonyOS`，软件包名填 `cn.fwpt.cleardiff`；若复用现有发布证书，公钥与证书 MD5/SHA-256 指纹与现有已备案鸿蒙应用一致。

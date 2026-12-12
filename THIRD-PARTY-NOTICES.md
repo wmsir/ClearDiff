@@ -17,10 +17,12 @@
 | **calamine** | Excel (`.xlsx`/`.xls`/`.ods`) 原生解析引擎 | MIT | https://crates.io/crates/calamine |
 | **image & kamadak-exif** | 图像解码、像素比对与 EXIF 元数据解析 | MIT / Apache-2.0 / BSD-2-Clause | https://crates.io/crates/image |
 | **zip / tar / flate2 / sevenz-rust** | 全格式压缩包虚拟目录只读引擎 | MIT / Apache-2.0 | https://crates.io/crates/zip |
-| **pdf-extract & lopdf** | PDF 文本层提取（正文比对，不含页面渲染） | MIT | https://crates.io/crates/pdf-extract |
+| **pdf-extract & lopdf** | PDF 文本层提取与加密 PDF 口令解密（正文比对） | MIT | https://crates.io/crates/pdf-extract |
+| **ed25519-dalek** | 商业授权证书纯离线 Ed25519 公钥数字验签 | BSD-3-Clause | https://crates.io/crates/ed25519-dalek |
+| **tauri-plugin-updater** | Tauri v2 Ed25519 签名校验一键更新插件 | MIT / Apache-2.0 | https://crates.io/crates/tauri-plugin-updater |
 | **notify & trash & arboard** | 外部文件监听、系统回收站与原生剪贴板 | CC0 / MIT / Apache-2.0 | https://crates.io/crates/notify |
 
-## 二、前端 npm 依赖清单 (114 packages from `ui/package-lock.json`)
+## 二、前端 npm 依赖清单 (226 packages from `ui/package-lock.json`)
 
 | Package | Version | License |
 | :--- | :--- | :--- |
@@ -54,6 +56,21 @@
 | `@esbuild/win32-arm64` | `0.25.12` | MIT |
 | `@esbuild/win32-ia32` | `0.25.12` | MIT |
 | `@esbuild/win32-x64` | `0.25.12` | MIT |
+| `@eslint-community/eslint-utils` | `4.10.1` | MIT |
+| `@eslint-community/regexpp` | `4.12.4` | MIT |
+| `@eslint/config-array` | `0.21.2` | Apache-2.0 |
+| `@eslint/config-helpers` | `0.4.2` | Apache-2.0 |
+| `@eslint/core` | `0.17.0` | Apache-2.0 |
+| `@eslint/eslintrc` | `3.3.7` | MIT |
+| `@eslint/js` | `9.39.5` | MIT |
+| `@eslint/object-schema` | `2.1.7` | Apache-2.0 |
+| `@eslint/plugin-kit` | `0.4.1` | Apache-2.0 |
+| `@humanfs/core` | `0.19.2` | Apache-2.0 |
+| `@humanfs/node` | `0.16.8` | Apache-2.0 |
+| `@humanfs/types` | `0.15.0` | Apache-2.0 |
+| `@humanwhocodes/module-importer` | `1.0.1` | Apache-2.0 |
+| `@humanwhocodes/retry` | `0.4.3` | Apache-2.0 |
+| `@isaacs/nonrecursive-glob-match` | `1.1.0` | BlueOak-1.0.0 |
 | `@jridgewell/sourcemap-codec` | `1.6.0` | MIT |
 | `@rollup/rollup-android-arm-eabi` | `4.69.1` | MIT |
 | `@rollup/rollup-android-arm64` | `4.69.1` | MIT |
@@ -95,7 +112,19 @@
 | `@tauri-apps/cli-win32-ia32-msvc` | `2.12.6` | Apache-2.0 OR MIT |
 | `@tauri-apps/cli-win32-x64-msvc` | `2.12.6` | Apache-2.0 OR MIT |
 | `@tauri-apps/plugin-dialog` | `2.8.4` | MIT OR Apache-2.0 |
+| `@tauri-apps/plugin-updater` | `2.14.1` | MIT OR Apache-2.0 |
 | `@types/estree` | `1.0.11` | MIT |
+| `@types/json-schema` | `7.0.15` | MIT |
+| `@typescript-eslint/eslint-plugin` | `8.75.0` | MIT |
+| `@typescript-eslint/parser` | `8.75.0` | MIT |
+| `@typescript-eslint/project-service` | `8.75.0` | MIT |
+| `@typescript-eslint/scope-manager` | `8.75.0` | MIT |
+| `@typescript-eslint/tsconfig-utils` | `8.75.0` | MIT |
+| `@typescript-eslint/type-utils` | `8.75.0` | MIT |
+| `@typescript-eslint/types` | `8.75.0` | MIT |
+| `@typescript-eslint/typescript-estree` | `8.75.0` | MIT |
+| `@typescript-eslint/utils` | `8.75.0` | MIT |
+| `@typescript-eslint/visitor-keys` | `8.75.0` | MIT |
 | `@vitejs/plugin-vue` | `5.2.4` | MIT |
 | `@volar/language-core` | `2.4.15` | MIT |
 | `@volar/source-map` | `2.4.15` | MIT |
@@ -111,41 +140,128 @@
 | `@vue/runtime-dom` | `3.5.46` | MIT |
 | `@vue/server-renderer` | `3.5.46` | MIT |
 | `@vue/shared` | `3.5.46` | MIT |
+| `acorn` | `8.19.2` | MIT |
+| `acorn-jsx` | `5.3.2` | MIT |
+| `ajv` | `6.15.0` | MIT |
 | `alien-signals` | `1.0.16` | MIT |
+| `ansi-styles` | `4.3.0` | MIT |
+| `argparse` | `2.0.1` | Python-2.0 |
 | `balanced-match` | `1.0.2` | MIT |
+| `balanced-match` | `4.0.4` | MIT |
+| `boolbase` | `1.0.0` | ISC |
+| `brace-expansion` | `1.1.22` | MIT |
 | `brace-expansion` | `2.1.8` | MIT |
+| `brace-expansion` | `5.1.4` | MIT |
+| `callsites` | `3.1.0` | MIT |
+| `chalk` | `4.1.2` | MIT |
+| `color-convert` | `2.0.1` | MIT |
+| `color-name` | `1.1.4` | MIT |
+| `concat-map` | `0.0.1` | MIT |
+| `cross-spawn` | `7.1.2` | MIT |
 | `csstype` | `3.2.4` | MIT |
 | `de-indent` | `1.0.2` | MIT |
+| `debug` | `4.4.3` | MIT |
+| `deep-is` | `0.1.4` | MIT |
 | `entities` | `7.0.1` | BSD-2-Clause |
 | `esbuild` | `0.25.12` | MIT |
+| `escape-string-regexp` | `4.0.0` | MIT |
+| `eslint` | `9.39.5` | MIT |
+| `eslint-plugin-vue` | `10.13.0` | MIT |
+| `eslint-scope` | `8.4.0` | BSD-2-Clause |
+| `eslint-visitor-keys` | `3.4.3` | Apache-2.0 |
+| `eslint-visitor-keys` | `4.2.1` | Apache-2.0 |
+| `eslint-visitor-keys` | `5.0.1` | Apache-2.0 |
+| `espree` | `10.4.0` | BSD-2-Clause |
+| `esquery` | `1.7.0` | BSD-3-Clause |
+| `esrecurse` | `4.3.0` | BSD-2-Clause |
+| `estraverse` | `5.3.0` | BSD-2-Clause |
 | `estree-walker` | `2.0.2` | MIT |
+| `esutils` | `2.0.3` | BSD-2-Clause |
+| `fast-deep-equal` | `3.1.3` | MIT |
+| `fast-json-stable-stringify` | `2.1.0` | MIT |
+| `fast-levenshtein` | `2.0.6` | MIT |
 | `fdir` | `6.5.0` | MIT |
+| `file-entry-cache` | `8.0.0` | MIT |
+| `find-up` | `5.0.0` | MIT |
+| `flat-cache` | `4.0.1` | MIT |
+| `flatted` | `3.6.1` | ISC |
 | `fsevents` | `2.3.3` | MIT |
+| `glob-parent` | `6.0.2` | ISC |
+| `globals` | `14.0.0` | MIT |
+| `globals` | `16.5.0` | MIT |
+| `has-flag` | `4.0.0` | MIT |
 | `he` | `1.2.0` | MIT |
+| `ignore` | `5.3.2` | MIT |
+| `ignore` | `7.0.17` | MIT |
+| `import-fresh` | `3.3.1` | MIT |
+| `imurmurhash` | `0.1.4` | MIT |
+| `is-extglob` | `2.1.1` | MIT |
+| `is-glob` | `4.0.3` | MIT |
+| `isexe` | `2.0.0` | ISC |
+| `js-yaml` | `4.3.3` | MIT |
+| `json-buffer` | `3.0.1` | MIT |
+| `json-schema-traverse` | `0.4.1` | MIT |
+| `json-stable-stringify-without-jsonify` | `1.0.1` | MIT |
+| `keyv` | `4.5.4` | MIT |
+| `levn` | `0.4.1` | MIT |
+| `locate-path` | `6.0.0` | MIT |
+| `lodash.merge` | `4.6.2` | MIT |
 | `magic-string` | `0.30.21` | MIT |
+| `minimatch` | `11.0.12` | BlueOak-1.0.0 |
+| `minimatch` | `3.1.5` | ISC |
 | `minimatch` | `9.0.9` | ISC |
+| `ms` | `2.1.3` | MIT |
 | `muggle-string` | `0.4.1` | MIT |
 | `nanoid` | `3.3.20` | MIT |
+| `natural-compare` | `1.4.0` | MIT |
+| `nth-check` | `2.1.1` | BSD-2-Clause |
+| `optionator` | `0.9.4` | MIT |
+| `p-limit` | `3.1.0` | MIT |
+| `p-locate` | `5.0.0` | MIT |
+| `parent-module` | `1.0.1` | MIT |
 | `path-browserify` | `1.0.1` | MIT |
+| `path-exists` | `4.0.0` | MIT |
+| `path-key` | `3.1.1` | MIT |
 | `picocolors` | `1.1.1` | ISC |
 | `picomatch` | `4.0.7` | MIT |
 | `postcss` | `8.5.34` | MIT |
+| `postcss-selector-parser` | `7.2.1` | MIT |
+| `prelude-ls` | `1.2.1` | MIT |
+| `punycode` | `2.3.1` | MIT |
+| `resolve-from` | `4.0.0` | MIT |
 | `rollup` | `4.69.1` | MIT |
+| `semver` | `7.8.6` | ISC |
+| `shebang-command` | `2.0.0` | MIT |
+| `shebang-regex` | `3.0.0` | MIT |
 | `source-map-js` | `1.3.0` | BSD-3-Clause |
+| `strip-json-comments` | `3.1.1` | MIT |
+| `supports-color` | `7.2.0` | MIT |
 | `tinyglobby` | `0.2.17` | MIT |
+| `ts-api-utils` | `2.5.0` | MIT |
+| `type-check` | `0.4.0` | MIT |
 | `typescript` | `5.9.3` | Apache-2.0 |
+| `typescript-eslint` | `8.75.0` | MIT |
+| `uri-js` | `4.4.1` | BSD-2-Clause |
+| `util-deprecate` | `1.0.2` | MIT |
 | `vite` | `6.4.6` | MIT |
 | `vscode-uri` | `3.2.0` | MIT |
 | `vue` | `3.5.46` | MIT |
+| `vue-eslint-parser` | `10.5.1` | MIT |
 | `vue-tsc` | `2.2.12` | MIT |
+| `which` | `2.0.2` | ISC |
+| `word-wrap` | `1.2.5` | MIT |
+| `xml-name-validator` | `5.0.0` | Apache-2.0 |
+| `yocto-queue` | `0.1.0` | MIT |
 
-## 三、Rust Crates 依赖清单 (535 crates from `Cargo.lock`)
+## 三、Rust Crates 依赖清单 (607 crates from `Cargo.lock`)
 
 > 每个 crate 的完整许可证文本与版权声明均可在其对应的 crates.io 页面及源码包中查阅；如您需离线完整许可包，请联系 `admin@fwpt.cn` 获取或使用 `cargo-about` 从本仓生成。
 
 | Crate | Version | Registry |
 | :--- | :--- | :--- |
 | `adler2` | `2.0.1` | https://crates.io/crates/adler2/2.0.1 |
+| `adobe-cmap-parser` | `0.4.1` | https://crates.io/crates/adobe-cmap-parser/0.4.1 |
+| `aes` | `0.8.4` | https://crates.io/crates/aes/0.8.4 |
 | `aho-corasick` | `1.1.5` | https://crates.io/crates/aho-corasick/1.1.5 |
 | `alloc-no-stdlib` | `3.0.0` | https://crates.io/crates/alloc-no-stdlib/3.0.0 |
 | `alloc-stdlib` | `0.3.0` | https://crates.io/crates/alloc-stdlib/0.3.0 |
@@ -160,6 +276,7 @@
 | `base64` | `0.21.7` | https://crates.io/crates/base64/0.21.7 |
 | `base64` | `0.22.1` | https://crates.io/crates/base64/0.22.1 |
 | `base64` | `0.23.1` | https://crates.io/crates/base64/0.23.1 |
+| `base64ct` | `1.8.3` | https://crates.io/crates/base64ct/1.8.3 |
 | `bit-set` | `0.11.1` | https://crates.io/crates/bit-set/0.11.1 |
 | `bit-set` | `0.6.0` | https://crates.io/crates/bit-set/0.6.0 |
 | `bit-set` | `0.8.0` | https://crates.io/crates/bit-set/0.8.0 |
@@ -170,6 +287,7 @@
 | `bitflags` | `2.13.2` | https://crates.io/crates/bitflags/2.13.2 |
 | `block-buffer` | `0.10.4` | https://crates.io/crates/block-buffer/0.10.4 |
 | `block-buffer` | `0.12.1` | https://crates.io/crates/block-buffer/0.12.1 |
+| `block-padding` | `0.3.3` | https://crates.io/crates/block-padding/0.3.3 |
 | `block2` | `0.6.2` | https://crates.io/crates/block2/0.6.2 |
 | `brotli` | `9.1.3` | https://crates.io/crates/brotli/9.1.3 |
 | `brotli-decompressor` | `6.4.1` | https://crates.io/crates/brotli-decompressor/6.4.1 |
@@ -187,20 +305,28 @@
 | `cargo-platform` | `0.1.9` | https://crates.io/crates/cargo-platform/0.1.9 |
 | `cargo_metadata` | `0.19.2` | https://crates.io/crates/cargo_metadata/0.19.2 |
 | `cargo_toml` | `1.0.1` | https://crates.io/crates/cargo_toml/1.0.1 |
+| `cbc` | `0.1.2` | https://crates.io/crates/cbc/0.1.2 |
 | `cc` | `1.12.0` | https://crates.io/crates/cc/1.12.0 |
 | `cesu8` | `1.1.0` | https://crates.io/crates/cesu8/1.1.0 |
 | `cfb` | `0.14.0` | https://crates.io/crates/cfb/0.14.0 |
+| `cff-parser` | `0.2.0` | https://crates.io/crates/cff-parser/0.2.0 |
 | `cfg-expr` | `0.15.8` | https://crates.io/crates/cfg-expr/0.15.8 |
 | `cfg-if` | `1.0.5` | https://crates.io/crates/cfg-if/1.0.5 |
+| `cfg_aliases` | `0.2.2` | https://crates.io/crates/cfg_aliases/0.2.2 |
+| `chacha20` | `0.10.2` | https://crates.io/crates/chacha20/0.10.2 |
 | `chardetng` | `0.1.17` | https://crates.io/crates/chardetng/0.1.17 |
 | `chrono` | `0.4.45` | https://crates.io/crates/chrono/0.4.45 |
+| `cipher` | `0.4.4` | https://crates.io/crates/cipher/0.4.4 |
 | `clipboard-win` | `5.4.3` | https://crates.io/crates/clipboard-win/5.4.3 |
 | `codepage` | `0.1.3` | https://crates.io/crates/codepage/0.1.3 |
 | `color_quant` | `1.1.0` | https://crates.io/crates/color_quant/1.1.0 |
 | `combine` | `4.6.9` | https://crates.io/crates/combine/4.6.9 |
 | `const-oid` | `0.10.3` | https://crates.io/crates/const-oid/0.10.3 |
+| `const-oid` | `0.9.6` | https://crates.io/crates/const-oid/0.9.6 |
+| `constant_time_eq` | `0.6.2` | https://crates.io/crates/constant_time_eq/0.6.2 |
 | `cookie` | `0.18.3` | https://crates.io/crates/cookie/0.18.3 |
 | `core-foundation` | `0.10.1` | https://crates.io/crates/core-foundation/0.10.1 |
+| `core-foundation` | `0.9.4` | https://crates.io/crates/core-foundation/0.9.4 |
 | `core-foundation-sys` | `0.8.7` | https://crates.io/crates/core-foundation-sys/0.8.7 |
 | `core-graphics` | `0.25.0` | https://crates.io/crates/core-graphics/0.25.0 |
 | `core-graphics-types` | `0.2.0` | https://crates.io/crates/core-graphics-types/0.2.0 |
@@ -223,10 +349,13 @@
 | `csv` | `1.4.0` | https://crates.io/crates/csv/1.4.0 |
 | `csv-core` | `0.1.13` | https://crates.io/crates/csv-core/0.1.13 |
 | `ctor` | `1.0.14` | https://crates.io/crates/ctor/1.0.14 |
+| `curve25519-dalek` | `4.1.3` | https://crates.io/crates/curve25519-dalek/4.1.3 |
+| `curve25519-dalek-derive` | `0.1.1` | https://crates.io/crates/curve25519-dalek-derive/0.1.1 |
 | `darling` | `0.24.1` | https://crates.io/crates/darling/0.24.1 |
 | `darling_core` | `0.24.1` | https://crates.io/crates/darling_core/0.24.1 |
 | `darling_macro` | `0.24.1` | https://crates.io/crates/darling_macro/0.24.1 |
 | `dbus` | `0.9.12` | https://crates.io/crates/dbus/0.9.12 |
+| `der` | `0.7.10` | https://crates.io/crates/der/0.7.10 |
 | `deranged` | `0.5.9` | https://crates.io/crates/deranged/0.5.9 |
 | `derive_arbitrary` | `1.5.0` | https://crates.io/crates/derive_arbitrary/1.5.0 |
 | `derive_more` | `2.1.1` | https://crates.io/crates/derive_more/2.1.1 |
@@ -247,6 +376,9 @@
 | `dtoa-short` | `0.3.5` | https://crates.io/crates/dtoa-short/0.3.5 |
 | `dunce` | `1.0.5` | https://crates.io/crates/dunce/1.0.5 |
 | `dyn-clone` | `1.0.20` | https://crates.io/crates/dyn-clone/1.0.20 |
+| `ecb` | `0.1.2` | https://crates.io/crates/ecb/0.1.2 |
+| `ed25519` | `2.2.3` | https://crates.io/crates/ed25519/2.2.3 |
+| `ed25519-dalek` | `2.2.0` | https://crates.io/crates/ed25519-dalek/2.2.0 |
 | `either` | `1.19.0` | https://crates.io/crates/either/1.19.0 |
 | `embed-resource` | `3.0.12` | https://crates.io/crates/embed-resource/3.0.12 |
 | `embed_plist` | `1.2.2` | https://crates.io/crates/embed_plist/1.2.2 |
@@ -255,9 +387,11 @@
 | `erased-serde` | `0.4.11` | https://crates.io/crates/erased-serde/0.4.11 |
 | `errno` | `0.3.15` | https://crates.io/crates/errno/0.3.15 |
 | `error-code` | `3.4.0` | https://crates.io/crates/error-code/3.4.0 |
+| `euclid` | `0.20.14` | https://crates.io/crates/euclid/0.20.14 |
 | `fastrand` | `2.5.0` | https://crates.io/crates/fastrand/2.5.0 |
 | `fax` | `0.2.7` | https://crates.io/crates/fax/0.2.7 |
 | `fdeflate` | `0.3.7` | https://crates.io/crates/fdeflate/0.3.7 |
+| `fiat-crypto` | `0.2.9` | https://crates.io/crates/fiat-crypto/0.2.9 |
 | `field-offset` | `0.3.6` | https://crates.io/crates/field-offset/0.3.6 |
 | `filetime` | `0.2.30` | https://crates.io/crates/filetime/0.2.30 |
 | `filetime_creation` | `0.2.0` | https://crates.io/crates/filetime_creation/0.2.0 |
@@ -288,6 +422,7 @@
 | `gdkx11-sys` | `0.18.2` | https://crates.io/crates/gdkx11-sys/0.18.2 |
 | `generic-array` | `0.14.7` | https://crates.io/crates/generic-array/0.14.7 |
 | `gethostname` | `1.1.0` | https://crates.io/crates/gethostname/1.1.0 |
+| `getrandom` | `0.2.17` | https://crates.io/crates/getrandom/0.2.17 |
 | `getrandom` | `0.3.4` | https://crates.io/crates/getrandom/0.3.4 |
 | `getrandom` | `0.4.3` | https://crates.io/crates/getrandom/0.4.3 |
 | `gif` | `0.14.2` | https://crates.io/crates/gif/0.14.2 |
@@ -317,6 +452,7 @@
 | `httparse` | `1.10.1` | https://crates.io/crates/httparse/1.10.1 |
 | `hybrid-array` | `0.4.15` | https://crates.io/crates/hybrid-array/0.4.15 |
 | `hyper` | `1.13.0` | https://crates.io/crates/hyper/1.13.0 |
+| `hyper-rustls` | `0.27.10` | https://crates.io/crates/hyper-rustls/0.27.10 |
 | `hyper-util` | `0.1.21` | https://crates.io/crates/hyper-util/0.1.21 |
 | `iana-time-zone` | `0.1.65` | https://crates.io/crates/iana-time-zone/0.1.65 |
 | `iana-time-zone-haiku` | `0.1.2` | https://crates.io/crates/iana-time-zone-haiku/0.1.2 |
@@ -338,6 +474,7 @@
 | `infer` | `0.22.0` | https://crates.io/crates/infer/0.22.0 |
 | `inotify` | `0.11.5` | https://crates.io/crates/inotify/0.11.5 |
 | `inotify-sys` | `0.1.8` | https://crates.io/crates/inotify-sys/0.1.8 |
+| `inout` | `0.1.4` | https://crates.io/crates/inout/0.1.4 |
 | `ipnet` | `2.12.3` | https://crates.io/crates/ipnet/2.12.3 |
 | `itoa` | `1.0.19` | https://crates.io/crates/itoa/1.0.19 |
 | `javascriptcore-rs` | `1.1.2` | https://crates.io/crates/javascriptcore-rs/1.1.2 |
@@ -353,6 +490,8 @@
 | `jiff-tzdb-platform` | `0.1.3` | https://crates.io/crates/jiff-tzdb-platform/0.1.3 |
 | `jiff-tzdb-platform` | `1.0.0` | https://crates.io/crates/jiff-tzdb-platform/1.0.0 |
 | `jni` | `0.21.1` | https://crates.io/crates/jni/0.21.1 |
+| `jni` | `0.22.4` | https://crates.io/crates/jni/0.22.4 |
+| `jni-macros` | `0.22.4` | https://crates.io/crates/jni-macros/0.22.4 |
 | `jni-sys` | `0.3.1` | https://crates.io/crates/jni-sys/0.3.1 |
 | `jni-sys` | `0.4.1` | https://crates.io/crates/jni-sys/0.4.1 |
 | `jni-sys-macros` | `0.4.1` | https://crates.io/crates/jni-sys-macros/0.4.1 |
@@ -374,12 +513,15 @@
 | `litemap` | `0.8.3` | https://crates.io/crates/litemap/0.8.3 |
 | `lock_api` | `0.4.14` | https://crates.io/crates/lock_api/0.4.14 |
 | `log` | `0.4.35` | https://crates.io/crates/log/0.4.35 |
+| `lopdf` | `0.42.0` | https://crates.io/crates/lopdf/0.42.0 |
 | `lzma-rust` | `0.1.7` | https://crates.io/crates/lzma-rust/0.1.7 |
 | `markup5ever` | `0.39.0` | https://crates.io/crates/markup5ever/0.39.0 |
 | `markup5ever` | `0.40.0` | https://crates.io/crates/markup5ever/0.40.0 |
+| `md-5` | `0.10.6` | https://crates.io/crates/md-5/0.10.6 |
 | `memchr` | `2.8.3` | https://crates.io/crates/memchr/2.8.3 |
 | `memoffset` | `0.9.1` | https://crates.io/crates/memoffset/0.9.1 |
 | `mime` | `0.3.18` | https://crates.io/crates/mime/0.3.18 |
+| `minisign-verify` | `0.3.2` | https://crates.io/crates/minisign-verify/0.3.2 |
 | `miniz_oxide` | `0.8.9` | https://crates.io/crates/miniz_oxide/0.8.9 |
 | `miniz_oxide` | `0.9.1` | https://crates.io/crates/miniz_oxide/0.9.1 |
 | `mio` | `1.2.5` | https://crates.io/crates/mio/1.2.5 |
@@ -391,6 +533,7 @@
 | `ndk-context` | `0.1.1` | https://crates.io/crates/ndk-context/0.1.1 |
 | `ndk-sys` | `0.6.0+11769913` | https://crates.io/crates/ndk-sys/0.6.0+11769913 |
 | `new_debug_unreachable` | `1.0.6` | https://crates.io/crates/new_debug_unreachable/1.0.6 |
+| `nix` | `0.32.0` | https://crates.io/crates/nix/0.32.0 |
 | `nom` | `8.0.0` | https://crates.io/crates/nom/8.0.0 |
 | `notify` | `8.2.2` | https://crates.io/crates/notify/8.2.2 |
 | `notify-types` | `2.3.1` | https://crates.io/crates/notify-types/2.3.1 |
@@ -413,17 +556,21 @@
 | `objc2-exception-helper` | `0.1.1` | https://crates.io/crates/objc2-exception-helper/0.1.1 |
 | `objc2-foundation` | `0.3.2` | https://crates.io/crates/objc2-foundation/0.3.2 |
 | `objc2-io-surface` | `0.3.2` | https://crates.io/crates/objc2-io-surface/0.3.2 |
+| `objc2-osa-kit` | `0.3.2` | https://crates.io/crates/objc2-osa-kit/0.3.2 |
 | `objc2-quartz-core` | `0.3.2` | https://crates.io/crates/objc2-quartz-core/0.3.2 |
 | `objc2-ui-kit` | `0.3.2` | https://crates.io/crates/objc2-ui-kit/0.3.2 |
 | `objc2-user-notifications` | `0.3.2` | https://crates.io/crates/objc2-user-notifications/0.3.2 |
 | `objc2-web-kit` | `0.3.2` | https://crates.io/crates/objc2-web-kit/0.3.2 |
 | `once_cell` | `1.21.4` | https://crates.io/crates/once_cell/1.21.4 |
+| `openssl-probe` | `0.2.2` | https://crates.io/crates/openssl-probe/0.2.2 |
 | `option-ext` | `0.2.0` | https://crates.io/crates/option-ext/0.2.0 |
 | `os_pipe` | `1.2.3` | https://crates.io/crates/os_pipe/1.2.3 |
+| `osakit` | `0.3.1` | https://crates.io/crates/osakit/0.3.1 |
 | `pango` | `0.18.3` | https://crates.io/crates/pango/0.18.3 |
 | `pango-sys` | `0.18.0` | https://crates.io/crates/pango-sys/0.18.0 |
 | `parking_lot` | `0.12.5` | https://crates.io/crates/parking_lot/0.12.5 |
 | `parking_lot_core` | `0.9.12` | https://crates.io/crates/parking_lot_core/0.9.12 |
+| `pdf-extract` | `0.12.1` | https://crates.io/crates/pdf-extract/0.12.1 |
 | `percent-encoding` | `2.3.2` | https://crates.io/crates/percent-encoding/2.3.2 |
 | `petgraph` | `0.8.3` | https://crates.io/crates/petgraph/0.8.3 |
 | `phf` | `0.13.1` | https://crates.io/crates/phf/0.13.1 |
@@ -437,11 +584,14 @@
 | `phf_shared` | `0.13.1` | https://crates.io/crates/phf_shared/0.13.1 |
 | `phf_shared` | `0.14.0` | https://crates.io/crates/phf_shared/0.14.0 |
 | `pin-project-lite` | `0.2.18` | https://crates.io/crates/pin-project-lite/0.2.18 |
+| `pkcs8` | `0.10.2` | https://crates.io/crates/pkcs8/0.10.2 |
 | `pkg-config` | `0.3.34` | https://crates.io/crates/pkg-config/0.3.34 |
 | `plist` | `1.10.5` | https://crates.io/crates/plist/1.10.5 |
 | `png` | `0.18.1` | https://crates.io/crates/png/0.18.1 |
+| `pom` | `1.1.0` | https://crates.io/crates/pom/1.1.0 |
 | `portable-atomic` | `1.15.0` | https://crates.io/crates/portable-atomic/1.15.0 |
 | `portable-atomic-util` | `0.2.8` | https://crates.io/crates/portable-atomic-util/0.2.8 |
+| `postscript` | `0.14.1` | https://crates.io/crates/postscript/0.14.1 |
 | `potential_utf` | `0.1.6` | https://crates.io/crates/potential_utf/0.1.6 |
 | `powerfmt` | `0.2.1` | https://crates.io/crates/powerfmt/0.2.1 |
 | `precomputed-hash` | `0.1.1` | https://crates.io/crates/precomputed-hash/0.1.1 |
@@ -459,6 +609,10 @@
 | `quote` | `1.0.47` | https://crates.io/crates/quote/1.0.47 |
 | `r-efi` | `5.3.0` | https://crates.io/crates/r-efi/5.3.0 |
 | `r-efi` | `6.0.0` | https://crates.io/crates/r-efi/6.0.0 |
+| `rand` | `0.10.5` | https://crates.io/crates/rand/0.10.5 |
+| `rand_core` | `0.10.1` | https://crates.io/crates/rand_core/0.10.1 |
+| `rand_core` | `0.6.4` | https://crates.io/crates/rand_core/0.6.4 |
+| `rangemap` | `1.9.0` | https://crates.io/crates/rangemap/1.9.0 |
 | `raw-window-handle` | `0.6.2` | https://crates.io/crates/raw-window-handle/0.6.2 |
 | `rayon` | `1.12.0` | https://crates.io/crates/rayon/1.12.0 |
 | `rayon-core` | `1.13.0` | https://crates.io/crates/rayon-core/1.13.0 |
@@ -471,17 +625,27 @@
 | `regex-syntax` | `0.8.12` | https://crates.io/crates/regex-syntax/0.8.12 |
 | `reqwest` | `0.13.5` | https://crates.io/crates/reqwest/0.13.5 |
 | `rfd` | `0.17.2` | https://crates.io/crates/rfd/0.17.2 |
+| `ring` | `0.17.14` | https://crates.io/crates/ring/0.17.14 |
 | `rustc-hash` | `2.1.3` | https://crates.io/crates/rustc-hash/2.1.3 |
 | `rustc_version` | `0.4.1` | https://crates.io/crates/rustc_version/0.4.1 |
 | `rustix` | `1.1.6` | https://crates.io/crates/rustix/1.1.6 |
+| `rustls` | `0.23.49` | https://crates.io/crates/rustls/0.23.49 |
+| `rustls-native-certs` | `0.8.5` | https://crates.io/crates/rustls-native-certs/0.8.5 |
+| `rustls-pki-types` | `1.16.0` | https://crates.io/crates/rustls-pki-types/1.16.0 |
+| `rustls-platform-verifier` | `0.7.1` | https://crates.io/crates/rustls-platform-verifier/0.7.1 |
+| `rustls-platform-verifier-android` | `0.2.0` | https://crates.io/crates/rustls-platform-verifier-android/0.2.0 |
+| `rustls-webpki` | `0.103.17` | https://crates.io/crates/rustls-webpki/0.103.17 |
 | `rustversion` | `1.0.23` | https://crates.io/crates/rustversion/1.0.23 |
 | `ryu` | `1.0.23` | https://crates.io/crates/ryu/1.0.23 |
 | `same-file` | `1.0.6` | https://crates.io/crates/same-file/1.0.6 |
+| `schannel` | `0.1.31` | https://crates.io/crates/schannel/0.1.31 |
 | `schemars` | `0.8.22` | https://crates.io/crates/schemars/0.8.22 |
 | `schemars` | `0.9.0` | https://crates.io/crates/schemars/0.9.0 |
 | `schemars` | `1.2.3` | https://crates.io/crates/schemars/1.2.3 |
 | `schemars_derive` | `0.8.22` | https://crates.io/crates/schemars_derive/0.8.22 |
 | `scopeguard` | `1.2.0` | https://crates.io/crates/scopeguard/1.2.0 |
+| `security-framework` | `3.7.0` | https://crates.io/crates/security-framework/3.7.0 |
+| `security-framework-sys` | `2.17.0` | https://crates.io/crates/security-framework-sys/2.17.0 |
 | `selectors` | `0.38.0` | https://crates.io/crates/selectors/0.38.0 |
 | `selectors` | `0.41.0` | https://crates.io/crates/selectors/0.41.0 |
 | `semver` | `1.0.28` | https://crates.io/crates/semver/1.0.28 |
@@ -504,7 +668,9 @@
 | `sha2` | `0.10.9` | https://crates.io/crates/sha2/0.10.9 |
 | `sha2` | `0.11.3` | https://crates.io/crates/sha2/0.11.3 |
 | `shlex` | `2.0.1` | https://crates.io/crates/shlex/2.0.1 |
+| `signature` | `2.2.0` | https://crates.io/crates/signature/2.2.0 |
 | `simd-adler32` | `0.3.10` | https://crates.io/crates/simd-adler32/0.3.10 |
+| `simd_cesu8` | `1.2.1` | https://crates.io/crates/simd_cesu8/1.2.1 |
 | `simdutf8` | `0.1.5` | https://crates.io/crates/simdutf8/0.1.5 |
 | `similar` | `2.7.0` | https://crates.io/crates/similar/2.7.0 |
 | `siphasher` | `1.0.4` | https://crates.io/crates/siphasher/1.0.4 |
@@ -514,19 +680,24 @@
 | `softbuffer` | `0.4.8` | https://crates.io/crates/softbuffer/0.4.8 |
 | `soup3` | `0.5.0` | https://crates.io/crates/soup3/0.5.0 |
 | `soup3-sys` | `0.5.0` | https://crates.io/crates/soup3-sys/0.5.0 |
+| `spki` | `0.7.3` | https://crates.io/crates/spki/0.7.3 |
 | `stable_deref_trait` | `1.2.1` | https://crates.io/crates/stable_deref_trait/1.2.1 |
 | `static_vcruntime` | `3.0.0` | https://crates.io/crates/static_vcruntime/3.0.0 |
 | `string_cache` | `0.11.0` | https://crates.io/crates/string_cache/0.11.0 |
 | `string_cache` | `0.9.0` | https://crates.io/crates/string_cache/0.9.0 |
 | `string_cache_codegen` | `0.11.2` | https://crates.io/crates/string_cache_codegen/0.11.2 |
 | `string_cache_codegen` | `0.6.1` | https://crates.io/crates/string_cache_codegen/0.6.1 |
+| `stringprep` | `0.1.5` | https://crates.io/crates/stringprep/0.1.5 |
 | `strsim` | `0.11.1` | https://crates.io/crates/strsim/0.11.1 |
+| `subtle` | `2.6.1` | https://crates.io/crates/subtle/2.6.1 |
 | `swift-rs` | `1.0.9` | https://crates.io/crates/swift-rs/1.0.9 |
 | `syn` | `1.0.109` | https://crates.io/crates/syn/1.0.109 |
 | `syn` | `2.0.119` | https://crates.io/crates/syn/2.0.119 |
 | `syn` | `3.0.10` | https://crates.io/crates/syn/3.0.10 |
 | `sync_wrapper` | `1.0.2` | https://crates.io/crates/sync_wrapper/1.0.2 |
 | `synstructure` | `0.14.0` | https://crates.io/crates/synstructure/0.14.0 |
+| `system-configuration` | `0.7.0` | https://crates.io/crates/system-configuration/0.7.0 |
+| `system-configuration-sys` | `0.6.0` | https://crates.io/crates/system-configuration-sys/0.6.0 |
 | `system-deps` | `6.2.2` | https://crates.io/crates/system-deps/6.2.2 |
 | `tao` | `0.37.3` | https://crates.io/crates/tao/0.37.3 |
 | `tao-macros` | `0.1.4` | https://crates.io/crates/tao-macros/0.1.4 |
@@ -539,10 +710,12 @@
 | `tauri-plugin` | `2.7.4` | https://crates.io/crates/tauri-plugin/2.7.4 |
 | `tauri-plugin-dialog` | `2.8.4` | https://crates.io/crates/tauri-plugin-dialog/2.8.4 |
 | `tauri-plugin-fs` | `2.7.1` | https://crates.io/crates/tauri-plugin-fs/2.7.1 |
+| `tauri-plugin-updater` | `2.14.1` | https://crates.io/crates/tauri-plugin-updater/2.14.1 |
 | `tauri-runtime` | `2.12.4` | https://crates.io/crates/tauri-runtime/2.12.4 |
 | `tauri-runtime-wry` | `2.12.5` | https://crates.io/crates/tauri-runtime-wry/2.12.5 |
 | `tauri-utils` | `2.10.4` | https://crates.io/crates/tauri-utils/2.10.4 |
 | `tauri-winres` | `0.3.7` | https://crates.io/crates/tauri-winres/0.3.7 |
+| `tempfile` | `3.27.0` | https://crates.io/crates/tempfile/3.27.0 |
 | `tendril` | `0.5.1` | https://crates.io/crates/tendril/0.5.1 |
 | `thiserror` | `1.0.69` | https://crates.io/crates/thiserror/1.0.69 |
 | `thiserror` | `2.0.21` | https://crates.io/crates/thiserror/2.0.21 |
@@ -556,6 +729,7 @@
 | `tinyvec` | `1.13.3` | https://crates.io/crates/tinyvec/1.13.3 |
 | `tokio` | `1.54.1` | https://crates.io/crates/tokio/1.54.1 |
 | `tokio-macros` | `2.7.2` | https://crates.io/crates/tokio-macros/2.7.2 |
+| `tokio-rustls` | `0.26.6` | https://crates.io/crates/tokio-rustls/0.26.6 |
 | `tokio-util` | `0.7.20` | https://crates.io/crates/tokio-util/0.7.20 |
 | `toml` | `0.8.2` | https://crates.io/crates/toml/0.8.2 |
 | `toml` | `1.2.3+spec-1.1.0` | https://crates.io/crates/toml/1.2.3+spec-1.1.0 |
@@ -576,10 +750,17 @@
 | `tray-icon` | `0.25.1` | https://crates.io/crates/tray-icon/0.25.1 |
 | `tree_magic_mini` | `3.2.2` | https://crates.io/crates/tree_magic_mini/3.2.2 |
 | `try-lock` | `0.2.5` | https://crates.io/crates/try-lock/0.2.5 |
+| `ttf-parser` | `0.25.1` | https://crates.io/crates/ttf-parser/0.25.1 |
+| `type1-encoding-parser` | `0.1.1` | https://crates.io/crates/type1-encoding-parser/0.1.1 |
+| `typed-path` | `0.13.0` | https://crates.io/crates/typed-path/0.13.0 |
 | `typeid` | `1.0.3` | https://crates.io/crates/typeid/1.0.3 |
 | `typenum` | `1.20.1` | https://crates.io/crates/typenum/1.20.1 |
+| `unicode-bidi` | `0.3.18` | https://crates.io/crates/unicode-bidi/0.3.18 |
 | `unicode-ident` | `1.0.27` | https://crates.io/crates/unicode-ident/1.0.27 |
+| `unicode-normalization` | `0.1.26` | https://crates.io/crates/unicode-normalization/0.1.26 |
+| `unicode-properties` | `0.1.5` | https://crates.io/crates/unicode-properties/0.1.5 |
 | `unicode-segmentation` | `1.13.3` | https://crates.io/crates/unicode-segmentation/1.13.3 |
+| `untrusted` | `0.9.0` | https://crates.io/crates/untrusted/0.9.0 |
 | `url` | `2.5.9` | https://crates.io/crates/url/2.5.9 |
 | `urlencoding` | `2.1.3` | https://crates.io/crates/urlencoding/2.1.3 |
 | `urlpattern` | `0.6.0` | https://crates.io/crates/urlpattern/0.6.0 |
@@ -612,6 +793,7 @@
 | `web_atoms` | `0.3.0` | https://crates.io/crates/web_atoms/0.3.0 |
 | `webkit2gtk` | `2.0.2` | https://crates.io/crates/webkit2gtk/2.0.2 |
 | `webkit2gtk-sys` | `2.0.2` | https://crates.io/crates/webkit2gtk-sys/2.0.2 |
+| `webpki-root-certs` | `1.0.12` | https://crates.io/crates/webpki-root-certs/1.0.12 |
 | `webview2-com` | `0.39.1` | https://crates.io/crates/webview2-com/0.39.1 |
 | `webview2-com-macros` | `0.8.1` | https://crates.io/crates/webview2-com-macros/0.8.1 |
 | `webview2-com-sys` | `0.39.1` | https://crates.io/crates/webview2-com-sys/0.39.1 |
@@ -629,6 +811,7 @@
 | `windows-interface` | `0.59.3` | https://crates.io/crates/windows-interface/0.59.3 |
 | `windows-link` | `0.2.1` | https://crates.io/crates/windows-link/0.2.1 |
 | `windows-numerics` | `0.3.1` | https://crates.io/crates/windows-numerics/0.3.1 |
+| `windows-registry` | `0.6.1` | https://crates.io/crates/windows-registry/0.6.1 |
 | `windows-result` | `0.4.1` | https://crates.io/crates/windows-result/0.4.1 |
 | `windows-strings` | `0.5.1` | https://crates.io/crates/windows-strings/0.5.1 |
 | `windows-sys` | `0.45.0` | https://crates.io/crates/windows-sys/0.45.0 |
@@ -671,10 +854,13 @@
 | `zerocopy-derive` | `0.8.66` | https://crates.io/crates/zerocopy-derive/0.8.66 |
 | `zerofrom` | `0.1.8` | https://crates.io/crates/zerofrom/0.1.8 |
 | `zerofrom-derive` | `0.1.8` | https://crates.io/crates/zerofrom-derive/0.1.8 |
+| `zeroize` | `1.9.2` | https://crates.io/crates/zeroize/1.9.2 |
+| `zeroize_derive` | `1.5.0` | https://crates.io/crates/zeroize_derive/1.5.0 |
 | `zerotrie` | `0.2.5` | https://crates.io/crates/zerotrie/0.2.5 |
 | `zerovec` | `0.11.9` | https://crates.io/crates/zerovec/0.11.9 |
 | `zerovec-derive` | `0.11.7` | https://crates.io/crates/zerovec-derive/0.11.7 |
 | `zip` | `2.2.3` | https://crates.io/crates/zip/2.2.3 |
+| `zip` | `9.9.0` | https://crates.io/crates/zip/9.9.0 |
 | `zlib-rs` | `0.6.9` | https://crates.io/crates/zlib-rs/0.6.9 |
 | `zmij` | `1.0.23` | https://crates.io/crates/zmij/1.0.23 |
 | `zopfli` | `0.8.4` | https://crates.io/crates/zopfli/0.8.4 |

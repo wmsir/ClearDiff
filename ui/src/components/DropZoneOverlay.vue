@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import Icon from './Icon.vue';
-import { activeLocale } from '../i18n';
+import { t } from '../i18n';
 
 export type DropOverlayMode = 'split' | 'dual' | 'merge';
 export type DropSide = 'left' | 'right';
@@ -18,20 +18,18 @@ const props = defineProps<{
   isGitActive?: boolean;
 }>();
 
-const isEn = computed(() => activeLocale.value === 'en-US');
-
 const primaryItemLabel = computed(() => {
   if (props.itemNames.length > 0) return props.itemNames[0];
-  return isEn.value ? 'Dragged item' : '待放入的文件 / 文件夹';
+  return t('dzDraggedItem');
 });
 
-const dualLeftPreview = computed(() => props.itemNames[0] || (isEn.value ? 'Item 1 (Left)' : '项目 1 (左侧)'));
-const dualRightPreview = computed(() => props.itemNames[1] || (isEn.value ? 'Item 2 (Right)' : '项目 2 (右侧)'));
+const dualLeftPreview = computed(() => props.itemNames[0] || t('dzItem1Left'));
+const dualRightPreview = computed(() => props.itemNames[1] || t('dzItem2Right'));
 
 const mergePreviews = computed(() => [
-  { tag: 'LEFT', name: props.itemNames[0] || (isEn.value ? 'File 1' : '文件 1'), cls: 'left' },
-  { tag: 'BASE', name: props.itemNames[1] || (isEn.value ? 'File 2' : '文件 2'), cls: 'base' },
-  { tag: 'RIGHT', name: props.itemNames[2] || (isEn.value ? 'File 3' : '文件 3'), cls: 'right' },
+  { tag: 'LEFT', name: props.itemNames[0] || t('dzFile1'), cls: 'left' },
+  { tag: 'BASE', name: props.itemNames[1] || t('dzFile2'), cls: 'base' },
+  { tag: 'RIGHT', name: props.itemNames[2] || t('dzFile3'), cls: 'right' },
 ]);
 </script>
 
@@ -43,13 +41,13 @@ const mergePreviews = computed(() => [
         <span class="dz-context-badge">{{ activeTabLabel }}</span>
         <span class="dz-divider">·</span>
         <span v-if="mode === 'split'" class="dz-filename" :title="primaryItemLabel">
-          {{ isEn ? 'Dragging:' : '正在拖入：' }}<strong>{{ primaryItemLabel }}</strong>
+          {{ t('dzDraggingPrefix') }}<strong>{{ primaryItemLabel }}</strong>
         </span>
         <span v-else-if="mode === 'dual'" class="dz-filename">
-          {{ isEn ? `Dragging ${Math.max(2, itemCount)} items` : `正在拖入 ${Math.max(2, itemCount)} 个项目` }}
+          {{ t('dzDraggingItems', { count: Math.max(2, itemCount) }) }}
         </span>
         <span v-else class="dz-filename">
-          {{ isEn ? `Dragging ${Math.max(3, itemCount)} items` : `正在拖入 ${Math.max(3, itemCount)} 个文件` }}
+          {{ t('dzDraggingFiles', { count: Math.max(3, itemCount) }) }}
         </span>
       </div>
 
@@ -62,7 +60,7 @@ const mergePreviews = computed(() => [
               <Icon name="arrowLeft" :size="28" />
             </div>
             <div class="dz-half-title">
-              {{ isEn ? '◀ Drop to Left Side' : '◀ 放入左侧 (Left)' }}
+              {{ t('dzDropLeft') }}
             </div>
             <div class="dz-half-file" :title="primaryItemLabel">
               <Icon name="file" :size="14" />
@@ -70,16 +68,16 @@ const mergePreviews = computed(() => [
             </div>
             <div class="dz-half-hint">
               <template v-if="isGitActive">
-                {{ isEn ? 'Drop a folder to switch Git repository' : '放入文件夹以切换当前 Git 仓库' }}
+                {{ t('dzDropGitHint') }}
               </template>
               <template v-else-if="currentLeftName">
-                {{ isEn ? `Replace Left: ${currentLeftName}` : `将替换当前左侧：${currentLeftName}` }}
+                {{ t('dzReplaceLeft', { name: currentLeftName }) }}
               </template>
               <template v-else-if="currentRightName">
-                {{ isEn ? `Compare with Right: ${currentRightName}` : `立即与右侧「${currentRightName}」开始对比` }}
+                {{ t('dzCompareWithRight', { name: currentRightName }) }}
               </template>
               <template v-else>
-                {{ isEn ? 'Place as Left side source' : '作为左侧源文件载入对比视图' }}
+                {{ t('dzPlaceLeft') }}
               </template>
             </div>
           </div>
@@ -92,7 +90,7 @@ const mergePreviews = computed(() => [
               <Icon name="arrowRight" :size="28" />
             </div>
             <div class="dz-half-title">
-              {{ isEn ? 'Drop to Right Side ▶' : '放入右侧 (Right) ▶' }}
+              {{ t('dzDropRight') }}
             </div>
             <div class="dz-half-file" :title="primaryItemLabel">
               <Icon name="file" :size="14" />
@@ -100,16 +98,16 @@ const mergePreviews = computed(() => [
             </div>
             <div class="dz-half-hint">
               <template v-if="isGitActive">
-                {{ isEn ? 'Drop a folder to switch Git repository' : '放入文件夹以切换当前 Git 仓库' }}
+                {{ t('dzDropGitHint') }}
               </template>
               <template v-else-if="currentRightName">
-                {{ isEn ? `Replace Right: ${currentRightName}` : `将替换当前右侧：${currentRightName}` }}
+                {{ t('dzReplaceRight', { name: currentRightName }) }}
               </template>
               <template v-else-if="currentLeftName">
-                {{ isEn ? `Compare with Left: ${currentLeftName}` : `立即与左侧「${currentLeftName}」开始对比` }}
+                {{ t('dzCompareWithLeft', { name: currentLeftName }) }}
               </template>
               <template v-else>
-                {{ isEn ? 'Place as Right side target' : '作为右侧目标文件载入对比视图' }}
+                {{ t('dzPlaceRight') }}
               </template>
             </div>
           </div>
@@ -123,7 +121,7 @@ const mergePreviews = computed(() => [
             <Icon name="swap" :size="30" />
           </div>
           <div class="dz-center-title">
-            {{ isEn ? 'Release to Compare 2 Items Side-by-Side (Left ⇄ Right)' : '释放以立即并排对比 2 个项目 (左 ⇄ 右)' }}
+            {{ t('dzDualTitle') }}
           </div>
           <div class="dz-pair-row">
             <div class="dz-pair-chip left" :title="dualLeftPreview">
@@ -137,7 +135,7 @@ const mergePreviews = computed(() => [
             </div>
           </div>
           <div class="dz-center-sub">
-            {{ isEn ? 'Auto-detects text, folder, image, table, or binary compare mode' : '自动识别文本、文件夹、图片、表格或十六进制类型并立即展开对比' }}
+            {{ t('dzDualSub') }}
           </div>
         </div>
       </div>
@@ -149,7 +147,7 @@ const mergePreviews = computed(() => [
             <Icon name="textMerge" :size="30" />
           </div>
           <div class="dz-center-title">
-            {{ isEn ? 'Release to Open 3-Way Merge (Left / Base / Right)' : '释放以开启三路文本合并 (左 / 基准 / 右)' }}
+            {{ t('dzMergeTitle') }}
           </div>
           <div class="dz-pair-row">
             <div v-for="item in mergePreviews" :key="item.tag" class="dz-pair-chip" :class="item.cls" :title="item.name">
@@ -158,7 +156,7 @@ const mergePreviews = computed(() => [
             </div>
           </div>
           <div class="dz-center-sub">
-            {{ isEn ? 'Populates Left, Base, and Right panes automatically' : '自动填入左侧、基准与右侧三路文件并计算合并结果' }}
+            {{ t('dzMergeSub') }}
           </div>
         </div>
       </div>

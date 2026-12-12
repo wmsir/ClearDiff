@@ -119,6 +119,10 @@ pub struct AppPreferences {
     pub skipped_update_version: String,
     /// When `true`, deletions bypass the OS Recycle Bin / Trash and remove files permanently.
     pub permanent_delete: bool,
+    /// When `true`, writes tamper-evident local operation audit entries (`audit.jsonl`).
+    pub enable_audit_log: bool,
+    /// Configurable max text/document file size in MB (16..=512, default 64).
+    pub max_text_file_mb: u32,
 }
 
 impl Default for AppPreferences {
@@ -141,6 +145,8 @@ impl Default for AppPreferences {
             view_defaults: serde_json::Value::Object(serde_json::Map::new()),
             skipped_update_version: String::new(),
             permanent_delete: false,
+            enable_audit_log: false,
+            max_text_file_mb: 64,
         }
     }
 }

@@ -4,6 +4,28 @@
 
 ---
 
+## [1.3.0] - 2026-12-12
+
+### 离线 Ed25519 商业授权闭环、明码标价与全平台签名发布
+- **客户端纯离线 Ed25519 商业授权证书（`.cdlic` / `CLEARDIFF1.` 令牌）**：新增 Rust `ed25519-dalek`（桌面端与 CLI）及 WebCrypto Ed25519（鸿蒙 PC / Web 端）双端零外网只读公钥验签；支持用户级与机器级（`ProgramData` / `/etc/cleardiff` / `/Library/Application Support` / `CLEARDIFF_LICENSE_PATH`）自动加载；「关于」页与底部状态栏展示持有人、版本档位、席位数、到期时间与离线导入/粘贴入口，未授权商用场景采用温和非阻塞提示。
+- **独立零依赖自助发证服务端（`server/license_server.mjs`）**：内置明码标价方案（个人 Pro ¥29/年且累计满 3 年自动升级永久买断、个人 Pro ¥79 永久买断、团队版 ¥199/席位含无头 CLI），支持微信/支付宝订单创建、HMAC 支付回调自动签发与退款吊销，完整配套单元测试与 Dockerfile。
+- **更新机制全面升级（Tauri v2 签名一键更新 + 防国内旧清单屏蔽新版）**：接入 `tauri-plugin-updater` 并在客户端内置 Ed25519 更新验签公钥，支持客户端内带进度一键校验安装更新；修复当国内镜像 `latest.json` 落后于 GitHub Releases 时直接误报“已是最新版”的问题，自动交叉比对回退。
+- **多平台与发行流水线扩容**：新增 **Windows ARM64**（`aarch64-pc-windows-msvc`）NSIS / MSI / 便携版构建；`release.yml` 落地条件式 Windows Authenticode `.pfx` + `signtool` 签名、macOS Developer ID 签名与 Apple 公证、Tauri updater `.sig` 签名与自动生成统一 `latest.json`（仅在未签名构建显示 `xattr -cr`）；仓库内直接内置 `scripts/build_cleardiff_harmony_app.py` 与 `docs/XINCHUANG_PACKAGING.md`。
+- **透明商业条款与信创说明**：在严格保留 `PolyForm Noncommercial License 1.0.0` 原文前提下，更新 `COMMERCIAL-LICENSE.md`、`EULA.md`/`EULA.txt`/`EULA.rtf` 与鸿蒙 PC 上架指南，明确党政高校/信创定制交付边界与鸿蒙版免费无内购引流定位。
+
+### 引擎可靠性、加密 PDF、双端黄金样本与完整无头 CLI
+- **PDF 解析防卡死与彻底消除崩溃误报**：桌面端 `extract_pdf` 改由受控超时（默认 15s）和并发上限（4 路）的专用工作线程执行，防止畸形 PDF 无限卡死；引入线程局部 `with_suppressed_panic_hook`，确保 `catch_unwind` 兜底捕获解析异常时不再向本地诊断日志写入误报“崩溃报告”。
+- **加密 PDF 口令解密与文档细节增强**：桌面端接入 `lopdf` 原生解密，遇到加密 PDF 返回结构化标记并在文本对比视图自动弹出密码输入框重试（CLI 同步支持 `--pdf-password`）；桌面端 Rust 与鸿蒙/Web JS 引擎同步新增 **Word `.docx` 页眉/页脚/批注** 与 **PPTX 演讲者备注** 提取。
+- **跨引擎黄金样本一致性回归测试**：新增 `tests/fixtures/documents/` 共享样本集（`.docx` / `.pptx` / `.odt` / `.rtf` / `.pdf` + `expected.json`），在 Rust `cargo test` 与前端 `node --test` 中双端逐字节校验输出一致。
+- **无头 CLI 全面对齐商业卖点**：新增 `--kind document`、`--pdf-password`、无头文件夹同步（`--sync update-lr|update-rl|mirror-lr|mirror-rl|two-way` + `--dry-run`）、无头三路文本与目录合并（`--merge` + `--conflict-policy markers|ours|theirs|fail`）、无头补丁应用（`--apply-patch`）以及 `--license-status` / `--activate-license`。
+
+### 企业管控、迁移导入、IDE 集成与前端工程化
+- **企业 IT 策略配置锁（`policy.json`）与防篡改哈希链审计日志（`audit.jsonl`）**：支持管理员通过机器级 `policy.json` 锁定禁联更新、禁用永久删除、统一文本大小上限（16–512 MB 可调）与强制开启 SHA-256 哈希链操作审计日志，并在偏好设置支持一键完整性校验。
+- **外部配置迁移与主流 IDE/VCS 集成**：新增 Beyond Compare (`BCSessions.xml`) 与 WinMerge (`.WinMerge` / `.flt`) 会话与过滤规则一键导入；新增 `docs/IDE_INTEGRATION.md` 与「关于」页一键复制 VS Code、JetBrains IDE、SVN、TortoiseGit 与 Git 集成配置命令。
+- **前端工程治理与 100% 国际化归口**：引入 ESLint (`eslint.config.mjs`) 并接入 CI；彻底清零前端全仓所有内联 `isEn ?` / `activeLocale === 'en-US' ?` 写法（150+ 处全部迁入集中式 `ui/src/i18n/index.ts`），新增自动化单元测试强制守护中英词典 100% 键对齐与零内联三元表达式。
+
+---
+
 ## [1.2.0] - 2026-12-10
 
 ### 全格式办公文档与 PDF 正文比对（含老旧 `.doc`/`.ppt`）

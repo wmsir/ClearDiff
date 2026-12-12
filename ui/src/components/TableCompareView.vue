@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
-import { activeLocale, t } from '../i18n';
+import { htmlLangTag, t, tr } from '../i18n';
 import {
   compareTableFiles,
   exportTableDiffHtml as exportTableDiffHtmlIpc,
@@ -63,7 +63,7 @@ const emit = defineEmits<{
   (e: 'open-tab', kind: SessionKind, leftPath: string, rightPath: string): void;
 }>();
 
-const tr = (zh: string, en: string) => (activeLocale.value === 'en-US' ? en : zh);
+
 
 // ---------------------------------------------------------------------------
 // Options (persisted per-view through defaultOptions / update-default-options)
@@ -1105,7 +1105,7 @@ function esc(s: string): string {
 function buildHtmlReport(res: TableCompareResultV3, leftLabel: string, rightLabel: string, onlyDiffs: boolean): string {
   const s = res.stats;
   const cols = res.columns ?? [];
-  const lang = activeLocale.value === 'en-US' ? 'en' : 'zh-CN';
+  const lang = htmlLangTag();
   const title = tr('明镜比对 · 表格对比报告', 'ClearDiff · Table Compare Report');
   const parts: string[] = [];
   parts.push(
@@ -1444,8 +1444,8 @@ onUnmounted(() => {
           <div :style="{ width: `${leadSpacer}px`, flex: 'none' }" />
           <template v-for="ci in renderCols" :key="ci">
             <div
-              v-for="v in [cellView(item.row, ci)]"
-              :key="ci"
+              v-for="(v, vi) in [cellView(item.row, ci)]"
+              :key="`${ci}:${vi}`"
               class="t-cell selectable"
               :class="{
                 'cell-diff': !v.equal && (item.row.status === 'diff' || v.edited),

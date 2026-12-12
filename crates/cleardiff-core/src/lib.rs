@@ -1,19 +1,71 @@
+pub mod audit;
 pub mod document;
 pub mod encoding;
 pub mod error;
+pub mod import_compat;
+pub mod license;
+pub mod policy;
 pub mod session;
 
+use std::cell::Cell;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub use document::document_format_of_path;
+thread_local! {
+    static PANIC_HOOK_SUPPRESSED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returns `true` when the current thread is inside an expected `catch_unwind` parser boundary
+/// (such as malformed PDF extraction) so global crash reporters skip writing false crash logs.
+pub fn is_panic_hook_suppressed() -> bool {
+    PANIC_HOOK_SUPPRESSED.with(Cell::get)
+}
+
+/// Runs `f` with the thread-local panic-report suppression flag active, automatically restoring
+/// the previous state even if `f` unwinds.
+pub fn with_suppressed_panic_hook<T, F: FnOnce() -> T>(f: F) -> T {
+    struct ResetGuard(bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            PANIC_HOOK_SUPPRESSED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = PANIC_HOOK_SUPPRESSED.with(|c| {
+        let old = c.get();
+        c.set(true);
+        old
+    });
+    let _guard = ResetGuard(prev);
+    f()
+}
+
+pub use audit::{
+    append_audit_event, read_recent_audit_entries, resolve_audit_log_path, verify_audit_log,
+    AuditLogEntry, AuditVerifyReport,
+};
+pub use document::{
+    document_format_of_path, extract_document_bytes_with_options, DocumentExtractOptions,
+    PDF_ENCRYPTED_ERROR_TAG,
+};
 pub use encoding::{
-    apply_document_extraction, decode_bytes, decode_bytes_raw, detect_line_ending, encode_text,
-    is_probably_binary, read_text_file, write_text_file, LineEnding, TextFileDocument,
-    TextFileStats,
+    apply_document_extraction, apply_document_extraction_with_options, decode_bytes,
+    decode_bytes_raw, detect_line_ending, encode_text, is_probably_binary, read_text_file,
+    read_text_file_with_options, write_text_file, LineEnding, TextFileDocument, TextFileStats,
+    TextReadOptions,
 };
 pub use error::{CoreError, CoreResult};
+pub use import_compat::{import_external_config, ExternalImportReport};
+pub use license::{
+    extract_license_token, install_license, load_license_status, remove_workspace_license,
+    verify_license_content, LicenseEdition, LicensePayload, LicenseState, LicenseStatusDto,
+    DEFAULT_LICENSE_PUBLIC_KEY, LICENSE_PREFIX,
+};
+pub use policy::{
+    effective_text_limit_bytes, enforce_policy_on_preferences, load_enterprise_policy,
+    EffectivePolicyDto, EnterprisePolicy, DEFAULT_MAX_TEXT_FILE_MB, MAX_CONFIGURABLE_TEXT_FILE_MB,
+    MIN_CONFIGURABLE_TEXT_FILE_MB,
+};
 pub use session::{
     AppPreferences, FolderFilterPreset, RecentComparison, SavedSession, SessionKind,
     SessionStoreData,

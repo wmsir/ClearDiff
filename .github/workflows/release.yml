@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.0.17)'
+        description: 'Release tag name (e.g. v1.3.0)'
         required: false
         default: ''
       include_offline_installer:
@@ -21,17 +21,24 @@ permissions:
 
 jobs:
   verify:
-    name: Verify UI, Rust Tests & Clippy
+    name: Verify UI, Lint, License Server & Rust Tests
     runs-on: ubuntu-22.04
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      has_updater_key: ${{ steps.meta.outputs.has_updater_key }}
+      has_win_cert: ${{ steps.meta.outputs.has_win_cert }}
+      has_apple_cert: ${{ steps.meta.outputs.has_apple_cert }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve release version & tag
+      - name: Resolve release version, tag & signing flags
         id: meta
         shell: bash
+        env:
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          HAS_WIN_CERT: ${{ secrets.WINDOWS_CERTIFICATE != '' && secrets.WINDOWS_CERTIFICATE_PASSWORD != '' }}
+          HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
         run: |
           VER=$(node -p "require('./ui/package.json').version")
           if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
@@ -47,6 +54,9 @@ jobs:
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "has_updater_key=$HAS_UPDATER_KEY" >> "$GITHUB_OUTPUT"
+          echo "has_win_cert=$HAS_WIN_CERT" >> "$GITHUB_OUTPUT"
+          echo "has_apple_cert=$HAS_APPLE_CERT" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
         with:
@@ -57,10 +67,14 @@ jobs:
       - name: Verify version synchronization across all targets
         run: python3 scripts/bump_version.py --check
 
-      - name: Install UI dependencies, run unit tests & build
+      - name: Run Ed25519 license server unit tests
+        run: node --test server/license_server.test.mjs
+
+      - name: Install UI dependencies, lint, run unit tests & build
         working-directory: ui
         run: |
           npm ci
+          npm run lint
           npm test
           npm run build
 
@@ -84,11 +98,25 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
   build-windows:
-    name: Build Windows x64 (NSIS + MSI + Portable)
+    name: Build Windows (${{ matrix.arch_label }})
     needs: verify
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch_label: x64
+            build_msi: true
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch_label: arm64
+            build_msi: false
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      HAS_UPDATER_KEY: ${{ needs.verify.outputs.has_updater_key }}
+      HAS_WIN_CERT: ${{ needs.verify.outputs.has_win_cert }}
     steps:
       - uses: actions/checkout@v4
 
@@ -100,11 +128,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - uses: swatinem/rust-cache@v2
         with:
-          shared-key: cleardiff-win-x64
+          shared-key: cleardiff-win-${{ matrix.arch_label }}
 
       - name: Install & build UI
         working-directory: ui
@@ -112,52 +140,111 @@ jobs:
           npm ci
           npm run build
 
-      - name: Build Tauri Windows installers & executable
+      - name: Import Windows Authenticode certificate (when configured)
+        if: needs.verify.outputs.has_win_cert == 'true'
+        id: wincert
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'cleardiff-codesign.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $secPwd = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -Force -AsPlainText
+          $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation 'Cert:\CurrentUser\My' -Password $secPwd
+          Remove-Item -Force $pfxPath
+          $thumb = $cert.Thumbprint
+          Write-Host "Imported Windows Authenticode certificate (thumbprint ends with $($thumb.Substring($thumb.Length - 6)))"
+          echo "thumbprint=$thumb" >> $env:GITHUB_OUTPUT
+
+      - name: Build Tauri Windows installers & executable (${{ matrix.arch_label }})
         shell: pwsh
         env:
           RUSTFLAGS: "-C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
-        run: .\ui\node_modules\.bin\tauri.cmd build --target x86_64-pc-windows-msvc --bundles nsis,msi
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          WIN_CERT_THUMBPRINT: ${{ steps.wincert.outputs.thumbprint }}
+        run: |
+          $bundles = if ('${{ matrix.build_msi }}' -eq 'true') { 'nsis,msi' } else { 'nsis' }
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY)) { Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue }
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) { Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue }
 
-      - name: Collect Windows release artifacts
+          $override = @{ bundle = @{} }
+          if ($env:HAS_UPDATER_KEY -ne 'true') {
+            $override.bundle.createUpdaterArtifacts = $false
+          }
+          if (-not [string]::IsNullOrEmpty($env:WIN_CERT_THUMBPRINT)) {
+            $override.bundle.windows = @{
+              certificateThumbprint = $env:WIN_CERT_THUMBPRINT
+              digestAlgorithm = 'sha256'
+              timestampUrl = 'http://timestamp.digicert.com'
+            }
+          }
+          $extraArgs = @()
+          $tmpCfg = Join-Path $PWD 'tauri.ci-override.json'
+          if ($override.bundle.Count -gt 0) {
+            ($override | ConvertTo-Json -Depth 6) | Out-File -FilePath $tmpCfg -Encoding ascii
+            $extraArgs += @('-c', $tmpCfg)
+          }
+          try {
+            & .\ui\node_modules\.bin\tauri.cmd build --target ${{ matrix.target }} --bundles $bundles @extraArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path $tmpCfg) { Remove-Item -Force $tmpCfg }
+          }
+
+      - name: Collect & optionally Authenticode-sign portable Windows executable
         shell: pwsh
+        env:
+          WIN_CERT_THUMBPRINT: ${{ steps.wincert.outputs.thumbprint }}
         run: |
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          $rel = "target/x86_64-pc-windows-msvc/release"
-          Copy-Item "$rel/ClearDiff.exe" "dist-release/ClearDiff-$env:VERSION-windows-x64-portable.exe"
-          Copy-Item "$rel/bundle/nsis/*.exe" "dist-release/"
-          Copy-Item "$rel/bundle/msi/*.msi" "dist-release/"
+          $rel = "target/${{ matrix.target }}/release"
+          $portable = "dist-release/ClearDiff-$env:VERSION-windows-${{ matrix.arch_label }}-portable.exe"
+          Copy-Item "$rel/ClearDiff.exe" $portable
+
+          if (-not [string]::IsNullOrEmpty($env:WIN_CERT_THUMBPRINT)) {
+            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if ($signtool) {
+              & $signtool.FullName sign /sha1 $env:WIN_CERT_THUMBPRINT /fd sha256 /tr http://timestamp.digicert.com /td sha256 $portable
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & $signtool.FullName verify /pa /v $portable
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+
+          $nsisFiles = Get-ChildItem "$rel/bundle/nsis/*.exe" -ErrorAction SilentlyContinue
+          foreach ($f in $nsisFiles) {
+            Copy-Item $f.FullName "dist-release/ClearDiff_$env:VERSION`_${{ matrix.arch_label }}-setup.exe"
+          }
+          $nsisSigs = Get-ChildItem "$rel/bundle/nsis/*.sig" -ErrorAction SilentlyContinue
+          foreach ($f in $nsisSigs) {
+            Copy-Item $f.FullName "dist-release/ClearDiff_$env:VERSION`_${{ matrix.arch_label }}-setup.exe.sig"
+          }
+          if ('${{ matrix.build_msi }}' -eq 'true') {
+            Copy-Item "$rel/bundle/msi/*.msi" "dist-release/" -ErrorAction SilentlyContinue
+          }
           Get-ChildItem dist-release | ForEach-Object { "{0}: {1:N2} MB" -f $_.Name, ($_.Length / 1MB) }
 
-      - name: Build optional enterprise offline WebView2 Windows installers
-        if: ${{ inputs.include_offline_installer == true }}
+      - name: Build optional enterprise offline WebView2 Windows x64 installers
+        if: ${{ inputs.include_offline_installer == true && matrix.arch_label == 'x64' }}
         shell: pwsh
         env:
           RUSTFLAGS: "-C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
         run: |
           .\ui\node_modules\.bin\tauri.cmd build --target x86_64-pc-windows-msvc --bundles nsis,msi -c src-tauri/tauri.enterprise-offline.conf.json
           $rel = "target/x86_64-pc-windows-msvc/release"
-          $offlineNsis = @(Get-ChildItem "$rel/bundle/nsis/*.exe")
-          foreach ($item in $offlineNsis) {
-            if ($offlineNsis.Count -eq 1) {
-              Copy-Item $item.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline-setup.exe"
-            } else {
-              $destName = [System.IO.Path]::GetFileNameWithoutExtension($item.Name) + "-offline" + $item.Extension
-              Copy-Item $item.FullName "dist-release/$destName"
-            }
+          foreach ($item in @(Get-ChildItem "$rel/bundle/nsis/*.exe")) {
+            Copy-Item $item.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline-setup.exe"
           }
-          $offlineMsi = @(Get-ChildItem "$rel/bundle/msi/*.msi")
-          foreach ($item in $offlineMsi) {
-            if ($offlineMsi.Count -eq 1) {
-              Copy-Item $item.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline.msi"
-            } else {
-              $destName = [System.IO.Path]::GetFileNameWithoutExtension($item.Name) + "-offline" + $item.Extension
-              Copy-Item $item.FullName "dist-release/$destName"
-            }
+          foreach ($item in @(Get-ChildItem "$rel/bundle/msi/*.msi")) {
+            Copy-Item $item.FullName "dist-release/ClearDiff-$env:VERSION-windows-x64-offline.msi"
           }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cleardiff-windows-x64
+          name: cleardiff-windows-${{ matrix.arch_label }}
           path: dist-release/*
           if-no-files-found: error
 
@@ -175,6 +262,8 @@ jobs:
             arch_label: x64
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      HAS_UPDATER_KEY: ${{ needs.verify.outputs.has_updater_key }}
+      HAS_APPLE_CERT: ${{ needs.verify.outputs.has_apple_cert }}
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       CI: 'true'
     steps:
@@ -200,25 +289,66 @@ jobs:
           npm ci
           npm run build
 
-      - name: Build macOS .app & .dmg (${{ matrix.target }})
+      - name: Build, sign & notarize macOS .app & .dmg (${{ matrix.target }})
+        shell: bash
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
-        run: ./ui/node_modules/.bin/tauri build --target ${{ matrix.target }} --bundles dmg,app
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
+                     APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                     APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!var:-}" ]; then
+              unset "$var"
+            fi
+          done
 
-      - name: Collect macOS DMG
+          EXTRA_ARGS=()
+          TMP_CFG="$PWD/tauri.no-updater.json"
+          trap 'rm -f "$TMP_CFG"' EXIT
+          if [ "$HAS_UPDATER_KEY" != "true" ]; then
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$TMP_CFG"
+            EXTRA_ARGS+=(-c "$TMP_CFG")
+          fi
+
+          ./ui/node_modules/.bin/tauri build --target ${{ matrix.target }} --bundles dmg,app ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+
+          if [ "$HAS_APPLE_CERT" = "true" ]; then
+            APP_BUNDLE="target/${{ matrix.target }}/release/bundle/macos/ClearDiff.app"
+            if [ -d "$APP_BUNDLE" ]; then
+              codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+            fi
+          fi
+
+      - name: Collect macOS DMG & updater bundle
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-release
           shopt -s nullglob
-          DMGS=(target/${{ matrix.target }}/release/bundle/dmg/*.dmg)
+          BUNDLE="target/${{ matrix.target }}/release/bundle"
+          DMGS=("$BUNDLE"/dmg/*.dmg)
           if [ ${#DMGS[@]} -eq 0 ]; then
             echo "::error::No DMG found for ${{ matrix.target }}"
             exit 1
           fi
-          for dmg in "${DMGS[@]}"; do
-            cp "$dmg" "dist-release/ClearDiff-${VERSION}-macos-${{ matrix.arch_label }}.dmg"
-          done
+          cp "${DMGS[0]}" "dist-release/ClearDiff-${VERSION}-macos-${{ matrix.arch_label }}.dmg"
+
+          TARS=("$BUNDLE"/macos/*.app.tar.gz)
+          if [ ${#TARS[@]} -gt 0 ]; then
+            cp "${TARS[0]}" "dist-release/ClearDiff-${VERSION}-macos-${{ matrix.arch_label }}.app.tar.gz"
+            if [ -f "${TARS[0]}.sig" ]; then
+              cp "${TARS[0]}.sig" "dist-release/ClearDiff-${VERSION}-macos-${{ matrix.arch_label }}.app.tar.gz.sig"
+            fi
+          fi
           ls -lh dist-release
 
       - uses: actions/upload-artifact@v4
@@ -243,6 +373,7 @@ jobs:
             arch_label: arm64
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      HAS_UPDATER_KEY: ${{ needs.verify.outputs.has_updater_key }}
       NO_STRIP: 'true'
       APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
@@ -274,17 +405,37 @@ jobs:
           npm run build
 
       - name: Build Linux .deb, .rpm & .AppImage
-        run: ./ui/node_modules/.bin/tauri build --target ${{ matrix.target }} --bundles deb,rpm,appimage
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then unset "$var"; fi
+          done
+          EXTRA_ARGS=()
+          TMP_CFG="$PWD/tauri.no-updater.json"
+          trap 'rm -f "$TMP_CFG"' EXIT
+          if [ "$HAS_UPDATER_KEY" != "true" ]; then
+            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$TMP_CFG"
+            EXTRA_ARGS+=(-c "$TMP_CFG")
+          fi
+          ./ui/node_modules/.bin/tauri build --target ${{ matrix.target }} --bundles deb,rpm,appimage ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
       - name: Collect Linux packages
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist-release
+          shopt -s nullglob
           BUNDLE="target/${{ matrix.target }}/release/bundle"
           cp "$BUNDLE"/deb/*.deb dist-release/
           cp "$BUNDLE"/rpm/*.rpm dist-release/
           cp "$BUNDLE"/appimage/*.AppImage dist-release/
+          for sig in "$BUNDLE"/appimage/*.AppImage.sig; do
+            cp "$sig" dist-release/
+          done
           ls -lh dist-release
 
       - uses: actions/upload-artifact@v4
@@ -323,12 +474,14 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish Unified Multi-Platform GitHub Release
+    name: Generate latest.json, SHA256SUMS & Publish Release
     needs: [verify, build-windows, build-macos, build-linux, build-harmony]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.verify.outputs.version }}
       TAG: ${{ needs.verify.outputs.tag }}
+      HAS_APPLE_CERT: ${{ needs.verify.outputs.has_apple_cert }}
+      HAS_WIN_CERT: ${{ needs.verify.outputs.has_win_cert }}
     steps:
       - uses: actions/checkout@v4
 
@@ -342,6 +495,73 @@ jobs:
         shell: bash
         run: |
           cp LICENSE EULA.md COMMERCIAL-LICENSE.md THIRD-PARTY-NOTICES.md release-assets/
+
+      - name: Generate unified Tauri v2 + domestic mirror latest.json
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime, glob, json, os, subprocess
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          assets_dir = "release-assets"
+          base_url = "https://fwpt.cn/downloads/cleardiff"
+          now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          try:
+              notes = subprocess.check_output(
+                  ["python3", "scripts/extract_changelog.py", version], text=True
+              ).strip()
+          except Exception:
+              notes = f"ClearDiff {tag}"
+
+          def read_sig(fname):
+              p = os.path.join(assets_dir, fname)
+              if os.path.isfile(p):
+                  return open(p, "r", encoding="utf-8").read().strip()
+              return ""
+
+          platforms = {}
+
+          # Windows x64 / arm64 NSIS
+          for arch_label, tauri_plat in [("x64", "windows-x86_64"), ("arm64", "windows-aarch64")]:
+              exe = f"ClearDiff_{version}_{arch_label}-setup.exe"
+              sig = read_sig(exe + ".sig")
+              if os.path.isfile(os.path.join(assets_dir, exe)) and sig:
+                  platforms[tauri_plat] = {"url": f"{base_url}/{exe}", "signature": sig}
+
+          # macOS arm64 / x64
+          for arch_label, tauri_plat in [("arm64", "darwin-aarch64"), ("x64", "darwin-x86_64")]:
+              tar = f"ClearDiff-{version}-macos-{arch_label}.app.tar.gz"
+              sig = read_sig(tar + ".sig")
+              if os.path.isfile(os.path.join(assets_dir, tar)) and sig:
+                  platforms[tauri_plat] = {"url": f"{base_url}/{tar}", "signature": sig}
+
+          # Linux x64 / arm64 AppImage
+          for sig_path in sorted(glob.glob(os.path.join(assets_dir, "*.AppImage.sig"))):
+              fname = os.path.basename(sig_path)[:-4]
+              sig = read_sig(os.path.basename(sig_path))
+              if not sig:
+                  continue
+              if "amd64" in fname or "x86_64" in fname:
+                  platforms["linux-x86_64"] = {"url": f"{base_url}/{fname}", "signature": sig}
+              elif "aarch64" in fname or "arm64" in fname:
+                  platforms["linux-aarch64"] = {"url": f"{base_url}/{fname}", "signature": sig}
+
+          manifest = {
+              "version": version,
+              "notes": notes,
+              "pub_date": now_iso,
+              "publishedAt": now_iso,
+              "releaseName": f"明镜比对 ClearDiff {tag} (Windows / macOS / Linux / 鸿蒙 PC)",
+              "releaseUrl": "https://fwpt.cn/cleardiff.html#download",
+              "platforms": platforms,
+          }
+          with open(os.path.join(assets_dir, "latest.json"), "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print("Generated latest.json with signed updater platforms:", sorted(platforms.keys()))
+          PY
 
       - name: Generate unified SHA256SUMS.txt
         shell: bash
@@ -357,49 +577,48 @@ jobs:
         run: |
           set -euo pipefail
           HIGHLIGHTS=$(python3 scripts/extract_changelog.py "$VERSION")
+          MAC_NOTE=""
+          if [ "$HAS_APPLE_CERT" != "true" ]; then
+            MAC_NOTE="> **macOS 首次启动提示**：当前开源社区构建尚未接入 Apple Developer ID 公证，若 macOS 提示“无法验证开发者”，请在终端执行 \`xattr -cr /Applications/ClearDiff.app\` 后打开。"
+          else
+            MAC_NOTE="> **安全签名**：本发行版已完成 Apple Developer ID 签名与公证，macOS 可直接打开。"
+          fi
           cat <<EOF > release-body.md
           ## 明镜比对 ClearDiff \`${TAG}\` — 跨平台专业文件与目录对比合并工具
 
-          基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 独立打造，由 **包头市青山区精诚科创网络科技工作室（FWPT.CN）** 研发与维护，一次发布覆盖 **Windows / macOS / Linux / 鸿蒙 PC** 四大桌面平台与无头 CI 命令行。
+          基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 独立打造，由 **包头市青山区精诚科创网络科技工作室（FWPT.CN）** 研发与维护，一次发布覆盖 **Windows (x64 & ARM64) / macOS (Apple Silicon & Intel) / Linux (x64 & ARM64) / 鸿蒙 PC** 与无头 CI 命令行。
 
-          > 产品官网与国内镜像下载：https://fwpt.cn/cleardiff.html ｜ 隐私政策：https://fwpt.cn/cleardiff-privacy.html ｜ 许可协议：\`EULA.md\` / \`COMMERCIAL-LICENSE.md\`
+          > 国内高速镜像与自助购码：https://fwpt.cn/cleardiff.html ｜ 帮助文档：https://fwpt.cn/cleardiff-docs.html ｜ 隐私政策：https://fwpt.cn/cleardiff-privacy.html ｜ 商业授权：个人 Pro **¥29/年** 或 **¥79 永久买断**，团队版 **¥199/席位**。
 
           ### 全平台安装包下载 / Downloads
 
           | 目标平台 / Platform | 安装包 / Artifact | 说明 / Notes |
           | :--- | :--- | :--- |
-          | **Windows x64（安装版）** | \`ClearDiff_*_x64-setup.exe\` / \`*.msi\` | NSIS（简中/英文向导，支持当前用户/所有用户与 EULA）与企业级静默 MSI 安装包 |
-          | **Windows x64（绿色便携版）** | \`ClearDiff-*-windows-x64-portable.exe\` | 免安装单文件绿色版，数据自动存于程序旁 \`cleardiff-workspace/\` |
-          | **macOS Apple Silicon (M1–M4)** | \`ClearDiff-*-macos-arm64.dmg\` | 原生 ARM64 \`.app\` 镜像，拖入「应用程序」即可，数据固定存于系统 Application Support |
-          | **macOS Intel (x86_64)** | \`ClearDiff-*-macos-x64.dmg\` | Intel Mac 原生镜像 |
+          | **Windows x64（安装版）** | \`ClearDiff_${VERSION}_x64-setup.exe\` / \`*.msi\` | NSIS（简中/英文向导，支持当前用户/所有用户与 EULA）与企业级静默 MSI 安装包 |
+          | **Windows x64（绿色便携版）** | \`ClearDiff-${VERSION}-windows-x64-portable.exe\` | 免安装单文件绿色版，数据自动存于程序旁 \`cleardiff-workspace/\` |
+          | **Windows ARM64** | \`ClearDiff_${VERSION}_arm64-setup.exe\` / \`*-arm64-portable.exe\` | 原生 Windows on ARM (Surface / Snapdragon X) 安装包与便携版 |
+          | **macOS Apple Silicon (M1–M4)** | \`ClearDiff-${VERSION}-macos-arm64.dmg\` | 原生 ARM64 \`.app\` 镜像，拖入「应用程序」即可 |
+          | **macOS Intel (x86_64)** | \`ClearDiff-${VERSION}-macos-x64.dmg\` | Intel Mac 原生镜像 |
           | **Linux x86_64** | \`*_amd64.deb\` / \`*.x86_64.rpm\` / \`*_amd64.AppImage\` | 基于 Ubuntu 22.04（\`glibc 2.35+\` / \`webkit2gtk-4.1\`）构建 |
-          | **Linux ARM64** | \`*_arm64.deb\` / \`*.aarch64.rpm\` / \`*_arm64.AppImage\` | ARM64 Linux 桌面发行版（基于 Ubuntu 22.04 基线） |
-          | **鸿蒙 PC (HarmonyOS 5 / API 15+)** | \`ClearDiff-*-harmonyos-pc-project.zip\` | 内置已编译前端与 ArkTS \`@kit.CoreFileKit\` 原生工程源码包，支持 \`hvigorw\` / DevEco Studio 签出 \`.hap\` / \`.app\` |
-          | **完整性校验与合规声明** | \`SHA256SUMS.txt\` / \`EULA.md\` / \`THIRD-PARTY-NOTICES.md\` | 全平台 SHA-256 校验清单、最终用户许可协议与第三方开源声明 |
+          | **Linux ARM64** | \`*_arm64.deb\` / \`*.aarch64.rpm\` / \`*_aarch64.AppImage\` | ARM64 Linux 桌面发行版（基于 Ubuntu 22.04 基线） |
+          | **鸿蒙 PC (HarmonyOS 5 / API 15+)** | \`ClearDiff-${VERSION}-harmonyos-pc-project.zip\` | 免费无内购引流版原生工程包，支持 \`scripts/build_cleardiff_harmony_app.py\` 签出 \`.hap\` / \`.app\` |
+          | **校验与更新清单** | \`SHA256SUMS.txt\` / \`latest.json\` / \`EULA.md\` | 全平台 SHA-256 校验、Tauri v2 签名更新清单与第三方开源声明 |
 
           ### ${TAG} 更新亮点 / Highlights
 
           ${HIGHLIGHTS}
 
-          ### 核心能力矩阵 / Feature Matrix
-          - **文件夹比较 / 同步 / 三方合并**：多核递归对比、压缩包虚拟目录展开、重命名检测、过滤预设、安全回收站删除与三路目录合并。
-          - **文本比较 / 三路合并 / 补丁应用**：100k+ 行虚拟滚动、移动块检测、SVG 连接带、多编码无损转换、草稿自动防丢与 Unified Patch 模糊匹配（支持双击 \`.diff\`/\`.patch\` 直接打开）。
-          - **表格 / 十六进制 / 图片 / Git 工作台**：CSV/TSV/JSON/Excel 多表对比编辑、流式大文件原位二进制编辑与重同步、像素级容差差异图与 EXIF 对比、Git 分支/提交/Blame/冲突审查与无头 CLI 报告。
-
-          > 完整历史更新日志见仓库 [CHANGELOG.md](https://github.com/wmsir/ClearDiff/blob/main/CHANGELOG.md)；企业内网静默部署与离线 WebView2 指引见 [ENTERPRISE_DEPLOYMENT.md](https://github.com/wmsir/ClearDiff/blob/main/docs/ENTERPRISE_DEPLOYMENT.md)。
-          > **macOS 首次启动提示**：当前开源社区构建尚未接入 Apple Developer ID 公证，若 macOS 提示“无法验证开发者”，请在终端执行 \`xattr -cr /Applications/ClearDiff.app\` 后打开。
+          > 完整更新日志：https://fwpt.cn/cleardiff-changelog.html ｜ 企业内网离线部署与管控策略：https://fwpt.cn/cleardiff-docs.html
+          ${MAC_NOTE}
           EOF
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.TAG }}
-          name: "明镜比对 ClearDiff ${{ env.TAG }} (Windows / macOS / Linux / 鸿蒙 PC)"
+          name: "明镜比对 ClearDiff ${{ env.TAG }} (Windows x64/ARM64 · macOS · Linux · 鸿蒙 PC)"
           draft: false
           prerelease: false
           make_latest: true
-          generate_release_notes: true
-          files: release-assets/*
           body_path: release-body.md
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          files: release-assets/*

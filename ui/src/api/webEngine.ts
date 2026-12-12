@@ -53,7 +53,7 @@ import type {
   TextFileStats,
   ThreeWayMergeResult,
 } from './types';
-import { activeLocale } from '../i18n';
+import { activeLocale, htmlLangTag, t, tr as trWeb } from '../i18n';
 import { annotateMovedBlocks } from '../utils/movedBlocks';
 import {
   documentExtractionNote,
@@ -71,10 +71,6 @@ import {
 } from './zipXlsxWeb';
 
 export { detectLanguage };
-
-function trWeb(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
-}
 
 export function isHarmonyCancelError(err: unknown): boolean {
   if (!err) return false;
@@ -3524,14 +3520,14 @@ export function exportTableDiffHtmlWeb(
   const esc = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   const isEn = activeLocale.value === 'en-US';
-  const lang = isEn ? 'en' : 'zh-CN';
-  const docTitle = isEn ? 'ClearDiff Table Compare Report' : '明镜比对 ClearDiff 表格对比报告';
-  const headingPrefix = isEn ? 'Table Compare' : '表格对比';
+  const lang = htmlLangTag();
+  const docTitle = t('reportTableTitle');
+  const headingPrefix = t('reportTableHeading');
   const statusMap: Record<string, string> = isEn
     ? { same: 'Same', diff: 'Diff', leftOnly: 'Left Only', rightOnly: 'Right Only' }
     : { same: '相同', diff: '差异', leftOnly: '仅左侧', rightOnly: '仅右侧' };
   const rows = onlyDiffs ? result.rows.filter((r) => r.status !== 'same') : result.rows;
-  const baseHeaders = isEn ? ['Status', 'L#', 'R#'] : ['状态', '左行号', '右行号'];
+  const baseHeaders = [t('reportColStatus'), t('reportColLeftRow'), t('reportColRightRow')];
   const ths = [...baseHeaders, ...result.headers].map((h) => `<th>${esc(h)}</th>`).join('');
   const s = result.stats;
   const summaryHtml = isEn
@@ -4307,7 +4303,7 @@ export function exportTextHtmlWeb(
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
   const isEn = activeLocale.value === 'en-US';
-  const lang = isEn ? 'en' : 'zh-CN';
+  const lang = htmlLangTag();
   const renderCell = (text: string | null | undefined, spans: InlineSpan[] | null | undefined): string => {
     if (spans && spans.length > 0) {
       return spans
@@ -5386,11 +5382,11 @@ export function exportGitDiffHtmlWeb(repoRoot: string, result: GitCompareResult)
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
   const isEn = activeLocale.value === 'en-US';
-  const lang = isEn ? 'en' : 'zh-CN';
-  const docTitle = isEn ? 'ClearDiff Git Diff Report' : '明镜比对 ClearDiff Git 对比报告';
-  const heading = isEn ? 'Git Diff' : 'Git 差异对比';
-  const colStatus = isEn ? 'Status' : '状态';
-  const colPath = isEn ? 'Path' : '路径';
+  const lang = htmlLangTag();
+  const docTitle = t('reportGitTitle');
+  const heading = t('reportGitHeading');
+  const colStatus = t('reportColStatus');
+  const colPath = t('reportColPath');
   const statusMap: Record<string, string> = isEn
     ? { added: 'Added', modified: 'Modified', deleted: 'Deleted', renamed: 'Renamed', typeChanged: 'Type Changed' }
     : { added: '新增', modified: '修改', deleted: '删除', renamed: '重命名', typeChanged: '类型变更' };

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { activeLocale, t } from '../i18n';
+import { t, tr } from '../i18n';
 import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentText';
 import {
   diffTexts,
@@ -39,9 +39,7 @@ import {
 } from '../utils/movedBlocks';
 import { useVirtualList } from '../composables/useVirtualList';
 
-function tr(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
-}
+
 
 type ViewMode = 'sideBySide' | 'unified';
 
@@ -1133,7 +1131,39 @@ async function loadSide(
         if (!proceed) return;
       }
     }
-    const doc = await readTextFile(path, encodingOverride);
+    let doc;
+    let pdfPwd: string | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        doc = await readTextFile(path, encodingOverride, pdfPwd);
+        break;
+      } catch (readErr) {
+        const msg = String(readErr);
+        if (msg.includes('[CLEARDIFF_PDF_ENCRYPTED]')) {
+          const entered = await appPrompt(
+            attempt === 0
+              ? tr(
+                  `PDF 文件「${basename(path)}」已加密，请输入打开密码：`,
+                  `PDF "${basename(path)}" is encrypted. Enter its password to unlock:`,
+                )
+              : tr(
+                  `密码不正确，请重新输入「${basename(path)}」的打开密码：`,
+                  `Incorrect password. Re-enter password for "${basename(path)}":`,
+                ),
+            {
+              title: tr('输入 PDF 解密密码', 'Encrypted PDF Password'),
+              placeholder: tr('请输入 PDF 密码', 'Enter PDF password'),
+              confirmText: tr('解密并打开', 'Unlock & Open'),
+            },
+          );
+          if (entered === null) return;
+          pdfPwd = entered;
+          continue;
+        }
+        throw readErr;
+      }
+    }
+    if (!doc) return;
     if (side === 'left') {
       leftText.value = doc.content;
       leftSourceFormat.value = doc.sourceFormat || '';

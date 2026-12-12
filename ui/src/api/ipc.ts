@@ -1,11 +1,15 @@
 import { invoke } from '@tauri-apps/api/core';
-import { activeLocale } from '../i18n';
+import { activeLocale, htmlLangTag, t, tr as trIpc } from '../i18n';
 import type {
   AppInfoDto,
   AppPreferences,
+  AuditLogEntry,
+  AuditVerifyReport,
   CliLaunchArgs,
   DemoPathsDto,
   DuplicateGroup,
+  EffectivePolicyDto,
+  ExternalImportSummaryDto,
   FolderCompareOptions,
   FolderCompareResult,
   FolderFilterPreset,
@@ -24,8 +28,10 @@ import type {
   HexPageResult,
   HexResyncOptions,
   HexScanSummary,
+  IdeIntegrationSnippetDto,
   ImageCompareResult,
   ImageMetadataCompare,
+  LicenseStatusDto,
   PatchApplyOptions,
   PatchApplyResult,
   SavedSession,
@@ -46,6 +52,11 @@ import type {
   ThreeWayMergeResult,
   UnifiedPatch,
 } from './types';
+import {
+  HARMONY_LICENSE_STORAGE_KEY,
+  noncommercialLicenseStatus,
+  verifyOfflineLicenseTokenWeb,
+} from '../utils/licenseVerify';
 import type { HarmonyBridgeApi } from './webEngine';
 
 type WebEngineModule = typeof import('./webEngine');
@@ -80,10 +91,6 @@ function makeUuid(): string {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
   return `cd-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function trIpc(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
 }
 
 function isHarmonyCancelError(err: unknown): boolean {
@@ -661,11 +668,13 @@ export async function ensureDemoWorkspace(): Promise<DemoPathsDto> {
 export async function readTextFile(
   path: string,
   encodingOverride?: string | null,
+  pdfPassword?: string | null,
 ): Promise<TextFileDocument> {
   if (isTauriRuntime()) {
     return invoke<TextFileDocument>('read_text_file_cmd', {
       path,
       encodingOverride: encodingOverride ?? null,
+      pdfPassword: pdfPassword ?? null,
     });
   }
   const web = await loadWebEngine();
@@ -899,11 +908,11 @@ export async function exportFolderDiffHtml(
     return invoke<string>('export_folder_diff_html_cmd', { title, result });
   }
   const isEn = activeLocale.value === 'en-US';
-  const lang = isEn ? 'en' : 'zh-CN';
-  const colName = isEn ? 'Name' : '名称';
-  const colLeftSize = isEn ? 'Left Size' : '左侧大小';
-  const colStatus = isEn ? 'Status' : '状态';
-  const colRightSize = isEn ? 'Right Size' : '右侧大小';
+  const lang = htmlLangTag();
+  const colName = t('reportColName');
+  const colLeftSize = t('reportColLeftSize');
+  const colStatus = t('reportColStatus');
+  const colRightSize = t('reportColRightSize');
   const statusLabel = (s: string): string => {
     if (isEn) {
       const map: Record<string, string> = {
@@ -1526,4 +1535,91 @@ export async function unstageGitFile(repoRoot: string, relPath: string): Promise
   }
   const web = await loadWebEngine();
   web.unstageGitFileWeb(repoRoot, relPath);
+}
+
+export async function getLicenseStatus(): Promise<LicenseStatusDto> {
+  if (isTauriRuntime()) {
+    return invoke<LicenseStatusDto>('get_license_status_cmd');
+  }
+  try {
+    const raw = localStorage.getItem(HARMONY_LICENSE_STORAGE_KEY);
+    if (raw && raw.trim()) {
+      return await verifyOfflineLicenseTokenWeb(raw);
+    }
+  } catch (err) {
+    return {
+      ...noncommercialLicenseStatus(),
+      state: 'invalid',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  return noncommercialLicenseStatus();
+}
+
+export async function activateLicense(rawOrPath: string): Promise<LicenseStatusDto> {
+  if (isTauriRuntime()) {
+    return invoke<LicenseStatusDto>('activate_license_cmd', { rawOrPath });
+  }
+  const status = await verifyOfflineLicenseTokenWeb(rawOrPath);
+  try {
+    localStorage.setItem(HARMONY_LICENSE_STORAGE_KEY, rawOrPath.trim());
+  } catch {
+    // ignore storage quota errors
+  }
+  return status;
+}
+
+export async function removeLicense(): Promise<LicenseStatusDto> {
+  if (isTauriRuntime()) {
+    return invoke<LicenseStatusDto>('remove_license_cmd');
+  }
+  try {
+    localStorage.removeItem(HARMONY_LICENSE_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  return noncommercialLicenseStatus();
+}
+
+export async function getEnterprisePolicy(): Promise<EffectivePolicyDto> {
+  if (isTauriRuntime()) {
+    return invoke<EffectivePolicyDto>('get_enterprise_policy_cmd');
+  }
+  return {
+    active: false,
+    sourcePath: null,
+    organizationName: null,
+    disableUpdateChecks: false,
+    disablePermanentDelete: false,
+    requireCommercialLicense: false,
+    enableAuditLog: false,
+    auditLogPath: null,
+    maxTextFileMb: null,
+    updateEndpointUrl: null,
+    lockedFields: [],
+  };
+}
+
+export async function getAuditLog(limit = 100): Promise<AuditLogEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AuditLogEntry[]>('get_audit_log_cmd', { limit });
+}
+
+export async function verifyAuditLog(): Promise<AuditVerifyReport | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<AuditVerifyReport>('verify_audit_log_cmd');
+}
+
+export async function importExternalConfig(filePath: string): Promise<ExternalImportSummaryDto> {
+  if (!isTauriRuntime()) {
+    throw new Error('Beyond Compare / WinMerge import requires the Desktop client');
+  }
+  return invoke<ExternalImportSummaryDto>('import_external_config_cmd', { filePath });
+}
+
+export async function getIdeIntegrationSnippets(): Promise<IdeIntegrationSnippetDto[]> {
+  if (isTauriRuntime()) {
+    return invoke<IdeIntegrationSnippetDto[]>('get_ide_integration_snippets_cmd');
+  }
+  return [];
 }

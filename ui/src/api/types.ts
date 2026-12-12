@@ -52,6 +52,81 @@ export interface AppPreferences {
   viewDefaults?: Record<string, Record<string, unknown>>;
   skippedUpdateVersion?: string;
   permanentDelete?: boolean;
+  enableAuditLog?: boolean;
+  maxTextFileMb?: number;
+}
+
+export type LicenseEdition = 'noncommercial' | 'proYearly' | 'proLifetime' | 'team' | 'enterprise';
+export type LicenseState = 'noncommercial' | 'active' | 'expired' | 'invalid';
+
+export interface LicenseStatusDto {
+  state: LicenseState;
+  edition: LicenseEdition;
+  commercial: boolean;
+  verifiedBySignature: boolean;
+  licenseId: string | null;
+  licensee: string | null;
+  email: string | null;
+  seats: number;
+  issuedAt: number;
+  expiresAt: number;
+  maintenanceUntil: number;
+  features: string[];
+  orderId: string | null;
+  notes: string | null;
+  source: string;
+  sourcePath: string | null;
+  error: string | null;
+}
+
+export interface EffectivePolicyDto {
+  active: boolean;
+  sourcePath: string | null;
+  organizationName: string | null;
+  disableUpdateChecks: boolean;
+  disablePermanentDelete: boolean;
+  requireCommercialLicense: boolean;
+  enableAuditLog: boolean;
+  auditLogPath: string | null;
+  maxTextFileMb: number | null;
+  updateEndpointUrl: string | null;
+  lockedFields: string[];
+}
+
+export interface AuditLogEntry {
+  seq: number;
+  timestamp: string;
+  osUser: string;
+  action: string;
+  outcome: string;
+  targets: string[];
+  detail: string;
+  prevHash: string;
+  entryHash: string;
+}
+
+export interface AuditVerifyReport {
+  path: string;
+  totalEntries: number;
+  intact: boolean;
+  brokenAtSeq: number | null;
+}
+
+export interface ExternalImportSummaryDto {
+  sourceFormat: string;
+  importedSessions: number;
+  importedPresets: number;
+  warnings: string[];
+  store: SessionStoreData;
+}
+
+export interface IdeIntegrationSnippetDto {
+  id: string;
+  toolName: string;
+  diffCommand: string;
+  mergeCommand: string;
+  notesZh: string;
+  notesEn: string;
 }
 
 export interface FolderFilterPreset {

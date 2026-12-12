@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default desktop capabilities for ClearDiff",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:default"]
+  "permissions": ["core:default", "dialog:default", "updater:default"]
 }

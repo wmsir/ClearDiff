@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from 'vue';
-import { activeLocale } from '../i18n';
+import { tr } from '../i18n';
 import { writeClipboardText } from '../api/ipc';
 import type { SessionKind } from '../api/types';
 
@@ -27,7 +27,7 @@ const emit = defineEmits<{
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
 }>();
 
-const tr = (zh: string, en: string) => (activeLocale.value === 'en-US' ? en : zh);
+
 
 const posStyle = computed(() => {
   if (!props.menu) return {};

@@ -1,0 +1,56 @@
+{
+  "sample_contract.docx": {
+    "mustContain": [
+      "Master Service Agreement & SLA",
+      "Delivery: 15 days",
+      "Clause 2.1 Accepted",
+      "Item\tAmount",
+      "License\t79 CNY",
+      "--- Headers ---",
+      "CONFIDENTIAL DRAFT",
+      "--- Footers ---",
+      "Page 1 of 1",
+      "--- Comments ---",
+      "Verify delivery SLA before signing."
+    ],
+    "mustNotContain": [
+      "30 days"
+    ],
+    "exactNormalized": "Master Service Agreement & SLA\nDelivery: 15 days\nClause 2.1 Accepted\nItem\tAmount\nLicense\t79 CNY\n\n--- Headers ---\nCONFIDENTIAL DRAFT\n\n--- Footers ---\nPage 1 of 1\n\n--- Comments ---\nVerify delivery SLA before signing."
+  },
+  "sample_slides.pptx": {
+    "mustContain": [
+      "ClearDiff v1.3 Roadmap",
+      "[Notes] Mention offline Ed25519 certs.",
+      "Cross-Engine Parity Verified"
+    ],
+    "exactNormalized": "ClearDiff v1.3 Roadmap\n[Notes] Mention offline Ed25519 certs.\nCross-Engine Parity Verified"
+  },
+  "sample_doc.odt": {
+    "mustContain": [
+      "Architecture Spec",
+      "Check a < b & c",
+      "Active Line"
+    ],
+    "mustNotContain": [
+      "Obsolete"
+    ],
+    "exactNormalized": "Architecture Spec\nCheck a < b & c\nActive Line"
+  },
+  "sample_cn.rtf": {
+    "mustContain": [
+      "明镜",
+      "ClearDiff Portal"
+    ],
+    "mustNotContain": [
+      "HYPERLINK"
+    ],
+    "exactNormalized": "明镜\nClearDiff Portal"
+  },
+  "sample_text.pdf": {
+    "mustContain": [
+      "ClearDiff Golden Fixture",
+      "Line Two Parity Check"
+    ]
+  }
+}

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watc
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
-import { activeLocale, t } from '../i18n';
+import { t, tr } from '../i18n';
 import {
   detectSessionKind,
   executeFolderSync,
@@ -56,9 +56,7 @@ const emit = defineEmits<{
   (e: 'open-tab', kind: SessionKind, leftPath: string, rightPath: string, title?: string): void;
 }>();
 
-function tr(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
-}
+
 
 function readEnumOpt<T>(key: string, allowed: readonly T[], fallback: T): T {
   const v = props.defaultOptions?.[key];

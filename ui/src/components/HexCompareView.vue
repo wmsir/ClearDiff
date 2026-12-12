@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } fr
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
-import { activeLocale, t } from '../i18n';
+import { t, tr } from '../i18n';
 import { findHexPattern, isTauriRuntime, patchHexFile, pickFile, readHexPage, saveExportReport, scanHexDiff, writeClipboardText } from '../api/ipc';
 import type { HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary, SessionKind } from '../api/types';
 import { formatBytes } from '../utils/format';
@@ -228,7 +228,7 @@ const emit = defineEmits<{
   (e: 'open-tab', kind: SessionKind, leftPath: string, rightPath: string): void;
 }>();
 
-const tr = (zh: string, en: string) => (activeLocale.value === 'en-US' ? en : zh);
+
 
 const d = props.defaultOptions ?? {};
 const initBpr = d.bytesPerRow === 8 || d.bytesPerRow === 16 || d.bytesPerRow === 32 ? (d.bytesPerRow as 8 | 16 | 32) : 16;

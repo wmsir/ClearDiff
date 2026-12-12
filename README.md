@@ -1,8 +1,8 @@
 # 明镜比对 ClearDiff — 跨平台商业级文件与目录对比合并工具
 
-**ClearDiff（明镜比对）** 是一款基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 打造的跨平台专业文件与目录对比合并工作台，由 **包头市青山区精诚科创网络科技工作室（FWPT.CN）** 独立研发，原生面向 **macOS (Apple Silicon & Intel)**、**Windows (x64)**、**Linux (x64 & ARM64)** 与 **鸿蒙 PC (HarmonyOS 5 / API 15+)** 四大桌面平台，并提供无头命令行（CI/脚本自动化）能力。
+**ClearDiff（明镜比对）** 是一款基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 打造的跨平台专业文件与目录对比合并工作台，由 **包头市青山区精诚科创网络科技工作室（FWPT.CN）** 独立研发，原生面向 **macOS (Apple Silicon & Intel)**、**Windows (x64 & ARM64)**、**Linux (x64 & ARM64)** 与 **鸿蒙 PC (HarmonyOS 5 / API 15+)** 四大桌面平台，并提供完整无头命令行（CI/脚本自动化）、企业 IT 策略锁与离线 Ed25519 商业证书体系。
 
-> 产品官网与下载中心：https://fwpt.cn/cleardiff.html ｜ 更新日志：[CHANGELOG.md](./CHANGELOG.md) ｜ 企业离线部署指南：[docs/ENTERPRISE_DEPLOYMENT.md](./docs/ENTERPRISE_DEPLOYMENT.md) ｜ 最终用户许可协议：[EULA.md](./EULA.md) ｜ 第三方开源声明：[THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)
+> 产品官网与国内镜像下载：https://fwpt.cn/cleardiff.html ｜ 自建帮助文档站：https://fwpt.cn/cleardiff-docs.html ｜ 更新日志：[CHANGELOG.md](./CHANGELOG.md) ｜ 企业部署指南：[docs/ENTERPRISE_DEPLOYMENT.md](./docs/ENTERPRISE_DEPLOYMENT.md) ｜ 信创打包指南：[docs/XINCHUANG_PACKAGING.md](./docs/XINCHUANG_PACKAGING.md) ｜ IDE 集成：[docs/IDE_INTEGRATION.md](./docs/IDE_INTEGRATION.md) ｜ 最终用户许可协议：[EULA.md](./EULA.md) ｜ 第三方开源声明：[THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)
 
 ## 核心功能一览
 
@@ -21,7 +21,7 @@
    - 自动合并无冲突修改、识别可自动三路合并的文本文件、高亮冲突项并支持逐项覆写动作（采用左/右/基准/删除/三路文本合并/跳过），一键双击或从冲突报告直连 **三路文本合并** 解决冲突。
 
 4. **文本比较 (Text Compare)**
- - **办公文档与 PDF 正文比对**：直接打开 `.docx` / `.docm` / `.odt` / `.rtf` / `.pptx` / `.odp` / `.pdf`，提取正文后进入文本对比（Word 修订按接受后的正文，不含图片、页眉页脚和版式）。扫描件、加密 PDF 和部分中文预定义编码会明确报错，并可改用十六进制对比。提取结果只能另存为文本，不能覆盖原文件。桌面端、无头 CLI、Git 历史、压缩包内条目以及鸿蒙 / 浏览器引擎使用同一规则。
+ - **办公文档与 PDF 正文比对（含加密 PDF 口令、页眉页脚/批注与演讲者备注）**：直接打开 `.docx` / `.docm` / `.doc` / `.odt` / `.rtf` / `.pptx` / `.ppt` / `.odp` / `.pdf` 提取正文（DOCX 同步提取页眉、页脚与批注，PPTX 同步提取演讲者备注；桌面端支持弹窗输入密码解密加密 PDF 及超时防卡死保护）。提取结果只读防误覆，支持另存为文本；桌面端与鸿蒙/Web 端共享黄金样本一致性校验。
  - **100k+ 行虚拟滚动与 pathological 保护**：共享虚拟列表引擎支持超大文件流畅滚动与换行测量；Rust 引擎内置 Myers/Patience 超时与内联预算保护。
    - **移动块检测 (Moved-Block Detection)**：青绿色语义高亮识别在文件内上下移动的代码块，支持连带高亮与一键跳转至目标位置。
    - Myers / Patience 逐行对齐 + **词级 / 字符级内联差异高亮** + 20+ 编程语言轻量语法着色。
@@ -58,12 +58,12 @@
     - 支持 **三点合并基对比 (`A...B` / `git merge-base`)**、**按消息/作者/哈希检索提交 (`--all` 全分支开关)**、从文件历史 **以任意历史版本打开只读快照查看器**，以及 **单文件暂存/取消暂存 (`git add` / `git restore --staged`)**。
     - 内置目录树（单层目录压缩）/ 平铺视图、**Git Blame 逐行提交色带**、**合并冲突检测与一键三路合并解决**、二进制/图片文件一键跳转专用对比器、Patch & HTML 报告导出以及一键配置全局 `git difftool / mergetool`（`trustExitCode=false` 安全配置）。
 
-11. **自动化、工作台体验与跨平台生态**
-    - **无头 CLI 自动化（CI / 脚本集成）**：无需打开 GUI 窗口即可生成 HTML / Patch / CSV 报告并返回标准退出码（见下方 CLI 文档）。
-    - **外部修改自动刷新**：后台监听当前激活标签页的本地文件/目录变化（400ms 防抖、自动过滤 `.git/` 与自身写入），只读视图静默刷新、有未保存编辑时弹窗确认绝不静默覆盖。
-    - **轻量版本更新检查**：启动时（可在偏好设置关闭）及手动「检查更新」优先查询国内镜像（`fwpt.cn`）并自动回退至 GitHub Releases，支持稳定版/测试版通道切换，以静谧横幅展示更新提示并安全调用系统浏览器打开下载页。
-    - **本地滚动日志与一键导出诊断包**：默认本地记录轻量运行日志与崩溃堆栈（不含任何用户文件内容），可在「关于 → 导出诊断信息」中一键导出供排查反馈，零自动上报。
-    - **完整偏好设置与双语体验**：支持自定义代码字体族、字号、Tab 宽度、软换行、行号/空白符显示、各视图选项自动记忆、安全回收站开关、完整 `zh-CN / en-US` 双语界面、浅色(默认)/深色/护眼绿主题、全键盘导航命令面板 (`Ctrl+K`)、SHA-256 重复文件查找与左右分屏精准拖拽。
+11. **自动化、企业管控、离线授权与跨平台生态**
+    - **完整无头 CLI 自动化（CI / 脚本集成）**：无需 GUI 窗口即可执行文档/目录/文本/表格/二进制/图片/Git 对比报告、无头目录同步（`--sync`）、三路文本与目录合并（`--merge`）、打补丁（`--apply-patch`）及商业授权状态巡检（`--license-status`）。
+    - **Ed25519 离线商业证书与企业管控**：支持 `.cdlic` / `CLEARDIFF1.` 纯离线公钥验签、机器级 `policy.json` 安全策略锁（锁定禁联更新、禁用永久删除、限制文件大小上限）与防篡改 SHA-256 哈希链本地操作审计日志（`audit.jsonl`）。
+    - **加密签名一键更新与国内高速镜像**：优先查询国内 `fwpt.cn` 镜像并自动与 GitHub Releases 交叉校验防旧清单滞后；内置 Tauri v2 Ed25519 签名校验实现客户端内一键下载安装更新（可在偏好设置或 `policy.json` 中彻底关闭）。
+    - **外部工具迁移与主流 IDE 集成**：支持一键导入 Beyond Compare (`BCSessions.xml`) 与 WinMerge (`.WinMerge` / `.flt`) 会话和过滤规则；内置 VS Code、JetBrains IDE、SVN、TortoiseGit 与 Git Difftool/Mergetool 一键复制配置。
+    - **外部修改自动刷新、崩溃诊断与完整双语工作台**：400ms 防抖自动刷新外部变更、2 MB 本地滚动日志与一键导出诊断包（已屏蔽捕获异常误报）、100% 集中化双语 i18n、浅色/深色/护眼绿主题与全键盘命令面板 (`Ctrl+K`)。
 
 ## 命令行与 CI 无头自动化 (CLI & Scripting)
 
@@ -98,6 +98,19 @@ ClearDiff --report pic.html --kind picture --rules tolerance=4,ignore-alpha befo
 ClearDiff --report pr.patch --kind git /path/to/repo main..feature/v1.0.3
 ClearDiff --report pr.html  --kind git /path/to/repo main feature/v1.0.3
 
+# 办公文档与加密 PDF 正文对比
+ClearDiff --report contract.html --kind document contract_v1.docx contract_v2.docx
+ClearDiff --report pdf.html --kind document --pdf-password "secret" spec_v1.pdf spec_v2.pdf
+
+# 无头文件夹同步、三路合并与补丁应用
+ClearDiff --sync update-lr --dry-run --rules sha256 src/ dst/
+ClearDiff --merge ours.ts base.ts theirs.ts --output merged.ts --conflict-policy fail
+ClearDiff --apply-patch fix.patch target.rs --output target.patched.rs
+
+# 商业授权离线核验与导入
+ClearDiff --license-status
+ClearDiff --activate-license /path/to/license.cdlic
+
 # CI 门禁静默比对：退出码 0 = 完全一致，1 = 存在差异，2 = 参数或执行错误
 ClearDiff --quiet --exit-code expected.json actual.json
 ```
@@ -113,7 +126,7 @@ ClearDiff --quiet --exit-code expected.json actual.json
 
 | 模块 / 场景 | 安全上限 / 策略 | 超限行为与建议 |
 | :--- | :--- | :--- |
-| **文本比较 / 三路合并** | 单文件 `64 MB`；Myers/Patience 差异计算含超时与内联预算保护 | 超限或二进制文件建议改用「十六进制比较」或通过无头 CLI 处理 |
+| **文本比较 / 三路合并** | 单文件默认 `64 MB`（桌面端偏好设置或企业策略 `policy.json` 可调范围 `16–512 MB`）；Myers/Patience 差异计算含超时与内联预算保护 | 超限或二进制文件建议改用「十六进制比较」或通过无头 CLI 处理 |
 | **表格比较 (CSV/JSON/Excel)** | 单文件 `128 MB`，单表最多 `500,000` 行；行列双虚拟化渲染 | 超大数据集建议先拆分或筛选关键工作表后再对比 |
 | **十六进制比较** | 无硬性体积上限（256 KB 分块流式扫描 + 分页渲染） | 适合任意大小的固件、镜像与二进制文件 |
 | **压缩包虚拟目录** | 支持 `.zip`/`.tar`/`.tar.gz`/`.gz`/`.7z`，内置防压缩炸弹（Zip-Slip & 解压字节/条目上限）保护 | 超大压缩包建议解压至本地目录后进行文件夹对比 |
@@ -159,12 +172,12 @@ python scripts/bump_version.py --check          # 校验 6 处版本号完全一
 python scripts/bump_version.py 1.0.17           # 一键升级版本号并同步 versionCode
 ```
 
-推送 `v*` 标签（如 `git tag v1.0.17 && git push origin v1.0.17`）或在 GitHub Actions 页面手动触发 `Build & Release ClearDiff`，即可在云端自动并行编译并发布全平台安装包：
-- **Windows x64**：NSIS 安装包 (`.exe`，含 EULA 与当前用户/所有用户双安装模式)、企业级 MSI 安装包 (`.msi`)、免安装单文件绿色便携版 (`.exe`)
+推送 `v*` 标签（如 `git tag v1.3.0 && git push origin v1.3.0`）或在 GitHub Actions 页面手动触发 `Build & Release ClearDiff`，即可在云端自动并行编译并发布全平台安装包：
+- **Windows x64 & ARM64**：NSIS 安装包 (`.exe`，含 EULA 与当前用户/所有用户双安装模式)、企业级 MSI 安装包 (`.msi`)、免安装单文件绿色便携版 (`.exe`)
 - **macOS**：Apple Silicon (`arm64.dmg`) & Intel (`x64.dmg`)
-- **Linux**：x86_64 & ARM64 (`.deb` / `.rpm` / `.AppImage`)，基于 Ubuntu 22.04（`glibc 2.35+` / `webkit2gtk-4.1`）构建
-- **鸿蒙 PC (HarmonyOS 5 / API 15+)**：预构建 ArkTS 工程源码包 (`harmonyos-pc-project.zip`)
-- **统一校验清单**：`SHA256SUMS.txt`
+- **Linux**：x86_64 & ARM64 (`.deb` / `.rpm` / `.AppImage`)，基于 Ubuntu 22.04（`glibc 2.35+` / `webkit2gtk-4.1`）构建（存量 UOS 20 / 银河麒麟 V10 / 龙芯见 [docs/XINCHUANG_PACKAGING.md](./docs/XINCHUANG_PACKAGING.md)）
+- **鸿蒙 PC (HarmonyOS 5 / API 15+)**：预构建 ArkTS 工程源码包 (`harmonyos-pc-project.zip`)，配合仓库内置 `scripts/build_cleardiff_harmony_app.py` 一键签名打包
+- **统一校验与签名更新清单**：`SHA256SUMS.txt` 与 `latest.json`（Tauri v2 Ed25519 一键更新清单）
 
 ---
 
@@ -175,6 +188,6 @@ python scripts/bump_version.py 1.0.17           # 一键升级版本号并同步
 本项目采用 **「源码可见 · 禁止商用 + 商业授权 / 收益分成」** 双协议模式：
 
 - **非商业使用**：源码基于 [PolyForm Noncommercial License 1.0.0](./LICENSE) 开放，允许个人学习、研究与非商业自用，**严禁任何未经授权的商业使用、商用分发、SaaS 托管或广告/内购/订阅变现**（`v1.0.16` 及之前历史版本永久保留发布时的 MIT 许可）。
-- **商业授权与分成合作**：如需企业内部商用、CI/CD 流水线集成、二次开发变现或联运分成，请先查阅 [COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md) 与 [EULA.md](./EULA.md)，并联系版权方 **包头市青山区精诚科创网络科技工作室（FWPT.CN）**（邮箱：`admin@fwpt.cn` ｜ 官网：https://fwpt.cn/cleardiff.html）。
+- **商业授权与在线购置**：个人商业 Pro **¥29/年**（满 3 年自动升级永久）或 **¥79 永久买断**，团队商业版 **¥199/席位（含无头 CLI）**，企业站点与信创定制按需报价。支持官网 [https://fwpt.cn/cleardiff.html#pricing](https://fwpt.cn/cleardiff.html#pricing) 微信/支付宝自助下单自动签发 Ed25519 离线 `.cdlic` 证书，详见 [COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md) 与 [EULA.md](./EULA.md)（版权方：**包头市青山区精诚科创网络科技工作室（FWPT.CN）**，邮箱：`admin@fwpt.cn`）。
 - **贡献者协议**：提交 Pull Request 前请先查阅 [CLA.md](./CLA.md)。
 - **第三方开源组件声明**：详见 [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)。

@@ -276,26 +276,54 @@ fn count_text_lines_fast(content: &str) -> usize {
     breaks + 1
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TextReadOptions {
+    pub encoding_override: Option<String>,
+    /// Override for max file bytes (defaults to `MAX_TEXT_FILE_BYTES` = 64 MB).
+    pub max_bytes: Option<u64>,
+    /// Optional password for opening encrypted PDF documents.
+    pub pdf_password: Option<String>,
+}
+
 pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResult<TextFileDocument> {
+    read_text_file_with_options(
+        path,
+        &TextReadOptions {
+            encoding_override: encoding_override.map(str::to_string),
+            max_bytes: None,
+            pdf_password: None,
+        },
+    )
+}
+
+pub fn read_text_file_with_options(
+    path: &Path,
+    opts: &TextReadOptions,
+) -> CoreResult<TextFileDocument> {
     validate_path(path)?;
     if !path.is_file() {
         return Err(CoreError::NotFound(path.display().to_string()));
     }
+    let max_bytes = opts
+        .max_bytes
+        .unwrap_or(MAX_TEXT_FILE_BYTES)
+        .clamp(16 * 1024 * 1024, 512 * 1024 * 1024);
+    let max_mb = max_bytes / (1024 * 1024);
     let meta = std::fs::metadata(path)?;
-    if meta.len() > MAX_TEXT_FILE_BYTES {
+    if meta.len() > max_bytes {
         return Err(CoreError::FileTooLarge(format!(
-            "{} 超过文本对比上限 64MB，请改用十六进制比较",
+            "{} 超过文本对比上限 {max_mb}MB，请调大偏好设置上限或改用十六进制比较 / exceeds {max_mb}MB text limit",
             path.display()
         )));
     }
     // Bounded read avoids TOCTOU growth or special-file OOM even if file grows after stat().
     let file = std::fs::File::open(path)?;
     let mut raw = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
-    file.take(MAX_TEXT_FILE_BYTES.saturating_add(1))
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut raw)?;
-    if raw.len() as u64 > MAX_TEXT_FILE_BYTES {
+    if raw.len() as u64 > max_bytes {
         return Err(CoreError::FileTooLarge(format!(
-            "{} 超过文本对比上限 64MB，请改用十六进制比较",
+            "{} 超过文本对比上限 {max_mb}MB，请调大偏好设置上限或改用十六进制比较 / exceeds {max_mb}MB text limit",
             path.display()
         )));
     }
@@ -330,12 +358,17 @@ pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResul
             source_format: String::new(),
             extraction_note: String::new(),
         };
-        apply_document_extraction(&mut doc, &raw)?;
+        let doc_opts = crate::document::DocumentExtractOptions {
+            pdf_password: opts.pdf_password.clone(),
+            ..Default::default()
+        };
+        apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)?;
         return Ok(doc);
     }
 
     let is_binary = is_probably_binary(&raw);
-    let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, encoding_override);
+    let (content, encoding, has_bom, line_ending) =
+        decode_bytes(&raw, opts.encoding_override.as_deref());
     let line_count = if content.is_empty() {
         0
     } else {
@@ -364,7 +397,21 @@ pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResul
 /// PowerPoint, ODT/ODP, or RTF. Extracted documents are forced read-only so plain text cannot
 /// be written back over the original package.
 pub fn apply_document_extraction(doc: &mut TextFileDocument, raw: &[u8]) -> CoreResult<()> {
-    let Some(extracted) = crate::document::extract_document_bytes(&doc.file_name, raw)? else {
+    apply_document_extraction_with_options(
+        doc,
+        raw,
+        &crate::document::DocumentExtractOptions::default(),
+    )
+}
+
+pub fn apply_document_extraction_with_options(
+    doc: &mut TextFileDocument,
+    raw: &[u8],
+    opts: &crate::document::DocumentExtractOptions,
+) -> CoreResult<()> {
+    let Some(extracted) =
+        crate::document::extract_document_bytes_with_options(&doc.file_name, raw, opts)?
+    else {
         return Ok(());
     };
     doc.content = extracted.text;

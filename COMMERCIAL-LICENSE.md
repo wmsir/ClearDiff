@@ -1,58 +1,79 @@
-# 商业授权与收益分成合作协议 / Commercial License & Revenue-Sharing Terms
+# 商业授权、明码标价与信创企业服务协议 / Commercial License & Pricing
 
 > Required Notice: Copyright (c) 2026 包头市青山区精诚科创网络科技工作室 (FWPT.CN) (https://fwpt.cn/cleardiff.html)
 
 ## 中文说明
 
 ### 1. 统一版权运营主体与双协议授权模式
-本软件 **明镜比对 ClearDiff**（`cn.fwpt.cleardiff`）由 **包头市青山区精诚科创网络科技工作室（FWPT.CN，统一社会信用代码：`92150204MA7N301753`）** 独立开发并合法持有全部知识产权，采用 **「源码可见 · 非商用免费 + 商业授权 / 收益分成」** 双协议模式：
+本软件 **明镜比对 ClearDiff**（`cn.fwpt.cleardiff`）由 **包头市青山区精诚科创网络科技工作室（FWPT.CN，统一社会信用代码：`92150204MA7N301753`）** 独立开发并合法持有全部知识产权，采用 **「源码可见 · 非商用免费 + 明码标价商业授权」** 双协议模式：
 
-- **非商业许可**：本仓库默认依据 [PolyForm Noncommercial License 1.0.0](./LICENSE) 授权。源码公开可见，允许个人学习、学术研究、非营利机构及严格无商业目的的个人自用、修改与非商业分发（分发时须保留 `LICENSE` 与上方 `Required Notice`）。
+- **非商业许可（PolyForm Noncommercial 1.0.0 原文）**：本仓库默认严格依据 [PolyForm Noncommercial License 1.0.0](./LICENSE) 授权。源码公开可见，允许个人学习、学术研究、非营利机构及严格无商业目的的个人自用、修改与非商业分发（分发时须保留 `LICENSE` 与上方 `Required Notice`）。
   - **历史版本说明**：`v1.0.16` 及此前历史发布版本永久适用其发布时所附 MIT 许可；本许可变更仅适用于后续发布版本。
-- **禁止未经授权的商业使用**：凡涉及任何直接或间接商业目的的使用，均**不在** `LICENSE` 授权范围内，包括但不限于：
-  1. 将本软件或其修改版本用于商业产品集成、二次封装、OEM/白标分发或作为付费软件/服务（含 SaaS、云托管、API 收费）对外提供；
-  2. 将本软件上架至应用商店、软件下载站或平台，并通过广告、内购、订阅、会员、付费下载、引流变现等方式获取商业收益；
-  3. 企业、商业组织或营利性机构将其用于内部研发/运维/办公生产、商业项目交付、CI/CD 自动化流水线（无头 CLI）或对外技术服务。
+- **商业使用须取得书面/电子数字证书授权**：凡涉及任何直接或间接商业目的的使用，均**不在** `LICENSE` 授权范围内，包括但不限于：
+  1. 企业、商业组织或营利性机构将其用于内部研发、测试、运维、合同标书比对或办公生产；
+  2. 在商业项目交付、CI/CD 自动化流水线中使用无头 CLI；
+  3. 将本软件或其修改版本用于商业产品集成、二次封装、OEM/白标分发，或通过广告、内购、订阅、付费下载等方式获取商业收益。
 
-### 2. 商业授权方案与版本规划（参考）
-如需将本项目用于商业用途，**必须事先取得版权方的书面授权**。版权方提供以下灵活授权与合作方式：
+---
 
-| 授权类型 | 适用场景 | 核心权益 |
-| :--- | :--- | :--- |
-| **个人非商业版** | 个人学习、学术研究、非营利自用 | 基于 PolyForm Noncommercial 1.0.0 免费使用全平台基础与桌面能力 |
-| **个人商业 Pro 版** | 独立开发者、自由职业者商业项目使用 | 书面商业使用授权（按用户授权，可在个人多台电脑安装，含三方合并、表格/十六进制/图片/Git 工作台及 1 年升级维护） |
-| **团队 / 企业站点授权（含无头 CLI）** | 企业研发团队、CI/CD 流水线、内网离线部署 | 批量席位或全站点授权、无头 CLI 商业许可、企业离线部署支持（MSI/GPO/SCCM）、正规发票与优先技术支持 |
-| **OEM / 收益分成合作（Revenue-Sharing）** | 商业发行、产品联运、二次开发变现 | 协商签署书面收益分成或源码商业买断协议，按约定比例合作分成 |
+### 2. 明码标价与在线自助购置（微信 / 支付宝付款即发离线证书）
 
-> 最终用户许可条款、升级政策与 14 日退款政策详见 [EULA.md](./EULA.md)；外部代码贡献者须遵守 [CLA.md](./CLA.md)。
+在官网 [https://fwpt.cn/cleardiff.html#pricing](https://fwpt.cn/cleardiff.html#pricing) 支持个人与团队 **在线下单（微信支付 / 支付宝）**，付款确认后系统自动签发 **Ed25519 离线数字签名授权证书（`.cdlic` / `CLEARDIFF1.` 令牌）**，客户端内置公钥 **100% 离线验签激活**，全程无需联网校验服务器。
 
-### 3. 联系方式
-- **版权与运营主体**：包头市青山区精诚科创网络科技工作室（FWPT.CN）
-- **统一社会信用代码**：`92150204MA7N301753`
+| 版本档位 | 公开价格 | 适用对象与设备数 | 核心权益 |
+| :--- | :--- | :--- | :--- |
+| **个人非商业版** | **¥0**（免费） | 个人学习、非商业自用、学术研究 | 依据 PolyForm Noncommercial 1.0.0 免费使用全平台基础与桌面能力 |
+| **个人商业 Pro（年付）** | **¥29 / 年** | 独立开发者、自由职业者商业项目（本人最多 **3 台** 设备） | 个人商业合规电子证书（`.cdlic`）、Windows/macOS/Linux/鸿蒙全端适用、**累计续费满 3 年自动升级为永久买断授权** |
+| **个人商业 Pro（永久买断）** | **¥79 永久** | 独立开发者、商业办公个人用户（本人最多 **3 台** 设备） | 一次买断永久使用 `v1.x` 全系列更新 + 1 年跨大版本升级维护期 + Ed25519 离线数字证书 |
+| **团队商业版（含无头 CLI）** | **¥199 / 席位（永久）** | 企业研发团队、测试/CI 流水线（按人/席位永久买断） | 含企业内部商用授权、**无头 CLI 商业许可**（`--kind document` / `--sync` / `--merge` / `--apply-patch`）、企业 IT 策略锁 (`policy.json`) 与哈希链操作审计 (`audit.jsonl`)、可开具正规发票与优先支持 |
+| **企业站点授权与信创定制** | **按需报价** | 中大型企业、物理隔离内网、国产信创采购单位 | 无限席位或部门站点证书、OEM/白标或收益分成合作、统信 UOS 20 / 银河麒麟 V10 / 龙芯 LoongArch64 专属适配包、互认证报告与专属 SLA 技术支持 |
+
+> **温和合规提示原则**：ClearDiff 商业授权验证采用 **「客户端离线验签 + 温和提示、不恶意强制锁死日常功能」** 机制，尊重开发者与企业 IT 离线环境；企业合规审计与采购入账可在「关于」窗口或 CLI 执行 `ClearDiff --license-status` 直接核验授权主体、席位数、到期日与 Ed25519 签名指纹。
+
+---
+
+### 3. 党政机关、高校、公立科研机构与信创采购特别说明
+
+我们严格保留 [PolyForm Noncommercial License 1.0.0](./LICENSE) 协议原文不作删改。依据 PolyForm 协议标准条款，**政府机关、各级学校、公立科研机构、公共卫生与公共安全机构**在其非营利/公共事务职能范围内使用开源基础版可依法享受非商业免费许可。
+
+针对上述单位在 **信创项目验收、内网安全合规与长期运维** 中的实际采购需求，我们通过 **商业技术支持与企业交付合同** 提供以下增值交付与入账凭证：
+1. **国产信创专属构建与适配**：针对存量统信 UOS 20、银河麒麟 V10、龙芯 LoongArch64 提供实机编译打包、应用商店规范 `.deb` 及第三方适配互认证支持（详见 [docs/XINCHUANG_PACKAGING.md](./docs/XINCHUANG_PACKAGING.md)）；
+2. **企业内网安全管控套装**：协助部署 GPO/SCCM/MDM 批量离线包、预置企业策略锁（`policy.json` 强制禁联外网、禁止永久删除）、防篡改哈希链审计日志（`audit.jsonl`）；
+3. **正式入账与原厂服务**：提供加盖公章的原厂授权与服务确认书、正规税务发票、Ed25519 离线合规证书与明确 SLA 响应保障。
+
+---
+
+### 4. 鸿蒙 PC（HarmonyOS PC）版商业与分发定位
+
+- ClearDiff 鸿蒙 PC 版（`cn.fwpt.cleardiff`）在华为应用市场（AppGallery Connect）定位为 **「免费、无应用内购买（无 IAP）、零网络权限」引流与普惠版本**，个人非商业用户可免费畅用。
+- 企业或已购商业授权用户在鸿蒙 PC 上用于商业办公时，同样无需联网激活，直接在鸿蒙版 **「关于 → 导入离线商业证书」** 中导入/粘贴官网签发的 `.cdlic` / `CLEARDIFF1.` 离线证书，即可通过内置 WebCrypto Ed25519 离线核验并展示完整合规授权信息。
+
+---
+
+### 5. 联系方式与在线购置
+- **在线购买与自动发证**：https://fwpt.cn/cleardiff.html#pricing
+- **在线工单与企业询价**：https://fwpt.cn/cleardiff.html#support
+- **版权与运营主体**：包头市青山区精诚科创网络科技工作室（FWPT.CN，统一社会信用代码：`92150204MA7N301753`）
 - **授权与商务邮箱**：`admin@fwpt.cn`
-- **产品官网**：https://fwpt.cn/cleardiff.html
 
-联系时请在邮件中注明：**产品名称（ClearDiff）、申请主体（个人/企业）、计划使用场景、预计席位数及期望合作方式（个人商业授权 / 企业站点授权 / 收益分成合作）**。
+> 最终用户许可条款、3 年自动转永久细则、升级政策与 14 日退款政策详见 [EULA.md](./EULA.md)；外部代码贡献者须遵守 [CLA.md](./CLA.md)。
 
 ---
 
 ## English Notice
 
 ### 1. Licensor & Dual-Licensing Model
-**ClearDiff** (`cn.fwpt.cleardiff`) is developed and owned by **Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)** (USCC: `92150204MA7N301753`) under a **Source-Available Noncommercial + Commercial / Revenue-Sharing** dual-licensing model:
+**ClearDiff** (`cn.fwpt.cleardiff`) is developed and owned by **Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)** (USCC: `92150204MA7N301753`) under a **Source-Available Noncommercial + Transparent Commercial Licensing** model:
 
-- **Noncommercial Use**: By default, this software is licensed under [PolyForm Noncommercial License 1.0.0](./LICENSE). Source code is publicly visible and free for personal study, academic research, nonprofit organizations, and strictly noncommercial personal use, subject to retaining `LICENSE` and the `Required Notice` above. *(Releases `v1.0.16` and earlier remain under MIT; this change applies to subsequent versions only.)*
-- **Commercial Use Strictly Prohibited Without Authorization**: Any direct or indirect commercial use is **not** permitted under `LICENSE`, including enterprise internal production use, CI/CD headless CLI automation, commercial distribution, SaaS/cloud hosting, paid or ad-supported app store redistribution, OEM/white-labeling, or commercial client delivery.
+- **Noncommercial Use**: Licensed verbatim under [PolyForm Noncommercial License 1.0.0](./LICENSE) (`v1.0.16` and earlier remain MIT). Free for personal study, academic research, nonprofit organizations, and qualifying government/public-sector noncommercial use per PolyForm's terms.
+- **Commercial Use**: Requires a valid Commercial License certificate (`.cdlic`, offline Ed25519 signed).
 
-### 2. Commercial Licensing & Revenue-Sharing Options
-To use ClearDiff commercially, you **must** obtain prior written authorization under one of the following options:
-1. **Individual Commercial Pro License** (per-user license with 1-year upgrade protection);
-2. **Team / Enterprise Site License (including Headless CI CLI & Offline Deployment Support)**; or
-3. **OEM / Revenue-Sharing Partnership Agreement** (custom commercial terms for redistribution or monetization).
+### 2. Transparent Pricing (Online Checkout at `https://fwpt.cn/cleardiff.html#pricing`)
+- **Personal Noncommercial**: **¥0** (PolyForm Noncommercial 1.0.0).
+- **Personal Pro (Annual)**: **¥29 / year** (up to 3 personal devices; automatically upgrades to a perpetual license after 3 cumulative paid years).
+- **Personal Pro (Perpetual)**: **¥79 one-time** (up to 3 personal devices, all `v1.x` updates + 1-year major upgrade protection).
+- **Team Commercial (Perpetual)**: **¥199 / seat** (includes headless CI/CD CLI rights, enterprise IT `policy.json`, tamper-evident `audit.jsonl`, official invoice, and priority support).
+- **Enterprise Site / Custom Xinchuang Builds / OEM**: Custom quote (`admin@fwpt.cn`).
 
-See [EULA.md](./EULA.md) for license terms, upgrade policy, and refund policy, and [CLA.md](./CLA.md) for external contributor terms.
-
-### 3. Contact
-- **Licensor**: Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)
-- **Email**: `admin@fwpt.cn`
-- **Product Website**: https://fwpt.cn/cleardiff.html
+### 3. HarmonyOS PC Positioning
+The Huawei AppGallery HarmonyOS PC edition is distributed free with zero IAP and zero network permissions, and supports importing offline Ed25519 `.cdlic` commercial certificates locally inside the About dialog for enterprise compliance verification.

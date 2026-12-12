@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { activeLocale, t } from '../i18n';
+import { t, tr } from '../i18n';
 import {
   compareFoldersThreeWay,
   detectSessionKind,
@@ -147,9 +147,7 @@ const emit = defineEmits<{
   (e: 'update-default-options', opts: Record<string, unknown>): void;
 }>();
 
-function tr(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
-}
+
 
 function readOpt<T>(key: string, allowed: readonly T[], fallback: T): T {
   const v = props.defaultOptions?.[key];

@@ -395,7 +395,7 @@ function classifyExcelFormatCode(formatCode: string): ExcelDateKind | null {
   if (!cleaned.trim()) return null;
   const hasAmPm = /am\/pm|a\/p/.test(cleaned);
   const core = cleaned.replace(/am\/pm|a\/p/g, ' ');
-  const hasDate = /[dy年月日]|mmm|e(?![+-])/.test(core) || /m\s*[\/\-.]|[\/\-.]\s*m/.test(core);
+  const hasDate = /[dy年月日]|mmm|e(?![+-])/.test(core) || /m\s*[/\-.]|[/\-.]\s*m/.test(core);
   const hasTime = hasAmPm || /[hs时分秒]|上午|下午/.test(core);
   if (hasDate && hasTime) return 'datetime';
   if (hasDate) return 'date';

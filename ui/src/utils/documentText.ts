@@ -96,10 +96,74 @@ async function extractOoxmlPackage(
   singleEntry: string,
   slides: boolean,
 ): Promise<string> {
-  if (!slides) {
-    return extractWordprocessingXml(await readZipText(bytes, singleEntry));
-  }
   const index = parseZipIndex(bytes);
+  const dec = new TextDecoder('utf-8');
+  let totalXmlBytes = 0;
+
+  const readEntryLimited = async (rel: string): Promise<string | null> => {
+    const match = index.entries.find((item) => item.relPath.toLowerCase() === rel.toLowerCase());
+    if (!match) return null;
+    const raw = await extractZipEntry(index, match.relPath);
+    totalXmlBytes += raw.byteLength;
+    if (totalXmlBytes > MAX_DOC_DECOMPRESSED_BYTES) {
+      throw new Error(
+        `文档 XML 解压体积超出安全上限 (48 MB) / Document XML decompressed size exceeds safety limit (48 MB): ${rel}`,
+      );
+    }
+    return dec.decode(raw);
+  };
+
+  if (!slides) {
+    const mainXml = await readEntryLimited(singleEntry);
+    if (mainXml === null) {
+      throw new Error(`文档压缩包中缺少 ${singleEntry} / Document package is missing ${singleEntry}`);
+    }
+    let out = normalizeExtracted(extractWordprocessingXml(mainXml));
+    if (singleEntry.toLowerCase() === 'word/document.xml') {
+      const headerEntries = index.entries
+        .map((e) => e.relPath)
+        .filter((rel) => /^word\/header.*\.xml$/i.test(rel))
+        .sort();
+      const footerEntries = index.entries
+        .map((e) => e.relPath)
+        .filter((rel) => /^word\/footer.*\.xml$/i.test(rel))
+        .sort();
+
+      const headersTxt: string[] = [];
+      for (const hRel of headerEntries) {
+        const hXml = await readEntryLimited(hRel);
+        if (hXml !== null) {
+          const t = normalizeExtracted(extractWordprocessingXml(hXml));
+          if (t) headersTxt.push(t);
+        }
+      }
+      if (headersTxt.length > 0) {
+        out += `\n\n--- Headers ---\n${headersTxt.join('\n')}`;
+      }
+
+      const footersTxt: string[] = [];
+      for (const fRel of footerEntries) {
+        const fXml = await readEntryLimited(fRel);
+        if (fXml !== null) {
+          const t = normalizeExtracted(extractWordprocessingXml(fXml));
+          if (t) footersTxt.push(t);
+        }
+      }
+      if (footersTxt.length > 0) {
+        out += `\n\n--- Footers ---\n${footersTxt.join('\n')}`;
+      }
+
+      const commentsXml = await readEntryLimited('word/comments.xml');
+      if (commentsXml !== null) {
+        const commentsTxt = normalizeExtracted(extractWordprocessingXml(commentsXml));
+        if (commentsTxt) {
+          out += `\n\n--- Comments ---\n${commentsTxt}`;
+        }
+      }
+    }
+    return out;
+  }
+
   const slideEntries = index.entries
     .map((entry) => entry.relPath)
     .filter((rel) => /^ppt\/slides\/slide\d+\.xml$/i.test(rel))
@@ -108,18 +172,20 @@ async function extractOoxmlPackage(
     throw new Error('演示文稿中没有幻灯片正文 / Presentation has no slide text');
   }
   const parts: string[] = [];
-  let totalXmlBytes = 0;
   let totalChars = 0;
-  const dec = new TextDecoder('utf-8');
   for (const rel of slideEntries) {
-    const slideBytes = await extractZipEntry(index, rel);
-    totalXmlBytes += slideBytes.byteLength;
-    if (totalXmlBytes > MAX_DOC_DECOMPRESSED_BYTES) {
-      throw new Error(
-        '演示文稿解压体积超出安全上限 (48 MB) / Presentation decompressed XML size exceeds safety limit (48 MB)',
-      );
+    const slideXml = await readEntryLimited(rel);
+    if (slideXml === null) continue;
+    let slideText = normalizeExtracted(extractWordprocessingXml(slideXml));
+    const num = slideNum(rel);
+    const notesXml = await readEntryLimited(`ppt/notesSlides/notesSlide${num}.xml`);
+    if (notesXml !== null) {
+      const notesTxt = normalizeExtracted(extractWordprocessingXml(notesXml));
+      if (notesTxt) {
+        slideText = slideText ? `${slideText}\n[Notes] ${notesTxt}` : `[Notes] ${notesTxt}`;
+      }
     }
-    const slideText = extractWordprocessingXml(dec.decode(slideBytes));
+    if (!slideText) continue;
     if (totalChars + slideText.length > MAX_EXTRACTED_CHARS) {
       parts.push(slideText.slice(0, Math.max(0, MAX_EXTRACTED_CHARS - totalChars)));
       totalChars = MAX_EXTRACTED_CHARS + 1;

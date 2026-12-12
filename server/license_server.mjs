@@ -1,0 +1,740 @@
+#!/usr/bin/env node
+/**
+ * 明镜比对 ClearDiff — Commercial Checkout & Offline Ed25519 License Server
+ * Zero external dependencies (Node.js >= 20).
+ *
+ * Cryptographically matches `crates/cleardiff-core/src/license.rs` byte-for-byte:
+ *   Token format:  CLEARDIFF1.<base64url(payload_json)>.<base64url(64_byte_ed25519_sig)>
+ *   Signing input: UTF-8 bytes of "CLEARDIFF1." + base64url(payload_json)
+ *
+ * Endpoints:
+ *   GET  /healthz                  - Service health, public key hex, order & license counts
+ *   GET  /api/v1/plans             - Pricing catalog (¥29/年, ¥79 永久, ¥199/席位 团队版)
+ *   POST /api/v1/orders/create     - Create WeChat/Alipay checkout order (returns guest orderToken)
+ *   GET  /api/v1/orders/:orderId   - Poll order status & retrieve signed CLEARDIFF1 certificate once paid
+ *   POST /api/v1/orders/confirm    - (Admin Bearer) Idempotently mark order paid & auto-mint certificate
+ *   POST /api/v1/webhooks/payment  - (HMAC X-ClearDiff-Signature or Admin) Auto-mint on paid / revoke on refund
+ *   POST /api/v1/license/issue     - (Admin Bearer) Mint custom Pro / Team / Enterprise Site offline certificate
+ *   POST /api/v1/license/verify    - Verify Ed25519 token + expiry + revocation status
+ *   POST /api/v1/license/revoke    - (Admin Bearer) Revoke a license ID (e.g. refund)
+ *   GET  /api/v1/admin/overview    - (Admin Bearer) Orders, revenue & issued certificates summary
+ *
+ * CLI utility:
+ *   node server/license_server.mjs --keygen
+ *   node server/license_server.mjs --issue --key-file <keys.json> --edition proLifetime --licensee "张三" --out cert.cdlic
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const SERVER_VERSION = '1.3.0';
+export const LICENSE_PREFIX = 'CLEARDIFF1';
+export const LICENSE_FORMAT_ID = 'cleardiff-license-v1';
+export const MS_PER_DAY = 24 * 60 * 60 * 1000;
+export const YEAR_MS = 365 * MS_PER_DAY;
+export const ORDER_TTL_MS = 30 * 60 * 1000;
+export const MAX_BODY_BYTES = 128 * 1024;
+export const AUTO_UPGRADE_LIFETIME_YEARS = 3;
+
+export const COMMERCIAL_PLANS = Object.freeze([
+  Object.freeze({
+    planId: 'pro_yearly',
+    name: '个人商业 Pro · 按年订阅',
+    edition: 'proYearly',
+    productId: 'cn.fwpt.cleardiff.pro.yearly',
+    priceFen: 2900,
+    priceYuan: 29,
+    priceLabel: '¥29 / 年',
+    unitLabel: '年',
+    minQty: 1,
+    maxQty: 3,
+    defaultSeats: 1,
+    durationDays: 365,
+    features: ['desktop', 'offline-cert'],
+    description: '按用户授权（个人最多 3 台电脑），含 1 年升级维护；累计满 3 年自动升级为永久买断版',
+  }),
+  Object.freeze({
+    planId: 'pro_lifetime',
+    name: '个人商业 Pro · 永久买断',
+    edition: 'proLifetime',
+    productId: 'cn.fwpt.cleardiff.pro.lifetime',
+    priceFen: 7900,
+    priceYuan: 79,
+    priceLabel: '¥79',
+    unitLabel: '一次买断',
+    badge: '推荐 · 最划算',
+    minQty: 1,
+    maxQty: 1,
+    defaultSeats: 1,
+    durationDays: 0,
+    features: ['desktop', 'offline-cert'],
+    description: '一次买断永久使用（个人最多 3 台电脑），比连买 3 年立省 ¥8，含 v1.x 全系列更新与 1 年跨大版本维护',
+  }),
+  Object.freeze({
+    planId: 'team_seat',
+    name: '团队商业版（含无头 CLI）',
+    edition: 'team',
+    productId: 'cn.fwpt.cleardiff.team.seat',
+    priceFen: 19900,
+    priceYuan: 199,
+    priceLabel: '¥199 / 席位',
+    unitLabel: '席位（永久）',
+    minQty: 1,
+    maxQty: 200,
+    defaultSeats: 1,
+    durationDays: 0,
+    features: ['desktop', 'cli', 'offline-cert', 'enterprise-policy', 'audit-log'],
+    description: '永久席位授权，含 CI/CD 无头 CLI 商业许可、企业策略管控与审计套件、离线证书文件及对公开票支持',
+  }),
+]);
+
+export const PLANS_BY_ID = new Map(COMMERCIAL_PLANS.map((p) => [p.planId, p]));
+
+export function generateEd25519Keypair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const pubDer = publicKey.export({ type: 'spki', format: 'der' });
+  const rawPub = pubDer.subarray(pubDer.length - 32);
+  return {
+    createdAt: new Date().toISOString(),
+    product: 'ClearDiff',
+    algorithm: 'Ed25519',
+    publicKeyHex: rawPub.toString('hex'),
+    publicKeyBase64Url: rawPub.toString('base64url'),
+    publicKeyPem: publicKey.export({ type: 'spki', format: 'pem' }),
+    privateKeyPem: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  };
+}
+
+export function extractRawPubkeyBytes(keyObj) {
+  const pubDer = keyObj.export({ type: 'spki', format: 'der' });
+  return pubDer.subarray(pubDer.length - 32);
+}
+
+export function signLicensePayload(payload, privateKeyObj) {
+  const clean = {
+    licenseId: String(payload.licenseId || '').trim(),
+    productId: String(payload.productId || '').trim(),
+    edition: String(payload.edition || '').trim(),
+    licensee: String(payload.licensee || '').trim(),
+    ...(payload.email ? { email: String(payload.email).trim() } : {}),
+    seats: Number.isInteger(payload.seats) && payload.seats >= 0 ? payload.seats : 1,
+    issuedAt: Math.trunc(Number(payload.issuedAt || Date.now())),
+    expiresAt: Math.trunc(Number(payload.expiresAt || 0)),
+    maintenanceUntil: Math.trunc(Number(payload.maintenanceUntil || 0)),
+    features: Array.isArray(payload.features) ? payload.features.map(String) : ['desktop'],
+    ...(payload.orderId ? { orderId: String(payload.orderId).trim() } : {}),
+    ...(payload.notes ? { notes: String(payload.notes).trim() } : {}),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(clean), 'utf8').toString('base64url');
+  const signingInput = `${LICENSE_PREFIX}.${payloadB64}`;
+  const sig = crypto.sign(null, Buffer.from(signingInput, 'utf8'), privateKeyObj);
+  return `${signingInput}.${sig.toString('base64url')}`;
+}
+
+export function buildCdlicEnvelope(token, payload) {
+  return {
+    format: LICENSE_FORMAT_ID,
+    product: 'ClearDiff',
+    token,
+    licensee: payload.licensee,
+    edition: payload.edition,
+    licenseId: payload.licenseId,
+  };
+}
+
+export function verifyLicenseToken(token, publicKeyObj, nowMs = Date.now()) {
+  const trimmed = String(token || '').trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || parts[0] !== LICENSE_PREFIX) {
+    return { valid: false, error: 'Malformed CLEARDIFF1 token' };
+  }
+  const [, payloadB64, sigB64] = parts;
+  let sigBytes;
+  try {
+    sigBytes = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return { valid: false, error: 'Invalid signature encoding' };
+  }
+  if (sigBytes.length !== 64) {
+    return { valid: false, error: 'Invalid Ed25519 signature length' };
+  }
+  const signingInput = `${LICENSE_PREFIX}.${payloadB64}`;
+  const ok = crypto.verify(null, Buffer.from(signingInput, 'utf8'), publicKeyObj, sigBytes);
+  if (!ok) {
+    return { valid: false, error: 'Signature verification failed' };
+  }
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false, error: 'Corrupted JSON payload' };
+  }
+  const expired = Number(payload.expiresAt || 0) > 0 && nowMs > Number(payload.expiresAt);
+  return { valid: !expired, expired, payload };
+}
+
+function randomId(prefix, bytes = 6) {
+  return `${prefix}-${crypto.randomBytes(bytes).toString('hex').toUpperCase()}`;
+}
+
+function timingSafeStrEqual(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function atomicWriteJson(filePath, obj) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+export function createLicenseServer(options = {}) {
+  const dataDir = options.dataDir || process.env.CLEARDIFF_DATA_DIR || path.resolve(process.cwd(), 'data');
+  const statePath = path.join(dataDir, 'cleardiff_ledger.json');
+  const adminToken = String(options.adminToken ?? process.env.CLEARDIFF_ADMIN_TOKEN ?? '').trim();
+  const webhookSecret = String(options.webhookSecret ?? process.env.CLEARDIFF_WEBHOOK_SECRET ?? '').trim();
+
+  let privateKeyObj;
+  let publicKeyObj;
+  if (options.privateKeyPem) {
+    privateKeyObj = crypto.createPrivateKey(options.privateKeyPem);
+    publicKeyObj = crypto.createPublicKey(privateKeyObj);
+  } else if (process.env.CLEARDIFF_LICENSE_KEY_FILE && fs.existsSync(process.env.CLEARDIFF_LICENSE_KEY_FILE)) {
+    const raw = JSON.parse(fs.readFileSync(process.env.CLEARDIFF_LICENSE_KEY_FILE, 'utf8'));
+    privateKeyObj = crypto.createPrivateKey(raw.privateKeyPem);
+    publicKeyObj = crypto.createPublicKey(privateKeyObj);
+  } else if (process.env.CLEARDIFF_PRIVATE_KEY_PEM) {
+    privateKeyObj = crypto.createPrivateKey(process.env.CLEARDIFF_PRIVATE_KEY_PEM.replace(/\\n/g, '\n'));
+    publicKeyObj = crypto.createPublicKey(privateKeyObj);
+  } else {
+    const kp = generateEd25519Keypair();
+    privateKeyObj = crypto.createPrivateKey(kp.privateKeyPem);
+    publicKeyObj = crypto.createPublicKey(kp.publicKeyPem);
+  }
+
+  const pubKeyHex = extractRawPubkeyBytes(publicKeyObj).toString('hex');
+
+  let ledger = { orders: {}, licenses: {}, revoked: {} };
+  if (fs.existsSync(statePath)) {
+    try {
+      const loaded = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      if (loaded && typeof loaded === 'object') {
+        ledger = {
+          orders: loaded.orders || {},
+          licenses: loaded.licenses || {},
+          revoked: loaded.revoked || {},
+        };
+      }
+    } catch {
+      // keep clean ledger on corrupted boot file
+    }
+  }
+
+  function persist() {
+    atomicWriteJson(statePath, ledger);
+  }
+
+  function isAdminAuthorized(req) {
+    if (!adminToken) return false;
+    const auth = String(req.headers.authorization || '').trim();
+    if (!auth.startsWith('Bearer ')) return false;
+    return timingSafeStrEqual(auth.slice(7).trim(), adminToken);
+  }
+
+  function mintCertificateForOrder(order, nowMs = Date.now()) {
+    if (order.licenseId && ledger.licenses[order.licenseId]) {
+      return ledger.licenses[order.licenseId];
+    }
+    const plan = PLANS_BY_ID.get(order.planId);
+    if (!plan) throw new Error(`Unknown plan ${order.planId}`);
+
+    let edition = plan.edition;
+    let productId = plan.productId;
+    let expiresAt = 0;
+    let seats = plan.defaultSeats;
+    let autoUpgradedToLifetime = false;
+
+    if (plan.planId === 'pro_yearly') {
+      const qtyYears = Math.max(1, Math.min(3, Number(order.quantity || 1)));
+      if (qtyYears >= AUTO_UPGRADE_LIFETIME_YEARS) {
+        edition = 'proLifetime';
+        productId = 'cn.fwpt.cleardiff.pro.lifetime';
+        expiresAt = 0;
+        autoUpgradedToLifetime = true;
+      } else {
+        expiresAt = nowMs + qtyYears * YEAR_MS;
+      }
+    } else if (plan.planId === 'team_seat') {
+      seats = Math.max(1, Math.min(200, Number(order.quantity || 1)));
+    }
+
+    const licenseId = randomId('CD-LIC', 5);
+    const payload = {
+      licenseId,
+      productId,
+      edition,
+      licensee: order.licenseeName || order.contactEmail || 'ClearDiff Commercial User',
+      email: order.contactEmail || undefined,
+      seats,
+      issuedAt: nowMs,
+      expiresAt,
+      maintenanceUntil: nowMs + YEAR_MS,
+      features: [...plan.features],
+      orderId: order.orderId,
+      notes: autoUpgradedToLifetime ? 'Auto-upgraded to Lifetime (3+ years)' : undefined,
+    };
+    const token = signLicensePayload(payload, privateKeyObj);
+    const certificate = buildCdlicEnvelope(token, payload);
+    const rec = {
+      licenseId,
+      orderId: order.orderId,
+      status: 'active',
+      payload,
+      token,
+      certificate,
+      createdAt: nowMs,
+    };
+    ledger.licenses[licenseId] = rec;
+    order.status = 'paid';
+    order.paidAt = nowMs;
+    order.licenseId = licenseId;
+    order.licenseToken = token;
+    order.certificate = certificate;
+    persist();
+    return rec;
+  }
+
+  function readBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      req.on('data', (c) => {
+        total += c.length;
+        if (total > MAX_BODY_BYTES) {
+          reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      req.on('error', reject);
+    });
+  }
+
+  function sendJson(res, status, data) {
+    const body = JSON.stringify(data);
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(body);
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || '/', 'http://localhost');
+      const pathname = url.pathname;
+      const method = (req.method || 'GET').toUpperCase();
+
+      if (method === 'OPTIONS') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/healthz') {
+        return sendJson(res, 200, {
+          ok: true,
+          service: 'cleardiff-license-server',
+          version: SERVER_VERSION,
+          publicKeyHex: pubKeyHex,
+          ordersCount: Object.keys(ledger.orders).length,
+          licensesCount: Object.keys(ledger.licenses).length,
+        });
+      }
+
+      if (method === 'GET' && pathname === '/api/v1/plans') {
+        return sendJson(res, 200, {
+          ok: true,
+          currency: 'CNY',
+          plans: COMMERCIAL_PLANS,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/orders/create') {
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const plan = PLANS_BY_ID.get(String(body.planId || 'pro_lifetime').trim());
+        if (!plan) {
+          return sendJson(res, 400, { ok: false, error: '无效的授权方案 / Invalid planId' });
+        }
+        const qty = Math.max(plan.minQty, Math.min(plan.maxQty, Math.trunc(Number(body.quantity || 1))));
+        const payChannel = String(body.payChannel || 'wechat').trim().toLowerCase();
+        if (payChannel !== 'wechat' && payChannel !== 'alipay') {
+          return sendJson(res, 400, { ok: false, error: '仅支持微信或支付宝渠道 / Supported channels: wechat, alipay' });
+        }
+        const licenseeName = String(body.licenseeName || '').trim().slice(0, 120);
+        const contactEmail = String(body.contactEmail || '').trim().slice(0, 120);
+        if (!licenseeName && !contactEmail) {
+          return sendJson(res, 400, { ok: false, error: '请填写授权持有人姓名/企业名称或接收邮箱' });
+        }
+        const now = Date.now();
+        const orderId = randomId('CDORD', 5);
+        const guestToken = crypto.randomBytes(24).toString('base64url');
+        const amountFen = plan.priceFen * qty;
+        const order = {
+          orderId,
+          guestToken,
+          planId: plan.planId,
+          planName: plan.name,
+          quantity: qty,
+          amountFen,
+          payChannel,
+          licenseeName: licenseeName || contactEmail,
+          contactEmail,
+          status: 'pending',
+          createdAt: now,
+          expiresAt: now + ORDER_TTL_MS,
+          paidAt: 0,
+          licenseId: null,
+          licenseToken: null,
+          certificate: null,
+        };
+        ledger.orders[orderId] = order;
+        persist();
+        return sendJson(res, 201, {
+          ok: true,
+          order: {
+            orderId: order.orderId,
+            planId: order.planId,
+            planName: order.planName,
+            quantity: order.quantity,
+            amountFen: order.amountFen,
+            payChannel: order.payChannel,
+            licenseeName: order.licenseeName,
+            contactEmail: order.contactEmail,
+            status: order.status,
+            createdAt: order.createdAt,
+            expiresAt: order.expiresAt,
+          },
+          orderToken: guestToken,
+        });
+      }
+
+      const orderMatch = pathname.match(/^\/api\/v1\/orders\/([A-Za-z0-9_-]+)$/);
+      if (method === 'GET' && orderMatch) {
+        const orderId = orderMatch[1];
+        const order = ledger.orders[orderId];
+        if (!order) {
+          return sendJson(res, 404, { ok: false, error: '订单不存在' });
+        }
+        const headerToken = String(req.headers['x-order-token'] || '').trim();
+        if (!isAdminAuthorized(req) && !timingSafeStrEqual(headerToken, order.guestToken)) {
+          return sendJson(res, 403, { ok: false, error: '无权查看此订单' });
+        }
+        if (order.status === 'pending' && Date.now() > order.expiresAt) {
+          order.status = 'expired';
+          persist();
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          order: {
+            orderId: order.orderId,
+            planId: order.planId,
+            planName: order.planName,
+            quantity: order.quantity,
+            amountFen: order.amountFen,
+            payChannel: order.payChannel,
+            licenseeName: order.licenseeName,
+            contactEmail: order.contactEmail,
+            status: order.status,
+            createdAt: order.createdAt,
+            expiresAt: order.expiresAt,
+            paidAt: order.paidAt,
+            licenseId: order.licenseId,
+            licenseToken: order.status === 'paid' ? order.licenseToken : null,
+            certificate: order.status === 'paid' ? order.certificate : null,
+          },
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/orders/confirm') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const order = ledger.orders[String(body.orderId || '').trim()];
+        if (!order) {
+          return sendJson(res, 404, { ok: false, error: 'Order not found' });
+        }
+        const rec = mintCertificateForOrder(order);
+        return sendJson(res, 200, {
+          ok: true,
+          orderId: order.orderId,
+          status: order.status,
+          licenseId: rec.licenseId,
+          licenseToken: rec.token,
+          certificate: rec.certificate,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/webhooks/payment') {
+        const raw = await readBody(req);
+        const sigHeader = String(req.headers['x-cleardiff-signature'] || '').trim();
+        const sigValid =
+          webhookSecret &&
+          sigHeader &&
+          timingSafeStrEqual(
+            sigHeader,
+            crypto.createHmac('sha256', webhookSecret).update(raw, 'utf8').digest('hex'),
+          );
+        if (!sigValid && !isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Invalid webhook signature' });
+        }
+        const body = raw ? JSON.parse(raw) : {};
+        const event = String(body.event || '').trim().toLowerCase();
+        const order = ledger.orders[String(body.orderId || '').trim()];
+        if (!order) {
+          return sendJson(res, 404, { ok: false, error: 'Order not found' });
+        }
+        if (event === 'paid' || event === 'payment.succeeded') {
+          if (body.amountFen !== undefined && Number(body.amountFen) !== order.amountFen) {
+            return sendJson(res, 400, { ok: false, error: 'Payment amount mismatch' });
+          }
+          const rec = mintCertificateForOrder(order);
+          return sendJson(res, 200, {
+            ok: true,
+            orderId: order.orderId,
+            status: 'paid',
+            licenseId: rec.licenseId,
+          });
+        }
+        if (event === 'refunded' || event === 'payment.refunded') {
+          order.status = 'refunded';
+          if (order.licenseId && ledger.licenses[order.licenseId]) {
+            ledger.licenses[order.licenseId].status = 'revoked';
+            ledger.revoked[order.licenseId] = {
+              revokedAt: Date.now(),
+              reason: String(body.reason || 'refund'),
+            };
+          }
+          persist();
+          return sendJson(res, 200, { ok: true, orderId: order.orderId, status: 'refunded' });
+        }
+        return sendJson(res, 400, { ok: false, error: `Unsupported event '${event}'` });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/license/issue') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const edition = String(body.edition || 'proLifetime').trim();
+        const allowed = new Set(['proYearly', 'proLifetime', 'team', 'enterprise']);
+        if (!allowed.has(edition)) {
+          return sendJson(res, 400, { ok: false, error: `Invalid edition '${edition}'` });
+        }
+        const licensee = String(body.licensee || '').trim();
+        if (!licensee) {
+          return sendJson(res, 400, { ok: false, error: 'licensee is required' });
+        }
+        const now = Date.now();
+        const licenseId = String(body.licenseId || randomId('CD-LIC', 5)).trim();
+        const durationDays =
+          body.durationDays !== undefined
+            ? Number(body.durationDays)
+            : edition === 'proYearly'
+              ? 365
+              : 0;
+        const productId =
+          edition === 'proYearly'
+            ? 'cn.fwpt.cleardiff.pro.yearly'
+            : edition === 'proLifetime'
+              ? 'cn.fwpt.cleardiff.pro.lifetime'
+              : edition === 'team'
+                ? 'cn.fwpt.cleardiff.team.seat'
+                : 'cn.fwpt.cleardiff.enterprise.site';
+        const defaultFeatures =
+          edition === 'team' || edition === 'enterprise'
+            ? ['desktop', 'cli', 'offline-cert', 'enterprise-policy', 'audit-log']
+            : ['desktop', 'offline-cert'];
+        const payload = {
+          licenseId,
+          productId,
+          edition,
+          licensee,
+          email: body.email ? String(body.email).trim() : undefined,
+          seats: body.seats !== undefined ? Math.max(0, Math.trunc(Number(body.seats))) : edition === 'enterprise' ? 0 : 1,
+          issuedAt: now,
+          expiresAt: durationDays > 0 ? now + durationDays * MS_PER_DAY : 0,
+          maintenanceUntil: now + Math.max(1, Number(body.maintenanceYears || 1)) * YEAR_MS,
+          features: Array.isArray(body.features) && body.features.length ? body.features.map(String) : defaultFeatures,
+          orderId: body.orderId ? String(body.orderId).trim() : undefined,
+          notes: body.notes ? String(body.notes).trim() : undefined,
+        };
+        const token = signLicensePayload(payload, privateKeyObj);
+        const certificate = buildCdlicEnvelope(token, payload);
+        ledger.licenses[licenseId] = {
+          licenseId,
+          orderId: payload.orderId || null,
+          status: 'active',
+          payload,
+          token,
+          certificate,
+          createdAt: now,
+        };
+        persist();
+        return sendJson(res, 201, { ok: true, licenseId, token, certificate, payload });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/license/verify') {
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const check = verifyLicenseToken(body.token, publicKeyObj);
+        if (!check.payload) {
+          return sendJson(res, 200, { ok: true, valid: false, error: check.error });
+        }
+        const revoked = Boolean(ledger.revoked[check.payload.licenseId]);
+        return sendJson(res, 200, {
+          ok: true,
+          valid: check.valid && !revoked,
+          expired: Boolean(check.expired),
+          revoked,
+          payload: check.payload,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/license/revoke') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const licenseId = String(body.licenseId || '').trim();
+        if (!licenseId) return sendJson(res, 400, { ok: false, error: 'licenseId is required' });
+        ledger.revoked[licenseId] = {
+          revokedAt: Date.now(),
+          reason: String(body.reason || 'revoked'),
+        };
+        if (ledger.licenses[licenseId]) {
+          ledger.licenses[licenseId].status = 'revoked';
+        }
+        persist();
+        return sendJson(res, 200, { ok: true, licenseId, revoked: true });
+      }
+
+      if (method === 'GET' && pathname === '/api/v1/admin/overview') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const orders = Object.values(ledger.orders);
+        const paidOrders = orders.filter((o) => o.status === 'paid');
+        const revenueFen = paidOrders.reduce((acc, o) => acc + Number(o.amountFen || 0), 0);
+        return sendJson(res, 200, {
+          ok: true,
+          totalOrders: orders.length,
+          paidOrders: paidOrders.length,
+          revenueFen,
+          activeLicenses: Object.values(ledger.licenses).filter((l) => l.status === 'active').length,
+          revokedLicenses: Object.keys(ledger.revoked).length,
+        });
+      }
+
+      return sendJson(res, 404, { ok: false, error: 'Not found' });
+    } catch (err) {
+      const code = err?.statusCode || 500;
+      return sendJson(res, code, { ok: false, error: err?.message || 'Internal error' });
+    }
+  });
+
+  return { server, publicKeyHex: pubKeyHex, ledger };
+}
+
+function runCli(argv) {
+  if (argv.includes('--keygen')) {
+    const kp = generateEd25519Keypair();
+    console.log(JSON.stringify(kp, null, 2));
+    return true;
+  }
+  if (argv.includes('--issue')) {
+    const take = (flag, fallback = '') => {
+      const idx = argv.indexOf(flag);
+      return idx >= 0 && argv[idx + 1] ? argv[idx + 1] : fallback;
+    };
+    const keyFile = take('--key-file');
+    if (!keyFile || !fs.existsSync(keyFile)) {
+      console.error('Error: --key-file <keys.json> is required');
+      process.exit(2);
+    }
+    const keys = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
+    const privateKeyObj = crypto.createPrivateKey(keys.privateKeyPem);
+    const edition = take('--edition', 'proLifetime');
+    const licensee = take('--licensee');
+    if (!licensee) {
+      console.error('Error: --licensee <name> is required');
+      process.exit(2);
+    }
+    const email = take('--email') || undefined;
+    const seats = Number(take('--seats', edition === 'enterprise' ? '0' : '1'));
+    const days = Number(take('--days', edition === 'proYearly' ? '365' : '0'));
+    const now = Date.now();
+    const productId =
+      edition === 'proYearly'
+        ? 'cn.fwpt.cleardiff.pro.yearly'
+        : edition === 'proLifetime'
+          ? 'cn.fwpt.cleardiff.pro.lifetime'
+          : edition === 'team'
+            ? 'cn.fwpt.cleardiff.team.seat'
+            : 'cn.fwpt.cleardiff.enterprise.site';
+    const payload = {
+      licenseId: take('--license-id', randomId('CD-LIC', 5)),
+      productId,
+      edition,
+      licensee,
+      email,
+      seats,
+      issuedAt: now,
+      expiresAt: days > 0 ? now + days * MS_PER_DAY : 0,
+      maintenanceUntil: now + YEAR_MS,
+      features:
+        edition === 'team' || edition === 'enterprise'
+          ? ['desktop', 'cli', 'offline-cert', 'enterprise-policy', 'audit-log']
+          : ['desktop', 'offline-cert'],
+      orderId: take('--order-id') || undefined,
+      notes: take('--notes') || undefined,
+    };
+    const token = signLicensePayload(payload, privateKeyObj);
+    const env = buildCdlicEnvelope(token, payload);
+    const outPath = take('--out');
+    if (outPath) {
+      fs.writeFileSync(outPath, JSON.stringify(env, null, 2) + '\n', 'utf8');
+      console.log(`Wrote signed certificate to ${outPath} (${payload.licenseId})`);
+    } else {
+      console.log(JSON.stringify(env, null, 2));
+    }
+    return true;
+  }
+  return false;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  if (!runCli(process.argv.slice(2))) {
+    const port = Number(process.env.PORT || 8790);
+    const host = process.env.HOST || '0.0.0.0';
+    const { server, publicKeyHex } = createLicenseServer();
+    server.listen(port, host, () => {
+      console.log(`[cleardiff-license-server v${SERVER_VERSION}] listening on http://${host}:${port} (pubkey=${publicKeyHex})`);
+    });
+  }
+}

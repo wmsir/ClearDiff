@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
-import { activeLocale } from '../i18n';
+import { t, tr } from '../i18n';
 import { activeAppDialog, resolveActiveAppDialog } from '../composables/useAppDialog';
 
 const inputValue = ref('');
@@ -10,31 +10,29 @@ const inputRef = ref<HTMLInputElement | HTMLTextAreaElement | null>(null);
 const cancelBtnRef = ref<HTMLButtonElement | null>(null);
 const confirmBtnRef = ref<HTMLButtonElement | null>(null);
 
-const isEn = computed(() => activeLocale.value === 'en-US');
-
-const brandName = computed(() => (isEn.value ? 'ClearDiff' : '明镜比对 ClearDiff'));
+const brandName = computed(() => tr('明镜比对 ClearDiff', 'ClearDiff'));
 
 const displaySubtitle = computed(() => {
   const dlg = activeAppDialog.value;
   if (!dlg) return '';
   if (dlg.title) return dlg.title;
-  if (dlg.kind === 'prompt') return isEn.value ? 'Input' : '输入';
-  if (dlg.kind === 'alert') return isEn.value ? 'Notice' : '提示';
-  return dlg.danger ? (isEn.value ? 'Confirm Action' : '危险操作确认') : (isEn.value ? 'Confirm' : '确认操作');
+  if (dlg.kind === 'prompt') return tr('输入', 'Input');
+  if (dlg.kind === 'alert') return tr('提示', 'Notice');
+  return dlg.danger ? tr('危险操作确认', 'Confirm Action') : tr('确认操作', 'Confirm');
 });
 
 const confirmLabel = computed(() => {
   const dlg = activeAppDialog.value;
   if (!dlg) return '';
   if (dlg.confirmText) return dlg.confirmText;
-  if (dlg.kind === 'alert') return isEn.value ? 'OK' : '我知道了';
-  return isEn.value ? 'Confirm' : '确定';
+  if (dlg.kind === 'alert') return tr('我知道了', 'OK');
+  return tr('确定', 'Confirm');
 });
 
 const cancelLabel = computed(() => {
   const dlg = activeAppDialog.value;
   if (!dlg) return '';
-  return dlg.cancelText || (isEn.value ? 'Cancel' : '取消');
+  return dlg.cancelText || t('cancel');
 });
 
 watch(
@@ -174,7 +172,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown, true));
               v-model="inputValue"
               class="input mono app-dialog-textarea"
               rows="6"
-              :placeholder="activeAppDialog.placeholder || (isEn ? 'Paste text here (Ctrl+Enter to confirm)...' : '在此粘贴内容（Ctrl+Enter 确认）...')"
+              :placeholder="activeAppDialog.placeholder || t('dialogPastePlaceholder')"
             />
             <input
               v-else

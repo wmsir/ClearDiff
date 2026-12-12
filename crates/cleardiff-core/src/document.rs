@@ -5,6 +5,9 @@
 
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use encoding_rs::{Encoding, GB18030, UTF_8, WINDOWS_1252};
 use zip::ZipArchive;
@@ -15,6 +18,31 @@ const MAX_ZIP_ENTRIES: usize = 20_000;
 const MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL_XML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED_CHARS: usize = 8_000_000;
+const MAX_PDF_INPUT_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_PDF_TIMEOUT_SECS: u64 = 15;
+const MAX_CONCURRENT_PDF_WORKERS: usize = 4;
+
+static ACTIVE_PDF_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Machine-detectable prefix included in parse errors when an encrypted PDF needs a password.
+pub const PDF_ENCRYPTED_ERROR_TAG: &str = "[CLEARDIFF_PDF_ENCRYPTED]";
+
+#[derive(Debug, Clone)]
+pub struct DocumentExtractOptions {
+    pub pdf_password: Option<String>,
+    pub pdf_timeout_secs: u64,
+    pub include_comments_and_headers: bool,
+}
+
+impl Default for DocumentExtractOptions {
+    fn default() -> Self {
+        Self {
+            pdf_password: None,
+            pdf_timeout_secs: DEFAULT_PDF_TIMEOUT_SECS,
+            include_comments_and_headers: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ExtractedDocument {
@@ -47,17 +75,26 @@ pub fn document_format_of_name(name: &str) -> Option<&'static str> {
 
 /// Extracts comparable body text. `Ok(None)` means the file name is not a document format.
 pub fn extract_document_bytes(file_name: &str, raw: &[u8]) -> CoreResult<Option<ExtractedDocument>> {
+    extract_document_bytes_with_options(file_name, raw, &DocumentExtractOptions::default())
+}
+
+/// Extracts comparable document text with optional PDF password, timeout, and comment/header extraction.
+pub fn extract_document_bytes_with_options(
+    file_name: &str,
+    raw: &[u8],
+    opts: &DocumentExtractOptions,
+) -> CoreResult<Option<ExtractedDocument>> {
     let Some(format_id) = document_format_of_name(file_name) else {
         return Ok(None);
     };
     let text = match format_id {
-        "docx" => extract_ooxml_package(raw, "word/document.xml", false)?,
+        "docx" => extract_ooxml_package(raw, "word/document.xml", false, opts.include_comments_and_headers)?,
         "doc" => extract_legacy_doc(raw)?,
-        "pptx" => extract_ooxml_package(raw, "", true)?,
+        "pptx" => extract_ooxml_package(raw, "", true, opts.include_comments_and_headers)?,
         "ppt" => extract_legacy_ppt(raw)?,
         "odt" | "odp" => extract_odf_package(raw)?,
         "rtf" => extract_rtf(raw)?,
-        "pdf" => extract_pdf(raw)?,
+        "pdf" => extract_pdf_with_options(raw, opts)?,
         _ => {
             return Err(CoreError::Internal(format!(
                 "unhandled document format {format_id}"
@@ -84,14 +121,14 @@ fn finish_text(format_id: &'static str, raw: String) -> ExtractedDocument {
 
 fn note_for(format_id: &str) -> String {
     match format_id {
-        "docx" => "Word 正文（已按接受全部修订处理，不含页眉页脚与图片） / Word body with revisions accepted; headers, footers, and images are not included".into(),
+        "docx" => "Word 正文（已提取表格、页眉页脚与批注，按接受修订处理，不含图片） / Word body (tables, headers/footers & comments included; revisions accepted; images excluded)".into(),
         "doc" => "Word 97-2003 (.doc) 正文（不含页眉页脚、批注与图片） / Legacy Word (.doc) body text; headers, footers, comments, and images are not included".into(),
-        "pptx" => "演示文稿幻灯片正文（不含图片与版式） / Slide text only; pictures and layout are not included".into(),
+        "pptx" => "演示文稿幻灯片正文与备注（不含图片与版式） / Slide text & speaker notes; pictures and layout are not included".into(),
         "ppt" => "PowerPoint 97-2003 (.ppt) 幻灯片正文（不含图片与版式） / Legacy PowerPoint (.ppt) slide text; pictures and layout are not included".into(),
         "odt" => "ODT 正文（不含图片） / ODT body text; images are not included".into(),
         "odp" => "ODP 幻灯片正文（不含图片） / ODP slide text; images are not included".into(),
         "rtf" => "RTF 正文（不含图片与页眉页脚） / RTF body text; images and headers are not included".into(),
-        "pdf" => "PDF 文本层（不含图片与版式；扫描件、加密文件和部分中文编码可能无法提取） / PDF text layer; scans, encrypted files, and some CJK encodings may not extract".into(),
+        "pdf" => "PDF 文本层（支持输入密码解密；不含图片与版式；扫描件需先做 OCR） / PDF text layer (supports password decryption; scans require OCR first)".into(),
         _ => "文档正文提取 / Extracted document text".into(),
     }
 }
@@ -116,7 +153,12 @@ fn normalize_extracted(text: &str) -> String {
     out.trim().to_string()
 }
 
-fn extract_ooxml_package(raw: &[u8], single: &str, slides: bool) -> CoreResult<String> {
+fn extract_ooxml_package(
+    raw: &[u8],
+    single: &str,
+    slides: bool,
+    include_extras: bool,
+) -> CoreResult<String> {
     let mut archive = open_zip(raw)?;
     let mut total_xml_bytes = 0u64;
     if slides {
@@ -139,13 +181,31 @@ fn extract_ooxml_package(raw: &[u8], single: &str, slides: bool) -> CoreResult<S
         slide_entries.sort_by_key(|(idx, _, _)| *idx);
         let mut out = String::new();
         let mut total_chars = 0usize;
-        for (_, zip_idx, name) in slide_entries {
+        for (slide_num, zip_idx, name) in slide_entries {
             let remaining = MAX_TOTAL_XML_BYTES.saturating_sub(total_xml_bytes);
-            let mut file = archive.by_index(zip_idx).map_err(zip_err)?;
-            let bytes = read_limited(&mut file, &name, remaining)?;
+            let bytes = {
+                let mut file = archive.by_index(zip_idx).map_err(zip_err)?;
+                read_limited(&mut file, &name, remaining)?
+            };
             total_xml_bytes = total_xml_bytes.saturating_add(bytes.len() as u64);
             let xml = String::from_utf8_lossy(&bytes);
-            let slide_text = normalize_extracted(&extract_ooxml(&xml));
+            let mut slide_text = normalize_extracted(&extract_ooxml(&xml));
+            if include_extras {
+                let notes_name = format!("ppt/notesSlides/notesSlide{slide_num}.xml");
+                if let Some(notes_bytes) =
+                    read_zip_named(&mut archive, &notes_name, &mut total_xml_bytes)?
+                {
+                    let notes_txt =
+                        normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&notes_bytes)));
+                    if !notes_txt.is_empty() {
+                        if !slide_text.is_empty() {
+                            slide_text.push('\n');
+                        }
+                        slide_text.push_str("[Notes] ");
+                        slide_text.push_str(&notes_txt);
+                    }
+                }
+            }
             if !slide_text.is_empty() {
                 if !out.is_empty() {
                     out.push('\n');
@@ -165,7 +225,64 @@ fn extract_ooxml_package(raw: &[u8], single: &str, slides: bool) -> CoreResult<S
             "压缩包中缺少 {single} / Office package is missing {single}"
         ))
     })?;
-    Ok(extract_ooxml(&String::from_utf8_lossy(&xml)))
+    let mut out = normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&xml)));
+    if include_extras && single.eq_ignore_ascii_case("word/document.xml") {
+        let mut header_names = Vec::new();
+        let mut footer_names = Vec::new();
+        for i in 0..archive.len() {
+            if let Some(raw_name) = archive.name_for_index(i) {
+                let n = raw_name.replace('\\', "/");
+                let low = n.to_ascii_lowercase();
+                if low.starts_with("word/header") && low.ends_with(".xml") {
+                    header_names.push(n);
+                } else if low.starts_with("word/footer") && low.ends_with(".xml") {
+                    footer_names.push(n);
+                }
+            }
+        }
+        header_names.sort();
+        footer_names.sort();
+
+        let mut headers_txt = Vec::new();
+        for hn in &header_names {
+            if let Some(b) = read_zip_named(&mut archive, hn, &mut total_xml_bytes)? {
+                let t = normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&b)));
+                if !t.is_empty() {
+                    headers_txt.push(t);
+                }
+            }
+        }
+        if !headers_txt.is_empty() {
+            out.push_str("\n\n--- Headers ---\n");
+            out.push_str(&headers_txt.join("\n"));
+        }
+
+        let mut footers_txt = Vec::new();
+        for fn_name in &footer_names {
+            if let Some(b) = read_zip_named(&mut archive, fn_name, &mut total_xml_bytes)? {
+                let t = normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&b)));
+                if !t.is_empty() {
+                    footers_txt.push(t);
+                }
+            }
+        }
+        if !footers_txt.is_empty() {
+            out.push_str("\n\n--- Footers ---\n");
+            out.push_str(&footers_txt.join("\n"));
+        }
+
+        if let Some(comments_bytes) =
+            read_zip_named(&mut archive, "word/comments.xml", &mut total_xml_bytes)?
+        {
+            let comments_txt =
+                normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&comments_bytes)));
+            if !comments_txt.is_empty() {
+                out.push_str("\n\n--- Comments ---\n");
+                out.push_str(&comments_txt);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn extract_odf_package(raw: &[u8]) -> CoreResult<String> {
@@ -594,26 +711,134 @@ fn extract_odf(xml: &str) -> String {
     out
 }
 
+fn try_decrypt_pdf_if_needed(
+    slice: &[u8],
+    password: Option<&str>,
+) -> Result<Option<Vec<u8>>, CoreError> {
+    let load_res = crate::with_suppressed_panic_hook(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lopdf::Document::load_mem(slice)
+        }))
+    });
+    let Ok(Ok(mut doc)) = load_res else {
+        return Ok(None);
+    };
+    if !doc.is_encrypted() {
+        return Ok(None);
+    }
+    let pwd = password.unwrap_or("");
+    let decrypt_res = crate::with_suppressed_panic_hook(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| doc.decrypt(pwd)))
+    });
+    match decrypt_res {
+        Ok(Ok(())) => {
+            let mut buf = Vec::new();
+            if doc.save_to(&mut buf).is_ok() && !buf.is_empty() {
+                Ok(Some(buf))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => {
+            if password.is_some_and(|p| !p.is_empty()) {
+                Err(CoreError::ParseError(format!(
+                    "{PDF_ENCRYPTED_ERROR_TAG} PDF 密码不正确，请重新输入 / Incorrect PDF password, please try again"
+                )))
+            } else {
+                Err(CoreError::ParseError(format!(
+                    "{PDF_ENCRYPTED_ERROR_TAG} PDF 已加密，请输入打开密码 / This PDF is encrypted; enter its password to unlock"
+                )))
+            }
+        }
+    }
+}
+
+struct PdfWorkerSlot;
+impl Drop for PdfWorkerSlot {
+    fn drop(&mut self) {
+        ACTIVE_PDF_WORKERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[allow(clippy::cognitive_complexity)]
-fn extract_pdf(raw: &[u8]) -> CoreResult<String> {
+fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreResult<String> {
+    if raw.len() > MAX_PDF_INPUT_BYTES {
+        return Err(CoreError::FileTooLarge(
+            "PDF 超过 64MB 正文提取安全上限，请改用十六进制对比 / PDF exceeds 64MB extraction limit; use Hex Compare".into(),
+        ));
+    }
     let head = &raw[..raw.len().min(1024)];
     let Some(pdf_pos) = head.windows(5).position(|w| w == b"%PDF-") else {
         return Err(CoreError::ParseError(
             "不是有效的 PDF / Not a valid PDF".into(),
         ));
     };
-    let try_extract = |slice: &[u8]| {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pdf_extract::extract_text_from_mem(slice)
-        }))
-    };
-    let mut caught = try_extract(&raw[pdf_pos..]);
-    if pdf_pos > 0 && !matches!(caught, Ok(Ok(_))) {
-        let fallback = try_extract(raw);
-        if matches!(fallback, Ok(Ok(_))) {
-            caught = fallback;
-        }
+
+    // Decrypt password-protected PDFs before handing to pdf-extract.
+    let decrypted_override = try_decrypt_pdf_if_needed(&raw[pdf_pos..], opts.pdf_password.as_deref())?;
+
+    // Guard concurrent parser workers so malformed hanging PDFs cannot exhaust thread/RAM budgets.
+    let prev_workers = ACTIVE_PDF_WORKERS.fetch_add(1, Ordering::SeqCst);
+    if prev_workers >= MAX_CONCURRENT_PDF_WORKERS {
+        ACTIVE_PDF_WORKERS.fetch_sub(1, Ordering::SeqCst);
+        return Err(CoreError::ParseError(
+            "当前有过多 PDF 正在后台解析，请稍后重试 / Too many PDF extractions in progress; please retry shortly".into(),
+        ));
     }
+
+    let payload_primary = match decrypted_override {
+        Some(buf) => buf,
+        None => raw[pdf_pos..].to_vec(),
+    };
+    let payload_fallback = if pdf_pos > 0 { Some(raw.to_vec()) } else { None };
+    let timeout_secs = opts.pdf_timeout_secs.clamp(1, 120);
+
+    let (tx, rx) = mpsc::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name("pdf-extract-worker".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let _slot = PdfWorkerSlot;
+            let run_one = |slice: &[u8]| {
+                crate::with_suppressed_panic_hook(|| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pdf_extract::extract_text_from_mem(slice)
+                    }))
+                })
+            };
+            let mut caught = run_one(&payload_primary);
+            if !matches!(caught, Ok(Ok(_))) {
+                if let Some(fb) = payload_fallback.as_deref() {
+                    let fallback = run_one(fb);
+                    if matches!(fallback, Ok(Ok(_))) {
+                        caught = fallback;
+                    }
+                }
+            }
+            let _ = tx.send(caught);
+        });
+
+    if let Err(err) = spawn_res {
+        ACTIVE_PDF_WORKERS.fetch_sub(1, Ordering::SeqCst);
+        return Err(CoreError::Internal(format!(
+            "无法启动 PDF 解析线程 / Failed to spawn PDF worker: {err}"
+        )));
+    }
+
+    let caught = match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            return Err(CoreError::ParseError(format!(
+                "PDF 解析超时（超过 {timeout_secs} 秒，文件可能构造畸形或过于复杂）。请另存为 DOCX 或改用十六进制对比 / PDF extraction timed out after {timeout_secs}s (malformed or overly complex PDF). Save as DOCX or use Hex Compare."
+            )));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(CoreError::ParseError(
+                "PDF 解析工作线程意外中止 / PDF worker terminated unexpectedly".into(),
+            ));
+        }
+    };
+
     let text = match caught {
         Ok(Ok(text)) => text.replace('\u{c}', "\n\n"),
         Ok(Err(err)) => {
@@ -621,10 +846,9 @@ fn extract_pdf(raw: &[u8]) -> CoreResult<String> {
             let lower = msg.to_ascii_lowercase();
             if lower.contains("encrypt") || lower.contains("password") || lower.contains("decrypt")
             {
-                return Err(CoreError::ParseError(
-                    "PDF 已加密，当前版本不能输入打开密码 / This PDF is encrypted and password entry is not supported yet"
-                        .into(),
-                ));
+                return Err(CoreError::ParseError(format!(
+                    "{PDF_ENCRYPTED_ERROR_TAG} PDF 已加密，请输入打开密码 / This PDF is encrypted; enter its password to unlock"
+                )));
             }
             return Err(CoreError::ParseError(format!(
                 "无法从 PDF 提取文本层（可能是扫描件或无文本）: {msg} / Could not extract a PDF text layer (it may be a scan)"
@@ -1690,7 +1914,7 @@ fn extract_legacy_doc(raw: &[u8]) -> CoreResult<String> {
         return extract_rtf(trimmed);
     }
     if trimmed.starts_with(b"PK\x03\x04") {
-        return extract_ooxml_package(trimmed, "word/document.xml", false);
+        return extract_ooxml_package(trimmed, "word/document.xml", false, true);
     }
     if starts_with_ascii_ci(trimmed, b"<html")
         || starts_with_ascii_ci(trimmed, b"<!doctype")
@@ -2011,7 +2235,7 @@ fn format_ppt_slide_group(slides: &[String]) -> String {
 fn extract_legacy_ppt(raw: &[u8]) -> CoreResult<String> {
     let trimmed = trim_bom_and_ascii_ws(raw);
     if trimmed.starts_with(b"PK\x03\x04") {
-        return extract_ooxml_package(trimmed, "", true);
+        return extract_ooxml_package(trimmed, "", true, true);
     }
     let cfbf = CfbfArchive::parse(raw)?;
     let ppt_stream = cfbf.read_stream("PowerPoint Document")?;
@@ -2633,5 +2857,53 @@ mod tests {
             msg.contains("循环") || msg.contains("Cycle"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn shared_cross_engine_golden_fixtures_match_expected() {
+        let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("documents");
+        let expected_raw = std::fs::read_to_string(fixtures_dir.join("expected.json"))
+            .expect("tests/fixtures/documents/expected.json must exist");
+        let expected: serde_json::Value = serde_json::from_str(&expected_raw).unwrap();
+        let map = expected.as_object().unwrap();
+        assert!(map.len() >= 5);
+
+        for (file_name, spec) in map {
+            let bytes = std::fs::read(fixtures_dir.join(file_name))
+                .unwrap_or_else(|e| panic!("failed reading fixture {file_name}: {e}"));
+            let extracted = extract_document_bytes(file_name, &bytes)
+                .unwrap_or_else(|e| panic!("Rust failed extracting {file_name}: {e}"))
+                .unwrap_or_else(|| panic!("Rust did not recognize {file_name}"));
+            if let Some(exact) = spec.get("exactNormalized").and_then(|v| v.as_str()) {
+                assert_eq!(
+                    extracted.text, exact,
+                    "Rust exactNormalized mismatch on {file_name}"
+                );
+            }
+            if let Some(arr) = spec.get("mustContain").and_then(|v| v.as_array()) {
+                for needle in arr {
+                    let s = needle.as_str().unwrap();
+                    assert!(
+                        extracted.text.contains(s),
+                        "Rust output for {file_name} missing '{s}'; got:\n{}",
+                        extracted.text
+                    );
+                }
+            }
+            if let Some(arr) = spec.get("mustNotContain").and_then(|v| v.as_array()) {
+                for needle in arr {
+                    let s = needle.as_str().unwrap();
+                    assert!(
+                        !extracted.text.contains(s),
+                        "Rust output for {file_name} unexpectedly contained '{s}'"
+                    );
+                }
+            }
+        }
     }
 }

@@ -40,6 +40,11 @@ pub fn init(workspace_dir: &Path, portable: bool) {
     let _ = HOOK_INSTALLED.get_or_init(|| {
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            // Do not record false crash reports for expected `catch_unwind` boundaries
+            // (e.g. malformed PDF files caught cleanly inside `cleardiff_core::document`).
+            if cleardiff_core::is_panic_hook_suppressed() {
+                return;
+            }
             let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
                 (*s).to_string()
             } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -234,6 +239,41 @@ mod tests {
         assert!(report.contains("sample warning with newline"));
         assert!(report.contains("crash-20261207-120000.log"));
         assert!(report.contains("synthetic test"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn suppressed_panic_hook_does_not_write_false_crash_report() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff-diag-suppress-{}",
+            uuid::Uuid::new_v4()
+        ));
+        init(&tmp, false);
+        let dir = logs_dir_for(&tmp);
+        let before: usize = fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("crash-"))
+            .count();
+
+        let caught = cleardiff_core::with_suppressed_panic_hook(|| {
+            std::panic::catch_unwind(|| {
+                panic!("simulated malformed PDF panic");
+            })
+        });
+        assert!(caught.is_err());
+
+        let after: usize = fs::read_dir(&dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("crash-"))
+            .count();
+        assert_eq!(before, after, "suppressed panic must not emit crash-*.log");
 
         let _ = fs::remove_dir_all(&tmp);
     }

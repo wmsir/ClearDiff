@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import Icon from './Icon.vue';
-import { activeLocale, t } from '../i18n';
+import { t } from '../i18n';
 import type { RecentComparison, SavedSession, SessionKind, ShellMenuStatus } from '../api/types';
 import { isTauriRuntime } from '../api/ipc';
 import { basename } from '../utils/format';
@@ -114,18 +114,15 @@ function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return '';
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  const isEn = activeLocale.value === 'en-US';
-  if (diffSec < 60) return isEn ? 'just now' : '刚刚';
+  if (diffSec < 60) return t('timeJustNow');
   if (diffSec < 3600) {
-    const m = Math.floor(diffSec / 60);
-    return isEn ? `${m}m ago` : `${m} 分钟前`;
+    return t('timeMinsAgo', { n: Math.floor(diffSec / 60) });
   }
   if (diffSec < 86400) {
-    const h = Math.floor(diffSec / 3600);
-    return isEn ? `${h}h ago` : `${h} 小时前`;
+    return t('timeHoursAgo', { n: Math.floor(diffSec / 3600) });
   }
   const d = Math.floor(diffSec / 86400);
-  if (d < 30) return isEn ? `${d}d ago` : `${d} 天前`;
+  if (d < 30) return t('timeDaysAgo', { n: d });
   const dt = new Date(ts);
   return `${dt.getMonth() + 1}/${dt.getDate()}`;
 }
@@ -162,19 +159,19 @@ function formatRelativeTime(iso: string): string {
             <button
               class="hs-mini-btn"
               type="button"
-              :title="activeLocale === 'en-US' ? 'Import sessions (.json)' : '导入会话配置 (.json)'"
+              :title="t('homeImportTitle')"
               @click="emit('import-sessions')"
             >
-              {{ activeLocale === 'en-US' ? 'Import' : '导入' }}
+              {{ t('homeImportBtn') }}
             </button>
             <button
               v-if="sessions.length > 0"
               class="hs-mini-btn"
               type="button"
-              :title="activeLocale === 'en-US' ? 'Export saved sessions (.json)' : '导出已保存会话 (.json)'"
+              :title="t('homeExportTitle')"
               @click="emit('export-sessions')"
             >
-              {{ activeLocale === 'en-US' ? 'Export' : '导出' }}
+              {{ t('homeExportBtn') }}
             </button>
             <span class="stat-pill">{{ filteredSessions.length }}</span>
           </div>
@@ -236,10 +233,10 @@ function formatRelativeTime(iso: string): string {
               v-if="recents.length > 0"
               class="hs-mini-btn danger"
               type="button"
-              :title="activeLocale === 'en-US' ? 'Clear all recent history' : '清空全部最近记录'"
+              :title="t('homeClearRecentsTitle')"
               @click="emit('clear-recents')"
             >
-              {{ activeLocale === 'en-US' ? 'Clear' : '清空' }}
+              {{ t('homeClearBtn') }}
             </button>
             <span class="stat-pill">{{ filteredRecents.length }}</span>
           </div>
@@ -277,8 +274,8 @@ function formatRelativeTime(iso: string): string {
             <button
               class="hs-del"
               type="button"
-              :title="activeLocale === 'en-US' ? 'Remove from history' : '删除此条记录'"
-              :aria-label="activeLocale === 'en-US' ? 'Remove from history' : '删除此条记录'"
+              :title="t('homeRemoveRecentTitle')"
+              :aria-label="t('homeRemoveRecentTitle')"
               @click.stop="emit('delete-recent', r.id)"
             >
               <Icon name="close" :size="11" />
@@ -294,9 +291,7 @@ function formatRelativeTime(iso: string): string {
         <div>
           <h1 class="hero-title">{{ t('appName') }}</h1>
           <p class="hero-sub">
-            {{ activeLocale === 'en-US'
-              ? 'Professional Local Offline File & Folder Compare Suite'
-              : '专业纯本地离线文件与目录对比合并工作台' }}
+            {{ t('homeHeroSub') }}
           </p>
         </div>
         <div class="hero-badges">
@@ -334,7 +329,7 @@ function formatRelativeTime(iso: string): string {
           <div class="sc-title">
             {{ t(card.titleKey) }}
             <span v-if="card.kind === 'gitCompare' && !isDesktopNative" class="sc-sample-pill">
-              {{ activeLocale === 'en-US' ? 'Sample' : '示例' }}
+              {{ t('homeSamplePill') }}
             </span>
           </div>
           <div class="sc-desc">{{ t(card.descKey) }}</div>
@@ -394,19 +389,17 @@ function formatRelativeTime(iso: string): string {
             </div>
             <span class="stat-pill" :class="shellMenuStatus.registered ? 'green' : 'blue'">
               {{ shellMenuBusy
-                ? (activeLocale === 'en-US' ? 'Applying...' : '处理中...')
+                ? t('osContextMenuBusy')
                 : shellMenuStatus.registered
-                  ? (activeLocale === 'en-US' ? 'Enabled' : '已启用')
-                  : (activeLocale === 'en-US' ? 'Click to Enable' : '一键启用') }}
+                  ? t('osContextMenuEnabled')
+                  : t('homeClickToEnable') }}
             </span>
           </div>
           <div class="sc-title">
-            {{ activeLocale === 'en-US' ? 'Right-Click Quick Compare' : '右键菜单直接对比' }}
+            {{ t('homeRightClickTitle') }}
           </div>
           <div class="sc-desc">
-            {{ activeLocale === 'en-US'
-              ? 'Select 2 files or 2 folders in file explorer and right-click "Compare with ClearDiff" directly'
-              : '在文件管理器中选中 2 个文件或 2 个文件夹，右键「使用 ClearDiff 对比」一键进入对比' }}
+            {{ t('homeRightClickDesc') }}
           </div>
         </div>
       </div>

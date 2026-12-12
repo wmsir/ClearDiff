@@ -18,15 +18,20 @@ use std::path::{Component, Path, PathBuf};
 use cleardiff_core::encoding::MAX_TEXT_FILE_BYTES;
 use cleardiff_core::{
     atomic_write_bytes, clean_display_path, decode_bytes_raw, detect_session_kind,
-    document_format_of_path, read_text_file, resolve_user_path, validate_path, SessionKind,
+    document_format_of_path, install_license, load_enterprise_policy, load_license_status,
+    read_text_file, read_text_file_with_options, resolve_user_path, validate_path, SessionKind,
+    TextReadOptions,
 };
 use cleardiff_diff::{
-    diff_texts, export_text_diff_html, export_unified_patch, DiffAlgorithmKind, DiffRowKind,
-    TextDiffOptions, WhitespaceRule,
+    apply_patch_text, diff_texts, export_text_diff_html, export_unified_patch, merge_three_way,
+    DiffAlgorithmKind, DiffRowKind, MergeHunkKind, PatchApplyOptions, TextDiffOptions,
+    WhitespaceRule,
 };
 use cleardiff_fs::{
-    compare_folders, export_folder_diff_csv, export_folder_diff_html, CompareCriteria,
-    FolderCompareOptions, FolderDiffStatus,
+    compare_folders, compare_folders_three_way, execute_folder_merge_with_options,
+    execute_folder_sync_with_options, export_folder_diff_csv, export_folder_diff_html,
+    plan_folder_sync, CompareCriteria, FolderCompareOptions, FolderDiffStatus, FolderMergeAction,
+    SyncPreset,
 };
 use cleardiff_git::{
     compare_git_refs, compare_git_refs_merge_base, export_git_diff_html, export_git_diff_patch,
@@ -45,6 +50,7 @@ pub const EXIT_ERROR: i32 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliKind {
     Text,
+    Document,
     Folder,
     Table,
     Hex,
@@ -56,13 +62,14 @@ impl CliKind {
     fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "txt" => Ok(Self::Text),
+            "document" | "doc" | "office" | "pdf" => Ok(Self::Document),
             "folder" | "dir" | "directory" => Ok(Self::Folder),
             "table" | "csv" | "excel" => Ok(Self::Table),
             "hex" | "binary" | "bin" => Ok(Self::Hex),
             "picture" | "image" | "img" => Ok(Self::Picture),
             "git" => Ok(Self::Git),
             other => Err(format!(
-                "unknown --kind '{other}' (expected text|folder|table|hex|picture|git)"
+                "unknown --kind '{other}' (expected text|document|folder|table|hex|picture|git)"
             )),
         }
     }
@@ -85,6 +92,7 @@ impl CliKind {
     fn label(self) -> &'static str {
         match self {
             Self::Text => "text",
+            Self::Document => "document",
             Self::Folder => "folder",
             Self::Table => "table",
             Self::Hex => "hex",
@@ -130,6 +138,22 @@ pub struct CliOptions {
     pub rules: Vec<String>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    pub pdf_password: Option<String>,
+    /// Headless folder sync preset (`update-lr|update-rl|mirror-lr|mirror-rl|two-way`).
+    pub sync_preset: Option<String>,
+    /// Headless 3-way merge (`<left> <base> <right>` -> `--output <path>`).
+    pub merge: bool,
+    /// Conflict resolution strategy for headless `--merge` (`markers|ours|theirs|fail`).
+    pub conflict_policy: Option<String>,
+    /// Headless patch apply (`--apply-patch` `<patchFile>` `<targetFile>`).
+    pub apply_patch: bool,
+    pub output: Option<String>,
+    pub fuzz: Option<usize>,
+    pub reverse: bool,
+    pub dry_run: bool,
+    pub permanent_delete: bool,
+    pub license_status: bool,
+    pub activate_license: Option<String>,
     pub quiet: bool,
     pub exit_code: bool,
     pub help: bool,
@@ -140,6 +164,11 @@ pub struct CliOptions {
 const HEADLESS_FLAGS: &[&str] = &[
     "--report",
     "-o",
+    "--sync",
+    "--merge",
+    "--apply-patch",
+    "--license-status",
+    "--activate-license",
     "--quiet",
     "-q",
     "--exit-code",
@@ -209,6 +238,25 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--rules" | "-r" => opts.rules.extend(split_list(&take_value("--rules")?)),
             "--include" => opts.include.extend(split_list(&take_value("--include")?)),
             "--exclude" => opts.exclude.extend(split_list(&take_value("--exclude")?)),
+            "--pdf-password" => opts.pdf_password = Some(take_value("--pdf-password")?),
+            "--sync" => opts.sync_preset = Some(take_value("--sync")?),
+            "--merge" => opts.merge = true,
+            "--conflict-policy" => opts.conflict_policy = Some(take_value("--conflict-policy")?),
+            "--apply-patch" => opts.apply_patch = true,
+            "--output" => opts.output = Some(take_value("--output")?),
+            "--fuzz" => {
+                let raw_fuzz = take_value("--fuzz")?;
+                opts.fuzz = Some(
+                    raw_fuzz
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid --fuzz '{raw_fuzz}'"))?,
+                );
+            }
+            "--reverse" => opts.reverse = true,
+            "--dry-run" => opts.dry_run = true,
+            "--permanent-delete" => opts.permanent_delete = true,
+            "--license-status" => opts.license_status = true,
+            "--activate-license" => opts.activate_license = Some(take_value("--activate-license")?),
             "--quiet" | "-q" => opts.quiet = true,
             "--exit-code" => opts.exit_code = true,
             "--help" | "-h" | "/?" => opts.help = true,
@@ -379,13 +427,23 @@ th{{background:#f0f2f5}}td.mono{{font-family:ui-monospace,Consolas,monospace}}tr
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
-    let doc = read_text_file(path, None).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+    read_text_with_password(path, None)
+}
+
+fn read_text_with_password(path: &Path, pdf_password: Option<&str>) -> Result<String, String> {
+    let opts = TextReadOptions {
+        encoding_override: None,
+        max_bytes: None,
+        pdf_password: pdf_password.map(str::to_string),
+    };
+    let doc = read_text_file_with_options(path, &opts)
+        .map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
     Ok(doc.content)
 }
 
-fn read_text_strict_eol(path: &Path) -> Result<String, String> {
+fn read_text_strict_eol(path: &Path, pdf_password: Option<&str>) -> Result<String, String> {
     if document_format_of_path(path).is_some() {
-        return read_text(path);
+        return read_text_with_password(path, pdf_password);
     }
     validate_path(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
     if !path.is_file() {
@@ -451,22 +509,45 @@ fn display(path: &Path) -> String {
     clean_display_path(path)
 }
 
-fn run_text(left: &Path, right: &Path, rules: &Rules, format: Option<ReportFormat>) -> Result<(bool, String, Option<String>), String> {
-    let (l, r) = if rules.text.ignore_line_endings {
-        (read_text(left)?, read_text(right)?)
+fn run_text_or_document(
+    left: &Path,
+    right: &Path,
+    rules: &Rules,
+    format: Option<ReportFormat>,
+    pdf_password: Option<&str>,
+    is_document: bool,
+) -> Result<(bool, String, Option<String>), String> {
+    if is_document
+        && document_format_of_path(left).is_none()
+        && document_format_of_path(right).is_none()
+    {
+        return Err(
+            "--kind document requires at least one office/PDF document (.docx/.doc/.odt/.rtf/.pptx/.ppt/.odp/.pdf)"
+                .into(),
+        );
+    }
+    let (l, r) = if is_document || rules.text.ignore_line_endings {
+        (
+            read_text_with_password(left, pdf_password)?,
+            read_text_with_password(right, pdf_password)?,
+        )
     } else {
-        (read_text_strict_eol(left)?, read_text_strict_eol(right)?)
+        (
+            read_text_strict_eol(left, pdf_password)?,
+            read_text_strict_eol(right, pdf_password)?,
+        )
     };
     let diff = diff_texts(&l, &r, &rules.text);
     let s = &diff.stats;
     let identical = s.changed_lines + s.left_only_lines + s.right_only_lines == 0;
+    let title_kind = if is_document { "Document" } else { "Text" };
     let summary = format!(
         "{} hunk(s): {} changed, {} left-only, {} right-only, {} same line(s)",
         s.total_hunks, s.changed_lines, s.left_only_lines, s.right_only_lines, s.same_lines
     );
     let report = format.map(|f| match f {
         ReportFormat::Html => export_text_diff_html(
-            &format!("ClearDiff Text Report: {} ⇄ {}", display(left), display(right)),
+            &format!("ClearDiff {title_kind} Report: {} ⇄ {}", display(left), display(right)),
             &display(left),
             &display(right),
             &diff,
@@ -841,8 +922,321 @@ fn run_git(
     Ok((identical, summary, report))
 }
 
+fn parse_sync_preset(raw: &str) -> Result<SyncPreset, String> {
+    match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "update-lr" | "update-left-to-right" | "lr" => Ok(SyncPreset::UpdateLeftToRight),
+        "update-rl" | "update-right-to-left" | "rl" => Ok(SyncPreset::UpdateRightToLeft),
+        "mirror-lr" | "mirror-left-to-right" => Ok(SyncPreset::MirrorLeftToRight),
+        "mirror-rl" | "mirror-right-to-left" => Ok(SyncPreset::MirrorRightToLeft),
+        "two-way" | "twoway" | "two-way-update" => Ok(SyncPreset::TwoWayUpdate),
+        other => Err(format!(
+            "unknown --sync preset '{other}' (expected update-lr|update-rl|mirror-lr|mirror-rl|two-way)"
+        )),
+    }
+}
+
+/// Executes headless folder synchronization (`--sync <preset> [--dry-run] <leftDir> <rightDir>`).
+pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if opts.positional.len() < 2 {
+        return Err("--sync expects <leftDir> <rightDir>".into());
+    }
+    let preset_raw = opts.sync_preset.as_deref().unwrap_or("update-lr");
+    let preset = parse_sync_preset(preset_raw)?;
+    let rules = parse_rules(&opts.rules)?;
+    let left = resolve_cli_path(&opts.positional[0])?;
+    let right = resolve_cli_path(&opts.positional[1])?;
+    if !left.is_dir() || !right.is_dir() {
+        return Err("--sync requires two existing directory paths".into());
+    }
+    let mut cmp_opts = FolderCompareOptions {
+        text_rules: rules.text.clone(),
+        ..Default::default()
+    };
+    if let Some(c) = rules.criteria {
+        cmp_opts.criteria = c;
+    }
+    if !opts.include.is_empty() {
+        cmp_opts.include_masks = opts.include.clone();
+    }
+    if !opts.exclude.is_empty() {
+        cmp_opts.exclude_masks.extend(opts.exclude.iter().cloned());
+    }
+    let cmp = compare_folders(&left, &right, &cmp_opts).map_err(|e| e.to_string())?;
+    let plan = plan_folder_sync(&cmp, preset);
+    let actionable = plan.items.iter().filter(|i| i.enabled).count();
+    if opts.dry_run {
+        let summary = format!(
+            "[sync dry-run] {} planned action(s): {} copy L->R, {} copy R->L, {} del L, {} del R, {} conflict(s)",
+            actionable,
+            plan.copy_to_right_count,
+            plan.copy_to_left_count,
+            plan.delete_left_count,
+            plan.delete_right_count,
+            plan.conflict_count
+        );
+        return Ok(HeadlessOutcome {
+            identical: actionable == 0 && plan.conflict_count == 0,
+            summary,
+            report: None,
+        });
+    }
+    let policy = load_enterprise_policy();
+    let perm = opts.permanent_delete && !policy.disable_permanent_delete;
+    let exec = execute_folder_sync_with_options(&left, &right, &plan.items, perm)
+        .map_err(|e| e.to_string())?;
+    if !exec.errors.is_empty() {
+        return Err(format!("sync completed with errors: {}", exec.errors.join("; ")));
+    }
+    let summary = format!(
+        "[sync] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}",
+        exec.copied_files, exec.bytes_transferred, exec.deleted_items, exec.skipped_items, plan.conflict_count
+    );
+    Ok(HeadlessOutcome {
+        identical: plan.conflict_count == 0,
+        summary,
+        report: None,
+    })
+}
+
+/// Executes headless 3-way merge for either text files or directories
+/// (`--merge <left> <base> <right> --output <out> [--conflict-policy markers|ours|theirs|fail]`).
+pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if opts.positional.len() < 3 {
+        return Err("--merge expects <left> <base> <right> (plus --output <path>)".into());
+    }
+    let out_raw = opts
+        .output
+        .as_deref()
+        .or_else(|| opts.positional.get(3).map(String::as_str))
+        .ok_or("--merge requires --output <path> (or a 4th positional output path)")?;
+    let left = resolve_cli_path(&opts.positional[0])?;
+    let base = resolve_cli_path(&opts.positional[1])?;
+    let right = resolve_cli_path(&opts.positional[2])?;
+    let out = resolve_cli_path(out_raw)?;
+    let policy_mode = opts
+        .conflict_policy
+        .as_deref()
+        .unwrap_or("markers")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(policy_mode.as_str(), "markers" | "ours" | "theirs" | "fail") {
+        return Err(format!(
+            "unknown --conflict-policy '{policy_mode}' (expected markers|ours|theirs|fail)"
+        ));
+    }
+
+    if left.is_dir() && base.is_dir() && right.is_dir() {
+        let rules = parse_rules(&opts.rules)?;
+        let mut cmp_opts = FolderCompareOptions {
+            text_rules: rules.text.clone(),
+            ..Default::default()
+        };
+        if let Some(c) = rules.criteria {
+            cmp_opts.criteria = c;
+        }
+        if !opts.include.is_empty() {
+            cmp_opts.include_masks = opts.include.clone();
+        }
+        if !opts.exclude.is_empty() {
+            cmp_opts.exclude_masks.extend(opts.exclude.iter().cloned());
+        }
+        let mut plan = compare_folders_three_way(&left, &base, &right, &cmp_opts)
+            .map_err(|e| e.to_string())?;
+        for entry in &mut plan.entries {
+            if entry.action == FolderMergeAction::Unresolved {
+                match policy_mode.as_str() {
+                    "ours" => entry.action = FolderMergeAction::TakeLeft,
+                    "theirs" => entry.action = FolderMergeAction::TakeRight,
+                    _ => {}
+                }
+            }
+        }
+        let unresolved = plan
+            .entries
+            .iter()
+            .filter(|e| e.action == FolderMergeAction::Unresolved)
+            .count();
+        if policy_mode == "fail" && unresolved > 0 {
+            return Err(format!(
+                "folder merge aborted: {unresolved} unresolved conflict(s)"
+            ));
+        }
+        if opts.dry_run {
+            return Ok(HeadlessOutcome {
+                identical: unresolved == 0,
+                summary: format!(
+                    "[merge-folder dry-run] {} file(s), {} unresolved conflict(s)",
+                    plan.stats.total_files, unresolved
+                ),
+                report: None,
+            });
+        }
+        let ent_policy = load_enterprise_policy();
+        let perm = opts.permanent_delete && !ent_policy.disable_permanent_delete;
+        let rep = execute_folder_merge_with_options(&plan, &out, perm).map_err(|e| e.to_string())?;
+        if !rep.errors.is_empty() {
+            return Err(format!("folder merge errors: {}", rep.errors.join("; ")));
+        }
+        return Ok(HeadlessOutcome {
+            identical: rep.conflicts.is_empty(),
+            summary: format!(
+                "[merge-folder] written {}, auto-merged {}, deleted {}, conflicts {} -> {}",
+                rep.written_files,
+                rep.auto_merged_files,
+                rep.deleted_items,
+                rep.conflicts.len(),
+                display(&out)
+            ),
+            report: Some(display(&out)),
+        });
+    }
+
+    // 3-way text file merge
+    let l_txt = read_text(&left)?;
+    let b_txt = read_text(&base)?;
+    let r_txt = read_text(&right)?;
+    let merged = merge_three_way(&b_txt, &l_txt, &r_txt);
+    let mut conflicts = 0usize;
+    let mut out_lines: Vec<String> = Vec::new();
+    for h in &merged.hunks {
+        match h.kind {
+            MergeHunkKind::Conflict => {
+                conflicts += 1;
+                match policy_mode.as_str() {
+                    "ours" => out_lines.extend(h.left_lines.iter().cloned()),
+                    "theirs" => out_lines.extend(h.right_lines.iter().cloned()),
+                    "fail" => {
+                        return Err(format!(
+                            "text merge aborted: {} conflict hunk(s) found",
+                            merged.conflict_count
+                        ));
+                    }
+                    _ => {
+                        out_lines.push("<<<<<<< OURS".into());
+                        out_lines.extend(h.left_lines.iter().cloned());
+                        out_lines.push("=======".into());
+                        out_lines.extend(h.right_lines.iter().cloned());
+                        out_lines.push(">>>>>>> THEIRS".into());
+                    }
+                }
+            }
+            _ => out_lines.extend(h.merged_lines.iter().cloned()),
+        }
+    }
+    let final_text = if out_lines.is_empty() {
+        String::new()
+    } else {
+        let mut s = out_lines.join("\n");
+        if l_txt.ends_with('\n') || r_txt.ends_with('\n') || b_txt.ends_with('\n') {
+            s.push('\n');
+        }
+        s
+    };
+    if !opts.dry_run {
+        if out_raw == "-" {
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(final_text.as_bytes());
+            let _ = stdout.flush();
+        } else {
+            atomic_write_bytes(&out, final_text.as_bytes())
+                .map_err(|e| format!("{out_raw}: {e}"))?;
+        }
+    }
+    let clean = conflicts == 0 || matches!(policy_mode.as_str(), "ours" | "theirs");
+    Ok(HeadlessOutcome {
+        identical: clean,
+        summary: format!(
+            "[merge-text] {} hunk(s), {} conflict(s) (policy={policy_mode})",
+            merged.hunks.len(),
+            conflicts
+        ),
+        report: Some(if out_raw == "-" { "-".into() } else { display(&out) }),
+    })
+}
+
+/// Executes headless unified patch application (`--apply-patch <patchFile> <targetFile> [--output <out>]`).
+pub fn run_headless_patch(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if opts.positional.len() < 2 {
+        return Err("--apply-patch expects <patchFile> <targetFile>".into());
+    }
+    let patch_path = resolve_cli_path(&opts.positional[0])?;
+    let target_path = resolve_cli_path(&opts.positional[1])?;
+    let patch_raw = read_text(&patch_path)?;
+    let target_raw = read_text(&target_path)?;
+    let apply_opts = PatchApplyOptions {
+        fuzz: opts.fuzz.unwrap_or(2),
+        max_offset: None,
+        ignore_whitespace: opts
+            .rules
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("ignore-ws")),
+        reverse: opts.reverse,
+    };
+    let res = apply_patch_text(&target_raw, &patch_raw, 0, &apply_opts)
+        .map_err(|e| format!("failed to parse/apply unified patch: {e}"))?;
+    if !opts.dry_run && res.clean {
+        let out_raw = opts.output.as_deref();
+        if out_raw == Some("-") {
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(res.output.as_bytes());
+            let _ = stdout.flush();
+        } else {
+            let dest = match out_raw {
+                Some(p) => resolve_cli_path(p)?,
+                None => target_path.clone(),
+            };
+            atomic_write_bytes(&dest, res.output.as_bytes())
+                .map_err(|e| format!("{}: {e}", display(&dest)))?;
+        }
+    }
+    Ok(HeadlessOutcome {
+        identical: res.clean,
+        summary: format!(
+            "[apply-patch] {}/{} hunk(s) applied, {} rejected (max offset={}, max fuzz={})",
+            res.applied_hunks.len(),
+            res.total_hunks,
+            res.rejected_hunks.len(),
+            res.max_offset,
+            res.max_fuzz
+        ),
+        report: opts.output.clone(),
+    })
+}
+
+fn default_cli_workspace_dir() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    #[cfg(target_os = "windows")]
+    let fallback = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cn.fwpt.cleardiff");
+    #[cfg(target_os = "macos")]
+    let fallback = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Library")
+        .join("Application Support")
+        .join("cn.fwpt.cleardiff");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let fallback = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("cn.fwpt.cleardiff");
+    crate::resolve_workspace_dir_for_exe(exe.as_deref(), &fallback, cfg!(target_os = "macos")).0
+}
+
 /// Runs one headless comparison and writes the report (if requested).
 pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if opts.sync_preset.is_some() {
+        return run_headless_sync(opts);
+    }
+    if opts.merge {
+        return run_headless_merge(opts);
+    }
+    if opts.apply_patch {
+        return run_headless_patch(opts);
+    }
     if opts.positional.len() < 2 {
         return Err("expected <left> <right> paths".into());
     }
@@ -861,7 +1255,11 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         Some(k) => CliKind::parse(k)?,
         None => {
             let r = resolve_cli_path(right_raw)?;
-            CliKind::from_session(detect_session_kind(&left, &r, None))
+            if document_format_of_path(&left).is_some() || document_format_of_path(&r).is_some() {
+                CliKind::Document
+            } else {
+                CliKind::from_session(detect_session_kind(&left, &r, None))
+            }
         }
     };
 
@@ -877,7 +1275,12 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             return Err(format!("right path not found: {right_raw}"));
         }
         match kind {
-            CliKind::Text => run_text(&left, &right, &rules, format)?,
+            CliKind::Text => {
+                run_text_or_document(&left, &right, &rules, format, opts.pdf_password.as_deref(), false)?
+            }
+            CliKind::Document => {
+                run_text_or_document(&left, &right, &rules, format, opts.pdf_password.as_deref(), true)?
+            }
             CliKind::Folder => {
                 run_folder(&left, &right, &rules, &opts.include, &opts.exclude, format)?
             }
@@ -914,27 +1317,42 @@ pub const HELP_TEXT: &str = "ClearDiff command line
 GUI:
   ClearDiff <left> <right> [base] [output]     open a compare (or 3-way merge) window
 
-Headless (no window, for CI):
+Headless Compare (no window, for CI):
   ClearDiff --report <out.html|out.patch|out.csv|-> [options] <left> <right>
   ClearDiff --exit-code [--quiet] [options] <left> <right>
 
+Headless Sync / 3-Way Merge / Patch Apply:
+  ClearDiff --sync <update-lr|update-rl|mirror-lr|mirror-rl|two-way> [--dry-run] <leftDir> <rightDir>
+  ClearDiff --merge <left> <base> <right> --output <out> [--conflict-policy markers|ours|theirs|fail]
+  ClearDiff --apply-patch <patchFile> <targetFile> [--output <out>] [--fuzz N] [--reverse] [--dry-run]
+
+License Management (Offline Ed25519):
+  ClearDiff --license-status
+  ClearDiff --activate-license <certificate.cdlic|CLEARDIFF1...>
+
 Options:
-  --kind <text|folder|table|hex|picture|git>   force the compare type (default: auto-detect)
+  --kind <text|document|folder|table|hex|picture|git>   force compare type (default: auto-detect)
+  --pdf-password <pwd>    password for decrypting encrypted PDF documents
   --rules <r1,r2,...>     ignore-case, ignore-ws, ignore-ws-change, ignore-leading-ws,
                           ignore-trailing-ws, ignore-blank-lines, ignore-comments,
                           ignore-numbers, strict-eol, patience, unimportant=<regex>,
                           folder criteria: timestamp|binary|crc32|sha256|rules,
                           table: key=<col>[+<col>], tolerance=<n>; picture: tolerance=<0-255>, ignore-alpha
-  --include <globs>       folder compare include masks (comma separated)
-  --exclude <globs>       folder compare extra exclude masks (comma separated)
+  --include <globs>       folder compare/sync include masks (comma separated)
+  --exclude <globs>       folder compare/sync extra exclude masks (comma separated)
   --format <html|patch|csv>  override the report format inferred from the extension
-  --quiet, -q             print nothing (except a report written to '-')
-  --exit-code             exit 0 = identical, 1 = different, 2 = error
+  --dry-run               simulate sync/merge/patch without modifying files on disk
+  --permanent-delete      bypass Recycle Bin during --sync/--merge (blocked if enterprise policy locks it)
+  --quiet, -q             print nothing (except output written to '-')
+  --exit-code             exit 0 = identical/clean, 1 = different/conflicts, 2 = error
   --version, -V           print the version
   --help, -h              show this help
 
-Git: ClearDiff --kind git --report out.patch <repo> <leftRef>..<rightRef>
-     (omit '..<rightRef>' to compare against the working tree)
+Examples:
+  ClearDiff --kind document --report diff.html old.docx new.docx
+  ClearDiff --kind git --report out.patch <repo> <leftRef>..<rightRef>
+  ClearDiff --sync update-lr --exclude \"node_modules,target\" src/ dst/
+  ClearDiff --merge ours.rs base.rs theirs.rs --output merged.rs --conflict-policy fail
 ";
 
 #[cfg(windows)]
@@ -974,6 +1392,46 @@ pub fn try_run_headless() -> Option<i32> {
     }
     if opts.version {
         println!("ClearDiff {}", env!("CARGO_PKG_VERSION"));
+        return Some(0);
+    }
+    if let Some(ref raw_lic) = opts.activate_license {
+        let ws = default_cli_workspace_dir();
+        let content = if Path::new(raw_lic).is_file() {
+            match std::fs::read_to_string(raw_lic) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("ClearDiff license error: {e}");
+                    return Some(EXIT_ERROR);
+                }
+            }
+        } else {
+            raw_lic.clone()
+        };
+        return match install_license(&ws, &content) {
+            Ok(st) => {
+                if !opts.quiet {
+                    println!(
+                        "ClearDiff license activated: {} ({:?}, licensee={}, seats={})",
+                        st.license_id.as_deref().unwrap_or("-"),
+                        st.edition,
+                        st.licensee.as_deref().unwrap_or("-"),
+                        st.seats
+                    );
+                }
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("ClearDiff license error: {e}");
+                Some(EXIT_ERROR)
+            }
+        };
+    }
+    if opts.license_status {
+        let ws = default_cli_workspace_dir();
+        let st = load_license_status(&ws);
+        if let Ok(json) = serde_json::to_string_pretty(&st) {
+            println!("{json}");
+        }
         return Some(0);
     }
     match run_compare(&opts) {
@@ -1172,6 +1630,99 @@ mod tests {
         assert!(patch.contains("Binary files a/memo.rtf and b/memo.rtf differ"), "{patch}");
         assert!(!patch.contains("+++ b/memo.rtf"), "{patch}");
         assert!(patch.contains("-old") && patch.contains("+new"), "{patch}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headless_document_sync_merge_and_patch_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "cleardiff_cli_v13_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. --kind document on RTF files
+        let d1 = dir.join("a.rtf");
+        let d2 = dir.join("b.rtf");
+        std::fs::write(&d1, r"{\rtf1 Contract v1}").unwrap();
+        std::fs::write(&d2, r"{\rtf1 Contract v2}").unwrap();
+        let doc_html = dir.join("doc.html");
+        let doc_res = run_compare(&CliOptions {
+            kind: Some("document".into()),
+            report: Some(doc_html.to_string_lossy().into_owned()),
+            positional: vec![
+                d1.to_string_lossy().into_owned(),
+                d2.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!doc_res.identical);
+        assert!(std::fs::read_to_string(&doc_html).unwrap().contains("Contract v2"));
+
+        // 2. --sync update-lr
+        let sl = dir.join("sync_l");
+        let sr = dir.join("sync_r");
+        std::fs::create_dir_all(&sl).unwrap();
+        std::fs::create_dir_all(&sr).unwrap();
+        std::fs::write(sl.join("fresh.txt"), "hello sync").unwrap();
+        let sync_res = run_compare(&CliOptions {
+            sync_preset: Some("update-lr".into()),
+            positional: vec![
+                sl.to_string_lossy().into_owned(),
+                sr.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(sync_res.identical);
+        assert_eq!(std::fs::read_to_string(sr.join("fresh.txt")).unwrap(), "hello sync");
+
+        // 3. --merge 3-way text
+        let ml = dir.join("ours.txt");
+        let mb = dir.join("base.txt");
+        let mr = dir.join("theirs.txt");
+        let mo = dir.join("merged.txt");
+        std::fs::write(&mb, "line1\nline2\nline3\n").unwrap();
+        std::fs::write(&ml, "LINE1\nline2\nline3\n").unwrap();
+        std::fs::write(&mr, "line1\nline2\nLINE3\n").unwrap();
+        let merge_res = run_compare(&CliOptions {
+            merge: true,
+            output: Some(mo.to_string_lossy().into_owned()),
+            positional: vec![
+                ml.to_string_lossy().into_owned(),
+                mb.to_string_lossy().into_owned(),
+                mr.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(merge_res.identical);
+        assert_eq!(std::fs::read_to_string(&mo).unwrap(), "LINE1\nline2\nLINE3\n");
+
+        // 4. --apply-patch
+        let ptgt = dir.join("target.txt");
+        let pout = dir.join("patched.txt");
+        let pfile = dir.join("fix.patch");
+        std::fs::write(&ptgt, "alpha\nbeta\ngamma\n").unwrap();
+        std::fs::write(
+            &pfile,
+            "--- target.txt\n+++ target.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n",
+        )
+        .unwrap();
+        let patch_res = run_compare(&CliOptions {
+            apply_patch: true,
+            output: Some(pout.to_string_lossy().into_owned()),
+            positional: vec![
+                pfile.to_string_lossy().into_owned(),
+                ptgt.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(patch_res.identical);
+        assert_eq!(std::fs::read_to_string(&pout).unwrap(), "alpha\nBETA\ngamma\n");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

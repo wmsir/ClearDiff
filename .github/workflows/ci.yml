@@ -11,7 +11,7 @@ on:
 
 jobs:
   verify-cross-platform:
-    name: Verify UI & Rust Tests (${{ matrix.label }})
+    name: Verify UI, License Server & Rust Tests (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -43,10 +43,14 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
-      - name: Install UI dependencies, run unit tests & Typecheck + Build
+      - name: Run Ed25519 commercial license server unit tests
+        run: node --test server/license_server.test.mjs
+
+      - name: Install UI dependencies, lint, run unit tests & Typecheck + Build
         working-directory: ui
         run: |
           npm ci
+          npm run lint
           npm test
           npm run build
 
@@ -64,7 +68,7 @@ jobs:
         with:
           shared-key: cleardiff-ci-${{ runner.os }}
 
-      - name: Run full Rust workspace tests (including cleardiff-app)
+      - name: Run full Rust workspace tests (including cleardiff-app & golden doc fixtures)
         run: cargo test --workspace
 
       - name: Run Clippy static analysis (-D warnings)

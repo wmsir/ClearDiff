@@ -1,28 +1,39 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { activeLocale, t } from '../i18n';
+import { activeLocale, t, tr } from '../i18n';
 import {
+  activateLicense,
   deletePath,
   findDuplicateFiles,
+  getIdeIntegrationSnippets,
+  importExternalConfig,
   isHarmonyRuntime,
   isTauriRuntime,
   openExternalUrl,
+  pickFile,
   pickFolder,
+  removeLicense,
   revealInExplorer,
   revokeHarmonyPrivacyConsent,
+  verifyAuditLog,
+  writeClipboardText,
 } from '../api/ipc';
 import type {
   AppInfoDto,
   AppPreferences,
   DuplicateGroup,
+  EffectivePolicyDto,
+  IdeIntegrationSnippetDto,
+  LicenseStatusDto,
   RecentComparison,
   SavedSession,
   SessionKind,
+  SessionStoreData,
   ShellMenuStatus,
 } from '../api/types';
 import { basename, formatBytes } from '../utils/format';
-import { appConfirm } from '../composables/useAppDialog';
+import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
 export type ActiveModal =
   | null
@@ -43,6 +54,8 @@ const props = defineProps<{
   checkingUpdates?: boolean;
   shellMenuStatus?: ShellMenuStatus | null;
   shellMenuBusy?: boolean;
+  licenseStatus?: LicenseStatusDto | null;
+  enterprisePolicy?: EffectivePolicyDto | null;
 }>();
 
 const emit = defineEmits<{
@@ -57,6 +70,8 @@ const emit = defineEmits<{
   (e: 'export-diagnostics'): void;
   (e: 'toggle-shell-menu'): void;
   (e: 'open-compare', leftPath: string, rightPath: string): void;
+  (e: 'license-updated', status: LicenseStatusDto): void;
+  (e: 'store-updated', store: SessionStoreData): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
 }>();
 
@@ -66,7 +81,184 @@ const paletteInputRef = ref<HTMLInputElement | null>(null);
 const cmdListRef = ref<HTMLDivElement | null>(null);
 const isHarmony = computed(() => isHarmonyRuntime());
 const APP_VERSION = __APP_VERSION__;
-const aboutLegalTab = ref<'summary' | 'privacy' | 'terms' | 'notices'>('summary');
+const aboutLegalTab = ref<'summary' | 'license' | 'privacy' | 'terms' | 'notices'>('summary');
+const ideSnippets = ref<IdeIntegrationSnippetDto[]>([]);
+const licenseBusy = ref(false);
+const importBusy = ref(false);
+const auditBusy = ref(false);
+const webCertInputRef = ref<HTMLInputElement | null>(null);
+
+function isPolicyLocked(field: string): boolean {
+  return Boolean(props.enterprisePolicy?.lockedFields?.includes(field));
+}
+
+function formatEpochDate(ms?: number): string {
+  if (!ms || ms <= 0) return t('licensePerpetual');
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '-';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function licenseEditionLabel(edition?: string): string {
+  switch (edition) {
+    case 'proYearly':
+      return t('licenseEditionProYearly');
+    case 'proLifetime':
+      return t('licenseEditionProLifetime');
+    case 'team':
+      return t('licenseEditionTeam');
+    case 'enterprise':
+      return t('licenseEditionEnterprise');
+    default:
+      return t('licenseEditionNoncommercial');
+  }
+}
+
+async function handleImportLicenseFile() {
+  if (licenseBusy.value) return;
+  if (isTauriRuntime()) {
+    const picked = await pickFile(t('licenseImportFileBtn'), 'ClearDiff License', ['cdlic', 'lic', 'txt', 'json']);
+    if (!picked) return;
+    licenseBusy.value = true;
+    try {
+      const st = await activateLicense(picked);
+      emit('license-updated', st);
+      emit(
+        'notify',
+        t('licenseActivatedToast', {
+          licensee: st.licensee || '-',
+          edition: licenseEditionLabel(st.edition),
+        }),
+        'success',
+      );
+    } catch (err) {
+      emit('notify', String(err), 'error');
+    } finally {
+      licenseBusy.value = false;
+    }
+    return;
+  }
+  webCertInputRef.value?.click();
+}
+
+async function handleWebCertFileSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement | null;
+  const file = input?.files?.[0];
+  if (input) input.value = '';
+  if (!file) return;
+  licenseBusy.value = true;
+  try {
+    const text = await file.text();
+    const st = await activateLicense(text);
+    emit('license-updated', st);
+    emit(
+      'notify',
+      t('licenseActivatedToast', {
+        licensee: st.licensee || '-',
+        edition: licenseEditionLabel(st.edition),
+      }),
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    licenseBusy.value = false;
+  }
+}
+
+async function handlePasteLicenseToken() {
+  if (licenseBusy.value) return;
+  const entered = await appPrompt(t('licensePastePrompt'), {
+    title: t('licensePasteTitle'),
+    placeholder: 'CLEARDIFF1....',
+  });
+  if (!entered || !entered.trim()) return;
+  licenseBusy.value = true;
+  try {
+    const st = await activateLicense(entered.trim());
+    emit('license-updated', st);
+    emit(
+      'notify',
+      t('licenseActivatedToast', {
+        licensee: st.licensee || '-',
+        edition: licenseEditionLabel(st.edition),
+      }),
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    licenseBusy.value = false;
+  }
+}
+
+async function handleRemoveLicense() {
+  if (licenseBusy.value) return;
+  licenseBusy.value = true;
+  try {
+    const st = await removeLicense();
+    emit('license-updated', st);
+    emit('notify', t('licenseRemovedToast'), 'info');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    licenseBusy.value = false;
+  }
+}
+
+async function handleVerifyAuditLog() {
+  if (auditBusy.value) return;
+  auditBusy.value = true;
+  try {
+    const rep = await verifyAuditLog();
+    if (!rep) return;
+    if (rep.intact) {
+      emit('notify', t('prefAuditVerifyOk', { count: rep.totalEntries }), 'success');
+    } else {
+      emit('notify', t('prefAuditVerifyBroken', { seq: rep.brokenAtSeq ?? 0 }), 'error');
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    auditBusy.value = false;
+  }
+}
+
+async function handleImportExternalConfig() {
+  if (importBusy.value) return;
+  const picked = await pickFile(t('prefMigrationBtn'), 'BC / WinMerge', ['xml', 'WinMerge', 'winmerge', 'flt']);
+  if (!picked) return;
+  importBusy.value = true;
+  try {
+    const res = await importExternalConfig(picked);
+    emit('store-updated', res.store);
+    emit(
+      'notify',
+      t('prefMigrationSuccess', {
+        sessions: res.importedSessions,
+        presets: res.importedPresets,
+        format: res.sourceFormat,
+      }),
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    importBusy.value = false;
+  }
+}
+
+async function handleCopyIdeCommand(toolName: string, cmd: string) {
+  try {
+    await writeClipboardText(cmd);
+    emit('notify', t('prefIdeCopied', { tool: toolName }), 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
 
 const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 7 日）
 
@@ -249,17 +441,11 @@ async function handleOpenLink(url: string) {
 }
 
 async function handleRevokeHarmonyPrivacy() {
-  const isEn = activeLocale.value === 'en-US';
-  const ok = await appConfirm(
-    isEn
-      ? 'Revoking privacy consent will immediately clear all saved sessions, preferences, and local cache, and return to the startup privacy consent screen. Continue?'
-      : '撤回隐私同意后，将立即清除全部本地保存的会话、偏好设置与缓存，并退回首次启动隐私确认页。确定撤回同意吗？',
-    {
-      title: isEn ? 'Revoke Privacy Consent' : '撤回隐私同意',
-      confirmText: isEn ? 'Revoke & Reset' : '确认撤回并重置',
-      danger: true,
-    },
-  );
+  const ok = await appConfirm(t('revokePrivacyConfirmMsg'), {
+    title: t('revokePrivacyConfirmTitle'),
+    confirmText: t('revokePrivacyConfirmOk'),
+    danger: true,
+  });
   if (!ok) return;
   try {
     localStorage.clear();
@@ -268,11 +454,7 @@ async function handleRevokeHarmonyPrivacy() {
   }
   const revoked = revokeHarmonyPrivacyConsent();
   if (!revoked) {
-    emit(
-      'notify',
-      isEn ? 'Failed to revoke consent state' : '撤回隐私同意失败，请重试',
-      'error',
-    );
+    emit('notify', t('revokePrivacyFailed'), 'error');
   }
 }
 
@@ -300,6 +482,8 @@ function buildLocalPrefs(src: AppPreferences): AppPreferences {
     viewDefaults: src.viewDefaults ?? {},
     skippedUpdateVersion: src.skippedUpdateVersion ?? '',
     permanentDelete: src.permanentDelete ?? false,
+    enableAuditLog: src.enableAuditLog ?? false,
+    maxTextFileMb: src.maxTextFileMb ?? 64,
   };
 }
 
@@ -342,6 +526,9 @@ watch(
       sessionNameInputRef.value?.focus();
     } else if (next === 'preferences') {
       localPrefs.value = buildLocalPrefs(props.preferences);
+      if (isTauriRuntime() && ideSnippets.value.length === 0) {
+        ideSnippets.value = await getIdeIntegrationSnippets().catch(() => []);
+      }
     } else if (next === 'about') {
       aboutLegalTab.value = 'summary';
     }
@@ -349,7 +536,6 @@ watch(
 );
 
 const commands = computed(() => {
-  const isEn = activeLocale.value === 'en-US';
   const list: Array<{ id: string; label: string; icon: string; kbd?: string }> = [
     { id: 'new:folderCompare', label: `${t('cmdNewPrefix')}${t('folderCompare')}`, icon: 'folderCompare' },
     { id: 'new:folderSync', label: `${t('cmdNewPrefix')}${t('folderSync')}`, icon: 'folderSync' },
@@ -363,14 +549,14 @@ const commands = computed(() => {
     { id: 'new:gitCompare', label: `${t('cmdNewPrefix')}${t('gitCompare')}`, icon: 'gitCompare' },
     { id: 'action:clipboardCompare', label: t('clipboardCompare'), icon: 'clipboard', kbd: 'Ctrl+Shift+V' },
     { id: 'modal:duplicates', label: `${t('cmdToolPrefix')}${t('duplicateFinder')} (SHA-256)`, icon: 'duplicate' },
-    { id: 'tab:home', label: isEn ? 'Go to Home Tab' : '切换到主页标签', icon: 'home' },
-    { id: 'tab:reopenClosed', label: isEn ? 'Reopen Recently Closed Tab' : '恢复刚关闭的标签页', icon: 'refresh', kbd: 'Ctrl+Shift+T' },
-    { id: 'tab:duplicateActive', label: isEn ? 'Duplicate Current Tab' : '复制当前标签页', icon: 'copy' },
-    { id: 'tab:closeActive', label: isEn ? 'Close Current Tab' : '关闭当前标签页', icon: 'close', kbd: 'Ctrl+W' },
-    { id: 'tab:closeOthers', label: isEn ? 'Close Other Tabs' : '关闭其他标签页', icon: 'close' },
-    { id: 'tab:closeAll', label: isEn ? 'Close All Tabs' : '关闭全部标签页', icon: 'close' },
-    { id: 'sessions:export', label: isEn ? 'Export Saved Sessions (.json)' : '导出已保存会话 (.json)', icon: 'download' },
-    { id: 'sessions:import', label: isEn ? 'Import Saved Sessions (.json)' : '导入会话配置 (.json)', icon: 'folder' },
+    { id: 'tab:home', label: t('cmdGoHome'), icon: 'home' },
+    { id: 'tab:reopenClosed', label: t('cmdReopenClosed'), icon: 'refresh', kbd: 'Ctrl+Shift+T' },
+    { id: 'tab:duplicateActive', label: t('cmdDuplicateTab'), icon: 'copy' },
+    { id: 'tab:closeActive', label: t('cmdCloseActive'), icon: 'close', kbd: 'Ctrl+W' },
+    { id: 'tab:closeOthers', label: t('cmdCloseOthers'), icon: 'close' },
+    { id: 'tab:closeAll', label: t('cmdCloseAll'), icon: 'close' },
+    { id: 'sessions:export', label: t('cmdExportSessions'), icon: 'download' },
+    { id: 'sessions:import', label: t('cmdImportSessions'), icon: 'folder' },
     { id: 'demo:folderCompare', label: `${t('cmdDemoPrefix')}${t('folderCompare')}`, icon: 'sparkle' },
     { id: 'demo:folderMerge', label: `${t('cmdDemoPrefix')}${t('folderMerge')}`, icon: 'sparkle' },
     { id: 'demo:textCompare', label: `${t('cmdDemoPrefix')}${t('textCompare')}`, icon: 'sparkle' },
@@ -386,7 +572,7 @@ const commands = computed(() => {
     { id: 'lang:toggle', label: t('cmdToggleLang'), icon: 'globe' },
     { id: 'modal:preferences', label: t('cmdOpenPrefs'), icon: 'settings' },
     { id: 'modal:shortcuts', label: t('cmdOpenShortcuts'), icon: 'keyboard', kbd: 'F1' },
-    { id: 'modal:about', label: isHarmony.value ? (isEn ? 'About & Privacy Compliance' : '关于与隐私合规') : t('about'), icon: 'check' },
+    { id: 'modal:about', label: isHarmony.value ? t('privacyAndAbout') : t('about'), icon: 'check' },
   ];
   if (!isHarmony.value) {
     list.push({ id: 'action:checkUpdates', label: t('cmdCheckUpdates'), icon: 'update' });
@@ -593,13 +779,7 @@ async function handleRevealPath(p: string) {
   try {
     const mode = await revealInExplorer(p);
     if (mode === 'copied') {
-      emit(
-        'notify',
-        activeLocale.value === 'en-US'
-          ? `Copied path to clipboard: ${p}`
-          : `已复制路径至剪贴板，可在文件管理器中定位：${p}`,
-        'info',
-      );
+      emit('notify', t('dupCopiedPath', { path: p }), 'info');
     }
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -609,16 +789,11 @@ async function handleRevealPath(p: string) {
 async function removeDuplicateFile(groupSha: string, filePath: string) {
   const permanent = isHarmony.value || !isTauriRuntime() || Boolean(props.preferences.permanentDelete);
   if (props.preferences.confirmBeforeDelete !== false || permanent) {
-    const isEn = activeLocale.value === 'en-US';
     const warnMsg = permanent
-      ? (isEn
-          ? `Permanently delete this duplicate file? (Cannot be undone)\n${filePath}`
-          : `确定要永久删除此重复文件吗？（不可恢复，不会移入回收站）\n${filePath}`)
+      ? t('dupPermWarn', { path: filePath })
       : `${t('dupDeleteConfirm')}\n${filePath}`;
     const ok = await appConfirm(warnMsg, {
-      title: permanent
-        ? (isEn ? 'Confirm Permanent Delete' : '永久删除重复文件确认')
-        : (isEn ? 'Delete Duplicate File' : '删除重复文件'),
+      title: permanent ? t('dupConfirmPermTitle') : t('dupConfirmDelTitle'),
       danger: true,
     });
     if (!ok) return;
@@ -649,6 +824,7 @@ function applyPreferences() {
     tabSize: Math.min(16, Math.max(1, Number(localPrefs.value.tabSize) || 4)),
     timestampToleranceSecs: Math.min(3600, Math.max(0, Number(localPrefs.value.timestampToleranceSecs) || 0)),
     editorFontFamily: (localPrefs.value.editorFontFamily ?? '').trim(),
+    maxTextFileMb: Math.min(512, Math.max(16, Number(localPrefs.value.maxTextFileMb) || 64)),
   };
   emit('save-preferences', sanitized);
   emit('close');
@@ -771,7 +947,7 @@ function applyPreferences() {
               <option v-for="p in FONT_PRESETS" :key="p.value" :value="p.value">
                 {{ p.labelKey ? t(p.labelKey) : p.label }}
               </option>
-              <option value="__custom__">{{ activeLocale === 'en-US' ? 'Custom...' : '自定义...' }}</option>
+              <option value="__custom__">{{ t('customEllipsis') }}</option>
             </select>
             <input
               v-model="localPrefs.editorFontFamily"
@@ -800,6 +976,10 @@ function applyPreferences() {
           </label>
         </div>
 
+        <div v-if="enterprisePolicy?.active" class="form-meta" style="border-color: var(--accent)">
+          🔒 {{ t('policyBannerActive', { org: enterprisePolicy.organizationName || 'IT' }) }}
+        </div>
+
         <div class="pref-checks">
           <label class="form-check">
             <input v-model="localPrefs.showLineNumbers" type="checkbox" /> {{ t('prefShowLineNumbers') }}
@@ -814,13 +994,17 @@ function applyPreferences() {
             <input v-model="localPrefs.confirmBeforeDelete" type="checkbox" /> {{ t('prefConfirmBeforeDelete') }}
           </label>
           <label v-if="!isHarmony" class="form-check">
-            <input v-model="localPrefs.permanentDelete" type="checkbox" /> {{ t('prefPermanentDelete') }}
+            <input v-model="localPrefs.permanentDelete" type="checkbox" :disabled="isPolicyLocked('permanentDelete')" />
+            {{ t('prefPermanentDelete') }}
+            <span v-if="isPolicyLocked('permanentDelete')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
           </label>
           <label v-if="!isHarmony" class="form-check">
             <input v-model="localPrefs.autoRefresh" type="checkbox" /> {{ t('prefAutoRefresh') }}
           </label>
           <label v-if="!isHarmony" class="form-check">
-            <input v-model="localPrefs.checkUpdates" type="checkbox" /> {{ t('prefCheckUpdates') }}
+            <input v-model="localPrefs.checkUpdates" type="checkbox" :disabled="isPolicyLocked('checkUpdates')" />
+            {{ t('prefCheckUpdates') }}
+            <span v-if="isPolicyLocked('checkUpdates')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
           </label>
           <div v-if="!isHarmony" class="pref-channel-row">
             <span>{{ t('prefUpdateChannel') }}</span>
@@ -829,23 +1013,42 @@ function applyPreferences() {
               <option value="beta">{{ t('prefChannelBeta') }}</option>
             </select>
           </div>
+          <div v-if="!isHarmony" class="pref-channel-row">
+            <span>
+              {{ t('prefMaxTextFileMb') }}
+              <span v-if="isPolicyLocked('maxTextFileMb')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
+            </span>
+            <input
+              v-model.number="localPrefs.maxTextFileMb"
+              type="number"
+              min="16"
+              :max="enterprisePolicy?.maxTextFileMb || 256"
+              :disabled="isPolicyLocked('maxTextFileMb')"
+              class="input"
+              style="width: 110px"
+            />
+          </div>
+          <div v-if="!isHarmony && isTauriRuntime()" class="pref-channel-row" style="padding-left: 0">
+            <label class="form-check">
+              <input v-model="localPrefs.enableAuditLog" type="checkbox" :disabled="isPolicyLocked('enableAuditLog')" />
+              {{ t('prefEnableAuditLog') }}
+              <span v-if="isPolicyLocked('enableAuditLog')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
+            </label>
+            <button type="button" class="btn sm" :disabled="auditBusy" @click="handleVerifyAuditLog">
+              {{ t('prefAuditVerifyBtn') }}
+            </button>
+          </div>
         </div>
 
         <div v-if="shellMenuStatus?.supported" class="pref-shell-card">
           <div class="pref-shell-info">
             <div class="pref-shell-title">
-              <span>{{ activeLocale === 'en-US' ? 'OS Right-Click Context Menu' : '系统右键直接对比菜单' }}</span>
+              <span>{{ t('osContextMenuTitle') }}</span>
               <span class="stat-pill" :class="shellMenuStatus.registered ? 'green' : ''">
-                {{ shellMenuStatus.registered
-                  ? (activeLocale === 'en-US' ? 'Enabled' : '已启用')
-                  : (activeLocale === 'en-US' ? 'Not Enabled' : '未启用') }}
+                {{ shellMenuStatus.registered ? t('osContextMenuEnabled') : t('osContextMenuDisabled') }}
               </span>
             </div>
-            <div class="pref-shell-desc">
-              {{ activeLocale === 'en-US'
-                ? 'Select 2 files or 2 folders in Explorer/Finder/File Manager → Right-Click → "Compare with ClearDiff". Also supports 2-step cross-folder compare via "Select Left Side".'
-                : '在资源管理器中选中 2 个文件或 2 个文件夹 → 右键 →「使用 ClearDiff 对比」直接打开；也支持右键单选「设为左侧对比项」跨目录对比。' }}
-            </div>
+            <div class="pref-shell-desc">{{ t('osContextMenuDesc') }}</div>
           </div>
           <button
             type="button"
@@ -854,12 +1057,38 @@ function applyPreferences() {
             :disabled="shellMenuBusy"
             @click="emit('toggle-shell-menu')"
           >
-            {{ shellMenuBusy
-              ? (activeLocale === 'en-US' ? 'Applying...' : '处理中...')
-              : shellMenuStatus.registered
-                ? (activeLocale === 'en-US' ? 'Remove Menu' : '移除右键菜单')
-                : (activeLocale === 'en-US' ? 'Enable Right-Click' : '一键启用右键菜单') }}
+            {{ shellMenuBusy ? t('osContextMenuBusy') : shellMenuStatus.registered ? t('osContextMenuRemove') : t('osContextMenuEnable') }}
           </button>
+        </div>
+
+        <div v-if="!isHarmony && isTauriRuntime()" class="pref-shell-card">
+          <div class="pref-shell-info">
+            <div class="pref-shell-title"><span>{{ t('prefMigrationTitle') }}</span></div>
+            <div class="pref-shell-desc">{{ t('prefMigrationDesc') }}</div>
+          </div>
+          <button type="button" class="btn sm" :disabled="importBusy" @click="handleImportExternalConfig">
+            <Icon name="folder" :size="12" /> {{ t('prefMigrationBtn') }}
+          </button>
+        </div>
+
+        <div v-if="!isHarmony && ideSnippets.length > 0" class="pref-shell-card" style="flex-direction: column; align-items: stretch">
+          <div class="pref-shell-info">
+            <div class="pref-shell-title"><span>{{ t('prefIdeTitle') }}</span></div>
+            <div class="pref-shell-desc">{{ t('prefIdeDesc') }}</div>
+          </div>
+          <div style="display: flex; flex-direction: column; gap: 6px; margin-top: 4px">
+            <div v-for="sn in ideSnippets" :key="sn.id" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px">
+              <strong>{{ sn.toolName }}</strong>
+              <div style="display: flex; gap: 6px">
+                <button type="button" class="btn sm" @click="handleCopyIdeCommand(sn.toolName, sn.diffCommand)">
+                  {{ t('prefIdeCopyDiff') }}
+                </button>
+                <button type="button" class="btn sm" @click="handleCopyIdeCommand(sn.toolName, sn.mergeCommand)">
+                  {{ t('prefIdeCopyMerge') }}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div v-if="savedViewDefaultsCount > 0" class="pref-reset-row">
@@ -891,13 +1120,13 @@ function applyPreferences() {
             <tr><td><kbd>Alt + ←</kbd> / <kbd>Alt + →</kbd></td><td>{{ t('scGitSwitchFile') }}</td></tr>
             <tr><td><kbd>F2</kbd> / <kbd>Shift + F2</kbd></td><td>{{ t('scBookmark') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + G</kbd></td><td>{{ t('scGotoLine') }}</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>{{ activeLocale === 'en-US' ? 'Find / Filter in Text, Folder, Table, Hex, and Merge views' : '在文本、文件夹、表格、十六进制与合并视图中查找/过滤' }}</td></tr>
-            <tr><td><kbd>F3</kbd> / <kbd>Shift + F3</kbd></td><td>{{ activeLocale === 'en-US' ? 'Jump to next / previous search match' : '跳转到下一个 / 上一个搜索匹配' }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + F</kbd></td><td>{{ t('scFindAllViews') }}</td></tr>
+            <tr><td><kbd>F3</kbd> / <kbd>Shift + F3</kbd></td><td>{{ t('scNextPrevMatch') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + Z</kbd> / <kbd>Ctrl/⌘ + Y</kbd></td><td>{{ t('scUndoRedo') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>{{ t('scSave') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + W</kbd> / <kbd>Middle Click</kbd></td><td>{{ t('scCloseTab') }}</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + Shift + T</kbd></td><td>{{ activeLocale === 'en-US' ? 'Reopen recently closed tab' : '恢复刚关闭的标签页' }}</td></tr>
-            <tr><td><kbd>Ctrl + Tab</kbd> / <kbd>Ctrl + 1–9</kbd></td><td>{{ activeLocale === 'en-US' ? 'Switch tabs or jump to tab by position' : '快速循环切换或按序号直达标签页' }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + Shift + T</kbd></td><td>{{ t('scReopenClosedTab') }}</td></tr>
+            <tr><td><kbd>Ctrl + Tab</kbd> / <kbd>Ctrl + 1–9</kbd></td><td>{{ t('scSwitchTabs') }}</td></tr>
             <tr><td><kbd>Drag &amp; Drop</kbd></td><td>{{ t('scDragDrop') }}</td></tr>
             <tr><td><kbd>F1</kbd></td><td>{{ t('scHelp') }}</td></tr>
             <tr><td><kbd>Esc</kbd></td><td>{{ t('scEsc') }}</td></tr>
@@ -998,33 +1227,99 @@ function applyPreferences() {
     <!-- About & Privacy Compliance Modal -->
     <div v-else-if="modal === 'about'" class="modal-card modal-wide" role="dialog" aria-modal="true">
       <div class="modal-header">
-        <span>{{ isHarmony ? (activeLocale === 'en-US' ? 'About & Privacy Compliance' : '关于与隐私合规') : t('about') }}</span>
+        <span>{{ isHarmony ? t('privacyAndAbout') : t('about') }}</span>
         <button class="btn ghost sm" :title="t('close')" :aria-label="t('close')" @click="emit('close')">
           <Icon name="close" :size="14" />
         </button>
       </div>
       <div class="modal-body" style="line-height: 1.7">
+        <input
+          ref="webCertInputRef"
+          type="file"
+          accept=".cdlic,.lic,.json,.txt"
+          style="display: none"
+          @change="handleWebCertFileSelected"
+        />
         <h3 style="margin: 0 0 6px 0">{{ t('appName') }} v{{ appInfo?.version || APP_VERSION }}</h3>
         <p style="margin: 0 0 10px 0; color: var(--text-secondary)">
-          {{ isHarmony
-            ? (activeLocale === 'en-US'
-              ? 'Pure local offline file, folder & document (Word / PDF / PPT) compare and merge workbench. Zero network permissions, zero ads, zero data upload.'
-              : '纯本地离线文件与目录对比合并工作台，零网络与敏感权限申请、零广告、零数据上传，完整覆盖文件夹比较/同步/三方合并、文本与 Word/PDF/PPT 文档正文比较及三路合并、补丁应用、表格/JSON、十六进制、图片像素对比与重复文件查找。')
-            : t('aboutDesc') }}
+          {{ isHarmony ? t('aboutHarmonyDesc') : t('aboutDesc') }}
         </p>
+
+        <!-- Offline Ed25519 License Status Card -->
+        <div class="pref-shell-card" style="flex-direction: column; align-items: stretch; margin-bottom: 10px">
+          <div class="pref-shell-title" style="justify-content: space-between; flex-wrap: wrap">
+            <span>{{ t('licenseCardTitle') }}</span>
+            <span
+              class="stat-pill"
+              :class="
+                licenseStatus?.state === 'active'
+                  ? 'green'
+                  : licenseStatus?.state === 'expired' || licenseStatus?.state === 'invalid'
+                    ? 'amber'
+                    : 'blue'
+              "
+            >
+              {{
+                licenseStatus?.state === 'active'
+                  ? t('licenseActiveTag')
+                  : licenseStatus?.state === 'expired'
+                    ? t('licenseExpiredTag')
+                    : licenseStatus?.state === 'invalid'
+                      ? t('licenseInvalidTag')
+                      : t('licenseNoncommercialTag')
+              }}
+            </span>
+          </div>
+          <div v-if="licenseStatus?.verifiedBySignature" class="form-meta mono" style="margin-top: 4px">
+            <div>{{ t('licenseEditionLabel') }}: {{ licenseEditionLabel(licenseStatus.edition) }}</div>
+            <div>{{ t('licenseeLabel') }}: {{ licenseStatus.licensee }} <span v-if="licenseStatus.email">({{ licenseStatus.email }})</span></div>
+            <div>{{ t('licenseIdLabel') }}: {{ licenseStatus.licenseId }} · {{ t('licenseSeatsLabel') }}: {{ licenseStatus.seats === 0 ? t('licenseSeatsUnlimited') : licenseStatus.seats }}</div>
+            <div>{{ t('licenseExpiryLabel') }}: {{ formatEpochDate(licenseStatus.expiresAt) }} · {{ t('licenseMaintenanceLabel') }}: {{ formatEpochDate(licenseStatus.maintenanceUntil) }}</div>
+            <div>{{ licenseStatus.source === 'system' ? t('licenseSourceSystem') : t('licenseSourceWorkspace') }}</div>
+          </div>
+          <div v-else class="pref-shell-desc">
+            {{ licenseStatus?.error || t('licenseGentleReminder') }}
+          </div>
+          <div class="about-links-row" style="margin-top: 6px">
+            <button type="button" class="btn sm primary" :disabled="licenseBusy" @click="handleImportLicenseFile">
+              {{ t('licenseImportFileBtn') }}
+            </button>
+            <button type="button" class="btn sm" :disabled="licenseBusy" @click="handlePasteLicenseToken">
+              {{ t('licensePasteTokenBtn') }}
+            </button>
+            <button
+              v-if="!isHarmony"
+              type="button"
+              class="btn sm"
+              @click="handleOpenLink('https://fwpt.cn/cleardiff.html#pricing')"
+            >
+              <Icon name="externalLink" :size="12" /> {{ t('licenseBuyOnlineBtn') }}
+            </button>
+            <button
+              v-if="licenseStatus?.source === 'workspace'"
+              type="button"
+              class="btn sm danger"
+              :disabled="licenseBusy"
+              @click="handleRemoveLicense"
+            >
+              {{ t('licenseRemoveBtn') }}
+            </button>
+          </div>
+        </div>
+
         <div class="form-meta mono">
           <template v-if="!isHarmony">
-            <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? 'macOS' : appInfo?.platform === 'linux' ? 'Linux' : (activeLocale === 'en-US' ? 'Offline Workbench' : '离线工作台') }} ({{ appInfo?.arch || '-' }})</div>
+            <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? 'macOS' : appInfo?.platform === 'linux' ? 'Linux' : t('aboutOfflineWorkbench') }} ({{ appInfo?.arch || '-' }})</div>
             <div>{{ t('aboutStorageMode') }}: {{ appInfo?.portable ? t('aboutPortableOn') : t('aboutPortableOff') }}</div>
             <div>{{ t('aboutWorkspace') }}: {{ appInfo?.workspaceDir || '-' }}</div>
-            <div>{{ activeLocale === 'en-US' ? 'Operator: FWPT.CN (陕ICP备2026025219号-1) · admin@fwpt.cn' : '运营主体：FWPT.CN（陕ICP备2026025219号-1）· admin@fwpt.cn' }}</div>
+            <div>{{ t('aboutOperatorDesktop') }}</div>
             <div>{{ t('aboutCliGui') }}: ClearDiff &lt;left&gt; &lt;right&gt; [base] [output]</div>
-            <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
+            <div>{{ t('aboutCliHeadless') }}: ClearDiff --report out.html [--kind text|document|folder|table|hex|git] [--quiet --exit-code] &lt;left&gt; &lt;right&gt;</div>
           </template>
           <template v-else>
-            <div>{{ activeLocale === 'en-US' ? 'Mode: 100% Local Offline (Zero Network Permissions)' : '运行模式：纯本地离线运行（零网络权限、仅持久化用户所选文件授权）' }}</div>
-            <div>{{ activeLocale === 'en-US' ? 'Operator: FWPT.CN (陕ICP备2026025219号-1)' : '运营主体：FWPT.CN（陕ICP备2026025219号-1）' }}</div>
-            <div>{{ activeLocale === 'en-US' ? 'Contact: admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html' : '联系邮箱：admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html' }}</div>
+            <div>{{ t('aboutHarmonyMode') }}</div>
+            <div>{{ t('aboutHarmonyOperator') }}</div>
+            <div>{{ t('aboutHarmonyContact') }}</div>
           </template>
         </div>
 
@@ -1032,11 +1327,11 @@ function applyPreferences() {
           <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html')">
             <Icon name="externalLink" :size="12" /> {{ t('aboutWebsite') }}
           </button>
-          <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html#guide')">
+          <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff-docs.html')">
             <Icon name="externalLink" :size="12" /> {{ t('aboutDocs') }}
           </button>
-          <button type="button" class="btn sm" @click="handleOpenLink('https://github.com/wmsir/ClearDiff/issues')">
-            <Icon name="externalLink" :size="12" /> {{ t('aboutFeedback') }}
+          <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html#support')">
+            <Icon name="externalLink" :size="12" /> {{ t('aboutOnlineTicket') }}
           </button>
         </div>
 
@@ -1048,7 +1343,7 @@ function applyPreferences() {
               :class="aboutLegalTab === 'summary' ? 'primary' : ''"
               @click="aboutLegalTab = 'summary'"
             >
-              {{ activeLocale === 'en-US' ? 'Compliance Summary' : '合规摘要' }}
+              {{ t('aboutComplianceSummaryTab') }}
             </button>
             <button
               type="button"
@@ -1056,7 +1351,7 @@ function applyPreferences() {
               :class="aboutLegalTab === 'privacy' ? 'primary' : ''"
               @click="aboutLegalTab = 'privacy'"
             >
-              {{ activeLocale === 'en-US' ? 'Privacy Policy' : '《隐私政策》全文' }}
+              {{ t('aboutPrivacyTab') }}
             </button>
             <button
               type="button"
@@ -1064,7 +1359,7 @@ function applyPreferences() {
               :class="aboutLegalTab === 'terms' ? 'primary' : ''"
               @click="aboutLegalTab = 'terms'"
             >
-              {{ activeLocale === 'en-US' ? (isHarmony ? 'Terms of Service' : 'EULA & Terms') : (isHarmony ? '《用户协议》全文' : '《许可协议 EULA》') }}
+              {{ isHarmony ? t('aboutTermsHarmonyTab') : t('aboutTermsDesktopTab') }}
             </button>
             <button
               type="button"
@@ -1127,14 +1422,14 @@ function applyPreferences() {
               </template>
             </template>
             <pre v-else-if="aboutLegalTab === 'privacy'" class="harmony-legal-pre">{{ isHarmony
-              ? (activeLocale === 'en-US' ? HARMONY_PRIVACY_TEXT_EN : HARMONY_PRIVACY_TEXT)
-              : (activeLocale === 'en-US' ? DESKTOP_PRIVACY_TEXT_EN : DESKTOP_PRIVACY_TEXT) }}</pre>
+              ? tr(HARMONY_PRIVACY_TEXT, HARMONY_PRIVACY_TEXT_EN)
+              : tr(DESKTOP_PRIVACY_TEXT, DESKTOP_PRIVACY_TEXT_EN) }}</pre>
             <pre v-else-if="aboutLegalTab === 'terms'" class="harmony-legal-pre">{{ isHarmony
-              ? (activeLocale === 'en-US' ? HARMONY_TERMS_TEXT_EN : HARMONY_TERMS_TEXT)
-              : (activeLocale === 'en-US' ? DESKTOP_EULA_TEXT_EN : DESKTOP_EULA_TEXT) }}</pre>
+              ? tr(HARMONY_TERMS_TEXT, HARMONY_TERMS_TEXT_EN)
+              : tr(DESKTOP_EULA_TEXT, DESKTOP_EULA_TEXT_EN) }}</pre>
             <pre v-else class="harmony-legal-pre">{{ isHarmony
-              ? (activeLocale === 'en-US' ? HARMONY_NOTICES_SUMMARY_EN : HARMONY_NOTICES_SUMMARY)
-              : (activeLocale === 'en-US' ? THIRD_PARTY_NOTICES_SUMMARY_EN : THIRD_PARTY_NOTICES_SUMMARY) }}</pre>
+              ? tr(HARMONY_NOTICES_SUMMARY, HARMONY_NOTICES_SUMMARY_EN)
+              : tr(THIRD_PARTY_NOTICES_SUMMARY, THIRD_PARTY_NOTICES_SUMMARY_EN) }}</pre>
           </div>
         </div>
       </div>
@@ -1150,7 +1445,7 @@ function applyPreferences() {
           </button>
         </div>
         <button v-else type="button" class="btn danger" @click="handleRevokeHarmonyPrivacy">
-          {{ activeLocale === 'en-US' ? 'Revoke Privacy Consent' : '撤回隐私同意' }}
+          {{ t('aboutRevokePrivacyBtn') }}
         </button>
         <button class="btn primary" @click="emit('close')">{{ t('close') }}</button>
       </div>

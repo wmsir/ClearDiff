@@ -14,8 +14,10 @@ export interface UpdateCheckResult {
   releaseName: string;
   releaseNotes: string;
   publishedAt: string;
-  source: 'fwpt' | 'github';
+  source: 'fwpt' | 'github' | 'tauri-signed';
   channel: UpdateChannel;
+  /** True when a cryptographically signed Tauri v2 updater package is ready for one-click install. */
+  canOneClickInstall?: boolean;
 }
 
 interface ParsedSemver {
@@ -101,6 +103,8 @@ export interface DomesticManifestPayload {
   releaseName?: string;
   notes?: string;
   publishedAt?: string;
+  pub_date?: string;
+  platforms?: Record<string, { url?: string; signature?: string }>;
 }
 
 export function parseDomesticManifest(
@@ -123,9 +127,10 @@ export function parseDomesticManifest(
     releaseUrl: sanitizeReleaseUrl(rawUrl, DOMESTIC_DOWNLOAD_PAGE),
     releaseName: (data.releaseName || `v${latestVersion}`).trim(),
     releaseNotes: (data.notes || '').trim(),
-    publishedAt: (data.publishedAt || '').trim(),
+    publishedAt: (data.publishedAt || data.pub_date || '').trim(),
     source: 'fwpt',
     channel,
+    canOneClickInstall: Boolean(data.platforms && Object.keys(data.platforms).length > 0),
   };
 }
 
@@ -184,48 +189,121 @@ async function fetchJsonWithTimeout<T>(
 }
 
 /**
- * Checks for updates with domestic mirror priority (`fwpt.cn`) and automatic fallback
- * to GitHub Releases when the mirror manifest is unavailable.
+ * Checks for updates with domestic mirror priority (`fwpt.cn`) and automatic cross-check
+ * against GitHub Releases so a stale mirror manifest never hides a newer release.
+ * When `customEndpoint` is locked by enterprise policy, only that intranet endpoint is queried.
  */
 export async function checkForUpdates(
   currentVersion: string,
   channel: UpdateChannel = 'stable',
   timeoutMs = 8000,
+  customEndpoint?: string | null,
 ): Promise<UpdateCheckResult> {
-  // 1. Primary: domestic mirror manifest on fwpt.cn (fast & reliable in Mainland China)
+  const manifestUrl =
+    customEndpoint && (customEndpoint.startsWith('https://') || customEndpoint.startsWith('http://'))
+      ? customEndpoint
+      : DOMESTIC_UPDATE_MANIFEST;
+  const isCustomEnterprise = manifestUrl !== DOMESTIC_UPDATE_MANIFEST;
+
+  let domesticResult: UpdateCheckResult | null = null;
   try {
     const manifest = await fetchJsonWithTimeout<DomesticManifestPayload>(
-      DOMESTIC_UPDATE_MANIFEST,
+      manifestUrl,
       { Accept: 'application/json' },
       Math.min(timeoutMs, 5000),
     );
-    const parsed = parseDomesticManifest(manifest, currentVersion, channel);
-    if (parsed) return parsed;
+    domesticResult = parseDomesticManifest(manifest, currentVersion, channel);
   } catch {
-    // Fall through cleanly to GitHub Releases API
+    // Fall through cleanly to GitHub Releases API (unless locked to custom intranet URL)
   }
 
-  // 2. Fallback: GitHub Releases API
-  if (channel === 'beta') {
-    const releases = await fetchJsonWithTimeout<GithubReleasePayload[]>(
-      GITHUB_RELEASES_ALL_API,
-      { Accept: 'application/vnd.github+json' },
-      timeoutMs,
-    );
-    const candidate = (Array.isArray(releases) ? releases : []).find((r) => !r.draft);
-    if (candidate) {
-      const parsed = parseGithubRelease(candidate, currentVersion, 'beta');
-      if (parsed) return parsed;
-    }
-  } else {
-    const data = await fetchJsonWithTimeout<GithubReleasePayload>(
-      GITHUB_RELEASES_API,
-      { Accept: 'application/vnd.github+json' },
-      timeoutMs,
-    );
-    const parsed = parseGithubRelease(data, currentVersion, 'stable');
-    if (parsed) return parsed;
+  if (isCustomEnterprise) {
+    if (domesticResult) return domesticResult;
+    throw new Error('Enterprise update manifest unreachable');
   }
+
+  // Always cross-check GitHub when domestic manifest failed OR reported no newer version
+  // (prevents a temporarily stale mirror from blocking updates).
+  let githubResult: UpdateCheckResult | null = null;
+  if (!domesticResult || !domesticResult.hasUpdate) {
+    try {
+      if (channel === 'beta') {
+        const releases = await fetchJsonWithTimeout<GithubReleasePayload[]>(
+          GITHUB_RELEASES_ALL_API,
+          { Accept: 'application/vnd.github+json' },
+          timeoutMs,
+        );
+        const candidate = (Array.isArray(releases) ? releases : []).find((r) => !r.draft);
+        if (candidate) {
+          githubResult = parseGithubRelease(candidate, currentVersion, 'beta');
+        }
+      } else {
+        const data = await fetchJsonWithTimeout<GithubReleasePayload>(
+          GITHUB_RELEASES_API,
+          { Accept: 'application/vnd.github+json' },
+          timeoutMs,
+        );
+        githubResult = parseGithubRelease(data, currentVersion, 'stable');
+      }
+    } catch {
+      // Keep domestic result if GitHub is blocked/slow in Mainland China
+    }
+  }
+
+  if (domesticResult && githubResult) {
+    return compareSemver(githubResult.latestVersion, domesticResult.latestVersion) > 0
+      ? githubResult
+      : domesticResult;
+  }
+  if (domesticResult) return domesticResult;
+  if (githubResult) return githubResult;
 
   throw new Error('Invalid release payload');
+}
+
+export interface SignedUpdateProgress {
+  downloadedBytes: number;
+  contentLength: number | null;
+  phase: 'checking' | 'downloading' | 'installing' | 'done';
+}
+
+/**
+ * Performs a cryptographically signed one-click update using Tauri v2's `tauri-plugin-updater`.
+ * Verifies the minisign Ed25519 signature automatically before installing.
+ * Returns `true` if a signed update was installed (caller should notify/relaunch), `false` if unavailable.
+ */
+export async function downloadAndInstallSignedUpdate(
+  onProgress?: (p: SignedUpdateProgress) => void,
+): Promise<{ installed: boolean; version?: string; fallbackReason?: string }> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    return { installed: false, fallbackReason: 'Not running in Tauri desktop runtime' };
+  }
+  try {
+    onProgress?.({ downloadedBytes: 0, contentLength: null, phase: 'checking' });
+    const mod = await import('@tauri-apps/plugin-updater');
+    const update = await mod.check();
+    if (!update) {
+      return { installed: false, fallbackReason: 'No signed updater artifact published for this platform yet' };
+    }
+    let downloadedBytes = 0;
+    let contentLength: number | null = null;
+    await update.downloadAndInstall((event) => {
+      if (event.event === 'Started') {
+        contentLength = event.data.contentLength ?? null;
+        onProgress?.({ downloadedBytes: 0, contentLength, phase: 'downloading' });
+      } else if (event.event === 'Progress') {
+        downloadedBytes += event.data.chunkLength;
+        onProgress?.({ downloadedBytes, contentLength, phase: 'downloading' });
+      } else if (event.event === 'Finished') {
+        onProgress?.({ downloadedBytes, contentLength, phase: 'installing' });
+      }
+    });
+    onProgress?.({ downloadedBytes, contentLength, phase: 'done' });
+    return { installed: true, version: update.version };
+  } catch (err) {
+    return {
+      installed: false,
+      fallbackReason: err instanceof Error ? err.message : String(err),
+    };
+  }
 }

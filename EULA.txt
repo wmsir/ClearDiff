@@ -1,7 +1,7 @@
 ﻿明镜比对 ClearDiff 最终用户许可协议 (EULA)
 End User License Agreement (EULA)
 
-生效日期 / Effective Date: 2026-12-07
+生效日期 / Effective Date: 2026-12-12
 版权与运营主体 / Licensor & Operator:
 包头市青山区精诚科创网络科技工作室 (FWPT.CN)
 Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)
@@ -10,31 +10,34 @@ Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)
 联系邮箱 / Support & Licensing: admin@fwpt.cn
 
 ======================================================================
-一、协议接受与授权范围 (License Scope)
+一、协议接受、授权范围与离线数字证书 (License Scope)
 ======================================================================
 安装、复制或使用「明镜比对 ClearDiff」（以下简称“本软件”）即表示您同意受本协议约束：
 
-1. 非商业个人使用（免费）：
-   依据随附的 PolyForm Noncommercial License 1.0.0（详见 LICENSE），个人用户、学术研究及非营利机构可在非商业目的下免费使用本软件。注：v1.0.16 及此前历史发布版本仍沿用发布时的 MIT 许可；本许可变更仅适用于后续发布版本。
+1. 非商业免费使用（PolyForm Noncommercial 1.0.0 原文）：
+   依据随附的 PolyForm Noncommercial License 1.0.0（详见 LICENSE），个人用户、学术研究、非营利机构及符合协议条款的公共机构可在非商业目的下免费使用本软件。注：v1.0.16 及此前历史发布版本仍沿用发布时的 MIT 许可；本许可变更仅适用于后续发布版本。
 
-2. 商业使用与企业授权：
-   凡用于企业内部生产运营、商业项目交付、CI/CD 自动化流水线、商用再分发、OEM/白标集成或任何直接/间接营利场景，均须事先取得版权方书面商业授权（个人商业版 / 团队与企业站点授权 / 收益分成合作，详见 COMMERCIAL-LICENSE.md）。
+2. 商业授权、离线 Ed25519 证书与自动转永久规则：
+   凡用于企业内部生产运营、商业项目交付、CI/CD 自动化流水线（无头 CLI）、商用再分发、OEM/白标集成或任何直接/间接营利场景，均须取得商业授权（个人 Pro ¥29/年 或 ¥79 永久买断；团队版 ¥199/席位含无头 CLI；企业站点与信创定制，详见 COMMERCIAL-LICENSE.md）。
+   - 商业授权以 Ed25519 离线签名证书（.cdlic / CLEARDIFF1. 令牌）形式交付，客户端内置只读公钥纯离线验签，无需联网绑定硬件。
+   - 个人 Pro 年付授权累计实付满 3 年将自动升级为同主版本永久买断授权（最多用于本人 3 台设备）。
 
 3. 不可擅自转让：
-   未经版权方书面许可，商业授权不得出租、转售、共享给非授权第三方或超越授权席位/范围使用；合法购得的单用户商业授权可在持有人本人更换设备时申请换机迁移。
+   未经版权方书面许可，商业授权证书不得出租、转售、公开分享给非授权第三方或超越席位范围使用；单用户授权可在持有人本人更换设备时迁移。
 
 ======================================================================
-二、本地数据操作风险与责任上限 (Local Safety & Liability Cap)
+二、本地数据操作风险、企业策略审计与责任上限 (Safety & Liability Cap)
 ======================================================================
-1. 本软件为纯本地离线文件与目录对比合并工具。文件夹同步、镜像清理、三方合并、原地编辑保存、重命名及删除功能会直接修改您明确选定的本地文件或目录。请在执行批量写操作前仔细核对预演清单并做好重要数据备份。
-2. 本软件按“现状 (AS IS)”提供。在适用法律允许的最大范围内，版权方不对因用户误操作、第三方磁盘故障、网络中断或不可抗力引起的间接损失、利润损失或数据丢失承担赔偿责任；对于已付费商业授权，版权方累计赔偿责任上限不超过您就当前授权周期实际向版权方支付的软件授权费金额。
+1. 本软件为纯本地离线文件与目录对比合并工具。文件夹同步、镜像清理、三方合并、打补丁、原地编辑保存、重命名及删除功能会直接修改您明确选定的本地文件或目录。请在执行批量写操作前仔细核对预演清单并做好重要数据备份。
+2. 企业管理员可通过机器级 policy.json 锁定关闭更新检查、禁用永久删除或启用防篡改哈希链本地操作审计日志（audit.jsonl），所有日志仅存于本机不自动上传。
+3. 本软件按“现状 (AS IS)”提供。在适用法律允许的最大范围内，版权方不对因用户误操作、第三方磁盘故障、网络中断或不可抗力引起的间接损失、利润损失或数据丢失承担赔偿责任；对于已付费商业授权，版权方累计赔偿责任上限不超过您就当前授权周期实际向版权方支付的软件授权费金额。
 
 ======================================================================
 三、升级政策与退款政策 (Upgrade & Refund Policy)
 ======================================================================
 1. 升级政策：
-   - 同主版本内（例如 v1.x.y）的缺陷修复、安全加固与常规功能迭代免费向当前授权用户提供。
-   - 跨大版本升级（例如 v1.x 升级至 v2.0）按商业授权附带的升级维护期执行：维护期内免费升级，超期后可继续永久使用已购主版本，或按优惠续费价格升级至新大版本。
+   - 同主版本内（例如 v1.x.y）的缺陷修复、安全加固与常规功能迭代免费向当前授权用户提供；桌面端支持官方 Ed25519 签名校验的一键更新（可在偏好设置关闭）。
+   - 跨大版本升级（例如 v1.x 升级至 v2.0）按商业授权附带的升级维护期执行：维护期内免费升级，超期后可继续永久使用已购主版本，或按老客户折扣升级。
 2. 退款政策：
    - 本软件提供完整的免费非商业体验能力，请在采购商业授权前充分评估兼容性与功能适配性。
    - 如因本软件自身重大缺陷导致在官方支持的操作系统上无法正常安装或启动，且技术支持在 7 个工作日内无法解决，自付款之日起 14 个自然日内可凭订单凭证向 admin@fwpt.cn 申请全额退款（已开具增值税发票的须配合办理红字冲销）。
@@ -42,21 +45,20 @@ Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)
 ======================================================================
 四、隐私声明与第三方开源组件 (Privacy & Third-Party Notices)
 ======================================================================
-1. 桌面端所有文件与目录对比均在本地离线完成，绝不上传任何文件内容、目录路径或遥测数据；仅在您未关闭“启动时检查更新”选项时，主动向 fwpt.cn 镜像或 GitHub Releases 请求公开版本元信息。完整隐私政策见：https://fwpt.cn/cleardiff-privacy.html
-2. 本软件包含多项遵循 MIT / Apache-2.0 / BSD 等许可的第三方开源组件，完整版权与许可声明见仓库及发行包附带的 THIRD-PARTY-NOTICES.md。
+1. 桌面端与鸿蒙 PC 端所有文件与目录对比均在本地离线完成，绝不上传任何文件内容、目录路径或遥测数据；桌面端仅在您未关闭“启动时检查更新”选项时，向 fwpt.cn 镜像或 GitHub Releases 请求公开版本元信息。完整隐私政策见：https://fwpt.cn/cleardiff-privacy.html
+2. 本软件包含多项遵循 MIT / Apache-2.0 / BSD 等许可的第三方开源组件，完整版权与许可声明见仓库及发行包附带的 THIRD-PARTY-NOTICES.md（或 https://fwpt.cn/cleardiff-notices.html）。
 
 ======================================================================
 五、适用法律与争议解决 (Governing Law)
 ======================================================================
-本协议适用中华人民共和国法律。如因本协议产生争议，双方应友好协商；协商不成的，提交版权方所在地有管辖权的人民法院管辖。
+本协议适用中华人民共和国法律。如因本协议产生争议，双方应友好协商；协商不成的，提交版权方所在地（内蒙古自治区包头市青山区）有管辖权的人民法院管辖。
 
 ----------------------------------------------------------------------
 ENGLISH SUMMARY
 ----------------------------------------------------------------------
 By installing or using ClearDiff, you agree to this EULA:
-- Noncommercial personal, academic, and nonprofit use is permitted free of charge under PolyForm Noncommercial License 1.0.0 (versions v1.0.16 and earlier remain under MIT).
-- Commercial, enterprise, CI/CD, OEM, or monetized use requires a written Commercial License or Revenue-Sharing Agreement (see COMMERCIAL-LICENSE.md). Commercial licenses are non-transferable without written consent.
-- File sync, mirror clean, 3-way merge, save, rename, and delete modify local files you choose. Always verify previews and maintain backups. Software is provided "AS IS"; aggregate liability for paid licenses is capped at the license fee paid for the current term.
-- Minor/patch updates within the same major version (v1.x) are free; major version upgrades follow the active maintenance term. Full refund is available within 14 calendar days if a verified critical defect prevents operation on a supported OS and cannot be resolved within 7 business days.
-- Desktop builds perform 100% local offline processing with zero file uploads or telemetry; optional update checks query fwpt.cn / GitHub Releases and can be disabled in Preferences. Full Privacy Policy: https://fwpt.cn/cleardiff-privacy.html.
-- Third-party open-source attributions are provided in THIRD-PARTY-NOTICES.md. Governed by the laws of the People's Republic of China.
+- Noncommercial personal, academic, nonprofit, and qualifying public-sector use is permitted free of charge verbatim under PolyForm Noncommercial License 1.0.0 (versions v1.0.16 and earlier remain under MIT).
+- Commercial, enterprise, CI/CD headless CLI, OEM, or monetized use requires a Commercial License delivered as an offline Ed25519 signed .cdlic certificate (Personal Pro CNY 29/yr auto-upgrading to perpetual after 3 cumulative years or CNY 79 perpetual; Team CNY 199/seat perpetual; Enterprise custom — see COMMERCIAL-LICENSE.md).
+- File sync, mirror clean, 3-way merge, patch apply, save, rename, and delete modify local files you choose. Optional enterprise policy.json and local hash-chained audit.jsonl stay strictly on-device. Software is provided "AS IS"; aggregate liability for paid licenses is capped at the fee paid for the current term.
+- Minor/patch updates within the same major version (v1.x) are free; desktop signed one-click updates are optional and can be disabled in Preferences or policy.json. Full refund within 14 calendar days if a verified critical defect prevents operation on a supported OS and cannot be resolved within 7 business days.
+- 100% local offline processing with zero file uploads or telemetry. Full Privacy Policy: https://fwpt.cn/cleardiff-privacy.html. Open-source notices: THIRD-PARTY-NOTICES.md. Governed by the laws of the People's Republic of China.

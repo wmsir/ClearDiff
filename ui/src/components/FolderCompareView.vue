@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { activeLocale, t } from '../i18n';
+import { t, tr } from '../i18n';
 import {
   compareFolders,
   copyPath,
@@ -158,9 +158,7 @@ const emit = defineEmits<{
   (e: 'update-default-options', opts: Record<string, unknown>): void;
 }>();
 
-function tr(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
-}
+
 
 function readBoolOpt(key: string, fallback: boolean): boolean {
   const v = props.defaultOptions?.[key];

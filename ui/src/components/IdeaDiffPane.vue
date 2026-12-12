@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { activeLocale } from '../i18n';
+import { tr } from '../i18n';
 import { diffTexts } from '../api/ipc';
 import type { DiffRowKind, InlineSpan, WhitespaceRule } from '../api/types';
 import { countLines, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
@@ -100,9 +100,7 @@ const MIN_FOLD_LINES = 4;
 const FOLD_BAR_HEIGHT = 24;
 const UNIFIED_HUNK_HEIGHT = 28;
 
-function tr(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
-}
+
 
 const props = withDefaults(
   defineProps<{

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vu
 import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
-import { activeLocale, t } from '../i18n';
+import { t, tr } from '../i18n';
 import { isHarmonyRuntime, pickFile, readClipboardText, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
 import type { SessionKind } from '../api/types';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
@@ -20,9 +20,7 @@ import {
   type UnifiedPatch,
 } from '../utils/patchApply';
 
-function tr(zh: string, en: string): string {
-  return activeLocale.value === 'en-US' ? en : zh;
-}
+
 
 const props = defineProps<{
   leftPath: string;

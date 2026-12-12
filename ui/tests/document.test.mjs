@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
@@ -633,4 +634,33 @@ test('CFBF reader detects FAT chain cycles safely', () => {
   writeU32LE(cfbf, fatOff + 1 * 4, 0);
   const reader = docs.parseCfbf(cfbf);
   assert.throws(() => reader.getStream('WordDocument'), /Cycle|循环/);
+});
+
+test('shared cross-engine golden fixtures match expected.json identically to Rust engine', async () => {
+  const fixturesDir = path.resolve(UI_ROOT, '..', 'tests', 'fixtures', 'documents');
+  const expected = JSON.parse(fs.readFileSync(path.join(fixturesDir, 'expected.json'), 'utf8'));
+  const names = Object.keys(expected);
+  assert.ok(names.length >= 5);
+
+  for (const fileName of names) {
+    const spec = expected[fileName];
+    const bytes = new Uint8Array(fs.readFileSync(path.join(fixturesDir, fileName)));
+    const res = await docs.extractDocumentFromBytes(fileName, bytes);
+    assert.ok(res, `JS engine did not recognize fixture ${fileName}`);
+    if (typeof spec.exactNormalized === 'string') {
+      assert.equal(res.text, spec.exactNormalized, `JS exactNormalized mismatch on ${fileName}`);
+    }
+    for (const needle of spec.mustContain || []) {
+      assert.ok(
+        res.text.includes(needle),
+        `JS output for ${fileName} missing "${needle}"; got:\n${res.text}`,
+      );
+    }
+    for (const forbidden of spec.mustNotContain || []) {
+      assert.ok(
+        !res.text.includes(forbidden),
+        `JS output for ${fileName} unexpectedly contained "${forbidden}"`,
+      );
+    }
+  }
 });

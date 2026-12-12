@@ -32,8 +32,10 @@ import {
   exportUnifiedPatch,
   getAppInfo,
   getCliLaunchArgs,
+  getEnterprisePolicy,
   getHarmonySystemDarkMode,
   getHarmonySystemLanguage,
+  getLicenseStatus,
   getShellIntegrationStatus,
   inspectGitRepo,
   isHarmonyRuntime,
@@ -58,12 +60,15 @@ import { discardDraftForSession } from './composables/useDraftRecovery';
 import {
   checkForUpdates,
   DOMESTIC_DOWNLOAD_PAGE,
+  downloadAndInstallSignedUpdate,
   type UpdateCheckResult,
 } from './api/updater';
 import type {
   AppInfoDto,
   AppPreferences,
   CliLaunchArgs,
+  EffectivePolicyDto,
+  LicenseStatusDto,
   RecentComparison,
   SavedSession,
   SessionKind,
@@ -102,9 +107,17 @@ const store = ref<SessionStoreData>({
     viewDefaults: {},
     skippedUpdateVersion: '',
     permanentDelete: false,
+    enableAuditLog: false,
+    maxTextFileMb: 64,
   },
   folderFilterPresets: [],
 });
+
+const licenseStatus = ref<LicenseStatusDto | null>(null);
+const enterprisePolicy = ref<EffectivePolicyDto | null>(null);
+const updatingSignedProgress = ref<string>('');
+const installingSignedUpdate = ref(false);
+const dismissedEnterpriseLicenseBanner = ref(false);
 
 const tabs = ref<WorkbenchTab[]>([
   { id: 'home', title: '', kind: 'home', leftPath: '', rightPath: '' },
@@ -245,9 +258,8 @@ const dragItemNames = computed(() => dragPaths.value.map((p) => basename(p) || p
 
 const activeTabDropLabel = computed(() => {
   const cur = activeTab.value;
-  const isEn = activeLocale.value === 'en-US';
   if (!cur || cur.kind === 'home') {
-    return isEn ? 'Home · Auto-detect compare mode' : '主页 · 自动识别对比类型';
+    return t('tabHomeDropLabel');
   }
   return t(cur.kind);
 });
@@ -430,8 +442,8 @@ async function closeTab(id: string, skipConfirm = false): Promise<boolean> {
         ? `Tab "${tab.title}" has unsaved changes. Close and discard them?`
         : `标签页「${tab.title}」有未保存的修改，确定关闭并放弃修改吗？`,
       {
-        title: isEn ? 'Unsaved Changes' : '未保存修改提醒',
-        confirmText: isEn ? 'Discard & Close' : '放弃并关闭',
+        title: t('tabUnsavedTitle'),
+        confirmText: t('tabDiscardClose'),
         danger: true,
       },
     );
@@ -463,8 +475,8 @@ async function closeTabBatch(targetIds: string[]) {
         ? `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nClose all selected tabs and discard changes?`
         : `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定全部关闭并放弃这些修改吗？`,
       {
-        title: isEn ? 'Unsaved Changes' : '未保存修改提醒',
-        confirmText: isEn ? 'Discard & Close' : '放弃并关闭',
+        title: t('tabUnsavedTitle'),
+        confirmText: t('tabDiscardClose'),
         danger: true,
       },
     );
@@ -478,8 +490,7 @@ async function closeTabBatch(targetIds: string[]) {
 function reopenLastClosedTab() {
   const snap = closedTabStack.value.shift();
   if (!snap || snap.kind === 'home') {
-    const isEn = activeLocale.value === 'en-US';
-    notify(isEn ? 'No recently closed tab to reopen' : '没有可恢复的已关闭标签页', 'info');
+    notify(t('tabNoClosedReopen'), 'info');
     return;
   }
   openTab(
@@ -580,8 +591,8 @@ async function launchClipboardCompare() {
   openTab('textCompare', '', '', t('clipboardCompare'), undefined, undefined, {
     initialLeftText: clipText,
     initialRightText: '',
-    initialLeftLabel: isEn ? 'Clipboard (Left)' : '剪贴板内容 (左)',
-    initialRightLabel: isEn ? 'Paste Target (Right)' : '粘贴目标文本 (右)',
+    initialLeftLabel: t('tabClipboardLeft'),
+    initialRightLabel: t('tabClipboardRight'),
   });
   notify(
     clipText
@@ -715,15 +726,15 @@ async function handleClearRecents() {
       ? `Clear all ${store.value.recents.length} recent comparison history entries?`
       : `确定清空全部 ${store.value.recents.length} 条最近对比记录吗？`,
     {
-      title: isEn ? 'Clear Recent History' : '清空最近记录',
-      confirmText: isEn ? 'Clear All' : '清空',
+      title: t('tabClearRecentsConfirmTitle'),
+      confirmText: t('tabClearRecentsConfirmBtn'),
       danger: true,
     },
   );
   if (!ok) return;
   try {
     store.value = await clearRecents();
-    notify(isEn ? 'Recent comparison history cleared' : '已清空最近对比记录', 'info');
+    notify(t('tabRecentsCleared'), 'info');
   } catch (err) {
     notify(String(err), 'error');
   }
@@ -732,7 +743,7 @@ async function handleClearRecents() {
 async function handleExportSessions() {
   const isEn = activeLocale.value === 'en-US';
   if (store.value.sessions.length === 0) {
-    notify(isEn ? 'No saved sessions to export' : '暂无可导出的已保存会话', 'info');
+    notify(t('tabNoSavedExport'), 'info');
     return;
   }
   try {
@@ -791,7 +802,7 @@ async function handleImportSessions() {
     let rawJson = '';
     if (isTauriRuntime() || isHarmonyRuntime()) {
       const picked = await pickFile(
-        isEn ? 'Import Saved Sessions (.json)' : '导入已保存会话 (.json)',
+        t('cmdImportSessions'),
         'JSON',
         ['json'],
       );
@@ -819,7 +830,7 @@ async function handleImportSessions() {
           if (f.size > MAX_IMPORT_JSON_BYTES) {
             finish('');
             notify(
-              isEn ? 'Import file exceeds the 2 MB size limit' : '导入文件超过 2 MB 大小限制',
+              t('tabImportTooLarge'),
               'error',
             );
             return;
@@ -834,7 +845,7 @@ async function handleImportSessions() {
       if (!rawJson) return;
     }
     if (rawJson.length > MAX_IMPORT_JSON_BYTES) {
-      throw new Error(isEn ? 'Import JSON exceeds 2 MB limit' : '导入的 JSON 文件超过 2 MB 限制');
+      throw new Error(t('tabImportTooLarge'));
     }
     const parsed = JSON.parse(rawJson) as { sessions?: unknown[] } | unknown[];
     const items = Array.isArray(parsed)
@@ -886,7 +897,7 @@ async function handleImportSessions() {
     );
   } catch (err) {
     notify(
-      isEn ? `Import failed: ${String(err)}` : `导入会话失败: ${String(err)}`,
+      t('tabImportFailed', { err: String(err) }),
       'error',
     );
   }
@@ -942,12 +953,18 @@ function toggleLocale() {
 
 async function runUpdateCheck(manual: boolean) {
   if (isHarmony.value) return;
+  if (enterprisePolicy.value?.disableUpdateChecks) return;
   if (checkingUpdates.value) return;
   checkingUpdates.value = true;
   try {
     const currentVer = appInfo.value?.version || FALLBACK_VERSION;
     const channel = store.value.preferences.updateChannel === 'beta' ? 'beta' : 'stable';
-    const res = await checkForUpdates(currentVer, channel);
+    const res = await checkForUpdates(
+      currentVer,
+      channel,
+      8000,
+      enterprisePolicy.value?.updateEndpointUrl,
+    );
     if (res.hasUpdate) {
       const skipped = (store.value.preferences.skippedUpdateVersion ?? '').trim();
       if (manual || res.latestVersion !== skipped) {
@@ -966,6 +983,42 @@ async function runUpdateCheck(manual: boolean) {
   }
 }
 
+async function handleInstallSignedUpdate() {
+  if (installingSignedUpdate.value) return;
+  if (!isTauriRuntime() || appInfo.value?.portable) {
+    notify(t('updateFallbackOpeningPage'), 'info');
+    await handleOpenReleaseNotes();
+    return;
+  }
+  installingSignedUpdate.value = true;
+  updatingSignedProgress.value = t('updateDownloading', { pct: 0 });
+  try {
+    const result = await downloadAndInstallSignedUpdate((prog) => {
+      if (prog.phase === 'downloading') {
+        const pct = prog.contentLength && prog.contentLength > 0
+          ? Math.min(100, Math.round((prog.downloadedBytes / prog.contentLength) * 100))
+          : 50;
+        updatingSignedProgress.value = t('updateDownloading', { pct });
+      } else if (prog.phase === 'installing') {
+        updatingSignedProgress.value = t('updateInstalling');
+      }
+    });
+    if (result.installed) {
+      notify(
+        t('updateInstalledToast', { version: result.version || updateBanner.value?.latestVersion || '' }),
+        'success',
+      );
+      updateBanner.value = null;
+    } else {
+      notify(t('updateFallbackOpeningPage'), 'info');
+      await handleOpenReleaseNotes();
+    }
+  } finally {
+    installingSignedUpdate.value = false;
+    updatingSignedProgress.value = '';
+  }
+}
+
 async function handleOpenReleaseNotes() {
   const url = updateBanner.value?.releaseUrl || DOMESTIC_DOWNLOAD_PAGE;
   try {
@@ -976,25 +1029,14 @@ async function handleOpenReleaseNotes() {
 }
 
 async function handleExportDiagnostics() {
-  const isEn = activeLocale.value === 'en-US';
   if (!isTauriRuntime()) {
-    notify(
-      isEn
-        ? 'Local diagnostics export is available in the Desktop edition'
-        : '本地诊断报告导出仅适用于桌面版客户端',
-      'info',
-    );
+    notify(t('diagDesktopOnly'), 'info');
     return;
   }
   try {
     const saved = await exportDiagnostics();
     if (saved) {
-      notify(
-        isEn
-          ? `Diagnostics report saved: ${saved}`
-          : `诊断报告已导出至：${saved}（仅存本地，未自动上传）`,
-        'success',
-      );
+      notify(t('diagSavedToast', { path: saved }), 'success');
     }
   } catch (err) {
     notify(String(err), 'error');
@@ -1009,6 +1051,14 @@ const showDesktopPrivacyNotice = computed(
     store.value.preferences.desktopPrivacyAck !== true,
 );
 
+const showEnterpriseLicenseNotice = computed(
+  () =>
+    !dismissedEnterpriseLicenseBanner.value &&
+    Boolean(enterprisePolicy.value?.requireCommercialLicense) &&
+    licenseStatus.value !== null &&
+    !licenseStatus.value.commercial,
+);
+
 async function acknowledgeDesktopPrivacy(disableAutoUpdate = false) {
   const nextPrefs: AppPreferences = {
     ...store.value.preferences,
@@ -1021,12 +1071,7 @@ async function acknowledgeDesktopPrivacy(disableAutoUpdate = false) {
       window.clearTimeout(startupUpdateTimer);
       startupUpdateTimer = null;
     }
-    notify(
-      activeLocale.value === 'en-US'
-        ? 'Disabled startup update checks — ClearDiff now runs 100% offline'
-        : '已关闭自动检查更新，ClearDiff 将 100% 纯离线运行',
-      'info',
-    );
+    notify(t('disabledUpdateToast'), 'info');
   } else if (nextPrefs.checkUpdates !== false && !isUnmounted) {
     startupUpdateTimer = window.setTimeout(() => {
       if (!isUnmounted) void runUpdateCheck(false);
@@ -1300,9 +1345,9 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
             ? `Current tab "${cur.title}" has unsaved edits. Open dropped item in a new tab instead?`
             : `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开拖入项？`,
           {
-            title: isEn ? 'Unsaved Edits in Current Tab' : '当前标签页有未保存修改',
-            confirmText: isEn ? 'Open in New Tab' : '在新标签页打开',
-            cancelText: isEn ? 'Cancel Drop' : '取消拖入',
+            title: t('tabDropUnsavedTitle'),
+            confirmText: t('tabOpenInNewTab'),
+            cancelText: t('tabCancelDrop'),
           },
         );
         if (!ok) return;
@@ -1514,7 +1559,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         initialRightText: rRes.text,
       });
       notify(
-        isEn ? `Opened 3-Way Merge: ${title}` : `已开启三路合并: ${title}`,
+        t('tabOpenedMerge', { title }),
         'success',
       );
       return;
@@ -1620,9 +1665,9 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
             ? `Current tab "${cur.title}" has unsaved edits. Open dropped file "${file.name}" in a new tab instead?`
             : `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开「${file.name}」？`,
           {
-            title: isEn ? 'Unsaved Edits in Current Tab' : '当前标签页有未保存修改',
-            confirmText: isEn ? 'Open in New Tab' : '在新标签页打开',
-            cancelText: isEn ? 'Cancel Drop' : '取消拖入',
+            title: t('tabDropUnsavedTitle'),
+            confirmText: t('tabOpenInNewTab'),
+            cancelText: t('tabCancelDrop'),
           },
         );
         if (!ok) return;
@@ -1787,13 +1832,13 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
 
 const platformLabel = computed(() => {
   if (isHarmony.value) {
-    return activeLocale.value === 'en-US' ? 'Local Offline' : '离线工作台';
+    return t('tabLocalOffline');
   }
   const p = (appInfo.value?.platform || '').toLowerCase();
   if (p.includes('win')) return 'Windows';
   if (p.includes('mac') || p.includes('darwin')) return 'macOS';
   if (p.includes('linux')) return 'Linux';
-  return activeLocale.value === 'en-US' ? 'Desktop' : '桌面版';
+  return t('tabDesktopPlatform');
 });
 
 // Sync active tab's watched local paths with Rust `notify` file watcher
@@ -1938,7 +1983,7 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
           : `已放入右侧「${basename(single.path)}」并立即开始对比`,
         'success',
         {
-          label: isEn ? 'Open in new tab' : '改为新标签页打开',
+          label: t('tabOpenInNewTabAction'),
           onClick: () => {
             if (
               tabs.value.includes(targetTab) &&
@@ -2034,8 +2079,8 @@ async function handleHarmonyWindowCloseRequest() {
         ? `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nExit ClearDiff and discard unsaved changes?`
         : `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定退出并放弃未保存的修改吗？`,
       {
-        title: isEn ? 'Unsaved Changes' : '未保存修改提醒',
-        confirmText: isEn ? 'Discard & Exit' : '放弃并退出',
+        title: t('tabUnsavedTitle'),
+        confirmText: t('tabDiscardExit'),
         danger: true,
       },
     );
@@ -2179,8 +2224,8 @@ onMounted(async () => {
             ? `${dirtyList.length} open tab(s) have unsaved edits:\n${names}\n\nExit ClearDiff and discard unsaved changes?`
             : `当前有 ${dirtyList.length} 个标签页包含未保存修改：\n${names}\n\n确定退出 ClearDiff 并放弃这些修改吗？`,
           {
-            title: isEn ? 'Exit ClearDiff' : '退出确认',
-            confirmText: isEn ? 'Discard & Exit' : '放弃并退出',
+            title: t('tabExitConfirmTitle'),
+            confirmText: t('tabDiscardExit'),
             danger: true,
           },
         );
@@ -2207,9 +2252,15 @@ onMounted(async () => {
     const info = await getAppInfo();
     if (isUnmounted) return;
     appInfo.value = info;
-    const loadedStore = await loadSessionStore();
+    const [loadedStore, loadedLicense, loadedPolicy] = await Promise.all([
+      loadSessionStore(),
+      getLicenseStatus().catch(() => null),
+      getEnterprisePolicy().catch(() => null),
+    ]);
     if (isUnmounted) return;
     store.value = loadedStore;
+    licenseStatus.value = loadedLicense;
+    enterprisePolicy.value = loadedPolicy;
     storeLoaded.value = true;
     applyPreferencesToDom(store.value.preferences);
     const shellStatus = await getShellIntegrationStatus().catch(() => null);
@@ -2264,22 +2315,13 @@ onMounted(async () => {
 async function toggleShellMenuIntegration() {
   if (shellMenuBusy.value || !shellMenuStatus.value?.supported) return;
   shellMenuBusy.value = true;
-  const isEn = activeLocale.value === 'en-US';
   try {
     if (shellMenuStatus.value.registered) {
       shellMenuStatus.value = await unregisterShellIntegration();
-      notify(
-        isEn ? 'Removed ClearDiff from OS right-click menu' : '已移除系统右键对比菜单',
-        'info',
-      );
+      notify(t('tabShellMenuRemoved'), 'info');
     } else {
       shellMenuStatus.value = await registerShellIntegration(store.value.preferences.locale || 'zh-CN');
-      notify(
-        isEn
-          ? 'Enabled OS right-click compare — select 2 files or folders and right-click "Compare with ClearDiff"'
-          : '已启用系统右键对比菜单：选中 2 个文件或文件夹 → 右键 →「使用 ClearDiff 对比」即可直接对比',
-        'success',
-      );
+      notify(t('tabShellMenuEnabled'), 'success');
     }
   } catch (err) {
     notify(String(err), 'error');
@@ -2432,11 +2474,11 @@ onBeforeUnmount(() => {
         </button>
         <button
           class="btn ghost sm"
-          :title="isHarmony ? (activeLocale === 'en-US' ? 'About & Privacy Compliance' : '关于与隐私合规') : t('topbarAboutTitle')"
-          :aria-label="isHarmony ? (activeLocale === 'en-US' ? 'About & Privacy Compliance' : '关于与隐私合规') : t('about')"
+          :title="isHarmony ? t('privacyAndAbout') : t('topbarAboutTitle')"
+          :aria-label="isHarmony ? t('privacyAndAbout') : t('about')"
           @click="activeModal = 'about'"
         >
-          {{ isHarmony ? (activeLocale === 'en-US' ? 'Privacy' : '隐私与关于') : '?' }}
+          {{ isHarmony ? t('privacyShort') : '?' }}
         </button>
       </div>
     </header>
@@ -2446,28 +2488,39 @@ onBeforeUnmount(() => {
       <div class="wb-update-banner-left">
         <Icon name="check" :size="14" style="color: var(--diff-green, #16a34a)" />
         <span class="wb-update-banner-text">
-          <template v-if="activeLocale === 'en-US'">
-            <strong>Privacy Notice:</strong> ClearDiff runs 100% locally offline with zero file upload or telemetry. Only optional startup update checks query public release metadata (opt-out anytime).
-          </template>
-          <template v-else>
-            <strong>隐私与离线声明：</strong>明镜比对 ClearDiff 100% 本地离线计算、零文件内容上传与遥测；仅在未关闭时查询公开版本元信息检查更新，继续使用即表示同意《隐私政策》与《EULA》。
-          </template>
+          <strong>{{ t('desktopPrivacyBannerPrefix') }}</strong> {{ t('desktopPrivacyBannerBody') }}
         </span>
       </div>
       <div class="wb-update-banner-actions">
         <button class="btn ghost sm" @click="activeModal = 'about'">
-          {{ activeLocale === 'en-US' ? 'View Policy & EULA' : '查看条款' }}
+          {{ t('viewPolicyAndEula') }}
         </button>
         <button class="btn ghost sm" @click="acknowledgeDesktopPrivacy(true)">
-          {{ activeLocale === 'en-US' ? 'Disable Update Check' : '关闭更新检查' }}
+          {{ t('disableUpdateCheck') }}
         </button>
         <button class="btn primary sm" @click="acknowledgeDesktopPrivacy(false)">
-          {{ activeLocale === 'en-US' ? 'Got It' : '我知道了' }}
+          {{ t('gotIt') }}
         </button>
       </div>
     </div>
 
-    <!-- Calm Update Available Banner -->
+    <!-- Enterprise Policy Compliance Notice (non-blocking) -->
+    <div v-if="showEnterpriseLicenseNotice" class="wb-update-banner" role="status">
+      <div class="wb-update-banner-left">
+        <Icon name="check" :size="14" style="color: var(--diff-amber, #d97706)" />
+        <span class="wb-update-banner-text">{{ t('licenseEnterpriseRequiredNotice') }}</span>
+      </div>
+      <div class="wb-update-banner-actions">
+        <button class="btn primary sm" @click="activeModal = 'about'">
+          {{ t('licenseImportFileBtn') }}
+        </button>
+        <button class="btn ghost sm" :aria-label="t('close')" @click="dismissedEnterpriseLicenseBanner = true">
+          <Icon name="close" :size="12" />
+        </button>
+      </div>
+    </div>
+
+    <!-- Calm Update Available Banner (supports One-Click Signed Install + Mirror Fallback) -->
     <div v-if="updateBanner" class="wb-update-banner" role="status">
       <div class="wb-update-banner-left">
         <Icon name="update" :size="14" style="color: var(--diff-blue)" />
@@ -2476,10 +2529,21 @@ onBeforeUnmount(() => {
           <span style="color: var(--text-secondary); margin-left: 6px">
             (v{{ updateBanner.currentVersion }} → v{{ updateBanner.latestVersion }})
           </span>
+          <span v-if="updatingSignedProgress" style="margin-left: 8px; color: var(--accent)">
+            {{ updatingSignedProgress }}
+          </span>
         </span>
       </div>
       <div class="wb-update-banner-actions">
-        <button class="btn primary sm" @click="handleOpenReleaseNotes">
+        <button
+          v-if="updateBanner.canOneClickInstall && !appInfo?.portable"
+          class="btn primary sm"
+          :disabled="installingSignedUpdate"
+          @click="handleInstallSignedUpdate"
+        >
+          <Icon name="download" :size="12" /> {{ t('updateOneClickInstall') }}
+        </button>
+        <button class="btn sm" :class="updateBanner.canOneClickInstall && !appInfo?.portable ? 'ghost' : 'primary'" @click="handleOpenReleaseNotes">
           <Icon name="externalLink" :size="12" /> {{ t('updateViewRelease') }}
         </button>
         <button class="btn ghost sm" @click="handleSkipUpdateVersion">
@@ -2503,7 +2567,7 @@ onBeforeUnmount(() => {
         :key="tab.id"
         class="wb-tab"
         :class="{ active: tab.id === activeTabId, dirty: Boolean(tab.dirty) }"
-        :title="tab.dirty ? `${tab.title} (${activeLocale === 'en-US' ? 'Unsaved changes' : '有未保存修改'})` : (tab.id === 'home' ? t('home') : tab.title)"
+        :title="tab.dirty ? `${tab.title} (${t('unsavedChanges')})` : (tab.id === 'home' ? t('home') : tab.title)"
         @click="activeTabId = tab.id"
         @auxclick.middle.prevent="tab.id !== 'home' && closeTab(tab.id)"
         @contextmenu="openTabContextMenu(tab, $event)"
@@ -2513,7 +2577,7 @@ onBeforeUnmount(() => {
         <span
           v-if="tab.dirty"
           class="wb-tab-dirty-dot"
-          :title="activeLocale === 'en-US' ? 'Unsaved changes' : '有未保存的修改'"
+          :title="t('unsavedChanges')"
         />
         <button
           v-if="tab.id !== 'home'"
@@ -2548,14 +2612,14 @@ onBeforeUnmount(() => {
         :disabled="tabCtxMenu.tabId === 'home'"
         @click="duplicateTab(tabCtxMenu.tabId); tabCtxMenu = null"
       >
-        <span>{{ activeLocale === 'en-US' ? 'Duplicate Tab' : '复制标签页' }}</span>
+        <span>{{ t('tabCtxDuplicate') }}</span>
       </button>
       <button
         class="wb-tab-ctx-item"
         :disabled="closedTabStack.length === 0"
         @click="reopenLastClosedTab(); tabCtxMenu = null"
       >
-        <span>{{ activeLocale === 'en-US' ? 'Reopen Closed Tab' : '恢复刚关闭的标签' }}</span>
+        <span>{{ t('tabCtxReopen') }}</span>
         <span class="wb-tab-ctx-kbd">Ctrl+Shift+T</span>
       </button>
       <div class="wb-tab-ctx-sep" />
@@ -2564,7 +2628,7 @@ onBeforeUnmount(() => {
         :disabled="tabCtxMenu.tabId === 'home'"
         @click="closeTab(tabCtxMenu.tabId); tabCtxMenu = null"
       >
-        <span>{{ activeLocale === 'en-US' ? 'Close Tab' : '关闭当前标签' }}</span>
+        <span>{{ t('tabCtxClose') }}</span>
         <span class="wb-tab-ctx-kbd">Ctrl+W</span>
       </button>
       <button
@@ -2572,21 +2636,21 @@ onBeforeUnmount(() => {
         :disabled="tabs.filter((x) => x.id !== 'home' && x.id !== tabCtxMenu?.tabId).length === 0"
         @click="closeOtherTabs(tabCtxMenu.tabId); tabCtxMenu = null"
       >
-        <span>{{ activeLocale === 'en-US' ? 'Close Other Tabs' : '关闭其他标签' }}</span>
+        <span>{{ t('tabCtxCloseOthers') }}</span>
       </button>
       <button
         class="wb-tab-ctx-item"
         :disabled="tabs.findIndex((x) => x.id === tabCtxMenu?.tabId) >= tabs.length - 1"
         @click="closeTabsToRight(tabCtxMenu.tabId); tabCtxMenu = null"
       >
-        <span>{{ activeLocale === 'en-US' ? 'Close Tabs to Right' : '关闭右侧标签' }}</span>
+        <span>{{ t('tabCtxCloseRight') }}</span>
       </button>
       <button
         class="wb-tab-ctx-item danger"
         :disabled="tabs.length <= 1"
         @click="closeAllTabs(); tabCtxMenu = null"
       >
-        <span>{{ activeLocale === 'en-US' ? 'Close All Tabs' : '关闭全部标签' }}</span>
+        <span>{{ t('tabCtxCloseAll') }}</span>
       </button>
     </div>
 
@@ -2840,16 +2904,28 @@ onBeforeUnmount(() => {
           :title="t('shortcuts')"
           @click="activeModal = 'shortcuts'"
         >
-          {{ activeLocale === 'en-US' ? 'Shortcuts' : '快捷键' }}
+          {{ t('shortcutsShort') }}
+        </button>
+        <button
+          type="button"
+          class="wb-status-pill"
+          :title="t('licenseCardTitle')"
+          @click="activeModal = 'about'"
+        >
+          {{
+            licenseStatus?.state === 'active'
+              ? `${t('licenseStatusBarPro')} · ${licenseStatus.licensee}`
+              : licenseStatus?.state === 'expired'
+                ? t('licenseStatusBarExpired')
+                : t('licenseStatusBarUnlicensed')
+          }}
         </button>
         <button
           type="button"
           class="wb-status-pill"
           @click="activeModal = 'about'"
         >
-          {{ isHarmony
-            ? (activeLocale === 'en-US' ? 'Privacy & Terms' : '隐私政策与合规')
-            : (activeLocale === 'en-US' ? 'Help & Compliance' : '关于与合规') }}
+          {{ isHarmony ? t('privacyAndTerms') : t('helpAndCompliance') }}
         </button>
         <span style="padding: 0 4px">{{ activeTab.kind === 'home' ? t('home') : t(activeTab.kind) }}</span>
         <span style="padding: 0 2px">v{{ appInfo?.version || FALLBACK_VERSION }}</span>
@@ -2868,6 +2944,8 @@ onBeforeUnmount(() => {
       :checking-updates="checkingUpdates"
       :shell-menu-status="shellMenuStatus"
       :shell-menu-busy="shellMenuBusy"
+      :license-status="licenseStatus"
+      :enterprise-policy="enterprisePolicy"
       @close="activeModal = null"
       @run-command="handleCommand"
       @open-saved="openSavedSession"
@@ -2879,6 +2957,8 @@ onBeforeUnmount(() => {
       @export-diagnostics="handleExportDiagnostics"
       @toggle-shell-menu="toggleShellMenuIntegration"
       @open-compare="handleOpenDuplicateCompare"
+      @license-updated="(st) => (licenseStatus = st)"
+      @store-updated="(next) => (store = next)"
       @notify="notify"
     />
 
