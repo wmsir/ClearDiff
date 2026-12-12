@@ -1095,7 +1095,7 @@ pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
     let l_txt = read_text(&left)?;
     let b_txt = read_text(&base)?;
     let r_txt = read_text(&right)?;
-    let merged = merge_three_way(&b_txt, &l_txt, &r_txt);
+    let merged = merge_three_way(&l_txt, &b_txt, &r_txt);
     let mut conflicts = 0usize;
     let mut out_lines: Vec<String> = Vec::new();
     for h in &merged.hunks {
@@ -1123,15 +1123,7 @@ pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
             _ => out_lines.extend(h.merged_lines.iter().cloned()),
         }
     }
-    let final_text = if out_lines.is_empty() {
-        String::new()
-    } else {
-        let mut s = out_lines.join("\n");
-        if l_txt.ends_with('\n') || r_txt.ends_with('\n') || b_txt.ends_with('\n') {
-            s.push('\n');
-        }
-        s
-    };
+    let final_text = out_lines.join("\n");
     if !opts.dry_run {
         if out_raw == "-" {
             let mut stdout = std::io::stdout().lock();
