@@ -1,0 +1,35 @@
+# Prevent Git CRLF conversion from corrupting byte-offset binary formats (e.g. PDF xref tables)
+*.pdf binary
+*.doc binary
+*.docx binary
+*.ppt binary
+*.pptx binary
+*.xls binary
+*.xlsx binary
+*.odt binary
+*.rtf binary
+*.zip binary
+*.7z binary
+*.tar binary
+*.gz binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.hap binary
+*.app binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+
+# Shell scripts and deterministic fixtures should always keep LF
+*.sh text eol=lf
+*.cdlic text eol=lf
