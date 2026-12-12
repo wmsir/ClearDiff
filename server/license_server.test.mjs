@@ -161,3 +161,54 @@ test('3-year Pro Yearly purchase automatically upgrades to Pro Lifetime', async 
     await ctx.close();
   }
 });
+
+test('portal field aliases, certificate envelope, and admin order listing work end-to-end', async () => {
+  const ctx = await startTempServer();
+  try {
+    const createResp = await fetch(`${ctx.baseUrl}/api/v1/orders/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        planId: 'pro_lifetime',
+        quantity: 1,
+        channel: 'wechat',
+        licensee: '独立开发者',
+        email: 'dev@example.com',
+      }),
+    });
+    assert.equal(createResp.status, 201);
+    const created = await createResp.json();
+    assert.equal(created.order.amountFen, 7900);
+    assert.equal(created.order.payChannel, 'wechat');
+    assert.equal(created.order.licenseeName, '独立开发者');
+
+    // Admin list orders requires auth
+    const unauth = await fetch(`${ctx.baseUrl}/api/v1/admin/orders`);
+    assert.equal(unauth.status, 401);
+
+    const listResp = await fetch(`${ctx.baseUrl}/api/v1/admin/orders?status=pending`, {
+      headers: { Authorization: `Bearer ${ctx.adminToken}` },
+    });
+    assert.equal(listResp.status, 200);
+    const listed = await listResp.json();
+    assert.equal(listed.count, 1);
+    assert.equal(listed.orders[0].orderId, created.order.orderId);
+
+    // Confirm and verify .cdlic certificate envelope
+    const conf = await fetch(`${ctx.baseUrl}/api/v1/orders/confirm`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ctx.adminToken}`,
+      },
+      body: JSON.stringify({ orderId: created.order.orderId }),
+    });
+    assert.equal(conf.status, 200);
+    const confData = await conf.json();
+    assert.equal(confData.certificate.format, 'cleardiff-license-v1');
+    assert.equal(confData.certificate.token, confData.licenseToken);
+    assert.equal(confData.certificate.licensee, '独立开发者');
+  } finally {
+    await ctx.close();
+  }
+});

@@ -377,12 +377,12 @@ export function createLicenseServer(options = {}) {
           return sendJson(res, 400, { ok: false, error: '无效的授权方案 / Invalid planId' });
         }
         const qty = Math.max(plan.minQty, Math.min(plan.maxQty, Math.trunc(Number(body.quantity || 1))));
-        const payChannel = String(body.payChannel || 'wechat').trim().toLowerCase();
+        const payChannel = String(body.payChannel || body.channel || 'wechat').trim().toLowerCase();
         if (payChannel !== 'wechat' && payChannel !== 'alipay') {
           return sendJson(res, 400, { ok: false, error: '仅支持微信或支付宝渠道 / Supported channels: wechat, alipay' });
         }
-        const licenseeName = String(body.licenseeName || '').trim().slice(0, 120);
-        const contactEmail = String(body.contactEmail || '').trim().slice(0, 120);
+        const licenseeName = String(body.licenseeName || body.licensee || '').trim().slice(0, 120);
+        const contactEmail = String(body.contactEmail || body.email || '').trim().slice(0, 120);
         if (!licenseeName && !contactEmail) {
           return sendJson(res, 400, { ok: false, error: '请填写授权持有人姓名/企业名称或接收邮箱' });
         }
@@ -631,6 +631,32 @@ export function createLicenseServer(options = {}) {
         }
         persist();
         return sendJson(res, 200, { ok: true, licenseId, revoked: true });
+      }
+
+      if (method === 'GET' && pathname === '/api/v1/admin/orders') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const statusFilter = String(url.searchParams.get('status') || '').trim().toLowerCase();
+        const list = Object.values(ledger.orders)
+          .filter((o) => !statusFilter || String(o.status || '').toLowerCase() === statusFilter)
+          .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+          .slice(0, 200)
+          .map((o) => ({
+            orderId: o.orderId,
+            planId: o.planId,
+            planName: o.planName,
+            quantity: o.quantity,
+            amountFen: o.amountFen,
+            payChannel: o.payChannel,
+            licenseeName: o.licenseeName,
+            contactEmail: o.contactEmail,
+            status: o.status,
+            createdAt: o.createdAt,
+            paidAt: o.paidAt,
+            licenseId: o.licenseId,
+          }));
+        return sendJson(res, 200, { ok: true, count: list.length, orders: list });
       }
 
       if (method === 'GET' && pathname === '/api/v1/admin/overview') {

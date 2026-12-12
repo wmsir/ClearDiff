@@ -2906,4 +2906,77 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn encrypted_pdf_returns_structured_tag_when_password_missing_or_wrong() {
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        let mut page_dict = lopdf::Dictionary::new();
+        page_dict.set("Type", "Page");
+        page_dict.set("Parent", pages_id);
+        let page_id = doc.add_object(page_dict);
+
+        let mut pages_dict = lopdf::Dictionary::new();
+        pages_dict.set("Type", "Pages");
+        pages_dict.set("Kids", vec![page_id.into()]);
+        pages_dict.set("Count", 1);
+        doc.objects
+            .insert(pages_id, lopdf::Object::Dictionary(pages_dict));
+
+        let mut catalog_dict = lopdf::Dictionary::new();
+        catalog_dict.set("Type", "Catalog");
+        catalog_dict.set("Pages", pages_id);
+        let catalog_id = doc.add_object(catalog_dict);
+
+        let mut encrypt_dict = lopdf::Dictionary::new();
+        encrypt_dict.set("Filter", "Standard");
+        encrypt_dict.set("V", 2);
+        encrypt_dict.set("R", 3);
+        encrypt_dict.set("Length", 128);
+        encrypt_dict.set("P", -4i64);
+        encrypt_dict.set("O", lopdf::Object::string_literal(vec![0u8; 32]));
+        encrypt_dict.set("U", lopdf::Object::string_literal(vec![0u8; 32]));
+        let encrypt_id = doc.add_object(encrypt_dict);
+
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Encrypt", encrypt_id);
+        doc.trailer.set(
+            "ID",
+            lopdf::Object::Array(vec![
+                lopdf::Object::string_literal(vec![1u8; 16]),
+                lopdf::Object::string_literal(vec![1u8; 16]),
+            ]),
+        );
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save synthetic encrypted PDF");
+
+        let err_missing = extract_document_bytes_with_options(
+            "secret.pdf",
+            &bytes,
+            &DocumentExtractOptions::default(),
+        )
+        .unwrap_err();
+        let msg_missing = err_missing.to_string();
+        assert!(
+            msg_missing.contains(PDF_ENCRYPTED_ERROR_TAG),
+            "expected structured tag without password, got: {msg_missing}"
+        );
+
+        let err_wrong = extract_document_bytes_with_options(
+            "secret.pdf",
+            &bytes,
+            &DocumentExtractOptions {
+                pdf_password: Some("wrong-pass".into()),
+                ..DocumentExtractOptions::default()
+            },
+        )
+        .unwrap_err();
+        let msg_wrong = err_wrong.to_string();
+        assert!(
+            msg_wrong.contains(PDF_ENCRYPTED_ERROR_TAG),
+            "expected structured tag with wrong password, got: {msg_wrong}"
+        );
+    }
 }
