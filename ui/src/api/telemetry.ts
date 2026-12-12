@@ -1,0 +1,120 @@
+import type { AppInfoDto } from './types';
+import { isHarmonyRuntime, isTauriRuntime } from './ipc';
+
+export const FWPT_DEVICE_PING_URL = 'https://fwpt.cn/api/v1/inquiry/device-ping';
+const DEVICE_ID_STORAGE_KEY = 'fwpt_device_id';
+const OPTOUT_STORAGE_KEY = 'fwpt_telemetry_optout';
+const HEARTBEAT_INTERVAL_MS = 30 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 5000;
+
+function randomHex32(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function getOrCreateDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    if (existing && /^[a-zA-Z0-9._:-]{8,64}$/.test(existing)) {
+      return existing;
+    }
+    const fresh = randomHex32();
+    localStorage.setItem(DEVICE_ID_STORAGE_KEY, fresh);
+    return fresh;
+  } catch {
+    return randomHex32();
+  }
+}
+
+function isOptedOut(): boolean {
+  try {
+    return localStorage.getItem(OPTOUT_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function normalizeOs(rawPlatform: string | undefined): string {
+  if (isHarmonyRuntime()) return 'harmonyos';
+  const p = (rawPlatform || '').trim().toLowerCase();
+  if (p.includes('win')) return 'windows';
+  if (p.includes('mac') || p.includes('darwin')) return 'macos';
+  if (p.includes('linux')) return 'linux';
+  if (p.includes('harmony') || p.includes('ohos')) return 'harmonyos';
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  if (/OpenHarmony|HarmonyOS/i.test(ua)) return 'harmonyos';
+  if (/Windows/i.test(ua)) return 'windows';
+  if (/Macintosh|Mac OS/i.test(ua)) return 'macos';
+  if (/Linux/i.test(ua)) return 'linux';
+  return 'web';
+}
+
+function detectChannel(info: AppInfoDto | null): string {
+  if (isHarmonyRuntime()) return 'harmonyos';
+  if (info?.portable) return 'portable';
+  if (isTauriRuntime()) return 'desktop';
+  return 'web';
+}
+
+export async function pingPlatformDevice(
+  info: AppInfoDto | null,
+  fallbackVersion: string,
+  locale?: string,
+): Promise<void> {
+  if (isOptedOut() || typeof fetch !== 'function') return;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId = controller ? window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null;
+  try {
+    const payload = {
+      appKey: 'cleardiff',
+      deviceId: getOrCreateDeviceId(),
+      appVersion: (info?.version || fallbackVersion || '').trim().slice(0, 32),
+      os: normalizeOs(info?.platform),
+      arch: (info?.arch || '').trim().slice(0, 32),
+      channel: detectChannel(info),
+      locale: (locale || (typeof navigator !== 'undefined' ? navigator.language : '') || '').slice(0, 24),
+      screen:
+        typeof window !== 'undefined' && window.screen
+          ? `${window.screen.width}x${window.screen.height}`
+          : '',
+    };
+    await fetch(FWPT_DEVICE_PING_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      keepalive: true,
+      signal: controller?.signal,
+    });
+  } catch {
+    // Non-blocking fail-open telemetry
+  } finally {
+    if (timeoutId !== null) window.clearTimeout(timeoutId);
+  }
+}
+
+export function startPlatformTelemetry(
+  getInfo: () => AppInfoDto | null,
+  fallbackVersion: string,
+  getLocale: () => string,
+): () => void {
+  let disposed = false;
+  const initialTimer = window.setTimeout(() => {
+    if (!disposed) void pingPlatformDevice(getInfo(), fallbackVersion, getLocale());
+  }, 3000);
+  const intervalTimer = window.setInterval(() => {
+    if (!disposed) void pingPlatformDevice(getInfo(), fallbackVersion, getLocale());
+  }, HEARTBEAT_INTERVAL_MS);
+
+  return () => {
+    disposed = true;
+    window.clearTimeout(initialTimer);
+    window.clearInterval(intervalTimer);
+  };
+}

@@ -63,6 +63,7 @@ import {
   downloadAndInstallSignedUpdate,
   type UpdateCheckResult,
 } from './api/updater';
+import { startPlatformTelemetry } from './api/telemetry';
 import type {
   AppInfoDto,
   AppPreferences,
@@ -138,6 +139,7 @@ const checkingUpdates = ref(false);
 const shellMenuStatus = ref<ShellMenuStatus | null>(null);
 const shellMenuBusy = ref(false);
 let startupUpdateTimer: number | null = null;
+let stopPlatformTelemetry: (() => void) | null = null;
 
 interface ToastAction {
   label: string;
@@ -2307,6 +2309,13 @@ onMounted(async () => {
         if (!isUnmounted) void runUpdateCheck(false);
       }, 1800);
     }
+    if (!isUnmounted && !stopPlatformTelemetry) {
+      stopPlatformTelemetry = startPlatformTelemetry(
+        () => appInfo.value,
+        FALLBACK_VERSION,
+        () => activeLocale.value,
+      );
+    }
   } catch (err) {
     if (!isUnmounted) notify(String(err), 'error');
   }
@@ -2332,6 +2341,10 @@ async function toggleShellMenuIntegration() {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  if (stopPlatformTelemetry) {
+    stopPlatformTelemetry();
+    stopPlatformTelemetry = null;
+  }
   if (startupUpdateTimer !== null) {
     window.clearTimeout(startupUpdateTimer);
     startupUpdateTimer = null;
