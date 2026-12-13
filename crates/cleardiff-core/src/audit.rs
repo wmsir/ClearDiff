@@ -114,10 +114,8 @@ pub fn append_audit_event(
     // Rotate if audit log grows past 16 MB
     if let Ok(meta) = fs::metadata(&path) {
         if meta.len() >= MAX_AUDIT_BYTES {
-            let rotated = path.with_extension(format!(
-                "jsonl.{}",
-                Utc::now().format("%Y%m%d-%H%M%S")
-            ));
+            let rotated =
+                path.with_extension(format!("jsonl.{}", Utc::now().format("%Y%m%d-%H%M%S")));
             let _ = fs::rename(&path, rotated);
         }
     }

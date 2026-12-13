@@ -66,11 +66,7 @@ impl Default for FolderCompareOptions {
             criteria: CompareCriteria::Binary,
             timestamp_tolerance_secs: 2,
             include_masks: Vec::new(),
-            exclude_masks: vec![
-                ".git".into(),
-                ".DS_Store".into(),
-                "Thumbs.db".into(),
-            ],
+            exclude_masks: vec![".git".into(), ".DS_Store".into(), "Thumbs.db".into()],
             ignore_empty_dirs: false,
             follow_symlinks: false,
             max_depth: None,
@@ -287,7 +283,10 @@ pub(crate) fn scan_directory(
         }
 
         let meta = entry.metadata().ok();
-        let size = meta.as_ref().map(|m| if is_dir { 0 } else { m.len() }).unwrap_or(0);
+        let size = meta
+            .as_ref()
+            .map(|m| if is_dir { 0 } else { m.len() })
+            .unwrap_or(0);
         let modified_ms = meta
             .as_ref()
             .and_then(|m| m.modified().ok())
@@ -522,9 +521,9 @@ pub(crate) fn compare_file_pair(
             }
             let left_doc_name = doc_name_of(left);
             let right_doc_name = doc_name_of(right);
-            let both_documents =
-                cleardiff_core::document::document_format_of_name(left_doc_name).is_some()
-                    && cleardiff_core::document::document_format_of_name(right_doc_name).is_some();
+            let both_documents = cleardiff_core::document::document_format_of_name(left_doc_name)
+                .is_some()
+                && cleardiff_core::document::document_format_of_name(right_doc_name).is_some();
 
             if both_documents
                 && left.meta.size <= MAX_RULES_BYTES
@@ -543,14 +542,10 @@ pub(crate) fn compare_file_pair(
                         if bl == br {
                             return (FolderDiffStatus::Same, None);
                         }
-                        let ext_l = cleardiff_core::document::extract_document_bytes(
-                            left_doc_name,
-                            &bl,
-                        );
-                        let ext_r = cleardiff_core::document::extract_document_bytes(
-                            right_doc_name,
-                            &br,
-                        );
+                        let ext_l =
+                            cleardiff_core::document::extract_document_bytes(left_doc_name, &bl);
+                        let ext_r =
+                            cleardiff_core::document::extract_document_bytes(right_doc_name, &br);
                         match (ext_l, ext_r) {
                             (Ok(Some(dl)), Ok(Some(dr))) => {
                                 let mut fast_opts = opts.text_rules.clone();
@@ -561,10 +556,7 @@ pub(crate) fn compare_file_pair(
                                 } else {
                                     (
                                         newer_status,
-                                        Some(format!(
-                                            "{} 处文档正文差异",
-                                            diff.stats.total_hunks
-                                        )),
+                                        Some(format!("{} 处文档正文差异", diff.stats.total_hunks)),
                                     )
                                 }
                             }
@@ -1144,12 +1136,24 @@ pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> Str
         let l_size = e
             .left
             .as_ref()
-            .map(|m| if m.is_dir { "-".into() } else { format!("{} B", m.size) })
+            .map(|m| {
+                if m.is_dir {
+                    "-".into()
+                } else {
+                    format!("{} B", m.size)
+                }
+            })
             .unwrap_or_default();
         let r_size = e
             .right
             .as_ref()
-            .map(|m| if m.is_dir { "-".into() } else { format!("{} B", m.size) })
+            .map(|m| {
+                if m.is_dir {
+                    "-".into()
+                } else {
+                    format!("{} B", m.size)
+                }
+            })
             .unwrap_or_default();
         let display_name = if let Some(partner) = &e.paired_rel_path {
             let arrow = if e.left.is_some() { "→" } else { "←" };
@@ -1215,7 +1219,9 @@ pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> Str
         left = html_esc(&result.left_root),
         right = html_esc(&result.right_root),
         same = result.stats.same_files,
-        diff = result.stats.diff_files + result.stats.left_newer_files + result.stats.right_newer_files,
+        diff = result.stats.diff_files
+            + result.stats.left_newer_files
+            + result.stats.right_newer_files,
         lo = result.stats.left_orphan_files,
         ro = result.stats.right_orphan_files,
         ren = result.stats.renamed_files,
@@ -1357,8 +1363,7 @@ fn hash_path_sha256_hex(path: &Path) -> CoreResult<String> {
     Ok(hex)
 }
 
-const EMPTY_SHA256_HEX: &str =
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 /// Finds identical files under `root` using a 3-stage pipeline:
 /// (1) size grouping (0-byte files short-circuit without I/O),
@@ -1418,7 +1423,11 @@ pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
     // Stage 2: fast 8KB head+tail partial hash for large files (> 8KB)
     let large_partial: Vec<((u64, [u8; 32]), PathBuf)> = large_candidates
         .into_par_iter()
-        .filter_map(|(size, path)| partial_hash_path(&path, size).ok().map(|h| ((size, h), path)))
+        .filter_map(|(size, path)| {
+            partial_hash_path(&path, size)
+                .ok()
+                .map(|h| ((size, h), path))
+        })
         .collect();
     let mut partial_buckets: BTreeMap<(u64, [u8; 32]), Vec<PathBuf>> = BTreeMap::new();
     for (k, p) in large_partial {
@@ -1666,7 +1675,10 @@ mod tests {
             .find(|e| e.rel_path == "old_dir/move_me.txt")
             .unwrap();
         assert_eq!(moved_l.status, FolderDiffStatus::Renamed);
-        assert_eq!(moved_l.paired_rel_path.as_deref(), Some("new_dir/move_me.txt"));
+        assert_eq!(
+            moved_l.paired_rel_path.as_deref(),
+            Some("new_dir/move_me.txt")
+        );
 
         let moved_r = res_on
             .entries
@@ -1674,7 +1686,10 @@ mod tests {
             .find(|e| e.rel_path == "new_dir/move_me.txt")
             .unwrap();
         assert_eq!(moved_r.status, FolderDiffStatus::Renamed);
-        assert_eq!(moved_r.paired_rel_path.as_deref(), Some("old_dir/move_me.txt"));
+        assert_eq!(
+            moved_r.paired_rel_path.as_deref(),
+            Some("old_dir/move_me.txt")
+        );
 
         let renamed_l = res_on
             .entries
@@ -1717,18 +1732,30 @@ mod tests {
         };
         opts_ignore.text_rules.ignore_line_endings = true;
         let cmp_ign = compare_folders(&left, &right, &opts_ignore).unwrap();
-        let eol_ign = cmp_ign.entries.iter().find(|e| e.rel_path == "eol.txt").unwrap();
+        let eol_ign = cmp_ign
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "eol.txt")
+            .unwrap();
         assert_eq!(eol_ign.status, FolderDiffStatus::Same);
 
         // Collision row must retain Diff (not be clobbered by child RightOrphan status)
-        let col = cmp_ign.entries.iter().find(|e| e.rel_path == "collision").unwrap();
+        let col = cmp_ign
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "collision")
+            .unwrap();
         assert_eq!(col.status, FolderDiffStatus::Diff);
         assert!(cmp_ign.stats.diff_files >= 1);
 
         let mut opts_strict = opts_ignore.clone();
         opts_strict.text_rules.ignore_line_endings = false;
         let cmp_strict = compare_folders(&left, &right, &opts_strict).unwrap();
-        let eol_strict = cmp_strict.entries.iter().find(|e| e.rel_path == "eol.txt").unwrap();
+        let eol_strict = cmp_strict
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "eol.txt")
+            .unwrap();
         assert_ne!(eol_strict.status, FolderDiffStatus::Same);
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1784,7 +1811,8 @@ mod tests {
 
     #[test]
     fn default_compare_flags_same_size_content_diff_and_bubbles_parent_counts() {
-        let tmp = std::env::temp_dir().join(format!("cleardiff_content_diff_{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_content_diff_{}", std::process::id()));
         let left = tmp.join("left");
         let right = tmp.join("right");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1805,11 +1833,19 @@ mod tests {
         assert_eq!(res.stats.same_files, 1);
         assert_eq!(res.stats.content_diff_files, 2);
 
-        let cfg = res.entries.iter().find(|e| e.rel_path == "plugins/config.json").unwrap();
+        let cfg = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "plugins/config.json")
+            .unwrap();
         assert!(cfg.content_diff);
         assert_ne!(cfg.status, FolderDiffStatus::Same);
 
-        let dir = res.entries.iter().find(|e| e.rel_path == "plugins").unwrap();
+        let dir = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "plugins")
+            .unwrap();
         assert!(dir.content_diff);
         assert_eq!(dir.diff_child_count, 1);
 
@@ -1892,7 +1928,11 @@ mod tests {
         };
         let res = compare_folders(&left, &right, &opts).unwrap();
 
-        let memo = res.entries.iter().find(|e| e.rel_path == "memo.rtf").unwrap();
+        let memo = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "memo.rtf")
+            .unwrap();
         assert_eq!(memo.status, FolderDiffStatus::Same);
         assert!(!memo.content_diff);
         assert_eq!(memo.detail.as_deref(), Some("文档正文按规则一致"));
@@ -1925,7 +1965,11 @@ mod tests {
             changed.detail
         );
 
-        let scan = res.entries.iter().find(|e| e.rel_path == "scan.pdf").unwrap();
+        let scan = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "scan.pdf")
+            .unwrap();
         assert!(matches!(
             scan.status,
             FolderDiffStatus::Diff | FolderDiffStatus::LeftNewer | FolderDiffStatus::RightNewer

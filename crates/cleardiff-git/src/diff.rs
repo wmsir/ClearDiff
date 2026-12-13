@@ -316,7 +316,8 @@ pub fn compare_git_refs(
     let (diff_pair, untracked_paths, commits) = match build_diff_spec(left, right) {
         DiffSpec::Identical => (None, Vec::new(), Vec::new()),
         DiffSpec::GitArgs(tail_args) => std::thread::scope(|s| {
-            let h_ns = s.spawn(|| run_git_diff_command(&root, &["--name-status", "-z"], &tail_args));
+            let h_ns =
+                s.spawn(|| run_git_diff_command(&root, &["--name-status", "-z"], &tail_args));
             let h_num = s.spawn(|| run_git_diff_command(&root, &["--numstat", "-z"], &tail_args));
             let h_untracked = s.spawn(|| {
                 if need_untracked {
@@ -679,13 +680,7 @@ pub fn get_git_file_blame(
         run_git_bounded(
             Some(&root),
             LITERAL_PATHSPECS,
-            &[
-                "blame",
-                "--porcelain",
-                valid_ref,
-                "--",
-                norm_rel.as_str(),
-            ],
+            &["blame", "--porcelain", valid_ref, "--", norm_rel.as_str()],
             MAX_BLAME_OUTPUT_BYTES,
             &norm_rel,
         )?
@@ -736,10 +731,7 @@ fn read_conflict_stage_content(root: &Path, stage: u8, norm_rel: &str) -> CoreRe
 /// Reads the three Git merge conflict index stages (`:1:` base, `:2:` ours/left, `:3:` theirs/right)
 /// for an unmerged file, cleanly defaulting missing stages (e.g. add/add or modify/delete conflicts)
 /// to empty strings, along with the full working-tree file path on disk.
-pub fn read_git_conflict_stages(
-    repo_root: &Path,
-    rel_path: &str,
-) -> CoreResult<GitConflictStages> {
+pub fn read_git_conflict_stages(repo_root: &Path, rel_path: &str) -> CoreResult<GitConflictStages> {
     let root = ensure_git_repo_root(repo_root)?;
     let norm_rel = validate_rel_path(rel_path)?;
     let disk_path = resolve_confined_worktree_path(&root, &norm_rel)?;

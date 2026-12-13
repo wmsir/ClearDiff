@@ -74,7 +74,11 @@ fn merge_base_in(root: &Path, left: &str, right: &str) -> CoreResult<String> {
 
 /// Returns the full SHA of `git merge-base <left_ref> <right_ref>`.
 /// `right_ref` may be `WORKING_TREE` / `INDEX` (resolved against `HEAD`); `left_ref` may not.
-pub fn find_git_merge_base(repo_root: &Path, left_ref: &str, right_ref: &str) -> CoreResult<String> {
+pub fn find_git_merge_base(
+    repo_root: &Path,
+    left_ref: &str,
+    right_ref: &str,
+) -> CoreResult<String> {
     let root = ensure_git_repo_root(repo_root)?;
     let left = validate_git_ref(left_ref)?;
     let right = validate_git_ref(right_ref)?;
@@ -185,7 +189,10 @@ pub fn search_git_commits(
                     }
                 }
             }
-        } else if stderr_text(&verify).to_ascii_lowercase().contains("ambiguous") {
+        } else if stderr_text(&verify)
+            .to_ascii_lowercase()
+            .contains("ambiguous")
+        {
             let disambig_arg = format!("--disambiguate={q}");
             if let Ok(disambig) = run_git_raw(Some(&root), &["rev-parse", disambig_arg.as_str()]) {
                 if disambig.status.success() {
@@ -220,11 +227,14 @@ pub fn search_git_commits(
     let grep_arg = format!("--grep={q}");
     let author_arg = format!("--author={q}");
     let (by_message, by_author) = std::thread::scope(|s| {
-        let h_msg = s.spawn(|| {
-            run_log(&["--regexp-ignore-case", "--fixed-strings", grep_arg.as_str()])
-        });
+        let h_msg =
+            s.spawn(|| run_log(&["--regexp-ignore-case", "--fixed-strings", grep_arg.as_str()]));
         let h_author = s.spawn(|| {
-            run_log(&["--regexp-ignore-case", "--fixed-strings", author_arg.as_str()])
+            run_log(&[
+                "--regexp-ignore-case",
+                "--fixed-strings",
+                author_arg.as_str(),
+            ])
         });
         (
             h_msg.join().unwrap_or_default(),
@@ -262,7 +272,9 @@ pub(crate) fn parse_status_porcelain_z(raw: &[u8]) -> Vec<GitStatusEntry> {
         let y = token[1];
         let path = String::from_utf8_lossy(&token[3..]).into_owned();
         let old_path = if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-            let orig = tokens.get(i).map(|t| String::from_utf8_lossy(t).into_owned());
+            let orig = tokens
+                .get(i)
+                .map(|t| String::from_utf8_lossy(t).into_owned());
             i += 1;
             orig.filter(|p| !p.is_empty())
         } else {
@@ -331,7 +343,11 @@ fn validate_single_file_target(root: &Path, rel_path: &str) -> CoreResult<String
 pub fn stage_git_file(repo_root: &Path, rel_path: &str) -> CoreResult<()> {
     let root = ensure_git_repo_root(repo_root)?;
     let norm = validate_single_file_target(&root, rel_path)?;
-    let output = run_git_env(Some(&root), LITERAL_PATHSPECS, &["add", "--", norm.as_str()])?;
+    let output = run_git_env(
+        Some(&root),
+        LITERAL_PATHSPECS,
+        &["add", "--", norm.as_str()],
+    )?;
     if !output.status.success() {
         return Err(CoreError::Internal(format!(
             "暂存文件失败 / git add failed ({norm}): {}",
@@ -424,7 +440,9 @@ mod tests {
     #[test]
     fn hash_prefix_detection_and_date_merge() {
         assert!(looks_like_hash_prefix("abcd"));
-        assert!(looks_like_hash_prefix("0123456789abcdef0123456789abcdef01234567"));
+        assert!(looks_like_hash_prefix(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
         assert!(!looks_like_hash_prefix("abc"));
         assert!(!looks_like_hash_prefix("fix bug"));
 

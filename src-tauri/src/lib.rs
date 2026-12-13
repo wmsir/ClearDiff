@@ -1,3 +1,4 @@
+pub mod account;
 pub mod cli;
 pub mod commands;
 pub mod demo;
@@ -132,7 +133,10 @@ fn build_macos_menu<R: tauri::Runtime>(
         ],
     )?;
 
-    Menu::with_items(app_handle, &[&app_menu, &edit_menu, &view_menu, &window_menu])
+    Menu::with_items(
+        app_handle,
+        &[&app_menu, &edit_menu, &view_menu, &window_menu],
+    )
 }
 
 fn is_portable_exe_name(exe_path: &Path) -> bool {
@@ -153,8 +157,8 @@ fn resolve_workspace_dir_for_exe(
                 // On macOS, ALWAYS default to ~/Library/Application Support so moving ClearDiff.app
                 // (e.g. from ~/Downloads to /Applications) never causes settings/sessions to drift.
                 // Portable mode on macOS requires an explicit `.cleardiff-portable` opt-in marker.
-                let anchor = resolve_macos_bundle_parent(exe_dir)
-                    .unwrap_or_else(|| exe_dir.to_path_buf());
+                let anchor =
+                    resolve_macos_bundle_parent(exe_dir).unwrap_or_else(|| exe_dir.to_path_buf());
                 if !is_restricted_macos_bundle_parent(&anchor)
                     && anchor.join(".cleardiff-portable").is_file()
                 {
@@ -237,7 +241,9 @@ fn collect_gui_positional_args(args: &[String], cwd: Option<&Path>) -> Vec<Strin
             // Skip unknown `--flag value` pair if the next arg isn't a flag and isn't an existing path
             if !a.contains('=') {
                 if let Some(next) = args.get(i + 1) {
-                    let next_path = cwd.map(|c| c.join(next)).unwrap_or_else(|| PathBuf::from(next));
+                    let next_path = cwd
+                        .map(|c| c.join(next))
+                        .unwrap_or_else(|| PathBuf::from(next));
                     if !next.starts_with('-') && !next_path.exists() {
                         i += 2;
                         continue;
@@ -371,6 +377,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info_cmd,
             commands::check_for_update_cmd,
+            commands::get_fwpt_account_cmd,
+            commands::login_fwpt_account_cmd,
+            commands::register_fwpt_account_cmd,
+            commands::logout_fwpt_account_cmd,
+            commands::delete_fwpt_account_cmd,
+            commands::submit_app_feedback_cmd,
+            commands::list_my_feedbacks_cmd,
+            commands::mark_feedback_read_cmd,
             commands::export_diagnostics_cmd,
             commands::get_cli_launch_args_cmd,
             commands::drain_pending_open_compares_cmd,
@@ -494,7 +508,11 @@ mod tests {
     #[test]
     fn macos_defaults_to_app_data_without_portable_marker() {
         let base = std::env::temp_dir().join(format!("cd-ws-mac-{}", uuid::Uuid::new_v4()));
-        let exe_dir = base.join("Downloads").join("ClearDiff.app").join("Contents").join("MacOS");
+        let exe_dir = base
+            .join("Downloads")
+            .join("ClearDiff.app")
+            .join("Contents")
+            .join("MacOS");
         let fallback = base.join("AppSupport");
         std::fs::create_dir_all(&exe_dir).unwrap();
         let exe = exe_dir.join("ClearDiff");
@@ -566,11 +584,8 @@ mod tests {
         assert!(table_res.left_path.ends_with("metrics.csv"));
         assert!(table_res.right_path.is_empty());
 
-        let dir_res = parse_cli_args_from(
-            &[cleardiff_core::clean_display_path(&cwd)],
-            Some(&cwd),
-        )
-        .expect("single folder arg should open FolderCompare");
+        let dir_res = parse_cli_args_from(&[cleardiff_core::clean_display_path(&cwd)], Some(&cwd))
+            .expect("single folder arg should open FolderCompare");
         assert_eq!(dir_res.kind, cleardiff_core::SessionKind::FolderCompare);
         assert!(dir_res.right_path.is_empty());
 

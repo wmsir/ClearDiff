@@ -40,7 +40,8 @@ fn run_demo_git(dir: &Path, args: &[&str]) -> bool {
 }
 
 fn ensure_demo_git_repo(repo_dir: &Path) {
-    if repo_dir.join(".git").exists() && run_demo_git(repo_dir, &["rev-parse", "--verify", "HEAD"]) {
+    if repo_dir.join(".git").exists() && run_demo_git(repo_dir, &["rev-parse", "--verify", "HEAD"])
+    {
         return;
     }
     if repo_dir.join(".git").exists() {
@@ -101,7 +102,11 @@ fn ensure_demo_git_repo(repo_dir: &Path) {
     let _ = run_demo_git(repo_dir, &["add", "."]);
     let _ = run_demo_git(
         repo_dir,
-        &["commit", "-m", "feat: add Git branch compare and duplicate finder"],
+        &[
+            "commit",
+            "-m",
+            "feat: add Git branch compare and duplicate finder",
+        ],
     );
 
     // Leave a light working-tree edit so HEAD vs WORKING_TREE also shows a live diff.

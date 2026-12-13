@@ -31,7 +31,9 @@ fn unescape_xml(raw: &str) -> String {
                     "quot" => Some('"'),
                     "apos" => Some('\''),
                     _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                        u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                        u32::from_str_radix(&ent[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
                     }
                     _ if ent.starts_with('#') => {
                         ent[1..].parse::<u32>().ok().and_then(char::from_u32)
@@ -88,7 +90,10 @@ fn parse_bc_filter_list(spec: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         if let Some(neg) = token.strip_prefix('-') {
-            let clean = neg.trim().trim_start_matches(".\\").trim_start_matches("./");
+            let clean = neg
+                .trim()
+                .trim_start_matches(".\\")
+                .trim_start_matches("./");
             if !clean.is_empty() {
                 exclude.push(clean.to_string());
             }
@@ -234,9 +239,10 @@ pub fn import_beyond_compare_xml(raw: &str) -> ExternalImportReport {
     }
 
     if report.sessions.is_empty() && report.filter_presets.is_empty() {
-        report
-            .warnings
-            .push("未在 XML 中识别到 Beyond Compare 会话节点 / No Beyond Compare session nodes found".into());
+        report.warnings.push(
+            "未在 XML 中识别到 Beyond Compare 会话节点 / No Beyond Compare session nodes found"
+                .into(),
+        );
     }
     report
 }
@@ -245,7 +251,10 @@ pub fn import_beyond_compare_xml(raw: &str) -> ExternalImportReport {
 pub fn import_winmerge_content(file_name: &str, raw: &str) -> ExternalImportReport {
     let now = Utc::now().to_rfc3339();
     let lower = file_name.to_ascii_lowercase();
-    if lower.ends_with(".flt") || raw.contains("## This is a directory/file filter") || raw.contains("def:") {
+    if lower.ends_with(".flt")
+        || raw.contains("## This is a directory/file filter")
+        || raw.contains("def:")
+    {
         let mut report = ExternalImportReport {
             source_format: "winmerge-filter".into(),
             ..Default::default()
@@ -269,7 +278,10 @@ pub fn import_winmerge_content(file_name: &str, raw: &str) -> ExternalImportRepo
                 }
             } else if let Some(rest) = trimmed.strip_prefix("def:") {
                 def_include = rest.trim().eq_ignore_ascii_case("include");
-            } else if let Some(rest) = trimmed.strip_prefix("f:").or_else(|| trimmed.strip_prefix("d:")) {
+            } else if let Some(rest) = trimmed
+                .strip_prefix("f:")
+                .or_else(|| trimmed.strip_prefix("d:"))
+            {
                 let pat = rest
                     .split("##")
                     .next()
@@ -296,9 +308,9 @@ pub fn import_winmerge_content(file_name: &str, raw: &str) -> ExternalImportRepo
                 updated_at: now,
             });
         } else {
-            report
-                .warnings
-                .push("未在 .flt 文件中解析出有效 f:/d: 规则 / No f:/d: filter patterns parsed".into());
+            report.warnings.push(
+                "未在 .flt 文件中解析出有效 f:/d: 规则 / No f:/d: filter patterns parsed".into(),
+            );
         }
         return report;
     }
@@ -324,7 +336,10 @@ pub fn import_winmerge_content(file_name: &str, raw: &str) -> ExternalImportRepo
     if !left.is_empty() || !right.is_empty() {
         let kind = if middle.is_some() {
             SessionKind::TextMerge
-        } else if left.ends_with('/') || left.ends_with('\\') || (!left.contains('.') && !right.contains('.')) {
+        } else if left.ends_with('/')
+            || left.ends_with('\\')
+            || (!left.contains('.') && !right.contains('.'))
+        {
             SessionKind::FolderCompare
         } else {
             SessionKind::TextCompare
@@ -358,9 +373,10 @@ pub fn import_winmerge_content(file_name: &str, raw: &str) -> ExternalImportRepo
     }
 
     if report.sessions.is_empty() && report.filter_presets.is_empty() {
-        report
-            .warnings
-            .push("未在 WinMerge 文件中识别到路径或过滤规则 / No paths or filters found in WinMerge file".into());
+        report.warnings.push(
+            "未在 WinMerge 文件中识别到路径或过滤规则 / No paths or filters found in WinMerge file"
+                .into(),
+        );
     }
     report
 }
@@ -370,7 +386,10 @@ pub fn import_external_config(file_name: &str, raw: &str) -> ExternalImportRepor
     let lower = file_name.to_ascii_lowercase();
     if lower.ends_with(".flt") || lower.ends_with(".winmerge") || raw.contains("<project>") {
         import_winmerge_content(file_name, raw)
-    } else if raw.contains("<BCSessions") || raw.contains("TDirCompareSession") || raw.contains("TTextCompareSession") {
+    } else if raw.contains("<BCSessions")
+        || raw.contains("TDirCompareSession")
+        || raw.contains("TTextCompareSession")
+    {
         import_beyond_compare_xml(raw)
     } else {
         import_winmerge_content(file_name, raw)
@@ -410,8 +429,12 @@ mod tests {
         assert_eq!(rep.sessions[1].kind, SessionKind::TextMerge);
         assert_eq!(rep.sessions[1].base_path.as_deref(), Some("/tmp/base.toml"));
         assert_eq!(rep.filter_presets.len(), 1);
-        assert!(rep.filter_presets[0].include_masks.contains(&"*.rs".to_string()));
-        assert!(rep.filter_presets[0].exclude_masks.contains(&"target\\".to_string()));
+        assert!(rep.filter_presets[0]
+            .include_masks
+            .contains(&"*.rs".to_string()));
+        assert!(rep.filter_presets[0]
+            .exclude_masks
+            .contains(&"target\\".to_string()));
     }
 
     #[test]
@@ -433,7 +456,11 @@ mod tests {
         let flt_rep = import_external_config("rust.flt", flt);
         assert_eq!(flt_rep.filter_presets.len(), 1);
         assert_eq!(flt_rep.filter_presets[0].name, "WinMerge: Rust Exclude");
-        assert!(flt_rep.filter_presets[0].exclude_masks.contains(&"target".to_string()));
-        assert!(flt_rep.filter_presets[0].exclude_masks.contains(&".log".to_string()));
+        assert!(flt_rep.filter_presets[0]
+            .exclude_masks
+            .contains(&"target".to_string()));
+        assert!(flt_rep.filter_presets[0]
+            .exclude_masks
+            .contains(&".log".to_string()));
     }
 }

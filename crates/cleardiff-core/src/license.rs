@@ -269,7 +269,10 @@ pub fn verify_license_content_with_key(
         ));
     }
     if !payload.edition.is_commercial() {
-        return Err("非商业凭证不可作为商业授权激活 / Noncommercial payload is not a commercial license".into());
+        return Err(
+            "非商业凭证不可作为商业授权激活 / Noncommercial payload is not a commercial license"
+                .into(),
+        );
     }
     if payload.edition == LicenseEdition::ProYearly && payload.expires_at == 0 {
         return Err("按年授权缺少到期时间 / Yearly license missing expiration timestamp".into());
@@ -348,7 +351,10 @@ fn status_from_verified(
         source: source.to_string(),
         source_path: source_path.map(|p| crate::clean_display_path(&p)),
         error: if state == LicenseState::Expired {
-            Some("商业订阅授权已到期，请续费或升级永久版 / Commercial subscription has expired".into())
+            Some(
+                "商业订阅授权已到期，请续费或升级永久版 / Commercial subscription has expired"
+                    .into(),
+            )
         } else {
             None
         },
@@ -440,7 +446,12 @@ pub fn install_license_with_key(
         .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
     let dest = workspace_dir.join(LICENSE_FILE_NAME);
     atomic_write_bytes(&dest, json.as_bytes())?;
-    Ok(status_from_verified(payload, state, "workspace", Some(dest)))
+    Ok(status_from_verified(
+        payload,
+        state,
+        "workspace",
+        Some(dest),
+    ))
 }
 
 pub fn install_license(workspace_dir: &Path, raw: &str) -> CoreResult<LicenseStatusDto> {

@@ -130,8 +130,14 @@ pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResu
     let mut right_pos = 0usize;
 
     while li < left_edits.len() || ri < right_edits.len() {
-        let next_l = left_edits.get(li).map(|e| e.base_start).unwrap_or(usize::MAX);
-        let next_r = right_edits.get(ri).map(|e| e.base_start).unwrap_or(usize::MAX);
+        let next_l = left_edits
+            .get(li)
+            .map(|e| e.base_start)
+            .unwrap_or(usize::MAX);
+        let next_r = right_edits
+            .get(ri)
+            .map(|e| e.base_start)
+            .unwrap_or(usize::MAX);
         let next_start = next_l.min(next_r);
 
         // Emit unchanged region before next edit
@@ -176,7 +182,8 @@ pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResu
             while li < left_edits.len() {
                 let e = &left_edits[li];
                 let overlaps = e.base_start < span_base_end
-                    || (e.base_start == span_base_end && (e.base_start == next_start || !has_left && e.base_start == e.base_end));
+                    || (e.base_start == span_base_end
+                        && (e.base_start == next_start || !has_left && e.base_start == e.base_end));
                 if overlaps {
                     has_left = true;
                     if e.base_end > span_base_end {
@@ -192,7 +199,9 @@ pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResu
             while ri < right_edits.len() {
                 let e = &right_edits[ri];
                 let overlaps = e.base_start < span_base_end
-                    || (e.base_start == span_base_end && (e.base_start == next_start || !has_right && e.base_start == e.base_end));
+                    || (e.base_start == span_base_end
+                        && (e.base_start == next_start
+                            || !has_right && e.base_start == e.base_end));
                 if overlaps {
                     has_right = true;
                     if e.base_end > span_base_end {
@@ -216,7 +225,8 @@ pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResu
             span_left_end = (left_pos + base_delta).min(left_lines.len());
         } else if let Some(prev_l) = li.checked_sub(1).and_then(|idx| left_edits.get(idx)) {
             if span_base_end > prev_l.base_end {
-                span_left_end = (prev_l.side_end + (span_base_end - prev_l.base_end)).min(left_lines.len());
+                span_left_end =
+                    (prev_l.side_end + (span_base_end - prev_l.base_end)).min(left_lines.len());
             }
         }
 
@@ -224,7 +234,8 @@ pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResu
             span_right_end = (right_pos + base_delta).min(right_lines.len());
         } else if let Some(prev_r) = ri.checked_sub(1).and_then(|idx| right_edits.get(idx)) {
             if span_base_end > prev_r.base_end {
-                span_right_end = (prev_r.side_end + (span_base_end - prev_r.base_end)).min(right_lines.len());
+                span_right_end =
+                    (prev_r.side_end + (span_base_end - prev_r.base_end)).min(right_lines.len());
             }
         }
 
@@ -234,13 +245,25 @@ pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResu
 
         let (kind, resolution, merged_seg) = if has_left && !has_right {
             auto_merged_count += 1;
-            (MergeHunkKind::LeftChanged, MergeResolution::AutoMerged, l_seg.clone())
+            (
+                MergeHunkKind::LeftChanged,
+                MergeResolution::AutoMerged,
+                l_seg.clone(),
+            )
         } else if !has_left && has_right {
             auto_merged_count += 1;
-            (MergeHunkKind::RightChanged, MergeResolution::AutoMerged, r_seg.clone())
+            (
+                MergeHunkKind::RightChanged,
+                MergeResolution::AutoMerged,
+                r_seg.clone(),
+            )
         } else if l_seg == r_seg {
             auto_merged_count += 1;
-            (MergeHunkKind::BothSame, MergeResolution::AutoMerged, l_seg.clone())
+            (
+                MergeHunkKind::BothSame,
+                MergeResolution::AutoMerged,
+                l_seg.clone(),
+            )
         } else {
             conflict_count += 1;
             let mut markers = Vec::with_capacity(l_seg.len() + r_seg.len() + 3);
@@ -249,7 +272,11 @@ pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResu
             markers.push("=======".to_string());
             markers.extend(r_seg.iter().cloned());
             markers.push(">>>>>>> RIGHT".to_string());
-            (MergeHunkKind::Conflict, MergeResolution::Unresolved, markers)
+            (
+                MergeHunkKind::Conflict,
+                MergeResolution::Unresolved,
+                markers,
+            )
         };
 
         hunks.push(MergeHunk {

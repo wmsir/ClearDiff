@@ -12,8 +12,8 @@ use cleardiff_core::{
     read_text_file_with_options, remove_workspace_license, resolve_user_path,
     split_archive_virtual_path, verify_audit_log, write_text_file, AppPreferences, AuditLogEntry,
     AuditVerifyReport, DocumentExtractOptions, EffectivePolicyDto, FolderFilterPreset,
-    LicenseStatusDto, SavedSession, SessionKind, SessionStoreData, TextFileDocument,
-    TextFileStats, TextReadOptions,
+    LicenseStatusDto, SavedSession, SessionKind, SessionStoreData, TextFileDocument, TextFileStats,
+    TextReadOptions,
 };
 use cleardiff_diff::{
     apply_patch_text, diff_texts, export_text_diff_html, export_unified_patch,
@@ -158,11 +158,7 @@ pub async fn check_for_update_cmd(
         return Err("企业策略已禁用更新检查".to_string());
     }
     let ch = channel.unwrap_or_else(|| "stable".to_string());
-    let endpoint = state
-        .policy
-        .update_endpoint_url
-        .clone()
-        .or(custom_endpoint);
+    let endpoint = state.policy.update_endpoint_url.clone().or(custom_endpoint);
     let prefer_portable = state.portable || crate::updater::is_running_portable();
     tokio::task::spawn_blocking(move || {
         crate::updater::check(&ch, endpoint.as_deref(), prefer_portable)
@@ -238,11 +234,9 @@ pub async fn get_shell_integration_status_cmd() -> Result<ShellMenuStatus, Strin
 pub async fn register_shell_integration_cmd(
     locale: Option<String>,
 ) -> Result<ShellMenuStatus, String> {
-    tokio::task::spawn_blocking(move || {
-        register_context_menu(locale.as_deref().unwrap_or("zh-CN"))
-    })
-    .await
-    .map_err(map_err)?
+    tokio::task::spawn_blocking(move || register_context_menu(locale.as_deref().unwrap_or("zh-CN")))
+        .await
+        .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -1424,7 +1418,11 @@ pub async fn execute_folder_sync_cmd(
     }
     state.record_audit(
         "folder_sync",
-        if res.errors.is_empty() { "ok" } else { "partial" },
+        if res.errors.is_empty() {
+            "ok"
+        } else {
+            "partial"
+        },
         vec![l_after, r_after],
         format!(
             "copied={}, deleted={}, skipped={}, bytes={}, permanent={}",
@@ -1486,7 +1484,11 @@ pub async fn execute_folder_merge_cmd(
     .map_err(map_err)?;
     state.record_audit(
         "folder_merge",
-        if res.errors.is_empty() { "ok" } else { "partial" },
+        if res.errors.is_empty() {
+            "ok"
+        } else {
+            "partial"
+        },
         vec![out_audit],
         format!(
             "written={}, auto_merged={}, deleted={}, conflicts={}",
@@ -1617,8 +1619,18 @@ pub async fn compare_table_texts_cmd(
 ) -> Result<TableCompareResult, String> {
     tokio::task::spawn_blocking(move || {
         let opts = options.unwrap_or_default();
-        let l = load_table_from_text(&left_text, is_json, opts.delimiter.as_deref(), opts.has_header)?;
-        let r = load_table_from_text(&right_text, is_json, opts.delimiter.as_deref(), opts.has_header)?;
+        let l = load_table_from_text(
+            &left_text,
+            is_json,
+            opts.delimiter.as_deref(),
+            opts.has_header,
+        )?;
+        let r = load_table_from_text(
+            &right_text,
+            is_json,
+            opts.delimiter.as_deref(),
+            opts.has_header,
+        )?;
         Ok::<TableCompareResult, cleardiff_core::CoreError>(compare_tables(&l, &r, &opts))
     })
     .await
@@ -1641,8 +1653,7 @@ pub async fn save_table_cell_edits_cmd(
     let res = tokio::task::spawn_blocking(move || {
         if is_readonly_virtual_path(&path) {
             return Err(cleardiff_core::CoreError::PermissionDenied(
-                "无法直接修改只读虚拟路径表格 / Cannot save edits to read-only virtual path"
-                    .into(),
+                "无法直接修改只读虚拟路径表格 / Cannot save edits to read-only virtual path".into(),
             ));
         }
         let p = resolve_user_path(&path)?;
@@ -2203,9 +2214,7 @@ pub async fn search_git_commits_cmd(
 }
 
 #[tauri::command]
-pub async fn get_git_status_entries_cmd(
-    repo_root: String,
-) -> Result<Vec<GitStatusEntry>, String> {
+pub async fn get_git_status_entries_cmd(repo_root: String) -> Result<Vec<GitStatusEntry>, String> {
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         get_git_status_entries(&r)
@@ -2403,6 +2412,98 @@ pub fn get_ide_integration_snippets_cmd() -> Result<Vec<IdeIntegrationSnippetDto
     ])
 }
 
+#[tauri::command]
+pub async fn get_fwpt_account_cmd(
+    state: State<'_, AppState>,
+) -> Result<crate::account::AccountPublicView, String> {
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || crate::account::get_account_public(&dir))
+        .await
+        .map_err(|e| format!("读取账号状态失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn login_fwpt_account_cmd(
+    state: State<'_, AppState>,
+    account: String,
+    password: String,
+) -> Result<crate::account::AccountPublicView, String> {
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || crate::account::login_direct(&dir, account, password))
+        .await
+        .map_err(|e| format!("登录线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn register_fwpt_account_cmd(
+    state: State<'_, AppState>,
+    username: String,
+    password: String,
+    email: String,
+) -> Result<crate::account::AccountPublicView, String> {
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::account::register_direct(&dir, username, password, email)
+    })
+    .await
+    .map_err(|e| format!("注册线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn logout_fwpt_account_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || crate::account::logout(&dir))
+        .await
+        .map_err(|e| format!("退出登录失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn delete_fwpt_account_cmd(
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<String, String> {
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || crate::account::delete_account(&dir, password))
+        .await
+        .map_err(|e| format!("注销线程异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn submit_app_feedback_cmd(
+    state: State<'_, AppState>,
+    input: crate::account::FeedbackSubmitInput,
+) -> Result<serde_json::Value, String> {
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || crate::account::submit_feedback(&dir, input))
+        .await
+        .map_err(|e| format!("提交反馈异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_my_feedbacks_cmd(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || crate::account::list_my_feedbacks(&dir))
+        .await
+        .map_err(|e| format!("查询反馈列表异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn mark_feedback_read_cmd(
+    state: State<'_, AppState>,
+    feedback_id: Option<i64>,
+    all: Option<bool>,
+) -> Result<(), String> {
+    let dir = state.workspace_dir.clone();
+    let mark_all = all.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        crate::account::mark_feedback_read(&dir, feedback_id, mark_all)
+    })
+    .await
+    .map_err(|e| format!("标记已读异常: {e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2412,7 +2513,9 @@ mod tests {
 
     #[test]
     fn validates_https_urls_strictly() {
-        assert!(validate_https_url("https://github.com/wmsir/ClearDiff/releases/tag/v1.0.3").is_ok());
+        assert!(
+            validate_https_url("https://github.com/wmsir/ClearDiff/releases/tag/v1.0.3").is_ok()
+        );
         assert!(validate_https_url("  https://github.com/wmsir/ClearDiff/releases  ").is_ok());
         assert!(validate_https_url("http://github.com/wmsir/ClearDiff").is_err());
         assert!(validate_https_url("file:///etc/passwd").is_err());

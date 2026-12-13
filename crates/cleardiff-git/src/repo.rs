@@ -609,9 +609,13 @@ pub fn inspect_git_repo(path: &Path) -> CoreResult<GitRepoInfo> {
         let h_stashes = s.spawn(|| collect_stashes(&root));
 
         (
-            h_head.join().unwrap_or_else(|_| (String::new(), "HEAD".to_string())),
+            h_head
+                .join()
+                .unwrap_or_else(|_| (String::new(), "HEAD".to_string())),
             h_status.join().unwrap_or_else(|_| (false, Vec::new())),
-            h_branches.join().unwrap_or_else(|_| (Vec::new(), Vec::new())),
+            h_branches
+                .join()
+                .unwrap_or_else(|_| (Vec::new(), Vec::new())),
             h_tags.join().unwrap_or_default(),
             h_commits.join().unwrap_or_default(),
             h_stashes.join().unwrap_or_default(),
@@ -642,8 +646,7 @@ pub fn build_git_external_tool_entries(exe_path: &str) -> CoreResult<Vec<(String
         ));
     }
     if trimmed.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '"' | '\'' | '$' | '`' | ';' | '|' | '&' | '<' | '>')
+        c.is_control() || matches!(c, '"' | '\'' | '$' | '`' | ';' | '|' | '&' | '<' | '>')
     }) {
         return Err(CoreError::InvalidInput(
             "可执行文件路径包含非法或潜在 Shell 注入字符 / Executable path contains illegal or unsafe shell characters".to_string(),

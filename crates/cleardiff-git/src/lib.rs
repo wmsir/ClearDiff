@@ -10,8 +10,8 @@ pub use diff::{
     read_git_file_content,
 };
 pub use ops::{
-    compare_git_refs_merge_base, find_git_merge_base, get_git_status_entries,
-    search_git_commits, stage_git_file, unstage_git_file,
+    compare_git_refs_merge_base, find_git_merge_base, get_git_status_entries, search_git_commits,
+    stage_git_file, unstage_git_file,
 };
 pub use repo::{build_git_external_tool_entries, configure_git_external_tool, inspect_git_repo};
 
@@ -260,7 +260,10 @@ mod tests {
         // Make a staged change AND an unstaged working-tree change + untracked file.
         repo.write("README.md", "# ClearDiff v2 staged\nLine 2\nLine 3\n");
         repo.git(&["add", "README.md"]);
-        repo.write("README.md", "# ClearDiff v2 working\nLine 2\nLine 3\nLine 4\n");
+        repo.write(
+            "README.md",
+            "# ClearDiff v2 working\nLine 2\nLine 3\nLine 4\n",
+        );
         repo.write("scratch.txt", "untracked line 1\nuntracked line 2\n");
 
         // 1. inspect_git_repo
@@ -306,10 +309,9 @@ mod tests {
             .files
             .iter()
             .any(|f| f.path == "README.md" && f.status == GitFileStatus::Modified));
-        assert!(wt_diff
-            .files
-            .iter()
-            .any(|f| f.path == "scratch.txt" && f.status == GitFileStatus::Added && f.additions == 2));
+        assert!(wt_diff.files.iter().any(|f| f.path == "scratch.txt"
+            && f.status == GitFileStatus::Added
+            && f.additions == 2));
 
         let wt_rev =
             compare_git_refs(repo.path(), REF_WORKING_TREE, "HEAD").expect("compare WT vs HEAD");
@@ -378,7 +380,10 @@ mod tests {
         let entries = build_git_external_tool_entries(r"C:\Program Files\ClearDiff\cleardiff.exe")
             .expect("build tool entries");
         assert_eq!(entries.len(), 6);
-        assert_eq!(entries[0], ("diff.tool".to_string(), "cleardiff".to_string()));
+        assert_eq!(
+            entries[0],
+            ("diff.tool".to_string(), "cleardiff".to_string())
+        );
         assert!(entries[1]
             .1
             .contains("'C:/Program Files/ClearDiff/cleardiff.exe'"));
@@ -389,10 +394,10 @@ mod tests {
                 "false".to_string()
             )
         );
-        assert!(build_git_external_tool_entries(
-            r"C:\Program Files (x86)\ClearDiff\ClearDiff.exe"
-        )
-        .is_ok());
+        assert!(
+            build_git_external_tool_entries(r"C:\Program Files (x86)\ClearDiff\ClearDiff.exe")
+                .is_ok()
+        );
         assert!(build_git_external_tool_entries("").is_err());
         assert!(build_git_external_tool_entries("bad\"quote.exe").is_err());
         assert!(build_git_external_tool_entries("bad'quote.exe").is_err());
@@ -463,9 +468,8 @@ mod tests {
         assert_eq!(second_diff.commits.len(), 1);
         assert_eq!(second_diff.commits[0].subject, "Second commit");
 
-        let parent_readme =
-            read_git_file_content(repo.path(), &second_diff.left_ref, "README.md")
-                .expect("read parent README");
+        let parent_readme = read_git_file_content(repo.path(), &second_diff.left_ref, "README.md")
+            .expect("read parent README");
         assert!(parent_readme.content.contains("Line 2\n"));
         assert!(compare_git_commit(repo.path(), REF_WORKING_TREE).is_err());
         assert!(compare_git_commit(repo.path(), "deadbeefdeadbeef").is_err());
@@ -515,7 +519,10 @@ mod tests {
         assert_eq!(idx_blame[0].hash, root_sha);
         assert_eq!(idx_blame[1].short_hash, "0000000");
 
-        repo.write("README.md", "# Root\nLine 2 working\nLine 3\nLine 4 local\n");
+        repo.write(
+            "README.md",
+            "# Root\nLine 2 working\nLine 3\nLine 4 local\n",
+        );
         let wt_blame = get_git_file_blame(repo.path(), REF_WORKING_TREE, "README.md")
             .expect("blame WT README");
         assert_eq!(wt_blame.len(), 4);
@@ -525,15 +532,19 @@ mod tests {
 
         // Untracked / missing file / empty tree return empty Vec cleanly.
         repo.write("untracked.txt", "local only\n");
-        assert!(get_git_file_blame(repo.path(), REF_WORKING_TREE, "untracked.txt")
-            .expect("blame untracked")
-            .is_empty());
+        assert!(
+            get_git_file_blame(repo.path(), REF_WORKING_TREE, "untracked.txt")
+                .expect("blame untracked")
+                .is_empty()
+        );
         assert!(get_git_file_blame(repo.path(), &root_sha, "src/extra.rs")
             .expect("blame missing in ref")
             .is_empty());
-        assert!(get_git_file_blame(repo.path(), GIT_EMPTY_TREE_SHA, "README.md")
-            .expect("blame empty tree")
-            .is_empty());
+        assert!(
+            get_git_file_blame(repo.path(), GIT_EMPTY_TREE_SHA, "README.md")
+                .expect("blame empty tree")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -551,7 +562,9 @@ mod tests {
         assert_eq!(info_with_stash.stashes.len(), 1);
         assert_eq!(info_with_stash.stashes[0].reference, "stash@{0}");
         assert_eq!(info_with_stash.stashes[0].branch, "main");
-        assert!(info_with_stash.stashes[0].subject.contains("WIP stash preview"));
+        assert!(info_with_stash.stashes[0]
+            .subject
+            .contains("WIP stash preview"));
         assert!(!info_with_stash.stashes[0].date.is_empty());
         assert!(info_with_stash.conflict_files.is_empty());
 
@@ -653,8 +666,7 @@ mod tests {
         assert_eq!(mb, base_sha);
 
         // 2. Two-dot compare sees all 4 files (including main's divergent edits)
-        let two_dot =
-            compare_git_refs(repo.path(), "main", "feature/mb").expect("two-dot compare");
+        let two_dot = compare_git_refs(repo.path(), "main", "feature/mb").expect("two-dot compare");
         assert!(two_dot.merge_base.is_none());
         assert!(two_dot.requested_left_ref.is_none());
         assert_eq!(two_dot.stats.total_files, 4);

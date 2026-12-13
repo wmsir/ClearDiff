@@ -1,4 +1,4 @@
-﻿use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Cursor, Read as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -119,9 +119,15 @@ fn encode_png_data_url(img: &RgbaImage) -> CoreResult<String> {
     let encoder =
         PngEncoder::new_with_quality(&mut raw_png, CompressionType::Fast, FilterType::Sub);
     encoder
-        .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgba8,
+        )
         .map_err(|e| CoreError::Internal(format!("编码对比 PNG 失败: {e}")))?;
-    let mut out = String::with_capacity("data:image/png;base64,".len() + raw_png.len().div_ceil(3) * 4);
+    let mut out =
+        String::with_capacity("data:image/png;base64,".len() + raw_png.len().div_ceil(3) * 4);
     out.push_str("data:image/png;base64,");
     base64::engine::general_purpose::STANDARD.encode_string(&raw_png, &mut out);
     Ok(out)
@@ -216,7 +222,9 @@ pub fn decode_base64_bounded(input: &str, max_bytes: usize) -> CoreResult<Vec<u8
         trimmed
     };
     let max_encoded = (max_bytes / 3 + 2).saturating_mul(4);
-    let max_raw_len = max_encoded.saturating_add(max_encoded / 8).saturating_add(64);
+    let max_raw_len = max_encoded
+        .saturating_add(max_encoded / 8)
+        .saturating_add(64);
     if payload.len() > max_raw_len {
         return Err(CoreError::FileTooLarge(format!(
             "二进制内容超过大小上限 ({} MB) / Binary payload exceeds size limit",
@@ -236,7 +244,9 @@ pub fn decode_base64_bounded(input: &str, max_bytes: usize) -> CoreResult<Vec<u8
         }
         base64::engine::general_purpose::STANDARD
             .decode(&compact)
-            .map_err(|e| CoreError::InvalidInput(format!("无效的 Base64 数据 / Invalid Base64 payload: {e}")))?
+            .map_err(|e| {
+                CoreError::InvalidInput(format!("无效的 Base64 数据 / Invalid Base64 payload: {e}"))
+            })?
     } else {
         if payload.len() > max_encoded {
             return Err(CoreError::FileTooLarge(format!(
@@ -246,7 +256,9 @@ pub fn decode_base64_bounded(input: &str, max_bytes: usize) -> CoreResult<Vec<u8
         }
         base64::engine::general_purpose::STANDARD
             .decode(payload)
-            .map_err(|e| CoreError::InvalidInput(format!("无效的 Base64 数据 / Invalid Base64 payload: {e}")))?
+            .map_err(|e| {
+                CoreError::InvalidInput(format!("无效的 Base64 数据 / Invalid Base64 payload: {e}"))
+            })?
     };
     if decoded.len() > max_bytes {
         return Err(CoreError::FileTooLarge(format!(
@@ -322,7 +334,10 @@ fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>)> {
         "ICO" => "image/x-icon",
         _ => "image/png",
     };
-    let data_url = if matches!(format.as_str(), "PNG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "ICO") {
+    let data_url = if matches!(
+        format.as_str(),
+        "PNG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "ICO"
+    ) {
         let prefix = format!("data:{mime};base64,");
         let mut out = String::with_capacity(prefix.len() + raw.len().div_ceil(3) * 4);
         out.push_str(&prefix);
@@ -473,7 +488,11 @@ pub fn diff_rgba_images(
                     let dr = lr.abs_diff(r_row[off]);
                     let dg = lg.abs_diff(r_row[off + 1]);
                     let db = lb.abs_diff(r_row[off + 2]);
-                    let da = if ignore_alpha { 0 } else { la.abs_diff(r_row[off + 3]) };
+                    let da = if ignore_alpha {
+                        0
+                    } else {
+                        la.abs_diff(r_row[off + 3])
+                    };
                     let delta = dr.max(dg).max(db).max(da);
                     if delta > row_max_delta {
                         row_max_delta = delta;
@@ -528,8 +547,8 @@ pub fn diff_rgba_images(
             },
         );
 
-    let diff_img = RgbaImage::from_raw(out_w, out_h, diff_buf)
-        .unwrap_or_else(|| RgbaImage::new(out_w, out_h));
+    let diff_img =
+        RgbaImage::from_raw(out_w, out_h, diff_buf).unwrap_or_else(|| RgbaImage::new(out_w, out_h));
 
     let mismatched_pixels = bbox.count;
     let total_pixels = u64::from(out_w) * u64::from(out_h);
@@ -609,7 +628,9 @@ pub fn extract_exif_tags(raw: &[u8]) -> Vec<ExifTagDto> {
         let group = format!("{:?}", field.tag.context());
         let name = field.tag.to_string();
         let value = match &field.value {
-            exif::Value::Undefined(bytes, _) if bytes.len() > 64 || field.tag == exif::Tag::MakerNote => {
+            exif::Value::Undefined(bytes, _)
+                if bytes.len() > 64 || field.tag == exif::Tag::MakerNote =>
+            {
                 format!("<{} bytes>", bytes.len())
             }
             exif::Value::Byte(bytes) if bytes.len() > 64 => {
@@ -630,12 +651,18 @@ pub fn extract_exif_tags(raw: &[u8]) -> Vec<ExifTagDto> {
 
 /// Reads header-level metadata (format, dimensions, color type) + EXIF from in-memory bytes
 /// without decoding pixel data.
-pub fn read_image_metadata_from_bytes(raw: &[u8], display_path: &str) -> CoreResult<ImageMetadataDto> {
+pub fn read_image_metadata_from_bytes(
+    raw: &[u8],
+    display_path: &str,
+) -> CoreResult<ImageMetadataDto> {
     let mut reader = image::ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display_path}): {e}")))?;
     reader.limits(image_limits());
-    let format = reader.format().map(format_name).unwrap_or_else(|| "UNKNOWN".into());
+    let format = reader
+        .format()
+        .map(format_name)
+        .unwrap_or_else(|| "UNKNOWN".into());
     let decoder = reader
         .into_decoder()
         .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display_path}): {e}")))?;
@@ -685,17 +712,42 @@ pub fn build_metadata_rows(left: &ImageMetadataDto, right: &ImageMetadataDto) ->
             format!("{} × {}", left.width, left.height),
             format!("{} × {}", right.width, right.height),
         ),
-        basic_row("format", "Format", left.format.clone(), right.format.clone()),
-        basic_row("colorType", "Color type", left.color_type.clone(), right.color_type.clone()),
+        basic_row(
+            "format",
+            "Format",
+            left.format.clone(),
+            right.format.clone(),
+        ),
+        basic_row(
+            "colorType",
+            "Color type",
+            left.color_type.clone(),
+            right.color_type.clone(),
+        ),
         basic_row(
             "bitsPerPixel",
             "Bits per pixel",
             left.bits_per_pixel.to_string(),
             right.bits_per_pixel.to_string(),
         ),
-        basic_row("hasAlpha", "Alpha channel", left.has_alpha.to_string(), right.has_alpha.to_string()),
-        basic_row("fileSize", "File size", left.file_size.to_string(), right.file_size.to_string()),
-        basic_row("sha256", "SHA-256", left.sha256.clone(), right.sha256.clone()),
+        basic_row(
+            "hasAlpha",
+            "Alpha channel",
+            left.has_alpha.to_string(),
+            right.has_alpha.to_string(),
+        ),
+        basic_row(
+            "fileSize",
+            "File size",
+            left.file_size.to_string(),
+            right.file_size.to_string(),
+        ),
+        basic_row(
+            "sha256",
+            "SHA-256",
+            left.sha256.clone(),
+            right.sha256.clone(),
+        ),
     ];
 
     let mut exif: BTreeMap<&str, (&ExifTagDto, Option<&str>, Option<&str>)> = BTreeMap::new();
@@ -717,7 +769,10 @@ pub fn build_metadata_rows(left: &ImageMetadataDto, right: &ImageMetadataDto) ->
 }
 
 /// Reads both images' metadata and returns the aligned, diff-flagged table.
-pub fn compare_image_metadata(left_path: &Path, right_path: &Path) -> CoreResult<ImageMetadataCompare> {
+pub fn compare_image_metadata(
+    left_path: &Path,
+    right_path: &Path,
+) -> CoreResult<ImageMetadataCompare> {
     let left = read_image_metadata(left_path)?;
     let right = read_image_metadata(right_path)?;
     let rows = build_metadata_rows(&left, &right);
@@ -736,7 +791,8 @@ mod tests {
     use image::Rgba;
 
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
-        let tmp = std::env::temp_dir().join(format!("cleardiff_media_{tag}_{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_media_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         tmp
@@ -859,8 +915,12 @@ mod tests {
         let tmp = tmp_dir("meta");
         let p1 = tmp.join("a.png");
         let p2 = tmp.join("b.jpg");
-        RgbaImage::from_pixel(8, 5, Rgba([200, 10, 10, 128])).save(&p1).unwrap();
-        image::RgbImage::from_pixel(8, 6, image::Rgb([200, 10, 10])).save(&p2).unwrap();
+        RgbaImage::from_pixel(8, 5, Rgba([200, 10, 10, 128]))
+            .save(&p1)
+            .unwrap();
+        image::RgbImage::from_pixel(8, 6, image::Rgb([200, 10, 10]))
+            .save(&p2)
+            .unwrap();
 
         let a = read_image_metadata(&p1).unwrap();
         assert_eq!((a.width, a.height), (8, 5));
@@ -946,7 +1006,10 @@ mod tests {
         assert!(model.differs && model.right.is_none());
         let iso = exif_rows.iter().find(|r| r.key == "Exif.ISOSpeed").unwrap();
         assert!(iso.differs && iso.left.is_none());
-        assert!(rows.iter().filter(|r| r.group == "basic").all(|r| !r.differs));
+        assert!(rows
+            .iter()
+            .filter(|r| r.group == "basic")
+            .all(|r| !r.differs));
     }
 
     #[test]
@@ -970,7 +1033,10 @@ mod tests {
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
 
         let tags = extract_exif_tags(&jpeg);
-        let make = tags.iter().find(|t| t.key == "Tiff.Make").expect("Make tag");
+        let make = tags
+            .iter()
+            .find(|t| t.key == "Tiff.Make")
+            .expect("Make tag");
         assert_eq!(make.name, "Make");
         assert!(make.value.contains("ACME"));
         assert!(extract_exif_tags(b"not an image").is_empty());

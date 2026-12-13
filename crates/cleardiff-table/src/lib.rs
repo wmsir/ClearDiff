@@ -275,10 +275,12 @@ pub fn load_table_from_text(
 }
 
 fn load_json_table(text: &str) -> CoreResult<LoadedTable> {
-    let val: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| CoreError::ParseError(format!("JSON 解析失败: {e}")))?;
+    let val: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| CoreError::ParseError(format!("JSON 解析失败: {e}")))?;
     let Some(arr) = val.as_array() else {
-        return Err(CoreError::ParseError("JSON 表格数据必须是数组格式 [...]".into()));
+        return Err(CoreError::ParseError(
+            "JSON 表格数据必须是数组格式 [...]".into(),
+        ));
     };
     if arr.len() > MAX_TABLE_ROWS {
         return Err(CoreError::FileTooLarge(format!(
@@ -544,8 +546,15 @@ fn make_row_key(row: &[String], key_cols: &[Option<usize>], opts: &TableCompareO
     key_cols
         .iter()
         .map(|idx| {
-            let raw = idx.and_then(|i| row.get(i)).map(String::as_str).unwrap_or("");
-            let trimmed = if opts.ignore_whitespace { raw.trim() } else { raw };
+            let raw = idx
+                .and_then(|i| row.get(i))
+                .map(String::as_str)
+                .unwrap_or("");
+            let trimmed = if opts.ignore_whitespace {
+                raw.trim()
+            } else {
+                raw
+            };
             if opts.ignore_case {
                 trimmed.to_lowercase()
             } else {
@@ -591,7 +600,10 @@ pub fn build_column_layout(
             let trimmed = rname.trim();
             if !trimmed.is_empty() {
                 exact_map.entry(trimmed).or_default().push_back(ri);
-                lower_map.entry(header_norm(rname)).or_default().push_back(ri);
+                lower_map
+                    .entry(header_norm(rname))
+                    .or_default()
+                    .push_back(ri);
             }
         }
         for (li, name) in left.headers.iter().enumerate() {
@@ -629,7 +641,9 @@ pub fn build_column_layout(
                 cols.push((right.headers[ri].clone(), None, Some(ri)));
             }
         }
-        let extra = left_cols.saturating_sub(lh).max(right_cols.saturating_sub(rh));
+        let extra = left_cols
+            .saturating_sub(lh)
+            .max(right_cols.saturating_sub(rh));
         for k in 0..extra {
             let l = (lh + k < left_cols).then_some(lh + k);
             let r = (rh + k < right_cols).then_some(rh + k);
@@ -644,7 +658,11 @@ pub fn build_column_layout(
                 .or_else(|| right.headers.get(c).filter(|s| !s.trim().is_empty()))
                 .cloned()
                 .unwrap_or_default();
-            cols.push((name, (c < left_cols).then_some(c), (c < right_cols).then_some(c)));
+            cols.push((
+                name,
+                (c < left_cols).then_some(c),
+                (c < right_cols).then_some(c),
+            ));
         }
     }
 
@@ -727,7 +745,15 @@ pub fn compare_tables(
         for i in 0..max_rows {
             let l_item = left.rows.get(i).map(|r| (i + 1, r));
             let r_item = right.rows.get(i).map(|r| (i + 1, r));
-            push_aligned_row(&mut aligned, &mut stats, &columns, l_item, r_item, None, opts);
+            push_aligned_row(
+                &mut aligned,
+                &mut stats,
+                &columns,
+                l_item,
+                r_item,
+                None,
+                opts,
+            );
         }
     }
 
@@ -858,7 +884,10 @@ pub fn is_table_editable(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    !matches!(ext.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "json")
+    !matches!(
+        ext.as_str(),
+        "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "json"
+    )
 }
 
 /// Applies cell edits to a CSV/TSV file in place, preserving delimiter, encoding, BOM, line ending
@@ -913,7 +942,9 @@ pub fn save_table_cell_edits(
     let mut applied = 0usize;
     for e in edits {
         if e.row_no == 0 {
-            return Err(CoreError::InvalidInput("行号必须从 1 开始 (rowNo must be >= 1)".into()));
+            return Err(CoreError::InvalidInput(
+                "行号必须从 1 开始 (rowNo must be >= 1)".into(),
+            ));
         }
         if e.column >= MAX_EDIT_COL {
             return Err(CoreError::InvalidInput(format!(
@@ -989,7 +1020,11 @@ fn html_escape(s: &str) -> String {
 pub fn csv_escape_field(s: &str) -> String {
     let risky = (s.trim_start().starts_with(['=', '+', '-', '@']) || s.starts_with(['\t', '\r']))
         && s.trim().parse::<f64>().is_err();
-    let v = if risky { format!("'{s}") } else { s.to_string() };
+    let v = if risky {
+        format!("'{s}")
+    } else {
+        s.to_string()
+    };
     if v.contains([',', '"', '\n', '\r', ';', '\t']) {
         format!("\"{}\"", v.replace('"', "\"\""))
     } else {
@@ -1212,7 +1247,11 @@ mod tests {
         assert_eq!(res2.stats.diff_rows, 1);
         assert_eq!(res2.stats.diff_cells, 1);
         assert!(res2.columns[3].ignored);
-        let banana = res2.rows.iter().find(|r| r.key_label.as_deref() == Some("2")).unwrap();
+        let banana = res2
+            .rows
+            .iter()
+            .find(|r| r.key_label.as_deref() == Some("2"))
+            .unwrap();
         assert!(!banana.cells[2].equal);
         assert!(banana.cells[3].equal);
     }
@@ -1260,16 +1299,31 @@ mod tests {
         std::fs::write(&p, b"\xEF\xBB\xBFid;name\r\n1;Apple\r\n2;\"Ba;nana\"").unwrap();
 
         let edits = vec![
-            TableCellEdit { row_no: 1, column: 1, value: "Apricot, \"ripe\"".into() },
-            TableCellEdit { row_no: 2, column: 2, value: "new".into() },
-            TableCellEdit { row_no: 2, column: 0, value: "2".into() }, // unchanged
+            TableCellEdit {
+                row_no: 1,
+                column: 1,
+                value: "Apricot, \"ripe\"".into(),
+            },
+            TableCellEdit {
+                row_no: 2,
+                column: 2,
+                value: "new".into(),
+            },
+            TableCellEdit {
+                row_no: 2,
+                column: 0,
+                value: "2".into(),
+            }, // unchanged
         ];
         let n = save_table_cell_edits(&p, None, true, &edits).unwrap();
         assert_eq!(n, 2);
         let raw = std::fs::read(&p).unwrap();
         assert!(raw.starts_with(&[0xEF, 0xBB, 0xBF]));
         let text = String::from_utf8(raw[3..].to_vec()).unwrap();
-        assert_eq!(text, "id;name\r\n1;\"Apricot, \"\"ripe\"\"\"\r\n2;\"Ba;nana\";new");
+        assert_eq!(
+            text,
+            "id;name\r\n1;\"Apricot, \"\"ripe\"\"\"\r\n2;\"Ba;nana\";new"
+        );
 
         let reloaded = load_table_file(&p, None, Some(";"), true).unwrap();
         assert_eq!(reloaded.rows[0][1], "Apricot, \"ripe\"");
@@ -1279,7 +1333,11 @@ mod tests {
             &p,
             None,
             true,
-            &[TableCellEdit { row_no: 9, column: 0, value: "x".into() }]
+            &[TableCellEdit {
+                row_no: 9,
+                column: 0,
+                value: "x".into()
+            }]
         )
         .is_err());
         let x = tmp.join("t.xlsx");
@@ -1307,13 +1365,8 @@ mod tests {
     fn rejects_non_ascii_delimiter_and_dedups_json_headers() {
         assert!(load_table_from_text("a,b\n1,2\n", false, Some("，"), true).is_err());
         assert!(load_table_from_text("a,b\n1,2\n", false, Some("::"), true).is_err());
-        let tbl = load_table_from_text(
-            r#"[{"b":1,"a":2},{"a":3,"c":4}]"#,
-            true,
-            None,
-            true,
-        )
-        .unwrap();
+        let tbl =
+            load_table_from_text(r#"[{"b":1,"a":2},{"a":3,"c":4}]"#, true, None, true).unwrap();
         assert_eq!(tbl.headers.len(), 3);
         assert!(tbl.headers.contains(&"a".to_string()));
         assert!(tbl.headers.contains(&"b".to_string()));

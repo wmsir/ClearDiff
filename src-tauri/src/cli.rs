@@ -313,7 +313,9 @@ fn parse_rules(raw: &[String]) -> Result<Rules, String> {
             "patience" => rules.text.algorithm = DiffAlgorithmKind::Patience,
             "myers" => rules.text.algorithm = DiffAlgorithmKind::Myers,
             "unimportant" | "regex" => {
-                let v = value.clone().ok_or("rule 'unimportant=<regex>' needs a value")?;
+                let v = value
+                    .clone()
+                    .ok_or("rule 'unimportant=<regex>' needs a value")?;
                 // keep the original casing of the regex
                 let original = rule.split_once('=').map(|(_, v)| v).unwrap_or(&v);
                 rules.text.unimportant_regexes.push(original.to_string());
@@ -324,7 +326,9 @@ fn parse_rules(raw: &[String]) -> Result<Rules, String> {
             "sha256" | "sha" => rules.criteria = Some(CompareCriteria::Sha256),
             "rules" | "rules-based" => rules.criteria = Some(CompareCriteria::RulesBased),
             "tolerance" => {
-                let v = value.clone().ok_or("rule 'tolerance=<number>' needs a value")?;
+                let v = value
+                    .clone()
+                    .ok_or("rule 'tolerance=<number>' needs a value")?;
                 rules.tolerance = Some(
                     v.parse::<f64>()
                         .map_err(|_| format!("invalid tolerance '{v}'"))?,
@@ -332,7 +336,9 @@ fn parse_rules(raw: &[String]) -> Result<Rules, String> {
             }
             "ignore-alpha" => rules.ignore_alpha = true,
             "key" | "keys" => {
-                let v = value.clone().ok_or("rule 'key=<col>[+<col>]' needs a value")?;
+                let v = value
+                    .clone()
+                    .ok_or("rule 'key=<col>[+<col>]' needs a value")?;
                 for part in v.split('+') {
                     let col = part
                         .trim()
@@ -393,7 +399,11 @@ fn csv_cell(s: &str) -> String {
 }
 
 fn csv_row(cells: &[String]) -> String {
-    let mut line = cells.iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(",");
+    let mut line = cells
+        .iter()
+        .map(|c| csv_cell(c))
+        .collect::<Vec<_>>()
+        .join(",");
     line.push_str("\r\n");
     line
 }
@@ -456,7 +466,8 @@ fn read_text_strict_eol(path: &Path, pdf_password: Option<&str>) -> Result<Strin
             clean_display_path(path)
         ));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
     let mut raw = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
     file.take(MAX_TEXT_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut raw)
@@ -547,7 +558,11 @@ fn run_text_or_document(
     );
     let report = format.map(|f| match f {
         ReportFormat::Html => export_text_diff_html(
-            &format!("ClearDiff {title_kind} Report: {} ⇄ {}", display(left), display(right)),
+            &format!(
+                "ClearDiff {title_kind} Report: {} ⇄ {}",
+                display(left),
+                display(right)
+            ),
             &display(left),
             &display(right),
             &diff,
@@ -632,30 +647,33 @@ fn run_folder(
     let report = match format {
         None => None,
         Some(ReportFormat::Html) => Some(export_folder_diff_html(
-            &format!("ClearDiff Folder Report: {} ⇄ {}", display(left), display(right)),
+            &format!(
+                "ClearDiff Folder Report: {} ⇄ {}",
+                display(left),
+                display(right)
+            ),
             &result,
         )),
         Some(ReportFormat::Csv) => Some(export_folder_diff_csv(&result)),
         Some(ReportFormat::Patch) => {
             let mut out = String::new();
-            let load_patch_side =
-                |meta: &Option<cleardiff_fs::SideFileMeta>| -> Option<String> {
-                    let Some(m) = meta.as_ref() else {
-                        return Some(String::new());
-                    };
-                    if m.is_archive_entry {
-                        return None;
-                    }
-                    let path = Path::new(&m.full_path);
-                    if document_format_of_path(path).is_some() {
-                        return None;
-                    }
-                    let doc = read_text_file(path, None).ok()?;
-                    if doc.is_binary || !doc.source_format.is_empty() {
-                        return None;
-                    }
-                    Some(doc.content)
+            let load_patch_side = |meta: &Option<cleardiff_fs::SideFileMeta>| -> Option<String> {
+                let Some(m) = meta.as_ref() else {
+                    return Some(String::new());
                 };
+                if m.is_archive_entry {
+                    return None;
+                }
+                let path = Path::new(&m.full_path);
+                if document_format_of_path(path).is_some() {
+                    return None;
+                }
+                let doc = read_text_file(path, None).ok()?;
+                if doc.is_binary || !doc.source_format.is_empty() {
+                    return None;
+                }
+                Some(doc.content)
+            };
             for e in result.entries.iter().filter(|e| !e.is_dir) {
                 if matches!(e.status, FolderDiffStatus::Same | FolderDiffStatus::Error) {
                     continue;
@@ -697,7 +715,12 @@ fn is_binary_spreadsheet(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "ods"))
 }
 
-fn run_table(left: &Path, right: &Path, rules: &Rules, format: Option<ReportFormat>) -> Result<(bool, String, Option<String>), String> {
+fn run_table(
+    left: &Path,
+    right: &Path,
+    rules: &Rules,
+    format: Option<ReportFormat>,
+) -> Result<(bool, String, Option<String>), String> {
     let opts = TableCompareOptions {
         ignore_case: rules.text.ignore_case,
         ignore_whitespace: rules.text.whitespace != WhitespaceRule::Exact,
@@ -710,7 +733,12 @@ fn run_table(left: &Path, right: &Path, rules: &Rules, format: Option<ReportForm
     let identical = st.diff_rows + st.left_only_rows + st.right_only_rows == 0;
     let summary = format!(
         "{} row(s): {} same, {} different ({} cell(s)), {} left-only, {} right-only",
-        st.total_rows, st.same_rows, st.diff_rows, st.diff_cells, st.left_only_rows, st.right_only_rows
+        st.total_rows,
+        st.same_rows,
+        st.diff_rows,
+        st.diff_cells,
+        st.left_only_rows,
+        st.right_only_rows
     );
     let report = match format {
         None => None,
@@ -729,20 +757,34 @@ fn run_table(left: &Path, right: &Path, rules: &Rules, format: Option<ReportForm
             }
             let l = read_text(left)?;
             let r = read_text(right)?;
-            Some(export_unified_patch(&display(left), &display(right), &l, &r, 3))
+            Some(export_unified_patch(
+                &display(left),
+                &display(right),
+                &l,
+                &r,
+                3,
+            ))
         }
     };
     Ok((identical, summary, report))
 }
 
-fn run_hex(left: &Path, right: &Path, format: Option<ReportFormat>) -> Result<(bool, String, Option<String>), String> {
+fn run_hex(
+    left: &Path,
+    right: &Path,
+    format: Option<ReportFormat>,
+) -> Result<(bool, String, Option<String>), String> {
     let s = scan_hex_diff(left, right).map_err(|e| e.to_string())?;
     let identical = s.diff_bytes == 0 && s.left_size == s.right_size;
     let summary = format!(
         "{} differing byte(s) in {} range(s){}; sizes {} / {}",
         s.diff_bytes,
         s.diff_ranges.len(),
-        if s.truncated_ranges { " (truncated)" } else { "" },
+        if s.truncated_ranges {
+            " (truncated)"
+        } else {
+            ""
+        },
         s.left_size,
         s.right_size
     );
@@ -767,7 +809,11 @@ fn run_hex(left: &Path, right: &Path, format: Option<ReportFormat>) -> Result<(b
             Some(out)
         }
         Some(ReportFormat::Html) => Some(simple_html(
-            &format!("ClearDiff Hex Report: {} ⇄ {}", display(left), display(right)),
+            &format!(
+                "ClearDiff Hex Report: {} ⇄ {}",
+                display(left),
+                display(right)
+            ),
             &summary,
             &["Offset (hex)", "Offset", "Length"],
             &rows,
@@ -787,7 +833,12 @@ fn run_hex(left: &Path, right: &Path, format: Option<ReportFormat>) -> Result<(b
     Ok((identical, summary, report))
 }
 
-fn run_picture(left: &Path, right: &Path, rules: &Rules, format: Option<ReportFormat>) -> Result<(bool, String, Option<String>), String> {
+fn run_picture(
+    left: &Path,
+    right: &Path,
+    rules: &Rules,
+    format: Option<ReportFormat>,
+) -> Result<(bool, String, Option<String>), String> {
     let tol = rules.tolerance.unwrap_or(0.0).clamp(0.0, 255.0) as u8;
     let res = compare_images(left, right, tol, rules.ignore_alpha).map_err(|e| e.to_string())?;
     let st = &res.stats;
@@ -830,7 +881,11 @@ fn run_picture(left: &Path, right: &Path, rules: &Rules, format: Option<ReportFo
         }
         Some(ReportFormat::Html) => {
             let mut html = simple_html(
-                &format!("ClearDiff Picture Report: {} ⇄ {}", display(left), display(right)),
+                &format!(
+                    "ClearDiff Picture Report: {} ⇄ {}",
+                    display(left),
+                    display(right)
+                ),
                 &summary,
                 &["Left", "Right"],
                 &[vec![res.left.sha256.clone(), res.right.sha256.clone()]],
@@ -861,14 +916,34 @@ fn run_git(
         (refs.trim().to_string(), rr.trim().to_string(), false)
     } else if let Some((l, r)) = refs.split_once("...") {
         (
-            if l.trim().is_empty() { "HEAD" } else { l.trim() }.to_string(),
-            if r.trim().is_empty() { REF_WORKING_TREE } else { r.trim() }.to_string(),
+            if l.trim().is_empty() {
+                "HEAD"
+            } else {
+                l.trim()
+            }
+            .to_string(),
+            if r.trim().is_empty() {
+                REF_WORKING_TREE
+            } else {
+                r.trim()
+            }
+            .to_string(),
             true,
         )
     } else if let Some((l, r)) = refs.split_once("..") {
         (
-            if l.trim().is_empty() { "HEAD" } else { l.trim() }.to_string(),
-            if r.trim().is_empty() { REF_WORKING_TREE } else { r.trim() }.to_string(),
+            if l.trim().is_empty() {
+                "HEAD"
+            } else {
+                l.trim()
+            }
+            .to_string(),
+            if r.trim().is_empty() {
+                REF_WORKING_TREE
+            } else {
+                r.trim()
+            }
+            .to_string(),
             false,
         )
     } else {
@@ -985,11 +1060,18 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     let exec = execute_folder_sync_with_options(&left, &right, &plan.items, perm)
         .map_err(|e| e.to_string())?;
     if !exec.errors.is_empty() {
-        return Err(format!("sync completed with errors: {}", exec.errors.join("; ")));
+        return Err(format!(
+            "sync completed with errors: {}",
+            exec.errors.join("; ")
+        ));
     }
     let summary = format!(
         "[sync] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}",
-        exec.copied_files, exec.bytes_transferred, exec.deleted_items, exec.skipped_items, plan.conflict_count
+        exec.copied_files,
+        exec.bytes_transferred,
+        exec.deleted_items,
+        exec.skipped_items,
+        plan.conflict_count
     );
     Ok(HeadlessOutcome {
         identical: plan.conflict_count == 0,
@@ -1073,7 +1155,8 @@ pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
         }
         let ent_policy = load_enterprise_policy();
         let perm = opts.permanent_delete && !ent_policy.disable_permanent_delete;
-        let rep = execute_folder_merge_with_options(&plan, &out, perm).map_err(|e| e.to_string())?;
+        let rep =
+            execute_folder_merge_with_options(&plan, &out, perm).map_err(|e| e.to_string())?;
         if !rep.errors.is_empty() {
             return Err(format!("folder merge errors: {}", rep.errors.join("; ")));
         }
@@ -1142,7 +1225,11 @@ pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
             merged.hunks.len(),
             conflicts
         ),
-        report: Some(if out_raw == "-" { "-".into() } else { display(&out) }),
+        report: Some(if out_raw == "-" {
+            "-".into()
+        } else {
+            display(&out)
+        }),
     })
 }
 
@@ -1267,12 +1354,22 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             return Err(format!("right path not found: {right_raw}"));
         }
         match kind {
-            CliKind::Text => {
-                run_text_or_document(&left, &right, &rules, format, opts.pdf_password.as_deref(), false)?
-            }
-            CliKind::Document => {
-                run_text_or_document(&left, &right, &rules, format, opts.pdf_password.as_deref(), true)?
-            }
+            CliKind::Text => run_text_or_document(
+                &left,
+                &right,
+                &rules,
+                format,
+                opts.pdf_password.as_deref(),
+                false,
+            )?,
+            CliKind::Document => run_text_or_document(
+                &left,
+                &right,
+                &rules,
+                format,
+                opts.pdf_password.as_deref(),
+                true,
+            )?,
             CliKind::Folder => {
                 run_folder(&left, &right, &rules, &opts.include, &opts.exclude, format)?
             }
@@ -1430,9 +1527,15 @@ pub fn try_run_headless() -> Option<i32> {
         Ok(outcome) => {
             let to_stdout = outcome.report.as_deref() == Some("-");
             if !opts.quiet {
-                let verdict = if outcome.identical { "identical" } else { "different" };
+                let verdict = if outcome.identical {
+                    "identical"
+                } else {
+                    "different"
+                };
                 let line = match &outcome.report {
-                    Some(r) if r != "-" => format!("ClearDiff: {verdict} {} -> {r}", outcome.summary),
+                    Some(r) if r != "-" => {
+                        format!("ClearDiff: {verdict} {} -> {r}", outcome.summary)
+                    }
                     _ => format!("ClearDiff: {verdict} {}", outcome.summary),
                 };
                 if to_stdout {
@@ -1442,7 +1545,11 @@ pub fn try_run_headless() -> Option<i32> {
                 }
             }
             if opts.exit_code {
-                Some(if outcome.identical { EXIT_IDENTICAL } else { EXIT_DIFFERENT })
+                Some(if outcome.identical {
+                    EXIT_IDENTICAL
+                } else {
+                    EXIT_DIFFERENT
+                })
             } else {
                 Some(0)
             }
@@ -1476,8 +1583,15 @@ mod tests {
     #[test]
     fn parses_options() {
         let o = parse_args(&s(&[
-            "--report", "out.csv", "--kind=folder", "--rules", "ignore-case,crc32", "-q",
-            "--exit-code", "L", "R",
+            "--report",
+            "out.csv",
+            "--kind=folder",
+            "--rules",
+            "ignore-case,crc32",
+            "-q",
+            "--exit-code",
+            "L",
+            "R",
         ]))
         .unwrap();
         assert_eq!(o.report.as_deref(), Some("out.csv"));
@@ -1491,7 +1605,14 @@ mod tests {
 
     #[test]
     fn parses_rules() {
-        let r = parse_rules(&s(&["ignore-ws", "ignore-case", "sha256", "tolerance=0.5", "key=0+2"])).unwrap();
+        let r = parse_rules(&s(&[
+            "ignore-ws",
+            "ignore-case",
+            "sha256",
+            "tolerance=0.5",
+            "key=0+2",
+        ]))
+        .unwrap();
         assert_eq!(r.text.whitespace, WhitespaceRule::IgnoreAll);
         assert!(r.text.ignore_case);
         assert_eq!(r.criteria, Some(CompareCriteria::Sha256));
@@ -1502,8 +1623,14 @@ mod tests {
 
     #[test]
     fn report_format_from_extension() {
-        assert_eq!(ReportFormat::from_path("a.HTML").unwrap(), ReportFormat::Html);
-        assert_eq!(ReportFormat::from_path("a.diff").unwrap(), ReportFormat::Patch);
+        assert_eq!(
+            ReportFormat::from_path("a.HTML").unwrap(),
+            ReportFormat::Html
+        );
+        assert_eq!(
+            ReportFormat::from_path("a.diff").unwrap(),
+            ReportFormat::Patch
+        );
         assert_eq!(ReportFormat::from_path("a.csv").unwrap(), ReportFormat::Csv);
         assert!(ReportFormat::from_path("a.pdf").is_err());
     }
@@ -1521,7 +1648,10 @@ mod tests {
         let out = dir.join("out.patch");
         let opts = CliOptions {
             report: Some(out.to_string_lossy().into_owned()),
-            positional: vec![l.to_string_lossy().into_owned(), r.to_string_lossy().into_owned()],
+            positional: vec![
+                l.to_string_lossy().into_owned(),
+                r.to_string_lossy().into_owned(),
+            ],
             ..Default::default()
         };
         let res = run_compare(&opts).unwrap();
@@ -1537,7 +1667,10 @@ mod tests {
         assert!(run_compare(&ci).unwrap().identical);
 
         let eq = CliOptions {
-            positional: vec![l.to_string_lossy().into_owned(), same.to_string_lossy().into_owned()],
+            positional: vec![
+                l.to_string_lossy().into_owned(),
+                same.to_string_lossy().into_owned(),
+            ],
             ..Default::default()
         };
         assert!(run_compare(&eq).unwrap().identical);
@@ -1559,10 +1692,8 @@ mod tests {
 
     #[test]
     fn strict_eol_detects_crlf_vs_lf_and_rejects_binary_sheet_patch() {
-        let dir = std::env::temp_dir().join(format!(
-            "cleardiff_cli_eol_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_eol_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let lf = dir.join("lf.txt");
@@ -1593,10 +1724,8 @@ mod tests {
 
     #[test]
     fn folder_patch_export_treats_documents_as_binary_and_diffs_text() {
-        let dir = std::env::temp_dir().join(format!(
-            "cleardiff_cli_folder_patch_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_folder_patch_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let left = dir.join("left");
         let right = dir.join("right");
@@ -1619,7 +1748,10 @@ mod tests {
         let res = run_compare(&opts).unwrap();
         assert!(!res.identical);
         let patch = std::fs::read_to_string(&out).unwrap();
-        assert!(patch.contains("Binary files a/memo.rtf and b/memo.rtf differ"), "{patch}");
+        assert!(
+            patch.contains("Binary files a/memo.rtf and b/memo.rtf differ"),
+            "{patch}"
+        );
         assert!(!patch.contains("+++ b/memo.rtf"), "{patch}");
         assert!(patch.contains("-old") && patch.contains("+new"), "{patch}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1627,10 +1759,7 @@ mod tests {
 
     #[test]
     fn headless_document_sync_merge_and_patch_work_end_to_end() {
-        let dir = std::env::temp_dir().join(format!(
-            "cleardiff_cli_v13_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("cleardiff_cli_v13_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         // 1. --kind document on RTF files
@@ -1652,7 +1781,10 @@ mod tests {
         assert!(!doc_res.identical);
         let rendered = std::fs::read_to_string(&doc_html).unwrap();
         assert!(rendered.contains("SharedHeader"), "{rendered}");
-        assert!(rendered.contains("New") && rendered.contains("Clause"), "{rendered}");
+        assert!(
+            rendered.contains("New") && rendered.contains("Clause"),
+            "{rendered}"
+        );
 
         // 2. --sync update-lr
         let sl = dir.join("sync_l");
@@ -1670,7 +1802,10 @@ mod tests {
         })
         .unwrap();
         assert!(sync_res.identical);
-        assert_eq!(std::fs::read_to_string(sr.join("fresh.txt")).unwrap(), "hello sync");
+        assert_eq!(
+            std::fs::read_to_string(sr.join("fresh.txt")).unwrap(),
+            "hello sync"
+        );
 
         // 3. --merge 3-way text
         let ml = dir.join("ours.txt");
@@ -1692,7 +1827,10 @@ mod tests {
         })
         .unwrap();
         assert!(merge_res.identical);
-        assert_eq!(std::fs::read_to_string(&mo).unwrap(), "LINE1\nline2\nLINE3\n");
+        assert_eq!(
+            std::fs::read_to_string(&mo).unwrap(),
+            "LINE1\nline2\nLINE3\n"
+        );
 
         // 4. --apply-patch
         let ptgt = dir.join("target.txt");
@@ -1715,7 +1853,10 @@ mod tests {
         })
         .unwrap();
         assert!(patch_res.identical);
-        assert_eq!(std::fs::read_to_string(&pout).unwrap(), "alpha\nBETA\ngamma\n");
+        assert_eq!(
+            std::fs::read_to_string(&pout).unwrap(),
+            "alpha\nBETA\ngamma\n"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

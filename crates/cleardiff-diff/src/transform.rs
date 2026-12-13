@@ -36,8 +36,7 @@ pub fn format_json(text: &str, sort_keys: bool) -> Result<String, String> {
 
     if sort_keys {
         let sorted = sort_json_value(parsed);
-        serde_json::to_string_pretty(&sorted)
-            .map_err(|e| format!("Failed to serialize JSON: {e}"))
+        serde_json::to_string_pretty(&sorted).map_err(|e| format!("Failed to serialize JSON: {e}"))
     } else {
         Ok(pretty_print_valid_json_preserving_order(cleaned))
     }
@@ -287,8 +286,8 @@ fn tokenize_xml(input: &str) -> Result<Vec<XmlToken<'_>>, String> {
                     }
                     j += 1;
                 }
-                let end = found_end
-                    .ok_or_else(|| "Invalid XML: unclosed declaration".to_string())?;
+                let end =
+                    found_end.ok_or_else(|| "Invalid XML: unclosed declaration".to_string())?;
                 tokens.push(XmlToken::Special(&input[i..end]));
                 i = end;
             } else {
@@ -442,7 +441,8 @@ pub fn format_xml(text: &str) -> Result<String, String> {
                 }) = tokens.get(idx + 1)
                 {
                     if name == *close_name {
-                        let mut line = String::with_capacity(depth * 2 + raw.len() + close_raw.len());
+                        let mut line =
+                            String::with_capacity(depth * 2 + raw.len() + close_raw.len());
                         push_indent(&mut line, depth);
                         line.push_str(raw);
                         line.push_str(close_raw);
@@ -655,10 +655,7 @@ mod tests {
             format_structured_text(raw, "lines-sort", true).unwrap(),
             "apple\nbanana\ncherry\n"
         );
-        assert_eq!(
-            sort_lines("b\nA\na\nB", true, true),
-            "A\nB"
-        );
+        assert_eq!(sort_lines("b\nA\na\nB", true, true), "A\nB");
         assert_eq!(
             format_structured_text("foo   \nbar\t\t\r\nbaz  ", "trim-trailing", false).unwrap(),
             "foo\nbar\r\nbaz"

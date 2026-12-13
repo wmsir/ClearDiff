@@ -147,7 +147,11 @@ pub fn build_diagnostics_report(workspace_dir: &Path, portable: bool) -> String 
     );
     out.push_str(&format!("Generated (UTC): {}\n", Utc::now().to_rfc3339()));
     out.push_str(&format!("App Version:     {}\n", env!("CARGO_PKG_VERSION")));
-    out.push_str(&format!("OS / Arch:       {} / {}\n", std::env::consts::OS, std::env::consts::ARCH));
+    out.push_str(&format!(
+        "OS / Arch:       {} / {}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
     out.push_str(&format!("Portable Mode:   {}\n", portable));
     out.push_str(&format!(
         "Workspace Dir:   {}\n",
@@ -182,7 +186,10 @@ pub fn build_diagnostics_report(workspace_dir: &Path, portable: bool) -> String 
     crash_files.reverse();
 
     out.push_str("\n----------------------------------------------------------------------\n");
-    out.push_str(&format!("Recent Crash Reports (found: {})\n", crash_files.len()));
+    out.push_str(&format!(
+        "Recent Crash Reports (found: {})\n",
+        crash_files.len()
+    ));
     out.push_str("----------------------------------------------------------------------\n");
     if crash_files.is_empty() {
         out.push_str("(none — no crashes recorded)\n");
@@ -219,10 +226,8 @@ mod tests {
 
     #[test]
     fn builds_diagnostics_report_with_logs_and_crash_files() {
-        let tmp = std::env::temp_dir().join(format!(
-            "cleardiff-diag-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff-diag-test-{}", uuid::Uuid::new_v4()));
         let dir = logs_dir_for(&tmp);
         append_line_to_dir(&dir, "INFO", "startup ok");
         append_line_to_dir(&dir, "WARN", "sample warning\nwith newline");
@@ -245,10 +250,8 @@ mod tests {
 
     #[test]
     fn suppressed_panic_hook_does_not_write_false_crash_report() {
-        let tmp = std::env::temp_dir().join(format!(
-            "cleardiff-diag-suppress-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff-diag-suppress-{}", uuid::Uuid::new_v4()));
         init(&tmp, false);
         let dir = logs_dir_for(&tmp);
         let before: usize = fs::read_dir(&dir)

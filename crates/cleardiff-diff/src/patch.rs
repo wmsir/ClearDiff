@@ -20,7 +20,11 @@ impl PatchParseError {
 impl fmt::Display for PatchParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.line > 0 {
-            write!(f, "Patch parse error at line {}: {}", self.line, self.message)
+            write!(
+                f,
+                "Patch parse error at line {}: {}",
+                self.line, self.message
+            )
         } else {
             write!(f, "Patch parse error: {}", self.message)
         }
@@ -193,7 +197,11 @@ fn parse_header_path(rest: &str, expected_prefix: &str) -> (String, bool) {
     (cleaned, false)
 }
 
-fn parse_range_pair(token: &str, prefix: char, line_no: usize) -> Result<(usize, usize), PatchParseError> {
+fn parse_range_pair(
+    token: &str,
+    prefix: char,
+    line_no: usize,
+) -> Result<(usize, usize), PatchParseError> {
     let body = token.strip_prefix(prefix).ok_or_else(|| {
         PatchParseError::new(
             line_no,
@@ -202,15 +210,24 @@ fn parse_range_pair(token: &str, prefix: char, line_no: usize) -> Result<(usize,
     })?;
     if let Some((start_s, count_s)) = body.split_once(',') {
         let start = start_s.parse::<usize>().map_err(|_| {
-            PatchParseError::new(line_no, format!("Invalid line number '{start_s}' in hunk header"))
+            PatchParseError::new(
+                line_no,
+                format!("Invalid line number '{start_s}' in hunk header"),
+            )
         })?;
         let count = count_s.parse::<usize>().map_err(|_| {
-            PatchParseError::new(line_no, format!("Invalid line count '{count_s}' in hunk header"))
+            PatchParseError::new(
+                line_no,
+                format!("Invalid line count '{count_s}' in hunk header"),
+            )
         })?;
         Ok((start, count))
     } else {
         let start = body.parse::<usize>().map_err(|_| {
-            PatchParseError::new(line_no, format!("Invalid line number '{body}' in hunk header"))
+            PatchParseError::new(
+                line_no,
+                format!("Invalid line number '{body}' in hunk header"),
+            )
         })?;
         Ok((start, 1))
     }
@@ -221,21 +238,30 @@ fn parse_hunk_header(
     line_no: usize,
     remaining_lines: usize,
 ) -> Result<PatchHunk, PatchParseError> {
-    let after_open = line.strip_prefix("@@ ").ok_or_else(|| {
-        PatchParseError::new(line_no, format!("Malformed hunk header: '{line}'"))
-    })?;
+    let after_open = line
+        .strip_prefix("@@ ")
+        .ok_or_else(|| PatchParseError::new(line_no, format!("Malformed hunk header: '{line}'")))?;
     let end_marker = after_open.find(" @@").ok_or_else(|| {
-        PatchParseError::new(line_no, format!("Missing closing '@@' in hunk header: '{line}'"))
+        PatchParseError::new(
+            line_no,
+            format!("Missing closing '@@' in hunk header: '{line}'"),
+        )
     })?;
     let ranges = after_open[..end_marker].trim();
     let section = after_open[end_marker + 3..].trim().to_string();
 
     let mut parts = ranges.split_whitespace();
     let old_tok = parts.next().ok_or_else(|| {
-        PatchParseError::new(line_no, format!("Missing old range in hunk header: '{line}'"))
+        PatchParseError::new(
+            line_no,
+            format!("Missing old range in hunk header: '{line}'"),
+        )
     })?;
     let new_tok = parts.next().ok_or_else(|| {
-        PatchParseError::new(line_no, format!("Missing new range in hunk header: '{line}'"))
+        PatchParseError::new(
+            line_no,
+            format!("Missing new range in hunk header: '{line}'"),
+        )
     })?;
 
     let (old_start, old_count) = parse_range_pair(old_tok, '-', line_no)?;
@@ -250,10 +276,7 @@ fn parse_hunk_header(
         ));
     }
 
-    let cap = old_count
-        .max(new_count)
-        .min(remaining_lines)
-        .min(65_536);
+    let cap = old_count.max(new_count).min(remaining_lines).min(65_536);
 
     Ok(PatchHunk {
         old_start,
@@ -517,7 +540,11 @@ fn is_git_metadata_line(line: &str) -> bool {
 }
 
 fn split_original_lines(original: &str) -> (Vec<String>, &'static str, bool) {
-    let eol = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     if original.is_empty() {
         return (Vec::new(), eol, false);
     }
@@ -1045,9 +1072,13 @@ new file mode 100644
 +beta2
 \\ No newline at end of file
 ";
-        let res2 =
-            apply_patch_text("alpha\nbeta\n", patch_no_nl, 0, &PatchApplyOptions::default())
-                .unwrap();
+        let res2 = apply_patch_text(
+            "alpha\nbeta\n",
+            patch_no_nl,
+            0,
+            &PatchApplyOptions::default(),
+        )
+        .unwrap();
         assert!(res2.clean);
         assert_eq!(res2.output, "alpha\nbeta2");
         assert!(!res2.ends_with_newline);
@@ -1173,9 +1204,13 @@ new file mode 100644
 +l6_bad
  l7
 ";
-        let partial =
-            apply_patch_text(partial_orig, partial_patch, 0, &PatchApplyOptions::default())
-                .unwrap();
+        let partial = apply_patch_text(
+            partial_orig,
+            partial_patch,
+            0,
+            &PatchApplyOptions::default(),
+        )
+        .unwrap();
         assert!(!partial.clean);
         assert_eq!(partial.applied_hunks.len(), 1);
         assert_eq!(partial.rejected_hunks.len(), 1);

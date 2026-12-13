@@ -806,12 +806,16 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
     let mut left_in_block_comment = false;
     let left_keys: Vec<Cow<'_, str>> = left_raw
         .iter()
-        .map(|l| normalize_line_for_compare(l, options, &compiled_regexes, &mut left_in_block_comment))
+        .map(|l| {
+            normalize_line_for_compare(l, options, &compiled_regexes, &mut left_in_block_comment)
+        })
         .collect();
     let mut right_in_block_comment = false;
     let right_keys: Vec<Cow<'_, str>> = right_raw
         .iter()
-        .map(|r| normalize_line_for_compare(r, options, &compiled_regexes, &mut right_in_block_comment))
+        .map(|r| {
+            normalize_line_for_compare(r, options, &compiled_regexes, &mut right_in_block_comment)
+        })
         .collect();
 
     let left_key_refs: Vec<&str> = left_keys.iter().map(Cow::as_ref).collect();
@@ -1058,8 +1062,8 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                         kind: hunk_kind,
                         moved_id: None,
                     });
-                    let allow_inline_for_hunk = options.compute_inline
-                        && pair_len <= MAX_INLINE_HUNK_PAIR_LEN;
+                    let allow_inline_for_hunk =
+                        options.compute_inline && pair_len <= MAX_INLINE_HUNK_PAIR_LEN;
                     if options.compute_inline && !allow_inline_for_hunk {
                         approximate = true;
                     }

@@ -128,7 +128,9 @@ pub fn split_archive_virtual_path(raw: &str) -> Option<(&str, &str)> {
 pub fn validate_path(path: &Path) -> CoreResult<()> {
     let raw = path.as_os_str().to_string_lossy();
     if raw.trim().is_empty() {
-        return Err(CoreError::InvalidInput("路径不能为空 / Path cannot be empty".into()));
+        return Err(CoreError::InvalidInput(
+            "路径不能为空 / Path cannot be empty".into(),
+        ));
     }
     if raw.contains('\0') {
         return Err(CoreError::InvalidInput(
@@ -214,7 +216,11 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
     for _ in 0..32 {
         let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".cleardiff-tmp-{pid}-{seq}.tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
             Ok(f) => {
                 tmp_path = candidate;
                 tmp_file = Some(f);
@@ -426,7 +432,10 @@ mod tests {
         assert_eq!(archive_kind_from_name("x.tar"), Some(ArchiveKind::Tar));
         assert_eq!(archive_kind_from_name("x.tar.gz"), Some(ArchiveKind::TarGz));
         assert_eq!(archive_kind_from_name("x.TGZ"), Some(ArchiveKind::TarGz));
-        assert_eq!(archive_kind_from_name("log.txt.gz"), Some(ArchiveKind::Gzip));
+        assert_eq!(
+            archive_kind_from_name("log.txt.gz"),
+            Some(ArchiveKind::Gzip)
+        );
         assert_eq!(archive_kind_from_name("pkg.7z"), Some(ArchiveKind::SevenZ));
         assert_eq!(archive_kind_from_name("notes.txt"), None);
         assert_eq!(archive_kind_from_name("gz"), None);
@@ -441,7 +450,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("dir.zip")).unwrap();
         std::fs::write(tmp.join("f.tar.gz"), b"x").unwrap();
-        assert!(!is_archive_path(&tmp.join("dir.zip")), "directories are never archives");
+        assert!(
+            !is_archive_path(&tmp.join("dir.zip")),
+            "directories are never archives"
+        );
         assert!(is_archive_path(&tmp.join("f.tar.gz")));
         assert!(!is_archive_path(&tmp.join("missing.zip")));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -457,10 +469,8 @@ mod tests {
 
     #[test]
     fn atomic_write_creates_overwrites_and_replaces_readonly() {
-        let tmp = std::env::temp_dir().join(format!(
-            "cleardiff_atomic_write_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_atomic_write_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let target = tmp.join("nested").join("data.txt");
 
@@ -479,7 +489,11 @@ mod tests {
         let leftovers: Vec<_> = std::fs::read_dir(target.parent().unwrap())
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".cleardiff-tmp-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".cleardiff-tmp-")
+            })
             .collect();
         assert!(leftovers.is_empty());
 
@@ -499,10 +513,8 @@ mod tests {
 
     #[test]
     fn routes_cross_format_and_legacy_office_documents_to_text_compare() {
-        let tmp = std::env::temp_dir().join(format!(
-            "cleardiff_session_kind_doc_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_session_kind_doc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -512,7 +524,11 @@ mod tests {
         std::fs::write(&txt_path, b"Plain text notes\n").unwrap();
         // Write realistic binary bytes (including NUL) so head-byte sniffing would see binary.
         std::fs::write(&pdf_path, b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\x00\x00\x01\x02").unwrap();
-        std::fs::write(&doc_path, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00\x00\x00").unwrap();
+        std::fs::write(
+            &doc_path,
+            b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00\x00\x00",
+        )
+        .unwrap();
 
         assert_eq!(
             detect_session_kind(&txt_path, &pdf_path, None),

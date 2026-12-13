@@ -184,9 +184,18 @@ fn read_side_bytes(raw_path: &str) -> CoreResult<Vec<u8>> {
     Ok(buf)
 }
 
-fn resolve_merge_side_source(root: &Path, is_arch: bool, safe_rel: &Path, rel_str: &str) -> CoreResult<std::path::PathBuf> {
+fn resolve_merge_side_source(
+    root: &Path,
+    is_arch: bool,
+    safe_rel: &Path,
+    rel_str: &str,
+) -> CoreResult<std::path::PathBuf> {
     if is_arch {
-        Ok(std::path::PathBuf::from(format!("{}!/{}", root.display(), rel_str)))
+        Ok(std::path::PathBuf::from(format!(
+            "{}!/{}",
+            root.display(),
+            rel_str
+        )))
     } else {
         resolve_confined_child(root, safe_rel)
     }
@@ -220,7 +229,11 @@ fn classify_entry(
     // Pure directory node (every present side is a directory)
     if any_dir && !any_file {
         let (status, action, detail) = match (l_opt.is_some(), b_opt.is_some(), r_opt.is_some()) {
-            (true, true, true) => (FolderMergeStatus::Unchanged, FolderMergeAction::TakeBase, None),
+            (true, true, true) => (
+                FolderMergeStatus::Unchanged,
+                FolderMergeAction::TakeBase,
+                None,
+            ),
             (true, false, false) => (
                 FolderMergeStatus::AddedLeft,
                 FolderMergeAction::TakeLeft,
@@ -360,7 +373,10 @@ fn classify_entry(
                                         FolderMergeAction::MergeText,
                                         true,
                                         Some(true),
-                                        Some("无重叠文本修改，可自动合并 / Auto-mergeable text".into()),
+                                        Some(
+                                            "无重叠文本修改，可自动合并 / Auto-mergeable text"
+                                                .into(),
+                                        ),
                                     )
                                 } else {
                                     (
@@ -389,7 +405,10 @@ fn classify_entry(
                                 FolderMergeAction::Unresolved,
                                 false,
                                 Some(false),
-                                Some("无法读取文件以检测自动合并 / Read error during conflict check".into()),
+                                Some(
+                                    "无法读取文件以检测自动合并 / Read error during conflict check"
+                                        .into(),
+                                ),
                             )
                         }
                     } else {
@@ -693,10 +712,9 @@ pub fn execute_folder_merge_with_options(
                     report.skipped_items += 1;
                     report.conflicts.push(FolderMergeConflict {
                         rel_path: entry.rel_path.clone(),
-                        reason: entry
-                            .detail
-                            .clone()
-                            .unwrap_or_else(|| "目录冲突未解决 / Unresolved folder conflict".into()),
+                        reason: entry.detail.clone().unwrap_or_else(|| {
+                            "目录冲突未解决 / Unresolved folder conflict".into()
+                        }),
                         left_path: entry.left.as_ref().map(|m| m.full_path.clone()),
                         base_path: entry.base.as_ref().map(|m| m.full_path.clone()),
                         right_path: entry.right.as_ref().map(|m| m.full_path.clone()),
@@ -711,8 +729,13 @@ pub fn execute_folder_merge_with_options(
         match entry.action {
             FolderMergeAction::TakeLeft => {
                 if entry.left.is_some() {
-                    match resolve_merge_side_source(left_root, left_is_arch, &safe_rel, &entry.rel_path)
-                        .and_then(|src| copy_path(&src, &out_path))
+                    match resolve_merge_side_source(
+                        left_root,
+                        left_is_arch,
+                        &safe_rel,
+                        &entry.rel_path,
+                    )
+                    .and_then(|src| copy_path(&src, &out_path))
                     {
                         Ok(bytes) => {
                             report.written_files += 1;
@@ -730,8 +753,13 @@ pub fn execute_folder_merge_with_options(
             }
             FolderMergeAction::TakeRight => {
                 if entry.right.is_some() {
-                    match resolve_merge_side_source(right_root, right_is_arch, &safe_rel, &entry.rel_path)
-                        .and_then(|src| copy_path(&src, &out_path))
+                    match resolve_merge_side_source(
+                        right_root,
+                        right_is_arch,
+                        &safe_rel,
+                        &entry.rel_path,
+                    )
+                    .and_then(|src| copy_path(&src, &out_path))
                     {
                         Ok(bytes) => {
                             report.written_files += 1;
@@ -749,8 +777,13 @@ pub fn execute_folder_merge_with_options(
             }
             FolderMergeAction::TakeBase => {
                 if entry.base.is_some() {
-                    match resolve_merge_side_source(base_root, base_is_arch, &safe_rel, &entry.rel_path)
-                        .and_then(|src| copy_path(&src, &out_path))
+                    match resolve_merge_side_source(
+                        base_root,
+                        base_is_arch,
+                        &safe_rel,
+                        &entry.rel_path,
+                    )
+                    .and_then(|src| copy_path(&src, &out_path))
                     {
                         Ok(bytes) => {
                             report.written_files += 1;
@@ -819,8 +852,7 @@ pub fn execute_folder_merge_with_options(
                                 is_text: true,
                             });
                         } else {
-                            let encoded =
-                                encode_text(&merged.merged_text, &enc, eol.as_str(), bom);
+                            let encoded = encode_text(&merged.merged_text, &enc, eol.as_str(), bom);
                             match cleardiff_core::atomic_write_bytes(&out_path, &encoded) {
                                 Ok(()) => {
                                     report.written_files += 1;
@@ -877,7 +909,9 @@ pub fn execute_folder_merge_with_options(
         match delete_empty_dir_with_mode(&out_path, permanent_delete) {
             Ok(true) => report.deleted_items += 1,
             Ok(false) => report.skipped_items += 1,
-            Err(e) => report.errors.push(format!("删除目录 {}: {e}", entry.rel_path)),
+            Err(e) => report
+                .errors
+                .push(format!("删除目录 {}: {e}", entry.rel_path)),
         }
     }
 
@@ -964,12 +998,20 @@ mod tests {
         assert_eq!(plan.stats.conflicts, 3); // auto.txt, conflict.txt, del_conflict.txt
         assert_eq!(plan.stats.auto_mergeable_conflicts, 1); // auto.txt
 
-        let auto_e = plan.entries.iter().find(|e| e.rel_path == "auto.txt").unwrap();
+        let auto_e = plan
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "auto.txt")
+            .unwrap();
         assert_eq!(auto_e.status, FolderMergeStatus::Conflict);
         assert_eq!(auto_e.action, FolderMergeAction::MergeText);
         assert_eq!(auto_e.auto_mergeable, Some(true));
 
-        let conf_e = plan.entries.iter().find(|e| e.rel_path == "conflict.txt").unwrap();
+        let conf_e = plan
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "conflict.txt")
+            .unwrap();
         assert_eq!(conf_e.action, FolderMergeAction::Unresolved);
         assert!(conf_e.is_text);
 
@@ -983,16 +1025,34 @@ mod tests {
         assert_eq!(report.deleted_items, 1);
         assert_eq!(report.conflicts.len(), 2); // conflict.txt + del_conflict.txt
 
-        assert_eq!(std::fs::read_to_string(out.join("unchanged.txt")).unwrap(), "same\n");
-        assert_eq!(std::fs::read_to_string(out.join("left_mod.txt")).unwrap(), "v2-left\n");
-        assert_eq!(std::fs::read_to_string(out.join("right_mod.txt")).unwrap(), "v2-right\n");
-        assert_eq!(std::fs::read_to_string(out.join("both_same.txt")).unwrap(), "v2-both\n");
+        assert_eq!(
+            std::fs::read_to_string(out.join("unchanged.txt")).unwrap(),
+            "same\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("left_mod.txt")).unwrap(),
+            "v2-left\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("right_mod.txt")).unwrap(),
+            "v2-right\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("both_same.txt")).unwrap(),
+            "v2-both\n"
+        );
         assert_eq!(
             std::fs::read_to_string(out.join("auto.txt")).unwrap(),
             "LEFT1\nline2\nline3\nRIGHT4\n"
         );
-        assert_eq!(std::fs::read_to_string(out.join("sub/add_l.txt")).unwrap(), "new-l");
-        assert_eq!(std::fs::read_to_string(out.join("sub/add_r.txt")).unwrap(), "new-r");
+        assert_eq!(
+            std::fs::read_to_string(out.join("sub/add_l.txt")).unwrap(),
+            "new-l"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("sub/add_r.txt")).unwrap(),
+            "new-r"
+        );
         assert!(!out.join("del_l.txt").exists());
         assert!(!out.join("conflict.txt").exists());
 
@@ -1049,7 +1109,10 @@ mod tests {
 
         let report = execute_folder_merge(&plan, &left).unwrap();
         assert_eq!(report.errors.len(), 1);
-        assert_eq!(std::fs::read_to_string(left.join("mine.txt")).unwrap(), "keep-me");
+        assert_eq!(
+            std::fs::read_to_string(left.join("mine.txt")).unwrap(),
+            "keep-me"
+        );
         assert_eq!(
             std::fs::read_to_string(left.join("shared.txt")).unwrap(),
             "v2-from-right"
@@ -1076,7 +1139,11 @@ mod tests {
         let mut plan =
             compare_folders_three_way(&left, &base, &right, &FolderCompareOptions::default())
                 .unwrap();
-        let rtf_entry = plan.entries.iter().find(|e| e.rel_path == "memo.rtf").unwrap();
+        let rtf_entry = plan
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "memo.rtf")
+            .unwrap();
         assert_eq!(rtf_entry.status, FolderMergeStatus::Conflict);
         assert_eq!(rtf_entry.action, FolderMergeAction::Unresolved);
         assert!(!rtf_entry.is_text);

@@ -194,8 +194,7 @@ impl SessionStoreData {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    let backup =
-                        workspace_dir.join(format!("sessions.json.corrupt.{secs}.bak"));
+                    let backup = workspace_dir.join(format!("sessions.json.corrupt.{secs}.bak"));
                     let _ = std::fs::copy(&path, &backup);
                 }
             }
@@ -413,7 +412,12 @@ mod tests {
     #[test]
     fn recents_record_delete_and_clear() {
         let mut data = SessionStoreData::default();
-        data.record_recent(SessionKind::TextCompare, "/a.txt".into(), "/b.txt".into(), None);
+        data.record_recent(
+            SessionKind::TextCompare,
+            "/a.txt".into(),
+            "/b.txt".into(),
+            None,
+        );
         data.record_recent(SessionKind::FolderCompare, "/d1".into(), "/d2".into(), None);
         assert_eq!(data.recents.len(), 2);
         let first_id = data.recents[0].id.clone();
@@ -426,10 +430,8 @@ mod tests {
 
     #[test]
     fn corrupt_sessions_json_is_backed_up_before_reset() {
-        let tmp = std::env::temp_dir().join(format!(
-            "cleardiff_corrupt_session_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_corrupt_session_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("sessions.json"), b"{ not valid json").unwrap();
@@ -446,7 +448,10 @@ mod tests {
             })
             .collect();
         assert_eq!(backups.len(), 1);
-        assert_eq!(std::fs::read(backups[0].path()).unwrap(), b"{ not valid json");
+        assert_eq!(
+            std::fs::read(backups[0].path()).unwrap(),
+            b"{ not valid json"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

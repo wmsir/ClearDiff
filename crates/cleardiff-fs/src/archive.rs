@@ -263,7 +263,10 @@ fn scan_zip_archive(
 ) -> CoreResult<BTreeMap<String, ScannedItem>> {
     let file = File::open(archive_path)?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| {
-        CoreError::ParseError(format!("无法读取 ZIP 压缩包 {}: {e}", archive_path.display()))
+        CoreError::ParseError(format!(
+            "无法读取 ZIP 压缩包 {}: {e}",
+            archive_path.display()
+        ))
     })?;
     if zip.len() > MAX_ARCHIVE_ENTRIES {
         return Err(CoreError::InvalidInput(format!(
@@ -348,7 +351,10 @@ fn scan_tar_stream<R: Read>(
 ) -> CoreResult<BTreeMap<String, ScannedItem>> {
     let mut tar = tar::Archive::new(reader);
     let entries = tar.entries().map_err(|e| {
-        CoreError::ParseError(format!("无法读取 TAR 压缩包 {}: {e}", archive_path.display()))
+        CoreError::ParseError(format!(
+            "无法读取 TAR 压缩包 {}: {e}",
+            archive_path.display()
+        ))
     })?;
     let archive_display = clean_display_path(archive_path);
     let mut map = BTreeMap::new();
@@ -362,10 +368,7 @@ fn scan_tar_stream<R: Read>(
             )));
         }
         let mut entry = entry_res.map_err(|e| {
-            CoreError::ParseError(format!(
-                "解析 TAR 条目失败 {}: {e}",
-                archive_path.display()
-            ))
+            CoreError::ParseError(format!("解析 TAR 条目失败 {}: {e}", archive_path.display()))
         })?;
         let entry_type = entry.header().entry_type();
         let is_dir = entry_type.is_dir();
@@ -494,7 +497,10 @@ fn scan_gzip_single(
 
     let (size, crc32, sha256, is_binary) =
         stream_digest_and_binary(&mut decoder, MAX_ARCHIVE_ENTRY_BYTES).map_err(|e| {
-            CoreError::ParseError(format!("无法读取 GZIP 文件 {}: {e}", archive_path.display()))
+            CoreError::ParseError(format!(
+                "无法读取 GZIP 文件 {}: {e}",
+                archive_path.display()
+            ))
         })?;
     let archive_display = clean_display_path(archive_path);
 
@@ -527,7 +533,10 @@ fn scan_sevenz_archive(
 ) -> CoreResult<BTreeMap<String, ScannedItem>> {
     let mut reader = sevenz_rust::SevenZReader::open(archive_path, sevenz_rust::Password::empty())
         .map_err(|e| {
-            CoreError::ParseError(format!("无法读取 7Z 压缩包 {}: {e}", archive_path.display()))
+            CoreError::ParseError(format!(
+                "无法读取 7Z 压缩包 {}: {e}",
+                archive_path.display()
+            ))
         })?;
     let total_entries = reader.archive().files.len();
     if total_entries > MAX_ARCHIVE_ENTRIES {
@@ -618,7 +627,10 @@ fn scan_sevenz_archive(
             Ok(true)
         })
         .map_err(|e| {
-            CoreError::ParseError(format!("扫描 7Z 压缩包失败 {}: {e}", archive_path.display()))
+            CoreError::ParseError(format!(
+                "扫描 7Z 压缩包失败 {}: {e}",
+                archive_path.display()
+            ))
         })?;
 
     if let Some(err) = scan_err {
@@ -686,7 +698,9 @@ fn read_zip_entry(archive_path: &Path, target_rel: &str) -> CoreResult<Vec<u8>> 
     // Fast path: direct lookup by canonical relative path
     if let Ok(entry) = zip.by_name(target_rel) {
         if entry.is_dir() {
-            return Err(CoreError::InvalidInput(format!("条目是目录而非文件: {label}")));
+            return Err(CoreError::InvalidInput(format!(
+                "条目是目录而非文件: {label}"
+            )));
         }
         return read_bounded(entry, MAX_ARCHIVE_ENTRY_BYTES, &label);
     }
@@ -719,8 +733,8 @@ fn read_tar_entry<R: Read>(
         .map_err(|e| CoreError::ParseError(format!("读取 TAR 压缩包失败: {e}")))?;
 
     for entry_res in entries {
-        let entry = entry_res
-            .map_err(|e| CoreError::ParseError(format!("读取 TAR 条目失败: {e}")))?;
+        let entry =
+            entry_res.map_err(|e| CoreError::ParseError(format!("读取 TAR 条目失败: {e}")))?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -782,7 +796,9 @@ mod tests {
     use flate2::Compression;
 
     use super::*;
-    use crate::compare::{compare_folders, CompareCriteria, FolderCompareOptions, FolderDiffStatus};
+    use crate::compare::{
+        compare_folders, CompareCriteria, FolderCompareOptions, FolderDiffStatus,
+    };
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -824,9 +840,18 @@ mod tests {
 
     #[test]
     fn normalize_rel_rejects_traversal_but_allows_double_dots_in_name() {
-        assert_eq!(normalize_archive_rel("src/main.rs").as_deref(), Some("src/main.rs"));
-        assert_eq!(normalize_archive_rel("./dir\\sub/file.txt").as_deref(), Some("dir/sub/file.txt"));
-        assert_eq!(normalize_archive_rel("v1..v2.txt").as_deref(), Some("v1..v2.txt"));
+        assert_eq!(
+            normalize_archive_rel("src/main.rs").as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            normalize_archive_rel("./dir\\sub/file.txt").as_deref(),
+            Some("dir/sub/file.txt")
+        );
+        assert_eq!(
+            normalize_archive_rel("v1..v2.txt").as_deref(),
+            Some("v1..v2.txt")
+        );
         assert_eq!(normalize_archive_rel("../escape.txt"), None);
         assert_eq!(normalize_archive_rel("a/../../b"), None);
         assert_eq!(normalize_archive_rel("C:/Windows/win.ini"), None);
@@ -863,7 +888,10 @@ mod tests {
         std::fs::copy(&targz_path, &tgz_path).unwrap();
 
         // Reading entries directly (both text & binary)
-        assert_eq!(read_archive_entry_bytes(&tar_path, "readme.txt").unwrap(), b"hello world\n");
+        assert_eq!(
+            read_archive_entry_bytes(&tar_path, "readme.txt").unwrap(),
+            b"hello world\n"
+        );
         assert_eq!(
             read_archive_entry_bytes(&targz_path, "sub/data.bin").unwrap(),
             b"\x00\x01\x02\xfe"
@@ -890,9 +918,18 @@ mod tests {
             );
             assert_eq!(cmp.stats.left_orphan_files, 1);
             assert_eq!(cmp.stats.right_orphan_files, 1);
-            let readme = cmp.entries.iter().find(|e| e.rel_path == "readme.txt").unwrap();
+            let readme = cmp
+                .entries
+                .iter()
+                .find(|e| e.rel_path == "readme.txt")
+                .unwrap();
             assert_eq!(readme.status, FolderDiffStatus::Same);
-            assert!(readme.left.as_ref().unwrap().full_path.ends_with("!/readme.txt"));
+            assert!(readme
+                .left
+                .as_ref()
+                .unwrap()
+                .full_path
+                .ends_with("!/readme.txt"));
         }
 
         // Compare .tar vs .tgz (should be 100% identical)
@@ -934,7 +971,12 @@ mod tests {
         assert_eq!(cmp.stats.same_files, 1);
         assert_eq!(cmp.entries.len(), 1);
         assert_eq!(cmp.entries[0].rel_path, "app.log");
-        assert!(cmp.entries[0].left.as_ref().unwrap().full_path.ends_with("!/app.log"));
+        assert!(cmp.entries[0]
+            .left
+            .as_ref()
+            .unwrap()
+            .full_path
+            .ends_with("!/app.log"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -960,7 +1002,10 @@ mod tests {
             ],
         );
 
-        assert_eq!(read_archive_entry_bytes(&sz_path, "a.txt").unwrap(), b"alpha 7z");
+        assert_eq!(
+            read_archive_entry_bytes(&sz_path, "a.txt").unwrap(),
+            b"alpha 7z"
+        );
         assert_eq!(
             read_archive_entry_bytes(&sz_path, "nested/b.bin").unwrap(),
             b"\xde\xad\xbe\xef"
@@ -993,7 +1038,10 @@ mod tests {
         assert_eq!(normalize_archive_rel("../escape.txt"), None);
         assert_eq!(normalize_archive_rel("a/../../escape.txt"), None);
         assert_eq!(normalize_archive_rel("C:/secret.txt"), None);
-        let too_deep = (0..=MAX_ARCHIVE_DEPTH).map(|_| "d").collect::<Vec<_>>().join("/");
+        let too_deep = (0..=MAX_ARCHIVE_DEPTH)
+            .map(|_| "d")
+            .collect::<Vec<_>>()
+            .join("/");
         assert_eq!(normalize_archive_rel(&too_deep), None);
         assert_eq!(
             normalize_archive_rel("./src/v1..v2.rs"),

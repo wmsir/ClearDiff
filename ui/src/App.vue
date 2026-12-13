@@ -18,6 +18,8 @@ const HexCompareView = defineAsyncComponent(() => import('./components/HexCompar
 const PictureCompareView = defineAsyncComponent(() => import('./components/PictureCompareView.vue'));
 const GitCompareView = defineAsyncComponent(() => import('./components/GitCompareView.vue'));
 const Modals = defineAsyncComponent(() => import('./components/Modals.vue'));
+const AccountFeedbackModal = defineAsyncComponent(() => import('./components/AccountFeedbackModal.vue'));
+import { getFwptAccount, listMyFeedbacks } from './api/account';
 import { activeLocale, t } from './i18n';
 import {
   clearRecents,
@@ -128,6 +130,8 @@ const tabCtxMenu = ref<{ x: number; y: number; tabId: string } | null>(null);
 const activeTabId = ref('home');
 const statusText = ref('');
 const activeModal = ref<ActiveModal>(null);
+const feedbackOpen = ref(false);
+const feedbackUnread = ref(0);
 const saveDraft = ref<{ kind: SessionKind; leftPath: string; rightPath: string; basePath?: string; outputPath?: string }>({
   kind: 'textCompare',
   leftPath: '',
@@ -2290,6 +2294,12 @@ onMounted(async () => {
       openTab(cli.kind, cli.leftPath, cli.rightPath, undefined, cli.basePath ?? undefined, cli.outputPath ?? undefined);
     }
     if (isTauriRuntime()) {
+      void getFwptAccount()
+        .then((acc) => (acc.loggedIn ? listMyFeedbacks() : null))
+        .then((res) => {
+          if (res && !isUnmounted) feedbackUnread.value = res.unread_count || 0;
+        })
+        .catch(() => {});
       const queued = await drainPendingOpenCompares().catch(() => []);
       if (!isUnmounted) {
         for (const item of queued) {
@@ -2492,6 +2502,20 @@ onBeforeUnmount(() => {
           @click="runUpdateCheck(true)"
         >
           <Icon name="update" :size="14" />
+        </button>
+        <button
+          v-if="!isHarmony"
+          class="btn ghost sm"
+          :title="t('fbModalTitle')"
+          :aria-label="t('fbModalTitle')"
+          style="position: relative"
+          @click="feedbackOpen = true"
+        >
+          {{ t('fbTopbarBtn') }}
+          <span
+            v-if="feedbackUnread > 0"
+            style="position:absolute;top:2px;right:2px;width:7px;height:7px;border-radius:999px;background:#ef4444"
+          />
         </button>
         <button
           class="btn ghost sm"
@@ -3004,6 +3028,15 @@ onBeforeUnmount(() => {
 
     <!-- Branded ClearDiff Confirm / Prompt / Alert Dialog Host -->
     <AppDialogHost />
+
+    <AccountFeedbackModal
+      :open="feedbackOpen"
+      :app-version="appInfo?.version || FALLBACK_VERSION"
+      :platform="platformLabel"
+      @close="feedbackOpen = false"
+      @unread-change="(n) => (feedbackUnread = n)"
+      @notify="(msg, lvl) => notify(msg, lvl || 'info')"
+    />
 
     <!-- Split Left/Right OS & Web File Drag-and-Drop Overlay -->
     <DropZoneOverlay

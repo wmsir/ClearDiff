@@ -489,8 +489,14 @@ mod tests {
             norm: normalize_cmp_path(Path::new("/work/proj")),
             canon: None,
         };
-        assert!(dir_t.matches(&normalize_cmp_path(Path::new("/work/proj/src/lib.rs")), None));
-        assert!(!dir_t.matches(&normalize_cmp_path(Path::new("/work/proj2/src/lib.rs")), None));
+        assert!(dir_t.matches(
+            &normalize_cmp_path(Path::new("/work/proj/src/lib.rs")),
+            None
+        ));
+        assert!(!dir_t.matches(
+            &normalize_cmp_path(Path::new("/work/proj2/src/lib.rs")),
+            None
+        ));
     }
 
     #[test]

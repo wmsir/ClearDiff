@@ -101,10 +101,7 @@ struct ParsedSemver {
 }
 
 pub fn normalize_version(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches(['v', 'V'])
-        .trim()
-        .to_string()
+    raw.trim().trim_start_matches(['v', 'V']).trim().to_string()
 }
 
 fn parse_semver(raw: &str) -> Option<ParsedSemver> {
@@ -195,8 +192,7 @@ pub fn sanitize_release_url(raw: Option<&str>, fallback: &str, allow_custom: boo
         if trimmed.starts_with("https://fwpt.cn/")
             || trimmed == "https://fwpt.cn"
             || trimmed.starts_with("https://github.com/wmsir/ClearDiff/")
-            || (allow_custom
-                && (trimmed.starts_with("https://") || trimmed.starts_with("http://")))
+            || (allow_custom && (trimmed.starts_with("https://") || trimmed.starts_with("http://")))
         {
             return trimmed.to_string();
         }
@@ -377,7 +373,15 @@ fn parse_domestic_manifest(
     let stable_raw = data.version.or(data.tag_name).unwrap_or_default();
     let raw_ver = if channel == "beta" {
         if let Some(ref bv) = data.beta_version {
-            if compare_semver(bv, if stable_raw.is_empty() { "0.0.0" } else { &stable_raw }) >= 0 {
+            if compare_semver(
+                bv,
+                if stable_raw.is_empty() {
+                    "0.0.0"
+                } else {
+                    &stable_raw
+                },
+            ) >= 0
+            {
                 bv.clone()
             } else {
                 stable_raw
@@ -410,11 +414,7 @@ fn parse_domestic_manifest(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("v{latest_version}")),
         latest_version,
-        release_url: sanitize_release_url(
-            raw_url.as_deref(),
-            DOMESTIC_DOWNLOAD_PAGE,
-            allow_custom,
-        ),
+        release_url: sanitize_release_url(raw_url.as_deref(), DOMESTIC_DOWNLOAD_PAGE, allow_custom),
         release_notes: data
             .notes
             .or(data.body)
@@ -442,13 +442,17 @@ fn parse_github_release(
     channel: &str,
     prefer_portable: bool,
 ) -> Option<UpdateCheckResult> {
-    let raw_ver = data.tag_name.or_else(|| data.name.clone()).unwrap_or_default();
+    let raw_ver = data
+        .tag_name
+        .or_else(|| data.name.clone())
+        .unwrap_or_default();
     let latest_version = normalize_version(&raw_ver);
     if latest_version.is_empty() {
         return None;
     }
     let current_norm = normalize_version(current_version);
-    let (asset_url, asset_name, asset_size) = pick_asset_fields(&data.assets, prefer_portable, false);
+    let (asset_url, asset_name, asset_size) =
+        pick_asset_fields(&data.assets, prefer_portable, false);
 
     Some(UpdateCheckResult {
         current_version: current_norm.clone(),
@@ -585,9 +589,7 @@ pub fn check(
         }
         (Some(dom), None) => Ok(dom),
         (None, Some(gh)) => Ok(gh),
-        (None, None) => {
-            Err(primary_err.unwrap_or_else(|| "Invalid release payload".to_string()))
-        }
+        (None, None) => Err(primary_err.unwrap_or_else(|| "Invalid release payload".to_string())),
     }
 }
 

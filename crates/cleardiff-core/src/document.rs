@@ -74,7 +74,10 @@ pub fn document_format_of_name(name: &str) -> Option<&'static str> {
 }
 
 /// Extracts comparable body text. `Ok(None)` means the file name is not a document format.
-pub fn extract_document_bytes(file_name: &str, raw: &[u8]) -> CoreResult<Option<ExtractedDocument>> {
+pub fn extract_document_bytes(
+    file_name: &str,
+    raw: &[u8],
+) -> CoreResult<Option<ExtractedDocument>> {
     extract_document_bytes_with_options(file_name, raw, &DocumentExtractOptions::default())
 }
 
@@ -88,7 +91,12 @@ pub fn extract_document_bytes_with_options(
         return Ok(None);
     };
     let text = match format_id {
-        "docx" => extract_ooxml_package(raw, "word/document.xml", false, opts.include_comments_and_headers)?,
+        "docx" => extract_ooxml_package(
+            raw,
+            "word/document.xml",
+            false,
+            opts.include_comments_and_headers,
+        )?,
         "doc" => extract_legacy_doc(raw)?,
         "pptx" => extract_ooxml_package(raw, "", true, opts.include_comments_and_headers)?,
         "ppt" => extract_legacy_ppt(raw)?,
@@ -108,9 +116,7 @@ fn finish_text(format_id: &'static str, raw: String) -> ExtractedDocument {
     let mut text = normalize_extracted(&raw);
     if text.chars().count() > MAX_EXTRACTED_CHARS {
         text = text.chars().take(MAX_EXTRACTED_CHARS).collect();
-        text.push_str(
-            "\n\n[截断：提取文本超过 800 万字符 / truncated at 8,000,000 characters]",
-        );
+        text.push_str("\n\n[截断：提取文本超过 800 万字符 / truncated at 8,000,000 characters]");
     }
     ExtractedDocument {
         format_id,
@@ -288,9 +294,12 @@ fn extract_ooxml_package(
 fn extract_odf_package(raw: &[u8]) -> CoreResult<String> {
     let mut archive = open_zip(raw)?;
     let mut total_xml_bytes = 0u64;
-    let xml = read_zip_named(&mut archive, "content.xml", &mut total_xml_bytes)?.ok_or_else(|| {
-        CoreError::ParseError("ODF 压缩包中缺少 content.xml / ODF package is missing content.xml".into())
-    })?;
+    let xml =
+        read_zip_named(&mut archive, "content.xml", &mut total_xml_bytes)?.ok_or_else(|| {
+            CoreError::ParseError(
+                "ODF 压缩包中缺少 content.xml / ODF package is missing content.xml".into(),
+            )
+        })?;
     Ok(extract_odf(&String::from_utf8_lossy(&xml)))
 }
 
@@ -775,7 +784,8 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
     };
 
     // Decrypt password-protected PDFs before handing to pdf-extract.
-    let decrypted_override = try_decrypt_pdf_if_needed(&raw[pdf_pos..], opts.pdf_password.as_deref())?;
+    let decrypted_override =
+        try_decrypt_pdf_if_needed(&raw[pdf_pos..], opts.pdf_password.as_deref())?;
 
     // Guard concurrent parser workers so malformed hanging PDFs cannot exhaust thread/RAM budgets.
     let prev_workers = ACTIVE_PDF_WORKERS.fetch_add(1, Ordering::SeqCst);
@@ -790,7 +800,11 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
         Some(buf) => buf,
         None => raw[pdf_pos..].to_vec(),
     };
-    let payload_fallback = if pdf_pos > 0 { Some(raw.to_vec()) } else { None };
+    let payload_fallback = if pdf_pos > 0 {
+        Some(raw.to_vec())
+    } else {
+        None
+    };
     let timeout_secs = opts.pdf_timeout_secs.clamp(1, 120);
 
     let (tx, rx) = mpsc::channel();
@@ -1103,10 +1117,9 @@ fn consume_rtf_control(
         }
         if !skipping {
             *pending_high_surrogate = None;
-            if let Ok(byte) = u8::from_str_radix(
-                std::str::from_utf8(&data[j + 1..j + 3]).unwrap_or(""),
-                16,
-            ) {
+            if let Ok(byte) =
+                u8::from_str_radix(std::str::from_utf8(&data[j + 1..j + 3]).unwrap_or(""), 16)
+            {
                 pending.push(byte);
             }
         }
@@ -1205,9 +1218,8 @@ fn consume_rtf_control(
                     *pending_high_surrogate = Some(u);
                 } else if (0xDC00..=0xDFFF).contains(&u) {
                     if let Some(hi) = pending_high_surrogate.take() {
-                        let scalar = 0x10000
-                            + (((hi as u32) - 0xD800) << 10)
-                            + ((u as u32) - 0xDC00);
+                        let scalar =
+                            0x10000 + (((hi as u32) - 0xD800) << 10) + ((u as u32) - 0xDC00);
                         if let Some(ch) = char::from_u32(scalar) {
                             out.push(ch);
                         }
@@ -1436,8 +1448,7 @@ impl<'a> CfbfArchive<'a> {
             entries: Vec::new(),
         };
 
-        let dir_bytes =
-            archive.read_fat_chain(dir_first_sector, None, MAX_ENTRY_BYTES as usize)?;
+        let dir_bytes = archive.read_fat_chain(dir_first_sector, None, MAX_ENTRY_BYTES as usize)?;
         let mut entries = Vec::with_capacity(dir_bytes.len() / 128);
         for chunk in dir_bytes.as_chunks::<128>().0 {
             let obj_type = chunk[0x42];
@@ -1580,11 +1591,8 @@ impl<'a> CfbfArchive<'a> {
                 "OLE2 Mini-Stream 超过安全上限 / OLE2 mini-stream exceeds size limit".into(),
             )
         })?;
-        let mini_stream = self.read_fat_chain(
-            root.start_sector,
-            Some(root_size),
-            MAX_ENTRY_BYTES as usize,
-        )?;
+        let mini_stream =
+            self.read_fat_chain(root.start_sector, Some(root_size), MAX_ENTRY_BYTES as usize)?;
         let mini_sector_size = 1usize << self.mini_sector_shift;
         let total_mini = mini_stream.len().div_ceil(mini_sector_size);
         let mut visited = SectorBitSet::new(total_mini);
@@ -1602,9 +1610,7 @@ impl<'a> CfbfArchive<'a> {
                 ));
             }
             let off = (cur as usize).saturating_mul(mini_sector_size);
-            let end = off
-                .saturating_add(mini_sector_size)
-                .min(mini_stream.len());
+            let end = off.saturating_add(mini_sector_size).min(mini_stream.len());
             let need = size - out.len();
             let take = end.saturating_sub(off).min(need);
             out.extend_from_slice(&mini_stream[off..off + take]);
@@ -1755,10 +1761,7 @@ fn extract_html_text(html: &str) -> String {
                         if ch.is_ascii_whitespace() {
                             pending_ws = true;
                         } else {
-                            if pending_ws
-                                && !out.is_empty()
-                                && !out.ends_with(['\n', '\t', ' '])
-                            {
+                            if pending_ws && !out.is_empty() && !out.ends_with(['\n', '\t', ' ']) {
                                 out.push(' ');
                             }
                             pending_ws = false;
@@ -2159,9 +2162,7 @@ fn walk_ppt_records(
         pos = payload_end;
 
         // Skip slide master (0x03F8), notes (0x03F0), and non-slide SlideListWithText (master/notes).
-        if rec_type == 0x03F8
-            || rec_type == 0x03F0
-            || (rec_type == 0x0FF0 && (ver_inst >> 4) != 0)
+        if rec_type == 0x03F8 || rec_type == 0x03F0 || (rec_type == 0x0FF0 && (ver_inst >> 4) != 0)
         {
             continue;
         }
@@ -2328,7 +2329,10 @@ mod tests {
         let ppt = zip_stored(&[
             ("ppt/slides/slide2.xml", slide2),
             ("ppt/slides/slide1.xml", slide1),
-            ("ppt/slides/slide10.xml", r#"<p:sld><a:p><a:t>Tenth</a:t></a:p></p:sld>"#),
+            (
+                "ppt/slides/slide10.xml",
+                r#"<p:sld><a:p><a:t>Tenth</a:t></a:p></p:sld>"#,
+            ),
         ]);
         let slides = extract_document_bytes("deck.pptx", &ppt).unwrap().unwrap();
         let first = slides.text.find("First").unwrap();
@@ -2372,11 +2376,7 @@ mod tests {
         let pdf = build_simple_pdf("Hello PDF");
         let doc = extract_document_bytes("scan.pdf", &pdf).unwrap().unwrap();
         assert_eq!(doc.format_id, "pdf");
-        assert!(
-            doc.text.contains("Hello PDF"),
-            "extracted={:?}",
-            doc.text
-        );
+        assert!(doc.text.contains("Hello PDF"), "extracted={:?}", doc.text);
     }
 
     #[test]
@@ -2399,7 +2399,8 @@ mod tests {
         assert_eq!(doc_emoji_uc0.text, "😀");
 
         // RTF field destination preserves \fldrslt while still skipping \fldinst.
-        let field = br#"{\rtf1\ansi See {\field{\*\fldinst HYPERLINK "https://a"}{\fldrslt Click}} here}"#;
+        let field =
+            br#"{\rtf1\ansi See {\field{\*\fldinst HYPERLINK "https://a"}{\fldrslt Click}} here}"#;
         let doc_field = extract_document_bytes("link.rtf", field).unwrap().unwrap();
         assert!(doc_field.text.contains("Click"), "{}", doc_field.text);
         assert!(!doc_field.text.contains("HYPERLINK"), "{}", doc_field.text);
@@ -2422,7 +2423,9 @@ mod tests {
   </w:body>
 </w:document>"#;
         let bytes = zip_stored(&[("word/document.xml", xml)]);
-        let doc = extract_document_bytes("textbox.docx", &bytes).unwrap().unwrap();
+        let doc = extract_document_bytes("textbox.docx", &bytes)
+            .unwrap()
+            .unwrap();
         assert!(doc.text.contains("SmartArt Primary"), "{}", doc.text);
         assert!(
             !doc.text.contains("SmartArt Fallback Duplicate"),
@@ -2440,13 +2443,18 @@ mod tests {
     fn odf_preserves_cdata_and_plain_inner_mixes_text_with_cdata() {
         let odt = r#"<office:document><office:body><text:p>Before <![CDATA[a < b & c]]> after &amp; <![CDATA[x > y]]></text:p></office:body></office:document>"#;
         let bytes = zip_stored(&[("content.xml", odt)]);
-        let doc = extract_document_bytes("cdata.odt", &bytes).unwrap().unwrap();
+        let doc = extract_document_bytes("cdata.odt", &bytes)
+            .unwrap()
+            .unwrap();
         assert_eq!(doc.text, "Before a < b & c after & x > y");
         assert_eq!(
             plain_inner("L &lt; <![CDATA[<mid&>]]> &gt; R"),
             "L < <mid&> > R"
         );
-        assert_eq!(xml_unescape("&unclosed &amp; &中文测试测试"), "&unclosed & &中文测试测试");
+        assert_eq!(
+            xml_unescape("&unclosed &amp; &中文测试测试"),
+            "&unclosed & &中文测试测试"
+        );
     }
 
     #[test]
@@ -2502,30 +2510,28 @@ mod tests {
         let mut sectors: Vec<[u8; SECTOR_SIZE]> = Vec::new();
         let mut fat: Vec<u32> = Vec::new();
 
-        let alloc_chain = |data: &[u8],
-                           sectors: &mut Vec<[u8; SECTOR_SIZE]>,
-                           fat: &mut Vec<u32>|
-         -> u32 {
-            if data.is_empty() {
-                return CFBF_END_OF_CHAIN;
-            }
-            let first = sectors.len() as u32;
-            let count = data.len().div_ceil(SECTOR_SIZE);
-            for i in 0..count {
-                let mut sec = [0u8; SECTOR_SIZE];
-                let start = i * SECTOR_SIZE;
-                let end = (start + SECTOR_SIZE).min(data.len());
-                sec[..end - start].copy_from_slice(&data[start..end]);
-                sectors.push(sec);
-                let next = if i + 1 < count {
-                    first + (i as u32) + 1
-                } else {
-                    CFBF_END_OF_CHAIN
-                };
-                fat.push(next);
-            }
-            first
-        };
+        let alloc_chain =
+            |data: &[u8], sectors: &mut Vec<[u8; SECTOR_SIZE]>, fat: &mut Vec<u32>| -> u32 {
+                if data.is_empty() {
+                    return CFBF_END_OF_CHAIN;
+                }
+                let first = sectors.len() as u32;
+                let count = data.len().div_ceil(SECTOR_SIZE);
+                for i in 0..count {
+                    let mut sec = [0u8; SECTOR_SIZE];
+                    let start = i * SECTOR_SIZE;
+                    let end = (start + SECTOR_SIZE).min(data.len());
+                    sec[..end - start].copy_from_slice(&data[start..end]);
+                    sectors.push(sec);
+                    let next = if i + 1 < count {
+                        first + (i as u32) + 1
+                    } else {
+                        CFBF_END_OF_CHAIN
+                    };
+                    fat.push(next);
+                }
+                first
+            };
 
         // Pack streams smaller than MINI_CUTOFF into the mini-stream + MiniFAT.
         let mut mini_stream_buf: Vec<u8> = Vec::new();
@@ -2542,7 +2548,8 @@ mod tests {
                     let start = i * MINI_SECTOR_SIZE;
                     let end = (start + MINI_SECTOR_SIZE).min(data.len());
                     mini_stream_buf.extend_from_slice(&data[start..end]);
-                    mini_stream_buf.resize(mini_stream_buf.len() + MINI_SECTOR_SIZE - (end - start), 0);
+                    mini_stream_buf
+                        .resize(mini_stream_buf.len() + MINI_SECTOR_SIZE - (end - start), 0);
                     let next = if i + 1 < count {
                         first_mini + (i as u32) + 1
                     } else {
@@ -2599,7 +2606,11 @@ mod tests {
             dir_bytes.extend_from_slice(&ent);
         };
 
-        let root_child = if streams.is_empty() { CFBF_FREE_SECT } else { 1 };
+        let root_child = if streams.is_empty() {
+            CFBF_FREE_SECT
+        } else {
+            1
+        };
         push_dir(
             &mut dir_bytes,
             "Root Entry",
@@ -2732,10 +2743,7 @@ mod tests {
         word_doc[0x01A2..0x01A6].copy_from_slice(&fc_clx.to_le_bytes());
         word_doc[0x01A6..0x01AA].copy_from_slice(&(clx.len() as u32).to_le_bytes());
 
-        let cfbf_bytes = build_test_cfbf(&[
-            ("WordDocument", &word_doc),
-            ("1Table", &table_stream),
-        ]);
+        let cfbf_bytes = build_test_cfbf(&[("WordDocument", &word_doc), ("1Table", &table_stream)]);
         let doc = extract_document_bytes("legacy_contract.doc", &cfbf_bytes)
             .unwrap()
             .unwrap();
@@ -2768,8 +2776,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(extracted_rtf.format_id, "doc");
-        assert!(extracted_rtf.text.contains("OA 公文"), "{}", extracted_rtf.text);
-        assert!(extracted_rtf.text.contains("Second line"), "{}", extracted_rtf.text);
+        assert!(
+            extracted_rtf.text.contains("OA 公文"),
+            "{}",
+            extracted_rtf.text
+        );
+        assert!(
+            extracted_rtf.text.contains("Second line"),
+            "{}",
+            extracted_rtf.text
+        );
 
         let html_doc = concat!(
             "\u{feff}<!DOCTYPE html><html><head><title>Hidden</title>",
@@ -2781,13 +2797,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(extracted_html.format_id, "doc");
-        assert!(extracted_html.text.contains("审批单"), "{}", extracted_html.text);
-        assert!(extracted_html.text.contains("部门：研发部"), "{}", extracted_html.text);
-        assert!(extracted_html.text.contains("状态：通过 & 归档"), "{}", extracted_html.text);
-        assert!(extracted_html.text.contains("项目A\t100 元"), "{}", extracted_html.text);
-        assert!(!extracted_html.text.contains("Hidden"), "{}", extracted_html.text);
-        assert!(!extracted_html.text.contains("alert"), "{}", extracted_html.text);
-        assert!(!extracted_html.text.contains("font:12px"), "{}", extracted_html.text);
+        assert!(
+            extracted_html.text.contains("审批单"),
+            "{}",
+            extracted_html.text
+        );
+        assert!(
+            extracted_html.text.contains("部门：研发部"),
+            "{}",
+            extracted_html.text
+        );
+        assert!(
+            extracted_html.text.contains("状态：通过 & 归档"),
+            "{}",
+            extracted_html.text
+        );
+        assert!(
+            extracted_html.text.contains("项目A\t100 元"),
+            "{}",
+            extracted_html.text
+        );
+        assert!(
+            !extracted_html.text.contains("Hidden"),
+            "{}",
+            extracted_html.text
+        );
+        assert!(
+            !extracted_html.text.contains("alert"),
+            "{}",
+            extracted_html.text
+        );
+        assert!(
+            !extracted_html.text.contains("font:12px"),
+            "{}",
+            extracted_html.text
+        );
 
         let docx_bytes = zip_stored(&[(
             "word/document.xml",
@@ -2802,9 +2846,8 @@ mod tests {
 
     #[test]
     fn legacy_ppt_extracts_multislide_utf16_and_ansi_text() {
-        let utf16_bytes = |s: &str| -> Vec<u8> {
-            s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
-        };
+        let utf16_bytes =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
 
         let mut slide1_body = Vec::new();
         slide1_body.extend_from_slice(&build_ppt_record(
@@ -2950,7 +2993,8 @@ mod tests {
         );
 
         let mut bytes = Vec::new();
-        doc.save_to(&mut bytes).expect("save synthetic encrypted PDF");
+        doc.save_to(&mut bytes)
+            .expect("save synthetic encrypted PDF");
 
         let err_missing = extract_document_bytes_with_options(
             "secret.pdf",

@@ -43,14 +43,8 @@ struct InstanceInfo {
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum InstanceMessage {
     Ping,
-    OpenCompare {
-        token: String,
-        args: CliLaunchArgs,
-    },
-    ShellNotice {
-        token: String,
-        message: String,
-    },
+    OpenCompare { token: String, args: CliLaunchArgs },
+    ShellNotice { token: String, message: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,9 +87,7 @@ pub fn shell_ipc_dir() -> PathBuf {
     #[cfg(all(unix, not(target_os = "macos")))]
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
-        })
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
         .map(|d| d.join("cn.fwpt.cleardiff").join("shell-ipc"))
         .unwrap_or_else(|| {
             std::env::temp_dir()
@@ -159,7 +151,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn read_ipc_line_bounded(stream: &mut TcpStream, max_bytes: usize, deadline: Instant) -> Option<String> {
+fn read_ipc_line_bounded(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Option<String> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     while Instant::now() < deadline {
@@ -360,9 +356,7 @@ pub fn build_launch_args_from_paths(paths: &[String]) -> Option<CliLaunchArgs> {
     let lp = Path::new(&left_path);
     let rp = Path::new(&right_path);
     let bp = base_path.as_deref().map(Path::new);
-    let kind = if bp.is_none()
-        && is_patch_file_path(&right_path)
-        && !is_patch_file_path(&left_path)
+    let kind = if bp.is_none() && is_patch_file_path(&right_path) && !is_patch_file_path(&left_path)
     {
         SessionKind::PatchApply
     } else if bp.is_some()
@@ -543,15 +537,11 @@ fn try_send_instance_message(msg_builder: impl FnOnce(String) -> InstanceMessage
     let Ok(payload) = serde_json::to_string(&msg) else {
         return false;
     };
-    if stream
-        .write_all(format!("{payload}\n").as_bytes())
-        .is_err()
-    {
+    if stream.write_all(format!("{payload}\n").as_bytes()).is_err() {
         return false;
     }
     let deadline = Instant::now() + Duration::from_millis(500);
-    read_ipc_line_bounded(&mut stream, 64, deadline)
-        .is_some_and(|ack| ack.trim() == "OK")
+    read_ipc_line_bounded(&mut stream, 64, deadline).is_some_and(|ack| ack.trim() == "OK")
 }
 
 pub fn try_forward_compare_to_running_instance(args: &CliLaunchArgs) -> bool {
@@ -806,7 +796,8 @@ mod platform_menu {
     use winreg::RegKey;
 
     const KEY_COMPARE: &str = r"Software\Classes\AllFilesystemObjects\shell\ClearDiffCompare";
-    const KEY_SELECT_LEFT: &str = r"Software\Classes\AllFilesystemObjects\shell\ClearDiffSelectLeft";
+    const KEY_SELECT_LEFT: &str =
+        r"Software\Classes\AllFilesystemObjects\shell\ClearDiffSelectLeft";
     const KEY_COMPARE_WITH_LEFT: &str =
         r"Software\Classes\AllFilesystemObjects\shell\ClearDiffCompareWithLeft";
 
@@ -830,7 +821,8 @@ mod platform_menu {
                 "使用 ClearDiff 对比"
             };
             key.set_value("", &label).map_err(|e| e.to_string())?;
-            key.set_value("Icon", &icon_val).map_err(|e| e.to_string())?;
+            key.set_value("Icon", &icon_val)
+                .map_err(|e| e.to_string())?;
             key.set_value("MultiSelectModel", &"Player")
                 .map_err(|e| e.to_string())?;
             let (cmd, _) = key.create_subkey("command").map_err(|e| e.to_string())?;
@@ -849,7 +841,8 @@ mod platform_menu {
                 "ClearDiff: 设为左侧对比项"
             };
             key.set_value("", &label).map_err(|e| e.to_string())?;
-            key.set_value("Icon", &icon_val).map_err(|e| e.to_string())?;
+            key.set_value("Icon", &icon_val)
+                .map_err(|e| e.to_string())?;
             key.set_value("MultiSelectModel", &"Single")
                 .map_err(|e| e.to_string())?;
             let (cmd, _) = key.create_subkey("command").map_err(|e| e.to_string())?;
@@ -883,7 +876,8 @@ mod platform_menu {
             .create_subkey(KEY_COMPARE_WITH_LEFT)
             .map_err(|e| e.to_string())?;
         key.set_value("", &label).map_err(|e| e.to_string())?;
-        key.set_value("Icon", &icon_val).map_err(|e| e.to_string())?;
+        key.set_value("Icon", &icon_val)
+            .map_err(|e| e.to_string())?;
         key.set_value("MultiSelectModel", &"Single")
             .map_err(|e| e.to_string())?;
         let (cmd, _) = key.create_subkey("command").map_err(|e| e.to_string())?;
@@ -907,8 +901,7 @@ mod platform_menu {
             supported: true,
             registered,
             platform: "windows".into(),
-            detail: "HKCU\\Software\\Classes\\AllFilesystemObjects\\shell\\ClearDiffCompare"
-                .into(),
+            detail: "HKCU\\Software\\Classes\\AllFilesystemObjects\\shell\\ClearDiffCompare".into(),
             saved_left_path: read_saved_left_path(),
         }
     }
@@ -1047,7 +1040,9 @@ mod platform_menu {
 
     pub fn status() -> ShellMenuStatus {
         let wf = workflow_dir().ok();
-        let registered = wf.as_ref().is_some_and(|p| p.join("Contents/Info.plist").is_file());
+        let registered = wf
+            .as_ref()
+            .is_some_and(|p| p.join("Contents/Info.plist").is_file());
         ShellMenuStatus {
             supported: true,
             registered,
@@ -1067,14 +1062,12 @@ mod platform_menu {
 
     fn nautilus_script_path() -> Result<PathBuf, String> {
         let home = std::env::var_os("HOME").ok_or_else(|| "HOME not set".to_string())?;
-        Ok(PathBuf::from(home)
-            .join(".local/share/nautilus/scripts/Compare with ClearDiff"))
+        Ok(PathBuf::from(home).join(".local/share/nautilus/scripts/Compare with ClearDiff"))
     }
 
     fn kde_servicemenu_path() -> Result<PathBuf, String> {
         let home = std::env::var_os("HOME").ok_or_else(|| "HOME not set".to_string())?;
-        Ok(PathBuf::from(home)
-            .join(".local/share/kio/servicemenus/cleardiff-compare.desktop"))
+        Ok(PathBuf::from(home).join(".local/share/kio/servicemenus/cleardiff-compare.desktop"))
     }
 
     fn kde5_servicemenu_path() -> Result<PathBuf, String> {
@@ -1211,11 +1204,9 @@ mod tests {
         std::fs::write(&f1, "const a = 1;").unwrap();
         std::fs::write(&f2, "const a = 2;").unwrap();
 
-        let two_dirs = build_launch_args_from_paths(&[
-            clean_display_path(&d1),
-            clean_display_path(&d2),
-        ])
-        .unwrap();
+        let two_dirs =
+            build_launch_args_from_paths(&[clean_display_path(&d1), clean_display_path(&d2)])
+                .unwrap();
         assert_eq!(two_dirs.kind, SessionKind::FolderCompare);
 
         let three_dirs = build_launch_args_from_paths(&[
@@ -1227,11 +1218,9 @@ mod tests {
         assert_eq!(three_dirs.kind, SessionKind::FolderMerge);
         assert!(three_dirs.base_path.is_some());
 
-        let two_files = build_launch_args_from_paths(&[
-            clean_display_path(&f1),
-            clean_display_path(&f2),
-        ])
-        .unwrap();
+        let two_files =
+            build_launch_args_from_paths(&[clean_display_path(&f1), clean_display_path(&f2)])
+                .unwrap();
         assert_eq!(two_files.kind, SessionKind::TextCompare);
 
         let one_dir = build_launch_args_from_paths(&[clean_display_path(&d1)]).unwrap();
@@ -1245,7 +1234,9 @@ mod tests {
     fn basename_for_menu_truncates_long_names_cleanly() {
         let short = basename_for_menu("C:\\work\\RockVault-data");
         assert_eq!(short, "RockVault-data");
-        let long = basename_for_menu("/tmp/a_very_very_long_folder_name_that_exceeds_thirty_six_characters_total");
+        let long = basename_for_menu(
+            "/tmp/a_very_very_long_folder_name_that_exceeds_thirty_six_characters_total",
+        );
         assert!(long.ends_with("..."));
         assert!(long.chars().count() <= 36);
     }
@@ -1254,7 +1245,10 @@ mod tests {
     fn fixes_windows_drive_root_quote_escaping() {
         assert_eq!(strip_shell_quotes_and_drive_root("D:\""), "D:\\");
         assert_eq!(strip_shell_quotes_and_drive_root("\"D:\\\""), "D:\\");
-        assert_eq!(strip_shell_quotes_and_drive_root("C:\\work\\a.txt"), "C:\\work\\a.txt");
+        assert_eq!(
+            strip_shell_quotes_and_drive_root("C:\\work\\a.txt"),
+            "C:\\work\\a.txt"
+        );
     }
 
     #[test]

@@ -117,8 +117,7 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
                         action: SyncActionKind::DeleteLeft,
                         enabled: true,
                         size: 0,
-                        reason: "左侧空目录（镜像清理）/ Extra left folder (mirror cleanup)"
-                            .into(),
+                        reason: "左侧空目录（镜像清理）/ Extra left folder (mirror cleanup)".into(),
                     });
                 }
                 _ => {}
@@ -320,7 +319,9 @@ pub fn execute_folder_sync_with_options(
         let safe_rel = match validate_rel_path(&item.rel_path) {
             Ok(p) => p,
             Err(e) => {
-                report.errors.push(format!("非法路径 {}: {e}", item.rel_path));
+                report
+                    .errors
+                    .push(format!("非法路径 {}: {e}", item.rel_path));
                 continue;
             }
         };
@@ -331,7 +332,9 @@ pub fn execute_folder_sync_with_options(
             match resolve_confined_child(left_root, &safe_rel) {
                 Ok(p) => p,
                 Err(e) => {
-                    report.errors.push(format!("安全拦截 {}: {e}", item.rel_path));
+                    report
+                        .errors
+                        .push(format!("安全拦截 {}: {e}", item.rel_path));
                     continue;
                 }
             }
@@ -342,7 +345,9 @@ pub fn execute_folder_sync_with_options(
             match resolve_confined_child(right_root, &safe_rel) {
                 Ok(p) => p,
                 Err(e) => {
-                    report.errors.push(format!("安全拦截 {}: {e}", item.rel_path));
+                    report
+                        .errors
+                        .push(format!("安全拦截 {}: {e}", item.rel_path));
                     continue;
                 }
             }
@@ -354,16 +359,14 @@ pub fn execute_folder_sync_with_options(
                     report.errors.push(format!(
                         "L→R {}: {}",
                         item.rel_path,
-                        CoreError::PermissionDenied("右侧为只读压缩包 / Right root is a read-only archive".into())
+                        CoreError::PermissionDenied(
+                            "右侧为只读压缩包 / Right root is a read-only archive".into()
+                        )
                     ));
                     continue;
                 }
                 let src_path = if left_is_arch {
-                    std::path::PathBuf::from(format!(
-                        "{}!/{}",
-                        left_root.display(),
-                        item.rel_path
-                    ))
+                    std::path::PathBuf::from(format!("{}!/{}", left_root.display(), item.rel_path))
                 } else {
                     l_path
                 };
@@ -380,16 +383,14 @@ pub fn execute_folder_sync_with_options(
                     report.errors.push(format!(
                         "R→L {}: {}",
                         item.rel_path,
-                        CoreError::PermissionDenied("左侧为只读压缩包 / Left root is a read-only archive".into())
+                        CoreError::PermissionDenied(
+                            "左侧为只读压缩包 / Left root is a read-only archive".into()
+                        )
                     ));
                     continue;
                 }
                 let src_path = if right_is_arch {
-                    std::path::PathBuf::from(format!(
-                        "{}!/{}",
-                        right_root.display(),
-                        item.rel_path
-                    ))
+                    std::path::PathBuf::from(format!("{}!/{}", right_root.display(), item.rel_path))
                 } else {
                     r_path
                 };
@@ -547,10 +548,17 @@ mod tests {
         });
 
         let exec = execute_folder_sync_with_options(&left, &right, &plan.items, true).unwrap();
-        assert_eq!(exec.errors.len(), 2, "both escape attempts must be rejected");
+        assert_eq!(
+            exec.errors.len(),
+            2,
+            "both escape attempts must be rejected"
+        );
         assert!(outside.is_file(), "outside file must never be deleted");
         assert!(right.is_dir(), "right root must never be wiped");
-        assert!(!right.join("orphan_dir/del.rs").exists(), "enabled file should be deleted");
+        assert!(
+            !right.join("orphan_dir/del.rs").exists(),
+            "enabled file should be deleted"
+        );
         assert!(
             right.join("orphan_dir/keep.txt").is_file(),
             "excluded file inside orphan_dir must survive"

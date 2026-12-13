@@ -40,7 +40,10 @@ fn render_spans(text: Option<&str>, spans: Option<&[InlineSpan]>, hl_class: &str
         let mut html = String::new();
         for s in sp {
             if s.changed {
-                html.push_str(&format!("<mark class=\"{hl_class}\">{}</mark>", escape_html(&s.text)));
+                html.push_str(&format!(
+                    "<mark class=\"{hl_class}\">{}</mark>",
+                    escape_html(&s.text)
+                ));
             } else {
                 html.push_str(&escape_html(&s.text));
             }
@@ -65,22 +68,42 @@ pub fn export_text_diff_html(
             DiffRowKind::Equal => ("eq", "eq"),
             DiffRowKind::Unimportant => ("unimp", "unimp"),
             DiffRowKind::Changed => (
-                if row.left_moved_id.is_some() { "moved" } else { "chg-l" },
-                if row.right_moved_id.is_some() { "moved" } else { "chg-r" },
+                if row.left_moved_id.is_some() {
+                    "moved"
+                } else {
+                    "chg-l"
+                },
+                if row.right_moved_id.is_some() {
+                    "moved"
+                } else {
+                    "chg-r"
+                },
             ),
             DiffRowKind::LeftOnly => (
-                if row.left_moved_id.is_some() { "moved" } else { "del" },
+                if row.left_moved_id.is_some() {
+                    "moved"
+                } else {
+                    "del"
+                },
                 "empty",
             ),
             DiffRowKind::RightOnly => (
                 "empty",
-                if row.right_moved_id.is_some() { "moved" } else { "add" },
+                if row.right_moved_id.is_some() {
+                    "moved"
+                } else {
+                    "add"
+                },
             ),
         };
         let l_no = row.left_line_no.map(|n| n.to_string()).unwrap_or_default();
         let r_no = row.right_line_no.map(|n| n.to_string()).unwrap_or_default();
         let l_html = render_spans(row.left_text.as_deref(), row.left_spans.as_deref(), "hl-l");
-        let r_html = render_spans(row.right_text.as_deref(), row.right_spans.as_deref(), "hl-r");
+        let r_html = render_spans(
+            row.right_text.as_deref(),
+            row.right_spans.as_deref(),
+            "hl-r",
+        );
 
         rows_html.push_str(&format!(
             "<tr><td class=\"ln\">{l_no}</td><td class=\"code {l_cls}\"><pre>{l_html}</pre></td>\

@@ -301,7 +301,10 @@ pub fn find_hex_pattern(path: &Path, pattern: &[u8], start_offset: u64) -> CoreR
             break;
         }
         let valid = carried + n;
-        if let Some(pos) = buf[..valid].windows(pattern.len()).position(|w| w == pattern) {
+        if let Some(pos) = buf[..valid]
+            .windows(pattern.len())
+            .position(|w| w == pattern)
+        {
             return Ok(Some(file_pos - carried as u64 + pos as u64));
         }
         file_pos += n as u64;
@@ -731,7 +734,14 @@ fn find_resync(
     best
 }
 
-fn push_segment(out: &mut Vec<HexAlignSegment>, kind: HexSegmentKind, lo: u64, ll: u64, ro: u64, rl: u64) {
+fn push_segment(
+    out: &mut Vec<HexAlignSegment>,
+    kind: HexSegmentKind,
+    lo: u64,
+    ll: u64,
+    ro: u64,
+    rl: u64,
+) {
     if ll == 0 && rl == 0 {
         return;
     }
@@ -840,7 +850,14 @@ pub fn scan_hex_aligned(
                 }
             }
         }
-        push_segment(&mut segs, HexSegmentKind::Equal, start.0, i - start.0, start.1, j - start.1);
+        push_segment(
+            &mut segs,
+            HexSegmentKind::Equal,
+            start.0,
+            i - start.0,
+            start.1,
+            j - start.1,
+        );
         if i >= lw.size || j >= rw.size {
             break;
         }
@@ -941,7 +958,14 @@ mod tests {
         let hit = find_hex_pattern(&l, b"HELLO", 0).unwrap();
         assert_eq!(hit, Some(4));
 
-        patch_hex_file(&l, &[HexBytePatch { offset: 2, value: 0x99 }]).unwrap();
+        patch_hex_file(
+            &l,
+            &[HexBytePatch {
+                offset: 2,
+                value: 0x99,
+            }],
+        )
+        .unwrap();
         let page = read_hex_page(&l, &r, 0, 64).unwrap();
         assert_eq!(page.left_bytes[2], 0x99);
 
@@ -1007,7 +1031,14 @@ mod tests {
             .collect();
         assert_eq!(diffs.len(), 3, "{diffs:?}");
         assert_eq!(diffs[0].kind, HexSegmentKind::Insert);
-        assert_eq!((diffs[0].left_offset, diffs[0].right_offset, diffs[0].right_len), (1000, 1000, 3));
+        assert_eq!(
+            (
+                diffs[0].left_offset,
+                diffs[0].right_offset,
+                diffs[0].right_len
+            ),
+            (1000, 1000, 3)
+        );
         assert_eq!(diffs[1].kind, HexSegmentKind::Delete);
         assert_eq!((diffs[1].left_offset, diffs[1].left_len), (300_000, 5));
         assert_eq!(diffs[2].kind, HexSegmentKind::Replace);
@@ -1042,7 +1073,15 @@ mod tests {
         std::fs::write(&l, noise(400_000, 1)).unwrap();
         std::fs::write(&r, noise(400_000, 2)).unwrap();
         let t0 = std::time::Instant::now();
-        let unrelated = scan_hex_aligned(&l, &r, &HexResyncOptions { window: 4096, min_match: 8 }).unwrap();
+        let unrelated = scan_hex_aligned(
+            &l,
+            &r,
+            &HexResyncOptions {
+                window: 4096,
+                min_match: 8,
+            },
+        )
+        .unwrap();
         assert!(t0.elapsed().as_secs() < 20);
         assert_covering(&unrelated);
         assert_eq!(unrelated.left_diff_bytes, 400_000);
@@ -1066,27 +1105,53 @@ mod tests {
         let n1 = find_next_hex_diff(&l, &r, None, false).unwrap().unwrap();
         assert_eq!((n1.start_offset, n1.length), (10, 4));
         // From the start or the inside of a range, "next" moves on to the following range.
-        let n2 = find_next_hex_diff(&l, &r, Some(10), false).unwrap().unwrap();
+        let n2 = find_next_hex_diff(&l, &r, Some(10), false)
+            .unwrap()
+            .unwrap();
         assert_eq!((n2.start_offset, n2.length), (300_000, 1));
-        assert_eq!(find_next_hex_diff(&l, &r, Some(12), false).unwrap().unwrap().start_offset, 300_000);
-        let n3 = find_next_hex_diff(&l, &r, Some(300_000), false).unwrap().unwrap();
+        assert_eq!(
+            find_next_hex_diff(&l, &r, Some(12), false)
+                .unwrap()
+                .unwrap()
+                .start_offset,
+            300_000
+        );
+        let n3 = find_next_hex_diff(&l, &r, Some(300_000), false)
+            .unwrap()
+            .unwrap();
         assert_eq!((n3.start_offset, n3.length), (600_000, 2));
-        let n4 = find_next_hex_diff(&l, &r, Some(600_001), false).unwrap().unwrap();
+        let n4 = find_next_hex_diff(&l, &r, Some(600_001), false)
+            .unwrap()
+            .unwrap();
         assert_eq!((n4.start_offset, n4.length), (700_000, 2));
-        assert!(find_next_hex_diff(&l, &r, Some(700_000), false).unwrap().is_none());
+        assert!(find_next_hex_diff(&l, &r, Some(700_000), false)
+            .unwrap()
+            .is_none());
 
         let p0 = find_next_hex_diff(&l, &r, None, true).unwrap().unwrap();
         assert_eq!((p0.start_offset, p0.length), (700_000, 2));
-        let p1 = find_next_hex_diff(&l, &r, Some(600_000), true).unwrap().unwrap();
+        let p1 = find_next_hex_diff(&l, &r, Some(600_000), true)
+            .unwrap()
+            .unwrap();
         assert_eq!((p1.start_offset, p1.length), (300_000, 1));
-        let p2 = find_next_hex_diff(&l, &r, Some(300_000), true).unwrap().unwrap();
+        let p2 = find_next_hex_diff(&l, &r, Some(300_000), true)
+            .unwrap()
+            .unwrap();
         assert_eq!((p2.start_offset, p2.length), (10, 4));
-        assert!(find_next_hex_diff(&l, &r, Some(10), true).unwrap().is_none());
+        assert!(find_next_hex_diff(&l, &r, Some(10), true)
+            .unwrap()
+            .is_none());
 
         // A difference at offset 0 is found when searching from the beginning.
         b[0] = 0xEE;
         std::fs::write(&r, &b).unwrap();
-        assert_eq!(find_next_hex_diff(&l, &r, None, false).unwrap().unwrap().start_offset, 0);
+        assert_eq!(
+            find_next_hex_diff(&l, &r, None, false)
+                .unwrap()
+                .unwrap()
+                .start_offset,
+            0
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1109,7 +1174,14 @@ mod tests {
         assert!(zero.left_bytes.is_empty());
         assert_eq!(zero.right_bytes, b"AB");
 
-        assert!(patch_hex_file(&missing, &[HexBytePatch { offset: 0, value: 1 }]).is_err());
+        assert!(patch_hex_file(
+            &missing,
+            &[HexBytePatch {
+                offset: 0,
+                value: 1
+            }]
+        )
+        .is_err());
         assert!(!missing.exists());
         assert!(patch_hex_file(
             &l,

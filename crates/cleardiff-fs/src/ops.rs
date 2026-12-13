@@ -355,7 +355,11 @@ fn copy_single_file(src: &Path, dst: &Path) -> CoreResult<u64> {
     for _ in 0..32 {
         let seq = COPY_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let candidate = parent.join(format!(".cleardiff-copy-{pid}-{seq}.tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
             Ok(f) => {
                 tmp_path = candidate;
                 tmp_file = Some(f);
@@ -601,9 +605,9 @@ pub fn rename_path(src: &Path, new_name: &str) -> CoreResult<String> {
     if !src.exists() {
         return Err(CoreError::NotFound(src.display().to_string()));
     }
-    let parent = src.parent().ok_or_else(|| {
-        CoreError::InvalidInput(format!("无法确定父目录: {}", src.display()))
-    })?;
+    let parent = src
+        .parent()
+        .ok_or_else(|| CoreError::InvalidInput(format!("无法确定父目录: {}", src.display())))?;
     let dst = parent.join(&clean_name);
     validate_path(&dst)?;
     if src == dst {
@@ -671,7 +675,10 @@ mod tests {
             "D:relative.txt",
             "bad\0file",
         ] {
-            assert!(validate_rel_path(bad).is_err(), "expected error for {bad:?}");
+            assert!(
+                validate_rel_path(bad).is_err(),
+                "expected error for {bad:?}"
+            );
         }
     }
 
@@ -721,7 +728,8 @@ mod tests {
 
     #[test]
     fn delete_empty_dir_never_wipes_non_empty_folder() {
-        let tmp = std::env::temp_dir().join(format!("cleardiff_ops_emptydir_{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_ops_emptydir_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let non_empty = tmp.join("has_files");
         let empty = tmp.join("empty");
@@ -760,8 +768,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&gamma).unwrap(), "keep");
 
         // Reject invalid / traversal names
-        for bad in ["", "   ", ".", "..", "../evil.txt", "sub/file.txt", "sub\\file.txt", "bad\0name"] {
-            assert!(rename_path(&beta, bad).is_err(), "expected error for {bad:?}");
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "../evil.txt",
+            "sub/file.txt",
+            "sub\\file.txt",
+            "bad\0name",
+        ] {
+            assert!(
+                rename_path(&beta, bad).is_err(),
+                "expected error for {bad:?}"
+            );
         }
 
         // Reject missing source
@@ -793,7 +813,10 @@ mod tests {
 
         // Reject invalid / traversal directory names
         for bad in ["", "  ", ".", "..", "../escape", "a/b", "a\\b", "bad\0dir"] {
-            assert!(create_dir_path(&tmp, bad).is_err(), "expected error for {bad:?}");
+            assert!(
+                create_dir_path(&tmp, bad).is_err(),
+                "expected error for {bad:?}"
+            );
         }
 
         // Reject non-directory parent and missing parent

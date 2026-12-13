@@ -137,7 +137,9 @@ fn resolve_encoding(name: &str) -> (&'static Encoding, &'static str, bool) {
         "GBK" | "GB18030" | "GB2312" => (GB18030, "GB18030", false),
         "UTF-16LE" | "UTF-16 LE" => (UTF_16LE, "UTF-16 LE", false),
         "UTF-16BE" | "UTF-16 BE" => (UTF_16BE, "UTF-16 BE", false),
-        "WINDOWS-1252" | "CP1252" | "ISO-8859-1" | "LATIN1" => (WINDOWS_1252, "Windows-1252", false),
+        "WINDOWS-1252" | "CP1252" | "ISO-8859-1" | "LATIN1" => {
+            (WINDOWS_1252, "Windows-1252", false)
+        }
         _ => {
             if let Some(enc) = Encoding::for_label(name.trim().as_bytes()) {
                 (enc, enc.name(), false)
@@ -165,7 +167,12 @@ pub fn decode_bytes_raw(
         } else {
             raw
         };
-        (e, lbl.to_string(), wants_bom || stripped.len() != raw.len(), stripped)
+        (
+            e,
+            lbl.to_string(),
+            wants_bom || stripped.len() != raw.len(),
+            stripped,
+        )
     } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
         (UTF_8, "UTF-8".to_string(), true, &raw[3..])
     } else if raw.starts_with(&[0xFF, 0xFE]) {
@@ -194,7 +201,10 @@ pub fn decode_bytes_raw(
 }
 
 /// Decodes raw bytes into normalized LF text along with detected encoding & BOM metadata.
-pub fn decode_bytes(raw: &[u8], encoding_override: Option<&str>) -> (String, String, bool, LineEnding) {
+pub fn decode_bytes(
+    raw: &[u8],
+    encoding_override: Option<&str>,
+) -> (String, String, bool, LineEnding) {
     let (decoded, label, has_bom, line_ending) = decode_bytes_raw(raw, encoding_override);
     // Avoid 2x full-file String clones when the file is already pure LF (most source files).
     let normalized = match line_ending {
@@ -285,7 +295,10 @@ pub struct TextReadOptions {
     pub pdf_password: Option<String>,
 }
 
-pub fn read_text_file(path: &Path, encoding_override: Option<&str>) -> CoreResult<TextFileDocument> {
+pub fn read_text_file(
+    path: &Path,
+    encoding_override: Option<&str>,
+) -> CoreResult<TextFileDocument> {
     read_text_file_with_options(
         path,
         &TextReadOptions {
@@ -508,6 +521,8 @@ mod tests {
     #[test]
     fn detects_binary_properly() {
         assert!(!is_probably_binary(b"Hello World\r\nLine 2\n"));
-        assert!(is_probably_binary(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00]));
+        assert!(is_probably_binary(&[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00
+        ]));
     }
 }
