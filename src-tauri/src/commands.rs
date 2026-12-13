@@ -149,6 +149,29 @@ fn brand_dialog_title(title: Option<String>) -> String {
 }
 
 #[tauri::command]
+pub async fn check_for_update_cmd(
+    state: State<'_, AppState>,
+    channel: Option<String>,
+    custom_endpoint: Option<String>,
+) -> Result<crate::updater::UpdateCheckResult, String> {
+    if state.policy.disable_update_checks {
+        return Err("企业策略已禁用更新检查".to_string());
+    }
+    let ch = channel.unwrap_or_else(|| "stable".to_string());
+    let endpoint = state
+        .policy
+        .update_endpoint_url
+        .clone()
+        .or(custom_endpoint);
+    let prefer_portable = state.portable || crate::updater::is_running_portable();
+    tokio::task::spawn_blocking(move || {
+        crate::updater::check(&ch, endpoint.as_deref(), prefer_portable)
+    })
+    .await
+    .map_err(|e| format!("检查更新线程异常：{e}"))?
+}
+
+#[tauri::command]
 pub async fn read_clipboard_text_cmd(state: State<'_, AppState>) -> Result<String, String> {
     let clipboard = Arc::clone(&state.clipboard);
     tokio::task::spawn_blocking(move || {

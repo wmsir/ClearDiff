@@ -953,7 +953,7 @@ function toggleLocale() {
   void updatePrefs({ ...store.value.preferences, locale: nextLocale });
 }
 
-async function runUpdateCheck(manual: boolean) {
+async function runUpdateCheck(manual: boolean, allowRetry = !manual) {
   if (isHarmony.value) return;
   if (enterprisePolicy.value?.disableUpdateChecks) return;
   if (checkingUpdates.value) return;
@@ -979,6 +979,13 @@ async function runUpdateCheck(manual: boolean) {
   } catch {
     if (manual) {
       notify(t('updateCheckFailed'), 'info');
+    } else if (allowRetry && !isUnmounted) {
+      if (startupUpdateTimer !== null) {
+        window.clearTimeout(startupUpdateTimer);
+      }
+      startupUpdateTimer = window.setTimeout(() => {
+        if (!isUnmounted) void runUpdateCheck(false, false);
+      }, 12000);
     }
   } finally {
     checkingUpdates.value = false;
@@ -1018,6 +1025,15 @@ async function handleInstallSignedUpdate() {
   } finally {
     installingSignedUpdate.value = false;
     updatingSignedProgress.value = '';
+  }
+}
+
+async function handleDownloadUpdateAsset() {
+  const url = updateBanner.value?.assetUrl || updateBanner.value?.releaseUrl || DOMESTIC_DOWNLOAD_PAGE;
+  try {
+    await openExternalUrl(url);
+  } catch (err) {
+    notify(String(err), 'error');
   }
 }
 
@@ -2556,7 +2572,18 @@ onBeforeUnmount(() => {
         >
           <Icon name="download" :size="12" /> {{ t('updateOneClickInstall') }}
         </button>
-        <button class="btn sm" :class="updateBanner.canOneClickInstall && !appInfo?.portable ? 'ghost' : 'primary'" @click="handleOpenReleaseNotes">
+        <button
+          v-else-if="updateBanner.assetUrl"
+          class="btn primary sm"
+          @click="handleDownloadUpdateAsset"
+        >
+          <Icon name="download" :size="12" /> {{ t('updateDownloadInstaller') }}
+        </button>
+        <button
+          class="btn sm"
+          :class="(updateBanner.canOneClickInstall && !appInfo?.portable) || updateBanner.assetUrl ? 'ghost' : 'primary'"
+          @click="handleOpenReleaseNotes"
+        >
           <Icon name="externalLink" :size="12" /> {{ t('updateViewRelease') }}
         </button>
         <button class="btn ghost sm" @click="handleSkipUpdateVersion">

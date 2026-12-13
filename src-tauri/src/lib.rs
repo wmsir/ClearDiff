@@ -3,6 +3,7 @@ pub mod commands;
 pub mod demo;
 pub mod diagnostics;
 pub mod shell_integration;
+pub mod updater;
 pub mod watcher;
 
 use std::path::{Path, PathBuf};
@@ -369,6 +370,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info_cmd,
+            commands::check_for_update_cmd,
             commands::export_diagnostics_cmd,
             commands::get_cli_launch_args_cmd,
             commands::drain_pending_open_compares_cmd,

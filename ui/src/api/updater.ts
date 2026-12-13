@@ -1,3 +1,5 @@
+import { invoke } from '@tauri-apps/api/core';
+
 export const DOMESTIC_UPDATE_MANIFEST = 'https://fwpt.cn/downloads/cleardiff/latest.json';
 export const DOMESTIC_DOWNLOAD_PAGE = 'https://fwpt.cn/cleardiff.html';
 export const GITHUB_RELEASES_API = 'https://api.github.com/repos/wmsir/ClearDiff/releases/latest';
@@ -18,6 +20,10 @@ export interface UpdateCheckResult {
   channel: UpdateChannel;
   /** True when a cryptographically signed Tauri v2 updater package is ready for one-click install. */
   canOneClickInstall?: boolean;
+  /** Direct platform/architecture-matched installer URL when available. */
+  assetUrl?: string;
+  assetName?: string;
+  assetSize?: number;
 }
 
 interface ParsedSemver {
@@ -165,6 +171,11 @@ export function parseGithubRelease(
   };
 }
 
+function appendCacheBuster(url: string): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}t=${Math.floor(Date.now() / 1000)}`;
+}
+
 async function fetchJsonWithTimeout<T>(
   url: string,
   headers: Record<string, string>,
@@ -188,10 +199,14 @@ async function fetchJsonWithTimeout<T>(
   }
 }
 
+function isTauriDesktopRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
 /**
- * Checks for updates with domestic mirror priority (`fwpt.cn`) and automatic cross-check
- * against GitHub Releases so a stale mirror manifest never hides a newer release.
- * When `customEndpoint` is locked by enterprise policy, only that intranet endpoint is queried.
+ * Checks for updates via native Rust backend in Tauri desktop (immune to WebView CORS/CSP
+ * and capable of matching exact platform/arch/portable installers), falling back to
+ * cache-busted JS fetch in web preview, HarmonyOS, or Node test environments.
  */
 export async function checkForUpdates(
   currentVersion: string,
@@ -199,6 +214,29 @@ export async function checkForUpdates(
   timeoutMs = 8000,
   customEndpoint?: string | null,
 ): Promise<UpdateCheckResult> {
+  if (isTauriDesktopRuntime()) {
+    const nativeRes = await invoke<UpdateCheckResult>('check_for_update_cmd', {
+      channel,
+      customEndpoint: customEndpoint ?? null,
+    });
+    const allowCustom = Boolean(
+      customEndpoint && (customEndpoint.startsWith('https://') || customEndpoint.startsWith('http://')),
+    );
+    return {
+      ...nativeRes,
+      releaseUrl: allowCustom
+        ? nativeRes.releaseUrl || DOMESTIC_DOWNLOAD_PAGE
+        : sanitizeReleaseUrl(nativeRes.releaseUrl, DOMESTIC_DOWNLOAD_PAGE),
+      assetUrl: nativeRes.assetUrl
+        ? allowCustom
+          ? nativeRes.assetUrl
+          : sanitizeReleaseUrl(nativeRes.assetUrl, '')
+        : '',
+      source: nativeRes.source === 'github' ? 'github' : 'fwpt',
+      channel: nativeRes.channel === 'beta' ? 'beta' : 'stable',
+    };
+  }
+
   const manifestUrl =
     customEndpoint && (customEndpoint.startsWith('https://') || customEndpoint.startsWith('http://'))
       ? customEndpoint
@@ -208,7 +246,7 @@ export async function checkForUpdates(
   let domesticResult: UpdateCheckResult | null = null;
   try {
     const manifest = await fetchJsonWithTimeout<DomesticManifestPayload>(
-      manifestUrl,
+      appendCacheBuster(manifestUrl),
       { Accept: 'application/json' },
       Math.min(timeoutMs, 5000),
     );
