@@ -714,6 +714,7 @@ version = "1.4.0"
 dependencies = [
  "aes-gcm",
  "arboard",
+ "base64 0.22.1",
  "chrono",
  "cleardiff-core",
  "cleardiff-diff",

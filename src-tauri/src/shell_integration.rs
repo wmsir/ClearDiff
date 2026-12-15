@@ -230,6 +230,7 @@ fn batch_lock_path() -> PathBuf {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 struct ShellMenuLabels {
     compare: &'static str,
     select_left: &'static str,
