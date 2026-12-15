@@ -165,6 +165,8 @@ pub fn load_enterprise_policy() -> EffectivePolicyDto {
 pub fn enforce_policy_on_preferences(prefs: &mut AppPreferences, policy: &EffectivePolicyDto) {
     if policy.disable_update_checks {
         prefs.check_updates = false;
+        prefs.allow_anonymous_telemetry = false;
+        prefs.online_license_revocation_check = false;
     }
     if policy.disable_permanent_delete {
         prefs.permanent_delete = false;

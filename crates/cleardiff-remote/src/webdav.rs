@@ -1,0 +1,506 @@
+use std::collections::VecDeque;
+use std::io::Read;
+use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::DateTime;
+use quick_xml::events::Event;
+use quick_xml::Reader;
+
+use crate::types::{
+    join_remote_paths, normalize_remote_rel_path, RemoteBackend, RemoteEntry, RemoteProfile,
+    RemoteProtocol, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES,
+};
+
+pub struct WebDavClient {
+    base_url: String,
+    base_path: String,
+    auth_header: Option<String>,
+    agent: ureq::Agent,
+}
+
+impl WebDavClient {
+    pub fn new(profile: &RemoteProfile, secret: &RemoteSecret) -> Result<Self, String> {
+        let raw_host = profile.host.trim();
+        if raw_host.is_empty() {
+            return Err("WebDAV 服务器地址不能为空 / WebDAV host/URL is required".into());
+        }
+        let base_url = if raw_host.starts_with("http://") || raw_host.starts_with("https://") {
+            raw_host.trim_end_matches('/').to_string()
+        } else {
+            let scheme = if profile.use_tls { "https" } else { "http" };
+            let port_part = if profile.port > 0
+                && !((profile.use_tls && profile.port == 443)
+                    || (!profile.use_tls && profile.port == 80))
+            {
+                format!(":{}", profile.port)
+            } else {
+                String::new()
+            };
+            format!("{scheme}://{}{port_part}", raw_host.trim_end_matches('/'))
+        };
+
+        let auth_header = if !profile.username.is_empty() || !secret.password.is_empty() {
+            let creds = format!("{}:{}", profile.username, secret.password);
+            Some(format!("Basic {}", STANDARD.encode(creds.as_bytes())))
+        } else {
+            None
+        };
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(12))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(30))
+            .user_agent("ClearDiff-WebDAV/1.3")
+            .build();
+
+        Ok(Self {
+            base_url,
+            base_path: normalize_remote_rel_path(&profile.base_path),
+            auth_header,
+            agent,
+        })
+    }
+
+    fn apply_auth(&self, req: ureq::Request) -> ureq::Request {
+        if let Some(ref auth) = self.auth_header {
+            req.set("Authorization", auth)
+        } else {
+            req
+        }
+    }
+
+    fn build_url(&self, rel_path: &str, trailing_slash: bool) -> String {
+        let joined = join_remote_paths(&self.base_path, rel_path);
+        let mut out = self.base_url.clone();
+        if !joined.is_empty() {
+            for seg in joined.split('/') {
+                out.push('/');
+                out.push_str(&percent_encode_segment(seg));
+            }
+        }
+        if trailing_slash && !out.ends_with('/') {
+            out.push('/');
+        }
+        out
+    }
+
+    fn propfind_depth_one(&self, rel_dir: &str) -> Result<Vec<(String, bool, u64, i64)>, String> {
+        let url = self.build_url(rel_dir, true);
+        let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop>
+    <d:resourcetype/>
+    <d:getcontentlength/>
+    <d:getlastmodified/>
+  </d:prop>
+</d:propfind>"#;
+        let req = self
+            .apply_auth(self.agent.request("PROPFIND", &url))
+            .set("Depth", "1")
+            .set("Content-Type", "application/xml; charset=utf-8");
+        let resp = req
+            .send_string(body)
+            .map_err(|e| format!("WebDAV PROPFIND 失败 ({url}): {e}"))?;
+        let status = resp.status();
+        if status != 207 && status != 200 {
+            return Err(format!("WebDAV 服务器返回状态码 {status}"));
+        }
+        let xml = resp
+            .into_string()
+            .map_err(|e| format!("读取 WebDAV 响应失败: {e}"))?;
+        parse_webdav_multistatus(&xml, &url)
+    }
+}
+
+impl RemoteBackend for WebDavClient {
+    fn test_connection(&self, sub_path: &str) -> Result<RemoteTestResult, String> {
+        let entries = self.propfind_depth_one(sub_path)?;
+        Ok(RemoteTestResult {
+            ok: true,
+            protocol: RemoteProtocol::Webdav,
+            summary: format!("WebDAV 连接成功（当前目录 {} 项）", entries.len()),
+            sample_entries: entries.len(),
+        })
+    }
+
+    fn list_recursive(
+        &self,
+        sub_path: &str,
+        max_depth: Option<usize>,
+    ) -> Result<Vec<RemoteEntry>, String> {
+        let root_rel = normalize_remote_rel_path(sub_path);
+        let mut results = Vec::new();
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        queue.push_back((String::new(), 0));
+
+        while let Some((rel_dir, depth)) = queue.pop_front() {
+            if let Some(md) = max_depth {
+                if depth > md {
+                    continue;
+                }
+            }
+            let query_path = join_remote_paths(&root_rel, &rel_dir);
+            let children = self.propfind_depth_one(&query_path)?;
+            for (name, is_dir, size, modified_ms) in children {
+                if results.len() >= MAX_REMOTE_ENTRIES {
+                    break;
+                }
+                let child_rel = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}/{name}")
+                };
+                results.push(RemoteEntry {
+                    rel_path: child_rel.clone(),
+                    is_dir,
+                    size,
+                    modified_ms,
+                });
+                if is_dir && max_depth.is_none_or(|md| depth < md) {
+                    queue.push_back((child_rel, depth + 1));
+                }
+            }
+            if results.len() >= MAX_REMOTE_ENTRIES {
+                break;
+            }
+        }
+        Ok(results)
+    }
+
+    fn read_bytes(&self, full_rel_path: &str) -> Result<Vec<u8>, String> {
+        let url = self.build_url(full_rel_path, false);
+        let resp = self
+            .apply_auth(self.agent.get(&url))
+            .call()
+            .map_err(|e| format!("WebDAV 下载失败 ({url}): {e}"))?;
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_REMOTE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取 WebDAV 文件失败: {e}"))?;
+        if buf.len() as u64 > MAX_REMOTE_FILE_BYTES {
+            return Err("远程文件体积超过 64 MB 限制 / Remote file exceeds 64 MB limit".into());
+        }
+        Ok(buf)
+    }
+
+    fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
+        // Ensure parent collections exist before PUT.
+        let clean = normalize_remote_rel_path(full_rel_path);
+        if let Some((parent, _)) = clean.rsplit_once('/') {
+            let mut acc = String::new();
+            for seg in parent.split('/') {
+                acc = if acc.is_empty() {
+                    seg.to_string()
+                } else {
+                    format!("{acc}/{seg}")
+                };
+                let _ = self.create_dir(&acc);
+            }
+        }
+        let url = self.build_url(&clean, false);
+        self.apply_auth(self.agent.put(&url))
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(data)
+            .map_err(|e| format!("WebDAV 上传失败 ({url}): {e}"))?;
+        Ok(())
+    }
+
+    fn create_dir(&self, full_rel_path: &str) -> Result<(), String> {
+        let url = self.build_url(full_rel_path, true);
+        match self.apply_auth(self.agent.request("MKCOL", &url)).call() {
+            Ok(_) => Ok(()),
+            // 405 Method Not Allowed commonly means collection already exists in WebDAV.
+            Err(ureq::Error::Status(405, _)) => Ok(()),
+            Err(e) => Err(format!("WebDAV 创建目录失败 ({url}): {e}")),
+        }
+    }
+
+    fn delete_path(&self, full_rel_path: &str, is_dir: bool) -> Result<(), String> {
+        let url = self.build_url(full_rel_path, is_dir);
+        self.apply_auth(self.agent.delete(&url))
+            .call()
+            .map_err(|e| format!("WebDAV 删除失败 ({url}): {e}"))?;
+        Ok(())
+    }
+}
+
+pub(crate) fn percent_encode_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Ok(s), true) = (
+                std::str::from_utf8(&bytes[i + 1..i + 3]),
+                bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit(),
+            ) {
+                if let Ok(v) = u8::from_str_radix(s, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_url_origin(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        if let Some((_, path_part)) = rest.split_once('/') {
+            return format!("/{}", path_part.split('?').next().unwrap_or(path_part));
+        }
+        return "/".into();
+    }
+    trimmed.split('?').next().unwrap_or(trimmed).to_string()
+}
+
+fn local_xml_name(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    s.rsplit(':').next().unwrap_or(&s).to_ascii_lowercase()
+}
+
+fn parse_webdav_multistatus(
+    xml: &str,
+    request_url: &str,
+) -> Result<Vec<(String, bool, u64, i64)>, String> {
+    let req_path = percent_decode(&strip_url_origin(request_url))
+        .trim_end_matches('/')
+        .to_string();
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+
+    let mut items = Vec::new();
+    let mut in_response = false;
+    let mut cur_tag = String::new();
+    let mut href = String::new();
+    let mut is_dir = false;
+    let mut size: u64 = 0;
+    let mut modified_ms: i64 = 0;
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                if name == "response" {
+                    in_response = true;
+                    href.clear();
+                    is_dir = false;
+                    size = 0;
+                    modified_ms = 0;
+                } else if in_response {
+                    if name == "collection" {
+                        is_dir = true;
+                    }
+                    cur_tag = name;
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if in_response && local_xml_name(e.name().as_ref()) == "collection" {
+                    is_dir = true;
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if in_response {
+                    let txt = e.unescape().unwrap_or_default().trim().to_string();
+                    match cur_tag.as_str() {
+                        "href" => href.push_str(&txt),
+                        "getcontentlength" => {
+                            if let Ok(v) = txt.parse::<u64>() {
+                                size = v;
+                            }
+                        }
+                        "getlastmodified" => {
+                            if let Ok(dt) = DateTime::parse_from_rfc2822(&txt)
+                                .or_else(|_| DateTime::parse_from_rfc3339(&txt))
+                            {
+                                modified_ms = dt.timestamp_millis();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = local_xml_name(e.name().as_ref());
+                if name == "response" && in_response {
+                    in_response = false;
+                    let dec = percent_decode(&strip_url_origin(&href));
+                    let trimmed = dec.trim_end_matches('/');
+                    // Skip the directory itself
+                    if trimmed != req_path && !trimmed.is_empty() {
+                        let base_name = trimmed.rsplit('/').next().unwrap_or("").trim();
+                        if !base_name.is_empty() && base_name != "." && base_name != ".." {
+                            let dir_flag = is_dir || dec.ends_with('/');
+                            items.push((base_name.to_string(), dir_flag, size, modified_ms));
+                        }
+                    }
+                } else if cur_tag == name {
+                    cur_tag.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("解析 WebDAV XML 失败: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn webdav_propfind_get_put_and_delete_work_against_mock_server() {
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::from([(
+            "/dav/hello.txt".to_string(),
+            b"Hello WebDAV".to_vec(),
+        )])));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store_srv = Arc::clone(&store);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(6).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let parts: Vec<&str> = first.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let method = parts[0];
+                let target = parts[1];
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut sock = stream;
+                match method {
+                    "PROPFIND" => {
+                        let guard = store_srv.lock().unwrap();
+                        let mut responses = String::from(
+                            "<d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>",
+                        );
+                        for (k, v) in guard.iter() {
+                            responses.push_str(&format!(
+                                "<d:response><d:href>{k}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>{}</d:getcontentlength><d:getlastmodified>Sun, 13 Dec 2026 10:00:00 GMT</d:getlastmodified></d:prop></d:propstat></d:response>",
+                                v.len()
+                            ));
+                        }
+                        let xml = format!(
+                            "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\">{responses}</d:multistatus>"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            xml.len(),
+                            xml
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    }
+                    "GET" => {
+                        let guard = store_srv.lock().unwrap();
+                        if let Some(data) = guard.get(target) {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes());
+                            let _ = sock.write_all(data);
+                        } else {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
+                    "PUT" => {
+                        store_srv.lock().unwrap().insert(target.to_string(), body);
+                        let _ = sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    "DELETE" => {
+                        store_srv.lock().unwrap().remove(target);
+                        let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    _ => {
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
+        });
+
+        let profile = RemoteProfile {
+            id: "wd1".into(),
+            name: "Mock WebDAV".into(),
+            protocol: RemoteProtocol::Webdav,
+            host: format!("http://{addr}"),
+            port: addr.port(),
+            username: "admin".into(),
+            base_path: "dav".into(),
+            bucket: String::new(),
+            region: String::new(),
+            use_tls: false,
+            path_style: true,
+            private_key_path: String::new(),
+            has_secret: true,
+        };
+        let secret = RemoteSecret {
+            password: "pass".into(),
+            ..Default::default()
+        };
+        let client = WebDavClient::new(&profile, &secret).unwrap();
+
+        let listed = client.list_recursive("", None).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].rel_path, "hello.txt");
+        assert_eq!(listed[0].size, 12);
+
+        let content = client.read_bytes("hello.txt").unwrap();
+        assert_eq!(content, b"Hello WebDAV");
+
+        client.write_bytes("new.txt", b"Uploaded!").unwrap();
+        assert_eq!(client.read_bytes("new.txt").unwrap(), b"Uploaded!");
+
+        client.delete_path("new.txt", false).unwrap();
+        assert!(client.read_bytes("new.txt").is_err());
+    }
+}

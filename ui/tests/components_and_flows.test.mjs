@@ -184,3 +184,146 @@ test('end-to-end checkout -> webhook paid -> .cdlic envelope -> offline client E
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('3-locale i18n (en-US, zh-CN, zh-TW): key parity, zero CJK leaks in English, bilingual splitter & zh-TW conversion', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(__dirname, '.tmp-i18n-'));
+  try {
+    const transpileTo = (srcPath, outName, rewrite) => {
+      let src = fs.readFileSync(srcPath, 'utf8');
+      if (rewrite) src = rewrite(src);
+      const out = ts.transpileModule(src, {
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+          importsNotUsedAsValues: ts.ImportsNotUsedAsValues.Remove,
+        },
+      }).outputText;
+      const dest = path.join(tmpDir, outName);
+      fs.writeFileSync(dest, out, 'utf8');
+      return dest;
+    };
+    transpileTo(path.join(UI_SRC, 'i18n', 'zhHant.ts'), 'zhHant.mjs');
+    const indexMjs = transpileTo(path.join(UI_SRC, 'i18n', 'index.ts'), 'index.mjs', (s) =>
+      s.replace(/from\s+['"]\.\/zhHant['"]/, "from './zhHant.mjs'"),
+    );
+    const i18n = await import(`file://${indexMjs.replace(/\\/g, '/')}`);
+
+    assert.deepEqual([...i18n.SUPPORTED_LOCALES], ['en-US', 'zh-CN', 'zh-TW']);
+
+    const enKeys = Object.keys(i18n.LOCALE_MESSAGES['en-US']).sort();
+    const zhCnKeys = Object.keys(i18n.LOCALE_MESSAGES['zh-CN']).sort();
+    const zhTwKeys = Object.keys(i18n.LOCALE_MESSAGES['zh-TW']).sort();
+    assert.deepEqual(enKeys, zhCnKeys, 'en-US and zh-CN must have identical key sets');
+    assert.deepEqual(zhTwKeys, zhCnKeys, 'zh-TW and zh-CN must have identical key sets');
+
+    // Enforce zero accidental CJK leakage inside en-US dictionary entries
+    // (only the statutory PRC MIIT ICP filing identifier is permitted in operator notices)
+    const cjkInEn = [];
+    for (const [k, v] of Object.entries(i18n.LOCALE_MESSAGES['en-US'])) {
+      const withoutIcp = String(v).replace(/陕ICP备2026025219号-1/g, '');
+      if (/[\u4e00-\u9fff]/.test(withoutIcp)) {
+        cjkInEn.push(`${k}: ${v}`);
+      }
+    }
+    assert.deepEqual(cjkInEn, [], 'EN dictionary must not contain CJK characters');
+
+    // Verify zh-TW software terminology conversion
+    assert.equal(i18n.zhHansToZhHant('文件夹比较与软件设置'), '資料夾比較與軟體設定');
+    assert.equal(i18n.LOCALE_MESSAGES['zh-TW'].folderCompare, '資料夾比較');
+    assert.equal(i18n.LOCALE_MESSAGES['zh-TW'].preferences, '偏好設定');
+
+    // Verify resolveLocale handles auto, BCP-47 variants, and fallback
+    assert.equal(i18n.resolveLocale('en-US'), 'en-US');
+    assert.equal(i18n.resolveLocale('en'), 'en-US');
+    assert.equal(i18n.resolveLocale('zh-CN'), 'zh-CN');
+    assert.equal(i18n.resolveLocale('zh-Hans'), 'zh-CN');
+    assert.equal(i18n.resolveLocale('zh-TW'), 'zh-TW');
+    assert.equal(i18n.resolveLocale('zh-HK'), 'zh-TW');
+    assert.equal(i18n.resolveLocale('zh-Hant'), 'zh-TW');
+
+    // Verify bilingual backend error splitting strips CJK completely in en-US
+    const sampleErr = '[CLEARDIFF_PDF_ENCRYPTED] 请输入密码 / Please enter password';
+    i18n.activeLocale.value = 'en-US';
+    assert.equal(i18n.localizeDisplayText(sampleErr), 'Please enter password');
+    assert.equal(/[\u4e00-\u9fff]/.test(i18n.localizeDisplayText(sampleErr)), false);
+    assert.equal(i18n.localeBadgeShort(), 'EN');
+    assert.equal(i18n.localeNativeName(), 'English');
+
+    i18n.activeLocale.value = 'zh-CN';
+    assert.equal(i18n.localizeDisplayText(sampleErr), '请输入密码');
+    assert.equal(i18n.localeBadgeShort(), '简');
+
+    i18n.activeLocale.value = 'zh-TW';
+    assert.equal(i18n.localizeDisplayText(sampleErr), '請輸入密碼');
+    assert.equal(i18n.localeBadgeShort(), '繁');
+    assert.equal(i18n.localeNativeName(), '繁體中文');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Mac App Store compliance: neutral tauri.conf title, PrivacyInfo, Sandbox Entitlements, Info.plist, .lproj & UI guards', () => {
+  const repoRoot = path.resolve(__dirname, '..', '..');
+  const srcTauri = path.join(repoRoot, 'src-tauri');
+
+  const tauriConf = JSON.parse(fs.readFileSync(path.join(srcTauri, 'tauri.conf.json'), 'utf8'));
+  const masConf = JSON.parse(fs.readFileSync(path.join(srcTauri, 'tauri.mas.conf.json'), 'utf8'));
+
+  // Window title & copyright in tauri.conf.json must be English/neutral (localized via .lproj & runtime setTitle)
+  assert.equal(/[\u4e00-\u9fff]/.test(tauriConf.app.windows[0].title), false, 'tauri.conf.json window title must not hardcode CJK');
+  assert.equal(/[\u4e00-\u9fff]/.test(tauriConf.bundle.copyright), false, 'tauri.conf.json copyright must be English (localized in .lproj)');
+
+  // MAS overlay must disable self-updater artifacts & endpoints and enable App Sandbox entitlements
+  assert.equal(masConf.bundle.createUpdaterArtifacts, false);
+  assert.equal(masConf.bundle.macOS.entitlements, 'Entitlements.mas.plist');
+  assert.deepEqual(masConf.plugins.updater.endpoints, []);
+
+  // Verify macOS bundle files map PrivacyInfo.xcprivacy and 3 .lproj bundles into Contents/Resources/
+  const macFiles = tauriConf.bundle.macOS.files;
+  assert.equal(macFiles['Resources/PrivacyInfo.xcprivacy'], 'PrivacyInfo.xcprivacy');
+  assert.equal(macFiles['Resources/en.lproj/InfoPlist.strings'], 'resources/macos/en.lproj/InfoPlist.strings');
+  assert.equal(macFiles['Resources/zh-Hans.lproj/InfoPlist.strings'], 'resources/macos/zh-Hans.lproj/InfoPlist.strings');
+  assert.equal(macFiles['Resources/zh-Hant.lproj/InfoPlist.strings'], 'resources/macos/zh-Hant.lproj/InfoPlist.strings');
+
+  for (const relPath of Object.values(macFiles)) {
+    const abs = path.join(srcTauri, relPath);
+    assert.ok(fs.existsSync(abs), `Missing macOS bundle file: ${relPath}`);
+  }
+
+  // Verify App Sandbox Entitlements
+  const masEnt = fs.readFileSync(path.join(srcTauri, 'Entitlements.mas.plist'), 'utf8');
+  assert.ok(masEnt.includes('<key>com.apple.security.app-sandbox</key>'));
+  assert.ok(masEnt.includes('<key>com.apple.security.files.user-selected.read-write</key>'));
+  assert.ok(masEnt.includes('<key>com.apple.security.files.bookmarks.app-scope</key>'));
+  assert.ok(masEnt.includes('<key>com.apple.security.network.client</key>'));
+  assert.ok(!masEnt.includes('com.apple.security.network.server'), 'MAS sandbox must not claim network.server');
+
+  // Verify Apple Privacy Manifest (PrivacyInfo.xcprivacy)
+  const privacyPlist = fs.readFileSync(path.join(srcTauri, 'PrivacyInfo.xcprivacy'), 'utf8');
+  assert.ok(privacyPlist.includes('<key>NSPrivacyTracking</key>'));
+  assert.ok(privacyPlist.includes('<false/>'));
+  for (const apiCat of [
+    'NSPrivacyAccessedAPICategoryFileTimestamp',
+    'NSPrivacyAccessedAPICategorySystemBootTime',
+    'NSPrivacyAccessedAPICategoryDiskSpace',
+    'NSPrivacyAccessedAPICategoryUserDefaults',
+  ]) {
+    assert.ok(privacyPlist.includes(apiCat), `PrivacyInfo.xcprivacy missing ${apiCat}`);
+  }
+
+  // Verify Info.plist Apple Store keys
+  const infoPlist = fs.readFileSync(path.join(srcTauri, 'Info.plist'), 'utf8');
+  assert.ok(infoPlist.includes('<key>ITSAppUsesNonExemptEncryption</key>'));
+  assert.ok(infoPlist.includes('<key>CFBundleLocalizations</key>'));
+  assert.ok(infoPlist.includes('<string>en</string>'));
+  assert.ok(infoPlist.includes('<string>zh-Hans</string>'));
+  assert.ok(infoPlist.includes('<string>zh-Hant</string>'));
+  assert.ok(infoPlist.includes('public.app-category.developer-tools'));
+
+  // Verify UI MAS runtime guards (no updater, no external checkout steering, no telemetry)
+  const modalsSrc = fs.readFileSync(path.join(UI_SRC, 'components', 'Modals.vue'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(UI_SRC, 'App.vue'), 'utf8');
+  assert.ok(modalsSrc.includes('!isHarmony && !isMacAppStore'), 'Modals.vue must guard updater/buy/telemetry for Mac App Store');
+  assert.ok(modalsSrc.includes('value="auto"') && modalsSrc.includes('value="zh-TW"'), 'Modals.vue Preferences must expose auto & zh-TW locale choices');
+  assert.ok(appSrc.includes('!isHarmony && !isMacAppStore'), 'App.vue must hide updater chrome on Mac App Store builds');
+});

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
-import { t, tr } from '../i18n';
+import { localizeDisplayText, t, tr } from '../i18n';
 import { activeAppDialog, resolveActiveAppDialog } from '../composables/useAppDialog';
 
 const inputValue = ref('');
@@ -15,10 +15,15 @@ const brandName = computed(() => tr('明镜比对 ClearDiff', 'ClearDiff'));
 const displaySubtitle = computed(() => {
   const dlg = activeAppDialog.value;
   if (!dlg) return '';
-  if (dlg.title) return dlg.title;
+  if (dlg.title) return localizeDisplayText(dlg.title);
   if (dlg.kind === 'prompt') return tr('输入', 'Input');
   if (dlg.kind === 'alert') return tr('提示', 'Notice');
   return dlg.danger ? tr('危险操作确认', 'Confirm Action') : tr('确认操作', 'Confirm');
+});
+
+const displayMessage = computed(() => {
+  const dlg = activeAppDialog.value;
+  return dlg ? localizeDisplayText(dlg.message) : '';
 });
 
 const confirmLabel = computed(() => {
@@ -163,7 +168,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeyDown, true));
         </div>
 
         <div class="app-dialog-body">
-          <p class="app-dialog-msg">{{ activeAppDialog.message }}</p>
+          <p class="app-dialog-msg">{{ displayMessage }}</p>
 
           <template v-if="activeAppDialog.kind === 'prompt'">
             <textarea

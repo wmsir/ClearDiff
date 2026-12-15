@@ -1,11 +1,48 @@
 import { ref } from 'vue';
+import { zhHansToZhHant } from './zhHant';
 
-export type Locale = 'zh-CN' | 'en-US';
+export type Locale = 'en-US' | 'zh-CN' | 'zh-TW';
+export type LocalePreference = 'auto' | Locale;
 
-export const activeLocale = ref<Locale>('zh-CN');
+export function detectSystemLocale(): Locale {
+  if (typeof navigator === 'undefined') return 'en-US';
+  const candidates: string[] = [];
+  if (Array.isArray(navigator.languages)) {
+    candidates.push(...navigator.languages);
+  }
+  if (navigator.language) {
+    candidates.push(navigator.language);
+  }
+  for (const raw of candidates) {
+    const tag = String(raw || '').trim().toLowerCase();
+    if (!tag) continue;
+    if (tag.startsWith('zh-tw') || tag.startsWith('zh-hk') || tag.startsWith('zh-mo') || tag.includes('hant')) {
+      return 'zh-TW';
+    }
+    if (tag === 'zh' || tag.startsWith('zh-cn') || tag.startsWith('zh-sg') || tag.includes('hans')) {
+      return 'zh-CN';
+    }
+    if (tag.startsWith('en')) {
+      return 'en-US';
+    }
+  }
+  return 'en-US';
+}
+
+export function resolveLocale(pref?: string | null): Locale {
+  const v = String(pref || '').trim();
+  if (v === 'en-US' || v === 'en') return 'en-US';
+  if (v === 'zh-TW' || v === 'zh-HK' || v === 'zh-Hant') return 'zh-TW';
+  if (v === 'zh-CN' || v === 'zh-Hans') return 'zh-CN';
+  return detectSystemLocale();
+}
+
+export const activeLocale = ref<Locale>(detectSystemLocale());
 
 const ZH: Record<string, string> = {
   appName: '明镜比对 ClearDiff',
+  appWindowTitle: '明镜比对 ClearDiff — 专业文件与目录对比合并工具',
+  prefLocaleAuto: '跟随系统语言',
   appSubtitle: '专业全平台文件与目录对比合并工具',
   home: '主页',
   newSession: '新建会话',
@@ -230,7 +267,7 @@ const ZH: Record<string, string> = {
   heroBadgeOffline: '离线零依赖',
   topbarPaletteTitle: '命令面板 (Ctrl+K)',
   topbarThemeTitle: '切换主题 (浅色 / 深色 / 护眼绿)',
-  topbarLocaleTitle: '切换语言 (简体中文 / English)',
+  topbarLocaleTitle: '切换语言 (简体中文 / 繁體中文 / English)',
   topbarNewTabTitle: '新建会话 (主页)',
   topbarShortcutsTitle: '快捷键指南 (F1)',
   topbarAboutTitle: '关于 ClearDiff / 检查更新',
@@ -299,7 +336,7 @@ const ZH: Record<string, string> = {
   cmdDemoPrefix: '体验示例：',
   cmdToolPrefix: '工具：',
   cmdThemePrefix: '切换主题：',
-  cmdToggleLang: '切换界面语言 (简体中文 / English)',
+  cmdToggleLang: '切换界面语言 (简体中文 / 繁體中文 / English)',
   cmdOpenPrefs: '打开偏好设置',
   cmdOpenShortcuts: '查看快捷键指南 (F1)',
   cmdCheckUpdates: '检查 ClearDiff 更新',
@@ -586,10 +623,55 @@ const ZH: Record<string, string> = {
   fbDeletePwdRequired: '请输入当前密码以确认注销',
   fbDeleteConfirmBtn: '确认永久注销',
   fbDeletedOk: '账号已永久注销',
+  fbStorageOsKeyring: '凭据安全：已由操作系统凭据库加密托管（不落明文文件）',
+  fbStoragePortableRam: '凭据安全：便携模式仅驻留内存，退出软件自动清除（绝不写入 U 盘）',
+  fbStorageEncryptedFallback: '凭据安全：已使用本机绑定加密文件原子保存（0600 权限）',
+  prefAllowTelemetry: '允许发送匿名版本活跃统计（不含文件内容或账号，可随时关闭）',
+  prefOnlineRevocationCheck: '允许定期在线核验商业证书状态（用于同步退款吊销状态，默认关闭）',
+  licenseRevokedTag: '已退款吊销',
+  licenseVerifyOnlineBtn: '在线核验授权状态',
+  licenseVerifyOnlineOk: '已完成在线状态核验',
+  largeChunkBanner: '大文件流式分段模式（免全量加载，支持 GB 级文件）· 第 {cur}/{total} 段 · 左行 {leftStart}+ / 右行 {rightStart}+',
+  largeChunkPrev: '上一分段',
+  largeChunkNext: '下一分段',
+  largeChunkNextDiff: '下一差异分段',
+  largeChunkScanning: '正在扫描后续差异分段…',
+  largeChunkNoMoreDiff: '后续分段已全部一致，无更多差异',
+  largeChunkJumpLabel: '跳转段号',
+  remoteConnectBtn: '远程对比',
+  remoteConnectTitle: '远程存储连接管理（FTP / FTPS / SFTP / WebDAV / S3）',
+  remoteConnectSubtitle: '直连您的目标服务器（不经由 FWPT 中转），密码与密钥由系统凭据库安全托管。',
+  remoteNewProfile: '新建连接',
+  remoteSavedProfiles: '已保存的远程连接',
+  remoteNoProfiles: '尚未保存远程连接，请在右侧填写配置并保存。',
+  remoteNameLabel: '连接名称',
+  remoteProtocolLabel: '协议类型',
+  remoteHostLabel: '主机地址 / Endpoint URL',
+  remotePortLabel: '端口',
+  remoteUserLabel: '用户名 / Access Key ID',
+  remotePasswordLabel: '密码 / Secret Access Key（留空保持已存密钥）',
+  remoteBasePathLabel: '远程根目录 / S3 前缀',
+  remoteBucketLabel: 'S3 存储桶 (Bucket)',
+  remoteRegionLabel: 'S3 区域 (Region)',
+  remoteSshKeyLabel: 'SSH 私钥路径（可选）',
+  remoteSshPassphraseLabel: 'SSH 私钥口令（可选）',
+  remoteUseTls: '启用 TLS / HTTPS 加密',
+  remotePathStyle: 'S3 Path-Style（MinIO / 自建对象存储推荐勾选）',
+  remoteTestBtn: '测试连接',
+  remoteSaveBtn: '保存配置',
+  remoteDeleteBtn: '删除',
+  remoteCompareLocalLeft: '对比：本地(左) ↔ 此远程(右)',
+  remoteCompareLocalRight: '对比：此远程(左) ↔ 本地(右)',
+  remoteCopyUri: '复制 remote:// 路径',
+  remoteUriCopied: '已复制远程路径',
+  remoteSavedOk: '远程连接配置已保存（凭据已加密托管）',
+  remoteDeletedOk: '已删除远程连接与关联凭据',
 };
 
 const EN: Record<string, string> = {
   appName: 'ClearDiff',
+  appWindowTitle: 'ClearDiff — File & Folder Compare & Merge',
+  prefLocaleAuto: 'Follow System Language',
   appSubtitle: 'Cross-Platform Compare & Merge Suite',
   home: 'Home',
   newSession: 'New Session',
@@ -814,7 +896,7 @@ const EN: Record<string, string> = {
   heroBadgeOffline: '100% Local & Offline',
   topbarPaletteTitle: 'Command Palette (Ctrl+K)',
   topbarThemeTitle: 'Cycle Theme (Light / Dark / Eyecare)',
-  topbarLocaleTitle: 'Switch Language (中文 / English)',
+  topbarLocaleTitle: 'Switch Language (English / Simplified / Traditional Chinese)',
   topbarNewTabTitle: 'New Session (Home)',
   topbarShortcutsTitle: 'Keyboard Shortcuts (F1)',
   topbarAboutTitle: 'About ClearDiff / Check Updates',
@@ -883,7 +965,7 @@ const EN: Record<string, string> = {
   cmdDemoPrefix: 'Demo: ',
   cmdToolPrefix: 'Tool: ',
   cmdThemePrefix: 'Theme: ',
-  cmdToggleLang: 'Switch Language (中文 / English)',
+  cmdToggleLang: 'Switch Language (English / Simplified / Traditional Chinese)',
   cmdOpenPrefs: 'Open Preferences',
   cmdOpenShortcuts: 'Open Keyboard Shortcuts (F1)',
   cmdCheckUpdates: 'Check for ClearDiff Updates',
@@ -1170,34 +1252,130 @@ const EN: Record<string, string> = {
   fbDeletePwdRequired: 'Please enter your current password',
   fbDeleteConfirmBtn: 'Delete Account',
   fbDeletedOk: 'Account permanently deleted',
+  fbStorageOsKeyring: 'Session Security: Protected in OS Credential Manager / Keychain (no plaintext file)',
+  fbStoragePortableRam: 'Session Security: Portable mode keeps tokens in RAM only (cleared on exit, never written to USB)',
+  fbStorageEncryptedFallback: 'Session Security: Stored in host-bound encrypted file with atomic write (0600)',
+  prefAllowTelemetry: 'Allow anonymous version/OS heartbeat (no file content or account data, opt-out anytime)',
+  prefOnlineRevocationCheck: 'Allow periodic online license status check (syncs refund revocations; off by default)',
+  licenseRevokedTag: 'Revoked',
+  licenseVerifyOnlineBtn: 'Verify Status Online',
+  licenseVerifyOnlineOk: 'Online license verification complete',
+  largeChunkBanner: 'Large-File Streaming Chunk Mode (GB-ready) · Chunk {cur}/{total} · Left L{leftStart}+ / Right L{rightStart}+',
+  largeChunkPrev: 'Prev Chunk',
+  largeChunkNext: 'Next Chunk',
+  largeChunkNextDiff: 'Next Diff Chunk',
+  largeChunkScanning: 'Scanning following chunks for differences...',
+  largeChunkNoMoreDiff: 'All remaining chunks are identical',
+  largeChunkJumpLabel: 'Go to chunk',
+  remoteConnectBtn: 'Remote Compare',
+  remoteConnectTitle: 'Remote Connections (FTP / FTPS / SFTP / WebDAV / S3)',
+  remoteConnectSubtitle: 'Connect directly to your own server (zero FWPT relay). Secrets are stored in your OS Credential Vault.',
+  remoteNewProfile: 'New Connection',
+  remoteSavedProfiles: 'Saved Connections',
+  remoteNoProfiles: 'No saved remote connections yet. Create one on the right.',
+  remoteNameLabel: 'Profile Name',
+  remoteProtocolLabel: 'Protocol',
+  remoteHostLabel: 'Host / Endpoint URL',
+  remotePortLabel: 'Port',
+  remoteUserLabel: 'Username / Access Key ID',
+  remotePasswordLabel: 'Password / Secret Access Key (leave blank to keep saved)',
+  remoteBasePathLabel: 'Remote Base Path / S3 Prefix',
+  remoteBucketLabel: 'S3 Bucket',
+  remoteRegionLabel: 'S3 Region',
+  remoteSshKeyLabel: 'SSH Private Key Path (optional)',
+  remoteSshPassphraseLabel: 'SSH Key Passphrase (optional)',
+  remoteUseTls: 'Enable TLS / HTTPS',
+  remotePathStyle: 'S3 Path-Style (recommended for MinIO / self-hosted S3)',
+  remoteTestBtn: 'Test Connection',
+  remoteSaveBtn: 'Save Profile',
+  remoteDeleteBtn: 'Delete',
+  remoteCompareLocalLeft: 'Compare: Local (Left) ↔ Remote (Right)',
+  remoteCompareLocalRight: 'Compare: Remote (Left) ↔ Local (Right)',
+  remoteCopyUri: 'Copy remote:// URI',
+  remoteUriCopied: 'Copied remote URI',
+  remoteSavedOk: 'Remote profile saved (secret protected in vault)',
+  remoteDeletedOk: 'Remote profile and credential deleted',
 };
 
-export const SUPPORTED_LOCALES: readonly Locale[] = ['zh-CN', 'en-US'];
+export const SUPPORTED_LOCALES: readonly Locale[] = ['en-US', 'zh-CN', 'zh-TW'];
+
+const ZH_TW: Record<string, string> = Object.fromEntries(
+  Object.entries(ZH).map(([k, v]) => [k, zhHansToZhHant(v)]),
+);
 
 export const LOCALE_MESSAGES: Record<Locale, Record<string, string>> = {
-  'zh-CN': ZH,
   'en-US': EN,
+  'zh-CN': ZH,
+  'zh-TW': ZH_TW,
 };
 
 export function htmlLangTag(): string {
-  return activeLocale.value === 'zh-CN' ? 'zh-CN' : 'en';
+  if (activeLocale.value === 'zh-CN') return 'zh-CN';
+  if (activeLocale.value === 'zh-TW') return 'zh-TW';
+  return 'en';
 }
 
 export function localeTag(): Locale {
   return activeLocale.value;
 }
 
-export function tr(zh: string, en: string): string {
-  return activeLocale.value === 'zh-CN' ? zh : en;
+export function localeBadgeShort(loc: Locale = activeLocale.value): string {
+  if (loc === 'zh-CN') return '简';
+  if (loc === 'zh-TW') return '繁';
+  return 'EN';
 }
 
+export function localeNativeName(loc: Locale = activeLocale.value): string {
+  if (loc === 'zh-CN') return '简体中文';
+  if (loc === 'zh-TW') return '繁體中文';
+  return 'English';
+}
+
+export function tr(zh: string, en: string): string {
+  if (activeLocale.value === 'en-US') return en;
+  if (activeLocale.value === 'zh-TW') return zhHansToZhHant(zh);
+  return zh;
+}
+
+/**
+ * Formats bilingual backend error/status messages (`"中文提示 / English message"`) strictly into
+ * the active UI language so English users never see raw Chinese characters and zh-TW users see
+ * Traditional Chinese cleanly.
+ */
+export function localizeDisplayText(raw: string): string {
+  const text = String(raw ?? '');
+  if (!text) return '';
+  // Strip optional internal protocol tags (e.g. [CLEARDIFF_PDF_ENCRYPTED])
+  const cleaned = text.replace(/^\[CLEARDIFF_[A-Z0-9_]+\]\s*/, '');
+  const sepIdx = cleaned.indexOf(' / ');
+  if (sepIdx > 0) {
+    const left = cleaned.slice(0, sepIdx).trim();
+    const right = cleaned.slice(sepIdx + 3).trim();
+    const leftHasCjk = /[\u4e00-\u9fff]/.test(left);
+    const rightHasLatin = /[A-Za-z]/.test(right);
+    if (leftHasCjk && rightHasLatin) {
+      if (activeLocale.value === 'en-US') return right;
+      if (activeLocale.value === 'zh-TW') return zhHansToZhHant(left);
+      return left;
+    }
+  }
+  if (activeLocale.value === 'zh-TW' && /[\u4e00-\u9fff]/.test(cleaned)) {
+    return zhHansToZhHant(cleaned);
+  }
+  return cleaned;
+}
+
+export { zhHansToZhHant };
+
 export function t(key: string, params?: Record<string, string | number>): string {
-  const dict = LOCALE_MESSAGES[activeLocale.value] ?? ZH;
+  const dict = LOCALE_MESSAGES[activeLocale.value] ?? EN;
   let template = Object.prototype.hasOwnProperty.call(dict, key)
     ? dict[key]
-    : Object.prototype.hasOwnProperty.call(ZH, key)
-      ? ZH[key]
-      : key;
+    : Object.prototype.hasOwnProperty.call(EN, key)
+      ? EN[key]
+      : Object.prototype.hasOwnProperty.call(ZH, key)
+        ? ZH[key]
+        : key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       template = template.split(`{${k}}`).join(String(v));

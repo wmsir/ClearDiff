@@ -1,0 +1,600 @@
+//! Pure-Rust S3 & S3-Compatible (AWS S3, Aliyun OSS, Tencent COS, MinIO, R2) client
+//! implementing official AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use sha2::{Digest, Sha256};
+
+use crate::types::{
+    join_remote_paths, normalize_remote_rel_path, RemoteBackend, RemoteEntry, RemoteProfile,
+    RemoteProtocol, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES,
+};
+use crate::webdav::percent_encode_segment;
+
+type S3ListPage = (Vec<(String, u64, i64)>, Option<String>);
+
+pub struct S3Client {
+    endpoint: String,
+    host_header: String,
+    bucket: String,
+    region: String,
+    base_prefix: String,
+    access_key: String,
+    secret_key: String,
+    session_token: String,
+    path_style: bool,
+    agent: ureq::Agent,
+}
+
+impl S3Client {
+    pub fn new(profile: &RemoteProfile, secret: &RemoteSecret) -> Result<Self, String> {
+        let bucket = profile.bucket.trim().to_string();
+        if bucket.is_empty() {
+            return Err("S3 存储桶名称 (Bucket) 不能为空 / S3 bucket name is required".into());
+        }
+        let region = if profile.region.trim().is_empty() {
+            "us-east-1".to_string()
+        } else {
+            profile.region.trim().to_string()
+        };
+        let raw_host = profile.host.trim();
+        let endpoint = if raw_host.is_empty() {
+            format!("https://s3.{region}.amazonaws.com")
+        } else if raw_host.starts_with("http://") || raw_host.starts_with("https://") {
+            raw_host.trim_end_matches('/').to_string()
+        } else {
+            let scheme = if profile.use_tls { "https" } else { "http" };
+            let port_part = if profile.port > 0
+                && !((profile.use_tls && profile.port == 443)
+                    || (!profile.use_tls && profile.port == 80))
+            {
+                format!(":{}", profile.port)
+            } else {
+                String::new()
+            };
+            format!("{scheme}://{}{port_part}", raw_host.trim_end_matches('/'))
+        };
+
+        let host_only = endpoint
+            .strip_prefix("https://")
+            .or_else(|| endpoint.strip_prefix("http://"))
+            .unwrap_or(&endpoint)
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let (final_endpoint, host_header) = if profile.path_style {
+            (endpoint.clone(), host_only)
+        } else {
+            let scheme = if endpoint.starts_with("http://") {
+                "http"
+            } else {
+                "https"
+            };
+            let vhost = format!("{bucket}.{host_only}");
+            (format!("{scheme}://{vhost}"), vhost)
+        };
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(12))
+            .timeout_read(Duration::from_secs(30))
+            .timeout_write(Duration::from_secs(30))
+            .user_agent("ClearDiff-S3/1.3")
+            .build();
+
+        Ok(Self {
+            endpoint: final_endpoint,
+            host_header,
+            bucket,
+            region,
+            base_prefix: normalize_remote_rel_path(&profile.base_path),
+            access_key: profile.username.trim().to_string(),
+            secret_key: secret.password.clone(),
+            session_token: secret.session_token.clone(),
+            path_style: profile.path_style,
+            agent,
+        })
+    }
+
+    fn canonical_uri(&self, object_key: Option<&str>) -> String {
+        let mut parts = Vec::new();
+        if self.path_style {
+            parts.push(percent_encode_segment(&self.bucket));
+        }
+        if let Some(key) = object_key {
+            let clean = normalize_remote_rel_path(key);
+            if !clean.is_empty() {
+                for seg in clean.split('/') {
+                    parts.push(percent_encode_segment(seg));
+                }
+            }
+        }
+        if parts.is_empty() {
+            "/".into()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    }
+
+    fn signed_request(
+        &self,
+        method: &str,
+        object_key: Option<&str>,
+        query_pairs: &[(&str, &str)],
+        payload: &[u8],
+    ) -> Result<ureq::Request, String> {
+        let uri = self.canonical_uri(object_key);
+        let mut sorted_q: Vec<(String, String)> = query_pairs
+            .iter()
+            .map(|(k, v)| (percent_encode_segment(k), percent_encode_segment(v)))
+            .collect();
+        sorted_q.sort();
+        let canonical_qs = sorted_q
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let url = if canonical_qs.is_empty() {
+            format!("{}{}", self.endpoint, uri)
+        } else {
+            format!("{}{}?{}", self.endpoint, uri, canonical_qs)
+        };
+
+        let mut req = self.agent.request(method, &url);
+        let payload_hash = sha256_hex(payload);
+        let now = Utc::now();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.format("%Y%m%d").to_string();
+
+        req = req
+            .set("Host", &self.host_header)
+            .set("x-amz-content-sha256", &payload_hash)
+            .set("x-amz-date", &amz_date);
+
+        if !self.access_key.is_empty() && !self.secret_key.is_empty() {
+            let mut canonical_headers = format!(
+                "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
+                self.host_header, payload_hash, amz_date
+            );
+            let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_string();
+            if !self.session_token.is_empty() {
+                canonical_headers.push_str(&format!("x-amz-security-token:{}\n", self.session_token));
+                signed_headers.push_str(";x-amz-security-token");
+                req = req.set("x-amz-security-token", &self.session_token);
+            }
+
+            let canonical_request = format!(
+                "{}\n{}\n{}\n{}\n{}\n{}",
+                method.to_uppercase(),
+                uri,
+                canonical_qs,
+                canonical_headers,
+                signed_headers,
+                payload_hash
+            );
+            let credential_scope = format!("{date_stamp}/{}/s3/aws4_request", self.region);
+            let string_to_sign = format!(
+                "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
+                sha256_hex(canonical_request.as_bytes())
+            );
+            let signing_key = derive_sigv4_key(&self.secret_key, &date_stamp, &self.region, "s3");
+            let signature = hex_lower(&hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+            let auth = format!(
+                "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+                self.access_key, credential_scope, signed_headers, signature
+            );
+            req = req.set("Authorization", &auth);
+        }
+
+        Ok(req)
+    }
+
+    fn list_page(
+        &self,
+        prefix: &str,
+        continuation_token: Option<&str>,
+        max_keys: usize,
+    ) -> Result<S3ListPage, String> {
+        let max_s = max_keys.to_string();
+        let mut q: Vec<(&str, &str)> = vec![("list-type", "2"), ("max-keys", &max_s)];
+        if !prefix.is_empty() {
+            q.push(("prefix", prefix));
+        }
+        if let Some(tok) = continuation_token {
+            q.push(("continuation-token", tok));
+        }
+        let req = self.signed_request("GET", None, &q, b"")?;
+        let resp = req.call().map_err(|e| format!("S3 ListObjectsV2 失败: {e}"))?;
+        let xml = resp
+            .into_string()
+            .map_err(|e| format!("读取 S3 响应失败: {e}"))?;
+        parse_s3_list_xml(&xml)
+    }
+}
+
+impl RemoteBackend for S3Client {
+    fn test_connection(&self, sub_path: &str) -> Result<RemoteTestResult, String> {
+        let joined = join_remote_paths(&self.base_prefix, sub_path);
+        let prefix = if joined.is_empty() {
+            String::new()
+        } else {
+            format!("{joined}/")
+        };
+        let (items, _) = self.list_page(&prefix, None, 20)?;
+        Ok(RemoteTestResult {
+            ok: true,
+            protocol: RemoteProtocol::S3,
+            summary: format!("S3 ({}) 连接成功（采样 {} 个对象）", self.bucket, items.len()),
+            sample_entries: items.len(),
+        })
+    }
+
+    fn list_recursive(
+        &self,
+        sub_path: &str,
+        max_depth: Option<usize>,
+    ) -> Result<Vec<RemoteEntry>, String> {
+        let joined = join_remote_paths(&self.base_prefix, sub_path);
+        let prefix = if joined.is_empty() {
+            String::new()
+        } else {
+            format!("{joined}/")
+        };
+        let mut out = Vec::new();
+        let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+        let mut next_token: Option<String> = None;
+
+        loop {
+            let (objects, cont) = self.list_page(&prefix, next_token.as_deref(), 1000)?;
+            for (key, size, modified_ms) in objects {
+                let rel_raw = if !prefix.is_empty() {
+                    key.strip_prefix(&prefix).unwrap_or(&key)
+                } else {
+                    &key
+                };
+                let is_dir_marker = rel_raw.ends_with('/');
+                let rel = normalize_remote_rel_path(rel_raw);
+                if rel.is_empty() {
+                    continue;
+                }
+                let depth = rel.matches('/').count();
+                if let Some(md) = max_depth {
+                    if depth > md {
+                        continue;
+                    }
+                }
+                // Synthesize virtual parent directories so Folder Compare tree hierarchy works identically.
+                let segs: Vec<&str> = rel.split('/').collect();
+                for i in 0..segs.len().saturating_sub(if is_dir_marker { 0 } else { 1 }) {
+                    let dir_rel = segs[..=i].join("/");
+                    if seen_dirs.insert(dir_rel.clone()) {
+                        out.push(RemoteEntry {
+                            rel_path: dir_rel,
+                            is_dir: true,
+                            size: 0,
+                            modified_ms,
+                        });
+                    }
+                }
+                if !is_dir_marker {
+                    out.push(RemoteEntry {
+                        rel_path: rel,
+                        is_dir: false,
+                        size,
+                        modified_ms,
+                    });
+                }
+                if out.len() >= MAX_REMOTE_ENTRIES {
+                    break;
+                }
+            }
+            if out.len() >= MAX_REMOTE_ENTRIES {
+                break;
+            }
+            match cont {
+                Some(tok) if !tok.is_empty() => next_token = Some(tok),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_bytes(&self, full_rel_path: &str) -> Result<Vec<u8>, String> {
+        let key = join_remote_paths(&self.base_prefix, full_rel_path);
+        let req = self.signed_request("GET", Some(&key), &[], b"")?;
+        let resp = req
+            .call()
+            .map_err(|e| format!("S3 GetObject 失败 ({key}): {e}"))?;
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_REMOTE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取 S3 对象失败: {e}"))?;
+        if buf.len() as u64 > MAX_REMOTE_FILE_BYTES {
+            return Err("S3 对象体积超过 64 MB 限制 / S3 object exceeds 64 MB limit".into());
+        }
+        Ok(buf)
+    }
+
+    fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
+        let key = join_remote_paths(&self.base_prefix, full_rel_path);
+        let req = self
+            .signed_request("PUT", Some(&key), &[], data)?
+            .set("Content-Type", "application/octet-stream");
+        req.send_bytes(data)
+            .map_err(|e| format!("S3 PutObject 失败 ({key}): {e}"))?;
+        Ok(())
+    }
+
+    fn create_dir(&self, full_rel_path: &str) -> Result<(), String> {
+        // S3 uses virtual prefixes; create a 0-byte trailing-slash directory marker object.
+        let key = format!("{}/", join_remote_paths(&self.base_prefix, full_rel_path));
+        let req = self.signed_request("PUT", Some(&key), &[], b"")?;
+        req.send_bytes(b"")
+            .map_err(|e| format!("S3 创建目录占位对象失败 ({key}): {e}"))?;
+        Ok(())
+    }
+
+    fn delete_path(&self, full_rel_path: &str, _is_dir: bool) -> Result<(), String> {
+        let key = join_remote_paths(&self.base_prefix, full_rel_path);
+        let req = self.signed_request("DELETE", Some(&key), &[], b"")?;
+        req.call()
+            .map_err(|e| format!("S3 DeleteObject 失败 ({key}): {e}"))?;
+        Ok(())
+    }
+}
+
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let h = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&h);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = [0x36u8; 64];
+    let mut o_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        i_pad[i] ^= k_block[i];
+        o_pad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(i_pad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(o_pad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn derive_sigv4_key(secret_key: &str, date_stamp: &str, region: &str, service: &str) -> [u8; 32] {
+    let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    hmac_sha256(&k_service, b"aws4_request")
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex_lower(&Sha256::digest(data))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_s3_list_xml(xml: &str) -> Result<S3ListPage, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+    let mut items = Vec::new();
+    let mut in_contents = false;
+    let mut cur_tag = String::new();
+    let mut key = String::new();
+    let mut size = 0u64;
+    let mut modified_ms = 0i64;
+    let mut is_truncated = false;
+    let mut next_token = String::new();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = raw.rsplit(':').next().unwrap_or(&raw).to_string();
+                if name == "Contents" {
+                    in_contents = true;
+                    key.clear();
+                    size = 0;
+                    modified_ms = 0;
+                } else {
+                    cur_tag = name;
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                let txt = e.unescape().unwrap_or_default().trim().to_string();
+                if in_contents {
+                    match cur_tag.as_str() {
+                        "Key" => key.push_str(&txt),
+                        "Size" => {
+                            if let Ok(v) = txt.parse::<u64>() {
+                                size = v;
+                            }
+                        }
+                        "LastModified" => {
+                            if let Ok(dt) = DateTime::parse_from_rfc3339(&txt) {
+                                modified_ms = dt.timestamp_millis();
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match cur_tag.as_str() {
+                        "IsTruncated" => is_truncated = txt.eq_ignore_ascii_case("true"),
+                        "NextContinuationToken" => next_token.push_str(&txt),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = raw.rsplit(':').next().unwrap_or(&raw);
+                if name == "Contents" && in_contents {
+                    in_contents = false;
+                    if !key.is_empty() {
+                        items.push((key.clone(), size, modified_ms));
+                    }
+                } else if cur_tag == name {
+                    cur_tag.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("解析 S3 XML 响应失败: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+    let token = if is_truncated && !next_token.is_empty() {
+        Some(next_token)
+    } else {
+        None
+    };
+    Ok((items, token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn s3_sigv4_list_get_put_delete_work_against_mock_s3_server() {
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::from([(
+            "releases/v1/app.conf".to_string(),
+            b"mode=prod\n".to_vec(),
+        )])));
+        let saw_sigv4 = Arc::new(Mutex::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store_srv = Arc::clone(&store);
+        let saw_srv = Arc::clone(&saw_sigv4);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(5).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let parts: Vec<&str> = first.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let method = parts[0];
+                let target = parts[1];
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                        if k.eq_ignore_ascii_case("Authorization")
+                            && v.trim().starts_with("AWS4-HMAC-SHA256 Credential=AKIDTEST/")
+                        {
+                            *saw_srv.lock().unwrap() = true;
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut sock = stream;
+                let path_only = target.split('?').next().unwrap_or(target);
+                let key = path_only.strip_prefix("/my-bucket/").unwrap_or("");
+                if method == "GET" && target.contains("list-type=2") {
+                    let guard = store_srv.lock().unwrap();
+                    let mut contents = String::new();
+                    for (k, v) in guard.iter() {
+                        contents.push_str(&format!(
+                            "<Contents><Key>{k}</Key><Size>{}</Size><LastModified>2026-12-13T10:00:00Z</LastModified></Contents>",
+                            v.len()
+                        ));
+                    }
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if method == "GET" {
+                    let guard = store_srv.lock().unwrap();
+                    if let Some(data) = guard.get(key) {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.write_all(data);
+                    } else {
+                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                } else if method == "PUT" {
+                    store_srv.lock().unwrap().insert(key.to_string(), body);
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else if method == "DELETE" {
+                    store_srv.lock().unwrap().remove(key);
+                    let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        let profile = RemoteProfile {
+            id: "s3test".into(),
+            name: "Mock S3".into(),
+            protocol: RemoteProtocol::S3,
+            host: format!("http://{addr}"),
+            port: addr.port(),
+            username: "AKIDTEST".into(),
+            base_path: "releases".into(),
+            bucket: "my-bucket".into(),
+            region: "cn-beijing".into(),
+            use_tls: false,
+            path_style: true,
+            private_key_path: String::new(),
+            has_secret: true,
+        };
+        let secret = RemoteSecret {
+            password: "SUPERSECRETKEY".into(),
+            ..Default::default()
+        };
+        let client = S3Client::new(&profile, &secret).unwrap();
+
+        let entries = client.list_recursive("", None).unwrap();
+        assert!(*saw_sigv4.lock().unwrap(), "Expected AWS4-HMAC-SHA256 header");
+        assert!(entries.iter().any(|e| e.rel_path == "v1" && e.is_dir));
+        assert!(entries
+            .iter()
+            .any(|e| e.rel_path == "v1/app.conf" && !e.is_dir && e.size == 10));
+
+        assert_eq!(client.read_bytes("v1/app.conf").unwrap(), b"mode=prod\n");
+        client.write_bytes("v1/new.conf", b"ok=1").unwrap();
+        assert_eq!(client.read_bytes("v1/new.conf").unwrap(), b"ok=1");
+        client.delete_path("v1/new.conf", false).unwrap();
+    }
+}

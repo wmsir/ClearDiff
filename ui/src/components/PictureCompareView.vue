@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } fr
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
-import { activeLocale, localeTag, t } from '../i18n';
+import { activeLocale, localeTag, t, zhHansToZhHant } from '../i18n';
 import { compareImages, isTauriRuntime, pickFile, saveBinaryDataUrl } from '../api/ipc';
 import type { ImageCompareResult, ImageDiffStats, ImageMetaDto } from '../api/types';
 import { formatBytes } from '../utils/format';
@@ -262,7 +262,9 @@ function tr(key: string): string {
   const globalVal = t(key);
   if (globalVal !== key) return globalVal;
   const loc = localeTag();
-  return LOCAL_I18N[loc][key] ?? LOCAL_I18N['en-US'][key] ?? key;
+  if (loc === 'en-US') return LOCAL_I18N['en-US'][key] ?? key;
+  const zh = LOCAL_I18N['zh-CN'][key] ?? LOCAL_I18N['en-US'][key] ?? key;
+  return loc === 'zh-TW' ? zhHansToZhHant(zh) : zh;
 }
 
 // ---------- View state (initialized from defaultOptions) ----------

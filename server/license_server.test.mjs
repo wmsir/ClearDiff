@@ -10,7 +10,9 @@ import {
   createLicenseServer,
   generateEd25519Keypair,
   verifyLicenseToken,
+  verifyRevocationAttestation,
 } from './license_server.mjs';
+import { signAlipayRsa2 } from './payment_gateways.mjs';
 
 async function startTempServer() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleardiff-lic-srv-'));
@@ -210,5 +212,262 @@ test('portal field aliases, certificate envelope, and admin order listing work e
     assert.equal(confData.certificate.licensee, '独立开发者');
   } finally {
     await ctx.close();
+  }
+});
+
+test('server refuses to start when Ed25519 private key is not configured (fail-closed)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleardiff-failclosed-'));
+  const prevFile = process.env.CLEARDIFF_LICENSE_KEY_FILE;
+  const prevPem = process.env.CLEARDIFF_PRIVATE_KEY_PEM;
+  const prevAllow = process.env.CLEARDIFF_ALLOW_EPHEMERAL_KEY;
+  delete process.env.CLEARDIFF_LICENSE_KEY_FILE;
+  delete process.env.CLEARDIFF_PRIVATE_KEY_PEM;
+  delete process.env.CLEARDIFF_ALLOW_EPHEMERAL_KEY;
+  try {
+    assert.throws(
+      () => createLicenseServer({ dataDir: dir }),
+      /FATAL: Ed25519 signing private key is not configured/,
+    );
+    assert.throws(
+      () => createLicenseServer({ dataDir: dir, keyFile: path.join(dir, 'nonexistent.json') }),
+      /does not exist/,
+    );
+  } finally {
+    if (prevFile !== undefined) process.env.CLEARDIFF_LICENSE_KEY_FILE = prevFile;
+    if (prevPem !== undefined) process.env.CLEARDIFF_PRIVATE_KEY_PEM = prevPem;
+    if (prevAllow !== undefined) process.env.CLEARDIFF_ALLOW_EPHEMERAL_KEY = prevAllow;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('payment webhook strictly rejects missing or mismatched amountFen', async () => {
+  const ctx = await startTempServer();
+  try {
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planId: 'pro_lifetime',
+          quantity: 1,
+          payChannel: 'wechat',
+          licenseeName: 'Amount Guard User',
+        }),
+      })
+    ).json();
+
+    // Missing amountFen MUST be rejected with 400
+    const missingBody = JSON.stringify({ event: 'paid', orderId: created.order.orderId });
+    const missingSig = crypto.createHmac('sha256', ctx.webhookSecret).update(missingBody).digest('hex');
+    const r1 = await fetch(`${ctx.baseUrl}/api/v1/webhooks/payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ClearDiff-Signature': missingSig },
+      body: missingBody,
+    });
+    assert.equal(r1.status, 400);
+
+    // Mismatched amountFen MUST be rejected with 400
+    const wrongBody = JSON.stringify({ event: 'paid', orderId: created.order.orderId, amountFen: 1 });
+    const wrongSig = crypto.createHmac('sha256', ctx.webhookSecret).update(wrongBody).digest('hex');
+    const r2 = await fetch(`${ctx.baseUrl}/api/v1/webhooks/payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ClearDiff-Signature': wrongSig },
+      body: wrongBody,
+    });
+    assert.equal(r2.status, 400);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('official WeChat Pay APIv3 & Alipay RSA2 checkout, signed webhooks, and Ed25519 revocation attestation', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleardiff-pay-gw-'));
+  const edKp = generateEd25519Keypair();
+  const edPub = crypto.createPublicKey(edKp.publicKeyPem);
+  const wcMchRsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const wcPlatRsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const aliAppRsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const aliPlatRsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const apiV3Key = '0123456789abcdef0123456789abcdef'; // 32 bytes
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('/v3/pay/transactions/native')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ code_url: 'weixin://wxpay/bizpayurl?pr=mock12345' }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        alipay_trade_precreate_response: { code: '10000', qr_code: 'https://qr.alipay.com/baxmock999' },
+      }),
+    };
+  };
+
+  const { server } = createLicenseServer({
+    dataDir: dir,
+    privateKeyPem: edKp.privateKeyPem,
+    adminToken: 'gw-admin',
+    webhookSecret: 'gw-hmac',
+    fetchImpl: mockFetch,
+    gateways: {
+      wechat: {
+        mchId: '1600000001',
+        appId: 'wx1234567890abcdef',
+        serialNo: 'SERIAL001',
+        apiV3Key,
+        notifyUrl: 'https://fwpt.cn/cleardiff-api/api/v1/webhooks/wechat',
+        privateKeyPem: wcMchRsa.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+        platformPublicKeyPem: wcPlatRsa.publicKey.export({ type: 'spki', format: 'pem' }),
+      },
+      alipay: {
+        appId: '2026000000000001',
+        notifyUrl: 'https://fwpt.cn/cleardiff-api/api/v1/webhooks/alipay',
+        privateKeyPem: aliAppRsa.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+        alipayPublicKeyPem: aliPlatRsa.publicKey.export({ type: 'spki', format: 'pem' }),
+      },
+    },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const health = await (await fetch(`${baseUrl}/healthz`)).json();
+    assert.equal(health.paymentGateways.wechat, 'wechat_v3');
+    assert.equal(health.paymentGateways.alipay, 'alipay_rsa2');
+
+    // 1. WeChat Pay v3 Native order creation -> returns official code_url
+    const wcOrder = await (
+      await fetch(`${baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planId: 'pro_lifetime',
+          payChannel: 'wechat',
+          licenseeName: 'WeChat Real User',
+        }),
+      })
+    ).json();
+    assert.equal(wcOrder.payment.mode, 'official_api');
+    assert.equal(wcOrder.payment.qrCodeUrl, 'weixin://wxpay/bizpayurl?pr=mock12345');
+
+    // Encrypt & sign WeChat Pay v3 TRANSACTION.SUCCESS callback
+    const encryptWc = (obj) => {
+      const nonce = 'nonce1234567';
+      const aad = 'transaction';
+      const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(apiV3Key, 'utf8'), Buffer.from(nonce, 'utf8'));
+      cipher.setAAD(Buffer.from(aad, 'utf8'));
+      const ct = Buffer.concat([cipher.update(JSON.stringify(obj), 'utf8'), cipher.final(), cipher.getAuthTag()]);
+      return { algorithm: 'AEAD_AES_256_GCM', nonce, associated_data: aad, ciphertext: ct.toString('base64') };
+    };
+    const sendWcHook = async (eventType, plainObj) => {
+      const raw = JSON.stringify({ event_type: eventType, resource: encryptWc(plainObj) });
+      const ts = String(Math.floor(Date.now() / 1000));
+      const nonce = 'hdrnonce999';
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(`${ts}\n${nonce}\n${raw}\n`, 'utf8');
+      signer.end();
+      const sig = signer.sign(wcPlatRsa.privateKey, 'base64');
+      return fetch(`${baseUrl}/api/v1/webhooks/wechat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Wechatpay-Timestamp': ts,
+          'Wechatpay-Nonce': nonce,
+          'Wechatpay-Signature': sig,
+        },
+        body: raw,
+      });
+    };
+
+    const wcPayRes = await sendWcHook('TRANSACTION.SUCCESS', {
+      mchid: '1600000001',
+      out_trade_no: wcOrder.order.orderId,
+      transaction_id: '4200009999',
+      trade_state: 'SUCCESS',
+      amount: { total: 7900 },
+    });
+    assert.equal(wcPayRes.status, 200);
+
+    const wcPoll = await (
+      await fetch(`${baseUrl}/api/v1/orders/${wcOrder.order.orderId}`, {
+        headers: { 'X-Order-Token': wcOrder.orderToken },
+      })
+    ).json();
+    assert.equal(wcPoll.order.status, 'paid');
+    assert.ok(wcPoll.order.licenseToken.startsWith('CLEARDIFF1.'));
+
+    // Refund via WeChat webhook -> verify signed Ed25519 revocation attestation
+    const wcRefRes = await sendWcHook('REFUND.SUCCESS', {
+      mchid: '1600000001',
+      out_trade_no: wcOrder.order.orderId,
+      refund_status: 'SUCCESS',
+    });
+    assert.equal(wcRefRes.status, 200);
+
+    const verRes = await (
+      await fetch(`${baseUrl}/api/v1/license/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: wcPoll.order.licenseToken }),
+      })
+    ).json();
+    assert.equal(verRes.revoked, true);
+    assert.equal(verRes.valid, false);
+    const att = verifyRevocationAttestation(verRes.attestation, edPub);
+    assert.equal(att.valid, true);
+    assert.equal(att.payload.licenseId, wcPoll.order.licenseId);
+    assert.equal(att.payload.revoked, true);
+
+    // 2. Alipay RSA2 Precreate + Form Webhook
+    const aliOrder = await (
+      await fetch(`${baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planId: 'pro_yearly',
+          quantity: 1,
+          payChannel: 'alipay',
+          licenseeName: 'Alipay Real User',
+        }),
+      })
+    ).json();
+    assert.equal(aliOrder.payment.mode, 'official_api');
+    assert.equal(aliOrder.payment.qrCodeUrl, 'https://qr.alipay.com/baxmock999');
+
+    const aliParams = {
+      app_id: '2026000000000001',
+      out_trade_no: aliOrder.order.orderId,
+      trade_no: '202612132200149999',
+      trade_status: 'TRADE_SUCCESS',
+      total_amount: '29.00',
+      sign_type: 'RSA2',
+    };
+    const aliSign = signAlipayRsa2(
+      Object.fromEntries(Object.entries(aliParams).filter(([k]) => k !== 'sign_type')),
+      aliPlatRsa.privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    );
+    const aliForm = new URLSearchParams({ ...aliParams, sign: aliSign }).toString();
+    const aliHookRes = await fetch(`${baseUrl}/api/v1/webhooks/alipay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: aliForm,
+    });
+    assert.equal(aliHookRes.status, 200);
+    assert.equal(await aliHookRes.text(), 'success');
+
+    const aliPoll = await (
+      await fetch(`${baseUrl}/api/v1/orders/${aliOrder.order.orderId}`, {
+        headers: { 'X-Order-Token': aliOrder.orderToken },
+      })
+    ).json();
+    assert.equal(aliPoll.order.status, 'paid');
+    assert.ok(aliPoll.order.licenseToken.startsWith('CLEARDIFF1.'));
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -19,7 +19,7 @@
   "app": {
     "windows": [
       {
-        "title": "ClearDiff — 明镜比对 · 专业文件与目录对比合并工具",
+        "title": "ClearDiff",
         "width": 1400,
         "height": 900,
         "minWidth": 1024,
@@ -37,7 +37,7 @@
     "targets": "all",
     "publisher": "FWPT.CN (Baotou Qingshan Jingcheng Kechuang Studio)",
     "homepage": "https://fwpt.cn/cleardiff.html",
-    "copyright": "Copyright © 2026 包头市青山区精诚科创网络科技工作室 (FWPT.CN). All rights reserved.",
+    "copyright": "Copyright © 2026 FWPT.CN (Baotou Qingshan Jingcheng Kechuang Network Technology Studio). All rights reserved.",
     "license": "PolyForm-Noncommercial-1.0.0",
     "licenseFile": "../EULA.rtf",
     "category": "DeveloperTool",
@@ -60,7 +60,16 @@
       "icons/icon.ico"
     ],
     "macOS": {
-      "minimumSystemVersion": "11.0"
+      "minimumSystemVersion": "11.0",
+      "hardenedRuntime": true,
+      "entitlements": "Entitlements.direct.plist",
+      "infoPlist": "Info.plist",
+      "files": {
+        "Resources/PrivacyInfo.xcprivacy": "PrivacyInfo.xcprivacy",
+        "Resources/en.lproj/InfoPlist.strings": "resources/macos/en.lproj/InfoPlist.strings",
+        "Resources/zh-Hans.lproj/InfoPlist.strings": "resources/macos/zh-Hans.lproj/InfoPlist.strings",
+        "Resources/zh-Hant.lproj/InfoPlist.strings": "resources/macos/zh-Hant.lproj/InfoPlist.strings"
+      }
     },
     "windows": {
       "webviewInstallMode": {
@@ -69,7 +78,7 @@
       },
       "nsis": {
         "installMode": "both",
-        "languages": ["SimpChinese", "English"],
+        "languages": ["English", "SimpChinese", "TradChinese"],
         "displayLanguageSelector": true,
         "installerHooks": "windows/hooks.nsh"
       }

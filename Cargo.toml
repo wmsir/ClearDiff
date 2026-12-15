@@ -8,6 +8,7 @@ members = [
   "crates/cleardiff-hex",
   "crates/cleardiff-media",
   "crates/cleardiff-git",
+  "crates/cleardiff-remote",
   "src-tauri",
 ]
 

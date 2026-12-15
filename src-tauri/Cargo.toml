@@ -9,6 +9,10 @@ authors.workspace = true
 name = "cleardiff_app_lib"
 crate-type = ["rlib"]
 
+[features]
+default = []
+mac-app-store = []
+
 [[bin]]
 name = "ClearDiff"
 path = "src/main.rs"
@@ -24,11 +28,13 @@ cleardiff-table = { path = "../crates/cleardiff-table" }
 cleardiff-hex = { path = "../crates/cleardiff-hex" }
 cleardiff-media = { path = "../crates/cleardiff-media" }
 cleardiff-git = { path = "../crates/cleardiff-git" }
+cleardiff-remote = { path = "../crates/cleardiff-remote" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = "2"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 chrono.workspace = true
 tokio.workspace = true
 uuid.workspace = true
@@ -36,6 +42,7 @@ image.workspace = true
 notify = "8"
 arboard = { version = "3", default-features = false }
 ureq = { version = "2", default-features = false, features = ["tls"] }
+keyring = { version = "3.6", default-features = false, features = ["windows-native", "apple-native", "linux-native-sync-persistent", "crypto-rust"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

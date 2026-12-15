@@ -374,6 +374,19 @@ async function handleMarkAllRead() {
                   {{ t('fbLogout') }}
                 </button>
               </div>
+              <div
+                v-if="account.storageMode && account.storageMode !== 'none'"
+                class="cd-fb-meta"
+                style="margin-top: 6px"
+              >
+                {{
+                  account.storageMode === 'memoryPortable'
+                    ? t('fbStoragePortableRam')
+                    : account.storageMode === 'encryptedFallback'
+                      ? t('fbStorageEncryptedFallback')
+                      : t('fbStorageOsKeyring')
+                }}
+              </div>
             </div>
             <div class="cd-fb-danger">
               <strong>{{ t('fbDeleteTitle') }}</strong>

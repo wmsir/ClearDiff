@@ -5,15 +5,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cleardiff_core::{
-    append_audit_event, apply_document_extraction_with_options, clean_display_path, decode_bytes,
+    append_audit_event, apply_document_extraction_with_options,
+    apply_signed_revocation_attestation, clean_display_path, decode_bytes,
     detect_language_from_path, detect_session_kind, effective_text_limit_bytes,
-    enforce_policy_on_preferences, import_external_config, install_license, is_probably_binary,
-    load_enterprise_policy, load_license_status, read_recent_audit_entries,
+    enforce_policy_on_preferences, find_next_large_text_diff_window, import_external_config,
+    install_license, is_probably_binary, load_enterprise_policy, load_license_status,
+    read_active_license_token, read_large_text_window_pair, read_recent_audit_entries,
     read_text_file_with_options, remove_workspace_license, resolve_user_path,
     split_archive_virtual_path, verify_audit_log, write_text_file, AppPreferences, AuditLogEntry,
     AuditVerifyReport, DocumentExtractOptions, EffectivePolicyDto, FolderFilterPreset,
-    LicenseStatusDto, SavedSession, SessionKind, SessionStoreData, TextFileDocument, TextFileStats,
-    TextReadOptions,
+    LargeTextWindowPair, LicenseStatusDto, LineEnding, SavedSession, SessionKind, SessionStoreData,
+    TextFileDocument, TextFileStats, TextReadOptions, DEFAULT_CHUNK_LINES,
+};
+use cleardiff_remote::{
+    compare_sides_with_remote, connect_remote, is_remote_uri, read_remote_text_document,
+    write_remote_text_document, RemoteProfile, RemoteSecret, RemoteTestResult, SideSource,
 };
 use cleardiff_diff::{
     apply_patch_text, diff_texts, export_text_diff_html, export_unified_patch,
@@ -76,6 +82,7 @@ pub struct AppInfoDto {
     pub arch: String,
     pub workspace_dir: String,
     pub portable: bool,
+    pub distribution_channel: String,
 }
 
 pub struct AppState {
@@ -154,8 +161,16 @@ pub async fn check_for_update_cmd(
     channel: Option<String>,
     custom_endpoint: Option<String>,
 ) -> Result<crate::updater::UpdateCheckResult, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 版本通过 App Store 统一更新 / Updates for the Mac App Store edition are delivered exclusively through the App Store"
+                .to_string(),
+        );
+    }
     if state.policy.disable_update_checks {
-        return Err("企业策略已禁用更新检查".to_string());
+        return Err(
+            "企业策略已禁用更新检查 / Update checks are disabled by enterprise policy".to_string(),
+        );
     }
     let ch = channel.unwrap_or_else(|| "stable".to_string());
     let endpoint = state.policy.update_endpoint_url.clone().or(custom_endpoint);
@@ -164,7 +179,7 @@ pub async fn check_for_update_cmd(
         crate::updater::check(&ch, endpoint.as_deref(), prefer_portable)
     })
     .await
-    .map_err(|e| format!("检查更新线程异常：{e}"))?
+    .map_err(|e| format!("检查更新线程异常：{e} / Update check worker failed: {e}"))?
 }
 
 #[tauri::command]
@@ -225,6 +240,16 @@ pub async fn write_clipboard_text_cmd(
 
 #[tauri::command]
 pub async fn get_shell_integration_status_cmd() -> Result<ShellMenuStatus, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Ok(ShellMenuStatus {
+            supported: false,
+            registered: false,
+            platform: std::env::consts::OS.to_string(),
+            detail: "Mac App Store App Sandbox edition uses Finder Open With & drag-and-drop"
+                .to_string(),
+            saved_left_path: None,
+        });
+    }
     tokio::task::spawn_blocking(get_context_menu_status)
         .await
         .map_err(map_err)
@@ -234,13 +259,22 @@ pub async fn get_shell_integration_status_cmd() -> Result<ShellMenuStatus, Strin
 pub async fn register_shell_integration_cmd(
     locale: Option<String>,
 ) -> Result<ShellMenuStatus, String> {
-    tokio::task::spawn_blocking(move || register_context_menu(locale.as_deref().unwrap_or("zh-CN")))
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 沙盒版不支持写入系统右键服务，请使用访达「打开方式」或拖入窗口 / Finder Services registration is unavailable in the sandboxed Mac App Store build; use Open With or drag-and-drop"
+                .to_string(),
+        );
+    }
+    tokio::task::spawn_blocking(move || register_context_menu(locale.as_deref().unwrap_or("en-US")))
         .await
         .map_err(map_err)?
 }
 
 #[tauri::command]
 pub async fn unregister_shell_integration_cmd() -> Result<ShellMenuStatus, String> {
+    if cfg!(feature = "mac-app-store") {
+        return get_shell_integration_status_cmd().await;
+    }
     tokio::task::spawn_blocking(unregister_context_menu)
         .await
         .map_err(map_err)?
@@ -723,6 +757,11 @@ pub fn get_app_info_cmd(state: State<'_, AppState>) -> AppInfoDto {
         arch: std::env::consts::ARCH.to_string(),
         workspace_dir: clean_display_path(&state.workspace_dir),
         portable: state.portable,
+        distribution_channel: if cfg!(feature = "mac-app-store") {
+            "macAppStore".to_string()
+        } else {
+            "direct".to_string()
+        },
     }
 }
 
@@ -1052,6 +1091,23 @@ pub async fn read_text_file_cmd(
     encoding_override: Option<String>,
     pdf_password: Option<String>,
 ) -> Result<TextFileDocument, String> {
+    if is_remote_uri(&path) {
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        return tokio::task::spawn_blocking(move || {
+            let (profile, secret, sub_path) =
+                crate::remote_store::resolve_remote_uri(&dir, portable, &path)?;
+            read_remote_text_document(
+                &profile,
+                &secret,
+                &sub_path,
+                encoding_override.as_deref(),
+                pdf_password,
+            )
+        })
+        .await
+        .map_err(map_err)?;
+    }
     let max_bytes = state
         .store
         .read()
@@ -1211,6 +1267,54 @@ async fn read_text_file_inner(
 }
 
 #[tauri::command]
+pub async fn read_large_text_window_cmd(
+    left_path: String,
+    right_path: String,
+    window_index: usize,
+    lines_per_window: Option<usize>,
+    left_encoding: Option<String>,
+    right_encoding: Option<String>,
+) -> Result<LargeTextWindowPair, String> {
+    tokio::task::spawn_blocking(move || {
+        let lp = resolve_user_path(&left_path)?;
+        let rp = resolve_user_path(&right_path)?;
+        read_large_text_window_pair(
+            &lp,
+            &rp,
+            window_index,
+            lines_per_window.unwrap_or(DEFAULT_CHUNK_LINES),
+            left_encoding.as_deref(),
+            right_encoding.as_deref(),
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn find_next_large_text_diff_window_cmd(
+    left_path: String,
+    right_path: String,
+    from_window: usize,
+    lines_per_window: Option<usize>,
+) -> Result<Option<usize>, String> {
+    tokio::task::spawn_blocking(move || {
+        let lp = resolve_user_path(&left_path)?;
+        let rp = resolve_user_path(&right_path)?;
+        find_next_large_text_diff_window(
+            &lp,
+            &rp,
+            from_window,
+            lines_per_window.unwrap_or(DEFAULT_CHUNK_LINES),
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn read_archive_text_entry_cmd(
     state: State<'_, AppState>,
     archive_path: String,
@@ -1231,6 +1335,40 @@ pub async fn save_text_file_cmd(
     line_ending: String,
     with_bom: bool,
 ) -> Result<TextFileStats, String> {
+    if is_remote_uri(&path) {
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let path_for_res = path.clone();
+        let line_count = if content.is_empty() {
+            0
+        } else {
+            content.split('\n').count()
+        };
+        let byte_size = content.len() as u64;
+        let le = match line_ending.to_ascii_uppercase().as_str() {
+            "CRLF" => LineEnding::CrLf,
+            "CR" => LineEnding::Cr,
+            _ => LineEnding::Lf,
+        };
+        let enc_for_res = encoding.clone();
+        let le_str = le.as_str().to_string();
+        tokio::task::spawn_blocking(move || {
+            let (profile, secret, sub_path) =
+                crate::remote_store::resolve_remote_uri(&dir, portable, &path)?;
+            write_remote_text_document(&profile, &secret, &sub_path, &content, &encoding, with_bom, le)
+        })
+        .await
+        .map_err(map_err)??;
+        state.record_audit("save_remote_text", "ok", vec![path_for_res.clone()], "saved remote file");
+        return Ok(TextFileStats {
+            path: path_for_res,
+            byte_size,
+            line_count,
+            encoding: enc_for_res,
+            has_bom: with_bom,
+            line_ending: le_str,
+        });
+    }
     if let Ok(p) = resolve_user_path(&path) {
         state.watcher.mark_self_write(&p);
     }
@@ -1346,10 +1484,43 @@ pub async fn export_text_diff_html_cmd(
 
 #[tauri::command]
 pub async fn compare_folders_cmd(
+    state: State<'_, AppState>,
     left_root: String,
     right_root: String,
     options: Option<FolderCompareOptions>,
 ) -> Result<FolderCompareResult, String> {
+    if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        return tokio::task::spawn_blocking(move || {
+            let left_src = if is_remote_uri(&left_root) {
+                let (profile, secret, sub_path) =
+                    crate::remote_store::resolve_remote_uri(&dir, portable, &left_root)?;
+                SideSource::Remote {
+                    profile,
+                    secret,
+                    sub_path,
+                }
+            } else {
+                SideSource::Local(resolve_user_path(&left_root).map_err(map_err)?)
+            };
+            let right_src = if is_remote_uri(&right_root) {
+                let (profile, secret, sub_path) =
+                    crate::remote_store::resolve_remote_uri(&dir, portable, &right_root)?;
+                SideSource::Remote {
+                    profile,
+                    secret,
+                    sub_path,
+                }
+            } else {
+                SideSource::Local(resolve_user_path(&right_root).map_err(map_err)?)
+            };
+            let opts = options.unwrap_or_default();
+            compare_sides_with_remote(left_src, right_src, &opts)
+        })
+        .await
+        .map_err(map_err)?;
+    }
     tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
         let r = resolve_user_path(&right_root)?;
@@ -1507,6 +1678,36 @@ pub async fn copy_path_cmd(
     src: String,
     dst: String,
 ) -> Result<u64, String> {
+    if is_remote_uri(&src) || is_remote_uri(&dst) {
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let watcher = state.watcher.clone();
+        return tokio::task::spawn_blocking(move || -> Result<u64, String> {
+            let bytes = if is_remote_uri(&src) {
+                let (p, s, sub) = crate::remote_store::resolve_remote_uri(&dir, portable, &src)?;
+                connect_remote(&p, &s)?.read_bytes(&sub)?
+            } else {
+                let lp = resolve_user_path(&src).map_err(map_err)?;
+                std::fs::read(&lp).map_err(|e| format!("读取本地文件失败: {e}"))?
+            };
+            let len = bytes.len() as u64;
+            if is_remote_uri(&dst) {
+                let (p, s, sub) = crate::remote_store::resolve_remote_uri(&dir, portable, &dst)?;
+                connect_remote(&p, &s)?.write_bytes(&sub, &bytes)?;
+            } else {
+                let dp = resolve_user_path(&dst).map_err(map_err)?;
+                watcher.mark_self_write(&dp);
+                if let Some(parent) = dp.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(&dp, &bytes).map_err(|e| format!("写入本地文件失败: {e}"))?;
+                watcher.mark_self_write(&dp);
+            }
+            Ok(len)
+        })
+        .await
+        .map_err(map_err)?;
+    }
     let watcher = state.watcher.clone();
     tokio::task::spawn_blocking(move || {
         let s = resolve_user_path(&src)?;
@@ -1533,6 +1734,22 @@ pub async fn delete_path_cmd(
     target: String,
     permanent: Option<bool>,
 ) -> Result<(), String> {
+    if is_remote_uri(&target) {
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let target_audit = target.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let (p, s, sub) = crate::remote_store::resolve_remote_uri(&dir, portable, &target)?;
+            let backend = connect_remote(&p, &s)?;
+            backend
+                .delete_path(&sub, false)
+                .or_else(|_| backend.delete_path(&sub, true))
+        })
+        .await
+        .map_err(map_err)??;
+        state.record_audit("delete_remote_path", "ok", vec![target_audit], "deleted remote path");
+        return Ok(());
+    }
     // Enforce server preference for permanent_delete (never allow escalation from untrusted call)
     let pref_perm = state
         .store
@@ -2306,6 +2523,46 @@ pub fn remove_license_cmd(state: State<'_, AppState>) -> Result<LicenseStatusDto
 }
 
 #[tauri::command]
+pub async fn verify_license_online_cmd(
+    state: State<'_, AppState>,
+) -> Result<LicenseStatusDto, String> {
+    if state.policy.disable_update_checks {
+        return Err(
+            "企业 IT 策略已禁止联网核验，当前保持纯离线验签 / Online license check disabled by enterprise policy"
+                .into(),
+        );
+    }
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<LicenseStatusDto, String> {
+        let Some(token) = read_active_license_token(&dir) else {
+            return Ok(load_license_status(&dir));
+        };
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(8))
+            .timeout_read(std::time::Duration::from_secs(12))
+            .user_agent(&format!("ClearDiff/{}", env!("CARGO_PKG_VERSION")))
+            .build();
+        let body = serde_json::json!({ "token": token }).to_string();
+        let resp = agent
+            .post("https://fwpt.cn/cleardiff-api/api/v1/license/verify")
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+            .map_err(|e| format!("无法连接授权核验服务（离线模式不受影响）: {e}"))?;
+        let text = resp
+            .into_string()
+            .map_err(|e| format!("读取授权核验响应失败: {e}"))?;
+        let val: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("解析授权核验响应失败: {e}"))?;
+        if let Some(att) = val.get("attestation").and_then(|v| v.as_str()) {
+            apply_signed_revocation_attestation(&dir, att).map_err(map_err)?;
+        }
+        Ok(load_license_status(&dir))
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
 pub fn get_enterprise_policy_cmd(state: State<'_, AppState>) -> EffectivePolicyDto {
     state.policy.clone()
 }
@@ -2417,7 +2674,8 @@ pub async fn get_fwpt_account_cmd(
     state: State<'_, AppState>,
 ) -> Result<crate::account::AccountPublicView, String> {
     let dir = state.workspace_dir.clone();
-    tokio::task::spawn_blocking(move || crate::account::get_account_public(&dir))
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || crate::account::get_account_public(&dir, portable))
         .await
         .map_err(|e| format!("读取账号状态失败: {e}"))
 }
@@ -2429,9 +2687,12 @@ pub async fn login_fwpt_account_cmd(
     password: String,
 ) -> Result<crate::account::AccountPublicView, String> {
     let dir = state.workspace_dir.clone();
-    tokio::task::spawn_blocking(move || crate::account::login_direct(&dir, account, password))
-        .await
-        .map_err(|e| format!("登录线程异常: {e}"))?
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || {
+        crate::account::login_direct(&dir, portable, account, password)
+    })
+    .await
+    .map_err(|e| format!("登录线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2442,8 +2703,9 @@ pub async fn register_fwpt_account_cmd(
     email: String,
 ) -> Result<crate::account::AccountPublicView, String> {
     let dir = state.workspace_dir.clone();
+    let portable = state.portable;
     tokio::task::spawn_blocking(move || {
-        crate::account::register_direct(&dir, username, password, email)
+        crate::account::register_direct(&dir, portable, username, password, email)
     })
     .await
     .map_err(|e| format!("注册线程异常: {e}"))?
@@ -2452,7 +2714,8 @@ pub async fn register_fwpt_account_cmd(
 #[tauri::command]
 pub async fn logout_fwpt_account_cmd(state: State<'_, AppState>) -> Result<(), String> {
     let dir = state.workspace_dir.clone();
-    tokio::task::spawn_blocking(move || crate::account::logout(&dir))
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || crate::account::logout(&dir, portable))
         .await
         .map_err(|e| format!("退出登录失败: {e}"))
 }
@@ -2463,7 +2726,8 @@ pub async fn delete_fwpt_account_cmd(
     password: String,
 ) -> Result<String, String> {
     let dir = state.workspace_dir.clone();
-    tokio::task::spawn_blocking(move || crate::account::delete_account(&dir, password))
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || crate::account::delete_account(&dir, portable, password))
         .await
         .map_err(|e| format!("注销线程异常: {e}"))?
 }
@@ -2474,7 +2738,8 @@ pub async fn submit_app_feedback_cmd(
     input: crate::account::FeedbackSubmitInput,
 ) -> Result<serde_json::Value, String> {
     let dir = state.workspace_dir.clone();
-    tokio::task::spawn_blocking(move || crate::account::submit_feedback(&dir, input))
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || crate::account::submit_feedback(&dir, portable, input))
         .await
         .map_err(|e| format!("提交反馈异常: {e}"))?
 }
@@ -2484,7 +2749,8 @@ pub async fn list_my_feedbacks_cmd(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let dir = state.workspace_dir.clone();
-    tokio::task::spawn_blocking(move || crate::account::list_my_feedbacks(&dir))
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || crate::account::list_my_feedbacks(&dir, portable))
         .await
         .map_err(|e| format!("查询反馈列表异常: {e}"))?
 }
@@ -2496,12 +2762,80 @@ pub async fn mark_feedback_read_cmd(
     all: Option<bool>,
 ) -> Result<(), String> {
     let dir = state.workspace_dir.clone();
+    let portable = state.portable;
     let mark_all = all.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        crate::account::mark_feedback_read(&dir, feedback_id, mark_all)
+        crate::account::mark_feedback_read(&dir, portable, feedback_id, mark_all)
     })
     .await
     .map_err(|e| format!("标记已读异常: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_remote_profiles_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<RemoteProfile>, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || crate::remote_store::load_profiles(&dir, portable))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn save_remote_profile_cmd(
+    state: State<'_, AppState>,
+    profile: RemoteProfile,
+    secret: Option<RemoteSecret>,
+) -> Result<RemoteProfile, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || {
+        crate::remote_store::upsert_profile(&dir, portable, profile, secret)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn delete_remote_profile_cmd(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || crate::remote_store::delete_profile(&dir, portable, &id))
+        .await
+        .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn test_remote_profile_cmd(
+    state: State<'_, AppState>,
+    profile: RemoteProfile,
+    secret: Option<RemoteSecret>,
+) -> Result<RemoteTestResult, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    tokio::task::spawn_blocking(move || {
+        let effective_secret = match secret {
+            Some(s)
+                if !s.password.is_empty()
+                    || !s.private_key_passphrase.is_empty()
+                    || !s.session_token.is_empty() =>
+            {
+                s
+            }
+            _ if !profile.id.is_empty() => {
+                crate::remote_store::load_secret_for_profile(&dir, portable, &profile.id)
+            }
+            _ => RemoteSecret::default(),
+        };
+        let backend = connect_remote(&profile, &effective_secret)?;
+        backend.test_connection("")
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[cfg(test)]

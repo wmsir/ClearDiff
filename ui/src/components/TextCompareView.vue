@@ -7,10 +7,13 @@ import {
   diffTexts,
   exportTextDiffHtml,
   exportUnifiedPatch,
+  findNextLargeTextDiffWindow,
   getHarmonyFileSize,
   isHarmonyRuntime,
+  isTauriRuntime,
   pickFile,
   readClipboardText,
+  readLargeTextWindow,
   readTextFile,
   saveExportReport,
   saveFileDialog,
@@ -330,6 +333,16 @@ const scrollViewportWidth = ref(900);
 const diffError = ref<string | null>(null);
 const computing = ref(false);
 const flashMovedId = ref<number | null>(null);
+
+// Large-file (>64 MB) streaming chunked compare state
+const chunkModeActive = ref(false);
+const chunkWindowIndex = ref(0);
+const chunkTotalWindows = ref(1);
+const chunkLinesPerWindow = ref(2000);
+const chunkLeftStartLine = ref(1);
+const chunkRightStartLine = ref(1);
+const chunkScanningNext = ref(false);
+const chunkJumpInput = ref('1');
 
 const findInputRef = ref<HTMLInputElement | null>(null);
 const replaceInputRef = ref<HTMLInputElement | null>(null);
@@ -1045,6 +1058,18 @@ async function computeDiff() {
     const rawRes = await diffTexts(leftText.value, rightText.value, opts);
     if (seq !== diffSeq) return;
     const res = annotateMovedBlocks(rawRes, opts);
+    if (chunkModeActive.value && (chunkLeftStartLine.value > 1 || chunkRightStartLine.value > 1)) {
+      const lOff = chunkLeftStartLine.value - 1;
+      const rOff = chunkRightStartLine.value - 1;
+      for (const row of res.rows) {
+        if (row.leftLineNo != null) row.leftLineNo += lOff;
+        if (row.rightLineNo != null) row.rightLineNo += rOff;
+      }
+      for (const h of res.hunks) {
+        h.leftStartLine += lOff;
+        h.rightStartLine += rOff;
+      }
+    }
     diffResult.value = res;
 
     // Prune bookmarks referencing line numbers past EOF
@@ -1088,6 +1113,70 @@ async function computeDiff() {
   } finally {
     if (seq === diffSeq) computing.value = false;
   }
+}
+
+async function loadLargeChunkWindow(targetWindow: number) {
+  const lp = leftPathInput.value.trim();
+  const rp = rightPathInput.value.trim();
+  if (!lp || !rp || !isTauriRuntime()) return;
+  try {
+    const win = await readLargeTextWindow(lp, rp, Math.max(0, targetWindow), chunkLinesPerWindow.value);
+    chunkModeActive.value = true;
+    chunkWindowIndex.value = win.windowIndex;
+    chunkTotalWindows.value = win.totalWindows;
+    chunkLinesPerWindow.value = win.linesPerWindow;
+    chunkLeftStartLine.value = win.leftStartLine;
+    chunkRightStartLine.value = win.rightStartLine;
+    chunkJumpInput.value = String(win.windowIndex + 1);
+
+    leftText.value = win.leftContent;
+    rightText.value = win.rightContent;
+    leftSourceFormat.value = '';
+    rightSourceFormat.value = '';
+    leftExtractionNote.value = '';
+    rightExtractionNote.value = '';
+    leftLocked.value = true;
+    rightLocked.value = true;
+    leftEncoding.value = win.leftMeta.hasBom && win.leftMeta.encoding === 'UTF-8' ? 'UTF-8 BOM' : win.leftMeta.encoding;
+    rightEncoding.value = win.rightMeta.hasBom && win.rightMeta.encoding === 'UTF-8' ? 'UTF-8 BOM' : win.rightMeta.encoding;
+    leftEol.value = win.leftMeta.lineEnding === 'MIXED' ? 'LF' : win.leftMeta.lineEnding;
+    rightEol.value = win.rightMeta.lineEnding === 'MIXED' ? 'LF' : win.rightMeta.lineEnding;
+    leftLang.value = win.leftMeta.language;
+    rightLang.value = win.rightMeta.language;
+    leftDirty.value = false;
+    rightDirty.value = false;
+
+    await computeDiff();
+    if (scrollContainer.value) scrollContainer.value.scrollTop = 0;
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+async function jumpToNextLargeDiffWindow() {
+  const lp = leftPathInput.value.trim();
+  const rp = rightPathInput.value.trim();
+  if (!lp || !rp || chunkScanningNext.value) return;
+  chunkScanningNext.value = true;
+  try {
+    const nextIdx = await findNextLargeTextDiffWindow(lp, rp, chunkWindowIndex.value, chunkLinesPerWindow.value);
+    if (nextIdx === null) {
+      emit('notify', t('largeChunkNoMoreDiff'), 'info');
+    } else {
+      await loadLargeChunkWindow(nextIdx);
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    chunkScanningNext.value = false;
+  }
+}
+
+async function handleJumpChunkSubmit() {
+  const num = Number.parseInt(chunkJumpInput.value, 10);
+  if (Number.isNaN(num)) return;
+  const clamped = Math.max(1, Math.min(chunkTotalWindows.value, num));
+  await loadLargeChunkWindow(clamped - 1);
 }
 
 async function loadSide(
@@ -1139,6 +1228,15 @@ async function loadSide(
         break;
       } catch (readErr) {
         const msg = String(readErr);
+        if (
+          isTauriRuntime() &&
+          (msg.includes('超过文本对比上限') || msg.includes('exceeds') || msg.includes('FileTooLarge')) &&
+          leftPathInput.value.trim() &&
+          rightPathInput.value.trim()
+        ) {
+          await loadLargeChunkWindow(0);
+          return;
+        }
         if (msg.includes('[CLEARDIFF_PDF_ENCRYPTED]')) {
           const entered = await appPrompt(
             attempt === 0
@@ -1164,6 +1262,11 @@ async function loadSide(
       }
     }
     if (!doc) return;
+    chunkModeActive.value = false;
+    chunkWindowIndex.value = 0;
+    chunkTotalWindows.value = 1;
+    chunkLeftStartLine.value = 1;
+    chunkRightStartLine.value = 1;
     if (side === 'left') {
       leftText.value = doc.content;
       leftSourceFormat.value = doc.sourceFormat || '';
@@ -3874,6 +3977,58 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Large-File (>64 MB) Streaming Chunk Navigation Bar -->
+    <div v-if="chunkModeActive" class="td-chunk-bar">
+      <span class="td-chunk-info">
+        {{
+          t('largeChunkBanner', {
+            cur: chunkWindowIndex + 1,
+            total: chunkTotalWindows,
+            leftStart: chunkLeftStartLine,
+            rightStart: chunkRightStartLine,
+          })
+        }}
+      </span>
+      <div class="td-chunk-actions">
+        <button
+          type="button"
+          class="btn sm"
+          :disabled="chunkWindowIndex <= 0"
+          @click="loadLargeChunkWindow(chunkWindowIndex - 1)"
+        >
+          {{ t('largeChunkPrev') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          :disabled="chunkWindowIndex + 1 >= chunkTotalWindows"
+          @click="loadLargeChunkWindow(chunkWindowIndex + 1)"
+        >
+          {{ t('largeChunkNext') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm primary"
+          :disabled="chunkScanningNext || chunkWindowIndex + 1 >= chunkTotalWindows"
+          @click="jumpToNextLargeDiffWindow"
+        >
+          {{ chunkScanningNext ? t('largeChunkScanning') : t('largeChunkNextDiff') }}
+        </button>
+        <form style="display: inline-flex; align-items: center; gap: 4px" @submit.prevent="handleJumpChunkSubmit">
+          <input
+            v-model="chunkJumpInput"
+            type="number"
+            min="1"
+            :max="chunkTotalWindows"
+            class="input"
+            style="width: 68px; height: 24px; font-size: 11.5px"
+            :aria-label="t('largeChunkJumpLabel')"
+          />
+          <button type="submit" class="btn sm ghost">{{ t('largeChunkJumpLabel') }}</button>
+        </form>
+      </div>
+    </div>
+
     <!-- Raw Direct Dual Editor Mode -->
     <div v-if="editRawMode" class="raw-edit-grid">
       <textarea
@@ -5471,5 +5626,26 @@ mark.find-hl {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+.td-chunk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.td-chunk-info {
+  font-weight: 600;
+  color: var(--accent, #2563eb);
+}
+.td-chunk-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 </style>

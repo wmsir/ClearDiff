@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
-import { localeTag, t, tr } from '../i18n';
+import { localeTag, t, tr, zhHansToZhHant } from '../i18n';
 import {
   checkoutGitFile,
   compareGitCommit,
@@ -345,7 +345,9 @@ function gt(key: string): string {
   const fromGlobal = t(key);
   if (fromGlobal !== key) return fromGlobal;
   const loc = localeTag();
-  return LOCAL_I18N[loc][key] ?? LOCAL_I18N['zh-CN'][key] ?? key;
+  if (loc === 'en-US') return LOCAL_I18N['en-US'][key] ?? key;
+  const zh = LOCAL_I18N['zh-CN'][key] ?? LOCAL_I18N['en-US'][key] ?? key;
+  return loc === 'zh-TW' ? zhHansToZhHant(zh) : zh;
 }
 
 type StatusFilter = 'all' | 'modified' | 'added' | 'deleted' | 'renamed' | 'conflict';

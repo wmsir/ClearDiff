@@ -8,6 +8,7 @@ import {
   findDuplicateFiles,
   getIdeIntegrationSnippets,
   importExternalConfig,
+  isAppStoreBuild,
   isHarmonyRuntime,
   isTauriRuntime,
   openExternalUrl,
@@ -17,6 +18,7 @@ import {
   revealInExplorer,
   revokeHarmonyPrivacyConsent,
   verifyAuditLog,
+  verifyLicenseOnline,
   writeClipboardText,
 } from '../api/ipc';
 import type {
@@ -80,6 +82,9 @@ const activeCmdIndex = ref(0);
 const paletteInputRef = ref<HTMLInputElement | null>(null);
 const cmdListRef = ref<HTMLDivElement | null>(null);
 const isHarmony = computed(() => isHarmonyRuntime());
+const isMacAppStore = computed(
+  () => isAppStoreBuild() || props.appInfo?.distributionChannel === 'macAppStore',
+);
 const APP_VERSION = __APP_VERSION__;
 const aboutLegalTab = ref<'summary' | 'license' | 'privacy' | 'terms' | 'notices'>('summary');
 const ideSnippets = ref<IdeIntegrationSnippetDto[]>([]);
@@ -209,6 +214,24 @@ async function handleRemoveLicense() {
   }
 }
 
+async function handleVerifyLicenseOnline() {
+  if (licenseBusy.value || isHarmony.value) return;
+  licenseBusy.value = true;
+  try {
+    const st = await verifyLicenseOnline();
+    emit('license-updated', st);
+    if (st.state === 'revoked') {
+      emit('notify', st.error || t('licenseRevokedTag'), 'error');
+    } else {
+      emit('notify', t('licenseVerifyOnlineOk'), 'success');
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    licenseBusy.value = false;
+  }
+}
+
 async function handleVerifyAuditLog() {
   if (auditBusy.value) return;
   auditBusy.value = true;
@@ -323,73 +346,89 @@ Folder sync, 3-way folder merge, in-place save, rename, and delete modify the lo
 3. Governing Law & Contact
 Governed by the laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-terms.html. Support: admin@fwpt.cn.`;
 
-const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生效日期：2026 年 12 月 12 日）
+const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生效日期：2026 年 12 月 13 日）
 
 一、运营主体
-本软件（Windows / macOS / Linux 桌面版，标识：cn.fwpt.cleardiff）由 FWPT.CN（主体备案号：陕ICP备2026025219号-1）独立开发与运营。
+本软件（Windows / macOS / Linux 桌面版，标识：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，品牌：FWPT.CN，网站备案号：陕ICP备2026025219号-1）独立开发与运营。
 
-二、纯本地计算与零文件内容上传
-1. 所有文件夹比较/同步/三方合并、文本差异与三路合并、补丁、表格/Excel、十六进制、图片、Git 仓库审查及无头 CLI 报告均完全在您的本地设备离线执行。
-2. 本软件无需登录账号，不收集、不上传任何个人身份信息、文件内容、目录路径、Git 凭据或行为遥测统计。
-3. 会话收藏、过滤预设与偏好设置仅存储于本机应用数据目录（或便携模式同目录 cleardiff-workspace/）。
+二、核心比对纯本地计算（免登录、绝不上传文件内容）
+1. 所有文件夹比较/同步/三方合并、文本与超 64MB 大文件分段比较、三路合并、补丁、办公文档正文比对、表格/Excel、十六进制、图片、Git 仓库审查及无头 CLI 报告均完全在本机离线执行，无需登录账号即可完整使用。
+2. 任何情况下绝不向 FWPT 服务器上传您对比的文件内容、目录路径或 Git 凭据。
+3. 会话收藏、过滤预设与偏好设置仅存储于本机应用数据目录（便携版存于同目录 cleardiff-workspace/）。
 
-三、唯一可选网络请求：版本更新检查
-1. 仅在您未关闭「偏好设置 → 启动时自动检查新版本」或您主动点击「检查更新」时，桌面端会向 https://fwpt.cn/downloads/cleardiff/latest.json（优先国内镜像）及回退源 https://api.github.com 发起只读 HTTPS GET 请求以获取公开版本号与发布页链接。
-2. 该请求不携带账号、设备指纹、文件内容或用户数据；您可随时在「偏好设置」中关闭自动检查更新，实现 100% 物理断网运行。
+三、可选账号、意见反馈与可控联网功能（可随时关闭或注销）
+1. 可选 FWPT OneID 通行证与意见反馈：仅在您主动注册/登录 OneID 或提交反馈时，通过 HTTPS (PKCE S256) 收集用户名、邮箱、密码（服务端加盐单向哈希存储）及反馈内容与可选诊断摘要；本地访问/刷新令牌托管于操作系统凭据库（Windows 凭据管理器 / macOS 钥匙串 / Linux 密钥环），便携模式仅驻留内存不写入 U 盘。您可在「账号与反馈 → 账号安全」随时永久注销账号。
+2. 可选匿名版本活跃统计：在您确认隐私提示且未在偏好设置关闭、且企业策略未禁联时，向 fwpt.cn/api/v1/inquiry/device-ping 发送随机匿名 deviceId、版本号、系统/架构、渠道、语言与屏幕分辨率（不关联个人身份或文件内容），可在「偏好设置」一键关闭。
+3. 版本更新检查与可选证书吊销核验：仅在未关闭自动检查更新时请求公开更新清单；商业授权 .cdlic 默认纯离线 Ed25519 验签，用户可手动点击或自愿开启定期在线吊销核验（校验服务端 Ed25519 签名回执）。
+4. 远程对比连接：用户主动配置 FTP/FTPS、SFTP、WebDAV 或 S3 时直连用户目标服务器，不经由 FWPT 中转，远程密钥托管于本机系统凭据库。
 
-四、本地运行日志与手动诊断导出
-为协助排查偶发崩溃或异常，桌面端会在本地 logs/ 目录保存滚动运行日志与崩溃堆栈（不包含您的对比文件内容），绝不自动上报。仅当您主动点击「导出诊断信息」并自行发送给技术支持（admin@fwpt.cn）时，相关报告才会离开本机。
+四、数据保存期限与注销规则
+• OneID 账号资料：账号存续期间保存；永久注销后令牌立即作废，个人资料在 15 个工作日内永久删除或匿名化。
+• 意见反馈记录：最长保存 24 个月，账号注销后 15 个工作日内脱敏/清理个人标识。
+• 商业订单与开票台账：依据《电子商务法》及财税法规保留不少于 3 年；原始网络访问日志依《网络安全法》保留 6 个月（180 天）后自动滚动删除。
+• 本地 logs/ 日志与可选 audit.jsonl 审计日志仅存于本机、绝不自动上报。
 
 五、联系与在线全文
-完整跨平台隐私政策：https://fwpt.cn/cleardiff-privacy.html ｜ 支持邮箱：admin@fwpt.cn`;
+完整跨平台隐私政策：https://fwpt.cn/cleardiff-privacy.html ｜ 隐私合规邮箱：admin@fwpt.cn（15 个工作日内回复）`;
 
-const DESKTOP_PRIVACY_TEXT_EN = `ClearDiff Desktop Privacy Policy (Effective: Dec 12, 2026)
+const DESKTOP_PRIVACY_TEXT_EN = `ClearDiff Desktop Privacy Policy (Effective: Dec 13, 2026)
 
 1. Operator
-ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is developed and operated by FWPT.CN (ICP: 陕ICP备2026025219号-1).
+ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (USCC: 92150204MA7N301753, FWPT.CN, ICP: 陕ICP备2026025219号-1).
 
-2. 100% Local Computation & Zero Telemetry
-- All folder, text, 3-way merge, patch, table/Excel, hex, image, Git review, and headless CLI operations run entirely locally on your machine.
-- No account sign-in is required. We never collect or transmit file contents, directory paths, Git credentials, device IDs, or usage telemetry.
+2. 100% Local Core Computation (No Login Required, Zero File Uploads)
+- All folder, text, >64 MB chunked large-file, 3-way merge, patch, Office/PDF, table/Excel, hex, image, Git review, and headless CLI operations run locally. File contents and local paths are NEVER uploaded.
 
-3. Single Optional Network Call: Update Check
-- Only when "Automatically check for updates on startup" is enabled (opt-out anytime in Preferences) or when you manually click "Check for Updates", ClearDiff sends a read-only HTTPS GET request to https://fwpt.cn/downloads/cleardiff/latest.json (with fallback to https://api.github.com) solely to retrieve public release metadata.
+3. Optional Network Features (All Controllable / Opt-Out)
+- Optional FWPT OneID Account & Feedback: Only when you voluntarily sign in or register, ClearDiff uses HTTPS + OAuth2 PKCE (S256) to process username, email, password (salted one-way hash server-side), and submitted feedback. Local tokens are stored in your OS Credential Manager / Keychain / Keyring (RAM-only in portable mode, never written to USB drives). Self-service permanent deletion is available inside the app.
+- Optional Anonymous Version Heartbeat: After privacy acknowledgment (unless opted out in Preferences or blocked by enterprise policy), ClearDiff sends a minimal heartbeat (random deviceId, version, OS/arch, channel, locale, screen) to fwpt.cn/api/v1/inquiry/device-ping — never linked to files or accounts.
+- Update Checks & Optional Online License Revocation Check: Signed update checks can be disabled anytime in Preferences or policy.json. Commercial .cdlic licenses verify offline via Ed25519 by default; manual or opt-in periodic online status verification validates signed revocation attestations.
+- Remote Compare (FTP/FTPS, SFTP, WebDAV, S3): Connects directly to your own server without FWPT relay; secrets are stored in your OS credential vault.
 
-4. Local Logs & User-Initiated Diagnostics
-- Lightweight rolling logs and crash backtraces (containing zero user file content) are stored locally under <workspace>/logs/ and are NEVER uploaded automatically. Reports leave your machine only if you explicitly click "Export Diagnostics" and choose to share them.
+4. Data Retention & Deletion
+- OneID accounts: tokens revoked immediately upon deletion; personal data deleted or anonymized within 15 business days.
+- Feedback tickets: retained up to 24 months (personal identifiers scrubbed on account deletion).
+- Commercial orders & invoices: retained >= 3 years per PRC E-Commerce & tax law; security IP logs retained 180 days per PRC Cybersecurity Law.
+- Local rolling logs & optional audit.jsonl stay strictly on-device and are never auto-uploaded.
 
 5. Contact & Online Policy
 https://fwpt.cn/cleardiff-privacy.html · Support: admin@fwpt.cn`;
 
-const DESKTOP_EULA_TEXT = `明镜比对 ClearDiff 最终用户许可协议 EULA（更新日期：2026 年 12 月 12 日）
+const DESKTOP_EULA_TEXT = `明镜比对 ClearDiff 最终用户许可协议 EULA 与账号条款（更新日期：2026 年 12 月 13 日）
 
 1. 授权模式、明码标价与离线 Ed25519 数字证书
 - 非商业免费使用：依据 PolyForm Noncommercial License 1.0.0（原文），个人学习、学术研究、非营利及符合协议的公共机构可在严格非商业目的下免费使用。（v1.0.16 及此前历史版本保留发布时的 MIT 许可。）
-- 商业授权与离线证书：企业内部生产、商业交付、CI/CD 无头流水线、商用分发或 OEM 用途须取得商业授权（个人 Pro ¥29/年且累计满 3 年自动转永久，或 ¥79 永久买断；团队版 ¥199/席位含无头 CLI；企业站点与信创定制）。官网付款后自动签发 Ed25519 离线 .cdlic 证书，客户端内置只读公钥纯离线验签。未经书面同意不得转售、出租或擅自转让商业授权。
+- 商业授权与离线证书：企业内部生产、商业交付、CI/CD 无头流水线、商用分发或 OEM 用途须取得商业授权（个人 Pro ¥29/年且累计满 3 年自动转永久，或 ¥79 永久买断；团队版 ¥199/席位含无头 CLI；企业站点与信创定制）。官网付款后自动签发 Ed25519 离线 .cdlic 证书。
 
-2. 本地文件操作与责任上限
-文件夹同步、三方合并、原地编辑保存、重命名及删除会直接修改您选定的本地目录或文件。执行批量写操作前请务必核对预览并备份重要数据。软件按“现状 (AS IS)”提供；对付费商业授权的累计赔偿责任上限不超过您就当前授权周期实际支付的授权费用。
+2. FWPT OneID 可选账号与意见反馈条款
+- 核心比对功能免登录离线使用；OneID 仅作为可选账号用于意见反馈与官方回复追踪。您应妥善保管密码，不得发布违法侵权内容；可随时在客户端自助永久注销账号（个人资料 15 个工作日内删除或匿名化，不影响已购离线 .cdlic 证书）。
 
-3. 升级与退款政策
-- 同主版本（v1.x）内修复与常规迭代免费；跨大版本升级按授权维护期政策执行。
-- 若因本软件自身重大缺陷导致在受支持系统上无法安装或启动且 7 个工作日内无法解决，自付款起 14 个自然日内可凭订单向 admin@fwpt.cn 申请全额退款。
+3. 本地及远程文件操作与责任上限
+文件夹同步、三方合并、原地编辑保存、重命名、删除及桌面端远程对比同步（FTP/FTPS、SFTP、WebDAV、S3）会直接修改您选定的本地或远程目标。执行前请核对预览并备份重要数据。对付费商业授权的累计赔偿责任上限不超过您就当前授权周期实际支付的授权费用。
 
-4. 在线全文与法律适用
-适用中华人民共和国法律。在线条款：https://fwpt.cn/cleardiff-terms.html ｜ 商业与支持：admin@fwpt.cn`;
+4. 升级、14 日退款与证书吊销机制
+- 同主版本（v1.x）内修复与常规迭代免费；付款后 14 个自然日内因重大缺陷导致在受支持系统无法安装/启动且 7 个工作日内无法解决的，支持 100% 全额退款。
+- 退款后服务端立即标记对应证书为已吊销；纯离线环境不强制联网校验，联网桌面端支持手动或自愿开启定期在线吊销核验。无论是否联网，退款后均不得继续将该证书用于商业用途。
 
-const DESKTOP_EULA_TEXT_EN = `ClearDiff End User License Agreement (Updated: Dec 12, 2026)
+5. 在线全文与法律适用
+适用中华人民共和国法律（管辖地：内蒙古自治区包头市青山区）。在线条款：https://fwpt.cn/cleardiff-terms.html ｜ 商业与支持：admin@fwpt.cn`;
+
+const DESKTOP_EULA_TEXT_EN = `ClearDiff End User License Agreement & Account Terms (Updated: Dec 13, 2026)
 
 1. License Scope & Offline Ed25519 Certificates
-- Noncommercial personal, academic, nonprofit, and qualifying public-sector use is free verbatim under PolyForm Noncommercial License 1.0.0 (versions v1.0.16 and earlier remain under MIT).
-- Commercial, enterprise internal production, CI/CD CLI automation, OEM, or monetized use requires a Commercial License (Personal Pro CNY 29/yr auto-upgrading to lifetime after 3 cumulative years or CNY 79 lifetime; Team CNY 199/seat incl. headless CLI; Enterprise custom), delivered as offline Ed25519 .cdlic certificates verified locally with zero activation server tracking. Commercial licenses are non-transferable without written consent.
+- Noncommercial personal, academic, nonprofit, and qualifying public-sector use is free verbatim under PolyForm Noncommercial License 1.0.0 (v1.0.16 and earlier remain MIT).
+- Commercial, enterprise internal production, CI/CD CLI automation, OEM, or monetized use requires a Commercial License (Personal Pro CNY 29/yr auto-upgrading to lifetime after 3 cumulative years or CNY 79 lifetime; Team CNY 199/seat incl. headless CLI; Enterprise custom), delivered as offline Ed25519 .cdlic certificates.
 
-2. Local Safety & Limitation of Liability
-Sync, 3-way merge, save, rename, and delete modify local files you choose. Always verify previews and keep backups. Software is provided "AS IS"; aggregate liability for paid licenses is capped at fees paid for the current term.
+2. Optional FWPT OneID Account & Feedback Terms
+- Core comparison requires zero login. Desktop users may optionally use FWPT OneID for tracked feedback & replies. Self-service permanent account deletion is available in-app (erased/anonymized within 15 business days; offline .cdlic certificates remain unaffected).
 
-3. Upgrades & Refunds
-Minor/patch updates within the same major version (v1.x) are free; major upgrades follow active upgrade protection. Full refund within 14 calendar days if a verified critical defect prevents core operation on a supported OS and cannot be resolved within 7 business days.
+3. Local & Remote File Safety and Liability Cap
+Sync, 3-way merge, save, rename, delete, and remote compare/sync (FTP/FTPS, SFTP, WebDAV, S3) modify targets you choose. Always verify previews and maintain backups. Aggregate liability for paid licenses is capped at fees paid for the current term.
 
-4. Governing Law & Contact
+4. Upgrades, 14-Day Refund & Revocation
+Minor/patch updates within v1.x are free. Full refund within 14 calendar days for verified unresolved critical defects (within 7 business days). Refunded certificates are revoked in the official ledger; offline clients are never forced online while networked clients support optional signed online revocation checks, and continued commercial use of a refunded license is prohibited.
+
+5. Governing Law & Contact
 Laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-terms.html · admin@fwpt.cn`;
 
 const HARMONY_NOTICES_SUMMARY = `明镜比对 ClearDiff 开源与第三方组件声明
@@ -467,7 +506,7 @@ const sessionNameInputRef = ref<HTMLInputElement | null>(null);
 
 function buildLocalPrefs(src: AppPreferences): AppPreferences {
   return {
-    locale: src.locale || 'zh-CN',
+    locale: src.locale || 'auto',
     theme: src.theme || 'light',
     fontSize: src.fontSize ?? 13,
     tabSize: src.tabSize ?? 4,
@@ -486,6 +525,8 @@ function buildLocalPrefs(src: AppPreferences): AppPreferences {
     permanentDelete: src.permanentDelete ?? false,
     enableAuditLog: src.enableAuditLog ?? false,
     maxTextFileMb: src.maxTextFileMb ?? 64,
+    allowAnonymousTelemetry: src.allowAnonymousTelemetry ?? true,
+    onlineLicenseRevocationCheck: src.onlineLicenseRevocationCheck ?? false,
   };
 }
 
@@ -577,7 +618,9 @@ const commands = computed(() => {
     { id: 'modal:about', label: isHarmony.value ? t('privacyAndAbout') : t('about'), icon: 'check' },
   ];
   if (!isHarmony.value) {
-    list.push({ id: 'action:checkUpdates', label: t('cmdCheckUpdates'), icon: 'update' });
+    if (!isMacAppStore.value) {
+      list.push({ id: 'action:checkUpdates', label: t('cmdCheckUpdates'), icon: 'update' });
+    }
     list.push({ id: 'action:exportDiagnostics', label: t('cmdExportDiagnostics'), icon: 'download' });
   }
   return list;
@@ -925,8 +968,10 @@ function applyPreferences() {
           <label class="form-row">
             <span>{{ t('prefLocale') }}</span>
             <select v-model="localPrefs.locale" class="select">
-              <option value="zh-CN">简体中文</option>
+              <option value="auto">{{ t('prefLocaleAuto') }}</option>
               <option value="en-US">English</option>
+              <option value="zh-CN">简体中文</option>
+              <option value="zh-TW">繁體中文</option>
             </select>
           </label>
           <label class="form-row">
@@ -1000,12 +1045,12 @@ function applyPreferences() {
           <label v-if="!isHarmony" class="form-check">
             <input v-model="localPrefs.autoRefresh" type="checkbox" /> {{ t('prefAutoRefresh') }}
           </label>
-          <label v-if="!isHarmony" class="form-check">
+          <label v-if="!isHarmony && !isMacAppStore" class="form-check">
             <input v-model="localPrefs.checkUpdates" type="checkbox" :disabled="isPolicyLocked('checkUpdates')" />
             {{ t('prefCheckUpdates') }}
             <span v-if="isPolicyLocked('checkUpdates')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
           </label>
-          <div v-if="!isHarmony" class="pref-channel-row">
+          <div v-if="!isHarmony && !isMacAppStore" class="pref-channel-row">
             <span>{{ t('prefUpdateChannel') }}</span>
             <select v-model="localPrefs.updateChannel" class="select" style="width: 190px">
               <option value="stable">{{ t('prefChannelStable') }}</option>
@@ -1027,6 +1072,22 @@ function applyPreferences() {
               style="width: 110px"
             />
           </div>
+          <label v-if="!isHarmony && !isMacAppStore" class="form-check">
+            <input
+              v-model="localPrefs.allowAnonymousTelemetry"
+              type="checkbox"
+              :disabled="isPolicyLocked('checkUpdates')"
+            />
+            {{ t('prefAllowTelemetry') }}
+          </label>
+          <label v-if="!isHarmony && isTauriRuntime()" class="form-check">
+            <input
+              v-model="localPrefs.onlineLicenseRevocationCheck"
+              type="checkbox"
+              :disabled="isPolicyLocked('checkUpdates')"
+            />
+            {{ t('prefOnlineRevocationCheck') }}
+          </label>
           <div v-if="!isHarmony && isTauriRuntime()" class="pref-channel-row" style="padding-left: 0">
             <label class="form-check">
               <input v-model="localPrefs.enableAuditLog" type="checkbox" :disabled="isPolicyLocked('enableAuditLog')" />
@@ -1253,7 +1314,9 @@ function applyPreferences() {
               :class="
                 licenseStatus?.state === 'active'
                   ? 'green'
-                  : licenseStatus?.state === 'expired' || licenseStatus?.state === 'invalid'
+                  : licenseStatus?.state === 'expired' ||
+                      licenseStatus?.state === 'revoked' ||
+                      licenseStatus?.state === 'invalid'
                     ? 'amber'
                     : 'blue'
               "
@@ -1263,9 +1326,11 @@ function applyPreferences() {
                   ? t('licenseActiveTag')
                   : licenseStatus?.state === 'expired'
                     ? t('licenseExpiredTag')
-                    : licenseStatus?.state === 'invalid'
-                      ? t('licenseInvalidTag')
-                      : t('licenseNoncommercialTag')
+                    : licenseStatus?.state === 'revoked'
+                      ? t('licenseRevokedTag')
+                      : licenseStatus?.state === 'invalid'
+                        ? t('licenseInvalidTag')
+                        : t('licenseNoncommercialTag')
               }}
             </span>
           </div>
@@ -1287,7 +1352,16 @@ function applyPreferences() {
               {{ t('licensePasteTokenBtn') }}
             </button>
             <button
-              v-if="!isHarmony"
+              v-if="!isHarmony && isTauriRuntime() && licenseStatus?.verifiedBySignature"
+              type="button"
+              class="btn sm"
+              :disabled="licenseBusy || Boolean(enterprisePolicy?.disableUpdateChecks)"
+              @click="handleVerifyLicenseOnline"
+            >
+              {{ t('licenseVerifyOnlineBtn') }}
+            </button>
+            <button
+              v-if="!isHarmony && !isMacAppStore"
               type="button"
               class="btn sm"
               @click="handleOpenLink('https://fwpt.cn/cleardiff.html#pricing')"
@@ -1308,7 +1382,7 @@ function applyPreferences() {
 
         <div class="form-meta mono">
           <template v-if="!isHarmony">
-            <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? 'macOS' : appInfo?.platform === 'linux' ? 'Linux' : t('aboutOfflineWorkbench') }} ({{ appInfo?.arch || '-' }})</div>
+            <div>{{ t('aboutPlatform') }}: {{ appInfo?.platform === 'windows' ? 'Windows' : appInfo?.platform === 'macos' ? (isMacAppStore ? 'macOS (App Store)' : 'macOS') : appInfo?.platform === 'linux' ? 'Linux' : t('aboutOfflineWorkbench') }} ({{ appInfo?.arch || '-' }})</div>
             <div>{{ t('aboutStorageMode') }}: {{ appInfo?.portable ? t('aboutPortableOn') : t('aboutPortableOff') }}</div>
             <div>{{ t('aboutWorkspace') }}: {{ appInfo?.workspaceDir || '-' }}</div>
             <div>{{ t('aboutOperatorDesktop') }}</div>
@@ -1411,7 +1485,7 @@ function applyPreferences() {
       </div>
       <div class="modal-footer" style="justify-content: space-between">
         <div v-if="!isHarmony" style="display: flex; gap: 8px; flex-wrap: wrap">
-          <button class="btn" :disabled="checkingUpdates" @click="emit('check-updates')">
+          <button v-if="!isMacAppStore" class="btn" :disabled="checkingUpdates" @click="emit('check-updates')">
             <Icon name="update" :size="13" />
             {{ checkingUpdates ? t('checkingUpdates') : t('checkUpdates') }}
           </button>

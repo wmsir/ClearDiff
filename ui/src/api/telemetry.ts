@@ -33,7 +33,7 @@ function getOrCreateDeviceId(): string {
   }
 }
 
-function isOptedOut(): boolean {
+export function isTelemetryOptedOut(): boolean {
   try {
     return localStorage.getItem(OPTOUT_STORAGE_KEY) === '1';
   } catch {
@@ -41,15 +41,24 @@ function isOptedOut(): boolean {
   }
 }
 
+export function setTelemetryOptOut(optOut: boolean): void {
+  try {
+    if (optOut) {
+      localStorage.setItem(OPTOUT_STORAGE_KEY, '1');
+    } else {
+      localStorage.removeItem(OPTOUT_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function normalizeOs(rawPlatform: string | undefined): string {
-  if (isHarmonyRuntime()) return 'harmonyos';
   const p = (rawPlatform || '').trim().toLowerCase();
   if (p.includes('win')) return 'windows';
   if (p.includes('mac') || p.includes('darwin')) return 'macos';
   if (p.includes('linux')) return 'linux';
-  if (p.includes('harmony') || p.includes('ohos')) return 'harmonyos';
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  if (/OpenHarmony|HarmonyOS/i.test(ua)) return 'harmonyos';
   if (/Windows/i.test(ua)) return 'windows';
   if (/Macintosh|Mac OS/i.test(ua)) return 'macos';
   if (/Linux/i.test(ua)) return 'linux';
@@ -57,7 +66,6 @@ function normalizeOs(rawPlatform: string | undefined): string {
 }
 
 function detectChannel(info: AppInfoDto | null): string {
-  if (isHarmonyRuntime()) return 'harmonyos';
   if (info?.portable) return 'portable';
   if (isTauriRuntime()) return 'desktop';
   return 'web';
@@ -67,8 +75,12 @@ export async function pingPlatformDevice(
   info: AppInfoDto | null,
   fallbackVersion: string,
   locale?: string,
+  isAllowed?: () => boolean,
 ): Promise<void> {
-  if (isOptedOut() || typeof fetch !== 'function') return;
+  // HarmonyOS PC strictly requests ZERO network permissions and never sends telemetry.
+  if (isHarmonyRuntime()) return;
+  if (isAllowed && !isAllowed()) return;
+  if (isTelemetryOptedOut() || typeof fetch !== 'function') return;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timeoutId = controller ? window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null;
   try {
@@ -103,13 +115,17 @@ export function startPlatformTelemetry(
   getInfo: () => AppInfoDto | null,
   fallbackVersion: string,
   getLocale: () => string,
+  isAllowed?: () => boolean,
 ): () => void {
+  if (isHarmonyRuntime()) {
+    return () => {};
+  }
   let disposed = false;
   const initialTimer = window.setTimeout(() => {
-    if (!disposed) void pingPlatformDevice(getInfo(), fallbackVersion, getLocale());
+    if (!disposed) void pingPlatformDevice(getInfo(), fallbackVersion, getLocale(), isAllowed);
   }, 3000);
   const intervalTimer = window.setInterval(() => {
-    if (!disposed) void pingPlatformDevice(getInfo(), fallbackVersion, getLocale());
+    if (!disposed) void pingPlatformDevice(getInfo(), fallbackVersion, getLocale(), isAllowed);
   }, HEARTBEAT_INTERVAL_MS);
 
   return () => {

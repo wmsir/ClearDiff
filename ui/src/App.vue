@@ -19,8 +19,19 @@ const PictureCompareView = defineAsyncComponent(() => import('./components/Pictu
 const GitCompareView = defineAsyncComponent(() => import('./components/GitCompareView.vue'));
 const Modals = defineAsyncComponent(() => import('./components/Modals.vue'));
 const AccountFeedbackModal = defineAsyncComponent(() => import('./components/AccountFeedbackModal.vue'));
+const RemoteConnectModal = defineAsyncComponent(() => import('./components/RemoteConnectModal.vue'));
 import { getFwptAccount, listMyFeedbacks } from './api/account';
-import { activeLocale, t } from './i18n';
+import {
+  activeLocale,
+  htmlLangTag,
+  localeBadgeShort,
+  localeNativeName,
+  localizeDisplayText,
+  resolveLocale,
+  t,
+  tr,
+  type Locale,
+} from './i18n';
 import {
   clearRecents,
   consumeHarmonyPendingOpenPayload,
@@ -40,6 +51,7 @@ import {
   getLicenseStatus,
   getShellIntegrationStatus,
   inspectGitRepo,
+  isAppStoreBuild,
   isHarmonyRuntime,
   isTauriRuntime,
   loadSessionStore,
@@ -51,10 +63,12 @@ import {
   registerShellIntegration,
   saveExportReport,
   savePreferences,
+  setDistributionChannel,
   setHarmonyUnsavedChanges,
   setHarmonyWindowTitle,
   unregisterShellIntegration,
   upsertSession,
+  verifyLicenseOnline,
   watchActivePaths,
 } from './api/ipc';
 import { appConfirm } from './composables/useAppDialog';
@@ -65,7 +79,7 @@ import {
   downloadAndInstallSignedUpdate,
   type UpdateCheckResult,
 } from './api/updater';
-import { startPlatformTelemetry } from './api/telemetry';
+import { setTelemetryOptOut, startPlatformTelemetry } from './api/telemetry';
 import type {
   AppInfoDto,
   AppPreferences,
@@ -89,11 +103,14 @@ const isHarmony = computed(() => isHarmonyRuntime());
 const storeLoaded = ref(false);
 
 const appInfo = ref<AppInfoDto | null>(null);
+const isMacAppStore = computed(
+  () => isAppStoreBuild() || appInfo.value?.distributionChannel === 'macAppStore',
+);
 const store = ref<SessionStoreData>({
   sessions: [],
   recents: [],
   preferences: {
-    locale: 'zh-CN',
+    locale: 'auto',
     theme: 'light',
     fontSize: 13,
     tabSize: 4,
@@ -112,6 +129,8 @@ const store = ref<SessionStoreData>({
     permanentDelete: false,
     enableAuditLog: false,
     maxTextFileMb: 64,
+    allowAnonymousTelemetry: true,
+    onlineLicenseRevocationCheck: false,
   },
   folderFilterPresets: [],
 });
@@ -132,6 +151,7 @@ const statusText = ref('');
 const activeModal = ref<ActiveModal>(null);
 const feedbackOpen = ref(false);
 const feedbackUnread = ref(0);
+const remoteModalOpen = ref(false);
 const saveDraft = ref<{ kind: SessionKind; leftPath: string; rightPath: string; basePath?: string; outputPath?: string }>({
   kind: 'textCompare',
   leftPath: '',
@@ -175,7 +195,8 @@ function dismissToast(id: number) {
 
 function notify(msg: string, level: 'info' | 'success' | 'error' = 'info', action?: ToastAction) {
   const id = toastSeq++;
-  toasts.value.push({ id, msg, level, action });
+  const localized = localizeDisplayText(msg);
+  toasts.value.push({ id, msg: localized, level, action });
   const timerId = window.setTimeout(() => {
     toastTimers.delete(timerId);
     dismissToast(id);
@@ -242,13 +263,17 @@ watch(
     const brand = t('appName');
     const fullTitle =
       kind === 'home' || !title
-        ? brand
+        ? t('appWindowTitle')
         : `${dirty ? '● ' : ''}${title} — ${brand}`;
     if (typeof document !== 'undefined') {
       document.title = fullTitle;
     }
     if (isHarmony.value) {
       setHarmonyWindowTitle(fullTitle);
+    } else if (isTauriRuntime()) {
+      void import('@tauri-apps/api/window')
+        .then(({ getCurrentWindow }) => getCurrentWindow().setTitle(fullTitle))
+        .catch(() => {});
     }
   },
   { immediate: true },
@@ -287,7 +312,8 @@ const activeRightDisplayName = computed(() => {
 function applyPreferencesToDom(prefs: AppPreferences) {
   const root = document.documentElement;
   root.setAttribute('data-theme', prefs.theme || 'light');
-  activeLocale.value = prefs.locale === 'en-US' ? 'en-US' : 'zh-CN';
+  activeLocale.value = resolveLocale(prefs.locale);
+  root.setAttribute('lang', htmlLangTag());
   const customFont = (prefs.editorFontFamily ?? '').trim();
   if (customFont) {
     root.style.setProperty('--font-mono', customFont);
@@ -442,11 +468,11 @@ async function closeTab(id: string, skipConfirm = false): Promise<boolean> {
   if (idx < 0) return false;
   const tab = tabs.value[idx];
   if (!skipConfirm && tab.dirty) {
-    const isEn = activeLocale.value === 'en-US';
     const ok = await appConfirm(
-      isEn
-        ? `Tab "${tab.title}" has unsaved changes. Close and discard them?`
-        : `标签页「${tab.title}」有未保存的修改，确定关闭并放弃修改吗？`,
+      tr(
+        `标签页「${tab.title}」有未保存的修改，确定关闭并放弃修改吗？`,
+        `Tab "${tab.title}" has unsaved changes. Close and discard them?`,
+      ),
       {
         title: t('tabUnsavedTitle'),
         confirmText: t('tabDiscardClose'),
@@ -474,12 +500,12 @@ async function closeTabBatch(targetIds: string[]) {
   if (closable.length === 0) return;
   const dirtyTabs = closable.filter((t) => t.dirty);
   if (dirtyTabs.length > 0) {
-    const isEn = activeLocale.value === 'en-US';
     const names = dirtyTabs.slice(0, 5).map((t) => `• ${t.title}`).join('\n');
     const ok = await appConfirm(
-      isEn
-        ? `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nClose all selected tabs and discard changes?`
-        : `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定全部关闭并放弃这些修改吗？`,
+      tr(
+        `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定全部关闭并放弃这些修改吗？`,
+        `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nClose all selected tabs and discard changes?`,
+      ),
       {
         title: t('tabUnsavedTitle'),
         confirmText: t('tabDiscardClose'),
@@ -593,7 +619,6 @@ async function launchClipboardCompare() {
   } catch {
     // Clipboard unavailable; open scratchpad ready for manual paste.
   }
-  const isEn = activeLocale.value === 'en-US';
   openTab('textCompare', '', '', t('clipboardCompare'), undefined, undefined, {
     initialLeftText: clipText,
     initialRightText: '',
@@ -602,16 +627,19 @@ async function launchClipboardCompare() {
   });
   notify(
     clipText
-      ? isEn
-        ? 'Loaded clipboard text into Left pane — paste target text on the Right to compare'
-        : '已将剪贴板内容载入左侧，可在右侧粘贴目标文本立即对比'
+      ? tr(
+          '已将剪贴板内容载入左侧，可在右侧粘贴目标文本立即对比',
+          'Loaded clipboard text into Left pane — paste target text on the Right to compare',
+        )
       : isHarmony.value
-        ? isEn
-          ? 'Opened Clipboard Quick Compare — press Ctrl+V in Left & Right panes to compare instantly'
-          : '已打开剪贴板对比工作区，在左右两侧按 Ctrl+V 粘贴文本即可立即对比'
-        : isEn
-          ? 'Opened Clipboard Quick Compare scratchpad — paste or type on both sides'
-          : '已打开剪贴板快速对比工作区，可直接粘贴或编辑两侧文本',
+        ? tr(
+            '已打开剪贴板对比工作区，在左右两侧按 Ctrl+V 粘贴文本即可立即对比',
+            'Opened Clipboard Quick Compare — press Ctrl+V in Left & Right panes to compare instantly',
+          )
+        : tr(
+            '已打开剪贴板快速对比工作区，可直接粘贴或编辑两侧文本',
+            'Opened Clipboard Quick Compare scratchpad — paste or type on both sides',
+          ),
     'info',
   );
 }
@@ -726,11 +754,11 @@ async function handleDeleteRecent(id: string) {
 
 async function handleClearRecents() {
   if (store.value.recents.length === 0) return;
-  const isEn = activeLocale.value === 'en-US';
   const ok = await appConfirm(
-    isEn
-      ? `Clear all ${store.value.recents.length} recent comparison history entries?`
-      : `确定清空全部 ${store.value.recents.length} 条最近对比记录吗？`,
+    tr(
+      `确定清空全部 ${store.value.recents.length} 条最近对比记录吗？`,
+      `Clear all ${store.value.recents.length} recent comparison history entries?`,
+    ),
     {
       title: t('tabClearRecentsConfirmTitle'),
       confirmText: t('tabClearRecentsConfirmBtn'),
@@ -747,7 +775,6 @@ async function handleClearRecents() {
 }
 
 async function handleExportSessions() {
-  const isEn = activeLocale.value === 'en-US';
   if (store.value.sessions.length === 0) {
     notify(t('tabNoSavedExport'), 'info');
     return;
@@ -771,9 +798,10 @@ async function handleExportSessions() {
     );
     if (saved) {
       notify(
-        isEn
-          ? `Exported ${store.value.sessions.length} session(s) to ${saved}`
-          : `已导出 ${store.value.sessions.length} 个会话至 ${saved}`,
+        tr(
+          `已导出 ${store.value.sessions.length} 个会话至 ${saved}`,
+          `Exported ${store.value.sessions.length} session(s) to ${saved}`,
+        ),
         'success',
       );
     }
@@ -803,7 +831,6 @@ function sanitizeImportText(value: unknown, maxLen: number): string {
 }
 
 async function handleImportSessions() {
-  const isEn = activeLocale.value === 'en-US';
   try {
     let rawJson = '';
     if (isTauriRuntime() || isHarmonyRuntime()) {
@@ -893,12 +920,8 @@ async function handleImportSessions() {
     store.value = await loadSessionStore();
     notify(
       imported > 0
-        ? isEn
-          ? `Imported ${imported} saved session(s)`
-          : `已成功导入 ${imported} 个会话`
-        : isEn
-          ? 'No valid sessions found in the JSON file'
-          : '文件中未找到有效的会话数据',
+        ? tr(`已成功导入 ${imported} 个会话`, `Imported ${imported} saved session(s)`)
+        : tr('文件中未找到有效的会话数据', 'No valid sessions found in the JSON file'),
       imported > 0 ? 'success' : 'info',
     );
   } catch (err) {
@@ -927,14 +950,21 @@ async function updatePrefs(next: AppPreferences, silent = false) {
     }
   }
   store.value.preferences = await savePreferences(next);
+  if (!isHarmony.value && !isMacAppStore.value) {
+    setTelemetryOptOut(
+      store.value.preferences.allowAnonymousTelemetry === false ||
+        Boolean(enterprisePolicy.value?.disableUpdateChecks),
+    );
+  }
   applyPreferencesToDom(store.value.preferences);
   if (
+    !isMacAppStore.value &&
     prevLocale !== store.value.preferences.locale &&
     shellMenuStatus.value?.supported &&
     shellMenuStatus.value.registered
   ) {
     // Keep OS right-click menu labels aligned with the chosen app language
-    void registerShellIntegration(store.value.preferences.locale)
+    void registerShellIntegration(activeLocale.value)
       .then((st) => {
         shellMenuStatus.value = st;
       })
@@ -953,12 +983,14 @@ function cycleTheme() {
 }
 
 function toggleLocale() {
-  const nextLocale = store.value.preferences.locale === 'zh-CN' ? 'en-US' : 'zh-CN';
+  const order: Locale[] = ['en-US', 'zh-CN', 'zh-TW'];
+  const curIdx = order.indexOf(activeLocale.value);
+  const nextLocale = order[(curIdx + 1) % order.length];
   void updatePrefs({ ...store.value.preferences, locale: nextLocale });
 }
 
 async function runUpdateCheck(manual: boolean, allowRetry = !manual) {
-  if (isHarmony.value) return;
+  if (isHarmony.value || isMacAppStore.value) return;
   if (enterprisePolicy.value?.disableUpdateChecks) return;
   if (checkingUpdates.value) return;
   checkingUpdates.value = true;
@@ -1085,9 +1117,12 @@ async function acknowledgeDesktopPrivacy(disableAutoUpdate = false) {
   const nextPrefs: AppPreferences = {
     ...store.value.preferences,
     desktopPrivacyAck: true,
-    checkUpdates: disableAutoUpdate ? false : store.value.preferences.checkUpdates,
+    checkUpdates: isMacAppStore.value || disableAutoUpdate ? false : store.value.preferences.checkUpdates,
   };
   await updatePrefs(nextPrefs, true);
+  if (isMacAppStore.value) {
+    return;
+  }
   if (disableAutoUpdate) {
     if (startupUpdateTimer !== null) {
       window.clearTimeout(startupUpdateTimer);
@@ -1253,7 +1288,6 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
   const sig = `${side}::${cleanPaths.join('|')}`;
   if (isDuplicateDropEvent(sig)) return;
 
-  const isEn = activeLocale.value === 'en-US';
   const cur = activeTab.value;
 
   try {
@@ -1272,9 +1306,10 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       if (existing) {
         activeTabId.value = existing.id;
         notify(
-          isEn
-            ? `Switched to existing ${t(targetKind)}: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`
-            : `已切换到已有「${t(targetKind)}」标签: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
+          tr(
+            `已切换到已有「${t(targetKind)}」标签: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
+            `Switched to existing ${t(targetKind)}: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
+          ),
           'info',
         );
         return;
@@ -1285,9 +1320,10 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
         openTab(targetKind, leftP, rightP, undefined, baseP);
       }
       notify(
-        isEn
-          ? `Opened ${t(targetKind)}: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`
-          : `已开启「${t(targetKind)}」: 左 ${basename(leftP)} / 基准 ${basename(baseP)} / 右 ${basename(rightP)}`,
+        tr(
+          `已开启「${t(targetKind)}」: 左 ${basename(leftP)} / 基准 ${basename(baseP)} / 右 ${basename(rightP)}`,
+          `Opened ${t(targetKind)}: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
+        ),
         'success',
       );
       return;
@@ -1309,9 +1345,10 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       if (existing) {
         activeTabId.value = existing.id;
         notify(
-          isEn
-            ? `Switched to existing compare tab: ${basename(p0)} ⇄ ${basename(p1)}`
-            : `已切换到已有对比标签: ${basename(p0)} ⇄ ${basename(p1)}`,
+          tr(
+            `已切换到已有对比标签: ${basename(p0)} ⇄ ${basename(p1)}`,
+            `Switched to existing compare tab: ${basename(p0)} ⇄ ${basename(p1)}`,
+          ),
           'info',
         );
         return;
@@ -1326,9 +1363,10 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
         openTab(kind, p0, p1);
       }
       notify(
-        isEn
-          ? `Auto-detected "${t(kind)}" and comparing ${basename(p0)} ⇄ ${basename(p1)}`
-          : `已自动识别「${t(kind)}」并开始对比: ${basename(p0)} ⇄ ${basename(p1)}`,
+        tr(
+          `已自动识别「${t(kind)}」并开始对比: ${basename(p0)} ⇄ ${basename(p1)}`,
+          `Auto-detected "${t(kind)}" and comparing ${basename(p0)} ⇄ ${basename(p1)}`,
+        ),
         'success',
       );
       return;
@@ -1348,9 +1386,10 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
         const info = await inspectGitRepo(single);
         updateTabPaths(cur, info.repoRoot, cur.rightPath);
         notify(
-          isEn
-            ? `Switched Git repo: ${basename(info.repoRoot)} (${info.currentBranch})`
-            : `已切换 Git 仓库: ${basename(info.repoRoot)} (${info.currentBranch})`,
+          tr(
+            `已切换 Git 仓库: ${basename(info.repoRoot)} (${info.currentBranch})`,
+            `Switched Git repo: ${basename(info.repoRoot)} (${info.currentBranch})`,
+          ),
           'success',
         );
         return;
@@ -1363,9 +1402,10 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
     if (cur && isItemCompatibleWithTab(cur.kind, detectedKind)) {
       if (cur.dirty) {
         const ok = await appConfirm(
-          isEn
-            ? `Current tab "${cur.title}" has unsaved edits. Open dropped item in a new tab instead?`
-            : `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开拖入项？`,
+          tr(
+            `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开拖入项？`,
+            `Current tab "${cur.title}" has unsaved edits. Open dropped item in a new tab instead?`,
+          ),
           {
             title: t('tabDropUnsavedTitle'),
             confirmText: t('tabOpenInNewTab'),
@@ -1394,12 +1434,14 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       const bothReady = Boolean(cur.leftPath.trim() && cur.rightPath.trim());
       notify(
         bothReady
-          ? isEn
-            ? `Placed "${basename(single)}" on ${sideLabelEn} — comparing now`
-            : `已放入${sideLabelZh}「${basename(single)}」并立即开始对比`
-          : isEn
-            ? `Placed "${basename(single)}" on ${sideLabelEn} — drop another item on the ${side === 'left' ? 'Right' : 'Left'} to compare`
-            : `已放入${sideLabelZh}「${basename(single)}」，请再拖入${side === 'left' ? '右侧' : '左侧'}项目开始对比`,
+          ? tr(
+              `已放入${sideLabelZh}「${basename(single)}」并立即开始对比`,
+              `Placed "${basename(single)}" on ${sideLabelEn} — comparing now`,
+            )
+          : tr(
+              `已放入${sideLabelZh}「${basename(single)}」，请再拖入${side === 'left' ? '右侧' : '左侧'}项目开始对比`,
+              `Placed "${basename(single)}" on ${sideLabelEn} — drop another item on the ${side === 'left' ? 'Right' : 'Left'} to compare`,
+            ),
         bothReady ? 'success' : 'info',
       );
       return;
@@ -1414,9 +1456,10 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       openTab(detectedKind, '', single);
     }
     notify(
-      isEn
-        ? `Opened "${t(detectedKind)}" with "${basename(single)}" on ${sideLabelEn}`
-        : `已自动识别「${t(detectedKind)}」并放入${sideLabelZh}「${basename(single)}」，再拖入${side === 'left' ? '右侧' : '左侧'}即可对比`,
+      tr(
+        `已自动识别「${t(detectedKind)}」并放入${sideLabelZh}「${basename(single)}」，再拖入${side === 'left' ? '右侧' : '左侧'}即可对比`,
+        `Opened "${t(detectedKind)}" with "${basename(single)}" on ${sideLabelEn}`,
+      ),
       'info',
     );
   } catch (err) {
@@ -1511,7 +1554,6 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
   const sig = `web::${side}::${files.map((f) => `${f.name}:${f.size}:${f.lastModified}`).join('|')}`;
   if (isDuplicateDropEvent(sig)) return;
 
-  const isEn = activeLocale.value === 'en-US';
   const cur = activeTab.value;
 
   try {
@@ -1529,9 +1571,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         openTab('pictureCompare', leftImg, rightImg, title);
       }
       notify(
-        isEn
-          ? `Loaded images ${title} for comparison`
-          : `已载入图片 ${title} 并立即对比`,
+        tr(`已载入图片 ${title} 并立即对比`, `Loaded images ${title} for comparison`),
         'success',
       );
       return;
@@ -1555,9 +1595,10 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         initialRightText: patchRes.text,
       });
       notify(
-        isEn
-          ? `Loaded target "${targetFile.name}" + patch "${patchFile.name}"`
-          : `已载入目标「${targetFile.name}」与补丁「${patchFile.name}」`,
+        tr(
+          `已载入目标「${targetFile.name}」与补丁「${patchFile.name}」`,
+          `Loaded target "${targetFile.name}" + patch "${patchFile.name}"`,
+        ),
         'success',
       );
       return;
@@ -1614,9 +1655,10 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         });
       }
       notify(
-        isEn
-          ? `Loaded ${leftFile.name} ⇄ ${rightFile.name} for comparison`
-          : `已载入 ${leftFile.name} ⇄ ${rightFile.name} 并立即对比`,
+        tr(
+          `已载入 ${leftFile.name} ⇄ ${rightFile.name} 并立即对比`,
+          `Loaded ${leftFile.name} ⇄ ${rightFile.name} for comparison`,
+        ),
         'success',
       );
       return;
@@ -1641,9 +1683,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         );
       }
       notify(
-        isEn
-          ? `Loaded image "${file.name}" on ${sideLabelEn}`
-          : `已载入图片「${file.name}」到${sideLabelZh}`,
+        tr(`已载入图片「${file.name}」到${sideLabelZh}`, `Loaded image "${file.name}" on ${sideLabelEn}`),
         'info',
       );
       return;
@@ -1665,9 +1705,10 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         });
       }
       notify(
-        isEn
-          ? `Loaded patch "${file.name}" into Apply Patch`
-          : `已载入补丁「${file.name}」到应用补丁视图`,
+        tr(
+          `已载入补丁「${file.name}」到应用补丁视图`,
+          `Loaded patch "${file.name}" into Apply Patch`,
+        ),
         'info',
       );
       return;
@@ -1683,9 +1724,10 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
     if (cur && cur.kind === 'textCompare') {
       if (cur.dirty) {
         const ok = await appConfirm(
-          isEn
-            ? `Current tab "${cur.title}" has unsaved edits. Open dropped file "${file.name}" in a new tab instead?`
-            : `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开「${file.name}」？`,
+          tr(
+            `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开「${file.name}」？`,
+            `Current tab "${cur.title}" has unsaved edits. Open dropped file "${file.name}" in a new tab instead?`,
+          ),
           {
             title: t('tabDropUnsavedTitle'),
             confirmText: t('tabOpenInNewTab'),
@@ -1728,12 +1770,14 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
       );
       notify(
         bothReady
-          ? isEn
-            ? `Loaded "${file.name}" into ${sideLabelEn} — comparing now`
-            : `已放入${sideLabelZh}「${file.name}」并立即对比`
-          : isEn
-            ? `Loaded "${file.name}" into ${sideLabelEn} — drop another file on the ${side === 'left' ? 'Right' : 'Left'}`
-            : `已放入${sideLabelZh}「${file.name}」，请再拖入${side === 'left' ? '右侧' : '左侧'}文件`,
+          ? tr(
+              `已放入${sideLabelZh}「${file.name}」并立即对比`,
+              `Loaded "${file.name}" into ${sideLabelEn} — comparing now`,
+            )
+          : tr(
+              `已放入${sideLabelZh}「${file.name}」，请再拖入${side === 'left' ? '右侧' : '左侧'}文件`,
+              `Loaded "${file.name}" into ${sideLabelEn} — drop another file on the ${side === 'left' ? 'Right' : 'Left'}`,
+            ),
         bothReady ? 'success' : 'info',
       );
       return;
@@ -1751,9 +1795,10 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         : { initialRightText: content, initialRightLabel: file.name },
     );
     notify(
-      isEn
-        ? `Opened Text Compare with "${file.name}" on ${sideLabelEn}`
-        : `已打开文本比较并将「${file.name}」放入${sideLabelZh}`,
+      tr(
+        `已打开文本比较并将「${file.name}」放入${sideLabelZh}`,
+        `Opened Text Compare with "${file.name}" on ${sideLabelEn}`,
+      ),
       'info',
     );
   } catch (err) {
@@ -1910,7 +1955,6 @@ async function openHarmonyPendingFileIfAny() {
 }
 
 async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof consumeHarmonyPendingOpenPayload>>) {
-  const isEn = activeLocale.value === 'en-US';
   const items = payload.items;
 
   try {
@@ -1920,9 +1964,10 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
       if (i0.isDir && i1.isDir && i2.isDir) {
         openTab('folderMerge', i0.path, i2.path, undefined, i1.path);
         notify(
-          isEn
-            ? `Opened 3-Way Folder Merge: ${basename(i0.path)} / ${basename(i1.path)} / ${basename(i2.path)}`
-            : `已开启「三方文件夹合并」: ${basename(i0.path)} / ${basename(i1.path)} / ${basename(i2.path)}`,
+          tr(
+            `已开启「三方文件夹合并」: ${basename(i0.path)} / ${basename(i1.path)} / ${basename(i2.path)}`,
+            `Opened 3-Way Folder Merge: ${basename(i0.path)} / ${basename(i1.path)} / ${basename(i2.path)}`,
+          ),
           'success',
         );
         return;
@@ -1946,9 +1991,10 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
           openTab('folderCompare', i0.path, i1.path);
         }
         notify(
-          isEn
-            ? `Comparing: ${basename(i0.path)} ⇄ ${basename(i1.path)}`
-            : `已直接开启文件夹对比: ${basename(i0.path)} ⇄ ${basename(i1.path)}`,
+          tr(
+            `已直接开启文件夹对比: ${basename(i0.path)} ⇄ ${basename(i1.path)}`,
+            `Comparing: ${basename(i0.path)} ⇄ ${basename(i1.path)}`,
+          ),
           'success',
         );
         return;
@@ -1980,9 +2026,10 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
         openTab(detectedKind, single.path, '');
       }
       notify(
-        isEn
-          ? `Set "${basename(single.path)}" as Left side — select or right-click a second item to compare`
-          : `已将「${basename(single.path)}」设为左侧对比项，再右键选择另一项即可立即对比`,
+        tr(
+          `已将「${basename(single.path)}」设为左侧对比项，再右键选择另一项即可立即对比`,
+          `Set "${basename(single.path)}" as Left side — select or right-click a second item to compare`,
+        ),
         'info',
       );
       return;
@@ -2000,9 +2047,10 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
       const targetTab = cur;
       updateTabPaths(cur, cur.leftPath, single.path, cur.basePath, cur.outputPath);
       notify(
-        isEn
-          ? `Placed "${basename(single.path)}" on Right — comparing now`
-          : `已放入右侧「${basename(single.path)}」并立即开始对比`,
+        tr(
+          `已放入右侧「${basename(single.path)}」并立即开始对比`,
+          `Placed "${basename(single.path)}" on Right — comparing now`,
+        ),
         'success',
         {
           label: t('tabOpenInNewTabAction'),
@@ -2032,9 +2080,10 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
       openTab(detectedKind, single.path, '');
     }
     notify(
-      isEn
-        ? `Loaded "${basename(single.path)}" on Left — select or right-click a second item to compare`
-        : `已将「${basename(single.path)}」设为左侧对比项，再右键选择另一项即可立即对比`,
+      tr(
+        `已将「${basename(single.path)}」设为左侧对比项，再右键选择另一项即可立即对比`,
+        `Loaded "${basename(single.path)}" on Left — select or right-click a second item to compare`,
+      ),
       'info',
     );
   } catch (err) {
@@ -2075,8 +2124,11 @@ function handleHarmonyLocaleChangeEvent(ev: Event) {
     // ignore storage errors
   }
   const detail = (ev as CustomEvent<{ locale?: string }>).detail;
+  const rawLoc = detail?.locale;
   const target: AppPreferences['locale'] | null =
-    detail?.locale === 'en-US' ? 'en-US' : detail?.locale === 'zh-CN' ? 'zh-CN' : null;
+    rawLoc === 'en-US' || rawLoc === 'zh-CN' || rawLoc === 'zh-TW' || rawLoc === 'auto'
+      ? rawLoc
+      : null;
   if (target && store.value.preferences.locale !== target) {
     store.value.preferences = { ...store.value.preferences, locale: target };
     applyPreferencesToDom(store.value.preferences);
@@ -2094,12 +2146,12 @@ async function handleHarmonyWindowCloseRequest() {
   }
   harmonyCloseConfirmBusy = true;
   try {
-    const isEn = activeLocale.value === 'en-US';
     const names = dirtyTabs.slice(0, 5).map((tab) => `• ${tab.title || t(tab.kind)}`).join('\n');
     const ok = await appConfirm(
-      isEn
-        ? `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nExit ClearDiff and discard unsaved changes?`
-        : `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定退出并放弃未保存的修改吗？`,
+      tr(
+        `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定退出并放弃未保存的修改吗？`,
+        `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nExit ClearDiff and discard unsaved changes?`,
+      ),
       {
         title: t('tabUnsavedTitle'),
         confirmText: t('tabDiscardExit'),
@@ -2205,11 +2257,11 @@ onMounted(async () => {
           cli.outputPath ?? undefined,
         );
         if (cli.leftPath && !cli.rightPath) {
-          const isEn = activeLocale.value === 'en-US';
           notify(
-            isEn
-              ? `Loaded "${basename(cli.leftPath)}" on Left — select or drop a target on the Right`
-              : `已载入左侧「${basename(cli.leftPath)}」，请选择或拖入右侧对比目标`,
+            tr(
+              `已载入左侧「${basename(cli.leftPath)}」，请选择或拖入右侧对比目标`,
+              `Loaded "${basename(cli.leftPath)}" on Left — select or drop a target on the Right`,
+            ),
             'info',
           );
         }
@@ -2239,12 +2291,12 @@ onMounted(async () => {
         const dirtyList = tabs.value.filter((x) => x.dirty);
         if (dirtyList.length === 0) return;
         event.preventDefault();
-        const isEn = activeLocale.value === 'en-US';
         const names = dirtyList.slice(0, 5).map((x) => `• ${x.title}`).join('\n');
         const ok = await appConfirm(
-          isEn
-            ? `${dirtyList.length} open tab(s) have unsaved edits:\n${names}\n\nExit ClearDiff and discard unsaved changes?`
-            : `当前有 ${dirtyList.length} 个标签页包含未保存修改：\n${names}\n\n确定退出 ClearDiff 并放弃这些修改吗？`,
+          tr(
+            `当前有 ${dirtyList.length} 个标签页包含未保存修改：\n${names}\n\n确定退出 ClearDiff 并放弃这些修改吗？`,
+            `${dirtyList.length} open tab(s) have unsaved edits:\n${names}\n\nExit ClearDiff and discard unsaved changes?`,
+          ),
           {
             title: t('tabExitConfirmTitle'),
             confirmText: t('tabDiscardExit'),
@@ -2274,6 +2326,7 @@ onMounted(async () => {
     const info = await getAppInfo();
     if (isUnmounted) return;
     appInfo.value = info;
+    setDistributionChannel(info.distributionChannel);
     const [loadedStore, loadedLicense, loadedPolicy] = await Promise.all([
       loadSessionStore(),
       getLicenseStatus().catch(() => null),
@@ -2327,6 +2380,7 @@ onMounted(async () => {
       }
       await openHarmonyPendingFileIfAny();
     } else if (
+      !isMacAppStore.value &&
       store.value.preferences.desktopPrivacyAck === true &&
       store.value.preferences.checkUpdates !== false &&
       !isUnmounted
@@ -2335,11 +2389,34 @@ onMounted(async () => {
         if (!isUnmounted) void runUpdateCheck(false);
       }, 1800);
     }
-    if (!isUnmounted && !stopPlatformTelemetry) {
+    if (
+      !isHarmony.value &&
+      !isUnmounted &&
+      !enterprisePolicy.value?.disableUpdateChecks &&
+      store.value.preferences.onlineLicenseRevocationCheck === true &&
+      licenseStatus.value?.verifiedBySignature
+    ) {
+      void verifyLicenseOnline()
+        .then((st) => {
+          if (!isUnmounted) licenseStatus.value = st;
+        })
+        .catch(() => {});
+    }
+    if (!isHarmony.value && !isMacAppStore.value && !isUnmounted && !stopPlatformTelemetry) {
+      setTelemetryOptOut(
+        store.value.preferences.allowAnonymousTelemetry === false ||
+          Boolean(enterprisePolicy.value?.disableUpdateChecks),
+      );
       stopPlatformTelemetry = startPlatformTelemetry(
         () => appInfo.value,
         FALLBACK_VERSION,
         () => activeLocale.value,
+        () =>
+          !isHarmony.value &&
+          !isMacAppStore.value &&
+          store.value.preferences.desktopPrivacyAck === true &&
+          store.value.preferences.allowAnonymousTelemetry !== false &&
+          !enterprisePolicy.value?.disableUpdateChecks,
       );
     }
   } catch (err) {
@@ -2355,7 +2432,7 @@ async function toggleShellMenuIntegration() {
       shellMenuStatus.value = await unregisterShellIntegration();
       notify(t('tabShellMenuRemoved'), 'info');
     } else {
-      shellMenuStatus.value = await registerShellIntegration(store.value.preferences.locale || 'zh-CN');
+      shellMenuStatus.value = await registerShellIntegration(activeLocale.value);
       notify(t('tabShellMenuEnabled'), 'success');
     }
   } catch (err) {
@@ -2455,6 +2532,14 @@ onBeforeUnmount(() => {
         <button class="btn ghost sm" @click="openTab('gitCompare')">
           <Icon name="gitCompare" :size="13" /> Git
         </button>
+        <button
+          v-if="!isHarmony && isTauriRuntime()"
+          class="btn ghost sm"
+          :title="t('remoteConnectTitle')"
+          @click="remoteModalOpen = true"
+        >
+          <Icon name="globe" :size="13" /> {{ t('remoteConnectBtn') }}
+        </button>
         <div class="toolbar-sep" />
         <button
           class="btn ghost sm"
@@ -2488,13 +2573,13 @@ onBeforeUnmount(() => {
         </button>
         <button
           class="btn ghost sm"
-          :title="t('topbarLocaleTitle')"
+          :title="`${t('topbarLocaleTitle')} (${localeNativeName(activeLocale)})`"
           @click="toggleLocale"
         >
-          <Icon name="globe" :size="14" /> {{ store.preferences.locale === 'zh-CN' ? '中' : 'EN' }}
+          <Icon name="globe" :size="14" /> {{ localeBadgeShort(activeLocale) }}
         </button>
         <button
-          v-if="!isHarmony"
+          v-if="!isHarmony && !isMacAppStore"
           class="btn ghost sm"
           :title="t('checkUpdates')"
           :aria-label="t('checkUpdates')"
@@ -2548,7 +2633,7 @@ onBeforeUnmount(() => {
         <button class="btn ghost sm" @click="activeModal = 'about'">
           {{ t('viewPolicyAndEula') }}
         </button>
-        <button class="btn ghost sm" @click="acknowledgeDesktopPrivacy(true)">
+        <button v-if="!isMacAppStore" class="btn ghost sm" @click="acknowledgeDesktopPrivacy(true)">
           {{ t('disableUpdateCheck') }}
         </button>
         <button class="btn primary sm" @click="acknowledgeDesktopPrivacy(false)">
@@ -2960,7 +3045,7 @@ onBeforeUnmount(() => {
           :title="t('topbarLocaleTitle')"
           @click="toggleLocale"
         >
-          {{ store.preferences.locale === 'zh-CN' ? '简体中文' : 'English' }}
+          {{ localeNativeName(activeLocale) }}
         </button>
         <button
           type="button"
@@ -2979,9 +3064,11 @@ onBeforeUnmount(() => {
           {{
             licenseStatus?.state === 'active'
               ? `${t('licenseStatusBarPro')} · ${licenseStatus.licensee}`
-              : licenseStatus?.state === 'expired'
-                ? t('licenseStatusBarExpired')
-                : t('licenseStatusBarUnlicensed')
+              : licenseStatus?.state === 'revoked'
+                ? t('licenseRevokedTag')
+                : licenseStatus?.state === 'expired'
+                  ? t('licenseStatusBarExpired')
+                  : t('licenseStatusBarUnlicensed')
           }}
         </button>
         <button
@@ -3035,6 +3122,14 @@ onBeforeUnmount(() => {
       :platform="platformLabel"
       @close="feedbackOpen = false"
       @unread-change="(n) => (feedbackUnread = n)"
+      @notify="(msg, lvl) => notify(msg, lvl || 'info')"
+    />
+
+    <RemoteConnectModal
+      v-if="!isHarmony"
+      :open="remoteModalOpen"
+      @close="remoteModalOpen = false"
+      @open-remote-compare="(l, r) => openTab('folderCompare', l, r)"
       @notify="(msg, lvl) => notify(msg, lvl || 'info')"
     />
 

@@ -1,8 +1,10 @@
 pub mod account;
 pub mod cli;
 pub mod commands;
+pub mod credential_store;
 pub mod demo;
 pub mod diagnostics;
+pub mod remote_store;
 pub mod shell_integration;
 pub mod updater;
 pub mod watcher;
@@ -68,10 +70,56 @@ fn resolve_macos_bundle_parent(exe_dir: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+fn resolve_macos_menu_locale(pref_locale: &str) -> &'static str {
+    let pref = pref_locale.trim();
+    if pref.eq_ignore_ascii_case("zh-CN") || pref.eq_ignore_ascii_case("zh-Hans") {
+        return "zh-CN";
+    }
+    if pref.eq_ignore_ascii_case("zh-TW")
+        || pref.eq_ignore_ascii_case("zh-HK")
+        || pref.eq_ignore_ascii_case("zh-Hant")
+    {
+        return "zh-TW";
+    }
+    if pref.eq_ignore_ascii_case("en-US") || pref.eq_ignore_ascii_case("en") {
+        return "en-US";
+    }
+    let env_lang = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LANG"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if env_lang.contains("zh_tw")
+        || env_lang.contains("zh-tw")
+        || env_lang.contains("zh_hk")
+        || env_lang.contains("zh-hk")
+        || env_lang.contains("hant")
+    {
+        return "zh-TW";
+    }
+    if env_lang.contains("zh_cn")
+        || env_lang.contains("zh-cn")
+        || env_lang.contains("zh_sg")
+        || env_lang.contains("hans")
+        || env_lang.starts_with("zh")
+    {
+        return "zh-CN";
+    }
+    "en-US"
+}
+
+#[cfg(target_os = "macos")]
 fn build_macos_menu<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
+    pref_locale: &str,
 ) -> tauri::Result<tauri::menu::Menu<R>> {
     use tauri::menu::{AboutMetadata, Menu, PredefinedMenuItem, Submenu, WINDOW_SUBMENU_ID};
+
+    let loc = resolve_macos_menu_locale(pref_locale);
+    let (edit_label, view_label, window_label) = match loc {
+        "zh-CN" => ("编辑", "视图", "窗口"),
+        "zh-TW" => ("編輯", "檢視", "視窗"),
+        _ => ("Edit", "View", "Window"),
+    };
 
     let pkg_info = app_handle.package_info();
     let config = app_handle.config();
@@ -101,7 +149,7 @@ fn build_macos_menu<R: tauri::Runtime>(
 
     let edit_menu = Submenu::with_items(
         app_handle,
-        "Edit",
+        edit_label,
         true,
         &[
             &PredefinedMenuItem::undo(app_handle, None)?,
@@ -116,7 +164,7 @@ fn build_macos_menu<R: tauri::Runtime>(
 
     let view_menu = Submenu::with_items(
         app_handle,
-        "View",
+        view_label,
         true,
         &[&PredefinedMenuItem::fullscreen(app_handle, None)?],
     )?;
@@ -125,7 +173,7 @@ fn build_macos_menu<R: tauri::Runtime>(
     let window_menu = Submenu::with_id_and_items(
         app_handle,
         WINDOW_SUBMENU_ID,
-        "Window",
+        window_label,
         true,
         &[
             &PredefinedMenuItem::minimize(app_handle, None)?,
@@ -186,6 +234,10 @@ fn resolve_workspace_dir_for_exe(
 }
 
 fn resolve_workspace_dir(fallback_app_data: &Path) -> (PathBuf, bool) {
+    if cfg!(feature = "mac-app-store") {
+        let _ = std::fs::create_dir_all(fallback_app_data);
+        return (fallback_app_data.to_path_buf(), false);
+    }
     let exe = std::env::current_exe().ok();
     resolve_workspace_dir_for_exe(exe.as_deref(), fallback_app_data, cfg!(target_os = "macos"))
 }
@@ -347,17 +399,14 @@ pub fn run() {
         }
     };
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .enable_macos_default_menu(false)
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(not(feature = "mac-app-store"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+
+    let app = builder
         .setup(move |app| {
-            #[cfg(target_os = "macos")]
-            {
-                if let Ok(menu) = build_macos_menu(app.handle()) {
-                    let _ = app.set_menu(menu);
-                }
-            }
             #[cfg(target_os = "windows")]
             install_webview2_permission_guard(app);
 
@@ -368,10 +417,27 @@ pub fn run() {
             let (workspace_dir, portable) = resolve_workspace_dir(&fallback_app_data);
             let _ = std::fs::create_dir_all(workspace_dir.join("reports"));
             diagnostics::init(&workspace_dir, portable);
-            app.manage(AppState::new(workspace_dir, portable, cli_launch));
+            let app_state = AppState::new(workspace_dir, portable, cli_launch);
+
+            #[cfg(target_os = "macos")]
+            {
+                let pref_locale = app_state
+                    .store
+                    .read()
+                    .map(|g| g.preferences.locale.clone())
+                    .unwrap_or_else(|_| "auto".to_string());
+                if let Ok(menu) = build_macos_menu(app.handle(), &pref_locale) {
+                    let _ = app.set_menu(menu);
+                }
+            }
+
+            app.manage(app_state);
             // Start IPC listener after AppState is managed so incoming early OpenCompare
             // launches can always buffer into `AppState::pending_open_compares`.
-            shell_integration::start_instance_ipc_server(app.handle().clone());
+            // Disabled in Mac App Store sandbox builds (which receive file opens via Apple Events).
+            if !cfg!(feature = "mac-app-store") {
+                shell_integration::start_instance_ipc_server(app.handle().clone());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -411,6 +477,8 @@ pub fn run() {
             commands::delete_filter_preset_cmd,
             commands::ensure_demo_workspace_cmd,
             commands::read_text_file_cmd,
+            commands::read_large_text_window_cmd,
+            commands::find_next_large_text_diff_window_cmd,
             commands::read_archive_text_entry_cmd,
             commands::save_text_file_cmd,
             commands::diff_texts_cmd,
@@ -468,11 +536,16 @@ pub fn run() {
             commands::get_license_status_cmd,
             commands::activate_license_cmd,
             commands::remove_license_cmd,
+            commands::verify_license_online_cmd,
             commands::get_enterprise_policy_cmd,
             commands::get_audit_log_cmd,
             commands::verify_audit_log_cmd,
             commands::import_external_config_cmd,
             commands::get_ide_integration_snippets_cmd,
+            commands::list_remote_profiles_cmd,
+            commands::save_remote_profile_cmd,
+            commands::delete_remote_profile_cmd,
+            commands::test_remote_profile_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ClearDiff application");
@@ -482,7 +555,9 @@ pub fn run() {
         let _ = app_handle;
         match event {
             tauri::RunEvent::Exit => {
-                shell_integration::cleanup_instance_ipc_file();
+                if !cfg!(feature = "mac-app-store") {
+                    shell_integration::cleanup_instance_ipc_file();
+                }
                 commands::cleanup_virtual_blob_cache();
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]

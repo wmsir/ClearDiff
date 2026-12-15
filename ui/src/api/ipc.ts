@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { activeLocale, htmlLangTag, t, tr as trIpc } from '../i18n';
+import { htmlLangTag, t, tr as trIpc } from '../i18n';
 import type {
   AppInfoDto,
   AppPreferences,
@@ -31,9 +31,13 @@ import type {
   IdeIntegrationSnippetDto,
   ImageCompareResult,
   ImageMetadataCompare,
+  LargeTextWindowPair,
   LicenseStatusDto,
   PatchApplyOptions,
   PatchApplyResult,
+  RemoteProfile,
+  RemoteSecret,
+  RemoteTestResult,
   SavedSession,
   SessionKind,
   SessionStoreData,
@@ -907,37 +911,24 @@ export async function exportFolderDiffHtml(
   if (isTauriRuntime()) {
     return invoke<string>('export_folder_diff_html_cmd', { title, result });
   }
-  const isEn = activeLocale.value === 'en-US';
   const lang = htmlLangTag();
   const colName = t('reportColName');
   const colLeftSize = t('reportColLeftSize');
   const colStatus = t('reportColStatus');
   const colRightSize = t('reportColRightSize');
   const statusLabel = (s: string): string => {
-    if (isEn) {
-      const map: Record<string, string> = {
-        same: 'Same',
-        diff: 'Diff',
-        leftNewer: 'Left Newer',
-        rightNewer: 'Right Newer',
-        leftOrphan: 'Left Only',
-        rightOrphan: 'Right Only',
-        renamed: 'Renamed',
-        error: 'Error',
-      };
-      return map[s] ?? s;
-    }
-    const map: Record<string, string> = {
-      same: '相同',
-      diff: '差异',
-      leftNewer: '左侧较新',
-      rightNewer: '右侧较新',
-      leftOrphan: '仅左侧',
-      rightOrphan: '仅右侧',
-      renamed: '重命名',
-      error: '错误',
+    const map: Record<string, [string, string]> = {
+      same: ['相同', 'Same'],
+      diff: ['差异', 'Diff'],
+      leftNewer: ['左侧较新', 'Left Newer'],
+      rightNewer: ['右侧较新', 'Right Newer'],
+      leftOrphan: ['仅左侧', 'Left Only'],
+      rightOrphan: ['仅右侧', 'Right Only'],
+      renamed: ['重命名', 'Renamed'],
+      error: ['错误', 'Error'],
     };
-    return map[s] ?? s;
+    const pair = map[s];
+    return pair ? trIpc(pair[0], pair[1]) : s;
   };
   const safeTitle = escapeHtmlBasic(title);
   const rows = result.entries
@@ -1617,9 +1608,101 @@ export async function importExternalConfig(filePath: string): Promise<ExternalIm
   return invoke<ExternalImportSummaryDto>('import_external_config_cmd', { filePath });
 }
 
+let cachedDistributionChannel: 'direct' | 'macAppStore' | 'harmonyos' | 'web' = 'direct';
+
+export function setDistributionChannel(ch?: 'direct' | 'macAppStore' | 'harmonyos' | 'web'): void {
+  if (ch) cachedDistributionChannel = ch;
+}
+
+export function isAppStoreBuild(): boolean {
+  return cachedDistributionChannel === 'macAppStore';
+}
+
 export async function getIdeIntegrationSnippets(): Promise<IdeIntegrationSnippetDto[]> {
   if (isTauriRuntime()) {
     return invoke<IdeIntegrationSnippetDto[]>('get_ide_integration_snippets_cmd');
   }
   return [];
+}
+
+export async function verifyLicenseOnline(): Promise<LicenseStatusDto> {
+  if (isHarmonyRuntime()) {
+    return getLicenseStatus();
+  }
+  if (isTauriRuntime()) {
+    return invoke<LicenseStatusDto>('verify_license_online_cmd');
+  }
+  return getLicenseStatus();
+}
+
+export async function readLargeTextWindow(
+  leftPath: string,
+  rightPath: string,
+  windowIndex: number,
+  linesPerWindow = 2000,
+  leftEncoding?: string | null,
+  rightEncoding?: string | null,
+): Promise<LargeTextWindowPair> {
+  if (!isTauriRuntime()) {
+    throw new Error('大文件流式分段对比需要桌面端运行环境 / Streaming large-file chunk compare requires Desktop');
+  }
+  return invoke<LargeTextWindowPair>('read_large_text_window_cmd', {
+    leftPath,
+    rightPath,
+    windowIndex,
+    linesPerWindow,
+    leftEncoding: leftEncoding || null,
+    rightEncoding: rightEncoding || null,
+  });
+}
+
+export async function findNextLargeTextDiffWindow(
+  leftPath: string,
+  rightPath: string,
+  fromWindow: number,
+  linesPerWindow = 2000,
+): Promise<number | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<number | null>('find_next_large_text_diff_window_cmd', {
+    leftPath,
+    rightPath,
+    fromWindow,
+    linesPerWindow,
+  });
+}
+
+export async function listRemoteProfiles(): Promise<RemoteProfile[]> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) return [];
+  return invoke<RemoteProfile[]>('list_remote_profiles_cmd');
+}
+
+export async function saveRemoteProfile(
+  profile: RemoteProfile,
+  secret?: RemoteSecret | null,
+): Promise<RemoteProfile> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) {
+    throw new Error('远程对比仅在桌面端提供 / Remote compare is available on Desktop only');
+  }
+  return invoke<RemoteProfile>('save_remote_profile_cmd', {
+    profile,
+    secret: secret || null,
+  });
+}
+
+export async function deleteRemoteProfile(id: string): Promise<boolean> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) return false;
+  return invoke<boolean>('delete_remote_profile_cmd', { id });
+}
+
+export async function testRemoteProfile(
+  profile: RemoteProfile,
+  secret?: RemoteSecret | null,
+): Promise<RemoteTestResult> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) {
+    throw new Error('远程对比仅在桌面端提供 / Remote compare is available on Desktop only');
+  }
+  return invoke<RemoteTestResult>('test_remote_profile_cmd', {
+    profile,
+    secret: secret || null,
+  });
 }

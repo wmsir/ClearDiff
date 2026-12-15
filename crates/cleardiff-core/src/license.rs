@@ -20,7 +20,9 @@ use serde::{Deserialize, Serialize};
 use crate::{atomic_write_bytes, CoreError, CoreResult};
 
 pub const LICENSE_PREFIX: &str = "CLEARDIFF1";
+pub const REVOCATION_PREFIX: &str = "CLEARDIFF_REV1";
 pub const LICENSE_FILE_NAME: &str = "license.cdlic";
+pub const REVOCATION_CACHE_FILE_NAME: &str = "license_revocation.json";
 pub const LICENSE_FORMAT_ID: &str = "cleardiff-license-v1";
 
 /// Official production Ed25519 public verifying key compiled into ClearDiff releases.
@@ -72,7 +74,24 @@ pub enum LicenseState {
     Noncommercial,
     Active,
     Expired,
+    Revoked,
     Invalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevocationAttestationPayload {
+    pub license_id: String,
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub checked_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedRevocationRecord {
+    attestation: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +313,117 @@ pub fn verify_license_content(raw: &str) -> Result<(LicensePayload, LicenseState
     verify_license_content_with_key(raw, &DEFAULT_LICENSE_PUBLIC_KEY, now_epoch_ms())
 }
 
+/// Cryptographically verifies a signed `CLEARDIFF_REV1.<payload>.<sig>` revocation attestation
+/// returned by `POST /api/v1/license/verify` so MitM proxies cannot forge revocations.
+pub fn verify_revocation_attestation_with_key(
+    token: &str,
+    pubkey_bytes: &[u8; 32],
+) -> Result<RevocationAttestationPayload, String> {
+    let parts: Vec<&str> = token.trim().split('.').collect();
+    if parts.len() != 3 || parts[0] != REVOCATION_PREFIX {
+        return Err("吊销回执格式无效 / Malformed CLEARDIFF_REV1 attestation".into());
+    }
+    let payload_b64 = parts[1];
+    let sig_b64 = parts[2];
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "吊销回执签名编码无效 / Invalid attestation signature encoding".to_string())?;
+    let sig_array: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "吊销回执签名长度无效 / Invalid attestation signature length".to_string())?;
+    let signature = Signature::from_bytes(&sig_array);
+    let verifying_key = VerifyingKey::from_bytes(pubkey_bytes)
+        .map_err(|_| "内置授权公钥异常 / Built-in verifying key error".to_string())?;
+    let signing_input = format!("{REVOCATION_PREFIX}.{payload_b64}");
+    verifying_key
+        .verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| "吊销回执签名校验未通过 / Attestation signature verification failed".to_string())?;
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| "吊销回执载荷编码无效 / Invalid attestation payload".to_string())?;
+    let payload: RevocationAttestationPayload = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| format!("吊销回执内容损坏 / Corrupted attestation payload: {e}"))?;
+    if payload.license_id.trim().is_empty() {
+        return Err("吊销回执缺少 licenseId / Missing licenseId".into());
+    }
+    Ok(payload)
+}
+
+/// Verifies and caches a signed revocation attestation in `<workspace_dir>/license_revocation.json`.
+pub fn apply_signed_revocation_attestation_with_key(
+    workspace_dir: &Path,
+    attestation: &str,
+    pubkey_bytes: &[u8; 32],
+) -> CoreResult<RevocationAttestationPayload> {
+    let payload = verify_revocation_attestation_with_key(attestation, pubkey_bytes)
+        .map_err(CoreError::InvalidInput)?;
+    let cache_path = workspace_dir.join(REVOCATION_CACHE_FILE_NAME);
+    if payload.revoked {
+        let rec = CachedRevocationRecord {
+            attestation: attestation.trim().to_string(),
+        };
+        let json = serde_json::to_string_pretty(&rec)
+            .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        atomic_write_bytes(&cache_path, json.as_bytes())?;
+    } else if cache_path.is_file() {
+        // If server signs a fresh non-revoked attestation for the same license, clear stale cache.
+        if let Some(prev) = load_verified_revocation_with_key(workspace_dir, pubkey_bytes) {
+            if prev.license_id == payload.license_id {
+                let _ = std::fs::remove_file(&cache_path);
+            }
+        }
+    }
+    Ok(payload)
+}
+
+pub fn apply_signed_revocation_attestation(
+    workspace_dir: &Path,
+    attestation: &str,
+) -> CoreResult<RevocationAttestationPayload> {
+    apply_signed_revocation_attestation_with_key(
+        workspace_dir,
+        attestation,
+        &DEFAULT_LICENSE_PUBLIC_KEY,
+    )
+}
+
+fn load_verified_revocation_with_key(
+    workspace_dir: &Path,
+    pubkey_bytes: &[u8; 32],
+) -> Option<RevocationAttestationPayload> {
+    let cache_path = workspace_dir.join(REVOCATION_CACHE_FILE_NAME);
+    let raw = std::fs::read_to_string(&cache_path).ok()?;
+    let rec: CachedRevocationRecord = serde_json::from_str(&raw).ok()?;
+    let payload = verify_revocation_attestation_with_key(&rec.attestation, pubkey_bytes).ok()?;
+    if payload.revoked {
+        Some(payload)
+    } else {
+        None
+    }
+}
+
+/// Reads the raw `CLEARDIFF1.` token from the active workspace or system license file (if present).
+pub fn read_active_license_token(workspace_dir: &Path) -> Option<String> {
+    let ws_path = workspace_dir.join(LICENSE_FILE_NAME);
+    if ws_path.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&ws_path) {
+            if let Ok(tok) = extract_license_token(&raw) {
+                return Some(tok);
+            }
+        }
+    }
+    for sys_path in system_license_candidates() {
+        if sys_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&sys_path) {
+                if let Ok(tok) = extract_license_token(&raw) {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// System-wide enterprise license locations (deployed by IT via GPO / SCCM / MDM / RPM / DEB).
 pub fn system_license_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -404,16 +534,32 @@ pub fn load_license_status_with_key(
     pubkey: &[u8; 32],
     now_ms: u64,
 ) -> LicenseStatusDto {
+    let apply_revocation = |mut status: LicenseStatusDto| -> LicenseStatusDto {
+        if let Some(ref lid) = status.license_id {
+            if let Some(rev) = load_verified_revocation_with_key(workspace_dir, pubkey) {
+                if rev.license_id == *lid && rev.revoked {
+                    status.state = LicenseState::Revoked;
+                    status.commercial = false;
+                    let reason = rev.reason.unwrap_or_else(|| "refund".into());
+                    status.error = Some(format!(
+                        "该商业授权证书已被官方吊销（原因：{reason}），已自动恢复为非商业版 / Commercial license revoked ({reason})"
+                    ));
+                }
+            }
+        }
+        status
+    };
+
     let ws_path = workspace_dir.join(LICENSE_FILE_NAME);
     if ws_path.is_file() {
         if let Some(status) = load_from_path_with_key(&ws_path, "workspace", pubkey, now_ms) {
-            return status;
+            return apply_revocation(status);
         }
     }
     for sys_path in system_license_candidates() {
         if sys_path.is_file() {
             if let Some(status) = load_from_path_with_key(&sys_path, "system", pubkey, now_ms) {
-                return status;
+                return apply_revocation(status);
             }
         }
     }
@@ -582,6 +728,28 @@ mod tests {
         let reloaded = load_license_status_with_key(&tmp, &pk, now);
         assert_eq!(reloaded.state, LicenseState::Active);
         assert_eq!(reloaded.license_id.as_deref(), Some("CD-TEAM-0099"));
+
+        // Signed revocation attestation transitions active license to Revoked
+        let rev_payload = RevocationAttestationPayload {
+            license_id: "CD-TEAM-0099".into(),
+            revoked: true,
+            reason: Some("refund".into()),
+            checked_at: now + 5_000,
+        };
+        let rev_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&rev_payload).unwrap());
+        let rev_input = format!("{REVOCATION_PREFIX}.{rev_b64}");
+        let rev_sig = sk.sign(rev_input.as_bytes());
+        let rev_tok = format!("{rev_input}.{}", URL_SAFE_NO_PAD.encode(rev_sig.to_bytes()));
+        apply_signed_revocation_attestation_with_key(&tmp, &rev_tok, &pk).unwrap();
+
+        let revoked_status = load_license_status_with_key(&tmp, &pk, now + 6_000);
+        assert_eq!(revoked_status.state, LicenseState::Revoked);
+        assert!(!revoked_status.commercial);
+        assert!(revoked_status
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("吊销"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

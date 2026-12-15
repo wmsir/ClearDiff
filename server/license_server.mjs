@@ -30,8 +30,20 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const SERVER_VERSION = '1.3.0';
+import {
+  createAlipayPrecreateOrder,
+  createWechatNativeOrder,
+  decryptWechatV3Resource,
+  isAlipayConfigured,
+  isWechatConfigured,
+  loadGatewayConfig,
+  verifyAlipayRsa2Notify,
+  verifyWechatWebhookSignature,
+} from './payment_gateways.mjs';
+
+export const SERVER_VERSION = '1.3.3';
 export const LICENSE_PREFIX = 'CLEARDIFF1';
+export const REVOCATION_PREFIX = 'CLEARDIFF_REV1';
 export const LICENSE_FORMAT_ID = 'cleardiff-license-v1';
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
 export const YEAR_MS = 365 * MS_PER_DAY;
@@ -145,6 +157,46 @@ export function buildCdlicEnvelope(token, payload) {
   };
 }
 
+export function signRevocationAttestation(payload, privateKeyObj) {
+  const clean = {
+    licenseId: String(payload.licenseId || '').trim(),
+    revoked: Boolean(payload.revoked),
+    ...(payload.reason ? { reason: String(payload.reason).trim() } : {}),
+    checkedAt: Math.trunc(Number(payload.checkedAt || Date.now())),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(clean), 'utf8').toString('base64url');
+  const signingInput = `${REVOCATION_PREFIX}.${payloadB64}`;
+  const sig = crypto.sign(null, Buffer.from(signingInput, 'utf8'), privateKeyObj);
+  return `${signingInput}.${sig.toString('base64url')}`;
+}
+
+export function verifyRevocationAttestation(token, publicKeyObj) {
+  const parts = String(token || '').trim().split('.');
+  if (parts.length !== 3 || parts[0] !== REVOCATION_PREFIX) {
+    return { valid: false, error: 'Malformed CLEARDIFF_REV1 attestation' };
+  }
+  const [, payloadB64, sigB64] = parts;
+  let sigBytes;
+  try {
+    sigBytes = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return { valid: false, error: 'Invalid attestation signature encoding' };
+  }
+  if (sigBytes.length !== 64) {
+    return { valid: false, error: 'Invalid attestation signature length' };
+  }
+  const signingInput = `${REVOCATION_PREFIX}.${payloadB64}`;
+  if (!crypto.verify(null, Buffer.from(signingInput, 'utf8'), publicKeyObj, sigBytes)) {
+    return { valid: false, error: 'Attestation signature verification failed' };
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    return { valid: true, payload };
+  } catch {
+    return { valid: false, error: 'Corrupted attestation payload' };
+  }
+}
+
 export function verifyLicenseToken(token, publicKeyObj, nowMs = Date.now()) {
   const trimmed = String(token || '').trim();
   const parts = trimmed.split('.');
@@ -199,26 +251,50 @@ export function createLicenseServer(options = {}) {
   const statePath = path.join(dataDir, 'cleardiff_ledger.json');
   const adminToken = String(options.adminToken ?? process.env.CLEARDIFF_ADMIN_TOKEN ?? '').trim();
   const webhookSecret = String(options.webhookSecret ?? process.env.CLEARDIFF_WEBHOOK_SECRET ?? '').trim();
+  const allowEphemeralKey =
+    options.allowEphemeralKey === true || process.env.CLEARDIFF_ALLOW_EPHEMERAL_KEY === '1';
+  const gateways = loadGatewayConfig(options.gateways || {}, process.env);
+  const fetchImpl = options.fetchImpl || fetch;
 
   let privateKeyObj;
   let publicKeyObj;
+  const keyFileEnv = options.keyFile ?? process.env.CLEARDIFF_LICENSE_KEY_FILE;
+  const keyPemEnv = process.env.CLEARDIFF_PRIVATE_KEY_PEM;
+
   if (options.privateKeyPem) {
     privateKeyObj = crypto.createPrivateKey(options.privateKeyPem);
     publicKeyObj = crypto.createPublicKey(privateKeyObj);
-  } else if (process.env.CLEARDIFF_LICENSE_KEY_FILE && fs.existsSync(process.env.CLEARDIFF_LICENSE_KEY_FILE)) {
-    const raw = JSON.parse(fs.readFileSync(process.env.CLEARDIFF_LICENSE_KEY_FILE, 'utf8'));
+  } else if (keyFileEnv) {
+    if (!fs.existsSync(keyFileEnv)) {
+      throw new Error(
+        `FATAL: CLEARDIFF_LICENSE_KEY_FILE '${keyFileEnv}' does not exist. Refusing to start with an unconfigured signing key.`,
+      );
+    }
+    const raw = JSON.parse(fs.readFileSync(keyFileEnv, 'utf8'));
+    if (!raw || typeof raw.privateKeyPem !== 'string' || !raw.privateKeyPem.includes('PRIVATE KEY')) {
+      throw new Error(`FATAL: '${keyFileEnv}' does not contain a valid privateKeyPem.`);
+    }
     privateKeyObj = crypto.createPrivateKey(raw.privateKeyPem);
     publicKeyObj = crypto.createPublicKey(privateKeyObj);
-  } else if (process.env.CLEARDIFF_PRIVATE_KEY_PEM) {
-    privateKeyObj = crypto.createPrivateKey(process.env.CLEARDIFF_PRIVATE_KEY_PEM.replace(/\\n/g, '\n'));
+  } else if (keyPemEnv && keyPemEnv.trim()) {
+    privateKeyObj = crypto.createPrivateKey(keyPemEnv.replace(/\\n/g, '\n'));
     publicKeyObj = crypto.createPublicKey(privateKeyObj);
-  } else {
+  } else if (allowEphemeralKey) {
+    console.warn(
+      '[cleardiff-license-server] WARNING: CLEARDIFF_ALLOW_EPHEMERAL_KEY=1 enabled; generating temporary Ed25519 key (DO NOT USE IN PRODUCTION).',
+    );
     const kp = generateEd25519Keypair();
     privateKeyObj = crypto.createPrivateKey(kp.privateKeyPem);
     publicKeyObj = crypto.createPublicKey(kp.publicKeyPem);
+  } else {
+    throw new Error(
+      'FATAL: Ed25519 signing private key is not configured. Set CLEARDIFF_LICENSE_KEY_FILE or CLEARDIFF_PRIVATE_KEY_PEM (refusing to start with an ephemeral key).',
+    );
   }
 
   const pubKeyHex = extractRawPubkeyBytes(publicKeyObj).toString('hex');
+  const wechatReady = isWechatConfigured(gateways.wechat);
+  const alipayReady = isAlipayConfigured(gateways.alipay);
 
   let ledger = { orders: {}, licenses: {}, revoked: {} };
   if (fs.existsSync(statePath)) {
@@ -356,6 +432,10 @@ export function createLicenseServer(options = {}) {
           service: 'cleardiff-license-server',
           version: SERVER_VERSION,
           publicKeyHex: pubKeyHex,
+          paymentGateways: {
+            wechat: wechatReady ? 'wechat_v3' : 'manual',
+            alipay: alipayReady ? 'alipay_rsa2' : 'manual',
+          },
           ordersCount: Object.keys(ledger.orders).length,
           licensesCount: Object.keys(ledger.licenses).length,
         });
@@ -408,6 +488,20 @@ export function createLicenseServer(options = {}) {
           licenseToken: null,
           certificate: null,
         };
+        let paymentInfo = {
+          mode: 'manual_qr',
+          channel: payChannel,
+          qrCodeUrl: null,
+        };
+        if (payChannel === 'wechat' && wechatReady) {
+          const wcRes = await createWechatNativeOrder(order, gateways.wechat, fetchImpl);
+          paymentInfo = { mode: 'official_api', channel: 'wechat', qrCodeUrl: wcRes.codeUrl };
+        } else if (payChannel === 'alipay' && alipayReady) {
+          const aliRes = await createAlipayPrecreateOrder(order, gateways.alipay, fetchImpl);
+          paymentInfo = { mode: 'official_api', channel: 'alipay', qrCodeUrl: aliRes.qrCode };
+        }
+        order.paymentMode = paymentInfo.mode;
+        order.qrCodeUrl = paymentInfo.qrCodeUrl;
         ledger.orders[orderId] = order;
         persist();
         return sendJson(res, 201, {
@@ -425,6 +519,7 @@ export function createLicenseServer(options = {}) {
             createdAt: order.createdAt,
             expiresAt: order.expiresAt,
           },
+          payment: paymentInfo,
           orderToken: guestToken,
         });
       }
@@ -507,8 +602,17 @@ export function createLicenseServer(options = {}) {
           return sendJson(res, 404, { ok: false, error: 'Order not found' });
         }
         if (event === 'paid' || event === 'payment.succeeded') {
-          if (body.amountFen !== undefined && Number(body.amountFen) !== order.amountFen) {
-            return sendJson(res, 400, { ok: false, error: 'Payment amount mismatch' });
+          if (
+            body.amountFen === undefined ||
+            body.amountFen === null ||
+            !Number.isInteger(Number(body.amountFen)) ||
+            Number(body.amountFen) <= 0 ||
+            Number(body.amountFen) !== order.amountFen
+          ) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'Payment amountFen is required and must strictly match order.amountFen',
+            });
           }
           const rec = mintCertificateForOrder(order);
           return sendJson(res, 200, {
@@ -531,6 +635,108 @@ export function createLicenseServer(options = {}) {
           return sendJson(res, 200, { ok: true, orderId: order.orderId, status: 'refunded' });
         }
         return sendJson(res, 400, { ok: false, error: `Unsupported event '${event}'` });
+      }
+
+      // Official WeChat Pay APIv3 Webhook (RSA-SHA256 + AEAD_AES_256_GCM)
+      if (method === 'POST' && pathname === '/api/v1/webhooks/wechat') {
+        if (!wechatReady) {
+          return sendJson(res, 503, { code: 'FAIL', message: 'WeChat Pay APIv3 gateway not configured' });
+        }
+        const raw = await readBody(req);
+        const sigCheck = verifyWechatWebhookSignature(req.headers, raw, gateways.wechat);
+        if (!sigCheck.ok) {
+          return sendJson(res, 401, { code: 'FAIL', message: sigCheck.error });
+        }
+        const body = raw ? JSON.parse(raw) : {};
+        const eventType = String(body.event_type || '').trim();
+        let plain;
+        try {
+          plain = decryptWechatV3Resource(body.resource, gateways.wechat.apiV3Key);
+        } catch (err) {
+          return sendJson(res, 400, { code: 'FAIL', message: err.message });
+        }
+        if (plain.mchid && plain.mchid !== gateways.wechat.mchId) {
+          return sendJson(res, 400, { code: 'FAIL', message: 'Merchant ID mismatch' });
+        }
+        const orderId = String(plain.out_trade_no || '').trim();
+        const order = ledger.orders[orderId];
+        if (!order) {
+          return sendJson(res, 404, { code: 'FAIL', message: 'Order not found' });
+        }
+        if (eventType === 'TRANSACTION.SUCCESS' && plain.trade_state === 'SUCCESS') {
+          const paidFen = Number(plain.amount?.total);
+          if (!Number.isInteger(paidFen) || paidFen !== order.amountFen) {
+            return sendJson(res, 400, { code: 'FAIL', message: 'WeChat payment amount mismatch' });
+          }
+          order.gatewayTradeNo = String(plain.transaction_id || '');
+          mintCertificateForOrder(order);
+          return sendJson(res, 200, { code: 'SUCCESS', message: '成功' });
+        }
+        if (eventType === 'REFUND.SUCCESS' || plain.refund_status === 'SUCCESS') {
+          order.status = 'refunded';
+          if (order.licenseId && ledger.licenses[order.licenseId]) {
+            ledger.licenses[order.licenseId].status = 'revoked';
+            ledger.revoked[order.licenseId] = {
+              revokedAt: Date.now(),
+              reason: 'wechat_refund',
+            };
+          }
+          persist();
+          return sendJson(res, 200, { code: 'SUCCESS', message: '成功' });
+        }
+        return sendJson(res, 200, { code: 'SUCCESS', message: 'ignored' });
+      }
+
+      // Official Alipay OpenAPI RSA2 Async Notification (application/x-www-form-urlencoded)
+      if (method === 'POST' && pathname === '/api/v1/webhooks/alipay') {
+        if (!alipayReady) {
+          res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('fail');
+          return;
+        }
+        const raw = await readBody(req);
+        const paramsObj = Object.fromEntries(new URLSearchParams(raw).entries());
+        const sigCheck = verifyAlipayRsa2Notify(paramsObj, gateways.alipay.alipayPublicKeyPem);
+        if (!sigCheck.ok) {
+          res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('fail');
+          return;
+        }
+        if (paramsObj.app_id !== gateways.alipay.appId) {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('fail');
+          return;
+        }
+        const order = ledger.orders[String(paramsObj.out_trade_no || '').trim()];
+        if (!order) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('fail');
+          return;
+        }
+        const status = String(paramsObj.trade_status || '').trim();
+        const paidFen = Math.round(Number(paramsObj.total_amount) * 100);
+        if (!Number.isInteger(paidFen) || paidFen <= 0 || paidFen !== order.amountFen) {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('fail');
+          return;
+        }
+        if (status === 'TRADE_SUCCESS' || status === 'TRADE_FINISHED') {
+          order.gatewayTradeNo = String(paramsObj.trade_no || '');
+          mintCertificateForOrder(order);
+        } else if (status === 'TRADE_CLOSED' && Number(paramsObj.refund_fee || 0) > 0) {
+          order.status = 'refunded';
+          if (order.licenseId && ledger.licenses[order.licenseId]) {
+            ledger.licenses[order.licenseId].status = 'revoked';
+            ledger.revoked[order.licenseId] = {
+              revokedAt: Date.now(),
+              reason: 'alipay_refund',
+            };
+          }
+          persist();
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('success');
+        return;
       }
 
       if (method === 'POST' && pathname === '/api/v1/license/issue') {
@@ -604,12 +810,26 @@ export function createLicenseServer(options = {}) {
         if (!check.payload) {
           return sendJson(res, 200, { ok: true, valid: false, error: check.error });
         }
-        const revoked = Boolean(ledger.revoked[check.payload.licenseId]);
+        const revRec = ledger.revoked[check.payload.licenseId] || null;
+        const revoked = Boolean(revRec);
+        const checkedAt = Date.now();
+        const attestation = signRevocationAttestation(
+          {
+            licenseId: check.payload.licenseId,
+            revoked,
+            reason: revRec?.reason || undefined,
+            checkedAt,
+          },
+          privateKeyObj,
+        );
         return sendJson(res, 200, {
           ok: true,
           valid: check.valid && !revoked,
           expired: Boolean(check.expired),
           revoked,
+          revokedReason: revRec?.reason || null,
+          checkedAt,
+          attestation,
           payload: check.payload,
         });
       }

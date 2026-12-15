@@ -9,11 +9,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::credential_store::{self, CredentialStorageMode};
+
 const AUTH_BASE: &str = "https://fwpt.cn/auth";
 const FEEDBACK_BASE: &str = "https://fwpt.cn/api/v1/inquiry/feedback";
 const CLIENT_ID: &str = "cleardiff-desktop";
 const REDIRECT_URI: &str = "http://127.0.0.1:41890/callback";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const ACCOUNT_KEYRING_SERVICE: &str = "cn.fwpt.cleardiff.oneid";
+const ACCOUNT_KEYRING_KEY: &str = "session_v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +39,7 @@ pub struct AccountPublicView {
     pub name: String,
     pub email: String,
     pub role: String,
+    pub storage_mode: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,33 +61,70 @@ fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn account_file_path(workspace_dir: &Path) -> PathBuf {
+fn legacy_account_file_path(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join("fwpt_account.json")
 }
 
-fn save_account(workspace_dir: &Path, acc: &StoredAccount) -> Result<(), String> {
-    let _ = fs::create_dir_all(workspace_dir);
-    let path = account_file_path(workspace_dir);
-    let raw = serde_json::to_string_pretty(acc).map_err(|e| e.to_string())?;
-    fs::write(&path, raw).map_err(|e| format!("保存账号会话失败: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+fn save_account(
+    workspace_dir: &Path,
+    portable: bool,
+    acc: &StoredAccount,
+) -> Result<CredentialStorageMode, String> {
+    let raw = serde_json::to_string(acc).map_err(|e| e.to_string())?;
+    let mode = credential_store::store_secret(
+        ACCOUNT_KEYRING_SERVICE,
+        ACCOUNT_KEYRING_KEY,
+        &raw,
+        workspace_dir,
+        portable,
+    )?;
+    // Ensure no legacy plaintext token file ever remains on disk.
+    credential_store::shred_and_remove_file(&legacy_account_file_path(workspace_dir));
+    Ok(mode)
+}
+
+fn load_account(workspace_dir: &Path, portable: bool) -> Option<(StoredAccount, CredentialStorageMode)> {
+    if let Some((raw, mode)) = credential_store::load_secret(
+        ACCOUNT_KEYRING_SERVICE,
+        ACCOUNT_KEYRING_KEY,
+        workspace_dir,
+        portable,
+    ) {
+        if let Ok(acc) = serde_json::from_str::<StoredAccount>(&raw) {
+            // Also clean up any leftover legacy plaintext file if still present.
+            credential_store::shred_and_remove_file(&legacy_account_file_path(workspace_dir));
+            return Some((acc, mode));
+        }
     }
-    Ok(())
+    // Seamless one-time migration from legacy plaintext `fwpt_account.json` -> OS keyring / RAM vault,
+    // immediately zeroing and deleting the plaintext file afterwards.
+    let legacy = legacy_account_file_path(workspace_dir);
+    if legacy.is_file() {
+        let raw = fs::read_to_string(&legacy).ok()?;
+        let acc = serde_json::from_str::<StoredAccount>(&raw).ok()?;
+        let mode = save_account(workspace_dir, portable, &acc)
+            .unwrap_or(if portable {
+                CredentialStorageMode::MemoryPortable
+            } else {
+                CredentialStorageMode::EncryptedFallback
+            });
+        credential_store::shred_and_remove_file(&legacy);
+        return Some((acc, mode));
+    }
+    None
 }
 
-fn load_account(workspace_dir: &Path) -> Option<StoredAccount> {
-    let raw = fs::read_to_string(account_file_path(workspace_dir)).ok()?;
-    serde_json::from_str::<StoredAccount>(&raw).ok()
+fn clear_account(workspace_dir: &Path, portable: bool) {
+    credential_store::delete_secret(
+        ACCOUNT_KEYRING_SERVICE,
+        ACCOUNT_KEYRING_KEY,
+        workspace_dir,
+        portable,
+    );
+    credential_store::shred_and_remove_file(&legacy_account_file_path(workspace_dir));
 }
 
-fn clear_account_file(workspace_dir: &Path) {
-    let _ = fs::remove_file(account_file_path(workspace_dir));
-}
-
-fn to_public(acc: Option<&StoredAccount>) -> AccountPublicView {
+fn to_public(acc: Option<&StoredAccount>, mode: CredentialStorageMode) -> AccountPublicView {
     match acc {
         Some(a) if !a.access_token.is_empty() => AccountPublicView {
             logged_in: true,
@@ -90,6 +132,7 @@ fn to_public(acc: Option<&StoredAccount>) -> AccountPublicView {
             name: a.name.clone(),
             email: a.email.clone(),
             role: a.role.clone(),
+            storage_mode: mode.as_str().into(),
         },
         _ => AccountPublicView {
             logged_in: false,
@@ -97,6 +140,7 @@ fn to_public(acc: Option<&StoredAccount>) -> AccountPublicView {
             name: String::new(),
             email: String::new(),
             role: String::new(),
+            storage_mode: CredentialStorageMode::None.as_str().into(),
         },
     }
 }
@@ -258,7 +302,7 @@ fn parse_ureq_json(res: Result<ureq::Response, ureq::Error>) -> Result<(u16, Val
             let val = serde_json::from_str::<Value>(&txt).unwrap_or_else(|_| json!({ "raw": txt }));
             Ok((status, val))
         }
-        Err(e) => Err(format!("网络连接失败: {e}")),
+        Err(e) => Err(format!("网络连接失败: {e} / Network connection failed: {e}")),
     }
 }
 
@@ -272,6 +316,7 @@ fn post_json_body(req: ureq::Request, body: &Value) -> Result<(u16, Value), Stri
 
 fn direct_pkce_auth(
     workspace_dir: &Path,
+    portable: bool,
     is_register: bool,
     payload_extra: Value,
 ) -> Result<AccountPublicView, String> {
@@ -285,7 +330,7 @@ fn direct_pkce_auth(
     let auth_resp = agent
         .get(&auth_url)
         .call()
-        .map_err(|e| format!("无法连接 FWPT 认证中心: {e}"))?;
+        .map_err(|e| format!("无法连接 FWPT 认证中心: {e} / Unable to reach FWPT auth server: {e}"))?;
 
     let mut csrf = String::new();
     for hdr in auth_resp.all("set-cookie") {
@@ -301,7 +346,10 @@ fn direct_pkce_auth(
         }
     }
     if csrf.is_empty() {
-        return Err("未能获取认证会话令牌，请稍后重试".into());
+        return Err(
+            "未能获取认证会话令牌，请稍后重试 / Failed to obtain auth session token; please retry"
+                .into(),
+        );
     }
 
     let mut body = payload_extra;
@@ -329,15 +377,18 @@ fn direct_pkce_auth(
         let msg = val
             .get("message")
             .and_then(|v| v.as_str())
-            .unwrap_or("认证失败，请核对账号信息");
+            .unwrap_or("认证失败，请核对账号信息 / Authentication failed; check your credentials");
         return Err(msg.to_string());
     }
     let redir = val
         .get("redirect_to")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "认证服务未返回授权码".to_string())?;
-    let code =
-        extract_query_param(redir, "code").ok_or_else(|| "回调地址缺少授权码".to_string())?;
+        .ok_or_else(|| {
+            "认证服务未返回授权码 / Auth server did not return an authorization code".to_string()
+        })?;
+    let code = extract_query_param(redir, "code").ok_or_else(|| {
+        "回调地址缺少授权码 / Authorization code missing from callback URL".to_string()
+    })?;
 
     let (t_st, tok_val) = post_json_body(
         agent.post(&format!("{AUTH_BASE}/token")),
@@ -354,7 +405,7 @@ fn direct_pkce_auth(
             .get("error_description")
             .or_else(|| tok_val.get("message"))
             .and_then(|v| v.as_str())
-            .unwrap_or("签发登录令牌失败");
+            .unwrap_or("签发登录令牌失败 / Failed to issue sign-in token");
         return Err(msg.to_string());
     }
 
@@ -399,18 +450,21 @@ fn direct_pkce_auth(
         refresh_token,
         expires_at: now_epoch_secs().saturating_add(expires_in),
     };
-    save_account(workspace_dir, &stored)?;
-    Ok(to_public(Some(&stored)))
+    let mode = save_account(workspace_dir, portable, &stored)?;
+    Ok(to_public(Some(&stored), mode))
 }
 
-fn ensure_valid_access_token(workspace_dir: &Path) -> Result<StoredAccount, String> {
-    let mut acc =
-        load_account(workspace_dir).ok_or_else(|| "请先登录 FWPT 通行证账号".to_string())?;
+fn ensure_valid_access_token(workspace_dir: &Path, portable: bool) -> Result<StoredAccount, String> {
+    let (mut acc, _) = load_account(workspace_dir, portable).ok_or_else(|| {
+        "请先登录 FWPT 通行证账号 / Please sign in to your FWPT OneID account first".to_string()
+    })?;
     if now_epoch_secs().saturating_add(60) < acc.expires_at && !acc.access_token.is_empty() {
         return Ok(acc);
     }
     if acc.refresh_token.is_empty() {
-        return Err("登录会话已过期，请重新登录 FWPT 账号".into());
+        return Err(
+            "登录会话已过期，请重新登录 FWPT 账号 / Session expired; please sign in again".into(),
+        );
     }
     let agent = build_agent(0);
     let (st, val) = post_json_body(
@@ -422,8 +476,11 @@ fn ensure_valid_access_token(workspace_dir: &Path) -> Result<StoredAccount, Stri
         }),
     )?;
     if st != 200 {
-        clear_account_file(workspace_dir);
-        return Err("登录会话已失效，请重新登录 FWPT 账号".into());
+        clear_account(workspace_dir, portable);
+        return Err(
+            "登录会话已失效，请重新登录 FWPT 账号 / Session invalidated; please sign in again"
+                .into(),
+        );
     }
     if let Some(at) = val.get("access_token").and_then(|v| v.as_str()) {
         acc.access_token = at.to_string();
@@ -436,24 +493,29 @@ fn ensure_valid_access_token(workspace_dir: &Path) -> Result<StoredAccount, Stri
         .and_then(|v| v.as_u64())
         .unwrap_or(900);
     acc.expires_at = now_epoch_secs().saturating_add(exp);
-    save_account(workspace_dir, &acc)?;
+    save_account(workspace_dir, portable, &acc)?;
     Ok(acc)
 }
 
-pub fn get_account_public(workspace_dir: &Path) -> AccountPublicView {
-    to_public(load_account(workspace_dir).as_ref())
+pub fn get_account_public(workspace_dir: &Path, portable: bool) -> AccountPublicView {
+    match load_account(workspace_dir, portable) {
+        Some((acc, mode)) => to_public(Some(&acc), mode),
+        None => to_public(None, CredentialStorageMode::None),
+    }
 }
 
 pub fn login_direct(
     workspace_dir: &Path,
+    portable: bool,
     account: String,
     password: String,
 ) -> Result<AccountPublicView, String> {
     if account.trim().is_empty() || password.is_empty() {
-        return Err("请输入账号与密码".into());
+        return Err("请输入账号与密码 / Please enter both account and password".into());
     }
     direct_pkce_auth(
         workspace_dir,
+        portable,
         false,
         json!({ "account": account.trim(), "password": password }),
     )
@@ -461,15 +523,20 @@ pub fn login_direct(
 
 pub fn register_direct(
     workspace_dir: &Path,
+    portable: bool,
     username: String,
     password: String,
     email: String,
 ) -> Result<AccountPublicView, String> {
     if username.trim().len() < 3 || password.len() < 6 {
-        return Err("用户名至少 3 位，密码至少 6 位".into());
+        return Err(
+            "用户名至少 3 位，密码至少 6 位 / Username must be at least 3 characters and password at least 6"
+                .into(),
+        );
     }
     direct_pkce_auth(
         workspace_dir,
+        portable,
         true,
         json!({
             "username": username.trim(),
@@ -479,15 +546,22 @@ pub fn register_direct(
     )
 }
 
-pub fn logout(workspace_dir: &Path) {
-    clear_account_file(workspace_dir);
+pub fn logout(workspace_dir: &Path, portable: bool) {
+    clear_account(workspace_dir, portable);
 }
 
-pub fn delete_account(workspace_dir: &Path, password: String) -> Result<String, String> {
+pub fn delete_account(
+    workspace_dir: &Path,
+    portable: bool,
+    password: String,
+) -> Result<String, String> {
     if password.is_empty() {
-        return Err("请输入当前登录密码以确认注销".into());
+        return Err(
+            "请输入当前登录密码以确认注销 / Please enter your current password to confirm deletion"
+                .into(),
+        );
     }
-    let acc = ensure_valid_access_token(workspace_dir)?;
+    let acc = ensure_valid_access_token(workspace_dir, portable)?;
     let agent = build_agent(0);
     let (st, val) = post_json_body(
         agent
@@ -499,22 +573,26 @@ pub fn delete_account(workspace_dir: &Path, password: String) -> Result<String, 
         let msg = val
             .get("message")
             .and_then(|v| v.as_str())
-            .unwrap_or("注销账号失败，请核对当前密码");
+            .unwrap_or("注销账号失败，请核对当前密码 / Account deletion failed; check your password");
         return Err(msg.to_string());
     }
-    clear_account_file(workspace_dir);
+    clear_account(workspace_dir, portable);
     Ok(val
         .get("message")
         .and_then(|v| v.as_str())
-        .unwrap_or("账号已永久注销")
+        .unwrap_or("账号已永久注销 / Account permanently deleted")
         .to_string())
 }
 
-pub fn submit_feedback(workspace_dir: &Path, input: FeedbackSubmitInput) -> Result<Value, String> {
-    let acc = ensure_valid_access_token(workspace_dir)?;
+pub fn submit_feedback(
+    workspace_dir: &Path,
+    portable: bool,
+    input: FeedbackSubmitInput,
+) -> Result<Value, String> {
+    let acc = ensure_valid_access_token(workspace_dir, portable)?;
     let content = input.content.trim();
     if content.chars().count() < 4 {
-        return Err("反馈内容请至少填写 4 个字".into());
+        return Err("反馈内容请至少填写 4 个字 / Please enter at least 4 characters of feedback".into());
     }
     let agent = build_agent(3);
     let payload = json!({
@@ -550,14 +628,14 @@ pub fn submit_feedback(workspace_dir: &Path, input: FeedbackSubmitInput) -> Resu
         let msg = val
             .get("message")
             .and_then(|v| v.as_str())
-            .unwrap_or("提交反馈失败，请检查登录状态后重试");
+            .unwrap_or("提交反馈失败，请检查登录状态后重试 / Failed to submit feedback; please check sign-in and retry");
         return Err(msg.to_string());
     }
     Ok(val)
 }
 
-pub fn list_my_feedbacks(workspace_dir: &Path) -> Result<Value, String> {
-    let acc = ensure_valid_access_token(workspace_dir)?;
+pub fn list_my_feedbacks(workspace_dir: &Path, portable: bool) -> Result<Value, String> {
+    let acc = ensure_valid_access_token(workspace_dir, portable)?;
     let agent = build_agent(3);
     let (st, val) = parse_ureq_json(
         agent
@@ -570,7 +648,7 @@ pub fn list_my_feedbacks(workspace_dir: &Path) -> Result<Value, String> {
         let msg = val
             .get("message")
             .and_then(|v| v.as_str())
-            .unwrap_or("查询反馈列表失败");
+            .unwrap_or("查询反馈列表失败 / Failed to fetch feedback history");
         return Err(msg.to_string());
     }
     Ok(val
@@ -581,10 +659,11 @@ pub fn list_my_feedbacks(workspace_dir: &Path) -> Result<Value, String> {
 
 pub fn mark_feedback_read(
     workspace_dir: &Path,
+    portable: bool,
     feedback_id: Option<i64>,
     all: bool,
 ) -> Result<(), String> {
-    let acc = ensure_valid_access_token(workspace_dir)?;
+    let acc = ensure_valid_access_token(workspace_dir, portable)?;
     let agent = build_agent(3);
     let _ = post_json_body(
         agent
@@ -618,5 +697,36 @@ mod tests {
         let u = "http://127.0.0.1:41890/callback?code=abc123XYZ&state=st99";
         assert_eq!(extract_query_param(u, "code").as_deref(), Some("abc123XYZ"));
         assert_eq!(extract_query_param(u, "missing"), None);
+    }
+
+    #[test]
+    fn portable_migrates_and_shreds_legacy_plaintext_account_file() {
+        let dir = std::env::temp_dir().join(format!("cleardiff-acc-mig-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = legacy_account_file_path(&dir);
+        let sample = StoredAccount {
+            sub: "u-100".into(),
+            name: "Alice".into(),
+            email: "alice@fwpt.cn".into(),
+            role: "USER".into(),
+            access_token: "tok-access-secret".into(),
+            refresh_token: "tok-refresh-secret".into(),
+            expires_at: now_epoch_secs() + 3600,
+        };
+        fs::write(&legacy, serde_json::to_string(&sample).unwrap()).unwrap();
+        assert!(legacy.is_file());
+
+        let pub_view = get_account_public(&dir, true);
+        assert!(pub_view.logged_in);
+        assert_eq!(pub_view.name, "Alice");
+        assert_eq!(pub_view.storage_mode, "memoryPortable");
+        assert!(
+            !legacy.exists(),
+            "legacy plaintext fwpt_account.json must be shredded immediately on load"
+        );
+
+        logout(&dir, true);
+        assert!(!get_account_public(&dir, true).logged_in);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

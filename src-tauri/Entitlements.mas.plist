@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Mandatory Apple App Sandbox for Mac App Store distribution -->
+  <key>com.apple.security.app-sandbox</key>
+  <true/>
+  <!-- Access files and folders explicitly selected by the user via Open/Save dialogs or drag-and-drop -->
+  <key>com.apple.security.files.user-selected.read-write</key>
+  <true/>
+  <!-- Security-scoped bookmarks to reopen user-approved saved sessions and recent comparisons -->
+  <key>com.apple.security.files.bookmarks.app-scope</key>
+  <true/>
+  <!-- Outbound HTTPS/SSH/FTP/WebDAV/S3 client connections solely for user-initiated Remote Compare, optional FWPT OneID feedback, or manual license revocation checks -->
+  <key>com.apple.security.network.client</key>
+  <true/>
+  <!-- Printing diff reports from the workbench -->
+  <key>com.apple.security.print</key>
+  <true/>
+</dict>
+</plist>

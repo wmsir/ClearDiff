@@ -3,6 +3,7 @@ pub mod document;
 pub mod encoding;
 pub mod error;
 pub mod import_compat;
+pub mod large_text;
 pub mod license;
 pub mod policy;
 pub mod session;
@@ -56,10 +57,16 @@ pub use encoding::{
 };
 pub use error::{CoreError, CoreResult};
 pub use import_compat::{import_external_config, ExternalImportReport};
+pub use large_text::{
+    find_next_large_text_diff_window, read_large_text_window_pair, LargeTextFileMeta,
+    LargeTextWindowPair, DEFAULT_CHUNK_LINES,
+};
 pub use license::{
-    extract_license_token, install_license, load_license_status, remove_workspace_license,
-    verify_license_content, LicenseEdition, LicensePayload, LicenseState, LicenseStatusDto,
-    DEFAULT_LICENSE_PUBLIC_KEY, LICENSE_PREFIX,
+    apply_signed_revocation_attestation, extract_license_token, install_license,
+    load_license_status, read_active_license_token, remove_workspace_license,
+    verify_license_content, verify_revocation_attestation_with_key, LicenseEdition, LicensePayload,
+    LicenseState, LicenseStatusDto, RevocationAttestationPayload, DEFAULT_LICENSE_PUBLIC_KEY,
+    LICENSE_PREFIX, REVOCATION_PREFIX,
 };
 pub use policy::{
     effective_text_limit_bytes, enforce_policy_on_preferences, load_enterprise_policy,

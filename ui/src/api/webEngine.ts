@@ -53,7 +53,7 @@ import type {
   TextFileStats,
   ThreeWayMergeResult,
 } from './types';
-import { activeLocale, htmlLangTag, t, tr as trWeb } from '../i18n';
+import { htmlLangTag, t, tr as trWeb } from '../i18n';
 import { annotateMovedBlocks } from '../utils/movedBlocks';
 import {
   documentExtractionNote,
@@ -1053,7 +1053,10 @@ export async function readTextFileWeb(
         readOnly: true,
         modifiedMs: DEMO_MTIMES.get(path) ?? (st && st.modifiedMs > 0 ? st.modifiedMs : Date.now()),
         sourceFormat: extracted.format,
-        extractionNote: documentExtractionNote(docKind, activeLocale.value === 'en-US'),
+        extractionNote: trWeb(
+          documentExtractionNote(docKind, false),
+          documentExtractionNote(docKind, true),
+        ),
       };
     }
   }
@@ -3519,20 +3522,23 @@ export function exportTableDiffHtmlWeb(
 ): string {
   const esc = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-  const isEn = activeLocale.value === 'en-US';
   const lang = htmlLangTag();
   const docTitle = t('reportTableTitle');
   const headingPrefix = t('reportTableHeading');
-  const statusMap: Record<string, string> = isEn
-    ? { same: 'Same', diff: 'Diff', leftOnly: 'Left Only', rightOnly: 'Right Only' }
-    : { same: '相同', diff: '差异', leftOnly: '仅左侧', rightOnly: '仅右侧' };
+  const statusMap: Record<string, string> = {
+    same: trWeb('相同', 'Same'),
+    diff: trWeb('差异', 'Diff'),
+    leftOnly: trWeb('仅左侧', 'Left Only'),
+    rightOnly: trWeb('仅右侧', 'Right Only'),
+  };
   const rows = onlyDiffs ? result.rows.filter((r) => r.status !== 'same') : result.rows;
   const baseHeaders = [t('reportColStatus'), t('reportColLeftRow'), t('reportColRightRow')];
   const ths = [...baseHeaders, ...result.headers].map((h) => `<th>${esc(h)}</th>`).join('');
   const s = result.stats;
-  const summaryHtml = isEn
-    ? `<div class="summary"><span>Total Rows: <strong>${s.totalRows}</strong></span><span>Same: <strong>${s.sameRows}</strong></span><span>Diff Rows: <strong>${s.diffRows}</strong></span><span>Left Only: <strong>${s.leftOnlyRows}</strong></span><span>Right Only: <strong>${s.rightOnlyRows}</strong></span><span>Diff Cells: <strong>${s.diffCells}</strong></span></div>`
-    : `<div class="summary"><span>总行数：<strong>${s.totalRows}</strong></span><span>相同：<strong>${s.sameRows}</strong></span><span>差异行：<strong>${s.diffRows}</strong></span><span>仅左侧：<strong>${s.leftOnlyRows}</strong></span><span>仅右侧：<strong>${s.rightOnlyRows}</strong></span><span>差异单元格：<strong>${s.diffCells}</strong></span></div>`;
+  const summaryHtml = trWeb(
+    `<div class="summary"><span>总行数：<strong>${s.totalRows}</strong></span><span>相同：<strong>${s.sameRows}</strong></span><span>差异行：<strong>${s.diffRows}</strong></span><span>仅左侧：<strong>${s.leftOnlyRows}</strong></span><span>仅右侧：<strong>${s.rightOnlyRows}</strong></span><span>差异单元格：<strong>${s.diffCells}</strong></span></div>`,
+    `<div class="summary"><span>Total Rows: <strong>${s.totalRows}</strong></span><span>Same: <strong>${s.sameRows}</strong></span><span>Diff Rows: <strong>${s.diffRows}</strong></span><span>Left Only: <strong>${s.leftOnlyRows}</strong></span><span>Right Only: <strong>${s.rightOnlyRows}</strong></span><span>Diff Cells: <strong>${s.diffCells}</strong></span></div>`,
+  );
   const trs = rows
     .map((r) => {
       const tds = r.cells
@@ -3781,9 +3787,10 @@ function loadImg(url: string, label = ''): Promise<HTMLImageElement> {
       const suffix = label ? ` (${label})` : '';
       reject(
         new Error(
-          activeLocale.value === 'en-US'
-            ? `Failed to decode image${suffix}: file may be corrupted or an unsupported format`
-            : `图片解码失败${suffix}：文件可能已损坏或格式不受支持`,
+          trWeb(
+            `图片解码失败${suffix}：文件可能已损坏或格式不受支持`,
+            `Failed to decode image${suffix}: file may be corrupted or an unsupported format`,
+          ),
         ),
       );
     };
@@ -3914,9 +3921,10 @@ async function loadImageForCompareWeb(
   const h = img.naturalHeight;
   if (!(w > 0 && h > 0)) {
     throw new Error(
-      activeLocale.value === 'en-US'
-        ? `Invalid image dimensions (${w} × ${h}) for ${label}`
-        : `图片尺寸无效（${w} × ${h}）：${label}`,
+      trWeb(
+        `图片尺寸无效（${w} × ${h}）：${label}`,
+        `Invalid image dimensions (${w} × ${h}) for ${label}`,
+      ),
     );
   }
   const c = document.createElement('canvas');
@@ -3925,9 +3933,10 @@ async function loadImageForCompareWeb(
   const ctx = c.getContext('2d');
   if (!ctx) {
     throw new Error(
-      activeLocale.value === 'en-US'
-        ? 'Failed to initialize 2D canvas context for image comparison'
-        : '无法初始化 2D 画布上下文以进行图片对比',
+      trWeb(
+        '无法初始化 2D 画布上下文以进行图片对比',
+        'Failed to initialize 2D canvas context for image comparison',
+      ),
     );
   }
   ctx.drawImage(img, 0, 0);
@@ -4005,9 +4014,10 @@ export async function compareImagesWeb(
   const dCtx = diffCanvas.getContext('2d');
   if (!dCtx) {
     throw new Error(
-      activeLocale.value === 'en-US'
-        ? 'Failed to initialize 2D canvas context for diff image rendering'
-        : '无法初始化 2D 画布上下文以生成差异图',
+      trWeb(
+        '无法初始化 2D 画布上下文以生成差异图',
+        'Failed to initialize 2D canvas context for diff image rendering',
+      ),
     );
   }
   const out = dCtx.createImageData(outW, outH);
@@ -4302,7 +4312,6 @@ export function exportTextHtmlWeb(
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
-  const isEn = activeLocale.value === 'en-US';
   const lang = htmlLangTag();
   const renderCell = (text: string | null | undefined, spans: InlineSpan[] | null | undefined): string => {
     if (spans && spans.length > 0) {
@@ -4313,9 +4322,10 @@ export function exportTextHtmlWeb(
     return esc(text ?? '');
   };
   const s = diff.stats;
-  const summaryHtml = isEn
-    ? `<div class="summary"><span>Total Rows: <strong>${s.totalRows}</strong></span><span>Same: <strong>${s.sameLines}</strong></span><span>Changed: <strong>${s.changedLines}</strong></span><span>Left Only: <strong>${s.leftOnlyLines}</strong></span><span>Right Only: <strong>${s.rightOnlyLines}</strong></span><span>Hunks: <strong>${s.totalHunks}</strong></span></div>`
-    : `<div class="summary"><span>总行数：<strong>${s.totalRows}</strong></span><span>相同：<strong>${s.sameLines}</strong></span><span>变更：<strong>${s.changedLines}</strong></span><span>仅左侧：<strong>${s.leftOnlyLines}</strong></span><span>仅右侧：<strong>${s.rightOnlyLines}</strong></span><span>差异块：<strong>${s.totalHunks}</strong></span></div>`;
+  const summaryHtml = trWeb(
+    `<div class="summary"><span>总行数：<strong>${s.totalRows}</strong></span><span>相同：<strong>${s.sameLines}</strong></span><span>变更：<strong>${s.changedLines}</strong></span><span>仅左侧：<strong>${s.leftOnlyLines}</strong></span><span>仅右侧：<strong>${s.rightOnlyLines}</strong></span><span>差异块：<strong>${s.totalHunks}</strong></span></div>`,
+    `<div class="summary"><span>Total Rows: <strong>${s.totalRows}</strong></span><span>Same: <strong>${s.sameLines}</strong></span><span>Changed: <strong>${s.changedLines}</strong></span><span>Left Only: <strong>${s.leftOnlyLines}</strong></span><span>Right Only: <strong>${s.rightOnlyLines}</strong></span><span>Hunks: <strong>${s.totalHunks}</strong></span></div>`,
+  );
   const rowsHtml = diff.rows
     .map((r) => {
       const lc = r.kind === 'changed' || r.kind === 'leftOnly' ? 'del' : r.kind === 'rightOnly' ? 'empty' : '';
@@ -5381,19 +5391,23 @@ export function exportGitDiffHtmlWeb(repoRoot: string, result: GitCompareResult)
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
-  const isEn = activeLocale.value === 'en-US';
   const lang = htmlLangTag();
   const docTitle = t('reportGitTitle');
   const heading = t('reportGitHeading');
   const colStatus = t('reportColStatus');
   const colPath = t('reportColPath');
-  const statusMap: Record<string, string> = isEn
-    ? { added: 'Added', modified: 'Modified', deleted: 'Deleted', renamed: 'Renamed', typeChanged: 'Type Changed' }
-    : { added: '新增', modified: '修改', deleted: '删除', renamed: '重命名', typeChanged: '类型变更' };
+  const statusMap: Record<string, string> = {
+    added: trWeb('新增', 'Added'),
+    modified: trWeb('修改', 'Modified'),
+    deleted: trWeb('删除', 'Deleted'),
+    renamed: trWeb('重命名', 'Renamed'),
+    typeChanged: trWeb('类型变更', 'Type Changed'),
+  };
   const s = result.stats;
-  const summaryHtml = isEn
-    ? `<div class="summary"><span>Files: <strong>${s.totalFiles}</strong></span><span>Added: <strong>${s.added}</strong></span><span>Modified: <strong>${s.modified}</strong></span><span>Deleted: <strong>${s.deleted}</strong></span><span>Renamed: <strong>${s.renamed}</strong></span><span class="add">+${s.totalAdditions}</span><span class="del">-${s.totalDeletions}</span></div>`
-    : `<div class="summary"><span>变更文件：<strong>${s.totalFiles}</strong></span><span>新增：<strong>${s.added}</strong></span><span>修改：<strong>${s.modified}</strong></span><span>删除：<strong>${s.deleted}</strong></span><span>重命名：<strong>${s.renamed}</strong></span><span class="add">+${s.totalAdditions}</span><span class="del">-${s.totalDeletions}</span></div>`;
+  const summaryHtml = trWeb(
+    `<div class="summary"><span>变更文件：<strong>${s.totalFiles}</strong></span><span>新增：<strong>${s.added}</strong></span><span>修改：<strong>${s.modified}</strong></span><span>删除：<strong>${s.deleted}</strong></span><span>重命名：<strong>${s.renamed}</strong></span><span class="add">+${s.totalAdditions}</span><span class="del">-${s.totalDeletions}</span></div>`,
+    `<div class="summary"><span>Files: <strong>${s.totalFiles}</strong></span><span>Added: <strong>${s.added}</strong></span><span>Modified: <strong>${s.modified}</strong></span><span>Deleted: <strong>${s.deleted}</strong></span><span>Renamed: <strong>${s.renamed}</strong></span><span class="add">+${s.totalAdditions}</span><span class="del">-${s.totalDeletions}</span></div>`,
+  );
   const rows = result.files
     .map(
       (f) =>

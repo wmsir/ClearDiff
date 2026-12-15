@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: false
+      build_mas:
+        description: 'Build Universal macOS App Store (.app / .pkg) bundle with App Sandbox'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -355,6 +360,112 @@ jobs:
         with:
           name: cleardiff-macos-${{ matrix.arch_label }}
           path: dist-release/*
+          if-no-files-found: error
+
+  build-macos-appstore:
+    name: Build macOS App Store (Universal Sandbox)
+    needs: verify
+    if: ${{ inputs.build_mas == true }}
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: cleardiff-macos-mas-universal
+
+      - name: Install & build UI
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Universal Mac App Store .app (App Sandbox, no updater)
+        shell: bash
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-dead_strip"
+        run: |
+          set -euo pipefail
+          ./ui/node_modules/.bin/tauri build \
+            --target universal-apple-darwin \
+            --bundles app \
+            --features mac-app-store \
+            -c src-tauri/tauri.mas.conf.json
+
+          APP_BUNDLE="target/universal-apple-darwin/release/bundle/macos/ClearDiff.app"
+          test -d "$APP_BUNDLE"
+          test -f "$APP_BUNDLE/Contents/Resources/PrivacyInfo.xcprivacy"
+          test -f "$APP_BUNDLE/Contents/Resources/en.lproj/InfoPlist.strings"
+          test -f "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
+          test -f "$APP_BUNDLE/Contents/Resources/zh-Hant.lproj/InfoPlist.strings"
+          plutil -lint "$APP_BUNDLE/Contents/Info.plist"
+          plutil -lint "$APP_BUNDLE/Contents/Resources/PrivacyInfo.xcprivacy"
+          plutil -lint src-tauri/Entitlements.mas.plist
+          lipo -info "$APP_BUNDLE/Contents/MacOS/ClearDiff"
+
+      - name: Sign & package Mac App Store .pkg (or verification zip when MAS certs unset)
+        shell: bash
+        env:
+          APPLE_MAS_CERTIFICATE: ${{ secrets.APPLE_MAS_CERTIFICATE }}
+          APPLE_MAS_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_MAS_CERTIFICATE_PASSWORD }}
+          APPLE_MAS_APP_IDENTITY: ${{ secrets.APPLE_MAS_APP_IDENTITY }}
+          APPLE_MAS_INSTALLER_IDENTITY: ${{ secrets.APPLE_MAS_INSTALLER_IDENTITY }}
+          APPLE_MAS_PROVISIONING_PROFILE: ${{ secrets.APPLE_MAS_PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-mas
+          APP_BUNDLE="target/universal-apple-darwin/release/bundle/macos/ClearDiff.app"
+          if [ -n "${APPLE_MAS_CERTIFICATE:-}" ] && [ -n "${APPLE_MAS_APP_IDENTITY:-}" ] && [ -n "${APPLE_MAS_INSTALLER_IDENTITY:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/mas-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            CERT_PATH="$RUNNER_TEMP/mas-certs.p12"
+            echo "$APPLE_MAS_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "${APPLE_MAS_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            rm -f "$CERT_PATH"
+
+            if [ -n "${APPLE_MAS_PROVISIONING_PROFILE:-}" ]; then
+              echo "$APPLE_MAS_PROVISIONING_PROFILE" | base64 --decode > "$APP_BUNDLE/Contents/embedded.provisionprofile"
+            fi
+
+            codesign --force --deep --options runtime --timestamp \
+              --entitlements src-tauri/Entitlements.mas.plist \
+              --sign "$APPLE_MAS_APP_IDENTITY" \
+              "$APP_BUNDLE"
+            codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+
+            productbuild \
+              --component "$APP_BUNDLE" /Applications \
+              --sign "$APPLE_MAS_INSTALLER_IDENTITY" \
+              "dist-mas/ClearDiff-${VERSION}-mac-app-store.pkg"
+            pkgutil --check-signature "dist-mas/ClearDiff-${VERSION}-mac-app-store.pkg"
+          else
+            echo "MAS signing secrets not configured; exporting unsigned ClearDiff.app verification archive."
+            ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "dist-mas/ClearDiff-${VERSION}-macos-mas-universal-unsigned.app.zip"
+          fi
+          ls -lh dist-mas
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cleardiff-macos-appstore
+          path: dist-mas/*
           if-no-files-found: error
 
   build-linux:

@@ -35,7 +35,7 @@ export interface RecentComparison {
 }
 
 export interface AppPreferences {
-  locale: 'zh-CN' | 'en-US';
+  locale: 'auto' | 'en-US' | 'zh-CN' | 'zh-TW';
   theme: 'dark' | 'light' | 'eyecare';
   fontSize: number;
   tabSize: number;
@@ -54,10 +54,72 @@ export interface AppPreferences {
   permanentDelete?: boolean;
   enableAuditLog?: boolean;
   maxTextFileMb?: number;
+  allowAnonymousTelemetry?: boolean;
+  onlineLicenseRevocationCheck?: boolean;
 }
 
 export type LicenseEdition = 'noncommercial' | 'proYearly' | 'proLifetime' | 'team' | 'enterprise';
-export type LicenseState = 'noncommercial' | 'active' | 'expired' | 'invalid';
+export type LicenseState = 'noncommercial' | 'active' | 'expired' | 'revoked' | 'invalid';
+
+export interface LargeTextFileMeta {
+  path: string;
+  fileName: string;
+  byteSize: number;
+  totalLines: number;
+  totalWindows: number;
+  linesPerWindow: number;
+  encoding: string;
+  hasBom: boolean;
+  lineEnding: string;
+  language: string;
+  isBinary: boolean;
+  modifiedMs: number | null;
+}
+
+export interface LargeTextWindowPair {
+  leftMeta: LargeTextFileMeta;
+  rightMeta: LargeTextFileMeta;
+  windowIndex: number;
+  totalWindows: number;
+  linesPerWindow: number;
+  leftStartLine: number;
+  rightStartLine: number;
+  leftContent: string;
+  rightContent: string;
+  hasMoreLeft: boolean;
+  hasMoreRight: boolean;
+}
+
+export type RemoteProtocol = 'ftp' | 'ftps' | 'sftp' | 'webdav' | 's3';
+
+export interface RemoteProfile {
+  id: string;
+  name: string;
+  protocol: RemoteProtocol;
+  host: string;
+  port: number;
+  username: string;
+  basePath: string;
+  bucket: string;
+  region: string;
+  useTls: boolean;
+  pathStyle: boolean;
+  privateKeyPath: string;
+  hasSecret: boolean;
+}
+
+export interface RemoteSecret {
+  password: string;
+  privateKeyPassphrase: string;
+  sessionToken: string;
+}
+
+export interface RemoteTestResult {
+  ok: boolean;
+  protocol: RemoteProtocol;
+  summary: string;
+  sampleEntries: number;
+}
 
 export interface LicenseStatusDto {
   state: LicenseState;
@@ -149,6 +211,7 @@ export interface AppInfoDto {
   arch: string;
   workspaceDir: string;
   portable?: boolean;
+  distributionChannel?: 'direct' | 'macAppStore' | 'harmonyos' | 'web';
 }
 
 export interface ShellMenuStatus {
