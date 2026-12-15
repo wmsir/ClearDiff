@@ -530,8 +530,8 @@ pub fn write_remote_text_document(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Shutdown, TcpListener};
 
     #[test]
     fn remote_uri_roundtrip_and_sanitization_work() {
@@ -554,11 +554,21 @@ mod tests {
                 if reader.read_line(&mut first).is_err() {
                     continue;
                 }
+                let mut content_len = 0usize;
                 loop {
                     let mut h = String::new();
                     if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
                         break;
                     }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut req_body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut req_body);
                 }
                 let parts: Vec<&str> = first.split_whitespace().collect();
                 let mut sock = stream;
@@ -571,7 +581,7 @@ mod tests {
   <d:response><d:href>/root/remote_only.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>3</d:getcontentlength></d:prop></d:propstat></d:response>
 </d:multistatus>"#;
                     let resp = format!(
-                        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         xml.len(),
                         xml
                     );
@@ -581,6 +591,8 @@ mod tests {
                 } else if parts.get(1) == Some(&"/root/changed.txt") {
                     let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nremote");
                 }
+                let _ = sock.flush();
+                let _ = sock.shutdown(Shutdown::Write);
             }
         });
 
