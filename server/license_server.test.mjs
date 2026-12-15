@@ -471,3 +471,191 @@ test('official WeChat Pay APIv3 & Alipay RSA2 checkout, signed webhooks, and Ed2
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function makeTempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'cleardiff-lic-'));
+}
+
+test('server refuses to start when signing private key does not match client embedded public key', () => {
+  const dir = makeTempDir();
+  const kp = generateEd25519Keypair();
+  try {
+    assert.throws(
+      () =>
+        createLicenseServer({
+          dataDir: dir,
+          privateKeyPem: kp.privateKeyPem,
+          enforceClientPublicKey: true,
+        }),
+      /does NOT match client embedded public key/,
+    );
+    // Matching expectedPublicKeyHex succeeds cleanly
+    const { server } = createLicenseServer({
+      dataDir: dir,
+      privateKeyPem: kp.privateKeyPem,
+      expectedPublicKeyHex: kp.publicKeyHex,
+    });
+    server.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('per-IP rate limiting returns 429 with Retry-After on burst checkout & verify traffic', async () => {
+  const dir = makeTempDir();
+  const kp = generateEd25519Keypair();
+  const { server } = createLicenseServer({
+    dataDir: dir,
+    privateKeyPem: kp.privateKeyPem,
+    rateLimits: { windowMs: 60_000, ordersCreate: 2, licenseVerify: 2, orderPoll: 5, invoiceRequest: 2 },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const body = JSON.stringify({ planId: 'pro_lifetime', payChannel: 'wechat', licenseeName: 'RL User' });
+    const r1 = await fetch(`${baseUrl}/api/v1/orders/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const r2 = await fetch(`${baseUrl}/api/v1/orders/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const r3 = await fetch(`${baseUrl}/api/v1/orders/create`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    assert.equal(r1.status, 201);
+    assert.equal(r2.status, 201);
+    assert.equal(r3.status, 429);
+    assert.ok(Number(r3.headers.get('retry-after')) >= 1);
+
+    const v1 = await fetch(`${baseUrl}/api/v1/license/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'bad' }) });
+    const v2 = await fetch(`${baseUrl}/api/v1/license/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'bad' }) });
+    const v3 = await fetch(`${baseUrl}/api/v1/license/verify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: 'bad' }) });
+    assert.equal(v1.status, 200);
+    assert.equal(v2.status, 200);
+    assert.equal(v3.status, 429);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('active admin refund via WeChat/Alipay gateway revokes license, and invoice request -> issue workflow works', async () => {
+  const dir = makeTempDir();
+  const kp = generateEd25519Keypair();
+  const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const rsaPriv = rsa.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const rsaPub = rsa.publicKey.export({ type: 'spki', format: 'pem' });
+
+  const calledUrls = [];
+  const mockFetch = async (url) => {
+    calledUrls.push(String(url));
+    if (String(url).includes('/v3/pay/transactions/native')) {
+      return { ok: true, status: 200, json: async () => ({ code_url: 'weixin://wxpay/bizpayurl?pr=REF1' }) };
+    }
+    if (String(url).includes('/v3/refund/domestic/refunds')) {
+      return { ok: true, status: 200, json: async () => ({ refund_id: '5030090001', status: 'SUCCESS' }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const { server } = createLicenseServer({
+    dataDir: dir,
+    privateKeyPem: kp.privateKeyPem,
+    adminToken: 'adm-refund-inv',
+    fetchImpl: mockFetch,
+    gateways: {
+      wechat: {
+        mchId: '1600000001',
+        appId: 'wx123456',
+        serialNo: 'SER01',
+        apiV3Key: '0123456789abcdef0123456789abcdef',
+        notifyUrl: 'https://fwpt.cn/cleardiff-api/api/v1/webhooks/wechat',
+        privateKeyPem: rsaPriv,
+        platformPublicKeyPem: rsaPub,
+      },
+    },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    // 1. Create & confirm paid order
+    const created = await (
+      await fetch(`${baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planId: 'team_seat',
+          quantity: 2,
+          payChannel: 'wechat',
+          licenseeName: '发票测试科技',
+          contactEmail: 'finance@corp.cn',
+        }),
+      })
+    ).json();
+    const confirm = await (
+      await fetch(`${baseUrl}/api/v1/orders/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer adm-refund-inv' },
+        body: JSON.stringify({ orderId: created.order.orderId }),
+      })
+    ).json();
+    assert.equal(confirm.ok, true);
+
+    // 2. Customer requests enterprise electronic VAT invoice
+    const invReq = await fetch(`${baseUrl}/api/v1/invoices/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Order-Token': created.orderToken },
+      body: JSON.stringify({
+        orderId: created.order.orderId,
+        invoiceType: 'enterprise_normal',
+        title: '发票测试科技有限公司',
+        taxId: '91150204MA7N301753',
+        receiverEmail: 'finance@corp.cn',
+      }),
+    });
+    assert.equal(invReq.status, 201);
+    const invReqBody = await invReq.json();
+    assert.equal(invReqBody.invoice.status, 'requested');
+
+    // 3. Admin issues invoice
+    const invIssue = await fetch(`${baseUrl}/api/v1/admin/invoices/issue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer adm-refund-inv' },
+      body: JSON.stringify({
+        orderId: created.order.orderId,
+        invoiceNo: '26152000000123456789',
+        downloadUrl: 'https://fwpt.cn/invoices/26152000000123456789.pdf',
+      }),
+    });
+    assert.equal(invIssue.status, 200);
+    const invGet = await (
+      await fetch(`${baseUrl}/api/v1/invoices/${created.order.orderId}`, {
+        headers: { 'X-Order-Token': created.orderToken },
+      })
+    ).json();
+    assert.equal(invGet.invoice.status, 'issued');
+    assert.equal(invGet.invoice.invoiceNo, '26152000000123456789');
+
+    // 4. Admin initiates active WeChat APIv3 refund -> auto revokes license
+    const refundRes = await fetch(`${baseUrl}/api/v1/admin/orders/refund`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer adm-refund-inv' },
+      body: JSON.stringify({ orderId: created.order.orderId, reason: '14日内退款' }),
+    });
+    assert.equal(refundRes.status, 200);
+    const refundBody = await refundRes.json();
+    assert.equal(refundBody.status, 'refunded');
+    assert.equal(refundBody.refund.mode, 'wechat_v3');
+    assert.equal(refundBody.refund.gatewayRefundId, '5030090001');
+    assert.ok(calledUrls.some((u) => u.includes('/v3/refund/domestic/refunds')));
+
+    const verifyAfter = await (
+      await fetch(`${baseUrl}/api/v1/license/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: confirm.licenseToken }),
+      })
+    ).json();
+    assert.equal(verifyAfter.revoked, true);
+    assert.equal(verifyAfter.valid, false);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

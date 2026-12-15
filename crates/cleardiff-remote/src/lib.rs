@@ -616,6 +616,7 @@ mod tests {
             use_tls: false,
             path_style: true,
             private_key_path: String::new(),
+            host_fingerprint: String::new(),
             has_secret: false,
         };
         let res = compare_sides_with_remote(

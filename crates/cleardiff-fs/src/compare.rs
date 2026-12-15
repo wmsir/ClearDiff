@@ -1119,19 +1119,28 @@ fn merge_folder_status(current: FolderDiffStatus, child: FolderDiffStatus) -> Fo
 }
 
 pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> String {
+    export_folder_diff_html_localized(title, result, "auto")
+}
+
+pub fn export_folder_diff_html_localized(
+    title: &str,
+    result: &FolderCompareResult,
+    locale: &str,
+) -> String {
+    let lbls = cleardiff_core::ReportLabels::for_locale(locale);
     let mut rows = String::with_capacity(result.entries.len() * 120);
     for e in &result.entries {
         let indent = e.depth * 18;
         let icon = if e.is_dir { "📁" } else { "📄" };
         let status_label = match e.status {
-            FolderDiffStatus::Same => ("same", "相同"),
-            FolderDiffStatus::Diff => ("diff", "差异"),
-            FolderDiffStatus::LeftNewer => ("lnew", "左侧较新"),
-            FolderDiffStatus::RightNewer => ("rnew", "右侧较新"),
-            FolderDiffStatus::LeftOrphan => ("lorph", "仅左侧"),
-            FolderDiffStatus::RightOrphan => ("rorph", "仅右侧"),
-            FolderDiffStatus::Renamed => ("ren", "重命名/移动"),
-            FolderDiffStatus::Error => ("diff", "错误"),
+            FolderDiffStatus::Same => ("same", lbls.same),
+            FolderDiffStatus::Diff => ("diff", lbls.st_diff),
+            FolderDiffStatus::LeftNewer => ("lnew", lbls.st_left_newer),
+            FolderDiffStatus::RightNewer => ("rnew", lbls.st_right_newer),
+            FolderDiffStatus::LeftOrphan => ("lorph", lbls.left_only),
+            FolderDiffStatus::RightOrphan => ("rorph", lbls.right_only),
+            FolderDiffStatus::Renamed => ("ren", lbls.renamed_moved),
+            FolderDiffStatus::Error => ("diff", lbls.st_error),
         };
         let l_size = e
             .left
@@ -1175,7 +1184,7 @@ pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> Str
 
     format!(
         r#"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{html_lang}" dir="{html_dir}">
 <head>
 <meta charset="UTF-8" />
 <title>{title}</title>
@@ -1198,23 +1207,37 @@ pub fn export_folder_diff_html(title: &str, result: &FolderCompareResult) -> Str
 </head>
 <body>
 <header>
-  <h1>ClearDiff 文件夹对比报告 — {title}</h1>
+  <h1>{heading} — {title}</h1>
   <div class="meta">
-    <span>左侧: {left}</span>
-    <span>右侧: {right}</span>
-    <span>相同: {same}</span>
-    <span>差异/较新: {diff}</span>
-    <span>仅左侧: {lo}</span>
-    <span>仅右侧: {ro}</span>
-    <span>重命名/移动: {ren}</span>
+    <span>{left_lbl}: {left}</span>
+    <span>{right_lbl}: {right}</span>
+    <span>{same_lbl}: {same}</span>
+    <span>{diff_lbl}: {diff}</span>
+    <span>{lo_lbl}: {lo}</span>
+    <span>{ro_lbl}: {ro}</span>
+    <span>{ren_lbl}: {ren}</span>
   </div>
 </header>
 <table>
-  <thead><tr><th>路径</th><th>左侧大小</th><th>状态</th><th>右侧大小</th></tr></thead>
+  <thead><tr><th>{col_path}</th><th>{col_left_size}</th><th>{col_status}</th><th>{col_right_size}</th></tr></thead>
   <tbody>{rows}</tbody>
 </table>
 </body>
 </html>"#,
+        html_lang = lbls.html_lang,
+        html_dir = lbls.html_dir,
+        heading = lbls.folder_heading,
+        left_lbl = lbls.left,
+        right_lbl = lbls.right,
+        same_lbl = lbls.same,
+        diff_lbl = lbls.diff_or_newer,
+        lo_lbl = lbls.left_only,
+        ro_lbl = lbls.right_only,
+        ren_lbl = lbls.renamed_moved,
+        col_path = lbls.col_path,
+        col_left_size = lbls.col_left_size,
+        col_status = lbls.col_status,
+        col_right_size = lbls.col_right_size,
         title = html_esc(title),
         left = html_esc(&result.left_root),
         right = html_esc(&result.right_root),
@@ -1706,8 +1729,14 @@ mod tests {
             .unwrap();
         assert_eq!(diff_a.status, FolderDiffStatus::LeftOrphan);
 
-        let html = export_folder_diff_html("Renames", &res_on);
-        assert!(html.contains("重命名/移动"));
+        let html_zh = export_folder_diff_html_localized("Renames", &res_on, "zh-CN");
+        assert!(html_zh.contains("重命名/移动"));
+        let html_tw = export_folder_diff_html_localized("Renames", &res_on, "zh-TW");
+        assert!(html_tw.contains("重新命名/移動"));
+        let html_en = export_folder_diff_html_localized("Renames", &res_on, "en-US");
+        assert!(html_en.contains("Renamed / Moved"));
+        let html_ar = export_folder_diff_html_localized("Renames", &res_on, "ar-SA");
+        assert!(html_ar.contains("dir=\"rtl\""));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

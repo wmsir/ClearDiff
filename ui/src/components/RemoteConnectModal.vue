@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import { t, tr } from '../i18n';
+import { appConfirm } from '../composables/useAppDialog';
 import {
   deleteRemoteProfile,
   listRemoteProfiles,
@@ -41,6 +42,7 @@ function makeBlankProfile(): RemoteProfile {
     useTls: true,
     pathStyle: true,
     privateKeyPath: '',
+    hostFingerprint: '',
     hasSecret: false,
   };
 }
@@ -116,7 +118,55 @@ async function handleTest() {
     const res = await testRemoteProfile(form.value, secretForm.value);
     emit('notify', res.summary, res.ok ? 'success' : 'error');
   } catch (err) {
-    emit('notify', String(err), 'error');
+    const raw = String(err);
+    const untrustedMatch = raw.match(/\[CLEARDIFF_SFTP_UNTRUSTED_HOST\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\]/);
+    if (untrustedMatch) {
+      const [, host, port, alg, fp] = untrustedMatch;
+      const ok = await appConfirm(
+        tr(
+          `首次连接 SFTP 主机 ${host}:${port}，请向服务器管理员核对主机密钥指纹：\n\n算法：${alg}\n指纹：${fp}\n\n确认信任并记住此主机指纹吗？`,
+          `First connection to SFTP host ${host}:${port}. Please verify the server host key fingerprint:\n\nAlgorithm: ${alg}\nFingerprint: ${fp}\n\nTrust and pin this host key fingerprint?`,
+        ),
+        {
+          title: tr('确认 SFTP 主机指纹 (TOFU)', 'Verify SFTP Host Key Fingerprint'),
+          confirmText: tr('信任并记住指纹', 'Trust & Save Fingerprint'),
+          cancelText: t('cancel'),
+        },
+      );
+      if (ok) {
+        form.value.hostFingerprint = fp;
+        if (form.value.name.trim()) {
+          try {
+            const saved = await saveRemoteProfile(form.value, secretForm.value);
+            form.value = { ...saved };
+            await refreshProfiles();
+          } catch {
+            // Still re-test with pinned fingerprint in memory even if profile wasn't saved yet
+          }
+        }
+        testing.value = false;
+        await handleTest();
+        return;
+      }
+      emit('notify', tr('已取消连接（未信任未知 SFTP 主机指纹）', 'Connection cancelled (untrusted SFTP host key)'), 'info');
+      return;
+    }
+    const mismatchMatch = raw.match(
+      /\[CLEARDIFF_SFTP_HOST_KEY_MISMATCH\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\|([^|\]]+)\]/,
+    );
+    if (mismatchMatch) {
+      const [, host, port, alg, expected, actual] = mismatchMatch;
+      emit(
+        'notify',
+        tr(
+          `安全警告：${host}:${port} (${alg}) 主机指纹已变更！已保存：${expected}，实际：${actual}。为防范中间人攻击已拒绝连接；如确认服务器已重装，请先在下方重置指纹。`,
+          `SECURITY WARNING: Host key for ${host}:${port} (${alg}) CHANGED! Expected ${expected}, got ${actual}. Connection blocked to prevent MITM; reset the pinned fingerprint below only if the server was legitimately rebuilt.`,
+        ),
+        'error',
+      );
+      return;
+    }
+    emit('notify', raw, 'error');
   } finally {
     testing.value = false;
   }
@@ -295,6 +345,26 @@ async function handleCopyUri(profile: RemoteProfile) {
               <input v-model="secretForm.privateKeyPassphrase" type="password" class="input" />
             </label>
           </div>
+
+          <label v-if="form.protocol === 'sftp'" class="cd-rem-field">
+            <span>{{ tr('已信任的 SSH 主机指纹（SHA-256，首次测试连接自动核对锁定）', 'Pinned SSH Host Key Fingerprint (SHA-256, verified on first connect)') }}</span>
+            <div style="display: flex; gap: 6px">
+              <input
+                v-model="form.hostFingerprint"
+                class="input mono"
+                style="flex: 1"
+                placeholder="SHA256:..."
+              />
+              <button
+                v-if="form.hostFingerprint"
+                type="button"
+                class="btn sm danger"
+                @click="form.hostFingerprint = ''"
+              >
+                {{ tr('重置指纹', 'Reset') }}
+              </button>
+            </div>
+          </label>
 
           <div class="cd-rem-checks">
             <label v-if="form.protocol !== 'sftp' && form.protocol !== 'ftp'" class="form-check">

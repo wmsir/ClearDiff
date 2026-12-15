@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cleardiff-core = { path = "../cleardiff-core" }
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true

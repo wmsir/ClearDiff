@@ -1078,6 +1078,16 @@ fn html_esc(s: &str) -> String {
 
 /// Exports a clean self-contained dark HTML summary report matching ClearDiff's report theme.
 pub fn export_git_diff_html(repo_root: &Path, result: &GitCompareResult) -> String {
+    export_git_diff_html_localized(repo_root, result, "auto")
+}
+
+/// Exports a localized HTML Git summary report (11 languages + RTL).
+pub fn export_git_diff_html_localized(
+    repo_root: &Path,
+    result: &GitCompareResult,
+    locale: &str,
+) -> String {
+    let lbl = cleardiff_core::ReportLabels::for_locale(locale);
     let generated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let repo_label = clean_display_path(repo_root);
     let display_left = result
@@ -1103,11 +1113,11 @@ pub fn export_git_diff_html(repo_root: &Path, result: &GitCompareResult) -> Stri
     let mut file_rows = String::with_capacity(result.files.len() * 160);
     for f in &result.files {
         let (cls, badge) = match f.status {
-            GitFileStatus::Added => ("st-added", "新增 (A)"),
-            GitFileStatus::Modified => ("st-modified", "修改 (M)"),
-            GitFileStatus::Deleted => ("st-deleted", "删除 (D)"),
-            GitFileStatus::Renamed => ("st-renamed", "重命名 (R)"),
-            GitFileStatus::TypeChanged => ("st-type", "类型 (T)"),
+            GitFileStatus::Added => ("st-added", format!("{} (A)", lbl.added)),
+            GitFileStatus::Modified => ("st-modified", format!("{} (M)", lbl.modified)),
+            GitFileStatus::Deleted => ("st-deleted", format!("{} (D)", lbl.deleted)),
+            GitFileStatus::Renamed => ("st-renamed", format!("{} (R)", lbl.renamed)),
+            GitFileStatus::TypeChanged => ("st-type", format!("{} (T)", lbl.type_changed)),
         };
         let path_cell = match &f.old_path {
             Some(old) => format!(
@@ -1153,19 +1163,23 @@ pub fn export_git_diff_html(repo_root: &Path, result: &GitCompareResult) -> Stri
             );
         }
         format!(
-            "<section class=\"commits\"><h2>提交记录 ({count})</h2><table>\
-             <thead><tr><th style=\"width:95px\">SHA</th><th>提交信息</th><th style=\"width:150px\">作者</th><th style=\"width:150px\">时间</th></tr></thead>\
+            "<section class=\"commits\"><h2>{commits_heading} ({count})</h2><table>\
+             <thead><tr><th style=\"width:95px\">SHA</th><th>{col_msg}</th><th style=\"width:150px\">{col_author}</th><th style=\"width:150px\">{col_date}</th></tr></thead>\
              <tbody>{commit_rows}</tbody></table></section>",
+            commits_heading = lbl.commits_heading,
             count = result.commits.len(),
+            col_msg = lbl.col_commit_msg,
+            col_author = lbl.col_author,
+            col_date = lbl.col_date,
         )
     };
 
     format!(
         r#"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{html_lang}" dir="{html_dir}">
 <head>
 <meta charset="UTF-8" />
-<title>ClearDiff Git 差异报告 — {title}</title>
+<title>{git_title} — {title}</title>
 <style>
   body {{ margin: 0; font-family: -apple-system, "Segoe UI", "PingFang SC", sans-serif; background: #1e1f22; color: #dfe1e5; }}
   header {{ padding: 14px 20px; background: #2b2d30; border-bottom: 1px solid #393b40; }}
@@ -1196,27 +1210,43 @@ pub fn export_git_diff_html(repo_root: &Path, result: &GitCompareResult) -> Stri
 </head>
 <body>
 <header>
-  <h1>ClearDiff Git 分支/提交对比报告 — {title}</h1>
+  <h1>{git_heading} — {title}</h1>
   <div class="meta">
-    <span>仓库: <strong>{repo}</strong></span>
-    <span>左侧引用: <strong>{left}</strong></span>
-    <span>右侧引用: <strong>{right}</strong></span>{merge_base_meta}
-    <span>变更文件: <strong>{total}</strong></span>
-    <span>新增: <strong style="color:#34d399">{added}</strong></span>
-    <span>修改: <strong style="color:#fbbf24">{modified}</strong></span>
-    <span>删除: <strong style="color:#f87171">{deleted}</strong></span>
-    <span>重命名: <strong style="color:#60a5fa">{renamed}</strong></span>
-    <span>行变更: <strong style="color:#34d399">+{adds}</strong> / <strong style="color:#f87171">-{dels}</strong></span>
-    <span>生成时间: {generated_at}</span>
+    <span>{repo_lbl}: <strong>{repo}</strong></span>
+    <span>{left_ref_lbl}: <strong>{left}</strong></span>
+    <span>{right_ref_lbl}: <strong>{right}</strong></span>{merge_base_meta}
+    <span>{changed_lbl}: <strong>{total}</strong></span>
+    <span>{added_lbl}: <strong style="color:#34d399">{added}</strong></span>
+    <span>{mod_lbl}: <strong style="color:#fbbf24">{modified}</strong></span>
+    <span>{del_lbl}: <strong style="color:#f87171">{deleted}</strong></span>
+    <span>{ren_lbl}: <strong style="color:#60a5fa">{renamed}</strong></span>
+    <span>{lines_lbl}: <strong style="color:#34d399">+{adds}</strong> / <strong style="color:#f87171">-{dels}</strong></span>
+    <span>{gen_lbl}: {generated_at}</span>
   </div>
 </header>
 <table>
-  <thead><tr><th style="width:110px">状态</th><th>文件路径</th><th style="width:210px">行变更</th></tr></thead>
+  <thead><tr><th style="width:110px">{col_status}</th><th>{col_path}</th><th style="width:210px">{lines_lbl}</th></tr></thead>
   <tbody>{file_rows}</tbody>
 </table>
 {commits_section}
 </body>
 </html>"#,
+        html_lang = lbl.html_lang,
+        html_dir = lbl.html_dir,
+        git_title = lbl.git_title,
+        git_heading = lbl.git_heading,
+        repo_lbl = lbl.repo,
+        left_ref_lbl = lbl.left_ref,
+        right_ref_lbl = lbl.right_ref,
+        changed_lbl = lbl.changed_files,
+        added_lbl = lbl.added,
+        mod_lbl = lbl.modified,
+        del_lbl = lbl.deleted,
+        ren_lbl = lbl.renamed,
+        lines_lbl = lbl.line_changes,
+        gen_lbl = lbl.generated_at,
+        col_status = lbl.col_status,
+        col_path = lbl.col_path,
         title = html_esc(&title),
         repo = html_esc(&repo_label),
         left = html_esc(display_left),

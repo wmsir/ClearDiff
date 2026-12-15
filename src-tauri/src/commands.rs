@@ -22,25 +22,26 @@ use cleardiff_remote::{
     write_remote_text_document, RemoteProfile, RemoteSecret, RemoteTestResult, SideSource,
 };
 use cleardiff_diff::{
-    apply_patch_text, diff_texts, export_text_diff_html, export_unified_patch,
+    apply_patch_text, diff_texts, export_text_diff_html_localized, export_unified_patch,
     format_structured_text, merge_three_way, parse_unified_patch, PatchApplyOptions,
     PatchApplyResult, TextDiffOptions, TextDiffResult, ThreeWayMergeResult, UnifiedPatch,
 };
 use cleardiff_fs::{
     compare_folders, compare_folders_three_way, copy_path, create_dir_path, delete_path_with_mode,
     execute_folder_merge_with_options, execute_folder_sync_with_options, export_folder_diff_csv,
-    export_folder_diff_html, find_duplicate_files, plan_folder_sync, read_archive_entry_bytes,
-    rename_path, touch_path, DuplicateGroup, FolderCompareOptions, FolderCompareResult,
-    FolderMergePlan, FolderMergeReport, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
+    export_folder_diff_html_localized, find_duplicate_files, plan_folder_sync,
+    read_archive_entry_bytes, rename_path, touch_path, DuplicateGroup, FolderCompareOptions,
+    FolderCompareResult, FolderMergePlan, FolderMergeReport, SyncActionItem, SyncExecutionReport,
+    SyncPlan, SyncPreset,
 };
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
-    configure_git_external_tool, export_git_diff_html, export_git_diff_patch, find_git_merge_base,
-    get_git_file_blame, get_git_file_history, get_git_status_entries, inspect_git_repo,
-    parse_git_virtual_path, read_git_conflict_stages, read_git_file_content, search_git_commits,
-    stage_git_file, unstage_git_file, GitBlameLine, GitCommitInfo, GitCompareResult,
-    GitConflictStages, GitRepoInfo, GitStatusEntry, GIT_EMPTY_TREE_SHA, REF_INDEX,
-    REF_WORKING_TREE,
+    configure_git_external_tool, export_git_diff_html_localized, export_git_diff_patch,
+    find_git_merge_base, get_git_file_blame, get_git_file_history, get_git_status_entries,
+    inspect_git_repo, parse_git_virtual_path, read_git_conflict_stages, read_git_file_content,
+    search_git_commits, stage_git_file, unstage_git_file, GitBlameLine, GitCommitInfo,
+    GitCompareResult, GitConflictStages, GitRepoInfo, GitStatusEntry, GIT_EMPTY_TREE_SHA,
+    REF_INDEX, REF_WORKING_TREE,
 };
 use cleardiff_hex::{
     find_hex_pattern, find_next_hex_diff, patch_hex_file, read_hex_dual_slice, read_hex_page,
@@ -51,7 +52,7 @@ use cleardiff_media::{
     compare_image_metadata, compare_images, ImageCompareResult, ImageMetadataCompare,
 };
 use cleardiff_table::{
-    compare_table_files, compare_tables, export_table_diff_html, load_table_from_text,
+    compare_table_files, compare_tables, export_table_diff_html_localized, load_table_from_text,
     save_table_cell_edits, TableCellEdit, TableCompareOptions, TableCompareResult,
 };
 use serde::{Deserialize, Serialize};
@@ -823,6 +824,7 @@ pub fn drain_pending_open_compares_cmd(state: State<'_, AppState>) -> Vec<CliLau
 #[tauri::command]
 pub async fn pick_file_cmd(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     title: Option<String>,
     filter_name: Option<String>,
     extensions: Option<Vec<String>>,
@@ -839,12 +841,17 @@ pub async fn pick_file_cmd(
         let _ = tx.send(p.and_then(|fp| fp.into_path().ok()));
     });
     let picked = rx.await.map_err(map_err)?;
-    Ok(picked.map(|p| clean_display_path(&p)))
+    Ok(picked.map(|p| {
+        let cleaned = clean_display_path(&p);
+        crate::macos_bookmarks::remember_path(&state.workspace_dir, &cleaned);
+        cleaned
+    }))
 }
 
 #[tauri::command]
 pub async fn pick_folder_cmd(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     title: Option<String>,
 ) -> Result<Option<String>, String> {
     let builder = app.dialog().file().set_title(brand_dialog_title(title));
@@ -853,12 +860,17 @@ pub async fn pick_folder_cmd(
         let _ = tx.send(p.and_then(|fp| fp.into_path().ok()));
     });
     let picked = rx.await.map_err(map_err)?;
-    Ok(picked.map(|p| clean_display_path(&p)))
+    Ok(picked.map(|p| {
+        let cleaned = clean_display_path(&p);
+        crate::macos_bookmarks::remember_path(&state.workspace_dir, &cleaned);
+        cleaned
+    }))
 }
 
 #[tauri::command]
 pub async fn save_file_dialog_cmd(
     app: tauri::AppHandle,
+    state: State<'_, AppState>,
     title: Option<String>,
     default_name: Option<String>,
     filter_name: Option<String>,
@@ -879,7 +891,11 @@ pub async fn save_file_dialog_cmd(
         let _ = tx.send(p.and_then(|fp| fp.into_path().ok()));
     });
     let picked = rx.await.map_err(map_err)?;
-    Ok(picked.map(|p| clean_display_path(&p)))
+    Ok(picked.map(|p| {
+        let cleaned = clean_display_path(&p);
+        crate::macos_bookmarks::remember_path(&state.workspace_dir, &cleaned);
+        cleaned
+    }))
 }
 
 #[tauri::command]
@@ -977,6 +993,14 @@ pub fn upsert_session_cmd(
     state: State<'_, AppState>,
     session: SavedSession,
 ) -> Result<SavedSession, String> {
+    crate::macos_bookmarks::remember_path(&state.workspace_dir, &session.left_path);
+    crate::macos_bookmarks::remember_path(&state.workspace_dir, &session.right_path);
+    if let Some(ref b) = session.base_path {
+        crate::macos_bookmarks::remember_path(&state.workspace_dir, b);
+    }
+    if let Some(ref o) = session.output_path {
+        crate::macos_bookmarks::remember_path(&state.workspace_dir, o);
+    }
     let mut guard = state.store.write().map_err(map_err)?;
     let mut staged = guard.clone();
     let saved = staged.upsert_session(session);
@@ -1003,6 +1027,11 @@ pub fn record_recent_cmd(
     right_path: String,
     base_path: Option<String>,
 ) -> Result<SessionStoreData, String> {
+    crate::macos_bookmarks::remember_path(&state.workspace_dir, &left_path);
+    crate::macos_bookmarks::remember_path(&state.workspace_dir, &right_path);
+    if let Some(ref b) = base_path {
+        crate::macos_bookmarks::remember_path(&state.workspace_dir, b);
+    }
     let mut guard = state.store.write().map_err(map_err)?;
     let mut staged = guard.clone();
     staged.record_recent(kind, left_path, right_path, base_path);
@@ -1465,18 +1494,30 @@ pub async fn export_unified_patch_cmd(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn export_text_diff_html_cmd(
+    state: State<'_, AppState>,
     title: String,
     left_label: String,
     right_label: String,
     left: String,
     right: String,
     options: Option<TextDiffOptions>,
+    locale: Option<String>,
 ) -> Result<String, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
     tokio::task::spawn_blocking(move || {
         let opts = options.unwrap_or_default();
         let diff = diff_texts(&left, &right, &opts);
-        export_text_diff_html(&title, &left_label, &right_label, &diff)
+        export_text_diff_html_localized(&title, &left_label, &right_label, &diff, &active_locale)
     })
     .await
     .map_err(map_err)
@@ -1802,12 +1843,25 @@ pub async fn touch_path_cmd(
 
 #[tauri::command]
 pub async fn export_folder_diff_html_cmd(
+    state: State<'_, AppState>,
     title: String,
     result: FolderCompareResult,
+    locale: Option<String>,
 ) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || export_folder_diff_html(&title, &result))
-        .await
-        .map_err(map_err)
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
+    tokio::task::spawn_blocking(move || {
+        export_folder_diff_html_localized(&title, &result, &active_locale)
+    })
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1887,13 +1941,30 @@ pub async fn save_table_cell_edits_cmd(
 
 #[tauri::command]
 pub async fn export_table_diff_html_cmd(
+    state: State<'_, AppState>,
     result: TableCompareResult,
     left_label: String,
     right_label: String,
     only_diffs: bool,
+    locale: Option<String>,
 ) -> Result<String, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
     tokio::task::spawn_blocking(move || {
-        export_table_diff_html(&result, &left_label, &right_label, only_diffs)
+        export_table_diff_html_localized(
+            &result,
+            &left_label,
+            &right_label,
+            only_diffs,
+            &active_locale,
+        )
     })
     .await
     .map_err(map_err)
@@ -2214,6 +2285,12 @@ pub async fn find_duplicate_files_cmd(root: String) -> Result<Vec<DuplicateGroup
 
 #[tauri::command]
 pub async fn inspect_git_repo_cmd(path: String) -> Result<GitRepoInfo, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 沙盒版不支持调用外部 git 命令 / External git CLI integration is unavailable in the sandboxed Mac App Store edition"
+                .into(),
+        );
+    }
     tokio::task::spawn_blocking(move || {
         let p = resolve_user_path(&path)?;
         inspect_git_repo(&p)
@@ -2229,6 +2306,12 @@ pub async fn compare_git_refs_cmd(
     left_ref: String,
     right_ref: String,
 ) -> Result<GitCompareResult, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 沙盒版不支持调用外部 git 命令 / External git CLI integration is unavailable in the sandboxed Mac App Store edition"
+                .into(),
+        );
+    }
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         compare_git_refs(&r, &left_ref, &right_ref)
@@ -2243,6 +2326,12 @@ pub async fn compare_git_commit_cmd(
     repo_root: String,
     commit_hash: String,
 ) -> Result<GitCompareResult, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 沙盒版不支持调用外部 git 命令 / External git CLI integration is unavailable in the sandboxed Mac App Store edition"
+                .into(),
+        );
+    }
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         compare_git_commit(&r, &commit_hash)
@@ -2353,12 +2442,27 @@ pub async fn export_git_diff_patch_cmd(
 
 #[tauri::command]
 pub async fn export_git_diff_html_cmd(
+    state: State<'_, AppState>,
     repo_root: String,
     result: GitCompareResult,
+    locale: Option<String>,
 ) -> Result<String, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
-        Ok::<String, cleardiff_core::CoreError>(export_git_diff_html(&r, &result))
+        Ok::<String, cleardiff_core::CoreError>(export_git_diff_html_localized(
+            &r,
+            &result,
+            &active_locale,
+        ))
     })
     .await
     .map_err(map_err)?
@@ -2366,7 +2470,87 @@ pub async fn export_git_diff_html_cmd(
 }
 
 #[tauri::command]
+pub async fn list_path_completions_cmd(prefix: String) -> Vec<String> {
+    tokio::task::spawn_blocking(move || {
+        let raw = prefix.trim();
+        if raw.is_empty()
+            || is_remote_uri(raw)
+            || raw.starts_with("git:")
+            || raw.starts_with("archive:")
+        {
+            return Vec::new();
+        }
+        let expanded = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from);
+            match home {
+                Some(h) if raw == "~" => clean_display_path(&h),
+                Some(h) => clean_display_path(&h.join(&raw[2..])),
+                None => raw.to_string(),
+            }
+        } else {
+            raw.to_string()
+        };
+
+        let ends_with_sep = expanded.ends_with('/') || expanded.ends_with('\\');
+        let path_obj = Path::new(&expanded);
+        let (dir_path, name_filter): (PathBuf, String) = if ends_with_sep && path_obj.is_dir() {
+            (path_obj.to_path_buf(), String::new())
+        } else {
+            let parent = match path_obj.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => return Vec::new(),
+            };
+            let fname = path_obj
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            (parent, fname)
+        };
+
+        let Ok(read_dir) = std::fs::read_dir(&dir_path) else {
+            return Vec::new();
+        };
+        let needle = name_filter.to_ascii_lowercase();
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !needle.is_empty() && !name.to_ascii_lowercase().starts_with(&needle) {
+                continue;
+            }
+            // Skip dotfiles unless user explicitly started typing a dot
+            if name.starts_with('.') && !needle.starts_with('.') {
+                continue;
+            }
+            let full = clean_display_path(&entry.path());
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if is_dir {
+                dirs.push(full);
+            } else {
+                files.push(full);
+            }
+            if dirs.len() + files.len() >= 120 {
+                break;
+            }
+        }
+        dirs.sort_by_key(|s| s.to_ascii_lowercase());
+        files.sort_by_key(|s| s.to_ascii_lowercase());
+        dirs.into_iter().chain(files).take(20).collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
 pub async fn configure_git_external_tool_cmd(_exe_path: Option<String>) -> Result<String, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 沙盒版不支持修改 ~/.gitconfig / Modifying ~/.gitconfig is unavailable in the sandboxed Mac App Store edition"
+                .into(),
+        );
+    }
     // Always resolve current executable path in Rust; never accept an untrusted frontend exe_path
     // for writing global `~/.gitconfig` difftool/mergetool commands.
     tokio::task::spawn_blocking(move || {
@@ -2494,6 +2678,12 @@ pub async fn activate_license_cmd(
     state: State<'_, AppState>,
     raw_or_path: String,
 ) -> Result<LicenseStatusDto, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 版本不适用外部授权码机制 / External license keys are not used in the Mac App Store edition"
+                .into(),
+        );
+    }
     let trimmed = raw_or_path.trim().to_string();
     let content = if !trimmed.starts_with("CLEARDIFF1.")
         && !trimmed.starts_with('{')
@@ -2517,6 +2707,9 @@ pub async fn activate_license_cmd(
 
 #[tauri::command]
 pub fn remove_license_cmd(state: State<'_, AppState>) -> Result<LicenseStatusDto, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Ok(load_license_status(&state.workspace_dir));
+    }
     let status = remove_workspace_license(&state.workspace_dir).map_err(map_err)?;
     state.record_audit("license_remove", "ok", vec![], "removed workspace license");
     Ok(status)
@@ -2526,6 +2719,9 @@ pub fn remove_license_cmd(state: State<'_, AppState>) -> Result<LicenseStatusDto
 pub async fn verify_license_online_cmd(
     state: State<'_, AppState>,
 ) -> Result<LicenseStatusDto, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Ok(load_license_status(&state.workspace_dir));
+    }
     if state.policy.disable_update_checks {
         return Err(
             "企业 IT 策略已禁止联网核验，当前保持纯离线验签 / Online license check disabled by enterprise policy"

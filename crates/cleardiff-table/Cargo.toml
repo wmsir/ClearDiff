@@ -11,4 +11,5 @@ serde_json.workspace = true
 csv.workspace = true
 calamine.workspace = true
 rayon.workspace = true
+similar.workspace = true
 zip.workspace = true

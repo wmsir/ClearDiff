@@ -62,6 +62,17 @@ pub fn export_text_diff_html(
     right_label: &str,
     result: &TextDiffResult,
 ) -> String {
+    export_text_diff_html_localized(title, left_label, right_label, result, "auto")
+}
+
+pub fn export_text_diff_html_localized(
+    title: &str,
+    left_label: &str,
+    right_label: &str,
+    result: &TextDiffResult,
+    locale: &str,
+) -> String {
+    let lbl = cleardiff_core::ReportLabels::for_locale(locale);
     let mut rows_html = String::with_capacity(result.rows.len() * 140);
     for row in &result.rows {
         let (l_cls, r_cls) = match row.kind {
@@ -113,7 +124,7 @@ pub fn export_text_diff_html(
 
     format!(
         r#"<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{html_lang}" dir="{html_dir}">
 <head>
 <meta charset="UTF-8" />
 <title>{title}</title>
@@ -126,7 +137,7 @@ pub fn export_text_diff_html(
   th {{ background: #25272b; color: #cfd3da; padding: 6px 10px; text-align: left; border-bottom: 1px solid #393b40; font-weight: 600; }}
   td {{ vertical-align: top; border-bottom: 1px solid #2a2c31; padding: 0; }}
   td.ln {{ width: 52px; text-align: right; padding: 1px 8px; color: #6f737a; background: #232529; user-select: none; border-right: 1px solid #323438; }}
-  td.code pre {{ margin: 0; padding: 1px 8px; white-space: pre-wrap; word-break: break-all; line-height: 1.5; }}
+  td.code pre {{ margin: 0; padding: 1px 8px; white-space: pre-wrap; word-break: break-all; line-height: 1.5; direction: ltr; text-align: left; }}
   .chg-l, .del {{ background: rgba(239, 68, 68, 0.14); }}
   .chg-r, .add {{ background: rgba(16, 185, 129, 0.14); }}
   .moved {{ background: rgba(15, 159, 154, 0.16); }}
@@ -138,13 +149,13 @@ pub fn export_text_diff_html(
 </head>
 <body>
 <header>
-  <h1>ClearDiff 文本对比报告 — {title}</h1>
+  <h1>{heading} — {title}</h1>
   <div class="meta">
-    <span>相同: {same}</span>
-    <span>修改: {chg}</span>
-    <span>仅左侧: {lo}</span>
-    <span>仅右侧: {ro}</span>
-    <span>差异块: {hunks}</span>
+    <span>{same_lbl}: {same}</span>
+    <span>{chg_lbl}: {chg}</span>
+    <span>{lo_lbl}: {lo}</span>
+    <span>{ro_lbl}: {ro}</span>
+    <span>{hunks_lbl}: {hunks}</span>
   </div>
 </header>
 <table>
@@ -157,6 +168,14 @@ pub fn export_text_diff_html(
 </table>
 </body>
 </html>"#,
+        html_lang = lbl.html_lang,
+        html_dir = lbl.html_dir,
+        heading = lbl.text_heading,
+        same_lbl = lbl.same,
+        chg_lbl = lbl.modified,
+        lo_lbl = lbl.left_only,
+        ro_lbl = lbl.right_only,
+        hunks_lbl = lbl.hunks,
         title = escape_html(title),
         left = escape_html(left_label),
         right = escape_html(right_label),

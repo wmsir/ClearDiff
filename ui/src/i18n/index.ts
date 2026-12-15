@@ -1,8 +1,48 @@
 import { ref } from 'vue';
-import { zhHansToZhHant } from './zhHant';
+import { buildProofreadZhTwDict, zhHansToZhHant } from './zhHant';
+import { AR } from './locales/ar';
+import { BN } from './locales/bn';
+import { ES } from './locales/es';
+import { FR } from './locales/fr';
+import { HI } from './locales/hi';
+import { ID } from './locales/id';
+import { PT } from './locales/pt';
+import { RU } from './locales/ru';
 
-export type Locale = 'en-US' | 'zh-CN' | 'zh-TW';
+export type Locale =
+  | 'en-US'
+  | 'zh-CN'
+  | 'zh-TW'
+  | 'hi-IN'
+  | 'es-ES'
+  | 'ar-SA'
+  | 'fr-FR'
+  | 'bn-BD'
+  | 'pt-BR'
+  | 'ru-RU'
+  | 'id-ID';
 export type LocalePreference = 'auto' | Locale;
+
+function matchLocaleTag(raw: string): Locale | null {
+  const tag = String(raw || '').trim().toLowerCase().replace(/_/g, '-');
+  if (!tag) return null;
+  if (tag.startsWith('zh-tw') || tag.startsWith('zh-hk') || tag.startsWith('zh-mo') || tag.includes('hant')) {
+    return 'zh-TW';
+  }
+  if (tag === 'zh' || tag.startsWith('zh-cn') || tag.startsWith('zh-sg') || tag.includes('hans') || tag.startsWith('zh-')) {
+    return 'zh-CN';
+  }
+  if (tag === 'hi' || tag.startsWith('hi-')) return 'hi-IN';
+  if (tag === 'es' || tag.startsWith('es-')) return 'es-ES';
+  if (tag === 'ar' || tag.startsWith('ar-')) return 'ar-SA';
+  if (tag === 'fr' || tag.startsWith('fr-')) return 'fr-FR';
+  if (tag === 'bn' || tag.startsWith('bn-')) return 'bn-BD';
+  if (tag === 'pt' || tag.startsWith('pt-')) return 'pt-BR';
+  if (tag === 'ru' || tag.startsWith('ru-')) return 'ru-RU';
+  if (tag === 'id' || tag.startsWith('id-') || tag === 'in' || tag.startsWith('in-')) return 'id-ID';
+  if (tag === 'en' || tag.startsWith('en-')) return 'en-US';
+  return null;
+}
 
 export function detectSystemLocale(): Locale {
   if (typeof navigator === 'undefined') return 'en-US';
@@ -14,27 +54,16 @@ export function detectSystemLocale(): Locale {
     candidates.push(navigator.language);
   }
   for (const raw of candidates) {
-    const tag = String(raw || '').trim().toLowerCase();
-    if (!tag) continue;
-    if (tag.startsWith('zh-tw') || tag.startsWith('zh-hk') || tag.startsWith('zh-mo') || tag.includes('hant')) {
-      return 'zh-TW';
-    }
-    if (tag === 'zh' || tag.startsWith('zh-cn') || tag.startsWith('zh-sg') || tag.includes('hans')) {
-      return 'zh-CN';
-    }
-    if (tag.startsWith('en')) {
-      return 'en-US';
-    }
+    const matched = matchLocaleTag(raw);
+    if (matched) return matched;
   }
   return 'en-US';
 }
 
 export function resolveLocale(pref?: string | null): Locale {
   const v = String(pref || '').trim();
-  if (v === 'en-US' || v === 'en') return 'en-US';
-  if (v === 'zh-TW' || v === 'zh-HK' || v === 'zh-Hant') return 'zh-TW';
-  if (v === 'zh-CN' || v === 'zh-Hans') return 'zh-CN';
-  return detectSystemLocale();
+  if (!v || v.toLowerCase() === 'auto') return detectSystemLocale();
+  return matchLocaleTag(v) ?? detectSystemLocale();
 }
 
 export const activeLocale = ref<Locale>(detectSystemLocale());
@@ -666,6 +695,25 @@ const ZH: Record<string, string> = {
   remoteUriCopied: '已复制远程路径',
   remoteSavedOk: '远程连接配置已保存（凭据已加密托管）',
   remoteDeletedOk: '已删除远程连接与关联凭据',
+  themeAuto: '跟随系统',
+  prefRestoreLastTabs: '启动时自动恢复上次打开的标签页',
+  prefReduceMotion: '减少界面动画与过渡效果',
+  prefExportSettings: '导出设置',
+  prefImportSettings: '导入设置',
+  prefSettingsExported: '已导出偏好设置至 {path}',
+  prefSettingsImported: '已导入并应用偏好设置',
+  prefSettingsImportInvalid: '无效的偏好设置 JSON 文件',
+  zoomFontToast: '编辑器字号已调整为 {size}px',
+  scZoomFont: '放大 / 缩小 / 重置编辑器字号',
+  quickStartTitle: '快速上手 ClearDiff',
+  quickStartSubtitle: '3 步开启高效纯本地文件与目录对比合并',
+  quickStartStep1Title: '1. 拖入或选择文件/目录',
+  quickStartStep1Desc: '直接拖入两个文件或文件夹到窗口左右半区，或点击下方卡片新建会话。',
+  quickStartStep2Title: '2. 一键体验内置示例',
+  quickStartStep2Desc: '点击任意卡片右上角「示例」按钮，无需准备素材即可体验真实差异视图。',
+  quickStartStep3Title: '3. 快捷键提效与导出报告',
+  quickStartStep3Desc: '按 Ctrl/⌘+K 唤起命令面板，F7 跳转差异，Ctrl/⌘+± 缩放字号，支持导出多语言 HTML/Patch 报告。',
+  quickStartDismiss: '不再显示',
 };
 
 const EN: Record<string, string> = {
@@ -1295,24 +1343,86 @@ const EN: Record<string, string> = {
   remoteUriCopied: 'Copied remote URI',
   remoteSavedOk: 'Remote profile saved (secret protected in vault)',
   remoteDeletedOk: 'Remote profile and credential deleted',
+  themeAuto: 'Follow System',
+  prefRestoreLastTabs: 'Restore previously open tabs on startup',
+  prefReduceMotion: 'Reduce UI animations and motion',
+  prefExportSettings: 'Export Settings',
+  prefImportSettings: 'Import Settings',
+  prefSettingsExported: 'Exported preferences to {path}',
+  prefSettingsImported: 'Preferences imported and applied',
+  prefSettingsImportInvalid: 'Invalid preferences JSON file',
+  zoomFontToast: 'Editor font size: {size}px',
+  scZoomFont: 'Zoom In / Out / Reset Editor Font Size',
+  quickStartTitle: 'Quick Start with ClearDiff',
+  quickStartSubtitle: '3 simple steps to fast, 100% offline diff & merge',
+  quickStartStep1Title: '1. Drop or Pick Files & Folders',
+  quickStartStep1Desc: 'Drag any two files or folders onto the Left/Right halves of the window, or pick a session card below.',
+  quickStartStep2Title: '2. Try an Interactive Demo',
+  quickStartStep2Desc: 'Click "Demo" on any card to explore real folder, text, 3-way merge, table, hex, and picture diffs immediately.',
+  quickStartStep3Title: '3. Navigate Faster & Export',
+  quickStartStep3Desc: 'Press Ctrl/⌘+K for Command Palette, F7 for next diff, Ctrl/⌘+± to zoom font, and export localized HTML/Patch reports.',
+  quickStartDismiss: 'Dismiss',
 };
 
-export const SUPPORTED_LOCALES: readonly Locale[] = ['en-US', 'zh-CN', 'zh-TW'];
+export const SUPPORTED_LOCALES: readonly Locale[] = [
+  'en-US',
+  'zh-CN',
+  'zh-TW',
+  'hi-IN',
+  'es-ES',
+  'ar-SA',
+  'fr-FR',
+  'bn-BD',
+  'pt-BR',
+  'ru-RU',
+  'id-ID',
+];
 
-const ZH_TW: Record<string, string> = Object.fromEntries(
-  Object.entries(ZH).map(([k, v]) => [k, zhHansToZhHant(v)]),
-);
+const ZH_TW: Record<string, string> = buildProofreadZhTwDict(ZH);
 
 export const LOCALE_MESSAGES: Record<Locale, Record<string, string>> = {
   'en-US': EN,
   'zh-CN': ZH,
   'zh-TW': ZH_TW,
+  'hi-IN': HI,
+  'es-ES': ES,
+  'ar-SA': AR,
+  'fr-FR': FR,
+  'bn-BD': BN,
+  'pt-BR': PT,
+  'ru-RU': RU,
+  'id-ID': ID,
 };
 
+export function isRtlLocale(loc: Locale = activeLocale.value): boolean {
+  return loc === 'ar-SA';
+}
+
 export function htmlLangTag(): string {
-  if (activeLocale.value === 'zh-CN') return 'zh-CN';
-  if (activeLocale.value === 'zh-TW') return 'zh-TW';
-  return 'en';
+  switch (activeLocale.value) {
+    case 'zh-CN':
+      return 'zh-CN';
+    case 'zh-TW':
+      return 'zh-TW';
+    case 'hi-IN':
+      return 'hi';
+    case 'es-ES':
+      return 'es';
+    case 'ar-SA':
+      return 'ar';
+    case 'fr-FR':
+      return 'fr';
+    case 'bn-BD':
+      return 'bn';
+    case 'pt-BR':
+      return 'pt-BR';
+    case 'ru-RU':
+      return 'ru';
+    case 'id-ID':
+      return 'id';
+    default:
+      return 'en';
+  }
 }
 
 export function localeTag(): Locale {
@@ -1320,26 +1430,68 @@ export function localeTag(): Locale {
 }
 
 export function localeBadgeShort(loc: Locale = activeLocale.value): string {
-  if (loc === 'zh-CN') return '简';
-  if (loc === 'zh-TW') return '繁';
-  return 'EN';
+  switch (loc) {
+    case 'zh-CN':
+      return '简';
+    case 'zh-TW':
+      return '繁';
+    case 'hi-IN':
+      return 'हि';
+    case 'es-ES':
+      return 'ES';
+    case 'ar-SA':
+      return 'ع';
+    case 'fr-FR':
+      return 'FR';
+    case 'bn-BD':
+      return 'বাং';
+    case 'pt-BR':
+      return 'PT';
+    case 'ru-RU':
+      return 'RU';
+    case 'id-ID':
+      return 'ID';
+    default:
+      return 'EN';
+  }
 }
 
 export function localeNativeName(loc: Locale = activeLocale.value): string {
-  if (loc === 'zh-CN') return '简体中文';
-  if (loc === 'zh-TW') return '繁體中文';
-  return 'English';
+  switch (loc) {
+    case 'zh-CN':
+      return '简体中文';
+    case 'zh-TW':
+      return '繁體中文';
+    case 'hi-IN':
+      return 'हिन्दी';
+    case 'es-ES':
+      return 'Español';
+    case 'ar-SA':
+      return 'العربية';
+    case 'fr-FR':
+      return 'Français';
+    case 'bn-BD':
+      return 'বাংলা';
+    case 'pt-BR':
+      return 'Português (Brasil)';
+    case 'ru-RU':
+      return 'Русский';
+    case 'id-ID':
+      return 'Bahasa Indonesia';
+    default:
+      return 'English';
+  }
 }
 
 export function tr(zh: string, en: string): string {
-  if (activeLocale.value === 'en-US') return en;
+  if (activeLocale.value === 'zh-CN') return zh;
   if (activeLocale.value === 'zh-TW') return zhHansToZhHant(zh);
-  return zh;
+  return en;
 }
 
 /**
  * Formats bilingual backend error/status messages (`"中文提示 / English message"`) strictly into
- * the active UI language so English users never see raw Chinese characters and zh-TW users see
+ * the active UI language so non-Chinese users never see raw Chinese characters and zh-TW users see
  * Traditional Chinese cleanly.
  */
 export function localizeDisplayText(raw: string): string {
@@ -1354,9 +1506,9 @@ export function localizeDisplayText(raw: string): string {
     const leftHasCjk = /[\u4e00-\u9fff]/.test(left);
     const rightHasLatin = /[A-Za-z]/.test(right);
     if (leftHasCjk && rightHasLatin) {
-      if (activeLocale.value === 'en-US') return right;
+      if (activeLocale.value === 'zh-CN') return left;
       if (activeLocale.value === 'zh-TW') return zhHansToZhHant(left);
-      return left;
+      return right;
     }
   }
   if (activeLocale.value === 'zh-TW' && /[\u4e00-\u9fff]/.test(cleaned)) {

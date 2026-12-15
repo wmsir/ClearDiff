@@ -33,6 +33,14 @@ function getOrCreateDeviceId(): string {
   }
 }
 
+export function clearTelemetryDeviceId(): void {
+  try {
+    localStorage.removeItem(DEVICE_ID_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function isTelemetryOptedOut(): boolean {
   try {
     return localStorage.getItem(OPTOUT_STORAGE_KEY) === '1';
@@ -45,6 +53,8 @@ export function setTelemetryOptOut(optOut: boolean): void {
   try {
     if (optOut) {
       localStorage.setItem(OPTOUT_STORAGE_KEY, '1');
+      // Immediately erase any locally stored random device ID when telemetry is disabled
+      localStorage.removeItem(DEVICE_ID_STORAGE_KEY);
     } else {
       localStorage.removeItem(OPTOUT_STORAGE_KEY);
     }
@@ -77,10 +87,17 @@ export async function pingPlatformDevice(
   locale?: string,
   isAllowed?: () => boolean,
 ): Promise<void> {
-  // HarmonyOS PC strictly requests ZERO network permissions and never sends telemetry.
-  if (isHarmonyRuntime()) return;
-  if (isAllowed && !isAllowed()) return;
-  if (isTelemetryOptedOut() || typeof fetch !== 'function') return;
+  // HarmonyOS PC & Mac App Store builds strictly never send telemetry.
+  if (isHarmonyRuntime() || info?.distributionChannel === 'macAppStore') {
+    clearTelemetryDeviceId();
+    return;
+  }
+  // Strict opt-in: require explicit isAllowed() === true before creating deviceId or sending anything.
+  if (!isAllowed || !isAllowed() || isTelemetryOptedOut()) {
+    clearTelemetryDeviceId();
+    return;
+  }
+  if (typeof fetch !== 'function') return;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timeoutId = controller ? window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null;
   try {
@@ -92,10 +109,6 @@ export async function pingPlatformDevice(
       arch: (info?.arch || '').trim().slice(0, 32),
       channel: detectChannel(info),
       locale: (locale || (typeof navigator !== 'undefined' ? navigator.language : '') || '').slice(0, 24),
-      screen:
-        typeof window !== 'undefined' && window.screen
-          ? `${window.screen.width}x${window.screen.height}`
-          : '',
     };
     await fetch(FWPT_DEVICE_PING_URL, {
       method: 'POST',

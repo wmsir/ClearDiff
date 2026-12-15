@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { t, tr } from '../i18n';
+import { localeNativeName, SUPPORTED_LOCALES, t, tr } from '../i18n';
 import {
   activateLicense,
   deletePath,
@@ -14,9 +14,11 @@ import {
   openExternalUrl,
   pickFile,
   pickFolder,
+  readTextFile,
   removeLicense,
   revealInExplorer,
   revokeHarmonyPrivacyConsent,
+  saveExportReport,
   verifyAuditLog,
   verifyLicenseOnline,
   writeClipboardText,
@@ -73,6 +75,7 @@ const emit = defineEmits<{
   (e: 'toggle-shell-menu'): void;
   (e: 'open-compare', leftPath: string, rightPath: string): void;
   (e: 'license-updated', status: LicenseStatusDto): void;
+  (e: 'open-checkout'): void;
   (e: 'store-updated', store: SessionStoreData): void;
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
 }>();
@@ -358,7 +361,7 @@ const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生
 
 三、可选账号、意见反馈与可控联网功能（可随时关闭或注销）
 1. 可选 FWPT OneID 通行证与意见反馈：仅在您主动注册/登录 OneID 或提交反馈时，通过 HTTPS (PKCE S256) 收集用户名、邮箱、密码（服务端加盐单向哈希存储）及反馈内容与可选诊断摘要；本地访问/刷新令牌托管于操作系统凭据库（Windows 凭据管理器 / macOS 钥匙串 / Linux 密钥环），便携模式仅驻留内存不写入 U 盘。您可在「账号与反馈 → 账号安全」随时永久注销账号。
-2. 可选匿名版本活跃统计：在您确认隐私提示且未在偏好设置关闭、且企业策略未禁联时，向 fwpt.cn/api/v1/inquiry/device-ping 发送随机匿名 deviceId、版本号、系统/架构、渠道、语言与屏幕分辨率（不关联个人身份或文件内容），可在「偏好设置」一键关闭。
+2. 可选匿名版本活跃统计（默认关闭）：仅在您于「偏好设置」主动勾选开启且企业策略未禁联时，才向 fwpt.cn/api/v1/inquiry/device-ping 发送随机匿名 deviceId、版本号、系统/架构、渠道与语言（绝不含屏幕分辨率、文件内容或个人身份）；关闭时立即清除本地随机 deviceId。
 3. 版本更新检查与可选证书吊销核验：仅在未关闭自动检查更新时请求公开更新清单；商业授权 .cdlic 默认纯离线 Ed25519 验签，用户可手动点击或自愿开启定期在线吊销核验（校验服务端 Ed25519 签名回执）。
 4. 远程对比连接：用户主动配置 FTP/FTPS、SFTP、WebDAV 或 S3 时直连用户目标服务器，不经由 FWPT 中转，远程密钥托管于本机系统凭据库。
 
@@ -381,7 +384,7 @@ ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is operated b
 
 3. Optional Network Features (All Controllable / Opt-Out)
 - Optional FWPT OneID Account & Feedback: Only when you voluntarily sign in or register, ClearDiff uses HTTPS + OAuth2 PKCE (S256) to process username, email, password (salted one-way hash server-side), and submitted feedback. Local tokens are stored in your OS Credential Manager / Keychain / Keyring (RAM-only in portable mode, never written to USB drives). Self-service permanent deletion is available inside the app.
-- Optional Anonymous Version Heartbeat: After privacy acknowledgment (unless opted out in Preferences or blocked by enterprise policy), ClearDiff sends a minimal heartbeat (random deviceId, version, OS/arch, channel, locale, screen) to fwpt.cn/api/v1/inquiry/device-ping — never linked to files or accounts.
+- Optional Anonymous Version Heartbeat (OFF by default): Only sent if you explicitly opt in under Preferences (and not blocked by enterprise policy). Sends only a random deviceId, app version, OS/arch, channel, and locale — NEVER screen resolution, files, or account data. Turning it off immediately erases the local deviceId.
 - Update Checks & Optional Online License Revocation Check: Signed update checks can be disabled anytime in Preferences or policy.json. Commercial .cdlic licenses verify offline via Ed25519 by default; manual or opt-in periodic online status verification validates signed revocation attestations.
 - Remote Compare (FTP/FTPS, SFTP, WebDAV, S3): Connects directly to your own server without FWPT relay; secrets are stored in your OS credential vault.
 
@@ -430,6 +433,62 @@ Minor/patch updates within v1.x are free. Full refund within 14 calendar days fo
 
 5. Governing Law & Contact
 Laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-terms.html · admin@fwpt.cn`;
+
+const MAS_PRIVACY_TEXT = `明镜比对 ClearDiff（Mac App Store 沙盒版）隐私政策（生效日期：2026 年 12 月 15 日）
+
+一、运营主体
+本应用（标识：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（FWPT.CN）开发与运营。
+
+二、纯本地沙盒计算与安全书签（零强制登录、零匿名统计）
+1. 所有文件夹比较/同步/三方合并、文本与超 64MB 大文件分段比较、三路合并、补丁预览应用、Office/PDF 正文提取、表格/Excel、十六进制与图片像素对比均在 macOS App Sandbox 内纯本地执行，绝不上传任何文件内容或目录路径。
+2. 应用通过 macOS 安全作用域书签（Security-Scoped Bookmarks）仅记忆您主动通过系统面板或拖拽授权的文件/目录，以便重启后重新打开已保存会话与最近记录。
+3. Mac App Store 版本完全关闭匿名版本统计，不向外部服务器发送任何分析或设备心跳，且完全通过 App Store 渠道分发更新。
+
+三、可选联网功能（仅在用户主动触发时发生）
+1. 可选 FWPT OneID 意见反馈：仅当您主动注册/登录反馈账号时使用 HTTPS (PKCE S256) 提交反馈，令牌存放在 macOS 钥匙串中，可随时在应用内一键永久注销账号。
+2. 远程对比（FTP/FTPS、SFTP、WebDAV、S3）：仅在您主动配置连接时直连您的目标服务器（SFTP 严格校验 SHA-256 主机指纹），密钥托管在 macOS 钥匙串中。
+
+四、联系与隐私政策全文
+在线隐私政策：https://fwpt.cn/cleardiff-privacy.html ｜ 支持邮箱：admin@fwpt.cn`;
+
+const MAS_PRIVACY_TEXT_EN = `ClearDiff (Mac App Store Edition) Privacy Policy (Effective: Dec 15, 2026)
+
+1. Operator
+ClearDiff (cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN).
+
+2. 100% Local Sandboxed Core & Security-Scoped Bookmarks (Zero Telemetry)
+- All folder compare/sync/3-way merge, text & >64 MB chunked diff, 3-way text merge, patch preview/apply, Office/PDF body extraction, table/Excel, hex, and picture comparisons run locally inside the macOS App Sandbox. File contents and paths are never uploaded.
+- ClearDiff stores macOS Security-Scoped Bookmarks exclusively for files and folders you explicitly choose so Saved Sessions and Recent Comparisons reopen cleanly after restart.
+- Anonymous telemetry and external update checks are completely disabled in the Mac App Store edition.
+
+3. Optional User-Initiated Network Features
+- Optional FWPT OneID Feedback: Only when you voluntarily sign in to submit tracked feedback (tokens stored in macOS Keychain; permanent in-app account deletion built in).
+- Remote Compare (FTP/FTPS, SFTP with TOFU host key verification, WebDAV, S3): Connects directly to your own servers; credentials are stored in macOS Keychain.
+
+4. Contact & Full Policy
+https://fwpt.cn/cleardiff-privacy.html · Support: admin@fwpt.cn`;
+
+const MAS_EULA_TEXT = `明镜比对 ClearDiff（Mac App Store 版）使用条款（更新日期：2026 年 12 月 15 日）
+
+1. 许可范围
+本应用通过 Apple Mac App Store 分发，同时适用 Apple 标准许可应用最终用户许可协议（Standard EULA）。应用内不含外部授权码机制、无防拷贝锁、无第三方广告与站外支付导流。
+
+2. 文件操作安全提示
+文件夹同步、三方合并、原地编辑保存、删除与用户主动发起的远程连接操作会修改您明确授权选定的目标文件或目录。请在大规模同步或删除前核对预览并保留重要数据备份。
+
+3. 技术支持与隐私政策
+文档与帮助：https://fwpt.cn/cleardiff-docs.html ｜ 隐私政策：https://fwpt.cn/cleardiff-privacy.html ｜ 邮箱：admin@fwpt.cn`;
+
+const MAS_EULA_TEXT_EN = `ClearDiff (Mac App Store Edition) Terms of Use (Updated: Dec 15, 2026)
+
+1. License
+Distributed via the Apple Mac App Store under Apple's Standard Licensed Application End User License Agreement (EULA). Contains zero external license codes, zero copy-protection keys, zero ads, and zero external purchase links.
+
+2. File Safety Notice
+Folder sync, 3-way merge, in-place save, delete, and user-initiated Remote Compare operations modify targets you explicitly select. Always review previews and maintain backups of important files.
+
+3. Support & Privacy
+Docs: https://fwpt.cn/cleardiff-docs.html · Privacy: https://fwpt.cn/cleardiff-privacy.html · Support: admin@fwpt.cn`;
 
 const HARMONY_NOTICES_SUMMARY = `明镜比对 ClearDiff 开源与第三方组件声明
 
@@ -525,8 +584,10 @@ function buildLocalPrefs(src: AppPreferences): AppPreferences {
     permanentDelete: src.permanentDelete ?? false,
     enableAuditLog: src.enableAuditLog ?? false,
     maxTextFileMb: src.maxTextFileMb ?? 64,
-    allowAnonymousTelemetry: src.allowAnonymousTelemetry ?? true,
+    allowAnonymousTelemetry: src.allowAnonymousTelemetry ?? false,
     onlineLicenseRevocationCheck: src.onlineLicenseRevocationCheck ?? false,
+    restoreLastTabs: src.restoreLastTabs ?? true,
+    reduceMotion: src.reduceMotion ?? false,
   };
 }
 
@@ -569,7 +630,7 @@ watch(
       sessionNameInputRef.value?.focus();
     } else if (next === 'preferences') {
       localPrefs.value = buildLocalPrefs(props.preferences);
-      if (isTauriRuntime() && ideSnippets.value.length === 0) {
+      if (isTauriRuntime() && !isMacAppStore.value && ideSnippets.value.length === 0) {
         ideSnippets.value = await getIdeIntegrationSnippets().catch(() => []);
       }
     } else if (next === 'about') {
@@ -589,7 +650,9 @@ const commands = computed(() => {
     { id: 'new:tableCompare', label: `${t('cmdNewPrefix')}${t('tableCompare')}`, icon: 'tableCompare' },
     { id: 'new:hexCompare', label: `${t('cmdNewPrefix')}${t('hexCompare')}`, icon: 'hexCompare' },
     { id: 'new:pictureCompare', label: `${t('cmdNewPrefix')}${t('pictureCompare')}`, icon: 'pictureCompare' },
-    { id: 'new:gitCompare', label: `${t('cmdNewPrefix')}${t('gitCompare')}`, icon: 'gitCompare' },
+    ...(isMacAppStore.value
+      ? []
+      : [{ id: 'new:gitCompare', label: `${t('cmdNewPrefix')}${t('gitCompare')}`, icon: 'gitCompare' }]),
     { id: 'action:clipboardCompare', label: t('clipboardCompare'), icon: 'clipboard', kbd: 'Ctrl+Shift+V' },
     { id: 'modal:duplicates', label: `${t('cmdToolPrefix')}${t('duplicateFinder')} (SHA-256)`, icon: 'duplicate' },
     { id: 'tab:home', label: t('cmdGoHome'), icon: 'home' },
@@ -608,7 +671,9 @@ const commands = computed(() => {
     { id: 'demo:tableCompare', label: `${t('cmdDemoPrefix')}${t('tableCompare')}`, icon: 'sparkle' },
     { id: 'demo:hexCompare', label: `${t('cmdDemoPrefix')}${t('hexCompare')}`, icon: 'sparkle' },
     { id: 'demo:pictureCompare', label: `${t('cmdDemoPrefix')}${t('pictureCompare')}`, icon: 'sparkle' },
-    { id: 'demo:gitCompare', label: `${t('cmdDemoPrefix')}${t('gitCompare')}`, icon: 'sparkle' },
+    ...(isMacAppStore.value
+      ? []
+      : [{ id: 'demo:gitCompare', label: `${t('cmdDemoPrefix')}${t('gitCompare')}`, icon: 'sparkle' }]),
     { id: 'theme:light', label: `${t('cmdThemePrefix')}${t('themeLight')}`, icon: 'sun' },
     { id: 'theme:dark', label: `${t('cmdThemePrefix')}${t('themeDark')}`, icon: 'moon' },
     { id: 'theme:eyecare', label: `${t('cmdThemePrefix')}${t('themeEyecare')}`, icon: 'leaf' },
@@ -774,6 +839,121 @@ function handlePaletteKeydown(ev: KeyboardEvent) {
 const savedViewDefaultsCount = computed(() =>
   Object.keys(localPrefs.value.viewDefaults ?? {}).length,
 );
+
+const ALLOWED_THEMES = new Set(['auto', 'light', 'dark', 'eyecare']);
+const ALLOWED_LOCALES = new Set<string>(['auto', ...SUPPORTED_LOCALES]);
+
+async function handleExportPreferences() {
+  try {
+    const payload = JSON.stringify(
+      {
+        format: 'cleardiff-preferences',
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        preferences: localPrefs.value,
+      },
+      null,
+      2,
+    );
+    const saved = await saveExportReport(
+      'cleardiff-preferences.json',
+      payload,
+      'JSON',
+      ['json'],
+    );
+    if (saved) {
+      emit('notify', t('prefSettingsExported', { path: saved }), 'success');
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+function applyImportedPreferencesJson(rawText: string) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    emit('notify', t('prefSettingsImportInvalid'), 'error');
+    return;
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    emit('notify', t('prefSettingsImportInvalid'), 'error');
+    return;
+  }
+  const obj = parsed as Record<string, unknown>;
+  const src =
+    obj.format === 'cleardiff-preferences' && obj.preferences && typeof obj.preferences === 'object'
+      ? (obj.preferences as Record<string, unknown>)
+      : obj;
+
+  const next = buildLocalPrefs(localPrefs.value);
+  if (typeof src.locale === 'string' && ALLOWED_LOCALES.has(src.locale)) {
+    next.locale = src.locale as AppPreferences['locale'];
+  }
+  if (typeof src.theme === 'string' && ALLOWED_THEMES.has(src.theme)) {
+    next.theme = src.theme as AppPreferences['theme'];
+  }
+  if (typeof src.fontSize === 'number' && Number.isFinite(src.fontSize)) {
+    next.fontSize = Math.min(24, Math.max(10, Math.round(src.fontSize)));
+  }
+  if (src.tabSize === 2 || src.tabSize === 4 || src.tabSize === 8) {
+    next.tabSize = src.tabSize;
+  }
+  if (typeof src.timestampToleranceSecs === 'number' && Number.isFinite(src.timestampToleranceSecs)) {
+    next.timestampToleranceSecs = Math.min(60, Math.max(0, Math.round(src.timestampToleranceSecs)));
+  }
+  if (typeof src.editorFontFamily === 'string') {
+    next.editorFontFamily = src.editorFontFamily.slice(0, 200);
+  }
+  if (typeof src.showLineNumbers === 'boolean') next.showLineNumbers = src.showLineNumbers;
+  if (typeof src.showWhitespace === 'boolean') next.showWhitespace = src.showWhitespace;
+  if (typeof src.wordWrap === 'boolean') next.wordWrap = src.wordWrap;
+  if (typeof src.confirmBeforeDelete === 'boolean') next.confirmBeforeDelete = src.confirmBeforeDelete;
+  if (typeof src.autoRefresh === 'boolean') next.autoRefresh = src.autoRefresh;
+  if (typeof src.restoreLastTabs === 'boolean') next.restoreLastTabs = src.restoreLastTabs;
+  if (typeof src.reduceMotion === 'boolean') next.reduceMotion = src.reduceMotion;
+  if (!isPolicyLocked('permanentDelete') && typeof src.permanentDelete === 'boolean') {
+    next.permanentDelete = src.permanentDelete;
+  }
+  if (!isPolicyLocked('checkUpdates') && typeof src.checkUpdates === 'boolean') {
+    next.checkUpdates = src.checkUpdates;
+  }
+  if (!isPolicyLocked('enableAuditLog') && typeof src.enableAuditLog === 'boolean') {
+    next.enableAuditLog = src.enableAuditLog;
+  }
+  if (!isPolicyLocked('maxTextFileMb') && typeof src.maxTextFileMb === 'number' && Number.isFinite(src.maxTextFileMb)) {
+    const cap = props.enterprisePolicy?.maxTextFileMb || 256;
+    next.maxTextFileMb = Math.min(cap, Math.max(16, Math.round(src.maxTextFileMb)));
+  }
+  localPrefs.value = next;
+  emit('save-preferences', { ...next });
+  emit('notify', t('prefSettingsImported'), 'success');
+}
+
+async function handleImportPreferences() {
+  try {
+    if (isTauriRuntime()) {
+      const picked = await pickFile(t('prefImportSettings'), 'JSON', ['json']);
+      if (!picked) return;
+      const doc = await readTextFile(picked);
+      applyImportedPreferencesJson(doc.content);
+      return;
+    }
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,application/json';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      applyImportedPreferencesJson(text);
+    };
+    input.click();
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
 
 const selectedFontPreset = computed({
   get() {
@@ -969,14 +1149,15 @@ function applyPreferences() {
             <span>{{ t('prefLocale') }}</span>
             <select v-model="localPrefs.locale" class="select">
               <option value="auto">{{ t('prefLocaleAuto') }}</option>
-              <option value="en-US">English</option>
-              <option value="zh-CN">简体中文</option>
-              <option value="zh-TW">繁體中文</option>
+              <option v-for="loc in SUPPORTED_LOCALES" :key="loc" :value="loc">
+                {{ localeNativeName(loc) }}
+              </option>
             </select>
           </label>
           <label class="form-row">
             <span>{{ t('prefTheme') }}</span>
             <select v-model="localPrefs.theme" class="select">
+              <option value="auto">{{ t('themeAuto') }}</option>
               <option value="light">{{ t('themeLight') }}</option>
               <option value="dark">{{ t('themeDark') }}</option>
               <option value="eyecare">{{ t('themeEyecare') }}</option>
@@ -1035,6 +1216,12 @@ function applyPreferences() {
             <input v-model="localPrefs.wordWrap" type="checkbox" /> {{ t('prefWordWrap') }}
           </label>
           <label class="form-check">
+            <input v-model="localPrefs.restoreLastTabs" type="checkbox" /> {{ t('prefRestoreLastTabs') }}
+          </label>
+          <label class="form-check">
+            <input v-model="localPrefs.reduceMotion" type="checkbox" /> {{ t('prefReduceMotion') }}
+          </label>
+          <label class="form-check">
             <input v-model="localPrefs.confirmBeforeDelete" type="checkbox" /> {{ t('prefConfirmBeforeDelete') }}
           </label>
           <label v-if="!isHarmony" class="form-check">
@@ -1080,7 +1267,7 @@ function applyPreferences() {
             />
             {{ t('prefAllowTelemetry') }}
           </label>
-          <label v-if="!isHarmony && isTauriRuntime()" class="form-check">
+          <label v-if="!isHarmony && !isMacAppStore && isTauriRuntime()" class="form-check">
             <input
               v-model="localPrefs.onlineLicenseRevocationCheck"
               type="checkbox"
@@ -1131,7 +1318,7 @@ function applyPreferences() {
           </button>
         </div>
 
-        <div v-if="!isHarmony && ideSnippets.length > 0" class="pref-shell-card" style="flex-direction: column; align-items: stretch">
+        <div v-if="!isHarmony && !isMacAppStore && ideSnippets.length > 0" class="pref-shell-card" style="flex-direction: column; align-items: stretch">
           <div class="pref-shell-info">
             <div class="pref-shell-title"><span>{{ t('prefIdeTitle') }}</span></div>
             <div class="pref-shell-desc">{{ t('prefIdeDesc') }}</div>
@@ -1157,9 +1344,19 @@ function applyPreferences() {
           </button>
         </div>
       </div>
-      <div class="modal-footer">
-        <button class="btn" @click="emit('close')">{{ t('cancel') }}</button>
-        <button class="btn primary" @click="applyPreferences">{{ t('apply') }}</button>
+      <div class="modal-footer" style="justify-content: space-between">
+        <div style="display: flex; gap: 6px">
+          <button type="button" class="btn sm" @click="handleExportPreferences">
+            <Icon name="download" :size="12" /> {{ t('prefExportSettings') }}
+          </button>
+          <button type="button" class="btn sm" @click="handleImportPreferences">
+            <Icon name="folder" :size="12" /> {{ t('prefImportSettings') }}
+          </button>
+        </div>
+        <div style="display: flex; gap: 8px">
+          <button class="btn" @click="emit('close')">{{ t('cancel') }}</button>
+          <button class="btn primary" @click="applyPreferences">{{ t('apply') }}</button>
+        </div>
       </div>
     </div>
 
@@ -1184,6 +1381,7 @@ function applyPreferences() {
             <tr><td><kbd>F3</kbd> / <kbd>Shift + F3</kbd></td><td>{{ t('scNextPrevMatch') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + Z</kbd> / <kbd>Ctrl/⌘ + Y</kbd></td><td>{{ t('scUndoRedo') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>{{ t('scSave') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + +</kbd> / <kbd>-</kbd> / <kbd>0</kbd></td><td>{{ t('scZoomFont') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + W</kbd> / <kbd>Middle Click</kbd></td><td>{{ t('scCloseTab') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + Shift + T</kbd></td><td>{{ t('scReopenClosedTab') }}</td></tr>
             <tr><td><kbd>Ctrl + Tab</kbd> / <kbd>Ctrl + 1–9</kbd></td><td>{{ t('scSwitchTabs') }}</td></tr>
@@ -1305,8 +1503,8 @@ function applyPreferences() {
           {{ isHarmony ? t('aboutHarmonyDesc') : t('aboutDesc') }}
         </p>
 
-        <!-- Offline Ed25519 License Status Card -->
-        <div class="pref-shell-card" style="flex-direction: column; align-items: stretch; margin-bottom: 10px">
+        <!-- Offline Ed25519 License Status Card (strictly hidden in Mac App Store builds per Guidelines 2.4.5(vi) & 3.1.1) -->
+        <div v-if="!isMacAppStore" class="pref-shell-card" style="flex-direction: column; align-items: stretch; margin-bottom: 10px">
           <div class="pref-shell-title" style="justify-content: space-between; flex-wrap: wrap">
             <span>{{ t('licenseCardTitle') }}</span>
             <span
@@ -1363,10 +1561,18 @@ function applyPreferences() {
             <button
               v-if="!isHarmony && !isMacAppStore"
               type="button"
+              class="btn sm primary"
+              @click="emit('open-checkout')"
+            >
+              <Icon name="sparkle" :size="12" /> {{ t('licenseBuyOnlineBtn') }}
+            </button>
+            <button
+              v-if="!isHarmony && !isMacAppStore"
+              type="button"
               class="btn sm"
               @click="handleOpenLink('https://fwpt.cn/cleardiff.html#pricing')"
             >
-              <Icon name="externalLink" :size="12" /> {{ t('licenseBuyOnlineBtn') }}
+              <Icon name="externalLink" :size="12" /> {{ tr('官网定价', 'Web Pricing') }}
             </button>
             <button
               v-if="licenseStatus?.source === 'workspace'"
@@ -1397,7 +1603,7 @@ function applyPreferences() {
         </div>
 
         <div v-if="!isHarmony" class="about-links-row">
-          <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html')">
+          <button v-if="!isMacAppStore" type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html')">
             <Icon name="externalLink" :size="12" /> {{ t('aboutWebsite') }}
           </button>
           <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff-docs.html')">
@@ -1406,7 +1612,7 @@ function applyPreferences() {
           <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff-changelog.html')">
             <Icon name="externalLink" :size="12" /> {{ t('aboutChangelog') }}
           </button>
-          <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html#support')">
+          <button v-if="!isMacAppStore" type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff.html#support')">
             <Icon name="externalLink" :size="12" /> {{ t('aboutOnlineTicket') }}
           </button>
         </div>
@@ -1473,10 +1679,14 @@ function applyPreferences() {
             </template>
             <pre v-else-if="aboutLegalTab === 'privacy'" class="harmony-legal-pre">{{ isHarmony
               ? tr(HARMONY_PRIVACY_TEXT, HARMONY_PRIVACY_TEXT_EN)
-              : tr(DESKTOP_PRIVACY_TEXT, DESKTOP_PRIVACY_TEXT_EN) }}</pre>
+              : isMacAppStore
+                ? tr(MAS_PRIVACY_TEXT, MAS_PRIVACY_TEXT_EN)
+                : tr(DESKTOP_PRIVACY_TEXT, DESKTOP_PRIVACY_TEXT_EN) }}</pre>
             <pre v-else-if="aboutLegalTab === 'terms'" class="harmony-legal-pre">{{ isHarmony
               ? tr(HARMONY_TERMS_TEXT, HARMONY_TERMS_TEXT_EN)
-              : tr(DESKTOP_EULA_TEXT, DESKTOP_EULA_TEXT_EN) }}</pre>
+              : isMacAppStore
+                ? tr(MAS_EULA_TEXT, MAS_EULA_TEXT_EN)
+                : tr(DESKTOP_EULA_TEXT, DESKTOP_EULA_TEXT_EN) }}</pre>
             <pre v-else class="harmony-legal-pre">{{ isHarmony
               ? tr(HARMONY_NOTICES_SUMMARY, HARMONY_NOTICES_SUMMARY_EN)
               : tr(THIRD_PARTY_NOTICES_SUMMARY, THIRD_PARTY_NOTICES_SUMMARY_EN) }}</pre>

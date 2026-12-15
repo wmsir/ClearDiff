@@ -9,6 +9,14 @@
     <string>en</string>
     <string>zh-Hans</string>
     <string>zh-Hant</string>
+    <string>hi</string>
+    <string>es</string>
+    <string>ar</string>
+    <string>fr</string>
+    <string>bn</string>
+    <string>pt-BR</string>
+    <string>ru</string>
+    <string>id</string>
   </array>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.developer-tools</string>

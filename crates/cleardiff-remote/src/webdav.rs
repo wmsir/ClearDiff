@@ -481,6 +481,7 @@ mod tests {
             use_tls: false,
             path_style: true,
             private_key_path: String::new(),
+            host_fingerprint: String::new(),
             has_secret: true,
         };
         let secret = RemoteSecret {

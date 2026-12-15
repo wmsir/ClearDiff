@@ -257,3 +257,85 @@ export async function createAlipayPrecreateOrder(order, ali, fetchImpl = fetch) 
   }
   return { qrCode: String(res.qr_code), raw: res };
 }
+
+// ---------------------------------------------------------------------------
+// Active Gateway Refunds (WeChat APIv3 Domestic Refund & Alipay Trade Refund)
+// ---------------------------------------------------------------------------
+
+export async function createWechatRefund(order, reason, wc, fetchImpl = fetch) {
+  const canonicalPath = '/v3/refund/domestic/refunds';
+  const outRefundNo = `REF-${order.orderId}-${Date.now().toString(36).slice(-4)}`.slice(0, 64);
+  const payload = {
+    out_trade_no: order.orderId,
+    out_refund_no: outRefundNo,
+    reason: String(reason || 'Customer 14-day refund request').slice(0, 80),
+    notify_url: wc.notifyUrl,
+    amount: {
+      refund: order.amountFen,
+      total: order.amountFen,
+      currency: 'CNY',
+    },
+  };
+  const bodyStr = JSON.stringify(payload);
+  const authHeader = buildWechatV3AuthorizationHeader('POST', canonicalPath, bodyStr, wc);
+  const resp = await fetchImpl(`${wc.apiBase}${canonicalPath}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Authorization: authHeader,
+      'User-Agent': 'ClearDiff-LicenseServer/1.4',
+    },
+    body: bodyStr,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.refund_id) {
+    throw new Error(`WeChat Pay APIv3 refund failed (${resp.status}): ${data.message || JSON.stringify(data)}`);
+  }
+  return {
+    outRefundNo,
+    gatewayRefundId: String(data.refund_id),
+    status: String(data.status || 'PROCESSING'),
+    raw: data,
+  };
+}
+
+export async function createAlipayRefund(order, reason, ali, fetchImpl = fetch) {
+  const outRequestNo = `REF-${order.orderId}-${Date.now().toString(36).slice(-4)}`.slice(0, 64);
+  const bizContent = JSON.stringify({
+    out_trade_no: order.orderId,
+    refund_amount: (order.amountFen / 100).toFixed(2),
+    refund_reason: String(reason || 'Customer 14-day refund request').slice(0, 256),
+    out_request_no: outRequestNo,
+  });
+  const params = {
+    app_id: ali.appId,
+    method: 'alipay.trade.refund',
+    format: 'JSON',
+    charset: 'utf-8',
+    sign_type: 'RSA2',
+    timestamp: formatAlipayTimestamp(),
+    version: '1.0',
+    biz_content: bizContent,
+  };
+  params.sign = signAlipayRsa2(params, ali.privateKeyPem);
+  const body = new URLSearchParams(params).toString();
+  const resp = await fetchImpl(ali.gatewayUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8' },
+    body,
+  });
+  const data = await resp.json().catch(() => ({}));
+  const res = data.alipay_trade_refund_response || {};
+  if (!resp.ok || res.code !== '10000') {
+    throw new Error(
+      `Alipay refund failed (${resp.status}): ${res.sub_msg || res.msg || JSON.stringify(data)}`,
+    );
+  }
+  return {
+    outRefundNo: outRequestNo,
+    gatewayRefundId: String(res.trade_no || outRequestNo),
+    status: res.fund_change === 'Y' ? 'SUCCESS' : 'PROCESSING',
+    raw: res,
+  };
+}

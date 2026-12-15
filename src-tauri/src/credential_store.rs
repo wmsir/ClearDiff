@@ -9,10 +9,11 @@
 //!    Linux Secret Service / Kernel Keyutils), transparently chunked to stay well under
 //!    Windows' 2,560-byte `CRED_MAX_CREDENTIAL_BLOB_SIZE` limit.
 //! 3. **Headless / no-keyring fallback (non-portable only)**: if the OS has no active
-//!    secret daemon (e.g. minimal Linux containers), secrets are encrypted at rest with a
-//!    host-bound key (`SHA-256` CTR + `HMAC-SHA256` Encrypt-then-MAC, random 32-byte salt
-//!    & 16-byte nonce) and persisted atomically via `cleardiff_core::atomic_write_bytes`
-//!    with `0600` permissions on Unix. Plaintext tokens are never written to disk.
+//!    secret daemon (e.g. minimal Linux containers), secrets are encrypted at rest with
+//!    NIST-standard **AES-256-GCM AEAD** (`aes-gcm`) keyed via **HKDF-SHA256** (`hkdf`)
+//!    with CSPRNG salt & 96-bit nonce (`getrandom`), persisted atomically via
+//!    `cleardiff_core::atomic_write_bytes` with `0600` permissions on Unix. Plaintext tokens
+//!    are never written to disk.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -20,11 +21,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use cleardiff_core::atomic_write_bytes;
+use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 
-const MAGIC: &[u8; 8] = b"CDVLT01\0";
+const MAGIC_V1: &[u8; 8] = b"CDVLT01\0";
+const MAGIC_V2: &[u8; 8] = b"CDVLT02\0";
 const KEYRING_CHUNK_BYTES: usize = 1_800;
 const MAX_KEYRING_CHUNKS: usize = 16;
 
@@ -123,7 +127,112 @@ fn host_machine_entropy(workspace_dir: &Path) -> Vec<u8> {
     buf
 }
 
-fn derive_subkeys(master_entropy: &[u8], salt: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+fn fill_csprng(buf: &mut [u8]) -> Result<(), String> {
+    getrandom::getrandom(buf)
+        .map_err(|e| format!("系统随机数生成器不可用: {e} / OS CSPRNG unavailable: {e}"))
+}
+
+fn derive_aead_key_v2(master_entropy: &[u8], salt: &[u8; 32]) -> [u8; 32] {
+    let hk = Hkdf::<Sha256>::new(Some(salt), master_entropy);
+    let mut key = [0u8; 32];
+    hk.expand(b"cleardiff-vault-aes256gcm-v2", &mut key)
+        .expect("32-byte HKDF output is always valid for SHA-256");
+    key
+}
+
+fn seal_fallback_bytes(plaintext: &[u8], workspace_dir: &Path) -> Result<Vec<u8>, String> {
+    let mut salt = [0u8; 32];
+    fill_csprng(&mut salt)?;
+    let mut nonce_bytes = [0u8; 12];
+    fill_csprng(&mut nonce_bytes)?;
+
+    let entropy = host_machine_entropy(workspace_dir);
+    let key = derive_aead_key_v2(&entropy, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|e| format!("初始化 AES-256-GCM 失败: {e} / Failed to init AES-256-GCM: {e}"))?;
+
+    let mut header = Vec::with_capacity(8 + 32 + 12);
+    header.extend_from_slice(MAGIC_V2);
+    header.extend_from_slice(&salt);
+    header.extend_from_slice(&nonce_bytes);
+
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &header,
+            },
+        )
+        .map_err(|e| format!("AES-256-GCM 加密失败: {e} / AES-256-GCM encryption failed: {e}"))?;
+
+    let mut out = Vec::with_capacity(header.len() + ciphertext.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+fn open_fallback_bytes_v2(blob: &[u8], workspace_dir: &Path) -> Option<Vec<u8>> {
+    // Header: 8-byte MAGIC_V2 + 32-byte salt + 12-byte nonce + >=16-byte GCM tag
+    if blob.len() < 8 + 32 + 12 + 16 || &blob[..8] != MAGIC_V2 {
+        return None;
+    }
+    let header = &blob[..52];
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&header[8..40]);
+    let nonce = Nonce::from_slice(&header[40..52]);
+    let ciphertext = &blob[52..];
+
+    let entropy = host_machine_entropy(workspace_dir);
+    let key = derive_aead_key_v2(&entropy, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: header,
+            },
+        )
+        .ok()
+}
+
+/// Legacy read-only decoder for `CDVLT01` vault blobs created by v1.3.2 so existing headless
+/// installs migrate seamlessly to standard AES-256-GCM (`CDVLT02`) on next read.
+fn open_legacy_v1_bytes(blob: &[u8], workspace_dir: &Path) -> Option<Vec<u8>> {
+    if blob.len() < 8 + 32 + 16 + 32 || &blob[..8] != MAGIC_V1 {
+        return None;
+    }
+    let body_len = blob.len() - 32;
+    let body = &blob[..body_len];
+    let tag = &blob[body_len..];
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&body[8..40]);
+    let mut nonce = [0u8; 16];
+    nonce.copy_from_slice(&body[40..56]);
+    let ciphertext = &body[56..];
+
+    let entropy = host_machine_entropy(workspace_dir);
+    let (enc_key, mac_key) = derive_legacy_subkeys(&entropy, &salt);
+    let expected_tag = hmac_sha256(&mac_key, body);
+    if !constant_time_eq(tag, &expected_tag) {
+        return None;
+    }
+    Some(legacy_xor_keystream(&enc_key, &nonce, ciphertext))
+}
+
+fn open_fallback_bytes(blob: &[u8], workspace_dir: &Path) -> Option<(Vec<u8>, bool)> {
+    if blob.starts_with(MAGIC_V2) {
+        open_fallback_bytes_v2(blob, workspace_dir).map(|plain| (plain, false))
+    } else if blob.starts_with(MAGIC_V1) {
+        open_legacy_v1_bytes(blob, workspace_dir).map(|plain| (plain, true))
+    } else {
+        None
+    }
+}
+
+fn derive_legacy_subkeys(master_entropy: &[u8], salt: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     let mut enc_input = Vec::with_capacity(master_entropy.len() + 48);
     enc_input.extend_from_slice(b"enc|");
     enc_input.extend_from_slice(salt);
@@ -138,7 +247,7 @@ fn derive_subkeys(master_entropy: &[u8], salt: &[u8; 32]) -> ([u8; 32], [u8; 32]
     (enc_key, mac_key)
 }
 
-fn xor_keystream(enc_key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
+fn legacy_xor_keystream(enc_key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut counter: u64 = 0;
     for chunk in data.chunks(32) {
@@ -153,49 +262,6 @@ fn xor_keystream(enc_key: &[u8; 32], nonce: &[u8; 16], data: &[u8]) -> Vec<u8> {
         counter = counter.wrapping_add(1);
     }
     out
-}
-
-fn seal_fallback_bytes(plaintext: &[u8], workspace_dir: &Path) -> Vec<u8> {
-    let mut salt = [0u8; 32];
-    salt[..16].copy_from_slice(Uuid::new_v4().as_bytes());
-    salt[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-    let nonce: [u8; 16] = *Uuid::new_v4().as_bytes();
-
-    let entropy = host_machine_entropy(workspace_dir);
-    let (enc_key, mac_key) = derive_subkeys(&entropy, &salt);
-    let ciphertext = xor_keystream(&enc_key, &nonce, plaintext);
-
-    let mut header_and_ct = Vec::with_capacity(8 + 32 + 16 + ciphertext.len());
-    header_and_ct.extend_from_slice(MAGIC);
-    header_and_ct.extend_from_slice(&salt);
-    header_and_ct.extend_from_slice(&nonce);
-    header_and_ct.extend_from_slice(&ciphertext);
-
-    let tag = hmac_sha256(&mac_key, &header_and_ct);
-    header_and_ct.extend_from_slice(&tag);
-    header_and_ct
-}
-
-fn open_fallback_bytes(blob: &[u8], workspace_dir: &Path) -> Option<Vec<u8>> {
-    if blob.len() < 8 + 32 + 16 + 32 || &blob[..8] != MAGIC {
-        return None;
-    }
-    let body_len = blob.len() - 32;
-    let body = &blob[..body_len];
-    let tag = &blob[body_len..];
-    let mut salt = [0u8; 32];
-    salt.copy_from_slice(&body[8..40]);
-    let mut nonce = [0u8; 16];
-    nonce.copy_from_slice(&body[40..56]);
-    let ciphertext = &body[56..];
-
-    let entropy = host_machine_entropy(workspace_dir);
-    let (enc_key, mac_key) = derive_subkeys(&entropy, &salt);
-    let expected_tag = hmac_sha256(&mac_key, body);
-    if !constant_time_eq(tag, &expected_tag) {
-        return None;
-    }
-    Some(xor_keystream(&enc_key, &nonce, ciphertext))
 }
 
 fn fallback_file_path(workspace_dir: &Path, service: &str, key: &str) -> PathBuf {
@@ -303,8 +369,8 @@ pub fn store_secret(
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let sealed = seal_fallback_bytes(value.as_bytes(), workspace_dir);
-    atomic_write_bytes(&path, &sealed).map_err(|e| format!("加密保存凭证失败: {e}"))?;
+    let sealed = seal_fallback_bytes(value.as_bytes(), workspace_dir)?;
+    atomic_write_bytes(&path, &sealed).map_err(|e| format!("加密保存凭证失败: {e} / Failed to save encrypted credential: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -332,7 +398,13 @@ pub fn load_secret(
 
     let path = fallback_file_path(workspace_dir, service, key);
     let blob = fs::read(&path).ok()?;
-    let plain = open_fallback_bytes(&blob, workspace_dir)?;
+    let (plain, needs_v2_upgrade) = open_fallback_bytes(&blob, workspace_dir)?;
+    if needs_v2_upgrade {
+        // Transparently re-seal legacy CDVLT01 vault file into standard AES-256-GCM (CDVLT02)
+        if let Ok(upgraded) = seal_fallback_bytes(&plain, workspace_dir) {
+            let _ = atomic_write_bytes(&path, &upgraded);
+        }
+    }
     let text = String::from_utf8(plain).ok()?;
     Some((text, CredentialStorageMode::EncryptedFallback))
 }
@@ -351,6 +423,7 @@ pub fn delete_secret(service: &str, key: &str, workspace_dir: &Path, portable: b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn portable_mode_keeps_secrets_strictly_in_ram_with_zero_disk_files() {
@@ -375,24 +448,33 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_fallback_seals_verifies_mac_and_rejects_tampering() {
+    fn encrypted_fallback_uses_aes256_gcm_and_rejects_ciphertext_or_aad_tampering() {
         let dir = std::env::temp_dir().join(format!("cleardiff-cred-enc-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let secret = b"access_token=eyJhbGciOiJSUzI1NiJ9.secret_payload";
-        let mut sealed = seal_fallback_bytes(secret, &dir);
+        let sealed = seal_fallback_bytes(secret, &dir).unwrap();
+        assert_eq!(&sealed[..8], MAGIC_V2, "must seal using AES-256-GCM CDVLT02 format");
         assert!(
             !sealed
                 .windows(b"secret_payload".len())
                 .any(|w| w == b"secret_payload"),
             "ciphertext must never expose plaintext tokens"
         );
-        let opened = open_fallback_bytes(&sealed, &dir).unwrap();
+        let (opened, needs_upgrade) = open_fallback_bytes(&sealed, &dir).unwrap();
         assert_eq!(opened, secret);
+        assert!(!needs_upgrade);
 
-        // Flip 1 bit in ciphertext -> MAC verification must fail
-        let last_ct_idx = sealed.len() - 35;
-        sealed[last_ct_idx] ^= 0x01;
-        assert!(open_fallback_bytes(&sealed, &dir).is_none());
+        // Flip 1 bit in ciphertext -> AES-GCM tag verification must fail
+        let mut tampered_ct = sealed.clone();
+        let idx = tampered_ct.len() - 18;
+        tampered_ct[idx] ^= 0x01;
+        assert!(open_fallback_bytes(&tampered_ct, &dir).is_none());
+
+        // Flip 1 bit in salt AAD header -> AES-GCM AAD authentication must fail
+        let mut tampered_aad = sealed.clone();
+        tampered_aad[12] ^= 0x80;
+        assert!(open_fallback_bytes(&tampered_aad, &dir).is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 

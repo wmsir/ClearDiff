@@ -41,6 +41,7 @@ import {
   type MovedBlock,
 } from '../utils/movedBlocks';
 import { useVirtualList } from '../composables/useVirtualList';
+import { usePathAutocomplete } from '../composables/usePathAutocomplete';
 
 
 
@@ -181,6 +182,8 @@ const emit = defineEmits<{
 const rootRef = ref<HTMLElement | null>(null);
 const leftPathInput = ref(props.leftPath);
 const rightPathInput = ref(props.rightPath);
+const leftPathAuto = usePathAutocomplete(leftPathInput);
+const rightPathAuto = usePathAutocomplete(rightPathInput);
 const leftLabel = ref(props.initialLeftLabel ?? '');
 const rightLabel = ref(props.initialRightLabel ?? '');
 const leftText = ref(props.initialLeftText ?? '');
@@ -3881,6 +3884,8 @@ onBeforeUnmount(() => {
         <input
           v-model="leftPathInput"
           class="input mono"
+          :list="leftPathAuto.listId"
+          autocomplete="off"
           :placeholder="
             leftLabel
               ? tr('输入本地路径以另存或加载...', 'Enter local path to load or save...')
@@ -3888,6 +3893,9 @@ onBeforeUnmount(() => {
           "
           @keydown.enter="loadSide('left')"
         />
+        <datalist :id="leftPathAuto.listId">
+          <option v-for="s in leftPathAuto.suggestions.value" :key="s" :value="s" />
+        </datalist>
         <button
           class="btn sm"
           :class="{ active: leftLocked }"
@@ -3935,6 +3943,8 @@ onBeforeUnmount(() => {
         <input
           v-model="rightPathInput"
           class="input mono"
+          :list="rightPathAuto.listId"
+          autocomplete="off"
           :placeholder="
             rightLabel
               ? tr('输入本地路径以另存或加载...', 'Enter local path to load or save...')
@@ -3942,6 +3952,9 @@ onBeforeUnmount(() => {
           "
           @keydown.enter="loadSide('right')"
         />
+        <datalist :id="rightPathAuto.listId">
+          <option v-for="s in rightPathAuto.suggestions.value" :key="s" :value="s" />
+        </datalist>
         <button
           class="btn sm"
           :class="{ active: rightLocked }"

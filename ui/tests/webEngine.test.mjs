@@ -555,3 +555,56 @@ test('compareFoldersWeb rulesBased compares document body text and falls back to
   assert.equal(scannedPdf.contentDiff, true);
   assert.match(scannedPdf.detail || '', /二进制内容不同|Binary content differs/);
 });
+
+test('keyless table comparison aligns rows across mid-table insertions without cascading diffs', () => {
+  const leftCsv = 'name,qty\nApple,10\nBanana,20\nCherry,30\nDate,40\n';
+  const rightCsv = 'name,qty\nApple,10\nBlueberry,15\nBanana,20\nCherry,30\nDate,40\n';
+  const res = web.compareTableTextsWeb(leftCsv, rightCsv, false, {
+    delimiter: ',',
+    hasHeader: true,
+    keyColumns: [],
+    ignoredColumns: [],
+    alignByHeader: false,
+    ignoreCase: false,
+    ignoreWhitespace: true,
+    numericTolerance: null,
+    leftSheet: null,
+    rightSheet: null,
+  });
+  assert.equal(res.stats.sameRows, 4);
+  assert.equal(res.stats.rightOnlyRows, 1);
+  assert.equal(res.stats.diffRows, 0);
+  assert.equal(res.stats.leftOnlyRows, 0);
+  assert.equal(res.rows[1].status, 'rightOnly');
+  assert.equal(res.rows[1].cells[0].right, 'Blueberry');
+});
+
+test('interned Int32 Myers and Patience web text diff accurately handles 4,000-line files quickly', () => {
+  const baseLines = Array.from({ length: 4000 }, (_, i) => `const line_${i} = ${i * 3}; // sample payload`);
+  const rightLines = [...baseLines];
+  rightLines.splice(500, 0, '// inserted block line 1', '// inserted block line 2');
+  rightLines[2005] = 'const line_2003 = 999999; // modified';
+  rightLines.splice(3500, 1);
+
+  for (const algorithm of ['myers', 'patience']) {
+    const t0 = performance.now();
+    const diff = web.diffTextsWeb(baseLines.join('\n'), rightLines.join('\n'), {
+      ignoreCase: false,
+      ignoreLineEndings: true,
+      ignoreBlankLines: false,
+      ignoreComments: false,
+      ignoreNumbers: false,
+      whitespace: 'exact',
+      unimportantRegexes: [],
+      computeInline: true,
+      wordLevelInline: false,
+      algorithm,
+    });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(diff.stats.rightOnlyLines, 2);
+    assert.equal(diff.stats.changedLines, 1);
+    assert.equal(diff.stats.leftOnlyLines, 1);
+    assert.equal(diff.stats.sameLines, 3998);
+    assert.ok(elapsedMs < 1500, `${algorithm} diff took unexpectedly long: ${elapsedMs.toFixed(1)}ms`);
+  }
+});

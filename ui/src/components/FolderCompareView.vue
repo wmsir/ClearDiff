@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import { t, tr } from '../i18n';
+import { usePathAutocomplete } from '../composables/usePathAutocomplete';
 import {
   compareFolders,
   copyPath,
@@ -173,6 +174,8 @@ function readCriteriaOpt(): CompareCriteria {
 const rootRef = ref<HTMLElement | null>(null);
 const leftInput = ref(props.leftPath);
 const rightInput = ref(props.rightPath);
+const leftPathAuto = usePathAutocomplete(leftInput);
+const rightPathAuto = usePathAutocomplete(rightInput);
 const loading = ref(false);
 const result = shallowRef<ExtFolderCompareResult | null>(null);
 const filterMode = ref<FilterMode>('all');
@@ -2309,9 +2312,14 @@ onBeforeUnmount(() => {
         <input
           v-model="leftInput"
           class="input mono"
+          :list="leftPathAuto.listId"
+          autocomplete="off"
           :placeholder="tr('输入左侧目录或压缩包 (.zip/.tar/.tgz/.gz/.7z)...', 'Left folder or archive (.zip/.tar/.tgz/.gz/.7z)...')"
           @keydown.enter="runCompare()"
         />
+        <datalist :id="leftPathAuto.listId">
+          <option v-for="s in leftPathAuto.suggestions.value" :key="s" :value="s" />
+        </datalist>
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
         <button class="btn sm ghost" :title="tr('选择压缩包文件', 'Pick archive file')" :aria-label="tr('选择压缩包文件', 'Pick archive file')" @click="browseArchive('left')">
           <Icon name="archive" :size="13" />
@@ -2325,9 +2333,14 @@ onBeforeUnmount(() => {
         <input
           v-model="rightInput"
           class="input mono"
+          :list="rightPathAuto.listId"
+          autocomplete="off"
           :placeholder="tr('输入右侧目录或压缩包 (.zip/.tar/.tgz/.gz/.7z)...', 'Right folder or archive (.zip/.tar/.tgz/.gz/.7z)...')"
           @keydown.enter="runCompare()"
         />
+        <datalist :id="rightPathAuto.listId">
+          <option v-for="s in rightPathAuto.suggestions.value" :key="s" :value="s" />
+        </datalist>
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
         <button class="btn sm ghost" :title="tr('选择压缩包文件', 'Pick archive file')" :aria-label="tr('选择压缩包文件', 'Pick archive file')" @click="browseArchive('right')">
           <Icon name="archive" :size="13" />

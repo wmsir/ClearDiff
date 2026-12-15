@@ -20,14 +20,17 @@ const GitCompareView = defineAsyncComponent(() => import('./components/GitCompar
 const Modals = defineAsyncComponent(() => import('./components/Modals.vue'));
 const AccountFeedbackModal = defineAsyncComponent(() => import('./components/AccountFeedbackModal.vue'));
 const RemoteConnectModal = defineAsyncComponent(() => import('./components/RemoteConnectModal.vue'));
+const LicenseCheckoutModal = defineAsyncComponent(() => import('./components/LicenseCheckoutModal.vue'));
 import { getFwptAccount, listMyFeedbacks } from './api/account';
 import {
   activeLocale,
   htmlLangTag,
+  isRtlLocale,
   localeBadgeShort,
   localeNativeName,
   localizeDisplayText,
   resolveLocale,
+  SUPPORTED_LOCALES,
   t,
   tr,
   type Locale,
@@ -129,8 +132,10 @@ const store = ref<SessionStoreData>({
     permanentDelete: false,
     enableAuditLog: false,
     maxTextFileMb: 64,
-    allowAnonymousTelemetry: true,
+    allowAnonymousTelemetry: false,
     onlineLicenseRevocationCheck: false,
+    restoreLastTabs: true,
+    reduceMotion: false,
   },
   folderFilterPresets: [],
 });
@@ -152,6 +157,21 @@ const activeModal = ref<ActiveModal>(null);
 const feedbackOpen = ref(false);
 const feedbackUnread = ref(0);
 const remoteModalOpen = ref(false);
+const checkoutModalOpen = ref(false);
+const localeMenuOpen = ref(false);
+const draggingTabId = ref<string | null>(null);
+const dragOverTabId = ref<string | null>(null);
+const systemPrefersDark = ref<boolean>(
+  typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches,
+);
+const systemPrefersReducedMotion = ref<boolean>(
+  typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+);
+const LAST_TABS_STORAGE_KEY = 'cleardiff.lastTabs.v1';
 const saveDraft = ref<{ kind: SessionKind; leftPath: string; rightPath: string; basePath?: string; outputPath?: string }>({
   kind: 'textCompare',
   leftPath: '',
@@ -210,13 +230,15 @@ const tabsBarRef = ref<HTMLElement | null>(null);
 
 const themeIconName = computed<'sun' | 'moon' | 'leaf'>(() => {
   const th = store.value.preferences.theme;
-  if (th === 'dark') return 'moon';
-  if (th === 'eyecare') return 'leaf';
+  const eff = th === 'auto' ? (systemPrefersDark.value ? 'dark' : 'light') : th;
+  if (eff === 'dark') return 'moon';
+  if (eff === 'eyecare') return 'leaf';
   return 'sun';
 });
 
 const themeDisplayName = computed(() => {
   const th = store.value.preferences.theme;
+  if (th === 'auto') return t('themeAuto');
   if (th === 'dark') return t('themeDark');
   if (th === 'eyecare') return t('themeEyecare');
   return t('themeLight');
@@ -311,9 +333,20 @@ const activeRightDisplayName = computed(() => {
 
 function applyPreferencesToDom(prefs: AppPreferences) {
   const root = document.documentElement;
-  root.setAttribute('data-theme', prefs.theme || 'light');
+  const effectiveTheme =
+    prefs.theme === 'auto'
+      ? systemPrefersDark.value
+        ? 'dark'
+        : 'light'
+      : prefs.theme || 'light';
+  root.setAttribute('data-theme', effectiveTheme);
+  root.setAttribute(
+    'data-reduce-motion',
+    prefs.reduceMotion || systemPrefersReducedMotion.value ? 'true' : 'false',
+  );
   activeLocale.value = resolveLocale(prefs.locale);
   root.setAttribute('lang', htmlLangTag());
+  root.setAttribute('dir', isRtlLocale(activeLocale.value) ? 'rtl' : 'ltr');
   const customFont = (prefs.editorFontFamily ?? '').trim();
   if (customFont) {
     root.style.setProperty('--font-mono', customFont);
@@ -322,6 +355,140 @@ function applyPreferencesToDom(prefs: AppPreferences) {
   }
   root.style.setProperty('--editor-font-size', `${prefs.fontSize || 13}px`);
   root.style.setProperty('--editor-tab-size', String(prefs.tabSize || 4));
+}
+
+function persistOpenTabs() {
+  if (!storeLoaded.value) return;
+  try {
+    if (store.value.preferences.restoreLastTabs === false) {
+      localStorage.removeItem(LAST_TABS_STORAGE_KEY);
+      return;
+    }
+    const items = tabs.value
+      .filter((tb) => tb.kind !== 'home' && (tb.leftPath || tb.rightPath || tb.basePath))
+      .slice(0, 16)
+      .map((tb) => ({
+        kind: tb.kind as SessionKind,
+        title: tb.title,
+        leftPath: tb.leftPath,
+        rightPath: tb.rightPath,
+        basePath: tb.basePath,
+        outputPath: tb.outputPath,
+      }));
+    const activeTabObj = tabs.value.find((tb) => tb.id === activeTabId.value);
+    const activeIdx =
+      activeTabObj && activeTabObj.kind !== 'home'
+        ? items.findIndex(
+            (it) =>
+              it.kind === activeTabObj.kind &&
+              it.leftPath === activeTabObj.leftPath &&
+              it.rightPath === activeTabObj.rightPath,
+          )
+        : -1;
+    localStorage.setItem(LAST_TABS_STORAGE_KEY, JSON.stringify({ activeIdx, items }));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function restorePersistedTabsIfEnabled() {
+  if (store.value.preferences.restoreLastTabs === false) return;
+  if (tabs.value.length > 1) return;
+  try {
+    const raw = localStorage.getItem(LAST_TABS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as {
+      activeIdx?: number;
+      items?: Array<{
+        kind: SessionKind;
+        title?: string;
+        leftPath?: string;
+        rightPath?: string;
+        basePath?: string;
+        outputPath?: string;
+      }>;
+    };
+    const items = Array.isArray(parsed?.items) ? parsed.items : [];
+    const openedIds: string[] = [];
+    for (const item of items.slice(0, 16)) {
+      if (!item || typeof item.kind !== 'string') continue;
+      if (isMacAppStore.value && item.kind === 'gitCompare') continue;
+      const before = tabs.value.length;
+      openTab(
+        item.kind,
+        item.leftPath || '',
+        item.rightPath || '',
+        item.title,
+        item.basePath,
+        item.outputPath,
+      );
+      if (tabs.value.length > before) {
+        openedIds.push(tabs.value[tabs.value.length - 1].id);
+      }
+    }
+    if (
+      typeof parsed?.activeIdx === 'number' &&
+      parsed.activeIdx >= 0 &&
+      parsed.activeIdx < openedIds.length
+    ) {
+      activeTabId.value = openedIds[parsed.activeIdx];
+    } else if (openedIds.length > 0) {
+      activeTabId.value = openedIds[openedIds.length - 1];
+    }
+  } catch {
+    // ignore corrupt localStorage
+  }
+}
+
+watch(
+  [tabs, activeTabId, () => store.value.preferences.restoreLastTabs],
+  () => {
+    persistOpenTabs();
+  },
+  { deep: true },
+);
+
+function onTabDragStart(tab: WorkbenchTab, ev: DragEvent) {
+  if (tab.id === 'home') {
+    ev.preventDefault();
+    return;
+  }
+  draggingTabId.value = tab.id;
+  if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = 'move';
+    ev.dataTransfer.setData('text/plain', tab.id);
+  }
+}
+
+function onTabDragOver(tab: WorkbenchTab, ev: DragEvent) {
+  if (!draggingTabId.value || tab.id === 'home' || tab.id === draggingTabId.value) return;
+  ev.preventDefault();
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
+  dragOverTabId.value = tab.id;
+}
+
+function onTabDragLeave(tab: WorkbenchTab) {
+  if (dragOverTabId.value === tab.id) dragOverTabId.value = null;
+}
+
+function onTabDrop(targetTab: WorkbenchTab, ev: DragEvent) {
+  if (!draggingTabId.value || targetTab.id === 'home') return;
+  ev.preventDefault();
+  const fromIdx = tabs.value.findIndex((tb) => tb.id === draggingTabId.value);
+  const toIdx = tabs.value.findIndex((tb) => tb.id === targetTab.id);
+  if (fromIdx > 0 && toIdx > 0 && fromIdx !== toIdx) {
+    const next = [...tabs.value];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    tabs.value = next;
+  }
+  draggingTabId.value = null;
+  dragOverTabId.value = null;
+}
+
+function onTabDragEnd() {
+  draggingTabId.value = null;
+  dragOverTabId.value = null;
 }
 
 function getViewDefaults(kind: SessionKind): Record<string, unknown> {
@@ -406,6 +573,9 @@ function openTab(
     initialRightLabel?: string;
   },
 ) {
+  if (kind === 'gitCompare' && isMacAppStore.value) {
+    return;
+  }
   const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const computedTitle =
     title ||
@@ -952,7 +1122,7 @@ async function updatePrefs(next: AppPreferences, silent = false) {
   store.value.preferences = await savePreferences(next);
   if (!isHarmony.value && !isMacAppStore.value) {
     setTelemetryOptOut(
-      store.value.preferences.allowAnonymousTelemetry === false ||
+      store.value.preferences.allowAnonymousTelemetry !== true ||
         Boolean(enterprisePolicy.value?.disableUpdateChecks),
     );
   }
@@ -976,17 +1146,25 @@ async function updatePrefs(next: AppPreferences, silent = false) {
 }
 
 function cycleTheme() {
-  const order: Array<AppPreferences['theme']> = ['light', 'dark', 'eyecare'];
+  const order: Array<AppPreferences['theme']> = ['auto', 'light', 'dark', 'eyecare'];
   const idx = order.indexOf(store.value.preferences.theme);
   const nextTheme = order[(idx + 1) % order.length];
   void updatePrefs({ ...store.value.preferences, theme: nextTheme });
 }
 
+function selectLocale(loc: Locale) {
+  localeMenuOpen.value = false;
+  void updatePrefs({ ...store.value.preferences, locale: loc });
+}
+
 function toggleLocale() {
-  const order: Locale[] = ['en-US', 'zh-CN', 'zh-TW'];
-  const curIdx = order.indexOf(activeLocale.value);
-  const nextLocale = order[(curIdx + 1) % order.length];
-  void updatePrefs({ ...store.value.preferences, locale: nextLocale });
+  const curIdx = SUPPORTED_LOCALES.indexOf(activeLocale.value);
+  const nextLocale = SUPPORTED_LOCALES[(curIdx + 1) % SUPPORTED_LOCALES.length];
+  selectLocale(nextLocale);
+}
+
+function handleDocumentClickForPopovers() {
+  if (localeMenuOpen.value) localeMenuOpen.value = false;
 }
 
 async function runUpdateCheck(manual: boolean, allowRetry = !manual) {
@@ -1107,6 +1285,7 @@ const showDesktopPrivacyNotice = computed(
 
 const showEnterpriseLicenseNotice = computed(
   () =>
+    !isMacAppStore.value &&
     !dismissedEnterpriseLicenseBanner.value &&
     Boolean(enterprisePolicy.value?.requireCommercialLicense) &&
     licenseStatus.value !== null &&
@@ -1807,6 +1986,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
 }
 
 function hasDraggedFiles(ev: DragEvent): boolean {
+  if (draggingTabId.value) return false;
   const dt = ev.dataTransfer;
   if (!dt) return false;
   if (dt.types && Array.from(dt.types).includes('Files')) return true;
@@ -1888,11 +2068,25 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
       ev.preventDefault();
       void closeTab(activeTabId.value);
     }
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === '=' || ev.key === '+' || ev.key === '-' || ev.key === '_' || ev.key === '0')) {
+    ev.preventDefault();
+    const cur = store.value.preferences.fontSize || 13;
+    const nextSize =
+      ev.key === '0'
+        ? 13
+        : ev.key === '=' || ev.key === '+'
+          ? Math.min(24, cur + 1)
+          : Math.max(10, cur - 1);
+    if (nextSize !== cur || ev.key === '0') {
+      void updatePrefs({ ...store.value.preferences, fontSize: nextSize }, true);
+      notify(t('zoomFontToast', { size: nextSize }), 'info');
+    }
   } else if (ev.key === 'F1') {
     ev.preventDefault();
     activeModal.value = 'shortcuts';
   } else if (ev.key === 'Escape') {
-    if (tabCtxMenu.value) tabCtxMenu.value = null;
+    if (localeMenuOpen.value) localeMenuOpen.value = false;
+    else if (tabCtxMenu.value) tabCtxMenu.value = null;
     else if (activeModal.value) activeModal.value = null;
   }
 }
@@ -2177,8 +2371,30 @@ function handleBeforeUnload(ev: BeforeUnloadEvent) {
   ev.returnValue = '';
 }
 
+let darkMediaQuery: MediaQueryList | null = null;
+let reducedMotionQuery: MediaQueryList | null = null;
+function handleSystemDarkChange(ev: MediaQueryListEvent) {
+  systemPrefersDark.value = ev.matches;
+  if (store.value.preferences.theme === 'auto') {
+    applyPreferencesToDom(store.value.preferences);
+  }
+}
+function handleSystemReducedMotionChange(ev: MediaQueryListEvent) {
+  systemPrefersReducedMotion.value = ev.matches;
+  applyPreferencesToDom(store.value.preferences);
+}
+
 onMounted(async () => {
   isUnmounted = false;
+  if (typeof window.matchMedia === 'function') {
+    darkMediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    systemPrefersDark.value = darkMediaQuery.matches;
+    darkMediaQuery.addEventListener?.('change', handleSystemDarkChange);
+    reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    systemPrefersReducedMotion.value = reducedMotionQuery.matches;
+    reducedMotionQuery.addEventListener?.('change', handleSystemReducedMotionChange);
+  }
+  document.addEventListener('click', handleDocumentClickForPopovers);
   applyPreferencesToDom(store.value.preferences);
   window.addEventListener('keydown', handleGlobalKeydown);
   window.addEventListener('dragenter', handleWindowDragEnter);
@@ -2389,8 +2605,12 @@ onMounted(async () => {
         if (!isUnmounted) void runUpdateCheck(false);
       }, 1800);
     }
+    if (!isUnmounted) {
+      restorePersistedTabsIfEnabled();
+    }
     if (
       !isHarmony.value &&
+      !isMacAppStore.value &&
       !isUnmounted &&
       !enterprisePolicy.value?.disableUpdateChecks &&
       store.value.preferences.onlineLicenseRevocationCheck === true &&
@@ -2404,7 +2624,7 @@ onMounted(async () => {
     }
     if (!isHarmony.value && !isMacAppStore.value && !isUnmounted && !stopPlatformTelemetry) {
       setTelemetryOptOut(
-        store.value.preferences.allowAnonymousTelemetry === false ||
+        store.value.preferences.allowAnonymousTelemetry !== true ||
           Boolean(enterprisePolicy.value?.disableUpdateChecks),
       );
       stopPlatformTelemetry = startPlatformTelemetry(
@@ -2415,7 +2635,7 @@ onMounted(async () => {
           !isHarmony.value &&
           !isMacAppStore.value &&
           store.value.preferences.desktopPrivacyAck === true &&
-          store.value.preferences.allowAnonymousTelemetry !== false &&
+          store.value.preferences.allowAnonymousTelemetry === true &&
           !enterprisePolicy.value?.disableUpdateChecks,
       );
     }
@@ -2457,6 +2677,9 @@ onBeforeUnmount(() => {
   }
   toastTimers.clear();
   window.removeEventListener('keydown', handleGlobalKeydown);
+  document.removeEventListener('click', handleDocumentClickForPopovers);
+  darkMediaQuery?.removeEventListener?.('change', handleSystemDarkChange);
+  reducedMotionQuery?.removeEventListener?.('change', handleSystemReducedMotionChange);
   window.removeEventListener('dragenter', handleWindowDragEnter);
   window.removeEventListener('dragover', handleWindowDragOver);
   window.removeEventListener('dragleave', handleWindowDragLeave);
@@ -2529,7 +2752,7 @@ onBeforeUnmount(() => {
         <button class="btn ghost sm" @click="openTab('pictureCompare')">
           <Icon name="pictureCompare" :size="13" /> {{ t('pictureCompare') }}
         </button>
-        <button class="btn ghost sm" @click="openTab('gitCompare')">
+        <button v-if="!isMacAppStore" class="btn ghost sm" @click="openTab('gitCompare')">
           <Icon name="gitCompare" :size="13" /> Git
         </button>
         <button
@@ -2571,13 +2794,30 @@ onBeforeUnmount(() => {
         >
           <Icon :name="themeIconName" :size="14" />
         </button>
-        <button
-          class="btn ghost sm"
-          :title="`${t('topbarLocaleTitle')} (${localeNativeName(activeLocale)})`"
-          @click="toggleLocale"
-        >
-          <Icon name="globe" :size="14" /> {{ localeBadgeShort(activeLocale) }}
-        </button>
+        <div class="wb-locale-wrap" @click.stop>
+          <button
+            class="btn ghost sm"
+            :title="`${t('topbarLocaleTitle')} (${localeNativeName(activeLocale)})`"
+            :aria-expanded="localeMenuOpen"
+            @click="localeMenuOpen = !localeMenuOpen"
+          >
+            <Icon name="globe" :size="14" /> {{ localeBadgeShort(activeLocale) }}
+          </button>
+          <div v-if="localeMenuOpen" class="wb-locale-menu" role="menu">
+            <button
+              v-for="loc in SUPPORTED_LOCALES"
+              :key="loc"
+              type="button"
+              role="menuitem"
+              class="wb-locale-item"
+              :class="{ active: loc === activeLocale }"
+              @click="selectLocale(loc)"
+            >
+              <span>{{ localeNativeName(loc) }}</span>
+              <span class="wb-locale-code">{{ localeBadgeShort(loc) }}</span>
+            </button>
+          </div>
+        </div>
         <button
           v-if="!isHarmony && !isMacAppStore"
           class="btn ghost sm"
@@ -2709,17 +2949,28 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Multi-Session Tab Bar -->
+    <!-- Multi-Session Tab Bar (supports drag-and-drop reordering) -->
     <nav ref="tabsBarRef" class="wb-tabs-bar" @wheel="onTabsBarWheel">
       <div
         v-for="tab in tabs"
         :key="tab.id"
         class="wb-tab"
-        :class="{ active: tab.id === activeTabId, dirty: Boolean(tab.dirty) }"
+        :draggable="tab.id !== 'home'"
+        :class="{
+          active: tab.id === activeTabId,
+          dirty: Boolean(tab.dirty),
+          dragging: draggingTabId === tab.id,
+          'drag-over': dragOverTabId === tab.id,
+        }"
         :title="tab.dirty ? `${tab.title} (${t('unsavedChanges')})` : (tab.id === 'home' ? t('home') : tab.title)"
         @click="activeTabId = tab.id"
         @auxclick.middle.prevent="tab.id !== 'home' && closeTab(tab.id)"
         @contextmenu="openTabContextMenu(tab, $event)"
+        @dragstart="onTabDragStart(tab, $event)"
+        @dragover="onTabDragOver(tab, $event)"
+        @dragleave="onTabDragLeave(tab)"
+        @drop="onTabDrop(tab, $event)"
+        @dragend="onTabDragEnd"
       >
         <Icon :name="tab.kind" :size="13" />
         <span class="wb-tab-title">{{ tab.id === 'home' ? t('home') : tab.title }}</span>
@@ -2814,6 +3065,7 @@ onBeforeUnmount(() => {
             :platform-label="platformLabel"
             :shell-menu-status="shellMenuStatus"
             :shell-menu-busy="shellMenuBusy"
+            :is-mac-app-store="isMacAppStore"
             @new-session="(k) => openTab(k)"
             @launch-demo="launchDemo"
             @open-saved="openSavedSession"
@@ -3056,6 +3308,7 @@ onBeforeUnmount(() => {
           {{ t('shortcutsShort') }}
         </button>
         <button
+          v-if="!isMacAppStore"
           type="button"
           class="wb-status-pill"
           :title="t('licenseCardTitle')"
@@ -3109,6 +3362,7 @@ onBeforeUnmount(() => {
       @toggle-shell-menu="toggleShellMenuIntegration"
       @open-compare="handleOpenDuplicateCompare"
       @license-updated="(st) => (licenseStatus = st)"
+      @open-checkout="activeModal = null; checkoutModalOpen = true"
       @store-updated="(next) => (store = next)"
       @notify="notify"
     />
@@ -3130,6 +3384,14 @@ onBeforeUnmount(() => {
       :open="remoteModalOpen"
       @close="remoteModalOpen = false"
       @open-remote-compare="(l, r) => openTab('folderCompare', l, r)"
+      @notify="(msg, lvl) => notify(msg, lvl || 'info')"
+    />
+
+    <LicenseCheckoutModal
+      v-if="!isHarmony && !isMacAppStore"
+      :open="checkoutModalOpen"
+      @close="checkoutModalOpen = false"
+      @activated="(st) => (licenseStatus = st)"
       @notify="(msg, lvl) => notify(msg, lvl || 'info')"
     />
 

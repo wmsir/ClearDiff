@@ -34,9 +34,22 @@ export interface RecentComparison {
   openedAt: string;
 }
 
+export type AppLocaleCode =
+  | 'en-US'
+  | 'zh-CN'
+  | 'zh-TW'
+  | 'hi-IN'
+  | 'es-ES'
+  | 'ar-SA'
+  | 'fr-FR'
+  | 'bn-BD'
+  | 'pt-BR'
+  | 'ru-RU'
+  | 'id-ID';
+
 export interface AppPreferences {
-  locale: 'auto' | 'en-US' | 'zh-CN' | 'zh-TW';
-  theme: 'dark' | 'light' | 'eyecare';
+  locale: 'auto' | AppLocaleCode;
+  theme: 'auto' | 'dark' | 'light' | 'eyecare';
   fontSize: number;
   tabSize: number;
   showLineNumbers: boolean;
@@ -56,6 +69,8 @@ export interface AppPreferences {
   maxTextFileMb?: number;
   allowAnonymousTelemetry?: boolean;
   onlineLicenseRevocationCheck?: boolean;
+  restoreLastTabs?: boolean;
+  reduceMotion?: boolean;
 }
 
 export type LicenseEdition = 'noncommercial' | 'proYearly' | 'proLifetime' | 'team' | 'enterprise';
@@ -105,6 +120,7 @@ export interface RemoteProfile {
   useTls: boolean;
   pathStyle: boolean;
   privateKeyPath: string;
+  hostFingerprint?: string;
   hasSecret: boolean;
 }
 

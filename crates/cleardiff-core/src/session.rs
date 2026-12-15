@@ -123,19 +123,24 @@ pub struct AppPreferences {
     pub enable_audit_log: bool,
     /// Configurable max text/document file size in MB (16..=512, default 64).
     pub max_text_file_mb: u32,
-    /// Allow anonymous version/OS heartbeat to `fwpt.cn/api/v1/inquiry/device-ping` on desktop.
-    /// Automatically disabled when enterprise policy disables update checks, and never active on HarmonyOS.
+    /// Opt-in anonymous version/OS heartbeat to `fwpt.cn/api/v1/inquiry/device-ping` on direct desktop builds.
+    /// Defaults to `false` (strict opt-in for GDPR / international privacy compliance);
+    /// never active on Mac App Store, HarmonyOS, or when enterprise policy disables update checks.
     pub allow_anonymous_telemetry: bool,
     /// Opt-in periodic online commercial license revocation check against `fwpt.cn/cleardiff-api`.
     /// Defaults to `false` to preserve strict offline-first operation.
     pub online_license_revocation_check: bool,
+    /// Restore previously open workbench tabs automatically on startup when launched without CLI args.
+    pub restore_last_tabs: bool,
+    /// Reduce UI animations and transitions (also honors OS `prefers-reduced-motion`).
+    pub reduce_motion: bool,
 }
 
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             locale: "auto".into(),
-            theme: "light".into(),
+            theme: "auto".into(),
             font_size: 13,
             tab_size: 4,
             show_line_numbers: true,
@@ -153,8 +158,10 @@ impl Default for AppPreferences {
             permanent_delete: false,
             enable_audit_log: false,
             max_text_file_mb: 64,
-            allow_anonymous_telemetry: true,
+            allow_anonymous_telemetry: false,
             online_license_revocation_check: false,
+            restore_last_tabs: true,
+            reduce_motion: false,
         }
     }
 }

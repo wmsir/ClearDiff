@@ -3,13 +3,13 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use russh::client;
 use russh_keys::key::PrivateKeyWithHashAlg;
-use russh_keys::PublicKey;
+use russh_keys::{HashAlg, PublicKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::types::{
@@ -51,17 +51,96 @@ const SSH_FILEXFER_ATTR_EXTENDED: u32 = 0x8000_0000;
 const S_IFMT: u32 = 0o170_000;
 const S_IFDIR: u32 = 0o040_000;
 
-struct AcceptAnyHostKey;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyDecision {
+    Trusted,
+    Untrusted {
+        algorithm: String,
+        fingerprint: String,
+    },
+    Mismatch {
+        algorithm: String,
+        expected: String,
+        actual: String,
+    },
+}
+
+pub fn normalize_host_fingerprint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+    {
+        format!("SHA256:{}", rest.trim().trim_end_matches('='))
+    } else {
+        trimmed.trim_end_matches('=').to_string()
+    }
+}
+
+pub fn evaluate_host_fingerprint(
+    expected_fingerprint: &str,
+    algorithm: &str,
+    actual_fingerprint: &str,
+) -> HostKeyDecision {
+    let expected = normalize_host_fingerprint(expected_fingerprint);
+    let actual = normalize_host_fingerprint(actual_fingerprint);
+    if expected.is_empty() {
+        return HostKeyDecision::Untrusted {
+            algorithm: algorithm.to_string(),
+            fingerprint: actual,
+        };
+    }
+    if expected == actual {
+        HostKeyDecision::Trusted
+    } else {
+        HostKeyDecision::Mismatch {
+            algorithm: algorithm.to_string(),
+            expected,
+            actual,
+        }
+    }
+}
+
+pub fn format_host_key_rejection(host: &str, port: u16, decision: &HostKeyDecision) -> String {
+    match decision {
+        HostKeyDecision::Trusted => String::new(),
+        HostKeyDecision::Untrusted {
+            algorithm,
+            fingerprint,
+        } => format!(
+            "[CLEARDIFF_SFTP_UNTRUSTED_HOST|{host}|{port}|{algorithm}|{fingerprint}] 首次连接 SFTP 服务器 {host}:{port}，请核对主机指纹（{algorithm} {fingerprint}）并确认信任后再连接 / First connection to SFTP server {host}:{port}: verify and trust host key fingerprint ({algorithm} {fingerprint}) before connecting"
+        ),
+        HostKeyDecision::Mismatch {
+            algorithm,
+            expected,
+            actual,
+        } => format!(
+            "[CLEARDIFF_SFTP_HOST_KEY_MISMATCH|{host}|{port}|{algorithm}|{expected}|{actual}] 安全警告：SFTP 服务器 {host}:{port} 主机指纹已变更（存在中间人攻击风险）！已保存指纹：{expected}，服务器返回：{actual}。已拒绝连接 / SECURITY WARNING: SFTP host key for {host}:{port} HAS CHANGED (possible MITM attack)! Expected {expected}, received {actual}. Connection refused"
+        ),
+    }
+}
+
+struct TofuHostKeyHandler {
+    expected_fingerprint: String,
+    decision: Arc<Mutex<Option<HostKeyDecision>>>,
+}
 
 #[async_trait]
-impl client::Handler for AcceptAnyHostKey {
+impl client::Handler for TofuHostKeyHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKey,
+        server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let alg = server_public_key.algorithm().as_str().to_string();
+        let fp = server_public_key.fingerprint(HashAlg::Sha256).to_string();
+        let decision = evaluate_host_fingerprint(&self.expected_fingerprint, &alg, &fp);
+        let ok = matches!(decision, HostKeyDecision::Trusted);
+        if let Ok(mut guard) = self.decision.lock() {
+            *guard = Some(decision);
+        }
+        Ok(ok)
     }
 }
 
@@ -72,6 +151,7 @@ pub struct SftpClient {
     password: String,
     private_key_path: String,
     passphrase: String,
+    host_fingerprint: String,
     base_path: String,
 }
 
@@ -97,6 +177,7 @@ impl SftpClient {
             password: secret.password.clone(),
             private_key_path: profile.private_key_path.trim().to_string(),
             passphrase: secret.private_key_passphrase.clone(),
+            host_fingerprint: profile.host_fingerprint.trim().to_string(),
             base_path: normalize_remote_rel_path(&profile.base_path),
         })
     }
@@ -108,7 +189,7 @@ impl SftpClient {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|e| format!("初始化 SFTP 运行时失败: {e}"))?;
+            .map_err(|e| format!("初始化 SFTP 运行时失败: {e} / Failed to start SFTP runtime: {e}"))?;
         rt.block_on(fut)
     }
 
@@ -118,13 +199,36 @@ impl SftpClient {
             ..Default::default()
         });
         let addr = format!("{}:{}", self.host, self.port);
-        let mut handle = tokio::time::timeout(
+        let decision_slot: Arc<Mutex<Option<HostKeyDecision>>> = Arc::new(Mutex::new(None));
+        let handler = TofuHostKeyHandler {
+            expected_fingerprint: self.host_fingerprint.clone(),
+            decision: Arc::clone(&decision_slot),
+        };
+        let mut handle = match tokio::time::timeout(
             Duration::from_secs(15),
-            client::connect(cfg, &addr, AcceptAnyHostKey),
+            client::connect(cfg, &addr, handler),
         )
         .await
-        .map_err(|_| format!("连接 SFTP 服务器超时 ({addr})"))?
-        .map_err(|e| format!("无法连接 SFTP 服务器 ({addr}): {e}"))?;
+        {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => {
+                if let Ok(guard) = decision_slot.lock() {
+                    if let Some(ref dec) = *guard {
+                        if !matches!(dec, HostKeyDecision::Trusted) {
+                            return Err(format_host_key_rejection(&self.host, self.port, dec));
+                        }
+                    }
+                }
+                return Err(format!(
+                    "无法连接 SFTP 服务器 ({addr}): {e} / Failed to connect to SFTP server ({addr}): {e}"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "连接 SFTP 服务器超时 ({addr}) / SFTP connection timed out ({addr})"
+                ));
+            }
+        };
 
         let mut authed = false;
         if !self.private_key_path.is_empty() {
@@ -184,7 +288,7 @@ impl SftpClient {
 }
 
 struct SftpSession {
-    _handle: client::Handle<AcceptAnyHostKey>,
+    _handle: client::Handle<TofuHostKeyHandler>,
     stream: russh::ChannelStream<client::Msg>,
     next_id: u32,
 }
@@ -672,5 +776,44 @@ mod tests {
         assert_eq!(parsed[1].0, "nginx.conf");
         assert!(!parsed[1].1);
         assert_eq!(parsed[1].2, 1234);
+    }
+
+    #[test]
+    fn sftp_tofu_host_key_verification_rejects_unknown_and_mismatch_and_accepts_pinned() {
+        let fp_a = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+        let fp_b = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        // 1. First connection with no pinned fingerprint must be rejected with structured TOFU prompt
+        let dec_unknown = evaluate_host_fingerprint("", "ssh-ed25519", fp_a);
+        assert_eq!(
+            dec_unknown,
+            HostKeyDecision::Untrusted {
+                algorithm: "ssh-ed25519".into(),
+                fingerprint: fp_a.into(),
+            }
+        );
+        let msg_unknown = format_host_key_rejection("example.com", 22, &dec_unknown);
+        assert!(msg_unknown.starts_with("[CLEARDIFF_SFTP_UNTRUSTED_HOST|example.com|22|ssh-ed25519|SHA256:"));
+
+        // 2. Pinned matching fingerprint (tolerant of lowercase prefix & trailing '=') must be trusted
+        let dec_ok = evaluate_host_fingerprint(
+            "sha256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+            "ssh-ed25519",
+            fp_a,
+        );
+        assert_eq!(dec_ok, HostKeyDecision::Trusted);
+
+        // 3. Changed host key must be hard-rejected with MITM mismatch marker
+        let dec_mismatch = evaluate_host_fingerprint(fp_a, "ssh-ed25519", fp_b);
+        assert_eq!(
+            dec_mismatch,
+            HostKeyDecision::Mismatch {
+                algorithm: "ssh-ed25519".into(),
+                expected: fp_a.into(),
+                actual: fp_b.into(),
+            }
+        );
+        let msg_mismatch = format_host_key_rejection("example.com", 22, &dec_mismatch);
+        assert!(msg_mismatch.starts_with("[CLEARDIFF_SFTP_HOST_KEY_MISMATCH|example.com|22|ssh-ed25519|"));
     }
 }

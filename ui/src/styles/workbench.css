@@ -901,3 +901,98 @@ a:focus-visible,
   padding: 32px;
   text-align: center;
 }
+
+/* Reduce Motion Accessibility Override */
+html[data-reduce-motion='true'] *,
+html[data-reduce-motion='true'] *::before,
+html[data-reduce-motion='true'] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+
+/* Tab Drag-and-Drop Reordering Feedback */
+.wb-tab.dragging {
+  opacity: 0.45;
+}
+.wb-tab.drag-over {
+  box-shadow: inset 2px 0 0 var(--accent);
+  background: var(--accent-soft);
+}
+
+/* Topbar 11-Language Picker Popover */
+.wb-locale-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.wb-locale-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  inset-inline-end: 0;
+  min-width: 196px;
+  max-height: 340px;
+  overflow-y: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow-modal);
+  padding: 4px;
+  z-index: 420;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wb-locale-item {
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: start;
+}
+.wb-locale-item:hover {
+  background: var(--bg-hover);
+}
+.wb-locale-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.wb-locale-code {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+
+/* Arabic RTL Support: keep code/diff/hex/path editors strictly LTR while UI chrome mirrors naturally */
+html[dir='rtl'] .mono,
+html[dir='rtl'] pre,
+html[dir='rtl'] code,
+html[dir='rtl'] .diff-code,
+html[dir='rtl'] .diff-pane,
+html[dir='rtl'] .hex-grid,
+html[dir='rtl'] input.mono {
+  direction: ltr;
+  unicode-bidi: plaintext;
+}
+html[dir='rtl'] .toast-stack {
+  right: auto;
+  left: 16px;
+}
+html[dir='rtl'] .toast-item {
+  border-left: 1px solid var(--border);
+  border-right: 3px solid var(--accent);
+}
+html[dir='rtl'] .toast-item.error {
+  border-right-color: var(--diff-red);
+}
+html[dir='rtl'] .toast-item.success {
+  border-right-color: var(--diff-green);
+}

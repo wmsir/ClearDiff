@@ -13,6 +13,7 @@ import {
 import type { CompareCriteria, FolderCompareOptions, SessionKind, SideFileMeta } from '../api/types';
 import { basename, formatBytes, formatTime } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
+import { useVirtualList } from '../composables/useVirtualList';
 
 // ---------------------------------------------------------------------------
 // Local IPC contract (not yet wired into ui/src/api/**)
@@ -504,6 +505,61 @@ const visibleEntries = computed<FolderMergeEntry[]>(() => {
     }
   }
   return entries.filter((e) => included.has(e.relPath) && (q ? true : !hiddenByCollapse(e)));
+});
+
+const FM_ROW_HEIGHT = 28;
+const tableWrapEl = ref<HTMLElement | null>(null);
+const fmVirtual = useVirtualList({
+  scrollEl: tableWrapEl,
+  count: () => visibleEntries.value.length,
+  estimate: () => FM_ROW_HEIGHT,
+  measure: () => false,
+  overscan: 20,
+  headerOffset: () => 30,
+});
+const virtualVisibleEntries = computed<FolderMergeEntry[]>(() => {
+  const list = visibleEntries.value;
+  if (list.length <= 120) return list;
+  const { start, end } = fmVirtual.range.value;
+  return list.slice(start, end);
+});
+const fmTopSpacer = computed(() => {
+  if (visibleEntries.value.length <= 120) return 0;
+  return fmVirtual.padTop.value;
+});
+const fmBottomSpacer = computed(() => {
+  const len = visibleEntries.value.length;
+  if (len <= 120) return 0;
+  const end = fmVirtual.range.value.end;
+  return Math.max(0, (len - end) * FM_ROW_HEIGHT);
+});
+
+watch(
+  () => visibleEntries.value.length,
+  () => {
+    fmVirtual.rebuild(false);
+  },
+  { flush: 'post' },
+);
+let fmResizeObserver: ResizeObserver | null = null;
+watch(
+  tableWrapEl,
+  (el) => {
+    fmResizeObserver?.disconnect();
+    fmResizeObserver = null;
+    if (el) {
+      fmVirtual.rebuild(false);
+      if (typeof ResizeObserver !== 'undefined') {
+        fmResizeObserver = new ResizeObserver(() => fmVirtual.updateRange(true));
+        fmResizeObserver.observe(el);
+      }
+    }
+  },
+  { flush: 'post' },
+);
+onBeforeUnmount(() => {
+  fmResizeObserver?.disconnect();
+  fmResizeObserver = null;
 });
 
 function toggleDir(rel: string) {
@@ -1183,8 +1239,8 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Tree table -->
-    <div v-if="plan && plan.entries.length" class="fm-table-wrap">
+    <!-- Tree table (virtualized for large folder merges) -->
+    <div v-if="plan && plan.entries.length" ref="tableWrapEl" class="fm-table-wrap" @scroll="fmVirtual.onScroll()">
       <table class="fm-table">
         <thead>
           <tr>
@@ -1197,8 +1253,11 @@ onBeforeUnmount(() => {
           </tr>
         </thead>
         <tbody>
+          <tr v-if="fmTopSpacer > 0" class="fm-vspacer" aria-hidden="true">
+            <td colspan="6" :style="{ height: `${fmTopSpacer}px`, padding: 0, border: 'none' }" />
+          </tr>
           <tr
-            v-for="entry in visibleEntries"
+            v-for="entry in virtualVisibleEntries"
             :key="entry.relPath"
             class="fm-row"
             :class="[
@@ -1288,6 +1347,9 @@ onBeforeUnmount(() => {
                 :title="tr(`已手动覆盖（默认：${actionLabel(defaultActions.get(entry.relPath) ?? 'skip')}）`, `Overridden (default: ${actionLabel(defaultActions.get(entry.relPath) ?? 'skip')})`)"
               />
             </td>
+          </tr>
+          <tr v-if="fmBottomSpacer > 0" class="fm-vspacer" aria-hidden="true">
+            <td colspan="6" :style="{ height: `${fmBottomSpacer}px`, padding: 0, border: 'none' }" />
           </tr>
         </tbody>
       </table>
@@ -1621,6 +1683,7 @@ onBeforeUnmount(() => {
 }
 .fm-row {
   cursor: pointer;
+  height: 28px;
   border-bottom: 1px solid var(--border-subtle);
 }
 .fm-row:hover {

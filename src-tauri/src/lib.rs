@@ -4,6 +4,7 @@ pub mod commands;
 pub mod credential_store;
 pub mod demo;
 pub mod diagnostics;
+pub mod macos_bookmarks;
 pub mod remote_store;
 pub mod shell_integration;
 pub mod updater;
@@ -69,42 +70,109 @@ fn resolve_macos_bundle_parent(exe_dir: &Path) -> Option<PathBuf> {
     app_bundle.parent().map(Path::to_path_buf)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedWindowState {
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    maximized: bool,
+}
+
+fn window_state_path(workspace_dir: &Path) -> PathBuf {
+    workspace_dir.join("window_state.json")
+}
+
+fn load_window_state(workspace_dir: &Path) -> Option<PersistedWindowState> {
+    let raw = std::fs::read_to_string(window_state_path(workspace_dir)).ok()?;
+    let state: PersistedWindowState = serde_json::from_str(&raw).ok()?;
+    if state.width < 640 || state.height < 420 || state.width > 16384 || state.height > 16384 {
+        return None;
+    }
+    Some(state)
+}
+
+fn save_window_state(workspace_dir: &Path, window: &tauri::WebviewWindow) {
+    let maximized = window.is_maximized().unwrap_or(false);
+    // Preserve previous normal bounds when maximized so un-maximizing restores comfortably
+    let prev = load_window_state(workspace_dir);
+    let (width, height, x, y) = if maximized {
+        if let Some(p) = prev {
+            (p.width, p.height, p.x, p.y)
+        } else {
+            let size = window
+                .outer_size()
+                .unwrap_or(tauri::PhysicalSize::new(1360, 860));
+            let pos = window
+                .outer_position()
+                .unwrap_or(tauri::PhysicalPosition::new(80, 60));
+            (size.width, size.height, pos.x, pos.y)
+        }
+    } else {
+        let Ok(size) = window.outer_size() else {
+            return;
+        };
+        let Ok(pos) = window.outer_position() else {
+            return;
+        };
+        // Ignore minimized off-screen coordinates (e.g. -32000 on Windows)
+        if size.width < 640 || size.height < 420 || pos.x < -10000 || pos.y < -10000 {
+            return;
+        }
+        (size.width, size.height, pos.x, pos.y)
+    };
+    let state = PersistedWindowState {
+        width,
+        height,
+        x,
+        y,
+        maximized,
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&state) {
+        let path = window_state_path(workspace_dir);
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn restore_main_window_state(app: &tauri::App, workspace_dir: &Path) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Some(saved) = load_window_state(workspace_dir) else {
+        return;
+    };
+    let monitors = window.available_monitors().unwrap_or_default();
+    let visible_on_any = monitors.is_empty()
+        || monitors.iter().any(|m| {
+            let mp = m.position();
+            let ms = m.size();
+            let right = mp.x + ms.width as i32;
+            let bottom = mp.y + ms.height as i32;
+            let wx2 = saved.x + saved.width as i32;
+            let wy2 = saved.y + saved.height as i32;
+            wx2 > mp.x + 80 && saved.x < right - 80 && wy2 > mp.y + 80 && saved.y < bottom - 80
+        });
+    let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+        saved.width,
+        saved.height,
+    )));
+    if visible_on_any {
+        let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            saved.x, saved.y,
+        )));
+    }
+    if saved.maximized {
+        let _ = window.maximize();
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn resolve_macos_menu_locale(pref_locale: &str) -> &'static str {
-    let pref = pref_locale.trim();
-    if pref.eq_ignore_ascii_case("zh-CN") || pref.eq_ignore_ascii_case("zh-Hans") {
-        return "zh-CN";
-    }
-    if pref.eq_ignore_ascii_case("zh-TW")
-        || pref.eq_ignore_ascii_case("zh-HK")
-        || pref.eq_ignore_ascii_case("zh-Hant")
-    {
-        return "zh-TW";
-    }
-    if pref.eq_ignore_ascii_case("en-US") || pref.eq_ignore_ascii_case("en") {
-        return "en-US";
-    }
-    let env_lang = std::env::var("LC_ALL")
-        .or_else(|_| std::env::var("LANG"))
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if env_lang.contains("zh_tw")
-        || env_lang.contains("zh-tw")
-        || env_lang.contains("zh_hk")
-        || env_lang.contains("zh-hk")
-        || env_lang.contains("hant")
-    {
-        return "zh-TW";
-    }
-    if env_lang.contains("zh_cn")
-        || env_lang.contains("zh-cn")
-        || env_lang.contains("zh_sg")
-        || env_lang.contains("hans")
-        || env_lang.starts_with("zh")
-    {
-        return "zh-CN";
-    }
-    "en-US"
+    cleardiff_core::resolve_report_locale(pref_locale)
 }
 
 #[cfg(target_os = "macos")]
@@ -118,6 +186,14 @@ fn build_macos_menu<R: tauri::Runtime>(
     let (edit_label, view_label, window_label) = match loc {
         "zh-CN" => ("编辑", "视图", "窗口"),
         "zh-TW" => ("編輯", "檢視", "視窗"),
+        "es-ES" => ("Edición", "Visualización", "Ventana"),
+        "fr-FR" => ("Édition", "Présentation", "Fenêtre"),
+        "pt-BR" => ("Editar", "Visualizar", "Janela"),
+        "ru-RU" => ("Правка", "Вид", "Окно"),
+        "ar-SA" => ("تحرير", "عرض", "نافذة"),
+        "hi-IN" => ("संपादित करें", "दृश्य", "विंडो"),
+        "bn-BD" => ("সম্পাদনা", "দৃশ্য", "উইন্ডো"),
+        "id-ID" => ("Sunting", "Tampilan", "Jendela"),
         _ => ("Edit", "View", "Window"),
     };
 
@@ -416,7 +492,31 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("cleardiff"));
             let (workspace_dir, portable) = resolve_workspace_dir(&fallback_app_data);
             let _ = std::fs::create_dir_all(workspace_dir.join("reports"));
+            // Restore persisted macOS App Sandbox security-scoped bookmarks before opening saved/recent sessions
+            let _ = macos_bookmarks::restore_all_bookmarks(&workspace_dir);
             diagnostics::init(&workspace_dir, portable);
+            restore_main_window_state(app, &workspace_dir);
+            if let Some(main_win) = app.get_webview_window("main") {
+                let ws_for_win = workspace_dir.clone();
+                let win_clone = main_win.clone();
+                let last_save = std::sync::Arc::new(std::sync::Mutex::new(
+                    std::time::Instant::now() - std::time::Duration::from_secs(5),
+                ));
+                main_win.on_window_event(move |event| match event {
+                    tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                        if let Ok(mut guard) = last_save.lock() {
+                            if guard.elapsed() >= std::time::Duration::from_millis(600) {
+                                *guard = std::time::Instant::now();
+                                save_window_state(&ws_for_win, &win_clone);
+                            }
+                        }
+                    }
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                        save_window_state(&ws_for_win, &win_clone);
+                    }
+                    _ => {}
+                });
+            }
             let app_state = AppState::new(workspace_dir, portable, cli_launch);
 
             #[cfg(target_os = "macos")]
@@ -526,6 +626,7 @@ pub fn run() {
             commands::checkout_git_file_cmd,
             commands::export_git_diff_patch_cmd,
             commands::export_git_diff_html_cmd,
+            commands::list_path_completions_cmd,
             commands::configure_git_external_tool_cmd,
             commands::find_git_merge_base_cmd,
             commands::compare_git_refs_merge_base_cmd,
@@ -558,6 +659,7 @@ pub fn run() {
                 if !cfg!(feature = "mac-app-store") {
                     shell_integration::cleanup_instance_ipc_file();
                 }
+                macos_bookmarks::stop_all_bookmarks();
                 commands::cleanup_virtual_blob_cache();
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -567,6 +669,11 @@ pub fn run() {
                     .filter_map(|url| url.to_file_path().ok())
                     .map(|p| cleardiff_core::clean_display_path(&p))
                     .collect();
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    for p in &paths {
+                        macos_bookmarks::remember_path(&state.workspace_dir, p);
+                    }
+                }
                 if let Some(args) = shell_integration::build_launch_args_from_paths(&paths) {
                     shell_integration::dispatch_open_compare(app_handle, args);
                 }

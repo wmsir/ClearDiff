@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { htmlLangTag, t, tr as trIpc } from '../i18n';
+import { htmlLangTag, isRtlLocale, localeTag, t, tr as trIpc } from '../i18n';
 import type {
   AppInfoDto,
   AppPreferences,
@@ -791,6 +791,7 @@ export async function exportTextDiffHtml(
       left,
       right,
       options,
+      locale: localeTag(),
     });
   }
   const web = await loadWebEngine();
@@ -909,9 +910,14 @@ export async function exportFolderDiffHtml(
   result: FolderCompareResult,
 ): Promise<string> {
   if (isTauriRuntime()) {
-    return invoke<string>('export_folder_diff_html_cmd', { title, result });
+    return invoke<string>('export_folder_diff_html_cmd', {
+      title,
+      result,
+      locale: localeTag(),
+    });
   }
   const lang = htmlLangTag();
+  const dir = isRtlLocale() ? 'rtl' : 'ltr';
   const colName = t('reportColName');
   const colLeftSize = t('reportColLeftSize');
   const colStatus = t('reportColStatus');
@@ -937,7 +943,7 @@ export async function exportFolderDiffHtml(
         `<tr><td style="padding-left:${e.depth * 18 + 8}px">${e.isDir ? '📁' : '📄'} ${escapeHtmlBasic(e.name)}</td><td>${e.left?.size ?? ''}</td><td>${escapeHtmlBasic(statusLabel(e.status))}</td><td>${e.right?.size ?? ''}</td></tr>`,
     )
     .join('\n');
-  return `<!DOCTYPE html><html lang="${lang}"><head><meta charset="UTF-8"><title>${safeTitle}</title><style>body{background:#f7f9fc;color:#1e2430;font-family:sans-serif;margin:0}h2{padding:14px 16px;margin:0;background:#eef2f7;border-bottom:1px solid #dfe4ee}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:6px 10px;border-bottom:1px solid #e5e9f0;text-align:left;font-size:13px}th{background:#f1f5f9}@media (prefers-color-scheme:dark){body{background:#1e1f22;color:#dfe1e5}h2{background:#2b2d30;border-bottom-color:#323438}table{background:#1e1f22}th{background:#26282e}th,td{border-bottom-color:#323438}}</style></head><body><h2>${safeTitle}</h2><table><thead><tr><th>${colName}</th><th>${colLeftSize}</th><th>${colStatus}</th><th>${colRightSize}</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+  return `<!DOCTYPE html><html lang="${lang}" dir="${dir}"><head><meta charset="UTF-8"><title>${safeTitle}</title><style>body{background:#f7f9fc;color:#1e2430;font-family:sans-serif;margin:0}h2{padding:14px 16px;margin:0;background:#eef2f7;border-bottom:1px solid #dfe4ee}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:6px 10px;border-bottom:1px solid #e5e9f0;text-align:left;font-size:13px}th{background:#f1f5f9}@media (prefers-color-scheme:dark){body{background:#1e1f22;color:#dfe1e5}h2{background:#2b2d30;border-bottom-color:#323438}table{background:#1e1f22}th{background:#26282e}th,td{border-bottom-color:#323438}}</style></head><body><h2>${safeTitle}</h2><table><thead><tr><th>${colName}</th><th>${colLeftSize}</th><th>${colStatus}</th><th>${colRightSize}</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
 }
 
 export async function compareTableFiles(
@@ -1013,6 +1019,7 @@ export async function exportTableDiffHtml(
       leftLabel,
       rightLabel,
       onlyDiffs,
+      locale: localeTag(),
     });
   }
   const web = await loadWebEngine();
@@ -1442,10 +1449,25 @@ export async function exportGitDiffHtml(
   result: GitCompareResult,
 ): Promise<string> {
   if (isTauriRuntime()) {
-    return invoke<string>('export_git_diff_html_cmd', { repoRoot, result });
+    return invoke<string>('export_git_diff_html_cmd', {
+      repoRoot,
+      result,
+      locale: localeTag(),
+    });
   }
   const web = await loadWebEngine();
   return web.exportGitDiffHtmlWeb(repoRoot, result);
+}
+
+export async function listPathCompletions(prefix: string): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const trimmed = prefix.trim();
+  if (!trimmed || trimmed.startsWith('remote://') || trimmed.startsWith('git:')) return [];
+  try {
+    return await invoke<string[]>('list_path_completions_cmd', { prefix: trimmed });
+  } catch {
+    return [];
+  }
 }
 
 export async function configureGitExternalTool(exePath?: string | null): Promise<string> {

@@ -6,6 +6,7 @@ pub mod import_compat;
 pub mod large_text;
 pub mod license;
 pub mod policy;
+pub mod report_i18n;
 pub mod session;
 
 use std::cell::Cell;
@@ -73,6 +74,7 @@ pub use policy::{
     EffectivePolicyDto, EnterprisePolicy, DEFAULT_MAX_TEXT_FILE_MB, MAX_CONFIGURABLE_TEXT_FILE_MB,
     MIN_CONFIGURABLE_TEXT_FILE_MB,
 };
+pub use report_i18n::{resolve_report_locale, ReportLabels};
 pub use session::{
     AppPreferences, FolderFilterPreset, RecentComparison, SavedSession, SessionKind,
     SessionStoreData,

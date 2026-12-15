@@ -10,7 +10,7 @@ pub use patch::{
     AppliedHunk, FilePatch, PatchApplyOptions, PatchApplyResult, PatchHunk, PatchLine,
     PatchLineKind, PatchParseError, PatchRejectReason, RejectedHunk, UnifiedPatch,
 };
-pub use report::{export_text_diff_html, export_unified_patch};
+pub use report::{export_text_diff_html, export_text_diff_html_localized, export_unified_patch};
 pub use text::{
     compute_inline_spans, compute_word_inline_spans, diff_texts, AlignedDiffRow, DiffAlgorithmKind,
     DiffHunkSummary, DiffRowKind, InlineSpan, MovedBlock, TextDiffOptions, TextDiffResult,

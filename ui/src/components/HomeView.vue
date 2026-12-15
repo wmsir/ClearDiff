@@ -12,6 +12,7 @@ const props = defineProps<{
   platformLabel: string;
   shellMenuStatus?: ShellMenuStatus | null;
   shellMenuBusy?: boolean;
+  isMacAppStore?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -33,6 +34,25 @@ const emit = defineEmits<{
 
 const searchQuery = ref('');
 const isDesktopNative = isTauriRuntime();
+const QUICK_START_KEY = 'cleardiff.quickStartDismissed.v1';
+const quickStartDismissed = ref<boolean>(
+  (() => {
+    try {
+      return localStorage.getItem(QUICK_START_KEY) === '1';
+    } catch {
+      return false;
+    }
+  })(),
+);
+
+function dismissQuickStart() {
+  quickStartDismissed.value = true;
+  try {
+    localStorage.setItem(QUICK_START_KEY, '1');
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface SessionCardDef {
   kind: SessionKind;
@@ -54,11 +74,20 @@ const SESSION_CARDS: SessionCardDef[] = [
   { kind: 'gitCompare', titleKey: 'gitCompare', descKey: 'gitCompareDesc', accent: '#f97316' },
 ];
 
+const visibleSessionCards = computed(() =>
+  props.isMacAppStore
+    ? SESSION_CARDS.filter((c) => c.kind !== 'gitCompare')
+    : SESSION_CARDS,
+);
+
 const filteredSessions = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
+  const eligible = props.isMacAppStore
+    ? props.sessions.filter((s) => s.kind !== 'gitCompare')
+    : props.sessions;
   const base = !q
-    ? [...props.sessions]
-    : props.sessions.filter(
+    ? [...eligible]
+    : eligible.filter(
         (s) =>
           s.name.toLowerCase().includes(q) ||
           s.folder.toLowerCase().includes(q) ||
@@ -71,8 +100,11 @@ const filteredSessions = computed(() => {
 
 const filteredRecents = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return props.recents;
-  return props.recents.filter(
+  const eligible = props.isMacAppStore
+    ? props.recents.filter((r) => r.kind !== 'gitCompare')
+    : props.recents;
+  if (!q) return eligible;
+  return eligible.filter(
     (r) =>
       r.leftPath.toLowerCase().includes(q) ||
       r.rightPath.toLowerCase().includes(q) ||
@@ -301,10 +333,45 @@ function formatRelativeTime(iso: string): string {
         </div>
       </div>
 
+      <!-- Dismissible Quick Start Onboarding Card -->
+      <section v-if="!quickStartDismissed" class="quick-start-card" aria-label="Quick Start">
+        <div class="qs-head">
+          <div>
+            <div class="qs-title">
+              <Icon name="sparkle" :size="14" style="color: var(--accent)" />
+              <span>{{ t('quickStartTitle') }}</span>
+            </div>
+            <div class="qs-sub">{{ t('quickStartSubtitle') }}</div>
+          </div>
+          <button
+            class="btn ghost sm"
+            type="button"
+            :aria-label="t('quickStartDismiss')"
+            @click="dismissQuickStart"
+          >
+            {{ t('quickStartDismiss') }} <Icon name="close" :size="11" />
+          </button>
+        </div>
+        <div class="qs-steps">
+          <div class="qs-step">
+            <div class="qs-step-title">{{ t('quickStartStep1Title') }}</div>
+            <div class="qs-step-desc">{{ t('quickStartStep1Desc') }}</div>
+          </div>
+          <div class="qs-step">
+            <div class="qs-step-title">{{ t('quickStartStep2Title') }}</div>
+            <div class="qs-step-desc">{{ t('quickStartStep2Desc') }}</div>
+          </div>
+          <div class="qs-step">
+            <div class="qs-step-title">{{ t('quickStartStep3Title') }}</div>
+            <div class="qs-step-desc">{{ t('quickStartStep3Desc') }}</div>
+          </div>
+        </div>
+      </section>
+
       <div class="cards-section-title">{{ t('newSession') }}</div>
       <div class="session-grid">
         <div
-          v-for="card in SESSION_CARDS"
+          v-for="card in visibleSessionCards"
           :key="card.kind"
           class="session-card"
           tabindex="0"
@@ -698,5 +765,57 @@ function formatRelativeTime(iso: string): string {
   background: var(--diff-red-bg);
   color: var(--diff-red);
   border-color: var(--diff-red);
+}
+.quick-start-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 10px;
+  padding: 13px 16px;
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.qs-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.qs-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.qs-sub {
+  font-size: 11.8px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+.qs-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+.qs-step {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  padding: 9px 11px;
+}
+.qs-step-title {
+  font-size: 12.2px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 3px;
+}
+.qs-step-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.48;
 }
 </style>

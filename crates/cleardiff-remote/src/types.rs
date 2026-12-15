@@ -68,6 +68,9 @@ pub struct RemoteProfile {
     /// Optional path to local OpenSSH private key file (SFTP key-based auth).
     #[serde(default)]
     pub private_key_path: String,
+    /// Pinned SSH host key SHA-256 fingerprint (e.g. `SHA256:...`) for SFTP TOFU MITM protection.
+    #[serde(default)]
+    pub host_fingerprint: String,
     /// Indicates to the UI whether a secret has been saved in the OS credential vault.
     #[serde(default)]
     pub has_secret: bool,

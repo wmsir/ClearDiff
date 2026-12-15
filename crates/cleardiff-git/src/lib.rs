@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub use diff::{
     checkout_git_file, compare_git_commit, compare_git_refs, export_git_diff_html,
-    export_git_diff_patch, get_git_file_blame, get_git_file_history, read_git_conflict_stages,
-    read_git_file_content,
+    export_git_diff_html_localized, export_git_diff_patch, get_git_file_blame,
+    get_git_file_history, read_git_conflict_stages, read_git_file_content,
 };
 pub use ops::{
     compare_git_refs_merge_base, find_git_merge_base, get_git_status_entries, search_git_commits,

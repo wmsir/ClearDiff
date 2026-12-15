@@ -1254,40 +1254,41 @@ interface DiffOp {
 const MAX_MYERS_D = 4096;
 const MAX_MYERS_STEP_BUDGET = 12_000_000;
 
-/** Finds Patience unique-line anchors (exact 1-to-1 lines in Longest Increasing Subsequence order). */
-function findPatienceAnchors(
-  a: string[],
-  b: string[],
+/** Finds Patience unique-line anchors over integer-interned token arrays in O((N+M) + U log U). */
+function findPatienceAnchorsInt(
+  a: Int32Array,
+  b: Int32Array,
   a0: number,
   a1: number,
   b0: number,
   b1: number,
+  vocabSize: number,
 ): Array<[number, number]> {
-  const aPos = new Map<string, number>();
+  const aPos = new Int32Array(vocabSize).fill(-2);
   for (let i = a0; i < a1; i++) {
-    const line = a[i];
-    aPos.set(line, aPos.has(line) ? -1 : i);
+    const id = a[i];
+    aPos[id] = aPos[id] === -2 ? i : -1;
   }
-  const bPos = new Map<string, number>();
+  const bPos = new Int32Array(vocabSize).fill(-2);
   for (let j = b0; j < b1; j++) {
-    const line = b[j];
-    if (aPos.get(line) == null || aPos.get(line) === -1) continue;
-    bPos.set(line, bPos.has(line) ? -1 : j);
+    const id = b[j];
+    if (aPos[id] < 0) continue;
+    bPos[id] = bPos[id] === -2 ? j : -1;
   }
 
   const pairs: Array<[number, number]> = [];
   for (let i = a0; i < a1; i++) {
-    const line = a[i];
-    if (aPos.get(line) !== i) continue;
-    const j = bPos.get(line);
-    if (j != null && j >= 0) {
+    const id = a[i];
+    if (aPos[id] !== i) continue;
+    const j = bPos[id];
+    if (j >= 0) {
       pairs.push([i, j]);
     }
   }
   if (pairs.length === 0) return pairs;
 
   // O(U log U) Longest Increasing Subsequence on b-indices
-  const tails: number[] = []; // indices into `pairs`
+  const tails: number[] = [];
   const prev = new Int32Array(pairs.length).fill(-1);
   for (let i = 0; i < pairs.length; i++) {
     const bj = pairs[i][1];
@@ -1319,9 +1320,9 @@ interface MyersMiddleSplit {
   y1: number;
 }
 
-function findMyersMiddleSnake(
-  a: string[],
-  b: string[],
+function findMyersMiddleSnakeInt(
+  a: Int32Array,
+  b: Int32Array,
   a0: number,
   a1: number,
   b0: number,
@@ -1477,7 +1478,8 @@ function pushCoalescedOp(ops: DiffOp[], next: DiffOp): void {
 
 /**
  * Exact O((N+M)D) linear-space Myers divide-and-conquer diff with optional Patience
- * unique-line anchoring. Handles 5,000–30,000+ line files accurately without O(N*M) memory.
+ * unique-line anchoring. Trims common prefix/suffix upfront and interns the middle
+ * slices into dense Int32Array token IDs for ~2-3x faster V8/ArkTS comparisons.
  */
 function lcsDiffOps(
   a: string[],
@@ -1486,9 +1488,65 @@ function lcsDiffOps(
 ): { ops: DiffOp[]; approximate: boolean } {
   const ops: DiffOp[] = [];
   let approximate = false;
-  if (a.length === 0 && b.length === 0) return { ops, approximate };
+  const lenA = a.length;
+  const lenB = b.length;
+  if (lenA === 0 && lenB === 0) return { ops, approximate };
 
-  const maxCap = Math.min(Math.ceil((a.length + b.length) / 2), MAX_MYERS_D);
+  // Fast O(min(N,M)) outer prefix & suffix trim before interning
+  let pre = 0;
+  const minLen = Math.min(lenA, lenB);
+  while (pre < minLen && a[pre] === b[pre]) pre++;
+  let endA = lenA;
+  let endB = lenB;
+  while (endA > pre && endB > pre && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  if (pre > 0) {
+    ops.push({ type: 'equal', a0: 0, a1: pre, b0: 0, b1: pre });
+  }
+  const midLenA = endA - pre;
+  const midLenB = endB - pre;
+  if (midLenA === 0 && midLenB === 0) {
+    if (endA < lenA) ops.push({ type: 'equal', a0: endA, a1: lenA, b0: endB, b1: lenB });
+    return { ops, approximate };
+  }
+  if (midLenA === 0) {
+    ops.push({ type: 'insert', a0: pre, a1: pre, b0: pre, b1: endB });
+    if (endA < lenA) ops.push({ type: 'equal', a0: endA, a1: lenA, b0: endB, b1: lenB });
+    return { ops, approximate };
+  }
+  if (midLenB === 0) {
+    ops.push({ type: 'delete', a0: pre, a1: endA, b0: pre, b1: pre });
+    if (endA < lenA) ops.push({ type: 'equal', a0: endA, a1: lenA, b0: endB, b1: lenB });
+    return { ops, approximate };
+  }
+
+  // Intern the remaining differing middle slices into compact Int32Arrays
+  const vocab = new Map<string, number>();
+  let nextId = 0;
+  const aIds = new Int32Array(midLenA);
+  for (let i = 0; i < midLenA; i++) {
+    const s = a[pre + i];
+    let id = vocab.get(s);
+    if (id === undefined) {
+      id = nextId++;
+      vocab.set(s, id);
+    }
+    aIds[i] = id;
+  }
+  const bIds = new Int32Array(midLenB);
+  for (let j = 0; j < midLenB; j++) {
+    const s = b[pre + j];
+    let id = vocab.get(s);
+    if (id === undefined) {
+      id = nextId++;
+      vocab.set(s, id);
+    }
+    bIds[j] = id;
+  }
+
+  const maxCap = Math.min(Math.ceil((midLenA + midLenB) / 2), MAX_MYERS_D);
   const vOffset = maxCap + 1;
   const vf = new Int32Array(vOffset * 2 + 1).fill(-1);
   const vb = new Int32Array(vOffset * 2 + 1).fill(-1);
@@ -1500,32 +1558,42 @@ function lcsDiffOps(
     | { kind: 'diff'; a0: number; a1: number; b0: number; b1: number; tryPatience: boolean };
 
   const stack: DiffTask[] = [
-    { kind: 'diff', a0: 0, a1: a.length, b0: 0, b1: b.length, tryPatience: algorithm === 'patience' },
+    { kind: 'diff', a0: 0, a1: midLenA, b0: 0, b1: midLenB, tryPatience: algorithm === 'patience' },
   ];
+
+  const emitShifted = (op: DiffOp) => {
+    pushCoalescedOp(ops, {
+      type: op.type,
+      a0: op.a0 + pre,
+      a1: op.a1 + pre,
+      b0: op.b0 + pre,
+      b1: op.b1 + pre,
+    });
+  };
 
   while (stack.length > 0) {
     const task = stack.pop()!;
     if (task.kind === 'emit') {
-      pushCoalescedOp(ops, task.op);
+      emitShifted(task.op);
       continue;
     }
 
     let { a0, a1, b0, b1 } = task;
-    // Trim common prefix
+    // Trim common prefix (integer comparisons)
     const origA0 = a0;
     const origB0 = b0;
-    while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) {
+    while (a0 < a1 && b0 < b1 && aIds[a0] === bIds[b0]) {
       a0++;
       b0++;
     }
     if (a0 > origA0) {
-      pushCoalescedOp(ops, { type: 'equal', a0: origA0, a1: a0, b0: origB0, b1: b0 });
+      emitShifted({ type: 'equal', a0: origA0, a1: a0, b0: origB0, b1: b0 });
     }
 
-    // Trim common suffix
+    // Trim common suffix (integer comparisons)
     const origA1 = a1;
     const origB1 = b1;
-    while (a1 > a0 && b1 > b0 && a[a1 - 1] === b[b1 - 1]) {
+    while (a1 > a0 && b1 > b0 && aIds[a1 - 1] === bIds[b1 - 1]) {
       a1--;
       b1--;
     }
@@ -1540,19 +1608,18 @@ function lcsDiffOps(
     const m = b1 - b0;
     if (n === 0 && m === 0) continue;
     if (n === 0) {
-      pushCoalescedOp(ops, { type: 'insert', a0, a1: a0, b0, b1 });
+      emitShifted({ type: 'insert', a0, a1: a0, b0, b1 });
       continue;
     }
     if (m === 0) {
-      pushCoalescedOp(ops, { type: 'delete', a0, a1, b0, b1: b0 });
+      emitShifted({ type: 'delete', a0, a1, b0, b1: b0 });
       continue;
     }
 
     // Optional Patience pass: split large regions at unique-line LIS anchors first.
     if (task.tryPatience && n + m >= 8) {
-      const anchors = findPatienceAnchors(a, b, a0, a1, b0, b1);
+      const anchors = findPatienceAnchorsInt(aIds, bIds, a0, a1, b0, b1, nextId);
       if (anchors.length > 0) {
-        // Push segments in reverse order onto LIFO stack so they execute left-to-right.
         let prevA = a1;
         let prevB = b1;
         for (let idx = anchors.length - 1; idx >= 0; idx--) {
@@ -1588,10 +1655,9 @@ function lcsDiffOps(
       }
     }
 
-    const split = findMyersMiddleSnake(a, b, a0, a1, b0, b1, vf, vb, vOffset, budget);
+    const split = findMyersMiddleSnakeInt(aIds, bIds, a0, a1, b0, b1, vf, vb, vOffset, budget);
     if (!split) {
-      // Edit distance exceeded safety cap; try unique-line anchor fallback before giving up.
-      const fallbackAnchors = findPatienceAnchors(a, b, a0, a1, b0, b1);
+      const fallbackAnchors = findPatienceAnchorsInt(aIds, bIds, a0, a1, b0, b1, nextId);
       if (fallbackAnchors.length > 0) {
         let prevA = a1;
         let prevB = b1;
@@ -1627,7 +1693,7 @@ function lcsDiffOps(
         continue;
       }
       approximate = true;
-      pushCoalescedOp(ops, { type: 'replace', a0, a1, b0, b1 });
+      emitShifted({ type: 'replace', a0, a1, b0, b1 });
       continue;
     }
 
@@ -1636,16 +1702,14 @@ function lcsDiffOps(
     const midA1 = a0 + split.x1;
     const midB1 = b0 + split.y1;
 
-    // Guarantee strict shrinkage on both halves (prevents any degenerate cycle).
     const leftShrank = (midA0 - a0) + (midB0 - b0) < n + m;
     const rightShrank = (a1 - midA1) + (b1 - midB1) < n + m;
     if (!leftShrank || !rightShrank) {
       approximate = true;
-      pushCoalescedOp(ops, { type: 'replace', a0, a1, b0, b1 });
+      emitShifted({ type: 'replace', a0, a1, b0, b1 });
       continue;
     }
 
-    // Push right half, middle equal snake, then left half (LIFO executes left -> snake -> right).
     if (midA1 < a1 || midB1 < b1) {
       stack.push({
         kind: 'diff',
@@ -1672,6 +1736,10 @@ function lcsDiffOps(
         tryPatience: false,
       });
     }
+  }
+
+  if (endA < lenA) {
+    pushCoalescedOp(ops, { type: 'equal', a0: endA, a1: lenA, b0: endB, b1: lenB });
   }
 
   return { ops, approximate };
@@ -1726,8 +1794,20 @@ export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions)
       }
     }
   }
-  const lk = leftRaw.map((l) => normalizeLine(l, opts, regexes));
-  const rk = rightRaw.map((r) => normalizeLine(r, opts, regexes));
+  const fastExact =
+    !opts.ignoreCase &&
+    !opts.ignoreComments &&
+    !opts.ignoreNumbers &&
+    !opts.ignoreBlankLines &&
+    opts.whitespace === 'exact' &&
+    regexes.length === 0;
+  const stripCr = (s: string) => (s.length > 0 && s.charCodeAt(s.length - 1) === 13 ? s.slice(0, -1) : s);
+  const lk = fastExact
+    ? (opts.ignoreLineEndings ? leftRaw.map(stripCr) : leftRaw)
+    : leftRaw.map((l) => normalizeLine(l, opts, regexes));
+  const rk = fastExact
+    ? (opts.ignoreLineEndings ? rightRaw.map(stripCr) : rightRaw)
+    : rightRaw.map((r) => normalizeLine(r, opts, regexes));
   const { ops, approximate } = lcsDiffOps(lk, rk, opts.algorithm === 'patience' ? 'patience' : 'myers');
 
   const rows: AlignedDiffRow[] = [];
@@ -3454,6 +3534,51 @@ function compareTableMatricesWeb(
       const ra = rb.get(k) ?? [];
       const maxP = Math.max(la.length, ra.length);
       for (let i = 0; i < maxP; i++) pushPair(la[i] ?? null, ra[i] ?? null, k);
+    }
+  } else if (l.rows.length + r.rows.length <= 20_000) {
+    // Keyless Myers row alignment so inserting/deleting rows in the middle keeps subsequent rows aligned
+    const makeRowSig = (row: string[], map: Array<number | null>) => {
+      const parts: string[] = [];
+      for (let c = 0; c < cols; c++) {
+        if (ignoredSet.has(c)) continue;
+        const raw = getCell(row, map, c);
+        const v = opts.ignoreWhitespace ? raw.trim() : raw;
+        parts.push(opts.ignoreCase ? v.toLowerCase() : v);
+      }
+      return parts.join('\u001F');
+    };
+    const lSigs = l.rows.map((row) => makeRowSig(row, leftColMap));
+    const rSigs = r.rows.map((row) => makeRowSig(row, rightColMap));
+    const { ops } = lcsDiffOps(lSigs, rSigs, 'myers');
+    for (const op of ops) {
+      if (op.type === 'equal') {
+        for (let k = 0; k < op.a1 - op.a0; k++) {
+          const li = op.a0 + k;
+          const ri = op.b0 + k;
+          pushPair([li + 1, l.rows[li]], [ri + 1, r.rows[ri]], null);
+        }
+      } else if (op.type === 'delete') {
+        for (let li = op.a0; li < op.a1; li++) {
+          pushPair([li + 1, l.rows[li]], null, null);
+        }
+      } else if (op.type === 'insert') {
+        for (let ri = op.b0; ri < op.b1; ri++) {
+          pushPair(null, [ri + 1, r.rows[ri]], null);
+        }
+      } else {
+        const lenA = op.a1 - op.a0;
+        const lenB = op.b1 - op.b0;
+        const paired = Math.min(lenA, lenB);
+        for (let k = 0; k < paired; k++) {
+          pushPair([op.a0 + k + 1, l.rows[op.a0 + k]], [op.b0 + k + 1, r.rows[op.b0 + k]], null);
+        }
+        for (let k = paired; k < lenA; k++) {
+          pushPair([op.a0 + k + 1, l.rows[op.a0 + k]], null, null);
+        }
+        for (let k = paired; k < lenB; k++) {
+          pushPair(null, [op.b0 + k + 1, r.rows[op.b0 + k]], null);
+        }
+      }
     }
   } else {
     const maxR = Math.max(l.rows.length, r.rows.length);

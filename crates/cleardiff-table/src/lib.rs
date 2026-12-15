@@ -682,6 +682,202 @@ pub fn build_column_layout(
         .collect()
 }
 
+fn make_row_signature(
+    row: &[String],
+    columns: &[TableColumnInfo],
+    is_left: bool,
+    opts: &TableCompareOptions,
+) -> String {
+    let mut sig = String::new();
+    for col in columns {
+        if col.ignored {
+            continue;
+        }
+        let idx = if is_left {
+            col.left_index
+        } else {
+            col.right_index
+        };
+        let raw = idx
+            .and_then(|i| row.get(i))
+            .map(String::as_str)
+            .unwrap_or("");
+        let trimmed = if opts.ignore_whitespace {
+            raw.trim()
+        } else {
+            raw
+        };
+        if opts.ignore_case {
+            if trimmed.is_ascii() {
+                sig.push_str(&trimmed.to_ascii_lowercase());
+            } else {
+                sig.push_str(&trimmed.to_lowercase());
+            }
+        } else {
+            sig.push_str(trimmed);
+        }
+        sig.push('\u{1F}');
+    }
+    sig
+}
+
+const KEYLESS_ALIGN_ROW_BUDGET: usize = 20_000;
+
+fn compare_tables_keyless_aligned(
+    left: &LoadedTable,
+    right: &LoadedTable,
+    columns: &[TableColumnInfo],
+    opts: &TableCompareOptions,
+    aligned: &mut Vec<TableAlignedRow>,
+    stats: &mut TableCompareStats,
+) {
+    let total_rows = left.rows.len().saturating_add(right.rows.len());
+    if total_rows > KEYLESS_ALIGN_ROW_BUDGET {
+        let max_rows = left.rows.len().max(right.rows.len());
+        for i in 0..max_rows {
+            push_aligned_row(
+                aligned,
+                stats,
+                columns,
+                left.rows.get(i).map(|r| (i + 1, r)),
+                right.rows.get(i).map(|r| (i + 1, r)),
+                None,
+                opts,
+            );
+        }
+        return;
+    }
+
+    let mut intern: HashMap<String, u32> = HashMap::with_capacity(total_rows.min(4096));
+    let mut next_id = 0u32;
+    let mut l_ids = Vec::with_capacity(left.rows.len());
+    for row in &left.rows {
+        let sig = make_row_signature(row, columns, true, opts);
+        let id = *intern.entry(sig).or_insert_with(|| {
+            let cur = next_id;
+            next_id += 1;
+            cur
+        });
+        l_ids.push(id);
+    }
+    let mut r_ids = Vec::with_capacity(right.rows.len());
+    for row in &right.rows {
+        let sig = make_row_signature(row, columns, false, opts);
+        let id = *intern.entry(sig).or_insert_with(|| {
+            let cur = next_id;
+            next_id += 1;
+            cur
+        });
+        r_ids.push(id);
+    }
+
+    let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &l_ids, &r_ids);
+    for op in ops {
+        match op {
+            similar::DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } => {
+                for k in 0..len {
+                    let li = old_index + k;
+                    let ri = new_index + k;
+                    push_aligned_row(
+                        aligned,
+                        stats,
+                        columns,
+                        Some((li + 1, &left.rows[li])),
+                        Some((ri + 1, &right.rows[ri])),
+                        None,
+                        opts,
+                    );
+                }
+            }
+            similar::DiffOp::Delete {
+                old_index,
+                old_len,
+                ..
+            } => {
+                for k in 0..old_len {
+                    let li = old_index + k;
+                    push_aligned_row(
+                        aligned,
+                        stats,
+                        columns,
+                        Some((li + 1, &left.rows[li])),
+                        None,
+                        None,
+                        opts,
+                    );
+                }
+            }
+            similar::DiffOp::Insert {
+                new_index,
+                new_len,
+                ..
+            } => {
+                for k in 0..new_len {
+                    let ri = new_index + k;
+                    push_aligned_row(
+                        aligned,
+                        stats,
+                        columns,
+                        None,
+                        Some((ri + 1, &right.rows[ri])),
+                        None,
+                        opts,
+                    );
+                }
+            }
+            similar::DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                let paired = old_len.min(new_len);
+                for k in 0..paired {
+                    let li = old_index + k;
+                    let ri = new_index + k;
+                    push_aligned_row(
+                        aligned,
+                        stats,
+                        columns,
+                        Some((li + 1, &left.rows[li])),
+                        Some((ri + 1, &right.rows[ri])),
+                        None,
+                        opts,
+                    );
+                }
+                for k in paired..old_len {
+                    let li = old_index + k;
+                    push_aligned_row(
+                        aligned,
+                        stats,
+                        columns,
+                        Some((li + 1, &left.rows[li])),
+                        None,
+                        None,
+                        opts,
+                    );
+                }
+                for k in paired..new_len {
+                    let ri = new_index + k;
+                    push_aligned_row(
+                        aligned,
+                        stats,
+                        columns,
+                        None,
+                        Some((ri + 1, &right.rows[ri])),
+                        None,
+                        opts,
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub fn compare_tables(
     left: &LoadedTable,
     right: &LoadedTable,
@@ -740,21 +936,9 @@ pub fn compare_tables(
             }
         }
     } else {
-        // Positional row-by-row comparison
-        let max_rows = left.rows.len().max(right.rows.len());
-        for i in 0..max_rows {
-            let l_item = left.rows.get(i).map(|r| (i + 1, r));
-            let r_item = right.rows.get(i).map(|r| (i + 1, r));
-            push_aligned_row(
-                &mut aligned,
-                &mut stats,
-                &columns,
-                l_item,
-                r_item,
-                None,
-                opts,
-            );
-        }
+        // Keyless row-sequence alignment (Myers LCS over row signatures so inserting/deleting rows
+        // in the middle does not cause all subsequent rows to cascade as diffs).
+        compare_tables_keyless_aligned(left, right, &columns, opts, &mut aligned, &mut stats);
     }
 
     stats.total_rows = aligned.len();
@@ -1098,7 +1282,19 @@ pub fn export_table_diff_html(
     right_label: &str,
     only_diffs: bool,
 ) -> String {
+    export_table_diff_html_localized(result, left_label, right_label, only_diffs, "auto")
+}
+
+/// Exports a localized self-contained HTML report of the table comparison (11 languages + RTL).
+pub fn export_table_diff_html_localized(
+    result: &TableCompareResult,
+    left_label: &str,
+    right_label: &str,
+    only_diffs: bool,
+    locale: &str,
+) -> String {
     use std::fmt::Write as _;
+    let lbl = cleardiff_core::ReportLabels::for_locale(locale);
     let s = &result.stats;
     let cap = 4096usize
         .saturating_add(
@@ -1110,30 +1306,52 @@ pub fn export_table_diff_html(
         )
         .min(32 * 1024 * 1024);
     let mut html = String::with_capacity(cap);
-    html.push_str(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>ClearDiff Table Report</title><style>\
-body{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;margin:24px;color:#1f2328;background:#fff}\
-h1{font-size:18px;margin:0 0 6px}.paths{font-family:Consolas,monospace;font-size:12px;color:#57606a;margin-bottom:12px}\
-.stats span{display:inline-block;margin:0 8px 8px 0;padding:3px 10px;border-radius:12px;background:#f6f8fa;font-size:12px}\
-.stats .d{background:#ffebe9;color:#cf222e}.stats .l{background:#fbefff;color:#8250df}.stats .r{background:#ddf4ff;color:#0969da}.stats .s{background:#dafbe1;color:#1a7f37}\
-table{border-collapse:collapse;font-size:12px;width:100%}th,td{border:1px solid #d0d7de;padding:4px 8px;text-align:left;vertical-align:top}\
-th{background:#f6f8fa;position:sticky;top:0}th.ign{color:#8c959f;text-decoration:line-through}th.key{color:#0969da}\
-tr.leftOnly{background:#fbefff}tr.rightOnly{background:#ddf4ff}td.c{background:#ffebe9}td.n{font-family:Consolas,monospace;color:#57606a;text-align:right}\
-del{color:#cf222e;text-decoration:line-through;display:block}ins{color:#1a7f37;text-decoration:none;font-weight:600;display:block}\
-footer{margin-top:16px;font-size:11px;color:#8c959f}</style></head><body>",
+    let _ = write!(
+        html,
+        "<!DOCTYPE html><html lang=\"{}\" dir=\"{}\"><head><meta charset=\"utf-8\"><title>{}</title><style>\
+body{{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;margin:24px;color:#1f2328;background:#fff}}\
+h1{{font-size:18px;margin:0 0 6px}}.paths{{font-family:Consolas,monospace;font-size:12px;color:#57606a;margin-bottom:12px}}\
+.stats span{{display:inline-block;margin:0 8px 8px 0;padding:3px 10px;border-radius:12px;background:#f6f8fa;font-size:12px}}\
+.stats .d{{background:#ffebe9;color:#cf222e}}.stats .l{{background:#fbefff;color:#8250df}}.stats .r{{background:#ddf4ff;color:#0969da}}.stats .s{{background:#dafbe1;color:#1a7f37}}\
+table{{border-collapse:collapse;font-size:12px;width:100%}}th,td{{border:1px solid #d0d7de;padding:4px 8px;text-align:left;vertical-align:top}}\
+th{{background:#f6f8fa;position:sticky;top:0}}th.ign{{color:#8c959f;text-decoration:line-through}}th.key{{color:#0969da}}\
+tr.leftOnly{{background:#fbefff}}tr.rightOnly{{background:#ddf4ff}}td.c{{background:#ffebe9}}td.n{{font-family:Consolas,monospace;color:#57606a;text-align:right}}\
+del{{color:#cf222e;text-decoration:line-through;display:block}}ins{{color:#1a7f37;text-decoration:none;font-weight:600;display:block}}\
+footer{{margin-top:16px;font-size:11px;color:#8c959f}}</style></head><body>",
+        lbl.html_lang,
+        lbl.html_dir,
+        html_escape(lbl.table_title),
     );
     let _ = write!(
         html,
-        "<h1>表格对比报告 · Table Compare Report</h1><div class=\"paths\">L: {}<br>R: {}</div>",
+        "<h1>{}</h1><div class=\"paths\">{}: {}<br>{}: {}</div>",
+        html_escape(lbl.table_heading),
+        html_escape(lbl.left),
         html_escape(left_label),
-        html_escape(right_label)
+        html_escape(lbl.right),
+        html_escape(right_label),
     );
     let _ = write!(
         html,
-        "<div class=\"stats\"><span>总行 Total: {}</span><span class=\"s\">相同 Same: {}</span><span class=\"d\">差异 Diff: {} ({} cells)</span><span class=\"l\">仅左 Left only: {}</span><span class=\"r\">仅右 Right only: {}</span></div>",
-        s.total_rows, s.same_rows, s.diff_rows, s.diff_cells, s.left_only_rows, s.right_only_rows
+        "<div class=\"stats\"><span>{}: {}</span><span class=\"s\">{}: {}</span><span class=\"d\">{}: {} ({} {})</span><span class=\"l\">{}: {}</span><span class=\"r\">{}: {}</span></div>",
+        html_escape(lbl.total_rows),
+        s.total_rows,
+        html_escape(lbl.same),
+        s.same_rows,
+        html_escape(lbl.st_diff),
+        s.diff_rows,
+        s.diff_cells,
+        html_escape(lbl.cells_unit),
+        html_escape(lbl.left_only),
+        s.left_only_rows,
+        html_escape(lbl.right_only),
+        s.right_only_rows,
     );
-    html.push_str("<table><thead><tr><th>状态</th><th>L#</th><th>R#</th>");
+    let _ = write!(
+        html,
+        "<table><thead><tr><th>{}</th><th>L#</th><th>R#</th>",
+        html_escape(lbl.col_status)
+    );
     for (i, h) in result.headers.iter().enumerate() {
         let info = result.columns.get(i);
         let class = match info {
@@ -1371,5 +1589,18 @@ mod tests {
         assert!(tbl.headers.contains(&"a".to_string()));
         assert!(tbl.headers.contains(&"b".to_string()));
         assert!(tbl.headers.contains(&"c".to_string()));
+    }
+
+    #[test]
+    fn keyless_alignment_handles_mid_table_insertions_without_cascading_diffs() {
+        let l = load("name,qty\nApple,10\nBanana,20\nCherry,30\nDate,40\n");
+        let r = load("name,qty\nApple,10\nBlueberry,15\nBanana,20\nCherry,30\nDate,40\n");
+        let res = compare_tables(&l, &r, &TableCompareOptions::default());
+        assert_eq!(res.stats.same_rows, 4);
+        assert_eq!(res.stats.right_only_rows, 1);
+        assert_eq!(res.stats.diff_rows, 0);
+        assert_eq!(res.stats.left_only_rows, 0);
+        assert_eq!(res.rows[1].status, TableRowStatus::RightOnly);
+        assert_eq!(res.rows[1].cells[0].right.as_deref(), Some("Blueberry"));
     }
 }

@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cleardiff_core::{clean_display_path, detect_session_kind, is_archive_path, SessionKind};
+use cleardiff_core::{
+    clean_display_path, detect_session_kind, is_archive_path, resolve_report_locale, SessionKind,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
@@ -227,27 +229,96 @@ fn batch_lock_path() -> PathBuf {
     shell_ipc_dir().join("shell_batch.lock")
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ShellMenuLabels {
+    compare: &'static str,
+    select_left: &'static str,
+    compare_with_tpl: &'static str,
+    selected_left_notice_tpl: &'static str,
+}
+
+fn shell_menu_labels(locale: &str) -> ShellMenuLabels {
+    match resolve_report_locale(locale) {
+        "zh-CN" => ShellMenuLabels {
+            compare: "使用 ClearDiff 对比",
+            select_left: "ClearDiff: 设为左侧对比项",
+            compare_with_tpl: "ClearDiff: 与「{name}」对比",
+            selected_left_notice_tpl: "已设为左侧对比项：{name}（右键另一个文件或文件夹选择「与「{name}」对比」）",
+        },
+        "zh-TW" => ShellMenuLabels {
+            compare: "使用 ClearDiff 比較",
+            select_left: "ClearDiff: 設為左側比對項目",
+            compare_with_tpl: "ClearDiff: 與「{name}」比對",
+            selected_left_notice_tpl: "已設為左側比對項目：{name}（在另一個檔案或資料夾按右鍵選擇「與「{name}」比對」）",
+        },
+        "es-ES" => ShellMenuLabels {
+            compare: "Comparar con ClearDiff",
+            select_left: "ClearDiff: Seleccionar lado izquierdo",
+            compare_with_tpl: "ClearDiff: Comparar con \"{name}\"",
+            selected_left_notice_tpl: "Lado izquierdo seleccionado: {name} (haz clic derecho en otro archivo o carpeta y elige \"Comparar con {name}\")",
+        },
+        "fr-FR" => ShellMenuLabels {
+            compare: "Comparer avec ClearDiff",
+            select_left: "ClearDiff : Sélectionner le côté gauche",
+            compare_with_tpl: "ClearDiff : Comparer avec « {name} »",
+            selected_left_notice_tpl: "Côté gauche sélectionné : {name} (clic droit sur un autre élément pour « Comparer avec {name} »)",
+        },
+        "pt-BR" => ShellMenuLabels {
+            compare: "Comparar com ClearDiff",
+            select_left: "ClearDiff: Selecionar lado esquerdo",
+            compare_with_tpl: "ClearDiff: Comparar com \"{name}\"",
+            selected_left_notice_tpl: "Lado esquerdo selecionado: {name} (clique com o botão direito em outro item e escolha \"Comparar com {name}\")",
+        },
+        "ru-RU" => ShellMenuLabels {
+            compare: "Сравнить в ClearDiff",
+            select_left: "ClearDiff: Выбрать как левую сторону",
+            compare_with_tpl: "ClearDiff: Сравнить с «{name}»",
+            selected_left_notice_tpl: "Выбрана левая сторона: {name} (нажмите ПКМ по другому файлу или папке и выберите «Сравнить с {name}»)",
+        },
+        "ar-SA" => ShellMenuLabels {
+            compare: "المقارنة باستخدام ClearDiff",
+            select_left: "ClearDiff: تحديد الجانب الأيسر",
+            compare_with_tpl: "ClearDiff: المقارنة مع \"{name}\"",
+            selected_left_notice_tpl: "تم تحديد الجانب الأيسر: {name} (انقر بزر الفأرة الأيمن على عنصر آخر واختر المقارنة مع {name})",
+        },
+        "hi-IN" => ShellMenuLabels {
+            compare: "ClearDiff से तुलना करें",
+            select_left: "ClearDiff: बायाँ पक्ष चुनें",
+            compare_with_tpl: "ClearDiff: \"{name}\" से तुलना करें",
+            selected_left_notice_tpl: "बायाँ पक्ष चुना गया: {name} (अन्य फ़ाइल/फ़ोल्डर पर राइट-क्लिक करके \"{name}\" से तुलना करें)",
+        },
+        "bn-BD" => ShellMenuLabels {
+            compare: "ClearDiff দিয়ে তুলনা করুন",
+            select_left: "ClearDiff: বাম দিক নির্বাচন করুন",
+            compare_with_tpl: "ClearDiff: \"{name}\"-এর সাথে তুলনা করুন",
+            selected_left_notice_tpl: "বাম দিক নির্বাচিত: {name} (অন্য ফাইল/ফোল্ডারে রাইট-ক্লিক করে \"{name}\"-এর সাথে তুলনা করুন)",
+        },
+        "id-ID" => ShellMenuLabels {
+            compare: "Bandingkan dengan ClearDiff",
+            select_left: "ClearDiff: Pilih Sisi Kiri",
+            compare_with_tpl: "ClearDiff: Bandingkan dengan \"{name}\"",
+            selected_left_notice_tpl: "Sisi kiri dipilih: {name} (klik kanan file/folder lain lalu pilih \"Bandingkan dengan {name}\")",
+        },
+        _ => ShellMenuLabels {
+            compare: "Compare with ClearDiff",
+            select_left: "ClearDiff: Select Left Side",
+            compare_with_tpl: "ClearDiff: Compare to \"{name}\"",
+            selected_left_notice_tpl: "Selected left side for compare: {name} (right-click another file or folder and choose \"Compare to {name}\")",
+        },
+    }
+}
+
 fn read_saved_menu_locale() -> String {
     std::fs::read_to_string(menu_locale_file())
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "zh-CN".to_string())
+        .unwrap_or_else(|| resolve_report_locale("auto").to_string())
 }
 
 fn write_saved_menu_locale(locale: &str) {
-    let norm = if locale.trim().to_ascii_lowercase().starts_with("en") {
-        "en-US"
-    } else {
-        "zh-CN"
-    };
+    let norm = resolve_report_locale(locale);
     let _ = write_private_file_atomic(&menu_locale_file(), norm.as_bytes());
-}
-
-fn is_saved_menu_english() -> bool {
-    read_saved_menu_locale()
-        .to_ascii_lowercase()
-        .starts_with("en")
 }
 
 fn read_saved_left_path() -> Option<String> {
@@ -727,15 +798,8 @@ pub fn handle_shell_cli_early() -> ShellEarlyAction {
                 write_saved_left_path(&norm);
                 let _ = update_compare_with_left_menu(&norm);
                 let name = basename_for_menu(&norm);
-                let notice = if is_saved_menu_english() {
-                    format!(
-                        "Selected left side for compare: {name} (right-click another file or folder and choose \"Compare to {name}\")"
-                    )
-                } else {
-                    format!(
-                        "已设为左侧对比项：{name}（右键另一个文件或文件夹选择「与「{name}」对比」）"
-                    )
-                };
+                let labels = shell_menu_labels(&read_saved_menu_locale());
+                let notice = labels.selected_left_notice_tpl.replace("{name}", &name);
                 let _ = try_notify_running_instance(notice);
             }
             ShellEarlyAction::Exit(0)
@@ -808,18 +872,14 @@ mod platform_menu {
 
     pub fn register(locale: &str) -> Result<ShellMenuStatus, String> {
         let exe = current_exe_str()?;
-        let is_en = locale.to_ascii_lowercase().starts_with("en");
+        let labels = shell_menu_labels(locale);
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let icon_val = format!("\"{exe}\",0");
 
         // Verb 1: Direct compare (works on 2+ selected files/folders AND single item)
         {
             let (key, _) = hkcu.create_subkey(KEY_COMPARE).map_err(|e| e.to_string())?;
-            let label = if is_en {
-                "Compare with ClearDiff"
-            } else {
-                "使用 ClearDiff 对比"
-            };
+            let label = labels.compare;
             key.set_value("", &label).map_err(|e| e.to_string())?;
             key.set_value("Icon", &icon_val)
                 .map_err(|e| e.to_string())?;
@@ -835,11 +895,7 @@ mod platform_menu {
             let (key, _) = hkcu
                 .create_subkey(KEY_SELECT_LEFT)
                 .map_err(|e| e.to_string())?;
-            let label = if is_en {
-                "ClearDiff: Select Left Side"
-            } else {
-                "ClearDiff: 设为左侧对比项"
-            };
+            let label = labels.select_left;
             key.set_value("", &label).map_err(|e| e.to_string())?;
             key.set_value("Icon", &icon_val)
                 .map_err(|e| e.to_string())?;
@@ -852,13 +908,13 @@ mod platform_menu {
 
         // Refresh Verb 3 if a saved left item already exists
         if let Some(left) = read_saved_left_path() {
-            let _ = update_compare_with_left(&left, is_en);
+            let _ = update_compare_with_left(&left, locale);
         }
 
         Ok(status())
     }
 
-    pub fn update_compare_with_left(left_path: &str, is_en: bool) -> Result<(), String> {
+    pub fn update_compare_with_left(left_path: &str, locale: &str) -> Result<(), String> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         // Only write dynamic verb if ClearDiff context menu is registered
         if hkcu.open_subkey_with_flags(KEY_COMPARE, KEY_READ).is_err() {
@@ -867,11 +923,8 @@ mod platform_menu {
         let exe = current_exe_str()?;
         let icon_val = format!("\"{exe}\",0");
         let short_name = basename_for_menu(left_path);
-        let label = if is_en {
-            format!("ClearDiff: Compare to \"{short_name}\"")
-        } else {
-            format!("ClearDiff: 与「{short_name}」对比")
-        };
+        let labels = shell_menu_labels(locale);
+        let label = labels.compare_with_tpl.replace("{name}", &short_name);
         let (key, _) = hkcu
             .create_subkey(KEY_COMPARE_WITH_LEFT)
             .map_err(|e| e.to_string())?;
@@ -935,14 +988,16 @@ mod platform_menu {
             .spawn();
     }
 
-    pub fn register(_locale: &str) -> Result<ShellMenuStatus, String> {
+    pub fn register(locale: &str) -> Result<ShellMenuStatus, String> {
         let exe = current_app_exe_path().map_err(|e| e.to_string())?;
         let exe_str = clean_display_path(&exe).replace('\'', "'\\''");
         let wf = workflow_dir()?;
         let contents = wf.join("Contents");
         std::fs::create_dir_all(&contents).map_err(|e| e.to_string())?;
 
-        let info_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+        let menu_title = escape_xml(shell_menu_labels(locale).compare);
+        let info_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -952,7 +1007,7 @@ mod platform_menu {
       <key>NSMenuItem</key>
       <dict>
         <key>default</key>
-        <string>Compare with ClearDiff</string>
+        <string>{menu_title}</string>
       </dict>
       <key>NSMessage</key>
       <string>runWorkflowAsService</string>
@@ -964,7 +1019,8 @@ mod platform_menu {
   </array>
 </dict>
 </plist>
-"#;
+"#
+        );
         let script = format!("'{exe_str}' --shell-compare \"$@\" >/dev/null 2>&1 &");
         let doc_wflow = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1026,7 +1082,7 @@ mod platform_menu {
         Ok(status())
     }
 
-    pub fn update_compare_with_left(_left_path: &str, _is_en: bool) -> Result<(), String> {
+    pub fn update_compare_with_left(_left_path: &str, _locale: &str) -> Result<(), String> {
         Ok(())
     }
 
@@ -1079,7 +1135,7 @@ mod platform_menu {
     pub fn register(locale: &str) -> Result<ShellMenuStatus, String> {
         let exe = current_app_exe_path().map_err(|e| e.to_string())?;
         let exe_str = clean_display_path(&exe).replace('\'', "'\\''");
-        let is_en = locale.to_ascii_lowercase().starts_with("en");
+        let labels = shell_menu_labels(locale);
 
         // 1. GNOME Nautilus / Nemo script
         let nautilus = nautilus_script_path()?;
@@ -1097,14 +1153,10 @@ mod platform_menu {
         if let Some(p) = kde.parent() {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
-        let label = if is_en {
-            "Compare with ClearDiff"
-        } else {
-            "使用 ClearDiff 对比"
-        };
+        let label = labels.compare;
         let raw_exe = clean_display_path(&exe);
         if raw_exe.chars().any(|c| c.is_control()) {
-            return Err("可执行文件路径包含非法控制字符".to_string());
+            return Err("Executable path contains illegal control characters".to_string());
         }
         // Apply freedesktop Desktop Entry Exec double-quote escaping (\, ", `, $, and % -> %%).
         let mut desktop_exe = String::with_capacity(raw_exe.len() + 8);
@@ -1118,8 +1170,22 @@ mod platform_menu {
                 _ => desktop_exe.push(ch),
             }
         }
+        let localized_names = concat!(
+            "Name[zh_CN]=使用 ClearDiff 对比\n",
+            "Name[zh_TW]=使用 ClearDiff 比較\n",
+            "Name[zh_HK]=使用 ClearDiff 比較\n",
+            "Name[en]=Compare with ClearDiff\n",
+            "Name[es]=Comparar con ClearDiff\n",
+            "Name[fr]=Comparer avec ClearDiff\n",
+            "Name[pt_BR]=Comparar com ClearDiff\n",
+            "Name[ru]=Сравнить в ClearDiff\n",
+            "Name[ar]=المقارنة باستخدام ClearDiff\n",
+            "Name[hi]=ClearDiff से तुलना करें\n",
+            "Name[bn]=ClearDiff দিয়ে তুলনা করুন\n",
+            "Name[id]=Bandingkan dengan ClearDiff\n",
+        );
         let desktop6 = format!(
-            "[Desktop Entry]\nType=Service\nMimeType=all/all;\nActions=ClearDiffCompare;\n\n[Desktop Action ClearDiffCompare]\nName={label}\nName[zh_CN]=使用 ClearDiff 对比\nName[en]=Compare with ClearDiff\nIcon=cleardiff\nExec=\"{desktop_exe}\" --shell-compare %F\n"
+            "[Desktop Entry]\nType=Service\nMimeType=all/all;\nActions=ClearDiffCompare;\n\n[Desktop Action ClearDiffCompare]\nName={label}\n{localized_names}Icon=cleardiff\nExec=\"{desktop_exe}\" --shell-compare %F\n"
         );
         std::fs::write(&kde, desktop6).map_err(|e| e.to_string())?;
         let _ = std::fs::set_permissions(&kde, std::fs::Permissions::from_mode(0o755));
@@ -1129,7 +1195,7 @@ mod platform_menu {
             std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
         let desktop5 = format!(
-            "[Desktop Entry]\nType=Service\nX-KDE-ServiceTypes=KonqPopupMenu/Plugin\nMimeType=all/all;\nActions=ClearDiffCompare;\n\n[Desktop Action ClearDiffCompare]\nName={label}\nName[zh_CN]=使用 ClearDiff 对比\nName[en]=Compare with ClearDiff\nIcon=cleardiff\nExec=\"{desktop_exe}\" --shell-compare %F\n"
+            "[Desktop Entry]\nType=Service\nX-KDE-ServiceTypes=KonqPopupMenu/Plugin\nMimeType=all/all;\nActions=ClearDiffCompare;\n\n[Desktop Action ClearDiffCompare]\nName={label}\n{localized_names}Icon=cleardiff\nExec=\"{desktop_exe}\" --shell-compare %F\n"
         );
         std::fs::write(&kde5, desktop5).map_err(|e| e.to_string())?;
         let _ = std::fs::set_permissions(&kde5, std::fs::Permissions::from_mode(0o755));
@@ -1137,7 +1203,7 @@ mod platform_menu {
         Ok(status())
     }
 
-    pub fn update_compare_with_left(_left_path: &str, _is_en: bool) -> Result<(), String> {
+    pub fn update_compare_with_left(_left_path: &str, _locale: &str) -> Result<(), String> {
         Ok(())
     }
 
@@ -1182,7 +1248,8 @@ pub fn get_context_menu_status() -> ShellMenuStatus {
 }
 
 fn update_compare_with_left_menu(left_path: &str) -> Result<(), String> {
-    platform_menu::update_compare_with_left(left_path, is_saved_menu_english())
+    let locale = read_saved_menu_locale();
+    platform_menu::update_compare_with_left(left_path, &locale)
 }
 
 #[cfg(test)]
@@ -1299,5 +1366,23 @@ mod tests {
             pid: 54321,
         };
         assert!(probe_instance_ping(&valid, Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn shell_menu_labels_localize_zh_tw_and_global_locales() {
+        let tw = shell_menu_labels("zh-TW");
+        assert_eq!(tw.compare, "使用 ClearDiff 比較");
+        assert!(tw.select_left.contains("左側比對項目"));
+        assert!(!tw.compare.contains('对'));
+
+        let cn = shell_menu_labels("zh-CN");
+        assert_eq!(cn.compare, "使用 ClearDiff 对比");
+
+        let en = shell_menu_labels("en-US");
+        assert_eq!(en.compare, "Compare with ClearDiff");
+
+        let ar = shell_menu_labels("ar-SA");
+        assert!(ar.compare.contains("ClearDiff"));
+        assert!(!ar.compare.contains("Compare"));
     }
 }
