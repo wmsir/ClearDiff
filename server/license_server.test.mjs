@@ -659,3 +659,98 @@ test('active admin refund via WeChat/Alipay gateway revokes license, and invoice
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('admin licenses, invoices listing, and extended overview metrics require auth and return accurate counts', async () => {
+  const ctx = await startTempServer();
+  try {
+    // Unauthorized calls fail with 401
+    assert.equal((await fetch(`${ctx.baseUrl}/api/v1/admin/licenses`)).status, 401);
+    assert.equal((await fetch(`${ctx.baseUrl}/api/v1/admin/invoices`)).status, 401);
+    assert.equal((await fetch(`${ctx.baseUrl}/api/v1/admin/overview`)).status, 401);
+
+    const authHeaders = { Authorization: `Bearer ${ctx.adminToken}`, 'Content-Type': 'application/json' };
+
+    // Create 1 pending order + 1 paid order + 1 invoice request + 1 manual license
+    const ordPending = await (
+      await fetch(`${ctx.baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planId: 'pro_yearly', payChannel: 'wechat', licenseeName: 'Pending User' }),
+      })
+    ).json();
+    assert.equal(ordPending.order.status, 'pending');
+
+    const ordPaid = await (
+      await fetch(`${ctx.baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planId: 'pro_lifetime', payChannel: 'alipay', licenseeName: 'Paid User', contactEmail: 'paid@fwpt.cn' }),
+      })
+    ).json();
+    const conf = await (
+      await fetch(`${ctx.baseUrl}/api/v1/orders/confirm`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ orderId: ordPaid.order.orderId }),
+      })
+    ).json();
+    assert.equal(conf.ok, true);
+
+    const invReq = await fetch(`${ctx.baseUrl}/api/v1/invoices/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Order-Token': ordPaid.orderToken },
+      body: JSON.stringify({
+        orderId: ordPaid.order.orderId,
+        invoiceType: 'enterprise_normal',
+        title: '精诚明镜测试公司',
+        taxId: '91150204MA7N301753',
+        receiverEmail: 'paid@fwpt.cn',
+      }),
+    });
+    assert.equal(invReq.status, 201);
+
+    // Issue manual license then revoke it
+    const manual = await (
+      await fetch(`${ctx.baseUrl}/api/v1/license/issue`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ edition: 'enterprise', licensee: 'Manual Org', email: 'org@fwpt.cn', seats: 20 }),
+      })
+    ).json();
+    assert.equal(manual.ok, true);
+    await fetch(`${ctx.baseUrl}/api/v1/license/revoke`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ licenseId: manual.licenseId, reason: 'audit_test' }),
+    });
+
+    // Check /api/v1/admin/licenses (all / active / revoked)
+    const licAll = await (await fetch(`${ctx.baseUrl}/api/v1/admin/licenses`, { headers: authHeaders })).json();
+    assert.equal(licAll.count, 2);
+    const licActive = await (await fetch(`${ctx.baseUrl}/api/v1/admin/licenses?status=active`, { headers: authHeaders })).json();
+    assert.equal(licActive.count, 1);
+    assert.equal(licActive.licenses[0].email, 'paid@fwpt.cn');
+    const licRevoked = await (await fetch(`${ctx.baseUrl}/api/v1/admin/licenses?status=revoked`, { headers: authHeaders })).json();
+    assert.equal(licRevoked.count, 1);
+    assert.equal(licRevoked.licenses[0].revokedReason, 'audit_test');
+
+    // Check /api/v1/admin/invoices
+    const invs = await (await fetch(`${ctx.baseUrl}/api/v1/admin/invoices`, { headers: authHeaders })).json();
+    assert.equal(invs.count, 1);
+    assert.equal(invs.invoices[0].title, '精诚明镜测试公司');
+
+    // Check /api/v1/admin/overview extended metrics
+    const ov = await (await fetch(`${ctx.baseUrl}/api/v1/admin/overview`, { headers: authHeaders })).json();
+    assert.equal(ov.ok, true);
+    assert.equal(ov.totalOrders, 2);
+    assert.equal(ov.paidOrders, 1);
+    assert.equal(ov.pendingOrders, 1);
+    assert.equal(ov.revenueYuan, 79);
+    assert.equal(ov.activeLicenses, 1);
+    assert.equal(ov.revokedLicenses, 1);
+    assert.equal(ov.pendingInvoices, 1);
+    assert.equal(ov.totalInvoices, 1);
+  } finally {
+    await ctx.close();
+  }
+});

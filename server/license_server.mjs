@@ -1128,24 +1128,72 @@ export function createLicenseServer(options = {}) {
         return sendJson(res, 200, { ok: true, count: list.length, orders: list });
       }
 
+      if (method === 'GET' && pathname === '/api/v1/admin/licenses') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const statusFilter = String(url.searchParams.get('status') || '').trim().toLowerCase();
+        const list = Object.values(ledger.licenses)
+          .filter((l) => {
+            const eff = ledger.revoked[l.licenseId] ? 'revoked' : String(l.status || 'active').toLowerCase();
+            return !statusFilter || eff === statusFilter;
+          })
+          .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+          .slice(0, 300)
+          .map((l) => {
+            const p = l.payload || {};
+            const rev = ledger.revoked[l.licenseId] || null;
+            return {
+              licenseId: l.licenseId,
+              orderId: l.orderId || p.orderId || null,
+              edition: p.edition || '',
+              licensee: p.licensee || '',
+              email: p.email || '',
+              seats: Number(p.seats ?? 1),
+              issuedAt: Number(p.issuedAt || l.createdAt || 0),
+              expiresAt: Number(p.expiresAt || 0),
+              status: rev ? 'revoked' : (l.status || 'active'),
+              revokedReason: rev?.reason || null,
+              createdAt: Number(l.createdAt || p.issuedAt || 0),
+              notes: p.notes || '',
+            };
+          });
+        return sendJson(res, 200, { ok: true, count: list.length, licenses: list });
+      }
+
+      if (method === 'GET' && pathname === '/api/v1/admin/invoices') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const list = Object.values(ledger.invoices)
+          .sort((a, b) => Number(b.requestedAt || 0) - Number(a.requestedAt || 0))
+          .slice(0, 200);
+        return sendJson(res, 200, { ok: true, count: list.length, invoices: list });
+      }
+
       if (method === 'GET' && pathname === '/api/v1/admin/overview') {
         if (!isAdminAuthorized(req)) {
           return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
         }
         const orders = Object.values(ledger.orders);
         const paidOrders = orders.filter((o) => o.status === 'paid');
+        const pendingOrders = orders.filter((o) => o.status === 'pending');
         const refundedOrders = orders.filter((o) => o.status === 'refunded');
         const revenueFen = paidOrders.reduce((acc, o) => acc + Number(o.amountFen || 0), 0);
         const pendingInvoices = Object.values(ledger.invoices).filter((i) => i.status === 'requested').length;
         return sendJson(res, 200, {
           ok: true,
+          version: SERVER_VERSION,
           totalOrders: orders.length,
           paidOrders: paidOrders.length,
+          pendingOrders: pendingOrders.length,
           refundedOrders: refundedOrders.length,
           revenueFen,
-          activeLicenses: Object.values(ledger.licenses).filter((l) => l.status === 'active').length,
+          revenueYuan: revenueFen / 100,
+          activeLicenses: Object.values(ledger.licenses).filter((l) => l.status === 'active' && !ledger.revoked[l.licenseId]).length,
           revokedLicenses: Object.keys(ledger.revoked).length,
           pendingInvoices,
+          totalInvoices: Object.keys(ledger.invoices).length,
         });
       }
 
