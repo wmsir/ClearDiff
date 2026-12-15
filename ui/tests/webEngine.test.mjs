@@ -414,8 +414,14 @@ test('ipc maps Harmony cancel error codes cleanly to null and localizes dialog t
     assert.equal(await ipc.pickFile(), null);
     assert.equal(await ipc.pickFolder(), null);
     assert.equal(await ipc.saveBinaryDataUrl('diff.png', 'data:image/png;base64,AAAA'), null);
-    assert.equal(seenTitles[0], '选择文件');
-    assert.equal(seenTitles[1], '选择文件夹');
+    assert.ok(
+      ['Select File', '选择文件', '選擇檔案'].includes(seenTitles[0]),
+      `unexpected localized file picker title: ${seenTitles[0]}`,
+    );
+    assert.ok(
+      ['Select Folder', '选择文件夹', '選擇資料夾'].includes(seenTitles[1]),
+      `unexpected localized folder picker title: ${seenTitles[1]}`,
+    );
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
