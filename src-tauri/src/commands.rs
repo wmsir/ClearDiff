@@ -940,10 +940,7 @@ pub async fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
             let ns_path = NSString::from_str(&clean);
             let url = NSURL::fileURLWithPath(&ns_path);
             let ws = NSWorkspace::sharedWorkspace();
-            if abs.is_file() {
-                let urls = NSArray::from_slice(&[&*url]);
-                ws.activateFileViewerSelectingURLs(&urls);
-            } else if !ws.openURL(&url) {
+            if abs.is_file() || !ws.openURL(&url) {
                 let urls = NSArray::from_slice(&[&*url]);
                 ws.activateFileViewerSelectingURLs(&urls);
             }
