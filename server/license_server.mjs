@@ -43,7 +43,7 @@ import {
   verifyWechatWebhookSignature,
 } from './payment_gateways.mjs';
 
-export const SERVER_VERSION = '1.4.0';
+export const SERVER_VERSION = '1.5.0';
 export const CLIENT_EMBEDDED_PUBLIC_KEY_HEX =
   'c7bb10b015278b14ba70ba71a2d18a3e23f49862a28e6f23f6452d729f202b2d';
 export const LICENSE_PREFIX = 'CLEARDIFF1';
@@ -1118,12 +1118,18 @@ export function createLicenseServer(options = {}) {
             quantity: o.quantity,
             amountFen: o.amountFen,
             payChannel: o.payChannel,
+            paymentMode: o.paymentMode || 'manual_qr',
+            gatewayTradeNo: o.gatewayTradeNo || '',
             licenseeName: o.licenseeName,
             contactEmail: o.contactEmail,
             status: o.status,
             createdAt: o.createdAt,
+            expiresAt: o.expiresAt || 0,
             paidAt: o.paidAt,
+            refundedAt: o.refundedAt || 0,
             licenseId: o.licenseId,
+            licenseToken: o.licenseToken || '',
+            certificate: o.certificate || null,
           }));
         return sendJson(res, 200, { ok: true, count: list.length, orders: list });
       }
@@ -1146,19 +1152,35 @@ export function createLicenseServer(options = {}) {
             return {
               licenseId: l.licenseId,
               orderId: l.orderId || p.orderId || null,
+              productId: p.productId || '',
               edition: p.edition || '',
               licensee: p.licensee || '',
               email: p.email || '',
               seats: Number(p.seats ?? 1),
               issuedAt: Number(p.issuedAt || l.createdAt || 0),
               expiresAt: Number(p.expiresAt || 0),
+              maintenanceUntil: Number(p.maintenanceUntil || 0),
+              features: Array.isArray(p.features) ? p.features : [],
               status: rev ? 'revoked' : (l.status || 'active'),
+              revokedAt: rev?.revokedAt || 0,
               revokedReason: rev?.reason || null,
               createdAt: Number(l.createdAt || p.issuedAt || 0),
               notes: p.notes || '',
+              token: l.token || '',
+              certificate: l.certificate || null,
             };
           });
         return sendJson(res, 200, { ok: true, count: list.length, licenses: list });
+      }
+
+      if (method === 'GET' && pathname === '/api/v1/admin/refunds') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const list = Object.values(ledger.refunds || {})
+          .sort((a, b) => Number(b.refundedAt || 0) - Number(a.refundedAt || 0))
+          .slice(0, 200);
+        return sendJson(res, 200, { ok: true, count: list.length, refunds: list });
       }
 
       if (method === 'GET' && pathname === '/api/v1/admin/invoices') {

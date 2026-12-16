@@ -724,15 +724,22 @@ test('admin licenses, invoices listing, and extended overview metrics require au
       body: JSON.stringify({ licenseId: manual.licenseId, reason: 'audit_test' }),
     });
 
-    // Check /api/v1/admin/licenses (all / active / revoked)
+    // Check /api/v1/admin/licenses (all / active / revoked) including full signed token & certificate
     const licAll = await (await fetch(`${ctx.baseUrl}/api/v1/admin/licenses`, { headers: authHeaders })).json();
     assert.equal(licAll.count, 2);
     const licActive = await (await fetch(`${ctx.baseUrl}/api/v1/admin/licenses?status=active`, { headers: authHeaders })).json();
     assert.equal(licActive.count, 1);
     assert.equal(licActive.licenses[0].email, 'paid@fwpt.cn');
+    assert.ok(licActive.licenses[0].token.startsWith('CLEARDIFF1.'));
+    assert.equal(licActive.licenses[0].certificate.format, 'cleardiff-license-v1');
     const licRevoked = await (await fetch(`${ctx.baseUrl}/api/v1/admin/licenses?status=revoked`, { headers: authHeaders })).json();
     assert.equal(licRevoked.count, 1);
     assert.equal(licRevoked.licenses[0].revokedReason, 'audit_test');
+
+    // Check /api/v1/admin/refunds
+    const rfds = await (await fetch(`${ctx.baseUrl}/api/v1/admin/refunds`, { headers: authHeaders })).json();
+    assert.equal(rfds.ok, true);
+    assert.equal(Array.isArray(rfds.refunds), true);
 
     // Check /api/v1/admin/invoices
     const invs = await (await fetch(`${ctx.baseUrl}/api/v1/admin/invoices`, { headers: authHeaders })).json();
