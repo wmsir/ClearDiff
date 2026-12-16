@@ -215,6 +215,7 @@ async function runCompare(skipConfirm = false) {
     const colCount = res.headers.length;
     keyCols.value = keyCols.value.filter((c) => c < colCount);
     ignoredCols.value = ignoredCols.value.filter((c) => c < colCount);
+    if (sortCol.value !== null && sortCol.value >= colCount) sortCol.value = null;
     autoSizeColumns();
     const s = res.stats;
     checkRecoverableTableDraft();
@@ -334,13 +335,59 @@ async function onAlignToggle() {
 }
 
 // ---------------------------------------------------------------------------
-// Rows & columns visible after filters
+// Column sorting & rows/columns visible after filters
 // ---------------------------------------------------------------------------
+const sortCol = ref<number | null>(null);
+const sortDir = ref<'asc' | 'desc'>('asc');
+
+function toggleSort(colIdx: number) {
+  if (sortCol.value !== colIdx) {
+    sortCol.value = colIdx;
+    sortDir.value = 'asc';
+  } else if (sortDir.value === 'asc') {
+    sortDir.value = 'desc';
+  } else {
+    sortCol.value = null;
+  }
+}
+
+function clearSort() {
+  sortCol.value = null;
+}
+
+function compareTableCellValues(aRaw: string, bRaw: string, dir: 'asc' | 'desc'): number {
+  const a = aRaw.trim();
+  const b = bRaw.trim();
+  if (!a && !b) return 0;
+  if (!a) return 1; // keep blanks at bottom regardless of direction
+  if (!b) return -1;
+  const an = Number(a);
+  const bn = Number(b);
+  const cmp =
+    Number.isFinite(an) && Number.isFinite(bn)
+      ? an - bn
+      : a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+  return dir === 'asc' ? cmp : -cmp;
+}
+
 const visibleRows = computed<TableAlignedRow[]>(() => {
   if (!result.value) return [];
-  if (filterMode.value === 'all') return result.value.rows;
-  if (filterMode.value === 'diffs') return result.value.rows.filter((r) => r.status !== 'same');
-  return result.value.rows.filter((r) => r.status === 'same');
+  let rows: TableAlignedRow[];
+  if (filterMode.value === 'all') rows = result.value.rows;
+  else if (filterMode.value === 'diffs') rows = result.value.rows.filter((r) => r.status !== 'same');
+  else rows = result.value.rows.filter((r) => r.status === 'same');
+
+  const sc = sortCol.value;
+  if (sc === null) return rows;
+  const dir = sortDir.value;
+  return [...rows].sort((ra, rb) => {
+    const ca = ra.cells[sc];
+    const cb = rb.cells[sc];
+    const va = (ca?.left ?? ca?.right ?? '');
+    const vb = (cb?.left ?? cb?.right ?? '');
+    const c = compareTableCellValues(va, vb, dir);
+    return c !== 0 ? c : ra.rowIndex - rb.rowIndex;
+  });
 });
 
 const diffColumnSet = computed(() => {
@@ -749,6 +796,76 @@ function applyEditor() {
   if (ed.hasLeft) setEdit('left', ed.left);
   if (ed.hasRight) setEdit('right', ed.right);
   editor.value = null;
+}
+
+function copyCellAcross(row: TableAlignedRow, ci: number, direction: 'lr' | 'rl') {
+  const col = columns.value[ci];
+  if (!col || row.status !== 'diff') return;
+  const v = cellView(row, ci);
+  if (v.equal) return;
+  if (direction === 'lr') {
+    if (!rightEditable.value || row.rightRowNo == null || col.rightIndex == null) return;
+    const key = editKey(row.rightRowNo, col.rightIndex);
+    if (!key) return;
+    const orig = row.cells[ci]?.right ?? '';
+    const map = new Map(rightEdits.value);
+    if (v.l === orig) map.delete(key);
+    else map.set(key, v.l);
+    rightEdits.value = map;
+  } else {
+    if (!leftEditable.value || row.leftRowNo == null || col.leftIndex == null) return;
+    const key = editKey(row.leftRowNo, col.leftIndex);
+    if (!key) return;
+    const orig = row.cells[ci]?.left ?? '';
+    const map = new Map(leftEdits.value);
+    if (v.r === orig) map.delete(key);
+    else map.set(key, v.r);
+    leftEdits.value = map;
+  }
+}
+
+function copyRowAcross(row: TableAlignedRow, direction: 'lr' | 'rl') {
+  if (row.status !== 'diff') return;
+  if (direction === 'lr' && (!rightEditable.value || row.rightRowNo == null)) {
+    emit('notify', tr('仅 CSV / TSV 文件支持单元格编辑并保存', 'Only CSV / TSV cells can be edited and saved'), 'info');
+    return;
+  }
+  if (direction === 'rl' && (!leftEditable.value || row.leftRowNo == null)) {
+    emit('notify', tr('仅 CSV / TSV 文件支持单元格编辑并保存', 'Only CSV / TSV cells can be edited and saved'), 'info');
+    return;
+  }
+  const map = new Map(direction === 'lr' ? rightEdits.value : leftEdits.value);
+  let changed = 0;
+  for (let ci = 0; ci < columns.value.length; ci++) {
+    const col = columns.value[ci];
+    if (!col || col.ignored) continue;
+    const v = cellView(row, ci);
+    if (v.equal) continue;
+    const rowNo = direction === 'lr' ? row.rightRowNo : row.leftRowNo;
+    const srcCol = direction === 'lr' ? col.rightIndex : col.leftIndex;
+    const key = editKey(rowNo, srcCol);
+    if (!key) continue;
+    const val = direction === 'lr' ? v.l : v.r;
+    const orig = (direction === 'lr' ? row.cells[ci]?.right : row.cells[ci]?.left) ?? '';
+    if (val === orig) map.delete(key);
+    else map.set(key, val);
+    changed++;
+  }
+  if (changed > 0) {
+    if (direction === 'lr') rightEdits.value = map;
+    else leftEdits.value = map;
+    emit(
+      'notify',
+      tr(`已暂存整行复制 (${changed} 个差异单元格)，Ctrl+S 保存`, `Staged row copy (${changed} differing cell(s)); press Ctrl+S to save`),
+      'info',
+    );
+  }
+}
+
+function copyActiveDiffRow(direction: 'lr' | 'rl') {
+  const idx = activeDiffRowIdx.value;
+  if (idx == null || idx < 0 || idx >= visibleRows.value.length) return;
+  copyRowAcross(visibleRows.value[idx], direction);
 }
 
 const editorBox = computed(() => {
@@ -1223,6 +1340,26 @@ onUnmounted(() => {
       >
         <Icon name="arrowDown" :size="13" />
       </button>
+      <template v-if="result && (leftEditable || rightEditable)">
+        <button
+          v-if="rightEditable"
+          class="btn sm"
+          :disabled="activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff'"
+          :title="tr('将当前差异行左侧全部差异单元格复制到右侧', 'Copy all differing cells in the active row from Left to Right')"
+          @click="copyActiveDiffRow('lr')"
+        >
+          {{ tr('行 L→R', 'Row L→R') }}
+        </button>
+        <button
+          v-if="leftEditable"
+          class="btn sm"
+          :disabled="activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff'"
+          :title="tr('将当前差异行右侧全部差异单元格复制到左侧', 'Copy all differing cells in the active row from Right to Left')"
+          @click="copyActiveDiffRow('rl')"
+        >
+          {{ tr('行 R→L', 'Row R→L') }}
+        </button>
+      </template>
       <div class="toolbar-sep" />
       <button class="btn sm" :class="{ active: filterMode === 'all' }" @click="filterMode = 'all'">{{ t('filterAll') }}</button>
       <button class="btn sm" :class="{ active: filterMode === 'diffs' }" @click="filterMode = 'diffs'">{{ t('filterDiffs') }}</button>
@@ -1386,7 +1523,14 @@ onUnmounted(() => {
         {{ colLabel(c) }}
         <button class="chip-btn" :title="tr('恢复比较', 'Compare again')" :aria-label="tr('恢复比较', 'Compare again')" @click="toggleIgnored(c)">×</button>
       </span>
-      <span v-if="leftEditable || rightEditable" class="kb-hint">{{ tr('双击单元格可编辑，Ctrl+S 保存', 'Double-click a cell to edit, Ctrl+S to save') }}</span>
+      <template v-if="sortCol !== null">
+        <span class="kb-sep" />
+        <span class="chip sort">
+          {{ tr('排序', 'Sort') }}: {{ colLabel(sortCol) }} {{ sortDir === 'asc' ? '▲' : '▼' }}
+          <button class="chip-btn" :title="tr('清除排序', 'Clear sort')" :aria-label="tr('清除排序', 'Clear sort')" @click="clearSort">×</button>
+        </span>
+      </template>
+      <span v-if="leftEditable || rightEditable" class="kb-hint">{{ tr('点击列头排序 · 双击单元格编辑 · Ctrl+S 保存', 'Click header to sort · Double-click cell to edit · Ctrl+S to save') }}</span>
     </div>
 
     <div v-if="result" ref="scrollEl" class="tbl-scroll" @scroll.passive="onScroll">
@@ -1407,7 +1551,13 @@ onUnmounted(() => {
             :style="{ width: `${colWidths[ci] ?? 120}px` }"
             :title="columns[ci]?.rightIndex == null ? tr('仅左侧存在此列', 'Column only on the left') : columns[ci]?.leftIndex == null ? tr('仅右侧存在此列', 'Column only on the right') : columns[ci]?.name"
           >
-            <span class="h-name">{{ keyCols.includes(ci) ? '🔑 ' : '' }}{{ columns[ci]?.name }}</span>
+            <span
+              class="h-name h-sortable"
+              :title="tr('点击按该列排序（升序 / 降序 / 还原）', 'Click to sort by this column (asc / desc / default)')"
+              @click="toggleSort(ci)"
+            >
+              {{ keyCols.includes(ci) ? '🔑 ' : '' }}{{ columns[ci]?.name }}<span v-if="sortCol === ci" class="h-sort-ind">{{ sortDir === 'asc' ? ' ▲' : ' ▼' }}</span>
+            </span>
             <button
               class="h-btn"
               :class="{ on: keyCols.includes(ci) }"
@@ -1433,10 +1583,25 @@ onUnmounted(() => {
           class="t-row"
           :class="[`tr-${item.row.status}`, { 'tr-active-diff': item.idx === activeDiffRowIdx }]"
           :style="{ top: `${item.top}px`, height: `${item.h}px`, width: `${totalWidth}px` }"
+          @click="item.row.status !== 'same' && (activeDiffRowIdx = item.idx)"
         >
           <div class="fx">
             <div class="c-st">
               <span class="st-dot" :class="`tr-${item.row.status}`">{{ statusSymbol(item.row.status) }}</span>
+              <span v-if="item.row.status === 'diff' && (leftEditable || rightEditable)" class="row-copy-btns">
+                <button
+                  v-if="rightEditable"
+                  class="rc-btn"
+                  :title="tr('整行 L→R', 'Copy row L→R')"
+                  @click.stop="copyRowAcross(item.row, 'lr')"
+                >→</button>
+                <button
+                  v-if="leftEditable"
+                  class="rc-btn"
+                  :title="tr('整行 R→L', 'Copy row R→L')"
+                  @click.stop="copyRowAcross(item.row, 'rl')"
+                >←</button>
+              </span>
             </div>
             <div class="c-rn">{{ item.row.leftRowNo ?? '' }}</div>
             <div class="c-rn">{{ item.row.rightRowNo ?? '' }}</div>
@@ -1466,6 +1631,23 @@ onUnmounted(() => {
                 <div class="val-r">{{ v.r || '∅' }}</div>
               </div>
               <template v-else><span class="val-l">{{ v.l || '∅' }}</span> → <span class="val-r">{{ v.r || '∅' }}</span></template>
+              <span
+                v-if="item.row.status === 'diff' && !v.equal && (leftEditable || rightEditable)"
+                class="cell-copy-btns"
+              >
+                <button
+                  v-if="rightEditable && item.row.rightRowNo != null && columns[ci]?.rightIndex != null"
+                  class="cc-btn"
+                  :title="tr('复制此单元格 L→R', 'Copy cell L→R')"
+                  @click.stop="copyCellAcross(item.row, ci, 'lr')"
+                >→</button>
+                <button
+                  v-if="leftEditable && item.row.leftRowNo != null && columns[ci]?.leftIndex != null"
+                  class="cc-btn"
+                  :title="tr('复制此单元格 R→L', 'Copy cell R→L')"
+                  @click.stop="copyCellAcross(item.row, ci, 'rl')"
+                >←</button>
+              </span>
             </div>
           </template>
         </div>
@@ -1576,6 +1758,11 @@ onUnmounted(() => {
   color: var(--text-muted);
   text-decoration: line-through;
 }
+.chip.sort {
+  color: var(--diff-blue);
+  border-color: var(--diff-blue);
+  background: var(--diff-blue-bg);
+}
 .chip-btn {
   border: none;
   background: transparent;
@@ -1636,6 +1823,36 @@ onUnmounted(() => {
 .c-st {
   width: 44px;
   justify-content: center;
+  position: relative;
+}
+.row-copy-btns {
+  display: none;
+  position: absolute;
+  inset: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  background: var(--bg-surface);
+}
+.t-row:hover .row-copy-btns {
+  display: flex;
+}
+.rc-btn,
+.cc-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 3px;
+}
+.rc-btn:hover,
+.cc-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 .c-rn {
   width: 56px;
@@ -1682,6 +1899,17 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.h-sortable {
+  cursor: pointer;
+  user-select: none;
+}
+.h-sortable:hover {
+  color: var(--accent);
+}
+.h-sort-ind {
+  color: var(--accent);
+  font-size: 10px;
+}
 .h-btn {
   flex: none;
   border: none;
@@ -1726,6 +1954,7 @@ onUnmounted(() => {
   background: var(--bg-hover);
 }
 .t-cell {
+  position: relative;
   flex: none;
   padding: 4px 9px;
   border-right: 1px solid var(--border-subtle);
@@ -1733,6 +1962,16 @@ onUnmounted(() => {
   white-space: nowrap;
   text-overflow: ellipsis;
   line-height: 17px;
+}
+.cell-copy-btns {
+  display: none;
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  gap: 2px;
+}
+.t-cell:hover .cell-copy-btns {
+  display: inline-flex;
 }
 .tr-leftOnly {
   background: var(--diff-purple-bg);

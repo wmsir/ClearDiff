@@ -77,4 +77,4 @@ jobs:
 
       - name: Run Clippy for Mac App Store feature (-D warnings)
         if: matrix.run_clippy
-        run: cargo clippy -p cleardiff-app --features mac-app-store --all-targets -- -D warnings
+        run: cargo clippy -p cleardiff-app --no-default-features --features mac-app-store --all-targets -- -D warnings

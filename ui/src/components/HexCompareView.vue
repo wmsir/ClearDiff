@@ -4,7 +4,18 @@ import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { t, tr } from '../i18n';
-import { findHexPattern, isTauriRuntime, patchHexFile, pickFile, readHexPage, saveExportReport, scanHexDiff, writeClipboardText } from '../api/ipc';
+import {
+  computeFileChecksums,
+  findHexPattern,
+  isTauriRuntime,
+  patchHexFile,
+  pickFile,
+  readHexPage,
+  saveExportReport,
+  scanHexDiff,
+  writeClipboardText,
+  type DualFileChecksumsDto,
+} from '../api/ipc';
 import type { HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary, SessionKind } from '../api/types';
 import { formatBytes } from '../utils/format';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
@@ -336,6 +347,38 @@ let nextBookmarkId = 1;
 const bookmarks = ref<HexBookmark[]>([]);
 const bookmarkSet = computed(() => new Set(bookmarks.value.map((b) => `${b.side}:${b.offset}`)));
 
+const checksums = ref<DualFileChecksumsDto | null>(null);
+const checksumLoading = ref(false);
+let checksumSeq = 0;
+
+async function computeChecksums() {
+  const l = loadedLeftPath.value;
+  const r = loadedRightPath.value;
+  if (!l || !r) return;
+  const seq = ++checksumSeq;
+  checksumLoading.value = true;
+  try {
+    const res = await computeFileChecksums(l, r);
+    if (seq !== checksumSeq) return;
+    checksums.value = res;
+  } catch (err) {
+    if (seq !== checksumSeq) return;
+    emit('notify', String(err), 'error');
+  } finally {
+    if (seq === checksumSeq) checksumLoading.value = false;
+  }
+}
+
+async function copyChecksumValue(label: string, val: string) {
+  if (!val) return;
+  try {
+    await writeClipboardText(val);
+    emit('notify', tr(`已复制 ${label}: ${val}`, `Copied ${label}: ${val}`), 'info');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
 const scrollEl = ref<HTMLDivElement | null>(null);
 
 // ---------------------------------------------------------------------------
@@ -509,6 +552,8 @@ async function loadAll(opts: { forceDiscard?: boolean; keepOffset?: boolean; pre
       bookmarks.value = [];
       activeRangeIdx.value = -1;
     }
+    checksums.value = null;
+    checksumSeq++;
     const targetVis = opts.keepOffset ? Math.min(currentVisualOffset.value, Math.max(0, totalVisualSize.value - 1)) : 0;
     if (!opts.keepOffset) {
       selAnchor.value = 0;
@@ -1605,6 +1650,15 @@ onUnmounted(() => {
       <button class="btn xs" :title="tr('添加/取消书签 (Ctrl+B)', 'Toggle bookmark (Ctrl+B)')" @click="toggleBookmarkAtCursor">
         ★ {{ tr('书签', 'Bookmark') }}
       </button>
+      <button
+        class="btn xs"
+        :class="{ active: !!checksums }"
+        :disabled="checksumLoading"
+        :title="tr('流式计算并比对左右文件 CRC32 与 SHA-256 校验和', 'Compute and compare streaming CRC32 & SHA-256 checksums for both files')"
+        @click="checksums ? (checksums = null) : computeChecksums()"
+      >
+        # {{ checksumLoading ? tr('计算中…', 'Hashing…') : tr('校验和 (CRC32/SHA-256)', 'Checksums') }}
+      </button>
       <button v-if="bookmarks.length" class="btn xs" :title="tr('上一个书签 (Shift+F2)', 'Previous bookmark (Shift+F2)')" @click="jumpBookmarkStep(-1)">‹</button>
       <button v-if="bookmarks.length" class="btn xs" :title="tr('下一个书签 (F2)', 'Next bookmark (F2)')" @click="jumpBookmarkStep(1)">›</button>
       <span v-for="bm in bookmarks" :key="bm.id" class="bm-chip" @click="jumpToBookmark(bm)">
@@ -1630,6 +1684,32 @@ onUnmounted(() => {
       <button class="btn xs" :class="{ primary: pendingRightPatches.size > 0 }" :disabled="pendingRightPatches.size === 0" @click="savePatches('right')">
         {{ tr('保存右侧', 'Save R') }} ({{ pendingRightPatches.size }})
       </button>
+    </div>
+
+    <!-- Streaming CRC32 & SHA-256 File Checksum Strip -->
+    <div v-if="hasLoadedData && checksums" class="hex-checksum-bar">
+      <span class="stat-pill" :class="checksums.identical ? 'green' : 'red'">
+        {{ checksums.identical ? tr('✓ 哈希完全一致', '✓ Checksums Match') : tr('✕ 哈希不一致', '✕ Checksums Differ') }}
+      </span>
+      <span class="chk-item">
+        <strong>L</strong>
+        <button class="chk-chip mono" :title="tr('点击复制左侧 CRC32', 'Click to copy Left CRC32')" @click="copyChecksumValue('L CRC32', checksums.left.crc32)">
+          CRC32: {{ checksums.left.crc32 }}
+        </button>
+        <button v-if="checksums.left.sha256" class="chk-chip mono" :title="checksums.left.sha256" @click="copyChecksumValue('L SHA-256', checksums.left.sha256)">
+          SHA-256: {{ checksums.left.sha256.slice(0, 16) }}…
+        </button>
+      </span>
+      <span class="chk-item">
+        <strong>R</strong>
+        <button class="chk-chip mono" :title="tr('点击复制右侧 CRC32', 'Click to copy Right CRC32')" @click="copyChecksumValue('R CRC32', checksums.right.crc32)">
+          CRC32: {{ checksums.right.crc32 }}
+        </button>
+        <button v-if="checksums.right.sha256" class="chk-chip mono" :title="checksums.right.sha256" @click="copyChecksumValue('R SHA-256', checksums.right.sha256)">
+          SHA-256: {{ checksums.right.sha256.slice(0, 16) }}…
+        </button>
+      </span>
+      <button class="btn xs ghost" style="margin-left: auto" :aria-label="tr('关闭校验和条', 'Close checksum bar')" @click="checksums = null">×</button>
     </div>
 
     <div class="path-bar-grid">
@@ -1974,5 +2054,34 @@ onUnmounted(() => {
 }
 .insp-group {
   color: var(--text-secondary);
+}
+.hex-checksum-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  flex-wrap: wrap;
+}
+.chk-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+}
+.chk-chip {
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.chk-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 </style>

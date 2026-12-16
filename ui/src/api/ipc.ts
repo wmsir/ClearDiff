@@ -905,6 +905,114 @@ export async function touchPath(target: string, timestampMs?: number | null): Pr
   await web.touchPathWeb(target, timestampMs);
 }
 
+export async function saveFolderSnapshot(
+  rootPath: string,
+  includeHashes: boolean,
+  options: FolderCompareOptions,
+  fallbackResult?: FolderCompareResult | null,
+  fallbackSide: 'left' | 'right' = 'left',
+): Promise<{ path: string; count: number } | null> {
+  const defaultName = `cleardiff-snapshot-${new Date().toISOString().slice(0, 10)}.cdsnap`;
+  if (isTauriRuntime()) {
+    const outPath = await saveFileDialog(
+      trIpc('保存目录快照 (.cdsnap)', 'Save Folder Snapshot (.cdsnap)'),
+      defaultName,
+      'ClearDiff Snapshot',
+      ['cdsnap'],
+    );
+    if (!outPath) return null;
+    const count = await invoke<number>('save_folder_snapshot_cmd', {
+      rootPath,
+      outPath,
+      includeHashes,
+      options,
+    });
+    return { path: outPath, count };
+  }
+  if (!fallbackResult) return null;
+  const entries = fallbackResult.entries
+    .filter((e) => (fallbackSide === 'left' ? e.left : e.right))
+    .map((e) => {
+      const m = fallbackSide === 'left' ? e.left! : e.right!;
+      return {
+        relPath: e.relPath,
+        isDir: e.isDir,
+        size: m.size,
+        modifiedMs: m.modifiedMs,
+        ...(m.crc32 != null ? { crc32: m.crc32 } : {}),
+      };
+    });
+  const payload = JSON.stringify(
+    {
+      format: 'cleardiff-folder-snapshot',
+      version: 1,
+      rootLabel: rootPath,
+      createdAt: new Date().toISOString(),
+      includeHashes: false,
+      entries,
+    },
+    null,
+    2,
+  );
+  const saved = await saveExportReport(defaultName, payload, 'ClearDiff Snapshot', ['cdsnap']);
+  return saved ? { path: saved, count: entries.length } : null;
+}
+
+export interface FileChecksumDto {
+  size: number;
+  crc32: string;
+  sha256: string;
+}
+
+export interface DualFileChecksumsDto {
+  left: FileChecksumDto;
+  right: FileChecksumDto;
+  identical: boolean;
+}
+
+export async function computeFileChecksums(
+  leftPath: string,
+  rightPath: string,
+): Promise<DualFileChecksumsDto> {
+  if (isTauriRuntime()) {
+    return invoke<DualFileChecksumsDto>('compute_file_checksums_cmd', {
+      leftPath,
+      rightPath,
+    });
+  }
+  const web = await loadWebEngine();
+  const [lBytes, rBytes] = await Promise.all([
+    web.readRawBytesWeb(leftPath),
+    web.readRawBytesWeb(rightPath),
+  ]);
+  const calc = async (bytes: Uint8Array): Promise<FileChecksumDto> => {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      crc ^= bytes[i];
+      for (let b = 0; b < 8; b++) {
+        crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+      }
+    }
+    const crcHex = ((crc ^ 0xffffffff) >>> 0).toString(16).toUpperCase().padStart(8, '0');
+    let shaHex = '';
+    if (globalThis.crypto?.subtle) {
+      const digest = new Uint8Array(
+        await globalThis.crypto.subtle.digest('SHA-256', bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer),
+      );
+      shaHex = Array.from(digest)
+        .map((x) => x.toString(16).padStart(2, '0'))
+        .join('');
+    }
+    return { size: bytes.length, crc32: crcHex, sha256: shaHex };
+  };
+  const [left, right] = await Promise.all([calc(lBytes), calc(rBytes)]);
+  return {
+    left,
+    right,
+    identical: left.size === right.size && left.crc32 === right.crc32 && left.sha256 === right.sha256,
+  };
+}
+
 export async function exportFolderDiffHtml(
   title: string,
   result: FolderCompareResult,

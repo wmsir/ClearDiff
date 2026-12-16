@@ -4,6 +4,31 @@
 
 ---
 
+## [1.5.0] - 2026-12-16
+
+### Apple Mac App Store 深度合规与 macOS HIG 原生体验升级
+- **彻底剥离商店版自更新器二进位符号（Guideline 2.4.5(ii)）**：将 `tauri-plugin-updater` 改为 Cargo 可选特性（`default = ["updater"]`），Mac App Store 构建（`--no-default-features --features mac-app-store`）在编译与链接阶段即零引入更新器插件，并在 CI / Release 流水线中通过 `strings` 自动校验确认二进制不含更新器符号。
+- **App Sandbox 原生 API 替换与安全加固**：
+  - macOS 端打开外部链接与「在访达中显示」全面改用原生 `objc2-app-kit` `NSWorkspace`（`openURL` / `activateFileViewerSelectingURLs`），彻底移除子进程调用 `/usr/bin/open`；
+  - 商店版收紧 `tauri.mas.conf.json` CSP（移除 `api.github.com` 放行）、关闭 `hardenedRuntime` 与 `--options runtime` 以匹配 Mac App Store App Sandbox 签名规范，并在 `Info.plist` 补齐 `NSPrincipalClass = NSApplication`；
+  - 商店版隐藏「意见反馈」中的商业授权分类（Guideline 3.1.1），并清理文件选择器过滤文案中的竞品简称。
+- **macOS 原生菜单栏与程序坞（Dock）HIG 完整适配**：
+  - 补全 6 组本地化原生菜单栏（`ClearDiff` 含 `偏好设置… ⌘,`、`文件`、`编辑`、`视图` 含命令面板/字号缩放/全屏、`窗口`、`帮助`），覆盖全部 11 种界面语言并在切换语言时实时热刷新菜单；
+  - 接入 `RunEvent::Reopen`，点击 Dock 图标时自动取消最小化并唤回主窗口。
+- **自动触发 Universal Mac App Store 打包**：`release.yml` 打 `v*` 标签发版时自动构建 `universal-apple-darwin` 沙盒包，并校验 11 套 `.lproj/InfoPlist.strings` 与零自更新器链接。
+
+### 对标旗舰级竞品的 5 大核心比对能力升级
+- **文本对比 — 手动行对齐（Align With...）**：支持右键将左侧指定行与右侧指定行强制对齐（单调不交叉多锚点，按锚点分段执行差异与行内字符高亮），并在工具栏实时显示锚点数量与一键清除，解决大段重构后自动对齐偏位问题。
+- **文件夹对比 — 目录快照（`.cdsnap`）保存与离线漂移比对**：支持将任意目录树（可选并行计算 CRC32 与 SHA-256 哈希）原子保存为 `.cdsnap` 快照文件；打开 `.cdsnap` 即可像归档一样只读展开，与实时目录或另一份快照精准比对新增、删除与同大小篡改漂移。
+- **图片对比 — 通道分离、非破坏性旋转翻转与双侧 RGB 直方图**：
+  - 新增 `RGB` / `R` / `G` / `B` / `Alpha` / `Luminance` 色彩通道隔离视图；
+  - 新增顺时针 `90°` 旋转、水平/垂直镜像翻转与一键还原，同步缩放、平移、卷帘拖拽与双侧像素取色坐标自动精确映射；
+  - 新增可折叠双侧 256 级 RGB + 亮度 SVG 直方图面板（含均亮 Mean 与对比度 σ 指标）。
+- **表格对比 — 列头点击排序与一键复制行/单元格**：点击任意列头支持数值感知三态排序（升序 / 降序 / 还原）；差异行和差异单元格悬停及工具栏新增一键 `L → R` / `R → L` 复制暂存，直接 `Ctrl/⌘+S` 写回 CSV/TSV。
+- **十六进制对比 — 流式 CRC32 & SHA-256 文件校验和对比条**：单遍流式计算任意大文件的 CRC32 与 SHA-256（桌面端 Rust + 鸿蒙/Web 端同步支持），并排展示一致/不一致状态与点击一键复制哈希。
+
+---
+
 ## [1.4.0] - 2026-12-15
 
 ### 安全加固、隐私合规与 Mac App Store 审核就绪

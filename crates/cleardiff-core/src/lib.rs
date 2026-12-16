@@ -291,8 +291,8 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// Detects the most appropriate ClearDiff comparison/merge session kind from 1–3 paths.
 pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> SessionKind {
-    let l_dir = left.is_dir() || is_archive_path(left);
-    let r_dir = right.is_dir() || is_archive_path(right);
+    let l_dir = left.is_dir() || is_archive_path(left) || is_snapshot_path(left);
+    let r_dir = right.is_dir() || is_archive_path(right) || is_snapshot_path(right);
     if let Some(b) = base {
         let b_dir = b.is_dir() || is_archive_path(b);
         if l_dir && r_dir && b_dir {
@@ -365,6 +365,13 @@ pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> Se
 /// (ZIP family, `.tar`, `.tar.gz` / `.tgz`, single-file `.gz`).
 pub fn is_archive_path(path: &Path) -> bool {
     archive_kind(path).is_some()
+}
+
+/// Returns true if `path` is a ClearDiff directory snapshot file (`.cdsnap`).
+pub fn is_snapshot_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cdsnap"))
 }
 
 fn read_head_bytes(path: &Path, max_len: usize) -> std::io::Result<Vec<u8>> {

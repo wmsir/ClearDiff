@@ -42,6 +42,11 @@ import {
 } from '../utils/movedBlocks';
 import { useVirtualList } from '../composables/useVirtualList';
 import { usePathAutocomplete } from '../composables/usePathAutocomplete';
+import {
+  computeAnchoredDiff,
+  upsertManualAlignAnchor,
+  type ManualAlignAnchor,
+} from '../utils/manualAlign';
 
 
 
@@ -431,6 +436,57 @@ let findDebounceTimer: number | null = null;
 
 // Line-anchored bookmarks (survive edits & hunk copies accurately!)
 const bookmarkAnchors = ref<BookmarkAnchor[]>([]);
+// Beyond Compare–style manual line alignment anchors ("Align With...")
+const manualAlignAnchors = ref<ManualAlignAnchor[]>([]);
+const pendingAlignLeftLine = ref<number | null>(null);
+
+function setPendingAlignLeft(lineNo: number | null) {
+  if (lineNo == null) return;
+  pendingAlignLeftLine.value = lineNo;
+  emit(
+    'notify',
+    tr(
+      `已选中左侧第 ${lineNo} 行作为对齐基准，请右键右侧目标行选择「与此行对齐」`,
+      `Selected Left line ${lineNo} as alignment anchor — right-click a Right line and choose "Align With L${lineNo}"`,
+    ),
+    'info',
+  );
+}
+
+function alignRightWithPendingLeft(rightLineNo: number | null) {
+  if (pendingAlignLeftLine.value == null || rightLineNo == null) return;
+  const l = pendingAlignLeftLine.value;
+  manualAlignAnchors.value = upsertManualAlignAnchor(manualAlignAnchors.value, l, rightLineNo);
+  pendingAlignLeftLine.value = null;
+  void computeDiff();
+  emit(
+    'notify',
+    tr(`已强制对齐 L${l} ⇄ R${rightLineNo}`, `Manually aligned L${l} ⇄ R${rightLineNo}`),
+    'success',
+  );
+}
+
+function clearManualAlignAnchors() {
+  manualAlignAnchors.value = [];
+  pendingAlignLeftLine.value = null;
+  void computeDiff();
+  emit('notify', tr('已清除全部手动对齐锚点', 'Cleared all manual alignment anchors'), 'info');
+}
+
+const anchoredRowSet = computed(() => {
+  const s = new Set<number>();
+  if (!manualAlignAnchors.value.length || !diffResult.value) return s;
+  for (const r of diffResult.value.rows) {
+    if (
+      r.leftLineNo != null &&
+      r.rightLineNo != null &&
+      manualAlignAnchors.value.some((a) => a.leftLine === r.leftLineNo && a.rightLine === r.rightLineNo)
+    ) {
+      s.add(r.rowIndex);
+    }
+  }
+  return s;
+});
 
 // Inline single-line editing state
 const editingCell = ref<InlineEditState | null>(null);
@@ -1058,7 +1114,16 @@ async function computeDiff() {
       .filter(Boolean),
   };
   try {
-    const rawRes = await diffTexts(leftText.value, rightText.value, opts);
+    const rawRes =
+      !chunkModeActive.value && manualAlignAnchors.value.length > 0
+        ? await computeAnchoredDiff(
+            leftText.value,
+            rightText.value,
+            manualAlignAnchors.value,
+            opts,
+            diffTexts,
+          )
+        : await diffTexts(leftText.value, rightText.value, opts);
     if (seq !== diffSeq) return;
     const res = annotateMovedBlocks(rawRes, opts);
     if (chunkModeActive.value && (chunkLeftStartLine.value > 1 || chunkRightStartLine.value > 1)) {
@@ -3535,6 +3600,18 @@ onBeforeUnmount(() => {
         ⋯ {{ tr('折叠未变更', 'Collapse') }}
         <span v-if="collapseUnchanged && collapsedLineTotal > 0" class="fold-count-pill">{{ collapsedLineTotal }}</span>
       </button>
+      <button
+        v-if="manualAlignAnchors.length > 0 || pendingAlignLeftLine != null"
+        class="btn sm active"
+        :title="tr('清除全部手动行对齐锚点并恢复自动差异对齐', 'Clear all manual line alignment anchors')"
+        @click="clearManualAlignAnchors"
+      >
+        📌 {{
+          pendingAlignLeftLine != null
+            ? tr(`待对齐 L${pendingAlignLeftLine} (清除)`, `Align L${pendingAlignLeftLine}… (Clear)`)
+            : tr(`手动对齐 ${manualAlignAnchors.length} (清除)`, `Aligned ${manualAlignAnchors.length} (Clear)`)
+        }}
+      </button>
 
       <div class="toolbar-sep" />
 
@@ -4201,6 +4278,7 @@ onBeforeUnmount(() => {
                       active: activeRowIndex === (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex,
                       'find-match': matchedRowSet.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex),
                       bookmarked: bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex),
+                      'manual-aligned': anchoredRowSet.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex),
                       'hunk-hovered':
                         (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.hunkId != null &&
                         hoveredHunkId === (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.hunkId,
@@ -4802,6 +4880,40 @@ onBeforeUnmount(() => {
       >
         {{ bookmarkedRows.has(rowCtxMenu.row.rowIndex) ? tr('取消行书签', 'Remove Bookmark') : tr('添加行书签 (F2)', 'Toggle Bookmark (F2)') }}
       </button>
+      <template v-if="!chunkModeActive">
+        <div class="td-ctx-sep" />
+        <button
+          class="td-ctx-item"
+          :disabled="rowCtxMenu.row.leftLineNo == null"
+          @click="setPendingAlignLeft(rowCtxMenu.row.leftLineNo ?? null); rowCtxMenu = null"
+        >
+          📌 {{
+            rowCtxMenu.row.leftLineNo != null
+              ? tr(`手动对齐：选定左侧第 ${rowCtxMenu.row.leftLineNo} 行`, `Align With: Pick Left L${rowCtxMenu.row.leftLineNo}`)
+              : tr('手动对齐：选定左侧行', 'Align With: Pick Left Line')
+          }}
+        </button>
+        <button
+          v-if="pendingAlignLeftLine != null"
+          class="td-ctx-item"
+          :disabled="rowCtxMenu.row.rightLineNo == null"
+          @click="alignRightWithPendingLeft(rowCtxMenu.row.rightLineNo ?? null); rowCtxMenu = null"
+        >
+          📌 {{
+            tr(
+              `与左侧第 ${pendingAlignLeftLine} 行强制对齐 (⇄ R${rowCtxMenu.row.rightLineNo ?? '?'})`,
+              `Align Left L${pendingAlignLeftLine} With Right R${rowCtxMenu.row.rightLineNo ?? '?'}`,
+            )
+          }}
+        </button>
+        <button
+          v-if="manualAlignAnchors.length > 0"
+          class="td-ctx-item"
+          @click="clearManualAlignAnchors(); rowCtxMenu = null"
+        >
+          {{ tr(`清除手动对齐 (${manualAlignAnchors.length})`, `Clear Manual Alignments (${manualAlignAnchors.length})`) }}
+        </button>
+      </template>
     </div>
   </div>
 </template>
@@ -5322,6 +5434,9 @@ onBeforeUnmount(() => {
 }
 .td-row.find-match .td-code {
   box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.25);
+}
+.td-row.manual-aligned {
+  box-shadow: inset 0 2px 0 var(--accent);
 }
 
 .td-ln {

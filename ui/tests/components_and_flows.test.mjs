@@ -397,4 +397,147 @@ test('Mac App Store compliance: 11 .lproj bundles, real bookmarks, hidden licens
   const qrUri = qrMod.renderQrSvgDataUrl('weixin://wxpay/bizpayurl?pr=ClearDiffTest2026');
   assert.ok(qrUri.startsWith('data:image/svg+xml;charset=utf-8,'));
   assert.ok(decodeURIComponent(qrUri).includes('<svg'));
+
+  // v1.5.0 Deep Apple App Store & HIG compliance checks
+  assert.equal(masConf.bundle.macOS.hardenedRuntime, false, 'MAS App Sandbox build must set hardenedRuntime: false');
+  assert.ok(
+    !String(masConf.app?.security?.csp || '').includes('api.github.com'),
+    'MAS CSP connect-src must not allow api.github.com update endpoint',
+  );
+  assert.ok(infoPlist.includes('<key>NSPrincipalClass</key>'), 'Info.plist must declare NSPrincipalClass');
+
+  const tauriCargoToml = fs.readFileSync(path.join(srcTauri, 'Cargo.toml'), 'utf8');
+  assert.ok(
+    tauriCargoToml.includes('updater = ["dep:tauri-plugin-updater"]'),
+    'src-tauri/Cargo.toml must gate tauri-plugin-updater behind optional updater feature',
+  );
+
+  const libRs = fs.readFileSync(path.join(srcTauri, 'src', 'lib.rs'), 'utf8');
+  assert.ok(
+    libRs.includes('all(feature = "updater", not(feature = "mac-app-store"))'),
+    'src-tauri/src/lib.rs must exclude updater plugin on mac-app-store builds',
+  );
+  assert.ok(libRs.includes('RunEvent::Reopen'), 'src-tauri/src/lib.rs must handle macOS Dock Reopen event');
+  assert.ok(libRs.includes('cleardiff://menu-action'), 'src-tauri/src/lib.rs must emit native macOS menu bar events');
+
+  const cmdsRs = fs.readFileSync(path.join(srcTauri, 'src', 'commands.rs'), 'utf8');
+  assert.ok(cmdsRs.includes('NSWorkspace::sharedWorkspace'), 'commands.rs must use sandbox-safe NSWorkspace on macOS');
+  assert.ok(!cmdsRs.includes('Command::new("open")'), 'commands.rs must not spawn /usr/bin/open on macOS');
+
+  const feedbackSrc = fs.readFileSync(path.join(UI_SRC, 'components', 'AccountFeedbackModal.vue'), 'utf8');
+  assert.ok(
+    feedbackSrc.includes('v-if="!props.isMacAppStore"') && feedbackSrc.includes('value="license"'),
+    'AccountFeedbackModal.vue must hide license feedback category on Mac App Store builds',
+  );
+  assert.ok(!modalsSrc.includes('BC / WinMerge'), 'Modals.vue must not expose competitor names in file dialogs');
+});
+
+test('manual line alignment (Align With...) enforces monotonic anchors and computes accurate anchored diff', async () => {
+  const mod = await importTsModule(path.join(UI_SRC, 'utils', 'manualAlign.ts'));
+
+  // Non-crossing monotonic upsert
+  let anchors = [];
+  anchors = mod.upsertManualAlignAnchor(anchors, 2, 4);
+  anchors = mod.upsertManualAlignAnchor(anchors, 5, 6);
+  // Crossing anchor (left=4, right=7 crosses left=5, right=6) should prune the conflicting one
+  anchors = mod.upsertManualAlignAnchor(anchors, 4, 7);
+  assert.deepEqual(anchors, [
+    { leftLine: 2, rightLine: 4 },
+    { leftLine: 4, rightLine: 7 },
+  ]);
+
+  // Anchored diff forcing left line 2 ("alpha_old") to align with right line 4 ("alpha_new")
+  const leftText = ['header', 'alpha_old', 'footer'].join('\n');
+  const rightText = ['header', 'inserted_1', 'inserted_2', 'alpha_new', 'footer'].join('\n');
+  const simpleDiff = (l, r) => {
+    const lLines = l === '' ? [] : l.split('\n');
+    const rLines = r === '' ? [] : r.split('\n');
+    const rows = [];
+    const hunks = [];
+    let sameLines = 0;
+    let changedLines = 0;
+    let leftOnlyLines = 0;
+    let rightOnlyLines = 0;
+    const max = Math.max(lLines.length, rLines.length);
+    for (let i = 0; i < max; i++) {
+      const lv = i < lLines.length ? lLines[i] : null;
+      const rv = i < rLines.length ? rLines[i] : null;
+      if (lv != null && rv != null) {
+        const same = lv === rv;
+        if (same) sameLines++;
+        else changedLines++;
+        rows.push({
+          rowIndex: i,
+          hunkId: same ? null : 0,
+          kind: same ? 'equal' : 'replace',
+          leftLineNo: i + 1,
+          rightLineNo: i + 1,
+          leftText: lv,
+          rightText: rv,
+          leftSpans: [],
+          rightSpans: [],
+        });
+      } else if (lv != null) {
+        leftOnlyLines++;
+        rows.push({ rowIndex: i, hunkId: 0, kind: 'delete', leftLineNo: i + 1, rightLineNo: null, leftText: lv, rightText: null, leftSpans: [], rightSpans: [] });
+      } else {
+        rightOnlyLines++;
+        rows.push({ rowIndex: i, hunkId: 0, kind: 'insert', leftLineNo: null, rightLineNo: i + 1, leftText: null, rightText: rv, leftSpans: [], rightSpans: [] });
+      }
+    }
+    if (changedLines + leftOnlyLines + rightOnlyLines > 0) {
+      hunks.push({ id: 0, startRow: 0, endRow: rows.length - 1, leftStartLine: 1, rightStartLine: 1 });
+    }
+    return {
+      rows,
+      hunks,
+      stats: { totalRows: rows.length, sameLines, unimportantLines: 0, changedLines, leftOnlyLines, rightOnlyLines, totalHunks: hunks.length },
+      approximate: false,
+    };
+  };
+
+  const res = await mod.computeAnchoredDiff(leftText, rightText, [{ leftLine: 2, rightLine: 4 }], {}, simpleDiff);
+  const anchoredRow = res.rows.find((r) => r.leftLineNo === 2 && r.rightLineNo === 4);
+  assert.ok(anchoredRow, 'Expected left line 2 and right line 4 to be force-aligned on the same row');
+  assert.equal(anchoredRow.kind, 'replace');
+  assert.equal(anchoredRow.leftText, 'alpha_old');
+  assert.equal(anchoredRow.rightText, 'alpha_new');
+  assert.ok(res.rows.some((r) => r.leftLineNo === 3 && r.rightLineNo === 5 && r.kind === 'equal'));
+  assert.equal(res.stats.sameLines, 2);
+  assert.equal(res.stats.rightOnlyLines, 2);
+  assert.equal(res.stats.changedLines, 1);
+  assert.ok(res.hunks.length >= 1);
+});
+
+test('imageAnalysis: channel isolation, RGB histogram & 16-state rotate/flip coordinate round-trip', async () => {
+  const mod = await importTsModule(path.join(UI_SRC, 'utils', 'imageAnalysis.ts'));
+
+  // 2x1 RGBA buffer: pixel 0 = (200, 100, 50, 255), pixel 1 = (10, 20, 30, 128)
+  const rgba = new Uint8ClampedArray([200, 100, 50, 255, 10, 20, 30, 128]);
+  const hist = mod.computeRgbHistogram(rgba, 2, 1);
+  assert.equal(hist.pixelCount, 2);
+  assert.equal(hist.r[200], 1);
+  assert.equal(hist.g[100], 1);
+  assert.equal(hist.b[30], 1);
+  assert.ok(hist.meanLuma > 50 && hist.meanLuma < 100);
+  const pts = mod.histogramToSvgPoints(hist.r, hist.maxCount, 256, 64);
+  assert.ok(pts.startsWith('0,64 ') && pts.endsWith(' 256,64'));
+
+  // Channel isolation
+  const redOnly = mod.isolateColorChannelRgba(rgba, 'r');
+  assert.deepEqual([...redOnly.slice(0, 4)], [200, 200, 200, 255]);
+  const alphaOnly = mod.isolateColorChannelRgba(rgba, 'a');
+  assert.deepEqual([...alphaOnly.slice(4, 8)], [128, 128, 128, 255]);
+
+  // Exact forward <-> inverse coordinate round-trip for ALL 16 (rotation x flipH x flipV) transforms
+  for (const rot of [0, 90, 180, 270]) {
+    for (const fh of [false, true]) {
+      for (const fv of [false, true]) {
+        const disp = mod.imageToDisplayCoords(37, 83, 200, 120, rot, fh, fv);
+        const back = mod.displayToImageCoords(disp.sx, disp.sy, 200, 120, rot, fh, fv);
+        assert.ok(Math.abs(back.imgX - 37) < 1e-9, `imgX mismatch for rot=${rot} fh=${fh} fv=${fv}`);
+        assert.ok(Math.abs(back.imgY - 83) < 1e-9, `imgY mismatch for rot=${rot} fh=${fh} fv=${fv}`);
+      }
+    }
+  }
 });

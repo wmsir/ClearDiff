@@ -11,7 +11,7 @@
   <!-- Security-scoped bookmarks to reopen user-approved saved sessions and recent comparisons -->
   <key>com.apple.security.files.bookmarks.app-scope</key>
   <true/>
-  <!-- Outbound HTTPS/SSH/FTP/WebDAV/S3 client connections solely for user-initiated Remote Compare, optional FWPT OneID feedback, or manual license revocation checks -->
+  <!-- Outbound HTTPS/SSH/FTP/WebDAV/S3 client connections solely for user-initiated Remote Compare and optional FWPT OneID feedback -->
   <key>com.apple.security.network.client</key>
   <true/>
   <!-- Printing diff reports from the workbench -->

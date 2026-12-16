@@ -176,26 +176,226 @@ fn resolve_macos_menu_locale(pref_locale: &str) -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
+struct MacMenuLabels {
+    preferences: &'static str,
+    file: &'static str,
+    new_compare: &'static str,
+    compare_clipboard: &'static str,
+    close_tab: &'static str,
+    edit: &'static str,
+    view: &'static str,
+    command_palette: &'static str,
+    zoom_in: &'static str,
+    zoom_out: &'static str,
+    zoom_reset: &'static str,
+    window: &'static str,
+    help: &'static str,
+    shortcuts: &'static str,
+    about_dialog: &'static str,
+}
+
+#[cfg(target_os = "macos")]
+fn mac_menu_labels(loc: &str) -> MacMenuLabels {
+    match loc {
+        "zh-CN" => MacMenuLabels {
+            preferences: "偏好设置…",
+            file: "文件",
+            new_compare: "新建对比",
+            compare_clipboard: "剪贴板快速对比",
+            close_tab: "关闭当前标签页",
+            edit: "编辑",
+            view: "视图",
+            command_palette: "命令面板…",
+            zoom_in: "放大字体",
+            zoom_out: "缩小字体",
+            zoom_reset: "重置字体大小",
+            window: "窗口",
+            help: "帮助",
+            shortcuts: "快捷键一览",
+            about_dialog: "关于明镜比对 ClearDiff",
+        },
+        "zh-TW" => MacMenuLabels {
+            preferences: "偏好設定…",
+            file: "檔案",
+            new_compare: "新增比對",
+            compare_clipboard: "剪貼簿快速比對",
+            close_tab: "關閉目前分頁",
+            edit: "編輯",
+            view: "檢視",
+            command_palette: "命令面板…",
+            zoom_in: "放大字體",
+            zoom_out: "縮小字體",
+            zoom_reset: "重設字體大小",
+            window: "視窗",
+            help: "說明",
+            shortcuts: "快捷鍵一覽",
+            about_dialog: "關於 ClearDiff",
+        },
+        "es-ES" => MacMenuLabels {
+            preferences: "Ajustes…",
+            file: "Archivo",
+            new_compare: "Nueva comparación",
+            compare_clipboard: "Comparar portapapeles",
+            close_tab: "Cerrar pestaña",
+            edit: "Edición",
+            view: "Visualización",
+            command_palette: "Paleta de comandos…",
+            zoom_in: "Aumentar tamaño de fuente",
+            zoom_out: "Reducir tamaño de fuente",
+            zoom_reset: "Restablecer tamaño de fuente",
+            window: "Ventana",
+            help: "Ayuda",
+            shortcuts: "Atajos de teclado",
+            about_dialog: "Acerca de ClearDiff",
+        },
+        "fr-FR" => MacMenuLabels {
+            preferences: "Réglages…",
+            file: "Fichier",
+            new_compare: "Nouvelle comparaison",
+            compare_clipboard: "Comparer le presse-papiers",
+            close_tab: "Fermer l'onglet",
+            edit: "Édition",
+            view: "Présentation",
+            command_palette: "Palette de commandes…",
+            zoom_in: "Agrandir la police",
+            zoom_out: "Réduire la police",
+            zoom_reset: "Taille réelle",
+            window: "Fenêtre",
+            help: "Aide",
+            shortcuts: "Raccourcis clavier",
+            about_dialog: "À propos de ClearDiff",
+        },
+        "pt-BR" => MacMenuLabels {
+            preferences: "Ajustes…",
+            file: "Arquivo",
+            new_compare: "Nova comparação",
+            compare_clipboard: "Comparar área de transferência",
+            close_tab: "Fechar aba",
+            edit: "Editar",
+            view: "Visualizar",
+            command_palette: "Paleta de comandos…",
+            zoom_in: "Aumentar fonte",
+            zoom_out: "Diminuir fonte",
+            zoom_reset: "Tamanho padrão",
+            window: "Janela",
+            help: "Ajuda",
+            shortcuts: "Atalhos de teclado",
+            about_dialog: "Sobre o ClearDiff",
+        },
+        "ru-RU" => MacMenuLabels {
+            preferences: "Настройки…",
+            file: "Файл",
+            new_compare: "Новое сравнение",
+            compare_clipboard: "Сравнить буфер обмена",
+            close_tab: "Закрыть вкладку",
+            edit: "Правка",
+            view: "Вид",
+            command_palette: "Палитра команд…",
+            zoom_in: "Увеличить шрифт",
+            zoom_out: "Уменьшить шрифт",
+            zoom_reset: "Сбросить масштаб",
+            window: "Окно",
+            help: "Справка",
+            shortcuts: "Сочетания клавиш",
+            about_dialog: "О ClearDiff",
+        },
+        "ar-SA" => MacMenuLabels {
+            preferences: "الإعدادات…",
+            file: "ملف",
+            new_compare: "مقارنة جديدة",
+            compare_clipboard: "مقارنة الحافظة",
+            close_tab: "إغلاق علامة التبويب",
+            edit: "تحرير",
+            view: "عرض",
+            command_palette: "لوحة الأوامر…",
+            zoom_in: "تكبير الخط",
+            zoom_out: "تصغير الخط",
+            zoom_reset: "الحجم الفعلي",
+            window: "نافذة",
+            help: "مساعدة",
+            shortcuts: "اختصارات لوحة المفاتيح",
+            about_dialog: "حول ClearDiff",
+        },
+        "hi-IN" => MacMenuLabels {
+            preferences: "सेटिंग्स…",
+            file: "फ़ाइल",
+            new_compare: "नई तुलना",
+            compare_clipboard: "क्लिपबोर्ड तुलना",
+            close_tab: "टैब बंद करें",
+            edit: "संपादित करें",
+            view: "दृश्य",
+            command_palette: "कमांड पैलेट…",
+            zoom_in: "फ़ॉन्ट बड़ा करें",
+            zoom_out: "फ़ॉन्ट छोटा करें",
+            zoom_reset: "डिफ़ॉल्ट आकार",
+            window: "विंडो",
+            help: "सहायता",
+            shortcuts: "कीबोर्ड शॉर्टकट",
+            about_dialog: "ClearDiff के बारे में",
+        },
+        "bn-BD" => MacMenuLabels {
+            preferences: "সেটিংস…",
+            file: "ফাইল",
+            new_compare: "নতুন তুলনা",
+            compare_clipboard: "ক্লিপবোর্ড তুলনা",
+            close_tab: "ট্যাব বন্ধ করুন",
+            edit: "সম্পাদনা",
+            view: "দৃশ্য",
+            command_palette: "কমান্ড প্যালেট…",
+            zoom_in: "ফন্ট বড় করুন",
+            zoom_out: "ফন্ট ছোট করুন",
+            zoom_reset: "আসল আকার",
+            window: "উইন্ডো",
+            help: "সাহায্য",
+            shortcuts: "কীবোর্ড শর্টকাট",
+            about_dialog: "ClearDiff সম্পর্কে",
+        },
+        "id-ID" => MacMenuLabels {
+            preferences: "Pengaturan…",
+            file: "Berkas",
+            new_compare: "Perbandingan Baru",
+            compare_clipboard: "Bandingkan Papan Klip",
+            close_tab: "Tutup Tab",
+            edit: "Sunting",
+            view: "Tampilan",
+            command_palette: "Palet Perintah…",
+            zoom_in: "Perbesar Font",
+            zoom_out: "Perkecil Font",
+            zoom_reset: "Ukuran Normal",
+            window: "Jendela",
+            help: "Bantuan",
+            shortcuts: "Pintasan Keyboard",
+            about_dialog: "Tentang ClearDiff",
+        },
+        _ => MacMenuLabels {
+            preferences: "Settings…",
+            file: "File",
+            new_compare: "New Comparison",
+            compare_clipboard: "Compare Clipboard",
+            close_tab: "Close Tab",
+            edit: "Edit",
+            view: "View",
+            command_palette: "Command Palette…",
+            zoom_in: "Zoom In",
+            zoom_out: "Zoom Out",
+            zoom_reset: "Actual Size",
+            window: "Window",
+            help: "Help",
+            shortcuts: "Keyboard Shortcuts",
+            about_dialog: "About ClearDiff",
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn build_macos_menu<R: tauri::Runtime>(
     app_handle: &tauri::AppHandle<R>,
     pref_locale: &str,
 ) -> tauri::Result<tauri::menu::Menu<R>> {
-    use tauri::menu::{AboutMetadata, Menu, PredefinedMenuItem, Submenu, WINDOW_SUBMENU_ID};
+    use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu, WINDOW_SUBMENU_ID};
 
     let loc = resolve_macos_menu_locale(pref_locale);
-    let (edit_label, view_label, window_label) = match loc {
-        "zh-CN" => ("编辑", "视图", "窗口"),
-        "zh-TW" => ("編輯", "檢視", "視窗"),
-        "es-ES" => ("Edición", "Visualización", "Ventana"),
-        "fr-FR" => ("Édition", "Présentation", "Fenêtre"),
-        "pt-BR" => ("Editar", "Visualizar", "Janela"),
-        "ru-RU" => ("Правка", "Вид", "Окно"),
-        "ar-SA" => ("تحرير", "عرض", "نافذة"),
-        "hi-IN" => ("संपादित करें", "दृश्य", "विंडो"),
-        "bn-BD" => ("সম্পাদনা", "দৃশ্য", "উইন্ডো"),
-        "id-ID" => ("Sunting", "Tampilan", "Jendela"),
-        _ => ("Edit", "View", "Window"),
-    };
+    let lbl = mac_menu_labels(loc);
 
     let pkg_info = app_handle.package_info();
     let config = app_handle.config();
@@ -207,6 +407,7 @@ fn build_macos_menu<R: tauri::Runtime>(
         ..Default::default()
     };
 
+    let prefs_item = MenuItem::with_id(app_handle, "preferences", lbl.preferences, true, Some("CmdOrCtrl+,"))?;
     let app_menu = Submenu::with_items(
         app_handle,
         pkg_info.name.clone(),
@@ -214,18 +415,42 @@ fn build_macos_menu<R: tauri::Runtime>(
         &[
             &PredefinedMenuItem::about(app_handle, None, Some(about_metadata))?,
             &PredefinedMenuItem::separator(app_handle)?,
+            &prefs_item,
+            &PredefinedMenuItem::separator(app_handle)?,
             &PredefinedMenuItem::services(app_handle, None)?,
             &PredefinedMenuItem::separator(app_handle)?,
             &PredefinedMenuItem::hide(app_handle, None)?,
             &PredefinedMenuItem::hide_others(app_handle, None)?,
+            &PredefinedMenuItem::show_all(app_handle, None)?,
             &PredefinedMenuItem::separator(app_handle)?,
             &PredefinedMenuItem::quit(app_handle, None)?,
         ],
     )?;
 
+    let new_tab_item = MenuItem::with_id(app_handle, "new-tab", lbl.new_compare, true, Some("CmdOrCtrl+N"))?;
+    let clip_item = MenuItem::with_id(
+        app_handle,
+        "clipboard-compare",
+        lbl.compare_clipboard,
+        true,
+        Some("CmdOrCtrl+Shift+V"),
+    )?;
+    let close_tab_item = MenuItem::with_id(app_handle, "close-tab", lbl.close_tab, true, Some("CmdOrCtrl+W"))?;
+    let file_menu = Submenu::with_items(
+        app_handle,
+        lbl.file,
+        true,
+        &[
+            &new_tab_item,
+            &clip_item,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &close_tab_item,
+        ],
+    )?;
+
     let edit_menu = Submenu::with_items(
         app_handle,
-        edit_label,
+        lbl.edit,
         true,
         &[
             &PredefinedMenuItem::undo(app_handle, None)?,
@@ -238,18 +463,29 @@ fn build_macos_menu<R: tauri::Runtime>(
         ],
     )?;
 
+    let palette_item = MenuItem::with_id(app_handle, "palette", lbl.command_palette, true, Some("CmdOrCtrl+K"))?;
+    let zoom_in_item = MenuItem::with_id(app_handle, "zoom-in", lbl.zoom_in, true, Some("CmdOrCtrl+="))?;
+    let zoom_out_item = MenuItem::with_id(app_handle, "zoom-out", lbl.zoom_out, true, Some("CmdOrCtrl+-"))?;
+    let zoom_reset_item = MenuItem::with_id(app_handle, "zoom-reset", lbl.zoom_reset, true, Some("CmdOrCtrl+0"))?;
     let view_menu = Submenu::with_items(
         app_handle,
-        view_label,
+        lbl.view,
         true,
-        &[&PredefinedMenuItem::fullscreen(app_handle, None)?],
+        &[
+            &palette_item,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &zoom_in_item,
+            &zoom_out_item,
+            &zoom_reset_item,
+            &PredefinedMenuItem::separator(app_handle)?,
+            &PredefinedMenuItem::fullscreen(app_handle, None)?,
+        ],
     )?;
 
-    // Omit close_window so Cmd+W closes the active diff tab instead of the entire app window.
     let window_menu = Submenu::with_id_and_items(
         app_handle,
         WINDOW_SUBMENU_ID,
-        window_label,
+        lbl.window,
         true,
         &[
             &PredefinedMenuItem::minimize(app_handle, None)?,
@@ -257,10 +493,26 @@ fn build_macos_menu<R: tauri::Runtime>(
         ],
     )?;
 
+    let shortcuts_item = MenuItem::with_id(app_handle, "shortcuts", lbl.shortcuts, true, None::<&str>)?;
+    let about_dialog_item = MenuItem::with_id(app_handle, "about", lbl.about_dialog, true, None::<&str>)?;
+    let help_menu = Submenu::with_items(
+        app_handle,
+        lbl.help,
+        true,
+        &[&shortcuts_item, &PredefinedMenuItem::separator(app_handle)?, &about_dialog_item],
+    )?;
+
     Menu::with_items(
         app_handle,
-        &[&app_menu, &edit_menu, &view_menu, &window_menu],
+        &[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu, &help_menu],
     )
+}
+
+#[cfg(target_os = "macos")]
+pub fn refresh_macos_menu(app_handle: &tauri::AppHandle, pref_locale: &str) {
+    if let Ok(menu) = build_macos_menu(app_handle, pref_locale) {
+        let _ = app_handle.set_menu(menu);
+    }
 }
 
 fn is_portable_exe_name(exe_path: &Path) -> bool {
@@ -478,11 +730,43 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .enable_macos_default_menu(false)
         .plugin(tauri_plugin_dialog::init());
-    #[cfg(not(feature = "mac-app-store"))]
+    #[cfg(all(feature = "updater", not(feature = "mac-app-store")))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_menu_event(|app_handle, event| {
+        use tauri::Emitter as _;
+        let id = event.id().as_ref();
+        if matches!(
+            id,
+            "preferences"
+                | "new-tab"
+                | "clipboard-compare"
+                | "close-tab"
+                | "palette"
+                | "zoom-in"
+                | "zoom-out"
+                | "zoom-reset"
+                | "shortcuts"
+                | "about"
+        ) {
+            if let Some(win) = app_handle.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+            let _ = app_handle.emit("cleardiff://menu-action", id);
+        }
+    });
 
     let app = builder
         .setup(move |app| {
+            #[cfg(all(feature = "updater", not(feature = "mac-app-store")))]
+            let _ = app.add_capability(
+                tauri::ipc::CapabilityBuilder::new("updater")
+                    .window("main")
+                    .permission("updater:default"),
+            );
+
             #[cfg(target_os = "windows")]
             install_webview2_permission_guard(app);
 
@@ -596,6 +880,7 @@ pub fn run() {
             commands::delete_path_cmd,
             commands::touch_path_cmd,
             commands::export_folder_diff_html_cmd,
+            commands::save_folder_snapshot_cmd,
             commands::compare_table_files_cmd,
             commands::compare_table_texts_cmd,
             commands::save_table_cell_edits_cmd,
@@ -647,6 +932,7 @@ pub fn run() {
             commands::save_remote_profile_cmd,
             commands::delete_remote_profile_cmd,
             commands::test_remote_profile_cmd,
+            commands::compute_file_checksums_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ClearDiff application");
@@ -661,6 +947,19 @@ pub fn run() {
                 }
                 macos_bookmarks::stop_all_bookmarks();
                 commands::cleanup_virtual_blob_cache();
+            }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows {
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             tauri::RunEvent::Opened { urls } => {

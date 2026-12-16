@@ -255,7 +255,7 @@ async function handleVerifyAuditLog() {
 
 async function handleImportExternalConfig() {
   if (importBusy.value) return;
-  const picked = await pickFile(t('prefMigrationBtn'), 'BC / WinMerge', ['xml', 'WinMerge', 'winmerge', 'flt']);
+  const picked = await pickFile(t('prefMigrationBtn'), 'Session / Filter Config', ['xml', 'WinMerge', 'winmerge', 'flt']);
   if (!picked) return;
   importBusy.value = true;
   try {

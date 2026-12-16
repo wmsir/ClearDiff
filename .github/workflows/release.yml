@@ -365,7 +365,7 @@ jobs:
   build-macos-appstore:
     name: Build macOS App Store (Universal Sandbox)
     needs: verify
-    if: ${{ inputs.build_mas == true }}
+    if: ${{ inputs.build_mas == true || startsWith(github.ref, 'refs/tags/v') }}
     runs-on: macos-15
     env:
       VERSION: ${{ needs.verify.outputs.version }}
@@ -404,18 +404,23 @@ jobs:
             --target universal-apple-darwin \
             --bundles app \
             --features mac-app-store \
-            -c src-tauri/tauri.mas.conf.json
+            -c src-tauri/tauri.mas.conf.json \
+            -- --no-default-features
 
           APP_BUNDLE="target/universal-apple-darwin/release/bundle/macos/ClearDiff.app"
           test -d "$APP_BUNDLE"
           test -f "$APP_BUNDLE/Contents/Resources/PrivacyInfo.xcprivacy"
-          test -f "$APP_BUNDLE/Contents/Resources/en.lproj/InfoPlist.strings"
-          test -f "$APP_BUNDLE/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
-          test -f "$APP_BUNDLE/Contents/Resources/zh-Hant.lproj/InfoPlist.strings"
+          for loc in en zh-Hans zh-Hant hi es ar fr bn pt-BR ru id; do
+            test -f "$APP_BUNDLE/Contents/Resources/${loc}.lproj/InfoPlist.strings"
+          done
           plutil -lint "$APP_BUNDLE/Contents/Info.plist"
           plutil -lint "$APP_BUNDLE/Contents/Resources/PrivacyInfo.xcprivacy"
           plutil -lint src-tauri/Entitlements.mas.plist
           lipo -info "$APP_BUNDLE/Contents/MacOS/ClearDiff"
+          if strings "$APP_BUNDLE/Contents/MacOS/ClearDiff" | grep -q "tauri_plugin_updater"; then
+            echo "::error::MAS binary must not link tauri_plugin_updater!"
+            exit 1
+          fi
 
       - name: Sign & package Mac App Store .pkg (or verification zip when MAS certs unset)
         shell: bash
@@ -445,7 +450,7 @@ jobs:
               echo "$APPLE_MAS_PROVISIONING_PROFILE" | base64 --decode > "$APP_BUNDLE/Contents/embedded.provisionprofile"
             fi
 
-            codesign --force --deep --options runtime --timestamp \
+            codesign --force --deep --timestamp \
               --entitlements src-tauri/Entitlements.mas.plist \
               --sign "$APPLE_MAS_APP_IDENTITY" \
               "$APP_BUNDLE"

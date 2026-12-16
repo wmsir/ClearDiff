@@ -7,6 +7,16 @@ import { activeLocale, localeTag, t, zhHansToZhHant } from '../i18n';
 import { compareImages, isTauriRuntime, pickFile, saveBinaryDataUrl } from '../api/ipc';
 import type { ImageCompareResult, ImageDiffStats, ImageMetaDto } from '../api/types';
 import { formatBytes } from '../utils/format';
+import {
+  computeRgbHistogram,
+  displayToImageCoords,
+  histogramToSvgPoints,
+  imageToDisplayCoords,
+  isolateColorChannelRgba,
+  type ChannelHistogram,
+  type ColorChannelMode,
+  type RotationDeg,
+} from '../utils/imageAnalysis';
 
 // ---------- Local types mirroring crates/cleardiff-media (until wired in api/types.ts) ----------
 
@@ -186,6 +196,21 @@ const LOCAL_I18N: Record<'zh-CN' | 'en-US', Record<string, string>> = {
     exportDiffPng: '导出差异图',
     exportDiffPngTitle: '将差异热力图保存为 PNG 文件',
     exportDiffPngOk: '已导出差异图：',
+    channelLabel: '通道',
+    channelRgb: 'RGB 彩色',
+    channelR: 'R 红色通道',
+    channelG: 'G 绿色通道',
+    channelB: 'B 蓝色通道',
+    channelA: 'A 透明通道',
+    channelLuma: 'Luma 亮度',
+    rotateTitle: '顺时针旋转 90°（非破坏性预览）',
+    flipHTitle: '水平镜像翻转',
+    flipVTitle: '垂直镜像翻转',
+    resetTransformTitle: '重置旋转与镜像',
+    histogramBtn: '直方图',
+    histogramTitle: '切换左右双侧 RGB / 亮度直方图面板',
+    histogramMean: '均亮',
+    histogramStd: '对比度 σ',
   },
   'en-US': {
     leftPlaceholder: 'Left image path...',
@@ -255,6 +280,21 @@ const LOCAL_I18N: Record<'zh-CN' | 'en-US', Record<string, string>> = {
     exportDiffPng: 'Export Diff PNG',
     exportDiffPngTitle: 'Save the difference overlay as a PNG file',
     exportDiffPngOk: 'Exported diff image: ',
+    channelLabel: 'Channel',
+    channelRgb: 'RGB Color',
+    channelR: 'Red (R)',
+    channelG: 'Green (G)',
+    channelB: 'Blue (B)',
+    channelA: 'Alpha (A)',
+    channelLuma: 'Luminance',
+    rotateTitle: 'Rotate 90° CW (non-destructive preview)',
+    flipHTitle: 'Flip horizontally',
+    flipVTitle: 'Flip vertically',
+    resetTransformTitle: 'Reset rotation & flip',
+    histogramBtn: 'Histogram',
+    histogramTitle: 'Toggle dual Left/Right RGB & luminance histogram overlay',
+    histogramMean: 'Mean',
+    histogramStd: 'Contrast σ',
   },
 };
 
@@ -328,8 +368,15 @@ const ignoreAlpha = ref(readOptBool(props.defaultOptions, 'ignoreAlpha', false))
 const showBbox = ref(readOptBool(props.defaultOptions, 'showBbox', true));
 const showMetadata = ref(readOptBool(props.defaultOptions, 'showMetadata', false));
 const onlyDiffMeta = ref(readOptBool(props.defaultOptions, 'onlyDiffMeta', false));
+const showHistogram = ref(readOptBool(props.defaultOptions, 'showHistogram', false));
+const channelMode = ref<ColorChannelMode>('rgb');
+const rotationDeg = ref<RotationDeg>(0);
+const flipH = ref(false);
+const flipV = ref(false);
 const swipePercent = ref(50);
 const blendOpacity = ref(50);
+
+const hasTransform = computed(() => rotationDeg.value !== 0 || flipH.value || flipV.value);
 
 function emitDefaultOptions() {
   emit('update-default-options', {
@@ -339,7 +386,25 @@ function emitDefaultOptions() {
     showBbox: showBbox.value,
     showMetadata: showMetadata.value,
     onlyDiffMeta: onlyDiffMeta.value,
+    showHistogram: showHistogram.value,
   });
+}
+
+function toggleHistogram() {
+  showHistogram.value = !showHistogram.value;
+  emitDefaultOptions();
+}
+
+function rotate90Cw() {
+  rotationDeg.value = (((rotationDeg.value + 90) % 360) as RotationDeg);
+  if (result.value) fitToView(Math.max(1, scale.value));
+}
+
+function resetTransform() {
+  rotationDeg.value = 0;
+  flipH.value = false;
+  flipV.value = false;
+  if (result.value) fitToView(1);
 }
 
 function setViewMode(mode: ViewMode) {
@@ -388,18 +453,41 @@ const stageH = computed(() =>
 const zoomPercent = computed(() => Math.round(scale.value * 100));
 const isPixelated = computed(() => scale.value >= 2);
 
-const stageTransformStyle = computed(() => ({
-  width: `${stageW.value}px`,
-  height: `${stageH.value}px`,
-  transform: `translate3d(${(-viewCenterX.value * scale.value).toFixed(2)}px, ${(-viewCenterY.value * scale.value).toFixed(2)}px, 0) scale(${scale.value})`,
-}));
+const stageTransformStyle = computed(() => {
+  const tx = (-viewCenterX.value * scale.value).toFixed(2);
+  const ty = (-viewCenterY.value * scale.value).toFixed(2);
+  if (!hasTransform.value) {
+    return {
+      width: `${stageW.value}px`,
+      height: `${stageH.value}px`,
+      transform: `translate3d(${tx}px, ${ty}px, 0) scale(${scale.value})`,
+    };
+  }
+  const cx = stageW.value / 2;
+  const cy = stageH.value / 2;
+  const fx = flipH.value ? -1 : 1;
+  const fy = flipV.value ? -1 : 1;
+  return {
+    width: `${stageW.value}px`,
+    height: `${stageH.value}px`,
+    transform: `translate3d(${tx}px, ${ty}px, 0) scale(${scale.value}) translate(${cx}px, ${cy}px) rotate(${rotationDeg.value}deg) scale(${fx}, ${fy}) translate(${-cx}px, ${-cy}px)`,
+  };
+});
 
 function clampScale(s: number): number {
   return Math.min(MAX_SCALE, Math.max(MIN_SCALE, s));
 }
 
-function clampCenter(v: number, dim: number): number {
-  return Math.min(dim, Math.max(0, v));
+function clampCenterX(v: number): number {
+  const half = (rotationDeg.value % 180 === 0 ? stageW.value : stageH.value) / 2;
+  const cx = stageW.value / 2;
+  return Math.min(cx + half, Math.max(cx - half, v));
+}
+
+function clampCenterY(v: number): number {
+  const half = (rotationDeg.value % 180 === 0 ? stageH.value : stageW.value) / 2;
+  const cy = stageH.value / 2;
+  return Math.min(cy + half, Math.max(cy - half, v));
 }
 
 function getActiveViewportDims(): { width: number; height: number } {
@@ -423,7 +511,9 @@ function fitToView(maxAutoScale = MAX_SCALE) {
   const pad = 28;
   const availW = Math.max(32, width - pad);
   const availH = Math.max(32, height - pad);
-  const fit = Math.min(availW / stageW.value, availH / stageH.value, maxAutoScale);
+  const effW = rotationDeg.value % 180 === 0 ? stageW.value : stageH.value;
+  const effH = rotationDeg.value % 180 === 0 ? stageH.value : stageW.value;
+  const fit = Math.min(availW / effW, availH / effH, maxAutoScale);
   scale.value = clampScale(fit);
   viewCenterX.value = stageW.value / 2;
   viewCenterY.value = stageH.value / 2;
@@ -447,10 +537,21 @@ function zoomToBbox() {
   const { width, height } = getActiveViewportDims();
   const availW = Math.max(48, width - 48);
   const availH = Math.max(48, height - 48);
-  const fit = Math.min(availW / Math.max(box.width, 8), availH / Math.max(box.height, 8));
+  const effBW = rotationDeg.value % 180 === 0 ? box.width : box.height;
+  const effBH = rotationDeg.value % 180 === 0 ? box.height : box.width;
+  const fit = Math.min(availW / Math.max(effBW, 8), availH / Math.max(effBH, 8));
   scale.value = clampScale(fit);
-  viewCenterX.value = clampCenter(box.x + box.width / 2, stageW.value);
-  viewCenterY.value = clampCenter(box.y + box.height / 2, stageH.value);
+  const disp = imageToDisplayCoords(
+    box.x + box.width / 2,
+    box.y + box.height / 2,
+    stageW.value,
+    stageH.value,
+    rotationDeg.value,
+    flipH.value,
+    flipV.value,
+  );
+  viewCenterX.value = clampCenterX(disp.sx);
+  viewCenterY.value = clampCenterY(disp.sy);
 }
 
 function clientToImageCoords(
@@ -461,8 +562,17 @@ function clientToImageCoords(
   const rect = el.getBoundingClientRect();
   const mx = clientX - rect.left - rect.width / 2;
   const my = clientY - rect.top - rect.height / 2;
-  const imgX = viewCenterX.value + mx / scale.value;
-  const imgY = viewCenterY.value + my / scale.value;
+  const sx = viewCenterX.value + mx / scale.value;
+  const sy = viewCenterY.value + my / scale.value;
+  const { imgX, imgY } = displayToImageCoords(
+    sx,
+    sy,
+    stageW.value,
+    stageH.value,
+    rotationDeg.value,
+    flipH.value,
+    flipV.value,
+  );
   return {
     imgX,
     imgY,
@@ -481,15 +591,15 @@ function onViewportWheel(e: WheelEvent, pane: PaneKind) {
   const mx = e.clientX - rect.left - rect.width / 2;
   const my = e.clientY - rect.top - rect.height / 2;
   const oldScale = scale.value;
-  const imgX = viewCenterX.value + mx / oldScale;
-  const imgY = viewCenterY.value + my / oldScale;
+  const sx = viewCenterX.value + mx / oldScale;
+  const sy = viewCenterY.value + my / oldScale;
 
   // Exponential factor feels consistent across mouse wheels and precision trackpads
   const factor = Math.min(1.4, Math.max(0.7, Math.exp(-e.deltaY * 0.0015)));
   const nextScale = clampScale(oldScale * factor);
   scale.value = nextScale;
-  viewCenterX.value = clampCenter(imgX - mx / nextScale, stageW.value);
-  viewCenterY.value = clampCenter(imgY - my / nextScale, stageH.value);
+  viewCenterX.value = clampCenterX(sx - mx / nextScale);
+  viewCenterY.value = clampCenterY(sy - my / nextScale);
 
   updateHoverAtClient(el, e.clientX, e.clientY, pane);
 }
@@ -530,8 +640,8 @@ function onViewportPointerMove(e: PointerEvent, pane: PaneKind) {
     if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
       panMoved = true;
     }
-    viewCenterX.value = clampCenter(panStartCenterX - dx / scale.value, stageW.value);
-    viewCenterY.value = clampCenter(panStartCenterY - dy / scale.value, stageH.value);
+    viewCenterX.value = clampCenterX(panStartCenterX - dx / scale.value);
+    viewCenterY.value = clampCenterY(panStartCenterY - dy / scale.value);
   }
   updateHoverAtClient(el, e.clientX, e.clientY, pane);
 }
@@ -619,6 +729,42 @@ const leftBuffer = ref<PixelBuffer | null>(null);
 const rightBuffer = ref<PixelBuffer | null>(null);
 const diffBuffer = ref<PixelBuffer | null>(null);
 const clientFallbackBbox = ref<DiffBoundingBox | null>(null);
+
+function renderIsolatedChannelDataUrl(buf: PixelBuffer | null, mode: ColorChannelMode): string | null {
+  if (!buf || mode === 'rgb') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = buf.width;
+  canvas.height = buf.height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const isolated = isolateColorChannelRgba(buf.data, mode);
+  const imgData = ctx.createImageData(buf.width, buf.height);
+  imgData.data.set(isolated);
+  ctx.putImageData(imgData, 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+const displayLeftUrl = computed<string>(() => {
+  if (!result.value) return '';
+  if (channelMode.value === 'rgb') return result.value.left.dataUrl;
+  return renderIsolatedChannelDataUrl(leftBuffer.value, channelMode.value) ?? result.value.left.dataUrl;
+});
+
+const displayRightUrl = computed<string>(() => {
+  if (!result.value) return '';
+  if (channelMode.value === 'rgb') return result.value.right.dataUrl;
+  return renderIsolatedChannelDataUrl(rightBuffer.value, channelMode.value) ?? result.value.right.dataUrl;
+});
+
+const leftHistogram = computed<ChannelHistogram | null>(() => {
+  if (!showHistogram.value || !leftBuffer.value) return null;
+  return computeRgbHistogram(leftBuffer.value.data, leftBuffer.value.width, leftBuffer.value.height);
+});
+
+const rightHistogram = computed<ChannelHistogram | null>(() => {
+  if (!showHistogram.value || !rightBuffer.value) return null;
+  return computeRgbHistogram(rightBuffer.value.data, rightBuffer.value.width, rightBuffer.value.height);
+});
 
 const hoverPixel = ref<InspectedPixel | null>(null);
 const pinnedPixel = ref<InspectedPixel | null>(null);
@@ -1205,6 +1351,71 @@ onUnmounted(() => {
         </span>
       </button>
 
+      <div class="toolbar-sep" />
+
+      <select
+        v-model="channelMode"
+        class="select pic-channel-select"
+        :disabled="!result"
+        :title="tr('channelLabel')"
+        :aria-label="tr('channelLabel')"
+      >
+        <option value="rgb">{{ tr('channelRgb') }}</option>
+        <option value="r">{{ tr('channelR') }}</option>
+        <option value="g">{{ tr('channelG') }}</option>
+        <option value="b">{{ tr('channelB') }}</option>
+        <option value="a">{{ tr('channelA') }}</option>
+        <option value="luma">{{ tr('channelLuma') }}</option>
+      </select>
+
+      <div class="pic-zoom-group">
+        <button
+          class="btn sm"
+          :class="{ active: rotationDeg !== 0 }"
+          :disabled="!result"
+          :title="tr('rotateTitle')"
+          @click="rotate90Cw"
+        >
+          ↻{{ rotationDeg > 0 ? ` ${rotationDeg}°` : '' }}
+        </button>
+        <button
+          class="btn sm"
+          :class="{ active: flipH }"
+          :disabled="!result"
+          :title="tr('flipHTitle')"
+          @click="flipH = !flipH"
+        >
+          ⇆
+        </button>
+        <button
+          class="btn sm"
+          :class="{ active: flipV }"
+          :disabled="!result"
+          :title="tr('flipVTitle')"
+          @click="flipV = !flipV"
+        >
+          ⇅
+        </button>
+        <button
+          v-if="hasTransform"
+          class="btn sm ghost"
+          :title="tr('resetTransformTitle')"
+          @click="resetTransform"
+        >
+          ×
+        </button>
+      </div>
+
+      <button
+        class="btn sm"
+        :class="{ active: showHistogram }"
+        :disabled="!result"
+        :title="tr('histogramTitle')"
+        @click="toggleHistogram"
+      >
+        {{ tr('histogramBtn') }}
+      </button>
+
       <div style="flex: 1" />
       <button
         class="btn sm"
@@ -1359,6 +1570,38 @@ onUnmounted(() => {
       <span v-else class="insp-hint">{{ tr('inspectorHint') }}</span>
     </div>
 
+    <!-- Collapsible Dual RGB / Luminance Histogram Overlay -->
+    <div v-if="result && showHistogram" class="pic-hist-panel">
+      <div class="pic-hist-card">
+        <div class="pic-hist-head">
+          <span class="side-pill left">{{ tr('inspectorLeft') }}</span>
+          <span v-if="leftHistogram" class="mono pic-hist-meta">
+            {{ tr('histogramMean') }} {{ leftHistogram.meanLuma.toFixed(1) }} · {{ tr('histogramStd') }} {{ leftHistogram.stdLuma.toFixed(1) }}
+          </span>
+        </div>
+        <svg v-if="leftHistogram" class="pic-hist-svg" viewBox="0 0 256 64" preserveAspectRatio="none">
+          <polygon :points="histogramToSvgPoints(leftHistogram.luma, leftHistogram.maxCount, 256, 64)" class="hist-luma" />
+          <polygon :points="histogramToSvgPoints(leftHistogram.r, leftHistogram.maxCount, 256, 64)" class="hist-r" />
+          <polygon :points="histogramToSvgPoints(leftHistogram.g, leftHistogram.maxCount, 256, 64)" class="hist-g" />
+          <polygon :points="histogramToSvgPoints(leftHistogram.b, leftHistogram.maxCount, 256, 64)" class="hist-b" />
+        </svg>
+      </div>
+      <div class="pic-hist-card">
+        <div class="pic-hist-head">
+          <span class="side-pill right">{{ tr('inspectorRight') }}</span>
+          <span v-if="rightHistogram" class="mono pic-hist-meta">
+            {{ tr('histogramMean') }} {{ rightHistogram.meanLuma.toFixed(1) }} · {{ tr('histogramStd') }} {{ rightHistogram.stdLuma.toFixed(1) }}
+          </span>
+        </div>
+        <svg v-if="rightHistogram" class="pic-hist-svg" viewBox="0 0 256 64" preserveAspectRatio="none">
+          <polygon :points="histogramToSvgPoints(rightHistogram.luma, rightHistogram.maxCount, 256, 64)" class="hist-luma" />
+          <polygon :points="histogramToSvgPoints(rightHistogram.r, rightHistogram.maxCount, 256, 64)" class="hist-r" />
+          <polygon :points="histogramToSvgPoints(rightHistogram.g, rightHistogram.maxCount, 256, 64)" class="hist-g" />
+          <polygon :points="histogramToSvgPoints(rightHistogram.b, rightHistogram.maxCount, 256, 64)" class="hist-b" />
+        </svg>
+      </div>
+    </div>
+
     <!-- Main Visual Canvas Stage -->
     <div v-if="result" class="pic-stage">
       <!-- Mode 1: Tolerance Pixel Diff + Side Previews -->
@@ -1378,7 +1621,7 @@ onUnmounted(() => {
           >
             <div class="pic-transform-stage" :style="stageTransformStyle">
               <img
-                :src="result.left.dataUrl"
+                :src="displayLeftUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
                 :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
@@ -1462,7 +1705,7 @@ onUnmounted(() => {
           >
             <div class="pic-transform-stage" :style="stageTransformStyle">
               <img
-                :src="result.right.dataUrl"
+                :src="displayRightUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
                 :style="{ width: `${result.right.width}px`, height: `${result.right.height}px` }"
@@ -1507,7 +1750,7 @@ onUnmounted(() => {
           >
             <div class="pic-transform-stage" :style="stageTransformStyle">
               <img
-                :src="result.left.dataUrl"
+                :src="displayLeftUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
                 :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
@@ -1549,7 +1792,7 @@ onUnmounted(() => {
           >
             <div class="pic-transform-stage" :style="stageTransformStyle">
               <img
-                :src="result.right.dataUrl"
+                :src="displayRightUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
                 :style="{ width: `${result.right.width}px`, height: `${result.right.height}px` }"
@@ -1595,7 +1838,7 @@ onUnmounted(() => {
             <div class="pic-transform-stage" :style="stageTransformStyle">
               <div class="swipe-clip-layer" :style="{ clipPath: `inset(0 0 0 ${swipePercent}%)` }">
                 <img
-                  :src="result.right.dataUrl"
+                  :src="displayRightUrl"
                   class="stage-img"
                   :class="{ pixelated: isPixelated }"
                   :style="{ width: `${result.right.width}px`, height: `${result.right.height}px` }"
@@ -1605,7 +1848,7 @@ onUnmounted(() => {
               </div>
               <div class="swipe-clip-layer" :style="{ clipPath: `inset(0 ${100 - swipePercent}% 0 0)` }">
                 <img
-                  :src="result.left.dataUrl"
+                  :src="displayLeftUrl"
                   class="stage-img"
                   :class="{ pixelated: isPixelated }"
                   :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
@@ -1667,7 +1910,7 @@ onUnmounted(() => {
           >
             <div class="pic-transform-stage" :style="stageTransformStyle">
               <img
-                :src="result.left.dataUrl"
+                :src="displayLeftUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
                 :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
@@ -1675,7 +1918,7 @@ onUnmounted(() => {
                 alt="Left"
               />
               <img
-                :src="result.right.dataUrl"
+                :src="displayRightUrl"
                 class="stage-img"
                 :class="{ pixelated: isPixelated }"
                 :style="{
@@ -2201,5 +2444,67 @@ onUnmounted(() => {
   text-align: center;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.pic-channel-select {
+  height: 26px;
+  font-size: 11.5px;
+  padding: 0 6px;
+}
+
+.pic-hist-panel {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.pic-hist-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+
+.pic-hist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.pic-hist-meta {
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.pic-hist-svg {
+  width: 100%;
+  height: 58px;
+  display: block;
+  background: rgba(15, 23, 42, 0.04);
+  border-radius: 4px;
+}
+
+.hist-luma {
+  fill: rgba(148, 163, 184, 0.25);
+}
+
+.hist-r {
+  fill: rgba(239, 68, 68, 0.38);
+}
+
+.hist-g {
+  fill: rgba(34, 197, 94, 0.35);
+}
+
+.hist-b {
+  fill: rgba(59, 130, 246, 0.38);
 }
 </style>

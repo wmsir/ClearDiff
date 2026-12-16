@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default desktop capabilities for ClearDiff",
   "windows": ["main"],
-  "permissions": ["core:default", "core:window:allow-set-title", "dialog:default", "updater:default"]
+  "permissions": ["core:default", "core:window:allow-set-title", "dialog:default"]
 }

@@ -27,12 +27,12 @@ use cleardiff_diff::{
     PatchApplyResult, TextDiffOptions, TextDiffResult, ThreeWayMergeResult, UnifiedPatch,
 };
 use cleardiff_fs::{
-    compare_folders, compare_folders_three_way, copy_path, create_dir_path, delete_path_with_mode,
-    execute_folder_merge_with_options, execute_folder_sync_with_options, export_folder_diff_csv,
-    export_folder_diff_html_localized, find_duplicate_files, plan_folder_sync,
-    read_archive_entry_bytes, rename_path, touch_path, DuplicateGroup, FolderCompareOptions,
-    FolderCompareResult, FolderMergePlan, FolderMergeReport, SyncActionItem, SyncExecutionReport,
-    SyncPlan, SyncPreset,
+    compare_folders, compare_folders_three_way, compute_file_checksum, copy_path, create_dir_path,
+    delete_path_with_mode, execute_folder_merge_with_options, execute_folder_sync_with_options,
+    export_folder_diff_csv, export_folder_diff_html_localized, find_duplicate_files,
+    plan_folder_sync, read_archive_entry_bytes, rename_path, save_folder_snapshot, touch_path,
+    DuplicateGroup, FileChecksumDto, FolderCompareOptions, FolderCompareResult, FolderMergePlan,
+    FolderMergeReport, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
 };
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
@@ -323,10 +323,14 @@ pub fn open_external_url_cmd(url: String) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg(&validated)
-            .spawn()
-            .map_err(map_err)?;
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::{NSString, NSURL};
+        let ns_str = NSString::from_str(&validated);
+        let url = NSURL::URLWithString(&ns_str)
+            .ok_or_else(|| "无效的 URL / Invalid URL".to_string())?;
+        if !NSWorkspace::sharedWorkspace().openURL(&url) {
+            return Err("无法使用系统默认浏览器打开链接 / Failed to open URL via NSWorkspace".into());
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -931,19 +935,17 @@ pub async fn reveal_in_explorer_cmd(path: String) -> Result<(), String> {
         }
         #[cfg(target_os = "macos")]
         {
+            use objc2_app_kit::NSWorkspace;
+            use objc2_foundation::{NSArray, NSString, NSURL};
+            let ns_path = NSString::from_str(&clean);
+            let url = NSURL::fileURLWithPath(&ns_path);
+            let ws = NSWorkspace::sharedWorkspace();
             if abs.is_file() {
-                std::process::Command::new("open")
-                    .arg("-R")
-                    .arg("--")
-                    .arg(&clean)
-                    .spawn()
-                    .map_err(map_err)?;
-            } else {
-                std::process::Command::new("open")
-                    .arg("--")
-                    .arg(&clean)
-                    .spawn()
-                    .map_err(map_err)?;
+                let urls = NSArray::from_slice(&[&*url]);
+                ws.activateFileViewerSelectingURLs(&urls);
+            } else if !ws.openURL(&url) {
+                let urls = NSArray::from_slice(&[&*url]);
+                ws.activateFileViewerSelectingURLs(&urls);
             }
         }
         #[cfg(target_os = "linux")]
@@ -1065,15 +1067,23 @@ pub fn clear_recents_cmd(state: State<'_, AppState>) -> Result<SessionStoreData,
 
 #[tauri::command]
 pub fn save_preferences_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     mut preferences: AppPreferences,
 ) -> Result<AppPreferences, String> {
     enforce_policy_on_preferences(&mut preferences, &state.policy);
     let mut guard = state.store.write().map_err(map_err)?;
     let mut staged = guard.clone();
+    let prev_locale = staged.preferences.locale.clone();
     staged.preferences = preferences.clone();
     staged.save(&state.workspace_dir).map_err(map_err)?;
     *guard = staged;
+    #[cfg(target_os = "macos")]
+    if prev_locale != preferences.locale {
+        crate::refresh_macos_menu(&app, &preferences.locale);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, prev_locale);
     Ok(preferences)
 }
 
@@ -1842,6 +1852,25 @@ pub async fn touch_path_cmd(
 }
 
 #[tauri::command]
+pub async fn save_folder_snapshot_cmd(
+    root_path: String,
+    out_path: String,
+    include_hashes: bool,
+    options: Option<FolderCompareOptions>,
+) -> Result<usize, String> {
+    tokio::task::spawn_blocking(move || {
+        let root = resolve_user_path(&root_path)?;
+        let out = resolve_user_path(&out_path)?;
+        let opts = options.unwrap_or_default();
+        let snap = save_folder_snapshot(&root, &out, include_hashes, &opts)?;
+        Ok::<usize, cleardiff_core::CoreError>(snap.entries.len())
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn export_folder_diff_html_cmd(
     state: State<'_, AppState>,
     title: String,
@@ -1937,6 +1966,36 @@ pub async fn save_table_cell_edits_cmd(
         state.watcher.mark_self_write(&p);
     }
     Ok(res)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DualFileChecksumsDto {
+    pub left: FileChecksumDto,
+    pub right: FileChecksumDto,
+    pub identical: bool,
+}
+
+#[tauri::command]
+pub async fn compute_file_checksums_cmd(
+    left_path: String,
+    right_path: String,
+) -> Result<DualFileChecksumsDto, String> {
+    tokio::task::spawn_blocking(move || -> Result<DualFileChecksumsDto, String> {
+        let lp = resolve_user_path(&left_path).map_err(map_err)?;
+        let rp = resolve_user_path(&right_path).map_err(map_err)?;
+        let left = compute_file_checksum(&lp).map_err(map_err)?;
+        let right = compute_file_checksum(&rp).map_err(map_err)?;
+        let identical =
+            left.size == right.size && left.crc32 == right.crc32 && left.sha256 == right.sha256;
+        Ok(DualFileChecksumsDto {
+            left,
+            right,
+            identical,
+        })
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]

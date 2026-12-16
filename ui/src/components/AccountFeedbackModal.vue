@@ -19,6 +19,7 @@ const props = defineProps<{
   open: boolean;
   appVersion: string;
   platform: string;
+  isMacAppStore?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -281,7 +282,7 @@ async function handleMarkAllRead() {
                 <option value="feature">{{ t('fbCatFeature') }}</option>
                 <option value="bug">{{ t('fbCatBug') }}</option>
                 <option value="ux">{{ t('fbCatUx') }}</option>
-                <option value="license">{{ t('fbCatLicense') }}</option>
+                <option v-if="!props.isMacAppStore" value="license">{{ t('fbCatLicense') }}</option>
                 <option value="other">{{ t('fbCatOther') }}</option>
               </select>
               <div class="cd-fb-stars">

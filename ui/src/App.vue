@@ -202,6 +202,7 @@ let unlistenDragDrop: (() => void) | null = null;
 let unlistenExternalChange: (() => void) | null = null;
 let unlistenOpenCompare: (() => void) | null = null;
 let unlistenShellNotice: (() => void) | null = null;
+let unlistenMenuAction: (() => void) | null = null;
 let unlistenCloseRequested: (() => void) | null = null;
 let allowWindowCloseOnce = false;
 let isUnmounted = false;
@@ -2499,6 +2500,33 @@ onMounted(async () => {
         unlistenShellNotice = unlistenNotice;
       }
 
+      const unlistenMenu = await listen<string>('cleardiff://menu-action', (event) => {
+        const action = event.payload;
+        if (action === 'preferences') activeModal.value = 'preferences';
+        else if (action === 'about') activeModal.value = 'about';
+        else if (action === 'shortcuts') activeModal.value = 'shortcuts';
+        else if (action === 'palette') activeModal.value = activeModal.value === 'palette' ? null : 'palette';
+        else if (action === 'new-tab') activeTabId.value = 'home';
+        else if (action === 'clipboard-compare') void launchClipboardCompare();
+        else if (action === 'close-tab' && activeTabId.value !== 'home') void closeTab(activeTabId.value);
+        else if (action === 'zoom-in' || action === 'zoom-out' || action === 'zoom-reset') {
+          const cur = store.value.preferences.fontSize || 13;
+          const nextSize =
+            action === 'zoom-reset'
+              ? 13
+              : action === 'zoom-in'
+                ? Math.min(24, cur + 1)
+                : Math.max(10, cur - 1);
+          void updatePrefs({ ...store.value.preferences, fontSize: nextSize }, true);
+          notify(t('zoomFontToast', { size: nextSize }), 'info');
+        }
+      });
+      if (isUnmounted) {
+        unlistenMenu();
+      } else {
+        unlistenMenuAction = unlistenMenu;
+      }
+
       // Guard desktop window close when any tab has unsaved edits
       const { getCurrentWindow } = await import('@tauri-apps/api/window');
       const win = getCurrentWindow();
@@ -2706,6 +2734,10 @@ onBeforeUnmount(() => {
   if (unlistenShellNotice) {
     unlistenShellNotice();
     unlistenShellNotice = null;
+  }
+  if (unlistenMenuAction) {
+    unlistenMenuAction();
+    unlistenMenuAction = null;
   }
   if (unlistenCloseRequested) {
     unlistenCloseRequested();
@@ -3374,6 +3406,7 @@ onBeforeUnmount(() => {
       :open="feedbackOpen"
       :app-version="appInfo?.version || FALLBACK_VERSION"
       :platform="platformLabel"
+      :is-mac-app-store="isMacAppStore"
       @close="feedbackOpen = false"
       @unread-change="(n) => (feedbackUnread = n)"
       @notify="(msg, lvl) => notify(msg, lvl || 'info')"

@@ -21,6 +21,7 @@ import {
   renamePath,
   revealInExplorer,
   saveExportReport,
+  saveFolderSnapshot,
   touchPath,
   upsertFilterPreset,
   writeClipboardText,
@@ -101,7 +102,7 @@ const STATUS_ORDER: Record<ExtFolderDiffStatus, number> = {
 };
 
 const DEFAULT_SYSTEM_EXCLUDES = ['.git', '.DS_Store', 'Thumbs.db'];
-const ARCHIVE_EXTENSIONS = ['zip', 'jar', 'war', 'ear', 'apk', 'aar', 'nupkg', 'vsix', 'whl', 'tar', 'gz', 'tgz', '7z'];
+const ARCHIVE_EXTENSIONS = ['zip', 'jar', 'war', 'ear', 'apk', 'aar', 'nupkg', 'vsix', 'whl', 'tar', 'gz', 'tgz', '7z', 'cdsnap'];
 const CRITERIA_VALUES: readonly CompareCriteria[] = ['timestampSize', 'binary', 'crc32', 'sha256', 'rulesBased'];
 const ROW_HEIGHT = 28;
 const VIRTUAL_THRESHOLD = 250;
@@ -615,8 +616,10 @@ async function browseSide(side: 'left' | 'right') {
 
 async function browseArchive(side: 'left' | 'right') {
   const file = await pickFile(
-    side === 'left' ? tr('选择左侧压缩包', 'Select left archive') : tr('选择右侧压缩包', 'Select right archive'),
-    tr('压缩包', 'Archives'),
+    side === 'left'
+      ? tr('选择左侧压缩包或目录快照 (.cdsnap)', 'Select left archive or snapshot (.cdsnap)')
+      : tr('选择右侧压缩包或目录快照 (.cdsnap)', 'Select right archive or snapshot (.cdsnap)'),
+    tr('压缩包 / 快照', 'Archives & Snapshots'),
     ARCHIVE_EXTENSIONS,
   );
   if (!file) return;
@@ -624,6 +627,51 @@ async function browseArchive(side: 'left' | 'right') {
   else rightInput.value = file;
   emit('update-paths', leftInput.value.trim(), rightInput.value.trim());
   if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+const snapshotBusy = ref(false);
+async function saveSideSnapshot(side: 'left' | 'right') {
+  const target = (side === 'left' ? leftInput.value : rightInput.value).trim();
+  if (!target || snapshotBusy.value) return;
+  snapshotBusy.value = true;
+  try {
+    const { include, exclude } = parseMasks(maskInput.value);
+    const snapOpts = {
+      criteria: criteria.value,
+      timestampToleranceSecs: effectiveToleranceSecs.value,
+      includeMasks: include,
+      excludeMasks: exclude,
+      ignoreEmptyDirs: ignoreEmptyDirs.value,
+      followSymlinks: false,
+      maxDepth: null,
+      detectRenames: detectRenames.value,
+      textRules: {
+        ignoreCase: false,
+        whitespace: 'exact' as const,
+        ignoreBlankLines: false,
+        ignoreLineEndings: true,
+        ignoreComments: false,
+        unimportantRegexes: [] as string[],
+        algorithm: 'myers' as const,
+        computeInline: false,
+      },
+    };
+    const saved = await saveFolderSnapshot(target, true, snapOpts, result.value, side);
+    if (saved) {
+      emit(
+        'notify',
+        tr(
+          `已保存目录快照（含 SHA-256 哈希，共 ${saved.count} 项）：${saved.path}`,
+          `Saved folder snapshot (${saved.count} entries with SHA-256): ${saved.path}`,
+        ),
+        'success',
+      );
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    snapshotBusy.value = false;
+  }
 }
 
 function swapSides() {
@@ -2291,6 +2339,15 @@ onBeforeUnmount(() => {
         <Icon name="textMerge" :size="13" />
         {{ tr('三方合并', '3-Way Merge') }}
       </button>
+      <button
+        class="btn sm"
+        :disabled="!leftInput || snapshotBusy"
+        :title="tr('将左侧目录保存为轻量离线快照 (.cdsnap，含 SHA-256)，日后无需保留原文件即可随时对比变更', 'Save Left folder as portable .cdsnap snapshot (with SHA-256) for future baseline comparisons')"
+        @click="saveSideSnapshot('left')"
+      >
+        <Icon name="archive" :size="12" />
+        {{ tr('保存快照', 'Snapshot') }}
+      </button>
       <button class="btn sm" :disabled="!result" @click="exportHtmlReport">
         <Icon name="download" :size="13" />
         {{ t('exportHtml') }}
@@ -2314,7 +2371,7 @@ onBeforeUnmount(() => {
           class="input mono"
           :list="leftPathAuto.listId"
           autocomplete="off"
-          :placeholder="tr('输入左侧目录或压缩包 (.zip/.tar/.tgz/.gz/.7z)...', 'Left folder or archive (.zip/.tar/.tgz/.gz/.7z)...')"
+          :placeholder="tr('输入左侧目录、压缩包或快照 (.zip/.tar/.7z/.cdsnap)...', 'Left folder, archive, or snapshot (.zip/.tar/.7z/.cdsnap)...')"
           @keydown.enter="runCompare()"
         />
         <datalist :id="leftPathAuto.listId">
@@ -2335,7 +2392,7 @@ onBeforeUnmount(() => {
           class="input mono"
           :list="rightPathAuto.listId"
           autocomplete="off"
-          :placeholder="tr('输入右侧目录或压缩包 (.zip/.tar/.tgz/.gz/.7z)...', 'Right folder or archive (.zip/.tar/.tgz/.gz/.7z)...')"
+          :placeholder="tr('输入右侧目录、压缩包或快照 (.zip/.tar/.7z/.cdsnap)...', 'Right folder, archive, or snapshot (.zip/.tar/.7z/.cdsnap)...')"
           @keydown.enter="runCompare()"
         />
         <datalist :id="rightPathAuto.listId">

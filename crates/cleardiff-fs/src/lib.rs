@@ -2,6 +2,7 @@ pub mod archive;
 pub mod compare;
 pub mod merge;
 pub mod ops;
+pub mod snapshot;
 pub mod sync;
 
 pub use archive::MAX_ARCHIVE_ENTRY_BYTES;
@@ -19,6 +20,10 @@ pub use merge::{
 pub use ops::{
     copy_path, create_dir_path, delete_path, delete_path_with_mode, read_archive_entry_bytes,
     rename_path, touch_path,
+};
+pub use snapshot::{
+    compute_file_checksum, create_folder_snapshot, save_folder_snapshot, FileChecksumDto,
+    FolderSnapshot, FolderSnapshotEntry, SNAPSHOT_FORMAT, SNAPSHOT_VERSION,
 };
 pub use sync::{
     execute_folder_sync, execute_folder_sync_with_options, plan_folder_sync, SyncActionItem,

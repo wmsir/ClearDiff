@@ -10,7 +10,8 @@ name = "cleardiff_app_lib"
 crate-type = ["rlib"]
 
 [features]
-default = []
+default = ["updater"]
+updater = ["dep:tauri-plugin-updater"]
 mac-app-store = []
 
 [[bin]]
@@ -31,7 +32,7 @@ cleardiff-git = { path = "../crates/cleardiff-git" }
 cleardiff-remote = { path = "../crates/cleardiff-remote" }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tauri-plugin-updater = "2"
+tauri-plugin-updater = { version = "2", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -53,6 +54,7 @@ arboard = { version = "3", default-features = false, features = ["wayland-data-c
 [target.'cfg(target_os = "macos")'.dependencies]
 base64.workspace = true
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace"] }
 objc2-foundation = { version = "0.3", features = ["NSURL", "NSData", "NSString", "NSError", "NSArray"] }
 
 [target.'cfg(windows)'.dependencies]

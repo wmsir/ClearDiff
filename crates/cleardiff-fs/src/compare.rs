@@ -8,7 +8,7 @@ use std::time::UNIX_EPOCH;
 
 use cleardiff_core::{
     archive_kind_from_name, clean_display_path, decode_bytes, decode_bytes_raw, is_archive_path,
-    is_probably_binary, validate_path, CoreError, CoreResult,
+    is_probably_binary, is_snapshot_path, validate_path, CoreError, CoreResult,
 };
 use cleardiff_diff::{diff_texts, TextDiffOptions};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -221,6 +221,9 @@ pub(crate) fn scan_directory(
     if is_archive_path(root) {
         return scan_archive(root, include_set, exclude_set, opts.max_depth);
     }
+    if is_snapshot_path(root) {
+        return crate::snapshot::scan_snapshot(root, include_set, exclude_set, opts.max_depth);
+    }
     if !root.is_dir() {
         return Err(CoreError::InvalidInput(format!(
             "路径不是文件夹或受支持的压缩包 / Not a folder or supported archive: {}",
@@ -362,7 +365,7 @@ fn read_chunk_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<u
     Ok(filled)
 }
 
-fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
+pub(crate) fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
     if let Some(c) = item.meta.crc32 {
         return Ok(c);
     }
@@ -1101,8 +1104,8 @@ pub fn compare_folders(
     Ok(FolderCompareResult {
         left_root: clean_display_path(left_root),
         right_root: clean_display_path(right_root),
-        left_is_archive: is_archive_path(left_root),
-        right_is_archive: is_archive_path(right_root),
+        left_is_archive: is_archive_path(left_root) || is_snapshot_path(left_root),
+        right_is_archive: is_archive_path(right_root) || is_snapshot_path(right_root),
         entries: nodes,
         stats,
     })
