@@ -702,7 +702,7 @@ jobs:
           cat <<EOF > release-body.md
           ## 明镜比对 ClearDiff \`${TAG}\` — 跨平台专业文件与目录对比合并工具
 
-          基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 独立打造，由 **FWPT.CN** 研发与维护，一次发布覆盖 **Windows (x64 & ARM64) / macOS (Apple Silicon & Intel) / Linux (x64 & ARM64) / 鸿蒙 PC** 与无头 CI 命令行。
+          基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 独立打造，由 **fwpt.cn** 研发与维护，一次发布覆盖 **Windows (x64 & ARM64) / macOS (Apple Silicon & Intel) / Linux (x64 & ARM64) / 鸿蒙 PC** 与无头 CI 命令行。
 
           > 国内高速镜像与自助购码：https://fwpt.cn/cleardiff.html ｜ 帮助文档：https://fwpt.cn/cleardiff-docs.html ｜ 隐私政策：https://fwpt.cn/cleardiff-privacy.html ｜ 商业授权：个人 Pro **¥29/年** 或 **¥79 永久买断**，团队版 **¥199/席位**。
 

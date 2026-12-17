@@ -35,9 +35,9 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "targets": "all",
-    "publisher": "FWPT.CN",
+    "publisher": "fwpt.cn",
     "homepage": "https://fwpt.cn/cleardiff.html",
-    "copyright": "Copyright © 2026 FWPT.CN. All rights reserved.",
+    "copyright": "Copyright © 2026 fwpt.cn. All rights reserved.",
     "license": "PolyForm-Noncommercial-1.0.0",
     "licenseFile": "../EULA.rtf",
     "category": "DeveloperTool",
@@ -45,7 +45,10 @@
     "longDescription": "ClearDiff is a native desktop comparison and synchronization suite supporting Folder Compare, Folder Sync, 3-Way Folder Merge, Text Compare, 3-Way Text Merge, Patch Apply, Table/Excel Compare, Hex Binary Compare, Picture Compare, and Git Branch/Commit Compare.",
     "fileAssociations": [
       {
-        "ext": ["diff", "patch"],
+        "ext": [
+          "diff",
+          "patch"
+        ],
         "name": "Unified Diff / Patch File",
         "description": "ClearDiff Unified Diff / Git Patch File",
         "role": "Editor",

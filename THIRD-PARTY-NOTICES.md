@@ -1,7 +1,7 @@
 # 第三方开源软件声明 / Third-Party Open-Source Notices
 
 > 本文件由 `scripts/generate_notices.py` 基于项目真实锁文件（`Cargo.lock` 与 `ui/package-lock.json`）自动生成。
-> **明镜比对 ClearDiff**（FWPT.CN）感谢下列所有开源项目作者与维护者的杰出贡献。
+> **明镜比对 ClearDiff**（fwpt.cn）感谢下列所有开源项目作者与维护者的杰出贡献。
 > 所有第三方组件的著作权归其各自权利人所有，并继续遵循其原始开源许可（主要为 MIT、Apache-2.0、BSD-2-Clause、BSD-3-Clause、ISC、MPL-2.0 与 Unicode-3.0）。
 
 ## 一、核心框架与关键依赖声明 / Key Open-Source Foundations

@@ -1,7 +1,7 @@
 # 明镜比对 ClearDiff 最终用户许可协议（EULA）、账号条款、升级与退款政策
 
 > **生效日期 / Effective Date**：2026 年 12 月 13 日（December 13, 2026）  
-> **版权与运营主体 / Licensor & Operator**：FWPT.CN（网站备案号：`陕ICP备2026025219号-1`，品牌：`FWPT.CN / 明镜比对 ClearDiff`）  
+> **版权与运营主体 / Licensor & Operator**：fwpt.cn（网站备案号：`陕ICP备2026025219号-1`，品牌：`fwpt.cn / 明镜比对 ClearDiff`）  
 > **官方网站**：https://fwpt.cn/cleardiff.html ｜ **帮助文档**：https://fwpt.cn/cleardiff-docs.html ｜ **在线协议**：https://fwpt.cn/cleardiff-terms.html ｜ **隐私政策**：https://fwpt.cn/cleardiff-privacy.html  
 > **技术支持与商务联系**：`admin@fwpt.cn`
 
@@ -66,7 +66,7 @@
 
 ## English Summary
 
-ClearDiff is developed and operated by **FWPT.CN**.
+ClearDiff is developed and operated by **fwpt.cn**.
 
 - **License Scope**: Personal, academic, nonprofit, and qualifying public-sector noncommercial use is free verbatim under [PolyForm Noncommercial License 1.0.0](./LICENSE) (`v1.0.16` and earlier remain MIT). Commercial, enterprise, CI/CD headless CLI, OEM, or monetized use requires an offline Ed25519 `.cdlic` Commercial License (Personal Pro ¥29/yr auto-upgrading to perpetual after 3 cumulative years or ¥79 perpetual; Team ¥199/seat perpetual; Enterprise custom).
 - **Optional FWPT OneID Account & Feedback (Desktop Only)**: Core comparison & merge features require zero login. Desktop users may optionally sign in with FWPT OneID to submit tracked feedback and read official replies. Credentials are stored in the OS credential vault (RAM-only in portable mode, never written to USB drives). Self-service permanent deletion is available inside the app; personal data is purged or anonymized within 15 business days.

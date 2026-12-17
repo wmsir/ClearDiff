@@ -2,6 +2,7 @@
   "name": "cleardiff-ui",
   "private": true,
   "version": "1.5.0",
+  "author": "fwpt.cn",
   "type": "module",
   "scripts": {
     "dev": "vite",

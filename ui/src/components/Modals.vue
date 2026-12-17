@@ -289,7 +289,7 @@ async function handleCopyIdeCommand(toolName: string, cmd: string) {
 const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 12 日）
 
 一、运营主体
-本应用（包名：cn.fwpt.cleardiff）由 FWPT.CN（主体备案号：陕ICP备2026025219号-1）开发与运营。
+本应用（包名：cn.fwpt.cleardiff）由 fwpt.cn（主体备案号：陕ICP备2026025219号-1）开发与运营。
 
 二、纯本地离线声明（零个人信息收集、零网络通信）
 1. 本应用为纯本地离线文件与目录对比合并工具，所有文件夹对比、三方合并、文本差异分析、补丁应用、CSV/JSON 表格比对、十六进制字节比对、图片像素对比及重复文件 SHA-256 扫描均完全在您的本机完成。
@@ -310,7 +310,7 @@ const HARMONY_PRIVACY_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期
 const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 12 日）
 
 1. 服务说明
-明镜比对 ClearDiff（cn.fwpt.cleardiff，由 FWPT.CN 开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
+明镜比对 ClearDiff（cn.fwpt.cleardiff，由 fwpt.cn 开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
 
 2. 本地文件操作提示
 文件夹同步、三方文件夹合并、原地编辑保存、重命名及删除操作会直接修改您主动授权选定的本地目录或文件。执行批量同步、覆盖或删除前，请仔细核对预览清单并做好重要文件备份。
@@ -324,7 +324,7 @@ const HARMONY_TERMS_TEXT = `明镜比对 ClearDiff 用户服务协议（更新�
 const HARMONY_PRIVACY_TEXT_EN = `ClearDiff Privacy Policy (Effective: Dec 12, 2026)
 
 1. Operator
-ClearDiff (cn.fwpt.cleardiff) is developed and operated by FWPT.CN (ICP: 陕ICP备2026025219号-1).
+ClearDiff (cn.fwpt.cleardiff) is developed and operated by fwpt.cn (ICP: 陕ICP备2026025219号-1).
 
 2. 100% Local Offline & Zero Data Collection
 - All folder compare, sync, 3-way merge, text diff, patch apply, table, hex, image pixel compare, and duplicate scan computations run completely locally offline.
@@ -352,7 +352,7 @@ Governed by the laws of the People's Republic of China. Online Terms: https://fw
 const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生效日期：2026 年 12 月 13 日）
 
 一、运营主体
-本软件（Windows / macOS / Linux 桌面版，标识：cn.fwpt.cleardiff）由 FWPT.CN（明镜比对 ClearDiff 开发团队，网站备案号：陕ICP备2026025219号-1）独立开发与运营。
+本软件（Windows / macOS / Linux 桌面版，标识：cn.fwpt.cleardiff）由 fwpt.cn（明镜比对 ClearDiff 开发团队，网站备案号：陕ICP备2026025219号-1）独立开发与运营。
 
 二、核心比对纯本地计算（免登录、绝不上传文件内容）
 1. 所有文件夹比较/同步/三方合并、文本与超 64MB 大文件分段比较、三路合并、补丁、办公文档正文比对、表格/Excel、十六进制、图片、Git 仓库审查及无头 CLI 报告均完全在本机离线执行，无需登录账号即可完整使用。
@@ -377,7 +377,7 @@ const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生
 const DESKTOP_PRIVACY_TEXT_EN = `ClearDiff Desktop Privacy Policy (Effective: Dec 13, 2026)
 
 1. Operator
-ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is operated by FWPT.CN (ICP: 陕ICP备2026025219号-1).
+ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is operated by fwpt.cn (ICP: 陕ICP备2026025219号-1).
 
 2. 100% Local Core Computation (No Login Required, Zero File Uploads)
 - All folder, text, >64 MB chunked large-file, 3-way merge, patch, Office/PDF, table/Excel, hex, image, Git review, and headless CLI operations run locally. File contents and local paths are NEVER uploaded.
@@ -437,7 +437,7 @@ Laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-
 const MAS_PRIVACY_TEXT = `明镜比对 ClearDiff（Mac App Store 沙盒版）隐私政策（生效日期：2026 年 12 月 15 日）
 
 一、运营主体
-本应用（标识：cn.fwpt.cleardiff）由 FWPT.CN 开发与运营。
+本应用（标识：cn.fwpt.cleardiff）由 fwpt.cn 开发与运营。
 
 二、纯本地沙盒计算与安全书签（零强制登录、零匿名统计）
 1. 所有文件夹比较/同步/三方合并、文本与超 64MB 大文件分段比较、三路合并、补丁预览应用、Office/PDF 正文提取、表格/Excel、十六进制与图片像素对比均在 macOS App Sandbox 内纯本地执行，绝不上传任何文件内容或目录路径。
@@ -454,7 +454,7 @@ const MAS_PRIVACY_TEXT = `明镜比对 ClearDiff（Mac App Store 沙盒版）隐
 const MAS_PRIVACY_TEXT_EN = `ClearDiff (Mac App Store Edition) Privacy Policy (Effective: Dec 15, 2026)
 
 1. Operator
-ClearDiff (cn.fwpt.cleardiff) is developed and operated by FWPT.CN.
+ClearDiff (cn.fwpt.cleardiff) is developed and operated by fwpt.cn.
 
 2. 100% Local Sandboxed Core & Security-Scoped Bookmarks (Zero Telemetry)
 - All folder compare/sync/3-way merge, text & >64 MB chunked diff, 3-way text merge, patch preview/apply, Office/PDF body extraction, table/Excel, hex, and picture comparisons run locally inside the macOS App Sandbox. File contents and paths are never uploaded.

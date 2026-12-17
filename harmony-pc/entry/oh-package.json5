@@ -3,7 +3,7 @@
   "version": "1.5.0",
   "description": "明镜比对 ClearDiff 鸿蒙 PC 主入口模块",
   "main": "",
-  "author": "FWPT.CN",
+  "author": "fwpt.cn",
   "license": "PolyForm-Noncommercial-1.0.0",
   "dependencies": {}
 }
