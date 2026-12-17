@@ -157,6 +157,132 @@ fn brand_dialog_title(title: Option<String>) -> String {
 }
 
 #[tauri::command]
+pub fn get_initial_locale_cmd() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegGetValueW(
+                hkey: isize,
+                lp_sub_key: *const u16,
+                lp_value: *const u16,
+                dw_flags: u32,
+                pdw_type: *mut u32,
+                pv_data: *mut u8,
+                pcb_data: *mut u32,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+            fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+        }
+
+        const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+        const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+        let subkey: Vec<u16> = "Software\\FWPT\\ClearDiff\0".encode_utf16().collect();
+        let value: Vec<u16> = "InstallLocale\0".encode_utf16().collect();
+        let mut reg_buf = [0u16; 64];
+        let mut byte_len: u32 = (reg_buf.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                reg_buf.as_mut_ptr() as *mut u8,
+                &mut byte_len,
+            )
+        };
+        if status == 0 && byte_len >= 2 {
+            let units = (byte_len as usize / 2).min(reg_buf.len());
+            let raw = String::from_utf16_lossy(&reg_buf[..units]);
+            let trimmed = raw.trim_matches('\0').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        let primary = lang_id & 0x03FF;
+        let mapped = match primary {
+            0x04 => match lang_id {
+                0x0404 | 0x0C04 | 0x1404 => Some("zh-TW"),
+                _ => Some("zh-CN"),
+            },
+            0x09 => Some("en"),
+            0x07 => Some("de"),
+            0x11 => Some("ja"),
+            0x39 => Some("hi"),
+            0x0C => Some("fr"),
+            0x19 => Some("ru"),
+            0x10 => Some("it"),
+            0x16 => Some("pt"),
+            0x12 => Some("ko"),
+            0x0A => Some("es"),
+            0x1F => Some("tr"),
+            0x21 => Some("id"),
+            0x13 => Some("nl"),
+            0x01 => Some("ar"),
+            0x2A => Some("vi"),
+            _ => None,
+        };
+        if let Some(code) = mapped {
+            return Some(code.to_string());
+        }
+
+        let mut loc_buf = [0u16; 85];
+        let len = unsafe { GetUserDefaultLocaleName(loc_buf.as_mut_ptr(), loc_buf.len() as i32) };
+        if len > 1 {
+            let s = String::from_utf16_lossy(&loc_buf[..(len as usize - 1)]);
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleLocale"])
+            .output()
+        {
+            if output.status.success() {
+                let s = String::from_utf8_lossy(&output.stdout);
+                let trimmed = s.trim().replace('_', "-");
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            let clean = val
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .split('@')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .replace('_', "-");
+            if !clean.is_empty()
+                && !clean.eq_ignore_ascii_case("C")
+                && !clean.eq_ignore_ascii_case("POSIX")
+            {
+                return Some(clean);
+            }
+        }
+    }
+
+    None
+}
+
+#[tauri::command]
 pub async fn check_for_update_cmd(
     state: State<'_, AppState>,
     channel: Option<String>,

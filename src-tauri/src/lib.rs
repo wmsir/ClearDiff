@@ -827,6 +827,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info_cmd,
             commands::check_for_update_cmd,
+            commands::get_initial_locale_cmd,
             commands::get_fwpt_account_cmd,
             commands::login_fwpt_account_cmd,
             commands::register_fwpt_account_cmd,

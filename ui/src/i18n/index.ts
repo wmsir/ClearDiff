@@ -1,51 +1,157 @@
 import { ref } from 'vue';
-import { buildProofreadZhTwDict, zhHansToZhHant } from './zhHant';
-import { AR } from './locales/ar';
-import { BN } from './locales/bn';
-import { ES } from './locales/es';
-import { FR } from './locales/fr';
-import { HI } from './locales/hi';
-import { ID } from './locales/id';
-import { PT } from './locales/pt';
-import { RU } from './locales/ru';
+import { zhHansToZhHant } from './zhHant';
+
+import en from './locales/en.json';
+import zhCN from './locales/zh-CN.json';
+import zhTW from './locales/zh-TW.json';
+import de from './locales/de.json';
+import ja from './locales/ja.json';
+import hi from './locales/hi.json';
+import fr from './locales/fr.json';
+import ru from './locales/ru.json';
+import it from './locales/it.json';
+import pt from './locales/pt.json';
+import ko from './locales/ko.json';
+import es from './locales/es.json';
+import trLocale from './locales/tr.json';
+import id from './locales/id.json';
+import nl from './locales/nl.json';
+import ar from './locales/ar.json';
+import vi from './locales/vi.json';
 
 export type Locale =
-  | 'en-US'
+  | 'en'
   | 'zh-CN'
   | 'zh-TW'
-  | 'hi-IN'
-  | 'es-ES'
-  | 'ar-SA'
-  | 'fr-FR'
-  | 'bn-BD'
-  | 'pt-BR'
-  | 'ru-RU'
-  | 'id-ID';
+  | 'de'
+  | 'ja'
+  | 'hi'
+  | 'fr'
+  | 'ru'
+  | 'it'
+  | 'pt'
+  | 'ko'
+  | 'es'
+  | 'tr'
+  | 'id'
+  | 'nl'
+  | 'ar'
+  | 'vi';
+
 export type LocalePreference = 'auto' | Locale;
 
-function matchLocaleTag(raw: string): Locale | null {
+export const SUPPORTED_LOCALES: readonly Locale[] = [
+  'en',
+  'zh-CN',
+  'zh-TW',
+  'de',
+  'ja',
+  'hi',
+  'fr',
+  'ru',
+  'it',
+  'pt',
+  'ko',
+  'es',
+  'tr',
+  'id',
+  'nl',
+  'ar',
+  'vi',
+] as const;
+
+const EN_DICT: Record<string, string> = en;
+const ZH_CN_DICT: Record<string, string> = zhCN;
+
+export const LOCALE_MESSAGES: Record<Locale, Record<string, string>> = {
+  en: EN_DICT,
+  'zh-CN': ZH_CN_DICT,
+  'zh-TW': zhTW,
+  de,
+  ja,
+  hi,
+  fr,
+  ru,
+  it,
+  pt,
+  ko,
+  es,
+  tr: trLocale,
+  id,
+  nl,
+  ar,
+  vi,
+};
+
+let hostInitialLocale: Locale | null = null;
+
+export function matchLocaleTag(raw: string | null | undefined): Locale | null {
   const tag = String(raw || '').trim().toLowerCase().replace(/_/g, '-');
   if (!tag) return null;
-  if (tag.startsWith('zh-tw') || tag.startsWith('zh-hk') || tag.startsWith('zh-mo') || tag.includes('hant')) {
+  if (
+    tag === 'zh-tw' ||
+    tag.startsWith('zh-tw-') ||
+    tag.startsWith('zh-hk') ||
+    tag.startsWith('zh-mo') ||
+    tag.includes('hant')
+  ) {
     return 'zh-TW';
   }
-  if (tag === 'zh' || tag.startsWith('zh-cn') || tag.startsWith('zh-sg') || tag.includes('hans') || tag.startsWith('zh-')) {
+  if (
+    tag === 'zh' ||
+    tag === 'zh-cn' ||
+    tag.startsWith('zh-cn-') ||
+    tag.startsWith('zh-sg') ||
+    tag.includes('hans') ||
+    tag.startsWith('zh-')
+  ) {
     return 'zh-CN';
   }
-  if (tag === 'hi' || tag.startsWith('hi-')) return 'hi-IN';
-  if (tag === 'es' || tag.startsWith('es-')) return 'es-ES';
-  if (tag === 'ar' || tag.startsWith('ar-')) return 'ar-SA';
-  if (tag === 'fr' || tag.startsWith('fr-')) return 'fr-FR';
-  if (tag === 'bn' || tag.startsWith('bn-')) return 'bn-BD';
-  if (tag === 'pt' || tag.startsWith('pt-')) return 'pt-BR';
-  if (tag === 'ru' || tag.startsWith('ru-')) return 'ru-RU';
-  if (tag === 'id' || tag.startsWith('id-') || tag === 'in' || tag.startsWith('in-')) return 'id-ID';
-  if (tag === 'en' || tag.startsWith('en-')) return 'en-US';
-  return null;
+  const primary = tag.split('-')[0];
+  switch (primary) {
+    case 'en':
+      return 'en';
+    case 'de':
+      return 'de';
+    case 'ja':
+      return 'ja';
+    case 'hi':
+      return 'hi';
+    case 'fr':
+      return 'fr';
+    case 'ru':
+      return 'ru';
+    case 'it':
+      return 'it';
+    case 'pt':
+      return 'pt';
+    case 'ko':
+      return 'ko';
+    case 'es':
+      return 'es';
+    case 'tr':
+      return 'tr';
+    case 'id':
+    case 'in':
+      return 'id';
+    case 'nl':
+      return 'nl';
+    case 'ar':
+      return 'ar';
+    case 'vi':
+      return 'vi';
+    default:
+      return null;
+  }
+}
+
+export function setHostInitialLocale(raw: string | null | undefined): void {
+  hostInitialLocale = matchLocaleTag(raw);
 }
 
 export function detectSystemLocale(): Locale {
-  if (typeof navigator === 'undefined') return 'en-US';
+  if (hostInitialLocale) return hostInitialLocale;
+  if (typeof navigator === 'undefined') return 'en';
   const candidates: string[] = [];
   if (Array.isArray(navigator.languages)) {
     candidates.push(...navigator.languages);
@@ -57,1372 +163,23 @@ export function detectSystemLocale(): Locale {
     const matched = matchLocaleTag(raw);
     if (matched) return matched;
   }
-  return 'en-US';
+  return 'en';
 }
 
 export function resolveLocale(pref?: string | null): Locale {
   const v = String(pref || '').trim();
   if (!v || v.toLowerCase() === 'auto') return detectSystemLocale();
-  return matchLocaleTag(v) ?? detectSystemLocale();
+  return matchLocaleTag(v) ?? 'en';
 }
 
 export const activeLocale = ref<Locale>(detectSystemLocale());
 
-const ZH: Record<string, string> = {
-  appName: '明镜比对 ClearDiff',
-  appWindowTitle: '明镜比对 ClearDiff — 专业文件与目录对比合并工具',
-  prefLocaleAuto: '跟随系统语言',
-  appSubtitle: '专业全平台文件与目录对比合并工具',
-  home: '主页',
-  newSession: '新建会话',
-  savedSessions: '已保存会话',
-  recentSessions: '最近打开',
-  demoPlayground: '一键体验示例',
-  folderCompare: '文件夹比较',
-  folderCompareDesc: '递归对比双侧目录或 ZIP 压缩包，支持时间/大小、二进制、CRC/SHA-256、规则对比与文件操作',
-  folderSync: '文件夹同步',
-  folderSyncDesc: '单向更新、镜像同步、双向智能同步，支持执行前预览差异动作清单与按项勾选',
-  folderMerge: '三方文件夹合并',
-  folderMergeDesc: '专业左 / 基准 / 右三方目录合并，自动合并无冲突变更、高亮冲突并直连三路文本合并',
-  textCompare: '文本比较',
-  textCompareDesc: '逐行与字符级内联差异，并直接提取 Word (.docx/.doc)、PDF、PPT (.pptx/.ppt)、ODT、RTF 正文；支持语法着色、忽略规则与 HTML/Patch 报告',
-  docExtractBanner: '正在对比从 {format} 提取的正文（不含图片、页眉页脚和版式）。Word 修订按接受后的正文参与对比；扫描版或加密 PDF 可能提不出文本。结果不能覆盖原文件。',
-  docOpenHex: '改用十六进制',
-  textMerge: '三路文本合并',
-  textMergeDesc: '左 / 基准 / 右三窗同步对比 + 底部实时合并输出，自动合并无冲突变更，一键裁决冲突块',
-  patchApply: '补丁应用与预览',
-  patchApplyDesc: '解析 Unified Diff / Git 补丁，支持模糊上下文匹配、偏移动态对齐、逐块预览与拒绝块检视',
-  tableCompare: '表格比较',
-  tableCompareDesc: '支持 CSV / TSV / JSON / Excel (.xlsx/.xls) 工作表，主键列智能对齐、数值容差与单元格级差异',
-  hexCompare: '十六进制比较',
-  hexCompareDesc: '分页高性能二进制对比，字节级差异定位、偏移跳转、实时多类型数据检视器与字节修改保存',
-  pictureCompare: '图片比较',
-  pictureCompareDesc: '像素级容差差异图、左右并排同步缩放、卷帘对比、透明度叠加与元数据完整比对',
-  gitCompare: 'Git 分支 / 提交对比',
-  gitCompareDesc: '专业 Git 代码审查工作台：目录树、单次提交、储藏 (Stash)、Git Blame、文件历史与一键三路解决冲突',
-  clipboardCompare: '剪贴板快速对比',
-  clipboardCompareDesc: '一键读取剪贴板文本打开空白工作区对比，支持 JSON/XML 格式化与按键排序语义比对 (Ctrl+Shift+V)',
-  duplicateFinder: '重复文件查找器',
-  duplicateFinderDesc: '按体积分桶 + 多核并行 SHA-256 流式哈希，精准扫描目录中的冗余重复文件并一键清理或比对',
-  quickTools: '效率工具',
-  gitRepo: 'Git 仓库',
-  gitRepoPlaceholder: '输入或选择本地 Git 仓库目录...',
-  gitLeftRef: '左侧引用',
-  gitRightRef: '右侧引用',
-  gitWorkingTree: 'WORKING_TREE (工作区当前文件)',
-  gitIndex: 'INDEX (暂存区 Staged)',
-  gitDirty: '有未提交改动',
-  gitClean: '工作区干净',
-  gitFilterModified: '修改',
-  gitFilterAdded: '新增',
-  gitFilterDeleted: '删除',
-  gitFilterRenamed: '重命名',
-  gitSearchFiles: '按文件名 / 路径筛选...',
-  gitCommitLog: '提交记录',
-  gitInlinePreview: '并排预览',
-  gitDifftoolConfig: 'Git Difftool 配置',
-  gitCheckoutLeft: '检出左版',
-  gitCheckoutRight: '检出右版',
-  gitNoChanges: '两个 Git 引用之间没有文件差异',
-  gitSelectRepoHint: '请选择任意本地 Git 仓库目录，即可对比分支、标签、提交、暂存区与工作区',
-  gitCompareCommit: '对比此提交',
-  gitSetLeft: '设为左',
-  gitSetRight: '设为右',
-  gitCopyPath: '复制相对路径',
-  gitPresetHeadWt: 'HEAD ⇄ 工作区',
-  gitPresetHeadIdx: 'HEAD ⇄ 暂存区',
-  gitPresetIdxWt: '暂存区 ⇄ 工作区',
-  gitPresetPrevHead: 'HEAD~1 ⇄ HEAD',
-  gitDifftoolTitle: '配置 ClearDiff 为 Git Difftool / Mergetool',
-  gitDifftoolApply: '一键写入全局配置',
-  gitCopyCmds: '复制命令',
-  gitFilterConflict: '冲突',
-  gitFilesTab: '变更文件',
-  gitCommitsTab: '提交历史',
-  gitTreeView: '目录树',
-  gitFlatView: '平铺',
-  gitCompactPackages: '压缩单层目录',
-  gitConflictsBanner: '检测到未解决的合并冲突',
-  gitResolveConflict: '三路合并解决冲突',
-  gitFileHistory: '文件提交历史',
-  gitBlame: 'Git Blame',
-  gitOpenHex: '以十六进制对比打开',
-  gitOpenPicture: '以图片对比打开',
-  gitOpenStandalone: '在新标签页打开完整对比',
-  viewSideBySide: '并排视图',
-  viewUnified: '统一视图',
-  collapseUnchanged: '折叠未变更',
-  wordLevelInline: '词级内联差异',
-  ignoreNumbers: '忽略数字',
-  dropLeftHint: '放入左侧 (Left)',
-  dropRightHint: '放入右侧 (Right)',
-  duplicateScan: '开始扫描',
-  duplicateScanning: '正在并行计算 SHA-256...',
-  duplicateRootPlaceholder: '输入或选择要扫描重复文件的目录...',
-  duplicateNoResults: '未发现完全相同的重复文件',
-  duplicateGroupsCount: '重复分组',
-  duplicateWastedSpace: '可回收空间',
-  duplicateOpenCompare: '对比前两项',
-  duplicateDeleteFile: '删除此副本',
-  dropOverlayTitle: '松开鼠标立即开启对比',
-  dropOverlaySub: '单文件拖至左/右半屏放入对应侧；拖入 2 项立即并排对比；拖入 3 项开启三路合并',
-  leftSide: '左侧',
-  rightSide: '右侧',
-  baseSide: '基准 (Base)',
-  outputSide: '合并结果 (Output)',
-  browse: '浏览...',
-  compare: '比较',
-  refresh: '刷新',
-  swap: '交换左右',
-  save: '保存',
-  saveLeft: '保存左侧',
-  saveRight: '保存右侧',
-  saveSession: '保存会话',
-  exportHtml: '导出 HTML 报告',
-  exportReport: '导出报告',
-  exportPatch: '导出 Patch',
-  exportCsv: '导出 CSV',
-  prevDiff: '上一差异',
-  nextDiff: '下一差异',
-  prevConflict: '上一冲突',
-  nextConflict: '下一冲突',
-  filterAll: '全部',
-  filterDiffs: '仅差异',
-  filterSame: '仅相同',
-  filterContext: '差异+上下文',
-  filterLeftOrphan: '仅左侧',
-  filterRightOrphan: '仅右侧',
-  filterNewer: '有更新',
-  copyLeftToRight: '复制到右侧 →',
-  copyRightToLeft: '← 复制到左侧',
-  deleteLeft: '删除左侧',
-  deleteRight: '删除右侧',
-  expandAll: '全部展开',
-  collapseAll: '全部折叠',
-  rules: '比较规则',
-  find: '查找',
-  replace: '替换',
-  gotoLine: '跳转行/偏移',
-  themeDark: '深色极客',
-  themeLight: '浅色商务',
-  themeEyecare: '护眼绿',
-  preferences: '偏好设置',
-  shortcuts: '快捷键',
-  about: '关于 ClearDiff',
-  commandPalette: '命令面板',
-  close: '关闭',
-  cancel: '取消',
-  confirm: '确认',
-  apply: '应用',
-  searchPlaceholder: '搜索命令、会话或路径...',
-  noDiffs: '内容完全一致，未发现差异',
-  ready: '就绪',
-  identical: '相同',
-  different: '差异',
-  leftNewer: '左侧较新',
-  rightNewer: '右侧较新',
-  leftOrphan: '仅左侧',
-  rightOrphan: '仅右侧',
-  conflict: '冲突',
-  autoMerged: '已自动合并',
-  resolved: '已解决',
-  unresolved: '未解决',
-  syncPreview: '预览同步计划',
-  syncNow: '立即执行同步',
-  presetUpdateLR: '更新右侧 (左 → 右)',
-  presetUpdateRL: '更新左侧 (右 → 左)',
-  presetMirrorLR: '镜像到右侧 (完全一致)',
-  presetMirrorRL: '镜像到左侧 (完全一致)',
-  presetTwoWay: '双向智能更新 (保留较新)',
-  criteriaTimeSize: '时间与大小',
-  criteriaBinary: '二进制逐字节',
-  criteriaCrc: 'CRC32 校验',
-  criteriaSha256: 'SHA-256 哈希',
-  criteriaRules: '按文本规则',
-  ignoreCase: '忽略大小写',
-  ignoreBlankLines: '忽略空行',
-  ignoreComments: '忽略注释',
-  ignoreLineEndings: '忽略换行符 (CRLF/LF)',
-  whitespace: '空白字符',
-  wsExact: '严格匹配',
-  wsLeading: '忽略行首空白',
-  wsTrailing: '忽略行尾空白',
-  wsChanges: '忽略空白数量变化',
-  wsAll: '忽略全部空白',
-  lineDetail: '当前行字符级对齐检视',
-  pasteOrDrop: '可输入本地路径、点击浏览、或直接拖拽文件/文件夹至此',
-  takeLeft: '采用左侧',
-  takeRight: '采用右侧',
-  takeBase: '保留基准',
-  takeBothLR: '左 + 右',
-  takeBothRL: '右 + 左',
-  modeDiff: '容差差异图',
-  modeSideBySide: '左右并排',
-  modeSwipe: '卷帘对比',
-  modeBlend: '透明叠加',
-  tolerance: 'RGB 容差',
-  ignoreAlpha: '忽略透明通道',
-  dataInspector: '字节数据检视器',
-  keyColumns: '主键对齐列',
-  numericTol: '数值容差',
-  openInExplorer: '在文件管理器中显示',
-  openDiffTab: '打开详细对比',
-  openSyncTab: '以此目录打开同步',
-  touchTimestamp: '同步时间戳',
-  externalReloaded: '文件已在外部修改，已刷新',
-  externalChangedConfirm: '文件已在外部修改，是否放弃未保存的编辑并重新载入？',
-  externalChangedKept: '已保留你的未保存编辑',
-  checkUpdates: '检查更新',
-  checkingUpdates: '正在检查更新...',
-  updateAvailableTitle: '发现新版本 ClearDiff',
-  updateDownloadInstaller: '下载安装包',
-  updateViewRelease: '查看发布说明',
-  updateSkipVersion: '跳过此版本',
-  updateUpToDate: '当前已是最新版本',
-  updateCheckFailed: '无法检查更新（网络不可用或暂无公开发布）',
-  updateOpenReleases: '打开发布页',
-  demoBtn: '示例',
-  demoBtnTitle: '一键加载真实示例数据体验',
-  savedSessionsEmpty: '暂无保存的会话，在任意对比页点击「保存会话」可一键收藏',
-  recentSessionsEmpty: '尚无历史对比记录',
-  deleteSessionTitle: '删除会话',
-  pinSession: '置顶会话',
-  unpinSession: '取消置顶',
-  saveRecentAsSession: '收藏为已保存会话',
-  clearRecents: '清空历史',
-  heroPlatforms: '支持多端桌面离线使用',
-  heroBadgeRust: '极速本地引擎',
-  heroBadgeModes: '10 大专业对比合并会话',
-  heroBadgeOffline: '离线零依赖',
-  topbarPaletteTitle: '命令面板 (Ctrl+K)',
-  topbarThemeTitle: '切换主题 (浅色 / 深色 / 护眼绿)',
-  topbarLocaleTitle: '切换语言 (简体中文 / 繁體中文 / English)',
-  topbarNewTabTitle: '新建会话 (主页)',
-  topbarShortcutsTitle: '快捷键指南 (F1)',
-  topbarAboutTitle: '关于 ClearDiff / 检查更新',
-  toastSessionSaved: '已保存会话',
-  toastSessionDeleted: '已删除会话',
-  toastPrefsSaved: '设置已保存',
-  toastViewDefaultsReset: '已重置各视图的默认选项',
-  sessionNameLabel: '会话名称',
-  sessionNamePlaceholder: '例如：生产配置对比',
-  sessionFolderLabel: '所属分组',
-  sessionFolderDefault: '默认分组',
-  sessionNotesLabel: '备注',
-  sessionNotesPlaceholder: '可选备注信息...',
-  prefLocale: '界面语言',
-  prefTheme: '外观主题',
-  prefFontFamily: '代码对比字体',
-  prefFontSystemDefault: '系统默认等宽字体',
-  prefFontCustomPlaceholder: '自定义字体名称，如 JetBrains Mono, Consolas',
-  prefFontSize: '代码对比字号 (px)',
-  prefTabSize: '制表符宽度 (Tab 空格数)',
-  prefTimestampTol: '目录对比时间戳容差 (秒)',
-  prefShowLineNumbers: '默认显示行号',
-  prefShowWhitespace: '默认显示空白字符 (空格/制表符)',
-  prefWordWrap: '默认启用软换行',
-  prefConfirmBeforeDelete: '删除或镜像清理前弹窗确认',
-  prefPermanentDelete: '永久删除文件（绕过系统回收站/废纸篓）',
-  prefAutoRefresh: '文件/目录在外部被修改时自动刷新当前标签页',
-  prefCheckUpdates: '启动时自动检查新版本（优先国内镜像 fwpt.cn，可关闭）',
-  prefUpdateChannel: '更新检查通道',
-  prefChannelStable: '稳定版 (Stable)',
-  prefChannelBeta: '测试预览版 (Beta)',
-  prefViewDefaultsReset: '重置已保存的视图默认选项',
-  dupCopiesUnit: '份副本',
-  dupPerCopy: '每份',
-  dupRedundant: '冗余',
-  dupDeleteConfirm: '确定删除该重复文件副本吗？',
-  dupDeletedToast: '已删除重复文件',
-  aboutDesc: '专业高效的离线文件与目录对比合并工具，覆盖文件夹比较/同步/三方合并、文本及 Word/PDF/PPT 文档正文对比（移动块检测、实时连线、超长文件流畅滚动）、三路合并、补丁应用、表格/Excel、十六进制、图片（元数据/差异框/像素检视）与 Git 审查工作台。',
-  aboutPlatform: '运行平台',
-  aboutStorageMode: '数据模式',
-  aboutPortableOn: '绿色便携模式（数据存于程序同目录 cleardiff-workspace）',
-  aboutPortableOff: '标准安装模式（系统应用数据目录）',
-  aboutWorkspace: '工作空间',
-  aboutCliGui: 'GUI 直连命令',
-  aboutCliHeadless: 'CI 无头报告',
-  aboutExportDiagnostics: '导出诊断信息',
-  aboutWebsite: '产品官网',
-  aboutDocs: '使用文档',
-  aboutFeedback: '问题反馈',
-  aboutOpenSourceNotices: '第三方开源声明',
-  cmdExportDiagnostics: '工具：导出本地诊断报告 (.txt)',
-  scPalette: '打开命令面板（新建会话 / 加载示例 / 查重 / 切换主题 / 检查更新）',
-  scClipboard: '剪贴板快速对比（读取剪贴板直接打开文本对比工作区）',
-  scNextPrevDiff: '跳转到下一处 / 上一处差异块（Git 审查末尾自动衔接下一文件）',
-  scGitSwitchFile: 'Git 对比工作台中快速切换到上一个 / 下一个变更文件',
-  scBookmark: '跳转到下一处 / 上一处行书签（Ctrl + F2 切换书签）',
-  scGotoLine: '文本比较中快速跳转到指定行号',
-  scFind: '在文本比较 / Git 审查 / 补丁视图中打开查找栏',
-  scUndoRedo: '在文本编辑或合并视图中撤销 / 重做修改',
-  scSave: '保存已修改的左侧 / 右侧 / 合并输出 / Git 工作区文件',
-  scCloseTab: '关闭当前对比标签页（macOS 防止误关窗口）',
-  scDragDrop: '拖入 1 项精准放入左侧或右侧；2 项并排对比；3 项开启三路合并',
-  scHelp: '查看快捷键指南',
-  scEsc: '关闭当前弹窗或上下文菜单',
-  cmdNewPrefix: '新建：',
-  cmdDemoPrefix: '体验示例：',
-  cmdToolPrefix: '工具：',
-  cmdThemePrefix: '切换主题：',
-  cmdToggleLang: '切换界面语言 (简体中文 / 繁體中文 / English)',
-  cmdOpenPrefs: '打开偏好设置',
-  cmdOpenShortcuts: '查看快捷键指南 (F1)',
-  cmdCheckUpdates: '检查 ClearDiff 更新',
-  mergeUndo: '撤销',
-  mergeRedo: '重做',
-  mergeAllConflictsResolved: '✓ 全部 {total} 处冲突已解决',
-  mergeUnresolvedProgress: '{unresolved} 处未解决',
-  mergeResolvedProgress: '已解决 {resolved}/{total}',
-  mergeDocSaveBlocked: '提取出的文档正文不能覆盖原 Word / PDF / 演示文稿 / RTF 文件，请另存为纯文本文件',
-  hexGotoOffset: '跳转偏移 (Ctrl+G)',
-  gitMarkResolvedStage: '标记已解决并暂存 (git add)',
-  gitConflictMarkersTitle: '仍存在冲突标记',
-  gitConflictMarkersWarn: '检测到工作区文件 "{path}" 中仍包含未清理的冲突标记（<<<<<<<）。确定仍要标记为已解决并暂存吗？',
-  gitMarkedResolvedToast: '已标记冲突解决并暂存: {path}',
-  gitDocExtractedNotice: '正在审查从 {format} 提取的正文差异（只读，不可直接写回原文档）',
-  fcFilterLeftNewer: '点击仅看左侧较新文件',
-  fcFilterRightNewer: '点击仅看右侧较新文件',
-  fcNoMatchingItems: '当前筛选条件下没有匹配的项目',
-  fcClearFilter: '清除筛选',
-  fcExtractedBodyBadge: '已提取正文',
-  fcDocExtractFailed: '无法提取该文档正文（可能是扫描版或已加密 PDF），可改用十六进制对比查看',
-  findWholeWord: '全字匹配 (\\b)',
-  findRegex: '使用正则表达式 (.*)',
-  findInvalidRegex: '无效正则',
-  replaceOne: '替换',
-  replaceAndNext: '替换并下一个',
-  replaceSideLabel: '替换侧',
-  docReadOnlyAutoLocked: '当前侧为文档提取的只读正文，默认已锁定以防误改；如需编辑导出，请先点击锁图标解锁并另存为 .txt',
-  docOverwriteBlocked: '不能覆盖原文档文件 (.doc/.docx/.pdf/.ppt/.pptx/.odt/.odp/.rtf)，请另存为纯文本文件',
-  tblPrevDiffRow: '上一差异行 (Shift+F7)',
-  tblNextDiffRow: '下一差异行 (F7)',
-  tblNoDiffRows: '当前视图中没有差异行',
-  syncRowDblClickTip: '双击查看该文件的详细差异',
-  browserDropBinaryHint: '浏览器拖拽暂不支持直接读取二进制/压缩包/Excel 文件路径，请使用桌面版或通过「浏览」打开',
-  cmdSavedBadge: '已保存',
-  cmdRecentBadge: '最近',
-  cmdNoMatches: '未找到匹配的命令、会话或路径',
-  // Commercial Ed25519 Licensing
-  licenseCardTitle: '商业授权状态（离线 Ed25519 证书）',
-  licenseNoncommercialTag: '个人非商业免费版',
-  licenseActiveTag: '商业授权已激活',
-  licenseExpiredTag: '商业订阅已到期',
-  licenseInvalidTag: '证书校验异常',
-  licenseEditionLabel: '授权版本',
-  licenseEditionNoncommercial: '个人非商业版（PolyForm Noncommercial 1.0.0）',
-  licenseEditionProYearly: '个人商业 Pro（按年订阅）',
-  licenseEditionProLifetime: '个人商业 Pro（永久买断）',
-  licenseEditionTeam: '团队商业版（含无头 CLI）',
-  licenseEditionEnterprise: '企业站点授权（含无头 CLI 与管控套件）',
-  licenseeLabel: '授权持有人',
-  licenseIdLabel: '证书编号',
-  licenseSeatsLabel: '授权席位',
-  licenseSeatsUnlimited: '全站点不限席位',
-  licenseExpiryLabel: '有效期至',
-  licensePerpetual: '永久有效',
-  licenseMaintenanceLabel: '升级维护至',
-  licenseSourceSystem: '企业级系统目录部署（只读）',
-  licenseSourceWorkspace: '本机工作区证书',
-  licenseImportFileBtn: '导入 .cdlic 证书',
-  licensePasteTokenBtn: '粘贴授权码',
-  licenseBuyOnlineBtn: '在线购买商业授权 (¥29起)',
-  licenseRemoveBtn: '移除本机证书',
-  licensePastePrompt: '请粘贴以 CLEARDIFF1. 开头的离线授权码，或完整的 .cdlic 证书文本：',
-  licensePasteTitle: '激活明镜比对 ClearDiff 商业授权',
-  licenseActivatedToast: '商业授权已激活：{licensee}（{edition}）',
-  licenseRemovedToast: '已移除本机商业证书，当前恢复为个人非商业版',
-  licenseGentleReminder: '当前为个人非商业免费版（学习/开源/非营利免费）；用于企业研发、商业项目或 CI 自动化请购买商业授权（个人 Pro ¥29/年起）。',
-  licenseEnterpriseRequiredNotice: '企业策略提示：管理员已要求本机使用有效商业授权证书，请在「关于 → 商业授权」导入 .cdlic 证书。',
-  licenseStatusBarUnlicensed: '非商业版',
-  licenseStatusBarPro: '商业授权',
-  licenseStatusBarExpired: '授权已到期',
-  // One-click signed updater
-  updateOneClickInstall: '一键签名安装更新',
-  updateDownloading: '正在下载并校验签名 ({pct}%)...',
-  updateInstalling: '正在安装更新...',
-  updateInstalledToast: '新版本 v{version} 已校验并安装完成，请重启 ClearDiff 生效',
-  updateFallbackOpeningPage: '当前安装包不支持原地覆盖（如便携版或未签测试包），已为您打开官方下载页',
-  // Enterprise policy, audit log, migration & IDE integrations
-  policyBannerActive: '本机已应用企业管控策略（{org}），带锁图标的选项由管理员集中下发且不可更改。',
-  policyLockedTag: '企业策略锁定',
-  prefMaxTextFileMb: '文本/文档单文件上限 (MB)',
-  prefEnableAuditLog: '启用本地防篡改操作审计日志（audit.jsonl，仅记录操作与路径，绝不记录文件内容）',
-  prefAuditVerifyBtn: '校验审计链',
-  prefAuditVerifyOk: '审计日志哈希链完整（共 {count} 条记录，无篡改）',
-  prefAuditVerifyBroken: '警告：审计日志在第 {seq} 条处检测到哈希链断裂！',
-  prefMigrationTitle: '迁移导入（Beyond Compare / WinMerge）',
-  prefMigrationDesc: '支持直接导入 Beyond Compare 的 BCSessions.xml 与 WinMerge 的 .WinMerge / .flt 过滤规则，自动转为 ClearDiff 会话与预设。',
-  prefMigrationBtn: '导入 BC / WinMerge 配置',
-  prefMigrationSuccess: '已导入 {sessions} 个会话与 {presets} 个过滤预设（来源：{format}）',
-  prefIdeTitle: '开发工具与版本控制集成（VS Code / JetBrains / SVN / TortoiseGit）',
-  prefIdeDesc: '点击复制针对本机 ClearDiff 路径生成的外部差异与三路合并命令参数：',
-  prefIdeCopyDiff: '复制 Diff 命令',
-  prefIdeCopyMerge: '复制 Merge 命令',
-  prefIdeCopied: '已复制 {tool} 集成命令到剪贴板',
-  // Common UI strings migrated from inline ternaries
-  privacyAndAbout: '关于与隐私合规',
-  privacyShort: '隐私与关于',
-  privacyAndTerms: '隐私政策与合规',
-  helpAndCompliance: '关于与合规',
-  shortcutsShort: '快捷键',
-  unsavedChanges: '有未保存修改',
-  viewPolicyAndEula: '查看条款',
-  disableUpdateCheck: '关闭更新检查',
-  gotIt: '我知道了',
-  desktopPrivacyBannerPrefix: '隐私与离线声明：',
-  desktopPrivacyBannerBody: '明镜比对 ClearDiff 100% 本地离线计算、零文件内容上传与遥测；仅在未关闭时查询公开版本元信息检查更新，继续使用即表示同意《隐私政策》与《EULA》。',
-  disabledUpdateToast: '已关闭自动检查更新，ClearDiff 将 100% 纯离线运行',
-  diagDesktopOnly: '本地诊断报告导出仅适用于桌面版客户端',
-  diagSavedToast: '诊断报告已导出至：{path}（仅存本地，未自动上传）',
-  customEllipsis: '自定义...',
-  osContextMenuTitle: '系统右键直接对比菜单',
-  osContextMenuEnabled: '已启用',
-  osContextMenuDisabled: '未启用',
-  osContextMenuDesc: '在资源管理器中选中 2 个文件或 2 个文件夹 → 右键 →「使用 ClearDiff 对比」直接打开；也支持右键单选「设为左侧对比项」跨目录对比。',
-  osContextMenuBusy: '处理中...',
-  osContextMenuRemove: '移除右键菜单',
-  osContextMenuEnable: '一键启用右键菜单',
-  aboutComplianceSummaryTab: '合规摘要',
-  aboutPrivacyTab: '《隐私政策》全文',
-  aboutTermsHarmonyTab: '《用户协议》全文',
-  aboutTermsDesktopTab: '《许可协议 EULA》',
-  aboutLicenseTab: '商业授权证书',
-  aboutRevokePrivacyBtn: '撤回隐私同意',
-  aboutHarmonyDesc: '纯本地离线文件与目录对比合并工作台，零网络与敏感权限申请、零广告、零数据上传，完整覆盖文件夹比较/同步/三方合并、文本与 Word/PDF/PPT 文档正文比较及三路合并、补丁应用、表格/JSON、十六进制、图片像素对比与重复文件查找。',
-  aboutOfflineWorkbench: '离线工作台',
-  aboutOperatorDesktop: '运营主体：FWPT.CN（陕ICP备2026025219号-1）· admin@fwpt.cn',
-  aboutHarmonyMode: '运行模式：纯本地离线运行（零网络权限、免费无内购、支持离线验证商业证书）',
-  aboutHarmonyOperator: '运营主体：FWPT.CN（陕ICP备2026025219号-1）',
-  aboutHarmonyContact: '联系邮箱：admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html',
-  aboutOnlineTicket: '工单与支持',
-  aboutChangelog: '更新日志',
-  aboutSummaryHarmony1Title: '1. 纯本地离线 · 零数据收集：',
-  aboutSummaryHarmony1Body: '全部文件、目录、三路合并、表格、二进制与图片比对均在本地完成，无账号注册、无网络请求、无广告与数据追踪。',
-  aboutSummaryHarmony2Title: '2. 用户主动授权访问：',
-  aboutSummaryHarmony2Body: '仅在您主动选择文件/目录、右键对比或通过「打开方式」传入时访问所选目标，并在本地记住该授权以便重启后直接打开最近记录；绝不扫描其他目录。',
-  aboutSummaryHarmony3Title: '3. 随时撤回同意：',
-  aboutSummaryHarmony3Body: '点击下方「撤回隐私同意」将立即撤销全部已持久化文件授权、清除本地会话配置与缓存，并退回首次启动隐私确认页。',
-  aboutSummaryDesktop1Title: '1. 纯本地离线计算 · 零内容上传：',
-  aboutSummaryDesktop1Body: '全部对比、合并与无头 CLI 报告均在本机完成，无账号体系、无广告、零文件内容上传与遥测上报。',
-  aboutSummaryDesktop2Title: '2. 可选签名更新与本地审计：',
-  aboutSummaryDesktop2Body: '版本检查与 Ed25519 签名一键更新（优先国内镜像 fwpt.cn）可在「偏好设置」或企业 policy.json 中关闭；日志与可选 audit.jsonl 仅存于本地。',
-  aboutSummaryDesktop3Title: '3. 双许可授权与离线证书：',
-  aboutSummaryDesktop3Body: '非商业个人/学术使用遵循 PolyForm Noncommercial 1.0.0 免费开放；商业与企业 CI 使用提供明码标价 Ed25519 离线 .cdlic 证书（¥29/年起，fwpt.cn）。',
-  scFindAllViews: '在文本、文件夹、表格、十六进制与合并视图中查找/过滤',
-  scNextPrevMatch: '跳转到下一个 / 上一个搜索匹配',
-  scReopenClosedTab: '恢复刚关闭的标签页',
-  scSwitchTabs: '快速循环切换或按序号直达标签页',
-  cmdGoHome: '切换到主页标签',
-  cmdReopenClosed: '恢复刚关闭的标签页',
-  cmdDuplicateTab: '复制当前标签页',
-  cmdCloseActive: '关闭当前标签页',
-  cmdCloseOthers: '关闭其他标签页',
-  cmdCloseAll: '关闭全部标签页',
-  cmdExportSessions: '导出已保存会话 (.json)',
-  cmdImportSessions: '导入会话配置 (.json)',
-  cmdImportExternal: '导入 Beyond Compare / WinMerge 配置',
-  revokePrivacyConfirmTitle: '撤回隐私同意',
-  revokePrivacyConfirmMsg: '撤回隐私同意后，将立即清除全部本地保存的会话、偏好设置与缓存，并退回首次启动隐私确认页。确定撤回同意吗？',
-  revokePrivacyConfirmOk: '确认撤回并重置',
-  revokePrivacyFailed: '撤回隐私同意失败，请重试',
-  // DropZoneOverlay, HomeView, AppDialogHost, Modals, App, Export reports
-  dialogPastePlaceholder: '在此粘贴内容（Ctrl+Enter 确认）...',
-  dzDraggedItem: '待放入的文件 / 文件夹',
-  dzItem1Left: '项目 1 (左侧)',
-  dzItem2Right: '项目 2 (右侧)',
-  dzFile1: '文件 1',
-  dzFile2: '文件 2',
-  dzFile3: '文件 3',
-  dzDraggingPrefix: '正在拖入：',
-  dzDraggingItems: '正在拖入 {count} 个项目',
-  dzDraggingFiles: '正在拖入 {count} 个文件',
-  dzDropLeft: '◀ 放入左侧 (Left)',
-  dzDropRight: '放入右侧 (Right) ▶',
-  dzDropGitHint: '放入文件夹以切换当前 Git 仓库',
-  dzReplaceLeft: '将替换当前左侧：{name}',
-  dzCompareWithRight: '立即与右侧「{name}」开始对比',
-  dzPlaceLeft: '作为左侧源文件载入对比视图',
-  dzReplaceRight: '将替换当前右侧：{name}',
-  dzCompareWithLeft: '立即与左侧「{name}」开始对比',
-  dzPlaceRight: '作为右侧目标文件载入对比视图',
-  dzDualTitle: '释放以立即并排对比 2 个项目 (左 ⇄ 右)',
-  dzDualSub: '自动识别文本、文件夹、图片、表格或十六进制类型并立即展开对比',
-  dzMergeTitle: '释放以开启三路文本合并 (左 / 基准 / 右)',
-  dzMergeSub: '自动填入左侧、基准与右侧三路文件并计算合并结果',
-  timeJustNow: '刚刚',
-  timeMinsAgo: '{n} 分钟前',
-  timeHoursAgo: '{n} 小时前',
-  timeDaysAgo: '{n} 天前',
-  homeImportTitle: '导入会话配置 (.json)',
-  homeImportBtn: '导入',
-  homeExportTitle: '导出已保存会话 (.json)',
-  homeExportBtn: '导出',
-  homeClearRecentsTitle: '清空全部最近记录',
-  homeClearBtn: '清空',
-  homeRemoveRecentTitle: '删除此条记录',
-  homeHeroSub: '专业纯本地离线文件与目录对比合并工作台',
-  homeSamplePill: '示例',
-  homeClickToEnable: '一键启用',
-  homeRightClickTitle: '右键菜单直接对比',
-  homeRightClickDesc: '在文件管理器中选中 2 个文件或 2 个文件夹，右键「使用 ClearDiff 对比」一键进入对比',
-  dupConfirmPermTitle: '永久删除重复文件确认',
-  dupConfirmDelTitle: '删除重复文件',
-  dupPermWarn: '确定要永久删除此重复文件吗？（不可恢复，不会移入回收站）\n{path}',
-  dupCopiedPath: '已复制路径至剪贴板，可在文件管理器中定位：{path}',
-  tabHomeDropLabel: '主页 · 自动识别对比类型',
-  tabUnsavedTitle: '未保存修改提醒',
-  tabDiscardClose: '放弃并关闭',
-  tabNoClosedReopen: '没有可恢复的已关闭标签页',
-  tabClipboardLeft: '剪贴板内容 (左)',
-  tabClipboardRight: '粘贴目标文本 (右)',
-  tabClearRecentsConfirmTitle: '清空最近记录',
-  tabClearRecentsConfirmBtn: '清空',
-  tabRecentsCleared: '已清空最近对比记录',
-  tabNoSavedExport: '暂无可导出的已保存会话',
-  tabImportTooLarge: '导入文件超过 2 MB 大小限制',
-  tabImportFailed: '导入会话失败: {err}',
-  tabDropUnsavedTitle: '当前标签页有未保存修改',
-  tabOpenInNewTab: '在新标签页打开',
-  tabCancelDrop: '取消拖入',
-  tabOpenedMerge: '已开启三路合并: {title}',
-  tabLocalOffline: '离线工作台',
-  tabDesktopPlatform: '桌面版',
-  tabOpenInNewTabAction: '改为新标签页打开',
-  tabDiscardExit: '放弃并退出',
-  tabExitConfirmTitle: '退出确认',
-  tabShellMenuRemoved: '已移除系统右键对比菜单',
-  tabShellMenuEnabled: '已启用系统右键对比菜单：选中 2 个文件或文件夹 → 右键 →「使用 ClearDiff 对比」即可直接对比',
-  tabCtxDuplicate: '复制标签页',
-  tabCtxReopen: '恢复刚关闭的标签',
-  tabCtxClose: '关闭当前标签',
-  tabCtxCloseOthers: '关闭其他标签',
-  tabCtxCloseRight: '关闭右侧标签',
-  tabCtxCloseAll: '关闭全部标签',
-  reportColName: '名称',
-  reportColLeftSize: '左侧大小',
-  reportColStatus: '状态',
-  reportColRightSize: '右侧大小',
-  reportTableTitle: '明镜比对 ClearDiff 表格对比报告',
-  reportTableHeading: '表格对比',
-  reportColLeftRow: '左行号',
-  reportColRightRow: '右行号',
-  reportGitTitle: '明镜比对 ClearDiff Git 对比报告',
-  reportGitHeading: 'Git 差异对比',
-  reportColPath: '路径',
-  fbTopbarBtn: '反馈',
-  fbModalTitle: 'FWPT 通行证 · 意见反馈与官方回复',
-  fbLoginGateHint: '请先登录 FWPT 统一通行证（与 fwpt.cn 门户及全套客户端互通）后再提交意见建议或查看官方回复。您的本地文件与比对内容绝不上传。',
-  fbSignIn: '登录通行证',
-  fbRegister: '注册新账号',
-  fbAccountLabel: '用户名 / 邮箱',
-  fbUsernameLabel: '用户名（至少 3 位）',
-  fbEmailLabel: '电子邮箱（选填）',
-  fbPasswordLabel: '密码',
-  fbTermsLink: '服务条款',
-  fbPrivacyLink: '隐私政策',
-  fbBusy: '处理中...',
-  fbWelcome: '欢迎回来',
-  fbLoggedOut: '已退出 FWPT 通行证',
-  fbTabSubmit: '提交反馈',
-  fbTabMine: '我的反馈',
-  fbTabAccount: '账号安全',
-  fbCatFeature: '功能建议',
-  fbCatBug: '故障 / Bug',
-  fbCatUx: '交互体验',
-  fbCatLicense: '商业授权',
-  fbCatOther: '其他',
-  fbTitlePlaceholder: '简短标题（选填）',
-  fbContentPlaceholder: '请详细描述您的问题、复现步骤或功能建议（至少 4 个字）...',
-  fbContactPlaceholder: '联系方式（邮箱 / 微信，选填）',
-  fbIncludeDiag: '附带脱敏运行摘要（版本号 / 系统架构，不含任何文件路径或内容）',
-  fbSubmitBtn: '提交反馈',
-  fbContentTooShort: '反馈内容请至少填写 4 个字',
-  fbSubmittedOk: '反馈已提交，感谢您的宝贵建议',
-  fbTotalCount: '共 {count} 条反馈记录',
-  fbMarkAllRead: '全部已读',
-  fbMarkedRead: '已全部标记为已读',
-  fbRefresh: '刷新',
-  fbEmpty: '暂无反馈记录，欢迎向我们提交建议。',
-  fbOfficialReply: '官方回复',
-  fbLogout: '退出登录',
-  fbDeleteTitle: '永久注销 FWPT 通行证账号（个人信息保护法自助通道）',
-  fbDeleteWarn: '注销将立即撤销 FWPT 通行证全部会话并匿名化云端标识（不可撤销），不影响您本地的文件与比对历史。',
-  fbDeletePwdPlaceholder: '输入当前密码确认注销',
-  fbDeletePwdRequired: '请输入当前密码以确认注销',
-  fbDeleteConfirmBtn: '确认永久注销',
-  fbDeletedOk: '账号已永久注销',
-  fbStorageOsKeyring: '凭据安全：已由操作系统凭据库加密托管（不落明文文件）',
-  fbStoragePortableRam: '凭据安全：便携模式仅驻留内存，退出软件自动清除（绝不写入 U 盘）',
-  fbStorageEncryptedFallback: '凭据安全：已使用本机绑定加密文件原子保存（0600 权限）',
-  prefAllowTelemetry: '允许发送匿名版本活跃统计（不含文件内容或账号，可随时关闭）',
-  prefOnlineRevocationCheck: '允许定期在线核验商业证书状态（用于同步退款吊销状态，默认关闭）',
-  licenseRevokedTag: '已退款吊销',
-  licenseVerifyOnlineBtn: '在线核验授权状态',
-  licenseVerifyOnlineOk: '已完成在线状态核验',
-  largeChunkBanner: '大文件流式分段模式（免全量加载，支持 GB 级文件）· 第 {cur}/{total} 段 · 左行 {leftStart}+ / 右行 {rightStart}+',
-  largeChunkPrev: '上一分段',
-  largeChunkNext: '下一分段',
-  largeChunkNextDiff: '下一差异分段',
-  largeChunkScanning: '正在扫描后续差异分段…',
-  largeChunkNoMoreDiff: '后续分段已全部一致，无更多差异',
-  largeChunkJumpLabel: '跳转段号',
-  remoteConnectBtn: '远程对比',
-  remoteConnectTitle: '远程存储连接管理（FTP / FTPS / SFTP / WebDAV / S3）',
-  remoteConnectSubtitle: '直连您的目标服务器（不经由 FWPT 中转），密码与密钥由系统凭据库安全托管。',
-  remoteNewProfile: '新建连接',
-  remoteSavedProfiles: '已保存的远程连接',
-  remoteNoProfiles: '尚未保存远程连接，请在右侧填写配置并保存。',
-  remoteNameLabel: '连接名称',
-  remoteProtocolLabel: '协议类型',
-  remoteHostLabel: '主机地址 / Endpoint URL',
-  remotePortLabel: '端口',
-  remoteUserLabel: '用户名 / Access Key ID',
-  remotePasswordLabel: '密码 / Secret Access Key（留空保持已存密钥）',
-  remoteBasePathLabel: '远程根目录 / S3 前缀',
-  remoteBucketLabel: 'S3 存储桶 (Bucket)',
-  remoteRegionLabel: 'S3 区域 (Region)',
-  remoteSshKeyLabel: 'SSH 私钥路径（可选）',
-  remoteSshPassphraseLabel: 'SSH 私钥口令（可选）',
-  remoteUseTls: '启用 TLS / HTTPS 加密',
-  remotePathStyle: 'S3 Path-Style（MinIO / 自建对象存储推荐勾选）',
-  remoteTestBtn: '测试连接',
-  remoteSaveBtn: '保存配置',
-  remoteDeleteBtn: '删除',
-  remoteCompareLocalLeft: '对比：本地(左) ↔ 此远程(右)',
-  remoteCompareLocalRight: '对比：此远程(左) ↔ 本地(右)',
-  remoteCopyUri: '复制 remote:// 路径',
-  remoteUriCopied: '已复制远程路径',
-  remoteSavedOk: '远程连接配置已保存（凭据已加密托管）',
-  remoteDeletedOk: '已删除远程连接与关联凭据',
-  themeAuto: '跟随系统',
-  prefRestoreLastTabs: '启动时自动恢复上次打开的标签页',
-  prefReduceMotion: '减少界面动画与过渡效果',
-  prefExportSettings: '导出设置',
-  prefImportSettings: '导入设置',
-  prefSettingsExported: '已导出偏好设置至 {path}',
-  prefSettingsImported: '已导入并应用偏好设置',
-  prefSettingsImportInvalid: '无效的偏好设置 JSON 文件',
-  zoomFontToast: '编辑器字号已调整为 {size}px',
-  scZoomFont: '放大 / 缩小 / 重置编辑器字号',
-  quickStartTitle: '快速上手 ClearDiff',
-  quickStartSubtitle: '3 步开启高效纯本地文件与目录对比合并',
-  quickStartStep1Title: '1. 拖入或选择文件/目录',
-  quickStartStep1Desc: '直接拖入两个文件或文件夹到窗口左右半区，或点击下方卡片新建会话。',
-  quickStartStep2Title: '2. 一键体验内置示例',
-  quickStartStep2Desc: '点击任意卡片右上角「示例」按钮，无需准备素材即可体验真实差异视图。',
-  quickStartStep3Title: '3. 快捷键提效与导出报告',
-  quickStartStep3Desc: '按 Ctrl/⌘+K 唤起命令面板，F7 跳转差异，Ctrl/⌘+± 缩放字号，支持导出多语言 HTML/Patch 报告。',
-  quickStartDismiss: '不再显示',
-};
-
-const EN: Record<string, string> = {
-  appName: 'ClearDiff',
-  appWindowTitle: 'ClearDiff — File & Folder Compare & Merge',
-  prefLocaleAuto: 'Follow System Language',
-  appSubtitle: 'Cross-Platform Compare & Merge Suite',
-  home: 'Home',
-  newSession: 'New Session',
-  savedSessions: 'Saved Sessions',
-  recentSessions: 'Recent Comparisons',
-  demoPlayground: 'Try Interactive Demo',
-  folderCompare: 'Folder Compare',
-  folderCompareDesc: 'Compare directories & ZIP archives by timestamp/size, binary, CRC/SHA-256, or text rules',
-  folderSync: 'Folder Sync',
-  folderSyncDesc: 'Update, Mirror, or Two-Way Sync folders with dry-run action preview and selective checkboxes',
-  folderMerge: '3-Way Folder Merge',
-  folderMergeDesc: 'Professional Left / Base / Right folder merge with auto-merge, conflict triage & 3-way text merge handoff',
-  textCompare: 'Text Compare',
-  textCompareDesc: 'Line and character diff, plus body text from Word (.docx/.doc), PDF, PowerPoint (.pptx/.ppt), ODT, and RTF. Syntax coloring, ignore rules, and HTML/Patch export',
-  docExtractBanner: 'Comparing body text extracted from {format}. Pictures, headers, footers, and layout are excluded. Word revisions are accepted; scanned or encrypted PDFs may have no text layer. The original file cannot be overwritten.',
-  docOpenHex: 'Open in Hex',
-  textMerge: '3-Way Text Merge',
-  textMergeDesc: 'Left / Base / Right 3-pane merge with live merged output, auto-merge & 1-click conflict resolution',
-  patchApply: 'Patch Apply & Preview',
-  patchApplyDesc: 'Parse Unified Diff / Git patches with fuzz context matching, offset alignment, hunk preview & rejection diagnostics',
-  tableCompare: 'Table Compare',
-  tableCompareDesc: 'Compare CSV, TSV, JSON & Excel (.xlsx/.xls) sheets with key column alignment & numeric tolerance',
-  hexCompare: 'Hex Compare',
-  hexCompareDesc: 'Paged high-speed binary comparison, byte diff navigation, data inspector & inline hex editing',
-  pictureCompare: 'Picture Compare',
-  pictureCompareDesc: 'Pixel-level tolerance diff map, synced side-by-side zoom, swipe curtain & onion-skin blend',
-  gitCompare: 'Git Branch / Commit Compare',
-  gitCompareDesc: 'Professional Git review workbench: directory tree, commit inspector, Stashes, Git Blame, file history & 3-way conflict resolution',
-  clipboardCompare: 'Clipboard Quick Compare',
-  clipboardCompareDesc: 'Open a scratchpad text compare seeded from your clipboard with JSON/XML formatting & key sort (Ctrl+Shift+V)',
-  duplicateFinder: 'Duplicate File Finder',
-  duplicateFinderDesc: 'Find exact duplicate files via size bucketing + parallel SHA-256 hashing, compare or clean redundant copies',
-  quickTools: 'Quick Tools',
-  gitRepo: 'Git Repo',
-  gitRepoPlaceholder: 'Enter or browse a local Git repository folder...',
-  gitLeftRef: 'Left Ref',
-  gitRightRef: 'Right Ref',
-  gitWorkingTree: 'WORKING_TREE (Working Directory)',
-  gitIndex: 'INDEX (Staged Index)',
-  gitDirty: 'Dirty',
-  gitClean: 'Clean',
-  gitFilterModified: 'Modified',
-  gitFilterAdded: 'Added',
-  gitFilterDeleted: 'Deleted',
-  gitFilterRenamed: 'Renamed',
-  gitSearchFiles: 'Filter by file name / path...',
-  gitCommitLog: 'Commits',
-  gitInlinePreview: 'Inline Preview',
-  gitDifftoolConfig: 'Git Difftool Setup',
-  gitCheckoutLeft: 'Checkout Left',
-  gitCheckoutRight: 'Checkout Right',
-  gitNoChanges: 'No file differences between the selected Git refs',
-  gitSelectRepoHint: 'Pick any local Git repository to compare branches, tags, commits, index, and working tree',
-  gitCompareCommit: 'Diff Commit',
-  gitSetLeft: 'Set Left',
-  gitSetRight: 'Set Right',
-  gitCopyPath: 'Copy Relative Path',
-  gitPresetHeadWt: 'HEAD ⇄ Working Tree',
-  gitPresetHeadIdx: 'HEAD ⇄ Staged',
-  gitPresetIdxWt: 'Staged ⇄ Working Tree',
-  gitPresetPrevHead: 'HEAD~1 ⇄ HEAD',
-  gitDifftoolTitle: 'Configure ClearDiff as Git Difftool / Mergetool',
-  gitDifftoolApply: 'Apply to Global Git Config',
-  gitCopyCmds: 'Copy Commands',
-  gitFilterConflict: 'Conflicts',
-  gitFilesTab: 'Changed Files',
-  gitCommitsTab: 'Commit Log',
-  gitTreeView: 'Tree',
-  gitFlatView: 'Flat',
-  gitCompactPackages: 'Compact Middle Packages',
-  gitConflictsBanner: 'Unresolved merge conflicts detected',
-  gitResolveConflict: 'Resolve in 3-Way Merge',
-  gitFileHistory: 'File History',
-  gitBlame: 'Git Blame',
-  gitOpenHex: 'Open in Hex Compare',
-  gitOpenPicture: 'Open in Picture Compare',
-  gitOpenStandalone: 'Open in Standalone Tab',
-  viewSideBySide: 'Side-by-Side',
-  viewUnified: 'Unified',
-  collapseUnchanged: 'Collapse Unchanged',
-  wordLevelInline: 'Word-Level Inline Diff',
-  ignoreNumbers: 'Ignore Numbers',
-  dropLeftHint: 'Drop into Left',
-  dropRightHint: 'Drop into Right',
-  duplicateScan: 'Scan Now',
-  duplicateScanning: 'Hashing files with SHA-256...',
-  duplicateRootPlaceholder: 'Enter or browse a folder to scan for duplicate files...',
-  duplicateNoResults: 'No duplicate files found in this folder',
-  duplicateGroupsCount: 'Duplicate Groups',
-  duplicateWastedSpace: 'Reclaimable Space',
-  duplicateOpenCompare: 'Compare Top 2',
-  duplicateDeleteFile: 'Delete Copy',
-  dropOverlayTitle: 'Drop to Start Comparison',
-  dropOverlaySub: 'Drop 1 item on Left/Right half to target side; drop 2 items to compare side-by-side; drop 3 items for 3-way merge',
-  leftSide: 'Left',
-  rightSide: 'Right',
-  baseSide: 'Base (Ancestor)',
-  outputSide: 'Merged Output',
-  browse: 'Browse...',
-  compare: 'Compare',
-  refresh: 'Refresh',
-  swap: 'Swap Sides',
-  save: 'Save',
-  saveLeft: 'Save Left',
-  saveRight: 'Save Right',
-  saveSession: 'Save Session',
-  exportHtml: 'Export HTML Report',
-  exportReport: 'Export Report',
-  exportPatch: 'Export Patch',
-  exportCsv: 'Export CSV',
-  prevDiff: 'Prev Diff',
-  nextDiff: 'Next Diff',
-  prevConflict: 'Prev Conflict',
-  nextConflict: 'Next Conflict',
-  filterAll: 'All',
-  filterDiffs: 'Diffs',
-  filterSame: 'Same',
-  filterContext: 'Context',
-  filterLeftOrphan: 'Left Only',
-  filterRightOrphan: 'Right Only',
-  filterNewer: 'Newer',
-  copyLeftToRight: 'Copy L → R',
-  copyRightToLeft: 'Copy R → L',
-  deleteLeft: 'Delete Left',
-  deleteRight: 'Delete Right',
-  expandAll: 'Expand All',
-  collapseAll: 'Collapse All',
-  rules: 'Rules',
-  find: 'Find',
-  replace: 'Replace',
-  gotoLine: 'Go to Line/Offset',
-  themeDark: 'Dark',
-  themeLight: 'Light',
-  themeEyecare: 'Eyecare',
-  preferences: 'Preferences',
-  shortcuts: 'Shortcuts',
-  about: 'About ClearDiff',
-  commandPalette: 'Command Palette',
-  close: 'Close',
-  cancel: 'Cancel',
-  confirm: 'Confirm',
-  apply: 'Apply',
-  searchPlaceholder: 'Search commands, sessions, or paths...',
-  noDiffs: 'Files are identical — no differences found',
-  ready: 'Ready',
-  identical: 'Same',
-  different: 'Diff',
-  leftNewer: 'Left Newer',
-  rightNewer: 'Right Newer',
-  leftOrphan: 'Left Only',
-  rightOrphan: 'Right Only',
-  conflict: 'Conflict',
-  autoMerged: 'Auto-Merged',
-  resolved: 'Resolved',
-  unresolved: 'Unresolved',
-  syncPreview: 'Preview Sync',
-  syncNow: 'Sync Now',
-  presetUpdateLR: 'Update Right (L → R)',
-  presetUpdateRL: 'Update Left (R → L)',
-  presetMirrorLR: 'Mirror Left → Right',
-  presetMirrorRL: 'Mirror Right → Left',
-  presetTwoWay: 'Two-Way Update',
-  criteriaTimeSize: 'Timestamp & Size',
-  criteriaBinary: 'Binary Content',
-  criteriaCrc: 'CRC32 Checksum',
-  criteriaSha256: 'SHA-256 Hash',
-  criteriaRules: 'Rules-Based Text',
-  ignoreCase: 'Ignore Case',
-  ignoreBlankLines: 'Ignore Blank Lines',
-  ignoreComments: 'Ignore Comments',
-  ignoreLineEndings: 'Ignore Line Endings',
-  whitespace: 'Whitespace',
-  wsExact: 'Exact',
-  wsLeading: 'Ignore Leading',
-  wsTrailing: 'Ignore Trailing',
-  wsChanges: 'Ignore Changes',
-  wsAll: 'Ignore All',
-  lineDetail: 'Active Line Character Alignment',
-  pasteOrDrop: 'Enter path, click Browse, or drag & drop files/folders here',
-  takeLeft: 'Take Left',
-  takeRight: 'Take Right',
-  takeBase: 'Take Base',
-  takeBothLR: 'Left + Right',
-  takeBothRL: 'Right + Left',
-  modeDiff: 'Tolerance Diff',
-  modeSideBySide: 'Side by Side',
-  modeSwipe: 'Swipe Curtain',
-  modeBlend: 'Onion Blend',
-  tolerance: 'RGB Tolerance',
-  ignoreAlpha: 'Ignore Alpha',
-  dataInspector: 'Byte Data Inspector',
-  keyColumns: 'Key Columns',
-  numericTol: 'Numeric Tolerance',
-  openInExplorer: 'Reveal in Explorer',
-  openDiffTab: 'Open Detailed Compare',
-  openSyncTab: 'Open Folder Sync',
-  touchTimestamp: 'Sync Timestamp',
-  externalReloaded: 'File changed on disk — reloaded',
-  externalChangedConfirm: 'This file changed on disk. Discard unsaved edits and reload?',
-  externalChangedKept: 'Kept your unsaved edits',
-  checkUpdates: 'Check for Updates',
-  checkingUpdates: 'Checking for updates...',
-  updateAvailableTitle: 'Update available: ClearDiff',
-  updateDownloadInstaller: 'Download Installer',
-  updateViewRelease: 'View Release Notes',
-  updateSkipVersion: 'Skip Version',
-  updateUpToDate: 'You are up to date',
-  updateCheckFailed: 'Unable to check for updates (offline or no public release yet)',
-  updateOpenReleases: 'Open Releases Page',
-  demoBtn: 'Demo',
-  demoBtnTitle: 'Load built-in sample data for instant preview',
-  savedSessionsEmpty: 'No saved sessions yet. Click "Save Session" in any compare tab to bookmark it.',
-  recentSessionsEmpty: 'No recent comparisons yet',
-  deleteSessionTitle: 'Delete Session',
-  pinSession: 'Pin Session',
-  unpinSession: 'Unpin Session',
-  saveRecentAsSession: 'Save to Bookmarked Sessions',
-  clearRecents: 'Clear',
-  heroPlatforms: 'Built for Offline Desktop Productivity',
-  heroBadgeRust: 'Fast Local Engine',
-  heroBadgeModes: '10 Pro Compare & Merge Modes',
-  heroBadgeOffline: '100% Local & Offline',
-  topbarPaletteTitle: 'Command Palette (Ctrl+K)',
-  topbarThemeTitle: 'Cycle Theme (Light / Dark / Eyecare)',
-  topbarLocaleTitle: 'Switch Language (English / Simplified / Traditional Chinese)',
-  topbarNewTabTitle: 'New Session (Home)',
-  topbarShortcutsTitle: 'Keyboard Shortcuts (F1)',
-  topbarAboutTitle: 'About ClearDiff / Check Updates',
-  toastSessionSaved: 'Saved session',
-  toastSessionDeleted: 'Session deleted',
-  toastPrefsSaved: 'Preferences saved',
-  toastViewDefaultsReset: 'Reset saved per-view default options',
-  sessionNameLabel: 'Session Name',
-  sessionNamePlaceholder: 'e.g. Production Config Diff',
-  sessionFolderLabel: 'Group / Folder',
-  sessionFolderDefault: 'Default',
-  sessionNotesLabel: 'Notes',
-  sessionNotesPlaceholder: 'Optional notes...',
-  prefLocale: 'Interface Language',
-  prefTheme: 'Color Theme',
-  prefFontFamily: 'Editor Font Family',
-  prefFontSystemDefault: 'System Default Monospace',
-  prefFontCustomPlaceholder: 'Custom CSS font stack, e.g. JetBrains Mono, Consolas',
-  prefFontSize: 'Editor Font Size (px)',
-  prefTabSize: 'Tab Width (spaces)',
-  prefTimestampTol: 'Folder Timestamp Tolerance (seconds)',
-  prefShowLineNumbers: 'Show line numbers by default',
-  prefShowWhitespace: 'Show whitespace characters (spaces / tabs) by default',
-  prefWordWrap: 'Enable word wrap by default',
-  prefConfirmBeforeDelete: 'Ask confirmation before deleting or mirror-cleaning files',
-  prefPermanentDelete: 'Delete permanently (bypass OS Recycle Bin / Trash)',
-  prefAutoRefresh: 'Auto-refresh active tab when files change externally on disk',
-  prefCheckUpdates: 'Automatically check for updates on startup (fwpt.cn mirror + GitHub fallback)',
-  prefUpdateChannel: 'Update Channel',
-  prefChannelStable: 'Stable',
-  prefChannelBeta: 'Beta / Pre-release',
-  prefViewDefaultsReset: 'Reset Saved Per-View Defaults',
-  dupCopiesUnit: 'copies',
-  dupPerCopy: 'each',
-  dupRedundant: 'Wasted',
-  dupDeleteConfirm: 'Are you sure you want to delete this duplicate file copy?',
-  dupDeletedToast: 'Deleted duplicate file',
-  aboutDesc: 'Professional offline file & folder comparison suite covering Folder Compare/Sync/3-Way Merge, Text & Word/PDF/PPT body text compare (moved blocks, diff ribbons, smooth large-file scrolling), 3-Way Text Merge, Patch Apply, Table/Excel, Hex, Picture (metadata/diff bbox/pixel inspector), and Git Review.',
-  aboutPlatform: 'Platform',
-  aboutStorageMode: 'Storage Mode',
-  aboutPortableOn: 'Portable Mode (cleardiff-workspace beside binary)',
-  aboutPortableOff: 'Standard Mode (OS App Data Directory)',
-  aboutWorkspace: 'Workspace',
-  aboutCliGui: 'GUI CLI',
-  aboutCliHeadless: 'CI Headless CLI',
-  aboutExportDiagnostics: 'Export Diagnostics',
-  aboutWebsite: 'Website',
-  aboutDocs: 'Documentation',
-  aboutFeedback: 'Report Issue',
-  aboutOpenSourceNotices: 'Open-Source Notices',
-  cmdExportDiagnostics: 'Tool: Export Local Diagnostics Report (.txt)',
-  scPalette: 'Open Command Palette (new sessions, demos, duplicates, themes, updates)',
-  scClipboard: 'Clipboard Quick Compare (seed left pane from clipboard)',
-  scNextPrevDiff: 'Jump to next / previous diff hunk (advances across files in Git review)',
-  scGitSwitchFile: 'Switch to previous / next changed file in Git Compare',
-  scBookmark: 'Jump to next / previous bookmark (Ctrl + F2 toggles bookmark)',
-  scGotoLine: 'Go to specific line number in Text Compare',
-  scFind: 'Open Find bar in Text Compare / Git Review / Patch View',
-  scUndoRedo: 'Undo / Redo edits in Text Compare or Merge view',
-  scSave: 'Save modified Left / Right / Merged Output / Git Working Tree file',
-  scCloseTab: 'Close active compare tab (prevents closing app window on macOS)',
-  scDragDrop: 'Drop 1 item onto Left/Right half; 2 items for side-by-side; 3 items for 3-way merge',
-  scHelp: 'Open Keyboard Shortcuts reference',
-  scEsc: 'Close active modal or context menu',
-  cmdNewPrefix: 'New: ',
-  cmdDemoPrefix: 'Demo: ',
-  cmdToolPrefix: 'Tool: ',
-  cmdThemePrefix: 'Theme: ',
-  cmdToggleLang: 'Switch Language (English / Simplified / Traditional Chinese)',
-  cmdOpenPrefs: 'Open Preferences',
-  cmdOpenShortcuts: 'Open Keyboard Shortcuts (F1)',
-  cmdCheckUpdates: 'Check for ClearDiff Updates',
-  mergeUndo: 'Undo',
-  mergeRedo: 'Redo',
-  mergeAllConflictsResolved: '✓ All {total} conflicts resolved',
-  mergeUnresolvedProgress: '{unresolved} unresolved',
-  mergeResolvedProgress: 'Resolved {resolved}/{total}',
-  mergeDocSaveBlocked: 'Extracted document text cannot overwrite Word, PDF, presentation, or RTF files. Please save as a plain text file.',
-  hexGotoOffset: 'Go to Offset (Ctrl+G)',
-  gitMarkResolvedStage: 'Mark Resolved & Stage (git add)',
-  gitConflictMarkersTitle: 'Conflict Markers Detected',
-  gitConflictMarkersWarn: 'Working-tree file "{path}" still contains unresolved conflict markers (<<<<<<<). Mark resolved and stage anyway?',
-  gitMarkedResolvedToast: 'Marked resolved and staged: {path}',
-  gitDocExtractedNotice: 'Reviewing extracted body text from {format} (read-only; cannot write back to original document)',
-  fcFilterLeftNewer: 'Click to filter left-newer files only',
-  fcFilterRightNewer: 'Click to filter right-newer files only',
-  fcNoMatchingItems: 'No matching items',
-  fcClearFilter: 'Clear filter',
-  fcExtractedBodyBadge: 'Extracted body text',
-  fcDocExtractFailed: 'Could not extract body text (may be a scanned or encrypted PDF). Open in Hex Compare to inspect.',
-  findWholeWord: 'Match Whole Word (\\b)',
-  findRegex: 'Use Regular Expression (.*)',
-  findInvalidRegex: 'Invalid regex',
-  replaceOne: 'Replace',
-  replaceAndNext: 'Replace & Next',
-  replaceSideLabel: 'Side',
-  docReadOnlyAutoLocked: 'Extracted document text is auto-locked read-only; unlock and Save As .txt if you want to edit.',
-  docOverwriteBlocked: 'Cannot overwrite original document file (.doc/.docx/.pdf/.ppt/.pptx/.odt/.odp/.rtf). Please save as a plain text file.',
-  tblPrevDiffRow: 'Previous Diff Row (Shift+F7)',
-  tblNextDiffRow: 'Next Diff Row (F7)',
-  tblNoDiffRows: 'No differing rows in current view',
-  syncRowDblClickTip: 'Double-click to inspect file diff',
-  browserDropBinaryHint: 'Browser drag-and-drop cannot open binary, archive, or Excel files directly. Use Browse or the desktop app.',
-  cmdSavedBadge: 'Saved',
-  cmdRecentBadge: 'Recent',
-  cmdNoMatches: 'No matching commands, sessions, or paths',
-  // Commercial Ed25519 Licensing
-  licenseCardTitle: 'Commercial License Status (Offline Ed25519)',
-  licenseNoncommercialTag: 'Personal Noncommercial (Free)',
-  licenseActiveTag: 'Commercial Licensed',
-  licenseExpiredTag: 'Subscription Expired',
-  licenseInvalidTag: 'Invalid Certificate',
-  licenseEditionLabel: 'Edition',
-  licenseEditionNoncommercial: 'Personal Noncommercial (PolyForm Noncommercial 1.0.0)',
-  licenseEditionProYearly: 'Personal Commercial Pro (Yearly)',
-  licenseEditionProLifetime: 'Personal Commercial Pro (Lifetime)',
-  licenseEditionTeam: 'Team Commercial (incl. Headless CLI)',
-  licenseEditionEnterprise: 'Enterprise Site License (CLI & Governance)',
-  licenseeLabel: 'Licensed To',
-  licenseIdLabel: 'Certificate ID',
-  licenseSeatsLabel: 'Seats',
-  licenseSeatsUnlimited: 'Unlimited Site License',
-  licenseExpiryLabel: 'Valid Until',
-  licensePerpetual: 'Perpetual',
-  licenseMaintenanceLabel: 'Upgrades Until',
-  licenseSourceSystem: 'System-Wide Enterprise Deployment (Read-Only)',
-  licenseSourceWorkspace: 'Local Workspace Certificate',
-  licenseImportFileBtn: 'Import .cdlic File',
-  licensePasteTokenBtn: 'Paste License Token',
-  licenseBuyOnlineBtn: 'Buy Commercial License (from ¥29)',
-  licenseRemoveBtn: 'Remove Local Cert',
-  licensePastePrompt: 'Paste your offline CLEARDIFF1. license token or full .cdlic certificate text:',
-  licensePasteTitle: 'Activate ClearDiff Commercial License',
-  licenseActivatedToast: 'Commercial license activated for {licensee} ({edition})',
-  licenseRemovedToast: 'Removed local commercial certificate; reverted to Personal Noncommercial mode',
-  licenseGentleReminder: 'Running in Personal Noncommercial mode (free for study/nonprofit). Commercial, enterprise, or CI automation use requires a commercial license (Pro from ¥29/yr).',
-  licenseEnterpriseRequiredNotice: 'Enterprise Policy: Your administrator requires a valid commercial certificate on this machine. Open About → Commercial License to import .cdlic.',
-  licenseStatusBarUnlicensed: 'Noncommercial',
-  licenseStatusBarPro: 'Licensed',
-  licenseStatusBarExpired: 'License Expired',
-  // One-click signed updater
-  updateOneClickInstall: 'One-Click Signed Install',
-  updateDownloading: 'Downloading & verifying signature ({pct}%)...',
-  updateInstalling: 'Installing signed update...',
-  updateInstalledToast: 'Version v{version} verified & installed. Restart ClearDiff to apply.',
-  updateFallbackOpeningPage: 'In-place signed update is unavailable for this build (e.g. portable); opening the download page instead.',
-  // Enterprise policy, audit log, migration & IDE integrations
-  policyBannerActive: 'Managed by Enterprise Policy ({org}). Settings marked with a lock are enforced by your IT administrator.',
-  policyLockedTag: 'Locked by Policy',
-  prefMaxTextFileMb: 'Max Text / Document File Size (MB)',
-  prefEnableAuditLog: 'Enable tamper-evident local audit log (audit.jsonl — paths & actions only, never file contents)',
-  prefAuditVerifyBtn: 'Verify Audit Chain',
-  prefAuditVerifyOk: 'Audit hash chain intact ({count} entries verified)',
-  prefAuditVerifyBroken: 'Warning: Audit hash chain broken at sequence #{seq}!',
-  prefMigrationTitle: 'Migration Import (Beyond Compare / WinMerge)',
-  prefMigrationDesc: 'Import Beyond Compare BCSessions.xml or WinMerge .WinMerge / .flt filter files directly into ClearDiff sessions and filter presets.',
-  prefMigrationBtn: 'Import BC / WinMerge File',
-  prefMigrationSuccess: 'Imported {sessions} session(s) and {presets} filter preset(s) from {format}',
-  prefIdeTitle: 'IDE & VCS Integrations (VS Code / JetBrains / SVN / TortoiseGit)',
-  prefIdeDesc: 'Copy ready-to-use external diff & 3-way merge command templates using your installed ClearDiff path:',
-  prefIdeCopyDiff: 'Copy Diff Cmd',
-  prefIdeCopyMerge: 'Copy Merge Cmd',
-  prefIdeCopied: 'Copied {tool} command to clipboard',
-  // Common UI strings migrated from inline ternaries
-  privacyAndAbout: 'About & Privacy Compliance',
-  privacyShort: 'Privacy',
-  privacyAndTerms: 'Privacy & Terms',
-  helpAndCompliance: 'Help & Compliance',
-  shortcutsShort: 'Shortcuts',
-  unsavedChanges: 'Unsaved changes',
-  viewPolicyAndEula: 'View Policy & EULA',
-  disableUpdateCheck: 'Disable Update Check',
-  gotIt: 'Got It',
-  desktopPrivacyBannerPrefix: 'Privacy Notice:',
-  desktopPrivacyBannerBody: 'ClearDiff runs 100% locally offline with zero file upload or telemetry. Only optional startup update checks query public release metadata (opt-out anytime).',
-  disabledUpdateToast: 'Disabled startup update checks — ClearDiff now runs 100% offline',
-  diagDesktopOnly: 'Local diagnostics export is available in the Desktop edition',
-  diagSavedToast: 'Diagnostics report saved: {path}',
-  customEllipsis: 'Custom...',
-  osContextMenuTitle: 'OS Right-Click Context Menu',
-  osContextMenuEnabled: 'Enabled',
-  osContextMenuDisabled: 'Not Enabled',
-  osContextMenuDesc: 'Select 2 files or 2 folders in Explorer/Finder/File Manager → Right-Click → "Compare with ClearDiff". Also supports 2-step cross-folder compare via "Select Left Side".',
-  osContextMenuBusy: 'Applying...',
-  osContextMenuRemove: 'Remove Menu',
-  osContextMenuEnable: 'Enable Right-Click',
-  aboutComplianceSummaryTab: 'Compliance Summary',
-  aboutPrivacyTab: 'Privacy Policy',
-  aboutTermsHarmonyTab: 'Terms of Service',
-  aboutTermsDesktopTab: 'EULA & Terms',
-  aboutLicenseTab: 'Commercial License',
-  aboutRevokePrivacyBtn: 'Revoke Privacy Consent',
-  aboutHarmonyDesc: 'Pure local offline file, folder & document (Word / PDF / PPT) compare and merge workbench. Zero network permissions, zero ads, zero data upload.',
-  aboutOfflineWorkbench: 'Offline Workbench',
-  aboutOperatorDesktop: 'Operator: FWPT.CN (陕ICP备2026025219号-1) · admin@fwpt.cn',
-  aboutHarmonyMode: 'Mode: 100% Local Offline (Zero Network Permissions, Free & No IAP, Supports Offline Commercial Certs)',
-  aboutHarmonyOperator: 'Operator: FWPT.CN (陕ICP备2026025219号-1)',
-  aboutHarmonyContact: 'Contact: admin@fwpt.cn · https://fwpt.cn/cleardiff-privacy.html',
-  aboutOnlineTicket: 'Support Ticket',
-  aboutChangelog: 'Changelog',
-  aboutSummaryHarmony1Title: '1. 100% Local Offline & Zero Data Collection:',
-  aboutSummaryHarmony1Body: ' All file, folder, 3-way merge, table, hex, and image comparisons run purely on your device with no account, network requests, ads, or telemetry.',
-  aboutSummaryHarmony2Title: '2. User-Authorized File Access:',
-  aboutSummaryHarmony2Body: ' Files and folders are accessed only when explicitly chosen via picker, context menu, drag-and-drop, or Open With, and persisted locally solely so Recent Comparisons reopen smoothly.',
-  aboutSummaryHarmony3Title: '3. Revoke Anytime:',
-  aboutSummaryHarmony3Body: ' Click "Revoke Privacy Consent" below to immediately revoke all persisted file grants, erase local sessions and cache, and return to the startup consent screen.',
-  aboutSummaryDesktop1Title: '1. 100% Local Processing · Zero Upload:',
-  aboutSummaryDesktop1Body: ' All comparisons, merges, and CLI reports run locally on your machine with zero file uploads, accounts, or analytics.',
-  aboutSummaryDesktop2Title: '2. Optional Signed Updates & Local Audit:',
-  aboutSummaryDesktop2Body: ' Update checks and Ed25519 signed one-click updates (fwpt.cn mirror + GitHub fallback) can be disabled in Preferences or locked off by policy.json. Logs and optional audit.jsonl stay local.',
-  aboutSummaryDesktop3Title: '3. Dual Licensing & Offline Certificates:',
-  aboutSummaryDesktop3Body: ' Free for noncommercial personal/academic use under PolyForm Noncommercial 1.0.0; commercial/enterprise/CI use offers transparent offline Ed25519 .cdlic licenses (from ¥29/yr at fwpt.cn).',
-  scFindAllViews: 'Find / Filter in Text, Folder, Table, Hex, and Merge views',
-  scNextPrevMatch: 'Jump to next / previous search match',
-  scReopenClosedTab: 'Reopen recently closed tab',
-  scSwitchTabs: 'Switch tabs or jump to tab by position',
-  cmdGoHome: 'Go to Home Tab',
-  cmdReopenClosed: 'Reopen Recently Closed Tab',
-  cmdDuplicateTab: 'Duplicate Current Tab',
-  cmdCloseActive: 'Close Current Tab',
-  cmdCloseOthers: 'Close Other Tabs',
-  cmdCloseAll: 'Close All Tabs',
-  cmdExportSessions: 'Export Saved Sessions (.json)',
-  cmdImportSessions: 'Import Saved Sessions (.json)',
-  cmdImportExternal: 'Import Beyond Compare / WinMerge Config',
-  revokePrivacyConfirmTitle: 'Revoke Privacy Consent',
-  revokePrivacyConfirmMsg: 'Revoking privacy consent will immediately clear all saved sessions, preferences, and local cache, and return to the startup privacy consent screen. Continue?',
-  revokePrivacyConfirmOk: 'Revoke & Reset',
-  revokePrivacyFailed: 'Failed to revoke consent state',
-  // DropZoneOverlay, HomeView, AppDialogHost, Modals, App, Export reports
-  dialogPastePlaceholder: 'Paste text here (Ctrl+Enter to confirm)...',
-  dzDraggedItem: 'Dragged item',
-  dzItem1Left: 'Item 1 (Left)',
-  dzItem2Right: 'Item 2 (Right)',
-  dzFile1: 'File 1',
-  dzFile2: 'File 2',
-  dzFile3: 'File 3',
-  dzDraggingPrefix: 'Dragging: ',
-  dzDraggingItems: 'Dragging {count} items',
-  dzDraggingFiles: 'Dragging {count} items',
-  dzDropLeft: '◀ Drop to Left Side',
-  dzDropRight: 'Drop to Right Side ▶',
-  dzDropGitHint: 'Drop a folder to switch Git repository',
-  dzReplaceLeft: 'Replace Left: {name}',
-  dzCompareWithRight: 'Compare with Right: {name}',
-  dzPlaceLeft: 'Place as Left side source',
-  dzReplaceRight: 'Replace Right: {name}',
-  dzCompareWithLeft: 'Compare with Left: {name}',
-  dzPlaceRight: 'Place as Right side target',
-  dzDualTitle: 'Release to Compare 2 Items Side-by-Side (Left ⇄ Right)',
-  dzDualSub: 'Auto-detects text, folder, image, table, or binary compare mode',
-  dzMergeTitle: 'Release to Open 3-Way Merge (Left / Base / Right)',
-  dzMergeSub: 'Populates Left, Base, and Right panes automatically',
-  timeJustNow: 'just now',
-  timeMinsAgo: '{n}m ago',
-  timeHoursAgo: '{n}h ago',
-  timeDaysAgo: '{n}d ago',
-  homeImportTitle: 'Import sessions (.json)',
-  homeImportBtn: 'Import',
-  homeExportTitle: 'Export saved sessions (.json)',
-  homeExportBtn: 'Export',
-  homeClearRecentsTitle: 'Clear all recent history',
-  homeClearBtn: 'Clear',
-  homeRemoveRecentTitle: 'Remove from history',
-  homeHeroSub: 'Professional Local Offline File & Folder Compare Suite',
-  homeSamplePill: 'Sample',
-  homeClickToEnable: 'Click to Enable',
-  homeRightClickTitle: 'Right-Click Quick Compare',
-  homeRightClickDesc: 'Select 2 files or 2 folders in file explorer and right-click "Compare with ClearDiff" directly',
-  dupConfirmPermTitle: 'Confirm Permanent Delete',
-  dupConfirmDelTitle: 'Delete Duplicate File',
-  dupPermWarn: 'Permanently delete this duplicate file? (Cannot be undone)\n{path}',
-  dupCopiedPath: 'Copied path to clipboard: {path}',
-  tabHomeDropLabel: 'Home · Auto-detect compare mode',
-  tabUnsavedTitle: 'Unsaved Changes',
-  tabDiscardClose: 'Discard & Close',
-  tabNoClosedReopen: 'No recently closed tab to reopen',
-  tabClipboardLeft: 'Clipboard (Left)',
-  tabClipboardRight: 'Paste Target (Right)',
-  tabClearRecentsConfirmTitle: 'Clear Recent History',
-  tabClearRecentsConfirmBtn: 'Clear All',
-  tabRecentsCleared: 'Recent comparison history cleared',
-  tabNoSavedExport: 'No saved sessions to export',
-  tabImportTooLarge: 'Import file exceeds the 2 MB size limit',
-  tabImportFailed: 'Import failed: {err}',
-  tabDropUnsavedTitle: 'Unsaved Edits in Current Tab',
-  tabOpenInNewTab: 'Open in New Tab',
-  tabCancelDrop: 'Cancel Drop',
-  tabOpenedMerge: 'Opened 3-Way Merge: {title}',
-  tabLocalOffline: 'Local Offline',
-  tabDesktopPlatform: 'Desktop',
-  tabOpenInNewTabAction: 'Open in new tab',
-  tabDiscardExit: 'Discard & Exit',
-  tabExitConfirmTitle: 'Exit ClearDiff',
-  tabShellMenuRemoved: 'Removed ClearDiff from OS right-click menu',
-  tabShellMenuEnabled: 'Enabled OS right-click compare — select 2 files or folders and right-click "Compare with ClearDiff"',
-  tabCtxDuplicate: 'Duplicate Tab',
-  tabCtxReopen: 'Reopen Closed Tab',
-  tabCtxClose: 'Close Tab',
-  tabCtxCloseOthers: 'Close Other Tabs',
-  tabCtxCloseRight: 'Close Tabs to Right',
-  tabCtxCloseAll: 'Close All Tabs',
-  reportColName: 'Name',
-  reportColLeftSize: 'Left Size',
-  reportColStatus: 'Status',
-  reportColRightSize: 'Right Size',
-  reportTableTitle: 'ClearDiff Table Compare Report',
-  reportTableHeading: 'Table Compare',
-  reportColLeftRow: 'L#',
-  reportColRightRow: 'R#',
-  reportGitTitle: 'ClearDiff Git Diff Report',
-  reportGitHeading: 'Git Diff',
-  reportColPath: 'Path',
-  fbTopbarBtn: 'Feedback',
-  fbModalTitle: 'FWPT Account · Feedback & Official Replies',
-  fbLoginGateHint: 'Sign in with your FWPT OneID account to submit feedback or view official ticket replies. Your local files and diff contents are never uploaded.',
-  fbSignIn: 'Sign In',
-  fbRegister: 'Register',
-  fbAccountLabel: 'Username / Email',
-  fbUsernameLabel: 'Username (min 3 chars)',
-  fbEmailLabel: 'Email (optional)',
-  fbPasswordLabel: 'Password',
-  fbTermsLink: 'Terms',
-  fbPrivacyLink: 'Privacy',
-  fbBusy: 'Working...',
-  fbWelcome: 'Welcome back',
-  fbLoggedOut: 'Signed out of FWPT account',
-  fbTabSubmit: 'Submit',
-  fbTabMine: 'My Tickets',
-  fbTabAccount: 'Account',
-  fbCatFeature: 'Feature Request',
-  fbCatBug: 'Bug Report',
-  fbCatUx: 'UX / Polish',
-  fbCatLicense: 'Commercial License',
-  fbCatOther: 'Other',
-  fbTitlePlaceholder: 'Short summary (optional)',
-  fbContentPlaceholder: 'Describe your issue, reproduction steps, or feature idea (min 4 chars)...',
-  fbContactPlaceholder: 'Contact (Email / WeChat, optional)',
-  fbIncludeDiag: 'Include sanitized runtime summary (version & OS only, no file paths)',
-  fbSubmitBtn: 'Submit Feedback',
-  fbContentTooShort: 'Please enter at least 4 characters',
-  fbSubmittedOk: 'Feedback submitted, thank you!',
-  fbTotalCount: '{count} feedback tickets',
-  fbMarkAllRead: 'Mark All Read',
-  fbMarkedRead: 'All replies marked as read',
-  fbRefresh: 'Refresh',
-  fbEmpty: 'No feedback tickets yet.',
-  fbOfficialReply: 'Official Reply',
-  fbLogout: 'Sign Out',
-  fbDeleteTitle: 'Permanently Delete FWPT Account (Self-Service)',
-  fbDeleteWarn: 'This revokes all FWPT OneID sessions and anonymizes cloud identifiers permanently. Local ClearDiff sessions remain untouched.',
-  fbDeletePwdPlaceholder: 'Enter current password to confirm',
-  fbDeletePwdRequired: 'Please enter your current password',
-  fbDeleteConfirmBtn: 'Delete Account',
-  fbDeletedOk: 'Account permanently deleted',
-  fbStorageOsKeyring: 'Session Security: Protected in OS Credential Manager / Keychain (no plaintext file)',
-  fbStoragePortableRam: 'Session Security: Portable mode keeps tokens in RAM only (cleared on exit, never written to USB)',
-  fbStorageEncryptedFallback: 'Session Security: Stored in host-bound encrypted file with atomic write (0600)',
-  prefAllowTelemetry: 'Allow anonymous version/OS heartbeat (no file content or account data, opt-out anytime)',
-  prefOnlineRevocationCheck: 'Allow periodic online license status check (syncs refund revocations; off by default)',
-  licenseRevokedTag: 'Revoked',
-  licenseVerifyOnlineBtn: 'Verify Status Online',
-  licenseVerifyOnlineOk: 'Online license verification complete',
-  largeChunkBanner: 'Large-File Streaming Chunk Mode (GB-ready) · Chunk {cur}/{total} · Left L{leftStart}+ / Right L{rightStart}+',
-  largeChunkPrev: 'Prev Chunk',
-  largeChunkNext: 'Next Chunk',
-  largeChunkNextDiff: 'Next Diff Chunk',
-  largeChunkScanning: 'Scanning following chunks for differences...',
-  largeChunkNoMoreDiff: 'All remaining chunks are identical',
-  largeChunkJumpLabel: 'Go to chunk',
-  remoteConnectBtn: 'Remote Compare',
-  remoteConnectTitle: 'Remote Connections (FTP / FTPS / SFTP / WebDAV / S3)',
-  remoteConnectSubtitle: 'Connect directly to your own server (zero FWPT relay). Secrets are stored in your OS Credential Vault.',
-  remoteNewProfile: 'New Connection',
-  remoteSavedProfiles: 'Saved Connections',
-  remoteNoProfiles: 'No saved remote connections yet. Create one on the right.',
-  remoteNameLabel: 'Profile Name',
-  remoteProtocolLabel: 'Protocol',
-  remoteHostLabel: 'Host / Endpoint URL',
-  remotePortLabel: 'Port',
-  remoteUserLabel: 'Username / Access Key ID',
-  remotePasswordLabel: 'Password / Secret Access Key (leave blank to keep saved)',
-  remoteBasePathLabel: 'Remote Base Path / S3 Prefix',
-  remoteBucketLabel: 'S3 Bucket',
-  remoteRegionLabel: 'S3 Region',
-  remoteSshKeyLabel: 'SSH Private Key Path (optional)',
-  remoteSshPassphraseLabel: 'SSH Key Passphrase (optional)',
-  remoteUseTls: 'Enable TLS / HTTPS',
-  remotePathStyle: 'S3 Path-Style (recommended for MinIO / self-hosted S3)',
-  remoteTestBtn: 'Test Connection',
-  remoteSaveBtn: 'Save Profile',
-  remoteDeleteBtn: 'Delete',
-  remoteCompareLocalLeft: 'Compare: Local (Left) ↔ Remote (Right)',
-  remoteCompareLocalRight: 'Compare: Remote (Left) ↔ Local (Right)',
-  remoteCopyUri: 'Copy remote:// URI',
-  remoteUriCopied: 'Copied remote URI',
-  remoteSavedOk: 'Remote profile saved (secret protected in vault)',
-  remoteDeletedOk: 'Remote profile and credential deleted',
-  themeAuto: 'Follow System',
-  prefRestoreLastTabs: 'Restore previously open tabs on startup',
-  prefReduceMotion: 'Reduce UI animations and motion',
-  prefExportSettings: 'Export Settings',
-  prefImportSettings: 'Import Settings',
-  prefSettingsExported: 'Exported preferences to {path}',
-  prefSettingsImported: 'Preferences imported and applied',
-  prefSettingsImportInvalid: 'Invalid preferences JSON file',
-  zoomFontToast: 'Editor font size: {size}px',
-  scZoomFont: 'Zoom In / Out / Reset Editor Font Size',
-  quickStartTitle: 'Quick Start with ClearDiff',
-  quickStartSubtitle: '3 simple steps to fast, 100% offline diff & merge',
-  quickStartStep1Title: '1. Drop or Pick Files & Folders',
-  quickStartStep1Desc: 'Drag any two files or folders onto the Left/Right halves of the window, or pick a session card below.',
-  quickStartStep2Title: '2. Try an Interactive Demo',
-  quickStartStep2Desc: 'Click "Demo" on any card to explore real folder, text, 3-way merge, table, hex, and picture diffs immediately.',
-  quickStartStep3Title: '3. Navigate Faster & Export',
-  quickStartStep3Desc: 'Press Ctrl/⌘+K for Command Palette, F7 for next diff, Ctrl/⌘+± to zoom font, and export localized HTML/Patch reports.',
-  quickStartDismiss: 'Dismiss',
-};
-
-export const SUPPORTED_LOCALES: readonly Locale[] = [
-  'en-US',
-  'zh-CN',
-  'zh-TW',
-  'hi-IN',
-  'es-ES',
-  'ar-SA',
-  'fr-FR',
-  'bn-BD',
-  'pt-BR',
-  'ru-RU',
-  'id-ID',
-];
-
-const ZH_TW: Record<string, string> = buildProofreadZhTwDict(ZH);
-
-export const LOCALE_MESSAGES: Record<Locale, Record<string, string>> = {
-  'en-US': EN,
-  'zh-CN': ZH,
-  'zh-TW': ZH_TW,
-  'hi-IN': HI,
-  'es-ES': ES,
-  'ar-SA': AR,
-  'fr-FR': FR,
-  'bn-BD': BN,
-  'pt-BR': PT,
-  'ru-RU': RU,
-  'id-ID': ID,
-};
-
 export function isRtlLocale(loc: Locale = activeLocale.value): boolean {
-  return loc === 'ar-SA';
+  return loc === 'ar';
 }
 
-export function htmlLangTag(): string {
-  switch (activeLocale.value) {
-    case 'zh-CN':
-      return 'zh-CN';
-    case 'zh-TW':
-      return 'zh-TW';
-    case 'hi-IN':
-      return 'hi';
-    case 'es-ES':
-      return 'es';
-    case 'ar-SA':
-      return 'ar';
-    case 'fr-FR':
-      return 'fr';
-    case 'bn-BD':
-      return 'bn';
-    case 'pt-BR':
-      return 'pt-BR';
-    case 'ru-RU':
-      return 'ru';
-    case 'id-ID':
-      return 'id';
-    default:
-      return 'en';
-  }
+export function htmlLangTag(loc: Locale = activeLocale.value): string {
+  return loc;
 }
 
 export function localeTag(): Locale {
@@ -1435,22 +192,34 @@ export function localeBadgeShort(loc: Locale = activeLocale.value): string {
       return '简';
     case 'zh-TW':
       return '繁';
-    case 'hi-IN':
+    case 'de':
+      return 'DE';
+    case 'ja':
+      return '日';
+    case 'hi':
       return 'हि';
-    case 'es-ES':
-      return 'ES';
-    case 'ar-SA':
-      return 'ع';
-    case 'fr-FR':
+    case 'fr':
       return 'FR';
-    case 'bn-BD':
-      return 'বাং';
-    case 'pt-BR':
-      return 'PT';
-    case 'ru-RU':
+    case 'ru':
       return 'RU';
-    case 'id-ID':
+    case 'it':
+      return 'IT';
+    case 'pt':
+      return 'PT';
+    case 'ko':
+      return '한';
+    case 'es':
+      return 'ES';
+    case 'tr':
+      return 'TR';
+    case 'id':
       return 'ID';
+    case 'nl':
+      return 'NL';
+    case 'ar':
+      return 'ع';
+    case 'vi':
+      return 'VI';
     default:
       return 'EN';
   }
@@ -1458,35 +227,49 @@ export function localeBadgeShort(loc: Locale = activeLocale.value): string {
 
 export function localeNativeName(loc: Locale = activeLocale.value): string {
   switch (loc) {
+    case 'en':
+      return 'English';
     case 'zh-CN':
       return '简体中文';
     case 'zh-TW':
       return '繁體中文';
-    case 'hi-IN':
+    case 'de':
+      return 'Deutsch';
+    case 'ja':
+      return '日本語';
+    case 'hi':
       return 'हिन्दी';
-    case 'es-ES':
-      return 'Español';
-    case 'ar-SA':
-      return 'العربية';
-    case 'fr-FR':
+    case 'fr':
       return 'Français';
-    case 'bn-BD':
-      return 'বাংলা';
-    case 'pt-BR':
-      return 'Português (Brasil)';
-    case 'ru-RU':
+    case 'ru':
       return 'Русский';
-    case 'id-ID':
+    case 'it':
+      return 'Italiano';
+    case 'pt':
+      return 'Português';
+    case 'ko':
+      return '한국어';
+    case 'es':
+      return 'Español';
+    case 'tr':
+      return 'Türkçe';
+    case 'id':
       return 'Bahasa Indonesia';
+    case 'nl':
+      return 'Nederlands';
+    case 'ar':
+      return 'العربية';
+    case 'vi':
+      return 'Tiếng Việt';
     default:
       return 'English';
   }
 }
 
-export function tr(zh: string, en: string): string {
+export function tr(zh: string, enFallback: string): string {
   if (activeLocale.value === 'zh-CN') return zh;
   if (activeLocale.value === 'zh-TW') return zhHansToZhHant(zh);
-  return en;
+  return enFallback;
 }
 
 /**
@@ -1497,7 +280,6 @@ export function tr(zh: string, en: string): string {
 export function localizeDisplayText(raw: string): string {
   const text = String(raw ?? '');
   if (!text) return '';
-  // Strip optional internal protocol tags (e.g. [CLEARDIFF_PDF_ENCRYPTED])
   const cleaned = text.replace(/^\[CLEARDIFF_[A-Z0-9_]+\]\s*/, '');
   const sepIdx = cleaned.indexOf(' / ');
   if (sepIdx > 0) {
@@ -1520,13 +302,13 @@ export function localizeDisplayText(raw: string): string {
 export { zhHansToZhHant };
 
 export function t(key: string, params?: Record<string, string | number>): string {
-  const dict = LOCALE_MESSAGES[activeLocale.value] ?? EN;
+  const dict = LOCALE_MESSAGES[activeLocale.value] ?? EN_DICT;
   let template = Object.prototype.hasOwnProperty.call(dict, key)
     ? dict[key]
-    : Object.prototype.hasOwnProperty.call(EN, key)
-      ? EN[key]
-      : Object.prototype.hasOwnProperty.call(ZH, key)
-        ? ZH[key]
+    : Object.prototype.hasOwnProperty.call(EN_DICT, key)
+      ? EN_DICT[key]
+      : Object.prototype.hasOwnProperty.call(ZH_CN_DICT, key)
+        ? ZH_CN_DICT[key]
         : key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {
@@ -1534,4 +316,76 @@ export function t(key: string, params?: Record<string, string | number>): string
     }
   }
   return template;
+}
+
+export function formatLocaleDate(
+  input: Date | number | string,
+  loc: Locale = activeLocale.value,
+  options?: Intl.DateTimeFormatOptions,
+): string {
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return '—';
+  try {
+    return new Intl.DateTimeFormat(
+      htmlLangTag(loc),
+      options ?? { year: 'numeric', month: 'short', day: 'numeric' },
+    ).format(d);
+  } catch {
+    return d.toISOString().slice(0, 10);
+  }
+}
+
+export function formatLocaleDateTime(
+  input: Date | number | string,
+  loc: Locale = activeLocale.value,
+): string {
+  return formatLocaleDate(input, loc, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function formatLocaleNumber(
+  value: number,
+  loc: Locale = activeLocale.value,
+  options?: Intl.NumberFormatOptions,
+): string {
+  if (!Number.isFinite(value)) return '0';
+  try {
+    return new Intl.NumberFormat(htmlLangTag(loc), options).format(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function formatLocaleCurrency(
+  amount: number,
+  currency: string = 'CNY',
+  loc: Locale = activeLocale.value,
+): string {
+  if (!Number.isFinite(amount)) return '—';
+  try {
+    return new Intl.NumberFormat(htmlLangTag(loc), {
+      style: 'currency',
+      currency,
+      maximumFractionDigits: Number.isInteger(amount) ? 0 : 2,
+    }).format(amount);
+  } catch {
+    return `${currency} ${amount}`;
+  }
+}
+
+export function formatLocaleBytes(bytes: number, loc: Locale = activeLocale.value): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${formatLocaleNumber(Math.round(bytes), loc)} B`;
+  if (bytes < 1024 * 1024) {
+    return `${formatLocaleNumber(bytes / 1024, loc, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} KB`;
+  }
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${formatLocaleNumber(bytes / (1024 * 1024), loc, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} MB`;
+  }
+  return `${formatLocaleNumber(bytes / (1024 * 1024 * 1024), loc, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} GB`;
 }

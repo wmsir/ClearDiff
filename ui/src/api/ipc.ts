@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import { htmlLangTag, isRtlLocale, localeTag, t, tr as trIpc } from '../i18n';
+import { htmlLangTag, isRtlLocale, localeTag, matchLocaleTag, t, tr as trIpc, type Locale } from '../i18n';
 import type {
   AppInfoDto,
   AppPreferences,
@@ -201,13 +201,22 @@ export function getHarmonySystemDarkMode(): boolean | null {
   }
 }
 
-export function getHarmonySystemLanguage(): 'zh-CN' | 'en-US' | null {
+export function getHarmonySystemLanguage(): Locale | null {
   const harmony = getHarmonyBridge();
   if (!harmony || typeof harmony.getSystemLanguage !== 'function') return null;
   try {
-    const lang = String(harmony.getSystemLanguage() || '').trim().toLowerCase();
+    const lang = String(harmony.getSystemLanguage() || '').trim();
     if (!lang) return null;
-    return lang.startsWith('en') ? 'en-US' : 'zh-CN';
+    return matchLocaleTag(lang) ?? 'en';
+  } catch {
+    return null;
+  }
+}
+
+export async function getInitialLocale(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>('get_initial_locale_cmd');
   } catch {
     return null;
   }

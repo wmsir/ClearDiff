@@ -35,17 +35,23 @@ export interface RecentComparison {
 }
 
 export type AppLocaleCode =
-  | 'en-US'
+  | 'en'
   | 'zh-CN'
   | 'zh-TW'
-  | 'hi-IN'
-  | 'es-ES'
-  | 'ar-SA'
-  | 'fr-FR'
-  | 'bn-BD'
-  | 'pt-BR'
-  | 'ru-RU'
-  | 'id-ID';
+  | 'de'
+  | 'ja'
+  | 'hi'
+  | 'fr'
+  | 'ru'
+  | 'it'
+  | 'pt'
+  | 'ko'
+  | 'es'
+  | 'tr'
+  | 'id'
+  | 'nl'
+  | 'ar'
+  | 'vi';
 
 export interface AppPreferences {
   locale: 'auto' | AppLocaleCode;

@@ -29,7 +29,9 @@ import {
   localeBadgeShort,
   localeNativeName,
   localizeDisplayText,
+  matchLocaleTag,
   resolveLocale,
+  setHostInitialLocale,
   SUPPORTED_LOCALES,
   t,
   tr,
@@ -51,6 +53,7 @@ import {
   getEnterprisePolicy,
   getHarmonySystemDarkMode,
   getHarmonySystemLanguage,
+  getInitialLocale,
   getLicenseStatus,
   getShellIntegrationStatus,
   inspectGitRepo,
@@ -2321,9 +2324,7 @@ function handleHarmonyLocaleChangeEvent(ev: Event) {
   const detail = (ev as CustomEvent<{ locale?: string }>).detail;
   const rawLoc = detail?.locale;
   const target: AppPreferences['locale'] | null =
-    rawLoc === 'en-US' || rawLoc === 'zh-CN' || rawLoc === 'zh-TW' || rawLoc === 'auto'
-      ? rawLoc
-      : null;
+    rawLoc === 'auto' ? 'auto' : matchLocaleTag(rawLoc);
   if (target && store.value.preferences.locale !== target) {
     store.value.preferences = { ...store.value.preferences, locale: target };
     applyPreferencesToDom(store.value.preferences);
@@ -2571,12 +2572,14 @@ onMounted(async () => {
     if (isUnmounted) return;
     appInfo.value = info;
     setDistributionChannel(info.distributionChannel);
-    const [loadedStore, loadedLicense, loadedPolicy] = await Promise.all([
+    const [loadedStore, loadedLicense, loadedPolicy, hostLoc] = await Promise.all([
       loadSessionStore(),
       getLicenseStatus().catch(() => null),
       getEnterprisePolicy().catch(() => null),
+      getInitialLocale().catch(() => null),
     ]);
     if (isUnmounted) return;
+    if (hostLoc) setHostInitialLocale(hostLoc);
     store.value = loadedStore;
     licenseStatus.value = loadedLicense;
     enterprisePolicy.value = loadedPolicy;

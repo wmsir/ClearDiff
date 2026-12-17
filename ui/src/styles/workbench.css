@@ -971,14 +971,33 @@ html[data-reduce-motion='true'] *::after {
   font-family: var(--font-mono);
 }
 
-/* Arabic RTL Support: keep code/diff/hex/path editors strictly LTR while UI chrome mirrors naturally */
+/* Arabic RTL Support & Overflow Safety for Verbose Locales (DE / RU / FR / etc.) */
+.wb-btn,
+.wb-tab,
+.wb-menu-item,
+.wb-action-btn,
+.modal-footer button {
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+html[dir='rtl'] {
+  direction: rtl;
+  font-family:
+    'Segoe UI',
+    'Tahoma',
+    'Noto Sans Arabic',
+    'Geeza Pro',
+    var(--font-sans, system-ui, sans-serif);
+}
 html[dir='rtl'] .mono,
 html[dir='rtl'] pre,
 html[dir='rtl'] code,
 html[dir='rtl'] .diff-code,
 html[dir='rtl'] .diff-pane,
 html[dir='rtl'] .hex-grid,
-html[dir='rtl'] input.mono {
+html[dir='rtl'] input.mono,
+html[dir='rtl'] input[type='url'],
+html[dir='rtl'] input[type='email'] {
   direction: ltr;
   unicode-bidi: plaintext;
 }

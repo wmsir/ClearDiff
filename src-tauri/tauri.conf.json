@@ -69,14 +69,20 @@
         "Resources/en.lproj/InfoPlist.strings": "resources/macos/en.lproj/InfoPlist.strings",
         "Resources/zh-Hans.lproj/InfoPlist.strings": "resources/macos/zh-Hans.lproj/InfoPlist.strings",
         "Resources/zh-Hant.lproj/InfoPlist.strings": "resources/macos/zh-Hant.lproj/InfoPlist.strings",
+        "Resources/de.lproj/InfoPlist.strings": "resources/macos/de.lproj/InfoPlist.strings",
+        "Resources/ja.lproj/InfoPlist.strings": "resources/macos/ja.lproj/InfoPlist.strings",
         "Resources/hi.lproj/InfoPlist.strings": "resources/macos/hi.lproj/InfoPlist.strings",
-        "Resources/es.lproj/InfoPlist.strings": "resources/macos/es.lproj/InfoPlist.strings",
-        "Resources/ar.lproj/InfoPlist.strings": "resources/macos/ar.lproj/InfoPlist.strings",
         "Resources/fr.lproj/InfoPlist.strings": "resources/macos/fr.lproj/InfoPlist.strings",
-        "Resources/bn.lproj/InfoPlist.strings": "resources/macos/bn.lproj/InfoPlist.strings",
-        "Resources/pt-BR.lproj/InfoPlist.strings": "resources/macos/pt-BR.lproj/InfoPlist.strings",
         "Resources/ru.lproj/InfoPlist.strings": "resources/macos/ru.lproj/InfoPlist.strings",
-        "Resources/id.lproj/InfoPlist.strings": "resources/macos/id.lproj/InfoPlist.strings"
+        "Resources/it.lproj/InfoPlist.strings": "resources/macos/it.lproj/InfoPlist.strings",
+        "Resources/pt-BR.lproj/InfoPlist.strings": "resources/macos/pt-BR.lproj/InfoPlist.strings",
+        "Resources/ko.lproj/InfoPlist.strings": "resources/macos/ko.lproj/InfoPlist.strings",
+        "Resources/es.lproj/InfoPlist.strings": "resources/macos/es.lproj/InfoPlist.strings",
+        "Resources/tr.lproj/InfoPlist.strings": "resources/macos/tr.lproj/InfoPlist.strings",
+        "Resources/id.lproj/InfoPlist.strings": "resources/macos/id.lproj/InfoPlist.strings",
+        "Resources/nl.lproj/InfoPlist.strings": "resources/macos/nl.lproj/InfoPlist.strings",
+        "Resources/ar.lproj/InfoPlist.strings": "resources/macos/ar.lproj/InfoPlist.strings",
+        "Resources/vi.lproj/InfoPlist.strings": "resources/macos/vi.lproj/InfoPlist.strings"
       }
     },
     "windows": {
@@ -86,7 +92,30 @@
       },
       "nsis": {
         "installMode": "both",
-        "languages": ["English", "SimpChinese", "TradChinese"],
+        "languages": [
+          "English",
+          "SimpChinese",
+          "TradChinese",
+          "German",
+          "Japanese",
+          "Hindi",
+          "French",
+          "Russian",
+          "Italian",
+          "PortugueseBR",
+          "Portuguese",
+          "Korean",
+          "Spanish",
+          "Turkish",
+          "Indonesian",
+          "Dutch",
+          "Arabic",
+          "Vietnamese"
+        ],
+        "customLanguageFiles": {
+          "Hindi": "nsis/Hindi.nsh",
+          "Indonesian": "nsis/Indonesian.nsh"
+        },
         "displayLanguageSelector": true,
         "installerHooks": "windows/hooks.nsh"
       }

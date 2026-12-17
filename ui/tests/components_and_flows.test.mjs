@@ -80,19 +80,12 @@ test('all Vue SFC components compile cleanly with zero template errors and zero 
   assert.deepEqual(localeBranchViolations, [], 'Vue templates must use i18n keys instead of v-if="activeLocale === \'en-US\'"');
 });
 
-test('every t("key") referenced across all Vue SFCs exists in both zh-CN and en-US dictionaries', async () => {
-  const i18nSrc = fs.readFileSync(path.join(UI_SRC, 'i18n', 'index.ts'), 'utf8').replace(/\r\n/g, '\n');
-  const zhMatch = i18nSrc.match(/const ZH:\s*Record<string,\s*string>\s*=\s*\{([\s\S]*?)\n\};/);
-  const enMatch = i18nSrc.match(/const EN:\s*Record<string,\s*string>\s*=\s*\{([\s\S]*?)\n\};/);
-  assert.ok(zhMatch && enMatch, 'Could not locate ZH and EN dictionaries');
-
-  const extractKeys = (block) => {
-    const keys = new Set();
-    for (const m of block.matchAll(/^\s{2}([a-zA-Z0-9_]+)\s*:/gm)) keys.add(m[1]);
-    return keys;
-  };
-  const zhKeys = extractKeys(zhMatch[1]);
-  const enKeys = extractKeys(enMatch[1]);
+test('every t("key") referenced across all Vue SFCs exists in both zh-CN and en dictionaries', async () => {
+  const localesDir = path.join(UI_SRC, 'i18n', 'locales');
+  const zhDict = JSON.parse(fs.readFileSync(path.join(localesDir, 'zh-CN.json'), 'utf8'));
+  const enDict = JSON.parse(fs.readFileSync(path.join(localesDir, 'en.json'), 'utf8'));
+  const zhKeys = new Set(Object.keys(zhDict));
+  const enKeys = new Set(Object.keys(enDict));
 
   const missing = [];
   for (const file of walkVueFiles(UI_SRC)) {
@@ -185,7 +178,7 @@ test('end-to-end checkout -> webhook paid -> .cdlic envelope -> offline client E
   }
 });
 
-test('11-locale global i18n: key/placeholder parity, zero CJK leaks in non-Chinese locales, RTL Arabic & proofread zh-TW', async () => {
+test('17-locale global i18n: key/placeholder parity, zero CJK leaks in non-CJK locales, RTL Arabic & proofread zh-TW', async () => {
   const tmpDir = fs.mkdtempSync(path.join(__dirname, '.tmp-i18n-'));
   try {
     const transpileTo = (srcPath, outRel, rewrite) => {
@@ -195,6 +188,7 @@ test('11-locale global i18n: key/placeholder parity, zero CJK leaks in non-Chine
         compilerOptions: {
           module: ts.ModuleKind.ESNext,
           target: ts.ScriptTarget.ES2022,
+          resolveJsonModule: true,
           importsNotUsedAsValues: ts.ImportsNotUsedAsValues.Remove,
         },
       }).outputText;
@@ -203,42 +197,37 @@ test('11-locale global i18n: key/placeholder parity, zero CJK leaks in non-Chine
       fs.writeFileSync(dest, out, 'utf8');
       return dest;
     };
+    const expectedLocales = [
+      'en', 'zh-CN', 'zh-TW', 'de', 'ja', 'hi', 'fr', 'ru',
+      'it', 'pt', 'ko', 'es', 'tr', 'id', 'nl', 'ar', 'vi',
+    ];
     transpileTo(path.join(UI_SRC, 'i18n', 'zhHant.ts'), 'zhHant.mjs');
-    for (const code of ['ar', 'bn', 'es', 'fr', 'hi', 'id', 'pt', 'ru']) {
-      transpileTo(path.join(UI_SRC, 'i18n', 'locales', `${code}.ts`), path.join('locales', `${code}.mjs`));
+    fs.mkdirSync(path.join(tmpDir, 'locales'), { recursive: true });
+    for (const code of expectedLocales) {
+      fs.copyFileSync(
+        path.join(UI_SRC, 'i18n', 'locales', `${code}.json`),
+        path.join(tmpDir, 'locales', `${code}.json`),
+      );
     }
     const indexMjs = transpileTo(path.join(UI_SRC, 'i18n', 'index.ts'), 'index.mjs', (s) =>
       s
         .replace(/from\s+['"]\.\/zhHant['"]/, "from './zhHant.mjs'")
-        .replace(/from\s+['"]\.\/locales\/([a-z]+)['"]/g, "from './locales/$1.mjs'"),
+        .replace(/from\s+['"](\.\/locales\/[a-zA-Z-]+\.json)['"]/g, "from '$1' with { type: 'json' }"),
     );
     const i18n = await import(`file://${indexMjs.replace(/\\/g, '/')}`);
 
-    const expectedLocales = [
-      'en-US',
-      'zh-CN',
-      'zh-TW',
-      'hi-IN',
-      'es-ES',
-      'ar-SA',
-      'fr-FR',
-      'bn-BD',
-      'pt-BR',
-      'ru-RU',
-      'id-ID',
-    ];
     assert.deepEqual([...i18n.SUPPORTED_LOCALES], expectedLocales);
 
-    const enDict = i18n.LOCALE_MESSAGES['en-US'];
+    const enDict = i18n.LOCALE_MESSAGES.en;
     const enKeys = Object.keys(enDict).sort();
     const extractPlaceholders = (str) => [...String(str).matchAll(/\{[a-zA-Z0-9_]+\}/g)].map((m) => m[0]).sort();
 
     for (const loc of expectedLocales) {
       const dict = i18n.LOCALE_MESSAGES[loc];
       assert.ok(dict, `Missing dictionary for ${loc}`);
-      assert.deepEqual(Object.keys(dict).sort(), enKeys, `${loc} must match en-US key set 100%`);
+      assert.deepEqual(Object.keys(dict).sort(), enKeys, `${loc} must match en key set 100%`);
 
-      // Verify placeholder tokens match en-US on every key
+      // Verify placeholder tokens match en on every key
       const placeholderMismatches = [];
       for (const k of enKeys) {
         const expectedPh = extractPlaceholders(enDict[k]);
@@ -249,8 +238,8 @@ test('11-locale global i18n: key/placeholder parity, zero CJK leaks in non-Chine
       }
       assert.deepEqual(placeholderMismatches, [], `Placeholder mismatches in ${loc}`);
 
-      // Enforce zero accidental CJK leakage inside all 9 non-Chinese dictionaries
-      if (loc !== 'zh-CN' && loc !== 'zh-TW') {
+      // Enforce zero accidental CJK leakage inside all 14 non-Chinese/non-Japanese dictionaries
+      if (loc !== 'zh-CN' && loc !== 'zh-TW' && loc !== 'ja') {
         const cjkLeaks = [];
         for (const [k, v] of Object.entries(dict)) {
           const withoutIcp = String(v).replace(/陕ICP备2026025219号-1/g, '');
@@ -263,8 +252,8 @@ test('11-locale global i18n: key/placeholder parity, zero CJK leaks in non-Chine
     }
 
     // Verify Arabic RTL detection
-    assert.equal(i18n.isRtlLocale('ar-SA'), true);
-    assert.equal(i18n.isRtlLocale('en-US'), false);
+    assert.equal(i18n.isRtlLocale('ar'), true);
+    assert.equal(i18n.isRtlLocale('en'), false);
     assert.equal(i18n.isRtlLocale('zh-CN'), false);
 
     // Verify proofread zh-TW software terminology (zero Mainland phrasing leaks)
@@ -275,38 +264,47 @@ test('11-locale global i18n: key/placeholder parity, zero CJK leaks in non-Chine
     assert.ok(!JSON.stringify(i18n.LOCALE_MESSAGES['zh-TW']).includes('文件夹'));
     assert.ok(!JSON.stringify(i18n.LOCALE_MESSAGES['zh-TW']).includes('软件'));
 
-    // Verify resolveLocale handles all 11 BCP-47 tags & legacy variants
-    assert.equal(i18n.resolveLocale('en-US'), 'en-US');
+    // Verify resolveLocale handles all 17 canonical tags, legacy variants, and English fallback
+    assert.equal(i18n.resolveLocale('en-US'), 'en');
     assert.equal(i18n.resolveLocale('zh-CN'), 'zh-CN');
     assert.equal(i18n.resolveLocale('zh-HK'), 'zh-TW');
-    assert.equal(i18n.resolveLocale('hi'), 'hi-IN');
-    assert.equal(i18n.resolveLocale('es-MX'), 'es-ES');
-    assert.equal(i18n.resolveLocale('ar-EG'), 'ar-SA');
-    assert.equal(i18n.resolveLocale('fr-CA'), 'fr-FR');
-    assert.equal(i18n.resolveLocale('bn'), 'bn-BD');
-    assert.equal(i18n.resolveLocale('pt-PT'), 'pt-BR');
-    assert.equal(i18n.resolveLocale('ru'), 'ru-RU');
-    assert.equal(i18n.resolveLocale('id'), 'id-ID');
-    assert.equal(i18n.resolveLocale('in-ID'), 'id-ID');
+    assert.equal(i18n.resolveLocale('de-AT'), 'de');
+    assert.equal(i18n.resolveLocale('ja-JP'), 'ja');
+    assert.equal(i18n.resolveLocale('hi'), 'hi');
+    assert.equal(i18n.resolveLocale('fr-CA'), 'fr');
+    assert.equal(i18n.resolveLocale('ru'), 'ru');
+    assert.equal(i18n.resolveLocale('it-IT'), 'it');
+    assert.equal(i18n.resolveLocale('pt-BR'), 'pt');
+    assert.equal(i18n.resolveLocale('ko-KR'), 'ko');
+    assert.equal(i18n.resolveLocale('es-MX'), 'es');
+    assert.equal(i18n.resolveLocale('tr-TR'), 'tr');
+    assert.equal(i18n.resolveLocale('in-ID'), 'id');
+    assert.equal(i18n.resolveLocale('nl-NL'), 'nl');
+    assert.equal(i18n.resolveLocale('ar-EG'), 'ar');
+    assert.equal(i18n.resolveLocale('vi-VN'), 'vi');
+    assert.equal(i18n.resolveLocale('sv-SE'), 'en');
 
     // Verify bilingual backend error splitting strips CJK completely in non-Chinese locales
     const sampleErr = '[CLEARDIFF_PDF_ENCRYPTED] 请输入密码 / Please enter password';
-    i18n.activeLocale.value = 'en-US';
+    i18n.activeLocale.value = 'en';
     assert.equal(i18n.localizeDisplayText(sampleErr), 'Please enter password');
-    i18n.activeLocale.value = 'es-ES';
+    i18n.activeLocale.value = 'es';
     assert.equal(i18n.localizeDisplayText(sampleErr), 'Please enter password');
     i18n.activeLocale.value = 'zh-CN';
     assert.equal(i18n.localizeDisplayText(sampleErr), '请输入密码');
     i18n.activeLocale.value = 'zh-TW';
     assert.equal(i18n.localizeDisplayText(sampleErr), '請輸入密碼');
-    assert.equal(i18n.localeBadgeShort('ar-SA'), 'ع');
-    assert.equal(i18n.localeNativeName('ar-SA'), 'العربية');
+    assert.equal(i18n.localeBadgeShort('ar'), 'ع');
+    assert.equal(i18n.localeNativeName('ar'), 'العربية');
+    assert.equal(i18n.localeNativeName('vi'), 'Tiếng Việt');
+    assert.equal(i18n.formatLocaleNumber(1234567, 'en'), '1,234,567');
+    assert.equal(i18n.formatLocaleNumber(1234567, 'de'), '1.234.567');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('Mac App Store compliance: 11 .lproj bundles, real bookmarks, hidden license/Git UI & privacy-first telemetry', async () => {
+test('Mac App Store compliance: 17 .lproj bundles, real bookmarks, hidden license/Git UI & privacy-first telemetry', async () => {
   const repoRoot = path.resolve(__dirname, '..', '..');
   const srcTauri = path.join(repoRoot, 'src-tauri');
 
@@ -322,10 +320,13 @@ test('Mac App Store compliance: 11 .lproj bundles, real bookmarks, hidden licens
   assert.equal(masConf.bundle.macOS.entitlements, 'Entitlements.mas.plist');
   assert.deepEqual(masConf.plugins.updater.endpoints, []);
 
-  // Verify macOS bundle files map PrivacyInfo.xcprivacy and ALL 11 .lproj bundles into Contents/Resources/
+  // Verify macOS bundle files map PrivacyInfo.xcprivacy and ALL 17 .lproj bundles into Contents/Resources/
   const macFiles = tauriConf.bundle.macOS.files;
   assert.equal(macFiles['Resources/PrivacyInfo.xcprivacy'], 'PrivacyInfo.xcprivacy');
-  const expectedLprojs = ['en', 'zh-Hans', 'zh-Hant', 'hi', 'es', 'ar', 'fr', 'bn', 'pt-BR', 'ru', 'id'];
+  const expectedLprojs = [
+    'en', 'zh-Hans', 'zh-Hant', 'de', 'ja', 'hi', 'fr', 'ru',
+    'it', 'pt-BR', 'ko', 'es', 'tr', 'id', 'nl', 'ar', 'vi',
+  ];
   for (const code of expectedLprojs) {
     assert.equal(
       macFiles[`Resources/${code}.lproj/InfoPlist.strings`],

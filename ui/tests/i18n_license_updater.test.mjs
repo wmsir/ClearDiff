@@ -31,23 +31,36 @@ async function loadTsModule(relPath) {
   return import(dataUrl);
 }
 
-test('i18n dictionaries maintain 100% key parity and ui/src has zero inline locale ternaries', async () => {
+test('i18n dictionaries maintain 100% 17-locale JSON parity and ui/src has zero inline locale ternaries', async () => {
   const srcDir = path.join(UI_ROOT, 'src');
   const i18nPath = path.join(srcDir, 'i18n', 'index.ts');
-  const i18nSource = fs.readFileSync(i18nPath, 'utf8');
+  const localesDir = path.join(srcDir, 'i18n', 'locales');
+  const canonicalLocales = [
+    'en', 'zh-CN', 'zh-TW', 'de', 'ja', 'hi', 'fr', 'ru',
+    'it', 'pt', 'ko', 'es', 'tr', 'id', 'nl', 'ar', 'vi',
+  ];
 
-  // Verify ZH and EN blocks have matching key sets
-  const zhBlock = i18nSource.match(/const ZH: Record<string, string> = \{([\s\S]*?)\n\};/);
-  const enBlock = i18nSource.match(/const EN: Record<string, string> = \{([\s\S]*?)\n\};/);
-  assert.ok(zhBlock && enBlock, 'ZH and EN dictionaries must exist');
-  const extractKeys = (block) =>
-    [...block.matchAll(/^\s{2}([A-Za-z0-9_]+):/gm)].map((m) => m[1]);
-  const zhKeys = new Set(extractKeys(zhBlock[1]));
-  const enKeys = new Set(extractKeys(enBlock[1]));
-  const missingInEn = [...zhKeys].filter((k) => !enKeys.has(k));
-  const missingInZh = [...enKeys].filter((k) => !zhKeys.has(k));
-  assert.deepEqual(missingInEn, [], `Keys missing in EN: ${missingInEn.join(', ')}`);
-  assert.deepEqual(missingInZh, [], `Keys missing in ZH: ${missingInZh.join(', ')}`);
+  const enDict = JSON.parse(fs.readFileSync(path.join(localesDir, 'en.json'), 'utf8'));
+  const enKeys = new Set(Object.keys(enDict));
+  assert.ok(enKeys.size >= 700, `Expected >= 700 keys in en.json, got ${enKeys.size}`);
+
+  const phRe = /\{\{[a-zA-Z0-9_.]+\}\}|\{[a-zA-Z0-9_.]+\}/g;
+  const extractPh = (val) => (String(val).match(phRe) || []).sort();
+
+  for (const loc of canonicalLocales) {
+    const filePath = path.join(localesDir, `${loc}.json`);
+    assert.ok(fs.existsSync(filePath), `Missing locale JSON: ${loc}.json`);
+    const dict = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const keys = new Set(Object.keys(dict));
+    const missing = [...enKeys].filter((k) => !keys.has(k));
+    const extra = [...keys].filter((k) => !enKeys.has(k));
+    assert.deepEqual(missing, [], `[${loc}] Missing keys: ${missing.slice(0, 10).join(', ')}`);
+    assert.deepEqual(extra, [], `[${loc}] Extra keys: ${extra.slice(0, 10).join(', ')}`);
+    for (const k of enKeys) {
+      assert.ok(typeof dict[k] === 'string' && dict[k].trim().length > 0, `[${loc}] Empty value at ${k}`);
+      assert.deepEqual(extractPh(dict[k]), extractPh(enDict[k]), `[${loc}] Placeholder mismatch at ${k}`);
+    }
+  }
 
   // Guard against inline `isEn ?` or `activeLocale === 'en-US' ?` creeping back into components
   const offenders = [];
