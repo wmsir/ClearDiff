@@ -1,11 +1,11 @@
 # 商业授权、明码标价与信创企业服务协议 / Commercial License & Pricing
 
-> Required Notice: Copyright (c) 2026 包头市青山区精诚科创网络科技工作室 (FWPT.CN) (https://fwpt.cn/cleardiff.html)
+> Required Notice: Copyright (c) 2026 FWPT.CN (https://fwpt.cn/cleardiff.html)
 
 ## 中文说明
 
 ### 1. 统一版权运营主体与双协议授权模式
-本软件 **明镜比对 ClearDiff**（`cn.fwpt.cleardiff`）由 **包头市青山区精诚科创网络科技工作室（FWPT.CN，统一社会信用代码：`92150204MA7N301753`）** 独立开发并合法持有全部知识产权，采用 **「源码可见 · 非商用免费 + 明码标价商业授权」** 双协议模式：
+本软件 **明镜比对 ClearDiff**（`cn.fwpt.cleardiff`）由 **FWPT.CN**（网站备案号：`陕ICP备2026025219号-1`）独立开发并合法持有全部知识产权，采用 **「源码可见 · 非商用免费 + 明码标价商业授权」** 双协议模式：
 
 - **非商业许可（PolyForm Noncommercial 1.0.0 原文）**：本仓库默认严格依据 [PolyForm Noncommercial License 1.0.0](./LICENSE) 授权。源码公开可见，允许个人学习、学术研究、非营利机构及严格无商业目的的个人自用、修改与非商业分发（分发时须保留 `LICENSE` 与上方 `Required Notice`）。
   - **历史版本说明**：`v1.0.16` 及此前历史发布版本永久适用其发布时所附 MIT 许可；本许可变更仅适用于后续发布版本。
@@ -53,7 +53,7 @@
 ### 5. 联系方式与在线购置
 - **在线购买与自动发证**：https://fwpt.cn/cleardiff.html#pricing
 - **在线工单与企业询价**：https://fwpt.cn/cleardiff.html#support
-- **版权与运营主体**：包头市青山区精诚科创网络科技工作室（FWPT.CN，统一社会信用代码：`92150204MA7N301753`）
+- **版权与运营主体**：FWPT.CN（网站备案号：`陕ICP备2026025219号-1`）
 - **授权与商务邮箱**：`admin@fwpt.cn`
 
 > 最终用户许可条款、3 年自动转永久细则、升级政策与 14 日退款政策详见 [EULA.md](./EULA.md)；外部代码贡献者须遵守 [CLA.md](./CLA.md)。
@@ -63,7 +63,7 @@
 ## English Notice
 
 ### 1. Licensor & Dual-Licensing Model
-**ClearDiff** (`cn.fwpt.cleardiff`) is developed and owned by **Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)** (USCC: `92150204MA7N301753`) under a **Source-Available Noncommercial + Transparent Commercial Licensing** model:
+**ClearDiff** (`cn.fwpt.cleardiff`) is developed and owned by **FWPT.CN** under a **Source-Available Noncommercial + Transparent Commercial Licensing** model:
 
 - **Noncommercial Use**: Licensed verbatim under [PolyForm Noncommercial License 1.0.0](./LICENSE) (`v1.0.16` and earlier remain MIT). Free for personal study, academic research, nonprofit organizations, and qualifying government/public-sector noncommercial use per PolyForm's terms.
 - **Commercial Use**: Requires a valid Commercial License certificate (`.cdlic`, offline Ed25519 signed).

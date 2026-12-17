@@ -1,7 +1,7 @@
 {
   "app": {
     "bundleName": "cn.fwpt.cleardiff",
-    "vendor": "包头市青山区精诚科创网络科技工作室",
+    "vendor": "FWPT.CN",
     "versionCode": 10500,
     "versionName": "1.5.0",
     "icon": "$media:layered_image",

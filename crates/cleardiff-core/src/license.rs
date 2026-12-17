@@ -701,7 +701,7 @@ mod tests {
             license_id: "CD-TEAM-0099".into(),
             product_id: "cn.fwpt.cleardiff.team.seat".into(),
             edition: LicenseEdition::Team,
-            licensee: "包头精诚研发中心".into(),
+            licensee: "FWPT 研发中心".into(),
             email: Some("it@example.cn".into()),
             seats: 15,
             issued_at: now,

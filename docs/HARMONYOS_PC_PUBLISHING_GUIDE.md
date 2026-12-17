@@ -35,7 +35,7 @@
 | **隐私政策网址** | `https://fwpt.cn/cleardiff-privacy.html` |
 | **用户协议 / 服务条款网址** | `https://fwpt.cn/cleardiff-terms.html` |
 | **客服 / 技术支持邮箱** | `admin@fwpt.cn` |
-| **开发者 / 运营主体** | `包头市青山区精诚科创网络科技工作室` |
+| **开发者 / 运营主体** | `FWPT.CN` |
 | **ICP 主体备案号** | `陕ICP备2026025219号` |
 
 ### 2. 一句话简介（≤ 80 字）

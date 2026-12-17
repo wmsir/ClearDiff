@@ -352,7 +352,7 @@ Governed by the laws of the People's Republic of China. Online Terms: https://fw
 const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生效日期：2026 年 12 月 13 日）
 
 一、运营主体
-本软件（Windows / macOS / Linux 桌面版，标识：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（统一社会信用代码：92150204MA7N301753，品牌：FWPT.CN，网站备案号：陕ICP备2026025219号-1）独立开发与运营。
+本软件（Windows / macOS / Linux 桌面版，标识：cn.fwpt.cleardiff）由 FWPT.CN（明镜比对 ClearDiff 开发团队，网站备案号：陕ICP备2026025219号-1）独立开发与运营。
 
 二、核心比对纯本地计算（免登录、绝不上传文件内容）
 1. 所有文件夹比较/同步/三方合并、文本与超 64MB 大文件分段比较、三路合并、补丁、办公文档正文比对、表格/Excel、十六进制、图片、Git 仓库审查及无头 CLI 报告均完全在本机离线执行，无需登录账号即可完整使用。
@@ -377,7 +377,7 @@ const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生
 const DESKTOP_PRIVACY_TEXT_EN = `ClearDiff Desktop Privacy Policy (Effective: Dec 13, 2026)
 
 1. Operator
-ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (USCC: 92150204MA7N301753, FWPT.CN, ICP: 陕ICP备2026025219号-1).
+ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is operated by FWPT.CN (ICP: 陕ICP备2026025219号-1).
 
 2. 100% Local Core Computation (No Login Required, Zero File Uploads)
 - All folder, text, >64 MB chunked large-file, 3-way merge, patch, Office/PDF, table/Excel, hex, image, Git review, and headless CLI operations run locally. File contents and local paths are NEVER uploaded.
@@ -414,7 +414,7 @@ const DESKTOP_EULA_TEXT = `明镜比对 ClearDiff 最终用户许可协议 EULA 
 - 退款后服务端立即标记对应证书为已吊销；纯离线环境不强制联网校验，联网桌面端支持手动或自愿开启定期在线吊销核验。无论是否联网，退款后均不得继续将该证书用于商业用途。
 
 5. 在线全文与法律适用
-适用中华人民共和国法律（管辖地：内蒙古自治区包头市青山区）。在线条款：https://fwpt.cn/cleardiff-terms.html ｜ 商业与支持：admin@fwpt.cn`;
+适用中华人民共和国法律。在线条款：https://fwpt.cn/cleardiff-terms.html ｜ 商业与支持：admin@fwpt.cn`;
 
 const DESKTOP_EULA_TEXT_EN = `ClearDiff End User License Agreement & Account Terms (Updated: Dec 13, 2026)
 
@@ -437,7 +437,7 @@ Laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-
 const MAS_PRIVACY_TEXT = `明镜比对 ClearDiff（Mac App Store 沙盒版）隐私政策（生效日期：2026 年 12 月 15 日）
 
 一、运营主体
-本应用（标识：cn.fwpt.cleardiff）由包头市青山区精诚科创网络科技工作室（FWPT.CN）开发与运营。
+本应用（标识：cn.fwpt.cleardiff）由 FWPT.CN 开发与运营。
 
 二、纯本地沙盒计算与安全书签（零强制登录、零匿名统计）
 1. 所有文件夹比较/同步/三方合并、文本与超 64MB 大文件分段比较、三路合并、补丁预览应用、Office/PDF 正文提取、表格/Excel、十六进制与图片像素对比均在 macOS App Sandbox 内纯本地执行，绝不上传任何文件内容或目录路径。
@@ -454,7 +454,7 @@ const MAS_PRIVACY_TEXT = `明镜比对 ClearDiff（Mac App Store 沙盒版）隐
 const MAS_PRIVACY_TEXT_EN = `ClearDiff (Mac App Store Edition) Privacy Policy (Effective: Dec 15, 2026)
 
 1. Operator
-ClearDiff (cn.fwpt.cleardiff) is developed and operated by Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN).
+ClearDiff (cn.fwpt.cleardiff) is developed and operated by FWPT.CN.
 
 2. 100% Local Sandboxed Core & Security-Scoped Bookmarks (Zero Telemetry)
 - All folder compare/sync/3-way merge, text & >64 MB chunked diff, 3-way text merge, patch preview/apply, Office/PDF body extraction, table/Excel, hex, and picture comparisons run locally inside the macOS App Sandbox. File contents and paths are never uploaded.

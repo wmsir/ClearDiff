@@ -3,9 +3,8 @@ End User License Agreement (EULA)
 
 生效日期 / Effective Date: 2026-12-12
 版权与运营主体 / Licensor & Operator:
-包头市青山区精诚科创网络科技工作室 (FWPT.CN)
-Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)
-统一社会信用代码 / USCC: 92150204MA7N301753
+FWPT.CN
+网站备案号 / ICP: 陕ICP备2026025219号-1
 官网 / Website: https://fwpt.cn/cleardiff.html
 联系邮箱 / Support & Licensing: admin@fwpt.cn
 
@@ -51,7 +50,7 @@ Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)
 ======================================================================
 五、适用法律与争议解决 (Governing Law)
 ======================================================================
-本协议适用中华人民共和国法律。如因本协议产生争议，双方应友好协商；协商不成的，提交版权方所在地（内蒙古自治区包头市青山区）有管辖权的人民法院管辖。
+本协议适用中华人民共和国法律。如因本协议产生争议，双方应友好协商解决。
 
 ----------------------------------------------------------------------
 ENGLISH SUMMARY

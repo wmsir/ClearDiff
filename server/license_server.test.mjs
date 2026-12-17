@@ -58,7 +58,7 @@ test('checkout -> HMAC webhook payment -> auto-minted Ed25519 certificate -> ref
         planId: 'team_seat',
         quantity: 5,
         payChannel: 'alipay',
-        licenseeName: '精诚研发团队',
+        licenseeName: 'FWPT 研发团队',
         contactEmail: 'team@fwpt.cn',
       }),
     });
@@ -105,7 +105,7 @@ test('checkout -> HMAC webhook payment -> auto-minted Ed25519 certificate -> ref
     assert.equal(verified.valid, true);
     assert.equal(verified.payload.seats, 5);
     assert.equal(verified.payload.edition, 'team');
-    assert.equal(verified.payload.licensee, '精诚研发团队');
+    assert.equal(verified.payload.licensee, 'FWPT 研发团队');
     assert.ok(verified.payload.features.includes('cli'));
 
     // 6. Refund webhook revokes license
@@ -605,7 +605,7 @@ test('active admin refund via WeChat/Alipay gateway revokes license, and invoice
         orderId: created.order.orderId,
         invoiceType: 'enterprise_normal',
         title: '发票测试科技有限公司',
-        taxId: '91150204MA7N301753',
+        taxId: '91000000MA00000000',
         receiverEmail: 'finance@corp.cn',
       }),
     });
@@ -702,8 +702,8 @@ test('admin licenses, invoices listing, and extended overview metrics require au
       body: JSON.stringify({
         orderId: ordPaid.order.orderId,
         invoiceType: 'enterprise_normal',
-        title: '精诚明镜测试公司',
-        taxId: '91150204MA7N301753',
+        title: 'FWPT 明镜测试公司',
+        taxId: '91000000MA00000000',
         receiverEmail: 'paid@fwpt.cn',
       }),
     });
@@ -744,7 +744,7 @@ test('admin licenses, invoices listing, and extended overview metrics require au
     // Check /api/v1/admin/invoices
     const invs = await (await fetch(`${ctx.baseUrl}/api/v1/admin/invoices`, { headers: authHeaders })).json();
     assert.equal(invs.count, 1);
-    assert.equal(invs.invoices[0].title, '精诚明镜测试公司');
+    assert.equal(invs.invoices[0].title, 'FWPT 明镜测试公司');
 
     // Check /api/v1/admin/overview extended metrics
     const ov = await (await fetch(`${ctx.baseUrl}/api/v1/admin/overview`, { headers: authHeaders })).json();

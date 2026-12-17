@@ -108,7 +108,7 @@
 ## [1.1.0] - 2026-12-08
 
 ### 商业化、法律合规与品牌规范
-- **统一版权与运营主体**：将 `Cargo.toml`、`tauri.conf.json`、`COMMERCIAL-LICENSE.md`、`EULA.md`、`harmony-pc/AppScope/app.json5`、`harmony-pc/entry/oh-package.json5` 与官网法律文档全部统一为 **包头市青山区精诚科创网络科技工作室（FWPT.CN）**。
+- **统一版权与运营主体**：将 `Cargo.toml`、`tauri.conf.json`、`COMMERCIAL-LICENSE.md`、`EULA.md`、`harmony-pc/AppScope/app.json5`、`harmony-pc/entry/oh-package.json5` 与官网法律文档全部统一为 **FWPT.CN**。
 - **安装包 EULA、CLA 与第三方开源声明**：新增 `EULA.rtf` / `EULA.txt` / `EULA.md`（覆盖授权范围、不可转让、本地安全与责任上限、升级政策及 14 日退款政策）并接入 Tauri v2 `bundle.licenseFile`（解决 Windows WiX MSI 编码页 `LGHT0311` 与 NSIS 中文乱码问题）；新增 `CLA.md` 与 `THIRD-PARTY-NOTICES.md`（覆盖 535 个 Rust Crates 与 114 个 npm 依赖），鸿蒙端提供精准无冗余的离线合规声明。
 - **清理对外竞品文案与统一隐私政策**：全面移除代码注释、文档与界面中的竞品商标表述；统一全平台隐私政策生效日期为 `2026 年 12 月 7 日`，桌面端新增首次启动隐私与更新检查告知条（用户确认前不发起任何后台更新请求），「关于」窗口内置《隐私政策》《EULA》《第三方开源声明》与官网/文档/反馈入口。
 

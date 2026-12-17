@@ -1,6 +1,6 @@
 # 明镜比对 ClearDiff — 跨平台商业级文件与目录对比合并工具
 
-**ClearDiff（明镜比对）** 是一款基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 打造的跨平台专业文件与目录对比合并工作台，由 **包头市青山区精诚科创网络科技工作室（FWPT.CN）** 独立研发，原生面向 **macOS (Apple Silicon & Intel)**、**Windows (x64 & ARM64)**、**Linux (x64 & ARM64)** 与 **鸿蒙 PC (HarmonyOS 5 / API 15+)** 四大桌面平台，并提供完整无头命令行（CI/脚本自动化）、企业 IT 策略锁与离线 Ed25519 商业证书体系。
+**ClearDiff（明镜比对）** 是一款基于 **Rust + Tauri v2 + Vue 3 + HarmonyOS 5 ArkTS** 打造的跨平台专业文件与目录对比合并工作台，由 **FWPT.CN** 独立研发，原生面向 **macOS (Apple Silicon & Intel)**、**Windows (x64 & ARM64)**、**Linux (x64 & ARM64)** 与 **鸿蒙 PC (HarmonyOS 5 / API 15+)** 四大桌面平台，并提供完整无头命令行（CI/脚本自动化）、企业 IT 策略锁与离线 Ed25519 商业证书体系。
 
 > 产品官网与国内镜像下载：https://fwpt.cn/cleardiff.html ｜ 自建帮助文档站：https://fwpt.cn/cleardiff-docs.html ｜ 更新日志：[CHANGELOG.md](./CHANGELOG.md) ｜ 企业部署指南：[docs/ENTERPRISE_DEPLOYMENT.md](./docs/ENTERPRISE_DEPLOYMENT.md) ｜ 信创打包指南：[docs/XINCHUANG_PACKAGING.md](./docs/XINCHUANG_PACKAGING.md) ｜ IDE 集成：[docs/IDE_INTEGRATION.md](./docs/IDE_INTEGRATION.md) ｜ 最终用户许可协议：[EULA.md](./EULA.md) ｜ 第三方开源声明：[THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)
 
@@ -183,11 +183,11 @@ python scripts/bump_version.py 1.0.17           # 一键升级版本号并同步
 
 ## 📄 开源协议、商业授权与贡献者协议 / License & CLA
 
-> Required Notice: Copyright (c) 2026 包头市青山区精诚科创网络科技工作室 (FWPT.CN) (https://fwpt.cn/cleardiff.html)
+> Required Notice: Copyright (c) 2026 FWPT.CN (https://fwpt.cn/cleardiff.html)
 
 本项目采用 **「源码可见 · 禁止商用 + 商业授权 / 收益分成」** 双协议模式：
 
 - **非商业使用**：源码基于 [PolyForm Noncommercial License 1.0.0](./LICENSE) 开放，允许个人学习、研究与非商业自用，**严禁任何未经授权的商业使用、商用分发、SaaS 托管或广告/内购/订阅变现**（`v1.0.16` 及之前历史版本永久保留发布时的 MIT 许可）。
-- **商业授权与在线购置**：个人商业 Pro **¥29/年**（满 3 年自动升级永久）或 **¥79 永久买断**，团队商业版 **¥199/席位（含无头 CLI）**，企业站点与信创定制按需报价。支持官网 [https://fwpt.cn/cleardiff.html#pricing](https://fwpt.cn/cleardiff.html#pricing) 微信/支付宝自助下单自动签发 Ed25519 离线 `.cdlic` 证书，详见 [COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md) 与 [EULA.md](./EULA.md)（版权方：**包头市青山区精诚科创网络科技工作室（FWPT.CN）**，邮箱：`admin@fwpt.cn`）。
+- **商业授权与在线购置**：个人商业 Pro **¥29/年**（满 3 年自动升级永久）或 **¥79 永久买断**，团队商业版 **¥199/席位（含无头 CLI）**，企业站点与信创定制按需报价。支持官网 [https://fwpt.cn/cleardiff.html#pricing](https://fwpt.cn/cleardiff.html#pricing) 微信/支付宝自助下单自动签发 Ed25519 离线 `.cdlic` 证书，详见 [COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md) 与 [EULA.md](./EULA.md)（版权方：**FWPT.CN**，邮箱：`admin@fwpt.cn`）。
 - **贡献者协议**：提交 Pull Request 前请先查阅 [CLA.md](./CLA.md)。
 - **第三方开源组件声明**：详见 [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)。

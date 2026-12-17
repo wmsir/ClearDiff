@@ -1,7 +1,7 @@
 # 明镜比对 ClearDiff 最终用户许可协议（EULA）、账号条款、升级与退款政策
 
 > **生效日期 / Effective Date**：2026 年 12 月 13 日（December 13, 2026）  
-> **版权与运营主体 / Licensor & Operator**：包头市青山区精诚科创网络科技工作室（统一社会信用代码：`92150204MA7N301753`，品牌：`FWPT.CN / 明镜比对 ClearDiff`）  
+> **版权与运营主体 / Licensor & Operator**：FWPT.CN（网站备案号：`陕ICP备2026025219号-1`，品牌：`FWPT.CN / 明镜比对 ClearDiff`）  
 > **官方网站**：https://fwpt.cn/cleardiff.html ｜ **帮助文档**：https://fwpt.cn/cleardiff-docs.html ｜ **在线协议**：https://fwpt.cn/cleardiff-terms.html ｜ **隐私政策**：https://fwpt.cn/cleardiff-privacy.html  
 > **技术支持与商务联系**：`admin@fwpt.cn`
 
@@ -60,13 +60,13 @@
 
 - **隐私保护**：全部比对与合并功能 100% 本机计算、绝不上传文件内容；桌面端可选的 OneID 账号/反馈、签名更新、可选匿名版本活跃统计（可在偏好设置关闭）、可选在线吊销核验、直连远程对比及数据保存期限详载于 [隐私政策](https://fwpt.cn/cleardiff-privacy.html)。鸿蒙 PC 版严守零网络权限。
 - **第三方开源组件**：完整清单见 [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md) 与 [https://fwpt.cn/cleardiff-notices.html](https://fwpt.cn/cleardiff-notices.html)。
-- **法律适用与管辖**：本协议适用中华人民共和国法律；协商不成的，提交版权方所在地（内蒙古自治区包头市青山区）有管辖权的人民法院诉讼解决。
+- **法律适用与管辖**：本协议适用中华人民共和国法律；如发生争议，双方应友好协商解决。
 
 ---
 
 ## English Summary
 
-ClearDiff is developed and operated by **Baotou Qingshan Jingcheng Kechuang Network Technology Studio (FWPT.CN)** (USCC: `92150204MA7N301753`).
+ClearDiff is developed and operated by **FWPT.CN**.
 
 - **License Scope**: Personal, academic, nonprofit, and qualifying public-sector noncommercial use is free verbatim under [PolyForm Noncommercial License 1.0.0](./LICENSE) (`v1.0.16` and earlier remain MIT). Commercial, enterprise, CI/CD headless CLI, OEM, or monetized use requires an offline Ed25519 `.cdlic` Commercial License (Personal Pro ¥29/yr auto-upgrading to perpetual after 3 cumulative years or ¥79 perpetual; Team ¥199/seat perpetual; Enterprise custom).
 - **Optional FWPT OneID Account & Feedback (Desktop Only)**: Core comparison & merge features require zero login. Desktop users may optionally sign in with FWPT OneID to submit tracked feedback and read official replies. Credentials are stored in the OS credential vault (RAM-only in portable mode, never written to USB drives). Self-service permanent deletion is available inside the app; personal data is purged or anonymized within 15 business days.
