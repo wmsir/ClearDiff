@@ -828,6 +828,18 @@ export function createLicenseServer(options = {}) {
         }
         const now = Date.now();
         const licenseId = String(body.licenseId || randomId('CD-LIC', 5)).trim();
+        const codeAlphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+        const genShortCode = () => {
+          const groups = [];
+          for (let g = 0; g < 4; g += 1) {
+            let chunk = '';
+            const rnd = crypto.randomBytes(4);
+            for (let i = 0; i < 4; i += 1) chunk += codeAlphabet[rnd[i] % codeAlphabet.length];
+            groups.push(chunk);
+          }
+          return `CD-${groups.join('-')}`;
+        };
+        const licenseCode = String(body.licenseCode || genShortCode()).trim().toUpperCase();
         const durationDays =
           body.durationDays !== undefined
             ? Number(body.durationDays)
@@ -852,7 +864,7 @@ export function createLicenseServer(options = {}) {
           edition,
           licensee,
           email: body.email ? String(body.email).trim() : undefined,
-          seats: body.seats !== undefined ? Math.max(0, Math.trunc(Number(body.seats))) : edition === 'enterprise' ? 0 : 1,
+          seats: body.seats !== undefined ? Math.max(0, Math.trunc(Number(body.seats))) : edition === 'enterprise' ? 0 : 3,
           issuedAt: now,
           expiresAt: durationDays > 0 ? now + durationDays * MS_PER_DAY : 0,
           maintenanceUntil: now + Math.max(1, Number(body.maintenanceYears || 1)) * YEAR_MS,
@@ -864,7 +876,12 @@ export function createLicenseServer(options = {}) {
         const certificate = buildCdlicEnvelope(token, payload);
         ledger.licenses[licenseId] = {
           licenseId,
+          licenseCode,
           orderId: payload.orderId || null,
+          salesChannel: String(body.salesChannel || '').trim().slice(0, 32),
+          externalOrderNo: String(body.externalOrderNo || '').trim().slice(0, 80),
+          paidAmountCents: Math.max(0, Math.trunc(Number(body.paidAmountCents || 0))),
+          devices: {},
           status: 'active',
           payload,
           token,
@@ -872,7 +889,197 @@ export function createLicenseServer(options = {}) {
           createdAt: now,
         };
         persist();
-        return sendJson(res, 201, { ok: true, licenseId, token, certificate, payload });
+        return sendJson(res, 201, { ok: true, licenseId, licenseCode, token, certificate, payload });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/license/activate') {
+        const rl = checkRateLimit('license_verify', req, rateLimitConfig.licenseVerify);
+        if (!rl.allowed) {
+          res.setHeader('Retry-After', String(rl.retryAfterSecs));
+          return sendJson(res, 429, { ok: false, error: '激活请求过于频繁，请稍后重试', retryAfterSecs: rl.retryAfterSecs });
+        }
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const rawInput = String(body.licenseCode || body.code || body.token || '').trim();
+        const machineId = String(body.machineId || body.deviceId || '').trim().slice(0, 128);
+        const deviceName = String(body.deviceName || '未命名设备').trim().slice(0, 80);
+        const platform = String(body.platform || 'unknown').trim().slice(0, 40);
+        const appVersion = String(body.appVersion || '').trim().slice(0, 32);
+        if (!rawInput) return sendJson(res, 400, { ok: false, error: '请输入激活码或授权证书' });
+        if (machineId.length < 4) return sendJson(res, 400, { ok: false, error: '缺少有效设备标识 machineId' });
+
+        const normCode = rawInput.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+        let lic = Object.values(ledger.licenses).find((l) => {
+          if (l.licenseCode && l.licenseCode.toUpperCase() === normCode) return true;
+          if (l.licenseId && l.licenseId.toUpperCase() === normCode) return true;
+          if (l.token && l.token === rawInput) return true;
+          return false;
+        });
+        if (!lic && rawInput.startsWith('CLEARDIFF1.')) {
+          const chk = verifyLicenseToken(rawInput, publicKeyObj);
+          if (chk.payload?.licenseId && ledger.licenses[chk.payload.licenseId]) {
+            lic = ledger.licenses[chk.payload.licenseId];
+          }
+        }
+        if (!lic) {
+          return sendJson(res, 404, { ok: false, error: '激活码不存在，请核对是否输入正确' });
+        }
+        const revRec = ledger.revoked[lic.licenseId] || null;
+        if (revRec || lic.status === 'revoked') {
+          return sendJson(res, 403, { ok: false, error: revRec?.reason || '该激活码已被吊销' });
+        }
+        const now = Date.now();
+        const exp = Number(lic.payload?.expiresAt || 0);
+        if (exp > 0 && exp < now) {
+          return sendJson(res, 403, { ok: false, error: '该授权已过期' });
+        }
+        if (!lic.devices || typeof lic.devices !== 'object' || Array.isArray(lic.devices)) {
+          lic.devices = {};
+        }
+        const seats = Number(lic.payload?.seats ?? 1);
+        const existing = lic.devices[machineId];
+        const currentCount = Object.keys(lic.devices).length;
+        if (!existing && seats > 0 && currentCount >= seats) {
+          return sendJson(res, 409, {
+            ok: false,
+            code: 'DEVICE_LIMIT_REACHED',
+            error: `该激活码已达到最大允许机器数（${currentCount}/${seats} 台），请先在旧设备解绑或联系客服释放席位`,
+            activeDevices: currentCount,
+            maxDevices: seats,
+          });
+        }
+        lic.devices[machineId] = {
+          machineId,
+          deviceName,
+          platform,
+          appVersion,
+          lastIp: getClientIp(req),
+          activatedAt: existing?.activatedAt || now,
+          lastSeenAt: now,
+        };
+        persist();
+        const devicesList = Object.values(lic.devices);
+        return sendJson(res, 200, {
+          ok: true,
+          licenseId: lic.licenseId,
+          licenseCode: lic.licenseCode || '',
+          token: lic.token,
+          certificate: lic.certificate,
+          payload: lic.payload,
+          maxDevices: seats,
+          activeDevices: devicesList.length,
+          devices: devicesList,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/license/deactivate') {
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const rawInput = String(body.licenseCode || body.code || body.licenseId || body.token || '').trim();
+        const machineId = String(body.machineId || body.deviceId || '').trim();
+        if (!rawInput || !machineId) {
+          return sendJson(res, 400, { ok: false, error: '缺少 licenseId/code 或 machineId' });
+        }
+        const normCode = rawInput.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+        const lic = Object.values(ledger.licenses).find((l) =>
+          (l.licenseCode && l.licenseCode.toUpperCase() === normCode) ||
+          (l.licenseId && l.licenseId.toUpperCase() === normCode) ||
+          (l.token && l.token === rawInput),
+        );
+        if (!lic) return sendJson(res, 404, { ok: false, error: '未找到对应授权记录' });
+        if (lic.devices && typeof lic.devices === 'object' && lic.devices[machineId]) {
+          delete lic.devices[machineId];
+          persist();
+        }
+        return sendJson(res, 200, { ok: true, licenseId: lic.licenseId, activeDevices: Object.keys(lic.devices || {}).length });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/admin/licenses/update') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const licenseId = String(body.licenseId || '').trim();
+        const lic = ledger.licenses[licenseId];
+        if (!lic) return sendJson(res, 404, { ok: false, error: 'License not found' });
+        const now = Date.now();
+        let payloadChanged = false;
+        if (body.seats !== undefined && body.seats !== null && String(body.seats) !== '') {
+          lic.payload.seats = Math.max(0, Math.min(999, Math.trunc(Number(body.seats))));
+          payloadChanged = true;
+        }
+        if (body.maxDevices !== undefined && body.maxDevices !== null && String(body.maxDevices) !== '') {
+          lic.payload.seats = Math.max(0, Math.min(999, Math.trunc(Number(body.maxDevices))));
+          payloadChanged = true;
+        }
+        if (body.edition && ['proLifetime', 'proYearly', 'team', 'enterprise'].includes(String(body.edition))) {
+          lic.payload.edition = String(body.edition);
+          payloadChanged = true;
+        }
+        if (body.licensee !== undefined) {
+          lic.payload.licensee = String(body.licensee || '').trim().slice(0, 120) || lic.payload.licensee;
+          payloadChanged = true;
+        }
+        if (body.email !== undefined) {
+          lic.payload.email = String(body.email || '').trim().slice(0, 120) || undefined;
+          payloadChanged = true;
+        }
+        if (body.notes !== undefined) {
+          lic.payload.notes = String(body.notes || '').trim().slice(0, 240) || undefined;
+          payloadChanged = true;
+        }
+        if (body.extendDays && Number(body.extendDays) > 0) {
+          const base = Number(lic.payload.expiresAt || 0) > now ? Number(lic.payload.expiresAt) : now;
+          lic.payload.expiresAt = base + Number(body.extendDays) * MS_PER_DAY;
+          payloadChanged = true;
+        } else if (body.expiresAt !== undefined) {
+          lic.payload.expiresAt = Math.max(0, Math.trunc(Number(body.expiresAt || 0)));
+          payloadChanged = true;
+        }
+        if (body.salesChannel !== undefined) lic.salesChannel = String(body.salesChannel || '').trim().slice(0, 32);
+        if (body.externalOrderNo !== undefined) lic.externalOrderNo = String(body.externalOrderNo || '').trim().slice(0, 80);
+        if (body.paidAmountCents !== undefined) lic.paidAmountCents = Math.max(0, Math.trunc(Number(body.paidAmountCents || 0)));
+        if (body.status === 'revoked') {
+          lic.status = 'revoked';
+          ledger.revoked[licenseId] = { revokedAt: now, reason: String(body.revokedReason || 'admin_revoked') };
+        } else if (body.status === 'active') {
+          lic.status = 'active';
+          delete ledger.revoked[licenseId];
+        }
+        if (payloadChanged) {
+          lic.token = signLicensePayload(lic.payload, privateKeyObj);
+          lic.certificate = buildCdlicEnvelope(lic.token, lic.payload);
+        }
+        persist();
+        return sendJson(res, 200, {
+          ok: true,
+          licenseId,
+          licenseCode: lic.licenseCode || '',
+          seats: lic.payload.seats,
+          status: ledger.revoked[licenseId] ? 'revoked' : lic.status,
+          token: lic.token,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/admin/licenses/unbind-device') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const licenseId = String(body.licenseId || '').trim();
+        const machineId = String(body.machineId || '').trim();
+        const lic = ledger.licenses[licenseId];
+        if (!lic) return sendJson(res, 404, { ok: false, error: 'License not found' });
+        if (!lic.devices || typeof lic.devices !== 'object') lic.devices = {};
+        if (machineId) {
+          delete lic.devices[machineId];
+        } else {
+          lic.devices = {};
+        }
+        persist();
+        return sendJson(res, 200, { ok: true, licenseId, activeDevices: Object.keys(lic.devices).length });
       }
 
       if (method === 'POST' && pathname === '/api/v1/license/verify') {
@@ -894,6 +1101,27 @@ export function createLicenseServer(options = {}) {
         const revRec = ledger.revoked[check.payload.licenseId] || null;
         const revoked = Boolean(revRec);
         const checkedAt = Date.now();
+        const machineId = String(body.machineId || body.deviceId || '').trim().slice(0, 128);
+        const licRec = ledger.licenses[check.payload.licenseId];
+        if (check.valid && !revoked && licRec && machineId.length >= 4) {
+          if (!licRec.devices || typeof licRec.devices !== 'object' || Array.isArray(licRec.devices)) {
+            licRec.devices = {};
+          }
+          const seats = Number(licRec.payload?.seats ?? 1);
+          const existing = licRec.devices[machineId];
+          if (existing || seats <= 0 || Object.keys(licRec.devices).length < seats) {
+            licRec.devices[machineId] = {
+              machineId,
+              deviceName: String(body.deviceName || existing?.deviceName || '未命名设备').trim().slice(0, 80),
+              platform: String(body.platform || existing?.platform || 'unknown').trim().slice(0, 40),
+              appVersion: String(body.appVersion || existing?.appVersion || '').trim().slice(0, 32),
+              lastIp: getClientIp(req),
+              activatedAt: existing?.activatedAt || checkedAt,
+              lastSeenAt: checkedAt,
+            };
+            persist();
+          }
+        }
         const attestation = signRevocationAttestation(
           {
             licenseId: check.payload.licenseId,
@@ -1149,14 +1377,24 @@ export function createLicenseServer(options = {}) {
           .map((l) => {
             const p = l.payload || {};
             const rev = ledger.revoked[l.licenseId] || null;
+            const devs = l.devices && typeof l.devices === 'object' && !Array.isArray(l.devices)
+              ? Object.values(l.devices)
+              : (Array.isArray(l.devices) ? l.devices : []);
             return {
               licenseId: l.licenseId,
+              licenseCode: l.licenseCode || '',
               orderId: l.orderId || p.orderId || null,
+              salesChannel: l.salesChannel || '',
+              externalOrderNo: l.externalOrderNo || '',
+              paidAmountCents: Number(l.paidAmountCents || 0),
               productId: p.productId || '',
               edition: p.edition || '',
               licensee: p.licensee || '',
               email: p.email || '',
               seats: Number(p.seats ?? 1),
+              maxDevices: Number(p.seats ?? 1),
+              activeDevices: devs.length,
+              devices: devs,
               issuedAt: Number(p.issuedAt || l.createdAt || 0),
               expiresAt: Number(p.expiresAt || 0),
               maintenanceUntil: Number(p.maintenanceUntil || 0),

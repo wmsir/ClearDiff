@@ -181,7 +181,7 @@ async function handlePasteLicenseToken() {
   if (licenseBusy.value) return;
   const entered = await appPrompt(t('licensePastePrompt'), {
     title: t('licensePasteTitle'),
-    placeholder: 'CLEARDIFF1....',
+    placeholder: 'CD-XXXX-XXXX-XXXX-XXXX / CLEARDIFF1....',
   });
   if (!entered || !entered.trim()) return;
   licenseBusy.value = true;

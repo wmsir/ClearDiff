@@ -1677,13 +1677,97 @@ export async function getLicenseStatus(): Promise<LicenseStatusDto> {
   return noncommercialLicenseStatus();
 }
 
-export async function activateLicense(rawOrPath: string): Promise<LicenseStatusDto> {
-  if (isTauriRuntime()) {
-    return invoke<LicenseStatusDto>('activate_license_cmd', { rawOrPath });
-  }
-  const status = await verifyOfflineLicenseTokenWeb(rawOrPath);
+const CLEARDIFF_LICENSE_API = 'https://fwpt.cn/cleardiff-api';
+const CLEARDIFF_MACHINE_KEY = 'cleardiff_machine_id_v1';
+const CLEARDIFF_ACTIVE_CODE_KEY = 'cleardiff_active_code_v1';
+
+function getClearDiffDeviceMeta(): { machineId: string; deviceName: string; platform: string } {
+  let machineId = '';
   try {
-    localStorage.setItem(HARMONY_LICENSE_STORAGE_KEY, rawOrPath.trim());
+    machineId = localStorage.getItem(CLEARDIFF_MACHINE_KEY) || '';
+    if (!machineId) {
+      const rnd =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID().replace(/-/g, '')
+          : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 14)}`;
+      machineId = `cd-${rnd.slice(0, 24)}`;
+      localStorage.setItem(CLEARDIFF_MACHINE_KEY, machineId);
+    }
+  } catch {
+    machineId = `cd-ephemeral-${Date.now().toString(36)}`;
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const platform = /Windows/i.test(ua)
+    ? 'windows'
+    : /Macintosh|Mac OS/i.test(ua)
+      ? 'macos'
+      : /Linux/i.test(ua)
+        ? 'linux'
+        : 'desktop';
+  const deviceName = `ClearDiff (${platform})-${machineId.slice(-6)}`;
+  return { machineId, deviceName, platform };
+}
+
+export async function activateLicense(rawOrPath: string): Promise<LicenseStatusDto> {
+  const trimmed = rawOrPath.trim();
+  let resolved = trimmed;
+  const isShortCode = /^CD-[A-Z0-9-]{8,}$/i.test(trimmed);
+  const isInlineToken = /^CLEARDIFF1\./i.test(trimmed);
+
+  if (isShortCode || isInlineToken) {
+    const dev = getClearDiffDeviceMeta();
+    try {
+      const resp = await fetch(`${CLEARDIFF_LICENSE_API}/api/v1/license/activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(isShortCode ? { code: trimmed } : { token: trimmed }),
+          machineId: dev.machineId,
+          deviceName: dev.deviceName,
+          platform: dev.platform,
+        }),
+      });
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        token?: string;
+        certificate?: Record<string, unknown>;
+        licenseId?: string;
+        licenseCode?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        if (isShortCode || resp.status === 403 || resp.status === 409) {
+          throw new Error(data.error || `在线激活失败 (HTTP ${resp.status})`);
+        }
+      } else if (data.token) {
+        resolved = data.certificate ? JSON.stringify(data.certificate, null, 2) : data.token;
+        try {
+          localStorage.setItem(
+            CLEARDIFF_ACTIVE_CODE_KEY,
+            JSON.stringify({
+              code: data.licenseCode || (isShortCode ? trimmed : ''),
+              licenseId: data.licenseId || '',
+              machineId: dev.machineId,
+            }),
+          );
+        } catch {
+          // ignore
+        }
+      }
+    } catch (err) {
+      if (isShortCode) {
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+      // Offline fallback for CLEARDIFF1. offline certificates when network is unreachable
+    }
+  }
+
+  if (isTauriRuntime()) {
+    return invoke<LicenseStatusDto>('activate_license_cmd', { rawOrPath: resolved });
+  }
+  const status = await verifyOfflineLicenseTokenWeb(resolved);
+  try {
+    localStorage.setItem(HARMONY_LICENSE_STORAGE_KEY, resolved);
   } catch {
     // ignore storage quota errors
   }
@@ -1691,6 +1775,26 @@ export async function activateLicense(rawOrPath: string): Promise<LicenseStatusD
 }
 
 export async function removeLicense(): Promise<LicenseStatusDto> {
+  try {
+    const rawSaved = localStorage.getItem(CLEARDIFF_ACTIVE_CODE_KEY);
+    if (rawSaved) {
+      const saved = JSON.parse(rawSaved) as { code?: string; licenseId?: string; machineId?: string };
+      if (saved.machineId && (saved.code || saved.licenseId)) {
+        await fetch(`${CLEARDIFF_LICENSE_API}/api/v1/license/deactivate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code: saved.code || '',
+            licenseId: saved.licenseId || '',
+            machineId: saved.machineId,
+          }),
+        }).catch(() => {});
+      }
+      localStorage.removeItem(CLEARDIFF_ACTIVE_CODE_KEY);
+    }
+  } catch {
+    // ignore
+  }
   if (isTauriRuntime()) {
     return invoke<LicenseStatusDto>('remove_license_cmd');
   }
