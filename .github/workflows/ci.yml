@@ -43,6 +43,9 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
+      - name: Verify 17-locale i18n parity, CJK leak guard & NSIS installer locales
+        run: node scripts/check_i18n.mjs
+
       - name: Run Ed25519 commercial license server unit tests
         run: node --test server/license_server.test.mjs
 

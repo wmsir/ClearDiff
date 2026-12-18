@@ -1,6 +1,6 @@
-//! Shared 11-language localization tables for Rust-generated HTML diff reports
-//! (Text, Folder, Table, and Git reports) with automatic `<html lang="..." dir="...">`
-//! including RTL support for Arabic (`ar`).
+//! Shared localization tables covering all 17 canonical FWPT locales (plus `bn-BD`)
+//! for Rust-generated HTML diff reports (Text, Folder, Table, and Git reports)
+//! with automatic `<html lang="..." dir="...">` including RTL support for Arabic (`ar`).
 
 #[derive(Debug, Clone, Copy)]
 pub struct ReportLabels {
@@ -74,27 +74,34 @@ fn map_locale_tag(raw: &str) -> &'static str {
         || low.starts_with("zh-mo")
         || low.contains("hant")
     {
-        "zh-TW"
-    } else if low == "zh" || low.starts_with("zh-cn") || low.starts_with("zh-sg") || low.contains("hans") {
-        "zh-CN"
-    } else if low.starts_with("hi") {
-        "hi-IN"
-    } else if low.starts_with("es") {
-        "es-ES"
-    } else if low.starts_with("ar") {
-        "ar-SA"
-    } else if low.starts_with("fr") {
-        "fr-FR"
-    } else if low.starts_with("bn") {
-        "bn-BD"
-    } else if low.starts_with("pt") {
-        "pt-BR"
-    } else if low.starts_with("ru") {
-        "ru-RU"
-    } else if low.starts_with("id") || low.starts_with("in-") {
-        "id-ID"
-    } else {
-        "en-US"
+        return "zh-TW";
+    }
+    if low == "zh"
+        || low.starts_with("zh-cn")
+        || low.starts_with("zh-sg")
+        || low.contains("hans")
+        || low.starts_with("zh-")
+    {
+        return "zh-CN";
+    }
+    let primary = low.split(['-', '.', '@']).next().unwrap_or("");
+    match primary {
+        "de" => "de-DE",
+        "ja" => "ja-JP",
+        "hi" => "hi-IN",
+        "fr" => "fr-FR",
+        "ru" => "ru-RU",
+        "it" => "it-IT",
+        "pt" => "pt-BR",
+        "ko" => "ko-KR",
+        "es" => "es-ES",
+        "tr" => "tr-TR",
+        "id" | "in" => "id-ID",
+        "nl" => "nl-NL",
+        "ar" => "ar-SA",
+        "vi" => "vi-VN",
+        "bn" => "bn-BD",
+        _ => "en-US",
     }
 }
 
@@ -531,6 +538,307 @@ impl ReportLabels {
                 col_author: "Penulis",
                 col_date: "Tanggal",
             },
+            "de-DE" => Self {
+                html_lang: "de",
+                html_dir: "ltr",
+                text_heading: "ClearDiff Textvergleichsbericht",
+                same: "Identisch",
+                modified: "Geändert",
+                left_only: "Nur links",
+                right_only: "Nur rechts",
+                hunks: "Abschnitte",
+                folder_heading: "ClearDiff Ordnervergleichsbericht",
+                left: "Links",
+                right: "Rechts",
+                diff_or_newer: "Unterschiedlich / Neuer",
+                renamed_moved: "Umbenannt / Verschoben",
+                col_path: "Pfad",
+                col_left_size: "Größe links",
+                col_status: "Status",
+                col_right_size: "Größe rechts",
+                st_diff: "Unterschied",
+                st_left_newer: "Links neuer",
+                st_right_newer: "Rechts neuer",
+                st_error: "Fehler",
+                table_title: "ClearDiff Tabellenvergleichsbericht",
+                table_heading: "ClearDiff Tabellenvergleichsbericht",
+                total_rows: "Zeilen gesamt",
+                cells_unit: "Zellen",
+                git_title: "ClearDiff Git-Diff-Bericht",
+                git_heading: "ClearDiff Git-Branch-/Commit-Bericht",
+                repo: "Repository",
+                left_ref: "Linke Ref",
+                right_ref: "Rechte Ref",
+                changed_files: "Geänderte Dateien",
+                added: "Hinzugefügt",
+                deleted: "Gelöscht",
+                renamed: "Umbenannt",
+                type_changed: "Typ geändert",
+                line_changes: "Zeilenänderungen",
+                generated_at: "Erstellt am",
+                commits_heading: "Commits",
+                col_commit_msg: "Commit-Nachricht",
+                col_author: "Autor",
+                col_date: "Datum",
+            },
+            "ja-JP" => Self {
+                html_lang: "ja",
+                html_dir: "ltr",
+                text_heading: "ClearDiff テキスト比較レポート",
+                same: "一致",
+                modified: "変更",
+                left_only: "左のみ",
+                right_only: "右のみ",
+                hunks: "差分ブロック",
+                folder_heading: "ClearDiff フォルダ比較レポート",
+                left: "左",
+                right: "右",
+                diff_or_newer: "差分 / 新規",
+                renamed_moved: "名前変更 / 移動",
+                col_path: "パス",
+                col_left_size: "左サイズ",
+                col_status: "状態",
+                col_right_size: "右サイズ",
+                st_diff: "差分あり",
+                st_left_newer: "左が新しい",
+                st_right_newer: "右が新しい",
+                st_error: "エラー",
+                table_title: "ClearDiff テーブル比較レポート",
+                table_heading: "ClearDiff テーブル比較レポート",
+                total_rows: "総行数",
+                cells_unit: "セル",
+                git_title: "ClearDiff Git 差分レポート",
+                git_heading: "ClearDiff Git ブランチ/コミット比較レポート",
+                repo: "リポジトリ",
+                left_ref: "左参照",
+                right_ref: "右参照",
+                changed_files: "変更ファイル",
+                added: "追加",
+                deleted: "削除",
+                renamed: "名前変更",
+                type_changed: "種別変更",
+                line_changes: "行の変更",
+                generated_at: "生成日時",
+                commits_heading: "コミット履歴",
+                col_commit_msg: "コミットメッセージ",
+                col_author: "作成者",
+                col_date: "日時",
+            },
+            "it-IT" => Self {
+                html_lang: "it",
+                html_dir: "ltr",
+                text_heading: "Rapporto di confronto testo — ClearDiff",
+                same: "Identico",
+                modified: "Modificato",
+                left_only: "Solo sinistra",
+                right_only: "Solo destra",
+                hunks: "Blocchi",
+                folder_heading: "Rapporto di confronto cartelle — ClearDiff",
+                left: "Sinistra",
+                right: "Destra",
+                diff_or_newer: "Differente / Più recente",
+                renamed_moved: "Rinominato / Spostato",
+                col_path: "Percorso",
+                col_left_size: "Dim. sinistra",
+                col_status: "Stato",
+                col_right_size: "Dim. destra",
+                st_diff: "Differente",
+                st_left_newer: "Sinistra più recente",
+                st_right_newer: "Destra più recente",
+                st_error: "Errore",
+                table_title: "Rapporto di confronto tabelle — ClearDiff",
+                table_heading: "Rapporto di confronto tabelle — ClearDiff",
+                total_rows: "Righe totali",
+                cells_unit: "celle",
+                git_title: "Rapporto Git Diff — ClearDiff",
+                git_heading: "Rapporto di confronto Git — ClearDiff",
+                repo: "Repository",
+                left_ref: "Rif. sinistro",
+                right_ref: "Rif. destro",
+                changed_files: "File modificati",
+                added: "Aggiunto",
+                deleted: "Eliminato",
+                renamed: "Rinominato",
+                type_changed: "Tipo modificato",
+                line_changes: "Modifiche righe",
+                generated_at: "Generato il",
+                commits_heading: "Commit",
+                col_commit_msg: "Messaggio commit",
+                col_author: "Autore",
+                col_date: "Data",
+            },
+            "ko-KR" => Self {
+                html_lang: "ko",
+                html_dir: "ltr",
+                text_heading: "ClearDiff 텍스트 비교 보고서",
+                same: "동일",
+                modified: "수정됨",
+                left_only: "왼쪽만",
+                right_only: "오른쪽만",
+                hunks: "차이 블록",
+                folder_heading: "ClearDiff 폴더 비교 보고서",
+                left: "왼쪽",
+                right: "오른쪽",
+                diff_or_newer: "다름 / 최신",
+                renamed_moved: "이름 변경 / 이동됨",
+                col_path: "경로",
+                col_left_size: "왼쪽 크기",
+                col_status: "상태",
+                col_right_size: "오른쪽 크기",
+                st_diff: "차이 있음",
+                st_left_newer: "왼쪽이 최신",
+                st_right_newer: "오른쪽이 최신",
+                st_error: "오류",
+                table_title: "ClearDiff 표 비교 보고서",
+                table_heading: "ClearDiff 표 비교 보고서",
+                total_rows: "전체 행 수",
+                cells_unit: "셀",
+                git_title: "ClearDiff Git 차이 보고서",
+                git_heading: "ClearDiff Git 브랜치/커밋 비교 보고서",
+                repo: "저장소",
+                left_ref: "왼쪽 참조",
+                right_ref: "오른쪽 참조",
+                changed_files: "변경된 파일",
+                added: "추가됨",
+                deleted: "삭제됨",
+                renamed: "이름 변경",
+                type_changed: "유형 변경",
+                line_changes: "줄 변경",
+                generated_at: "생성 시간",
+                commits_heading: "커밋 내역",
+                col_commit_msg: "커밋 메시지",
+                col_author: "작성자",
+                col_date: "날짜",
+            },
+            "tr-TR" => Self {
+                html_lang: "tr",
+                html_dir: "ltr",
+                text_heading: "ClearDiff Metin Karşılaştırma Raporu",
+                same: "Aynı",
+                modified: "Değiştirildi",
+                left_only: "Yalnızca Sol",
+                right_only: "Yalnızca Sağ",
+                hunks: "Fark Blokları",
+                folder_heading: "ClearDiff Klasör Karşılaştırma Raporu",
+                left: "Sol",
+                right: "Sağ",
+                diff_or_newer: "Farklı / Daha Yeni",
+                renamed_moved: "Yeniden Adlandırıldı / Taşındı",
+                col_path: "Yol",
+                col_left_size: "Sol Boyut",
+                col_status: "Durum",
+                col_right_size: "Sağ Boyut",
+                st_diff: "Farklı",
+                st_left_newer: "Sol Daha Yeni",
+                st_right_newer: "Sağ Daha Yeni",
+                st_error: "Hata",
+                table_title: "ClearDiff Tablo Karşılaştırma Raporu",
+                table_heading: "ClearDiff Tablo Karşılaştırma Raporu",
+                total_rows: "Toplam Satır",
+                cells_unit: "hücre",
+                git_title: "ClearDiff Git Fark Raporu",
+                git_heading: "ClearDiff Git Dal / Commit Karşılaştırma Raporu",
+                repo: "Depo",
+                left_ref: "Sol Ref",
+                right_ref: "Sağ Ref",
+                changed_files: "Değişen Dosyalar",
+                added: "Eklendi",
+                deleted: "Silindi",
+                renamed: "Yeniden Adlandırıldı",
+                type_changed: "Tür Değişti",
+                line_changes: "Satır Değişiklikleri",
+                generated_at: "Oluşturulma",
+                commits_heading: "Commitler",
+                col_commit_msg: "Commit Mesajı",
+                col_author: "Yazar",
+                col_date: "Tarih",
+            },
+            "nl-NL" => Self {
+                html_lang: "nl",
+                html_dir: "ltr",
+                text_heading: "ClearDiff Tekstvergelijkingsrapport",
+                same: "Gelijk",
+                modified: "Gewijzigd",
+                left_only: "Alleen links",
+                right_only: "Alleen rechts",
+                hunks: "Verschilblokken",
+                folder_heading: "ClearDiff Mapvergelijkingsrapport",
+                left: "Links",
+                right: "Rechts",
+                diff_or_newer: "Verschillend / Nieuwer",
+                renamed_moved: "Hernoemd / Verplaatst",
+                col_path: "Pad",
+                col_left_size: "Grootte links",
+                col_status: "Status",
+                col_right_size: "Grootte rechts",
+                st_diff: "Verschil",
+                st_left_newer: "Links nieuwer",
+                st_right_newer: "Rechts nieuwer",
+                st_error: "Fout",
+                table_title: "ClearDiff Tabelvergelijkingsrapport",
+                table_heading: "ClearDiff Tabelvergelijkingsrapport",
+                total_rows: "Totaal rijen",
+                cells_unit: "cellen",
+                git_title: "ClearDiff Git-diff-rapport",
+                git_heading: "ClearDiff Git-branch-/commit-rapport",
+                repo: "Repository",
+                left_ref: "Linker ref",
+                right_ref: "Rechter ref",
+                changed_files: "Gewijzigde bestanden",
+                added: "Toegevoegd",
+                deleted: "Verwijderd",
+                renamed: "Hernoemd",
+                type_changed: "Type gewijzigd",
+                line_changes: "Regelwijzigingen",
+                generated_at: "Gegenereerd op",
+                commits_heading: "Commits",
+                col_commit_msg: "Commitbericht",
+                col_author: "Auteur",
+                col_date: "Datum",
+            },
+            "vi-VN" => Self {
+                html_lang: "vi",
+                html_dir: "ltr",
+                text_heading: "Báo cáo so sánh văn bản — ClearDiff",
+                same: "Giống nhau",
+                modified: "Đã sửa",
+                left_only: "Chỉ bên trái",
+                right_only: "Chỉ bên phải",
+                hunks: "Khối khác biệt",
+                folder_heading: "Báo cáo so sánh thư mục — ClearDiff",
+                left: "Trái",
+                right: "Phải",
+                diff_or_newer: "Khác biệt / Mới hơn",
+                renamed_moved: "Đổi tên / Di chuyển",
+                col_path: "Đường dẫn",
+                col_left_size: "Kích thước trái",
+                col_status: "Trạng thái",
+                col_right_size: "Kích thước phải",
+                st_diff: "Khác biệt",
+                st_left_newer: "Trái mới hơn",
+                st_right_newer: "Phải mới hơn",
+                st_error: "Lỗi",
+                table_title: "Báo cáo so sánh bảng — ClearDiff",
+                table_heading: "Báo cáo so sánh bảng — ClearDiff",
+                total_rows: "Tổng số dòng",
+                cells_unit: "ô",
+                git_title: "Báo cáo Git Diff — ClearDiff",
+                git_heading: "Báo cáo so sánh nhánh / commit Git — ClearDiff",
+                repo: "Kho lưu trữ",
+                left_ref: "Tham chiếu trái",
+                right_ref: "Tham chiếu phải",
+                changed_files: "Tệp đã thay đổi",
+                added: "Đã thêm",
+                deleted: "Đã xóa",
+                renamed: "Đã đổi tên",
+                type_changed: "Đổi loại",
+                line_changes: "Thay đổi dòng",
+                generated_at: "Thời gian tạo",
+                commits_heading: "Lịch sử commit",
+                col_commit_msg: "Nội dung commit",
+                col_author: "Tác giả",
+                col_date: "Ngày",
+            },
             _ => Self {
                 html_lang: "en",
                 html_dir: "ltr",
@@ -583,8 +891,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn report_labels_localize_all_11_languages_including_rtl_arabic_and_zh_tw() {
-        let en = ReportLabels::for_locale("en-US");
+    fn report_labels_localize_all_17_canonical_fwpt_locales_and_rtl_arabic() {
+        let en = ReportLabels::for_locale("en");
         assert_eq!(en.html_lang, "en");
         assert_eq!(en.html_dir, "ltr");
         assert_eq!(en.same, "Same");
@@ -597,16 +905,70 @@ mod tests {
         assert_eq!(tw.html_lang, "zh-Hant");
         assert_eq!(tw.folder_heading, "ClearDiff 資料夾比對報告");
 
-        let ar = ReportLabels::for_locale("ar-SA");
+        let ar = ReportLabels::for_locale("ar");
         assert_eq!(ar.html_lang, "ar");
         assert_eq!(ar.html_dir, "rtl");
 
-        for loc in ["hi-IN", "es-ES", "fr-FR", "bn-BD", "pt-BR", "ru-RU", "id-ID"] {
-            let lbl = ReportLabels::for_locale(loc);
+        // All 17 canonical FWPT locales (short & regional tags)
+        let canonical: [(&str, &str, &str); 17] = [
+            ("en", "en-US", "en"),
+            ("zh-CN", "zh-CN", "zh-CN"),
+            ("zh-TW", "zh-TW", "zh-Hant"),
+            ("de", "de-DE", "de"),
+            ("ja", "ja-JP", "ja"),
+            ("hi", "hi-IN", "hi"),
+            ("fr", "fr-FR", "fr"),
+            ("ru", "ru-RU", "ru"),
+            ("it", "it-IT", "it"),
+            ("pt", "pt-BR", "pt-BR"),
+            ("ko", "ko-KR", "ko"),
+            ("es", "es-ES", "es"),
+            ("tr", "tr-TR", "tr"),
+            ("id", "id-ID", "id"),
+            ("nl", "nl-NL", "nl"),
+            ("ar", "ar-SA", "ar"),
+            ("vi", "vi-VN", "vi"),
+        ];
+
+        for (short_tag, regional_tag, expected_html_lang) in canonical {
+            assert_eq!(resolve_report_locale(short_tag), regional_tag);
+            assert_eq!(resolve_report_locale(regional_tag), regional_tag);
+            let lbl = ReportLabels::for_locale(short_tag);
+            assert_eq!(lbl.html_lang, expected_html_lang, "html_lang mismatch for {short_tag}");
+            assert_eq!(lbl.html_dir, if short_tag == "ar" { "rtl" } else { "ltr" });
             assert!(!lbl.text_heading.is_empty());
             assert!(!lbl.folder_heading.is_empty());
+            assert!(!lbl.table_title.is_empty());
             assert!(!lbl.table_heading.is_empty());
+            assert!(!lbl.git_title.is_empty());
             assert!(!lbl.git_heading.is_empty());
+            assert!(!lbl.col_commit_msg.is_empty());
+            if short_tag != "en" {
+                assert_ne!(
+                    lbl.text_heading, en.text_heading,
+                    "Locale {short_tag} fell back to English text_heading"
+                );
+                assert_ne!(
+                    lbl.folder_heading, en.folder_heading,
+                    "Locale {short_tag} fell back to English folder_heading"
+                );
+                assert_ne!(
+                    lbl.table_heading, en.table_heading,
+                    "Locale {short_tag} fell back to English table_heading"
+                );
+                assert_ne!(
+                    lbl.git_heading, en.git_heading,
+                    "Locale {short_tag} fell back to English git_heading"
+                );
+            }
         }
+
+        // Verify POSIX/variant locale normalization & bn-BD backward compatibility
+        assert_eq!(resolve_report_locale("de_DE.UTF-8"), "de-DE");
+        assert_eq!(resolve_report_locale("zh_HK.UTF-8"), "zh-TW");
+        assert_eq!(resolve_report_locale("in-ID"), "id-ID");
+        assert_eq!(resolve_report_locale("bn-BD"), "bn-BD");
+        assert_eq!(resolve_report_locale("default"), "en-US");
+        assert_eq!(ReportLabels::for_locale("bn-BD").html_lang, "bn");
     }
 }

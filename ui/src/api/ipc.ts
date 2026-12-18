@@ -1720,11 +1720,14 @@ function getClearDiffDeviceMeta(): { machineId: string; deviceName: string; plat
 export async function activateLicense(rawOrPath: string): Promise<LicenseStatusDto> {
   const trimmed = rawOrPath.trim();
   let resolved = trimmed;
-  const isShortCode = /^CD-[A-Z0-9-]{8,}$/i.test(trimmed);
+  const isShortCode = /^(CD|FWP|FWPT)-[A-Z0-9-]{8,}$/i.test(trimmed);
   const isInlineToken = /^CLEARDIFF1\./i.test(trimmed);
 
   if (isShortCode || isInlineToken) {
     const dev = getClearDiffDeviceMeta();
+    const appVersion =
+      getHarmonyBridge()?.getAppVersion() ||
+      (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '');
     try {
       const resp = await fetch(`${CLEARDIFF_LICENSE_API}/api/v1/license/activate`, {
         method: 'POST',
@@ -1734,6 +1737,7 @@ export async function activateLicense(rawOrPath: string): Promise<LicenseStatusD
           machineId: dev.machineId,
           deviceName: dev.deviceName,
           platform: dev.platform,
+          appVersion,
         }),
       });
       const data = (await resp.json().catch(() => ({}))) as {
@@ -1754,7 +1758,7 @@ export async function activateLicense(rawOrPath: string): Promise<LicenseStatusD
           localStorage.setItem(
             CLEARDIFF_ACTIVE_CODE_KEY,
             JSON.stringify({
-              code: data.licenseCode || (isShortCode ? trimmed : ''),
+              code: data.licenseCode || (isShortCode ? trimmed.toUpperCase() : ''),
               licenseId: data.licenseId || '',
               machineId: dev.machineId,
             }),

@@ -266,9 +266,43 @@ export function localeNativeName(loc: Locale = activeLocale.value): string {
   }
 }
 
+const EN_PHRASE_TO_KEY = new Map<string, string>();
+const ZH_PHRASE_TO_KEY = new Map<string, string>();
+for (const [k, v] of Object.entries(EN_DICT)) {
+  if (v && !EN_PHRASE_TO_KEY.has(v)) EN_PHRASE_TO_KEY.set(v, k);
+}
+for (const [k, v] of Object.entries(ZH_CN_DICT)) {
+  if (v && !ZH_PHRASE_TO_KEY.has(v)) ZH_PHRASE_TO_KEY.set(v, k);
+}
+
 export function tr(zh: string, enFallback: string): string {
-  if (activeLocale.value === 'zh-CN') return zh;
-  if (activeLocale.value === 'zh-TW') return zhHansToZhHant(zh);
+  const loc = activeLocale.value;
+  if (loc === 'zh-CN') return zh;
+  if (loc === 'zh-TW') {
+    const twDict = LOCALE_MESSAGES['zh-TW'];
+    if (Object.prototype.hasOwnProperty.call(twDict, zh)) return twDict[zh];
+    const twKey = ZH_PHRASE_TO_KEY.get(zh);
+    if (twKey && Object.prototype.hasOwnProperty.call(twDict, twKey)) return twDict[twKey];
+    return zhHansToZhHant(zh);
+  }
+  if (loc === 'en') return enFallback;
+  const dict = LOCALE_MESSAGES[loc];
+  if (dict) {
+    if (Object.prototype.hasOwnProperty.call(dict, zh)) return dict[zh];
+    if (Object.prototype.hasOwnProperty.call(dict, enFallback)) return dict[enFallback];
+    const exactEnKey = EN_PHRASE_TO_KEY.get(enFallback);
+    if (exactEnKey && Object.prototype.hasOwnProperty.call(dict, exactEnKey)) return dict[exactEnKey];
+    const trimmedEn = enFallback.trim();
+    if (trimmedEn && trimmedEn !== enFallback) {
+      const trimmedKey = EN_PHRASE_TO_KEY.get(trimmedEn);
+      if (trimmedKey && Object.prototype.hasOwnProperty.call(dict, trimmedKey)) {
+        const idx = enFallback.indexOf(trimmedEn);
+        return `${enFallback.slice(0, idx)}${dict[trimmedKey]}${enFallback.slice(idx + trimmedEn.length)}`;
+      }
+    }
+    const zhKey = ZH_PHRASE_TO_KEY.get(zh);
+    if (zhKey && Object.prototype.hasOwnProperty.call(dict, zhKey)) return dict[zhKey];
+  }
   return enFallback;
 }
 
@@ -288,9 +322,7 @@ export function localizeDisplayText(raw: string): string {
     const leftHasCjk = /[\u4e00-\u9fff]/.test(left);
     const rightHasLatin = /[A-Za-z]/.test(right);
     if (leftHasCjk && rightHasLatin) {
-      if (activeLocale.value === 'zh-CN') return left;
-      if (activeLocale.value === 'zh-TW') return zhHansToZhHant(left);
-      return right;
+      return tr(left, right);
     }
   }
   if (activeLocale.value === 'zh-TW' && /[\u4e00-\u9fff]/.test(cleaned)) {

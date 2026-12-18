@@ -7,8 +7,11 @@ import path from 'node:path';
 
 import {
   COMMERCIAL_PLANS,
+  FWPT_SUITE_PRODUCT_ID,
   createLicenseServer,
   generateEd25519Keypair,
+  isFwptSuiteCode,
+  parseFwptExpiryMs,
   verifyLicenseToken,
   verifyRevocationAttestation,
 } from './license_server.mjs';
@@ -759,5 +762,338 @@ test('admin licenses, invoices listing, and extended overview metrics require au
     assert.equal(ov.totalInvoices, 1);
   } finally {
     await ctx.close();
+  }
+});
+
+test('FWPT Unified Suite Pass (FWP- / FWPT-) bridges activate, verify, and deactivate with Ed25519 signing', async () => {
+  assert.equal(isFwptSuiteCode('FWP-ABCD-1234-EFGH-5678'), true);
+  assert.equal(isFwptSuiteCode('FWPT-ABCD-1234-EFGH-5678'), true);
+  assert.equal(isFwptSuiteCode('CD-ABCD-1234-EFGH-5678'), false);
+  assert.ok(parseFwptExpiryMs('2028-12-31 23:59:59') > Date.now());
+  assert.equal(parseFwptExpiryMs(''), 0);
+
+  const dir = makeTempDir();
+  const kp = generateEd25519Keypair();
+  const pubObj = crypto.createPublicKey(kp.publicKeyPem);
+  const inquiryCalls = [];
+  let suiteRevoked = false;
+  let inquiryDown = false;
+
+  const mockFetch = async (url, init) => {
+    const u = String(url);
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    inquiryCalls.push({ url: u, body, headers: init?.headers || {} });
+    if (inquiryDown) {
+      throw new Error('connect ECONNREFUSED 172.17.0.1:8089');
+    }
+    if (u.endsWith('/api/v1/inquiry/license/activate')) {
+      assert.equal(body.appKey, 'cleardiff');
+      if (body.licenseCode === 'FWP-FULL-1111-2222-3333') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: '00000',
+            message: '激活成功',
+            data: {
+              activated: true,
+              licenseId: 'ULIC-FWP-LIFE01',
+              appKey: 'cleardiff',
+              edition: 'suite_all_lifetime',
+              isSuitePass: true,
+              customerName: '全家桶旗舰用户',
+              maxDevices: 5,
+              activeDevices: 1,
+              expiresAt: null,
+            },
+          }),
+        };
+      }
+      if (body.licenseCode === 'FWPT-YEAR-4444-5555-6666') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: '00000',
+            message: '激活成功',
+            data: {
+              activated: true,
+              licenseId: 'ULIC-FWPT-YEAR01',
+              appKey: 'cleardiff',
+              edition: 'suite_all_year',
+              isSuitePass: true,
+              customerName: '年付通票用户',
+              maxDevices: 3,
+              activeDevices: 2,
+              expiresAt: '2029-12-31 23:59:59',
+            },
+          }),
+        };
+      }
+      if (body.licenseCode === 'FWP-LIMIT-9999-8888-7777') {
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({
+            code: 'A0400',
+            message: '该全家桶通票在当前软件已达到最大绑定设备上限（5 台），请先解绑旧设备',
+          }),
+        };
+      }
+      if (body.licenseCode === 'FWP-LIFEONLY-1111-2222') {
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({
+            code: 'A0400',
+            message: '当前全家桶通票不含该软件，可联系客服补差价升级至「全能旗舰全家桶」',
+          }),
+        };
+      }
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({ code: 'A0400', message: '秘钥不存在或不属于当前软件' }),
+      };
+    }
+
+    if (u.endsWith('/api/v1/inquiry/license/verify')) {
+      assert.equal(body.appKey, 'cleardiff');
+      if (suiteRevoked) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: '00000',
+            message: 'ok',
+            data: {
+              valid: false,
+              revoked: true,
+              reason: 'suite_refund_revoked',
+              licenseId: body.licenseId || 'ULIC-FWP-LIFE01',
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: '00000',
+          message: 'ok',
+          data: {
+            valid: true,
+            revoked: false,
+            expired: false,
+            deviceBound: Boolean(body.deviceId),
+            licenseId: body.licenseId || 'ULIC-FWP-LIFE01',
+            maxDevices: 5,
+            activeDevices: 1,
+          },
+        }),
+      };
+    }
+
+    if (u.endsWith('/api/v1/inquiry/license/deactivate')) {
+      assert.equal(body.appKey, 'cleardiff');
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: '00000',
+          message: '解绑成功',
+          data: {
+            removed: true,
+            licenseId: body.licenseId || 'ULIC-FWP-LIFE01',
+            activeDevices: 0,
+          },
+        }),
+      };
+    }
+
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const { server } = createLicenseServer({
+    dataDir: dir,
+    privateKeyPem: kp.privateKeyPem,
+    fwptInquiryUrl: 'http://127.0.0.1:18089',
+    fetchImpl: mockFetch,
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. Activate lifetime FWP- Suite Pass
+    const actRes = await fetch(`${baseUrl}/api/v1/license/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: 'fwp-full-1111-2222-3333',
+        machineId: 'cd-dev-0001',
+        deviceName: 'Dev-Workstation',
+        platform: 'windows',
+        appVersion: '1.5.1',
+      }),
+    });
+    assert.equal(actRes.status, 200);
+    const act = await actRes.json();
+    assert.equal(act.ok, true);
+    assert.equal(act.isSuitePass, true);
+    assert.equal(act.licenseId, 'ULIC-FWP-LIFE01');
+    assert.equal(act.licenseCode, 'FWP-FULL-1111-2222-3333');
+    assert.ok(act.token.startsWith('CLEARDIFF1.'));
+    assert.equal(act.certificate.format, 'cleardiff-license-v1');
+
+    // Verify forwarded payload to FWPT Inquiry included appVersion & appKey
+    assert.equal(inquiryCalls[0].body.appKey, 'cleardiff');
+    assert.equal(inquiryCalls[0].body.appVersion, '1.5.1');
+    assert.equal(inquiryCalls[0].body.deviceId, 'cd-dev-0001');
+
+    // Cryptographically verify minted Ed25519 CLEARDIFF1 token
+    const verified = verifyLicenseToken(act.token, pubObj);
+    assert.equal(verified.valid, true);
+    assert.equal(verified.payload.productId, FWPT_SUITE_PRODUCT_ID);
+    assert.ok(verified.payload.productId.startsWith('cn.fwpt.cleardiff'));
+    assert.equal(verified.payload.edition, 'proLifetime');
+    assert.equal(verified.payload.expiresAt, 0);
+    assert.equal(verified.payload.seats, 5);
+    assert.equal(verified.payload.licensee, '全家桶旗舰用户');
+    assert.ok(verified.payload.features.includes('fwpt-suite'));
+
+    // 2. Activate yearly FWPT- Suite Pass
+    const yrRes = await fetch(`${baseUrl}/api/v1/license/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: 'FWPT-YEAR-4444-5555-6666',
+        machineId: 'cd-dev-0002',
+        deviceName: 'MacBook',
+        platform: 'macos',
+        appVersion: '1.5.1',
+      }),
+    });
+    assert.equal(yrRes.status, 200);
+    const yr = await yrRes.json();
+    const yrVerified = verifyLicenseToken(yr.token, pubObj);
+    assert.equal(yrVerified.valid, true);
+    assert.equal(yrVerified.payload.edition, 'proYearly');
+    assert.ok(yrVerified.payload.expiresAt > Date.now());
+    assert.equal(yrVerified.payload.seats, 3);
+
+    // 3. Error mapping: 409 device limit, 403 app not included, 404 unknown
+    const limRes = await fetch(`${baseUrl}/api/v1/license/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'FWP-LIMIT-9999-8888-7777', machineId: 'cd-dev-0003' }),
+    });
+    assert.equal(limRes.status, 409);
+    assert.equal((await limRes.json()).errorCode, 'DEVICE_LIMIT_REACHED');
+
+    const exclRes = await fetch(`${baseUrl}/api/v1/license/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'FWP-LIFEONLY-1111-2222', machineId: 'cd-dev-0003' }),
+    });
+    assert.equal(exclRes.status, 403);
+    assert.equal((await exclRes.json()).errorCode, 'SUITE_APP_NOT_INCLUDED');
+
+    const missRes = await fetch(`${baseUrl}/api/v1/license/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'FWP-NOPE-0000-0000-0000', machineId: 'cd-dev-0003' }),
+    });
+    assert.equal(missRes.status, 404);
+
+    // 4. Online verify for active suite token -> valid + signed non-revoked attestation
+    const vActive = await (
+      await fetch(`${baseUrl}/api/v1/license/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: act.token }),
+      })
+    ).json();
+    assert.equal(vActive.ok, true);
+    assert.equal(vActive.isSuitePass, true);
+    assert.equal(vActive.valid, true);
+    assert.equal(vActive.revoked, false);
+    const attOk = verifyRevocationAttestation(vActive.attestation, pubObj);
+    assert.equal(attOk.valid, true);
+    assert.equal(attOk.payload.revoked, false);
+
+    // 5. Online verify when revoked -> revoked=true + signed revocation attestation
+    suiteRevoked = true;
+    const vRev = await (
+      await fetch(`${baseUrl}/api/v1/license/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: act.token }),
+      })
+    ).json();
+    assert.equal(vRev.valid, false);
+    assert.equal(vRev.revoked, true);
+    assert.equal(vRev.revokedReason, 'suite_refund_revoked');
+    const attRev = verifyRevocationAttestation(vRev.attestation, pubObj);
+    assert.equal(attRev.valid, true);
+    assert.equal(attRev.payload.revoked, true);
+    suiteRevoked = false;
+
+    // 6. Deactivate via FWP- code, ULIC-FWP- licenseId, and signed CLEARDIFF1 token
+    const d1 = await (
+      await fetch(`${baseUrl}/api/v1/license/deactivate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: 'FWP-FULL-1111-2222-3333', machineId: 'cd-dev-0001' }),
+      })
+    ).json();
+    assert.equal(d1.ok, true);
+    assert.equal(d1.isSuitePass, true);
+    assert.equal(d1.deactivated, true);
+    assert.equal(d1.removed, true);
+
+    const d2 = await (
+      await fetch(`${baseUrl}/api/v1/license/deactivate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ licenseId: 'ULIC-FWP-LIFE01', machineId: 'cd-dev-0001' }),
+      })
+    ).json();
+    assert.equal(d2.ok, true);
+    assert.equal(d2.isSuitePass, true);
+
+    const d3 = await (
+      await fetch(`${baseUrl}/api/v1/license/deactivate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: act.token, machineId: 'cd-dev-0001' }),
+      })
+    ).json();
+    assert.equal(d3.ok, true);
+    assert.equal(d3.isSuitePass, true);
+
+    // 7. Network outage handling: activate -> 503, verify -> graceful offline fallback
+    inquiryDown = true;
+    const downAct = await fetch(`${baseUrl}/api/v1/license/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'FWP-FULL-1111-2222-3333', machineId: 'cd-dev-0001' }),
+    });
+    assert.equal(downAct.status, 503);
+    assert.equal((await downAct.json()).errorCode, 'SUITE_SERVICE_UNAVAILABLE');
+
+    const downVer = await (
+      await fetch(`${baseUrl}/api/v1/license/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: act.token }),
+      })
+    ).json();
+    assert.equal(downVer.ok, true);
+    assert.equal(downVer.networkFallback, true);
+    assert.equal(downVer.valid, true);
+    assert.equal(downVer.revoked, false);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

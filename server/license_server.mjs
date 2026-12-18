@@ -43,17 +43,39 @@ import {
   verifyWechatWebhookSignature,
 } from './payment_gateways.mjs';
 
-export const SERVER_VERSION = '1.5.0';
+export const SERVER_VERSION = '1.5.1';
 export const CLIENT_EMBEDDED_PUBLIC_KEY_HEX =
   'c7bb10b015278b14ba70ba71a2d18a3e23f49862a28e6f23f6452d729f202b2d';
 export const LICENSE_PREFIX = 'CLEARDIFF1';
 export const REVOCATION_PREFIX = 'CLEARDIFF_REV1';
 export const LICENSE_FORMAT_ID = 'cleardiff-license-v1';
+export const FWPT_SUITE_PRODUCT_ID = 'cn.fwpt.cleardiff.fwpt_suite';
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
 export const YEAR_MS = 365 * MS_PER_DAY;
 export const ORDER_TTL_MS = 30 * 60 * 1000;
 export const MAX_BODY_BYTES = 128 * 1024;
 export const AUTO_UPGRADE_LIFETIME_YEARS = 3;
+
+export function isFwptSuiteCode(code) {
+  return /^(FWP|FWPT)-[A-Z0-9-]{8,}$/i.test(String(code || '').trim());
+}
+
+export function isFwptSuitePayload(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  const pid = String(payload.productId || '').trim();
+  const lid = String(payload.licenseId || '').trim();
+  return pid.includes('fwpt_suite') || lid.startsWith('ULIC-FWP-') || lid.startsWith('ULIC-FWPT-');
+}
+
+export function parseFwptExpiryMs(expiresAtStr) {
+  const raw = String(expiresAtStr || '').trim();
+  if (!raw) return 0;
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(raw)
+    ? `${raw.replace(' ', 'T')}+08:00`
+    : raw;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
 
 export const COMMERCIAL_PLANS = Object.freeze([
   Object.freeze({
@@ -259,6 +281,64 @@ export function createLicenseServer(options = {}) {
     options.allowEphemeralKey === true || process.env.CLEARDIFF_ALLOW_EPHEMERAL_KEY === '1';
   const gateways = loadGatewayConfig(options.gateways || {}, process.env);
   const fetchImpl = options.fetchImpl || fetch;
+  const fwptInquiryUrl = String(
+    options.fwptInquiryUrl ??
+      process.env.CLEARDIFF_FWPT_INQUIRY_URL ??
+      process.env.FWPT_INQUIRY_URL ??
+      'http://172.17.0.1:8089',
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const fwptInquiryFetcher =
+    typeof options.fwptInquiryFetcher === 'function' ? options.fwptInquiryFetcher : null;
+
+  async function callFwptInquiry(apiPath, payload, clientIp = '') {
+    if (fwptInquiryFetcher) {
+      return fwptInquiryFetcher(apiPath, payload);
+    }
+    if (!fwptInquiryUrl) {
+      return {
+        ok: false,
+        networkError: true,
+        statusCode: 503,
+        message: '未配置 FWPT 全家桶授权中心地址',
+        data: null,
+      };
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (clientIp && clientIp !== 'unknown') {
+        headers['X-Forwarded-For'] = clientIp;
+      }
+      const resp = await fetchImpl(`${fwptInquiryUrl}${apiPath}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      const json = await resp.json().catch(() => ({}));
+      return {
+        ok: resp.ok && json.code === '00000',
+        networkError: false,
+        statusCode: resp.status,
+        code: String(json.code || ''),
+        message: String(json.message || ''),
+        data: json.data || null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        networkError: true,
+        statusCode: 503,
+        message: err?.message || '全家桶授权中心连接超时',
+        data: null,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   let privateKeyObj;
   let publicKeyObj;
@@ -909,6 +989,81 @@ export function createLicenseServer(options = {}) {
         if (machineId.length < 4) return sendJson(res, 400, { ok: false, error: '缺少有效设备标识 machineId' });
 
         const normCode = rawInput.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+
+        // FWPT Unified Suite Pass (FWP- / FWPT-) activation bridge
+        if (isFwptSuiteCode(rawInput)) {
+          const now = Date.now();
+          const suiteCode = rawInput.toUpperCase();
+          const suiteResp = await callFwptInquiry(
+            '/api/v1/inquiry/license/activate',
+            {
+              appKey: 'cleardiff',
+              licenseCode: suiteCode,
+              deviceId: machineId,
+              deviceName: deviceName || `ClearDiff (${platform || 'desktop'})`,
+              platform: platform || 'desktop',
+              appVersion,
+            },
+            getClientIp(req),
+          );
+          if (!suiteResp.ok || !suiteResp.data?.activated) {
+            const msg = suiteResp.message || '全家桶通票激活验证失败';
+            const statusCode = suiteResp.networkError
+              ? 503
+              : /上限/.test(msg)
+                ? 409
+                : /吊销|过期|不含/.test(msg)
+                  ? 403
+                  : 404;
+            const errorCode = suiteResp.networkError
+              ? 'SUITE_SERVICE_UNAVAILABLE'
+              : /上限/.test(msg)
+                ? 'DEVICE_LIMIT_REACHED'
+                : /吊销/.test(msg)
+                  ? 'LICENSE_REVOKED'
+                  : /过期/.test(msg)
+                    ? 'LICENSE_EXPIRED'
+                    : /不含/.test(msg)
+                      ? 'SUITE_APP_NOT_INCLUDED'
+                      : 'LICENSE_NOT_FOUND';
+            return sendJson(res, statusCode, { ok: false, code: errorCode, errorCode, error: msg });
+          }
+          const d = suiteResp.data;
+          const licenseId = String(d.licenseId || '').trim() || randomId('ULIC-FWP', 5);
+          const expMs = parseFwptExpiryMs(d.expiresAt);
+          const edition = expMs > now ? 'proYearly' : 'proLifetime';
+          const expiresAt = edition === 'proYearly' ? expMs : 0;
+          const seats = Math.max(1, Math.trunc(Number(d.maxDevices || 5)));
+          const activeDevices = Math.max(1, Math.trunc(Number(d.activeDevices || 1)));
+          const licensee = String(d.customerName || 'FWPT 全家桶通票').trim().slice(0, 80) || 'FWPT 全家桶通票';
+          const payload = {
+            licenseId,
+            productId: FWPT_SUITE_PRODUCT_ID,
+            edition,
+            licensee,
+            seats,
+            issuedAt: now,
+            expiresAt,
+            maintenanceUntil: edition === 'proYearly' ? expMs : now + YEAR_MS,
+            features: ['desktop', 'cli', 'offline-cert', 'enterprise-policy', 'audit-log', 'fwpt-suite'],
+            notes: `FWPT Unified Suite Pass (${suiteCode})`,
+          };
+          const token = signLicensePayload(payload, privateKeyObj);
+          const certificate = buildCdlicEnvelope(token, payload);
+          return sendJson(res, 200, {
+            ok: true,
+            isSuitePass: true,
+            licenseId,
+            licenseCode: suiteCode,
+            token,
+            certificate,
+            payload,
+            maxDevices: seats,
+            activeDevices,
+            devices: [],
+          });
+        }
+
         let lic = Object.values(ledger.licenses).find((l) => {
           if (l.licenseCode && l.licenseCode.toUpperCase() === normCode) return true;
           if (l.licenseId && l.licenseId.toUpperCase() === normCode) return true;
@@ -975,11 +1130,70 @@ export function createLicenseServer(options = {}) {
       if (method === 'POST' && pathname === '/api/v1/license/deactivate') {
         const raw = await readBody(req);
         const body = raw ? JSON.parse(raw) : {};
-        const rawInput = String(body.licenseCode || body.code || body.licenseId || body.token || '').trim();
+        const rawCode = String(body.licenseCode || body.code || '').trim();
+        const rawLicenseId = String(body.licenseId || '').trim();
+        const rawToken = String(body.token || '').trim();
+        const rawInput = rawCode || rawLicenseId || rawToken;
         const machineId = String(body.machineId || body.deviceId || '').trim();
         if (!rawInput || !machineId) {
           return sendJson(res, 400, { ok: false, error: '缺少 licenseId/code 或 machineId' });
         }
+
+        // FWPT Unified Suite Pass (FWP- / FWPT- / ULIC-FWP- / suite CLEARDIFF1. token) deactivation bridge
+        let suiteDeactPayload = null;
+        if (isFwptSuiteCode(rawCode)) {
+          suiteDeactPayload = { appKey: 'cleardiff', licenseCode: rawCode.toUpperCase(), deviceId: machineId };
+        } else if (rawLicenseId.startsWith('ULIC-FWP-') || rawLicenseId.startsWith('ULIC-FWPT-')) {
+          suiteDeactPayload = { appKey: 'cleardiff', licenseId: rawLicenseId, deviceId: machineId };
+        } else if (rawCode.startsWith('ULIC-FWP-') || rawCode.startsWith('ULIC-FWPT-')) {
+          suiteDeactPayload = { appKey: 'cleardiff', licenseId: rawCode, deviceId: machineId };
+        } else {
+          const tokCand = rawToken.startsWith(`${LICENSE_PREFIX}.`)
+            ? rawToken
+            : rawCode.startsWith(`${LICENSE_PREFIX}.`)
+              ? rawCode
+              : '';
+          if (tokCand) {
+            const chk = verifyLicenseToken(tokCand, publicKeyObj);
+            if (isFwptSuitePayload(chk.payload)) {
+              if (!chk.valid && !chk.expired) {
+                return sendJson(res, 401, {
+                  ok: false,
+                  errorCode: 'INVALID_TOKEN',
+                  error: chk.error || '全家桶授权校验未通过，无法解绑设备',
+                });
+              }
+              suiteDeactPayload = {
+                appKey: 'cleardiff',
+                licenseId: chk.payload.licenseId,
+                deviceId: machineId,
+              };
+            }
+          }
+        }
+        if (suiteDeactPayload) {
+          const suiteDeact = await callFwptInquiry(
+            '/api/v1/inquiry/license/deactivate',
+            suiteDeactPayload,
+            getClientIp(req),
+          );
+          if (!suiteDeact.ok) {
+            return sendJson(res, suiteDeact.networkError ? 503 : 404, {
+              ok: false,
+              errorCode: suiteDeact.networkError ? 'SUITE_SERVICE_UNAVAILABLE' : 'LICENSE_NOT_FOUND',
+              error: suiteDeact.message || '解绑全家桶通票设备失败',
+            });
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            isSuitePass: true,
+            deactivated: true,
+            removed: Boolean(suiteDeact.data?.removed),
+            licenseId: String(suiteDeact.data?.licenseId || suiteDeactPayload.licenseId || ''),
+            activeDevices: Number(suiteDeact.data?.activeDevices || 0),
+          });
+        }
+
         const normCode = rawInput.toUpperCase().replace(/[^A-Z0-9-]/g, '');
         const lic = Object.values(ledger.licenses).find((l) =>
           (l.licenseCode && l.licenseCode.toUpperCase() === normCode) ||
@@ -1094,14 +1308,107 @@ export function createLicenseServer(options = {}) {
         }
         const raw = await readBody(req);
         const body = raw ? JSON.parse(raw) : {};
+        const checkedAt = Date.now();
+        const machineId = String(body.machineId || body.deviceId || '').trim().slice(0, 128);
+        const rawSuiteCode = String(body.licenseCode || body.code || '').trim();
+
+        // Direct FWPT Unified Suite Pass code verification when no token is provided
+        if (!body.token && isFwptSuiteCode(rawSuiteCode)) {
+          const suiteCheck = await callFwptInquiry(
+            '/api/v1/inquiry/license/verify',
+            {
+              appKey: 'cleardiff',
+              licenseCode: rawSuiteCode.toUpperCase(),
+              ...(machineId.length >= 4 ? { deviceId: machineId } : {}),
+            },
+            getClientIp(req),
+          );
+          if (suiteCheck.networkError) {
+            return sendJson(res, 503, {
+              ok: false,
+              isSuitePass: true,
+              errorCode: 'SUITE_SERVICE_UNAVAILABLE',
+              error: suiteCheck.message || '全家桶授权中心暂不可达',
+            });
+          }
+          const d = suiteCheck.data || {};
+          const expired = Boolean(d.expired);
+          const revoked = Boolean(d.revoked);
+          const valid = Boolean(suiteCheck.ok && d.valid) && !revoked && !expired;
+          return sendJson(res, 200, {
+            ok: true,
+            isSuitePass: true,
+            valid,
+            expired,
+            revoked,
+            revokedReason: revoked ? String(d.reason || 'revoked') : null,
+            ...(machineId.length >= 4 ? { deviceBound: Boolean(d.deviceBound) } : {}),
+            checkedAt,
+            data: d,
+          });
+        }
+
         const check = verifyLicenseToken(body.token, publicKeyObj);
         if (!check.payload) {
           return sendJson(res, 200, { ok: true, valid: false, error: check.error });
         }
+
+        // FWPT Unified Suite Pass signed CLEARDIFF1. token online verification bridge
+        if (isFwptSuitePayload(check.payload)) {
+          const suiteCheck = await callFwptInquiry(
+            '/api/v1/inquiry/license/verify',
+            {
+              appKey: 'cleardiff',
+              licenseId: check.payload.licenseId,
+              ...(machineId.length >= 4 ? { deviceId: machineId } : {}),
+            },
+            getClientIp(req),
+          );
+          if (suiteCheck.networkError) {
+            return sendJson(res, 200, {
+              ok: true,
+              isSuitePass: true,
+              networkFallback: true,
+              valid: check.valid,
+              expired: Boolean(check.expired),
+              revoked: false,
+              revokedReason: null,
+              checkedAt,
+              payload: check.payload,
+            });
+          }
+          const d = suiteCheck.data || {};
+          const expired = Boolean(check.expired || d.expired);
+          const revoked = Boolean(d.revoked) || (!expired && (!suiteCheck.ok || !d.valid));
+          const revokedReason = revoked
+            ? String(d.reason || suiteCheck.message || 'suite_revoked')
+            : null;
+          const deviceOk = machineId.length >= 4 ? Boolean(d.deviceBound) : true;
+          const attestation = signRevocationAttestation(
+            {
+              licenseId: check.payload.licenseId,
+              revoked,
+              reason: revokedReason || undefined,
+              checkedAt,
+            },
+            privateKeyObj,
+          );
+          return sendJson(res, 200, {
+            ok: true,
+            isSuitePass: true,
+            valid: Boolean(suiteCheck.ok && d.valid) && !revoked && !expired && deviceOk,
+            expired,
+            revoked,
+            revokedReason,
+            ...(machineId.length >= 4 ? { deviceBound: Boolean(d.deviceBound) } : {}),
+            checkedAt,
+            attestation,
+            payload: check.payload,
+          });
+        }
+
         const revRec = ledger.revoked[check.payload.licenseId] || null;
         const revoked = Boolean(revRec);
-        const checkedAt = Date.now();
-        const machineId = String(body.machineId || body.deviceId || '').trim().slice(0, 128);
         const licRec = ledger.licenses[check.payload.licenseId];
         if (check.valid && !revoked && licRec && machineId.length >= 4) {
           if (!licRec.devices || typeof licRec.devices !== 'object' || Array.isArray(licRec.devices)) {

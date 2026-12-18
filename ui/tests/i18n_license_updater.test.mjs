@@ -17,13 +17,25 @@ const UI_ROOT = path.resolve(__dirname, '..');
 
 async function loadTsModule(relPath) {
   const entry = path.join(UI_ROOT, relPath);
-  const built = esbuild.buildSync({
+  const built = await esbuild.build({
     entryPoints: [entry],
     bundle: true,
     format: 'esm',
     platform: 'neutral',
     target: 'es2022',
-    external: ['vue', '@tauri-apps/plugin-updater'],
+    external: ['@tauri-apps/plugin-updater'],
+    plugins: [
+      {
+        name: 'stub-vue-ref',
+        setup(build) {
+          build.onResolve({ filter: /^vue$/ }, () => ({ path: 'vue', namespace: 'vue-stub' }));
+          build.onLoad({ filter: /.*/, namespace: 'vue-stub' }, () => ({
+            contents: 'export function ref(value) { return { value }; }',
+            loader: 'js',
+          }));
+        },
+      },
+    ],
     write: false,
   });
   const code = built.outputFiles[0].text;
@@ -45,6 +57,8 @@ test('i18n dictionaries maintain 100% 17-locale JSON parity and ui/src has zero 
   assert.ok(enKeys.size >= 700, `Expected >= 700 keys in en.json, got ${enKeys.size}`);
 
   const phRe = /\{\{[a-zA-Z0-9_.]+\}\}|\{[a-zA-Z0-9_.]+\}/g;
+  const cjkRe = /[\u4e00-\u9fff]/;
+  const cjkAllowed = new Set(['zh-CN', 'zh-TW', 'ja']);
   const extractPh = (val) => (String(val).match(phRe) || []).sort();
 
   for (const loc of canonicalLocales) {
@@ -59,6 +73,9 @@ test('i18n dictionaries maintain 100% 17-locale JSON parity and ui/src has zero 
     for (const k of enKeys) {
       assert.ok(typeof dict[k] === 'string' && dict[k].trim().length > 0, `[${loc}] Empty value at ${k}`);
       assert.deepEqual(extractPh(dict[k]), extractPh(enDict[k]), `[${loc}] Placeholder mismatch at ${k}`);
+      if (!cjkAllowed.has(loc)) {
+        assert.equal(cjkRe.test(dict[k]), false, `[${loc}] Raw CJK characters leaked at ${k}: ${dict[k]}`);
+      }
     }
   }
 
@@ -157,4 +174,44 @@ test('updater cross-checks GitHub when domestic mirror manifest is stale', async
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('tr(zh, enFallback) resolves active 17-locale dictionary phrases before English fallback', async () => {
+  const i18n = await loadTsModule('src/i18n/index.ts');
+  const prev = i18n.activeLocale.value;
+  try {
+    i18n.activeLocale.value = 'de';
+    assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), 'Externe Datei geändert');
+    assert.equal(i18n.tr('官网定价', 'Web Pricing'), 'Web-Preise');
+    assert.equal(i18n.tr('（回收站）', ' (Trash)'), ' (Papierkorb)');
+    assert.equal(i18n.tr('取消', 'Cancel'), 'Abbrechen');
+    assert.equal(i18n.tr('未知临时文案', 'Unknown Ad-Hoc Phrase'), 'Unknown Ad-Hoc Phrase');
+
+    i18n.activeLocale.value = 'ja';
+    assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), '外部ファイルが変更されました');
+    assert.equal(i18n.tr('立即刷新状态', 'Check Status Now'), '今すぐ状態を確認');
+
+    i18n.activeLocale.value = 'ar';
+    assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), 'تم تغيير الملف خارجياً');
+
+    i18n.activeLocale.value = 'vi';
+    assert.equal(i18n.tr('粘贴', 'Paste'), 'Dán');
+
+    i18n.activeLocale.value = 'zh-TW';
+    assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), '外部檔案已變更');
+
+    i18n.activeLocale.value = 'zh-CN';
+    assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), '外部文件已更改');
+
+    i18n.activeLocale.value = 'en';
+    assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), 'External File Changed');
+  } finally {
+    i18n.activeLocale.value = prev;
+  }
+});
+
+test('activateLicense accepts CD-, FWP-, and FWPT- Suite Pass codes and sends appVersion', async () => {
+  const ipcSrc = fs.readFileSync(path.join(UI_ROOT, 'src', 'api', 'ipc.ts'), 'utf8');
+  assert.match(ipcSrc, /\^\(CD\|FWP\|FWPT\)-/);
+  assert.match(ipcSrc, /appVersion/);
 });
