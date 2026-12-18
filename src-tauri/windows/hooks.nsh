@@ -1,4 +1,22 @@
+; ClearDiff NSIS Installer Hooks
+; FWPT Standard NSIS UI & Overwrite-Upgrade Hooks
+; - Right-aligned crisp 3x header banner + HALFTONE HiDPI smoothing (Welcome / Finish / Header)
+; - Default-selected overwrite upgrade on PageReinstall (keeps settings & data; uninstall optional)
+; - App-branded uninstaller icon
+!define /ifndef MUI_UNICON "${__FILEDIR__}\..\icons\icon.ico"
+!define /ifndef MUI_HEADERIMAGE_RIGHT
+!define /ifndef MUI_CUSTOMFUNCTION_GUIINIT FWPT_GuiInit
+!define /ifndef MUI_CUSTOMFUNCTION_UNGUIINIT un.FWPT_UnGuiInit
+!define /ifndef MUI_PAGE_CUSTOMFUNCTION_SHOW FWPT_WelcomeShow
+!define /ifndef MUI_PAGE_CUSTOMFUNCTION_LEAVE FWPT_WelcomeLeave
+
+!macro NSIS_HOOK_PREFINISHPAGE
+  !define /ifndef FWPT_HAS_PREFINISHPAGE
+  !define MUI_PAGE_CUSTOMFUNCTION_SHOW FWPT_FinishShow
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
+  WriteRegStr HKCU "${MANUPRODUCTKEY}" "Installer Language" "$LANGUAGE"
   StrCpy $R9 "en"
   StrCmp $LANGUAGE "2052" 0 +2
     StrCpy $R9 "zh-CN"

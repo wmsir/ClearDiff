@@ -117,14 +117,18 @@
         ],
         "customLanguageFiles": {
           "Hindi": "nsis/Hindi.nsh",
-          "Indonesian": "nsis/Indonesian.nsh"
+          "Indonesian": "nsis/Indonesian.nsh",
+          "SimpChinese": "nsis/SimpChinese.nsh",
+          "English": "nsis/English.nsh",
+          "TradChinese": "nsis/TradChinese.nsh"
         },
         "displayLanguageSelector": true,
         "installerHooks": "windows/hooks.nsh",
         "installerIcon": "icons/icon.ico",
         "sidebarImage": "nsis/sidebar.bmp",
         "headerImage": "nsis/header.bmp"
-      }
+      },
+      "allowDowngrades": true
     },
     "linux": {
       "deb": {
