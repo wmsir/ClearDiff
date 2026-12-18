@@ -1,4 +1,4 @@
-﻿LangString addOrReinstall ${LANG_SIMPCHINESE} "覆盖安装 / 修复当前版本（保留个人配置与数据）"
+LangString addOrReinstall ${LANG_SIMPCHINESE} "覆盖安装 / 修复当前版本（保留个人配置与数据）"
 LangString alreadyInstalled ${LANG_SIMPCHINESE} "检测到已安装版本"
 LangString alreadyInstalledLong ${LANG_SIMPCHINESE} "检测到系统中已安装 ${PRODUCTNAME} ${VERSION}。您可以直接覆盖修复安装（保留配置与数据），或选择卸载当前版本。"
 LangString appRunning ${LANG_SIMPCHINESE} "${PRODUCTNAME} 正在运行！请先关闭后再试。"

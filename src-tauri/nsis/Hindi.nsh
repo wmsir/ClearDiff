@@ -1,4 +1,4 @@
-﻿LangString addOrReinstall ${LANG_HINDI} "ओवरराइट / वर्तमान संस्करण की मरम्मत करें (डेटा सुरक्षित)"
+LangString addOrReinstall ${LANG_HINDI} "ओवरराइट / वर्तमान संस्करण की मरम्मत करें (डेटा सुरक्षित)"
 LangString alreadyInstalled ${LANG_HINDI} "पहले से इंस्टॉल है"
 LangString alreadyInstalledLong ${LANG_HINDI} "${PRODUCTNAME} ${VERSION} पहले से इंस्टॉल है। ओवरराइट/मरम्मत (डेटा सुरक्षित) या अनइंस्टॉल चुनें और आगे क्लिक करें।"
 LangString appRunning ${LANG_HINDI} "${PRODUCTNAME} चल रहा है! कृपया पहले इसे बंद करें और पुनः प्रयास करें।"

@@ -1,4 +1,4 @@
-﻿LangString addOrReinstall ${LANG_TRADCHINESE} "覆蓋安裝 / 修復目前版本（保留個人設定與資料）"
+LangString addOrReinstall ${LANG_TRADCHINESE} "覆蓋安裝 / 修復目前版本（保留個人設定與資料）"
 LangString alreadyInstalled ${LANG_TRADCHINESE} "偵測到已安裝版本"
 LangString alreadyInstalledLong ${LANG_TRADCHINESE} "偵測到系統中已安裝 ${PRODUCTNAME} ${VERSION}。您可以直接覆蓋修復安裝（保留設定與資料），或選擇解除安裝目前版本。"
 LangString appRunning ${LANG_TRADCHINESE} "${PRODUCTNAME} 正在執行中！請先關閉後再試。"

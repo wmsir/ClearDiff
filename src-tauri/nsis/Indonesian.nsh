@@ -1,4 +1,4 @@
-﻿LangString addOrReinstall ${LANG_INDONESIAN} "Timpa / Perbaiki versi saat ini (data tetap aman)"
+LangString addOrReinstall ${LANG_INDONESIAN} "Timpa / Perbaiki versi saat ini (data tetap aman)"
 LangString alreadyInstalled ${LANG_INDONESIAN} "Sudah Terinstal"
 LangString alreadyInstalledLong ${LANG_INDONESIAN} "${PRODUCTNAME} ${VERSION} sudah terinstal. Pilih timpa/perbaiki (data tetap aman) atau hapus instalasi lalu klik Lanjut."
 LangString appRunning ${LANG_INDONESIAN} "${PRODUCTNAME} sedang berjalan! Harap tutup terlebih dahulu lalu coba lagi."

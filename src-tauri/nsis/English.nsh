@@ -1,4 +1,4 @@
-﻿LangString addOrReinstall ${LANG_ENGLISH} "Overwrite / Repair current version (keeps data)"
+LangString addOrReinstall ${LANG_ENGLISH} "Overwrite / Repair current version (keeps data)"
 LangString alreadyInstalled ${LANG_ENGLISH} "Existing Installation Detected"
 LangString alreadyInstalledLong ${LANG_ENGLISH} "${PRODUCTNAME} ${VERSION} is already installed. Choose to overwrite/repair (keeps your settings and data) or uninstall, then click Next."
 LangString appRunning ${LANG_ENGLISH} "${PRODUCTNAME} is running! Please close it first and try again."
