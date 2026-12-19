@@ -57,8 +57,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         // 3. Redact `Bearer <token>` / `Basic <b64>`
         let mut matched_auth = false;
         for prefix in ["Bearer ", "bearer ", "Basic ", "basic "] {
-            if rest.starts_with(prefix) {
-                let after = &rest[prefix.len()..];
+            if let Some(after) = rest.strip_prefix(prefix) {
                 let tok_len = after
                     .bytes()
                     .take_while(|b| {
@@ -353,7 +352,7 @@ pub fn build_diagnostics_report(workspace_dir: &Path, portable: bool) -> String 
                 .and_then(|n| n.to_str())
                 .unwrap_or("crash.log");
             out.push_str(&format!("\n--- {name} ---\n"));
-            if let Ok(mut f) = File::open(&path) {
+            if let Ok(f) = File::open(&path) {
                 let mut raw_buf = Vec::new();
                 if f.take((MAX_CRASH_BYTES_IN_REPORT + 1) as u64)
                     .read_to_end(&mut raw_buf)
