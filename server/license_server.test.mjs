@@ -1097,3 +1097,50 @@ test('FWPT Unified Suite Pass (FWP- / FWPT-) bridges activate, verify, and deact
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('ClearDiff admin order update and delete endpoints work safely', async () => {
+  const ctx = await startTempServer();
+  const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${ctx.adminToken}` };
+  try {
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planId: 'pro_lifetime', payChannel: 'wechat', licenseeName: 'Old Name', contactEmail: 'old@fwpt.cn' }),
+      })
+    ).json();
+    const orderId = created.order.orderId;
+
+    const upd = await (
+      await fetch(`${ctx.baseUrl}/api/v1/admin/orders/update`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          orderId,
+          planName: 'ClearDiff 个人买断特惠',
+          amountYuan: 59,
+          payChannel: 'alipay',
+          licenseeName: 'New Name',
+          contactEmail: 'new@fwpt.cn',
+          adminNote: '修改备注',
+        }),
+      })
+    ).json();
+    assert.equal(upd.ok, true);
+    assert.equal(upd.order.amountFen, 5900);
+    assert.equal(upd.order.licenseeName, 'New Name');
+    assert.equal(upd.order.adminNote, '修改备注');
+
+    const del = await (
+      await fetch(`${ctx.baseUrl}/api/v1/admin/orders/delete`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ orderId }),
+      })
+    ).json();
+    assert.equal(del.ok, true);
+    assert.equal(del.deleted, true);
+  } finally {
+    await ctx.close();
+  }
+});

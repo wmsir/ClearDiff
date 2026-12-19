@@ -1539,6 +1539,87 @@ export function createLicenseServer(options = {}) {
         });
       }
 
+      if (method === 'POST' && pathname === '/api/v1/admin/orders/update') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const orderId = String(body.orderId || '').trim();
+        const order = ledger.orders[orderId];
+        if (!order) {
+          return sendJson(res, 404, { ok: false, error: '订单不存在 / Order not found' });
+        }
+        if (body.planName !== undefined) {
+          const pn = String(body.planName || '').trim().slice(0, 80);
+          if (pn) order.planName = pn;
+        }
+        if (body.quantity !== undefined && String(body.quantity).trim() !== '') {
+          const qty = Math.max(1, Math.min(999, Math.trunc(Number(body.quantity))));
+          if (Number.isFinite(qty)) order.quantity = qty;
+        }
+        if (body.amountFen !== undefined && String(body.amountFen).trim() !== '') {
+          const fen = Number(body.amountFen);
+          if (!Number.isFinite(fen) || fen < 0 || fen > 100_000_000) {
+            return sendJson(res, 400, { ok: false, error: '订单金额格式无效' });
+          }
+          order.amountFen = Math.round(fen);
+        } else if (body.amountYuan !== undefined && String(body.amountYuan).trim() !== '') {
+          const yuan = Number(body.amountYuan);
+          if (!Number.isFinite(yuan) || yuan < 0 || yuan > 1_000_000) {
+            return sendJson(res, 400, { ok: false, error: '订单金额格式无效' });
+          }
+          order.amountFen = Math.round(yuan * 100);
+        }
+        if (body.payChannel !== undefined && String(body.payChannel).trim() !== '') {
+          const ch = String(body.payChannel).trim().toLowerCase();
+          if (!['wechat', 'alipay', 'manual'].includes(ch)) {
+            return sendJson(res, 400, { ok: false, error: '支付渠道仅支持 wechat / alipay / manual' });
+          }
+          order.payChannel = ch;
+        }
+        if (body.licenseeName !== undefined) order.licenseeName = String(body.licenseeName || '').trim().slice(0, 120);
+        if (body.contactEmail !== undefined) order.contactEmail = String(body.contactEmail || '').trim().slice(0, 120);
+        if (body.gatewayTradeNo !== undefined) order.gatewayTradeNo = String(body.gatewayTradeNo || '').trim().slice(0, 80);
+        if (body.adminNote !== undefined) order.adminNote = String(body.adminNote || '').trim().slice(0, 240);
+        if (body.status !== undefined && String(body.status).trim() !== '') {
+          const st = String(body.status).trim().toLowerCase();
+          if (!['pending', 'paid', 'refunded', 'cancelled', 'expired'].includes(st)) {
+            return sendJson(res, 400, { ok: false, error: '订单状态无效' });
+          }
+          if (order.status === 'pending' && st === 'paid') {
+            return sendJson(res, 400, { ok: false, error: '待确认订单请使用「确认收款发证」自动签发证书' });
+          }
+          order.status = st;
+        }
+        order.updatedAt = Date.now();
+        persist();
+        return sendJson(res, 200, { ok: true, orderId, order });
+      }
+
+      if (method === 'POST' && pathname === '/api/v1/admin/orders/delete') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const raw = await readBody(req);
+        const body = raw ? JSON.parse(raw) : {};
+        const orderId = String(body.orderId || '').trim();
+        const force = body.force === true;
+        const order = ledger.orders[orderId];
+        if (!order) {
+          return sendJson(res, 404, { ok: false, error: '订单不存在 / Order not found' });
+        }
+        if (order.status === 'paid' && order.licenseId && !force) {
+          return sendJson(res, 409, { ok: false, error: '该订单已支付并关联证书，请先主动退款或勾选强制删除' });
+        }
+        delete ledger.orders[orderId];
+        if (ledger.invoices && ledger.invoices[orderId] && ledger.invoices[orderId].status !== 'issued') {
+          delete ledger.invoices[orderId];
+        }
+        persist();
+        return sendJson(res, 200, { ok: true, deleted: true, orderId });
+      }
+
       // Invoice Request Workflow (Customer with X-Order-Token or Admin)
       if (method === 'POST' && pathname === '/api/v1/invoices/request') {
         const rl = checkRateLimit('invoice_req', req, rateLimitConfig.invoiceRequest);
@@ -1664,6 +1745,7 @@ export function createLicenseServer(options = {}) {
             refundedAt: o.refundedAt || 0,
             licenseId: o.licenseId,
             licenseToken: o.licenseToken || '',
+            adminNote: o.adminNote || '',
             certificate: o.certificate || null,
           }));
         return sendJson(res, 200, { ok: true, count: list.length, orders: list });
