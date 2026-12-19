@@ -426,7 +426,7 @@ const MAX_UNDO_TOTAL_CHARS = 16 * 1024 * 1024; // ~32 MB UTF-16 budget
 
 // SVG Bezier Ribbon state
 const ribbonBox = ref({ left: 0, width: 46, height: 0 });
-const ribbons = ref<RibbonPath[]>([]);
+const ribbons = shallowRef<RibbonPath[]>([]);
 const viewportThumb = ref({ topPct: 0, heightPct: 100 });
 let ribbonRafId: number | null = null;
 let resizeObserver: ResizeObserver | null = null;
@@ -2713,11 +2713,23 @@ interface TextFindMatch {
 }
 const MAX_FIND_MATCHES = 50000;
 
+const MAX_SEARCH_REGEX_LEN = 512;
+// Reject obvious catastrophic nested quantifiers like `(a+)+`, `(.*)*`, `(\w+){2,}` that can stall JS RegExp (ReDoS).
+const NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/;
+
 function buildRawSearchRegex(
   query: string,
   opts: { caseSensitive: boolean; wholeWord: boolean; regex: boolean },
 ): { re: RegExp | null; error: string | null } {
   if (!query) return { re: null, error: null };
+  if (opts.regex) {
+    if (query.length > MAX_SEARCH_REGEX_LEN) {
+      return { re: null, error: `Regex exceeds ${MAX_SEARCH_REGEX_LEN} characters` };
+    }
+    if (NESTED_QUANTIFIER_RE.test(query)) {
+      return { re: null, error: 'Nested quantifiers are blocked to prevent regex backtracking stalls' };
+    }
+  }
   try {
     let pattern = opts.regex ? query : escapeRegExp(query);
     if (opts.wholeWord) {
@@ -3344,7 +3356,7 @@ const compiledFindInfo = computed<{
 });
 
 const highlightLineCache = new Map<string, string>();
-const MAX_HIGHLIGHT_CACHE = 1000;
+const MAX_HIGHLIGHT_CACHE = 2500;
 
 watch([showWhitespaceLocal, debouncedFindQuery, findCaseSensitive, findWholeWord, findRegex], () => {
   highlightLineCache.clear();
@@ -3353,7 +3365,12 @@ watch([showWhitespaceLocal, debouncedFindQuery, findCaseSensitive, findWholeWord
 function renderHighlightedLine(text: string, lang: string): string {
   const cacheKey = `${lang}\0${text}`;
   const cached = highlightLineCache.get(cacheKey);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    // Refresh LRU order
+    highlightLineCache.delete(cacheKey);
+    highlightLineCache.set(cacheKey, cached);
+    return cached;
+  }
 
   const display = formatDisplayText(text);
   const findInfo = compiledFindInfo.value;
@@ -3368,10 +3385,14 @@ function renderHighlightedLine(text: string, lang: string): string {
       let lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = re.exec(display)) !== null) {
+        if (m[0].length === 0) {
+          re.lastIndex += 1;
+          if (re.lastIndex > display.length) break;
+          continue;
+        }
         result += escapeHtml(display.slice(lastIndex, m.index));
         result += `<mark class="find-hl">${escapeHtml(m[0])}</mark>`;
         lastIndex = m.index + m[0].length;
-        if (m[0].length === 0) break;
       }
       result += escapeHtml(display.slice(lastIndex));
       rendered = result;
@@ -3382,14 +3403,18 @@ function renderHighlightedLine(text: string, lang: string): string {
         .map((segment) => {
           if (!segment || segment.startsWith('<') || segment.startsWith('&')) return segment;
           re.lastIndex = 0;
-          return segment.replace(re, '<mark class="find-hl">$&</mark>');
+          return segment.replace(re, (match) => (match ? `<mark class="find-hl">${match}</mark>` : ''));
         })
         .join('');
     }
   }
 
   if (highlightLineCache.size >= MAX_HIGHLIGHT_CACHE) {
-    highlightLineCache.clear();
+    let evict = Math.floor(MAX_HIGHLIGHT_CACHE / 4);
+    for (const k of highlightLineCache.keys()) {
+      highlightLineCache.delete(k);
+      if (--evict <= 0) break;
+    }
   }
   highlightLineCache.set(cacheKey, rendered);
   return rendered;
@@ -3405,7 +3430,8 @@ function splitSpanForFind(span: InlineSpan): HighlightSegment[] {
   const findInfo = compiledFindInfo.value;
   if (!findInfo || !display) return [{ text: display, matched: false }];
 
-  const re = new RegExp(findInfo.re.source, findInfo.re.flags);
+  const re = findInfo.re;
+  re.lastIndex = 0;
   const parts: HighlightSegment[] = [];
   let pos = 0;
   let m: RegExpExecArray | null;

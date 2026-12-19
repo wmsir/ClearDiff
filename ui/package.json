@@ -1,7 +1,7 @@
 {
   "name": "cleardiff-ui",
   "private": true,
-  "version": "1.5.3",
+  "version": "1.5.4",
   "author": "fwpt.cn",
   "type": "module",
   "scripts": {

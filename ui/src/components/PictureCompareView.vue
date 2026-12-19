@@ -2232,7 +2232,7 @@ onUnmounted(() => {
 }
 
 .pic-meta-table tr.meta-row-diff td:first-child {
-  box-shadow: inset 3px 0 0 var(--diff-amber);
+  color: var(--diff-amber);
   font-weight: 600;
 }
 

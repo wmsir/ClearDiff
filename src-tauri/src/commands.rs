@@ -2850,9 +2850,28 @@ pub struct IdeIntegrationSnippetDto {
     pub notes_en: String,
 }
 
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    use std::io::Read as _;
+    let f = std::fs::File::open(path).map_err(map_err)?;
+    let mut buf = Vec::new();
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(map_err)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} 超过大小安全上限 ({} KB) / {label} exceeds safety size limit",
+            max_bytes / 1024
+        ));
+    }
+    String::from_utf8(buf).map_err(map_err)
+}
+
 #[tauri::command]
-pub fn get_license_status_cmd(state: State<'_, AppState>) -> LicenseStatusDto {
-    load_license_status(&state.workspace_dir)
+pub async fn get_license_status_cmd(state: State<'_, AppState>) -> Result<LicenseStatusDto, String> {
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || load_license_status(&dir))
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -2866,18 +2885,23 @@ pub async fn activate_license_cmd(
                 .into(),
         );
     }
+    let dir = state.workspace_dir.clone();
     let trimmed = raw_or_path.trim().to_string();
-    let content = if !trimmed.starts_with("CLEARDIFF1.")
-        && !trimmed.starts_with('{')
-        && !trimmed.starts_with("-----BEGIN")
-        && Path::new(&trimmed).is_file()
-    {
-        let p = resolve_user_path(&trimmed).map_err(map_err)?;
-        std::fs::read_to_string(&p).map_err(map_err)?
-    } else {
-        trimmed
-    };
-    let status = install_license(&state.workspace_dir, &content).map_err(map_err)?;
+    let status = tokio::task::spawn_blocking(move || -> Result<LicenseStatusDto, String> {
+        let content = if !trimmed.starts_with("CLEARDIFF1.")
+            && !trimmed.starts_with('{')
+            && !trimmed.starts_with("-----BEGIN")
+            && Path::new(&trimmed).is_file()
+        {
+            let p = resolve_user_path(&trimmed).map_err(map_err)?;
+            read_bounded_utf8_file(&p, 64 * 1024, "授权证书文件 / License file")?
+        } else {
+            trimmed
+        };
+        install_license(&dir, &content).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     state.record_audit(
         "license_activate",
         "ok",
@@ -2888,11 +2912,16 @@ pub async fn activate_license_cmd(
 }
 
 #[tauri::command]
-pub fn remove_license_cmd(state: State<'_, AppState>) -> Result<LicenseStatusDto, String> {
+pub async fn remove_license_cmd(state: State<'_, AppState>) -> Result<LicenseStatusDto, String> {
+    let dir = state.workspace_dir.clone();
     if cfg!(feature = "mac-app-store") {
-        return Ok(load_license_status(&state.workspace_dir));
+        return tokio::task::spawn_blocking(move || load_license_status(&dir))
+            .await
+            .map_err(map_err);
     }
-    let status = remove_workspace_license(&state.workspace_dir).map_err(map_err)?;
+    let status = tokio::task::spawn_blocking(move || remove_workspace_license(&dir).map_err(map_err))
+        .await
+        .map_err(map_err)??;
     state.record_audit("license_remove", "ok", vec![], "removed workspace license");
     Ok(status)
 }
@@ -2902,7 +2931,10 @@ pub async fn verify_license_online_cmd(
     state: State<'_, AppState>,
 ) -> Result<LicenseStatusDto, String> {
     if cfg!(feature = "mac-app-store") {
-        return Ok(load_license_status(&state.workspace_dir));
+        let dir = state.workspace_dir.clone();
+        return tokio::task::spawn_blocking(move || load_license_status(&dir))
+            .await
+            .map_err(map_err);
     }
     if state.policy.disable_update_checks {
         return Err(
@@ -2912,10 +2944,12 @@ pub async fn verify_license_online_cmd(
     }
     let dir = state.workspace_dir.clone();
     tokio::task::spawn_blocking(move || -> Result<LicenseStatusDto, String> {
+        use std::io::Read as _;
         let Some(token) = read_active_license_token(&dir) else {
             return Ok(load_license_status(&dir));
         };
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(std::time::Duration::from_secs(8))
             .timeout_read(std::time::Duration::from_secs(12))
             .user_agent(&format!("ClearDiff/{}", env!("CARGO_PKG_VERSION")))
@@ -2928,10 +2962,16 @@ pub async fn verify_license_online_cmd(
             .map_err(|e| {
                 format!("无法连接授权核验服务（离线模式不受影响） / Unable to reach license verification service (offline mode unaffected): {e}")
             })?;
-        let text = resp
-            .into_string()
+        const MAX_VERIFY_BODY: u64 = 256 * 1024;
+        let mut raw_buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_VERIFY_BODY + 1)
+            .read_to_end(&mut raw_buf)
             .map_err(|e| format!("读取授权核验响应失败 / Failed to read license verification response: {e}"))?;
-        let val: serde_json::Value = serde_json::from_str(&text)
+        if raw_buf.len() as u64 > MAX_VERIFY_BODY {
+            return Err("授权核验响应体积异常 / License verification response exceeds size limit".into());
+        }
+        let val: serde_json::Value = serde_json::from_slice(&raw_buf)
             .map_err(|e| format!("解析授权核验响应失败 / Failed to parse license verification response: {e}"))?;
         if let Some(att) = val.get("attestation").and_then(|v| v.as_str()) {
             apply_signed_revocation_attestation(&dir, att).map_err(map_err)?;
@@ -2948,17 +2988,25 @@ pub fn get_enterprise_policy_cmd(state: State<'_, AppState>) -> EffectivePolicyD
 }
 
 #[tauri::command]
-pub fn get_audit_log_cmd(state: State<'_, AppState>, limit: Option<usize>) -> Vec<AuditLogEntry> {
-    read_recent_audit_entries(
-        &state.workspace_dir,
-        state.policy.audit_log_path.as_deref(),
-        limit.unwrap_or(100).clamp(1, 500),
-    )
+pub async fn get_audit_log_cmd(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<AuditLogEntry>, String> {
+    let dir = state.workspace_dir.clone();
+    let custom = state.policy.audit_log_path.clone();
+    let capped = limit.unwrap_or(100).clamp(1, 500);
+    tokio::task::spawn_blocking(move || read_recent_audit_entries(&dir, custom.as_deref(), capped))
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
-pub fn verify_audit_log_cmd(state: State<'_, AppState>) -> AuditVerifyReport {
-    verify_audit_log(&state.workspace_dir, state.policy.audit_log_path.as_deref())
+pub async fn verify_audit_log_cmd(state: State<'_, AppState>) -> Result<AuditVerifyReport, String> {
+    let dir = state.workspace_dir.clone();
+    let custom = state.policy.audit_log_path.clone();
+    tokio::task::spawn_blocking(move || verify_audit_log(&dir, custom.as_deref()))
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -2966,14 +3014,20 @@ pub async fn import_external_config_cmd(
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<ExternalImportSummaryDto, String> {
-    let path = resolve_user_path(&file_path).map_err(map_err)?;
-    let raw = std::fs::read_to_string(&path).map_err(map_err)?;
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.xml")
-        .to_string();
-    let parsed = import_external_config(&file_name, &raw);
+    let (path, file_name, parsed) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let path = resolve_user_path(&file_path).map_err(map_err)?;
+        let raw = read_bounded_utf8_file(&path, 16 * 1024 * 1024, "外部配置文件 / External config file")?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.xml")
+            .to_string();
+        let parsed = import_external_config(&file_name, &raw);
+        Ok((path, file_name, parsed))
+    })
+    .await
+    .map_err(map_err)??;
+    let _ = file_name;
     let mut guard = state.store.write().map_err(map_err)?;
     let mut staged = guard.clone();
     let mut imported_sessions = 0usize;

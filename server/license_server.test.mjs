@@ -1144,3 +1144,47 @@ test('ClearDiff admin order update and delete endpoints work safely', async () =
     await ctx.close();
   }
 });
+
+test('security headers and admin auth brute-force rate limiting work cleanly', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleardiff-lic-sec-'));
+  const kp = generateEd25519Keypair();
+  const adminToken = 'test-admin-secret-sec';
+  const { server } = createLicenseServer({
+    dataDir: dir,
+    privateKeyPem: kp.privateKeyPem,
+    adminToken,
+    webhookSecret: 'test-webhook-secret-sec',
+    rateLimits: { windowMs: 60_000, adminAuthFail: 3 },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const h = await fetch(`${baseUrl}/healthz`);
+    assert.equal(h.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(h.headers.get('x-frame-options'), 'DENY');
+    assert.equal(h.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok((h.headers.get('content-security-policy') || '').includes("default-src 'none'"));
+
+    for (let i = 0; i < 3; i += 1) {
+      const bad = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+        headers: { Authorization: 'Bearer wrong-token' },
+      });
+      assert.equal(bad.status, 401);
+    }
+    const blocked = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+      headers: { Authorization: 'Bearer wrong-token' },
+    });
+    assert.equal(blocked.status, 429);
+    assert.ok(Number(blocked.headers.get('retry-after')) >= 1);
+
+    // Legitimate admin token still succeeds immediately
+    const okResp = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(okResp.status, 200);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

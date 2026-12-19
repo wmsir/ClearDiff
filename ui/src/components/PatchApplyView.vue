@@ -1188,7 +1188,6 @@ onBeforeUnmount(() => {
   padding: 7px 9px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  border-left-width: 3px;
   background: var(--bg-panel);
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease;
@@ -1199,10 +1198,12 @@ onBeforeUnmount(() => {
   outline: none;
 }
 .pa-hunk-card.applied {
-  border-left-color: var(--diff-green);
+  border-color: color-mix(in srgb, var(--diff-green) 48%, var(--border));
+  background: color-mix(in srgb, var(--diff-green-bg) 42%, var(--bg-panel));
 }
 .pa-hunk-card.rejected {
-  border-left-color: var(--diff-red);
+  border-color: color-mix(in srgb, var(--diff-red) 48%, var(--border));
+  background: color-mix(in srgb, var(--diff-red-bg) 42%, var(--bg-panel));
 }
 
 .pa-hc-top {

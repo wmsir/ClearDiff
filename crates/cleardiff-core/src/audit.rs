@@ -3,8 +3,8 @@
 //! Records write/destructive/license actions (timestamp, OS user, action, outcome, paths, summary)
 //! with a SHA-256 hash chain (`prevHash` -> `entryHash`). Never logs file contents and never uploads.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::CoreResult;
 
 const MAX_AUDIT_BYTES: u64 = 16 * 1024 * 1024;
+const AUDIT_TAIL_SEEK_BYTES: u64 = 64 * 1024;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 static AUDIT_LOCK: Mutex<()> = Mutex::new(());
@@ -89,8 +90,19 @@ fn compute_entry_hash(entry: &AuditLogEntry) -> String {
 }
 
 fn read_last_entry(path: &Path) -> Option<AuditLogEntry> {
-    let raw = fs::read_to_string(path).ok()?;
-    let last_line = raw.lines().rev().find(|l| !l.trim().is_empty())?;
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+    let start_offset = file_len.saturating_sub(AUDIT_TAIL_SEEK_BYTES);
+    if start_offset > 0 {
+        f.seek(SeekFrom::Start(start_offset)).ok()?;
+    }
+    let mut buf = Vec::with_capacity((file_len - start_offset) as usize);
+    f.take(AUDIT_TAIL_SEEK_BYTES + 1).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let last_line = text.lines().rev().find(|l| !l.trim().is_empty())?;
     serde_json::from_str::<AuditLogEntry>(last_line).ok()
 }
 
@@ -157,18 +169,23 @@ pub fn read_recent_audit_entries(
     limit: usize,
 ) -> Vec<AuditLogEntry> {
     let path = resolve_audit_log_path(workspace_dir, custom_path);
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(f) = File::open(&path) else {
         return Vec::new();
     };
-    let mut entries: Vec<AuditLogEntry> = raw
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<AuditLogEntry>(l).ok())
-        .collect();
-    if entries.len() > limit {
-        let start = entries.len() - limit;
-        entries = entries.split_off(start);
+    let cap = limit.max(1);
+    let mut ring = std::collections::VecDeque::with_capacity(cap.min(512));
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<AuditLogEntry>(&line) {
+            if ring.len() == cap {
+                ring.pop_front();
+            }
+            ring.push_back(entry);
+        }
     }
+    let mut entries: Vec<AuditLogEntry> = ring.into_iter().collect();
     entries.reverse();
     entries
 }
@@ -176,7 +193,7 @@ pub fn read_recent_audit_entries(
 pub fn verify_audit_log(workspace_dir: &Path, custom_path: Option<&str>) -> AuditVerifyReport {
     let path = resolve_audit_log_path(workspace_dir, custom_path);
     let display = crate::clean_display_path(&path);
-    let Ok(raw) = fs::read_to_string(&path) else {
+    let Ok(f) = File::open(&path) else {
         return AuditVerifyReport {
             path: display,
             total_entries: 0,
@@ -186,9 +203,20 @@ pub fn verify_audit_log(workspace_dir: &Path, custom_path: Option<&str>) -> Audi
     };
     let mut prev_hash = GENESIS_HASH.to_string();
     let mut count = 0usize;
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+    for line_res in BufReader::new(f).lines() {
+        let Ok(line) = line_res else {
+            return AuditVerifyReport {
+                path: display,
+                total_entries: count,
+                intact: false,
+                broken_at_seq: Some((count + 1) as u64),
+            };
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
         count += 1;
-        let Ok(entry) = serde_json::from_str::<AuditLogEntry>(line) else {
+        let Ok(entry) = serde_json::from_str::<AuditLogEntry>(&line) else {
             return AuditVerifyReport {
                 path: display,
                 total_entries: count,

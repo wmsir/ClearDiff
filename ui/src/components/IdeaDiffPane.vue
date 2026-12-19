@@ -264,7 +264,7 @@ const pinnedBlame = ref<IdeaBlameLine | null>(null);
 
 // SVG Bezier Ribbon state
 const ribbonBox = ref({ left: 0, width: 44, height: 0 });
-const ribbons = ref<RibbonPath[]>([]);
+const ribbons = shallowRef<RibbonPath[]>([]);
 const viewportThumb = ref({ topPct: 0, heightPct: 100 });
 
 let ribbonRafId: number | null = null;
@@ -1318,7 +1318,7 @@ const compiledFindInfo = computed<{
 });
 
 const highlightLineCache = new Map<string, string>();
-const MAX_HIGHLIGHT_CACHE = 1000;
+const MAX_HIGHLIGHT_CACHE = 2500;
 
 watch([resolvedLanguage, showWhitespace, debouncedFindQuery, findCaseSensitive], () => {
   highlightLineCache.clear();
@@ -1326,7 +1326,11 @@ watch([resolvedLanguage, showWhitespace, debouncedFindQuery, findCaseSensitive],
 
 function renderHighlightedLine(text: string): string {
   const cached = highlightLineCache.get(text);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    highlightLineCache.delete(text);
+    highlightLineCache.set(text, cached);
+    return cached;
+  }
 
   const display = formatDisplayText(text);
   const findInfo = compiledFindInfo.value;
@@ -1341,10 +1345,14 @@ function renderHighlightedLine(text: string): string {
       let lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = re.exec(display)) !== null) {
+        if (m[0].length === 0) {
+          re.lastIndex += 1;
+          if (re.lastIndex > display.length) break;
+          continue;
+        }
         result += escapeHtml(display.slice(lastIndex, m.index));
         result += `<mark class="find-hl">${escapeHtml(m[0])}</mark>`;
         lastIndex = m.index + m[0].length;
-        if (m[0].length === 0) break;
       }
       result += escapeHtml(display.slice(lastIndex));
       rendered = result;
@@ -1355,14 +1363,18 @@ function renderHighlightedLine(text: string): string {
         .map((seg) => {
           if (!seg || seg.startsWith('<') || seg.startsWith('&')) return seg;
           re.lastIndex = 0;
-          return seg.replace(re, '<mark class="find-hl">$&</mark>');
+          return seg.replace(re, (match) => (match ? `<mark class="find-hl">${match}</mark>` : ''));
         })
         .join('');
     }
   }
 
   if (highlightLineCache.size >= MAX_HIGHLIGHT_CACHE) {
-    highlightLineCache.clear();
+    let evict = Math.floor(MAX_HIGHLIGHT_CACHE / 4);
+    for (const k of highlightLineCache.keys()) {
+      highlightLineCache.delete(k);
+      if (--evict <= 0) break;
+    }
   }
   highlightLineCache.set(text, rendered);
   return rendered;

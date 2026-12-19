@@ -289,16 +289,27 @@ fn extract_query_param(url_str: &str, key: &str) -> Option<String> {
     None
 }
 
+fn read_bounded_resp_text(resp: ureq::Response) -> String {
+    use std::io::Read as _;
+    const MAX_ACCOUNT_RESP_BYTES: u64 = 512 * 1024;
+    let mut buf = Vec::new();
+    let _ = resp
+        .into_reader()
+        .take(MAX_ACCOUNT_RESP_BYTES)
+        .read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn parse_ureq_json(res: Result<ureq::Response, ureq::Error>) -> Result<(u16, Value), String> {
     match res {
         Ok(resp) => {
             let status = resp.status();
-            let txt = resp.into_string().unwrap_or_default();
+            let txt = read_bounded_resp_text(resp);
             let val = serde_json::from_str::<Value>(&txt).unwrap_or_else(|_| json!({ "raw": txt }));
             Ok((status, val))
         }
         Err(ureq::Error::Status(status, resp)) => {
-            let txt = resp.into_string().unwrap_or_default();
+            let txt = read_bounded_resp_text(resp);
             let val = serde_json::from_str::<Value>(&txt).unwrap_or_else(|_| json!({ "raw": txt }));
             Ok((status, val))
         }

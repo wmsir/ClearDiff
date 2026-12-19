@@ -12,6 +12,15 @@ use crate::types::{
     RemoteProtocol, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES,
 };
 
+const MAX_WEBDAV_XML_BYTES: u64 = 8 * 1024 * 1024;
+
+fn reject_ctl(val: &str, label: &str) -> Result<(), String> {
+    if val.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err(format!("{label} 包含非法控制字符 / {label} contains disallowed control characters"));
+    }
+    Ok(())
+}
+
 pub struct WebDavClient {
     base_url: String,
     base_path: String,
@@ -25,6 +34,9 @@ impl WebDavClient {
         if raw_host.is_empty() {
             return Err("WebDAV 服务器地址不能为空 / WebDAV host/URL is required".into());
         }
+        reject_ctl(raw_host, "WebDAV host")?;
+        reject_ctl(&profile.username, "WebDAV username")?;
+        reject_ctl(&secret.password, "WebDAV password")?;
         let base_url = if raw_host.starts_with("http://") || raw_host.starts_with("https://") {
             raw_host.trim_end_matches('/').to_string()
         } else {
@@ -48,10 +60,11 @@ impl WebDavClient {
         };
 
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(12))
             .timeout_read(Duration::from_secs(30))
             .timeout_write(Duration::from_secs(30))
-            .user_agent("ClearDiff-WebDAV/1.3")
+            .user_agent("ClearDiff-WebDAV/1.5")
             .build();
 
         Ok(Self {
@@ -106,9 +119,15 @@ impl WebDavClient {
         if status != 207 && status != 200 {
             return Err(format!("WebDAV 服务器返回状态码 {status}"));
         }
-        let xml = resp
-            .into_string()
+        let mut xml_buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_WEBDAV_XML_BYTES + 1)
+            .read_to_end(&mut xml_buf)
             .map_err(|e| format!("读取 WebDAV 响应失败: {e}"))?;
+        if xml_buf.len() as u64 > MAX_WEBDAV_XML_BYTES {
+            return Err("WebDAV 目录列表响应超过 8 MB 安全上限 / WebDAV PROPFIND response exceeds 8 MB limit".into());
+        }
+        let xml = String::from_utf8_lossy(&xml_buf);
         parse_webdav_multistatus(&xml, &url)
     }
 }

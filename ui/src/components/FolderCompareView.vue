@@ -3523,7 +3523,8 @@ onBeforeUnmount(() => {
 }
 
 .fc-row.is-content-diff td:first-child {
-  box-shadow: inset 3px 0 0 var(--diff-red);
+  font-weight: 600;
+  color: var(--diff-red);
 }
 .fc-size-diff {
   color: var(--diff-red);

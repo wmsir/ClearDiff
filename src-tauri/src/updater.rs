@@ -428,9 +428,20 @@ fn fetch_json_text(
         .call();
 
     match resp {
-        Ok(r) => r
-            .into_string()
-            .map_err(|e| format!("读取更新信息失败 / Failed to read update manifest: {e}")),
+        Ok(r) => {
+            use std::io::Read as _;
+            const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+            let mut buf = Vec::new();
+            r.into_reader()
+                .take(MAX_MANIFEST_BYTES + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("读取更新信息失败 / Failed to read update manifest: {e}"))?;
+            if buf.len() as u64 > MAX_MANIFEST_BYTES {
+                return Err("更新清单体积超过安全上限 / Update manifest exceeds 1 MB limit".to_string());
+            }
+            String::from_utf8(buf)
+                .map_err(|e| format!("更新清单编码无效 / Invalid update manifest UTF-8: {e}"))
+        }
         Err(ureq::Error::Status(403, _)) | Err(ureq::Error::Status(429, _)) => {
             Err("检查太频繁，请稍后再试 / Too many update checks, please try again later".to_string())
         }
@@ -464,6 +475,7 @@ pub fn check(
     let manifest_url = cache_busted_url(manifest_base, now_secs);
 
     let agent = ureq::AgentBuilder::new()
+        .redirects(2)
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .build();

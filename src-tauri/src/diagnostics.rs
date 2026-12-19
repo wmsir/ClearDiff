@@ -1,15 +1,141 @@
 use std::backtrace::Backtrace;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use chrono::Utc;
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_TAIL_READ_BYTES: u64 = 64 * 1024;
 const MAX_TAIL_LINES: usize = 200;
 const MAX_CRASH_FILES_IN_REPORT: usize = 3;
 const MAX_CRASH_BYTES_IN_REPORT: usize = 16 * 1024;
+
+/// Scrubs bearer/basic tokens, embedded URL credentials, commercial license tokens,
+/// activation codes, and key-value secrets before persisting logs or exporting diagnostics.
+pub fn redact_sensitive_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let rest = &input[i..];
+
+        // 1. Redact `CLEARDIFF1.<payload>.<sig>` signed license tokens
+        if rest.starts_with("CLEARDIFF1.") {
+            let tok_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'_'))
+                .count();
+            out.push_str("CLEARDIFF1.[REDACTED]");
+            i += tok_len.max("CLEARDIFF1.".len());
+            continue;
+        }
+
+        // 2. Redact `https://user:pass@host` / `ftp://user:pass@host` / `sftp://user:pass@host`
+        if let Some(scheme_len) = ["https://", "http://", "ftps://", "ftp://", "sftp://"]
+            .iter()
+            .find(|s| rest.len() >= s.len() && rest[..s.len()].eq_ignore_ascii_case(s))
+            .map(|s| s.len())
+        {
+            let after = &rest[scheme_len..];
+            let auth_end = after
+                .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+                .unwrap_or(after.len());
+            let authority = &after[..auth_end];
+            if let Some(at_pos) = authority.rfind('@') {
+                out.push_str(&rest[..scheme_len]);
+                out.push_str("[REDACTED]@");
+                out.push_str(&authority[at_pos + 1..]);
+                i += scheme_len + auth_end;
+                continue;
+            }
+        }
+
+        // 3. Redact `Bearer <token>` / `Basic <b64>`
+        let mut matched_auth = false;
+        for prefix in ["Bearer ", "bearer ", "Basic ", "basic "] {
+            if rest.starts_with(prefix) {
+                let after = &rest[prefix.len()..];
+                let tok_len = after
+                    .bytes()
+                    .take_while(|b| {
+                        !b.is_ascii_whitespace()
+                            && !matches!(*b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+                    })
+                    .count();
+                if tok_len >= 6 {
+                    out.push_str(prefix);
+                    out.push_str("[REDACTED]");
+                    i += prefix.len() + tok_len;
+                    matched_auth = true;
+                    break;
+                }
+            }
+        }
+        if matched_auth {
+            continue;
+        }
+
+        // 4. Redact `password=...`, `token=...`, `secret=...`, `apikey=...`, `access_key=...`, `authorization=...`
+        let mut matched_kv = false;
+        let boundary_ok = i == 0
+            || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        if boundary_ok {
+            for key in [
+                "password",
+                "passwd",
+                "secret",
+                "token",
+                "apikey",
+                "api_key",
+                "access_key",
+                "secret_key",
+                "authorization",
+                "session_token",
+            ] {
+                if rest.len() > key.len() + 1
+                    && rest[..key.len()].eq_ignore_ascii_case(key)
+                    && matches!(rest.as_bytes()[key.len()], b'=' | b':')
+                {
+                    let mut v_start = key.len() + 1;
+                    while v_start < rest.len()
+                        && matches!(rest.as_bytes()[v_start], b' ' | b'"' | b'\'')
+                    {
+                        v_start += 1;
+                    }
+                    let v_len = rest[v_start..]
+                        .bytes()
+                        .take_while(|b| {
+                            !b.is_ascii_whitespace()
+                                && !matches!(*b, b'&' | b';' | b',' | b'"' | b'\'' | b')' | b'}' | b']')
+                        })
+                        .count();
+                    if v_len > 0 {
+                        out.push_str(&rest[..v_start]);
+                        out.push_str("[REDACTED]");
+                        i += v_start + v_len;
+                        matched_kv = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched_kv {
+            continue;
+        }
+
+        // Advance one UTF-8 char
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
 
 static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
 static LOG_LOCK: Mutex<()> = Mutex::new(());
@@ -114,7 +240,7 @@ fn append_line_to_dir(dir: &Path, level: &str, message: &str) {
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
         let ts = Utc::now().to_rfc3339();
-        let clean_msg = message.replace(['\r', '\n'], " ");
+        let clean_msg = redact_sensitive_text(&message.replace(['\r', '\n'], " "));
         let _ = writeln!(f, "[{ts}] [{level}] {clean_msg}");
     }
 }
@@ -126,12 +252,29 @@ pub fn log_event(level: &str, message: &str) {
 }
 
 fn read_tail_lines(path: &Path, max_lines: usize) -> String {
-    let Ok(content) = fs::read_to_string(path) else {
+    let Ok(mut f) = File::open(path) else {
         return String::new();
     };
-    let lines: Vec<&str> = content.lines().collect();
+    let Ok(meta) = f.metadata() else {
+        return String::new();
+    };
+    let file_len = meta.len();
+    let start_offset = file_len.saturating_sub(MAX_TAIL_READ_BYTES);
+    if start_offset > 0 && f.seek(SeekFrom::Start(start_offset)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity((file_len - start_offset) as usize);
+    if f.take(MAX_TAIL_READ_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // Drop potentially truncated first line when seeking mid-file
+    if start_offset > 0 && lines.len() > 1 {
+        lines.remove(0);
+    }
     let start = lines.len().saturating_sub(max_lines);
-    lines[start..].join("\n")
+    redact_sensitive_text(&lines[start..].join("\n"))
 }
 
 /// Builds a local plain-text diagnostics report for user-initiated export.
@@ -200,17 +343,21 @@ pub fn build_diagnostics_report(workspace_dir: &Path, portable: bool) -> String 
                 .and_then(|n| n.to_str())
                 .unwrap_or("crash.log");
             out.push_str(&format!("\n--- {name} ---\n"));
-            if let Ok(raw) = fs::read_to_string(&path) {
-                if raw.len() > MAX_CRASH_BYTES_IN_REPORT {
-                    let mut end = MAX_CRASH_BYTES_IN_REPORT;
-                    while end > 0 && !raw.is_char_boundary(end) {
-                        end -= 1;
+            if let Ok(mut f) = File::open(&path) {
+                let mut raw_buf = Vec::new();
+                if f.take((MAX_CRASH_BYTES_IN_REPORT + 1) as u64)
+                    .read_to_end(&mut raw_buf)
+                    .is_ok()
+                {
+                    let truncated = raw_buf.len() > MAX_CRASH_BYTES_IN_REPORT;
+                    if truncated {
+                        raw_buf.truncate(MAX_CRASH_BYTES_IN_REPORT);
                     }
-                    out.push_str(&raw[..end]);
-                    out.push_str("\n...(truncated)...\n");
-                } else {
-                    out.push_str(&raw);
-                    if !raw.ends_with('\n') {
+                    let sanitized = redact_sensitive_text(&String::from_utf8_lossy(&raw_buf));
+                    out.push_str(&sanitized);
+                    if truncated {
+                        out.push_str("\n...(truncated)...\n");
+                    } else if !sanitized.ends_with('\n') {
                         out.push('\n');
                     }
                 }
@@ -246,6 +393,25 @@ mod tests {
         assert!(report.contains("synthetic test"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn redacts_tokens_passwords_and_url_credentials_in_diagnostics() {
+        let raw = "Authorization: Bearer eyJhbGciOiJFZERTQSJ9.abc.def \
+                   https://alice:SuperSecret99@dav.example.com/path?token=tok_123456&password=pw9 \
+                   CLEARDIFF1.eyJsaWNlbnNlSWQiOiJDRC0xIn0.deadbeef \
+                   Basic dXNlcjpwYXNzMTIz";
+        let scrubbed = redact_sensitive_text(raw);
+        assert!(!scrubbed.contains("eyJhbGciOiJFZERTQSJ9"));
+        assert!(!scrubbed.contains("SuperSecret99"));
+        assert!(!scrubbed.contains("tok_123456"));
+        assert!(!scrubbed.contains("pw9"));
+        assert!(!scrubbed.contains("deadbeef"));
+        assert!(!scrubbed.contains("dXNlcjpwYXNzMTIz"));
+        assert!(scrubbed.contains("https://[REDACTED]@dav.example.com/path"));
+        assert!(scrubbed.contains("CLEARDIFF1.[REDACTED]"));
+        assert!(scrubbed.contains("Bearer [REDACTED]"));
+        assert!(scrubbed.contains("Basic [REDACTED]"));
     }
 
     #[test]

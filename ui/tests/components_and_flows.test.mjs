@@ -578,3 +578,31 @@ test('window close ACL, non-occluding topbar layout, frictionless auto-updates &
     'Preferences modal must provide a dedicated Privacy & Terms tab for reading full terms inside Settings',
   );
 });
+
+test('security & performance hardening: ReDoS guard, LRU highlight cache, remote redirects(0), log redaction & O(1) audit tail', () => {
+  const repoRoot = path.resolve(__dirname, '..', '..');
+
+  const textView = fs.readFileSync(path.join(UI_SRC, 'components', 'TextCompareView.vue'), 'utf8');
+  assert.ok(textView.includes('NESTED_QUANTIFIER_RE'), 'TextCompareView must block ReDoS nested quantifiers');
+  assert.ok(textView.includes('MAX_HIGHLIGHT_CACHE = 2500'), 'TextCompareView must use 2500-entry LRU highlight cache');
+  assert.ok(textView.includes('shallowRef<RibbonPath[]>'), 'TextCompareView ribbons must use shallowRef');
+  assert.ok(
+    textView.includes('(match) => (match ? `<mark class="find-hl">${match}</mark>` : \'\')'),
+    'TextCompareView must guard zero-width regex matches from flooding empty <mark> tags',
+  );
+
+  const ideaView = fs.readFileSync(path.join(UI_SRC, 'components', 'IdeaDiffPane.vue'), 'utf8');
+  assert.ok(ideaView.includes('MAX_HIGHLIGHT_CACHE = 2500'), 'IdeaDiffPane must use 2500-entry LRU highlight cache');
+  assert.ok(ideaView.includes('shallowRef<RibbonPath[]>'), 'IdeaDiffPane ribbons must use shallowRef');
+
+  const webdavRs = fs.readFileSync(path.join(repoRoot, 'crates', 'cleardiff-remote', 'src', 'webdav.rs'), 'utf8');
+  assert.ok(webdavRs.includes('.redirects(0)') && webdavRs.includes('MAX_WEBDAV_XML_BYTES'), 'WebDAV must disable redirects and bound XML responses');
+  const s3Rs = fs.readFileSync(path.join(repoRoot, 'crates', 'cleardiff-remote', 'src', 's3.rs'), 'utf8');
+  assert.ok(s3Rs.includes('.redirects(0)') && s3Rs.includes('MAX_S3_XML_BYTES'), 'S3 must disable redirects and bound XML responses');
+
+  const diagRs = fs.readFileSync(path.join(repoRoot, 'src-tauri', 'src', 'diagnostics.rs'), 'utf8');
+  assert.ok(diagRs.includes('redact_sensitive_text') && diagRs.includes('MAX_TAIL_READ_BYTES'), 'diagnostics.rs must scrub sensitive tokens and use tail seek');
+
+  const auditRs = fs.readFileSync(path.join(repoRoot, 'crates', 'cleardiff-core', 'src', 'audit.rs'), 'utf8');
+  assert.ok(auditRs.includes('AUDIT_TAIL_SEEK_BYTES') && auditRs.includes('BufReader'), 'audit.rs must use O(1) tail seek and streaming BufReader verification');
+});

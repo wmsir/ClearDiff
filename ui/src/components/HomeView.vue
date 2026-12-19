@@ -767,9 +767,8 @@ function formatRelativeTime(iso: string): string {
   border-color: var(--diff-red);
 }
 .quick-start-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-inline-start: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 32%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
   border-radius: 10px;
   padding: 13px 16px;
   margin-bottom: 18px;

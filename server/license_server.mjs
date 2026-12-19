@@ -401,6 +401,7 @@ export function createLicenseServer(options = {}) {
     licenseVerify: Math.max(1, Number(options.rateLimits?.licenseVerify ?? 60)),
     orderPoll: Math.max(1, Number(options.rateLimits?.orderPoll ?? 120)),
     invoiceRequest: Math.max(1, Number(options.rateLimits?.invoiceRequest ?? 15)),
+    adminAuthFail: Math.max(1, Number(options.rateLimits?.adminAuthFail ?? 20)),
   };
   const rateBuckets = new Map();
 
@@ -542,14 +543,33 @@ export function createLicenseServer(options = {}) {
     });
   }
 
-  function sendJson(res, status, data) {
+  function sendJson(res, status, data, extraHeaders = {}) {
     const body = JSON.stringify(data);
     res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      ...extraHeaders,
     });
     res.end(body);
+  }
+
+  const ADMIN_ONLY_PATHS = new Set([
+    '/api/v1/orders/confirm',
+    '/api/v1/license/issue',
+    '/api/v1/license/revoke',
+  ]);
+
+  function isAdminOnlyRoute(pathname) {
+    return pathname.startsWith('/api/v1/admin/') || ADMIN_ONLY_PATHS.has(pathname);
+  }
+
+  function isUnsafeKey(key) {
+    return key === '__proto__' || key === 'constructor' || key === 'prototype';
   }
 
   const server = http.createServer(async (req, res) => {
@@ -562,6 +582,19 @@ export function createLicenseServer(options = {}) {
         res.writeHead(204);
         res.end();
         return;
+      }
+
+      if (isAdminOnlyRoute(pathname) && !isAdminAuthorized(req)) {
+        const rl = checkRateLimit('admin_auth_fail', req, rateLimitConfig.adminAuthFail);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many failed admin authentication attempts' },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
       }
 
       if (method === 'GET' && pathname === '/healthz') {
@@ -804,14 +837,16 @@ export function createLicenseServer(options = {}) {
         let plain;
         try {
           plain = decryptWechatV3Resource(body.resource, gateways.wechat.apiV3Key);
-        } catch (err) {
-          return sendJson(res, 400, { code: 'FAIL', message: err.message });
+        } catch {
+          return sendJson(res, 400, { code: 'FAIL', message: 'Failed to decrypt WeChat payment resource' });
         }
         if (plain.mchid && plain.mchid !== gateways.wechat.mchId) {
           return sendJson(res, 400, { code: 'FAIL', message: 'Merchant ID mismatch' });
         }
         const orderId = String(plain.out_trade_no || '').trim();
-        const order = ledger.orders[orderId];
+        const order = !isUnsafeKey(orderId) && Object.prototype.hasOwnProperty.call(ledger.orders, orderId)
+          ? ledger.orders[orderId]
+          : null;
         if (!order) {
           return sendJson(res, 404, { code: 'FAIL', message: 'Order not found' });
         }

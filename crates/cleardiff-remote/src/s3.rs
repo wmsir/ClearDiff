@@ -16,6 +16,15 @@ use crate::types::{
 };
 use crate::webdav::percent_encode_segment;
 
+const MAX_S3_XML_BYTES: u64 = 8 * 1024 * 1024;
+
+fn reject_ctl(val: &str, label: &str) -> Result<(), String> {
+    if val.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err(format!("{label} 包含非法控制字符 / {label} contains disallowed control characters"));
+    }
+    Ok(())
+}
+
 type S3ListPage = (Vec<(String, u64, i64)>, Option<String>);
 
 pub struct S3Client {
@@ -37,12 +46,18 @@ impl S3Client {
         if bucket.is_empty() {
             return Err("S3 存储桶名称 (Bucket) 不能为空 / S3 bucket name is required".into());
         }
+        reject_ctl(&bucket, "S3 bucket")?;
         let region = if profile.region.trim().is_empty() {
             "us-east-1".to_string()
         } else {
             profile.region.trim().to_string()
         };
+        reject_ctl(&region, "S3 region")?;
         let raw_host = profile.host.trim();
+        reject_ctl(raw_host, "S3 endpoint")?;
+        reject_ctl(&profile.username, "S3 access key")?;
+        reject_ctl(&secret.password, "S3 secret key")?;
+        reject_ctl(&secret.session_token, "S3 session token")?;
         let endpoint = if raw_host.is_empty() {
             format!("https://s3.{region}.amazonaws.com")
         } else if raw_host.starts_with("http://") || raw_host.starts_with("https://") {
@@ -81,10 +96,11 @@ impl S3Client {
         };
 
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(Duration::from_secs(12))
             .timeout_read(Duration::from_secs(30))
             .timeout_write(Duration::from_secs(30))
-            .user_agent("ClearDiff-S3/1.3")
+            .user_agent("ClearDiff-S3/1.5")
             .build();
 
         Ok(Self {
@@ -211,9 +227,15 @@ impl S3Client {
         }
         let req = self.signed_request("GET", None, &q, b"")?;
         let resp = req.call().map_err(|e| format!("S3 ListObjectsV2 失败: {e}"))?;
-        let xml = resp
-            .into_string()
+        let mut xml_buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_S3_XML_BYTES + 1)
+            .read_to_end(&mut xml_buf)
             .map_err(|e| format!("读取 S3 响应失败: {e}"))?;
+        if xml_buf.len() as u64 > MAX_S3_XML_BYTES {
+            return Err("S3 列表响应超过 8 MB 安全上限 / S3 ListObjectsV2 response exceeds 8 MB limit".into());
+        }
+        let xml = String::from_utf8_lossy(&xml_buf);
         parse_s3_list_xml(&xml)
     }
 }
