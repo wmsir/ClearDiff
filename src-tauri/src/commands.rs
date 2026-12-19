@@ -2925,12 +2925,14 @@ pub async fn verify_license_online_cmd(
             .post("https://fwpt.cn/cleardiff-api/api/v1/license/verify")
             .set("Content-Type", "application/json")
             .send_string(&body)
-            .map_err(|e| format!("无法连接授权核验服务（离线模式不受影响）: {e}"))?;
+            .map_err(|e| {
+                format!("无法连接授权核验服务（离线模式不受影响） / Unable to reach license verification service (offline mode unaffected): {e}")
+            })?;
         let text = resp
             .into_string()
-            .map_err(|e| format!("读取授权核验响应失败: {e}"))?;
+            .map_err(|e| format!("读取授权核验响应失败 / Failed to read license verification response: {e}"))?;
         let val: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| format!("解析授权核验响应失败: {e}"))?;
+            .map_err(|e| format!("解析授权核验响应失败 / Failed to parse license verification response: {e}"))?;
         if let Some(att) = val.get("attestation").and_then(|v| v.as_str()) {
             apply_signed_revocation_attestation(&dir, att).map_err(map_err)?;
         }

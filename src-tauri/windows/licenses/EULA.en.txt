@@ -1,0 +1,53 @@
+﻿ClearDiff End User License Agreement (EULA)
+
+Effective Date: December 13, 2026
+Licensor & Operator: FWPT.CN
+Website: https://fwpt.cn/cleardiff.html
+Support & Licensing: admin@fwpt.cn
+
+======================================================================
+1. Acceptance, License Scope & Offline Digital Certificates
+======================================================================
+By installing, copying, or using ClearDiff (the "Software"), you agree to be bound by this Agreement:
+
+1. Noncommercial Free Use (PolyForm Noncommercial 1.0.0):
+   Under the accompanying PolyForm Noncommercial License 1.0.0 (see LICENSE), individual users, academic researchers, nonprofit organizations, and qualifying public-sector institutions may use the Software free of charge strictly for noncommercial purposes. Note: historical releases v1.0.16 and earlier remain licensed under the MIT License as originally published; this license change applies only to subsequent releases.
+
+2. Commercial Licensing, Offline Ed25519 Certificates & Automatic Lifetime Upgrade:
+   Any use for internal business production, commercial project delivery, CI/CD automated pipelines (headless CLI), commercial redistribution, OEM/white-label integration, or any direct or indirect revenue-generating activity requires a valid Commercial License (Personal Pro CNY 29/year or CNY 79 perpetual; Team CNY 199/seat including headless CLI; Enterprise site and custom editions — see COMMERCIAL-LICENSE.md).
+   - Commercial licenses are delivered as offline Ed25519 signed certificates (.cdlic / CLEARDIFF1. token) verified locally with the built-in read-only public key, requiring no mandatory online activation or hardware lock-in.
+   - Personal Pro annual licenses automatically upgrade to a perpetual license for the same major version after 3 cumulative paid years (up to 3 personal devices).
+
+3. Transfer Restrictions:
+   Without prior written consent from the Licensor, commercial license certificates may not be rented, resold, publicly shared with unauthorized third parties, or used beyond the licensed seat count. Single-user licenses may be migrated when the holder replaces their own device.
+
+======================================================================
+2. Optional FWPT OneID Account & Feedback Terms
+======================================================================
+1. All core file/folder comparison, merge, and reporting features work 100% offline without signing in. FWPT OneID is an optional desktop service solely for submitting tracked feedback and reading official replies.
+2. Sign-in credentials are stored in the operating system credential vault (kept in memory only in portable mode and never written to removable drives). You may permanently delete your account anytime inside the app (personal data is erased or irreversibly anonymized within 15 business days) without affecting validly purchased offline .cdlic commercial certificates.
+
+======================================================================
+3. Local & Remote File Safety, Enterprise Governance & Liability Cap
+======================================================================
+1. ClearDiff performs core comparisons locally offline. Folder sync, mirror clean, 3-way merge, patch apply, in-place save, rename, delete, and user-initiated remote compare/sync (FTP/FTPS, SFTP, WebDAV, S3) directly modify the local or remote targets you select. Always review dry-run previews and back up important data before executing batch write operations.
+2. Enterprise administrators may deploy machine-wide policy.json to disable update checks, forbid permanent deletion, or enable tamper-evident hash-chained local audit logging (audit.jsonl). All audit logs remain strictly on-device and are never uploaded automatically.
+3. The Software is provided "AS IS" without warranty of any kind. To the maximum extent permitted by applicable law, the Licensor is not liable for indirect damages, lost profits, or data loss caused by user error, third-party storage or remote service failures, network outages, or force majeure. For paid commercial licenses, aggregate liability is strictly capped at the license fees actually paid to the Licensor for the current license term.
+
+======================================================================
+4. Upgrade Policy, Refund Policy & Revocation
+======================================================================
+1. Upgrades:
+   - Bug fixes, security updates, and minor/patch enhancements within the same major version (e.g., v1.x.y) are provided free of charge to licensed users. Desktop builds support optional signed one-click updates (which can be disabled in Preferences or policy.json).
+   - Major version upgrades (e.g., v1.x to v2.0) follow the maintenance period included with your commercial license: free during active maintenance, after which you may continue using your purchased major version perpetually or upgrade with a loyalty discount.
+2. Refunds & Revocation:
+   - Because ClearDiff offers full free noncommercial evaluation, please verify compatibility and workflow fit before purchasing a commercial license.
+   - Within 14 calendar days of payment, if a verified critical defect in the Software prevents installation or startup on an officially supported OS and technical support (admin@fwpt.cn) cannot resolve it within 7 business days, you may request a 100% refund with your order receipt (tax invoices already issued must be credited accordingly).
+   - Refunded certificates are marked as revoked in the official ledger. Air-gapped offline installations are never forced online, while networked desktop clients support manual or opt-in periodic signed revocation checks. Regardless of network connectivity, continued commercial use of a refunded certificate is prohibited.
+
+======================================================================
+5. Privacy, Third-Party Open-Source Notices & Governing Law
+======================================================================
+1. All desktop and HarmonyOS PC file and directory comparisons run locally offline with zero upload of file contents, local paths, or non-consented telemetry. Desktop builds query public release metadata from the official fwpt.cn distribution channel only when automatic update checks are enabled. Full Privacy Policy: https://fwpt.cn/cleardiff-privacy.html
+2. The Software includes third-party open-source components licensed under MIT, Apache-2.0, BSD, and similar licenses. Full copyright and license notices are provided in THIRD-PARTY-NOTICES.md and at https://fwpt.cn/cleardiff-notices.html.
+3. This Agreement is governed by the laws of the People's Republic of China. Any dispute arising hereunder shall first be resolved through friendly negotiation.

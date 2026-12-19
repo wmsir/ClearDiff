@@ -430,12 +430,17 @@ fn fetch_json_text(
     match resp {
         Ok(r) => r
             .into_string()
-            .map_err(|e| format!("读取更新信息失败：{e}")),
+            .map_err(|e| format!("读取更新信息失败 / Failed to read update manifest: {e}")),
         Err(ureq::Error::Status(403, _)) | Err(ureq::Error::Status(429, _)) => {
-            Err("检查太频繁，请稍后再试".to_string())
+            Err("检查太频繁，请稍后再试 / Too many update checks, please try again later".to_string())
         }
-        Err(ureq::Error::Status(code, _)) => Err(format!("更新服务器返回错误（{code}）")),
-        Err(_) => Err("连不上更新服务器，请检查网络后再试".to_string()),
+        Err(ureq::Error::Status(code, _)) => {
+            Err(format!("更新服务器返回错误（{code}） / Update server returned error ({code})"))
+        }
+        Err(_) => Err(
+            "连不上更新服务器，请检查网络后再试 / Unable to reach update server, please check your network and try again"
+                .to_string(),
+        ),
     }
 }
 

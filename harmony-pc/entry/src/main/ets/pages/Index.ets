@@ -63,7 +63,7 @@ const APP_CSP =
   "base-uri 'self'; " +
   "frame-ancestors 'none'";
 
-const PRIVACY_FULL_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 7 日）
+const PRIVACY_FULL_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：2026 年 12 月 12 日）
 
 一、运营主体
 本应用（包名：cn.fwpt.cleardiff）由 fwpt.cn（主体备案号：陕ICP备2026025219号-1）开发与运营。
@@ -84,7 +84,7 @@ const PRIVACY_FULL_TEXT = `明镜比对 ClearDiff 隐私政策（生效日期：
 五、您的权利与联系方式
 您可随时在应用内「关于与隐私合规」窗口中查阅完整《隐私政策》与《用户协议》，或点击「撤回隐私同意」（撤回后将立即清空全部本地会话配置、授权缓存与本地运行缓存并退回首次启动确认页）。如您有任何疑问或建议，请联系：admin@fwpt.cn（15 个工作日内回复）。在线隐私政策地址：https://fwpt.cn/cleardiff-privacy.html`;
 
-const TERMS_FULL_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 7 日）
+const TERMS_FULL_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日期：2026 年 12 月 12 日）
 
 1. 服务说明
 明镜比对 ClearDiff（cn.fwpt.cleardiff，由 fwpt.cn 开发与运营）为开发者、运维与办公用户提供纯本地离线的文件、目录、文本、三路合并、补丁、表格、十六进制及图片对比工具。
@@ -98,7 +98,7 @@ const TERMS_FULL_TEXT = `明镜比对 ClearDiff 用户服务协议（更新日�
 4. 法律适用与联系
 本协议适用中华人民共和国法律。在线条款地址：https://fwpt.cn/cleardiff-terms.html，技术支持邮箱：admin@fwpt.cn。`;
 
-const PRIVACY_FULL_TEXT_EN = `ClearDiff Privacy Policy (Effective: Dec 7, 2026)
+const PRIVACY_FULL_TEXT_EN = `ClearDiff Privacy Policy (Effective: Dec 12, 2026)
 
 1. Operator
 ClearDiff (cn.fwpt.cleardiff) is developed and operated by fwpt.cn (ICP: 陕ICP备2026025219号-1).
@@ -115,7 +115,7 @@ ClearDiff (cn.fwpt.cleardiff) is developed and operated by fwpt.cn (ICP: 陕ICP�
 4. Your Rights & Contact
 You may review these policies anytime under "Privacy & About" or click "Revoke Privacy Consent" to erase all local settings/cache and return to this consent screen. Contact: admin@fwpt.cn. Online Policy: https://fwpt.cn/cleardiff-privacy.html`;
 
-const TERMS_FULL_TEXT_EN = `ClearDiff Terms of Service (Updated: Dec 7, 2026)
+const TERMS_FULL_TEXT_EN = `ClearDiff Terms of Service (Updated: Dec 12, 2026)
 
 1. Scope
 ClearDiff (cn.fwpt.cleardiff) provides a free, ad-free, 100% offline file and folder comparison and merge workbench.
@@ -125,6 +125,41 @@ Folder sync, 3-way folder merge, in-place save, rename, and delete modify the lo
 
 3. Governing Law & Contact
 Governed by the laws of the People's Republic of China. Online Terms: https://fwpt.cn/cleardiff-terms.html. Support: admin@fwpt.cn.`;
+
+const PRIVACY_FULL_TEXT_TW = `明鏡比對 ClearDiff 隱私權政策（生效日期：2026 年 12 月 12 日）
+
+一、營運主體
+本應用程式（套件名稱：cn.fwpt.cleardiff）由 fwpt.cn（主體備案號：陕ICP备2026025219号-1）開發與營運。
+
+二、純本機離線聲明（零個人資訊蒐集、零網路通訊）
+1. 本應用程式為純本機離線檔案與資料夾比較合併工具，所有資料夾比較、三方合併、文字差異分析、套用修補檔、CSV/JSON 表格比較、十六進位位元組比較、圖片像素比較及重複檔案 SHA-256 掃描均完全在您的本機完成。
+2. 本應用程式不要求註冊或登入帳號，不蒐集、不上傳、不儲存、不共享任何個人身分資訊、檔案內容、目錄路徑、裝置識別碼或使用行為記錄。
+3. 工作階段收藏與偏好設定（主題、語言、字體大小等）僅儲存於本機專屬應用程式目錄，絕不傳送至任何外部伺服器。
+
+三、系統權限與檔案存取聲明
+1. 最小必要權限原則：本應用程式未申請網路存取、聯絡人、定位、相機、麥克風、簡訊、背景剪貼簿讀取或全磁碟儲存掃描等任何敏感權限；僅聲明 1 項系統授予的「持久化檔案存取」權限（FILE_ACCESS_PERSIST），專門用於記住您主動選取過的檔案或資料夾授權，使應用程式重新啟動後仍可直接重新開啟「最近比較」與「已儲存工作階段」。
+2. 使用者主動授權存取：本應用程式絕不主動掃描或讀取未經您選取的任何目錄；僅在您主動點擊「瀏覽」「開啟」「儲存/匯出」，或於桌面與檔案管理員中選擇「使用明鏡比對比較」「開啟方式」「分享」以及拖入檔案/資料夾時，存取您明確指定的目標。
+3. 剪貼簿寫入：僅在您主動點擊「複製」類按鈕時寫入系統剪貼簿，絕不在背景讀取您的剪貼簿。
+
+四、第三方元件與廣告聲明
+本應用程式未整合任何第三方廣告、統計分析、推播或社群登入元件，零廣告、無站外下載導流。應用程式更新僅透過華為應用市場官方管道分發。
+
+五、您的權利與聯絡方式
+您可隨時在應用程式內「關於與隱私合規」視窗中查閱完整《隱私權政策》與《使用者條款》，或點擊「撤回隱私同意」（撤回後將立即清除全部本機工作階段設定、授權快取與本機執行快取並退回首次啟動確認頁）。若您有任何疑問或建議，請聯絡：admin@fwpt.cn（15 個工作天內回覆）。線上隱私權政策網址：https://fwpt.cn/cleardiff-privacy.html`;
+
+const TERMS_FULL_TEXT_TW = `明鏡比對 ClearDiff 使用者服務條款（更新日期：2026 年 12 月 12 日）
+
+1. 服務說明
+明鏡比對 ClearDiff（cn.fwpt.cleardiff，由 fwpt.cn 開發與營運）為開發者、維運與辦公使用者提供純本機離線的檔案、資料夾、文字、三方合併、修補檔、表格、十六進位及圖片比較工具。
+
+2. 本機檔案操作提示
+資料夾同步、三方資料夾合併、原地編輯儲存、重新命名及刪除操作會直接修改您主動授權選取的本機資料夾或檔案。執行批次同步、合併覆蓋或刪除前，請仔細核對預覽清單並做好重要檔案備份。
+
+3. 智慧財產權與責任邊界
+本軟體的程式碼、介面設計與文件歸營運主體及對應開源授權權利人所有。在法律允許範圍內，對於因使用者誤操作、硬體故障或不可抗力導致的本機資料損失，營運方提供合理技術說明但不承擔間接損失賠償責任。
+
+4. 法律適用與聯絡
+本條款適用中華人民共和國法律。線上條款網址：https://fwpt.cn/cleardiff-terms.html，技術支援電子郵件：admin@fwpt.cn。`;
 
 @Entry
 @Component
@@ -136,6 +171,7 @@ struct Index {
   private acceptingPrivacy: boolean = false;
   @StorageProp('isDarkMode') isDarkMode: boolean = false;
   @StorageProp('isEnglishLocale') isEnglishLocale: boolean = false;
+  @StorageProp('isTradChineseLocale') isTradChineseLocale: boolean = false;
   @State private privacyAccepted: boolean = false;
   @State private consentErrorText: string = '';
   @State private legalTab: 'summary' | 'privacy' | 'terms' = 'summary';
@@ -185,7 +221,19 @@ struct Index {
     });
     HarmonyRuntimeHolder.setLocaleChangedCallback((locale: string) => {
       if (this.privacyAccepted && this.pageReady && !this.renderCrashed) {
-        const safeLocale = locale.toLowerCase().startsWith('en') ? 'en-US' : 'zh-CN';
+        const norm = locale.trim().toLowerCase().replace(/_/g, '-');
+        const safeLocale =
+          norm === 'zh-tw' ||
+          norm.startsWith('zh-tw-') ||
+          norm.startsWith('zh-hk') ||
+          norm.startsWith('zh-mo') ||
+          norm.includes('hant')
+            ? 'zh-TW'
+            : norm === 'zh' || norm.startsWith('zh-')
+              ? 'zh-CN'
+              : /^[a-z0-9-]+$/i.test(locale.trim())
+                ? locale.trim()
+                : 'en-US';
         const js = `window.dispatchEvent(new CustomEvent('cleardiff-harmony-locale-change',{detail:{locale:'${safeLocale}'}}))`;
         this.controller.runJavaScript(js).catch(() => {});
       }
@@ -288,7 +336,9 @@ struct Index {
       if (!saved) {
         this.consentErrorText = this.isEnglishLocale
           ? 'Failed to save privacy consent status. Please check available storage space and try again.'
-          : '保存隐私协议确认状态失败，请检查设备存储空间后重试。';
+          : this.isTradChineseLocale
+            ? '儲存隱私協議確認狀態失敗，請檢查裝置儲存空間後重試。'
+            : '保存隐私协议确认状态失败，请检查设备存储空间后重试。';
         return;
       }
       this.pageReady = false;
@@ -650,11 +700,23 @@ struct Index {
             })
 
             Column({ space: 2 }) {
-              Text(this.isEnglishLocale ? 'Welcome to ClearDiff' : '欢迎使用 明镜比对 ClearDiff')
+              Text(
+                this.isEnglishLocale
+                  ? 'Welcome to ClearDiff'
+                  : this.isTradChineseLocale
+                    ? '歡迎使用 明鏡比對 ClearDiff'
+                    : '欢迎使用 明镜比对 ClearDiff'
+              )
                 .fontSize(20)
                 .fontWeight(FontWeight.Bold)
                 .fontColor(this.isDarkMode ? '#F1F5F9' : '#0F172A')
-              Text(this.isEnglishLocale ? 'Professional Local Offline File & Folder Compare Suite' : '专业纯本地离线文件与目录对比合并工作台')
+              Text(
+                this.isEnglishLocale
+                  ? 'Professional Local Offline File & Folder Compare Suite'
+                  : this.isTradChineseLocale
+                    ? '專業純本機離線檔案與資料夾比較合併工作台'
+                    : '专业纯本地离线文件与目录对比合并工作台'
+              )
                 .fontSize(13)
                 .fontColor(this.isDarkMode ? '#94A3B8' : '#64748B')
             }
@@ -664,7 +726,13 @@ struct Index {
           .width('100%')
 
           Row({ space: 8 }) {
-            Button(this.isEnglishLocale ? 'Privacy Summary' : '隐私保护摘要')
+            Button(
+              this.isEnglishLocale
+                ? 'Privacy Summary'
+                : this.isTradChineseLocale
+                  ? '隱私權保護摘要'
+                  : '隐私保护摘要'
+            )
               .type(ButtonType.Normal)
               .fontSize(13)
               .height(34)
@@ -683,7 +751,13 @@ struct Index {
                 this.legalTab = 'summary';
               })
 
-            Button(this.isEnglishLocale ? 'Privacy Policy' : '《隐私政策》全文')
+            Button(
+              this.isEnglishLocale
+                ? 'Privacy Policy'
+                : this.isTradChineseLocale
+                  ? '《隱私權政策》全文'
+                  : '《隐私政策》全文'
+            )
               .type(ButtonType.Normal)
               .fontSize(13)
               .height(34)
@@ -702,7 +776,13 @@ struct Index {
                 this.legalTab = 'privacy';
               })
 
-            Button(this.isEnglishLocale ? 'Terms of Service' : '《用户协议》全文')
+            Button(
+              this.isEnglishLocale
+                ? 'Terms of Service'
+                : this.isTradChineseLocale
+                  ? '《使用者條款》全文'
+                  : '《用户协议》全文'
+            )
               .type(ButtonType.Normal)
               .fontSize(13)
               .height(34)
@@ -729,7 +809,9 @@ struct Index {
                 Text(
                   this.isEnglishLocale
                     ? 'Please review our Privacy Policy and Terms of Service before continuing. No workspace is loaded and zero data is collected before you click Agree & Continue.'
-                    : '在您开始使用前，请仔细阅读并充分理解《隐私政策》与《用户协议》。您点击「同意并继续」前，本应用不会加载工作区，也不会采集任何信息。'
+                    : this.isTradChineseLocale
+                      ? '在您開始使用前，請仔細閱讀並充分理解《隱私權政策》與《使用者條款》。您點擊「同意並繼續」前，本應用程式不會載入工作區，也不會蒐集任何資訊。'
+                      : '在您开始使用前，请仔细阅读并充分理解《隐私政策》与《用户协议》。您点击「同意并继续」前，本应用不会加载工作区，也不会采集任何信息。'
                 )
                   .fontSize(13.5)
                   .lineHeight(22)
@@ -738,7 +820,9 @@ struct Index {
                 Text(
                   this.isEnglishLocale
                     ? '1. 100% Local Offline & Zero Network Permissions: No network or sensitive permissions are requested. All file, folder, merge, table, hex, and image comparisons run purely on your device.'
-                    : '1. 纯本地离线运行、零网络与敏感权限：本应用未申请网络、定位、通讯录等任何敏感系统权限，全部文本、目录、三路合并、表格、二进制与图片比对均在本地完成，绝不上传任何文件或隐私数据。'
+                    : this.isTradChineseLocale
+                      ? '1. 純本機離線執行、零網路與敏感權限：本應用程式未申請網路、定位、聯絡人等任何敏感系統權限，全部文字、資料夾、三方合併、表格、十六進位與圖片比較均在本機完成，絕不上傳任何檔案或隱私資料。'
+                      : '1. 纯本地离线运行、零网络与敏感权限：本应用未申请网络、定位、通讯录等任何敏感系统权限，全部文本、目录、三路合并、表格、二进制与图片比对均在本地完成，绝不上传任何文件或隐私数据。'
                 )
                   .fontSize(13)
                   .lineHeight(21)
@@ -747,7 +831,9 @@ struct Index {
                 Text(
                   this.isEnglishLocale
                     ? '2. User-Authorized File Access: Files and folders are accessed only when explicitly chosen via system picker, context menu, drag-and-drop, or Open With, and persisted locally solely so Recent Comparisons reopen smoothly.'
-                    : '2. 用户主动授权文件访问：仅在您主动通过系统选择器、右键对比、拖入文件或打开方式指定目标时访问所选文件/文件夹，并仅持久化您选过的目标以便重启后打开最近记录；绝不扫描其他目录。'
+                    : this.isTradChineseLocale
+                      ? '2. 使用者主動授權檔案存取：僅在您主動透過系統選擇器、右鍵比較、拖入檔案或開啟方式指定目標時存取所選檔案/資料夾，並僅持久化您選取過的目標以便重新啟動後開啟最近記錄；絕不掃描其他目錄。'
+                      : '2. 用户主动授权文件访问：仅在您主动通过系统选择器、右键对比、拖入文件或打开方式指定目标时访问所选文件/文件夹，并仅持久化您选过的目标以便重启后打开最近记录；绝不扫描其他目录。'
                 )
                   .fontSize(13)
                   .lineHeight(21)
@@ -756,18 +842,32 @@ struct Index {
                 Text(
                   this.isEnglishLocale
                     ? '3. Zero Ads & Revoke Anytime: No ads or tracking. Revisit policies or click "Revoke Privacy Consent" anytime under Privacy & About to clear all local data.'
-                    : '3. 零广告与随时撤回：无任何广告与数据追踪。您可随时在应用右上角「隐私与关于」中再次查阅条款或一键「撤回隐私同意」（立即清空全部本地配置与缓存）。'
+                    : this.isTradChineseLocale
+                      ? '3. 零廣告與隨時撤回：無任何廣告與資料追蹤。您可隨時於應用程式右上角「隱私與關於」中再次查閱條款或一鍵「撤回隱私同意」（立即清除全部本機設定與快取）。'
+                      : '3. 零广告与随时撤回：无任何广告与数据追踪。您可随时在应用右上角「隐私与关于」中再次查阅条款或一键「撤回隐私同意」（立即清空全部本地配置与缓存）。'
                 )
                   .fontSize(13)
                   .lineHeight(21)
                   .fontColor(this.isDarkMode ? '#CBD5E1' : '#475569')
               } else if (this.legalTab === 'privacy') {
-                Text(this.isEnglishLocale ? PRIVACY_FULL_TEXT_EN : PRIVACY_FULL_TEXT)
+                Text(
+                  this.isEnglishLocale
+                    ? PRIVACY_FULL_TEXT_EN
+                    : this.isTradChineseLocale
+                      ? PRIVACY_FULL_TEXT_TW
+                      : PRIVACY_FULL_TEXT
+                )
                   .fontSize(13)
                   .lineHeight(22)
                   .fontColor(this.isDarkMode ? '#E2E8F0' : '#334155')
               } else {
-                Text(this.isEnglishLocale ? TERMS_FULL_TEXT_EN : TERMS_FULL_TEXT)
+                Text(
+                  this.isEnglishLocale
+                    ? TERMS_FULL_TEXT_EN
+                    : this.isTradChineseLocale
+                      ? TERMS_FULL_TEXT_TW
+                      : TERMS_FULL_TEXT
+                )
                   .fontSize(13)
                   .lineHeight(22)
                   .fontColor(this.isDarkMode ? '#E2E8F0' : '#334155')
@@ -791,7 +891,13 @@ struct Index {
           }
 
           Row({ space: 12 }) {
-            Button(this.isEnglishLocale ? 'Decline & Exit' : '暂不同意并退出')
+            Button(
+              this.isEnglishLocale
+                ? 'Decline & Exit'
+                : this.isTradChineseLocale
+                  ? '暫不同意並結束'
+                  : '暂不同意并退出'
+            )
               .type(ButtonType.Normal)
               .layoutWeight(1)
               .height(42)
@@ -803,7 +909,13 @@ struct Index {
                 this.declinePrivacy();
               })
 
-            Button(this.isEnglishLocale ? 'Agree & Continue' : '同意并继续')
+            Button(
+              this.isEnglishLocale
+                ? 'Agree & Continue'
+                : this.isTradChineseLocale
+                  ? '同意並繼續'
+                  : '同意并继续'
+            )
               .type(ButtonType.Normal)
               .layoutWeight(1)
               .height(42)
@@ -821,7 +933,9 @@ struct Index {
           Text(
             this.isEnglishLocale
               ? 'Operator: fwpt.cn · 陕ICP备2026025219号-1 · admin@fwpt.cn'
-              : '运营主体：fwpt.cn · 陕ICP备2026025219号-1 · admin@fwpt.cn'
+              : this.isTradChineseLocale
+                ? '營運主體：fwpt.cn · 陕ICP备2026025219号-1 · admin@fwpt.cn'
+                : '运营主体：fwpt.cn · 陕ICP备2026025219号-1 · admin@fwpt.cn'
           )
             .fontSize(11.5)
             .fontColor(this.isDarkMode ? '#64748B' : '#94A3B8')
@@ -848,19 +962,33 @@ struct Index {
   @Builder
   private RenderCrashFallback() {
     Column({ space: 14 }) {
-      Text(this.isEnglishLocale ? 'Workbench Interrupted Unexpectedly' : '工作台界面发生异常中断')
+      Text(
+        this.isEnglishLocale
+          ? 'Workbench Interrupted Unexpectedly'
+          : this.isTradChineseLocale
+            ? '工作台介面發生異常中斷'
+            : '工作台界面发生异常中断'
+      )
         .fontSize(18)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.isDarkMode ? '#F1F5F9' : '#0F172A')
       Text(
         this.isEnglishLocale
           ? 'Automatic reload has been paused after repeated interruptions to protect system resources.'
-          : '检测到界面连续异常退出，已暂停自动重载以保护系统资源。'
+          : this.isTradChineseLocale
+            ? '偵測到介面連續異常結束，已暫停自動重新載入以保護系統資源。'
+            : '检测到界面连续异常退出，已暂停自动重载以保护系统资源。'
       )
         .fontSize(13.5)
         .fontColor(this.isDarkMode ? '#94A3B8' : '#64748B')
       Row({ space: 12 }) {
-        Button(this.isEnglishLocale ? 'Clear Cache & Reload' : '清理缓存并重新加载')
+        Button(
+          this.isEnglishLocale
+            ? 'Clear Cache & Reload'
+            : this.isTradChineseLocale
+              ? '清除快取並重新載入'
+              : '清理缓存并重新加载'
+        )
           .type(ButtonType.Normal)
           .height(38)
           .borderRadius(8)
@@ -870,7 +998,13 @@ struct Index {
           .onClick(() => {
             this.recoverFromCrash();
           })
-        Button(this.isEnglishLocale ? 'Exit App' : '退出应用')
+        Button(
+          this.isEnglishLocale
+            ? 'Exit App'
+            : this.isTradChineseLocale
+              ? '結束應用程式'
+              : '退出应用'
+        )
           .type(ButtonType.Normal)
           .height(38)
           .borderRadius(8)
@@ -1037,7 +1171,13 @@ struct Index {
         if (!this.pageReady) {
           Column({ space: 12 }) {
             LoadingProgress().width(36).height(36).color('#2563EB')
-            Text(this.isEnglishLocale ? 'ClearDiff' : '明镜比对 ClearDiff')
+            Text(
+              this.isEnglishLocale
+                ? 'ClearDiff'
+                : this.isTradChineseLocale
+                  ? '明鏡比對 ClearDiff'
+                  : '明镜比对 ClearDiff'
+            )
               .fontSize(15)
               .fontColor(this.isDarkMode ? '#CBD5E1' : '#4B5565')
           }

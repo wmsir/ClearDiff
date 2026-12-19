@@ -317,8 +317,8 @@ async function openPortalCheckout() {
             <label class="form-row">
               <span>{{ tr('支付方式', 'Payment Method') }}</span>
               <select v-model="payChannel" class="select">
-                <option value="wechat">{{ tr('微信支付 (WeChat Pay)', 'WeChat Pay') }}</option>
-                <option value="alipay">{{ tr('支付宝 (Alipay)', 'Alipay') }}</option>
+                <option value="wechat">{{ tr('微信支付', 'WeChat Pay') }}</option>
+                <option value="alipay">{{ tr('支付宝', 'Alipay') }}</option>
               </select>
             </label>
             <label v-if="selectedPlan.maxQty > 1" class="form-row">

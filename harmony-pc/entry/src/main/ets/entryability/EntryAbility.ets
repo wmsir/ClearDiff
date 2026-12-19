@@ -59,15 +59,25 @@ export default class EntryAbility extends UIAbility {
 
   private syncLocale(language: string | undefined, notifyWeb: boolean = false): void {
     const lang = typeof language === 'string' && language.trim() ? language.trim() : 'zh-CN';
-    const isEn = lang.toLowerCase().startsWith('en');
-    const nextLocale = isEn ? 'en-US' : 'zh-CN';
+    const norm = lang.toLowerCase().replace(/_/g, '-');
+    const isZhTw =
+      norm === 'zh-tw' ||
+      norm.startsWith('zh-tw-') ||
+      norm.startsWith('zh-hk') ||
+      norm.startsWith('zh-mo') ||
+      norm.includes('hant');
+    const isZh = norm === 'zh' || norm.startsWith('zh-');
+    const isEn = !isZh;
+    const nextLocale = isZhTw ? 'zh-TW' : isZh ? 'zh-CN' : lang;
     const prevLocale = HarmonyRuntimeHolder.getSystemLanguage();
     AppStorage.setOrCreate<boolean>('isEnglishLocale', isEn);
+    AppStorage.setOrCreate<boolean>('isTradChineseLocale', isZhTw);
     HarmonyRuntimeHolder.setSystemLanguage(nextLocale, notifyWeb && nextLocale !== prevLocale);
     const win = HarmonyRuntimeHolder.getMainWindow();
     if (win && (deviceInfo.deviceType === '2in1' || deviceInfo.deviceType === 'tablet')) {
       try {
-        win.setWindowTitle(isEn ? 'ClearDiff' : '明镜比对 ClearDiff').catch(() => {});
+        const title = isEn ? 'ClearDiff' : isZhTw ? '明鏡比對 ClearDiff' : '明镜比对 ClearDiff';
+        win.setWindowTitle(title).catch(() => {});
       } catch {
         // ignore unsupported window title update
       }
@@ -186,9 +196,19 @@ export default class EntryAbility extends UIAbility {
       try {
         win.setWindowBackgroundColor(HarmonyRuntimeHolder.getSystemDarkMode() ? '#1E1F22' : '#F4F6F9');
         if (deviceInfo.deviceType === '2in1' || deviceInfo.deviceType === 'tablet') {
-          const initialTitle = HarmonyRuntimeHolder.getSystemLanguage().toLowerCase().startsWith('en')
+          const sysLang = HarmonyRuntimeHolder.getSystemLanguage().toLowerCase().replace(/_/g, '-');
+          const isZhTw =
+            sysLang === 'zh-tw' ||
+            sysLang.startsWith('zh-tw-') ||
+            sysLang.startsWith('zh-hk') ||
+            sysLang.startsWith('zh-mo') ||
+            sysLang.includes('hant');
+          const isZh = sysLang === 'zh' || sysLang.startsWith('zh-');
+          const initialTitle = !isZh
             ? 'ClearDiff'
-            : '明镜比对 ClearDiff';
+            : isZhTw
+              ? '明鏡比對 ClearDiff'
+              : '明镜比对 ClearDiff';
           win.setWindowTitle(initialTitle).catch(() => {});
         }
         if (deviceInfo.deviceType === '2in1') {

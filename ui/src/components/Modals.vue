@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { localeNativeName, SUPPORTED_LOCALES, t, tr } from '../i18n';
+import { localizeDisplayText, localeNativeName, SUPPORTED_LOCALES, t, tr } from '../i18n';
 import {
   activateLicense,
   deletePath,
@@ -1510,10 +1510,10 @@ function applyPreferences() {
             <tr><td><kbd>Ctrl/⌘ + Z</kbd> / <kbd>Ctrl/⌘ + Y</kbd></td><td>{{ t('scUndoRedo') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + S</kbd></td><td>{{ t('scSave') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + +</kbd> / <kbd>-</kbd> / <kbd>0</kbd></td><td>{{ t('scZoomFont') }}</td></tr>
-            <tr><td><kbd>Ctrl/⌘ + W</kbd> / <kbd>Middle Click</kbd></td><td>{{ t('scCloseTab') }}</td></tr>
+            <tr><td><kbd>Ctrl/⌘ + W</kbd> / <kbd>{{ t('shortcutMiddleClick') }}</kbd></td><td>{{ t('scCloseTab') }}</td></tr>
             <tr><td><kbd>Ctrl/⌘ + Shift + T</kbd></td><td>{{ t('scReopenClosedTab') }}</td></tr>
             <tr><td><kbd>Ctrl + Tab</kbd> / <kbd>Ctrl + 1–9</kbd></td><td>{{ t('scSwitchTabs') }}</td></tr>
-            <tr><td><kbd>Drag &amp; Drop</kbd></td><td>{{ t('scDragDrop') }}</td></tr>
+            <tr><td><kbd>{{ t('shortcutDragDrop') }}</kbd></td><td>{{ t('scDragDrop') }}</td></tr>
             <tr><td><kbd>F1</kbd></td><td>{{ t('scHelp') }}</td></tr>
             <tr><td><kbd>Esc</kbd></td><td>{{ t('scEsc') }}</td></tr>
           </tbody>
@@ -1666,9 +1666,12 @@ function applyPreferences() {
             <div>{{ t('licenseIdLabel') }}: {{ licenseStatus.licenseId }} · {{ t('licenseSeatsLabel') }}: {{ licenseStatus.seats === 0 ? t('licenseSeatsUnlimited') : licenseStatus.seats }}</div>
             <div>{{ t('licenseExpiryLabel') }}: {{ formatEpochDate(licenseStatus.expiresAt) }} · {{ t('licenseMaintenanceLabel') }}: {{ formatEpochDate(licenseStatus.maintenanceUntil) }}</div>
             <div>{{ licenseStatus.source === 'system' ? t('licenseSourceSystem') : t('licenseSourceWorkspace') }}</div>
+            <div v-if="licenseStatus.error" style="color: var(--diff-amber, #d97706); margin-top: 4px">
+              {{ localizeDisplayText(licenseStatus.error) }}
+            </div>
           </div>
           <div v-else class="pref-shell-desc">
-            {{ licenseStatus?.error || t('licenseGentleReminder') }}
+            {{ licenseStatus?.error ? localizeDisplayText(licenseStatus.error) : t('licenseGentleReminder') }}
           </div>
           <div class="about-links-row" style="margin-top: 6px">
             <button type="button" class="btn sm primary" :disabled="licenseBusy" @click="handleImportLicenseFile">
