@@ -1,135 +1,135 @@
-/* ClearDiff Commercial Desktop Workbench Design System (IntelliJ IDEA New UI × Beyond Compare Precision) */
+/* ClearDiff Commercial Desktop Workbench — FWPT Unified Studio Design System */
 
 :root,
 :root[data-theme='light'] {
   color-scheme: light;
-  --bg-chrome: #f4f6f9;
-  --bg-toolbar: #fafbfd;
+  --bg-chrome: #faf8ff;
+  --bg-toolbar: #ffffff;
   --bg-panel: #ffffff;
-  --bg-surface: #f7f9fc;
-  --bg-elevated: #eef2f7;
-  --bg-hover: #e6ecf5;
-  --bg-active: #dce8ff;
+  --bg-surface: #f2f3ff;
+  --bg-elevated: #ecedfa;
+  --bg-hover: #e7e7f4;
+  --bg-active: #dbe1ff;
   --bg-input: #ffffff;
-  --bg-gutter: #f6f8fb;
-  --border: #dfe4ee;
-  --border-subtle: #ebeff6;
-  --border-strong: #c8d0de;
-  --text-primary: #1e2430;
-  --text-secondary: #556070;
-  --text-muted: #8792a2;
-  --accent: #2f6feb;
-  --accent-hover: #1f5bd4;
-  --accent-soft: rgba(47, 111, 235, 0.11);
+  --bg-gutter: #f2f3ff;
+  --border: #d8d9e6;
+  --border-subtle: #ecedfa;
+  --border-strong: #c3c6d8;
+  --text-primary: #191b24;
+  --text-secondary: #424656;
+  --text-muted: #737687;
+  --accent: #004ccd;
+  --accent-hover: #0f62fe;
+  --accent-soft: rgba(0, 76, 205, 0.1);
 
-  /* Soft IntelliJ New UI Semantic Diff Palette (Eye-Comfort Light) */
-  --diff-red: #cf222e;
+  /* Calm High-Contrast Semantic Diff Palette */
+  --diff-red: #ba1a1a;
   --diff-red-bg: #ffeff1;
   --diff-red-inline: #ffd1d6;
-  --diff-green: #1a7f37;
+  --diff-green: #059669;
   --diff-green-bg: #ebfaf0;
   --diff-green-inline: #bcefd0;
-  --diff-blue: #2563eb;
+  --diff-blue: #004ccd;
   --diff-blue-bg: #edf4ff;
   --diff-purple: #6e40c9;
   --diff-purple-bg: #f3eeff;
-  --diff-amber: #9a6700;
-  --diff-amber-bg: #fff6db;
+  --diff-amber: #b45309;
+  --diff-amber-bg: #fef3c7;
   --find-hit-bg: rgba(250, 204, 21, 0.34);
-  --find-hit-fg: #1e2430;
+  --find-hit-fg: #191b24;
   --find-active-bg: rgba(245, 158, 11, 0.42);
-  --find-active-border: #d97706;
-  --diff-moved: #0f9f9a;
-  --diff-moved-bg: rgba(15, 159, 154, 0.12);
-  --diff-unimp-bg: #f5f7fb;
+  --find-active-border: #b45309;
+  --diff-moved: #0284c7;
+  --diff-moved-bg: rgba(2, 132, 199, 0.12);
+  --diff-unimp-bg: #f2f3ff;
   /* Calm neutral empty-alignment surface wash (no harsh zebra stripes) */
-  --hatch-bg: #f4f6fa;
+  --hatch-bg: #f2f3ff;
 
-  /* Syntax colors (IntelliJ Light refined) */
-  --tok-kw: #0033b3;
-  --tok-str: #067d17;
-  --tok-num: #1750eb;
-  --tok-comment: #8a94a6;
+  /* Syntax colors (Light refined) */
+  --tok-kw: #004ccd;
+  --tok-str: #059669;
+  --tok-num: #0f62fe;
+  --tok-comment: #737687;
   --tok-key: #7b2cbf;
 
-  --shadow-modal: 0 16px 40px rgba(15, 23, 42, 0.14);
-  --shadow-soft: 0 2px 8px rgba(15, 23, 42, 0.06);
-  --dz-scrim: rgba(244, 246, 250, 0.78);
-  --dz-card-bg: rgba(255, 255, 255, 0.72);
-  --dz-left-accent: #3b82f6;
-  --dz-left-title: #1d4ed8;
-  --dz-left-ring-bg: rgba(59, 130, 246, 0.14);
-  --dz-left-active-bg: linear-gradient(145deg, rgba(59, 130, 246, 0.14), rgba(99, 102, 241, 0.08));
-  --dz-left-active-shadow: 0 0 0 4px rgba(59, 130, 246, 0.16), 0 18px 42px rgba(37, 99, 235, 0.15);
-  --dz-right-accent: #10b981;
-  --dz-right-title: #047857;
-  --dz-right-ring-bg: rgba(16, 185, 129, 0.14);
-  --dz-right-active-bg: linear-gradient(145deg, rgba(16, 185, 129, 0.14), rgba(20, 184, 166, 0.08));
-  --dz-right-active-shadow: 0 0 0 4px rgba(16, 185, 129, 0.16), 0 18px 42px rgba(5, 150, 105, 0.15);
-  --font-ui: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, 'SF Mono', monospace;
+  --shadow-modal: 0 18px 44px rgba(25, 27, 36, 0.14);
+  --shadow-soft: 0 2px 8px rgba(25, 27, 36, 0.06);
+  --dz-scrim: rgba(250, 248, 255, 0.8);
+  --dz-card-bg: rgba(255, 255, 255, 0.78);
+  --dz-left-accent: #0f62fe;
+  --dz-left-title: #004ccd;
+  --dz-left-ring-bg: rgba(15, 98, 254, 0.14);
+  --dz-left-active-bg: linear-gradient(145deg, rgba(15, 98, 254, 0.14), rgba(68, 91, 161, 0.08));
+  --dz-left-active-shadow: 0 0 0 4px rgba(15, 98, 254, 0.16), 0 18px 42px rgba(0, 76, 205, 0.15);
+  --dz-right-accent: #059669;
+  --dz-right-title: #065f46;
+  --dz-right-ring-bg: rgba(5, 150, 105, 0.14);
+  --dz-right-active-bg: linear-gradient(145deg, rgba(5, 150, 105, 0.14), rgba(2, 132, 199, 0.08));
+  --dz-right-active-shadow: 0 0 0 4px rgba(5, 150, 105, 0.16), 0 18px 42px rgba(5, 150, 105, 0.15);
+  --font-ui: 'Instrument Sans', 'Segoe UI', 'PingFang SC', 'Noto Sans SC', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: 'Spline Sans Mono', 'JetBrains Mono', 'Cascadia Code', 'Fira Code', Consolas, 'SF Mono', monospace;
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bg-chrome: #26282e;
-  --bg-toolbar: #2b2d30;
-  --bg-panel: #1e1f22;
-  --bg-surface: #23252a;
-  --bg-elevated: #31343a;
-  --bg-hover: #393d45;
-  --bg-active: #2c436b;
-  --bg-input: #1b1c20;
-  --bg-gutter: #222428;
-  --border: #393c43;
-  --border-subtle: #2d3036;
-  --border-strong: #525763;
-  --text-primary: #dfe1e5;
-  --text-secondary: #9da3ae;
-  --text-muted: #6f7582;
-  --accent: #4c8dff;
-  --accent-hover: #679eff;
-  --accent-soft: rgba(76, 141, 255, 0.16);
+  --bg-chrome: #11131c;
+  --bg-toolbar: #191b24;
+  --bg-panel: #11131c;
+  --bg-surface: #191b24;
+  --bg-elevated: #1d1f28;
+  --bg-hover: #272a33;
+  --bg-active: #2d458a;
+  --bg-input: #0b0e16;
+  --bg-gutter: #191b24;
+  --border: #32343e;
+  --border-subtle: #272a33;
+  --border-strong: #424656;
+  --text-primary: #e1e1ee;
+  --text-secondary: #c3c6d8;
+  --text-muted: #8c90a2;
+  --accent: #0f62fe;
+  --accent-hover: #3b82ff;
+  --accent-soft: rgba(15, 98, 254, 0.18);
 
-  /* IntelliJ New UI Darcula / Islands Semantic Diff Palette */
-  --diff-red: #f28b82;
-  --diff-red-bg: rgba(235, 87, 87, 0.13);
+  /* Deep Slate Semantic Diff Palette */
+  --diff-red: #ffb4ab;
+  --diff-red-bg: rgba(235, 87, 87, 0.14);
   --diff-red-inline: rgba(235, 87, 87, 0.34);
   --diff-green: #57c997;
-  --diff-green-bg: rgba(46, 184, 114, 0.13);
-  --diff-green-inline: rgba(46, 184, 114, 0.34);
-  --diff-blue: #6aa6ff;
-  --diff-blue-bg: rgba(76, 141, 255, 0.14);
+  --diff-green-bg: rgba(5, 150, 105, 0.16);
+  --diff-green-inline: rgba(5, 150, 105, 0.34);
+  --diff-blue: #b4c5ff;
+  --diff-blue-bg: rgba(15, 98, 254, 0.16);
   --diff-purple: #c594f9;
   --diff-purple-bg: rgba(168, 85, 247, 0.14);
-  --diff-amber: #f0b849;
+  --diff-amber: #fbbf24;
   --diff-amber-bg: rgba(240, 184, 73, 0.15);
   --find-hit-bg: rgba(245, 180, 45, 0.22);
   --find-hit-fg: #fde68a;
   --find-active-bg: rgba(245, 158, 11, 0.38);
   --find-active-border: #f59e0b;
-  --diff-moved: #2dd4bf;
-  --diff-moved-bg: rgba(45, 212, 191, 0.14);
-  --diff-unimp-bg: rgba(148, 163, 184, 0.07);
+  --diff-moved: #38bdf8;
+  --diff-moved-bg: rgba(56, 189, 248, 0.14);
+  --diff-unimp-bg: rgba(195, 198, 216, 0.06);
   /* Calm recessed neutral empty-alignment tint */
-  --hatch-bg: #191b1f;
+  --hatch-bg: #151720;
 
   /* Syntax colors */
-  --tok-kw: #cf8e6d;
-  --tok-str: #6aab73;
-  --tok-num: #2aacb8;
-  --tok-comment: #7a7e85;
+  --tok-kw: #b4c5ff;
+  --tok-str: #6ee7b7;
+  --tok-num: #38bdf8;
+  --tok-comment: #8c90a2;
   --tok-key: #c77dbb;
 
-  --shadow-modal: 0 18px 48px rgba(0, 0, 0, 0.56);
-  --shadow-soft: 0 2px 10px rgba(0, 0, 0, 0.28);
-  --dz-scrim: rgba(18, 20, 26, 0.76);
-  --dz-card-bg: rgba(34, 37, 44, 0.76);
-  --dz-left-accent: #60a5fa;
-  --dz-left-title: #93c5fd;
-  --dz-left-ring-bg: rgba(96, 165, 250, 0.18);
-  --dz-left-active-bg: linear-gradient(145deg, rgba(59, 130, 246, 0.24), rgba(99, 102, 241, 0.14));
-  --dz-left-active-shadow: 0 0 0 4px rgba(96, 165, 250, 0.2), 0 18px 44px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 20px 50px rgba(0, 0, 0, 0.58);
+  --shadow-soft: 0 2px 10px rgba(0, 0, 0, 0.3);
+  --dz-scrim: rgba(11, 14, 22, 0.78);
+  --dz-card-bg: rgba(25, 27, 36, 0.8);
+  --dz-left-accent: #b4c5ff;
+  --dz-left-title: #dbe1ff;
+  --dz-left-ring-bg: rgba(180, 197, 255, 0.18);
+  --dz-left-active-bg: linear-gradient(145deg, rgba(15, 98, 254, 0.24), rgba(68, 91, 161, 0.14));
+  --dz-left-active-shadow: 0 0 0 4px rgba(180, 197, 255, 0.2), 0 18px 44px rgba(0, 0, 0, 0.45);
   --dz-right-accent: #34d399;
   --dz-right-title: #6ee7b7;
   --dz-right-ring-bg: rgba(52, 211, 153, 0.18);
