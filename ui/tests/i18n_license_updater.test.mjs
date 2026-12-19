@@ -136,41 +136,53 @@ test('WebCrypto offline Ed25519 license verifier matches license_server.mjs sign
   );
 });
 
-test('updater cross-checks GitHub when domestic mirror manifest is stale', async () => {
+test('updater queries official fwpt.cn manifest and supports custom enterprise endpoints', async () => {
   const updater = await loadTsModule('src/api/updater.ts');
   const origFetch = globalThis.fetch;
+  const requestedUrls = [];
   globalThis.fetch = async (url) => {
     const s = String(url);
+    requestedUrls.push(s);
     if (s.includes('fwpt.cn/downloads/cleardiff/latest.json')) {
       return {
         ok: true,
         status: 200,
         json: async () => ({
-          version: '1.1.0',
+          version: '1.5.2',
           releaseUrl: 'https://fwpt.cn/cleardiff.html#download',
-          publishedAt: '2026-12-07T00:00:00Z',
+          publishedAt: '2026-12-19T00:00:00Z',
         }),
       };
     }
-    if (s.includes('api.github.com')) {
+    if (s.includes('intranet.corp.local/cleardiff/latest.json')) {
       return {
         ok: true,
         status: 200,
         json: async () => ({
-          tag_name: 'v1.3.0',
-          name: 'ClearDiff v1.3.0',
-          html_url: 'https://github.com/wmsir/ClearDiff/releases/tag/v1.3.0',
-          published_at: '2026-12-12T00:00:00Z',
+          version: '1.6.0',
+          releaseUrl: 'https://fwpt.cn/cleardiff.html#download',
+          publishedAt: '2026-12-20T00:00:00Z',
         }),
       };
     }
     throw new Error(`Unexpected URL: ${s}`);
   };
   try {
-    const res = await updater.checkForUpdates('1.1.0', 'stable', 3000);
+    const res = await updater.checkForUpdates('1.5.1', 'stable', 3000);
     assert.equal(res.hasUpdate, true);
-    assert.equal(res.latestVersion, '1.3.0');
-    assert.equal(res.source, 'github');
+    assert.equal(res.latestVersion, '1.5.2');
+    assert.equal(res.source, 'fwpt');
+    assert.equal(res.releaseUrl, 'https://fwpt.cn/cleardiff.html#download');
+
+    const ent = await updater.checkForUpdates(
+      '1.5.2',
+      'stable',
+      3000,
+      'https://intranet.corp.local/cleardiff/latest.json',
+    );
+    assert.equal(ent.hasUpdate, true);
+    assert.equal(ent.latestVersion, '1.6.0');
+    assert.equal(requestedUrls.some((u) => u.includes('github.com')), false);
   } finally {
     globalThis.fetch = origFetch;
   }

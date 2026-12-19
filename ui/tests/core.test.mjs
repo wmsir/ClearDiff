@@ -41,11 +41,15 @@ test('updater: release URL allowlist sanitizes untrusted URLs', () => {
     'https://fwpt.cn/cleardiff.html#download',
   );
   assert.equal(
-    updater.sanitizeReleaseUrl('https://github.com/wmsir/ClearDiff/releases/tag/v1.0.17'),
-    'https://github.com/wmsir/ClearDiff/releases/tag/v1.0.17',
+    updater.sanitizeReleaseUrl('https://fwpt.cn/downloads/cleardiff/ClearDiff-latest.exe'),
+    'https://fwpt.cn/downloads/cleardiff/ClearDiff-latest.exe',
   );
   assert.equal(
     updater.sanitizeReleaseUrl('https://evil.example.com/payload.exe'),
+    updater.DOMESTIC_DOWNLOAD_PAGE,
+  );
+  assert.equal(
+    updater.sanitizeReleaseUrl('https://mirror.example.org/releases/v1.0.17'),
     updater.DOMESTIC_DOWNLOAD_PAGE,
   );
   assert.equal(
@@ -63,7 +67,7 @@ test('updater: domestic manifest parsing respects stable vs beta channel', () =>
     version: '1.0.17',
     betaVersion: '1.1.0-beta.1',
     releaseUrl: 'https://fwpt.cn/cleardiff.html#download',
-    betaReleaseUrl: 'https://github.com/wmsir/ClearDiff/releases/tag/v1.1.0-beta.1',
+    betaReleaseUrl: 'https://fwpt.cn/cleardiff-changelog.html#v1.1.0-beta.1',
     notes: 'Bug fixes',
     publishedAt: '2026-12-07T10:00:00Z',
   };
@@ -81,14 +85,14 @@ test('updater: domestic manifest parsing respects stable vs beta channel', () =>
   assert.equal(beta.latestVersion, '1.1.0-beta.1');
   assert.equal(beta.hasUpdate, true);
   assert.equal(beta.channel, 'beta');
-  assert.equal(beta.releaseUrl, 'https://github.com/wmsir/ClearDiff/releases/tag/v1.1.0-beta.1');
+  assert.equal(beta.releaseUrl, 'https://fwpt.cn/cleardiff-changelog.html#v1.1.0-beta.1');
 
   const upToDate = updater.parseDomesticManifest(manifest, '1.0.17', 'stable');
   assert.ok(upToDate);
   assert.equal(upToDate.hasUpdate, false);
 });
 
-test('updater: github release parsing handles tag_name and untrusted html_url', () => {
+test('updater: release payload parsing handles tag_name and untrusted html_url', () => {
   const parsed = updater.parseGithubRelease(
     {
       tag_name: 'v1.0.18',
@@ -103,8 +107,7 @@ test('updater: github release parsing handles tag_name and untrusted html_url', 
   assert.ok(parsed);
   assert.equal(parsed.latestVersion, '1.0.18');
   assert.equal(parsed.hasUpdate, true);
-  assert.equal(parsed.source, 'github');
-  assert.equal(parsed.releaseUrl, updater.GITHUB_RELEASES_PAGE);
+  assert.equal(parsed.releaseUrl, updater.DOMESTIC_DOWNLOAD_PAGE);
 });
 
 test('format utilities: bytes, basename, line counting, and safe HTML highlighting', () => {

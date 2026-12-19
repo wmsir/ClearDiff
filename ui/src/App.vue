@@ -2405,7 +2405,7 @@ async function handleHarmonyWindowCloseRequest() {
 }
 
 function handleBeforeUnload(ev: BeforeUnloadEvent) {
-  if (!hasAnyDirtyTab.value) return;
+  if (allowWindowCloseOnce || isTauriRuntime() || !hasAnyDirtyTab.value) return;
   ev.preventDefault();
   ev.returnValue = '';
 }
@@ -2572,7 +2572,11 @@ onMounted(async () => {
         if (allowWindowCloseOnce) return;
         const dirtyList = tabs.value.filter((x) => x.dirty);
         if (dirtyList.length === 0) {
-          persistOpenTabs();
+          try {
+            persistOpenTabs();
+          } catch {
+            // Never block window close if tab persistence fails
+          }
           return;
         }
         event.preventDefault();
@@ -2594,9 +2598,17 @@ onMounted(async () => {
           if (ok) {
             const latestDirty = tabs.value.filter((x) => Boolean(x.dirty));
             for (const tab of latestDirty) {
-              discardDraftForSession(tab.kind, tab.leftPath, tab.rightPath, tab.basePath ?? '', tab.outputPath ?? '');
+              try {
+                discardDraftForSession(tab.kind, tab.leftPath, tab.rightPath, tab.basePath ?? '', tab.outputPath ?? '');
+              } catch {
+                // Non-fatal during shutdown
+              }
             }
-            persistOpenTabs();
+            try {
+              persistOpenTabs();
+            } catch {
+              // Non-fatal during shutdown
+            }
             allowWindowCloseOnce = true;
             try {
               await win.destroy();
