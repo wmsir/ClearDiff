@@ -410,7 +410,7 @@ jobs:
           APP_BUNDLE="target/universal-apple-darwin/release/bundle/macos/ClearDiff.app"
           test -d "$APP_BUNDLE"
           test -f "$APP_BUNDLE/Contents/Resources/PrivacyInfo.xcprivacy"
-          for loc in en zh-Hans zh-Hant hi es ar fr bn pt-BR ru id; do
+          for loc in en zh-Hans zh-Hant de ja hi fr ru it pt-BR ko es tr id nl ar vi; do
             test -f "$APP_BUNDLE/Contents/Resources/${loc}.lproj/InfoPlist.strings"
           done
           plutil -lint "$APP_BUNDLE/Contents/Info.plist"
