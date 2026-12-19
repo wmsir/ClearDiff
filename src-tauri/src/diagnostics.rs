@@ -106,6 +106,16 @@ pub fn redact_sensitive_text(input: &str) -> String {
                     {
                         v_start += 1;
                     }
+                    if key == "authorization" {
+                        for scheme in ["Bearer ", "Basic ", "Digest ", "Token ", "AWS4-HMAC-SHA256 "] {
+                            if rest.len() > v_start + scheme.len()
+                                && rest[v_start..v_start + scheme.len()].eq_ignore_ascii_case(scheme)
+                            {
+                                v_start += scheme.len();
+                                break;
+                            }
+                        }
+                    }
                     let v_len = rest[v_start..]
                         .bytes()
                         .take_while(|b| {
