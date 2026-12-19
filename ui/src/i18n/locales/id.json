@@ -998,5 +998,15 @@
   "trHashing": "Menghitung hash…",
   "trCurrent": "saat ini",
   "trIgnored": "Diabaikan",
-  "trZeroDiffs": "0 perbedaan"
+  "trZeroDiffs": "0 perbedaan",
+  "topbarMoreTools": "Mode Lainnya",
+  "topbarGroupFolders": "Folder & Jarak Jauh",
+  "topbarGroupText": "Teks & Patch",
+  "topbarGroupDataMedia": "Data, Biner & Media",
+  "topbarGroupUtilities": "Utilitas",
+  "prefTabGeneral": "Umum & Tampilan",
+  "prefTabUpdatesSecurity": "Pembaruan & Integrasi",
+  "prefTabLegalTerms": "Privasi & Ketentuan",
+  "prefLegalIntro": "Pemeriksaan pembaruan otomatis aktif secara default tanpa pop-up awal dan dapat dimatikan kapan saja di Pembaruan & Integrasi. Tinjau Kebijakan Privasi, Ketentuan Penggunaan, dan pemberitahuan sumber terbuka di bawah ini.",
+  "prefOpenAboutLicense": "Lisensi & Tentang"
 }

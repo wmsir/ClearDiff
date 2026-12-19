@@ -84,6 +84,7 @@ watch(
       invoiceStatus.value = 'idle';
     }
   },
+  { immediate: true },
 );
 
 onBeforeUnmount(() => {

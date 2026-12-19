@@ -998,5 +998,15 @@
   "trHashing": "Özet hesaplanıyor…",
   "trCurrent": "geçerli",
   "trIgnored": "Yoksayıldı",
-  "trZeroDiffs": "0 fark"
+  "trZeroDiffs": "0 fark",
+  "topbarMoreTools": "Diğer Modlar",
+  "topbarGroupFolders": "Klasörler ve Uzak",
+  "topbarGroupText": "Metin ve Yamalar",
+  "topbarGroupDataMedia": "Veri, İkili ve Medya",
+  "topbarGroupUtilities": "Araçlar",
+  "prefTabGeneral": "Genel ve Görünüm",
+  "prefTabUpdatesSecurity": "Güncelleme ve Entegrasyon",
+  "prefTabLegalTerms": "Gizlilik ve Koşullar",
+  "prefLegalIntro": "Otomatik güncelleme denetimi başlangıç uyarısı olmadan varsayılan olarak etkindir ve Güncelleme ve Entegrasyon bölümünden istenildiği zaman kapatılabilir. Aşağıda Gizlilik Politikası, Kullanım Koşulları ve açık kaynak bildirimlerini inceleyebilirsiniz.",
+  "prefOpenAboutLicense": "Lisans ve Hakkında"
 }

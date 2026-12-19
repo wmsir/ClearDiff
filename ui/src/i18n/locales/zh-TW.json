@@ -998,5 +998,15 @@
   "trHashing": "計算中…",
   "trCurrent": "目前",
   "trIgnored": "忽略欄",
-  "trZeroDiffs": "0 差異"
+  "trZeroDiffs": "0 差異",
+  "topbarMoreTools": "更多模式",
+  "topbarGroupFolders": "資料夾與遠端",
+  "topbarGroupText": "文字與修補程式",
+  "topbarGroupDataMedia": "資料、二進位與媒體",
+  "topbarGroupUtilities": "實用工具",
+  "prefTabGeneral": "一般與外觀",
+  "prefTabUpdatesSecurity": "更新與整合",
+  "prefTabLegalTerms": "隱私與條款",
+  "prefLegalIntro": "桌面版預設開啟背景自動檢查更新且不彈出啟動條款打擾，您可隨時於「更新與整合」中關閉或切換通道；下方可隨時查閱完整的隱私權政策、授權協議與開源聲明。",
+  "prefOpenAboutLicense": "檢視授權與關於"
 }

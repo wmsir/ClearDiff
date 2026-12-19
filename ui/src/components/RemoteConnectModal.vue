@@ -66,6 +66,7 @@ watch(
   (val) => {
     if (val) void refreshProfiles();
   },
+  { immediate: true },
 );
 
 function selectProfile(p: RemoteProfile) {

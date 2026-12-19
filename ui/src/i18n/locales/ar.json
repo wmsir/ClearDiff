@@ -998,5 +998,15 @@
   "trHashing": "جارٍ حساب التجزئة…",
   "trCurrent": "الحالي",
   "trIgnored": "مُتجاهَل",
-  "trZeroDiffs": "0 فروقات"
+  "trZeroDiffs": "0 فروقات",
+  "topbarMoreTools": "المزيد من الأوضاع",
+  "topbarGroupFolders": "المجلدات والاتصال البعيد",
+  "topbarGroupText": "النصوص والترقيعات",
+  "topbarGroupDataMedia": "البيانات والثنائي والوسائط",
+  "topbarGroupUtilities": "الأدوات المساعدة",
+  "prefTabGeneral": "عام والعرض",
+  "prefTabUpdatesSecurity": "التحديثات والتكامل",
+  "prefTabLegalTerms": "الخصوصية والشروط",
+  "prefLegalIntro": "فحص التحديثات التلقائي مفعّل افتراضيًا دون نوافذ منبثقة عند البدء ويمكن إيقافه في أي وقت من قسم التحديثات والتكامل. راجع سياسة الخصوصية وشروط الاستخدام وإشعارات المصدر المفتوح أدناه.",
+  "prefOpenAboutLicense": "الترخيص وحول"
 }

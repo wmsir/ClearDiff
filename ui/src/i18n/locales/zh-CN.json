@@ -998,5 +998,15 @@
   "trHashing": "计算中…",
   "trCurrent": "当前",
   "trIgnored": "忽略列",
-  "trZeroDiffs": "0 差异"
+  "trZeroDiffs": "0 差异",
+  "topbarMoreTools": "更多模式",
+  "topbarGroupFolders": "文件夹与远程",
+  "topbarGroupText": "文本与补丁",
+  "topbarGroupDataMedia": "数据、二进制与媒体",
+  "topbarGroupUtilities": "实用工具",
+  "prefTabGeneral": "常规与外观",
+  "prefTabUpdatesSecurity": "更新与集成",
+  "prefTabLegalTerms": "隐私与条款",
+  "prefLegalIntro": "桌面版默认开启后台自动检查更新且不弹出启动条款打扰，您可随时在「更新与集成」中关闭或切换通道；下方可随时查阅完整的隐私政策、许可协议与开源声明。",
+  "prefOpenAboutLicense": "查看授权与关于"
 }

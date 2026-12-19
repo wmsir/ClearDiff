@@ -24,8 +24,14 @@ export default defineConfig({
     reportCompressedSize: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          vue: ['vue'],
+        manualChunks(id) {
+          if (id.includes('node_modules/vue') || id.includes('node_modules/@vue')) {
+            return 'vue';
+          }
+          if (id.includes('/src/i18n/locales/') || id.includes('\\src\\i18n\\locales\\')) {
+            return 'i18n-locales';
+          }
+          return undefined;
         },
       },
     },

@@ -93,48 +93,81 @@ fn load_window_state(workspace_dir: &Path) -> Option<PersistedWindowState> {
     Some(state)
 }
 
-fn save_window_state(workspace_dir: &Path, window: &tauri::WebviewWindow) {
-    let maximized = window.is_maximized().unwrap_or(false);
-    // Preserve previous normal bounds when maximized so un-maximizing restores comfortably
-    let prev = load_window_state(workspace_dir);
-    let (width, height, x, y) = if maximized {
-        if let Some(p) = prev {
-            (p.width, p.height, p.x, p.y)
-        } else {
-            let size = window
-                .outer_size()
-                .unwrap_or(tauri::PhysicalSize::new(1360, 860));
-            let pos = window
-                .outer_position()
-                .unwrap_or(tauri::PhysicalPosition::new(80, 60));
-            (size.width, size.height, pos.x, pos.y)
-        }
-    } else {
-        let Ok(size) = window.outer_size() else {
-            return;
-        };
-        let Ok(pos) = window.outer_position() else {
-            return;
-        };
-        // Ignore minimized off-screen coordinates (e.g. -32000 on Windows)
-        if size.width < 640 || size.height < 420 || pos.x < -10000 || pos.y < -10000 {
-            return;
-        }
-        (size.width, size.height, pos.x, pos.y)
-    };
-    let state = PersistedWindowState {
-        width,
-        height,
-        x,
-        y,
-        maximized,
-    };
-    if let Ok(json) = serde_json::to_string_pretty(&state) {
+fn write_window_state_json(workspace_dir: &Path, state: &PersistedWindowState) {
+    if let Ok(json) = serde_json::to_string_pretty(state) {
         let path = window_state_path(workspace_dir);
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
+    }
+}
+
+fn capture_window_state(
+    window: &tauri::WebviewWindow,
+    cached_normal: &std::sync::Mutex<Option<PersistedWindowState>>,
+) -> Option<PersistedWindowState> {
+    let maximized = window.is_maximized().unwrap_or(false);
+    let (width, height, x, y) = if maximized {
+        if let Ok(guard) = cached_normal.lock() {
+            if let Some(ref p) = *guard {
+                (p.width, p.height, p.x, p.y)
+            } else {
+                let size = window
+                    .outer_size()
+                    .unwrap_or(tauri::PhysicalSize::new(1360, 860));
+                let pos = window
+                    .outer_position()
+                    .unwrap_or(tauri::PhysicalPosition::new(80, 60));
+                (size.width, size.height, pos.x, pos.y)
+            }
+        } else {
+            return None;
+        }
+    } else {
+        let size = window.outer_size().ok()?;
+        let pos = window.outer_position().ok()?;
+        // Ignore minimized off-screen coordinates (e.g. -32000 on Windows)
+        if size.width < 640 || size.height < 420 || pos.x < -10000 || pos.y < -10000 {
+            return None;
+        }
+        let normal = PersistedWindowState {
+            width: size.width,
+            height: size.height,
+            x: pos.x,
+            y: pos.y,
+            maximized: false,
+        };
+        if let Ok(mut guard) = cached_normal.lock() {
+            *guard = Some(normal);
+        }
+        (size.width, size.height, pos.x, pos.y)
+    };
+    Some(PersistedWindowState {
+        width,
+        height,
+        x,
+        y,
+        maximized,
+    })
+}
+
+fn save_window_state(
+    workspace_dir: &Path,
+    window: &tauri::WebviewWindow,
+    cached_normal: &std::sync::Mutex<Option<PersistedWindowState>>,
+    sync_flush: bool,
+) {
+    let Some(state) = capture_window_state(window, cached_normal) else {
+        return;
+    };
+    if sync_flush {
+        write_window_state_json(workspace_dir, &state);
+    } else {
+        let dir = workspace_dir.to_path_buf();
+        let _ = std::thread::Builder::new()
+            .name("cleardiff-winstate".into())
+            .spawn(move || write_window_state_json(&dir, &state));
     }
 }
 
@@ -779,24 +812,26 @@ pub fn run() {
             // Restore persisted macOS App Sandbox security-scoped bookmarks before opening saved/recent sessions
             let _ = macos_bookmarks::restore_all_bookmarks(&workspace_dir);
             diagnostics::init(&workspace_dir, portable);
+            let initial_win_state = load_window_state(&workspace_dir);
             restore_main_window_state(app, &workspace_dir);
             if let Some(main_win) = app.get_webview_window("main") {
                 let ws_for_win = workspace_dir.clone();
                 let win_clone = main_win.clone();
+                let cached_normal = std::sync::Arc::new(std::sync::Mutex::new(initial_win_state));
                 let last_save = std::sync::Arc::new(std::sync::Mutex::new(
                     std::time::Instant::now() - std::time::Duration::from_secs(5),
                 ));
                 main_win.on_window_event(move |event| match event {
                     tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
                         if let Ok(mut guard) = last_save.lock() {
-                            if guard.elapsed() >= std::time::Duration::from_millis(600) {
+                            if guard.elapsed() >= std::time::Duration::from_millis(750) {
                                 *guard = std::time::Instant::now();
-                                save_window_state(&ws_for_win, &win_clone);
+                                save_window_state(&ws_for_win, &win_clone, &cached_normal, false);
                             }
                         }
                     }
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
-                        save_window_state(&ws_for_win, &win_clone);
+                        save_window_state(&ws_for_win, &win_clone, &cached_normal, true);
                     }
                     _ => {}
                 });

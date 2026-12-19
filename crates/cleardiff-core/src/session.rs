@@ -151,7 +151,7 @@ impl Default for AppPreferences {
             editor_font_family: String::new(),
             check_updates: true,
             update_channel: "stable".into(),
-            desktop_privacy_ack: false,
+            desktop_privacy_ack: true,
             auto_refresh: true,
             view_defaults: serde_json::Value::Object(serde_json::Map::new()),
             skipped_update_version: String::new(),

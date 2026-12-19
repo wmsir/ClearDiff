@@ -998,5 +998,15 @@
   "trHashing": "Hashing…",
   "trCurrent": "current",
   "trIgnored": "Ignored",
-  "trZeroDiffs": "0 diffs"
+  "trZeroDiffs": "0 diffs",
+  "topbarMoreTools": "More Modes",
+  "topbarGroupFolders": "Folders & Remote",
+  "topbarGroupText": "Text & Patches",
+  "topbarGroupDataMedia": "Data, Binary & Media",
+  "topbarGroupUtilities": "Utilities",
+  "prefTabGeneral": "General & Display",
+  "prefTabUpdatesSecurity": "Updates & Integration",
+  "prefTabLegalTerms": "Privacy & Terms",
+  "prefLegalIntro": "Automatic update checks are enabled by default without startup popups and can be turned off anytime under Updates & Integration. Review the full Privacy Policy, Terms of Use, and Open-Source Notices below.",
+  "prefOpenAboutLicense": "License & About"
 }

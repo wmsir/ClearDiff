@@ -998,5 +998,15 @@
   "trHashing": "Calculando hash…",
   "trCurrent": "actual",
   "trIgnored": "Ignorado",
-  "trZeroDiffs": "0 diferencias"
+  "trZeroDiffs": "0 diferencias",
+  "topbarMoreTools": "Más modos",
+  "topbarGroupFolders": "Carpetas y remoto",
+  "topbarGroupText": "Texto y parches",
+  "topbarGroupDataMedia": "Datos, binario y medios",
+  "topbarGroupUtilities": "Utilidades",
+  "prefTabGeneral": "General y vista",
+  "prefTabUpdatesSecurity": "Actualizaciones e integración",
+  "prefTabLegalTerms": "Privacidad y términos",
+  "prefLegalIntro": "La comprobación automática de actualizaciones está activada de forma predeterminada sin avisos al iniciar y se puede desactivar en cualquier momento en Actualizaciones e integración. Consulta abajo la Política de Privacidad, los Términos de Uso y los avisos de código abierto.",
+  "prefOpenAboutLicense": "Licencia y Acerca de"
 }

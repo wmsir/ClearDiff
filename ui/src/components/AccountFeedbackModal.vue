@@ -86,6 +86,7 @@ watch(
       void refreshState();
     }
   },
+  { immediate: true },
 );
 
 async function handleAuth() {

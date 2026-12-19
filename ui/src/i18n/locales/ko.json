@@ -998,5 +998,15 @@
   "trHashing": "해시 계산 중…",
   "trCurrent": "현재",
   "trIgnored": "무시됨",
-  "trZeroDiffs": "차이 0개"
+  "trZeroDiffs": "차이 0개",
+  "topbarMoreTools": "더 많은 모드",
+  "topbarGroupFolders": "폴더 및 원격",
+  "topbarGroupText": "텍스트 및 패치",
+  "topbarGroupDataMedia": "데이터·바이너리·이미지",
+  "topbarGroupUtilities": "유틸리티",
+  "prefTabGeneral": "일반 및 화면",
+  "prefTabUpdatesSecurity": "업데이트 및 연동",
+  "prefTabLegalTerms": "개인정보 및 약관",
+  "prefLegalIntro": "자동 업데이트 확인은 시작 팝업 없이 기본적으로 활성화되어 있으며 업데이트 및 연동에서 언제든 끌 수 있습니다. 아래에서 개인정보 처리방침, 이용약관 및 오픈소스 고지를 확인하세요.",
+  "prefOpenAboutLicense": "라이선스 및 정보"
 }

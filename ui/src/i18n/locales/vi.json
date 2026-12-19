@@ -998,5 +998,15 @@
   "trHashing": "Đang băm…",
   "trCurrent": "hiện tại",
   "trIgnored": "Đã bỏ qua",
-  "trZeroDiffs": "0 khác biệt"
+  "trZeroDiffs": "0 khác biệt",
+  "topbarMoreTools": "Thêm chế độ",
+  "topbarGroupFolders": "Thư mục & Từ xa",
+  "topbarGroupText": "Văn bản & Bản vá",
+  "topbarGroupDataMedia": "Dữ liệu, Nhị phân & Ảnh",
+  "topbarGroupUtilities": "Tiện ích",
+  "prefTabGeneral": "Chung & Hiển thị",
+  "prefTabUpdatesSecurity": "Cập nhật & Tích hợp",
+  "prefTabLegalTerms": "Quyền riêng tư & Điều khoản",
+  "prefLegalIntro": "Tự động kiểm tra cập nhật được bật mặc định không hiện thông báo làm phiền khi mở ứng dụng và có thể tắt bất kỳ lúc nào trong Cập nhật & Tích hợp. Xem đầy đủ Chính sách quyền riêng tư, Điều khoản sử dụng và thông báo mã nguồn mở bên dưới.",
+  "prefOpenAboutLicense": "Giấy phép & Giới thiệu"
 }

@@ -998,5 +998,15 @@
   "trHashing": "Calcolo hash…",
   "trCurrent": "corrente",
   "trIgnored": "Ignorato",
-  "trZeroDiffs": "0 differenze"
+  "trZeroDiffs": "0 differenze",
+  "topbarMoreTools": "Altre modalità",
+  "topbarGroupFolders": "Cartelle e remoto",
+  "topbarGroupText": "Testo e patch",
+  "topbarGroupDataMedia": "Dati, binario e media",
+  "topbarGroupUtilities": "Utilità",
+  "prefTabGeneral": "Generale e aspetto",
+  "prefTabUpdatesSecurity": "Aggiornamenti e integrazione",
+  "prefTabLegalTerms": "Privacy e termini",
+  "prefLegalIntro": "Il controllo automatico degli aggiornamenti è attivo per impostazione predefinita senza avvisi all’avvio ed è disattivabile in qualsiasi momento in Aggiornamenti e integrazione. Di seguito puoi consultare Informativa sulla privacy, Termini e avvisi open source.",
+  "prefOpenAboutLicense": "Licenza e informazioni"
 }

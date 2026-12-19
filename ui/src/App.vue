@@ -100,7 +100,8 @@ import type {
   WorkbenchTab,
 } from './api/types';
 import { basename } from './utils/format';
-import { extractDocumentFromBytes, isDocumentPath } from './utils/documentText';
+
+const BROWSER_DROP_DOC_EXT_RE = /\.(docx?|docm|dotx?|odt|rtf|pptx?|pptm|odp|pdf)$/i;
 
 const FALLBACK_VERSION = __APP_VERSION__;
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
@@ -128,7 +129,7 @@ const store = ref<SessionStoreData>({
     editorFontFamily: '',
     checkUpdates: true,
     updateChannel: 'stable',
-    desktopPrivacyAck: false,
+    desktopPrivacyAck: true,
     autoRefresh: true,
     viewDefaults: {},
     skippedUpdateVersion: '',
@@ -162,6 +163,8 @@ const feedbackUnread = ref(0);
 const remoteModalOpen = ref(false);
 const checkoutModalOpen = ref(false);
 const localeMenuOpen = ref(false);
+const toolsMenuOpen = ref(false);
+const hydratedTabIds = ref<Set<string>>(new Set(['home']));
 const draggingTabId = ref<string | null>(null);
 const dragOverTabId = ref<string | null>(null);
 const systemPrefersDark = ref<boolean>(
@@ -208,6 +211,10 @@ let unlistenShellNotice: (() => void) | null = null;
 let unlistenMenuAction: (() => void) | null = null;
 let unlistenCloseRequested: (() => void) | null = null;
 let allowWindowCloseOnce = false;
+let closeConfirmInFlight = false;
+let persistTabsTimer: number | null = null;
+let lastPersistedTabsSig = '';
+let lastWatchedKey = '';
 let isUnmounted = false;
 let htmlDragDepth = 0;
 let lastDropSig = '';
@@ -263,12 +270,21 @@ function onTabsBarWheel(ev: WheelEvent) {
   }
 }
 
-watch(activeTabId, () => {
-  void nextTick(() => {
-    const activeEl = tabsBarRef.value?.querySelector<HTMLElement>('.wb-tab.active');
-    activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
-  });
-});
+watch(
+  activeTabId,
+  (id) => {
+    if (id && !hydratedTabIds.value.has(id)) {
+      const next = new Set(hydratedTabIds.value);
+      next.add(id);
+      hydratedTabIds.value = next;
+    }
+    void nextTick(() => {
+      const activeEl = tabsBarRef.value?.querySelector<HTMLElement>('.wb-tab.active');
+      activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: 'smooth' });
+    });
+  },
+  { immediate: true },
+);
 
 watch(
   hasAnyDirtyTab,
@@ -444,12 +460,38 @@ function restorePersistedTabsIfEnabled() {
   }
 }
 
-watch(
-  [tabs, activeTabId, () => store.value.preferences.restoreLastTabs],
-  () => {
+function schedulePersistOpenTabs() {
+  if (persistTabsTimer !== null) {
+    window.clearTimeout(persistTabsTimer);
+  }
+  persistTabsTimer = window.setTimeout(() => {
+    persistTabsTimer = null;
     persistOpenTabs();
+  }, 260);
+}
+
+watch(
+  () => {
+    const restore = store.value.preferences.restoreLastTabs !== false ? '1' : '0';
+    const sig = tabs.value
+      .map((tb) => `${tb.id}\t${tb.kind}\t${tb.title}\t${tb.leftPath}\t${tb.rightPath}\t${tb.basePath ?? ''}\t${tb.outputPath ?? ''}`)
+      .join('\n');
+    return `${restore}|${activeTabId.value}|${sig}`;
   },
-  { deep: true },
+  (nextSig) => {
+    // Prune closed tabs from hydratedTabIds to avoid retaining stale IDs
+    const liveIds = new Set(tabs.value.map((tb) => tb.id));
+    if (hydratedTabIds.value.size > liveIds.size) {
+      const pruned = new Set<string>();
+      for (const id of hydratedTabIds.value) {
+        if (liveIds.has(id)) pruned.add(id);
+      }
+      hydratedTabIds.value = pruned;
+    }
+    if (nextSig === lastPersistedTabsSig) return;
+    lastPersistedTabsSig = nextSig;
+    schedulePersistOpenTabs();
+  },
 );
 
 function onTabDragStart(tab: WorkbenchTab, ev: DragEvent) {
@@ -1169,6 +1211,22 @@ function toggleLocale() {
 
 function handleDocumentClickForPopovers() {
   if (localeMenuOpen.value) localeMenuOpen.value = false;
+  if (toolsMenuOpen.value) toolsMenuOpen.value = false;
+}
+
+function toggleToolsMenu() {
+  localeMenuOpen.value = false;
+  toolsMenuOpen.value = !toolsMenuOpen.value;
+}
+
+function toggleLocaleMenu() {
+  toolsMenuOpen.value = false;
+  localeMenuOpen.value = !localeMenuOpen.value;
+}
+
+function launchFromToolsMenu(kind: SessionKind) {
+  toolsMenuOpen.value = false;
+  openTab(kind);
 }
 
 async function runUpdateCheck(manual: boolean, allowRetry = !manual) {
@@ -1279,14 +1337,6 @@ async function handleExportDiagnostics() {
   }
 }
 
-const showDesktopPrivacyNotice = computed(
-  () =>
-    !isHarmony.value &&
-    isTauriRuntime() &&
-    storeLoaded.value &&
-    store.value.preferences.desktopPrivacyAck !== true,
-);
-
 const showEnterpriseLicenseNotice = computed(
   () =>
     !isMacAppStore.value &&
@@ -1295,29 +1345,6 @@ const showEnterpriseLicenseNotice = computed(
     licenseStatus.value !== null &&
     !licenseStatus.value.commercial,
 );
-
-async function acknowledgeDesktopPrivacy(disableAutoUpdate = false) {
-  const nextPrefs: AppPreferences = {
-    ...store.value.preferences,
-    desktopPrivacyAck: true,
-    checkUpdates: isMacAppStore.value || disableAutoUpdate ? false : store.value.preferences.checkUpdates,
-  };
-  await updatePrefs(nextPrefs, true);
-  if (isMacAppStore.value) {
-    return;
-  }
-  if (disableAutoUpdate) {
-    if (startupUpdateTimer !== null) {
-      window.clearTimeout(startupUpdateTimer);
-      startupUpdateTimer = null;
-    }
-    notify(t('disabledUpdateToast'), 'info');
-  } else if (nextPrefs.checkUpdates !== false && !isUnmounted) {
-    startupUpdateTimer = window.setTimeout(() => {
-      if (!isUnmounted) void runUpdateCheck(false);
-    }, 1200);
-  }
-}
 
 async function handleSkipUpdateVersion() {
   if (!updateBanner.value) return;
@@ -1708,13 +1735,16 @@ async function readBrowserDropTextOrDoc(
   if (file.size > MAX_BROWSER_DROP_TEXT_BYTES) {
     throw new Error(`File "${file.name}" exceeds the 32 MB browser drop limit`);
   }
-  if (isDocumentPath(file.name)) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const extracted = await extractDocumentFromBytes(file.name, bytes);
-    if (!extracted) {
-      return { text: '', unsupportedBinary: true };
+  if (BROWSER_DROP_DOC_EXT_RE.test(file.name)) {
+    const { extractDocumentFromBytes, isDocumentPath } = await import('./utils/documentText');
+    if (isDocumentPath(file.name)) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const extracted = await extractDocumentFromBytes(file.name, bytes);
+      if (!extracted) {
+        return { text: '', unsupportedBinary: true };
+      }
+      return { text: extracted.text, unsupportedBinary: false };
     }
-    return { text: extracted.text, unsupportedBinary: false };
   }
   if (BROWSER_BINARY_EXT_RE.test(file.name) || (await hasBinaryNullBytes(file))) {
     return { text: '', unsupportedBinary: true };
@@ -2089,7 +2119,8 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
     ev.preventDefault();
     activeModal.value = 'shortcuts';
   } else if (ev.key === 'Escape') {
-    if (localeMenuOpen.value) localeMenuOpen.value = false;
+    if (toolsMenuOpen.value) toolsMenuOpen.value = false;
+    else if (localeMenuOpen.value) localeMenuOpen.value = false;
     else if (tabCtxMenu.value) tabCtxMenu.value = null;
     else if (activeModal.value) activeModal.value = null;
   }
@@ -2106,25 +2137,31 @@ const platformLabel = computed(() => {
   return t('tabDesktopPlatform');
 });
 
-// Sync active tab's watched local paths with Rust `notify` file watcher
+// Sync active tab's watched local paths with Rust `notify` file watcher (deduplicated primitive key)
 watch(
   () => {
     const cur = activeTab.value;
     const autoRef = store.value.preferences.autoRefresh !== false;
     if (!autoRef || !cur || cur.kind === 'home') {
-      return { tabId: '', paths: [] as string[] };
+      return '';
     }
     const raw =
       cur.kind === 'gitCompare'
         ? [cur.leftPath]
         : [cur.leftPath, cur.rightPath, cur.basePath ?? ''];
     const paths = raw.map((p) => p.trim()).filter(Boolean);
-    return { tabId: cur.id, paths };
+    return paths.length > 0 ? `${cur.id}\0${paths.join('\0')}` : '';
   },
-  ({ tabId, paths }) => {
+  (watchKey) => {
+    if (watchKey === lastWatchedKey) return;
+    lastWatchedKey = watchKey;
+    if (!watchKey) {
+      void watchActivePaths('', []);
+      return;
+    }
+    const [tabId, ...paths] = watchKey.split('\0');
     void watchActivePaths(tabId, paths);
   },
-  { deep: true, immediate: true },
 );
 
 let harmonyDrainBusy = false;
@@ -2534,27 +2571,41 @@ onMounted(async () => {
       const unlistenClose = await win.onCloseRequested(async (event) => {
         if (allowWindowCloseOnce) return;
         const dirtyList = tabs.value.filter((x) => x.dirty);
-        if (dirtyList.length === 0) return;
+        if (dirtyList.length === 0) {
+          persistOpenTabs();
+          return;
+        }
         event.preventDefault();
-        const names = dirtyList.slice(0, 5).map((x) => `• ${x.title}`).join('\n');
-        const ok = await appConfirm(
-          tr(
-            `当前有 ${dirtyList.length} 个标签页包含未保存修改：\n${names}\n\n确定退出 ClearDiff 并放弃这些修改吗？`,
-            `${dirtyList.length} open tab(s) have unsaved edits:\n${names}\n\nExit ClearDiff and discard unsaved changes?`,
-          ),
-          {
-            title: t('tabExitConfirmTitle'),
-            confirmText: t('tabDiscardExit'),
-            danger: true,
-          },
-        );
-        if (ok) {
-          const latestDirty = tabs.value.filter((x) => Boolean(x.dirty));
-          for (const tab of latestDirty) {
-            discardDraftForSession(tab.kind, tab.leftPath, tab.rightPath, tab.basePath ?? '', tab.outputPath ?? '');
+        if (closeConfirmInFlight) return;
+        closeConfirmInFlight = true;
+        try {
+          const names = dirtyList.slice(0, 5).map((x) => `• ${x.title}`).join('\n');
+          const ok = await appConfirm(
+            tr(
+              `当前有 ${dirtyList.length} 个标签页包含未保存修改：\n${names}\n\n确定退出 ClearDiff 并放弃这些修改吗？`,
+              `${dirtyList.length} open tab(s) have unsaved edits:\n${names}\n\nExit ClearDiff and discard unsaved changes?`,
+            ),
+            {
+              title: t('tabExitConfirmTitle'),
+              confirmText: t('tabDiscardExit'),
+              danger: true,
+            },
+          );
+          if (ok) {
+            const latestDirty = tabs.value.filter((x) => Boolean(x.dirty));
+            for (const tab of latestDirty) {
+              discardDraftForSession(tab.kind, tab.leftPath, tab.rightPath, tab.basePath ?? '', tab.outputPath ?? '');
+            }
+            persistOpenTabs();
+            allowWindowCloseOnce = true;
+            try {
+              await win.destroy();
+            } catch {
+              await win.close();
+            }
           }
-          allowWindowCloseOnce = true;
-          await win.close();
+        } finally {
+          closeConfirmInFlight = false;
         }
       });
       if (isUnmounted) {
@@ -2628,7 +2679,7 @@ onMounted(async () => {
       await openHarmonyPendingFileIfAny();
     } else if (
       !isMacAppStore.value &&
-      store.value.preferences.desktopPrivacyAck === true &&
+      !enterprisePolicy.value?.disableUpdateChecks &&
       store.value.preferences.checkUpdates !== false &&
       !isUnmounted
     ) {
@@ -2665,7 +2716,6 @@ onMounted(async () => {
         () =>
           !isHarmony.value &&
           !isMacAppStore.value &&
-          store.value.preferences.desktopPrivacyAck === true &&
           store.value.preferences.allowAnonymousTelemetry === true &&
           !enterprisePolicy.value?.disableUpdateChecks,
       );
@@ -2702,6 +2752,11 @@ onBeforeUnmount(() => {
   if (startupUpdateTimer !== null) {
     window.clearTimeout(startupUpdateTimer);
     startupUpdateTimer = null;
+  }
+  if (persistTabsTimer !== null) {
+    window.clearTimeout(persistTabsTimer);
+    persistTabsTimer = null;
+    persistOpenTabs();
   }
   for (const timerId of toastTimers) {
     window.clearTimeout(timerId);
@@ -2752,77 +2807,173 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="wb-shell" @click="tabCtxMenu = null">
-    <!-- Top Application Chrome Bar -->
+    <!-- Top Application Chrome Bar (3-Zone Non-Occluding Studio Layout) -->
     <header class="wb-topbar">
-      <div class="wb-brand" @click="activeTabId = 'home'">
-        <img src="/favicon.png" class="wb-brand-logo" alt="ClearDiff" />
-        <span>{{ t('appName') }}</span>
+      <div class="wb-topbar-left">
+        <button
+          type="button"
+          class="wb-brand"
+          :title="t('home')"
+          @click="activeTabId = 'home'"
+        >
+          <img src="/favicon.png" class="wb-brand-logo" alt="ClearDiff" />
+          <span class="wb-brand-name">{{ t('appName') }}</span>
+        </button>
+        <div class="wb-topbar-sep" />
       </div>
 
-      <div class="wb-menu-group wb-topbar-nav">
-        <button class="btn ghost sm" @click="openTab('folderCompare')">
-          <Icon name="folderCompare" :size="13" /> {{ t('folderCompare') }}
-        </button>
-        <button class="btn ghost sm" @click="openTab('folderSync')">
-          <Icon name="folderSync" :size="13" /> {{ t('folderSync') }}
-        </button>
-        <button class="btn ghost sm" @click="openTab('folderMerge')">
-          <Icon name="folderMerge" :size="13" /> {{ t('folderMerge') }}
-        </button>
-        <button class="btn ghost sm" @click="openTab('textCompare')">
-          <Icon name="textCompare" :size="13" /> {{ t('textCompare') }}
-        </button>
-        <button class="btn ghost sm" @click="openTab('textMerge')">
-          <Icon name="textMerge" :size="13" /> {{ t('textMerge') }}
-        </button>
-        <button class="btn ghost sm" @click="openTab('patchApply')">
-          <Icon name="patchApply" :size="13" /> {{ t('patchApply') }}
-        </button>
-        <button class="btn ghost sm" @click="openTab('tableCompare')">
-          <Icon name="tableCompare" :size="13" /> {{ t('tableCompare') }}
-        </button>
-        <button class="btn ghost sm" @click="openTab('hexCompare')">
-          <Icon name="hexCompare" :size="13" /> {{ t('hexCompare') }}
-        </button>
-        <button class="btn ghost sm" @click="openTab('pictureCompare')">
-          <Icon name="pictureCompare" :size="13" /> {{ t('pictureCompare') }}
-        </button>
-        <button v-if="!isMacAppStore" class="btn ghost sm" @click="openTab('gitCompare')">
-          <Icon name="gitCompare" :size="13" /> Git
+      <nav class="wb-menu-group wb-topbar-nav" aria-label="Comparison Modes">
+        <button
+          type="button"
+          class="btn ghost sm wb-nav-btn wb-nav-tier-sm"
+          :class="{ 'is-current': activeTab.kind === 'folderCompare' }"
+          @click="openTab('folderCompare')"
+        >
+          <Icon name="folderCompare" :size="13" />
+          <span>{{ t('folderCompare') }}</span>
         </button>
         <button
-          v-if="!isHarmony && isTauriRuntime()"
-          class="btn ghost sm"
-          :title="t('remoteConnectTitle')"
-          @click="remoteModalOpen = true"
+          type="button"
+          class="btn ghost sm wb-nav-btn wb-nav-tier-sm"
+          :class="{ 'is-current': activeTab.kind === 'textCompare' }"
+          @click="openTab('textCompare')"
         >
-          <Icon name="globe" :size="13" /> {{ t('remoteConnectBtn') }}
-        </button>
-        <div class="toolbar-sep" />
-        <button
-          class="btn ghost sm"
-          :title="`${t('clipboardCompare')} (Ctrl+Shift+V)`"
-          :aria-label="t('clipboardCompare')"
-          @click="launchClipboardCompare"
-        >
-          <Icon name="clipboard" :size="13" />
+          <Icon name="textCompare" :size="13" />
+          <span>{{ t('textCompare') }}</span>
         </button>
         <button
-          class="btn ghost sm"
-          :title="t('duplicateFinder')"
-          :aria-label="t('duplicateFinder')"
-          @click="activeModal = 'duplicates'"
+          type="button"
+          class="btn ghost sm wb-nav-btn wb-nav-tier-md"
+          :class="{ 'is-current': activeTab.kind === 'tableCompare' }"
+          @click="openTab('tableCompare')"
         >
-          <Icon name="duplicate" :size="13" />
+          <Icon name="tableCompare" :size="13" />
+          <span>{{ t('tableCompare') }}</span>
         </button>
-      </div>
+        <button
+          v-if="!isMacAppStore"
+          type="button"
+          class="btn ghost sm wb-nav-btn wb-nav-tier-lg"
+          :class="{ 'is-current': activeTab.kind === 'gitCompare' }"
+          @click="openTab('gitCompare')"
+        >
+          <Icon name="gitCompare" :size="13" />
+          <span>Git</span>
+        </button>
+
+        <div class="wb-tools-wrap" @click.stop>
+          <button
+            type="button"
+            class="btn sm wb-tools-trigger"
+            :class="{ active: toolsMenuOpen }"
+            :aria-expanded="toolsMenuOpen"
+            aria-haspopup="menu"
+            @click="toggleToolsMenu"
+          >
+            <Icon name="plus" :size="12" />
+            <span>{{ t('topbarMoreTools') }}</span>
+            <span class="wb-caret" aria-hidden="true">▾</span>
+          </button>
+
+          <div v-if="toolsMenuOpen" class="wb-tools-popover" role="menu">
+            <div class="wb-tools-col">
+              <div class="wb-tools-heading">{{ t('topbarGroupFolders') }}</div>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('folderCompare')">
+                <Icon name="folderCompare" :size="14" />
+                <span>{{ t('folderCompare') }}</span>
+              </button>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('folderSync')">
+                <Icon name="folderSync" :size="14" />
+                <span>{{ t('folderSync') }}</span>
+              </button>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('folderMerge')">
+                <Icon name="folderMerge" :size="14" />
+                <span>{{ t('folderMerge') }}</span>
+              </button>
+              <button
+                v-if="!isHarmony && isTauriRuntime()"
+                type="button"
+                role="menuitem"
+                class="wb-tools-item"
+                @click="toolsMenuOpen = false; remoteModalOpen = true"
+              >
+                <Icon name="globe" :size="14" />
+                <span>{{ t('remoteConnectBtn') }}</span>
+              </button>
+
+              <div class="wb-tools-heading" style="margin-top: 8px">{{ t('topbarGroupText') }}</div>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('textCompare')">
+                <Icon name="textCompare" :size="14" />
+                <span>{{ t('textCompare') }}</span>
+              </button>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('textMerge')">
+                <Icon name="textMerge" :size="14" />
+                <span>{{ t('textMerge') }}</span>
+              </button>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('patchApply')">
+                <Icon name="patchApply" :size="14" />
+                <span>{{ t('patchApply') }}</span>
+              </button>
+            </div>
+
+            <div class="wb-tools-col">
+              <div class="wb-tools-heading">{{ t('topbarGroupDataMedia') }}</div>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('tableCompare')">
+                <Icon name="tableCompare" :size="14" />
+                <span>{{ t('tableCompare') }}</span>
+              </button>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('hexCompare')">
+                <Icon name="hexCompare" :size="14" />
+                <span>{{ t('hexCompare') }}</span>
+              </button>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('pictureCompare')">
+                <Icon name="pictureCompare" :size="14" />
+                <span>{{ t('pictureCompare') }}</span>
+              </button>
+              <button
+                v-if="!isMacAppStore"
+                type="button"
+                role="menuitem"
+                class="wb-tools-item"
+                @click="launchFromToolsMenu('gitCompare')"
+              >
+                <Icon name="gitCompare" :size="14" />
+                <span>{{ t('gitCompare') }}</span>
+              </button>
+
+              <div class="wb-tools-heading" style="margin-top: 8px">{{ t('topbarGroupUtilities') }}</div>
+              <button
+                type="button"
+                role="menuitem"
+                class="wb-tools-item"
+                @click="toolsMenuOpen = false; launchClipboardCompare()"
+              >
+                <Icon name="clipboard" :size="14" />
+                <span>{{ t('clipboardCompare') }}</span>
+                <kbd class="wb-tools-kbd">Ctrl+Shift+V</kbd>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="wb-tools-item"
+                @click="toolsMenuOpen = false; activeModal = 'duplicates'"
+              >
+                <Icon name="duplicate" :size="14" />
+                <span>{{ t('duplicateFinder') }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </nav>
 
       <div class="wb-menu-group wb-topbar-utils">
-        <button class="btn sm" :title="t('topbarPaletteTitle')" @click="activeModal = 'palette'">
-          <Icon name="search" :size="13" /> Ctrl+K
+        <button type="button" class="btn sm wb-cmd-pill" :title="t('topbarPaletteTitle')" @click="activeModal = 'palette'">
+          <Icon name="search" :size="13" />
+          <span class="wb-kbd-label">Ctrl+K</span>
         </button>
         <button
-          class="btn ghost sm"
+          type="button"
+          class="btn ghost sm wb-icon-btn"
           :title="`${t('topbarThemeTitle')} · ${themeDisplayName}`"
           :aria-label="`${t('topbarThemeTitle')} (${themeDisplayName})`"
           @click="cycleTheme"
@@ -2831,10 +2982,11 @@ onBeforeUnmount(() => {
         </button>
         <div class="wb-locale-wrap" @click.stop>
           <button
+            type="button"
             class="btn ghost sm"
             :title="`${t('topbarLocaleTitle')} (${localeNativeName(activeLocale)})`"
             :aria-expanded="localeMenuOpen"
-            @click="localeMenuOpen = !localeMenuOpen"
+            @click="toggleLocaleMenu"
           >
             <Icon name="globe" :size="14" /> {{ localeBadgeShort(activeLocale) }}
           </button>
@@ -2855,7 +3007,8 @@ onBeforeUnmount(() => {
         </div>
         <button
           v-if="!isHarmony && !isMacAppStore"
-          class="btn ghost sm"
+          type="button"
+          class="btn ghost sm wb-icon-btn"
           :title="t('checkUpdates')"
           :aria-label="t('checkUpdates')"
           :disabled="checkingUpdates"
@@ -2865,6 +3018,7 @@ onBeforeUnmount(() => {
         </button>
         <button
           v-if="!isHarmony"
+          type="button"
           class="btn ghost sm"
           :title="t('fbModalTitle')"
           :aria-label="t('fbModalTitle')"
@@ -2874,11 +3028,12 @@ onBeforeUnmount(() => {
           {{ t('fbTopbarBtn') }}
           <span
             v-if="feedbackUnread > 0"
-            style="position:absolute;top:2px;right:2px;width:7px;height:7px;border-radius:999px;background:#ef4444"
+            class="wb-unread-dot"
           />
         </button>
         <button
-          class="btn ghost sm"
+          type="button"
+          class="btn ghost sm wb-icon-btn"
           :title="t('preferences')"
           :aria-label="t('preferences')"
           @click="activeModal = 'preferences'"
@@ -2886,7 +3041,8 @@ onBeforeUnmount(() => {
           <Icon name="settings" :size="14" />
         </button>
         <button
-          class="btn ghost sm"
+          type="button"
+          class="btn ghost sm wb-icon-btn"
           :title="isHarmony ? t('privacyAndAbout') : t('topbarAboutTitle')"
           :aria-label="isHarmony ? t('privacyAndAbout') : t('about')"
           @click="activeModal = 'about'"
@@ -2895,27 +3051,6 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </header>
-
-    <!-- Desktop First-Launch Privacy & Update Check Notice -->
-    <div v-if="showDesktopPrivacyNotice" class="wb-update-banner" role="region" aria-label="Privacy Notice">
-      <div class="wb-update-banner-left">
-        <Icon name="check" :size="14" style="color: var(--diff-green, #16a34a)" />
-        <span class="wb-update-banner-text">
-          <strong>{{ t('desktopPrivacyBannerPrefix') }}</strong> {{ t('desktopPrivacyBannerBody') }}
-        </span>
-      </div>
-      <div class="wb-update-banner-actions">
-        <button class="btn ghost sm" @click="activeModal = 'about'">
-          {{ t('viewPolicyAndEula') }}
-        </button>
-        <button v-if="!isMacAppStore" class="btn ghost sm" @click="acknowledgeDesktopPrivacy(true)">
-          {{ t('disableUpdateCheck') }}
-        </button>
-        <button class="btn primary sm" @click="acknowledgeDesktopPrivacy(false)">
-          {{ t('gotIt') }}
-        </button>
-      </div>
-    </div>
 
     <!-- Enterprise Policy Compliance Notice (non-blocking) -->
     <div v-if="showEnterpriseLicenseNotice" class="wb-update-banner" role="status">
@@ -3089,10 +3224,14 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- Active Workspace Stage (keep-alive per tab via v-show so state persists when switching tabs!) -->
+    <!-- Active Workspace Stage (lazy-hydrated per tab + keep-alive via v-show once activated!) -->
     <main class="wb-main">
       <template v-for="tab in tabs" :key="tab.id">
-        <div v-show="tab.id === activeTabId" style="height: 100%; display: flex; flex-direction: column; min-height: 0">
+        <div
+          v-if="hydratedTabIds.has(tab.id)"
+          v-show="tab.id === activeTabId"
+          style="height: 100%; display: flex; flex-direction: column; min-height: 0"
+        >
           <HomeView
             v-if="tab.kind === 'home'"
             :sessions="store.sessions"
@@ -3372,8 +3511,9 @@ onBeforeUnmount(() => {
       </div>
     </footer>
 
-    <!-- Modals -->
+    <!-- Modals (lazy-mounted only when opened to minimize cold-boot memory & parse cost) -->
     <Modals
+      v-if="activeModal !== null"
       :modal="activeModal"
       :preferences="store.preferences"
       :app-info="appInfo"
@@ -3386,6 +3526,7 @@ onBeforeUnmount(() => {
       :license-status="licenseStatus"
       :enterprise-policy="enterprisePolicy"
       @close="activeModal = null"
+      @open-about="activeModal = 'about'"
       @run-command="handleCommand"
       @open-saved="openSavedSession"
       @open-recent="openRecentSession"
@@ -3406,6 +3547,7 @@ onBeforeUnmount(() => {
     <AppDialogHost />
 
     <AccountFeedbackModal
+      v-if="!isHarmony && feedbackOpen"
       :open="feedbackOpen"
       :app-version="appInfo?.version || FALLBACK_VERSION"
       :platform="platformLabel"
@@ -3416,7 +3558,7 @@ onBeforeUnmount(() => {
     />
 
     <RemoteConnectModal
-      v-if="!isHarmony"
+      v-if="!isHarmony && remoteModalOpen"
       :open="remoteModalOpen"
       @close="remoteModalOpen = false"
       @open-remote-compare="(l, r) => openTab('folderCompare', l, r)"
@@ -3424,7 +3566,7 @@ onBeforeUnmount(() => {
     />
 
     <LicenseCheckoutModal
-      v-if="!isHarmony && !isMacAppStore"
+      v-if="!isHarmony && !isMacAppStore && checkoutModalOpen"
       :open="checkoutModalOpen"
       @close="checkoutModalOpen = false"
       @activated="(st) => (licenseStatus = st)"

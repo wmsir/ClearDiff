@@ -542,3 +542,39 @@ test('imageAnalysis: channel isolation, RGB histogram & 16-state rotate/flip coo
     }
   }
 });
+
+test('window close ACL, non-occluding topbar layout, frictionless auto-updates & Settings legal tab', () => {
+  const repoRoot = path.resolve(__dirname, '..', '..');
+  const cap = JSON.parse(
+    fs.readFileSync(path.join(repoRoot, 'src-tauri', 'capabilities', 'default.json'), 'utf8'),
+  );
+  assert.ok(
+    cap.permissions.includes('core:window:allow-close') && cap.permissions.includes('core:window:allow-destroy'),
+    'capabilities/default.json must grant core:window:allow-close and core:window:allow-destroy so window close works when onCloseRequested is attached',
+  );
+
+  const appSrc = fs.readFileSync(path.join(UI_SRC, 'App.vue'), 'utf8');
+  assert.ok(
+    !appSrc.includes('showDesktopPrivacyNotice'),
+    'App.vue must not interrupt users with a first-launch desktop terms/update banner',
+  );
+  assert.ok(
+    !appSrc.includes('desktopPrivacyAck === true'),
+    'App.vue must not block automatic update checking behind desktopPrivacyAck',
+  );
+  assert.ok(appSrc.includes('hydratedTabIds'), 'App.vue must lazy-hydrate background restored tabs');
+  assert.ok(appSrc.includes('wb-tools-popover'), 'App.vue must use categorized topbar popover to prevent nav occlusion');
+
+  const wbCss = fs.readFileSync(path.join(UI_SRC, 'styles', 'workbench.css'), 'utf8');
+  const navBlock = wbCss.match(/\.wb-topbar-nav\s*\{[\s\S]*?\}/)?.[0] || '';
+  assert.ok(
+    navBlock.includes('justify-content: flex-start') && !navBlock.includes('justify-content: center'),
+    '.wb-topbar-nav must never use justify-content: center (which clips the first item behind the brand title on overflow)',
+  );
+
+  const modalsSrc = fs.readFileSync(path.join(UI_SRC, 'components', 'Modals.vue'), 'utf8');
+  assert.ok(
+    modalsSrc.includes("prefTab === 'legal'") && modalsSrc.includes('prefLegalTab'),
+    'Preferences modal must provide a dedicated Privacy & Terms tab for reading full terms inside Settings',
+  );
+});

@@ -998,5 +998,15 @@
   "trHashing": "ハッシュ計算中…",
   "trCurrent": "現在",
   "trIgnored": "無視",
-  "trZeroDiffs": "差分 0 件"
+  "trZeroDiffs": "差分 0 件",
+  "topbarMoreTools": "その他のモード",
+  "topbarGroupFolders": "フォルダーとリモート",
+  "topbarGroupText": "テキストとパッチ",
+  "topbarGroupDataMedia": "データ・バイナリ・画像",
+  "topbarGroupUtilities": "ユーティリティ",
+  "prefTabGeneral": "一般と表示",
+  "prefTabUpdatesSecurity": "更新と連携",
+  "prefTabLegalTerms": "プライバシーと規約",
+  "prefLegalIntro": "自動更新チェックは既定でバックグラウンド有効（起動時の確認バナーなし）です。「更新と連携」からいつでも変更でき、以下でプライバシーポリシー・利用規約・オープンソース表記を確認できます。",
+  "prefOpenAboutLicense": "ライセンスと製品情報"
 }

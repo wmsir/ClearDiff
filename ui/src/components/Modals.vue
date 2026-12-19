@@ -64,6 +64,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'open-about'): void;
   (e: 'run-command', cmdId: string): void;
   (e: 'open-saved', session: SavedSession): void;
   (e: 'open-recent', recent: RecentComparison): void;
@@ -89,6 +90,8 @@ const isMacAppStore = computed(
   () => isAppStoreBuild() || props.appInfo?.distributionChannel === 'macAppStore',
 );
 const APP_VERSION = __APP_VERSION__;
+const prefTab = ref<'general' | 'updates' | 'legal'>('general');
+const prefLegalTab = ref<'summary' | 'privacy' | 'terms' | 'notices'>('privacy');
 const aboutLegalTab = ref<'summary' | 'license' | 'privacy' | 'terms' | 'notices'>('summary');
 const ideSnippets = ref<IdeIntegrationSnippetDto[]>([]);
 const licenseBusy = ref(false);
@@ -362,7 +365,7 @@ const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生
 三、可选账号、意见反馈与可控联网功能（可随时关闭或注销）
 1. 可选 FWPT OneID 通行证与意见反馈：仅在您主动注册/登录 OneID 或提交反馈时，通过 HTTPS (PKCE S256) 收集用户名、邮箱、密码（服务端加盐单向哈希存储）及反馈内容与可选诊断摘要；本地访问/刷新令牌托管于操作系统凭据库（Windows 凭据管理器 / macOS 钥匙串 / Linux 密钥环），便携模式仅驻留内存不写入 U 盘。您可在「账号与反馈 → 账号安全」随时永久注销账号。
 2. 可选匿名版本活跃统计（默认关闭）：仅在您于「偏好设置」主动勾选开启且企业策略未禁联时，才向 fwpt.cn/api/v1/inquiry/device-ping 发送随机匿名 deviceId、版本号、系统/架构、渠道与语言（绝不含屏幕分辨率、文件内容或个人身份）；关闭时立即清除本地随机 deviceId。
-3. 版本更新检查与可选证书吊销核验：仅在未关闭自动检查更新时请求公开更新清单；商业授权 .cdlic 默认纯离线 Ed25519 验签，用户可手动点击或自愿开启定期在线吊销核验（校验服务端 Ed25519 签名回执）。
+3. 版本更新检查与可选证书吊销核验：桌面直装版默认开启后台自动检查更新（仅请求 fwpt.cn 公开更新清单，可随时在「偏好设置 → 更新与集成」中关闭或切换通道）；商业授权 .cdlic 默认纯离线 Ed25519 验签，用户可手动点击或自愿开启定期在线吊销核验（校验服务端 Ed25519 签名回执）。
 4. 远程对比连接：用户主动配置 FTP/FTPS、SFTP、WebDAV 或 S3 时直连用户目标服务器，不经由 FWPT 中转，远程密钥托管于本机系统凭据库。
 
 四、数据保存期限与注销规则
@@ -385,7 +388,7 @@ ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is operated b
 3. Optional Network Features (All Controllable / Opt-Out)
 - Optional FWPT OneID Account & Feedback: Only when you voluntarily sign in or register, ClearDiff uses HTTPS + OAuth2 PKCE (S256) to process username, email, password (salted one-way hash server-side), and submitted feedback. Local tokens are stored in your OS Credential Manager / Keychain / Keyring (RAM-only in portable mode, never written to USB drives). Self-service permanent deletion is available inside the app.
 - Optional Anonymous Version Heartbeat (OFF by default): Only sent if you explicitly opt in under Preferences (and not blocked by enterprise policy). Sends only a random deviceId, app version, OS/arch, channel, and locale — NEVER screen resolution, files, or account data. Turning it off immediately erases the local deviceId.
-- Update Checks & Optional Online License Revocation Check: Signed update checks can be disabled anytime in Preferences or policy.json. Commercial .cdlic licenses verify offline via Ed25519 by default; manual or opt-in periodic online status verification validates signed revocation attestations.
+- Update Checks & Optional Online License Revocation Check: Direct desktop builds automatically check fwpt.cn for signed updates by default and can be disabled anytime in Preferences → Updates & Integration (or policy.json). Commercial .cdlic licenses verify offline via Ed25519 by default; manual or opt-in periodic online status verification validates signed revocation attestations.
 - Remote Compare (FTP/FTPS, SFTP, WebDAV, S3): Connects directly to your own server without FWPT relay; secrets are stored in your OS credential vault.
 
 4. Data Retention & Deletion
@@ -555,7 +558,7 @@ function buildLocalPrefs(src: AppPreferences): AppPreferences {
     editorFontFamily: src.editorFontFamily ?? '',
     checkUpdates: src.checkUpdates ?? true,
     updateChannel: src.updateChannel === 'beta' ? 'beta' : 'stable',
-    desktopPrivacyAck: src.desktopPrivacyAck ?? false,
+    desktopPrivacyAck: src.desktopPrivacyAck ?? true,
     autoRefresh: src.autoRefresh ?? true,
     viewDefaults: src.viewDefaults ?? {},
     skippedUpdateVersion: src.skippedUpdateVersion ?? '',
@@ -607,6 +610,8 @@ watch(
       await nextTick();
       sessionNameInputRef.value?.focus();
     } else if (next === 'preferences') {
+      prefTab.value = 'general';
+      prefLegalTab.value = 'privacy';
       localPrefs.value = buildLocalPrefs(props.preferences);
       if (isTauriRuntime() && !isMacAppStore.value && ideSnippets.value.length === 0) {
         ideSnippets.value = await getIdeIntegrationSnippets().catch(() => []);
@@ -615,6 +620,7 @@ watch(
       aboutLegalTab.value = 'summary';
     }
   },
+  { immediate: true },
 );
 
 const commands = computed(() => {
@@ -1113,7 +1119,7 @@ function applyPreferences() {
       </form>
     </div>
 
-    <!-- Preferences Modal -->
+    <!-- Preferences Modal (3-Tab Studio Settings: General, Updates & Integration, Privacy & Terms) -->
     <div v-else-if="modal === 'preferences'" class="modal-card modal-prefs" role="dialog" aria-modal="true">
       <div class="modal-header">
         <span><Icon name="settings" :size="15" /> {{ t('preferences') }}</span>
@@ -1121,206 +1127,350 @@ function applyPreferences() {
           <Icon name="close" :size="14" />
         </button>
       </div>
+      <div class="pref-tabs-bar" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          class="pref-tab-btn"
+          :class="{ active: prefTab === 'general' }"
+          :aria-selected="prefTab === 'general'"
+          @click="prefTab = 'general'"
+        >
+          {{ t('prefTabGeneral') }}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="pref-tab-btn"
+          :class="{ active: prefTab === 'updates' }"
+          :aria-selected="prefTab === 'updates'"
+          @click="prefTab = 'updates'"
+        >
+          {{ t('prefTabUpdatesSecurity') }}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="pref-tab-btn"
+          :class="{ active: prefTab === 'legal' }"
+          :aria-selected="prefTab === 'legal'"
+          @click="prefTab = 'legal'"
+        >
+          {{ t('prefTabLegalTerms') }}
+        </button>
+      </div>
+
       <div class="modal-body form-stack">
-        <div class="pref-grid-2">
-          <label class="form-row">
-            <span>{{ t('prefLocale') }}</span>
-            <select v-model="localPrefs.locale" class="select">
-              <option value="auto">{{ t('prefLocaleAuto') }}</option>
-              <option v-for="loc in SUPPORTED_LOCALES" :key="loc" :value="loc">
-                {{ localeNativeName(loc) }}
-              </option>
-            </select>
-          </label>
-          <label class="form-row">
-            <span>{{ t('prefTheme') }}</span>
-            <select v-model="localPrefs.theme" class="select">
-              <option value="auto">{{ t('themeAuto') }}</option>
-              <option value="light">{{ t('themeLight') }}</option>
-              <option value="dark">{{ t('themeDark') }}</option>
-              <option value="eyecare">{{ t('themeEyecare') }}</option>
-            </select>
-          </label>
-        </div>
-
-        <label class="form-row">
-          <span>{{ t('prefFontFamily') }}</span>
-          <div class="pref-font-row">
-            <select v-model="selectedFontPreset" class="select">
-              <option v-for="p in FONT_PRESETS" :key="p.value" :value="p.value">
-                {{ p.labelKey ? t(p.labelKey) : p.label }}
-              </option>
-              <option value="__custom__">{{ t('customEllipsis') }}</option>
-            </select>
-            <input
-              v-model="localPrefs.editorFontFamily"
-              class="input mono"
-              :placeholder="t('prefFontCustomPlaceholder')"
-            />
-          </div>
-        </label>
-
-        <div class="pref-grid-3">
-          <label class="form-row">
-            <span>{{ t('prefFontSize') }}</span>
-            <input v-model.number="localPrefs.fontSize" type="number" min="10" max="24" class="input" />
-          </label>
-          <label class="form-row">
-            <span>{{ t('prefTabSize') }}</span>
-            <select v-model.number="localPrefs.tabSize" class="select">
-              <option :value="2">2</option>
-              <option :value="4">4</option>
-              <option :value="8">8</option>
-            </select>
-          </label>
-          <label class="form-row">
-            <span>{{ t('prefTimestampTol') }}</span>
-            <input v-model.number="localPrefs.timestampToleranceSecs" type="number" min="0" max="60" class="input" />
-          </label>
-        </div>
-
         <div v-if="enterprisePolicy?.active" class="form-meta" style="border-color: var(--accent)">
           🔒 {{ t('policyBannerActive', { org: enterprisePolicy.organizationName || 'IT' }) }}
         </div>
 
-        <div class="pref-checks">
-          <label class="form-check">
-            <input v-model="localPrefs.showLineNumbers" type="checkbox" /> {{ t('prefShowLineNumbers') }}
-          </label>
-          <label class="form-check">
-            <input v-model="localPrefs.showWhitespace" type="checkbox" /> {{ t('prefShowWhitespace') }}
-          </label>
-          <label class="form-check">
-            <input v-model="localPrefs.wordWrap" type="checkbox" /> {{ t('prefWordWrap') }}
-          </label>
-          <label class="form-check">
-            <input v-model="localPrefs.restoreLastTabs" type="checkbox" /> {{ t('prefRestoreLastTabs') }}
-          </label>
-          <label class="form-check">
-            <input v-model="localPrefs.reduceMotion" type="checkbox" /> {{ t('prefReduceMotion') }}
-          </label>
-          <label class="form-check">
-            <input v-model="localPrefs.confirmBeforeDelete" type="checkbox" /> {{ t('prefConfirmBeforeDelete') }}
-          </label>
-          <label v-if="!isHarmony" class="form-check">
-            <input v-model="localPrefs.permanentDelete" type="checkbox" :disabled="isPolicyLocked('permanentDelete')" />
-            {{ t('prefPermanentDelete') }}
-            <span v-if="isPolicyLocked('permanentDelete')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
-          </label>
-          <label v-if="!isHarmony" class="form-check">
-            <input v-model="localPrefs.autoRefresh" type="checkbox" /> {{ t('prefAutoRefresh') }}
-          </label>
-          <label v-if="!isHarmony && !isMacAppStore" class="form-check">
-            <input v-model="localPrefs.checkUpdates" type="checkbox" :disabled="isPolicyLocked('checkUpdates')" />
-            {{ t('prefCheckUpdates') }}
-            <span v-if="isPolicyLocked('checkUpdates')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
-          </label>
-          <div v-if="!isHarmony && !isMacAppStore" class="pref-channel-row">
-            <span>{{ t('prefUpdateChannel') }}</span>
-            <select v-model="localPrefs.updateChannel" class="select" style="width: 190px">
-              <option value="stable">{{ t('prefChannelStable') }}</option>
-              <option value="beta">{{ t('prefChannelBeta') }}</option>
-            </select>
-          </div>
-          <div v-if="!isHarmony" class="pref-channel-row">
-            <span>
-              {{ t('prefMaxTextFileMb') }}
-              <span v-if="isPolicyLocked('maxTextFileMb')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
-            </span>
-            <input
-              v-model.number="localPrefs.maxTextFileMb"
-              type="number"
-              min="16"
-              :max="enterprisePolicy?.maxTextFileMb || 256"
-              :disabled="isPolicyLocked('maxTextFileMb')"
-              class="input"
-              style="width: 110px"
-            />
-          </div>
-          <label v-if="!isHarmony && !isMacAppStore" class="form-check">
-            <input
-              v-model="localPrefs.allowAnonymousTelemetry"
-              type="checkbox"
-              :disabled="isPolicyLocked('checkUpdates')"
-            />
-            {{ t('prefAllowTelemetry') }}
-          </label>
-          <label v-if="!isHarmony && !isMacAppStore && isTauriRuntime()" class="form-check">
-            <input
-              v-model="localPrefs.onlineLicenseRevocationCheck"
-              type="checkbox"
-              :disabled="isPolicyLocked('checkUpdates')"
-            />
-            {{ t('prefOnlineRevocationCheck') }}
-          </label>
-          <div v-if="!isHarmony && isTauriRuntime()" class="pref-channel-row" style="padding-left: 0">
-            <label class="form-check">
-              <input v-model="localPrefs.enableAuditLog" type="checkbox" :disabled="isPolicyLocked('enableAuditLog')" />
-              {{ t('prefEnableAuditLog') }}
-              <span v-if="isPolicyLocked('enableAuditLog')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
+        <!-- Tab 1: General & Display -->
+        <template v-if="prefTab === 'general'">
+          <div class="pref-grid-2">
+            <label class="form-row">
+              <span>{{ t('prefLocale') }}</span>
+              <select v-model="localPrefs.locale" class="select">
+                <option value="auto">{{ t('prefLocaleAuto') }}</option>
+                <option v-for="loc in SUPPORTED_LOCALES" :key="loc" :value="loc">
+                  {{ localeNativeName(loc) }}
+                </option>
+              </select>
             </label>
-            <button type="button" class="btn sm" :disabled="auditBusy" @click="handleVerifyAuditLog">
-              {{ t('prefAuditVerifyBtn') }}
+            <label class="form-row">
+              <span>{{ t('prefTheme') }}</span>
+              <select v-model="localPrefs.theme" class="select">
+                <option value="auto">{{ t('themeAuto') }}</option>
+                <option value="light">{{ t('themeLight') }}</option>
+                <option value="dark">{{ t('themeDark') }}</option>
+                <option value="eyecare">{{ t('themeEyecare') }}</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="form-row">
+            <span>{{ t('prefFontFamily') }}</span>
+            <div class="pref-font-row">
+              <select v-model="selectedFontPreset" class="select">
+                <option v-for="p in FONT_PRESETS" :key="p.value" :value="p.value">
+                  {{ p.labelKey ? t(p.labelKey) : p.label }}
+                </option>
+                <option value="__custom__">{{ t('customEllipsis') }}</option>
+              </select>
+              <input
+                v-model="localPrefs.editorFontFamily"
+                class="input mono"
+                :placeholder="t('prefFontCustomPlaceholder')"
+              />
+            </div>
+          </label>
+
+          <div class="pref-grid-3">
+            <label class="form-row">
+              <span>{{ t('prefFontSize') }}</span>
+              <input v-model.number="localPrefs.fontSize" type="number" min="10" max="24" class="input" />
+            </label>
+            <label class="form-row">
+              <span>{{ t('prefTabSize') }}</span>
+              <select v-model.number="localPrefs.tabSize" class="select">
+                <option :value="2">2</option>
+                <option :value="4">4</option>
+                <option :value="8">8</option>
+              </select>
+            </label>
+            <label class="form-row">
+              <span>{{ t('prefTimestampTol') }}</span>
+              <input v-model.number="localPrefs.timestampToleranceSecs" type="number" min="0" max="60" class="input" />
+            </label>
+          </div>
+
+          <div class="pref-checks">
+            <label class="form-check">
+              <input v-model="localPrefs.showLineNumbers" type="checkbox" /> {{ t('prefShowLineNumbers') }}
+            </label>
+            <label class="form-check">
+              <input v-model="localPrefs.showWhitespace" type="checkbox" /> {{ t('prefShowWhitespace') }}
+            </label>
+            <label class="form-check">
+              <input v-model="localPrefs.wordWrap" type="checkbox" /> {{ t('prefWordWrap') }}
+            </label>
+            <label class="form-check">
+              <input v-model="localPrefs.restoreLastTabs" type="checkbox" /> {{ t('prefRestoreLastTabs') }}
+            </label>
+            <label class="form-check">
+              <input v-model="localPrefs.reduceMotion" type="checkbox" /> {{ t('prefReduceMotion') }}
+            </label>
+            <label class="form-check">
+              <input v-model="localPrefs.confirmBeforeDelete" type="checkbox" /> {{ t('prefConfirmBeforeDelete') }}
+            </label>
+            <label v-if="!isHarmony" class="form-check">
+              <input v-model="localPrefs.permanentDelete" type="checkbox" :disabled="isPolicyLocked('permanentDelete')" />
+              {{ t('prefPermanentDelete') }}
+              <span v-if="isPolicyLocked('permanentDelete')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
+            </label>
+            <label v-if="!isHarmony" class="form-check">
+              <input v-model="localPrefs.autoRefresh" type="checkbox" /> {{ t('prefAutoRefresh') }}
+            </label>
+            <div v-if="!isHarmony" class="pref-channel-row" style="padding-left: 0; margin-top: 2px">
+              <span>
+                {{ t('prefMaxTextFileMb') }}
+                <span v-if="isPolicyLocked('maxTextFileMb')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
+              </span>
+              <input
+                v-model.number="localPrefs.maxTextFileMb"
+                type="number"
+                min="16"
+                :max="enterprisePolicy?.maxTextFileMb || 256"
+                :disabled="isPolicyLocked('maxTextFileMb')"
+                class="input"
+                style="width: 110px"
+              />
+            </div>
+          </div>
+
+          <div v-if="savedViewDefaultsCount > 0" class="pref-reset-row">
+            <button type="button" class="btn sm" @click="emit('reset-view-defaults')">
+              <Icon name="refresh" :size="12" /> {{ t('prefViewDefaultsReset') }} ({{ savedViewDefaultsCount }})
             </button>
           </div>
-        </div>
+        </template>
 
-        <div v-if="shellMenuStatus?.supported" class="pref-shell-card">
-          <div class="pref-shell-info">
-            <div class="pref-shell-title">
-              <span>{{ t('osContextMenuTitle') }}</span>
-              <span class="stat-pill" :class="shellMenuStatus.registered ? 'green' : ''">
-                {{ shellMenuStatus.registered ? t('osContextMenuEnabled') : t('osContextMenuDisabled') }}
-              </span>
+        <!-- Tab 2: Updates, Security & Integration -->
+        <template v-else-if="prefTab === 'updates'">
+          <div v-if="!isHarmony && !isMacAppStore" class="pref-shell-card" style="flex-direction: column; align-items: stretch; gap: 10px">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap">
+              <label class="form-check">
+                <input v-model="localPrefs.checkUpdates" type="checkbox" :disabled="isPolicyLocked('checkUpdates')" />
+                <strong>{{ t('prefCheckUpdates') }}</strong>
+                <span v-if="isPolicyLocked('checkUpdates')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
+              </label>
+              <button type="button" class="btn sm" :disabled="checkingUpdates || isPolicyLocked('checkUpdates')" @click="emit('check-updates')">
+                <Icon name="update" :size="12" />
+                {{ checkingUpdates ? t('checkingUpdates') : t('checkUpdates') }}
+              </button>
             </div>
-            <div class="pref-shell-desc">{{ t('osContextMenuDesc') }}</div>
+            <div class="pref-channel-row" style="padding-left: 0">
+              <span>{{ t('prefUpdateChannel') }}</span>
+              <select v-model="localPrefs.updateChannel" class="select" style="width: 190px">
+                <option value="stable">{{ t('prefChannelStable') }}</option>
+                <option value="beta">{{ t('prefChannelBeta') }}</option>
+              </select>
+            </div>
           </div>
-          <button
-            type="button"
-            class="btn sm"
-            :class="shellMenuStatus.registered ? '' : 'primary'"
-            :disabled="shellMenuBusy"
-            @click="emit('toggle-shell-menu')"
-          >
-            {{ shellMenuBusy ? t('osContextMenuBusy') : shellMenuStatus.registered ? t('osContextMenuRemove') : t('osContextMenuEnable') }}
-          </button>
-        </div>
 
-        <div v-if="!isHarmony && isTauriRuntime()" class="pref-shell-card">
-          <div class="pref-shell-info">
-            <div class="pref-shell-title"><span>{{ t('prefMigrationTitle') }}</span></div>
-            <div class="pref-shell-desc">{{ t('prefMigrationDesc') }}</div>
+          <div class="pref-checks">
+            <label v-if="!isHarmony && !isMacAppStore" class="form-check">
+              <input
+                v-model="localPrefs.allowAnonymousTelemetry"
+                type="checkbox"
+                :disabled="isPolicyLocked('checkUpdates')"
+              />
+              {{ t('prefAllowTelemetry') }}
+            </label>
+            <label v-if="!isHarmony && !isMacAppStore && isTauriRuntime()" class="form-check">
+              <input
+                v-model="localPrefs.onlineLicenseRevocationCheck"
+                type="checkbox"
+                :disabled="isPolicyLocked('checkUpdates')"
+              />
+              {{ t('prefOnlineRevocationCheck') }}
+            </label>
+            <div v-if="!isHarmony && isTauriRuntime()" class="pref-channel-row" style="padding-left: 0">
+              <label class="form-check">
+                <input v-model="localPrefs.enableAuditLog" type="checkbox" :disabled="isPolicyLocked('enableAuditLog')" />
+                {{ t('prefEnableAuditLog') }}
+                <span v-if="isPolicyLocked('enableAuditLog')" class="stat-pill amber">{{ t('policyLockedTag') }}</span>
+              </label>
+              <button type="button" class="btn sm" :disabled="auditBusy" @click="handleVerifyAuditLog">
+                {{ t('prefAuditVerifyBtn') }}
+              </button>
+            </div>
           </div>
-          <button type="button" class="btn sm" :disabled="importBusy" @click="handleImportExternalConfig">
-            <Icon name="folder" :size="12" /> {{ t('prefMigrationBtn') }}
-          </button>
-        </div>
 
-        <div v-if="!isHarmony && !isMacAppStore && ideSnippets.length > 0" class="pref-shell-card" style="flex-direction: column; align-items: stretch">
-          <div class="pref-shell-info">
-            <div class="pref-shell-title"><span>{{ t('prefIdeTitle') }}</span></div>
-            <div class="pref-shell-desc">{{ t('prefIdeDesc') }}</div>
+          <div v-if="shellMenuStatus?.supported" class="pref-shell-card">
+            <div class="pref-shell-info">
+              <div class="pref-shell-title">
+                <span>{{ t('osContextMenuTitle') }}</span>
+                <span class="stat-pill" :class="shellMenuStatus.registered ? 'green' : ''">
+                  {{ shellMenuStatus.registered ? t('osContextMenuEnabled') : t('osContextMenuDisabled') }}
+                </span>
+              </div>
+              <div class="pref-shell-desc">{{ t('osContextMenuDesc') }}</div>
+            </div>
+            <button
+              type="button"
+              class="btn sm"
+              :class="shellMenuStatus.registered ? '' : 'primary'"
+              :disabled="shellMenuBusy"
+              @click="emit('toggle-shell-menu')"
+            >
+              {{ shellMenuBusy ? t('osContextMenuBusy') : shellMenuStatus.registered ? t('osContextMenuRemove') : t('osContextMenuEnable') }}
+            </button>
           </div>
-          <div style="display: flex; flex-direction: column; gap: 6px; margin-top: 4px">
-            <div v-for="sn in ideSnippets" :key="sn.id" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px">
-              <strong>{{ sn.toolName }}</strong>
-              <div style="display: flex; gap: 6px">
-                <button type="button" class="btn sm" @click="handleCopyIdeCommand(sn.toolName, sn.diffCommand)">
-                  {{ t('prefIdeCopyDiff') }}
-                </button>
-                <button type="button" class="btn sm" @click="handleCopyIdeCommand(sn.toolName, sn.mergeCommand)">
-                  {{ t('prefIdeCopyMerge') }}
-                </button>
+
+          <div v-if="!isHarmony && isTauriRuntime()" class="pref-shell-card">
+            <div class="pref-shell-info">
+              <div class="pref-shell-title"><span>{{ t('prefMigrationTitle') }}</span></div>
+              <div class="pref-shell-desc">{{ t('prefMigrationDesc') }}</div>
+            </div>
+            <button type="button" class="btn sm" :disabled="importBusy" @click="handleImportExternalConfig">
+              <Icon name="folder" :size="12" /> {{ t('prefMigrationBtn') }}
+            </button>
+          </div>
+
+          <div v-if="!isHarmony && !isMacAppStore && ideSnippets.length > 0" class="pref-shell-card" style="flex-direction: column; align-items: stretch">
+            <div class="pref-shell-info">
+              <div class="pref-shell-title"><span>{{ t('prefIdeTitle') }}</span></div>
+              <div class="pref-shell-desc">{{ t('prefIdeDesc') }}</div>
+            </div>
+            <div style="display: flex; flex-direction: column; gap: 6px; margin-top: 4px">
+              <div v-for="sn in ideSnippets" :key="sn.id" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px">
+                <strong>{{ sn.toolName }}</strong>
+                <div style="display: flex; gap: 6px">
+                  <button type="button" class="btn sm" @click="handleCopyIdeCommand(sn.toolName, sn.diffCommand)">
+                    {{ t('prefIdeCopyDiff') }}
+                  </button>
+                  <button type="button" class="btn sm" @click="handleCopyIdeCommand(sn.toolName, sn.mergeCommand)">
+                    {{ t('prefIdeCopyMerge') }}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
+        </template>
 
-        <div v-if="savedViewDefaultsCount > 0" class="pref-reset-row">
-          <button type="button" class="btn sm" @click="emit('reset-view-defaults')">
-            <Icon name="refresh" :size="12" /> {{ t('prefViewDefaultsReset') }} ({{ savedViewDefaultsCount }})
-          </button>
-        </div>
+        <!-- Tab 3: Privacy Policy, EULA & Open-Source Notices (directly readable inside Settings) -->
+        <template v-else>
+          <div class="form-meta" style="line-height: 1.6">
+            {{ t('prefLegalIntro') }}
+          </div>
+          <div class="harmony-legal-box" style="margin-top: 0">
+            <div class="harmony-legal-tabs">
+              <button
+                type="button"
+                class="btn sm"
+                :class="prefLegalTab === 'privacy' ? 'primary' : ''"
+                @click="prefLegalTab = 'privacy'"
+              >
+                {{ t('aboutPrivacyTab') }}
+              </button>
+              <button
+                type="button"
+                class="btn sm"
+                :class="prefLegalTab === 'terms' ? 'primary' : ''"
+                @click="prefLegalTab = 'terms'"
+              >
+                {{ isHarmony ? t('aboutTermsHarmonyTab') : t('aboutTermsDesktopTab') }}
+              </button>
+              <button
+                type="button"
+                class="btn sm"
+                :class="prefLegalTab === 'summary' ? 'primary' : ''"
+                @click="prefLegalTab = 'summary'"
+              >
+                {{ t('aboutComplianceSummaryTab') }}
+              </button>
+              <button
+                type="button"
+                class="btn sm"
+                :class="prefLegalTab === 'notices' ? 'primary' : ''"
+                @click="prefLegalTab = 'notices'"
+              >
+                {{ t('aboutOpenSourceNotices') }}
+              </button>
+            </div>
+            <div class="harmony-legal-scroll pref-legal-scroll">
+              <template v-if="prefLegalTab === 'summary'">
+                <template v-if="isHarmony">
+                  <p style="margin: 0 0 6px 0"><strong>{{ t('aboutSummaryHarmony1Title') }}</strong>{{ t('aboutSummaryHarmony1Body') }}</p>
+                  <p style="margin: 0 0 6px 0"><strong>{{ t('aboutSummaryHarmony2Title') }}</strong>{{ t('aboutSummaryHarmony2Body') }}</p>
+                  <p style="margin: 0"><strong>{{ t('aboutSummaryHarmony3Title') }}</strong>{{ t('aboutSummaryHarmony3Body') }}</p>
+                </template>
+                <template v-else>
+                  <p style="margin: 0 0 6px 0"><strong>{{ t('aboutSummaryDesktop1Title') }}</strong>{{ t('aboutSummaryDesktop1Body') }}</p>
+                  <p style="margin: 0 0 6px 0"><strong>{{ t('aboutSummaryDesktop2Title') }}</strong>{{ t('aboutSummaryDesktop2Body') }}</p>
+                  <p style="margin: 0"><strong>{{ t('aboutSummaryDesktop3Title') }}</strong>{{ t('aboutSummaryDesktop3Body') }}</p>
+                </template>
+              </template>
+              <pre v-else-if="prefLegalTab === 'privacy'" class="harmony-legal-pre">{{ isHarmony
+                ? tr(HARMONY_PRIVACY_TEXT, HARMONY_PRIVACY_TEXT_EN)
+                : isMacAppStore
+                  ? tr(MAS_PRIVACY_TEXT, MAS_PRIVACY_TEXT_EN)
+                  : tr(DESKTOP_PRIVACY_TEXT, DESKTOP_PRIVACY_TEXT_EN) }}</pre>
+              <pre v-else-if="prefLegalTab === 'terms'" class="harmony-legal-pre">{{ isHarmony
+                ? tr(HARMONY_TERMS_TEXT, HARMONY_TERMS_TEXT_EN)
+                : isMacAppStore
+                  ? tr(MAS_EULA_TEXT, MAS_EULA_TEXT_EN)
+                  : tr(DESKTOP_EULA_TEXT, DESKTOP_EULA_TEXT_EN) }}</pre>
+              <pre v-else class="harmony-legal-pre">{{ isHarmony
+                ? tr(HARMONY_NOTICES_SUMMARY, HARMONY_NOTICES_SUMMARY_EN)
+                : tr(THIRD_PARTY_NOTICES_SUMMARY, THIRD_PARTY_NOTICES_SUMMARY_EN) }}</pre>
+            </div>
+          </div>
+
+          <div class="about-links-row" style="margin-top: 2px">
+            <template v-if="!isHarmony">
+              <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff-privacy.html')">
+                <Icon name="externalLink" :size="12" /> {{ t('aboutPrivacyTab') }}
+              </button>
+              <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff-terms.html')">
+                <Icon name="externalLink" :size="12" /> {{ t('aboutTermsDesktopTab') }}
+              </button>
+              <button type="button" class="btn sm" @click="handleOpenLink('https://fwpt.cn/cleardiff-docs.html')">
+                <Icon name="externalLink" :size="12" /> {{ t('aboutDocs') }}
+              </button>
+              <button type="button" class="btn sm" @click="emit('export-diagnostics')">
+                <Icon name="download" :size="12" /> {{ t('aboutExportDiagnostics') }}
+              </button>
+            </template>
+            <button v-else type="button" class="btn sm danger" @click="handleRevokeHarmonyPrivacy">
+              {{ t('aboutRevokePrivacyBtn') }}
+            </button>
+            <button type="button" class="btn sm" @click="emit('open-about')">
+              {{ t('prefOpenAboutLicense') }}
+            </button>
+          </div>
+        </template>
       </div>
       <div class="modal-footer" style="justify-content: space-between">
         <div style="display: flex; gap: 6px">
@@ -1836,7 +1986,41 @@ function applyPreferences() {
   margin: 4px -16px -16px;
 }
 .modal-prefs {
-  width: 600px;
+  width: 640px;
+}
+.pref-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 16px 0;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.pref-tab-btn {
+  padding: 7px 12px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 6px 6px 0 0;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+.pref-tab-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.pref-tab-btn.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+.pref-legal-scroll {
+  max-height: 290px;
 }
 .sc-table {
   width: 100%;

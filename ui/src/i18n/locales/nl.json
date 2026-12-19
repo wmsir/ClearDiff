@@ -998,5 +998,15 @@
   "trHashing": "Hashen…",
   "trCurrent": "huidig",
   "trIgnored": "Genegeerd",
-  "trZeroDiffs": "0 verschillen"
+  "trZeroDiffs": "0 verschillen",
+  "topbarMoreTools": "Meer modi",
+  "topbarGroupFolders": "Mappen & extern",
+  "topbarGroupText": "Tekst & patches",
+  "topbarGroupDataMedia": "Gegevens, binair & media",
+  "topbarGroupUtilities": "Hulpmiddelen",
+  "prefTabGeneral": "Algemeen & weergave",
+  "prefTabUpdatesSecurity": "Updates & integratie",
+  "prefTabLegalTerms": "Privacy & voorwaarden",
+  "prefLegalIntro": "Automatische updatecontroles staan standaard aan zonder startmelding en kunnen altijd worden uitgeschakeld onder Updates & integratie. Bekijk hieronder het volledige privacybeleid, de gebruiksvoorwaarden en open-sourcemeldingen.",
+  "prefOpenAboutLicense": "Licentie & Over"
 }

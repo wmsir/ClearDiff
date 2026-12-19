@@ -998,5 +998,15 @@
   "trHashing": "हैशिंग…",
   "trCurrent": "वर्तमान",
   "trIgnored": "अनदेखा",
-  "trZeroDiffs": "0 अंतर"
+  "trZeroDiffs": "0 अंतर",
+  "topbarMoreTools": "अधिक मोड",
+  "topbarGroupFolders": "फ़ोल्डर और रिमोट",
+  "topbarGroupText": "टेक्स्ट और पैच",
+  "topbarGroupDataMedia": "डेटा, बाइनरी और मीडिया",
+  "topbarGroupUtilities": "उपयोगिताएँ",
+  "prefTabGeneral": "सामान्य और डिस्प्ले",
+  "prefTabUpdatesSecurity": "अपडेट और एकीकरण",
+  "prefTabLegalTerms": "गोपनीयता और शर्तें",
+  "prefLegalIntro": "स्वचालित अपडेट जांच डिफ़ॉल्ट रूप से बिना किसी स्टार्टअप पॉपअप के सक्षम है और इसे अपडेट और एकीकरण में कभी भी बंद किया जा सकता है। नीचे पूरी गोपनीयता नीति, शर्तें और ओपन-सोर्स सूचनाएँ देखें।",
+  "prefOpenAboutLicense": "लाइसेंस और परिचय"
 }

@@ -998,5 +998,15 @@
   "trHashing": "Hash wird berechnet…",
   "trCurrent": "aktuell",
   "trIgnored": "Ignoriert",
-  "trZeroDiffs": "0 Unterschiede"
+  "trZeroDiffs": "0 Unterschiede",
+  "topbarMoreTools": "Weitere Modi",
+  "topbarGroupFolders": "Ordner & Remote",
+  "topbarGroupText": "Text & Patches",
+  "topbarGroupDataMedia": "Daten, Binär & Medien",
+  "topbarGroupUtilities": "Werkzeuge",
+  "prefTabGeneral": "Allgemein & Ansicht",
+  "prefTabUpdatesSecurity": "Updates & Integration",
+  "prefTabLegalTerms": "Datenschutz & Bedingungen",
+  "prefLegalIntro": "Automatische Update-Prüfungen sind standardmäßig ohne Start-Hinweise aktiv und können jederzeit unter „Updates & Integration“ deaktiviert werden. Unten finden Sie Datenschutzerklärung, Nutzungsbedingungen und Open-Source-Hinweise.",
+  "prefOpenAboutLicense": "Lizenz & Über"
 }

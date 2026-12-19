@@ -998,5 +998,15 @@
   "trHashing": "Хеширование…",
   "trCurrent": "текущий",
   "trIgnored": "Игнорируется",
-  "trZeroDiffs": "0 различий"
+  "trZeroDiffs": "0 различий",
+  "topbarMoreTools": "Другие режимы",
+  "topbarGroupFolders": "Папки и удалённо",
+  "topbarGroupText": "Текст и патчи",
+  "topbarGroupDataMedia": "Данные, бинарные и медиа",
+  "topbarGroupUtilities": "Инструменты",
+  "prefTabGeneral": "Основные и вид",
+  "prefTabUpdatesSecurity": "Обновления и интеграция",
+  "prefTabLegalTerms": "Конфиденциальность и условия",
+  "prefLegalIntro": "Автоматическая проверка обновлений включена по умолчанию без стартовых баннеров и может быть отключена в разделе «Обновления и интеграция». Ниже доступны полные политика конфиденциальности, условия и уведомления об открытом ПО.",
+  "prefOpenAboutLicense": "Лицензия и о программе"
 }

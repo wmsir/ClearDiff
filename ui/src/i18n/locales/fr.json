@@ -998,5 +998,15 @@
   "trHashing": "Hachage…",
   "trCurrent": "actuel",
   "trIgnored": "Ignoré",
-  "trZeroDiffs": "0 différence"
+  "trZeroDiffs": "0 différence",
+  "topbarMoreTools": "Plus de modes",
+  "topbarGroupFolders": "Dossiers et distant",
+  "topbarGroupText": "Texte et correctifs",
+  "topbarGroupDataMedia": "Données, binaire et médias",
+  "topbarGroupUtilities": "Utilitaires",
+  "prefTabGeneral": "Général et affichage",
+  "prefTabUpdatesSecurity": "Mises à jour et intégration",
+  "prefTabLegalTerms": "Confidentialité et conditions",
+  "prefLegalIntro": "La vérification automatique des mises à jour est activée par défaut sans bannière au démarrage et peut être désactivée à tout moment dans Mises à jour et intégration. Consultez ci-dessous la politique de confidentialité, les conditions et les mentions open source.",
+  "prefOpenAboutLicense": "Licence et À propos"
 }
