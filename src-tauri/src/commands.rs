@@ -3226,15 +3226,15 @@ mod tests {
     #[test]
     fn validates_https_urls_strictly() {
         assert!(
-            validate_https_url("https://github.com/wmsir/ClearDiff/releases/tag/v1.0.3").is_ok()
+            validate_https_url("https://fwpt.cn/cleardiff.html#download").is_ok()
         );
-        assert!(validate_https_url("  https://github.com/wmsir/ClearDiff/releases  ").is_ok());
-        assert!(validate_https_url("http://github.com/wmsir/ClearDiff").is_err());
+        assert!(validate_https_url("  https://fwpt.cn/downloads/cleardiff/latest.json  ").is_ok());
+        assert!(validate_https_url("http://fwpt.cn/cleardiff.html").is_err());
         assert!(validate_https_url("file:///etc/passwd").is_err());
         assert!(validate_https_url("javascript:alert(1)").is_err());
-        assert!(validate_https_url("https://github.com/a b").is_err());
-        assert!(validate_https_url("https://github.com/a;calc").is_err());
-        assert!(validate_https_url("https://github.com/a|calc").is_err());
+        assert!(validate_https_url("https://fwpt.cn/a b").is_err());
+        assert!(validate_https_url("https://fwpt.cn/a;calc").is_err());
+        assert!(validate_https_url("https://fwpt.cn/a|calc").is_err());
         assert!(validate_https_url("https://good.com@evil.com/x").is_err());
         assert!(validate_https_url("https://localhost/foo").is_err());
         assert!(validate_https_url("https://").is_err());

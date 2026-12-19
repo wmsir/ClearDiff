@@ -500,37 +500,15 @@ const HARMONY_NOTICES_SUMMARY_EN = `ClearDiff Open-Source & Third-Party Notices
 ClearDiff complies with the original open-source licenses of all included standard components and contains zero third-party advertising, analytics, tracking, or push components.
 All third-party copyrights belong to their respective authors. Full attribution notices are available at https://fwpt.cn/cleardiff-notices.html and in the accompanying documentation.`;
 
-const THIRD_PARTY_NOTICES_SUMMARY = `明镜比对 ClearDiff 第三方开源组件声明摘要
+const THIRD_PARTY_NOTICES_SUMMARY = `明镜比对 ClearDiff 第三方开源组件声明
 
-本软件集成并感谢以下核心开源项目（完整 607 个 Rust Crates 与 226 个 npm 依赖版权声明见随附 THIRD-PARTY-NOTICES.md 与 https://fwpt.cn/cleardiff-notices.html）：
-• Tauri v2 & tauri-plugin-updater (MIT / Apache-2.0) — 跨平台原生桌面宿主与 Ed25519 签名一键更新
-• Vue 3 & Vite (MIT) — 响应式工作台界面与前端构建
-• similar (Apache-2.0) — Myers / Patience 差异比对算法
-• rayon (MIT / Apache-2.0) — 多核并行扫描与图像处理
-• encoding_rs & chardetng (MIT / Apache-2.0) — 多编码自动侦测与无损转码
-• calamine (MIT) — Excel (.xlsx/.xls/.ods) 原生工作表解析
-• pdf-extract & lopdf (MIT) — PDF 正文提取与加密 PDF 口令解密
-• ed25519-dalek (BSD-3-Clause) — 商业授权证书纯离线 Ed25519 公钥验签
-• image & kamadak-exif (MIT / Apache-2.0 / BSD-2-Clause) — 图像解码与 EXIF 元数据
-• zip / tar / flate2 / sevenz-rust (MIT / Apache-2.0) — 压缩包虚拟目录引擎
-• notify / trash / arboard (CC0 / MIT / Apache-2.0) — 文件监听、回收站与剪贴板
+本软件遵循所使用全部第三方开源组件的原始开源许可协议（主要为 MIT、Apache-2.0、BSD-2-Clause、BSD-3-Clause、ISC、MPL-2.0 与 Unicode-3.0）。
+所有组件版权均归其各自权利人所有。完整版权归属清单与许可原文已随官方安装包附带于 THIRD-PARTY-NOTICES.md，也可访问 https://fwpt.cn/cleardiff-notices.html 查阅。`;
 
-所有第三方组件版权均归原权利人所有，并遵循其原始开源许可证。`;
+const THIRD_PARTY_NOTICES_SUMMARY_EN = `ClearDiff Third-Party Open-Source Notices
 
-const THIRD_PARTY_NOTICES_SUMMARY_EN = `ClearDiff Third-Party Open-Source Notices Summary
-
-ClearDiff builds upon outstanding open-source components (full inventory of 535 Rust crates & 114 npm packages in THIRD-PARTY-NOTICES.md):
-• Tauri v2 (MIT / Apache-2.0) — Cross-platform native desktop shell
-• Vue 3 & Vite (MIT) — Reactive workbench UI & build tooling
-• similar (Apache-2.0) — Myers / Patience diff engine
-• rayon (MIT / Apache-2.0) — Data-parallel directory & pixel processing
-• encoding_rs & chardetng (MIT / Apache-2.0) — Charset detection & transcoding
-• calamine (MIT) — Native Excel (.xlsx/.xls/.ods) workbook parser
-• image & kamadak-exif (MIT / Apache-2.0 / BSD-2-Clause) — Image & EXIF inspection
-• zip / tar / flate2 / sevenz-rust (MIT / Apache-2.0) — Virtual archive browsing
-• notify / trash / arboard (CC0 / MIT / Apache-2.0) — Watcher, Trash & Clipboard
-
-All third-party copyrights belong to their respective authors under their original licenses.`;
+ClearDiff complies with the original open-source licenses of all included third-party components (primarily MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, and Unicode-3.0).
+All third-party copyrights belong to their respective authors. The complete attribution inventory is bundled in THIRD-PARTY-NOTICES.md and published at https://fwpt.cn/cleardiff-notices.html.`;
 
 async function handleOpenLink(url: string) {
   try {

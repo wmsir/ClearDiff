@@ -2,9 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 
 export const DOMESTIC_UPDATE_MANIFEST = 'https://fwpt.cn/downloads/cleardiff/latest.json';
 export const DOMESTIC_DOWNLOAD_PAGE = 'https://fwpt.cn/cleardiff.html';
-export const GITHUB_RELEASES_API = 'https://api.github.com/repos/wmsir/ClearDiff/releases/latest';
-export const GITHUB_RELEASES_ALL_API = 'https://api.github.com/repos/wmsir/ClearDiff/releases?per_page=10';
-export const GITHUB_RELEASES_PAGE = 'https://github.com/wmsir/ClearDiff/releases';
+export const OFFICIAL_RELEASES_PAGE = 'https://fwpt.cn/cleardiff.html#download';
 
 export type UpdateChannel = 'stable' | 'beta';
 
@@ -92,8 +90,7 @@ export function sanitizeReleaseUrl(raw: unknown, fallback: string = DOMESTIC_DOW
     const trimmed = raw.trim();
     if (
       trimmed.startsWith('https://fwpt.cn/') ||
-      trimmed === 'https://fwpt.cn' ||
-      trimmed.startsWith('https://github.com/wmsir/ClearDiff/')
+      trimmed === 'https://fwpt.cn'
     ) {
       return trimmed;
     }
@@ -162,7 +159,7 @@ export function parseGithubRelease(
     currentVersion: currentNorm,
     latestVersion,
     hasUpdate: compareSemver(latestVersion, currentNorm) > 0,
-    releaseUrl: sanitizeReleaseUrl(data.html_url, GITHUB_RELEASES_PAGE),
+    releaseUrl: sanitizeReleaseUrl(data.html_url, DOMESTIC_DOWNLOAD_PAGE),
     releaseName: (data.name || `v${latestVersion}`).trim(),
     releaseNotes: (data.body || '').trim(),
     publishedAt: (data.published_at || '').trim(),
@@ -243,59 +240,18 @@ export async function checkForUpdates(
       : DOMESTIC_UPDATE_MANIFEST;
   const isCustomEnterprise = manifestUrl !== DOMESTIC_UPDATE_MANIFEST;
 
-  let domesticResult: UpdateCheckResult | null = null;
-  try {
-    const manifest = await fetchJsonWithTimeout<DomesticManifestPayload>(
-      appendCacheBuster(manifestUrl),
-      { Accept: 'application/json' },
-      Math.min(timeoutMs, 5000),
-    );
-    domesticResult = parseDomesticManifest(manifest, currentVersion, channel);
-  } catch {
-    // Fall through cleanly to GitHub Releases API (unless locked to custom intranet URL)
-  }
+  // Primary authoritative manifest on fwpt.cn (or enterprise intranet endpoint)
+  const manifest = await fetchJsonWithTimeout<DomesticManifestPayload>(
+    appendCacheBuster(manifestUrl),
+    { Accept: 'application/json' },
+    Math.min(timeoutMs, 6000),
+  );
+  const domesticResult = parseDomesticManifest(manifest, currentVersion, channel);
+  if (domesticResult) return domesticResult;
 
   if (isCustomEnterprise) {
-    if (domesticResult) return domesticResult;
     throw new Error('Enterprise update manifest unreachable');
   }
-
-  // Always cross-check GitHub when domestic manifest failed OR reported no newer version
-  // (prevents a temporarily stale mirror from blocking updates).
-  let githubResult: UpdateCheckResult | null = null;
-  if (!domesticResult || !domesticResult.hasUpdate) {
-    try {
-      if (channel === 'beta') {
-        const releases = await fetchJsonWithTimeout<GithubReleasePayload[]>(
-          GITHUB_RELEASES_ALL_API,
-          { Accept: 'application/vnd.github+json' },
-          timeoutMs,
-        );
-        const candidate = (Array.isArray(releases) ? releases : []).find((r) => !r.draft);
-        if (candidate) {
-          githubResult = parseGithubRelease(candidate, currentVersion, 'beta');
-        }
-      } else {
-        const data = await fetchJsonWithTimeout<GithubReleasePayload>(
-          GITHUB_RELEASES_API,
-          { Accept: 'application/vnd.github+json' },
-          timeoutMs,
-        );
-        githubResult = parseGithubRelease(data, currentVersion, 'stable');
-      }
-    } catch {
-      // Keep domestic result if GitHub is blocked/slow in Mainland China
-    }
-  }
-
-  if (domesticResult && githubResult) {
-    return compareSemver(githubResult.latestVersion, domesticResult.latestVersion) > 0
-      ? githubResult
-      : domesticResult;
-  }
-  if (domesticResult) return domesticResult;
-  if (githubResult) return githubResult;
-
   throw new Error('Invalid release payload');
 }
 
@@ -314,7 +270,7 @@ export async function downloadAndInstallSignedUpdate(
   onProgress?: (p: SignedUpdateProgress) => void,
 ): Promise<{ installed: boolean; version?: string; fallbackReason?: string }> {
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
-    return { installed: false, fallbackReason: 'Not running in Tauri desktop runtime' };
+    return { installed: false, fallbackReason: 'Not running in desktop runtime' };
   }
   try {
     onProgress?.({ downloadedBytes: 0, contentLength: null, phase: 'checking' });

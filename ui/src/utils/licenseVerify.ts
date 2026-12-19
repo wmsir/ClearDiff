@@ -89,7 +89,7 @@ export async function verifyOfflineLicenseTokenWeb(
   spki.set(rawPub, ED25519_SPKI_PREFIX.length);
 
   if (typeof crypto === 'undefined' || !crypto.subtle) {
-    throw new Error('当前运行环境不支持 WebCrypto Ed25519 验签 / WebCrypto Ed25519 unavailable');
+    throw new Error('当前运行环境不支持本地数字证书验签 / Local certificate signature verification unavailable');
   }
   const key = await crypto.subtle.importKey('spki', spki, { name: 'Ed25519' }, false, ['verify']);
   const signingInput = new TextEncoder().encode(`${LICENSE_PREFIX}.${payloadB64}`);

@@ -10,10 +10,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DOMESTIC_MANIFEST_URL: &str = "https://fwpt.cn/downloads/cleardiff/latest.json";
 const DOMESTIC_DOWNLOAD_PAGE: &str = "https://fwpt.cn/cleardiff.html";
-const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/wmsir/ClearDiff/releases/latest";
-const GITHUB_RELEASES_ALL_API: &str =
-    "https://api.github.com/repos/wmsir/ClearDiff/releases?per_page=10";
-const GITHUB_RELEASES_PAGE: &str = "https://github.com/wmsir/ClearDiff/releases";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -70,24 +66,6 @@ struct DomesticManifest {
     pub_date: Option<String>,
     #[serde(default)]
     platforms: HashMap<String, serde_json::Value>,
-    #[serde(default)]
-    assets: Vec<RemoteAsset>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct GithubRelease {
-    #[serde(default)]
-    tag_name: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    html_url: Option<String>,
-    #[serde(default)]
-    body: Option<String>,
-    #[serde(default)]
-    published_at: Option<String>,
-    #[serde(default)]
-    draft: bool,
     #[serde(default)]
     assets: Vec<RemoteAsset>,
 }
@@ -191,7 +169,6 @@ pub fn sanitize_release_url(raw: Option<&str>, fallback: &str, allow_custom: boo
         let trimmed = val.trim();
         if trimmed.starts_with("https://fwpt.cn/")
             || trimmed == "https://fwpt.cn"
-            || trimmed.starts_with("https://github.com/wmsir/ClearDiff/")
             || (allow_custom && (trimmed.starts_with("https://") || trimmed.starts_with("http://")))
         {
             return trimmed.to_string();
@@ -436,45 +413,6 @@ fn parse_domestic_manifest(
     })
 }
 
-fn parse_github_release(
-    data: GithubRelease,
-    current_version: &str,
-    channel: &str,
-    prefer_portable: bool,
-) -> Option<UpdateCheckResult> {
-    let raw_ver = data
-        .tag_name
-        .or_else(|| data.name.clone())
-        .unwrap_or_default();
-    let latest_version = normalize_version(&raw_ver);
-    if latest_version.is_empty() {
-        return None;
-    }
-    let current_norm = normalize_version(current_version);
-    let (asset_url, asset_name, asset_size) =
-        pick_asset_fields(&data.assets, prefer_portable, false);
-
-    Some(UpdateCheckResult {
-        current_version: current_norm.clone(),
-        has_update: compare_semver(&latest_version, &current_norm) > 0,
-        release_url: sanitize_release_url(data.html_url.as_deref(), GITHUB_RELEASES_PAGE, false),
-        release_name: data
-            .name
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("v{latest_version}")),
-        latest_version,
-        release_notes: data.body.unwrap_or_default().trim().to_string(),
-        published_at: data.published_at.unwrap_or_default().trim().to_string(),
-        source: "github".to_string(),
-        channel: channel.to_string(),
-        can_one_click_install: false,
-        asset_url,
-        asset_name,
-        asset_size,
-    })
-}
-
 fn fetch_json_text(
     agent: &ureq::Agent,
     url: &str,
@@ -544,53 +482,7 @@ pub fn check(
         });
     }
 
-    if let Some(ref res) = domestic {
-        if res.has_update {
-            return Ok(res.clone());
-        }
-    }
-
-    // Cross-check GitHub when domestic mirror failed or reported no newer version.
-    let gh_result = if ch == "beta" {
-        fetch_json_text(
-            &agent,
-            GITHUB_RELEASES_ALL_API,
-            current,
-            "application/vnd.github+json",
-        )
-        .ok()
-        .and_then(|text| {
-            serde_json::from_str::<Vec<GithubRelease>>(text.trim_start_matches('\u{feff}')).ok()
-        })
-        .and_then(|list| list.into_iter().find(|r| !r.draft))
-        .and_then(|r| parse_github_release(r, current, "beta", prefer_portable))
-    } else {
-        fetch_json_text(
-            &agent,
-            GITHUB_RELEASES_API,
-            current,
-            "application/vnd.github+json",
-        )
-        .ok()
-        .and_then(|text| {
-            serde_json::from_str::<GithubRelease>(text.trim_start_matches('\u{feff}')).ok()
-        })
-        .filter(|r| !r.draft)
-        .and_then(|r| parse_github_release(r, current, "stable", prefer_portable))
-    };
-
-    match (domestic, gh_result) {
-        (Some(dom), Some(gh)) => {
-            if compare_semver(&gh.latest_version, &dom.latest_version) > 0 {
-                Ok(gh)
-            } else {
-                Ok(dom)
-            }
-        }
-        (Some(dom), None) => Ok(dom),
-        (None, Some(gh)) => Ok(gh),
-        (None, None) => Err(primary_err.unwrap_or_else(|| "Invalid release payload".to_string())),
-    }
+    domestic.ok_or_else(|| primary_err.unwrap_or_else(|| "Invalid release payload".to_string()))
 }
 
 #[cfg(test)]
