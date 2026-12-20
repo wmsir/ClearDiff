@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import { localizeDisplayText, localeNativeName, SUPPORTED_LOCALES, t, tr } from '../i18n';
 import {
@@ -37,6 +37,7 @@ import type {
   ShellMenuStatus,
 } from '../api/types';
 import { basename, formatBytes } from '../utils/format';
+import { formatUserError } from '../utils/errors';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
 export type ActiveModal =
@@ -146,7 +147,7 @@ async function handleImportLicenseFile() {
         'success',
       );
     } catch (err) {
-      emit('notify', String(err), 'error');
+      emit('notify', formatUserError(err), 'error');
     } finally {
       licenseBusy.value = false;
     }
@@ -174,7 +175,7 @@ async function handleWebCertFileSelected(ev: Event) {
       'success',
     );
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     licenseBusy.value = false;
   }
@@ -200,7 +201,7 @@ async function handlePasteLicenseToken() {
       'success',
     );
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     licenseBusy.value = false;
   }
@@ -208,13 +209,25 @@ async function handlePasteLicenseToken() {
 
 async function handleRemoveLicense() {
   if (licenseBusy.value) return;
+  const ok = await appConfirm(
+    tr(
+      '确定移除当前工作区已激活的商业授权证书吗？移除后可随时重新导入恢复。',
+      'Remove the active commercial license certificate from this workspace? You can re-import it anytime.',
+    ),
+    {
+      title: t('licenseRemoveBtn'),
+      confirmText: t('licenseRemoveBtn'),
+      danger: true,
+    },
+  );
+  if (!ok) return;
   licenseBusy.value = true;
   try {
     const st = await removeLicense();
     emit('license-updated', st);
     emit('notify', t('licenseRemovedToast'), 'info');
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     licenseBusy.value = false;
   }
@@ -232,7 +245,7 @@ async function handleVerifyLicenseOnline() {
       emit('notify', t('licenseVerifyOnlineOk'), 'success');
     }
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     licenseBusy.value = false;
   }
@@ -250,7 +263,7 @@ async function handleVerifyAuditLog() {
       emit('notify', t('prefAuditVerifyBroken', { seq: rep.brokenAtSeq ?? 0 }), 'error');
     }
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     auditBusy.value = false;
   }
@@ -274,7 +287,7 @@ async function handleImportExternalConfig() {
       'success',
     );
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     importBusy.value = false;
   }
@@ -285,7 +298,7 @@ async function handleCopyIdeCommand(toolName: string, cmd: string) {
     await writeClipboardText(cmd);
     emit('notify', t('prefIdeCopied', { tool: toolName }), 'success');
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   }
 }
 
@@ -365,7 +378,7 @@ const DESKTOP_PRIVACY_TEXT = `明镜比对 ClearDiff 桌面端隐私政策（生
 三、可选账号、意见反馈与可控联网功能（可随时关闭或注销）
 1. 可选 FWPT OneID 通行证与意见反馈：仅在您主动注册/登录 OneID 或提交反馈时，通过 HTTPS (PKCE S256) 收集用户名、邮箱、密码（服务端加盐单向哈希存储）及反馈内容与可选诊断摘要；本地访问/刷新令牌托管于操作系统凭据库（Windows 凭据管理器 / macOS 钥匙串 / Linux 密钥环），便携模式仅驻留内存不写入 U 盘。您可在「账号与反馈 → 账号安全」随时永久注销账号。
 2. 可选匿名版本活跃统计（默认关闭）：仅在您于「偏好设置」主动勾选开启且企业策略未禁联时，才向 fwpt.cn/api/v1/inquiry/device-ping 发送随机匿名 deviceId、版本号、系统/架构、渠道与语言（绝不含屏幕分辨率、文件内容或个人身份）；关闭时立即清除本地随机 deviceId。
-3. 版本更新检查与可选证书吊销核验：桌面直装版默认开启后台自动检查更新（仅请求 fwpt.cn 公开更新清单，可随时在「偏好设置 → 更新与集成」中关闭或切换通道）；商业授权 .cdlic 默认纯离线 Ed25519 验签，用户可手动点击或自愿开启定期在线吊销核验（校验服务端 Ed25519 签名回执）。
+3. 版本更新检查与可选证书吊销核验：桌面直装版默认开启后台自动检查更新（仅请求 fwpt.cn 公开更新清单，可随时在「偏好设置 → 更新与集成」中关闭或切换通道）；商业授权 .cdlic 默认纯离线数字签名验签，用户可手动点击或自愿开启定期在线吊销核验（校验服务端数字签名回执）。
 4. 远程对比连接：用户主动配置 FTP/FTPS、SFTP、WebDAV 或 S3 时直连用户目标服务器，不经由 FWPT 中转，远程密钥托管于本机系统凭据库。
 
 四、数据保存期限与注销规则
@@ -388,7 +401,7 @@ ClearDiff Desktop (Windows / macOS / Linux, ID: cn.fwpt.cleardiff) is operated b
 3. Optional Network Features (All Controllable / Opt-Out)
 - Optional FWPT OneID Account & Feedback: Only when you voluntarily sign in or register, ClearDiff uses HTTPS + OAuth2 PKCE (S256) to process username, email, password (salted one-way hash server-side), and submitted feedback. Local tokens are stored in your OS Credential Manager / Keychain / Keyring (RAM-only in portable mode, never written to USB drives). Self-service permanent deletion is available inside the app.
 - Optional Anonymous Version Heartbeat (OFF by default): Only sent if you explicitly opt in under Preferences (and not blocked by enterprise policy). Sends only a random deviceId, app version, OS/arch, channel, and locale — NEVER screen resolution, files, or account data. Turning it off immediately erases the local deviceId.
-- Update Checks & Optional Online License Revocation Check: Direct desktop builds automatically check fwpt.cn for signed updates by default and can be disabled anytime in Preferences → Updates & Integration (or policy.json). Commercial .cdlic licenses verify offline via Ed25519 by default; manual or opt-in periodic online status verification validates signed revocation attestations.
+- Update Checks & Optional Online License Revocation Check: Direct desktop builds automatically check fwpt.cn for signed updates by default and can be disabled anytime in Preferences → Updates & Integration (or policy.json). Commercial .cdlic licenses verify offline via digital signature by default; manual or opt-in periodic online status verification validates signed revocation attestations.
 - Remote Compare (FTP/FTPS, SFTP, WebDAV, S3): Connects directly to your own server without FWPT relay; secrets are stored in your OS credential vault.
 
 4. Data Retention & Deletion
@@ -402,9 +415,9 @@ https://fwpt.cn/cleardiff-privacy.html · Support: admin@fwpt.cn`;
 
 const DESKTOP_EULA_TEXT = `明镜比对 ClearDiff 最终用户许可协议 EULA 与账号条款（更新日期：2026 年 12 月 13 日）
 
-1. 授权模式、明码标价与离线 Ed25519 数字证书
+1. 授权模式、明码标价与数字签名离线授权证书
 - 非商业免费使用：依据 PolyForm Noncommercial License 1.0.0（原文），个人学习、学术研究、非营利及符合协议的公共机构可在严格非商业目的下免费使用。（v1.0.16 及此前历史版本保留发布时的 MIT 许可。）
-- 商业授权与离线证书：企业内部生产、商业交付、CI/CD 无头流水线、商用分发或 OEM 用途须取得商业授权（个人 Pro ¥29/年且累计满 3 年自动转永久，或 ¥79 永久买断；团队版 ¥199/席位含无头 CLI；企业站点与信创定制）。官网付款后自动签发 Ed25519 离线 .cdlic 证书。
+- 商业授权与离线证书：企业内部生产、商业交付、CI/CD 无头流水线、商用分发或 OEM 用途须取得商业授权（个人 Pro ¥29/年且累计满 3 年自动转永久，或 ¥79 永久买断；团队版 ¥199/席位含无头 CLI；企业站点与信创定制）。官网付款后自动签发数字签名离线 .cdlic 证书。
 
 2. FWPT OneID 可选账号与意见反馈条款
 - 核心比对功能免登录离线使用；OneID 仅作为可选账号用于意见反馈与官方回复追踪。您应妥善保管密码，不得发布违法侵权内容；可随时在客户端自助永久注销账号（个人资料 15 个工作日内删除或匿名化，不影响已购离线 .cdlic 证书）。
@@ -421,9 +434,9 @@ const DESKTOP_EULA_TEXT = `明镜比对 ClearDiff 最终用户许可协议 EULA 
 
 const DESKTOP_EULA_TEXT_EN = `ClearDiff End User License Agreement & Account Terms (Updated: Dec 13, 2026)
 
-1. License Scope & Offline Ed25519 Certificates
+1. License Scope & Digitally Signed Offline Certificates
 - Noncommercial personal, academic, nonprofit, and qualifying public-sector use is free verbatim under PolyForm Noncommercial License 1.0.0 (v1.0.16 and earlier remain MIT).
-- Commercial, enterprise internal production, CI/CD CLI automation, OEM, or monetized use requires a Commercial License (Personal Pro CNY 29/yr auto-upgrading to lifetime after 3 cumulative years or CNY 79 lifetime; Team CNY 199/seat incl. headless CLI; Enterprise custom), delivered as offline Ed25519 .cdlic certificates.
+- Commercial, enterprise internal production, CI/CD CLI automation, OEM, or monetized use requires a Commercial License (Personal Pro CNY 29/yr auto-upgrading to lifetime after 3 cumulative years or CNY 79 lifetime; Team CNY 199/seat incl. headless CLI; Enterprise custom), delivered as digitally signed offline .cdlic certificates.
 
 2. Optional FWPT OneID Account & Feedback Terms
 - Core comparison requires zero login. Desktop users may optionally use FWPT OneID for tracked feedback & replies. Self-service permanent account deletion is available in-app (erased/anonymized within 15 business days; offline .cdlic certificates remain unaffected).
@@ -517,7 +530,7 @@ async function handleOpenLink(url: string) {
   try {
     await openExternalUrl(url);
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   }
 }
 
@@ -588,6 +601,25 @@ const dupScanning = ref(false);
 const dupSearched = ref(false);
 const dupGroups = shallowRef<DuplicateGroup[]>([]);
 const dupError = ref('');
+let dupAbortCtrl: AbortController | null = null;
+let dupScanSeq = 0;
+
+function cancelDuplicateScan(silent = false) {
+  if (dupAbortCtrl) {
+    dupAbortCtrl.abort();
+    dupAbortCtrl = null;
+  }
+  dupScanSeq += 1;
+  const wasScanning = dupScanning.value;
+  dupScanning.value = false;
+  if (!silent && wasScanning) {
+    emit('notify', tr('已取消重复文件扫描', 'Cancelled duplicate file scan'), 'info');
+  }
+}
+
+onBeforeUnmount(() => {
+  cancelDuplicateScan(true);
+});
 
 watch(
   () => props.preferences,
@@ -599,7 +631,10 @@ watch(
 
 watch(
   () => props.modal,
-  async (next) => {
+  async (next, prev) => {
+    if (prev === 'duplicates' && next !== 'duplicates') {
+      cancelDuplicateScan(true);
+    }
     if (next === 'palette') {
       paletteQuery.value = '';
       activeCmdIndex.value = 0;
@@ -849,7 +884,7 @@ async function handleExportPreferences() {
       emit('notify', t('prefSettingsExported', { path: saved }), 'success');
     }
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   }
 }
 
@@ -935,7 +970,7 @@ async function handleImportPreferences() {
     };
     input.click();
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   }
 }
 
@@ -967,17 +1002,32 @@ async function browseDupFolder() {
 async function scanDuplicates() {
   const root = dupRootInput.value.trim();
   if (!root) return;
+  cancelDuplicateScan(true);
+  const abortCtrl = new AbortController();
+  dupAbortCtrl = abortCtrl;
+  const seq = ++dupScanSeq;
   dupScanning.value = true;
   dupError.value = '';
   dupSearched.value = false;
   try {
-    dupGroups.value = await findDuplicateFiles(root);
+    const groups = await findDuplicateFiles(root, { signal: abortCtrl.signal });
+    if (seq !== dupScanSeq) return;
+    dupGroups.value = groups;
     dupSearched.value = true;
   } catch (err) {
-    dupError.value = String(err);
-    emit('notify', String(err), 'error');
+    if ((err as { name?: string })?.name === 'AbortError' || seq !== dupScanSeq) {
+      return;
+    }
+    const msg = formatUserError(err);
+    dupError.value = msg;
+    emit('notify', msg, 'error');
   } finally {
-    dupScanning.value = false;
+    if (dupAbortCtrl === abortCtrl) {
+      dupAbortCtrl = null;
+    }
+    if (seq === dupScanSeq) {
+      dupScanning.value = false;
+    }
   }
 }
 
@@ -988,7 +1038,7 @@ async function handleRevealPath(p: string) {
       emit('notify', t('dupCopiedPath', { path: p }), 'info');
     }
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   }
 }
 
@@ -1011,7 +1061,7 @@ async function removeDuplicateFile(groupSha: string, filePath: string) {
       .filter((g) => g.paths.length >= 2);
     emit('notify', `${t('dupDeletedToast')}: ${filePath}`, 'success');
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   }
 }
 
@@ -1548,6 +1598,9 @@ function applyPreferences() {
             <Icon name="search" :size="13" />
             {{ dupScanning ? t('duplicateScanning') : t('duplicateScan') }}
           </button>
+          <button v-if="dupScanning" type="button" class="btn danger" @click="cancelDuplicateScan(false)">
+            <Icon name="close" :size="12" /> {{ t('cancel') }}
+          </button>
         </div>
 
         <div v-if="dupError" class="dup-err">{{ dupError }}</div>
@@ -1631,7 +1684,7 @@ function applyPreferences() {
           {{ isHarmony ? t('aboutHarmonyDesc') : t('aboutDesc') }}
         </p>
 
-        <!-- Offline Ed25519 License Status Card (strictly hidden in Mac App Store builds per Guidelines 2.4.5(vi) & 3.1.1) -->
+        <!-- Digitally Signed Offline License Status Card (strictly hidden in Mac App Store builds per Guidelines 2.4.5(vi) & 3.1.1) -->
         <div v-if="!isMacAppStore" class="pref-shell-card" style="flex-direction: column; align-items: stretch; margin-bottom: 10px">
           <div class="pref-shell-title" style="justify-content: space-between; flex-wrap: wrap">
             <span>{{ t('licenseCardTitle') }}</span>

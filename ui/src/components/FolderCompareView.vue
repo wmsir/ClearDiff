@@ -2070,8 +2070,12 @@ function statusLabel(st: ExtFolderDiffStatus): string {
   }
 }
 
+const OPEN_MODAL_SELECTOR =
+  '[role="dialog"], .modal-card, .app-dialog-card, .cmd-palette, .cd-buy-card, .cd-fb-card, .cd-rem-card';
+
 function onGlobalKeyDown(ev: KeyboardEvent) {
   if (!rootRef.value || rootRef.value.offsetParent === null) return;
+  if (document.querySelector(OPEN_MODAL_SELECTOR)) return;
   if (ev.key === 'Escape') {
     ctxMenu.value = null;
     presetsOpen.value = false;
@@ -2079,7 +2083,6 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     ev.preventDefault();
     void jumpDiffFile(ev.shiftKey ? -1 : 1);
   } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'f' && result.value) {
-    if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return;
     ev.preventDefault();
     searchInputEl.value?.focus();
     searchInputEl.value?.select();

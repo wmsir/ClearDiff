@@ -14,6 +14,7 @@ import {
   type FwptAccountView,
 } from '../api/account';
 import { openExternalUrl } from '../api/ipc';
+import { formatUserError } from '../utils/errors';
 
 const props = defineProps<{
   open: boolean;
@@ -101,19 +102,23 @@ async function handleAuth() {
     emit('notify', `${t('fbWelcome')} ${next.name}`, 'success');
     await refreshState();
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     authBusy.value = false;
   }
 }
 
 async function handleLogout() {
-  await logoutFwptAccount();
-  account.value = { loggedIn: false, sub: '', name: '', email: '', role: '' };
-  tickets.value = [];
-  unread.value = 0;
-  emit('unread-change', 0);
-  emit('notify', t('fbLoggedOut'), 'info');
+  try {
+    await logoutFwptAccount();
+    account.value = { loggedIn: false, sub: '', name: '', email: '', role: '' };
+    tickets.value = [];
+    unread.value = 0;
+    emit('unread-change', 0);
+    emit('notify', t('fbLoggedOut'), 'info');
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  }
 }
 
 async function handleDeleteAccount() {
@@ -131,7 +136,7 @@ async function handleDeleteAccount() {
     emit('unread-change', 0);
     emit('notify', msg || t('fbDeletedOk'), 'success');
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     deleting.value = false;
   }
@@ -162,7 +167,7 @@ async function handleSubmit() {
     viewTab.value = 'mine';
     await refreshState();
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     submitting.value = false;
   }
@@ -176,7 +181,7 @@ async function handleMarkAllRead() {
     emit('unread-change', 0);
     emit('notify', t('fbMarkedRead'), 'success');
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   }
 }
 </script>

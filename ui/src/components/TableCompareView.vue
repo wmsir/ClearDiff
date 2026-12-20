@@ -1132,8 +1132,11 @@ function jumpDiffRow(step: 1 | -1) {
   }
 }
 
+const OPEN_MODAL_SELECTOR =
+  '[role="dialog"], .modal-card, .app-dialog-card, .cmd-palette, .cd-buy-card, .cd-fb-card, .cd-rem-card';
+
 function isBlockedByOverlay(): boolean {
-  if (document.querySelector('.modal-card, .app-dialog-card, .cmd-palette')) return true;
+  if (document.querySelector(OPEN_MODAL_SELECTOR)) return true;
   const ae = document.activeElement as HTMLElement | null;
   if (!ae || !rootEl.value) return false;
   const tag = ae.tagName;

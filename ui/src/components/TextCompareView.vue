@@ -3456,8 +3456,12 @@ function splitSpanForFind(span: InlineSpan): HighlightSegment[] {
 
 // ---------- Keyboard Shortcuts ----------
 
+const OPEN_MODAL_SELECTOR =
+  '[role="dialog"], .modal-card, .app-dialog-card, .cmd-palette, .cd-buy-card, .cd-fb-card, .cd-rem-card';
+
 function handleKeydown(ev: KeyboardEvent) {
   if (!rootRef.value || rootRef.value.offsetParent === null) return;
+  if (document.querySelector(OPEN_MODAL_SELECTOR)) return;
 
   const activeEl = document.activeElement;
   const inInput =

@@ -171,11 +171,11 @@ fn save_window_state(
     }
 }
 
-fn restore_main_window_state(app: &tauri::App, workspace_dir: &Path) {
+fn restore_main_window_state(app: &tauri::App, saved: Option<&PersistedWindowState>) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let Some(saved) = load_window_state(workspace_dir) else {
+    let Some(saved) = saved else {
         return;
     };
     let monitors = window.available_monitors().unwrap_or_default();
@@ -813,8 +813,15 @@ pub fn run() {
             let _ = macos_bookmarks::restore_all_bookmarks(&workspace_dir);
             diagnostics::init(&workspace_dir, portable);
             let initial_win_state = load_window_state(&workspace_dir);
-            restore_main_window_state(app, &workspace_dir);
+            restore_main_window_state(app, initial_win_state.as_ref());
             if let Some(main_win) = app.get_webview_window("main") {
+                let reveal_win = main_win.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+                    if !reveal_win.is_visible().unwrap_or(true) {
+                        let _ = reveal_win.show();
+                    }
+                });
                 let ws_for_win = workspace_dir.clone();
                 let win_clone = main_win.clone();
                 let cached_normal = std::sync::Arc::new(std::sync::Mutex::new(initial_win_state));
@@ -908,6 +915,7 @@ pub fn run() {
             commands::export_unified_patch_cmd,
             commands::export_text_diff_html_cmd,
             commands::compare_folders_cmd,
+            commands::cancel_scan_job_cmd,
             commands::plan_folder_sync_cmd,
             commands::execute_folder_sync_cmd,
             commands::compare_folders_three_way_cmd,

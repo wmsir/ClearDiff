@@ -7,10 +7,10 @@ pub mod sync;
 
 pub use archive::MAX_ARCHIVE_ENTRY_BYTES;
 pub use compare::{
-    compare_folders, export_folder_diff_csv, export_folder_diff_html,
-    export_folder_diff_html_localized, find_duplicate_files, CompareCriteria, DuplicateGroup,
-    FolderCompareOptions, FolderCompareResult, FolderCompareStats, FolderDiffStatus,
-    FolderEntryNode, SideFileMeta,
+    compare_folders, compare_folders_with_control, export_folder_diff_csv, export_folder_diff_html,
+    export_folder_diff_html_localized, find_duplicate_files, find_duplicate_files_cancellable,
+    CompareCriteria, DuplicateGroup, FolderCompareOptions, FolderCompareProgress,
+    FolderCompareResult, FolderCompareStats, FolderDiffStatus, FolderEntryNode, SideFileMeta,
 };
 pub use merge::{
     compare_folders_three_way, execute_folder_merge, execute_folder_merge_with_options,

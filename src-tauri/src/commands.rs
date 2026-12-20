@@ -27,12 +27,13 @@ use cleardiff_diff::{
     PatchApplyResult, TextDiffOptions, TextDiffResult, ThreeWayMergeResult, UnifiedPatch,
 };
 use cleardiff_fs::{
-    compare_folders, compare_folders_three_way, compute_file_checksum, copy_path, create_dir_path,
-    delete_path_with_mode, execute_folder_merge_with_options, execute_folder_sync_with_options,
-    export_folder_diff_csv, export_folder_diff_html_localized, find_duplicate_files,
-    plan_folder_sync, read_archive_entry_bytes, rename_path, save_folder_snapshot, touch_path,
-    DuplicateGroup, FileChecksumDto, FolderCompareOptions, FolderCompareResult, FolderMergePlan,
-    FolderMergeReport, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
+    compare_folders, compare_folders_three_way, compare_folders_with_control,
+    compute_file_checksum, copy_path, create_dir_path, delete_path_with_mode,
+    execute_folder_merge_with_options, execute_folder_sync_with_options, export_folder_diff_csv,
+    export_folder_diff_html_localized, find_duplicate_files_cancellable, plan_folder_sync,
+    read_archive_entry_bytes, rename_path, save_folder_snapshot, touch_path, DuplicateGroup,
+    FileChecksumDto, FolderCompareOptions, FolderCompareProgress, FolderCompareResult,
+    FolderMergePlan, FolderMergeReport, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
 };
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
@@ -90,12 +91,14 @@ pub struct AppState {
     pub workspace_dir: PathBuf,
     pub portable: bool,
     pub policy: EffectivePolicyDto,
-    pub store: RwLock<SessionStoreData>,
+    pub store: Arc<RwLock<SessionStoreData>>,
+    pub store_save_lock: Arc<Mutex<()>>,
     pub cli_launch: RwLock<Option<CliLaunchArgs>>,
     pub pending_open_compares: Mutex<Vec<CliLaunchArgs>>,
     pub open_compare_listener_ready: AtomicBool,
     pub watcher: WatcherManager,
     pub clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
+    pub cancel_jobs: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl AppState {
@@ -107,12 +110,14 @@ impl AppState {
             workspace_dir,
             portable,
             policy,
-            store: RwLock::new(store),
+            store: Arc::new(RwLock::new(store)),
+            store_save_lock: Arc::new(Mutex::new(())),
             cli_launch: RwLock::new(cli_launch),
             pending_open_compares: Mutex::new(Vec::new()),
             open_compare_listener_ready: AtomicBool::new(false),
             watcher: WatcherManager::new(),
             clipboard: Arc::new(Mutex::new(None)),
+            cancel_jobs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -438,34 +443,40 @@ pub fn validate_https_url(raw: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn open_external_url_cmd(url: String) -> Result<(), String> {
+pub async fn open_external_url_cmd(url: String) -> Result<(), String> {
     let validated = validate_https_url(&url)?;
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", &validated])
-            .spawn()
-            .map_err(map_err)?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use objc2_app_kit::NSWorkspace;
-        use objc2_foundation::{NSString, NSURL};
-        let ns_str = NSString::from_str(&validated);
-        let url = NSURL::URLWithString(&ns_str)
-            .ok_or_else(|| "无效的 URL / Invalid URL".to_string())?;
-        if !NSWorkspace::sharedWorkspace().openURL(&url) {
-            return Err("无法使用系统默认浏览器打开链接 / Failed to open URL via NSWorkspace".into());
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", &validated])
+                .spawn()
+                .map_err(map_err)?;
         }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&validated)
-            .spawn()
-            .map_err(map_err)?;
-    }
-    Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_app_kit::NSWorkspace;
+            use objc2_foundation::{NSString, NSURL};
+            let ns_str = NSString::from_str(&validated);
+            let url = NSURL::URLWithString(&ns_str)
+                .ok_or_else(|| "无效的 URL / Invalid URL".to_string())?;
+            if !NSWorkspace::sharedWorkspace().openURL(&url) {
+                return Err(
+                    "无法使用系统默认浏览器打开链接 / Failed to open URL via NSWorkspace".into(),
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&validated)
+                .spawn()
+                .map_err(map_err)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -1113,94 +1124,118 @@ pub fn load_session_store_cmd(state: State<'_, AppState>) -> Result<SessionStore
     Ok(guard.clone())
 }
 
+async fn persist_store_snapshot(
+    state: &AppState,
+    bookmark_paths: Vec<String>,
+) -> Result<(), String> {
+    let ws = state.workspace_dir.clone();
+    let store = state.store.clone();
+    let save_lock = state.store_save_lock.clone();
+    tokio::task::spawn_blocking(move || {
+        for path in &bookmark_paths {
+            crate::macos_bookmarks::remember_path(&ws, path);
+        }
+        let _io_guard = save_lock.lock().map_err(map_err)?;
+        let snapshot = {
+            let guard = store.read().map_err(map_err)?;
+            guard.clone()
+        };
+        snapshot.save(&ws).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
 #[tauri::command]
-pub fn upsert_session_cmd(
+pub async fn upsert_session_cmd(
     state: State<'_, AppState>,
     session: SavedSession,
 ) -> Result<SavedSession, String> {
-    crate::macos_bookmarks::remember_path(&state.workspace_dir, &session.left_path);
-    crate::macos_bookmarks::remember_path(&state.workspace_dir, &session.right_path);
+    let mut bookmarks = vec![session.left_path.clone(), session.right_path.clone()];
     if let Some(ref b) = session.base_path {
-        crate::macos_bookmarks::remember_path(&state.workspace_dir, b);
+        bookmarks.push(b.clone());
     }
     if let Some(ref o) = session.output_path {
-        crate::macos_bookmarks::remember_path(&state.workspace_dir, o);
+        bookmarks.push(o.clone());
     }
-    let mut guard = state.store.write().map_err(map_err)?;
-    let mut staged = guard.clone();
-    let saved = staged.upsert_session(session);
-    staged.save(&state.workspace_dir).map_err(map_err)?;
-    *guard = staged;
+    let saved = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        guard.upsert_session(session)
+    };
+    persist_store_snapshot(&state, bookmarks).await?;
     Ok(saved)
 }
 
 #[tauri::command]
-pub fn delete_session_cmd(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    let mut guard = state.store.write().map_err(map_err)?;
-    let mut staged = guard.clone();
-    let removed = staged.delete_session(&id);
-    staged.save(&state.workspace_dir).map_err(map_err)?;
-    *guard = staged;
+pub async fn delete_session_cmd(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let removed = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        guard.delete_session(&id)
+    };
+    persist_store_snapshot(&state, Vec::new()).await?;
     Ok(removed)
 }
 
 #[tauri::command]
-pub fn record_recent_cmd(
+pub async fn record_recent_cmd(
     state: State<'_, AppState>,
     kind: SessionKind,
     left_path: String,
     right_path: String,
     base_path: Option<String>,
 ) -> Result<SessionStoreData, String> {
-    crate::macos_bookmarks::remember_path(&state.workspace_dir, &left_path);
-    crate::macos_bookmarks::remember_path(&state.workspace_dir, &right_path);
+    let mut bookmarks = vec![left_path.clone(), right_path.clone()];
     if let Some(ref b) = base_path {
-        crate::macos_bookmarks::remember_path(&state.workspace_dir, b);
+        bookmarks.push(b.clone());
     }
-    let mut guard = state.store.write().map_err(map_err)?;
-    let mut staged = guard.clone();
-    staged.record_recent(kind, left_path, right_path, base_path);
-    staged.save(&state.workspace_dir).map_err(map_err)?;
-    *guard = staged;
-    Ok(guard.clone())
+    let snapshot = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        guard.record_recent(kind, left_path, right_path, base_path);
+        guard.clone()
+    };
+    persist_store_snapshot(&state, bookmarks).await?;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-pub fn delete_recent_cmd(
+pub async fn delete_recent_cmd(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<SessionStoreData, String> {
-    let mut guard = state.store.write().map_err(map_err)?;
-    let mut staged = guard.clone();
-    staged.delete_recent(&id);
-    staged.save(&state.workspace_dir).map_err(map_err)?;
-    *guard = staged;
-    Ok(guard.clone())
+    let snapshot = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        guard.delete_recent(&id);
+        guard.clone()
+    };
+    persist_store_snapshot(&state, Vec::new()).await?;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-pub fn clear_recents_cmd(state: State<'_, AppState>) -> Result<SessionStoreData, String> {
-    let mut guard = state.store.write().map_err(map_err)?;
-    let mut staged = guard.clone();
-    staged.clear_recents();
-    staged.save(&state.workspace_dir).map_err(map_err)?;
-    *guard = staged;
-    Ok(guard.clone())
+pub async fn clear_recents_cmd(state: State<'_, AppState>) -> Result<SessionStoreData, String> {
+    let snapshot = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        guard.clear_recents();
+        guard.clone()
+    };
+    persist_store_snapshot(&state, Vec::new()).await?;
+    Ok(snapshot)
 }
 
 #[tauri::command]
-pub fn save_preferences_cmd(
+pub async fn save_preferences_cmd(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     mut preferences: AppPreferences,
 ) -> Result<AppPreferences, String> {
     enforce_policy_on_preferences(&mut preferences, &state.policy);
-    let mut guard = state.store.write().map_err(map_err)?;
-    let mut staged = guard.clone();
-    let prev_locale = staged.preferences.locale.clone();
-    staged.preferences = preferences.clone();
-    staged.save(&state.workspace_dir).map_err(map_err)?;
-    *guard = staged;
+    let prev_locale = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        let prev = guard.preferences.locale.clone();
+        guard.preferences = preferences.clone();
+        prev
+    };
+    persist_store_snapshot(&state, Vec::new()).await?;
     #[cfg(target_os = "macos")]
     if prev_locale != preferences.locale {
         crate::refresh_macos_menu(&app, &preferences.locale);
@@ -1211,29 +1246,29 @@ pub fn save_preferences_cmd(
 }
 
 #[tauri::command]
-pub fn upsert_filter_preset_cmd(
+pub async fn upsert_filter_preset_cmd(
     state: State<'_, AppState>,
     preset: FolderFilterPreset,
 ) -> Result<Vec<FolderFilterPreset>, String> {
-    let mut guard = state.store.write().map_err(map_err)?;
-    let mut staged = guard.clone();
-    let list = staged.upsert_filter_preset(preset).map_err(map_err)?;
-    staged.save(&state.workspace_dir).map_err(map_err)?;
-    *guard = staged;
+    let list = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        guard.upsert_filter_preset(preset).map_err(map_err)?
+    };
+    persist_store_snapshot(&state, Vec::new()).await?;
     Ok(list)
 }
 
 #[tauri::command]
-pub fn delete_filter_preset_cmd(
+pub async fn delete_filter_preset_cmd(
     state: State<'_, AppState>,
     name: String,
 ) -> Result<Vec<FolderFilterPreset>, String> {
-    let mut guard = state.store.write().map_err(map_err)?;
-    let mut staged = guard.clone();
-    staged.delete_filter_preset(&name);
-    staged.save(&state.workspace_dir).map_err(map_err)?;
-    let out = staged.folder_filter_presets.clone();
-    *guard = staged;
+    let out = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        guard.delete_filter_preset(&name);
+        guard.folder_filter_presets.clone()
+    };
+    persist_store_snapshot(&state, Vec::new()).await?;
     Ok(out)
 }
 
@@ -1656,17 +1691,88 @@ pub async fn export_text_diff_html_cmd(
     .map_err(map_err)
 }
 
+struct CancelJobGuard {
+    registry: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    job_id: String,
+}
+
+impl Drop for CancelJobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.lock() {
+            map.remove(&self.job_id);
+        }
+    }
+}
+
+fn register_cancel_job(
+    registry: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    job_id: Option<&str>,
+) -> Option<(Arc<AtomicBool>, CancelJobGuard)> {
+    let id = job_id?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = registry.lock() {
+        map.insert(id.to_string(), flag.clone());
+    }
+    Some((
+        flag,
+        CancelJobGuard {
+            registry: registry.clone(),
+            job_id: id.to_string(),
+        },
+    ))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderCompareProgressEvent {
+    job_id: String,
+    phase: String,
+    scanned: usize,
+    done: usize,
+    total: usize,
+    current: String,
+}
+
+#[tauri::command]
+pub fn cancel_scan_job_cmd(state: State<'_, AppState>, job_id: String) -> bool {
+    let id = job_id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    if let Ok(map) = state.cancel_jobs.lock() {
+        if let Some(flag) = map.get(id) {
+            flag.store(true, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
 #[tauri::command]
 pub async fn compare_folders_cmd(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     left_root: String,
     right_root: String,
     options: Option<FolderCompareOptions>,
+    job_id: Option<String>,
 ) -> Result<FolderCompareResult, String> {
+    use tauri::Emitter as _;
+    let (cancel_flag, _cancel_guard) =
+        register_cancel_job(&state.cancel_jobs, job_id.as_deref()).unzip();
     if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
         return tokio::task::spawn_blocking(move || {
+            if cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+            {
+                return Err(cleardiff_core::CoreError::Cancelled.to_string());
+            }
             let left_src = if is_remote_uri(&left_root) {
                 let (profile, secret, sub_path) =
                     crate::remote_store::resolve_remote_uri(&dir, portable, &left_root)?;
@@ -1689,17 +1795,54 @@ pub async fn compare_folders_cmd(
             } else {
                 SideSource::Local(resolve_user_path(&right_root).map_err(map_err)?)
             };
+            if cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Relaxed))
+            {
+                return Err(cleardiff_core::CoreError::Cancelled.to_string());
+            }
             let opts = options.unwrap_or_default();
             compare_sides_with_remote(left_src, right_src, &opts)
         })
         .await
         .map_err(map_err)?;
     }
+    let progress_job_id = job_id.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
         let r = resolve_user_path(&right_root)?;
         let opts = options.unwrap_or_default();
-        compare_folders(&l, &r, &opts)
+        if progress_job_id.trim().is_empty() {
+            compare_folders_with_control(
+                &l,
+                &r,
+                &opts,
+                cancel_flag.as_deref(),
+                None::<fn(FolderCompareProgress)>,
+            )
+        } else {
+            let emit_app = app;
+            let emit_job_id = progress_job_id;
+            compare_folders_with_control(
+                &l,
+                &r,
+                &opts,
+                cancel_flag.as_deref(),
+                Some(move |p: FolderCompareProgress| {
+                    let _ = emit_app.emit(
+                        "folder-compare-progress",
+                        FolderCompareProgressEvent {
+                            job_id: emit_job_id.clone(),
+                            phase: p.phase,
+                            scanned: p.scanned,
+                            done: p.done,
+                            total: p.total,
+                            current: p.current,
+                        },
+                    );
+                }),
+            )
+        }
     })
     .await
     .map_err(map_err)?
@@ -2455,10 +2598,16 @@ pub async fn export_folder_diff_csv_cmd(result: FolderCompareResult) -> Result<S
 }
 
 #[tauri::command]
-pub async fn find_duplicate_files_cmd(root: String) -> Result<Vec<DuplicateGroup>, String> {
+pub async fn find_duplicate_files_cmd(
+    state: State<'_, AppState>,
+    root: String,
+    job_id: Option<String>,
+) -> Result<Vec<DuplicateGroup>, String> {
+    let (cancel_flag, _cancel_guard) =
+        register_cancel_job(&state.cancel_jobs, job_id.as_deref()).unzip();
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&root)?;
-        find_duplicate_files(&r)
+        find_duplicate_files_cancellable(&r, cancel_flag.as_deref())
     })
     .await
     .map_err(map_err)?
@@ -3028,21 +3177,22 @@ pub async fn import_external_config_cmd(
     .await
     .map_err(map_err)??;
     let _ = file_name;
-    let mut guard = state.store.write().map_err(map_err)?;
-    let mut staged = guard.clone();
-    let mut imported_sessions = 0usize;
-    for s in parsed.sessions {
-        staged.upsert_session(s);
-        imported_sessions += 1;
-    }
-    let mut imported_presets = 0usize;
-    for p in parsed.filter_presets {
-        if staged.upsert_filter_preset(p).is_ok() {
-            imported_presets += 1;
+    let (staged, imported_sessions, imported_presets) = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        let mut imported_sessions = 0usize;
+        for s in parsed.sessions {
+            guard.upsert_session(s);
+            imported_sessions += 1;
         }
-    }
-    staged.save(&state.workspace_dir).map_err(map_err)?;
-    *guard = staged.clone();
+        let mut imported_presets = 0usize;
+        for p in parsed.filter_presets {
+            if guard.upsert_filter_preset(p).is_ok() {
+                imported_presets += 1;
+            }
+        }
+        (guard.clone(), imported_sessions, imported_presets)
+    };
+    persist_store_snapshot(&state, Vec::new()).await?;
     state.record_audit(
         "import_external_config",
         "ok",

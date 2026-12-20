@@ -80,7 +80,7 @@ export async function verifyOfflineLicenseTokenWeb(
   const [, payloadB64, sigB64] = parts;
   const sigBytes = base64UrlToBytes(sigB64);
   if (sigBytes.length !== 64) {
-    throw new Error('授权签名长度无效 / Invalid Ed25519 signature length');
+    throw new Error('授权签名长度无效 / Invalid signature length');
   }
 
   const rawPub = hexToBytes(pubKeyHex);
@@ -100,7 +100,7 @@ export async function verifyOfflineLicenseTokenWeb(
     new Uint8Array(signingInput),
   );
   if (!ok) {
-    throw new Error('授权数字签名校验未通过 / Ed25519 signature verification failed');
+    throw new Error('授权数字签名校验未通过 / Digital signature verification failed');
   }
 
   const payloadJson = new TextDecoder('utf-8').decode(base64UrlToBytes(payloadB64));

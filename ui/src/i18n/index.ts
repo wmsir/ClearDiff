@@ -1,24 +1,6 @@
 import { ref } from 'vue';
 import { zhHansToZhHant } from './zhHant';
 
-import en from './locales/en.json';
-import zhCN from './locales/zh-CN.json';
-import zhTW from './locales/zh-TW.json';
-import de from './locales/de.json';
-import ja from './locales/ja.json';
-import hi from './locales/hi.json';
-import fr from './locales/fr.json';
-import ru from './locales/ru.json';
-import it from './locales/it.json';
-import pt from './locales/pt.json';
-import ko from './locales/ko.json';
-import es from './locales/es.json';
-import trLocale from './locales/tr.json';
-import id from './locales/id.json';
-import nl from './locales/nl.json';
-import ar from './locales/ar.json';
-import vi from './locales/vi.json';
-
 export type Locale =
   | 'en'
   | 'zh-CN'
@@ -60,28 +42,85 @@ export const SUPPORTED_LOCALES: readonly Locale[] = [
   'vi',
 ] as const;
 
-const EN_DICT: Record<string, string> = en;
-const ZH_CN_DICT: Record<string, string> = zhCN;
+type LocaleDict = Record<string, string>;
+type LocaleModule = { default?: LocaleDict } | LocaleDict;
 
-export const LOCALE_MESSAGES: Record<Locale, Record<string, string>> = {
-  en: EN_DICT,
-  'zh-CN': ZH_CN_DICT,
-  'zh-TW': zhTW,
-  de,
-  ja,
-  hi,
-  fr,
-  ru,
-  it,
-  pt,
-  ko,
-  es,
-  tr: trLocale,
-  id,
-  nl,
-  ar,
-  vi,
+const LOCALE_LOADERS: Record<Locale, () => Promise<LocaleModule>> = {
+  en: () => import('./locales/en.json'),
+  'zh-CN': () => import('./locales/zh-CN.json'),
+  'zh-TW': () => import('./locales/zh-TW.json'),
+  de: () => import('./locales/de.json'),
+  ja: () => import('./locales/ja.json'),
+  hi: () => import('./locales/hi.json'),
+  fr: () => import('./locales/fr.json'),
+  ru: () => import('./locales/ru.json'),
+  it: () => import('./locales/it.json'),
+  pt: () => import('./locales/pt.json'),
+  ko: () => import('./locales/ko.json'),
+  es: () => import('./locales/es.json'),
+  tr: () => import('./locales/tr.json'),
+  id: () => import('./locales/id.json'),
+  nl: () => import('./locales/nl.json'),
+  ar: () => import('./locales/ar.json'),
+  vi: () => import('./locales/vi.json'),
 };
+
+export const LOCALE_MESSAGES: Partial<Record<Locale, LocaleDict>> = {};
+
+const localeLoadVersion = ref(0);
+const localeLoadPromises: Partial<Record<Locale, Promise<LocaleDict>>> = {};
+const EN_PHRASE_TO_KEY = new Map<string, string>();
+const ZH_PHRASE_TO_KEY = new Map<string, string>();
+
+function indexPhraseMap(target: Map<string, string>, dict: LocaleDict): void {
+  if (target.size > 0) return;
+  for (const [k, v] of Object.entries(dict)) {
+    if (v && !target.has(v)) target.set(v, k);
+  }
+}
+
+function loadSingleLocale(loc: Locale): Promise<LocaleDict> {
+  const cached = LOCALE_MESSAGES[loc];
+  if (cached) return Promise.resolve(cached);
+  const inFlight = localeLoadPromises[loc];
+  if (inFlight) return inFlight;
+
+  const loader = LOCALE_LOADERS[loc] ?? LOCALE_LOADERS.en;
+  const promise = loader()
+    .then((mod) => {
+      const dict = (
+        mod && typeof mod === 'object' && 'default' in mod && mod.default
+          ? mod.default
+          : mod
+      ) as LocaleDict;
+      LOCALE_MESSAGES[loc] = dict;
+      if (loc === 'en') indexPhraseMap(EN_PHRASE_TO_KEY, dict);
+      else if (loc === 'zh-CN') indexPhraseMap(ZH_PHRASE_TO_KEY, dict);
+      localeLoadVersion.value += 1;
+      return dict;
+    })
+    .catch(() => {
+      delete localeLoadPromises[loc];
+      return LOCALE_MESSAGES[loc] ?? {};
+    });
+
+  localeLoadPromises[loc] = promise;
+  return promise;
+}
+
+export async function ensureLocaleLoaded(loc: Locale = activeLocale.value): Promise<void> {
+  const tasks: Array<Promise<LocaleDict>> = [loadSingleLocale(loc)];
+  if (loc === 'zh-TW') {
+    tasks.push(loadSingleLocale('zh-CN'));
+  } else if (loc !== 'en' && loc !== 'zh-CN') {
+    tasks.push(loadSingleLocale('en'), loadSingleLocale('zh-CN'));
+  }
+  await Promise.all(tasks);
+}
+
+export async function loadAllLocales(): Promise<void> {
+  await Promise.all(SUPPORTED_LOCALES.map((loc) => loadSingleLocale(loc)));
+}
 
 let hostInitialLocale: Locale | null = null;
 
@@ -266,20 +305,16 @@ export function localeNativeName(loc: Locale = activeLocale.value): string {
   }
 }
 
-const EN_PHRASE_TO_KEY = new Map<string, string>();
-const ZH_PHRASE_TO_KEY = new Map<string, string>();
-for (const [k, v] of Object.entries(EN_DICT)) {
-  if (v && !EN_PHRASE_TO_KEY.has(v)) EN_PHRASE_TO_KEY.set(v, k);
-}
-for (const [k, v] of Object.entries(ZH_CN_DICT)) {
-  if (v && !ZH_PHRASE_TO_KEY.has(v)) ZH_PHRASE_TO_KEY.set(v, k);
-}
-
 export function tr(zh: string, enFallback: string): string {
+  void localeLoadVersion.value;
   const loc = activeLocale.value;
   if (loc === 'zh-CN') return zh;
   if (loc === 'zh-TW') {
     const twDict = LOCALE_MESSAGES['zh-TW'];
+    if (!twDict) {
+      void ensureLocaleLoaded('zh-TW');
+      return zhHansToZhHant(zh);
+    }
     if (Object.prototype.hasOwnProperty.call(twDict, zh)) return twDict[zh];
     const twKey = ZH_PHRASE_TO_KEY.get(zh);
     if (twKey && Object.prototype.hasOwnProperty.call(twDict, twKey)) return twDict[twKey];
@@ -287,22 +322,24 @@ export function tr(zh: string, enFallback: string): string {
   }
   if (loc === 'en') return enFallback;
   const dict = LOCALE_MESSAGES[loc];
-  if (dict) {
-    if (Object.prototype.hasOwnProperty.call(dict, zh)) return dict[zh];
-    if (Object.prototype.hasOwnProperty.call(dict, enFallback)) return dict[enFallback];
-    const exactEnKey = EN_PHRASE_TO_KEY.get(enFallback);
-    if (exactEnKey && Object.prototype.hasOwnProperty.call(dict, exactEnKey)) return dict[exactEnKey];
-    const trimmedEn = enFallback.trim();
-    if (trimmedEn && trimmedEn !== enFallback) {
-      const trimmedKey = EN_PHRASE_TO_KEY.get(trimmedEn);
-      if (trimmedKey && Object.prototype.hasOwnProperty.call(dict, trimmedKey)) {
-        const idx = enFallback.indexOf(trimmedEn);
-        return `${enFallback.slice(0, idx)}${dict[trimmedKey]}${enFallback.slice(idx + trimmedEn.length)}`;
-      }
-    }
-    const zhKey = ZH_PHRASE_TO_KEY.get(zh);
-    if (zhKey && Object.prototype.hasOwnProperty.call(dict, zhKey)) return dict[zhKey];
+  if (!dict) {
+    void ensureLocaleLoaded(loc);
+    return enFallback;
   }
+  if (Object.prototype.hasOwnProperty.call(dict, zh)) return dict[zh];
+  if (Object.prototype.hasOwnProperty.call(dict, enFallback)) return dict[enFallback];
+  const exactEnKey = EN_PHRASE_TO_KEY.get(enFallback);
+  if (exactEnKey && Object.prototype.hasOwnProperty.call(dict, exactEnKey)) return dict[exactEnKey];
+  const trimmedEn = enFallback.trim();
+  if (trimmedEn && trimmedEn !== enFallback) {
+    const trimmedKey = EN_PHRASE_TO_KEY.get(trimmedEn);
+    if (trimmedKey && Object.prototype.hasOwnProperty.call(dict, trimmedKey)) {
+      const idx = enFallback.indexOf(trimmedEn);
+      return `${enFallback.slice(0, idx)}${dict[trimmedKey]}${enFallback.slice(idx + trimmedEn.length)}`;
+    }
+  }
+  const zhKey = ZH_PHRASE_TO_KEY.get(zh);
+  if (zhKey && Object.prototype.hasOwnProperty.call(dict, zhKey)) return dict[zhKey];
   return enFallback;
 }
 
@@ -334,14 +371,22 @@ export function localizeDisplayText(raw: string): string {
 export { zhHansToZhHant };
 
 export function t(key: string, params?: Record<string, string | number>): string {
-  const dict = LOCALE_MESSAGES[activeLocale.value] ?? EN_DICT;
-  let template = Object.prototype.hasOwnProperty.call(dict, key)
-    ? dict[key]
-    : Object.prototype.hasOwnProperty.call(EN_DICT, key)
-      ? EN_DICT[key]
-      : Object.prototype.hasOwnProperty.call(ZH_CN_DICT, key)
-        ? ZH_CN_DICT[key]
-        : key;
+  void localeLoadVersion.value;
+  const loc = activeLocale.value;
+  const dict = LOCALE_MESSAGES[loc];
+  if (!dict) {
+    void ensureLocaleLoaded(loc);
+  }
+  const enDict = LOCALE_MESSAGES.en;
+  const zhDict = LOCALE_MESSAGES['zh-CN'];
+  let template =
+    dict && Object.prototype.hasOwnProperty.call(dict, key)
+      ? dict[key]
+      : enDict && Object.prototype.hasOwnProperty.call(enDict, key)
+        ? enDict[key]
+        : zhDict && Object.prototype.hasOwnProperty.call(zhDict, key)
+          ? zhDict[key]
+          : key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {
       template = template.split(`{${k}}`).join(String(v));

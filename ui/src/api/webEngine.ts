@@ -5075,8 +5075,17 @@ async function detectRenamesWeb(
   return totalPairs;
 }
 
-export async function findDuplicateFilesWeb(root: string): Promise<DuplicateGroup[]> {
-  const { entries: map } = await scanFolderWeb(root);
+export async function findDuplicateFilesWeb(root: string, signal?: AbortSignal): Promise<DuplicateGroup[]> {
+  const checkAbort = () => {
+    if (signal?.aborted) {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+  };
+  checkAbort();
+  const { entries: map } = await scanFolderWeb(root, signal);
+  checkAbort();
   const bySize = new Map<number, WebFsItem[]>();
   for (const item of map.values()) {
     if (item.isDir || item.size === 0) continue;
@@ -5086,6 +5095,7 @@ export async function findDuplicateFilesWeb(root: string): Promise<DuplicateGrou
   }
   const groups: DuplicateGroup[] = [];
   for (const [size, items] of bySize.entries()) {
+    checkAbort();
     if (items.length < 2) continue;
 
     // Stage 1: For large files (>64 KB), pre-filter by 24 KB head+mid+tail fingerprint
@@ -5093,6 +5103,7 @@ export async function findDuplicateFilesWeb(root: string): Promise<DuplicateGrou
     if (size > FINGERPRINT_THRESHOLD_BYTES) {
       const byFp = new Map<string, WebFsItem[]>();
       for (const item of items) {
+        checkAbort();
         try {
           const fp = await quickFingerprintFileWeb(item.fullPath, size);
           const arr = byFp.get(fp);
@@ -5112,6 +5123,7 @@ export async function findDuplicateFilesWeb(root: string): Promise<DuplicateGrou
     // Stage 2: Full streaming SHA-256 (supports >64 MB files cleanly via readFileSliceBase64)
     const byHash = new Map<string, string[]>();
     for (const item of candidates) {
+      checkAbort();
       try {
         const hash = await hashFileStreamingWeb(item.fullPath, size);
         const arr = byHash.get(hash);

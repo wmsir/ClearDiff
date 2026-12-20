@@ -192,6 +192,7 @@ test('tr(zh, enFallback) resolves active 17-locale dictionary phrases before Eng
   const i18n = await loadTsModule('src/i18n/index.ts');
   const prev = i18n.activeLocale.value;
   try {
+    await i18n.ensureLocaleLoaded('de');
     i18n.activeLocale.value = 'de';
     assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), 'Externe Datei geändert');
     assert.equal(i18n.tr('官网定价', 'Web Pricing'), 'Web-Preise');
@@ -199,22 +200,28 @@ test('tr(zh, enFallback) resolves active 17-locale dictionary phrases before Eng
     assert.equal(i18n.tr('取消', 'Cancel'), 'Abbrechen');
     assert.equal(i18n.tr('未知临时文案', 'Unknown Ad-Hoc Phrase'), 'Unknown Ad-Hoc Phrase');
 
+    await i18n.ensureLocaleLoaded('ja');
     i18n.activeLocale.value = 'ja';
     assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), '外部ファイルが変更されました');
     assert.equal(i18n.tr('立即刷新状态', 'Check Status Now'), '今すぐ状態を確認');
 
+    await i18n.ensureLocaleLoaded('ar');
     i18n.activeLocale.value = 'ar';
     assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), 'تم تغيير الملف خارجياً');
 
+    await i18n.ensureLocaleLoaded('vi');
     i18n.activeLocale.value = 'vi';
     assert.equal(i18n.tr('粘贴', 'Paste'), 'Dán');
 
+    await i18n.ensureLocaleLoaded('zh-TW');
     i18n.activeLocale.value = 'zh-TW';
     assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), '外部檔案已變更');
 
+    await i18n.ensureLocaleLoaded('zh-CN');
     i18n.activeLocale.value = 'zh-CN';
     assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), '外部文件已更改');
 
+    await i18n.ensureLocaleLoaded('en');
     i18n.activeLocale.value = 'en';
     assert.equal(i18n.tr('外部文件已更改', 'External File Changed'), 'External File Changed');
   } finally {

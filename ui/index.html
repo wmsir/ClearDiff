@@ -5,6 +5,38 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ClearDiff — 明镜比对 · 专业文件与目录对比合并工具</title>
     <link rel="icon" type="image/png" href="/favicon.png" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        background: #faf8ff;
+        color: #191b24;
+      }
+      html[data-theme='dark'],
+      html[data-theme='dark'] body {
+        background: #11131c;
+        color: #e1e1ee;
+      }
+      html[data-theme='eyecare'],
+      html[data-theme='eyecare'] body {
+        background: #dce9dd;
+        color: #1f3324;
+      }
+    </style>
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem('cleardiff.theme.v1') || 'light';
+          var eff = pref;
+          if (pref === 'auto') {
+            eff = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          }
+          if (eff !== 'light' && eff !== 'dark' && eff !== 'eyecare') eff = 'light';
+          document.documentElement.setAttribute('data-theme', eff);
+          document.documentElement.style.colorScheme = eff === 'dark' ? 'dark' : 'light';
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

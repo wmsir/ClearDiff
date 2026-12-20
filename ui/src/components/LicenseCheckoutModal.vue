@@ -5,8 +5,12 @@ import { t, tr } from '../i18n';
 import { activateLicense, openExternalUrl } from '../api/ipc';
 import type { LicenseStatusDto } from '../api/types';
 import { renderQrSvgDataUrl } from '../utils/qrSvg';
+import { formatUserError } from '../utils/errors';
 
 const LICENSE_API_BASE = 'https://fwpt.cn/cleardiff-api';
+const FETCH_TIMEOUT_MS = 15_000;
+const MAX_POLL_DURATION_MS = 15 * 60 * 1000;
+const POLL_FAILURE_BANNER_THRESHOLD = 3;
 
 const props = defineProps<{
   open: boolean;
@@ -57,6 +61,12 @@ const invoiceStatus = ref<'idle' | 'submitting' | 'requested'>('idle');
 const invoiceRequestId = ref('');
 
 let pollTimer: number | null = null;
+let pollInFlight = false;
+let pollStartedAt = 0;
+let activeFetchCtrl: AbortController | null = null;
+const consecutivePollFailures = ref(0);
+const pollStatusError = ref('');
+const pollTimedOut = ref(false);
 
 const selectedPlan = computed(() => PLANS.find((p) => p.planId === selectedPlanId.value) ?? PLANS[0]);
 const totalYuan = computed(() => selectedPlan.value.priceYuan * quantity.value);
@@ -66,10 +76,32 @@ watch(selectedPlanId, () => {
   quantity.value = Math.max(p.minQty, Math.min(p.maxQty, quantity.value));
 });
 
+async function fetchWithTimeout(
+  url: string,
+  init: Parameters<typeof fetch>[1] = {},
+  timeoutMs = FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const ctrl = new AbortController();
+  activeFetchCtrl = ctrl;
+  const timerId = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    window.clearTimeout(timerId);
+    if (activeFetchCtrl === ctrl) {
+      activeFetchCtrl = null;
+    }
+  }
+}
+
 function stopPolling() {
   if (pollTimer !== null) {
     window.clearInterval(pollTimer);
     pollTimer = null;
+  }
+  if (activeFetchCtrl) {
+    activeFetchCtrl.abort();
+    activeFetchCtrl = null;
   }
 }
 
@@ -78,10 +110,14 @@ watch(
   (val) => {
     if (!val) {
       stopPolling();
+      pollInFlight = false;
     } else {
       step.value = 'select';
       invoiceOpen.value = false;
       invoiceStatus.value = 'idle';
+      consecutivePollFailures.value = 0;
+      pollStatusError.value = '';
+      pollTimedOut.value = false;
     }
   },
   { immediate: true },
@@ -103,7 +139,7 @@ async function createOrder() {
   }
   busy.value = true;
   try {
-    const resp = await fetch(`${LICENSE_API_BASE}/api/v1/orders/create`, {
+    const resp = await fetchWithTimeout(`${LICENSE_API_BASE}/api/v1/orders/create`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -131,22 +167,41 @@ async function createOrder() {
     qrCodeUrl.value = data.payment?.qrCodeUrl || '';
     invoiceTitle.value = licenseeName.value.trim();
     invoiceEmail.value = contactEmail.value.trim();
+    consecutivePollFailures.value = 0;
+    pollStatusError.value = '';
+    pollTimedOut.value = false;
     step.value = 'paying';
     startPolling();
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     busy.value = false;
   }
 }
 
-async function pollOrderOnce() {
+async function pollOrderOnce(manual = false) {
   if (!orderId.value || !orderToken.value || step.value !== 'paying') return;
+  if (pollInFlight) return;
+  if (!manual && pollStartedAt > 0 && Date.now() - pollStartedAt >= MAX_POLL_DURATION_MS) {
+    stopPolling();
+    pollTimedOut.value = true;
+    pollStatusError.value = tr(
+      '自动状态轮询已超过 15 分钟并暂停。如已完成付款，请点击下方「重试检查」。',
+      'Automatic status polling paused after 15 minutes. If you have completed payment, click "Retry Check" below.',
+    );
+    return;
+  }
+  pollInFlight = true;
   try {
-    const resp = await fetch(`${LICENSE_API_BASE}/api/v1/orders/${encodeURIComponent(orderId.value)}`, {
-      headers: { 'X-Order-Token': orderToken.value },
-    });
-    if (!resp.ok) return;
+    const resp = await fetchWithTimeout(
+      `${LICENSE_API_BASE}/api/v1/orders/${encodeURIComponent(orderId.value)}`,
+      {
+        headers: { 'X-Order-Token': orderToken.value },
+      },
+    );
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
     const data = (await resp.json().catch(() => ({}))) as {
       ok?: boolean;
       order?: {
@@ -156,6 +211,9 @@ async function pollOrderOnce() {
         certificate?: Record<string, unknown> | null;
       };
     };
+    consecutivePollFailures.value = 0;
+    pollStatusError.value = '';
+    pollTimedOut.value = false;
     const ord = data.order;
     if (!ord) return;
     if (ord.status === 'paid' && ord.licenseToken) {
@@ -168,8 +226,8 @@ async function pollOrderOnce() {
       emit(
         'notify',
         tr(
-          '支付已确认！已自动签发并导入离线 Ed25519 商业授权证书',
-          'Payment confirmed! Offline Ed25519 commercial license automatically activated',
+          '支付已确认！已自动签发并导入数字签名离线商业授权证书',
+          'Payment confirmed! Digitally signed offline commercial license automatically activated',
         ),
         'success',
       );
@@ -178,23 +236,44 @@ async function pollOrderOnce() {
       emit('notify', tr('订单已过期，请重新下单', 'Order expired; please create a new order'), 'error');
       step.value = 'select';
     }
-  } catch {
-    // Transient network hiccup; keep polling quietly
+  } catch (err) {
+    if (!props.open || step.value !== 'paying') return;
+    consecutivePollFailures.value += 1;
+    if (manual || consecutivePollFailures.value >= POLL_FAILURE_BANNER_THRESHOLD) {
+      pollStatusError.value = tr(
+        `连续检查支付状态失败（${formatUserError(err)}），请检查网络后点击重试。`,
+        `Unable to verify payment status (${formatUserError(err)}). Please check your network and retry.`,
+      );
+    }
+  } finally {
+    pollInFlight = false;
   }
 }
 
 function startPolling() {
   stopPolling();
+  pollStartedAt = Date.now();
+  pollTimedOut.value = false;
   pollTimer = window.setInterval(() => {
-    void pollOrderOnce();
+    void pollOrderOnce(false);
   }, 3000);
+}
+
+function retryPolling() {
+  consecutivePollFailures.value = 0;
+  pollStatusError.value = '';
+  pollTimedOut.value = false;
+  if (pollTimer === null) {
+    startPolling();
+  }
+  void pollOrderOnce(true);
 }
 
 async function submitInvoiceRequest() {
   if (invoiceStatus.value === 'submitting') return;
   invoiceStatus.value = 'submitting';
   try {
-    const resp = await fetch(`${LICENSE_API_BASE}/api/v1/invoices/request`, {
+    const resp = await fetchWithTimeout(`${LICENSE_API_BASE}/api/v1/invoices/request`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -225,12 +304,16 @@ async function submitInvoiceRequest() {
     );
   } catch (err) {
     invoiceStatus.value = 'idle';
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   }
 }
 
 async function openPortalCheckout() {
-  await openExternalUrl('https://fwpt.cn/cleardiff.html#pricing');
+  try {
+    await openExternalUrl('https://fwpt.cn/cleardiff.html#pricing');
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  }
 }
 </script>
 
@@ -243,8 +326,8 @@ async function openPortalCheckout() {
           <p class="cd-buy-sub">
             {{
               tr(
-                '明码标价 · 微信/支付宝实时发证 · Ed25519 纯离线验证 · 14 日缺陷退款保障',
-                'Transparent pricing · Instant Ed25519 offline certificate · 14-day refund policy',
+                '明码标价 · 微信/支付宝实时发证 · 数字签名离线证书 · 14 日缺陷退款保障',
+                'Transparent pricing · Instant digitally signed offline license · 14-day refund policy',
               )
             }}
           </p>
@@ -373,8 +456,15 @@ async function openPortalCheckout() {
               </button>
             </div>
 
+            <div v-if="pollStatusError" class="cd-poll-error" role="alert">
+              <span>{{ pollStatusError }}</span>
+              <button type="button" class="btn sm primary" @click="retryPolling">
+                {{ tr('重试检查', 'Retry Check') }}
+              </button>
+            </div>
+
             <div class="cd-pay-actions">
-              <button type="button" class="btn sm" @click="pollOrderOnce">
+              <button type="button" class="btn sm" @click="pollTimedOut ? retryPolling() : pollOrderOnce(true)">
                 {{ tr('立即刷新状态', 'Check Status Now') }}
               </button>
               <button type="button" class="btn ghost sm" @click="stopPolling(); step = 'select'">
@@ -571,6 +661,19 @@ async function openPortalCheckout() {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+.cd-poll-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  background: var(--diff-red-bg, rgba(220, 38, 38, 0.08));
+  color: var(--diff-red, #b91c1c);
+  font-size: 12px;
+  line-height: 1.45;
 }
 .cd-paid-title {
   display: flex;

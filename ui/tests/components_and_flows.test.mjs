@@ -212,9 +212,11 @@ test('17-locale global i18n: key/placeholder parity, zero CJK leaks in non-CJK l
     const indexMjs = transpileTo(path.join(UI_SRC, 'i18n', 'index.ts'), 'index.mjs', (s) =>
       s
         .replace(/from\s+['"]\.\/zhHant['"]/, "from './zhHant.mjs'")
-        .replace(/from\s+['"](\.\/locales\/[a-zA-Z-]+\.json)['"]/g, "from '$1' with { type: 'json' }"),
+        .replace(/from\s+['"](\.\/locales\/[a-zA-Z-]+\.json)['"]/g, "from '$1' with { type: 'json' }")
+        .replace(/import\s*\(\s*['"](\.\/locales\/[a-zA-Z-]+\.json)['"]\s*\)/g, "import('$1', { with: { type: 'json' } })"),
     );
     const i18n = await import(`file://${indexMjs.replace(/\\/g, '/')}`);
+    await i18n.loadAllLocales();
 
     assert.deepEqual([...i18n.SUPPORTED_LOCALES], expectedLocales);
 

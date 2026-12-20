@@ -24,6 +24,7 @@ const LicenseCheckoutModal = defineAsyncComponent(() => import('./components/Lic
 import { getFwptAccount, listMyFeedbacks } from './api/account';
 import {
   activeLocale,
+  ensureLocaleLoaded,
   htmlLangTag,
   isRtlLocale,
   localeBadgeShort,
@@ -100,14 +101,27 @@ import type {
   WorkbenchTab,
 } from './api/types';
 import { basename } from './utils/format';
+import { formatUserError } from './utils/errors';
 
 const BROWSER_DROP_DOC_EXT_RE = /\.(docx?|docm|dotx?|odt|rtf|pptx?|pptm|odp|pdf)$/i;
 
 const FALLBACK_VERSION = __APP_VERSION__;
+const THEME_CACHE_KEY = 'cleardiff.theme.v1';
+const LOCALE_CACHE_KEY = 'cleardiff.locale.v1';
 const HARMONY_THEME_OVERRIDE_KEY = 'cleardiff.harmonyThemeManual';
 const HARMONY_LOCALE_OVERRIDE_KEY = 'cleardiff.harmonyLocaleManual';
 const isHarmony = computed(() => isHarmonyRuntime());
 const storeLoaded = ref(false);
+
+function readCachedTheme(): AppPreferences['theme'] {
+  try {
+    const v = localStorage.getItem(THEME_CACHE_KEY);
+    if (v === 'auto' || v === 'light' || v === 'dark' || v === 'eyecare') return v;
+  } catch {
+    // ignore storage errors
+  }
+  return 'light';
+}
 
 const appInfo = ref<AppInfoDto | null>(null);
 const isMacAppStore = computed(
@@ -118,7 +132,7 @@ const store = ref<SessionStoreData>({
   recents: [],
   preferences: {
     locale: 'auto',
-    theme: 'light',
+    theme: readCachedTheme(),
     fontSize: 13,
     tabSize: 4,
     showLineNumbers: true,
@@ -195,9 +209,11 @@ interface ToastAction {
   label: string;
   onClick: () => void;
 }
+const MAX_TOASTS = 5;
 const toasts = ref<Array<{ id: number; msg: string; level: 'info' | 'success' | 'error'; action?: ToastAction }>>([]);
 let toastSeq = 1;
-const toastTimers = new Set<number>();
+const toastTimers = new Map<number, number>();
+let mainWindowRevealed = false;
 
 // Split Drag-and-Drop Overlay State (Tauri v2 Native + HTML5 Web/HarmonyOS Fallback)
 const isDragHovering = ref(false);
@@ -221,18 +237,49 @@ let lastDropSig = '';
 let lastDropAt = 0;
 
 function dismissToast(id: number) {
+  const timerId = toastTimers.get(id);
+  if (timerId !== undefined) {
+    window.clearTimeout(timerId);
+    toastTimers.delete(id);
+  }
   toasts.value = toasts.value.filter((x) => x.id !== id);
 }
 
 function notify(msg: string, level: 'info' | 'success' | 'error' = 'info', action?: ToastAction) {
   const id = toastSeq++;
   const localized = localizeDisplayText(msg);
+  while (toasts.value.length >= MAX_TOASTS) {
+    const oldest = toasts.value[0];
+    if (!oldest) break;
+    dismissToast(oldest.id);
+  }
   toasts.value.push({ id, msg: localized, level, action });
   const timerId = window.setTimeout(() => {
-    toastTimers.delete(timerId);
-    dismissToast(id);
+    toastTimers.delete(id);
+    toasts.value = toasts.value.filter((x) => x.id !== id);
   }, action ? 6000 : 3600);
-  toastTimers.add(timerId);
+  toastTimers.set(id, timerId);
+}
+
+async function revealMainWindowOnce() {
+  if (mainWindowRevealed || !isTauriRuntime()) return;
+  mainWindowRevealed = true;
+  await nextTick();
+  await new Promise<void>((resolve) => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => resolve());
+    } else {
+      resolve();
+    }
+  });
+  try {
+    const { getCurrentWindow } = await import('@tauri-apps/api/window');
+    const win = getCurrentWindow();
+    await win.show();
+    await win.setFocus().catch(() => {});
+  } catch {
+    // Non-fatal if window is already visible
+  }
 }
 
 const activeTab = computed(() => tabs.value.find((tab) => tab.id === activeTabId.value) ?? tabs.value[0]);
@@ -360,11 +407,14 @@ function applyPreferencesToDom(prefs: AppPreferences) {
         : 'light'
       : prefs.theme || 'light';
   root.setAttribute('data-theme', effectiveTheme);
+  root.style.colorScheme = effectiveTheme === 'dark' ? 'dark' : 'light';
   root.setAttribute(
     'data-reduce-motion',
     prefs.reduceMotion || systemPrefersReducedMotion.value ? 'true' : 'false',
   );
-  activeLocale.value = resolveLocale(prefs.locale);
+  const resolvedLocale = resolveLocale(prefs.locale);
+  activeLocale.value = resolvedLocale;
+  void ensureLocaleLoaded(resolvedLocale);
   root.setAttribute('lang', htmlLangTag());
   root.setAttribute('dir', isRtlLocale(activeLocale.value) ? 'rtl' : 'ltr');
   const customFont = (prefs.editorFontFamily ?? '').trim();
@@ -375,6 +425,14 @@ function applyPreferencesToDom(prefs: AppPreferences) {
   }
   root.style.setProperty('--editor-font-size', `${prefs.fontSize || 13}px`);
   root.style.setProperty('--editor-tab-size', String(prefs.tabSize || 4));
+  if (storeLoaded.value) {
+    try {
+      localStorage.setItem(THEME_CACHE_KEY, prefs.theme || 'light');
+      localStorage.setItem(LOCALE_CACHE_KEY, prefs.locale || 'auto');
+    } catch {
+      // ignore storage quota errors
+    }
+  }
 }
 
 function persistOpenTabs() {
@@ -947,9 +1005,27 @@ async function handleTogglePinSaved(session: SavedSession) {
 }
 
 async function handleDeleteSaved(id: string) {
-  await deleteSession(id);
-  store.value = await loadSessionStore();
-  notify(t('toastSessionDeleted'), 'info');
+  const target = store.value.sessions.find((s) => s.id === id);
+  const label = target?.name?.trim() || id;
+  const ok = await appConfirm(
+    tr(
+      `确定删除已保存会话「${label}」吗？此操作无法撤销。`,
+      `Delete saved session "${label}"? This action cannot be undone.`,
+    ),
+    {
+      title: tr('删除已保存会话', 'Delete Saved Session'),
+      confirmText: tr('删除', 'Delete'),
+      danger: true,
+    },
+  );
+  if (!ok) return;
+  try {
+    await deleteSession(id);
+    store.value = await loadSessionStore();
+    notify(t('toastSessionDeleted'), 'info');
+  } catch (err) {
+    notify(formatUserError(err), 'error');
+  }
 }
 
 function openSavedSession(s: SavedSession) {
@@ -1172,6 +1248,7 @@ async function updatePrefs(next: AppPreferences, silent = false) {
         Boolean(enterprisePolicy.value?.disableUpdateChecks),
     );
   }
+  await ensureLocaleLoaded(resolveLocale(store.value.preferences.locale));
   applyPreferencesToDom(store.value.preferences);
   if (
     !isMacAppStore.value &&
@@ -2069,6 +2146,40 @@ function handleWindowDrop(ev: DragEvent) {
 }
 
 function handleGlobalKeydown(ev: KeyboardEvent) {
+  const hasAppDialog = Boolean(document.querySelector('.app-dialog-card'));
+  const anyModalOpen = Boolean(
+    hasAppDialog ||
+      activeModal.value ||
+      checkoutModalOpen.value ||
+      feedbackOpen.value ||
+      remoteModalOpen.value,
+  );
+
+  if (ev.key === 'Escape') {
+    if (hasAppDialog) return;
+    if (toolsMenuOpen.value) toolsMenuOpen.value = false;
+    else if (localeMenuOpen.value) localeMenuOpen.value = false;
+    else if (tabCtxMenu.value) tabCtxMenu.value = null;
+    else if (checkoutModalOpen.value) checkoutModalOpen.value = false;
+    else if (feedbackOpen.value) feedbackOpen.value = false;
+    else if (remoteModalOpen.value) remoteModalOpen.value = false;
+    else if (activeModal.value) activeModal.value = null;
+    return;
+  }
+
+  if (anyModalOpen) {
+    if (
+      !hasAppDialog &&
+      activeModal.value === 'palette' &&
+      (ev.ctrlKey || ev.metaKey) &&
+      ev.key.toLowerCase() === 'k'
+    ) {
+      ev.preventDefault();
+      activeModal.value = null;
+    }
+    return;
+  }
+
   const target = ev.target as HTMLElement | null;
   const inEditable =
     target !== null &&
@@ -2118,11 +2229,6 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
   } else if (ev.key === 'F1') {
     ev.preventDefault();
     activeModal.value = 'shortcuts';
-  } else if (ev.key === 'Escape') {
-    if (toolsMenuOpen.value) toolsMenuOpen.value = false;
-    else if (localeMenuOpen.value) localeMenuOpen.value = false;
-    else if (tabCtxMenu.value) tabCtxMenu.value = null;
-    else if (activeModal.value) activeModal.value = null;
   }
 }
 
@@ -2647,7 +2753,10 @@ onMounted(async () => {
     licenseStatus.value = loadedLicense;
     enterprisePolicy.value = loadedPolicy;
     storeLoaded.value = true;
+    await ensureLocaleLoaded(resolveLocale(store.value.preferences.locale));
+    if (isUnmounted) return;
     applyPreferencesToDom(store.value.preferences);
+    await revealMainWindowOnce();
     const shellStatus = await getShellIntegrationStatus().catch(() => null);
     if (isUnmounted) return;
     shellMenuStatus.value = shellStatus;
@@ -2733,7 +2842,11 @@ onMounted(async () => {
       );
     }
   } catch (err) {
-    if (!isUnmounted) notify(String(err), 'error');
+    if (!isUnmounted) notify(formatUserError(err), 'error');
+  } finally {
+    if (!isUnmounted) {
+      void revealMainWindowOnce();
+    }
   }
 });
 
@@ -2770,7 +2883,7 @@ onBeforeUnmount(() => {
     persistTabsTimer = null;
     persistOpenTabs();
   }
-  for (const timerId of toastTimers) {
+  for (const timerId of toastTimers.values()) {
     window.clearTimeout(timerId);
   }
   toastTimers.clear();

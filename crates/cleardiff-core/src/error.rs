@@ -25,6 +25,9 @@ pub enum CoreError {
 
     #[error("内部错误: {0}")]
     Internal(String),
+
+    #[error("[CLEARDIFF_CANCELLED] 操作已取消 / Operation cancelled")]
+    Cancelled,
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

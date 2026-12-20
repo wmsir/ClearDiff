@@ -815,6 +815,30 @@ export interface FolderCompareRunHooks {
   onScanProgress?: (scanned: number, root: string, rootsDone: number) => void;
 }
 
+interface FolderCompareProgressPayload {
+  jobId: string;
+  phase: 'scan' | 'compare';
+  scanned: number;
+  done: number;
+  total: number;
+  current: string;
+}
+
+function makeAbortError(): Error {
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+export async function cancelScanJob(jobId: string): Promise<boolean> {
+  if (!isTauriRuntime() || !jobId.trim()) return false;
+  try {
+    return await invoke<boolean>('cancel_scan_job_cmd', { jobId });
+  } catch {
+    return false;
+  }
+}
+
 export async function compareFolders(
   leftRoot: string,
   rightRoot: string,
@@ -822,7 +846,56 @@ export async function compareFolders(
   hooks?: FolderCompareRunHooks,
 ): Promise<FolderCompareResult> {
   if (isTauriRuntime()) {
-    return invoke<FolderCompareResult>('compare_folders_cmd', { leftRoot, rightRoot, options });
+    const signal = hooks?.signal;
+    if (signal?.aborted) throw makeAbortError();
+    const jobId = makeUuid();
+    let unlisten: (() => void) | null = null;
+    const onAbort = () => {
+      void cancelScanJob(jobId);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      if (hooks?.onProgress || hooks?.onScanProgress) {
+        try {
+          const { listen } = await import('@tauri-apps/api/event');
+          const off = await listen<FolderCompareProgressPayload>('folder-compare-progress', (ev) => {
+            const p = ev.payload;
+            if (!p || p.jobId !== jobId || signal?.aborted) return;
+            if (p.phase === 'scan') {
+              hooks.onScanProgress?.(p.scanned, '', 0);
+            } else if (p.phase === 'compare') {
+              hooks.onProgress?.(p.done, p.total, p.current);
+            }
+          });
+          if (signal?.aborted) {
+            off();
+            throw makeAbortError();
+          }
+          unlisten = off;
+        } catch (err) {
+          if ((err as { name?: string })?.name === 'AbortError') throw err;
+          // Progress listener is best-effort; continue compare if event API is unavailable
+        }
+      }
+      if (signal?.aborted) throw makeAbortError();
+      return await invoke<FolderCompareResult>('compare_folders_cmd', {
+        leftRoot,
+        rightRoot,
+        options,
+        jobId,
+      });
+    } catch (err) {
+      if (signal?.aborted || String(err).includes('CLEARDIFF_CANCELLED')) {
+        throw makeAbortError();
+      }
+      throw err;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+    }
   }
   const web = await loadWebEngine();
   return web.compareFoldersWeb(leftRoot, rightRoot, options, hooks);
@@ -1439,12 +1512,31 @@ export async function exportFolderDiffCsv(result: FolderCompareResult): Promise<
   return web.exportFolderDiffCsvWeb(result);
 }
 
-export async function findDuplicateFiles(root: string): Promise<DuplicateGroup[]> {
+export async function findDuplicateFiles(
+  root: string,
+  hooks?: { signal?: AbortSignal },
+): Promise<DuplicateGroup[]> {
+  const signal = hooks?.signal;
+  if (signal?.aborted) throw makeAbortError();
   if (isTauriRuntime()) {
-    return invoke<DuplicateGroup[]>('find_duplicate_files_cmd', { root });
+    const jobId = makeUuid();
+    const onAbort = () => {
+      void cancelScanJob(jobId);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await invoke<DuplicateGroup[]>('find_duplicate_files_cmd', { root, jobId });
+    } catch (err) {
+      if (signal?.aborted || String(err).includes('CLEARDIFF_CANCELLED')) {
+        throw makeAbortError();
+      }
+      throw err;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
   }
   const web = await loadWebEngine();
-  return web.findDuplicateFilesWeb(root);
+  return web.findDuplicateFilesWeb(root, signal);
 }
 
 export async function inspectGitRepo(path: string): Promise<GitRepoInfo> {

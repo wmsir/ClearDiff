@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cleardiff_core::{
     archive_kind_from_name, clean_display_path, decode_bytes, decode_bytes_raw, is_archive_path,
@@ -164,6 +166,21 @@ pub struct DuplicateGroup {
     pub paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderCompareProgress {
+    pub phase: String,
+    pub scanned: usize,
+    pub done: usize,
+    pub total: usize,
+    pub current: String,
+}
+
+#[inline]
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ScannedItem {
     pub rel_path: String,
@@ -215,6 +232,20 @@ pub(crate) fn scan_directory(
     include_set: Option<&GlobSet>,
     exclude_set: Option<&GlobSet>,
 ) -> CoreResult<BTreeMap<String, ScannedItem>> {
+    scan_directory_cancellable(root, opts, include_set, exclude_set, None, None)
+}
+
+pub(crate) fn scan_directory_cancellable(
+    root: &Path,
+    opts: &FolderCompareOptions,
+    include_set: Option<&GlobSet>,
+    exclude_set: Option<&GlobSet>,
+    cancel: Option<&AtomicBool>,
+    on_item: Option<&(dyn Fn() + Sync)>,
+) -> CoreResult<BTreeMap<String, ScannedItem>> {
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     if !root.exists() {
         return Err(CoreError::NotFound(root.display().to_string()));
     }
@@ -238,6 +269,9 @@ pub(crate) fn scan_directory(
     }
 
     let it = walker.into_iter().filter_entry(|entry| {
+        if is_cancelled(cancel) {
+            return false;
+        }
         if entry.depth() == 0 {
             return true;
         }
@@ -254,6 +288,9 @@ pub(crate) fn scan_directory(
     });
 
     for entry in it.flatten() {
+        if is_cancelled(cancel) {
+            return Err(CoreError::Cancelled);
+        }
         if entry.depth() == 0 {
             continue;
         }
@@ -314,6 +351,13 @@ pub(crate) fn scan_directory(
                 is_binary: None,
             },
         );
+        if let Some(cb) = on_item {
+            cb();
+        }
+    }
+
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
     }
 
     Ok(map)
@@ -366,6 +410,16 @@ fn read_chunk_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<u
 }
 
 pub(crate) fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
+    compute_file_crc32_cancellable(item, None)
+}
+
+fn compute_file_crc32_cancellable(
+    item: &ScannedItem,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<u32> {
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     if let Some(c) = item.meta.crc32 {
         return Ok(c);
     }
@@ -378,6 +432,9 @@ pub(crate) fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
     let mut hasher = crc32fast::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if is_cancelled(cancel) {
+            return Err(CoreError::Cancelled);
+        }
         let n = read_chunk_full(&mut reader, &mut buf)?;
         if n == 0 {
             break;
@@ -388,6 +445,16 @@ pub(crate) fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
 }
 
 pub(crate) fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
+    compute_file_sha256_cancellable(item, None)
+}
+
+fn compute_file_sha256_cancellable(
+    item: &ScannedItem,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<[u8; 32]> {
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     if let Some(digest) = item.sha256 {
         return Ok(digest);
     }
@@ -402,6 +469,9 @@ pub(crate) fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if is_cancelled(cancel) {
+            return Err(CoreError::Cancelled);
+        }
         let n = read_chunk_full(&mut reader, &mut buf)?;
         if n == 0 {
             break;
@@ -412,6 +482,17 @@ pub(crate) fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
 }
 
 pub(crate) fn compare_binary_streams(left: &ScannedItem, right: &ScannedItem) -> CoreResult<bool> {
+    compare_binary_streams_cancellable(left, right, None)
+}
+
+fn compare_binary_streams_cancellable(
+    left: &ScannedItem,
+    right: &ScannedItem,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<bool> {
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     if left.meta.size != right.meta.size {
         return Ok(false);
     }
@@ -424,8 +505,8 @@ pub(crate) fn compare_binary_streams(left: &ScannedItem, right: &ScannedItem) ->
     // Fast-path precomputed SHA-256 (avoids re-decompressing .tar/.tar.gz/.7z per entry)
     match (left.sha256, right.sha256) {
         (Some(hl), Some(hr)) => return Ok(hl == hr),
-        (Some(hl), None) => return Ok(hl == compute_file_sha256(right)?),
-        (None, Some(hr)) => return Ok(compute_file_sha256(left)? == hr),
+        (Some(hl), None) => return Ok(hl == compute_file_sha256_cancellable(right, cancel)?),
+        (None, Some(hr)) => return Ok(compute_file_sha256_cancellable(left, cancel)? == hr),
         (None, None) => {}
     }
     if left.meta.is_archive_entry || right.meta.is_archive_entry {
@@ -436,6 +517,9 @@ pub(crate) fn compare_binary_streams(left: &ScannedItem, right: &ScannedItem) ->
     let mut bl = [0u8; 64 * 1024];
     let mut br = [0u8; 64 * 1024];
     loop {
+        if is_cancelled(cancel) {
+            return Err(CoreError::Cancelled);
+        }
         let nl = read_chunk_full(&mut fl, &mut bl)?;
         let nr = read_chunk_full(&mut fr, &mut br)?;
         if nl != nr || bl[..nl] != br[..nr] {
@@ -452,6 +536,19 @@ pub(crate) fn compare_file_pair(
     right: &ScannedItem,
     opts: &FolderCompareOptions,
 ) -> (FolderDiffStatus, Option<String>) {
+    compare_file_pair_cancellable(left, right, opts, None)
+        .unwrap_or((FolderDiffStatus::Error, None))
+}
+
+fn compare_file_pair_cancellable(
+    left: &ScannedItem,
+    right: &ScannedItem,
+    opts: &FolderCompareOptions,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<(FolderDiffStatus, Option<String>)> {
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     let tol_ms = opts.timestamp_tolerance_secs.max(0).saturating_mul(1000);
     let delta_ms = left.meta.modified_ms.saturating_sub(right.meta.modified_ms);
     let newer_status = if delta_ms > tol_ms {
@@ -465,50 +562,63 @@ pub(crate) fn compare_file_pair(
     match opts.criteria {
         CompareCriteria::TimestampSize => {
             if left.meta.size == right.meta.size && delta_ms.abs() <= tol_ms {
-                (FolderDiffStatus::Same, None)
+                Ok((FolderDiffStatus::Same, None))
             } else if delta_ms > tol_ms {
                 let msg = if left.meta.size != right.meta.size {
                     "大小不同 · 左侧较新"
                 } else {
                     "左侧较新"
                 };
-                (FolderDiffStatus::LeftNewer, Some(msg.into()))
+                Ok((FolderDiffStatus::LeftNewer, Some(msg.into())))
             } else if delta_ms < -tol_ms {
                 let msg = if left.meta.size != right.meta.size {
                     "大小不同 · 右侧较新"
                 } else {
                     "右侧较新"
                 };
-                (FolderDiffStatus::RightNewer, Some(msg.into()))
+                Ok((FolderDiffStatus::RightNewer, Some(msg.into())))
             } else {
-                (FolderDiffStatus::Diff, Some("文件大小不同".into()))
+                Ok((FolderDiffStatus::Diff, Some("文件大小不同".into())))
             }
         }
-        CompareCriteria::Binary => match compare_binary_streams(left, right) {
-            Ok(true) => (FolderDiffStatus::Same, None),
-            Ok(false) => (newer_status, Some("二进制内容不同".into())),
-            Err(e) => (FolderDiffStatus::Error, Some(e.to_string())),
+        CompareCriteria::Binary => match compare_binary_streams_cancellable(left, right, cancel) {
+            Ok(true) => Ok((FolderDiffStatus::Same, None)),
+            Ok(false) => Ok((newer_status, Some("二进制内容不同".into()))),
+            Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+            Err(e) => Ok((FolderDiffStatus::Error, Some(e.to_string()))),
         },
         CompareCriteria::Crc32 => {
             if left.meta.size != right.meta.size {
-                return (newer_status, Some("大小/CRC 不同".into()));
+                return Ok((newer_status, Some("大小/CRC 不同".into())));
             }
-            match (compute_file_crc32(left), compute_file_crc32(right)) {
+            match (
+                compute_file_crc32_cancellable(left, cancel),
+                compute_file_crc32_cancellable(right, cancel),
+            ) {
                 (Ok(cl), Ok(cr)) if cl == cr => {
-                    (FolderDiffStatus::Same, Some(format!("CRC:{cl:08X}")))
+                    Ok((FolderDiffStatus::Same, Some(format!("CRC:{cl:08X}"))))
                 }
-                (Ok(cl), Ok(cr)) => (newer_status, Some(format!("CRC {cl:08X} ≠ {cr:08X}"))),
-                (Err(e), _) | (_, Err(e)) => (FolderDiffStatus::Error, Some(e.to_string())),
+                (Ok(cl), Ok(cr)) => Ok((newer_status, Some(format!("CRC {cl:08X} ≠ {cr:08X}")))),
+                (Err(CoreError::Cancelled), _) | (_, Err(CoreError::Cancelled)) => {
+                    Err(CoreError::Cancelled)
+                }
+                (Err(e), _) | (_, Err(e)) => Ok((FolderDiffStatus::Error, Some(e.to_string()))),
             }
         }
         CompareCriteria::Sha256 => {
             if left.meta.size != right.meta.size {
-                return (newer_status, Some("大小/SHA-256 不同".into()));
+                return Ok((newer_status, Some("大小/SHA-256 不同".into())));
             }
-            match (compute_file_sha256(left), compute_file_sha256(right)) {
-                (Ok(hl), Ok(hr)) if hl == hr => (FolderDiffStatus::Same, None),
-                (Ok(_), Ok(_)) => (newer_status, Some("SHA-256 不同".into())),
-                (Err(e), _) | (_, Err(e)) => (FolderDiffStatus::Error, Some(e.to_string())),
+            match (
+                compute_file_sha256_cancellable(left, cancel),
+                compute_file_sha256_cancellable(right, cancel),
+            ) {
+                (Ok(hl), Ok(hr)) if hl == hr => Ok((FolderDiffStatus::Same, None)),
+                (Ok(_), Ok(_)) => Ok((newer_status, Some("SHA-256 不同".into()))),
+                (Err(CoreError::Cancelled), _) | (_, Err(CoreError::Cancelled)) => {
+                    Err(CoreError::Cancelled)
+                }
+                (Err(e), _) | (_, Err(e)) => Ok((FolderDiffStatus::Error, Some(e.to_string()))),
             }
         }
         CompareCriteria::RulesBased => {
@@ -536,14 +646,17 @@ pub(crate) fn compare_file_pair(
                 if left.meta.size == right.meta.size {
                     if let (Some(hl), Some(hr)) = (left.sha256, right.sha256) {
                         if hl == hr {
-                            return (FolderDiffStatus::Same, None);
+                            return Ok((FolderDiffStatus::Same, None));
                         }
                     }
                 }
                 return match (read_item_bytes(left), read_item_bytes(right)) {
                     (Ok(bl), Ok(br)) => {
+                        if is_cancelled(cancel) {
+                            return Err(CoreError::Cancelled);
+                        }
                         if bl == br {
-                            return (FolderDiffStatus::Same, None);
+                            return Ok((FolderDiffStatus::Same, None));
                         }
                         let ext_l =
                             cleardiff_core::document::extract_document_bytes(left_doc_name, &bl);
@@ -555,18 +668,18 @@ pub(crate) fn compare_file_pair(
                                 fast_opts.compute_inline = false;
                                 let diff = diff_texts(&dl.text, &dr.text, &fast_opts);
                                 if diff.stats.total_hunks == 0 {
-                                    (FolderDiffStatus::Same, Some("文档正文按规则一致".into()))
+                                    Ok((FolderDiffStatus::Same, Some("文档正文按规则一致".into())))
                                 } else {
-                                    (
+                                    Ok((
                                         newer_status,
                                         Some(format!("{} 处文档正文差异", diff.stats.total_hunks)),
-                                    )
+                                    ))
                                 }
                             }
-                            _ => (newer_status, Some("二进制不同".into())),
+                            _ => Ok((newer_status, Some("二进制不同".into()))),
                         }
                     }
-                    (Err(e), _) | (_, Err(e)) => (FolderDiffStatus::Error, Some(e.to_string())),
+                    (Err(e), _) | (_, Err(e)) => Ok((FolderDiffStatus::Error, Some(e.to_string()))),
                 };
             }
 
@@ -576,27 +689,31 @@ pub(crate) fn compare_file_pair(
                 || sniff_item_is_binary(left) == Some(true)
                 || sniff_item_is_binary(right) == Some(true)
             {
-                return match compare_binary_streams(left, right) {
-                    Ok(true) => (FolderDiffStatus::Same, None),
-                    Ok(false) => (newer_status, Some("二进制不同".into())),
-                    Err(e) => (FolderDiffStatus::Error, Some(e.to_string())),
+                return match compare_binary_streams_cancellable(left, right, cancel) {
+                    Ok(true) => Ok((FolderDiffStatus::Same, None)),
+                    Ok(false) => Ok((newer_status, Some("二进制不同".into()))),
+                    Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+                    Err(e) => Ok((FolderDiffStatus::Error, Some(e.to_string()))),
                 };
             }
             // Fast-path byte-identical files using precomputed digests before full decode/diff
             if left.meta.size == right.meta.size {
                 if let (Some(hl), Some(hr)) = (left.sha256, right.sha256) {
                     if hl == hr {
-                        return (FolderDiffStatus::Same, None);
+                        return Ok((FolderDiffStatus::Same, None));
                     }
                 }
             }
             match (read_item_bytes(left), read_item_bytes(right)) {
                 (Ok(bl), Ok(br)) => {
+                    if is_cancelled(cancel) {
+                        return Err(CoreError::Cancelled);
+                    }
                     if bl == br {
-                        return (FolderDiffStatus::Same, None);
+                        return Ok((FolderDiffStatus::Same, None));
                     }
                     if is_probably_binary(&bl) || is_probably_binary(&br) {
-                        return (newer_status, Some("二进制不同".into()));
+                        return Ok((newer_status, Some("二进制不同".into())));
                     }
                     let (tl, tr) = if opts.text_rules.ignore_line_endings {
                         let (l, _, _, _) = decode_bytes(&bl, None);
@@ -611,15 +728,15 @@ pub(crate) fn compare_file_pair(
                     fast_opts.compute_inline = false;
                     let diff = diff_texts(&tl, &tr, &fast_opts);
                     if diff.stats.total_hunks == 0 {
-                        (FolderDiffStatus::Same, Some("按规则一致".into()))
+                        Ok((FolderDiffStatus::Same, Some("按规则一致".into())))
                     } else {
-                        (
+                        Ok((
                             newer_status,
                             Some(format!("{} 处文本差异", diff.stats.total_hunks)),
-                        )
+                        ))
                     }
                 }
-                (Err(e), _) | (_, Err(e)) => (FolderDiffStatus::Error, Some(e.to_string())),
+                (Err(e), _) | (_, Err(e)) => Ok((FolderDiffStatus::Error, Some(e.to_string()))),
             }
         }
     }
@@ -718,7 +835,11 @@ fn detect_renamed_files(
     nodes: &mut [FolderEntryNode],
     left_map: &BTreeMap<String, ScannedItem>,
     right_map: &BTreeMap<String, ScannedItem>,
-) -> usize {
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<usize> {
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     let mut left_by_size: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     let mut right_by_size: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
 
@@ -755,7 +876,7 @@ fn detect_renamed_files(
         }
     }
     if left_candidates.is_empty() || right_candidates.is_empty() {
-        return 0;
+        return Ok(0);
     }
 
     // Stage 2: fast 8KB head+tail partial hash pre-filter for large disk files (> 8KB)
@@ -791,17 +912,29 @@ fn detect_renamed_files(
         let l_part: Vec<((u64, [u8; 32]), usize)> = left_large
             .into_par_iter()
             .filter_map(|(size, idx)| {
+                if is_cancelled(cancel) {
+                    return None;
+                }
                 let item = left_map.get(&nodes[idx].rel_path)?;
                 partial_hash_item(item).ok().map(|h| ((size, h), idx))
             })
             .collect();
+        if is_cancelled(cancel) {
+            return Err(CoreError::Cancelled);
+        }
         let r_part: Vec<((u64, [u8; 32]), usize)> = right_large
             .into_par_iter()
             .filter_map(|(size, idx)| {
+                if is_cancelled(cancel) {
+                    return None;
+                }
                 let item = right_map.get(&nodes[idx].rel_path)?;
                 partial_hash_item(item).ok().map(|h| ((size, h), idx))
             })
             .collect();
+        if is_cancelled(cancel) {
+            return Err(CoreError::Cancelled);
+        }
         let r_keys: BTreeSet<(u64, [u8; 32])> = r_part.iter().map(|(k, _)| *k).collect();
         let mut l_matched_keys: BTreeSet<(u64, [u8; 32])> = BTreeSet::new();
         for (k, idx) in l_part {
@@ -826,23 +959,39 @@ fn detect_renamed_files(
     let left_hashed: Vec<((u64, [u8; 32]), usize)> = left_small_or_surviving
         .into_par_iter()
         .filter_map(|(size, idx)| {
+            if is_cancelled(cancel) {
+                return None;
+            }
             if size == 0 {
                 return Some(((0, zero_hash), idx));
             }
             let item = left_map.get(&nodes[idx].rel_path)?;
-            compute_file_sha256(item).ok().map(|h| ((size, h), idx))
+            compute_file_sha256_cancellable(item, cancel)
+                .ok()
+                .map(|h| ((size, h), idx))
         })
         .collect();
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     let right_hashed: Vec<((u64, [u8; 32]), usize)> = right_small_or_surviving
         .into_par_iter()
         .filter_map(|(size, idx)| {
+            if is_cancelled(cancel) {
+                return None;
+            }
             if size == 0 {
                 return Some(((0, zero_hash), idx));
             }
             let item = right_map.get(&nodes[idx].rel_path)?;
-            compute_file_sha256(item).ok().map(|h| ((size, h), idx))
+            compute_file_sha256_cancellable(item, cancel)
+                .ok()
+                .map(|h| ((size, h), idx))
         })
         .collect();
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
 
     let mut left_buckets: BTreeMap<(u64, [u8; 32]), Vec<usize>> = BTreeMap::new();
     for (key, idx) in left_hashed {
@@ -905,7 +1054,7 @@ fn detect_renamed_files(
         nodes[ri].detail = Some(format!("重命名/移动 ← {l_rel}"));
     }
 
-    pairs.len()
+    Ok(pairs.len())
 }
 
 pub fn compare_folders(
@@ -913,19 +1062,90 @@ pub fn compare_folders(
     right_root: &Path,
     opts: &FolderCompareOptions,
 ) -> CoreResult<FolderCompareResult> {
-    let started = std::time::Instant::now();
+    compare_folders_with_control(
+        left_root,
+        right_root,
+        opts,
+        None,
+        None::<fn(FolderCompareProgress)>,
+    )
+}
+
+pub fn compare_folders_with_control<F>(
+    left_root: &Path,
+    right_root: &Path,
+    opts: &FolderCompareOptions,
+    cancel: Option<&AtomicBool>,
+    on_progress: Option<F>,
+) -> CoreResult<FolderCompareResult>
+where
+    F: Fn(FolderCompareProgress) + Sync,
+{
+    let started = Instant::now();
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     validate_path(left_root)?;
     validate_path(right_root)?;
 
     let include_set = build_globset(&opts.include_masks);
     let exclude_set = build_globset(&opts.exclude_masks);
 
+    const PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
+    let scanned_counter = AtomicUsize::new(0);
+    let last_emit = Mutex::new(
+        Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now),
+    );
+    let on_scan_item = || {
+        let count = scanned_counter.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        if count.trailing_zeros() >= 5 {
+            if let Some(ref cb) = on_progress {
+                if let Ok(mut last) = last_emit.try_lock() {
+                    if last.elapsed() >= PROGRESS_INTERVAL {
+                        *last = Instant::now();
+                        cb(FolderCompareProgress {
+                            phase: "scan".to_string(),
+                            scanned: count,
+                            done: 0,
+                            total: 0,
+                            current: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    };
+    let scan_cb: Option<&(dyn Fn() + Sync)> = on_progress.as_ref().map(|_| &on_scan_item as &(dyn Fn() + Sync));
+
     let (left_res, right_res) = rayon::join(
-        || scan_directory(left_root, opts, include_set.as_ref(), exclude_set.as_ref()),
-        || scan_directory(right_root, opts, include_set.as_ref(), exclude_set.as_ref()),
+        || {
+            scan_directory_cancellable(
+                left_root,
+                opts,
+                include_set.as_ref(),
+                exclude_set.as_ref(),
+                cancel,
+                scan_cb,
+            )
+        },
+        || {
+            scan_directory_cancellable(
+                right_root,
+                opts,
+                include_set.as_ref(),
+                exclude_set.as_ref(),
+                cancel,
+                scan_cb,
+            )
+        },
     );
     let left_map = left_res?;
     let right_map = right_res?;
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
 
     let mut all_keys: BTreeSet<String> = BTreeSet::new();
     for k in left_map.keys() {
@@ -936,11 +1156,25 @@ pub fn compare_folders(
     }
 
     let key_vec: Vec<String> = all_keys.into_iter().collect();
+    let total_keys = key_vec.len();
+    if let Some(ref cb) = on_progress {
+        cb(FolderCompareProgress {
+            phase: "scan".to_string(),
+            scanned: total_keys,
+            done: 0,
+            total: total_keys,
+            current: String::new(),
+        });
+    }
 
+    let done_counter = AtomicUsize::new(0);
     // Evaluate every node in parallel via rayon
     let mut nodes: Vec<FolderEntryNode> = key_vec
         .par_iter()
-        .map(|rel| {
+        .map(|rel| -> CoreResult<FolderEntryNode> {
+            if is_cancelled(cancel) {
+                return Err(CoreError::Cancelled);
+            }
             let l_opt = left_map.get(rel);
             let r_opt = right_map.get(rel);
             let is_dir = l_opt.map(|x| x.meta.is_dir).unwrap_or(false)
@@ -964,7 +1198,7 @@ pub fn compare_folders(
                             true,
                         )
                     } else {
-                        let (st, det) = compare_file_pair(l, r, opts);
+                        let (st, det) = compare_file_pair_cancellable(l, r, opts, cancel)?;
                         let is_content_diff = match opts.criteria {
                             CompareCriteria::TimestampSize => l.meta.size != r.meta.size,
                             CompareCriteria::Binary
@@ -982,7 +1216,32 @@ pub fn compare_folders(
                 (None, None) => unreachable!(),
             };
 
-            FolderEntryNode {
+            let done = done_counter.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            if let Some(ref cb) = on_progress {
+                let emit_now = if done == total_keys {
+                    true
+                } else if let Ok(mut last) = last_emit.try_lock() {
+                    if last.elapsed() >= PROGRESS_INTERVAL {
+                        *last = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if emit_now {
+                    cb(FolderCompareProgress {
+                        phase: "compare".to_string(),
+                        scanned: total_keys,
+                        done,
+                        total: total_keys,
+                        current: rel.clone(),
+                    });
+                }
+            }
+
+            Ok(FolderEntryNode {
                 rel_path: rel.clone(),
                 name,
                 parent_rel,
@@ -996,16 +1255,20 @@ pub fn compare_folders(
                 paired_rel_path: None,
                 content_diff,
                 diff_child_count: 0,
-            }
+            })
         })
-        .collect();
+        .collect::<CoreResult<Vec<FolderEntryNode>>>()?;
+
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
 
     // Sort directories before files within each parent directory (strictly transitive)
     nodes.sort_by(|a, b| compare_tree_paths(&a.rel_path, a.is_dir, &b.rel_path, b.is_dir));
 
     // Optional renamed/moved detection before parent folder status bubbling
     let renamed_pairs = if opts.detect_renames {
-        detect_renamed_files(&mut nodes, &left_map, &right_map)
+        detect_renamed_files(&mut nodes, &left_map, &right_map, cancel)?
     } else {
         0
     };
@@ -1369,12 +1632,21 @@ pub fn export_folder_diff_csv(result: &FolderCompareResult) -> String {
     out
 }
 
-fn hash_path_sha256_hex(path: &Path) -> CoreResult<String> {
+fn hash_path_sha256_hex_cancellable(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<String> {
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if is_cancelled(cancel) {
+            return Err(CoreError::Cancelled);
+        }
         let n = read_chunk_full(&mut reader, &mut buf)?;
         if n == 0 {
             break;
@@ -1397,6 +1669,16 @@ const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
 /// (3) full parallel streaming SHA-256 only on colliding buckets.
 /// Returned groups are sorted by wasted bytes (`size * (paths.len() - 1)`) descending.
 pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
+    find_duplicate_files_cancellable(root, None)
+}
+
+pub fn find_duplicate_files_cancellable(
+    root: &Path,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<Vec<DuplicateGroup>> {
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     validate_path(root)?;
     if !root.exists() {
         return Err(CoreError::NotFound(root.display().to_string()));
@@ -1409,7 +1691,14 @@ pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
     }
 
     let mut by_size: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
-    for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
+    let walker = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|_| !is_cancelled(cancel));
+    for entry in walker.flatten() {
+        if is_cancelled(cancel) {
+            return Err(CoreError::Cancelled);
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -1420,6 +1709,9 @@ pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
             .entry(meta.len())
             .or_default()
             .push(entry.into_path());
+    }
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
     }
 
     let mut by_hash: BTreeMap<(u64, String), Vec<String>> = BTreeMap::new();
@@ -1450,11 +1742,17 @@ pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
     let large_partial: Vec<((u64, [u8; 32]), PathBuf)> = large_candidates
         .into_par_iter()
         .filter_map(|(size, path)| {
+            if is_cancelled(cancel) {
+                return None;
+            }
             partial_hash_path(&path, size)
                 .ok()
                 .map(|h| ((size, h), path))
         })
         .collect();
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
     let mut partial_buckets: BTreeMap<(u64, [u8; 32]), Vec<PathBuf>> = BTreeMap::new();
     for (k, p) in large_partial {
         partial_buckets.entry(k).or_default().push(p);
@@ -1471,11 +1769,17 @@ pub fn find_duplicate_files(root: &Path) -> CoreResult<Vec<DuplicateGroup>> {
     let hashed: Vec<((u64, String), String)> = small_candidates
         .into_par_iter()
         .filter_map(|(size, path)| {
-            hash_path_sha256_hex(&path)
+            if is_cancelled(cancel) {
+                return None;
+            }
+            hash_path_sha256_hex_cancellable(&path, cancel)
                 .ok()
                 .map(|sha256| ((size, sha256), clean_display_path(&path)))
         })
         .collect();
+    if is_cancelled(cancel) {
+        return Err(CoreError::Cancelled);
+    }
 
     for (key, display_path) in hashed {
         by_hash.entry(key).or_default().push(display_path);

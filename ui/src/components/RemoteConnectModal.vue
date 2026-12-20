@@ -2,6 +2,7 @@
 import { ref, watch } from 'vue';
 import { t, tr } from '../i18n';
 import { appConfirm } from '../composables/useAppDialog';
+import { formatUserError } from '../utils/errors';
 import {
   deleteRemoteProfile,
   listRemoteProfiles,
@@ -55,7 +56,7 @@ async function refreshProfiles() {
   try {
     profiles.value = await listRemoteProfiles();
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     loading.value = false;
   }
@@ -107,7 +108,7 @@ async function handleSave() {
     await refreshProfiles();
     emit('notify', t('remoteSavedOk'), 'success');
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     saving.value = false;
   }
@@ -167,20 +168,34 @@ async function handleTest() {
       );
       return;
     }
-    emit('notify', raw, 'error');
+    emit('notify', formatUserError(err), 'error');
   } finally {
     testing.value = false;
   }
 }
 
 async function handleDelete(id: string) {
+  const target = profiles.value.find((p) => p.id === id);
+  const label = target?.name?.trim() || id;
+  const ok = await appConfirm(
+    tr(
+      `确定删除远程连接配置「${label}」及其已保存的凭据吗？此操作无法撤销。`,
+      `Delete remote profile "${label}" and its stored credentials? This action cannot be undone.`,
+    ),
+    {
+      title: t('remoteDeleteBtn'),
+      confirmText: t('remoteDeleteBtn'),
+      danger: true,
+    },
+  );
+  if (!ok) return;
   try {
     await deleteRemoteProfile(id);
     if (form.value.id === id) resetNew();
     await refreshProfiles();
     emit('notify', t('remoteDeletedOk'), 'info');
   } catch (err) {
-    emit('notify', String(err), 'error');
+    emit('notify', formatUserError(err), 'error');
   }
 }
 
