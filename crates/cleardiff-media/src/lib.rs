@@ -1423,13 +1423,18 @@ mod tests {
 
     #[test]
     fn auto_align_and_offset_diff_recover_shifted_image() {
-        let mut left = RgbaImage::from_pixel(40, 40, image::Rgba([20, 20, 20, 255]));
-        let mut right = RgbaImage::from_pixel(40, 40, image::Rgba([20, 20, 20, 255]));
-        // Draw a distinct bright block at (12..22, 14..24) in left, and shifted by (-3, -2) in right.
-        for y in 14..24 {
-            for x in 12..22 {
-                left.put_pixel(x, y, image::Rgba([240, 80, 30, 255]));
-                right.put_pixel(x - 3, y - 2, image::Rgba([240, 80, 30, 255]));
+        let mut left = RgbaImage::from_pixel(48, 48, image::Rgba([20, 20, 20, 255]));
+        let mut right = RgbaImage::from_pixel(48, 48, image::Rgba([20, 20, 20, 255]));
+        // Draw a rich 28x28 checkerboard block in left, shifted by (-3, -2) in right.
+        for y in 10..38 {
+            for x in 10..38 {
+                let px = if ((x + y) / 2) % 2 == 0 {
+                    image::Rgba([240, 80, 30, 255])
+                } else {
+                    image::Rgba([40, 180, 230, 255])
+                };
+                left.put_pixel(x, y, px);
+                right.put_pixel(x - 3, y - 2, px);
             }
         }
         let aligned = auto_align_rgba(&left, &right, 8);
@@ -1457,6 +1462,8 @@ mod tests {
                 ..Default::default()
             },
         );
+        // Unaligned has >500 interior diffs; aligned has only the 3px left + 2px top border overhang (234 px).
+        assert_eq!(aligned_stats.mismatched_pixels, 3 * 48 + 2 * 48 - 6);
         assert!(unaligned_stats.mismatched_pixels > aligned_stats.mismatched_pixels);
     }
 }
