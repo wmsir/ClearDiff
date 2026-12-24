@@ -8,9 +8,10 @@ pub mod sync;
 pub use archive::MAX_ARCHIVE_ENTRY_BYTES;
 pub use compare::{
     compare_folders, compare_folders_with_control, export_folder_diff_csv, export_folder_diff_html,
-    export_folder_diff_html_localized, find_duplicate_files, find_duplicate_files_cancellable,
-    CompareCriteria, DuplicateGroup, FolderCompareOptions, FolderCompareProgress,
-    FolderCompareResult, FolderCompareStats, FolderDiffStatus, FolderEntryNode, SideFileMeta,
+    export_folder_diff_html_localized, export_folder_diff_patch, find_duplicate_files,
+    find_duplicate_files_cancellable, CompareCriteria, DuplicateGroup, FolderCompareOptions,
+    FolderCompareProgress, FolderCompareResult, FolderCompareStats, FolderDiffStatus,
+    FolderEntryNode, SideFileMeta,
 };
 pub use merge::{
     compare_folders_three_way, execute_folder_merge, execute_folder_merge_with_options,
@@ -18,8 +19,9 @@ pub use merge::{
     FolderMergeStats, FolderMergeStatus,
 };
 pub use ops::{
-    copy_path, create_dir_path, delete_path, delete_path_with_mode, read_archive_entry_bytes,
-    rename_path, touch_path,
+    batch_rename_entries, copy_entries_to_folder, copy_path, create_dir_path, delete_path,
+    delete_path_with_mode, read_archive_entry_bytes, rename_path, touch_path, BatchRenameCase,
+    BatchRenameItem, BatchRenameOptions, BatchRenameReport, CopyToFolderReport,
 };
 pub use snapshot::{
     compute_file_checksum, create_folder_snapshot, save_folder_snapshot, FileChecksumDto,

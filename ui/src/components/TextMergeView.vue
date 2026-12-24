@@ -3,9 +3,9 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, trigge
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { t, tr } from '../i18n';
-import { mergeThreeWay, pickFile, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
+import { exportThreeWayMergeHtml, mergeThreeWayEx, pickFile, readTextFile, saveExportReport, saveFileDialog, saveTextFile } from '../api/ipc';
 import { isDocumentPath, plainExportName } from '../utils/documentText';
-import type { MergeHunk, MergeResolution, SessionKind, ThreeWayMergeResult } from '../api/types';
+import type { InlineSpan, MergeHunk, MergeResolution, SessionKind, ThreeWayMergeResult } from '../api/types';
 import { basename, countLines } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
 import {
@@ -97,7 +97,48 @@ const extractionTitle = computed(() =>
 );
 
 const localWordWrap = ref(Boolean(props.wordWrap));
+const mergeIgnoreCase = ref(false);
+const mergeIgnoreWhitespace = ref(false);
 const showLineNums = computed(() => props.showLineNumbers !== false);
+
+/** Lightweight character/prefix-suffix inline diff highlighting for 3-way conflict panes vs Base. */
+function inlineSpansAgainst(line: string, refLine: string | undefined): InlineSpan[] {
+  if (refLine === undefined || refLine === line) return [{ text: line || ' ', changed: false }];
+  let p = 0;
+  const maxP = Math.min(line.length, refLine.length);
+  while (p < maxP && line.charCodeAt(p) === refLine.charCodeAt(p)) p++;
+  let s = 0;
+  while (
+    s < line.length - p &&
+    s < refLine.length - p &&
+    line.charCodeAt(line.length - 1 - s) === refLine.charCodeAt(refLine.length - 1 - s)
+  ) {
+    s++;
+  }
+  const out: InlineSpan[] = [];
+  if (p > 0) out.push({ text: line.slice(0, p), changed: false });
+  const mid = line.slice(p, line.length - s);
+  if (mid.length > 0) out.push({ text: mid, changed: true });
+  if (s > 0) out.push({ text: line.slice(line.length - s), changed: false });
+  return out.length > 0 ? out : [{ text: line || ' ', changed: false }];
+}
+
+async function doExportMergeHtml() {
+  if (!result.value) return;
+  try {
+    const html = await exportThreeWayMergeHtml(
+      t('textMerge'),
+      leftPathIn.value || 'LEFT',
+      basePathIn.value || 'BASE',
+      rightPathIn.value || 'RIGHT',
+      result.value,
+    );
+    const saved = await saveExportReport(`merge-report-${Date.now()}.html`, html, 'HTML Report', ['html']);
+    if (saved) emit('notify', `${t('exportHtml')}: ${saved}`, 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
 watch(
   () => props.wordWrap,
   (v) => {
@@ -429,7 +470,10 @@ async function loadAllAndMerge(promptIfDirty = false) {
 async function recomputeMerge(existingSeq?: number) {
   const seq = existingSeq ?? ++mergeSeq;
   try {
-    const merged = await mergeThreeWay(leftText.value, baseText.value, rightText.value);
+    const merged = await mergeThreeWayEx(leftText.value, baseText.value, rightText.value, {
+      ignoreCase: mergeIgnoreCase.value,
+      ignoreWhitespace: mergeIgnoreWhitespace.value,
+    });
     if (seq !== mergeSeq) return;
     result.value = merged;
     customOutputText.value = merged.mergedText;
@@ -1079,6 +1123,12 @@ onBeforeUnmount(() => {
       >
         ↩ {{ tr('软换行', 'Wrap') }}
       </button>
+      <label class="tm-rule-check">
+        <input v-model="mergeIgnoreCase" type="checkbox" @change="recomputeMerge()" /> {{ t('ignoreCase') }}
+      </label>
+      <label class="tm-rule-check">
+        <input v-model="mergeIgnoreWhitespace" type="checkbox" @change="recomputeMerge()" /> {{ t('wsAll') }}
+      </label>
       <button class="btn sm" :class="{ active: customOutputMode }" @click="customOutputMode = !customOutputMode">
         <Icon name="edit" :size="13" />
         {{ customOutputMode ? tr('返回块视图', 'Block Preview') : tr('自由编辑输出', 'Free Edit Output') }}
@@ -1096,6 +1146,14 @@ onBeforeUnmount(() => {
         @click="mergeSearchOpen ? closeMergeSearch() : openMergeSearch()"
       >
         <Icon name="search" :size="13" /> {{ tr('查找', 'Find') }}
+      </button>
+      <button
+        class="btn sm"
+        :disabled="!result"
+        :title="t('exportHtml')"
+        @click="doExportMergeHtml"
+      >
+        <Icon name="download" :size="13" /> {{ t('exportHtml') }}
       </button>
       <button class="btn primary sm" :title="tr('保存合并输出 (Ctrl+S)', 'Save Merged Output (Ctrl+S)')" @click="saveMergedOutput">
         <Icon name="save" :size="13" /> {{ tr('保存合并输出', 'Save Merged') }}
@@ -1275,7 +1333,16 @@ onBeforeUnmount(() => {
               <template v-if="hunk.leftLines.length > 0">
                 <div v-for="(line, li) in hunk.leftLines" :key="li" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.leftStart + li }}</span>
-                  <span class="mh-code">{{ line || ' ' }}</span>
+                  <span class="mh-code">
+                    <template v-if="hunk.kind !== 'equal'">
+                      <span
+                        v-for="(sp, si) in inlineSpansAgainst(line, hunk.baseLines[li])"
+                        :key="si"
+                        :class="{ 'mh-hl-l': sp.changed }"
+                      >{{ sp.text }}</span>
+                    </template>
+                    <template v-else>{{ line || ' ' }}</template>
+                  </span>
                 </div>
               </template>
               <div v-else class="mh-line" :class="{ 'no-ln': !showLineNums }">
@@ -1299,7 +1366,16 @@ onBeforeUnmount(() => {
               <template v-if="hunk.rightLines.length > 0">
                 <div v-for="(line, ri) in hunk.rightLines" :key="ri" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.rightStart + ri }}</span>
-                  <span class="mh-code">{{ line || ' ' }}</span>
+                  <span class="mh-code">
+                    <template v-if="hunk.kind !== 'equal'">
+                      <span
+                        v-for="(sp, si) in inlineSpansAgainst(line, hunk.baseLines[ri])"
+                        :key="si"
+                        :class="{ 'mh-hl-r': sp.changed }"
+                      >{{ sp.text }}</span>
+                    </template>
+                    <template v-else>{{ line || ' ' }}</template>
+                  </span>
                 </div>
               </template>
               <div v-else class="mh-line" :class="{ 'no-ln': !showLineNums }">
@@ -1411,6 +1487,23 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.tm-rule-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.mh-hl-l {
+  background: var(--diff-red-bg);
+  border-radius: 2px;
+  box-shadow: inset 0 -1px 0 var(--diff-red);
+}
+.mh-hl-r {
+  background: var(--diff-green-bg);
+  border-radius: 2px;
+  box-shadow: inset 0 -1px 0 var(--diff-green);
+}
 .merge-layout {
   flex: 1;
   min-height: 0;

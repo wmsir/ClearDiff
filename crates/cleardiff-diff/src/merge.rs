@@ -49,11 +49,31 @@ pub struct ThreeWayMergeResult {
     pub auto_merged_count: usize,
 }
 
+/// Comparison options controlling how 3-way merge matches lines against the base ancestor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MergeOptions {
+    pub ignore_case: bool,
+    pub ignore_whitespace: bool,
+}
+
 #[derive(Debug, Clone)]
 struct EditRange {
     base_start: usize,
     base_end: usize,
     side_end: usize,
+}
+
+fn normalize_merge_line(line: &str, opts: &MergeOptions) -> String {
+    let mut s = if opts.ignore_whitespace {
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        line.to_string()
+    };
+    if opts.ignore_case {
+        s = s.to_lowercase();
+    }
+    s
 }
 
 fn collect_edits(base: &[String], side: &[String]) -> Vec<EditRange> {
@@ -112,12 +132,44 @@ fn to_lines(text: &str) -> Vec<String> {
 
 /// Performs classic 3-way merge (diff3) aligning Left (ours), Base (ancestor), and Right (theirs).
 pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResult {
+    merge_three_way_with_options(left, base, right, &MergeOptions::default())
+}
+
+/// Performs 3-way merge (diff3) with optional case-insensitive and whitespace-insensitive matching.
+pub fn merge_three_way_with_options(
+    left: &str,
+    base: &str,
+    right: &str,
+    opts: &MergeOptions,
+) -> ThreeWayMergeResult {
     let left_lines = to_lines(left);
     let base_lines = to_lines(base);
     let right_lines = to_lines(right);
 
-    let left_edits = collect_edits(&base_lines, &left_lines);
-    let right_edits = collect_edits(&base_lines, &right_lines);
+    let use_norm = opts.ignore_case || opts.ignore_whitespace;
+    let (left_edits, right_edits) = if use_norm {
+        let base_norm: Vec<String> = base_lines
+            .iter()
+            .map(|l| normalize_merge_line(l, opts))
+            .collect();
+        let left_norm: Vec<String> = left_lines
+            .iter()
+            .map(|l| normalize_merge_line(l, opts))
+            .collect();
+        let right_norm: Vec<String> = right_lines
+            .iter()
+            .map(|l| normalize_merge_line(l, opts))
+            .collect();
+        (
+            collect_edits(&base_norm, &left_norm),
+            collect_edits(&base_norm, &right_norm),
+        )
+    } else {
+        (
+            collect_edits(&base_lines, &left_lines),
+            collect_edits(&base_lines, &right_lines),
+        )
+    };
 
     let mut hunks: Vec<MergeHunk> = Vec::new();
     let mut conflict_count = 0usize;
@@ -243,6 +295,16 @@ pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResu
         let l_seg = left_lines[left_pos..span_left_end].to_vec();
         let r_seg = right_lines[right_pos..span_right_end].to_vec();
 
+        let sides_equivalent = if use_norm {
+            l_seg.len() == r_seg.len()
+                && l_seg
+                    .iter()
+                    .zip(r_seg.iter())
+                    .all(|(a, b)| normalize_merge_line(a, opts) == normalize_merge_line(b, opts))
+        } else {
+            l_seg == r_seg
+        };
+
         let (kind, resolution, merged_seg) = if has_left && !has_right {
             auto_merged_count += 1;
             (
@@ -257,7 +319,7 @@ pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResu
                 MergeResolution::AutoMerged,
                 r_seg.clone(),
             )
-        } else if l_seg == r_seg {
+        } else if sides_equivalent {
             auto_merged_count += 1;
             (
                 MergeHunkKind::BothSame,
@@ -364,5 +426,26 @@ mod tests {
         let res = merge_three_way(left, base, right);
         assert_eq!(res.conflict_count, 0);
         assert_eq!(res.merged_text, "a_l\nb\nc_r");
+    }
+
+    #[test]
+    fn merge_options_ignore_whitespace_and_case_prevent_false_conflicts() {
+        let base = "let x = 1;\nlet y = 2;\n";
+        let left = "  let   x  =  1;\nlet y = 20;\n";
+        let right = "LET X = 1;\nlet y = 2;\n";
+        let strict = merge_three_way(left, base, right);
+        assert_eq!(strict.conflict_count, 1);
+
+        let relaxed = merge_three_way_with_options(
+            left,
+            base,
+            right,
+            &MergeOptions {
+                ignore_case: true,
+                ignore_whitespace: true,
+            },
+        );
+        assert_eq!(relaxed.conflict_count, 0);
+        assert!(relaxed.merged_text.contains("let y = 20;"));
     }
 }

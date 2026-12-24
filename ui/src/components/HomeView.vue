@@ -2,12 +2,13 @@
 import { computed, ref } from 'vue';
 import Icon from './Icon.vue';
 import { t } from '../i18n';
-import type { RecentComparison, SavedSession, SessionKind, ShellMenuStatus } from '../api/types';
+import type { RecentComparison, SavedSession, SavedWorkspace, SessionKind, ShellMenuStatus } from '../api/types';
 import { isTauriRuntime } from '../api/ipc';
 import { basename } from '../utils/format';
 
 const props = defineProps<{
   sessions: SavedSession[];
+  workspaces?: SavedWorkspace[];
   recents: RecentComparison[];
   platformLabel: string;
   shellMenuStatus?: ShellMenuStatus | null;
@@ -21,6 +22,9 @@ const emit = defineEmits<{
   (e: 'open-saved', session: SavedSession): void;
   (e: 'toggle-pin-saved', session: SavedSession): void;
   (e: 'delete-saved', id: string): void;
+  (e: 'open-workspace', workspace: SavedWorkspace): void;
+  (e: 'delete-workspace', id: string): void;
+  (e: 'save-workspace'): void;
   (e: 'open-recent', recent: RecentComparison): void;
   (e: 'save-recent', recent: RecentComparison): void;
   (e: 'delete-recent', id: string): void;
@@ -33,6 +37,37 @@ const emit = defineEmits<{
 }>();
 
 const searchQuery = ref('');
+const groupByFolder = ref(false);
+const collapsedSessionFolders = ref<Set<string>>(new Set());
+
+function toggleSessionFolder(folder: string) {
+  const next = new Set(collapsedSessionFolders.value);
+  if (next.has(folder)) next.delete(folder);
+  else next.add(folder);
+  collapsedSessionFolders.value = next;
+}
+
+const groupedSessions = computed(() => {
+  const map = new Map<string, SavedSession[]>();
+  for (const s of filteredSessions.value) {
+    const f = (s.folder || '').trim() || t('defaultFolder');
+    const list = map.get(f) ?? [];
+    list.push(s);
+    map.set(f, list);
+  }
+  return Array.from(map.entries()).map(([folder, items]) => ({ folder, items }));
+});
+
+const filteredWorkspaces = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  const list = props.workspaces ?? [];
+  if (!q) return list;
+  return list.filter(
+    (w) =>
+      w.name.toLowerCase().includes(q) ||
+      w.tabs.some((tab) => tab.title.toLowerCase().includes(q) || tab.leftPath.toLowerCase().includes(q)),
+  );
+});
 const isDesktopNative = isTauriRuntime();
 const QUICK_START_KEY = 'cleardiff.quickStartDismissed.v1';
 const quickStartDismissed = ref<boolean>(
@@ -186,8 +221,65 @@ function formatRelativeTime(iso: string): string {
 
       <div class="hs-section">
         <div class="hs-title">
+          <span>{{ t('savedWorkspaces') }}</span>
+          <div class="hs-title-right">
+            <button
+              class="hs-mini-btn"
+              type="button"
+              :title="t('saveWorkspaceTitle')"
+              @click="emit('save-workspace')"
+            >
+              {{ t('saveWorkspaceBtn') }}
+            </button>
+            <span class="stat-pill">{{ filteredWorkspaces.length }}</span>
+          </div>
+        </div>
+        <div v-if="filteredWorkspaces.length === 0" class="hs-empty">
+          {{ t('savedWorkspacesEmpty') }}
+        </div>
+        <div
+          v-for="ws in filteredWorkspaces"
+          :key="ws.id"
+          class="hs-item"
+          tabindex="0"
+          role="button"
+          @click="emit('open-workspace', ws)"
+          @keydown.enter="emit('open-workspace', ws)"
+          @keydown.space.prevent="emit('open-workspace', ws)"
+        >
+          <Icon name="folderCompare" :size="14" />
+          <div class="hs-item-body">
+            <div class="hs-item-name">{{ ws.name }}</div>
+            <div class="hs-item-sub">{{ ws.tabs.length }} {{ t('workspaceTabsUnit') }}</div>
+          </div>
+          <div class="hs-item-actions">
+            <button
+              class="hs-del"
+              type="button"
+              :title="t('deleteWorkspaceTitle')"
+              :aria-label="t('deleteWorkspaceTitle')"
+              @click.stop="emit('delete-workspace', ws.id)"
+            >
+              <Icon name="trash" :size="12" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="hs-section">
+        <div class="hs-title">
           <span>{{ t('savedSessions') }}</span>
           <div class="hs-title-right">
+            <button
+              v-if="sessions.length > 0"
+              class="hs-mini-btn"
+              :class="{ active: groupByFolder }"
+              type="button"
+              :title="t('sessionGroupByFolderTitle')"
+              @click="groupByFolder = !groupByFolder"
+            >
+              {{ t('sessionGroupBtn') }}
+            </button>
             <button
               class="hs-mini-btn"
               type="button"
@@ -211,7 +303,62 @@ function formatRelativeTime(iso: string): string {
         <div v-if="filteredSessions.length === 0" class="hs-empty">
           {{ t('savedSessionsEmpty') }}
         </div>
+        <template v-else-if="groupByFolder">
+          <div v-for="grp in groupedSessions" :key="grp.folder" class="hs-folder-group">
+            <button type="button" class="hs-folder-head" @click="toggleSessionFolder(grp.folder)">
+              <span>{{ collapsedSessionFolders.has(grp.folder) ? '▸' : '▾' }} {{ grp.folder }}</span>
+              <span class="stat-pill">{{ grp.items.length }}</span>
+            </button>
+            <template v-if="!collapsedSessionFolders.has(grp.folder)">
+              <div
+                v-for="s in grp.items"
+                :key="s.id"
+                class="hs-item"
+                :class="{ pinned: s.pinned }"
+                :title="formatSessionTooltip(s)"
+                tabindex="0"
+                role="button"
+                @click="emit('open-saved', s)"
+                @keydown.enter="emit('open-saved', s)"
+                @keydown.space.prevent="emit('open-saved', s)"
+              >
+                <Icon :name="s.kind" :size="14" />
+                <div class="hs-item-body">
+                  <div class="hs-item-name">
+                    <span v-if="s.pinned" class="hs-pin-dot" :title="t('pinSession')">★</span>
+                    {{ s.name }}
+                  </div>
+                  <div class="hs-item-sub">
+                    {{ basename(s.leftPath) || s.leftPath }} ⇄ {{ basename(s.rightPath) || s.rightPath }}
+                  </div>
+                </div>
+                <div class="hs-item-actions">
+                  <button
+                    class="hs-act"
+                    :class="{ active: s.pinned }"
+                    type="button"
+                    :title="s.pinned ? t('unpinSession') : t('pinSession')"
+                    :aria-label="s.pinned ? t('unpinSession') : t('pinSession')"
+                    @click.stop="emit('toggle-pin-saved', s)"
+                  >
+                    <Icon name="pin" :size="12" />
+                  </button>
+                  <button
+                    class="hs-del"
+                    type="button"
+                    :title="t('deleteSessionTitle')"
+                    :aria-label="t('deleteSessionTitle')"
+                    @click.stop="emit('delete-saved', s.id)"
+                  >
+                    <Icon name="trash" :size="12" />
+                  </button>
+                </div>
+              </div>
+            </template>
+          </div>
+        </template>
         <div
+          v-else
           v-for="s in filteredSessions"
           :key="s.id"
           class="hs-item"
@@ -475,6 +622,29 @@ function formatRelativeTime(iso: string): string {
 </template>
 
 <style scoped>
+.hs-folder-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 4px;
+}
+.hs-folder-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.hs-folder-head:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
 .home-layout {
   display: grid;
   grid-template-columns: 300px 1fr;

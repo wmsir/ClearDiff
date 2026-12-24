@@ -936,6 +936,145 @@ pub fn scan_hex_aligned(
     })
 }
 
+fn escape_html_hex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Exports a localized, color-coded side-by-side HTML Hex & ASCII diff report covering a bounded
+/// byte window starting at `start_offset` (default cap 64 KB so exported HTML stays lightweight).
+pub fn export_hex_diff_html_localized(
+    left_path: &Path,
+    right_path: &Path,
+    start_offset: u64,
+    max_bytes: usize,
+    bytes_per_row: usize,
+    locale: &str,
+) -> CoreResult<String> {
+    let summary = scan_hex_diff(left_path, right_path)?;
+    let bpr = match bytes_per_row {
+        8 | 16 | 32 => bytes_per_row,
+        _ => 16,
+    };
+    let cap = max_bytes.clamp(bpr, MAX_HEX_PAGE_BYTES);
+    let page = read_hex_page(left_path, right_path, start_offset, cap)?;
+    let lbl = cleardiff_core::ReportLabels::for_locale(locale);
+    let row_count = page
+        .left_bytes
+        .len()
+        .max(page.right_bytes.len())
+        .div_ceil(bpr);
+
+    let mut rows_html = String::with_capacity(row_count * 260);
+    for r in 0..row_count {
+        let base = r * bpr;
+        let abs_off = page.offset + base as u64;
+        let mut l_hex = String::new();
+        let mut l_asc = String::new();
+        let mut r_hex = String::new();
+        let mut r_asc = String::new();
+        let mut row_diff = false;
+        for c in 0..bpr {
+            let idx = base + c;
+            let lb = page.left_bytes.get(idx).copied();
+            let rb = page.right_bytes.get(idx).copied();
+            let differs = lb != rb;
+            if differs {
+                row_diff = true;
+            }
+            let gap = if c > 0 && c % 4 == 0 { " " } else { "" };
+            let lh = lb.map(|b| format!("{b:02X}")).unwrap_or_else(|| "  ".into());
+            let rh = rb.map(|b| format!("{b:02X}")).unwrap_or_else(|| "  ".into());
+            let la = lb
+                .map(|b| if (0x20..=0x7E).contains(&b) { (b as char).to_string() } else { ".".into() })
+                .unwrap_or_else(|| " ".into());
+            let ra = rb
+                .map(|b| if (0x20..=0x7E).contains(&b) { (b as char).to_string() } else { ".".into() })
+                .unwrap_or_else(|| " ".into());
+            if differs {
+                l_hex.push_str(&format!("{gap}<mark class=\"dl\">{lh}</mark> "));
+                r_hex.push_str(&format!("{gap}<mark class=\"dr\">{rh}</mark> "));
+                l_asc.push_str(&format!("<mark class=\"dl\">{}</mark>", escape_html_hex(&la)));
+                r_asc.push_str(&format!("<mark class=\"dr\">{}</mark>", escape_html_hex(&ra)));
+            } else {
+                l_hex.push_str(&format!("{gap}{lh} "));
+                r_hex.push_str(&format!("{gap}{rh} "));
+                l_asc.push_str(&escape_html_hex(&la));
+                r_asc.push_str(&escape_html_hex(&ra));
+            }
+        }
+        let tr_cls = if row_diff { " class=\"diff-row\"" } else { "" };
+        rows_html.push_str(&format!(
+            "<tr{tr_cls}><td class=\"off\">0x{abs_off:08X}</td>\
+             <td class=\"hex\">{l_hex}</td><td class=\"asc\">{l_asc}</td>\
+             <td class=\"hex\">{r_hex}</td><td class=\"asc\">{r_asc}</td></tr>\n"
+        ));
+    }
+
+    let left_label = escape_html_hex(&cleardiff_core::clean_display_path(left_path));
+    let right_label = escape_html_hex(&cleardiff_core::clean_display_path(right_path));
+    Ok(format!(
+        r#"<!DOCTYPE html>
+<html lang="{html_lang}" dir="{html_dir}">
+<head>
+<meta charset="UTF-8" />
+<title>ClearDiff Hex Diff Report</title>
+<style>
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; background: #1e1f22; color: #dfe1e5; }}
+  header {{ padding: 14px 20px; background: #2b2d30; border-bottom: 1px solid #393b40; }}
+  h1 {{ margin: 0 0 6px 0; font-size: 16px; }}
+  .meta {{ font-size: 12px; color: #9da1a8; display: flex; gap: 16px; flex-wrap: wrap; }}
+  table {{ width: 100%; border-collapse: collapse; font-family: "JetBrains Mono", Consolas, monospace; font-size: 11.5px; }}
+  th {{ background: #25272b; color: #cfd3da; padding: 6px 8px; text-align: left; border-bottom: 1px solid #393b40; }}
+  td {{ padding: 2px 8px; border-bottom: 1px solid #2a2c31; white-space: pre; direction: ltr; }}
+  td.off {{ color: #6f737a; background: #232529; }}
+  td.asc {{ color: #a7adb8; border-right: 1px solid #393b40; }}
+  tr.diff-row {{ background: rgba(239, 68, 68, 0.06); }}
+  mark.dl {{ background: rgba(239, 68, 68, 0.42); color: #fff; border-radius: 2px; padding: 0 1px; }}
+  mark.dr {{ background: rgba(16, 185, 129, 0.42); color: #fff; border-radius: 2px; padding: 0 1px; }}
+</style>
+</head>
+<body>
+<header>
+  <h1>ClearDiff — Hex Compare Report</h1>
+  <div class="meta">
+    <span>L: {left_label} ({left_sz} B)</span>
+    <span>R: {right_label} ({right_sz} B)</span>
+    <span>Diff Bytes: {diff_bytes} ({ranges} ranges)</span>
+    <span>Window: 0x{off:08X} ({rows} rows)</span>
+  </div>
+</header>
+<table>
+  <thead>
+    <tr><th>Offset</th><th>Left Hex</th><th>Left ASCII</th><th>Right Hex</th><th>Right ASCII</th></tr>
+  </thead>
+  <tbody>
+{rows_html}
+  </tbody>
+</table>
+</body>
+</html>"#,
+        html_lang = lbl.html_lang,
+        html_dir = lbl.html_dir,
+        left_sz = summary.left_size,
+        right_sz = summary.right_size,
+        diff_bytes = summary.diff_bytes,
+        ranges = summary.diff_ranges.len(),
+        off = page.offset,
+        rows = row_count,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,6 +1107,10 @@ mod tests {
         .unwrap();
         let page = read_hex_page(&l, &r, 0, 64).unwrap();
         assert_eq!(page.left_bytes[2], 0x99);
+
+        let html = export_hex_diff_html_localized(&l, &r, 0, 256, 16, "en").unwrap();
+        assert!(html.contains("0x00000000"));
+        assert!(html.contains("<mark class=\"dl\">"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

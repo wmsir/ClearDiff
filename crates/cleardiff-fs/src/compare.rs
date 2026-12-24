@@ -56,6 +56,18 @@ pub struct FolderCompareOptions {
     /// that share identical file size and SHA-256 content hash.
     #[serde(default)]
     pub detect_renames: bool,
+    /// Optional minimum file size filter in bytes (inclusive; matches when either side satisfies).
+    #[serde(default)]
+    pub min_size_bytes: Option<u64>,
+    /// Optional maximum file size filter in bytes (inclusive; matches when either side satisfies).
+    #[serde(default)]
+    pub max_size_bytes: Option<u64>,
+    /// Optional minimum modified timestamp filter in Unix epoch milliseconds (inclusive).
+    #[serde(default)]
+    pub modified_after_ms: Option<i64>,
+    /// Optional maximum modified timestamp filter in Unix epoch milliseconds (inclusive).
+    #[serde(default)]
+    pub modified_before_ms: Option<i64>,
 }
 
 fn default_ts_tol() -> i64 {
@@ -74,6 +86,10 @@ impl Default for FolderCompareOptions {
             max_depth: None,
             text_rules: TextDiffOptions::default(),
             detect_renames: false,
+            min_size_bytes: None,
+            max_size_bytes: None,
+            modified_after_ms: None,
+            modified_before_ms: None,
         }
     }
 }
@@ -1266,6 +1282,49 @@ where
     // Sort directories before files within each parent directory (strictly transitive)
     nodes.sort_by(|a, b| compare_tree_paths(&a.rel_path, a.is_dir, &b.rel_path, b.is_dir));
 
+    // Optional size & modified-date range filtering on leaf files (a paired entry passes when
+    // either side's file metadata matches the configured bounds).
+    let has_attr_filter = opts.min_size_bytes.is_some()
+        || opts.max_size_bytes.is_some()
+        || opts.modified_after_ms.is_some()
+        || opts.modified_before_ms.is_some();
+    if has_attr_filter {
+        let meta_matches = |m: &SideFileMeta| -> bool {
+            if let Some(min_s) = opts.min_size_bytes {
+                if m.size < min_s {
+                    return false;
+                }
+            }
+            if let Some(max_s) = opts.max_size_bytes {
+                if m.size > max_s {
+                    return false;
+                }
+            }
+            if let Some(after) = opts.modified_after_ms {
+                if m.modified_ms < after {
+                    return false;
+                }
+            }
+            if let Some(before) = opts.modified_before_ms {
+                if m.modified_ms > before {
+                    return false;
+                }
+            }
+            true
+        };
+        nodes.retain(|n| {
+            let is_pure_dir = n.is_dir
+                && n.left.as_ref().map(|m| m.is_dir).unwrap_or(true)
+                && n.right.as_ref().map(|m| m.is_dir).unwrap_or(true);
+            if is_pure_dir {
+                return true;
+            }
+            let l_ok = n.left.as_ref().is_some_and(|m| !m.is_dir && meta_matches(m));
+            let r_ok = n.right.as_ref().is_some_and(|m| !m.is_dir && meta_matches(m));
+            l_ok || r_ok
+        });
+    }
+
     // Optional renamed/moved detection before parent folder status bubbling
     let renamed_pairs = if opts.detect_renames {
         detect_renamed_files(&mut nodes, &left_map, &right_map, cancel)?
@@ -1318,7 +1377,7 @@ where
         }
     }
 
-    if opts.ignore_empty_dirs {
+    if opts.ignore_empty_dirs || has_attr_filter {
         nodes.retain(|n| {
             let is_pure_dir = n.is_dir
                 && n.left.as_ref().map(|m| m.is_dir).unwrap_or(true)
@@ -1628,6 +1687,100 @@ pub fn export_folder_diff_csv(result: &FolderCompareResult) -> String {
             csv_escape(&right_mod),
             csv_escape_safe(detail),
         );
+    }
+    out
+}
+
+const MAX_PATCH_SINGLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_node_text_for_patch(meta: &SideFileMeta) -> Option<String> {
+    if meta.is_dir || meta.size > MAX_PATCH_SINGLE_FILE_BYTES {
+        return None;
+    }
+    let bytes = if meta.is_archive_entry {
+        let (arch, inner) = cleardiff_core::split_archive_virtual_path(&meta.full_path)?;
+        read_archive_entry_bytes(Path::new(arch), inner).ok()?
+    } else {
+        let p = Path::new(&meta.full_path);
+        if cleardiff_core::document_format_of_path(p).is_some() {
+            return None;
+        }
+        std::fs::read(p).ok()?
+    };
+    if is_probably_binary(&bytes) {
+        return None;
+    }
+    let (txt, _, _, _) = decode_bytes(&bytes, None);
+    Some(txt)
+}
+
+/// Exports a combined multi-file unified diff (`.patch`) across differing text files
+/// in a folder comparison result (capped at `max_files` text files and 2 MB per file).
+pub fn export_folder_diff_patch(result: &FolderCompareResult, max_files: usize) -> String {
+    let cap = max_files.clamp(1, 500);
+    let mut out = String::with_capacity(4096);
+    let mut emitted = 0usize;
+
+    for e in &result.entries {
+        if e.is_dir || e.status == FolderDiffStatus::Same || emitted >= cap {
+            continue;
+        }
+        let rel = &e.rel_path;
+        let l_header = format!("a/{rel}");
+        let r_header = format!("b/{rel}");
+        match (&e.left, &e.right) {
+            (Some(lm), Some(rm)) if !lm.is_dir && !rm.is_dir => {
+                match (read_node_text_for_patch(lm), read_node_text_for_patch(rm)) {
+                    (Some(lt), Some(rt)) => {
+                        let patch =
+                            cleardiff_diff::export_unified_patch(&l_header, &r_header, &lt, &rt, 3);
+                        if !patch.trim().is_empty() {
+                            let _ = writeln!(out, "diff --git {l_header} {r_header}");
+                            out.push_str(&patch);
+                            if !patch.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            emitted += 1;
+                        }
+                    }
+                    _ => {
+                        let _ = writeln!(out, "Binary files {l_header} and {r_header} differ");
+                        emitted += 1;
+                    }
+                }
+            }
+            (Some(lm), None) if !lm.is_dir => {
+                if let Some(lt) = read_node_text_for_patch(lm) {
+                    let patch = cleardiff_diff::export_unified_patch(&l_header, "/dev/null", &lt, "", 3);
+                    if !patch.trim().is_empty() {
+                        let _ = writeln!(out, "diff --git {l_header} {r_header}");
+                        out.push_str(&patch);
+                        if !patch.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        emitted += 1;
+                    }
+                } else {
+                    let _ = writeln!(out, "Only in left (binary): {rel}");
+                }
+            }
+            (None, Some(rm)) if !rm.is_dir => {
+                if let Some(rt) = read_node_text_for_patch(rm) {
+                    let patch = cleardiff_diff::export_unified_patch("/dev/null", &r_header, "", &rt, 3);
+                    if !patch.trim().is_empty() {
+                        let _ = writeln!(out, "diff --git {l_header} {r_header}");
+                        out.push_str(&patch);
+                        if !patch.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        emitted += 1;
+                    }
+                } else {
+                    let _ = writeln!(out, "Only in right (binary): {rel}");
+                }
+            }
+            _ => {}
+        }
     }
     out
 }
@@ -2312,6 +2465,38 @@ mod tests {
         ));
         assert!(scan.content_diff);
         assert_eq!(scan.detail.as_deref(), Some("二进制不同"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn size_filter_and_multi_file_patch_export_work() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_fs_filter_patch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let l = tmp.join("l");
+        let r = tmp.join("r");
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(l.join("tiny.txt"), "hi\n").unwrap();
+        std::fs::write(r.join("tiny.txt"), "HI\n").unwrap();
+        std::fs::write(l.join("big.txt"), "a".repeat(200) + "\nold\n").unwrap();
+        std::fs::write(r.join("big.txt"), "a".repeat(200) + "\nnew\n").unwrap();
+
+        let filtered = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                min_size_bytes: Some(100),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].rel_path, "big.txt");
+
+        let patch = export_folder_diff_patch(&filtered, 50);
+        assert!(patch.contains("diff --git a/big.txt b/big.txt"), "{patch}");
+        assert!(patch.contains("-old") && patch.contains("+new"), "{patch}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

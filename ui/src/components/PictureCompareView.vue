@@ -4,8 +4,8 @@ import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
-import { compareImages, isTauriRuntime, pickFile, saveBinaryDataUrl } from '../api/ipc';
-import type { ImageCompareResult, ImageDiffStats, ImageMetaDto } from '../api/types';
+import { autoAlignImages, compareImagesEx, isTauriRuntime, pickFile, saveBinaryDataUrl } from '../api/ipc';
+import type { ImageCompareResult, ImageDiffMode, ImageDiffStats, ImageMetaDto } from '../api/types';
 import { formatBytes } from '../utils/format';
 import {
   computeRgbHistogram,
@@ -72,7 +72,7 @@ type ImageCompareResultExt = Omit<ImageCompareResult, 'stats'> & {
   stats: ImageDiffStatsExt;
 };
 
-type ViewMode = 'diff' | 'sideBySide' | 'swipe' | 'blend';
+type ViewMode = 'diff' | 'sideBySide' | 'swipe' | 'blend' | 'blink';
 type PaneKind = 'left' | 'right' | 'diff' | 'swipe' | 'blend';
 
 interface PixelBuffer {
@@ -131,7 +131,7 @@ function tr(key: string): string {
 
 // ---------- View state (initialized from defaultOptions) ----------
 
-const VALID_MODES: ViewMode[] = ['diff', 'sideBySide', 'swipe', 'blend'];
+const VALID_MODES: ViewMode[] = ['diff', 'sideBySide', 'swipe', 'blend', 'blink'];
 
 function readOptMode(opts?: Record<string, unknown>): ViewMode {
   const m = opts?.viewMode;
@@ -187,6 +187,16 @@ const loading = ref(false);
 const viewMode = ref<ViewMode>(readOptMode(props.defaultOptions));
 const tolerance = ref(readOptNum(props.defaultOptions, 'tolerance', 5, 0, 128));
 const ignoreAlpha = ref(readOptBool(props.defaultOptions, 'ignoreAlpha', false));
+const diffMode = ref<ImageDiffMode>('highlight');
+const perceptualDiff = ref(false);
+const offsetX = ref(0);
+const offsetY = ref(0);
+const aligning = ref(false);
+const showPixelGrid = ref(false);
+const blinkIntervalMs = ref(500);
+const blinkPlaying = ref(true);
+const blinkSide = ref<'left' | 'right'>('left');
+let blinkTimer: number | null = null;
 const showBbox = ref(readOptBool(props.defaultOptions, 'showBbox', true));
 const showMetadata = ref(readOptBool(props.defaultOptions, 'showMetadata', false));
 const onlyDiffMeta = ref(readOptBool(props.defaultOptions, 'onlyDiffMeta', false));
@@ -199,6 +209,61 @@ const swipePercent = ref(50);
 const blendOpacity = ref(50);
 
 const hasTransform = computed(() => rotationDeg.value !== 0 || flipH.value || flipV.value);
+const showGridOverlay = computed(() => showPixelGrid.value && scale.value >= 6);
+
+function stopBlinkTimer() {
+  if (blinkTimer !== null) {
+    window.clearInterval(blinkTimer);
+    blinkTimer = null;
+  }
+}
+
+function restartBlinkTimer() {
+  stopBlinkTimer();
+  if (viewMode.value !== 'blink' || !blinkPlaying.value) return;
+  blinkTimer = window.setInterval(() => {
+    blinkSide.value = blinkSide.value === 'left' ? 'right' : 'left';
+  }, Math.max(120, Math.min(2000, blinkIntervalMs.value)));
+}
+
+watch([viewMode, blinkPlaying, blinkIntervalMs], () => {
+  restartBlinkTimer();
+});
+
+function nudgeOffset(dx: number, dy: number) {
+  offsetX.value = Math.max(-2048, Math.min(2048, offsetX.value + dx));
+  offsetY.value = Math.max(-2048, Math.min(2048, offsetY.value + dy));
+  void runCompare();
+}
+
+function resetOffset() {
+  if (offsetX.value === 0 && offsetY.value === 0) return;
+  offsetX.value = 0;
+  offsetY.value = 0;
+  void runCompare();
+}
+
+async function runAutoAlign() {
+  const l = leftPathIn.value.trim();
+  const r = rightPathIn.value.trim();
+  if (!l || !r || aligning.value) return;
+  aligning.value = true;
+  try {
+    const res = await autoAlignImages(l, r, 24);
+    offsetX.value = res.offsetX;
+    offsetY.value = res.offsetY;
+    await runCompare();
+    emit(
+      'notify',
+      `${tr('picAutoAligned')}: X=${res.offsetX}px, Y=${res.offsetY}px`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    aligning.value = false;
+  }
+}
 
 function emitDefaultOptions() {
   emit('update-default-options', {
@@ -967,7 +1032,14 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
   loading.value = true;
   try {
     const [cmpRes, backendMeta] = await Promise.all([
-      compareImages(l, r, tol, ignAlpha) as Promise<ImageCompareResultExt>,
+      compareImagesEx(l, r, {
+        tolerance: tol,
+        ignoreAlpha: ignAlpha,
+        offsetX: offsetX.value,
+        offsetY: offsetY.value,
+        perceptual: perceptualDiff.value,
+        diffMode: diffMode.value,
+      }) as Promise<ImageCompareResultExt>,
       tryBackendMetadataCompare(l, r),
     ]);
     if (seq !== compareSeq) return;
@@ -1079,6 +1151,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  stopBlinkTimer();
   compareSeq++;
   pixelDecodeSeq++;
 });
@@ -1104,6 +1177,9 @@ onUnmounted(() => {
       <button class="btn sm" :class="{ active: viewMode === 'blend' }" @click="setViewMode('blend')">
         {{ t('modeBlend') }}
       </button>
+      <button class="btn sm" :class="{ active: viewMode === 'blink' }" @click="setViewMode('blink')">
+        {{ t('modeBlink') }}
+      </button>
 
       <div class="toolbar-sep" />
 
@@ -1115,6 +1191,30 @@ onUnmounted(() => {
         <input v-model="ignoreAlpha" type="checkbox" @change="onToleranceOrAlphaChange" />
         {{ t('ignoreAlpha') }}
       </label>
+      <label class="pic-ctrl" :title="t('picPerceptualTitle')">
+        <input v-model="perceptualDiff" type="checkbox" @change="onToleranceOrAlphaChange" />
+        {{ t('picPerceptual') }}
+      </label>
+      <select
+        v-model="diffMode"
+        class="select pic-channel-select"
+        :disabled="!result"
+        :title="t('picDiffStyleTitle')"
+        @change="onToleranceOrAlphaChange"
+      >
+        <option value="highlight">{{ t('picStyleHighlight') }}</option>
+        <option value="heatmap">{{ t('picStyleHeatmap') }}</option>
+        <option value="grayscale">{{ t('picStyleGrayscale') }}</option>
+      </select>
+      <button
+        class="btn sm"
+        :class="{ active: showPixelGrid }"
+        :disabled="!result"
+        :title="t('picPixelGridTitle')"
+        @click="showPixelGrid = !showPixelGrid"
+      >
+        {{ t('picPixelGrid') }}
+      </button>
 
       <div class="toolbar-sep" />
 
@@ -1309,6 +1409,29 @@ onUnmounted(() => {
         {{ tr('blendOpacity') }}: <strong>{{ blendOpacity }}%</strong>
         <input v-model.number="blendOpacity" type="range" min="0" max="100" />
       </label>
+      <div v-if="viewMode === 'blink'" class="pic-ctrl" style="margin-left: auto">
+        <button class="btn xs" @click="blinkPlaying = !blinkPlaying">
+          {{ blinkPlaying ? t('picBlinkPause') : t('picBlinkPlay') }}
+        </button>
+        <button class="btn xs" @click="blinkSide = blinkSide === 'left' ? 'right' : 'left'">
+          {{ blinkSide === 'left' ? 'A (L)' : 'B (R)' }} ⇄
+        </button>
+        <span>{{ blinkIntervalMs }} ms</span>
+        <input v-model.number="blinkIntervalMs" type="range" min="150" max="1500" step="50" style="width: 84px" />
+      </div>
+      <div class="pic-offset-group">
+        <span class="pic-offset-label">{{ t('picOffset') }}</span>
+        <button class="btn xs" :title="'X -1'" @click="nudgeOffset(-1, 0)">←</button>
+        <input v-model.number="offsetX" type="number" class="input mono pic-off-num" @change="runCompare()" />
+        <button class="btn xs" :title="'X +1'" @click="nudgeOffset(1, 0)">→</button>
+        <button class="btn xs" :title="'Y -1'" @click="nudgeOffset(0, -1)">↑</button>
+        <input v-model.number="offsetY" type="number" class="input mono pic-off-num" @change="runCompare()" />
+        <button class="btn xs" :title="'Y +1'" @click="nudgeOffset(0, 1)">↓</button>
+        <button class="btn xs" :disabled="aligning" :title="t('picAutoAlignTitle')" @click="runAutoAlign">
+          {{ aligning ? '…' : t('picAutoAlign') }}
+        </button>
+        <button v-if="offsetX !== 0 || offsetY !== 0" class="btn xs ghost" @click="resetOffset">0,0</button>
+      </div>
     </div>
 
     <!-- Dual-Side Pixel Inspector Bar -->
@@ -1716,7 +1839,7 @@ onUnmounted(() => {
       </div>
 
       <!-- Mode 4: Onion Skin Blend (strict top-left 1:1 natural pixel alignment) -->
-      <div v-else class="pic-single">
+      <div v-else-if="viewMode === 'blend'" class="pic-single">
         <div class="pic-card">
           <div class="pic-card-title">{{ tr('blendTitle') }}</div>
           <div
@@ -1747,11 +1870,89 @@ onUnmounted(() => {
                   width: `${result.right.width}px`,
                   height: `${result.right.height}px`,
                   opacity: blendOpacity / 100,
+                  transform: offsetX || offsetY ? `translate(${offsetX}px, ${offsetY}px)` : undefined,
                 }"
                 draggable="false"
                 alt="Right"
               />
               <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <defs v-if="showGridOverlay">
+                  <pattern id="cd-px-grid" width="1" height="1" patternUnits="userSpaceOnUse">
+                    <path d="M 1 0 L 0 0 0 1" fill="none" stroke="rgba(128,128,128,0.45)" stroke-width="0.06" />
+                  </pattern>
+                </defs>
+                <rect v-if="showGridOverlay" x="0" y="0" :width="stageW" :height="stageH" fill="url(#cd-px-grid)" />
+                <rect
+                  v-if="showBbox && effectiveBbox"
+                  class="bbox-rect"
+                  :x="effectiveBbox.x"
+                  :y="effectiveBbox.y"
+                  :width="effectiveBbox.width"
+                  :height="effectiveBbox.height"
+                  vector-effect="non-scaling-stroke"
+                />
+                <g v-if="activePixel" class="pixel-cursor">
+                  <line :x1="activePixel.x + 0.5" y1="0" :x2="activePixel.x + 0.5" :y2="stageH" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <line x1="0" :y1="activePixel.y + 0.5" :x2="stageW" :y2="activePixel.y + 0.5" class="cursor-axis" vector-effect="non-scaling-stroke" />
+                  <rect :x="activePixel.x" :y="activePixel.y" width="1" height="1" class="cursor-cell" vector-effect="non-scaling-stroke" />
+                </g>
+              </svg>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Mode 5: Flicker / Blink A↔B Toggle -->
+      <div v-else class="pic-single">
+        <div class="pic-card focus">
+          <div class="pic-card-title">
+            {{ t('modeBlink') }} ·
+            <strong :style="{ color: blinkSide === 'left' ? 'var(--diff-blue)' : 'var(--diff-green)' }">
+              {{ blinkSide === 'left' ? t('leftSide') : t('rightSide') }}
+            </strong>
+            ({{ blinkIntervalMs }} ms)
+          </div>
+          <div
+            ref="vpOverlayRef"
+            class="pic-viewport"
+            :class="{ panning: isPanning }"
+            @wheel="onViewportWheel($event, 'blend')"
+            @pointerdown="onViewportPointerDown"
+            @pointermove="onViewportPointerMove($event, 'blend')"
+            @pointerup="onViewportPointerUp($event, 'blend')"
+            @pointercancel="onViewportPointerCancel"
+            @pointerleave="onViewportPointerLeave"
+          >
+            <div class="pic-transform-stage" :style="stageTransformStyle">
+              <img
+                v-show="blinkSide === 'left'"
+                :src="displayLeftUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{ width: `${result.left.width}px`, height: `${result.left.height}px` }"
+                draggable="false"
+                alt="Left"
+              />
+              <img
+                v-show="blinkSide === 'right'"
+                :src="displayRightUrl"
+                class="stage-img"
+                :class="{ pixelated: isPixelated }"
+                :style="{
+                  width: `${result.right.width}px`,
+                  height: `${result.right.height}px`,
+                  transform: offsetX || offsetY ? `translate(${offsetX}px, ${offsetY}px)` : undefined,
+                }"
+                draggable="false"
+                alt="Right"
+              />
+              <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
+                <defs v-if="showGridOverlay">
+                  <pattern id="cd-px-grid-blink" width="1" height="1" patternUnits="userSpaceOnUse">
+                    <path d="M 1 0 L 0 0 0 1" fill="none" stroke="rgba(128,128,128,0.45)" stroke-width="0.06" />
+                  </pattern>
+                </defs>
+                <rect v-if="showGridOverlay" x="0" y="0" :width="stageW" :height="stageH" fill="url(#cd-px-grid-blink)" />
                 <rect
                   v-if="showBbox && effectiveBbox"
                   class="bbox-rect"
@@ -1871,6 +2072,26 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+.pic-offset-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.pic-offset-label {
+  font-weight: 600;
+}
+
+.pic-off-num {
+  width: 48px;
+  height: 22px;
+  padding: 0 4px;
+  font-size: 11px;
+  text-align: center;
 }
 
 .pic-zoom-indicator {

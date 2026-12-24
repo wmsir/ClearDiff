@@ -5,11 +5,15 @@ import type {
   AppPreferences,
   AuditLogEntry,
   AuditVerifyReport,
+  BatchRenameOptions,
+  BatchRenameReport,
   CliLaunchArgs,
+  CopyToFolderReport,
   DemoPathsDto,
   DuplicateGroup,
   EffectivePolicyDto,
   ExternalImportSummaryDto,
+  FileInfoCompare,
   FolderCompareOptions,
   FolderCompareResult,
   FolderFilterPreset,
@@ -29,16 +33,20 @@ import type {
   HexResyncOptions,
   HexScanSummary,
   IdeIntegrationSnippetDto,
+  ImageAlignResult,
+  ImageCompareOptions,
   ImageCompareResult,
   ImageMetadataCompare,
   LargeTextWindowPair,
   LicenseStatusDto,
+  MergeOptions,
   PatchApplyOptions,
   PatchApplyResult,
   RemoteProfile,
   RemoteSecret,
   RemoteTestResult,
   SavedSession,
+  SavedWorkspace,
   SessionKind,
   SessionStoreData,
   ShellMenuStatus,
@@ -2044,4 +2052,247 @@ export async function testRemoteProfile(
     profile,
     secret: secret || null,
   });
+}
+
+const WEB_WORKSPACES_KEY = 'cleardiff.workspaces.v1';
+
+export async function upsertWorkspace(workspace: SavedWorkspace): Promise<SavedWorkspace[]> {
+  if (isTauriRuntime()) {
+    return invoke<SavedWorkspace[]>('upsert_workspace_cmd', { workspace });
+  }
+  const existing = loadWebWorkspaces();
+  const cleanName = workspace.name.trim();
+  const entry: SavedWorkspace = {
+    ...workspace,
+    id: workspace.id || makeUuid(),
+    name: cleanName,
+    updatedAt: new Date().toISOString(),
+  };
+  const idx = existing.findIndex(
+    (w) => w.id === entry.id || w.name.toLowerCase() === cleanName.toLowerCase(),
+  );
+  if (idx >= 0) {
+    entry.id = existing[idx].id;
+    existing[idx] = entry;
+  } else {
+    existing.unshift(entry);
+  }
+  const capped = existing.slice(0, 50);
+  try {
+    localStorage.setItem(WEB_WORKSPACES_KEY, JSON.stringify(capped));
+  } catch {
+    // ignore storage quota
+  }
+  return capped;
+}
+
+export async function deleteWorkspace(id: string): Promise<SavedWorkspace[]> {
+  if (isTauriRuntime()) {
+    return invoke<SavedWorkspace[]>('delete_workspace_cmd', { id });
+  }
+  const next = loadWebWorkspaces().filter((w) => w.id !== id);
+  try {
+    localStorage.setItem(WEB_WORKSPACES_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+export function loadWebWorkspaces(): SavedWorkspace[] {
+  try {
+    const raw = localStorage.getItem(WEB_WORKSPACES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedWorkspace[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function compareFileInfo(
+  leftPath: string,
+  rightPath: string,
+): Promise<FileInfoCompare> {
+  if (isTauriRuntime()) {
+    return invoke<FileInfoCompare>('compare_file_info_cmd', { leftPath, rightPath });
+  }
+  throw new Error(
+    trIpc(
+      '可执行文件版本与音频标签元数据比对需要桌面端运行环境',
+      'Executable version & audio tag metadata compare requires the Desktop runtime',
+    ),
+  );
+}
+
+export async function compareImagesEx(
+  leftPath: string,
+  rightPath: string,
+  options: ImageCompareOptions,
+): Promise<ImageCompareResult> {
+  if (isTauriRuntime()) {
+    return invoke<ImageCompareResult>('compare_images_ex_cmd', {
+      leftPath,
+      rightPath,
+      options,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.compareImagesWeb(leftPath, rightPath, options.tolerance, options.ignoreAlpha);
+}
+
+export async function autoAlignImages(
+  leftPath: string,
+  rightPath: string,
+  maxShift = 24,
+): Promise<ImageAlignResult> {
+  if (isTauriRuntime()) {
+    return invoke<ImageAlignResult>('auto_align_images_cmd', {
+      leftPath,
+      rightPath,
+      maxShift,
+    });
+  }
+  return { offsetX: 0, offsetY: 0, mismatchScore: 0 };
+}
+
+export async function copyEntriesToFolder(
+  sourceRoot: string,
+  targetRoot: string,
+  relPaths: string[],
+): Promise<CopyToFolderReport> {
+  if (isTauriRuntime()) {
+    return invoke<CopyToFolderReport>('copy_entries_to_folder_cmd', {
+      sourceRoot,
+      targetRoot,
+      relPaths,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '导出所选条目到指定文件夹需要桌面端运行环境',
+      'Copy selected entries to folder requires the Desktop runtime',
+    ),
+  );
+}
+
+export async function batchRenameEntries(
+  root: string,
+  relPaths: string[],
+  options: BatchRenameOptions,
+): Promise<BatchRenameReport> {
+  if (isTauriRuntime()) {
+    return invoke<BatchRenameReport>('batch_rename_entries_cmd', {
+      root,
+      relPaths,
+      options,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '批量重命名文件需要桌面端运行环境',
+      'Batch rename requires the Desktop runtime',
+    ),
+  );
+}
+
+export async function exportFolderDiffPatch(
+  result: FolderCompareResult,
+  maxFiles = 200,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_folder_diff_patch_cmd', { result, maxFiles });
+  }
+  const lines = [
+    `# ClearDiff Folder Diff Patch Summary`,
+    `# Left:  ${result.leftRoot}`,
+    `# Right: ${result.rightRoot}`,
+  ];
+  for (const e of result.entries) {
+    if (!e.isDir && e.status !== 'same') {
+      lines.push(`# [${e.status}] ${e.relPath}`);
+    }
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export async function exportHexDiffHtml(
+  leftPath: string,
+  rightPath: string,
+  startOffset: number,
+  maxBytes: number,
+  bytesPerRow: number,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_hex_diff_html_cmd', {
+      leftPath,
+      rightPath,
+      startOffset,
+      maxBytes,
+      bytesPerRow,
+    });
+  }
+  const page = await readHexPage(leftPath, rightPath, startOffset, Math.min(maxBytes, 16384));
+  const bpr = bytesPerRow === 8 || bytesPerRow === 32 ? bytesPerRow : 16;
+  const rows = Math.ceil(Math.max(page.leftBytes.length, page.rightBytes.length) / bpr);
+  const trs: string[] = [];
+  for (let r = 0; r < rows; r++) {
+    const off = (page.offset + r * bpr).toString(16).toUpperCase().padStart(8, '0');
+    const lh: string[] = [];
+    const rh: string[] = [];
+    for (let c = 0; c < bpr; c++) {
+      const lb = page.leftBytes[r * bpr + c];
+      const rb = page.rightBytes[r * bpr + c];
+      const diff = lb !== rb;
+      const ls = lb != null ? lb.toString(16).toUpperCase().padStart(2, '0') : '  ';
+      const rs = rb != null ? rb.toString(16).toUpperCase().padStart(2, '0') : '  ';
+      lh.push(diff ? `<mark>${ls}</mark>` : ls);
+      rh.push(diff ? `<mark>${rs}</mark>` : rs);
+    }
+    trs.push(`<tr><td>0x${off}</td><td>${lh.join(' ')}</td><td>${rh.join(' ')}</td></tr>`);
+  }
+  return `<!DOCTYPE html><html lang="${htmlLangTag()}"><head><meta charset="utf-8"><title>ClearDiff Hex Diff</title><style>body{font-family:monospace;background:#1e1f22;color:#dfe1e5}table{border-collapse:collapse;width:100%}td,th{padding:3px 8px;border-bottom:1px solid #323438;white-space:pre}mark{background:#ef444466;color:#fff}</style></head><body><table><thead><tr><th>Offset</th><th>Left</th><th>Right</th></tr></thead><tbody>${trs.join('')}</tbody></table></body></html>`;
+}
+
+export async function mergeThreeWayEx(
+  left: string,
+  base: string,
+  right: string,
+  options: MergeOptions,
+): Promise<ThreeWayMergeResult> {
+  if (isTauriRuntime()) {
+    return invoke<ThreeWayMergeResult>('merge_three_way_ex_cmd', {
+      left,
+      base,
+      right,
+      options,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.mergeThreeWayWeb(left, base, right);
+}
+
+export async function exportThreeWayMergeHtml(
+  title: string,
+  leftLabel: string,
+  baseLabel: string,
+  rightLabel: string,
+  result: ThreeWayMergeResult,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('export_three_way_merge_html_cmd', {
+      title,
+      leftLabel,
+      baseLabel,
+      rightLabel,
+      result,
+    });
+  }
+  const rows = result.hunks
+    .map(
+      (h) =>
+        `<tr><td>#${h.id + 1} (${escapeHtmlBasic(h.kind)})</td><td><pre>${escapeHtmlBasic(h.leftLines.join('\n'))}</pre></td><td><pre>${escapeHtmlBasic(h.baseLines.join('\n'))}</pre></td><td><pre>${escapeHtmlBasic(h.rightLines.join('\n'))}</pre></td><td><pre>${escapeHtmlBasic(h.mergedLines.join('\n'))}</pre></td></tr>`,
+    )
+    .join('\n');
+  return `<!DOCTYPE html><html lang="${htmlLangTag()}"><head><meta charset="utf-8"><title>${escapeHtmlBasic(title)}</title><style>body{font-family:system-ui,sans-serif;background:#1e1f22;color:#dfe1e5}table{width:100%;border-collapse:collapse;font-size:12px}th,td{border:1px solid #323438;padding:4px 6px;vertical-align:top}pre{margin:0;white-space:pre-wrap}</style></head><body><h2>${escapeHtmlBasic(title)}</h2><table><thead><tr><th>Status</th><th>${escapeHtmlBasic(leftLabel)}</th><th>${escapeHtmlBasic(baseLabel)}</th><th>${escapeHtmlBasic(rightLabel)}</th><th>Merged</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
 }

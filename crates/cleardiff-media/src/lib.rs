@@ -1,3 +1,10 @@
+pub mod file_info;
+
+pub use file_info::{
+    build_file_info_compare, compare_file_info, inspect_file_info, inspect_file_info_bytes,
+    is_version_or_audio_path, FileInfoCompare, FileInfoSummary,
+};
+
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Cursor, Read as _};
 use std::path::Path;
@@ -48,6 +55,51 @@ pub struct ImageDiffStats {
     /// `None` when no pixel differs.
     #[serde(default)]
     pub diff_bbox: Option<DiffBoundingBox>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageDiffMode {
+    #[default]
+    Highlight,
+    Heatmap,
+    Grayscale,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ImageCompareOptions {
+    pub tolerance: u8,
+    pub ignore_alpha: bool,
+    /// Horizontal offset applied to the right image relative to left (in pixels, clamped to ±2048).
+    pub offset_x: i32,
+    /// Vertical offset applied to the right image relative to left (in pixels, clamped to ±2048).
+    pub offset_y: i32,
+    /// Use perceptual Redmean color distance instead of raw channel max.
+    pub perceptual: bool,
+    /// Visualization style for the generated diff overlay PNG.
+    pub diff_mode: ImageDiffMode,
+}
+
+impl Default for ImageCompareOptions {
+    fn default() -> Self {
+        Self {
+            tolerance: 5,
+            ignore_alpha: false,
+            offset_x: 0,
+            offset_y: 0,
+            perceptual: false,
+            diff_mode: ImageDiffMode::Highlight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAlignResult {
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub mismatch_score: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +634,205 @@ pub fn compare_images(
     tolerance: u8,
     ignore_alpha: bool,
 ) -> CoreResult<ImageCompareResult> {
+    compare_images_with_options(
+        left_path,
+        right_path,
+        &ImageCompareOptions {
+            tolerance,
+            ignore_alpha,
+            ..Default::default()
+        },
+    )
+}
+
+#[inline]
+fn perceptual_delta(left: [u8; 4], right: [u8; 4], ignore_alpha: bool) -> u8 {
+    // Low-cost perceptual Redmean weighted RGB distance normalized to 0..=255.
+    let [lr, lg, lb, la] = left;
+    let [rr, rg, rb, ra] = right;
+    let rmean = (i32::from(lr) + i32::from(rr)) / 2;
+    let dr = i32::from(lr) - i32::from(rr);
+    let dg = i32::from(lg) - i32::from(rg);
+    let db = i32::from(lb) - i32::from(rb);
+    let w_r = 512 + rmean;
+    let w_g = 1024;
+    let w_b = 767 - rmean;
+    let dist_sq = ((w_r * dr * dr) >> 8) + ((w_g * dg * dg) >> 8) + ((w_b * db * db) >> 8);
+    // Max possible dist_sq is roughly 9 * 255^2; divide by 9 before sqrt to map into 0..=255.
+    let rgb_d = ((dist_sq as f64 / 9.0).sqrt().round() as i32).clamp(0, 255) as u8;
+    if ignore_alpha {
+        rgb_d
+    } else {
+        rgb_d.max(la.abs_diff(ra))
+    }
+}
+
+#[inline]
+fn heatmap_color(delta: u8) -> [u8; 4] {
+    // Smooth perceptual heatmap: 0..85 blue->cyan, 85..170 cyan->yellow, 170..255 yellow->red
+    let t = u16::from(delta);
+    if t < 85 {
+        let u = (t * 3) as u8;
+        [24, u.max(60), 255, 255]
+    } else if t < 170 {
+        let u = ((t - 85) * 3) as u8;
+        [u, 240, 255u8.saturating_sub(u), 255]
+    } else {
+        let u = ((t - 170) * 3).min(255) as u8;
+        [255, 240u8.saturating_sub(u), 24, 255]
+    }
+}
+
+/// Pixel-diffs two decoded RGBA buffers with full alignment offset, perceptual ΔE mode,
+/// and visualization mode (Highlight / Heatmap / Grayscale).
+pub fn diff_rgba_images_with_options(
+    left: &RgbaImage,
+    right: &RgbaImage,
+    opts: &ImageCompareOptions,
+) -> (RgbaImage, ImageDiffStats) {
+    let ox = opts.offset_x.clamp(-2048, 2048);
+    let oy = opts.offset_y.clamp(-2048, 2048);
+    if ox == 0 && oy == 0 && !opts.perceptual && opts.diff_mode == ImageDiffMode::Highlight {
+        return diff_rgba_images(left, right, opts.tolerance, opts.ignore_alpha);
+    }
+
+    let (lw, lh) = left.dimensions();
+    let (rw, rh) = right.dimensions();
+    let out_w = lw.max(rw).max(1);
+    let out_h = lh.max(rh).max(1);
+    let lw_i = lw as i32;
+    let lh_i = lh as i32;
+    let rw_i = rw as i32;
+    let rh_i = rh as i32;
+    let lw_u = lw as usize;
+    let rw_u = rw as usize;
+    let out_w_u = out_w as usize;
+    let l_raw = left.as_raw();
+    let r_raw = right.as_raw();
+
+    let mut diff_buf = vec![0u8; out_w_u * (out_h as usize) * 4];
+    let row_bytes = out_w_u * 4;
+
+    let (bbox, max_channel_delta) = diff_buf
+        .par_chunks_mut(row_bytes)
+        .enumerate()
+        .map(|(y_usize, dst_row)| {
+            let y = y_usize as u32;
+            let yi = y as i32;
+            let r_y = yi - oy;
+            let in_l_y = yi < lh_i;
+            let in_r_y = r_y >= 0 && r_y < rh_i;
+            let mut row_bbox = BboxAcc::default();
+            let mut row_max_delta = 0u8;
+
+            for x in 0..out_w_u {
+                let xi = x as i32;
+                let r_x = xi - ox;
+                let in_l = in_l_y && xi < lw_i;
+                let in_r = in_r_y && r_x >= 0 && r_x < rw_i;
+                let off = x * 4;
+                if in_l && in_r {
+                    let lo = (y_usize * lw_u + x) * 4;
+                    let ro = ((r_y as usize) * rw_u + (r_x as usize)) * 4;
+                    let (lr, lg, lb, la) = (l_raw[lo], l_raw[lo + 1], l_raw[lo + 2], l_raw[lo + 3]);
+                    let (rr, rg, rb, ra) = (r_raw[ro], r_raw[ro + 1], r_raw[ro + 2], r_raw[ro + 3]);
+                    let delta = if opts.perceptual {
+                        perceptual_delta([lr, lg, lb, la], [rr, rg, rb, ra], opts.ignore_alpha)
+                    } else {
+                        let dr = lr.abs_diff(rr);
+                        let dg = lg.abs_diff(rg);
+                        let db = lb.abs_diff(rb);
+                        let da = if opts.ignore_alpha { 0 } else { la.abs_diff(ra) };
+                        dr.max(dg).max(db).max(da)
+                    };
+                    if delta > row_max_delta {
+                        row_max_delta = delta;
+                    }
+                    if delta > opts.tolerance {
+                        row_bbox.add(x as u32, y);
+                        match opts.diff_mode {
+                            ImageDiffMode::Heatmap => {
+                                let c = heatmap_color(delta);
+                                dst_row[off..off + 4].copy_from_slice(&c);
+                            }
+                            ImageDiffMode::Grayscale => {
+                                dst_row[off] = 239;
+                                dst_row[off + 1] = 48;
+                                dst_row[off + 2] = 64;
+                                dst_row[off + 3] = 255;
+                            }
+                            ImageDiffMode::Highlight => {
+                                let intensity = (160u16 + (u16::from(delta) * 95 / 255)).min(255) as u8;
+                                dst_row[off] = intensity;
+                                dst_row[off + 1] = 36;
+                                dst_row[off + 2] = 56;
+                                dst_row[off + 3] = 255;
+                            }
+                        }
+                    } else {
+                        let lum = ((u16::from(lr) * 77 + u16::from(lg) * 150 + u16::from(lb) * 29) >> 8) as u8;
+                        let muted = match opts.diff_mode {
+                            ImageDiffMode::Grayscale => lum,
+                            ImageDiffMode::Heatmap => (u16::from(lum) / 3 + 12).min(255) as u8,
+                            ImageDiffMode::Highlight => (u16::from(lum) / 2 + 24).min(255) as u8,
+                        };
+                        dst_row[off] = muted;
+                        dst_row[off + 1] = muted;
+                        dst_row[off + 2] = muted;
+                        dst_row[off + 3] = 255;
+                    }
+                } else if in_l || in_r {
+                    row_bbox.add(x as u32, y);
+                    row_max_delta = 255;
+                    dst_row[off] = 56;
+                    dst_row[off + 1] = 189;
+                    dst_row[off + 2] = 248;
+                    dst_row[off + 3] = 255;
+                }
+            }
+            (row_bbox, row_max_delta)
+        })
+        .reduce(
+            || (BboxAcc::default(), 0u8),
+            |(mut b1, d1), (b2, d2)| {
+                b1.merge(b2);
+                (b1, d1.max(d2))
+            },
+        );
+
+    let diff_img =
+        RgbaImage::from_raw(out_w, out_h, diff_buf).unwrap_or_else(|| RgbaImage::new(out_w, out_h));
+    let mismatched_pixels = bbox.count;
+    let total_pixels = u64::from(out_w) * u64::from(out_h);
+    let mismatch_percent = if total_pixels == 0 {
+        0.0
+    } else {
+        (mismatched_pixels as f64 / total_pixels as f64) * 100.0
+    };
+    let same_dimensions = lw == rw && lh == rh && ox == 0 && oy == 0;
+    let identical = mismatched_pixels == 0 && lw == rw && lh == rh;
+
+    (
+        diff_img,
+        ImageDiffStats {
+            total_pixels,
+            mismatched_pixels,
+            mismatch_percent,
+            max_channel_delta,
+            identical,
+            same_dimensions,
+            diff_bbox: bbox.finish(),
+        },
+    )
+}
+
+/// Extended image comparison supporting X/Y alignment offsets, perceptual color distance,
+/// and Highlight / Heatmap / Grayscale diff visualizations.
+pub fn compare_images_with_options(
+    left_path: &Path,
+    right_path: &Path,
+    opts: &ImageCompareOptions,
+) -> CoreResult<ImageCompareResult> {
     let (left_res, right_res) = rayon::join(
         || load_image_info(left_path),
         || load_image_info(right_path),
@@ -591,7 +842,7 @@ pub fn compare_images(
     let out_w = left_meta.width.max(right_meta.width).max(1);
     let out_h = left_meta.height.max(right_meta.height).max(1);
     check_image_dimensions(out_w, out_h, "diff canvas")?;
-    let (diff_img, stats) = diff_rgba_images(&left_img, &right_img, tolerance, ignore_alpha);
+    let (diff_img, stats) = diff_rgba_images_with_options(&left_img, &right_img, opts);
     let diff_data_url = encode_png_data_url(&diff_img)?;
 
     Ok(ImageCompareResult {
@@ -600,6 +851,117 @@ pub fn compare_images(
         diff_data_url,
         stats,
     })
+}
+
+/// Estimates the best integer pixel alignment `(offset_x, offset_y)` to align `right` onto `left`
+/// using fast coarse-to-fine luminance SAD search within `[-max_shift..=max_shift]`.
+pub fn auto_align_images(
+    left_path: &Path,
+    right_path: &Path,
+    max_shift: i32,
+) -> CoreResult<ImageAlignResult> {
+    let (left_res, right_res) = rayon::join(
+        || load_image_info(left_path),
+        || load_image_info(right_path),
+    );
+    let (_, left_img) = left_res?;
+    let (_, right_img) = right_res?;
+    Ok(auto_align_rgba(&left_img, &right_img, max_shift))
+}
+
+pub fn auto_align_rgba(left: &RgbaImage, right: &RgbaImage, max_shift: i32) -> ImageAlignResult {
+    let limit = max_shift.clamp(1, 64);
+    let (lw, lh) = (left.width() as i32, left.height() as i32);
+    let (rw, rh) = (right.width() as i32, right.height() as i32);
+    if lw < 8 || lh < 8 || rw < 8 || rh < 8 {
+        return ImageAlignResult {
+            offset_x: 0,
+            offset_y: 0,
+            mismatch_score: 0.0,
+        };
+    }
+
+    // Build a fast strided sample grid (at most ~64x64 sample points).
+    let step_x = ((lw.min(rw) / 64).max(1)) as usize;
+    let step_y = ((lh.min(rh) / 64).max(1)) as usize;
+    let l_raw = left.as_raw();
+    let r_raw = right.as_raw();
+    let lw_u = left.width() as usize;
+    let rw_u = right.width() as usize;
+
+    let eval_offset = |dx: i32, dy: i32| -> f64 {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        let x0 = dx.max(0) as usize;
+        let x1 = lw.min(rw + dx).max(0) as usize;
+        let y0 = dy.max(0) as usize;
+        let y1 = lh.min(rh + dy).max(0) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return f64::INFINITY;
+        }
+        let mut y = y0;
+        while y < y1 {
+            let ry = (y as i32 - dy) as usize;
+            let mut x = x0;
+            while x < x1 {
+                let rx = (x as i32 - dx) as usize;
+                let lo = (y * lw_u + x) * 4;
+                let ro = (ry * rw_u + rx) * 4;
+                sum += u64::from(l_raw[lo].abs_diff(r_raw[ro]))
+                    + u64::from(l_raw[lo + 1].abs_diff(r_raw[ro + 1]))
+                    + u64::from(l_raw[lo + 2].abs_diff(r_raw[ro + 2]));
+                count += 1;
+                x += step_x;
+            }
+            y += step_y;
+        }
+        if count == 0 {
+            f64::INFINITY
+        } else {
+            sum as f64 / (count as f64 * 3.0)
+        }
+    };
+
+    // Coarse search (stride 2) then fine refinement (±2 around coarse winner).
+    let mut best_dx = 0;
+    let mut best_dy = 0;
+    let mut best_score = eval_offset(0, 0);
+
+    let coarse_step = if limit > 12 { 2 } else { 1 };
+    let mut dy = -limit;
+    while dy <= limit {
+        let mut dx = -limit;
+        while dx <= limit {
+            let s = eval_offset(dx, dy);
+            if s + 1e-6 < best_score {
+                best_score = s;
+                best_dx = dx;
+                best_dy = dy;
+            }
+            dx += coarse_step;
+        }
+        dy += coarse_step;
+    }
+
+    if coarse_step > 1 {
+        let (cx, cy) = (best_dx, best_dy);
+        for fdy in (cy - 2).max(-limit)..=(cy + 2).min(limit) {
+            for fdx in (cx - 2).max(-limit)..=(cx + 2).min(limit) {
+                let s = eval_offset(fdx, fdy);
+                if s + 1e-6 < best_score {
+                    best_score = s;
+                    best_dx = fdx;
+                    best_dy = fdy;
+                }
+            }
+        }
+    }
+
+    ImageAlignResult {
+        offset_x: best_dx,
+        offset_y: best_dy,
+        mismatch_score: best_score,
+    }
 }
 
 const EXIF_VALUE_MAX_CHARS: usize = 200;
@@ -1057,5 +1419,44 @@ mod tests {
         assert_eq!(with_ws, b"Hello");
         assert!(decode_base64_bounded("SGVsbG8gV29ybGQ=", 5).is_err());
         assert!(decode_base64_bounded("!!!not-base64!!!", 64).is_err());
+    }
+
+    #[test]
+    fn auto_align_and_offset_diff_recover_shifted_image() {
+        let mut left = RgbaImage::from_pixel(40, 40, image::Rgba([20, 20, 20, 255]));
+        let mut right = RgbaImage::from_pixel(40, 40, image::Rgba([20, 20, 20, 255]));
+        // Draw a distinct bright block at (12..22, 14..24) in left, and shifted by (-3, -2) in right.
+        for y in 14..24 {
+            for x in 12..22 {
+                left.put_pixel(x, y, image::Rgba([240, 80, 30, 255]));
+                right.put_pixel(x - 3, y - 2, image::Rgba([240, 80, 30, 255]));
+            }
+        }
+        let aligned = auto_align_rgba(&left, &right, 8);
+        assert_eq!((aligned.offset_x, aligned.offset_y), (3, 2));
+
+        let (_, unaligned_stats) = diff_rgba_images_with_options(
+            &left,
+            &right,
+            &ImageCompareOptions {
+                tolerance: 2,
+                diff_mode: ImageDiffMode::Heatmap,
+                perceptual: true,
+                ..Default::default()
+            },
+        );
+        let (_, aligned_stats) = diff_rgba_images_with_options(
+            &left,
+            &right,
+            &ImageCompareOptions {
+                tolerance: 2,
+                offset_x: aligned.offset_x,
+                offset_y: aligned.offset_y,
+                diff_mode: ImageDiffMode::Heatmap,
+                perceptual: true,
+                ..Default::default()
+            },
+        );
+        assert!(unaligned_stats.mismatched_pixels > aligned_stats.mismatched_pixels);
     }
 }

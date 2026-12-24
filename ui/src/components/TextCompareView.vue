@@ -8,6 +8,7 @@ import {
   exportTextDiffHtml,
   exportUnifiedPatch,
   findNextLargeTextDiffWindow,
+  formatStructuredText,
   getHarmonyFileSize,
   isHarmonyRuntime,
   isTauriRuntime,
@@ -145,8 +146,14 @@ type TransformKind =
   | 'json'
   | 'json-sort'
   | 'xml'
+  | 'xml-sort'
+  | 'yaml-sort'
+  | 'toml-sort'
+  | 'ini-sort'
   | 'lines-sort'
   | 'lines-sort-unique'
+  | 'lines-reverse'
+  | 'remove-blank-lines'
   | 'trim-trailing';
 
 interface InlineEditState {
@@ -1004,10 +1011,53 @@ function runTransformOnText(text: string, kind: TransformKind): string {
       return formatJsonTs(text, true);
     case 'xml':
       return formatXmlTs(text);
+    case 'xml-sort':
+      return formatXmlTs(text);
+    case 'yaml-sort':
+    case 'toml-sort':
+    case 'ini-sort': {
+      // Pure-TS fallback for Web/HarmonyOS when desktop engine is not active.
+      const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+      const sections: Array<{ head: string; items: string[] }> = [{ head: '', items: [] }];
+      for (const raw of lines) {
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
+        if (kind !== 'yaml-sort' && trimmed.startsWith('[') && trimmed.endsWith(']')) {
+          sections.push({ head: trimmed, items: [] });
+        } else {
+          sections[sections.length - 1].items.push(trimmed);
+        }
+      }
+      const root = sections[0];
+      const named = sections.slice(1).sort((a, b) => a.head.localeCompare(b.head));
+      const all = [...(root.items.length ? [root] : []), ...named];
+      return all
+        .map((s) => {
+          const sorted = [...s.items].sort((a, b) => a.localeCompare(b));
+          return s.head ? `${s.head}\n${sorted.join('\n')}` : sorted.join('\n');
+        })
+        .join('\n\n');
+    }
     case 'lines-sort':
       return sortLinesTs(text, false);
     case 'lines-sort-unique':
       return sortLinesTs(text, true);
+    case 'lines-reverse': {
+      if (!text) return '';
+      const hasNl = text.endsWith('\n');
+      const body = hasNl ? text.slice(0, -1) : text;
+      const lines = body.split('\n').map((l) => l.replace(/\r$/, '')).reverse();
+      return lines.join('\n') + (hasNl ? '\n' : '');
+    }
+    case 'remove-blank-lines': {
+      if (!text) return '';
+      const hasNl = text.endsWith('\n');
+      const lines = text
+        .split('\n')
+        .map((l) => l.replace(/\r$/, ''))
+        .filter((l) => l.trim().length > 0);
+      return lines.join('\n') + (hasNl && lines.length > 0 ? '\n' : '');
+    }
     case 'trim-trailing':
       return trimTrailingWhitespaceTs(text);
   }
@@ -1021,16 +1071,82 @@ function transformLabel(kind: TransformKind): string {
       return tr('JSON 键排序对比', 'Sort JSON Keys');
     case 'xml':
       return tr('格式化 XML', 'Format XML');
+    case 'xml-sort':
+      return t('fmtXmlSort');
+    case 'yaml-sort':
+      return t('fmtYamlSort');
+    case 'toml-sort':
+      return t('fmtTomlSort');
+    case 'ini-sort':
+      return t('fmtIniSort');
     case 'lines-sort':
       return tr('按行排序', 'Sort Lines');
     case 'lines-sort-unique':
       return tr('按行排序并去重', 'Sort & Deduplicate Lines');
+    case 'lines-reverse':
+      return t('fmtReverseLines');
+    case 'remove-blank-lines':
+      return t('fmtRemoveBlanks');
     case 'trim-trailing':
       return tr('去除行尾空白', 'Trim Trailing Whitespace');
   }
 }
 
-function applyTransform(kind: TransformKind) {
+async function runTransformPreferred(text: string, kind: TransformKind): Promise<string> {
+  if (isTauriRuntime()) {
+    const sortKeys =
+      kind === 'json-sort' ||
+      kind === 'xml-sort' ||
+      kind === 'yaml-sort' ||
+      kind === 'toml-sort' ||
+      kind === 'ini-sort' ||
+      kind === 'lines-sort-unique';
+    return formatStructuredText(text, kind, sortKeys);
+  }
+  return runTransformOnText(text, kind);
+}
+
+interface GrammarPreset {
+  id: string;
+  labelKey: string;
+  regex: string;
+}
+
+const GRAMMAR_PRESETS: GrammarPreset[] = [
+  { id: 'isoTs', labelKey: 'grammarIsoTimestamp', regex: '\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})?' },
+  { id: 'uuid', labelKey: 'grammarUuid', regex: '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' },
+  { id: 'hexHash', labelKey: 'grammarHexHash', regex: '\\b[0-9a-fA-F]{7,40}\\b' },
+  { id: 'ipv4', labelKey: 'grammarIpv4', regex: '\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b' },
+  { id: 'semver', labelKey: 'grammarSemver', regex: '\\bv?\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?\\b' },
+];
+
+function isGrammarPresetActive(regex: string): boolean {
+  return unimportantRegexInput.value
+    .split(/\n|;/)
+    .map((s) => s.trim())
+    .includes(regex);
+}
+
+function toggleGrammarPreset(regex: string) {
+  const parts = unimportantRegexInput.value
+    .split(/\n|;/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const idx = parts.indexOf(regex);
+  if (idx >= 0) {
+    parts.splice(idx, 1);
+  } else {
+    parts.push(regex);
+  }
+  unimportantRegexInput.value = parts.join('; ');
+  onRuleChange();
+}
+
+function printDiffView() {
+  window.print();
+}
+
+async function applyTransform(kind: TransformKind) {
   showFormatMenu.value = false;
   const hasLeft = leftText.value.trim().length > 0;
   const hasRight = rightText.value.trim().length > 0;
@@ -1045,7 +1161,7 @@ function applyTransform(kind: TransformKind) {
 
   if (hasLeft && !leftLocked.value) {
     try {
-      nextLeft = runTransformOnText(leftText.value, kind);
+      nextLeft = await runTransformPreferred(leftText.value, kind);
     } catch (err) {
       emit('notify', tr(`左侧${label}失败: ${String(err)}`, `Left ${label} failed: ${String(err)}`), 'error');
       return;
@@ -1053,7 +1169,7 @@ function applyTransform(kind: TransformKind) {
   }
   if (hasRight && !rightLocked.value) {
     try {
-      nextRight = runTransformOnText(rightText.value, kind);
+      nextRight = await runTransformPreferred(rightText.value, kind);
     } catch (err) {
       emit('notify', tr(`右侧${label}失败: ${String(err)}`, `Right ${label} failed: ${String(err)}`), 'error');
       return;
@@ -1077,9 +1193,15 @@ function applyTransform(kind: TransformKind) {
   if (kind === 'json' || kind === 'json-sort') {
     if (hasLeft) leftLang.value = 'json';
     if (hasRight) rightLang.value = 'json';
-  } else if (kind === 'xml') {
+  } else if (kind === 'xml' || kind === 'xml-sort') {
     if (hasLeft) leftLang.value = 'xml';
     if (hasRight) rightLang.value = 'xml';
+  } else if (kind === 'yaml-sort') {
+    if (hasLeft) leftLang.value = 'yaml';
+    if (hasRight) rightLang.value = 'yaml';
+  } else if (kind === 'toml-sort') {
+    if (hasLeft) leftLang.value = 'toml';
+    if (hasRight) rightLang.value = 'toml';
   }
   void computeDiff();
   emit('notify', tr(`已完成双侧「${label}」（可撤销）`, `Applied "${label}" to both sides (undoable)`), 'success');
@@ -3696,6 +3818,22 @@ onBeforeUnmount(() => {
             <span>&lt;/&gt; {{ tr('格式化 XML', 'Format XML') }}</span>
             <span class="format-hint">{{ tr('标签层级对齐', 'Indent XML tree') }}</span>
           </button>
+          <button class="format-item" @click="applyTransform('xml-sort')">
+            <span>&lt;/&gt; {{ t('fmtXmlSort') }}</span>
+            <span class="format-hint">A-Z attr</span>
+          </button>
+          <button class="format-item" @click="applyTransform('yaml-sort')">
+            <span>YAML {{ t('fmtYamlSort') }}</span>
+            <span class="format-hint">A-Z</span>
+          </button>
+          <button class="format-item" @click="applyTransform('toml-sort')">
+            <span>TOML {{ t('fmtTomlSort') }}</span>
+            <span class="format-hint">A-Z</span>
+          </button>
+          <button class="format-item" @click="applyTransform('ini-sort')">
+            <span>INI {{ t('fmtIniSort') }}</span>
+            <span class="format-hint">A-Z</span>
+          </button>
           <div class="format-sep" />
           <button class="format-item" @click="applyTransform('lines-sort')">
             <span>A→Z {{ tr('按行排序', 'Sort Lines') }}</span>
@@ -3704,6 +3842,12 @@ onBeforeUnmount(() => {
           <button class="format-item" @click="applyTransform('lines-sort-unique')">
             <span>A→Z {{ tr('按行排序并去重', 'Sort & Deduplicate') }}</span>
             <span class="format-hint">{{ tr('移除重复行', 'Remove dupes') }}</span>
+          </button>
+          <button class="format-item" @click="applyTransform('lines-reverse')">
+            <span>⇅ {{ t('fmtReverseLines') }}</span>
+          </button>
+          <button class="format-item" @click="applyTransform('remove-blank-lines')">
+            <span>✂ {{ t('fmtRemoveBlanks') }}</span>
           </button>
           <button class="format-item" @click="applyTransform('trim-trailing')">
             <span>✂ {{ tr('去除行尾空白', 'Trim Trailing WS') }}</span>
@@ -3775,6 +3919,7 @@ onBeforeUnmount(() => {
       </button>
       <button class="btn sm" @click="doExportPatch">{{ t('exportPatch') }}</button>
       <button class="btn sm" @click="doExportHtml">{{ t('exportHtml') }}</button>
+      <button class="btn sm" :title="t('printDiffTitle')" @click="printDiffView">{{ t('printDiffBtn') }}</button>
       <button class="btn sm" @click="emit('save-session', leftPathInput, rightPathInput)">
         <Icon name="pin" :size="13" /> {{ t('saveSession') }}
       </button>
@@ -3842,6 +3987,20 @@ onBeforeUnmount(() => {
         :placeholder="tr('忽略正则如 timestamp=\\d+', 'Ignore regex e.g. timestamp=\\d+')"
         @change="onRuleChange"
       />
+      <div class="grammar-presets-row">
+        <span class="grammar-presets-label">{{ t('grammarPresetsLabel') }}:</span>
+        <button
+          v-for="gp in GRAMMAR_PRESETS"
+          :key="gp.id"
+          type="button"
+          class="btn xs"
+          :class="{ active: isGrammarPresetActive(gp.regex) }"
+          :title="gp.regex"
+          @click="toggleGrammarPreset(gp.regex)"
+        >
+          {{ t(gp.labelKey) }}
+        </button>
+      </div>
     </div>
 
     <!-- Find & Replace Bar -->
@@ -4973,6 +5132,26 @@ onBeforeUnmount(() => {
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   font-size: 12px;
+}
+.grammar-presets-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.grammar-presets-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+@media print {
+  .session-toolbar,
+  .rules-bar,
+  .path-bar-grid,
+  .line-detail-panel,
+  .td-minimap,
+  .td-ctx-menu {
+    display: none !important;
+  }
 }
 .rule-check,
 .rule-select {

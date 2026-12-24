@@ -649,6 +649,303 @@ pub fn create_dir_path(parent: &Path, dir_name: &str) -> CoreResult<String> {
     Ok(clean_display_path(&dst))
 }
 
+/// Report returned by [`copy_entries_to_folder`].
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyToFolderReport {
+    pub target_root: String,
+    pub copied_files: usize,
+    pub bytes_copied: u64,
+    pub errors: Vec<String>,
+}
+
+/// Copies a selected list of relative paths from `source_root` into an arbitrary `target_root`,
+/// preserving their relative folder structure while enforcing strict path confinement.
+pub fn copy_entries_to_folder(
+    source_root: &Path,
+    target_root: &Path,
+    rel_paths: &[String],
+) -> CoreResult<CopyToFolderReport> {
+    validate_path(source_root)?;
+    validate_path(target_root)?;
+    reject_archive_virtual(target_root, "复制到目标目录")?;
+    if !source_root.exists() {
+        return Err(CoreError::NotFound(source_root.display().to_string()));
+    }
+    std::fs::create_dir_all(target_root)?;
+    if is_same_or_descendant(source_root, target_root) {
+        return Err(CoreError::InvalidInput(
+            "目标文件夹不能位于源文件夹内部 / Target folder cannot be inside source folder"
+                .into(),
+        ));
+    }
+
+    let mut report = CopyToFolderReport {
+        target_root: clean_display_path(target_root),
+        ..Default::default()
+    };
+
+    let src_is_archive = cleardiff_core::is_archive_path(source_root);
+    for rel in rel_paths {
+        let safe_rel = match validate_rel_path(rel) {
+            Ok(p) => p,
+            Err(e) => {
+                report.errors.push(format!("{rel}: {e}"));
+                continue;
+            }
+        };
+        let dst = match resolve_confined_child(target_root, &safe_rel) {
+            Ok(p) => p,
+            Err(e) => {
+                report.errors.push(format!("{rel}: {e}"));
+                continue;
+            }
+        };
+        let copy_res = if src_is_archive {
+            let vpath = PathBuf::from(format!(
+                "{}!/{}",
+                clean_display_path(source_root),
+                rel.replace('\\', "/")
+            ));
+            copy_path(&vpath, &dst)
+        } else {
+            match resolve_confined_child(source_root, &safe_rel) {
+                Ok(src) => copy_path(&src, &dst),
+                Err(e) => Err(e),
+            }
+        };
+        match copy_res {
+            Ok(bytes) => {
+                report.copied_files += 1;
+                report.bytes_copied = report.bytes_copied.saturating_add(bytes);
+            }
+            Err(e) => report.errors.push(format!("{rel}: {e}")),
+        }
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BatchRenameCase {
+    #[default]
+    Keep,
+    Lower,
+    Upper,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BatchRenameOptions {
+    pub find: String,
+    pub replace: String,
+    pub use_regex: bool,
+    pub case_sensitive: bool,
+    pub prefix: String,
+    pub suffix: String,
+    pub case_mode: BatchRenameCase,
+    pub start_index: usize,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRenameItem {
+    pub rel_path: String,
+    pub old_name: String,
+    pub new_name: String,
+    pub changed: bool,
+    pub conflict: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchRenameReport {
+    pub items: Vec<BatchRenameItem>,
+    pub renamed_count: usize,
+    pub conflict_count: usize,
+    pub dry_run: bool,
+    pub errors: Vec<String>,
+}
+
+fn expand_seq_tokens(template: &str, index: usize) -> String {
+    let mut out = template.replace("{n:04}", &format!("{index:04}"));
+    out = out.replace("{n:03}", &format!("{index:03}"));
+    out = out.replace("{n:02}", &format!("{index:02}"));
+    out = out.replace("{n}", &index.to_string());
+    out
+}
+
+fn compute_batch_new_name(
+    old_name: &str,
+    opts: &BatchRenameOptions,
+    compiled_re: Option<&regex::Regex>,
+    seq_index: usize,
+) -> String {
+    let (stem, ext) = match old_name.rfind('.') {
+        Some(dot) if dot > 0 => (&old_name[..dot], &old_name[dot..]),
+        _ => (old_name, ""),
+    };
+    let repl_expanded = expand_seq_tokens(&opts.replace, seq_index);
+    let mut base = if !opts.find.is_empty() {
+        if let Some(re) = compiled_re {
+            re.replace_all(stem, repl_expanded.as_str()).into_owned()
+        } else if opts.case_sensitive {
+            stem.replace(&opts.find, &repl_expanded)
+        } else {
+            let escaped = regex::escape(&opts.find);
+            regex::RegexBuilder::new(&escaped)
+                .case_insensitive(true)
+                .build()
+                .map(|r| r.replace_all(stem, repl_expanded.as_str()).into_owned())
+                .unwrap_or_else(|_| stem.to_string())
+        }
+    } else {
+        stem.to_string()
+    };
+
+    let pref = expand_seq_tokens(&opts.prefix, seq_index);
+    let suff = expand_seq_tokens(&opts.suffix, seq_index);
+    base = format!("{pref}{base}{suff}");
+
+    let mut full = format!("{base}{ext}");
+    full = match opts.case_mode {
+        BatchRenameCase::Keep => full,
+        BatchRenameCase::Lower => full.to_lowercase(),
+        BatchRenameCase::Upper => full.to_uppercase(),
+    };
+    full
+}
+
+/// Previews or atomically executes a batch rename of selected sibling/nested entries under `root`.
+/// Uses two-phase temporary staging when executing so swap renames (`a->b`, `b->a`) and case-only
+/// renames on Windows/macOS succeed without collision.
+pub fn batch_rename_entries(
+    root: &Path,
+    rel_paths: &[String],
+    opts: &BatchRenameOptions,
+) -> CoreResult<BatchRenameReport> {
+    validate_path(root)?;
+    reject_archive_virtual(root, "批量重命名")?;
+    if !root.is_dir() {
+        return Err(CoreError::InvalidInput(format!(
+            "根目录不存在或不是文件夹: {}",
+            root.display()
+        )));
+    }
+    let compiled_re = if opts.use_regex && !opts.find.is_empty() {
+        Some(
+            regex::RegexBuilder::new(&opts.find)
+                .case_insensitive(!opts.case_sensitive)
+                .size_limit(2 * 1024 * 1024)
+                .build()
+                .map_err(|e| CoreError::InvalidInput(format!("无效的正则表达式 / Invalid regex: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let start_idx = opts.start_index.max(1);
+    let mut items: Vec<BatchRenameItem> = Vec::with_capacity(rel_paths.len());
+    let mut planned_sources: HashSet<PathBuf> = HashSet::new();
+    let mut planned_targets: HashSet<String> = HashSet::new();
+    let mut resolved_pairs: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
+
+    for (idx, rel) in rel_paths.iter().enumerate() {
+        let safe_rel = validate_rel_path(rel)?;
+        let src = resolve_confined_child(root, &safe_rel)?;
+        let old_name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let new_name = compute_batch_new_name(&old_name, opts, compiled_re.as_ref(), start_idx + idx);
+        let changed = new_name != old_name;
+        let mut conflict = None;
+        if !src.exists() {
+            conflict = Some("Source path does not exist".into());
+        } else if changed {
+            if let Err(e) = validate_single_name(&new_name, "新名称") {
+                conflict = Some(e.to_string());
+            } else if let Some(parent) = src.parent() {
+                let dst = parent.join(&new_name);
+                let key = dst.to_string_lossy().to_lowercase();
+                if !planned_targets.insert(key) {
+                    conflict = Some(format!("Duplicate target name: {new_name}"));
+                } else {
+                    planned_sources.insert(src.clone());
+                    resolved_pairs.push((idx, src, dst));
+                }
+            }
+        }
+        items.push(BatchRenameItem {
+            rel_path: rel.clone(),
+            old_name,
+            new_name,
+            changed,
+            conflict,
+        });
+    }
+
+    // Check against pre-existing files on disk that are NOT part of this batch rename source set.
+    let mut executable_pairs: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
+    for (idx, src, dst) in resolved_pairs {
+        if dst.exists() && !same_canonical_path(&src, &dst) && !planned_sources.contains(&dst) {
+            items[idx].conflict = Some(format!(
+                "Target already exists: {}",
+                items[idx].new_name
+            ));
+        } else {
+            executable_pairs.push((idx, src, dst));
+        }
+    }
+
+    let conflict_count = items.iter().filter(|i| i.conflict.is_some()).count();
+    let mut report = BatchRenameReport {
+        items,
+        renamed_count: 0,
+        conflict_count,
+        dry_run: opts.dry_run,
+        errors: Vec::new(),
+    };
+
+    if opts.dry_run || conflict_count > 0 || executable_pairs.is_empty() {
+        return Ok(report);
+    }
+
+    // Phase 1: move all sources to unique sibling temp paths so swap/case-only renames never collide.
+    let pid = std::process::id();
+    let mut staged: Vec<(usize, PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(executable_pairs.len());
+    for (seq, (idx, src, dst)) in executable_pairs.into_iter().enumerate() {
+        let parent = src.parent().unwrap_or(root);
+        let tmp = parent.join(format!(".cleardiff-rename-{pid}-{seq}.tmp"));
+        match std::fs::rename(&src, &tmp) {
+            Ok(()) => staged.push((idx, src, tmp, dst)),
+            Err(e) => {
+                // Rollback already-staged files cleanly
+                for (_, orig, st, _) in staged.drain(..).rev() {
+                    let _ = std::fs::rename(&st, &orig);
+                }
+                report.errors.push(format!("{}: {e}", report.items[idx].old_name));
+                return Ok(report);
+            }
+        }
+    }
+
+    // Phase 2: move staged paths to final destinations.
+    for (idx, orig, tmp, dst) in staged {
+        match std::fs::rename(&tmp, &dst) {
+            Ok(()) => report.renamed_count += 1,
+            Err(e) => {
+                let _ = std::fs::rename(&tmp, &orig);
+                report.errors.push(format!("{} -> {}: {e}", report.items[idx].old_name, report.items[idx].new_name));
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 /// Helper used by `compare.rs` and `merge.rs` to open a regular file for reading.
 #[allow(dead_code)]
 pub(crate) fn open_regular(path: &Path) -> CoreResult<File> {
@@ -836,5 +1133,73 @@ mod tests {
         let root = Path::new("/");
         assert!(is_dangerous_delete_target(root));
         assert!(delete_path_with_mode(root, true).is_err());
+    }
+
+    #[test]
+    fn copy_entries_to_folder_and_batch_rename_work_safely() {
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_ops_batch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src = tmp.join("src");
+        let export_dir = tmp.join("export");
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::write(src.join("alpha.txt"), b"AAA").unwrap();
+        std::fs::write(src.join("nested/beta.txt"), b"BBB").unwrap();
+
+        let cp = copy_entries_to_folder(
+            &src,
+            &export_dir,
+            &["alpha.txt".into(), "nested/beta.txt".into()],
+        )
+        .unwrap();
+        assert_eq!(cp.copied_files, 2);
+        assert!(cp.errors.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(export_dir.join("nested/beta.txt")).unwrap(),
+            "BBB"
+        );
+
+        // Batch rename dry-run + execute with prefix, regex replace, and sequential index
+        let preview = batch_rename_entries(
+            &export_dir,
+            &["alpha.txt".into(), "nested/beta.txt".into()],
+            &BatchRenameOptions {
+                find: "[a-z]+".into(),
+                replace: "item".into(),
+                use_regex: true,
+                prefix: "v2_".into(),
+                suffix: "_{n:02}".into(),
+                case_mode: BatchRenameCase::Keep,
+                start_index: 1,
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.conflict_count, 0);
+        assert_eq!(preview.items[0].new_name, "v2_item_01.txt");
+        assert_eq!(preview.items[1].new_name, "v2_item_02.txt");
+
+        let applied = batch_rename_entries(
+            &export_dir,
+            &["alpha.txt".into(), "nested/beta.txt".into()],
+            &BatchRenameOptions {
+                find: "[a-z]+".into(),
+                replace: "item".into(),
+                use_regex: true,
+                prefix: "v2_".into(),
+                suffix: "_{n:02}".into(),
+                case_mode: BatchRenameCase::Keep,
+                start_index: 1,
+                dry_run: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(applied.renamed_count, 2);
+        assert!(export_dir.join("v2_item_01.txt").is_file());
+        assert!(export_dir.join("nested/v2_item_02.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

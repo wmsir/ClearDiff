@@ -176,6 +176,41 @@ pub struct FolderFilterPreset {
     pub updated_at: String,
 }
 
+/// A single tab entry captured inside a [`SavedWorkspace`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkspaceTabSpec {
+    pub kind: SessionKind,
+    pub title: String,
+    pub left_path: String,
+    pub right_path: String,
+    pub base_path: Option<String>,
+    pub output_path: Option<String>,
+}
+
+impl Default for WorkspaceTabSpec {
+    fn default() -> Self {
+        Self {
+            kind: SessionKind::FolderCompare,
+            title: String::new(),
+            left_path: String::new(),
+            right_path: String::new(),
+            base_path: None,
+            output_path: None,
+        }
+    }
+}
+
+/// A named collection of open comparison tabs that can be restored together.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SavedWorkspace {
+    pub id: String,
+    pub name: String,
+    pub tabs: Vec<WorkspaceTabSpec>,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SessionStoreData {
@@ -185,6 +220,8 @@ pub struct SessionStoreData {
     /// Saved Folder Compare filter presets (kept outside `preferences` so that saving
     /// preferences from a stale UI copy never wipes them).
     pub folder_filter_presets: Vec<FolderFilterPreset>,
+    /// Named multi-tab workspaces.
+    pub workspaces: Vec<SavedWorkspace>,
 }
 
 fn clean_masks(masks: Vec<String>) -> Vec<String> {
@@ -330,6 +367,51 @@ impl SessionStoreData {
     pub fn clear_recents(&mut self) {
         self.recents.clear();
     }
+
+    /// Inserts or updates a named multi-tab workspace (matched by id or case-insensitive name).
+    pub fn upsert_workspace(&mut self, mut ws: SavedWorkspace) -> CoreResult<SavedWorkspace> {
+        let name = ws.name.trim().to_string();
+        if name.is_empty() {
+            return Err(crate::CoreError::InvalidInput(
+                "工作区名称不能为空 / Workspace name cannot be empty".into(),
+            ));
+        }
+        if name.chars().count() > 80 {
+            return Err(crate::CoreError::InvalidInput(
+                "工作区名称过长 / Workspace name too long (max 80)".into(),
+            ));
+        }
+        if ws.tabs.is_empty() {
+            return Err(crate::CoreError::InvalidInput(
+                "工作区至少需要一个标签页 / Workspace must contain at least one tab".into(),
+            ));
+        }
+        ws.tabs.truncate(32);
+        ws.name = name;
+        ws.updated_at = Utc::now().to_rfc3339();
+        if ws.id.trim().is_empty() {
+            ws.id = Uuid::new_v4().to_string();
+        }
+        let lower = ws.name.to_lowercase();
+        if let Some(existing) = self
+            .workspaces
+            .iter_mut()
+            .find(|w| w.id == ws.id || w.name.trim().to_lowercase() == lower)
+        {
+            ws.id = existing.id.clone();
+            *existing = ws.clone();
+        } else {
+            self.workspaces.insert(0, ws.clone());
+            self.workspaces.truncate(50);
+        }
+        Ok(ws)
+    }
+
+    pub fn delete_workspace(&mut self, id: &str) -> bool {
+        let before = self.workspaces.len();
+        self.workspaces.retain(|w| w.id != id);
+        self.workspaces.len() != before
+    }
 }
 
 #[cfg(test)]
@@ -469,5 +551,67 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn workspaces_upsert_update_and_delete() {
+        let mut data = SessionStoreData::default();
+        assert!(data
+            .upsert_workspace(SavedWorkspace {
+                name: "  ".into(),
+                tabs: vec![WorkspaceTabSpec::default()],
+                ..Default::default()
+            })
+            .is_err());
+        assert!(data
+            .upsert_workspace(SavedWorkspace {
+                name: "Empty".into(),
+                tabs: vec![],
+                ..Default::default()
+            })
+            .is_err());
+
+        let saved = data
+            .upsert_workspace(SavedWorkspace {
+                id: String::new(),
+                name: "Release Check".into(),
+                tabs: vec![WorkspaceTabSpec {
+                    kind: SessionKind::FolderCompare,
+                    title: "Dist".into(),
+                    left_path: "/a".into(),
+                    right_path: "/b".into(),
+                    base_path: None,
+                    output_path: None,
+                }],
+                updated_at: String::new(),
+            })
+            .unwrap();
+        assert!(!saved.id.is_empty());
+        assert_eq!(data.workspaces.len(), 1);
+
+        // Updating by case-insensitive name preserves id and updates tabs.
+        let updated = data
+            .upsert_workspace(SavedWorkspace {
+                id: String::new(),
+                name: "release check".into(),
+                tabs: vec![
+                    WorkspaceTabSpec {
+                        kind: SessionKind::TextCompare,
+                        title: "Config".into(),
+                        left_path: "/c1".into(),
+                        right_path: "/c2".into(),
+                        ..Default::default()
+                    },
+                ],
+                updated_at: String::new(),
+            })
+            .unwrap();
+        assert_eq!(updated.id, saved.id);
+        assert_eq!(data.workspaces.len(), 1);
+        assert_eq!(data.workspaces[0].tabs[0].kind, SessionKind::TextCompare);
+
+        assert!(data.delete_workspace(&saved.id));
+        assert!(!data.delete_workspace(&saved.id));
+        assert!(data.workspaces.is_empty());
     }
 }

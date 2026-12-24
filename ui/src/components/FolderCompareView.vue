@@ -4,7 +4,10 @@ import Icon from './Icon.vue';
 import { t, tr } from '../i18n';
 import { usePathAutocomplete } from '../composables/usePathAutocomplete';
 import {
+  batchRenameEntries,
+  compareFileInfo,
   compareFolders,
+  copyEntriesToFolder,
   copyPath,
   createDirPath,
   deleteFilterPreset,
@@ -13,6 +16,7 @@ import {
   diffTexts,
   exportFolderDiffCsv,
   exportFolderDiffHtml,
+  exportFolderDiffPatch,
   isTauriRuntime,
   loadSessionStore,
   pickFile,
@@ -28,7 +32,10 @@ import {
 } from '../api/ipc';
 import type {
   AlignedDiffRow,
+  BatchRenameCase,
+  BatchRenameReport,
   CompareCriteria,
+  FileInfoCompare,
   FolderCompareOptions,
   FolderCompareResult,
   FolderCompareStats,
@@ -41,6 +48,147 @@ import type {
 import { basename, formatBytes, formatTime } from '../utils/format';
 import { isDocumentPath } from '../utils/documentText';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
+
+const minSizeKb = ref('');
+const maxSizeKb = ref('');
+const dateFilterPreset = ref<'any' | '24h' | '7d' | '30d'>('any');
+const hasAttrFilter = computed(
+  () => minSizeKb.value.trim() !== '' || maxSizeKb.value.trim() !== '' || dateFilterPreset.value !== 'any',
+);
+
+const fileInfoModal = shallowRef<FileInfoCompare | null>(null);
+const fileInfoBusy = ref(false);
+
+const batchRenameOpen = ref(false);
+const batchRenameSide = ref<'left' | 'right'>('left');
+const batchRenameRels = ref<string[]>([]);
+const batchFind = ref('');
+const batchReplace = ref('');
+const batchRegex = ref(false);
+const batchCaseSensitive = ref(false);
+const batchPrefix = ref('');
+const batchSuffix = ref('');
+const batchCaseMode = ref<BatchRenameCase>('keep');
+const batchStartIndex = ref(1);
+const batchPreview = shallowRef<BatchRenameReport | null>(null);
+const batchBusy = ref(false);
+
+async function openFileInfoDiff(entry: ExtFolderEntryNode) {
+  if (!entry.left || !entry.right || entry.isDir || fileInfoBusy.value) return;
+  fileInfoBusy.value = true;
+  try {
+    fileInfoModal.value = await compareFileInfo(entry.left.fullPath, entry.right.fullPath);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    fileInfoBusy.value = false;
+  }
+}
+
+async function copySelectedToFolder(side: 'left' | 'right') {
+  if (!result.value) return;
+  const targets = selectedEntries.value.filter((e) => !isPureDir(e) && (side === 'left' ? Boolean(e.left) : Boolean(e.right)));
+  if (targets.length === 0) return;
+  const targetDir = await pickFolder(t('fcPickExportFolder'));
+  if (!targetDir) return;
+  try {
+    const srcRoot = side === 'left' ? result.value.leftRoot : result.value.rightRoot;
+    const rep = await copyEntriesToFolder(
+      srcRoot,
+      targetDir,
+      targets.map((e) => e.relPath),
+    );
+    emit(
+      'notify',
+      `${t('fcCopyToFolderDone')}: ${rep.copiedFiles} (${formatBytes(rep.bytesCopied)})${rep.errors.length ? ` · ${rep.errors.length} err` : ''}`,
+      rep.errors.length ? 'error' : 'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+async function refreshBatchRenamePreview() {
+  if (!result.value || batchRenameRels.value.length === 0) return;
+  batchBusy.value = true;
+  try {
+    const root = batchRenameSide.value === 'left' ? result.value.leftRoot : result.value.rightRoot;
+    batchPreview.value = await batchRenameEntries(root, batchRenameRels.value, {
+      find: batchFind.value,
+      replace: batchReplace.value,
+      useRegex: batchRegex.value,
+      caseSensitive: batchCaseSensitive.value,
+      prefix: batchPrefix.value,
+      suffix: batchSuffix.value,
+      caseMode: batchCaseMode.value,
+      startIndex: Math.max(1, Number(batchStartIndex.value) || 1),
+      dryRun: true,
+    });
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    batchBusy.value = false;
+  }
+}
+
+function openBatchRenameModal(side: 'left' | 'right') {
+  if (!result.value) return;
+  const rels = selectedEntries.value
+    .filter((e) => !isPureDir(e) && (side === 'left' ? Boolean(e.left && !e.left.isArchiveEntry) : Boolean(e.right && !e.right.isArchiveEntry)))
+    .map((e) => e.relPath);
+  if (rels.length === 0) return;
+  batchRenameSide.value = side;
+  batchRenameRels.value = rels;
+  batchPreview.value = null;
+  batchRenameOpen.value = true;
+  void refreshBatchRenamePreview();
+}
+
+async function applyBatchRename() {
+  if (!result.value || batchRenameRels.value.length === 0 || batchBusy.value) return;
+  batchBusy.value = true;
+  try {
+    const root = batchRenameSide.value === 'left' ? result.value.leftRoot : result.value.rightRoot;
+    const rep = await batchRenameEntries(root, batchRenameRels.value, {
+      find: batchFind.value,
+      replace: batchReplace.value,
+      useRegex: batchRegex.value,
+      caseSensitive: batchCaseSensitive.value,
+      prefix: batchPrefix.value,
+      suffix: batchSuffix.value,
+      caseMode: batchCaseMode.value,
+      startIndex: Math.max(1, Number(batchStartIndex.value) || 1),
+      dryRun: false,
+    });
+    batchPreview.value = rep;
+    if (rep.conflictCount > 0 || rep.errors.length > 0) {
+      emit('notify', rep.errors.join('; ') || t('fcBatchRenameConflicts'), 'error');
+      return;
+    }
+    batchRenameOpen.value = false;
+    emit('notify', `${t('fcBatchRenameDone')}: ${rep.renamedCount}`, 'success');
+    await runCompare({ silent: true });
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    batchBusy.value = false;
+  }
+}
+
+async function exportPatchReport() {
+  if (!result.value) return;
+  try {
+    const patch = await exportFolderDiffPatch(result.value as unknown as FolderCompareResult, 200);
+    if (!patch.trim()) {
+      emit('notify', t('fcPatchEmpty'), 'info');
+      return;
+    }
+    const saved = await saveExportReport(`folder-diff-${Date.now()}.patch`, patch, 'Unified Patch', ['patch', 'diff']);
+    if (saved) emit('notify', `${t('exportPatch')}: ${saved}`, 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Local extended types (for fields wired by @platform in v1.0.3)
@@ -489,6 +637,17 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
   const seq = ++compareSeq;
   try {
     const { include, exclude } = parseMasks(maskInput.value);
+    const minKbNum = minSizeKb.value.trim() === '' ? null : Number(minSizeKb.value);
+    const maxKbNum = maxSizeKb.value.trim() === '' ? null : Number(maxSizeKb.value);
+    const nowMs = Date.now();
+    const modifiedAfterMs =
+      dateFilterPreset.value === '24h'
+        ? nowMs - 86_400_000
+        : dateFilterPreset.value === '7d'
+          ? nowMs - 7 * 86_400_000
+          : dateFilterPreset.value === '30d'
+            ? nowMs - 30 * 86_400_000
+            : null;
     const opts: ExtFolderCompareOptions = {
       criteria: criteria.value,
       timestampToleranceSecs: effectiveToleranceSecs.value,
@@ -498,6 +657,10 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
       followSymlinks: false,
       maxDepth: null,
       detectRenames: detectRenames.value,
+      minSizeBytes: minKbNum != null && Number.isFinite(minKbNum) && minKbNum >= 0 ? Math.round(minKbNum * 1024) : null,
+      maxSizeBytes: maxKbNum != null && Number.isFinite(maxKbNum) && maxKbNum >= 0 ? Math.round(maxKbNum * 1024) : null,
+      modifiedAfterMs,
+      modifiedBeforeMs: null,
       textRules: {
         ignoreCase: false,
         whitespace: 'exact',
@@ -2170,16 +2333,48 @@ onBeforeUnmount(() => {
         />
         <button
           class="btn sm"
-          :class="{ active: presetsOpen }"
+          :class="{ active: presetsOpen || hasAttrFilter }"
           :title="tr('筛选预设：加载或保存常用包含/排除掩码', 'Filter presets: load or save include/exclude masks')"
           @click="presetsOpen = !presetsOpen"
         >
           <Icon name="pin" :size="12" />
-          {{ tr('预设', 'Presets') }}
+          {{ tr('预设', 'Presets') }}<span v-if="hasAttrFilter"> •</span>
         </button>
 
         <!-- Saved Filter Presets Popover -->
         <div v-if="presetsOpen" class="fc-presets-popover" @click.stop>
+          <div class="fc-preset-section-title">{{ t('fcAttrFilterTitle') }}</div>
+          <div class="fc-attr-filter-grid">
+            <input
+              v-model="minSizeKb"
+              type="number"
+              min="0"
+              class="input mono"
+              :placeholder="t('fcMinSizeKb')"
+              @change="runCompare()"
+            />
+            <input
+              v-model="maxSizeKb"
+              type="number"
+              min="0"
+              class="input mono"
+              :placeholder="t('fcMaxSizeKb')"
+              @change="runCompare()"
+            />
+            <select v-model="dateFilterPreset" class="select" @change="runCompare()">
+              <option value="any">{{ t('fcDateAny') }}</option>
+              <option value="24h">{{ t('fcDate24h') }}</option>
+              <option value="7d">{{ t('fcDate7d') }}</option>
+              <option value="30d">{{ t('fcDate30d') }}</option>
+            </select>
+            <button
+              v-if="hasAttrFilter"
+              class="btn xs ghost"
+              @click="minSizeKb = ''; maxSizeKb = ''; dateFilterPreset = 'any'; runCompare()"
+            >
+              {{ t('fcResetAttrFilter') }}
+            </button>
+          </div>
           <div class="fc-preset-section-title">{{ tr('保存当前掩码为预设', 'Save Current Masks as Preset') }}</div>
           <div class="fc-preset-save-row">
             <input
@@ -2350,6 +2545,10 @@ onBeforeUnmount(() => {
       >
         <Icon name="archive" :size="12" />
         {{ tr('保存快照', 'Snapshot') }}
+      </button>
+      <button class="btn sm" :disabled="!result" @click="exportPatchReport">
+        <Icon name="download" :size="13" />
+        {{ t('exportPatch') }}
       </button>
       <button class="btn sm" :disabled="!result" @click="exportHtmlReport">
         <Icon name="download" :size="13" />
@@ -2994,6 +3193,41 @@ onBeforeUnmount(() => {
         <Icon name="file" :size="13" /> {{ tr('复制完整路径', 'Copy Full Path') }} ({{ t('rightSide') }})
       </button>
       <button
+        v-if="!isPureDir(ctxMenu.entry) && ctxMenu.entry.left && ctxMenu.entry.right"
+        class="fc-ctx-item"
+        @click="openFileInfoDiff(ctxMenu.entry); ctxMenu = null"
+      >
+        <Icon name="sliders" :size="13" /> {{ t('fileInfoBtn') }}
+      </button>
+      <button
+        v-if="ctxMenu.entry.left"
+        class="fc-ctx-item"
+        @click="copySelectedToFolder('left'); ctxMenu = null"
+      >
+        <Icon name="folder" :size="13" /> {{ t('fcCopyToFolder') }} ({{ t('leftSide') }})
+      </button>
+      <button
+        v-if="ctxMenu.entry.right"
+        class="fc-ctx-item"
+        @click="copySelectedToFolder('right'); ctxMenu = null"
+      >
+        <Icon name="folder" :size="13" /> {{ t('fcCopyToFolder') }} ({{ t('rightSide') }})
+      </button>
+      <button
+        v-if="ctxMenu.entry.left && !ctxMenu.entry.left.isArchiveEntry && !result?.leftIsArchive"
+        class="fc-ctx-item"
+        @click="openBatchRenameModal('left'); ctxMenu = null"
+      >
+        <Icon name="edit" :size="13" /> {{ t('fcBatchRename') }} ({{ t('leftSide') }})
+      </button>
+      <button
+        v-if="ctxMenu.entry.right && !ctxMenu.entry.right.isArchiveEntry && !result?.rightIsArchive"
+        class="fc-ctx-item"
+        @click="openBatchRenameModal('right'); ctxMenu = null"
+      >
+        <Icon name="edit" :size="13" /> {{ t('fcBatchRename') }} ({{ t('rightSide') }})
+      </button>
+      <button
         v-if="ctxMenu.entry.left && !ctxMenu.entry.left.isArchiveEntry"
         class="fc-ctx-item"
         @click="renameSideEntry(ctxMenu.entry, 'left'); ctxMenu = null"
@@ -3052,6 +3286,96 @@ onBeforeUnmount(() => {
         <Icon name="trash" :size="13" /> {{ t('deleteRight') }}{{ effectivePermanentDelete ? '' : tr('（回收站）', ' (Trash)') }}
       </button>
     </div>
+
+    <!-- Version / Audio Tag Metadata Compare Modal -->
+    <div v-if="fileInfoModal" class="fc-modal-overlay" role="dialog" aria-modal="true" @click.self="fileInfoModal = null">
+      <div class="fc-modal-card">
+        <div class="fc-modal-head">
+          <strong>{{ t('fileInfoModalTitle') }}</strong>
+          <span class="stat-pill" :class="fileInfoModal.differingRows > 0 ? 'amber' : 'green'">
+            {{ fileInfoModal.left.format }} ⇄ {{ fileInfoModal.right.format }} · {{ fileInfoModal.differingRows }} {{ t('fileInfoDiffCount') }}
+          </span>
+          <div style="flex: 1" />
+          <button class="btn xs ghost" :aria-label="t('close')" @click="fileInfoModal = null">×</button>
+        </div>
+        <div class="fc-modal-body">
+          <table class="fc-info-table">
+            <thead>
+              <tr>
+                <th>{{ t('metadataProp') }}</th>
+                <th>{{ t('leftSide') }}</th>
+                <th>{{ t('rightSide') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in fileInfoModal.rows" :key="row.key" :class="{ diff: row.differs }">
+                <td class="mono">{{ row.label }}</td>
+                <td class="mono">{{ row.left ?? '—' }}</td>
+                <td class="mono">{{ row.right ?? '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Batch Rename Modal with Live Preview -->
+    <div v-if="batchRenameOpen" class="fc-modal-overlay" role="dialog" aria-modal="true" @click.self="batchRenameOpen = false">
+      <div class="fc-modal-card">
+        <div class="fc-modal-head">
+          <strong>{{ t('fcBatchRename') }} ({{ batchRenameSide === 'left' ? t('leftSide') : t('rightSide') }} · {{ batchRenameRels.length }})</strong>
+          <div style="flex: 1" />
+          <button class="btn xs ghost" :aria-label="t('close')" @click="batchRenameOpen = false">×</button>
+        </div>
+        <div class="fc-modal-body">
+          <div class="fc-br-form">
+            <input v-model="batchFind" class="input mono" :placeholder="t('fcBatchFind')" @input="refreshBatchRenamePreview" />
+            <input v-model="batchReplace" class="input mono" :placeholder="t('fcBatchReplace')" @input="refreshBatchRenamePreview" />
+            <input v-model="batchPrefix" class="input mono" :placeholder="t('fcBatchPrefix')" @input="refreshBatchRenamePreview" />
+            <input v-model="batchSuffix" class="input mono" :placeholder="t('fcBatchSuffix')" @input="refreshBatchRenamePreview" />
+            <select v-model="batchCaseMode" class="select" @change="refreshBatchRenamePreview">
+              <option value="keep">{{ t('fcBatchCaseKeep') }}</option>
+              <option value="lower">lowercase</option>
+              <option value="upper">UPPERCASE</option>
+            </select>
+            <input v-model.number="batchStartIndex" type="number" min="1" class="input mono" style="width: 72px" @change="refreshBatchRenamePreview" />
+            <label class="fc-preset-check"><input v-model="batchRegex" type="checkbox" @change="refreshBatchRenamePreview" /> Regex</label>
+            <label class="fc-preset-check"><input v-model="batchCaseSensitive" type="checkbox" @change="refreshBatchRenamePreview" /> Aa</label>
+          </div>
+          <div class="fc-br-hint">{{ t('fcBatchSeqHint') }}</div>
+          <table v-if="batchPreview" class="fc-info-table">
+            <thead>
+              <tr>
+                <th>{{ t('fcBatchOldName') }}</th>
+                <th>{{ t('fcBatchNewName') }}</th>
+                <th>{{ t('reportColStatus') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in batchPreview.items" :key="item.relPath" :class="{ diff: Boolean(item.conflict) }">
+                <td class="mono">{{ item.oldName }}</td>
+                <td class="mono">{{ item.newName }}</td>
+                <td>
+                  <span v-if="item.conflict" class="stat-pill red">{{ item.conflict }}</span>
+                  <span v-else-if="item.changed" class="stat-pill green">OK</span>
+                  <span v-else class="stat-pill">—</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="fc-modal-foot">
+          <button class="btn sm" @click="batchRenameOpen = false">{{ t('cancel') }}</button>
+          <button
+            class="btn sm primary"
+            :disabled="batchBusy || !batchPreview || batchPreview.conflictCount > 0"
+            @click="applyBatchRename"
+          >
+            {{ t('fcBatchApply') }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -3092,6 +3416,81 @@ onBeforeUnmount(() => {
 .fc-preset-save-row .input {
   flex: 1;
   min-width: 0;
+}
+.fc-attr-filter-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+.fc-modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.fc-modal-card {
+  width: min(820px, 94vw);
+  max-height: 82vh;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.fc-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+}
+.fc-modal-body {
+  overflow: auto;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fc-modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--bg-toolbar);
+  border-top: 1px solid var(--border);
+}
+.fc-br-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 6px;
+  align-items: center;
+}
+.fc-br-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.fc-info-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.fc-info-table th,
+.fc-info-table td {
+  text-align: left;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  word-break: break-all;
+}
+.fc-info-table tr.diff {
+  background: var(--diff-red-bg);
 }
 .fc-preset-check {
   display: flex;

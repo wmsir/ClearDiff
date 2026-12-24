@@ -6,21 +6,42 @@ use std::collections::BTreeMap;
 /// - `"json"`: pretty-prints JSON with 2-space indent; when `sort_keys` is `true`,
 ///   recursively sorts all JSON object keys alphabetically.
 /// - `"json-sort"`: alias for `"json"` with `sort_keys = true`.
-/// - `"xml"`: pretty-prints XML tags with 2-space indentation (pure Rust).
+/// - `"xml"`: pretty-prints XML tags with 2-space indentation (pure Rust); sorts tag attributes when `sort_keys` is `true`.
+/// - `"xml-sort"`: pretty-prints XML and sorts tag attributes alphabetically.
+/// - `"yaml"` / `"yaml-sort"`: normalizes indentation and recursively sorts YAML mapping keys alphabetically.
+/// - `"toml"` / `"toml-sort"`: normalizes TOML tables and sorts sections & keys alphabetically.
+/// - `"ini"` / `"ini-sort"`: normalizes INI / `.conf` / `.properties` sections and keys alphabetically.
 /// - `"lines-sort"`: sorts lines alphabetically (deduplicates when `sort_keys` is `true`).
 /// - `"lines-sort-ci"`: sorts lines case-insensitively (deduplicates when `sort_keys` is `true`).
 /// - `"lines-sort-unique"`: sorts lines alphabetically and removes duplicate lines.
 /// - `"lines-sort-ci-unique"`: sorts lines case-insensitively and removes duplicate lines.
+/// - `"lines-reverse"`: reverses the order of lines.
+/// - `"remove-blank-lines"`: strips empty / whitespace-only lines.
 /// - `"trim-trailing"`: strips trailing whitespace on every line.
 pub fn format_structured_text(text: &str, kind: &str, sort_keys: bool) -> Result<String, String> {
     match kind.trim().to_ascii_lowercase().as_str() {
         "json" => format_json(text, sort_keys),
         "json-sort" => format_json(text, true),
-        "xml" => format_xml(text),
+        "xml" => {
+            if sort_keys {
+                format_xml_sorted_attrs(text)
+            } else {
+                format_xml(text)
+            }
+        }
+        "xml-sort" => format_xml_sorted_attrs(text),
+        "yaml" | "yml" => format_yaml(text, sort_keys),
+        "yaml-sort" | "yml-sort" => format_yaml(text, true),
+        "toml" => format_toml(text, sort_keys),
+        "toml-sort" => format_toml(text, true),
+        "ini" | "conf" | "properties" => format_ini(text, sort_keys),
+        "ini-sort" | "conf-sort" | "properties-sort" => format_ini(text, true),
         "lines-sort" => Ok(sort_lines(text, false, sort_keys)),
         "lines-sort-ci" => Ok(sort_lines(text, true, sort_keys)),
         "lines-sort-unique" => Ok(sort_lines(text, false, true)),
         "lines-sort-ci-unique" => Ok(sort_lines(text, true, true)),
+        "lines-reverse" => Ok(reverse_lines(text)),
+        "remove-blank-lines" => Ok(remove_blank_lines(text)),
         "trim-trailing" => Ok(trim_trailing_whitespace(text)),
         other => Err(format!("Unsupported format kind: {other}")),
     }
@@ -577,6 +598,579 @@ pub fn trim_trailing_whitespace(text: &str) -> String {
         .join("\n")
 }
 
+/// Reverses line order while preserving a trailing newline if present.
+pub fn reverse_lines(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let has_trailing = text.ends_with('\n');
+    let body = if has_trailing {
+        &text[..text.len() - 1]
+    } else {
+        text
+    };
+    let mut lines: Vec<&str> = body
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    lines.reverse();
+    let mut out = lines.join("\n");
+    if has_trailing {
+        out.push('\n');
+    }
+    out
+}
+
+/// Strips blank or whitespace-only lines.
+pub fn remove_blank_lines(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let has_trailing = text.ends_with('\n');
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let mut out = lines.join("\n");
+    if has_trailing && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Pretty-prints XML and sorts attributes alphabetically within every start/self-closing tag.
+pub fn format_xml_sorted_attrs(text: &str) -> Result<String, String> {
+    let formatted = format_xml(text)?;
+    let mut out = String::with_capacity(formatted.len());
+    let bytes = formatted.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'<' {
+            // Preserve comments, CDATA, PI, DOCTYPE, and closing tags verbatim.
+            if formatted[i..].starts_with("<!--") {
+                let end = formatted[i..]
+                    .find("-->")
+                    .map(|p| i + p + 3)
+                    .unwrap_or(len);
+                out.push_str(&formatted[i..end]);
+                i = end;
+                continue;
+            }
+            if formatted[i..].starts_with("<![CDATA[") {
+                let end = formatted[i..]
+                    .find("]]>")
+                    .map(|p| i + p + 3)
+                    .unwrap_or(len);
+                out.push_str(&formatted[i..end]);
+                i = end;
+                continue;
+            }
+            if formatted[i..].starts_with("</")
+                || formatted[i..].starts_with("<?")
+                || formatted[i..].starts_with("<!")
+            {
+                let mut j = i + 1;
+                while j < len && bytes[j] != b'>' {
+                    j += 1;
+                }
+                let end = (j + 1).min(len);
+                out.push_str(&formatted[i..end]);
+                i = end;
+                continue;
+            }
+            // Start or self-closing tag: scan respecting quotes.
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            while j < len {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    break;
+                }
+                j += 1;
+            }
+            if j < len {
+                let raw_tag = &formatted[i..=j];
+                out.push_str(&sort_single_xml_tag_attrs(raw_tag));
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = formatted[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+fn sort_single_xml_tag_attrs(raw_tag: &str) -> String {
+    let inner = raw_tag
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or("");
+    let (body, self_close) = match inner.strip_suffix('/') {
+        Some(b) => (b.trim(), true),
+        None => (inner.trim(), false),
+    };
+    let mut name_end = 0usize;
+    for (idx, ch) in body.char_indices() {
+        if ch.is_ascii_whitespace() {
+            break;
+        }
+        name_end = idx + ch.len_utf8();
+    }
+    let tag_name = &body[..name_end];
+    let rest = body[name_end..].trim();
+    if rest.is_empty() {
+        return raw_tag.to_string();
+    }
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    let bytes = rest.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let key_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = &rest[key_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                let val_start = i;
+                i += 1;
+                while i < len && bytes[i] != q {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+                let val = &rest[val_start..i];
+                attrs.push((key.to_string(), format!("{key}={val}")));
+            } else {
+                let val_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let val = &rest[val_start..i];
+                attrs.push((key.to_string(), format!("{key}={val}")));
+            }
+        } else if !key.is_empty() {
+            attrs.push((key.to_string(), key.to_string()));
+        }
+    }
+    if attrs.len() <= 1 {
+        return raw_tag.to_string();
+    }
+    attrs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let joined = attrs
+        .into_iter()
+        .map(|(_, full)| full)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if self_close {
+        format!("<{tag_name} {joined}/>")
+    } else {
+        format!("<{tag_name} {joined}>")
+    }
+}
+
+/// Normalizes INI / `.conf` / `.properties` files: trims whitespace around `=` and optionally
+/// sorts sections and keys alphabetically for clean semantic comparison.
+pub fn format_ini(text: &str, sort_keys: bool) -> Result<String, String> {
+    let cleaned = text.trim_start_matches('\u{feff}');
+    if cleaned.trim().is_empty() {
+        return Err("Empty INI/config document".into());
+    }
+    let mut sections: Vec<(String, Vec<(String, String)>)> = vec![(String::new(), Vec::new())];
+    let mut has_kv = false;
+
+    for raw_line in cleaned.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') && line.len() >= 2 {
+            let name = line[1..line.len() - 1].trim().to_string();
+            sections.push((name, Vec::new()));
+            has_kv = true;
+            continue;
+        }
+        let split_pos = line.find('=').or_else(|| line.find(':'));
+        if let Some(pos) = split_pos {
+            let k = line[..pos].trim().to_string();
+            let v = line[pos + 1..].trim().to_string();
+            if !k.is_empty() {
+                has_kv = true;
+                if let Some(cur) = sections.last_mut() {
+                    cur.1.push((k, v));
+                }
+            }
+        } else if let Some(cur) = sections.last_mut() {
+            cur.1.push((line.to_string(), String::new()));
+        }
+    }
+
+    if !has_kv {
+        return Err("No INI sections or key=value pairs detected".into());
+    }
+
+    // Merge duplicate sections while keeping order unless sort_keys is true.
+    let mut merged: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for (sec, items) in sections {
+        if sec.is_empty() && items.is_empty() {
+            continue;
+        }
+        if let Some(existing) = merged.iter_mut().find(|(n, _)| n == &sec) {
+            existing.1.extend(items);
+        } else {
+            merged.push((sec, items));
+        }
+    }
+
+    if sort_keys {
+        // Keep root (empty section) first, sort named sections alphabetically.
+        let root_idx = merged.iter().position(|(n, _)| n.is_empty());
+        let root = root_idx.map(|idx| merged.remove(idx));
+        merged.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+        if let Some(mut r) = root {
+            r.1.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+            merged.insert(0, r);
+        }
+        for (_, items) in &mut merged {
+            items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+        }
+    }
+
+    let mut out_blocks: Vec<String> = Vec::with_capacity(merged.len());
+    for (sec, items) in merged {
+        let mut lines = Vec::new();
+        if !sec.is_empty() {
+            lines.push(format!("[{sec}]"));
+        }
+        for (k, v) in items {
+            if v.is_empty() {
+                lines.push(k);
+            } else {
+                lines.push(format!("{k} = {v}"));
+            }
+        }
+        out_blocks.push(lines.join("\n"));
+    }
+    Ok(out_blocks.join("\n\n"))
+}
+
+/// Normalizes TOML files: groups `[table]` headers and multi-line `[...]` values cleanly,
+/// optionally sorting tables and keys alphabetically for canonical comparison.
+pub fn format_toml(text: &str, sort_keys: bool) -> Result<String, String> {
+    let cleaned = text.trim_start_matches('\u{feff}');
+    if cleaned.trim().is_empty() {
+        return Err("Empty TOML document".into());
+    }
+    let raw_lines: Vec<String> = cleaned
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(String::from)
+        .collect();
+
+    let mut sections: Vec<(String, Vec<(String, String)>)> = vec![(String::new(), Vec::new())];
+    let mut has_toml = false;
+    let mut i = 0usize;
+
+    while i < raw_lines.len() {
+        let trimmed = raw_lines[i].trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        // Table or array-of-tables header
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains('=') {
+            sections.push((trimmed.to_string(), Vec::new()));
+            has_toml = true;
+            i += 1;
+            continue;
+        }
+        if let Some(eq) = find_unquoted_char(trimmed, '=') {
+            let key = trimmed[..eq].trim().to_string();
+            let mut val = trimmed[eq + 1..].trim().to_string();
+            has_toml = true;
+            // Accumulate multi-line brackets or triple-quoted strings cleanly.
+            let mut bracket_depth = net_bracket_delta(&val);
+            while bracket_depth > 0 && i + 1 < raw_lines.len() {
+                i += 1;
+                let next_t = raw_lines[i].trim();
+                val.push('\n');
+                val.push_str("  ");
+                val.push_str(next_t);
+                bracket_depth += net_bracket_delta(next_t);
+            }
+            if let Some(cur) = sections.last_mut() {
+                cur.1.push((key, val));
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    if !has_toml {
+        return Err("Invalid TOML: no tables or key = value assignments found".into());
+    }
+
+    let mut filtered: Vec<(String, Vec<(String, String)>)> = sections
+        .into_iter()
+        .filter(|(h, items)| !h.is_empty() || !items.is_empty())
+        .collect();
+
+    if sort_keys {
+        let has_root = filtered.first().is_some_and(|(h, _)| h.is_empty());
+        let root = if has_root {
+            Some(filtered.remove(0))
+        } else {
+            None
+        };
+        // Only sort regular `[table]` sections; preserve `[[array]]` relative order within same header.
+        let has_array_tables = filtered.iter().any(|(h, _)| h.starts_with("[["));
+        if !has_array_tables {
+            filtered.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        if let Some(mut r) = root {
+            r.1.sort_by(|a, b| a.0.cmp(&b.0));
+            filtered.insert(0, r);
+        }
+        for (_, items) in &mut filtered {
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(filtered.len());
+    for (header, items) in filtered {
+        let mut out_lines = Vec::new();
+        if !header.is_empty() {
+            out_lines.push(header);
+        }
+        for (k, v) in items {
+            out_lines.push(format!("{k} = {v}"));
+        }
+        blocks.push(out_lines.join("\n"));
+    }
+    Ok(blocks.join("\n\n"))
+}
+
+fn find_unquoted_char(s: &str, target: char) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '#' {
+            break;
+        } else if ch == target {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn net_bracket_delta(s: &str) -> i32 {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '#' {
+            break;
+        } else if ch == '[' || ch == '{' {
+            depth += 1;
+        } else if ch == ']' || ch == '}' {
+            depth -= 1;
+        }
+    }
+    depth
+}
+
+#[derive(Debug, Clone)]
+struct YamlBlock {
+    key: Option<String>,
+    header: String,
+    children: Vec<YamlBlock>,
+    is_sequence_item: bool,
+}
+
+/// Normalizes YAML documents with canonical 2-space indentation and (when `sort_keys` is true)
+/// recursive alphabetical sorting of mapping keys at every nesting depth while preserving
+/// sequence (`- item`) order and multi-document (`---`) boundaries.
+pub fn format_yaml(text: &str, sort_keys: bool) -> Result<String, String> {
+    let cleaned = text.trim_start_matches('\u{feff}');
+    if cleaned.trim().is_empty() {
+        return Err("Empty YAML document".into());
+    }
+    let norm = cleaned.replace("\r\n", "\n").replace('\r', "\n");
+
+    // Split multi-document YAML on standalone `---` separator lines.
+    let mut docs: Vec<Vec<(usize, String)>> = vec![Vec::new()];
+    let mut has_yaml_mapping = false;
+    for raw_line in norm.split('\n') {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "---" || trimmed == "..." {
+            if docs.last().is_some_and(|d| !d.is_empty()) {
+                docs.push(Vec::new());
+            }
+            continue;
+        }
+        let indent = raw_line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| if c == '\t' { 2 } else { 1 })
+            .sum::<usize>();
+        if trimmed.starts_with("- ") || trimmed == "-" || find_unquoted_char(trimmed, ':').is_some()
+        {
+            has_yaml_mapping = true;
+        }
+        docs.last_mut().unwrap().push((indent, trimmed.to_string()));
+    }
+
+    if !has_yaml_mapping {
+        return Err("Invalid YAML: no mappings or sequences detected".into());
+    }
+
+    let mut rendered_docs: Vec<String> = Vec::new();
+    for doc_lines in docs {
+        if doc_lines.is_empty() {
+            continue;
+        }
+        let mut cursor = 0usize;
+        let base_indent = doc_lines[0].0;
+        let mut blocks = parse_yaml_blocks(&doc_lines, &mut cursor, base_indent, 0);
+        if sort_keys {
+            sort_yaml_blocks(&mut blocks);
+        }
+        let mut out = Vec::new();
+        render_yaml_blocks(&blocks, 0, &mut out);
+        rendered_docs.push(out.join("\n"));
+    }
+
+    Ok(rendered_docs.join("\n---\n"))
+}
+
+fn parse_yaml_blocks(
+    lines: &[(usize, String)],
+    cursor: &mut usize,
+    min_indent: usize,
+    depth: usize,
+) -> Vec<YamlBlock> {
+    if depth > 64 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    while *cursor < lines.len() {
+        let (indent, ref content) = lines[*cursor];
+        if indent < min_indent {
+            break;
+        }
+        // Only consume items at this level (first item sets the exact level indent if greater).
+        let level_indent = if out.is_empty() { indent } else { min_indent };
+        if indent > level_indent && !out.is_empty() {
+            break;
+        }
+        let is_seq = content == "-" || content.starts_with("- ");
+        let key = if is_seq {
+            None
+        } else {
+            find_unquoted_char(content, ':').map(|pos| content[..pos].trim().to_string())
+        };
+        let header = content.clone();
+        *cursor += 1;
+
+        let mut children = Vec::new();
+        if *cursor < lines.len() && lines[*cursor].0 > indent {
+            let child_indent = lines[*cursor].0;
+            children = parse_yaml_blocks(lines, cursor, child_indent, depth + 1);
+        }
+        out.push(YamlBlock {
+            key,
+            header,
+            children,
+            is_sequence_item: is_seq,
+        });
+    }
+    out
+}
+
+fn sort_yaml_blocks(blocks: &mut [YamlBlock]) {
+    for b in blocks.iter_mut() {
+        if !b.children.is_empty() {
+            sort_yaml_blocks(&mut b.children);
+        }
+    }
+    let all_mappings = !blocks.is_empty()
+        && blocks
+            .iter()
+            .all(|b| !b.is_sequence_item && b.key.is_some());
+    if all_mappings {
+        blocks.sort_by(|a, b| {
+            let ka = a.key.as_deref().unwrap_or("");
+            let kb = b.key.as_deref().unwrap_or("");
+            ka.cmp(kb).then_with(|| a.header.cmp(&b.header))
+        });
+    }
+}
+
+fn render_yaml_blocks(blocks: &[YamlBlock], depth: usize, out: &mut Vec<String>) {
+    let prefix = "  ".repeat(depth);
+    for b in blocks {
+        out.push(format!("{prefix}{}", b.header));
+        if !b.children.is_empty() {
+            render_yaml_blocks(&b.children, depth + 1, out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,5 +1263,48 @@ mod tests {
         let err = format_structured_text(&deep, "xml", false)
             .expect_err("must reject nesting > MAX_XML_DEPTH");
         assert!(err.contains("depth"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn formats_and_sorts_yaml_toml_ini_and_xml_attrs() {
+        let yaml = "z_key: 1\na_map:\n  d: true\n  b:\n    - second\n    - first\n  a: ok\n";
+        let y_sorted = format_structured_text(yaml, "yaml-sort", true).unwrap();
+        assert!(
+            y_sorted.find("a_map:").unwrap() < y_sorted.find("z_key:").unwrap(),
+            "yaml root keys must be sorted: {y_sorted}"
+        );
+        assert!(
+            y_sorted.find("a: ok").unwrap() < y_sorted.find("d: true").unwrap(),
+            "nested yaml keys must be sorted: {y_sorted}"
+        );
+        // Sequence order must be preserved!
+        assert!(
+            y_sorted.find("- second").unwrap() < y_sorted.find("- first").unwrap(),
+            "yaml list order must stay intact: {y_sorted}"
+        );
+
+        let toml = "z = 1\na = 2\n\n[zebra]\nk2 = \"b\"\nk1 = \"a\"\n\n[alpha]\nport = 8080\nhost = \"localhost\"\n";
+        let t_sorted = format_structured_text(toml, "toml-sort", true).unwrap();
+        assert!(t_sorted.find("a = 2").unwrap() < t_sorted.find("z = 1").unwrap());
+        assert!(t_sorted.find("[alpha]").unwrap() < t_sorted.find("[zebra]").unwrap());
+        assert!(t_sorted.find("host =").unwrap() < t_sorted.find("port =").unwrap());
+
+        let ini = "[db]\nport=5432\nhost=127.0.0.1\n[app]\nname=ClearDiff\ndebug=false\n";
+        let i_sorted = format_structured_text(ini, "ini-sort", true).unwrap();
+        assert!(i_sorted.find("[app]").unwrap() < i_sorted.find("[db]").unwrap());
+        assert!(i_sorted.find("debug = false").unwrap() < i_sorted.find("name = ClearDiff").unwrap());
+
+        let xml = r#"<root><item z="1" a="2" m="3"/></root>"#;
+        let x_sorted = format_structured_text(xml, "xml-sort", true).unwrap();
+        assert!(x_sorted.contains(r#"<item a="2" m="3" z="1"/>"#), "{x_sorted}");
+
+        assert_eq!(
+            format_structured_text("a\n\n  \nb\n", "remove-blank-lines", false).unwrap(),
+            "a\nb\n"
+        );
+        assert_eq!(
+            format_structured_text("1\n2\n3\n", "lines-reverse", false).unwrap(),
+            "3\n2\n1\n"
+        );
     }
 }

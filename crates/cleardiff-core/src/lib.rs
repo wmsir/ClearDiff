@@ -76,8 +76,8 @@ pub use policy::{
 };
 pub use report_i18n::{resolve_report_locale, ReportLabels};
 pub use session::{
-    AppPreferences, FolderFilterPreset, RecentComparison, SavedSession, SessionKind,
-    SessionStoreData,
+    AppPreferences, FolderFilterPreset, RecentComparison, SavedSession, SavedWorkspace,
+    SessionKind, SessionStoreData, WorkspaceTabSpec,
 };
 
 /// Archive container formats that Folder Compare can browse like folders.

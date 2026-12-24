@@ -43,6 +43,7 @@ import {
   consumeHarmonyPendingOpenPayload,
   deleteRecent,
   deleteSession,
+  deleteWorkspace,
   detectSessionKind,
   drainPendingOpenCompares,
   ensureDemoWorkspace,
@@ -62,6 +63,7 @@ import {
   isHarmonyRuntime,
   isTauriRuntime,
   loadSessionStore,
+  loadWebWorkspaces,
   openExternalUrl,
   pickFile,
   readClipboardText,
@@ -75,10 +77,11 @@ import {
   setHarmonyWindowTitle,
   unregisterShellIntegration,
   upsertSession,
+  upsertWorkspace,
   verifyLicenseOnline,
   watchActivePaths,
 } from './api/ipc';
-import { appConfirm } from './composables/useAppDialog';
+import { appConfirm, appPrompt } from './composables/useAppDialog';
 import { discardDraftForSession } from './composables/useDraftRecovery';
 import {
   checkForUpdates,
@@ -95,6 +98,7 @@ import type {
   LicenseStatusDto,
   RecentComparison,
   SavedSession,
+  SavedWorkspace,
   SessionKind,
   SessionStoreData,
   ShellMenuStatus,
@@ -2808,6 +2812,9 @@ onMounted(async () => {
         if (!isUnmounted) void runUpdateCheck(false);
       }, 1800);
     }
+    if (!isTauriRuntime() && (!store.value.workspaces || store.value.workspaces.length === 0)) {
+      store.value = { ...store.value, workspaces: loadWebWorkspaces() };
+    }
     if (!isUnmounted) {
       restorePersistedTabsIfEnabled();
     }
@@ -2849,6 +2856,66 @@ onMounted(async () => {
     }
   }
 });
+
+async function handleSaveCurrentWorkspace() {
+  const openTabs = tabs.value.filter((tab) => tab.kind !== 'home');
+  if (openTabs.length === 0) {
+    notify(t('saveWorkspaceEmpty'), 'info');
+    return;
+  }
+  const name = await appPrompt(t('saveWorkspacePrompt'), {
+    title: t('saveWorkspaceTitle'),
+    defaultValue: openTabs[0]?.title || 'Workspace',
+  });
+  if (!name || !name.trim()) return;
+  try {
+    const list = await upsertWorkspace({
+      id: '',
+      name: name.trim(),
+      tabs: openTabs.map((tab) => ({
+        kind: tab.kind as SessionKind,
+        title: tab.title,
+        leftPath: tab.leftPath,
+        rightPath: tab.rightPath,
+        basePath: tab.basePath ?? null,
+        outputPath: tab.outputPath ?? null,
+      })),
+      updatedAt: '',
+    });
+    store.value = { ...store.value, workspaces: list };
+    notify(`${t('saveWorkspaceOk')}: ${name.trim()}`, 'success');
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
+
+function handleOpenWorkspace(ws: SavedWorkspace) {
+  let opened = 0;
+  for (const item of ws.tabs) {
+    if (isMacAppStore.value && item.kind === 'gitCompare') continue;
+    openTab(
+      item.kind,
+      item.leftPath,
+      item.rightPath,
+      item.title || undefined,
+      item.basePath ?? undefined,
+      item.outputPath ?? undefined,
+    );
+    opened++;
+  }
+  if (opened > 0) {
+    notify(`${t('openWorkspaceOk')}: ${ws.name} (${opened})`, 'success');
+  }
+}
+
+async function handleDeleteWorkspace(id: string) {
+  try {
+    const list = await deleteWorkspace(id);
+    store.value = { ...store.value, workspaces: list };
+  } catch (err) {
+    notify(String(err), 'error');
+  }
+}
 
 async function toggleShellMenuIntegration() {
   if (shellMenuBusy.value || !shellMenuStatus.value?.supported) return;
@@ -3293,6 +3360,15 @@ onBeforeUnmount(() => {
       >
         <Icon name="plus" :size="13" />
       </button>
+      <button
+        v-if="tabs.length > 1"
+        class="btn ghost sm"
+        style="margin-bottom: 3px"
+        :title="t('saveWorkspaceTitle')"
+        @click="handleSaveCurrentWorkspace"
+      >
+        <Icon name="save" :size="12" /> {{ t('saveWorkspaceBtn') }}
+      </button>
     </nav>
 
     <!-- Tab Bar Right-Click Context Menu -->
@@ -3360,6 +3436,7 @@ onBeforeUnmount(() => {
           <HomeView
             v-if="tab.kind === 'home'"
             :sessions="store.sessions"
+            :workspaces="store.workspaces ?? []"
             :recents="store.recents"
             :platform-label="platformLabel"
             :shell-menu-status="shellMenuStatus"
@@ -3370,6 +3447,9 @@ onBeforeUnmount(() => {
             @open-saved="openSavedSession"
             @toggle-pin-saved="handleTogglePinSaved"
             @delete-saved="handleDeleteSaved"
+            @open-workspace="handleOpenWorkspace"
+            @delete-workspace="handleDeleteWorkspace"
+            @save-workspace="handleSaveCurrentWorkspace"
             @open-recent="openRecentSession"
             @save-recent="handleSaveRecentAsSession"
             @delete-recent="handleDeleteRecent"

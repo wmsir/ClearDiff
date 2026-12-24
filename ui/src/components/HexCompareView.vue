@@ -5,7 +5,9 @@ import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { t, tr } from '../i18n';
 import {
+  compareFileInfo,
   computeFileChecksums,
+  exportHexDiffHtml,
   findHexPattern,
   isTauriRuntime,
   patchHexFile,
@@ -16,7 +18,7 @@ import {
   writeClipboardText,
   type DualFileChecksumsDto,
 } from '../api/ipc';
-import type { HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary, SessionKind } from '../api/types';
+import type { FileInfoCompare, HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary, SessionKind } from '../api/types';
 import { formatBytes } from '../utils/format';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
@@ -257,10 +259,13 @@ const loadedRightPath = ref('');
 
 // Options
 const bytesPerRow = ref<8 | 16 | 32>(initBpr);
+const byteGroupSize = ref<1 | 2 | 4 | 8>(8);
 const resyncEnabled = ref(initResync);
 const resyncWindow = ref(initResyncWindow);
 const resyncMinMatch = ref(8);
 const littleEndian = ref(initLittleEndian);
+const fileInfoModal = shallowRef<FileInfoCompare | null>(null);
+const fileInfoLoading = ref(false);
 const pageSize = computed(() => ROWS_PER_PAGE * bytesPerRow.value);
 
 watch([bytesPerRow, resyncEnabled, resyncWindow, littleEndian], () => {
@@ -1425,14 +1430,51 @@ const inspector = computed(() => {
   const decode = (bytes: Uint8Array) => {
     if (bytes.length === 0) return null;
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let utf8Char = '';
+    try {
+      const dec = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, Math.min(4, bytes.length)));
+      const first = Array.from(dec)[0] ?? '';
+      utf8Char = first && first.charCodeAt(0) >= 0x20 ? first : '·';
+    } catch {
+      utf8Char = '·';
+    }
+    let utf16Char = '';
+    if (bytes.length >= 2) {
+      const code = dv.getUint16(0, le);
+      utf16Char = code >= 0x20 && code !== 0x7f ? String.fromCharCode(code) : '·';
+    }
+    let i64: string | null = null;
+    let u64: string | null = null;
+    let f64: string | null = null;
+    if (bytes.length >= 8) {
+      try {
+        i64 = dv.getBigInt64(0, le).toString();
+        u64 = dv.getBigUint64(0, le).toString();
+      } catch {
+        // BigInt unsupported fallback
+      }
+      f64 = dv.getFloat64(0, le).toPrecision(8);
+    }
+    const u32 = bytes.length >= 4 ? dv.getUint32(0, le) : null;
+    const unixTime =
+      u32 != null && u32 >= 946684800 && u32 <= 2524608000
+        ? new Date(u32 * 1000).toISOString().slice(0, 19).replace('T', ' ')
+        : null;
     return {
       u8: bytes[0],
       i8: dv.getInt8(0),
       bin: bytes[0].toString(2).padStart(8, '0'),
       u16: bytes.length >= 2 ? dv.getUint16(0, le) : null,
       i16: bytes.length >= 2 ? dv.getInt16(0, le) : null,
-      u32: bytes.length >= 4 ? dv.getUint32(0, le) : null,
+      u32,
+      i32: bytes.length >= 4 ? dv.getInt32(0, le) : null,
+      u64,
+      i64,
       f32: bytes.length >= 4 ? dv.getFloat32(0, le).toPrecision(6) : null,
+      f64,
+      utf8: utf8Char,
+      utf16: utf16Char,
+      unixTime,
     };
   };
   return {
@@ -1442,6 +1484,69 @@ const inspector = computed(() => {
     right: decode(readBytes('right', m.rightOff)),
   };
 });
+
+async function fillSelectionWithByte() {
+  if (!hasLoadedData.value) return;
+  const raw = await appPrompt(
+    t('hexFillPrompt'),
+    { title: t('hexFillBtn'), defaultValue: '00' },
+  );
+  if (raw == null) return;
+  const clean = raw.trim().replace(/^0x/i, '');
+  if (!/^[0-9a-fA-F]{1,2}$/.test(clean)) {
+    emit('notify', t('hexFillInvalid'), 'error');
+    return;
+  }
+  const val = parseInt(clean, 16);
+  const { start, end } = selRange.value;
+  if (end - start + 1 > 65536) {
+    emit('notify', t('hexFillTooLarge'), 'error');
+    return;
+  }
+  let patched = 0;
+  for (let vis = start; vis <= end; vis++) {
+    const m = mapVisualSlot(vis);
+    const off = selSide.value === 'left' ? m.leftOff : m.rightOff;
+    if (off != null) {
+      applyPatch(selSide.value, off, val);
+      patched++;
+    }
+  }
+  if (patched > 0) {
+    emit('notify', `${t('hexFillDone')} (${patched} B = 0x${val.toString(16).toUpperCase().padStart(2, '0')})`, 'success');
+  }
+}
+
+async function exportHexHtmlReport() {
+  if (!hasLoadedData.value || !loadedLeftPath.value || !loadedRightPath.value) return;
+  try {
+    const html = await exportHexDiffHtml(
+      loadedLeftPath.value,
+      loadedRightPath.value,
+      currentVisualOffset.value,
+      Math.min(65536, Math.max(pageSize.value, 16384)),
+      bytesPerRow.value,
+    );
+    const saved = await saveExportReport('hex-diff-report.html', html, 'HTML Report', ['html']);
+    if (saved) emit('notify', `${t('exportHtml')}: ${saved}`, 'success');
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+async function openFileInfoCompare() {
+  const l = loadedLeftPath.value || leftPathIn.value.trim();
+  const r = loadedRightPath.value || rightPathIn.value.trim();
+  if (!l || !r || fileInfoLoading.value) return;
+  fileInfoLoading.value = true;
+  try {
+    fileInfoModal.value = await compareFileInfo(l, r);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    fileInfoLoading.value = false;
+  }
+}
 
 const totalPages = computed(() => Math.max(1, Math.ceil(totalVisualSize.value / pageSize.value)));
 const currentPageNum = computed(() => Math.floor(currentVisualOffset.value / pageSize.value) + 1);
@@ -1554,6 +1659,14 @@ onUnmounted(() => {
           <option :value="32">32 B/{{ tr('行', 'row') }}</option>
         </select>
       </label>
+      <label class="hx-opt" :title="t('hexGroupTitle')">
+        <select v-model.number="byteGroupSize" class="select sm-select">
+          <option :value="1">{{ t('hexGroup1') }}</option>
+          <option :value="2">{{ t('hexGroup2') }}</option>
+          <option :value="4">{{ t('hexGroup4') }}</option>
+          <option :value="8">{{ t('hexGroup8') }}</option>
+        </select>
+      </label>
       <label class="hx-opt" :title="tr('对存在小段插入/删除的文件启用对齐重同步', 'Align files with small insertions or deletions using bounded resync')">
         <input v-model="resyncEnabled" type="checkbox" @change="onToggleResync" /> {{ tr('插入/删除重同步', 'Resync (Ins/Del)') }}
       </label>
@@ -1618,6 +1731,22 @@ onUnmounted(() => {
       <div class="toolbar-sep" />
       <button
         class="btn sm"
+        :disabled="!hasLoadedData || fileInfoLoading"
+        :title="t('fileInfoBtnTitle')"
+        @click="openFileInfoCompare"
+      >
+        {{ fileInfoLoading ? '…' : t('fileInfoBtn') }}
+      </button>
+      <button
+        class="btn sm"
+        :disabled="!hasLoadedData"
+        :title="t('exportHtml')"
+        @click="exportHexHtmlReport"
+      >
+        <Icon name="export" :size="13" /> HTML
+      </button>
+      <button
+        class="btn sm"
         :disabled="!hasLoadedData"
         :title="tr('导出十六进制差异摘要 (.txt)', 'Export hex diff summary (.txt)')"
         @click="exportHexSummary"
@@ -1678,6 +1807,7 @@ onUnmounted(() => {
       </span>
       <button class="btn xs" @click="copySelectedBytesAcross('lr')">{{ tr('复制字节 →', 'Copy →') }}</button>
       <button class="btn xs" @click="copySelectedBytesAcross('rl')">{{ tr('← 复制字节', '← Copy') }}</button>
+      <button class="btn xs" :title="t('hexFillTitle')" @click="fillSelectionWithByte">{{ t('hexFillBtn') }}</button>
       <button class="btn xs" :class="{ primary: pendingLeftPatches.size > 0 }" :disabled="pendingLeftPatches.size === 0" @click="savePatches('left')">
         {{ tr('保存左侧', 'Save L') }} ({{ pendingLeftPatches.size }})
       </button>
@@ -1740,13 +1870,13 @@ onUnmounted(() => {
       <div class="hex-row header" :style="gridStyle">
         <div class="hx-off">{{ resyncEnabled ? tr('左偏移', 'L Offset') : tr('偏移', 'Offset') }}</div>
         <div class="hx-bytes">
-          <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: i > 0 && i % 8 === 0 }">{{ h }}</span>
+          <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: byteGroupSize > 1 && i > 0 && i % byteGroupSize === 0 }">{{ h }}</span>
         </div>
         <div class="hx-ascii">{{ tr('ASCII (左)', 'ASCII (L)') }}</div>
         <div class="hx-div" />
         <div v-if="resyncEnabled" class="hx-off">{{ tr('右偏移', 'R Offset') }}</div>
         <div class="hx-bytes">
-          <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: i > 0 && i % 8 === 0 }">{{ h }}</span>
+          <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: byteGroupSize > 1 && i > 0 && i % byteGroupSize === 0 }">{{ h }}</span>
         </div>
         <div class="hx-ascii">{{ tr('ASCII (右)', 'ASCII (R)') }}</div>
       </div>
@@ -1772,7 +1902,7 @@ onUnmounted(() => {
               gapCell: resyncEnabled && c.leftOff == null && c.vis < totalVisualSize,
               sel: isInSelection(c.vis),
               selActive: selFocus === c.vis && selSide === 'left',
-              gap: idx > 0 && idx % 8 === 0,
+              gap: byteGroupSize > 1 && idx > 0 && idx % byteGroupSize === 0,
               dirty: c.leftOff != null && pendingLeftPatches.has(c.leftOff),
               bm: isBookmarked('left', c.leftOff),
             }"
@@ -1815,7 +1945,7 @@ onUnmounted(() => {
               gapCell: resyncEnabled && c.rightOff == null && c.vis < totalVisualSize,
               sel: isInSelection(c.vis),
               selActive: selFocus === c.vis && selSide === 'right',
-              gap: idx > 0 && idx % 8 === 0,
+              gap: byteGroupSize > 1 && idx > 0 && idx % byteGroupSize === 0,
               dirty: c.rightOff != null && pendingRightPatches.has(c.rightOff),
               bm: isBookmarked('right', c.rightOff),
             }"
@@ -1861,16 +1991,56 @@ onUnmounted(() => {
         <strong>L:</strong>
         U8={{ inspector.left.u8 }} · I8={{ inspector.left.i8 }} · Bin={{ inspector.left.bin }}
         <template v-if="inspector.left.u16 != null"> · U16={{ inspector.left.u16 }} · I16={{ inspector.left.i16 }}</template>
-        <template v-if="inspector.left.u32 != null"> · U32={{ inspector.left.u32 }}</template>
+        <template v-if="inspector.left.u32 != null"> · U32={{ inspector.left.u32 }} · I32={{ inspector.left.i32 }}</template>
+        <template v-if="inspector.left.u64 != null"> · U64={{ inspector.left.u64 }} · I64={{ inspector.left.i64 }}</template>
         <template v-if="inspector.left.f32 != null"> · F32={{ inspector.left.f32 }}</template>
+        <template v-if="inspector.left.f64 != null"> · F64={{ inspector.left.f64 }}</template>
+        · UTF8={{ inspector.left.utf8 }}<template v-if="inspector.left.utf16"> · UTF16={{ inspector.left.utf16 }}</template>
+        <template v-if="inspector.left.unixTime"> · Time={{ inspector.left.unixTime }}</template>
       </span>
       <span v-if="inspector.right" class="insp-group">
         <strong>R:</strong>
         U8={{ inspector.right.u8 }} · I8={{ inspector.right.i8 }} · Bin={{ inspector.right.bin }}
         <template v-if="inspector.right.u16 != null"> · U16={{ inspector.right.u16 }} · I16={{ inspector.right.i16 }}</template>
-        <template v-if="inspector.right.u32 != null"> · U32={{ inspector.right.u32 }}</template>
+        <template v-if="inspector.right.u32 != null"> · U32={{ inspector.right.u32 }} · I32={{ inspector.right.i32 }}</template>
+        <template v-if="inspector.right.u64 != null"> · U64={{ inspector.right.u64 }} · I64={{ inspector.right.i64 }}</template>
         <template v-if="inspector.right.f32 != null"> · F32={{ inspector.right.f32 }}</template>
+        <template v-if="inspector.right.f64 != null"> · F64={{ inspector.right.f64 }}</template>
+        · UTF8={{ inspector.right.utf8 }}<template v-if="inspector.right.utf16"> · UTF16={{ inspector.right.utf16 }}</template>
+        <template v-if="inspector.right.unixTime"> · Time={{ inspector.right.unixTime }}</template>
       </span>
+    </div>
+
+    <!-- Version / Audio Metadata Inspector Modal -->
+    <div v-if="fileInfoModal" class="hx-info-overlay" role="dialog" aria-modal="true" @click.self="fileInfoModal = null">
+      <div class="hx-info-card">
+        <div class="hx-info-head">
+          <strong>{{ t('fileInfoModalTitle') }}</strong>
+          <span class="stat-pill" :class="fileInfoModal.differingRows > 0 ? 'amber' : 'green'">
+            {{ fileInfoModal.left.format }} ⇄ {{ fileInfoModal.right.format }} · {{ fileInfoModal.differingRows }} {{ t('fileInfoDiffCount') }}
+          </span>
+          <div style="flex: 1" />
+          <button class="btn xs ghost" :aria-label="t('close')" @click="fileInfoModal = null">×</button>
+        </div>
+        <div class="hx-info-body">
+          <table class="hx-info-table">
+            <thead>
+              <tr>
+                <th>{{ t('metadataProp') }}</th>
+                <th>{{ t('leftSide') }}</th>
+                <th>{{ t('rightSide') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="row in fileInfoModal.rows" :key="row.key" :class="{ diff: row.differs }">
+                <td class="mono">{{ row.label }}</td>
+                <td class="mono">{{ row.left ?? '—' }}</td>
+                <td class="mono">{{ row.right ?? '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
     <SessionContextMenu
       :menu="sessionCtxMenu"
@@ -1939,6 +2109,54 @@ onUnmounted(() => {
 }
 .hex-scroll.no-select {
   user-select: none;
+}
+.hx-info-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.hx-info-card {
+  width: min(820px, 94vw);
+  max-height: 82vh;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.hx-info-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+}
+.hx-info-body {
+  overflow: auto;
+  padding: 8px 14px 14px;
+}
+.hx-info-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.hx-info-table th,
+.hx-info-table td {
+  text-align: left;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  word-break: break-all;
+}
+.hx-info-table tr.diff {
+  background: var(--diff-red-bg);
 }
 .hex-row {
   display: grid;

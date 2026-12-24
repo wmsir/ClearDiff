@@ -20,7 +20,7 @@ use cleardiff_core::{
     atomic_write_bytes, clean_display_path, decode_bytes_raw, detect_session_kind,
     document_format_of_path, install_license, load_enterprise_policy, load_license_status,
     read_text_file, read_text_file_with_options, resolve_user_path, validate_path, SessionKind,
-    TextReadOptions,
+    SessionStoreData, TextReadOptions,
 };
 use cleardiff_diff::{
     apply_patch_text, diff_texts, export_text_diff_html, export_unified_patch, merge_three_way,
@@ -30,15 +30,15 @@ use cleardiff_diff::{
 use cleardiff_fs::{
     compare_folders, compare_folders_three_way, execute_folder_merge_with_options,
     execute_folder_sync_with_options, export_folder_diff_csv, export_folder_diff_html,
-    plan_folder_sync, CompareCriteria, FolderCompareOptions, FolderDiffStatus, FolderMergeAction,
-    SyncPreset,
+    plan_folder_sync, save_folder_snapshot, CompareCriteria, FolderCompareOptions,
+    FolderDiffStatus, FolderMergeAction, SyncPreset,
 };
 use cleardiff_git::{
     compare_git_refs, compare_git_refs_merge_base, export_git_diff_html, export_git_diff_patch,
     REF_WORKING_TREE,
 };
 use cleardiff_hex::scan_hex_diff;
-use cleardiff_media::compare_images;
+use cleardiff_media::{compare_file_info, compare_images, is_version_or_audio_path};
 use cleardiff_table::{
     compare_table_files, export_table_diff_csv, export_table_diff_html, TableCompareOptions,
 };
@@ -56,6 +56,7 @@ pub enum CliKind {
     Hex,
     Picture,
     Git,
+    Info,
 }
 
 impl CliKind {
@@ -68,8 +69,9 @@ impl CliKind {
             "hex" | "binary" | "bin" => Ok(Self::Hex),
             "picture" | "image" | "img" => Ok(Self::Picture),
             "git" => Ok(Self::Git),
+            "version" | "audio" | "mp3" | "info" | "metadata" => Ok(Self::Info),
             other => Err(format!(
-                "unknown --kind '{other}' (expected text|document|folder|table|hex|picture|git)"
+                "unknown --kind '{other}' (expected text|document|folder|table|hex|picture|git|version|audio)"
             )),
         }
     }
@@ -98,6 +100,7 @@ impl CliKind {
             Self::Hex => "hex",
             Self::Picture => "picture",
             Self::Git => "git",
+            Self::Info => "info",
         }
     }
 }
@@ -152,6 +155,12 @@ pub struct CliOptions {
     pub reverse: bool,
     pub dry_run: bool,
     pub permanent_delete: bool,
+    /// Batch script path (`--script <file>` or `@<file>`).
+    pub script: Option<String>,
+    /// Saved session name from `sessions.json` (`--session <name>`).
+    pub session: Option<String>,
+    /// Create a portable `.cdsnap` folder snapshot (`--snapshot <dir> --output <out.cdsnap>`).
+    pub snapshot: Option<String>,
     pub license_status: bool,
     pub activate_license: Option<String>,
     pub quiet: bool,
@@ -167,6 +176,9 @@ const HEADLESS_FLAGS: &[&str] = &[
     "--sync",
     "--merge",
     "--apply-patch",
+    "--script",
+    "--session",
+    "--snapshot",
     "--license-status",
     "--activate-license",
     "--quiet",
@@ -185,6 +197,9 @@ pub fn wants_headless(args: &[String]) -> bool {
     for a in args {
         if a == "--" {
             break;
+        }
+        if a.starts_with('@') && a.len() > 1 {
+            return true;
         }
         let key = a.split_once('=').map(|(k, _)| k).unwrap_or(a.as_str());
         if HEADLESS_FLAGS.contains(&key) {
@@ -255,12 +270,18 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--reverse" => opts.reverse = true,
             "--dry-run" => opts.dry_run = true,
             "--permanent-delete" => opts.permanent_delete = true,
+            "--script" => opts.script = Some(take_value("--script")?),
+            "--session" => opts.session = Some(take_value("--session")?),
+            "--snapshot" => opts.snapshot = Some(take_value("--snapshot")?),
             "--license-status" => opts.license_status = true,
             "--activate-license" => opts.activate_license = Some(take_value("--activate-license")?),
             "--quiet" | "-q" => opts.quiet = true,
             "--exit-code" => opts.exit_code = true,
             "--help" | "-h" | "/?" => opts.help = true,
             "--version" | "-V" => opts.version = true,
+            _ if key.starts_with('@') && key.len() > 1 && opts.script.is_none() => {
+                opts.script = Some(key[1..].to_string());
+            }
             _ if key.starts_with("--") => return Err(format!("unknown option '{key}'")),
             _ if key.starts_with("-psn_") => {}
             _ => opts.positional.push(raw.clone()),
@@ -1305,8 +1326,418 @@ fn default_cli_workspace_dir() -> PathBuf {
     crate::resolve_workspace_dir_for_exe(exe.as_deref(), &fallback, cfg!(target_os = "macos")).0
 }
 
+/// Runs headless file version / audio metadata comparison.
+fn run_file_info(
+    left: &Path,
+    right: &Path,
+    format: Option<ReportFormat>,
+) -> Result<(bool, String, Option<String>), String> {
+    let cmp = compare_file_info(left, right).map_err(|e| e.to_string())?;
+    let identical = cmp.differing_rows == 0;
+    let summary = format!(
+        "{} vs {} ({} fields, {} differing)",
+        cmp.left.format,
+        cmp.right.format,
+        cmp.rows.len(),
+        cmp.differing_rows
+    );
+    let report = match format {
+        None => None,
+        Some(ReportFormat::Csv) => {
+            let mut csv = String::from("Group,Field,Status,Left,Right\n");
+            for r in &cmp.rows {
+                let st = if r.differs { "diff" } else { "same" };
+                let _ = writeln!(
+                    csv,
+                    "{},{},{},{},{}",
+                    csv_cell(&r.group),
+                    csv_cell(&r.label),
+                    st,
+                    csv_cell(r.left.as_deref().unwrap_or("")),
+                    csv_cell(r.right.as_deref().unwrap_or("")),
+                );
+            }
+            Some(csv)
+        }
+        Some(ReportFormat::Patch) => {
+            let mut txt = format!(
+                "ClearDiff Version / Audio Metadata Report\nLeft:  {}\nRight: {}\nDiffs: {}\n\n",
+                display(left),
+                display(right),
+                cmp.differing_rows
+            );
+            for r in &cmp.rows {
+                let mark = if r.differs { "!=" } else { "==" };
+                let _ = writeln!(
+                    txt,
+                    "[{mark}] {}: {} | {}",
+                    r.label,
+                    r.left.as_deref().unwrap_or("-"),
+                    r.right.as_deref().unwrap_or("-")
+                );
+            }
+            Some(txt)
+        }
+        Some(ReportFormat::Html) => {
+            let mut rows_html = String::new();
+            for r in &cmp.rows {
+                let cls = if r.differs { "diff" } else { "same" };
+                let _ = writeln!(
+                    rows_html,
+                    "<tr class=\"{cls}\"><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    esc(&r.group),
+                    esc(&r.label),
+                    esc(r.left.as_deref().unwrap_or("—")),
+                    esc(r.right.as_deref().unwrap_or("—")),
+                );
+            }
+            Some(format!(
+                "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>ClearDiff Metadata Compare</title>\
+                 <style>body{{font-family:system-ui,sans-serif;background:#1e1f22;color:#dfe1e5;margin:0;padding:16px}}\
+                 table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{padding:6px 10px;border-bottom:1px solid #323438;text-align:left}}\
+                 th{{background:#25272b}}tr.diff{{background:rgba(239,68,68,.16)}}</style></head>\
+                 <body><h2>ClearDiff Version / Audio Metadata Report</h2><p>{summary}</p>\
+                 <table><thead><tr><th>Group</th><th>Field</th><th>{}</th><th>{}</th></tr></thead><tbody>{rows_html}</tbody></table></body></html>",
+                esc(&display(left)),
+                esc(&display(right)),
+            ))
+        }
+    };
+    Ok((identical, summary, report))
+}
+
+/// Executes headless folder snapshot creation (`--snapshot <dir> --output <out.cdsnap>`).
+pub fn run_headless_snapshot(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    let dir_raw = opts
+        .snapshot
+        .as_deref()
+        .ok_or("missing --snapshot directory")?;
+    let out_raw = opts
+        .output
+        .as_deref()
+        .or(opts.report.as_deref())
+        .ok_or("--snapshot requires --output <file.cdsnap>")?;
+    let dir = resolve_cli_path(dir_raw)?;
+    let out = resolve_cli_path(out_raw)?;
+    let snap = save_folder_snapshot(&dir, &out, false, true).map_err(|e| e.to_string())?;
+    Ok(HeadlessOutcome {
+        identical: true,
+        summary: format!(
+            "[snapshot] {} entries ({} B) -> {}",
+            snap.total_files,
+            snap.total_bytes,
+            display(&out)
+        ),
+        report: Some(display(&out)),
+    })
+}
+
+fn tokenize_script_line(line: &str, script_args: &[String]) -> Vec<String> {
+    // Substitute %1..%9 placeholders before tokenizing.
+    let mut expanded = line.to_string();
+    for (idx, val) in script_args.iter().take(9).enumerate() {
+        expanded = expanded.replace(&format!("%{}", idx + 1), val);
+    }
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = expanded.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '#' && cur.is_empty() {
+            break;
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Runs a ClearDiff automation batch script (`--script <file>` or `@<file> [args...]`).
+///
+/// Supported directives (one per line, `#` comments, `%1`..`%9` argument substitution):
+/// - `criteria <binary|timestamp|crc32|sha256|rules>`
+/// - `filter "<include/exclude masks separated by ; or ,; prefix - to exclude>"`
+/// - `rules <r1,r2,...>`
+/// - `load "<left>" "<right>"` or `load "<left>" "<base>" "<right>"`
+/// - `sync <update-lr|update-rl|mirror-lr|mirror-rl|two-way> [dry-run]`
+/// - `merge "<output>" [conflict=<markers|ours|theirs|fail>] [dry-run]`
+/// - `report "<output.(html|patch|csv)>" [kind=<text|folder|table|hex|picture|document|version>]`
+/// - `snapshot <left|right> "<output.cdsnap>"`
+/// - `log "<logfile>"`
+pub fn run_batch_script(
+    script_path: &Path,
+    script_args: &[String],
+    global_dry_run: bool,
+) -> Result<HeadlessOutcome, String> {
+    let raw = read_text(script_path)?;
+    let mut left_path: Option<String> = None;
+    let mut base_path: Option<String> = None;
+    let mut right_path: Option<String> = None;
+    let mut rules: Vec<String> = Vec::new();
+    let mut include: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
+    let mut log_file: Option<PathBuf> = None;
+    let mut logs: Vec<String> = Vec::new();
+    let mut all_identical = true;
+    let mut executed_ops = 0usize;
+    let mut last_report: Option<String> = None;
+
+    for (line_idx, raw_line) in raw.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let tokens = tokenize_script_line(trimmed, script_args);
+        if tokens.is_empty() {
+            continue;
+        }
+        let cmd = tokens[0].to_ascii_lowercase();
+        let line_no = line_idx + 1;
+        match cmd.as_str() {
+            "log" => {
+                let p = tokens
+                    .get(1)
+                    .ok_or_else(|| format!("script line {line_no}: log requires <path>"))?;
+                log_file = Some(resolve_cli_path(p)?);
+            }
+            "criteria" => {
+                let c = tokens
+                    .get(1)
+                    .ok_or_else(|| format!("script line {line_no}: criteria requires a mode"))?;
+                rules.push(c.clone());
+                logs.push(format!("line {line_no}: criteria {c}"));
+            }
+            "rules" => {
+                for tok in &tokens[1..] {
+                    rules.extend(split_list(tok));
+                }
+                logs.push(format!("line {line_no}: rules updated"));
+            }
+            "filter" => {
+                include.clear();
+                exclude.clear();
+                for tok in &tokens[1..] {
+                    for part in split_list(tok) {
+                        if let Some(ex) = part.strip_prefix('-') {
+                            if !ex.trim().is_empty() {
+                                exclude.push(ex.trim().to_string());
+                            }
+                        } else if !part.is_empty() {
+                            include.push(part);
+                        }
+                    }
+                }
+                logs.push(format!(
+                    "line {line_no}: filter include={:?} exclude={:?}",
+                    include, exclude
+                ));
+            }
+            "load" => {
+                if tokens.len() == 3 {
+                    left_path = Some(tokens[1].clone());
+                    base_path = None;
+                    right_path = Some(tokens[2].clone());
+                } else if tokens.len() >= 4 {
+                    left_path = Some(tokens[1].clone());
+                    base_path = Some(tokens[2].clone());
+                    right_path = Some(tokens[3].clone());
+                } else {
+                    return Err(format!(
+                        "script line {line_no}: load expects <left> <right> or <left> <base> <right>"
+                    ));
+                }
+                logs.push(format!("line {line_no}: load {:?}", &tokens[1..]));
+            }
+            "sync" => {
+                let preset = tokens
+                    .get(1)
+                    .ok_or_else(|| format!("script line {line_no}: sync requires preset"))?;
+                let (Some(l), Some(r)) = (&left_path, &right_path) else {
+                    return Err(format!("script line {line_no}: sync called before load"));
+                };
+                let dry = global_dry_run
+                    || tokens[2..]
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case("dry-run") || t == "--dry-run");
+                let out = run_headless_sync(&CliOptions {
+                    sync_preset: Some(preset.clone()),
+                    rules: rules.clone(),
+                    include: include.clone(),
+                    exclude: exclude.clone(),
+                    dry_run: dry,
+                    positional: vec![l.clone(), r.clone()],
+                    ..Default::default()
+                })?;
+                if !out.identical {
+                    all_identical = false;
+                }
+                executed_ops += 1;
+                logs.push(format!("line {line_no}: {}", out.summary));
+            }
+            "merge" => {
+                let output = tokens
+                    .get(1)
+                    .ok_or_else(|| format!("script line {line_no}: merge requires <output>"))?;
+                let (Some(l), Some(b), Some(r)) = (&left_path, &base_path, &right_path) else {
+                    return Err(format!(
+                        "script line {line_no}: merge requires 3-way load <left> <base> <right>"
+                    ));
+                };
+                let mut policy = None;
+                let mut dry = global_dry_run;
+                for t in &tokens[2..] {
+                    if let Some(p) = t.strip_prefix("conflict=") {
+                        policy = Some(p.to_string());
+                    } else if t.eq_ignore_ascii_case("dry-run") || t == "--dry-run" {
+                        dry = true;
+                    }
+                }
+                let out = run_headless_merge(&CliOptions {
+                    merge: true,
+                    output: Some(output.clone()),
+                    conflict_policy: policy,
+                    rules: rules.clone(),
+                    include: include.clone(),
+                    exclude: exclude.clone(),
+                    dry_run: dry,
+                    positional: vec![l.clone(), b.clone(), r.clone()],
+                    ..Default::default()
+                })?;
+                if !out.identical {
+                    all_identical = false;
+                }
+                last_report = out.report.clone();
+                executed_ops += 1;
+                logs.push(format!("line {line_no}: {}", out.summary));
+            }
+            "report" => {
+                let output = tokens
+                    .get(1)
+                    .ok_or_else(|| format!("script line {line_no}: report requires <output>"))?;
+                let (Some(l), Some(r)) = (&left_path, &right_path) else {
+                    return Err(format!("script line {line_no}: report called before load"));
+                };
+                let kind = tokens[2..]
+                    .iter()
+                    .find_map(|t| t.strip_prefix("kind=").map(String::from));
+                let out = run_compare(&CliOptions {
+                    report: Some(output.clone()),
+                    kind,
+                    rules: rules.clone(),
+                    include: include.clone(),
+                    exclude: exclude.clone(),
+                    positional: vec![l.clone(), r.clone()],
+                    ..Default::default()
+                })?;
+                if !out.identical {
+                    all_identical = false;
+                }
+                last_report = out.report.clone();
+                executed_ops += 1;
+                logs.push(format!("line {line_no}: {}", out.summary));
+            }
+            "snapshot" => {
+                let side = tokens
+                    .get(1)
+                    .ok_or_else(|| format!("script line {line_no}: snapshot requires <left|right> <out.cdsnap>"))?;
+                let output = tokens
+                    .get(2)
+                    .ok_or_else(|| format!("script line {line_no}: snapshot requires <out.cdsnap>"))?;
+                let dir = if side.eq_ignore_ascii_case("right") {
+                    right_path.as_ref()
+                } else {
+                    left_path.as_ref()
+                }
+                .ok_or_else(|| format!("script line {line_no}: snapshot called before load"))?;
+                let out = run_headless_snapshot(&CliOptions {
+                    snapshot: Some(dir.clone()),
+                    output: Some(output.clone()),
+                    ..Default::default()
+                })?;
+                last_report = out.report.clone();
+                executed_ops += 1;
+                logs.push(format!("line {line_no}: {}", out.summary));
+            }
+            other => {
+                return Err(format!(
+                    "script line {line_no}: unknown script directive '{other}'"
+                ));
+            }
+        }
+    }
+
+    if let Some(lp) = log_file {
+        let content = format!("{}\n", logs.join("\n"));
+        atomic_write_bytes(&lp, content.as_bytes())
+            .map_err(|e| format!("failed to write script log {}: {e}", display(&lp)))?;
+    }
+
+    Ok(HeadlessOutcome {
+        identical: all_identical,
+        summary: format!(
+            "[script] executed {executed_ops} operation(s) from {}",
+            display(script_path)
+        ),
+        report: last_report,
+    })
+}
+
 /// Runs one headless comparison and writes the report (if requested).
 pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if let Some(ref script_raw) = opts.script {
+        let sp = resolve_cli_path(script_raw)?;
+        return run_batch_script(&sp, &opts.positional, opts.dry_run);
+    }
+    if opts.snapshot.is_some() {
+        return run_headless_snapshot(opts);
+    }
+
+    // Resolve `--session <name>` from workspace `sessions.json` if provided.
+    let mut effective_opts = opts.clone();
+    if let Some(ref sess_name) = opts.session {
+        let ws = default_cli_workspace_dir();
+        let store = SessionStoreData::load(&ws);
+        let found = store
+            .sessions
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(sess_name.trim()))
+            .ok_or_else(|| format!("saved session not found: '{sess_name}'"))?;
+        if effective_opts.positional.is_empty() {
+            if let Some(ref base) = found.base_path {
+                effective_opts.positional =
+                    vec![found.left_path.clone(), base.clone(), found.right_path.clone()];
+            } else {
+                effective_opts.positional = vec![found.left_path.clone(), found.right_path.clone()];
+            }
+        }
+        if effective_opts.kind.is_none() {
+            effective_opts.kind = Some(CliKind::from_session(found.kind).label().to_string());
+        }
+        if effective_opts.output.is_none() {
+            effective_opts.output = found.output_path.clone();
+        }
+    }
+    let opts = &effective_opts;
+
     if opts.sync_preset.is_some() {
         return run_headless_sync(opts);
     }
@@ -1336,6 +1767,8 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             let r = resolve_cli_path(right_raw)?;
             if document_format_of_path(&left).is_some() || document_format_of_path(&r).is_some() {
                 CliKind::Document
+            } else if is_version_or_audio_path(&left) && is_version_or_audio_path(&r) {
+                CliKind::Info
             } else {
                 CliKind::from_session(detect_session_kind(&left, &r, None))
             }
@@ -1376,6 +1809,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             CliKind::Table => run_table(&left, &right, &rules, format)?,
             CliKind::Hex => run_hex(&left, &right, format)?,
             CliKind::Picture => run_picture(&left, &right, &rules, format)?,
+            CliKind::Info => run_file_info(&left, &right, format)?,
             CliKind::Git => unreachable!(),
         }
     };
@@ -1410,17 +1844,20 @@ Headless Compare (no window, for CI):
   ClearDiff --report <out.html|out.patch|out.csv|-> [options] <left> <right>
   ClearDiff --exit-code [--quiet] [options] <left> <right>
 
-Headless Sync / 3-Way Merge / Patch Apply:
+Headless Sync / 3-Way Merge / Patch Apply / Batch Script / Snapshot:
   ClearDiff --sync <update-lr|update-rl|mirror-lr|mirror-rl|two-way> [--dry-run] <leftDir> <rightDir>
   ClearDiff --merge <left> <base> <right> --output <out> [--conflict-policy markers|ours|theirs|fail]
   ClearDiff --apply-patch <patchFile> <targetFile> [--output <out>] [--fuzz N] [--reverse] [--dry-run]
+  ClearDiff --script <script.cdscript> [arg1 arg2 ...]   (or: ClearDiff @script.cdscript [args...])
+  ClearDiff --session \"<savedSessionName>\" [--report <out.html|csv|patch>] [--exit-code]
+  ClearDiff --snapshot <folder> --output <baseline.cdsnap>
 
 License Management (Offline Ed25519):
   ClearDiff --license-status
   ClearDiff --activate-license <certificate.cdlic|CLEARDIFF1...>
 
 Options:
-  --kind <text|document|folder|table|hex|picture|git>   force compare type (default: auto-detect)
+  --kind <text|document|folder|table|hex|picture|git|version|audio>   force compare type (default: auto-detect)
   --pdf-password <pwd>    password for decrypting encrypted PDF documents
   --rules <r1,r2,...>     ignore-case, ignore-ws, ignore-ws-change, ignore-leading-ws,
                           ignore-trailing-ws, ignore-blank-lines, ignore-comments,
@@ -1857,6 +2294,75 @@ mod tests {
             std::fs::read_to_string(&pout).unwrap(),
             "alpha\nBETA\ngamma\n"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_script_snapshot_and_version_info_work_end_to_end() {
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_script_{}", uuid::Uuid::new_v4()));
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("cfg.txt"), "host=prod\n").unwrap();
+        std::fs::write(right.join("cfg.txt"), "host=stage\n").unwrap();
+
+        let report_html = dir.join("diff.html");
+        let snap_file = dir.join("base.cdsnap");
+        let log_file = dir.join("run.log");
+        let script_file = dir.join("auto.cdscript");
+        let script_body = format!(
+            "# ClearDiff batch automation\n\
+             log \"{}\"\n\
+             criteria binary\n\
+             filter \"*.txt;-*.tmp\"\n\
+             load \"%1\" \"%2\"\n\
+             snapshot left \"{}\"\n\
+             report \"{}\" kind=folder\n",
+            log_file.display().to_string().replace('\\', "/"),
+            snap_file.display().to_string().replace('\\', "/"),
+            report_html.display().to_string().replace('\\', "/"),
+        );
+        std::fs::write(&script_file, script_body).unwrap();
+
+        assert!(wants_headless(&s(&[&format!("@{}", script_file.display())])));
+        let parsed = parse_args(&s(&[
+            &format!("@{}", script_file.display()),
+            &left.display().to_string(),
+            &right.display().to_string(),
+        ]))
+        .unwrap();
+        let outcome = run_compare(&parsed).unwrap();
+        assert!(!outcome.identical);
+        assert!(report_html.is_file());
+        assert!(snap_file.is_file());
+        assert!(log_file.is_file());
+
+        // --kind version on synthetic ELF binaries
+        let mut elf1 = vec![0u8; 64];
+        elf1[0..4].copy_from_slice(b"\x7fELF");
+        elf1[4] = 2;
+        elf1[5] = 1;
+        elf1[18..20].copy_from_slice(&0x3Eu16.to_le_bytes());
+        let mut elf2 = elf1.clone();
+        elf2[18..20].copy_from_slice(&0xB7u16.to_le_bytes());
+        let e1 = dir.join("a.so");
+        let e2 = dir.join("b.so");
+        std::fs::write(&e1, &elf1).unwrap();
+        std::fs::write(&e2, &elf2).unwrap();
+        let info_csv = dir.join("info.csv");
+        let info_res = run_compare(&CliOptions {
+            kind: Some("version".into()),
+            report: Some(info_csv.display().to_string()),
+            positional: vec![e1.display().to_string(), e2.display().to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!info_res.identical);
+        let csv_txt = std::fs::read_to_string(&info_csv).unwrap();
+        assert!(csv_txt.contains("x86_64") && csv_txt.contains("AArch64"), "{csv_txt}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

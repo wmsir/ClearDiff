@@ -14,26 +14,30 @@ use cleardiff_core::{
     read_text_file_with_options, remove_workspace_license, resolve_user_path,
     split_archive_virtual_path, verify_audit_log, write_text_file, AppPreferences, AuditLogEntry,
     AuditVerifyReport, DocumentExtractOptions, EffectivePolicyDto, FolderFilterPreset,
-    LargeTextWindowPair, LicenseStatusDto, LineEnding, SavedSession, SessionKind, SessionStoreData,
-    TextFileDocument, TextFileStats, TextReadOptions, DEFAULT_CHUNK_LINES,
+    LargeTextWindowPair, LicenseStatusDto, LineEnding, SavedSession, SavedWorkspace, SessionKind,
+    SessionStoreData, TextFileDocument, TextFileStats, TextReadOptions, DEFAULT_CHUNK_LINES,
 };
 use cleardiff_remote::{
     compare_sides_with_remote, connect_remote, is_remote_uri, read_remote_text_document,
     write_remote_text_document, RemoteProfile, RemoteSecret, RemoteTestResult, SideSource,
 };
 use cleardiff_diff::{
-    apply_patch_text, diff_texts, export_text_diff_html_localized, export_unified_patch,
-    format_structured_text, merge_three_way, parse_unified_patch, PatchApplyOptions,
-    PatchApplyResult, TextDiffOptions, TextDiffResult, ThreeWayMergeResult, UnifiedPatch,
+    apply_patch_text, diff_texts, export_text_diff_html_localized,
+    export_three_way_merge_html_localized, export_unified_patch, format_structured_text,
+    merge_three_way, merge_three_way_with_options, parse_unified_patch, MergeOptions,
+    PatchApplyOptions, PatchApplyResult, TextDiffOptions, TextDiffResult, ThreeWayMergeResult,
+    UnifiedPatch,
 };
 use cleardiff_fs::{
-    compare_folders, compare_folders_three_way, compare_folders_with_control,
-    compute_file_checksum, copy_path, create_dir_path, delete_path_with_mode,
-    execute_folder_merge_with_options, execute_folder_sync_with_options, export_folder_diff_csv,
-    export_folder_diff_html_localized, find_duplicate_files_cancellable, plan_folder_sync,
-    read_archive_entry_bytes, rename_path, save_folder_snapshot, touch_path, DuplicateGroup,
-    FileChecksumDto, FolderCompareOptions, FolderCompareProgress, FolderCompareResult,
-    FolderMergePlan, FolderMergeReport, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
+    batch_rename_entries, compare_folders, compare_folders_three_way,
+    compare_folders_with_control, compute_file_checksum, copy_entries_to_folder, copy_path,
+    create_dir_path, delete_path_with_mode, execute_folder_merge_with_options,
+    execute_folder_sync_with_options, export_folder_diff_csv, export_folder_diff_html_localized,
+    export_folder_diff_patch, find_duplicate_files_cancellable, plan_folder_sync,
+    read_archive_entry_bytes, rename_path, save_folder_snapshot, touch_path, BatchRenameOptions,
+    BatchRenameReport, CopyToFolderReport, DuplicateGroup, FileChecksumDto, FolderCompareOptions,
+    FolderCompareProgress, FolderCompareResult, FolderMergePlan, FolderMergeReport, SyncActionItem,
+    SyncExecutionReport, SyncPlan, SyncPreset,
 };
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
@@ -45,12 +49,14 @@ use cleardiff_git::{
     REF_INDEX, REF_WORKING_TREE,
 };
 use cleardiff_hex::{
-    find_hex_pattern, find_next_hex_diff, patch_hex_file, read_hex_dual_slice, read_hex_page,
-    scan_hex_aligned, scan_hex_diff, HexAlignedScan, HexBytePatch, HexDiffRange, HexDualSlice,
-    HexPageResult, HexResyncOptions, HexScanSummary,
+    export_hex_diff_html_localized, find_hex_pattern, find_next_hex_diff, patch_hex_file,
+    read_hex_dual_slice, read_hex_page, scan_hex_aligned, scan_hex_diff, HexAlignedScan,
+    HexBytePatch, HexDiffRange, HexDualSlice, HexPageResult, HexResyncOptions, HexScanSummary,
 };
 use cleardiff_media::{
-    compare_image_metadata, compare_images, ImageCompareResult, ImageMetadataCompare,
+    auto_align_images, compare_file_info, compare_image_metadata, compare_images,
+    compare_images_with_options, FileInfoCompare, ImageAlignResult, ImageCompareOptions,
+    ImageCompareResult, ImageMetadataCompare,
 };
 use cleardiff_table::{
     compare_table_files, compare_tables, export_table_diff_html_localized, load_table_from_text,
@@ -1253,6 +1259,46 @@ pub async fn upsert_filter_preset_cmd(
     let list = {
         let mut guard = state.store.write().map_err(map_err)?;
         guard.upsert_filter_preset(preset).map_err(map_err)?
+    };
+    persist_store_snapshot(&state, Vec::new()).await?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn upsert_workspace_cmd(
+    state: State<'_, AppState>,
+    workspace: SavedWorkspace,
+) -> Result<Vec<SavedWorkspace>, String> {
+    let mut bookmarks = Vec::new();
+    for tab in &workspace.tabs {
+        if !tab.left_path.is_empty() {
+            bookmarks.push(tab.left_path.clone());
+        }
+        if !tab.right_path.is_empty() {
+            bookmarks.push(tab.right_path.clone());
+        }
+        if let Some(ref b) = tab.base_path {
+            bookmarks.push(b.clone());
+        }
+    }
+    let list = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        guard.upsert_workspace(workspace).map_err(map_err)?;
+        guard.workspaces.clone()
+    };
+    persist_store_snapshot(&state, bookmarks).await?;
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn delete_workspace_cmd(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<SavedWorkspace>, String> {
+    let list = {
+        let mut guard = state.store.write().map_err(map_err)?;
+        guard.delete_workspace(&id);
+        guard.workspaces.clone()
     };
     persist_store_snapshot(&state, Vec::new()).await?;
     Ok(list)
@@ -3420,6 +3466,180 @@ pub async fn test_remote_profile_cmd(
     })
     .await
     .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn compare_file_info_cmd(
+    left_path: String,
+    right_path: String,
+) -> Result<FileInfoCompare, String> {
+    tokio::task::spawn_blocking(move || {
+        let l = resolve_user_path(&left_path)?;
+        let r = resolve_user_path(&right_path)?;
+        compare_file_info(&l, &r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_images_ex_cmd(
+    left_path: String,
+    right_path: String,
+    options: ImageCompareOptions,
+) -> Result<ImageCompareResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let l = resolve_user_path(&left_path)?;
+        let r = resolve_user_path(&right_path)?;
+        compare_images_with_options(&l, &r, &options)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn auto_align_images_cmd(
+    left_path: String,
+    right_path: String,
+    max_shift: Option<i32>,
+) -> Result<ImageAlignResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let l = resolve_user_path(&left_path)?;
+        let r = resolve_user_path(&right_path)?;
+        auto_align_images(&l, &r, max_shift.unwrap_or(24))
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn copy_entries_to_folder_cmd(
+    state: State<'_, AppState>,
+    source_root: String,
+    target_root: String,
+    rel_paths: Vec<String>,
+) -> Result<CopyToFolderReport, String> {
+    let src_copy = source_root.clone();
+    let dst_copy = target_root.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let src = resolve_user_path(&source_root)?;
+        let dst = resolve_user_path(&target_root)?;
+        copy_entries_to_folder(&src, &dst, &rel_paths)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "copy_to_folder",
+        if report.errors.is_empty() { "ok" } else { "partial" },
+        vec![src_copy, dst_copy],
+        format!("copied={} bytes={}", report.copied_files, report.bytes_copied),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn batch_rename_entries_cmd(
+    state: State<'_, AppState>,
+    root: String,
+    rel_paths: Vec<String>,
+    options: BatchRenameOptions,
+) -> Result<BatchRenameReport, String> {
+    let root_copy = root.clone();
+    let dry = options.dry_run;
+    let report = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&root)?;
+        batch_rename_entries(&r, &rel_paths, &options)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if !dry {
+        state.record_audit(
+            "batch_rename",
+            if report.errors.is_empty() { "ok" } else { "partial" },
+            vec![root_copy],
+            format!("renamed={} conflicts={}", report.renamed_count, report.conflict_count),
+        );
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn export_folder_diff_patch_cmd(
+    result: FolderCompareResult,
+    max_files: Option<usize>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || export_folder_diff_patch(&result, max_files.unwrap_or(200)))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_hex_diff_html_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+    start_offset: u64,
+    max_bytes: usize,
+    bytes_per_row: usize,
+) -> Result<String, String> {
+    let locale = state
+        .store
+        .read()
+        .map(|s| s.preferences.locale.clone())
+        .unwrap_or_else(|_| "auto".into());
+    tokio::task::spawn_blocking(move || {
+        let l = resolve_user_path(&left_path)?;
+        let r = resolve_user_path(&right_path)?;
+        export_hex_diff_html_localized(&l, &r, start_offset, max_bytes, bytes_per_row, &locale)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn merge_three_way_ex_cmd(
+    left: String,
+    base: String,
+    right: String,
+    options: MergeOptions,
+) -> Result<ThreeWayMergeResult, String> {
+    tokio::task::spawn_blocking(move || merge_three_way_with_options(&left, &base, &right, &options))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_three_way_merge_html_cmd(
+    state: State<'_, AppState>,
+    title: String,
+    left_label: String,
+    base_label: String,
+    right_label: String,
+    result: ThreeWayMergeResult,
+) -> Result<String, String> {
+    let locale = state
+        .store
+        .read()
+        .map(|s| s.preferences.locale.clone())
+        .unwrap_or_else(|_| "auto".into());
+    tokio::task::spawn_blocking(move || {
+        export_three_way_merge_html_localized(
+            &title,
+            &left_label,
+            &base_label,
+            &right_label,
+            &result,
+            &locale,
+        )
+    })
+    .await
+    .map_err(map_err)
 }
 
 #[cfg(test)]

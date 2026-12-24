@@ -15,6 +15,26 @@ pub const MAX_TABLE_CELLS: usize = 10_000_000;
 const MAX_SPREADSHEET_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SPREADSHEET_ZIP_ENTRIES: usize = 50_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TableColumnType {
+    #[default]
+    Auto,
+    Text,
+    Number,
+    Date,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TableColumnRule {
+    pub col_index: usize,
+    pub col_type: TableColumnType,
+    pub numeric_tolerance: Option<f64>,
+    pub ignore_case: Option<bool>,
+    pub hidden: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableCompareOptions {
@@ -40,6 +60,12 @@ pub struct TableCompareOptions {
     /// Indices into the merged result columns (`TableCompareResult::columns`) whose values are not compared.
     #[serde(default)]
     pub ignored_columns: Vec<usize>,
+    /// Optional per-column comparison type, tolerance, case rule, and visibility override.
+    #[serde(default)]
+    pub column_rules: Vec<TableColumnRule>,
+    /// Optional custom column display/export order (indices into the base merged columns).
+    #[serde(default)]
+    pub column_order: Vec<usize>,
 }
 
 fn default_true() -> bool {
@@ -59,6 +85,8 @@ impl Default for TableCompareOptions {
             right_sheet: None,
             align_by_header: false,
             ignored_columns: Vec::new(),
+            column_rules: Vec::new(),
+            column_order: Vec::new(),
         }
     }
 }
@@ -74,6 +102,12 @@ pub struct TableColumnInfo {
     pub right_index: Option<usize>,
     pub ignored: bool,
     pub is_key: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub col_type: TableColumnType,
+    #[serde(default)]
+    pub diff_cells: usize,
 }
 
 /// A single edited cell to write back into a CSV/TSV file.
@@ -516,7 +550,65 @@ pub fn load_table_file(
     load_table_from_text(&text, ext == "json", delimiter, has_header)
 }
 
-fn cells_equal(a: &str, b: &str, opts: &TableCompareOptions) -> bool {
+fn parse_flexible_number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(v) = t.parse::<f64>() {
+        return v.is_finite().then_some(v);
+    }
+    // Strip common currency prefixes, thousands commas, and trailing `%`
+    let stripped = t
+        .trim_start_matches(['$', '¥', '€', '£', '₹'])
+        .trim_end_matches('%')
+        .trim();
+    let compact: String = stripped.chars().filter(|&c| c != ',' && c != '_').collect();
+    compact.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_canonical_date(s: &str) -> Option<(i32, u32, u32)> {
+    let t = s.trim();
+    if t.len() < 8 {
+        return None;
+    }
+    let date_part = t.split(['T', ' ']).next().unwrap_or(t);
+    let sep = if date_part.contains('-') {
+        '-'
+    } else if date_part.contains('/') {
+        '/'
+    } else if date_part.contains('.') {
+        '.'
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = date_part.split(sep).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let p0 = parts[0].parse::<i32>().ok()?;
+    let p1 = parts[1].parse::<u32>().ok()?;
+    let p2 = parts[2].parse::<u32>().ok()?;
+    if parts[0].len() == 4 && (1..=12).contains(&p1) && (1..=31).contains(&p2) {
+        return Some((p0, p1, p2));
+    }
+    // MM/DD/YYYY
+    if parts[2].len() == 4 && (1..=12).contains(&p0) && (1..=31).contains(&p1) {
+        return Some((p2 as i32, p0 as u32, p1));
+    }
+    None
+}
+
+fn rule_for_column<'a>(opts: &'a TableCompareOptions, col_idx: usize) -> Option<&'a TableColumnRule> {
+    opts.column_rules.iter().find(|r| r.col_index == col_idx)
+}
+
+fn cells_equal_with_rule(
+    a: &str,
+    b: &str,
+    opts: &TableCompareOptions,
+    rule: Option<&TableColumnRule>,
+) -> bool {
     let sa = if opts.ignore_whitespace { a.trim() } else { a };
     let sb = if opts.ignore_whitespace { b.trim() } else { b };
 
@@ -524,22 +616,52 @@ fn cells_equal(a: &str, b: &str, opts: &TableCompareOptions) -> bool {
         return true;
     }
 
-    if let Some(tol) = opts.numeric_tolerance {
-        if tol.is_finite() && tol >= 0.0 {
-            if let (Ok(fa), Ok(fb)) = (sa.trim().parse::<f64>(), sb.trim().parse::<f64>()) {
-                if fa.is_finite() && fb.is_finite() && (fa - fb).abs() <= tol {
-                    return true;
+    let col_type = rule.map(|r| r.col_type).unwrap_or(TableColumnType::Auto);
+    let tol = rule
+        .and_then(|r| r.numeric_tolerance)
+        .or(opts.numeric_tolerance);
+    let ic = rule.and_then(|r| r.ignore_case).unwrap_or(opts.ignore_case);
+
+    match col_type {
+        TableColumnType::Number => {
+            if let (Some(fa), Some(fb)) = (parse_flexible_number(sa), parse_flexible_number(sb)) {
+                let effective_tol = tol.filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(0.0);
+                return (fa - fb).abs() <= effective_tol;
+            }
+        }
+        TableColumnType::Date => {
+            if let (Some(da), Some(db)) = (parse_canonical_date(sa), parse_canonical_date(sb)) {
+                return da == db;
+            }
+        }
+        TableColumnType::Auto => {
+            if let Some(t) = tol {
+                if t.is_finite() && t >= 0.0 {
+                    if let (Some(fa), Some(fb)) =
+                        (parse_flexible_number(sa), parse_flexible_number(sb))
+                    {
+                        if (fa - fb).abs() <= t {
+                            return true;
+                        }
+                    }
                 }
             }
         }
+        TableColumnType::Text => {}
     }
-    if opts.ignore_case {
+
+    if ic {
         if sa.is_ascii() && sb.is_ascii() {
             return sa.eq_ignore_ascii_case(sb);
         }
         return sa.to_lowercase() == sb.to_lowercase();
     }
     false
+}
+
+#[allow(dead_code)]
+fn cells_equal(a: &str, b: &str, opts: &TableCompareOptions) -> bool {
+    cells_equal_with_rule(a, b, opts, None)
 }
 
 fn make_row_key(row: &[String], key_cols: &[Option<usize>], opts: &TableCompareOptions) -> String {
@@ -666,20 +788,46 @@ pub fn build_column_layout(
         }
     }
 
-    cols.into_iter()
+    let mut built: Vec<TableColumnInfo> = cols
+        .into_iter()
         .enumerate()
-        .map(|(i, (name, left_index, right_index))| TableColumnInfo {
-            name: if name.trim().is_empty() {
-                format!("Col {}", i + 1)
-            } else {
-                name
-            },
-            left_index,
-            right_index,
-            ignored: opts.ignored_columns.contains(&i),
-            is_key: opts.key_columns.contains(&i),
+        .map(|(i, (name, left_index, right_index))| {
+            let rule = rule_for_column(opts, i);
+            TableColumnInfo {
+                name: if name.trim().is_empty() {
+                    format!("Col {}", i + 1)
+                } else {
+                    name
+                },
+                left_index,
+                right_index,
+                ignored: opts.ignored_columns.contains(&i),
+                is_key: opts.key_columns.contains(&i),
+                hidden: rule.is_some_and(|r| r.hidden),
+                col_type: rule.map(|r| r.col_type).unwrap_or(TableColumnType::Auto),
+                diff_cells: 0,
+            }
         })
-        .collect()
+        .collect();
+
+    if !opts.column_order.is_empty() {
+        let len = built.len();
+        let mut seen = vec![false; len];
+        let mut reordered = Vec::with_capacity(len);
+        for &idx in &opts.column_order {
+            if idx < len && !seen[idx] {
+                seen[idx] = true;
+                reordered.push(built[idx].clone());
+            }
+        }
+        for (idx, item) in built.into_iter().enumerate() {
+            if !seen[idx] {
+                reordered.push(item);
+            }
+        }
+        built = reordered;
+    }
+    built
 }
 
 fn make_row_signature(
@@ -883,19 +1031,16 @@ pub fn compare_tables(
     right: &LoadedTable,
     opts: &TableCompareOptions,
 ) -> TableCompareResult {
-    let columns = build_column_layout(left, right, opts);
+    let mut columns = build_column_layout(left, right, opts);
     let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
 
-    let key_infos: Vec<&TableColumnInfo> = opts
-        .key_columns
-        .iter()
-        .filter_map(|&k| columns.get(k))
-        .collect();
+    let key_infos: Vec<&TableColumnInfo> = columns.iter().filter(|c| c.is_key).collect();
     let left_keys: Vec<Option<usize>> = key_infos.iter().map(|c| c.left_index).collect();
     let right_keys: Vec<Option<usize>> = key_infos.iter().map(|c| c.right_index).collect();
 
     let mut aligned: Vec<TableAlignedRow> = Vec::new();
     let mut stats = TableCompareStats::default();
+    let mut col_diff_counts = vec![0usize; columns.len()];
 
     if !key_infos.is_empty() {
         // Key-column aligned comparison (supports unsorted row matching by key columns)
@@ -941,6 +1086,19 @@ pub fn compare_tables(
         compare_tables_keyless_aligned(left, right, &columns, opts, &mut aligned, &mut stats);
     }
 
+    for row in &aligned {
+        if row.status == TableRowStatus::Diff {
+            for (ci, cell) in row.cells.iter().enumerate() {
+                if !cell.equal && ci < col_diff_counts.len() {
+                    col_diff_counts[ci] += 1;
+                }
+            }
+        }
+    }
+    for (ci, col) in columns.iter_mut().enumerate() {
+        col.diff_cells = col_diff_counts[ci];
+    }
+
     stats.total_rows = aligned.len();
 
     TableCompareResult {
@@ -974,10 +1132,16 @@ fn push_aligned_row(
 
     let status = match (left, right) {
         (Some((_, lr)), Some((_, rr))) => {
-            for col in columns {
+            for (ci, col) in columns.iter().enumerate() {
                 let lv = cell_value(lr, col.left_index);
                 let rv = cell_value(rr, col.right_index);
-                let eq = col.ignored || cells_equal(&lv, &rv, opts);
+                let rule_idx = if !opts.column_order.is_empty() {
+                    opts.column_order.get(ci).copied().unwrap_or(ci)
+                } else {
+                    ci
+                };
+                let rule = rule_for_column(opts, rule_idx);
+                let eq = col.ignored || cells_equal_with_rule(&lv, &rv, opts, rule);
                 if !eq {
                     row_diff_cells += 1;
                 }
@@ -1602,5 +1766,45 @@ mod tests {
         assert_eq!(res.stats.left_only_rows, 0);
         assert_eq!(res.rows[1].status, TableRowStatus::RightOnly);
         assert_eq!(res.rows[1].cells[0].right.as_deref(), Some("Blueberry"));
+    }
+
+    #[test]
+    fn per_column_rules_date_number_and_column_reorder_work() {
+        let l = load("id,price,date,tag\n1,$1,200.00,2026-04-05,ALPHA\n2,$50.00,2026-04-06,BETA\n");
+        let r = load("id,price,date,tag\n1,1200.004,2026/04/05,alpha\n2,51.00,04/06/2026,beta\n");
+        let opts = TableCompareOptions {
+            key_columns: vec![0],
+            column_rules: vec![
+                TableColumnRule {
+                    col_index: 1,
+                    col_type: TableColumnType::Number,
+                    numeric_tolerance: Some(0.01),
+                    ignore_case: None,
+                    hidden: false,
+                },
+                TableColumnRule {
+                    col_index: 2,
+                    col_type: TableColumnType::Date,
+                    numeric_tolerance: None,
+                    ignore_case: None,
+                    hidden: false,
+                },
+                TableColumnRule {
+                    col_index: 3,
+                    col_type: TableColumnType::Text,
+                    numeric_tolerance: None,
+                    ignore_case: Some(true),
+                    hidden: false,
+                },
+            ],
+            column_order: vec![0, 3, 1, 2],
+            ..Default::default()
+        };
+        let res = compare_tables(&l, &r, &opts);
+        assert_eq!(res.headers, vec!["id", "tag", "price", "date"]);
+        assert_eq!(res.stats.same_rows, 1); // row 1 matches across formatted number, date, CI tag
+        assert_eq!(res.stats.diff_rows, 1); // row 2 price 50 vs 51 differs
+        assert_eq!(res.columns[2].diff_cells, 1); // price col has 1 differing cell
+        assert_eq!(res.columns[1].diff_cells, 0); // tag col has 0 differing cells
     }
 }

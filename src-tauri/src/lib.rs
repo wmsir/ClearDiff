@@ -977,6 +977,17 @@ pub fn run() {
             commands::delete_remote_profile_cmd,
             commands::test_remote_profile_cmd,
             commands::compute_file_checksums_cmd,
+            commands::upsert_workspace_cmd,
+            commands::delete_workspace_cmd,
+            commands::compare_file_info_cmd,
+            commands::compare_images_ex_cmd,
+            commands::auto_align_images_cmd,
+            commands::copy_entries_to_folder_cmd,
+            commands::batch_rename_entries_cmd,
+            commands::export_folder_diff_patch_cmd,
+            commands::export_hex_diff_html_cmd,
+            commands::merge_three_way_ex_cmd,
+            commands::export_three_way_merge_html_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ClearDiff application");

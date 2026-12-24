@@ -10,7 +10,7 @@ import {
   saveExportReport,
   saveTableCellEdits,
 } from '../api/ipc';
-import type { SessionKind, TableAlignedRow, TableCellEdit, TableCompareOptions, TableCompareResult } from '../api/types';
+import type { SessionKind, TableAlignedRow, TableCellEdit, TableColumnRule, TableColumnType, TableCompareOptions, TableCompareResult } from '../api/types';
 import { appConfirm } from '../composables/useAppDialog';
 import {
   clearDraftSnapshot,
@@ -30,8 +30,16 @@ interface TableColumnInfo {
   rightIndex?: number | null;
   ignored: boolean;
   isKey: boolean;
+  hidden?: boolean;
+  colType?: TableColumnType;
+  diffCells?: number;
 }
-type TableCompareOptionsV3 = TableCompareOptions & { alignByHeader: boolean; ignoredColumns: number[] };
+type TableCompareOptionsV3 = TableCompareOptions & {
+  alignByHeader: boolean;
+  ignoredColumns: number[];
+  columnRules?: TableColumnRule[];
+  columnOrder?: number[];
+};
 type TableCompareResultV3 = TableCompareResult & { columns?: TableColumnInfo[]; alignedByHeader?: boolean };
 
 async function exportTableDiffHtml(res: TableCompareResult, leftLabel: string, rightLabel: string, onlyDiffs: boolean): Promise<string> {
@@ -80,12 +88,15 @@ const loadedHasHeader = ref<boolean>(pick('hasHeader', true));
 let compareSeq = 0;
 const loading = ref(false);
 const result = shallowRef<TableCompareResultV3 | null>(null);
-const filterMode = ref<'all' | 'diffs' | 'same'>('all');
+const filterMode = ref<'all' | 'diffs' | 'same' | 'leftOnly' | 'rightOnly'>('all');
 const delimiter = ref<string>(pick('delimiter', ''));
 const hasHeader = ref(pick('hasHeader', true));
 const alignByHeader = ref(pick('alignByHeader', true));
 const keyCols = ref<number[]>([0]);
 const ignoredCols = ref<number[]>([]);
+const columnRules = ref<Record<number, TableColumnRule>>({});
+const columnOrder = ref<number[]>([]);
+const showColManager = ref(false);
 const ignoreCase = ref(pick('ignoreCase', false));
 const ignoreWhitespace = ref(pick('ignoreWhitespace', true));
 const numericTol = ref<string>(pick('numericTol', ''));
@@ -191,6 +202,9 @@ async function runCompare(skipConfirm = false) {
   loading.value = true;
   try {
     const tolVal = numericTol.value.trim() === '' ? null : Number(numericTol.value);
+    const activeRules = Object.values(columnRules.value).filter(
+      (r) => r.colType !== 'auto' || r.numericTolerance != null || r.ignoreCase != null || r.hidden,
+    );
     const opts: TableCompareOptionsV3 = {
       delimiter: delimiter.value || null,
       hasHeader: hasHeader.value,
@@ -202,6 +216,8 @@ async function runCompare(skipConfirm = false) {
       rightSheet: rightSheet.value || null,
       alignByHeader: alignByHeader.value && hasHeader.value,
       ignoredColumns: ignoredCols.value,
+      columnRules: activeRules,
+      columnOrder: columnOrder.value,
     };
     const res = (await compareTableFiles(l, r, opts)) as TableCompareResultV3;
     if (seq !== compareSeq) return;
@@ -370,11 +386,51 @@ function compareTableCellValues(aRaw: string, bRaw: string, dir: 'asc' | 'desc')
   return dir === 'asc' ? cmp : -cmp;
 }
 
+function getColRule(colIdx: number): TableColumnRule {
+  return (
+    columnRules.value[colIdx] ?? {
+      colIndex: colIdx,
+      colType: 'auto',
+      numericTolerance: null,
+      ignoreCase: null,
+      hidden: false,
+    }
+  );
+}
+
+function updateColRule(colIdx: number, patch: Partial<TableColumnRule>, recompare = true) {
+  const cur = getColRule(colIdx);
+  columnRules.value = {
+    ...columnRules.value,
+    [colIdx]: { ...cur, ...patch, colIndex: colIdx },
+  };
+  if (recompare) void runCompare(true);
+}
+
+function moveColumnOrder(displayIdx: number, dir: -1 | 1) {
+  const count = columns.value.length;
+  if (count <= 1) return;
+  const order = columnOrder.value.length === count ? [...columnOrder.value] : Array.from({ length: count }, (_, i) => i);
+  const nextIdx = displayIdx + dir;
+  if (nextIdx < 0 || nextIdx >= count) return;
+  [order[displayIdx], order[nextIdx]] = [order[nextIdx], order[displayIdx]];
+  columnOrder.value = order;
+  void runCompare(true);
+}
+
+function resetColumnRules() {
+  columnRules.value = {};
+  columnOrder.value = [];
+  void runCompare(true);
+}
+
 const visibleRows = computed<TableAlignedRow[]>(() => {
   if (!result.value) return [];
   let rows: TableAlignedRow[];
   if (filterMode.value === 'all') rows = result.value.rows;
   else if (filterMode.value === 'diffs') rows = result.value.rows.filter((r) => r.status !== 'same');
+  else if (filterMode.value === 'leftOnly') rows = result.value.rows.filter((r) => r.status === 'leftOnly');
+  else if (filterMode.value === 'rightOnly') rows = result.value.rows.filter((r) => r.status === 'rightOnly');
   else rows = result.value.rows.filter((r) => r.status === 'same');
 
   const sc = sortCol.value;
@@ -405,7 +461,7 @@ const diffColumnSet = computed(() => {
 });
 
 const shownCols = computed<number[]>(() => {
-  const all = columns.value.map((_, i) => i);
+  const all = columns.value.map((_, i) => i).filter((i) => !columns.value[i]?.hidden && !columnRules.value[i]?.hidden);
   if (!onlyDiffCols.value) return all;
   return all.filter((i) => diffColumnSet.value.has(i) || keyCols.value.includes(i));
 });
@@ -1367,6 +1423,17 @@ onUnmounted(() => {
       <button class="btn sm" :class="{ active: filterMode === 'all' }" @click="filterMode = 'all'">{{ t('filterAll') }}</button>
       <button class="btn sm" :class="{ active: filterMode === 'diffs' }" @click="filterMode = 'diffs'">{{ t('filterDiffs') }}</button>
       <button class="btn sm" :class="{ active: filterMode === 'same' }" @click="filterMode = 'same'">{{ t('filterSame') }}</button>
+      <button class="btn sm" :class="{ active: filterMode === 'leftOnly' }" @click="filterMode = 'leftOnly'">{{ t('tblLeftOnly') }}</button>
+      <button class="btn sm" :class="{ active: filterMode === 'rightOnly' }" @click="filterMode = 'rightOnly'">{{ t('tblRightOnly') }}</button>
+      <button
+        class="btn sm"
+        :class="{ active: showColManager }"
+        :disabled="!result"
+        :title="t('tblColRulesTitle')"
+        @click="showColManager = !showColManager"
+      >
+        <Icon name="sliders" :size="12" /> {{ t('tblColRulesBtn') }}
+      </button>
 
       <div class="toolbar-sep" />
       <select v-model="delimiter" class="select" :title="tr('分隔符', 'Delimiter')" @change="runCompare()">
@@ -1536,6 +1603,64 @@ onUnmounted(() => {
       <span v-if="leftEditable || rightEditable" class="kb-hint">{{ tr('点击列头排序 · 双击单元格编辑 · Ctrl+S 保存', 'Click header to sort · Double-click cell to edit · Ctrl+S to save') }}</span>
     </div>
 
+    <!-- Collapsible Per-Column Rules & Reorder Manager -->
+    <div v-if="result && showColManager" class="tbl-col-mgr">
+      <div class="tbl-cm-head">
+        <strong>{{ t('tblColRulesTitle') }}</strong>
+        <button class="btn xs" @click="resetColumnRules">{{ t('tblColReset') }}</button>
+        <div style="flex: 1" />
+        <button class="btn xs ghost" :aria-label="t('close')" @click="showColManager = false">×</button>
+      </div>
+      <div class="tbl-cm-list">
+        <div v-for="(col, i) in columns" :key="`cm-${i}-${col.name}`" class="tbl-cm-row">
+          <div class="tbl-cm-order">
+            <button class="btn xs" :disabled="i === 0" @click="moveColumnOrder(i, -1)">‹</button>
+            <button class="btn xs" :disabled="i === columns.length - 1" @click="moveColumnOrder(i, 1)">›</button>
+          </div>
+          <label class="tbl-cm-vis">
+            <input
+              type="checkbox"
+              :checked="!getColRule(i).hidden"
+              @change="updateColRule(i, { hidden: !($event.target as HTMLInputElement).checked }, false)"
+            />
+            <span class="mono tbl-cm-name">{{ col.name }}</span>
+          </label>
+          <span v-if="col.diffCells" class="stat-pill red">{{ col.diffCells }}</span>
+          <select
+            class="select sm-select"
+            :value="getColRule(i).colType"
+            @change="updateColRule(i, { colType: ($event.target as HTMLSelectElement).value as TableColumnType })"
+          >
+            <option value="auto">{{ t('tblTypeAuto') }}</option>
+            <option value="text">{{ t('tblTypeText') }}</option>
+            <option value="number">{{ t('tblTypeNumber') }}</option>
+            <option value="date">{{ t('tblTypeDate') }}</option>
+          </select>
+          <input
+            type="text"
+            class="input mono tbl-cm-tol"
+            :value="getColRule(i).numericTolerance ?? ''"
+            :placeholder="t('numericTol')"
+            @change="
+              (() => {
+                const raw = ($event.target as HTMLInputElement).value.trim();
+                const parsed = raw === '' ? null : Number(raw);
+                updateColRule(i, { numericTolerance: parsed != null && Number.isFinite(parsed) ? parsed : null });
+              })()
+            "
+          />
+          <label class="tbl-cm-ic">
+            <input
+              type="checkbox"
+              :checked="Boolean(getColRule(i).ignoreCase)"
+              @change="updateColRule(i, { ignoreCase: ($event.target as HTMLInputElement).checked ? true : null })"
+            />
+            Aa
+          </label>
+        </div>
+      </div>
+    </div>
+
     <div v-if="result" ref="scrollEl" class="tbl-scroll" @scroll.passive="onScroll">
       <div class="tbl-canvas" :style="{ height: `${HEAD_H + totalHeight}px`, width: `${totalWidth}px` }">
         <!-- Header -->
@@ -1559,7 +1684,7 @@ onUnmounted(() => {
               :title="tr('点击按该列排序（升序 / 降序 / 还原）', 'Click to sort by this column (asc / desc / default)')"
               @click="toggleSort(ci)"
             >
-              {{ keyCols.includes(ci) ? '🔑 ' : '' }}{{ columns[ci]?.name }}<span v-if="sortCol === ci" class="h-sort-ind">{{ sortDir === 'asc' ? ' ▲' : ' ▼' }}</span>
+              {{ keyCols.includes(ci) ? '🔑 ' : '' }}{{ columns[ci]?.name }}<span v-if="columns[ci]?.diffCells" class="h-diff-badge">{{ columns[ci]?.diffCells }}</span><span v-if="sortCol === ci" class="h-sort-ind">{{ sortDir === 'asc' ? ' ▲' : ' ▼' }}</span>
             </span>
             <button
               class="h-btn"
@@ -1704,6 +1829,74 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.tbl-col-mgr {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+  padding: 6px 12px 8px;
+  max-height: 210px;
+  overflow: auto;
+}
+.tbl-cm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.tbl-cm-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 5px 10px;
+}
+.tbl-cm-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+.tbl-cm-order {
+  display: inline-flex;
+  gap: 2px;
+}
+.tbl-cm-vis {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 90px;
+  flex: 1;
+  overflow: hidden;
+}
+.tbl-cm-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tbl-cm-tol {
+  width: 60px;
+  height: 22px;
+  font-size: 11px;
+  padding: 0 4px;
+}
+.tbl-cm-ic {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+}
+.h-diff-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+}
 .tbl-opt {
   display: inline-flex;
   align-items: center;

@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use similar::TextDiff;
 
+use crate::merge::{MergeHunkKind, MergeResolution, ThreeWayMergeResult};
 use crate::text::{DiffRowKind, InlineSpan, TextDiffResult};
 
 pub fn export_unified_patch(
@@ -186,4 +187,133 @@ pub fn export_text_diff_html_localized(
         hunks = result.stats.total_hunks,
         rows = rows_html,
     )
+}
+
+/// Exports a localized standalone HTML report for a 3-way text merge session.
+pub fn export_three_way_merge_html_localized(
+    title: &str,
+    left_label: &str,
+    base_label: &str,
+    right_label: &str,
+    result: &ThreeWayMergeResult,
+    locale: &str,
+) -> String {
+    let lbl = cleardiff_core::ReportLabels::for_locale(locale);
+    let mut blocks_html = String::with_capacity(result.hunks.len() * 240);
+    for h in &result.hunks {
+        let kind_cls = match h.kind {
+            MergeHunkKind::Equal => "mk-eq",
+            MergeHunkKind::LeftChanged => "mk-l",
+            MergeHunkKind::RightChanged => "mk-r",
+            MergeHunkKind::BothSame => "mk-both",
+            MergeHunkKind::Conflict => match h.resolution {
+                MergeResolution::Unresolved => "mk-conflict",
+                _ => "mk-resolved",
+            },
+        };
+        let status_label = match (h.kind, h.resolution) {
+            (MergeHunkKind::Equal, _) => lbl.same,
+            (MergeHunkKind::LeftChanged, _) => "Left → Merged",
+            (MergeHunkKind::RightChanged, _) => "Right → Merged",
+            (MergeHunkKind::BothSame, _) => "Both Identical",
+            (MergeHunkKind::Conflict, MergeResolution::Unresolved) => "Conflict (Unresolved)",
+            (MergeHunkKind::Conflict, MergeResolution::TakeLeft) => "Conflict → Left",
+            (MergeHunkKind::Conflict, MergeResolution::TakeRight) => "Conflict → Right",
+            (MergeHunkKind::Conflict, MergeResolution::TakeBase) => "Conflict → Base",
+            (MergeHunkKind::Conflict, MergeResolution::TakeLeftRight) => "Conflict → Left + Right",
+            (MergeHunkKind::Conflict, MergeResolution::TakeRightLeft) => "Conflict → Right + Left",
+            (MergeHunkKind::Conflict, MergeResolution::AutoMerged) => "Resolved",
+        };
+        let l_txt = escape_html(&h.left_lines.join("\n"));
+        let b_txt = escape_html(&h.base_lines.join("\n"));
+        let r_txt = escape_html(&h.right_lines.join("\n"));
+        let m_txt = escape_html(&h.merged_lines.join("\n"));
+        blocks_html.push_str(&format!(
+            "<tr class=\"{kind_cls}\"><td class=\"st\">#{} · {}</td>\
+             <td class=\"code\"><pre>{l_txt}</pre></td>\
+             <td class=\"code\"><pre>{b_txt}</pre></td>\
+             <td class=\"code\"><pre>{r_txt}</pre></td>\
+             <td class=\"code out\"><pre>{m_txt}</pre></td></tr>\n",
+            h.id + 1,
+            escape_html(status_label)
+        ));
+    }
+
+    let unresolved = result
+        .hunks
+        .iter()
+        .filter(|h| h.kind == MergeHunkKind::Conflict && h.resolution == MergeResolution::Unresolved)
+        .count();
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="{html_lang}" dir="{html_dir}">
+<head>
+<meta charset="UTF-8" />
+<title>{title}</title>
+<style>
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; background: #1e1f22; color: #dfe1e5; }}
+  header {{ padding: 14px 20px; background: #2b2d30; border-bottom: 1px solid #393b40; }}
+  h1 {{ margin: 0 0 6px 0; font-size: 16px; font-weight: 600; }}
+  .meta {{ font-size: 12px; color: #9da1a8; display: flex; gap: 18px; flex-wrap: wrap; }}
+  table {{ width: 100%; border-collapse: collapse; table-layout: fixed; font-family: "JetBrains Mono", Consolas, monospace; font-size: 11.5px; }}
+  th {{ background: #25272b; color: #cfd3da; padding: 6px 8px; text-align: left; border-bottom: 1px solid #393b40; font-weight: 600; }}
+  td {{ vertical-align: top; border-bottom: 1px solid #2a2c31; border-right: 1px solid #2a2c31; padding: 4px 6px; }}
+  td.st {{ width: 148px; color: #b6bcc6; font-family: inherit; font-size: 11px; }}
+  td.code pre {{ margin: 0; white-space: pre-wrap; word-break: break-all; line-height: 1.45; direction: ltr; text-align: left; }}
+  tr.mk-l {{ background: rgba(59, 130, 246, 0.08); }}
+  tr.mk-r {{ background: rgba(16, 185, 129, 0.08); }}
+  tr.mk-both {{ background: rgba(20, 184, 166, 0.08); }}
+  tr.mk-conflict {{ background: rgba(239, 68, 68, 0.16); }}
+  tr.mk-resolved {{ background: rgba(245, 158, 11, 0.12); }}
+</style>
+</head>
+<body>
+<header>
+  <h1>{title}</h1>
+  <div class="meta">
+    <span>{hunks_lbl}: {hunk_count}</span>
+    <span>Auto: {auto}</span>
+    <span>Conflicts: {conflicts} (Unresolved: {unresolved})</span>
+  </div>
+</header>
+<table>
+  <thead>
+    <tr><th style="width:148px">Status</th><th>{left}</th><th>{base}</th><th>{right}</th><th>Merged</th></tr>
+  </thead>
+  <tbody>
+{rows}
+  </tbody>
+</table>
+</body>
+</html>"#,
+        html_lang = lbl.html_lang,
+        html_dir = lbl.html_dir,
+        title = escape_html(title),
+        hunks_lbl = lbl.hunks,
+        hunk_count = result.hunks.len(),
+        auto = result.auto_merged_count,
+        conflicts = result.conflict_count,
+        unresolved = unresolved,
+        left = escape_html(left_label),
+        base = escape_html(base_label),
+        right = escape_html(right_label),
+        rows = blocks_html,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merge::merge_three_way;
+
+    #[test]
+    fn exports_three_way_merge_html_cleanly() {
+        let res = merge_three_way("a\nleft_val\nc", "a\nbase_val\nc", "a\nright_val\nc");
+        let html = export_three_way_merge_html_localized("Merge", "L", "B", "R", &res, "en");
+        assert!(html.contains("<html lang=\"en\""));
+        assert!(html.contains("left_val"));
+        assert!(html.contains("right_val"));
+        assert!(html.contains("mk-conflict"));
+    }
 }

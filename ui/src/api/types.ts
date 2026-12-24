@@ -220,11 +220,28 @@ export interface FolderFilterPreset {
   updatedAt: string;
 }
 
+export interface WorkspaceTabSpec {
+  kind: SessionKind;
+  title: string;
+  leftPath: string;
+  rightPath: string;
+  basePath?: string | null;
+  outputPath?: string | null;
+}
+
+export interface SavedWorkspace {
+  id: string;
+  name: string;
+  tabs: WorkspaceTabSpec[];
+  updatedAt: string;
+}
+
 export interface SessionStoreData {
   sessions: SavedSession[];
   recents: RecentComparison[];
   preferences: AppPreferences;
   folderFilterPresets?: FolderFilterPreset[];
+  workspaces?: SavedWorkspace[];
 }
 
 export interface AppInfoDto {
@@ -475,6 +492,11 @@ export interface MergeHunk {
   mergedLines: string[];
 }
 
+export interface MergeOptions {
+  ignoreCase: boolean;
+  ignoreWhitespace: boolean;
+}
+
 export interface ThreeWayMergeResult {
   hunks: MergeHunk[];
   mergedText: string;
@@ -494,6 +516,47 @@ export interface FolderCompareOptions {
   maxDepth?: number | null;
   textRules: TextDiffOptions;
   detectRenames?: boolean;
+  minSizeBytes?: number | null;
+  maxSizeBytes?: number | null;
+  modifiedAfterMs?: number | null;
+  modifiedBeforeMs?: number | null;
+}
+
+export interface CopyToFolderReport {
+  targetRoot: string;
+  copiedFiles: number;
+  bytesCopied: number;
+  errors: string[];
+}
+
+export type BatchRenameCase = 'keep' | 'lower' | 'upper';
+
+export interface BatchRenameOptions {
+  find: string;
+  replace: string;
+  useRegex: boolean;
+  caseSensitive: boolean;
+  prefix: string;
+  suffix: string;
+  caseMode: BatchRenameCase;
+  startIndex: number;
+  dryRun: boolean;
+}
+
+export interface BatchRenameItem {
+  relPath: string;
+  oldName: string;
+  newName: string;
+  changed: boolean;
+  conflict?: string | null;
+}
+
+export interface BatchRenameReport {
+  items: BatchRenameItem[];
+  renamedCount: number;
+  conflictCount: number;
+  dryRun: boolean;
+  errors: string[];
 }
 
 export type FolderDiffStatus =
@@ -689,6 +752,16 @@ export interface SyncExecutionReport {
   errors: string[];
 }
 
+export type TableColumnType = 'auto' | 'text' | 'number' | 'date';
+
+export interface TableColumnRule {
+  colIndex: number;
+  colType: TableColumnType;
+  numericTolerance?: number | null;
+  ignoreCase?: boolean | null;
+  hidden?: boolean;
+}
+
 export interface TableCompareOptions {
   delimiter?: string | null;
   hasHeader: boolean;
@@ -700,6 +773,8 @@ export interface TableCompareOptions {
   rightSheet?: string | null;
   alignByHeader?: boolean;
   ignoredColumns?: number[];
+  columnRules?: TableColumnRule[];
+  columnOrder?: number[];
 }
 
 export interface TableColumnInfo {
@@ -708,6 +783,9 @@ export interface TableColumnInfo {
   rightIndex?: number | null;
   ignored: boolean;
   isKey: boolean;
+  hidden?: boolean;
+  colType?: TableColumnType;
+  diffCells?: number;
 }
 
 export interface TableCellEdit {
@@ -880,6 +958,39 @@ export interface ImageDiffStats {
   identical: boolean;
   sameDimensions: boolean;
   diffBbox?: DiffBoundingBox | null;
+}
+
+export type ImageDiffMode = 'highlight' | 'heatmap' | 'grayscale';
+
+export interface ImageCompareOptions {
+  tolerance: number;
+  ignoreAlpha: boolean;
+  offsetX: number;
+  offsetY: number;
+  perceptual: boolean;
+  diffMode: ImageDiffMode;
+}
+
+export interface ImageAlignResult {
+  offsetX: number;
+  offsetY: number;
+  mismatchScore: number;
+}
+
+export interface FileInfoSummary {
+  path: string;
+  category: string;
+  format: string;
+  fileSize: number;
+  sha256: string;
+  fields: [string, string][];
+}
+
+export interface FileInfoCompare {
+  left: FileInfoSummary;
+  right: FileInfoSummary;
+  rows: MetadataRow[];
+  differingRows: number;
 }
 
 export interface ImageCompareResult {
