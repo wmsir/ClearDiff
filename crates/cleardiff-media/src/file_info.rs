@@ -79,7 +79,7 @@ fn read_bounded(path: &Path) -> CoreResult<(Vec<u8>, u64, String)> {
         let sha = hash_file_streaming(path)?;
         return Ok((buf, file_size, sha));
     }
-    let mut f = std::fs::File::open(path)?;
+    let f = std::fs::File::open(path)?;
     let mut raw = Vec::with_capacity((file_size as usize).min(4 * 1024 * 1024));
     f.take(MAX_INFO_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut raw)?;
@@ -626,19 +626,13 @@ fn parse_elf_info(data: &[u8], fields: &mut Vec<(String, String)>) {
             arch.into()
         },
     ));
-    fields.push((
-        "OS/ABI".into(),
-        match osabi {
-            0 => "System V",
-            3 => "Linux",
-            9 => "FreeBSD",
-            other => {
-                fields.push(("OS/ABI Code".into(), other.to_string()));
-                "Other"
-            }
-        }
-        .into(),
-    ));
+    let osabi_label = match osabi {
+        0 => "System V".to_string(),
+        3 => "Linux".to_string(),
+        9 => "FreeBSD".to_string(),
+        other => format!("Other ({other})"),
+    };
+    fields.push(("OS/ABI".into(), osabi_label));
     let shnum = if class == 2 { u16_at(60) } else { u16_at(48) };
     fields.push(("Sections".into(), shnum.to_string()));
 }
@@ -810,7 +804,7 @@ fn parse_mp3_info(data: &[u8], fields: &mut Vec<(String, String)>) {
             let br_idx = ((data[i + 2] >> 4) & 0x0F) as usize;
             let sr_idx = ((data[i + 2] >> 2) & 0x03) as usize;
             let ch_mode = (data[i + 3] >> 6) & 0x03;
-            if ver_bits == 3 && layer_bits == 1 && br_idx > 0 && br_idx < 15 && sr_idx < 3 {
+            if ver_bits == 3 && layer_bits == 1 && (1..15).contains(&br_idx) && sr_idx < 3 {
                 const BITRATES: [u32; 15] = [
                     0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
                 ];
@@ -1037,18 +1031,12 @@ fn parse_wav_info(data: &[u8], fields: &mut Vec<(String, String)>) {
             let sr = read_u32_le(chunk, 4).unwrap_or(0);
             byte_rate = read_u32_le(chunk, 8).unwrap_or(0);
             let bps = read_u16_le(chunk, 14).unwrap_or(0);
-            fields.push((
-                "Codec".into(),
-                match fmt_tag {
-                    1 => "PCM",
-                    3 => "IEEE Float",
-                    other => {
-                        fields.push(("Format Tag".into(), format!("0x{other:04X}")));
-                        "Compressed WAV"
-                    }
-                }
-                .into(),
-            ));
+            let codec_label = match fmt_tag {
+                1 => "PCM".to_string(),
+                3 => "IEEE Float".to_string(),
+                other => format!("Compressed WAV (0x{other:04X})"),
+            };
+            fields.push(("Codec".into(), codec_label));
             fields.push(("Sample Rate".into(), format!("{sr} Hz")));
             fields.push(("Channels".into(), ch.to_string()));
             fields.push(("Bits Per Sample".into(), format!("{bps}-bit")));

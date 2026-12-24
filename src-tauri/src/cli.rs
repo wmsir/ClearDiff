@@ -1419,13 +1419,21 @@ pub fn run_headless_snapshot(opts: &CliOptions) -> Result<HeadlessOutcome, Strin
         .ok_or("--snapshot requires --output <file.cdsnap>")?;
     let dir = resolve_cli_path(dir_raw)?;
     let out = resolve_cli_path(out_raw)?;
-    let snap = save_folder_snapshot(&dir, &out, false, true).map_err(|e| e.to_string())?;
+    let snap = save_folder_snapshot(&dir, &out, true, &FolderCompareOptions::default())
+        .map_err(|e| e.to_string())?;
+    let total_files = snap.entries.iter().filter(|e| !e.is_dir).count();
+    let total_bytes: u64 = snap
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| e.size)
+        .sum();
     Ok(HeadlessOutcome {
         identical: true,
         summary: format!(
             "[snapshot] {} entries ({} B) -> {}",
-            snap.total_files,
-            snap.total_bytes,
+            total_files,
+            total_bytes,
             display(&out)
         ),
         report: Some(display(&out)),
@@ -1433,18 +1441,13 @@ pub fn run_headless_snapshot(opts: &CliOptions) -> Result<HeadlessOutcome, Strin
 }
 
 fn tokenize_script_line(line: &str, script_args: &[String]) -> Vec<String> {
-    // Substitute %1..%9 placeholders before tokenizing.
-    let mut expanded = line.to_string();
-    for (idx, val) in script_args.iter().take(9).enumerate() {
-        expanded = expanded.replace(&format!("%{}", idx + 1), val);
-    }
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = expanded.chars().peekable();
+    let mut chars = line.chars().peekable();
     while let Some(ch) = chars.next() {
         if let Some(q) = quote {
-            if ch == '\\' {
+            if ch == '\\' && chars.peek() == Some(&q) {
                 if let Some(next) = chars.next() {
                     cur.push(next);
                 }
@@ -1467,6 +1470,15 @@ fn tokenize_script_line(line: &str, script_args: &[String]) -> Vec<String> {
     }
     if !cur.is_empty() {
         tokens.push(cur);
+    }
+    // Substitute %1..%9 placeholders after tokenizing so Windows backslashes & spaces stay intact.
+    for tok in &mut tokens {
+        for (idx, val) in script_args.iter().take(9).enumerate() {
+            let needle = format!("%{}", idx + 1);
+            if tok.contains(&needle) {
+                *tok = tok.replace(&needle, val);
+            }
+        }
     }
     tokens
 }
@@ -2327,13 +2339,11 @@ mod tests {
         );
         std::fs::write(&script_file, script_body).unwrap();
 
-        assert!(wants_headless(&s(&[&format!("@{}", script_file.display())])));
-        let parsed = parse_args(&s(&[
-            &format!("@{}", script_file.display()),
-            &left.display().to_string(),
-            &right.display().to_string(),
-        ]))
-        .unwrap();
+        let at_arg = format!("@{}", script_file.display());
+        let left_arg = left.display().to_string();
+        let right_arg = right.display().to_string();
+        assert!(wants_headless(&s(&[&at_arg])));
+        let parsed = parse_args(&s(&[&at_arg, &left_arg, &right_arg])).unwrap();
         let outcome = run_compare(&parsed).unwrap();
         assert!(!outcome.identical);
         assert!(report_html.is_file());
