@@ -1770,7 +1770,7 @@ mod tests {
 
     #[test]
     fn per_column_rules_date_number_and_column_reorder_work() {
-        let l = load("id,price,date,tag\n1,$1,200.00,2026-04-05,ALPHA\n2,$50.00,2026-04-06,BETA\n");
+        let l = load("id,price,date,tag\n1,\"$1,200.00\",2026-04-05,ALPHA\n2,$50.00,2026-04-06,BETA\n");
         let r = load("id,price,date,tag\n1,1200.004,2026/04/05,alpha\n2,51.00,04/06/2026,beta\n");
         let opts = TableCompareOptions {
             key_columns: vec![0],
