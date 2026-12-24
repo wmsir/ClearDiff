@@ -599,7 +599,7 @@ fn parse_canonical_date(s: &str) -> Option<(i32, u32, u32)> {
     None
 }
 
-fn rule_for_column<'a>(opts: &'a TableCompareOptions, col_idx: usize) -> Option<&'a TableColumnRule> {
+fn rule_for_column(opts: &TableCompareOptions, col_idx: usize) -> Option<&TableColumnRule> {
     opts.column_rules.iter().find(|r| r.col_index == col_idx)
 }
 
