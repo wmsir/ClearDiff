@@ -833,7 +833,7 @@ pub fn build_column_layout(
         .into_iter()
         .enumerate()
         .map(|(i, (name, left_index, right_index))| {
-            let rule = rule_for_column(opts, i);
+            let rule = opts.column_rules.iter().find(|r| r.col_index == i);
             TableColumnInfo {
                 name: if name.trim().is_empty() {
                     format!("Col {}", i + 1)
@@ -912,6 +912,7 @@ fn make_row_signature(
 
 const KEYLESS_ALIGN_ROW_BUDGET: usize = 20_000;
 
+#[allow(clippy::too_many_arguments)]
 fn compare_tables_keyless_aligned(
     left: &LoadedTable,
     right: &LoadedTable,
@@ -1183,6 +1184,7 @@ fn cell_value(row: &[String], idx: Option<usize>) -> String {
     idx.and_then(|i| row.get(i)).cloned().unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_aligned_row(
     out: &mut Vec<TableAlignedRow>,
     stats: &mut TableCompareStats,

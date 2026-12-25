@@ -1008,7 +1008,7 @@ pub fn auto_align_rgba(left: &RgbaImage, right: &RgbaImage, max_shift: i32) -> I
 
     // Ensure (0, 0) ties are respected cleanly
     let zero_score = eval_offset(0, 0);
-    if zero_score <= best_score + 1e-6 && (best_dx != 0 || best_dy != 0) && zero_score + 1e-6 < best_score {
+    if zero_score <= best_score + 1e-6 {
         best_dx = 0;
         best_dy = 0;
         best_score = zero_score;

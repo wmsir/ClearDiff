@@ -1717,7 +1717,7 @@ fn read_node_text_for_patch(meta: &SideFileMeta) -> Option<String> {
 /// in a folder comparison result (capped at `max_files` text files and 2 MB per file).
 pub fn export_folder_diff_patch(result: &FolderCompareResult, max_files: usize) -> String {
     let cap = max_files.clamp(1, 500);
-    let candidates: Vec<&FolderEntry> = result
+    let candidates: Vec<&FolderEntryNode> = result
         .entries
         .iter()
         .filter(|e| !e.is_dir && e.status != FolderDiffStatus::Same)

@@ -147,7 +147,7 @@ impl AppState {
         let custom_path = self.policy.audit_log_path.clone();
         let action_s = action.to_string();
         let outcome_s = outcome.to_string();
-        let detail_s = detail.into();
+        let detail_s: String = detail.into();
         tauri::async_runtime::spawn_blocking(move || {
             let _ = append_audit_event(
                 &ws,
