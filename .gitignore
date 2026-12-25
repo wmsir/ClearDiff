@@ -21,3 +21,6 @@ secrets/
 *.p12
 *.p7b
 *.cer
+__pycache__/
+**/__pycache__/
+*.pyc
