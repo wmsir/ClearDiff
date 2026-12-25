@@ -333,7 +333,7 @@ impl crate::types::RemoteReader for FtpBatchReader<'_> {
                 return Ok(bytes);
             }
         }
-        if let Some(mut old) = self.conn.take() {
+        if let Some(old) = self.conn.take() {
             old.quit();
         }
         let mut conn = self.client.connect()?;
@@ -350,7 +350,7 @@ impl crate::types::RemoteReader for FtpBatchReader<'_> {
 
 impl Drop for FtpBatchReader<'_> {
     fn drop(&mut self) {
-        if let Some(mut conn) = self.conn.take() {
+        if let Some(conn) = self.conn.take() {
             conn.quit();
         }
     }

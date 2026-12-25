@@ -193,10 +193,10 @@ fn read_local_bounded(path: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn read_side_bytes(
+fn read_side_bytes<'a>(
     side: &SideSource,
-    backend: Option<&dyn RemoteBackend>,
-    reader_slot: &mut Option<Box<dyn RemoteReader + '_>>,
+    backend: Option<&'a dyn RemoteBackend>,
+    reader_slot: &mut Option<Box<dyn RemoteReader + 'a>>,
     item: &ScannedItem,
 ) -> Result<Vec<u8>, String> {
     match side {
