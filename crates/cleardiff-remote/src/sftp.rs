@@ -2,7 +2,6 @@
 //! Supports both password authentication and OpenSSH private key authentication (with optional passphrase).
 
 use std::collections::VecDeque;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
