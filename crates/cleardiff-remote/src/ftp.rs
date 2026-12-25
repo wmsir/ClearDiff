@@ -322,7 +322,7 @@ impl RemoteBackend for FtpClient {
 
 struct FtpBatchReader<'a> {
     client: &'a FtpClient,
-    conn: Option<FtpConn>,
+    conn: Option<AnyFtp>,
 }
 
 impl crate::types::RemoteReader for FtpBatchReader<'_> {
@@ -332,6 +332,9 @@ impl crate::types::RemoteReader for FtpBatchReader<'_> {
             if let Ok(bytes) = conn.retr_bytes(&path) {
                 return Ok(bytes);
             }
+        }
+        if let Some(mut old) = self.conn.take() {
+            old.quit();
         }
         let mut conn = self.client.connect()?;
         let res = conn.retr_bytes(&path);
