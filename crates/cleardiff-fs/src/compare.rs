@@ -1028,14 +1028,18 @@ fn detect_renamed_files(
         let mut r_used = vec![false; r_list.len()];
         let mut l_unmatched: Vec<usize> = Vec::new();
 
-        // Pass 1: prefer identical filename (pure directory move)
+        // Pass 1: prefer identical filename (pure directory move) using O(K) name index
+        let mut right_by_name: std::collections::HashMap<&str, std::collections::VecDeque<usize>> =
+            std::collections::HashMap::with_capacity(r_list.len());
+        for (j, &ri) in r_list.iter().enumerate() {
+            right_by_name
+                .entry(nodes[ri].name.as_str())
+                .or_default()
+                .push_back(j);
+        }
         for &li in &l_list {
-            let l_name = &nodes[li].name;
-            if let Some(pos) = r_list
-                .iter()
-                .enumerate()
-                .position(|(j, &ri)| !r_used[j] && nodes[ri].name == *l_name)
-            {
+            let l_name = nodes[li].name.as_str();
+            if let Some(pos) = right_by_name.get_mut(l_name).and_then(|q| q.pop_front()) {
                 r_used[pos] = true;
                 pairs.push((li, r_list[pos]));
             } else {
@@ -1698,13 +1702,35 @@ fn read_node_text_for_patch(meta: &SideFileMeta) -> Option<String> {
     }
     let bytes = if meta.is_archive_entry {
         let (arch, inner) = cleardiff_core::split_archive_virtual_path(&meta.full_path)?;
-        read_archive_entry_bytes(Path::new(arch), inner).ok()?
+        let arch_path = Path::new(arch);
+        validate_path(arch_path).ok()?;
+        let raw = read_archive_entry_bytes(arch_path, inner).ok()?;
+        if raw.len() as u64 > MAX_PATCH_SINGLE_FILE_BYTES {
+            return None;
+        }
+        raw
     } else {
         let p = Path::new(&meta.full_path);
+        validate_path(p).ok()?;
         if cleardiff_core::document_format_of_path(p).is_some() {
             return None;
         }
-        std::fs::read(p).ok()?
+        let sym = std::fs::symlink_metadata(p).ok()?;
+        if crate::ops::is_symlink_or_reparse(&sym)
+            || !sym.is_file()
+            || sym.len() > MAX_PATCH_SINGLE_FILE_BYTES
+        {
+            return None;
+        }
+        let file = File::open(p).ok()?;
+        let mut raw = Vec::with_capacity((sym.len() as usize).min(256 * 1024));
+        file.take(MAX_PATCH_SINGLE_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .ok()?;
+        if raw.len() as u64 > MAX_PATCH_SINGLE_FILE_BYTES {
+            return None;
+        }
+        raw
     };
     if is_probably_binary(&bytes) {
         return None;

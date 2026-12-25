@@ -671,8 +671,24 @@ pub fn format_xml_sorted_attrs(text: &str) -> Result<String, String> {
                 || formatted[i..].starts_with("<?")
                 || formatted[i..].starts_with("<!")
             {
-                let mut j = i + 1;
-                while j < len && bytes[j] != b'>' {
+                let mut j = i + 2;
+                let mut bracket_depth = 0usize;
+                let mut quote: Option<u8> = None;
+                while j < len {
+                    let b = bytes[j];
+                    if let Some(q) = quote {
+                        if b == q {
+                            quote = None;
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    } else if b == b'[' {
+                        bracket_depth += 1;
+                    } else if b == b']' && bracket_depth > 0 {
+                        bracket_depth -= 1;
+                    } else if b == b'>' && bracket_depth == 0 {
+                        break;
+                    }
                     j += 1;
                 }
                 let end = (j + 1).min(len);
@@ -1088,8 +1104,8 @@ pub fn format_yaml(text: &str, sort_keys: bool) -> Result<String, String> {
             continue;
         }
         let mut cursor = 0usize;
-        let base_indent = doc_lines[0].0;
-        let mut blocks = parse_yaml_blocks(&doc_lines, &mut cursor, base_indent, 0);
+        let base_indent = doc_lines.iter().map(|(i, _)| *i).min().unwrap_or(0);
+        let mut blocks = parse_yaml_blocks(&doc_lines, &mut cursor, base_indent, 0)?;
         if sort_keys {
             sort_yaml_blocks(&mut blocks);
         }
@@ -1106,9 +1122,9 @@ fn parse_yaml_blocks(
     cursor: &mut usize,
     min_indent: usize,
     depth: usize,
-) -> Vec<YamlBlock> {
+) -> Result<Vec<YamlBlock>, String> {
     if depth > 64 {
-        return Vec::new();
+        return Err("YAML nesting depth exceeds safety limit (64 levels)".into());
     }
     let mut out = Vec::new();
     while *cursor < lines.len() {
@@ -1133,7 +1149,7 @@ fn parse_yaml_blocks(
         let mut children = Vec::new();
         if *cursor < lines.len() && lines[*cursor].0 > indent {
             let child_indent = lines[*cursor].0;
-            children = parse_yaml_blocks(lines, cursor, child_indent, depth + 1);
+            children = parse_yaml_blocks(lines, cursor, child_indent, depth + 1)?;
         }
         out.push(YamlBlock {
             key,
@@ -1142,7 +1158,7 @@ fn parse_yaml_blocks(
             is_sequence_item: is_seq,
         });
     }
-    out
+    Ok(out)
 }
 
 fn sort_yaml_blocks(blocks: &mut [YamlBlock]) {

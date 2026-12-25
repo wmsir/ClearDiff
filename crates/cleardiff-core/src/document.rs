@@ -495,7 +495,11 @@ fn extract_ooxml(xml: &str) -> String {
     let mut del_depth = 0i32;
     let mut fallback_depth = 0i32;
     let mut cell_depth = 0i32;
+    const MAX_OUT_BYTES: usize = MAX_EXTRACTED_CHARS * 4;
     while !rest.is_empty() {
+        if out.len() >= MAX_OUT_BYTES {
+            break;
+        }
         if rest.starts_with("<!--") {
             if let Some(end) = rest.find("-->") {
                 rest = &rest[end + 3..];
@@ -588,10 +592,12 @@ fn take_until_close_t(rest: &str) -> (&str, &str) {
             return (rest, "");
         }
         if bytes[i] == b'<' && bytes[i + 1] == b'/' {
-            if let Some((raw, after)) = split_tag(&rest[i..]) {
-                if local_name(raw.trim().trim_start_matches('/')) == "t" {
-                    return (&rest[..i], after);
-                }
+            let Some((raw, after)) = split_tag(&rest[i..]) else {
+                // No closing `>` anywhere in remainder — avoid O(N^2) rescanning repeated `</`.
+                return (rest, "");
+            };
+            if local_name(raw.trim().trim_start_matches('/')) == "t" {
+                return (&rest[..i], after);
             }
         }
         i += 1;
@@ -638,7 +644,11 @@ fn extract_odf(xml: &str) -> String {
     let mut block_depth = 0i32;
     let mut del_depth = 0i32;
     let mut cell_depth = 0i32;
+    const MAX_OUT_BYTES: usize = MAX_EXTRACTED_CHARS * 4;
     while !rest.is_empty() {
+        if out.len() >= MAX_OUT_BYTES {
+            break;
+        }
         if rest.starts_with("<!--") {
             if let Some(end) = rest.find("-->") {
                 rest = &rest[end + 3..];
@@ -723,8 +733,12 @@ fn extract_odf(xml: &str) -> String {
             let count = attr_u32(tag.raw, "text:c")
                 .or_else(|| attr_u32(tag.raw, "c"))
                 .unwrap_or(1)
-                .clamp(1, 200);
-            out.push_str(&" ".repeat(count as usize));
+                .clamp(1, 200) as usize;
+            let rem = MAX_OUT_BYTES.saturating_sub(out.len());
+            let emit = count.min(rem);
+            for _ in 0..emit {
+                out.push(' ');
+            }
         }
     }
     out
@@ -798,11 +812,8 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
         ));
     };
 
-    // Decrypt password-protected PDFs before handing to pdf-extract.
-    let decrypted_override =
-        try_decrypt_pdf_if_needed(&raw[pdf_pos..], opts.pdf_password.as_deref())?;
-
-    // Guard concurrent parser workers so malformed hanging PDFs cannot exhaust thread/RAM budgets.
+    // Guard concurrent parser workers so malformed hanging PDFs (including `/Encrypt` decryption)
+    // cannot exhaust thread/RAM budgets or run outside the 8 MB stack & timeout boundary.
     let prev_workers = ACTIVE_PDF_WORKERS.fetch_add(1, Ordering::SeqCst);
     if prev_workers >= MAX_CONCURRENT_PDF_WORKERS {
         ACTIVE_PDF_WORKERS.fetch_sub(1, Ordering::SeqCst);
@@ -811,23 +822,30 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
         ));
     }
 
-    let payload_primary = match decrypted_override {
-        Some(buf) => buf,
-        None => raw[pdf_pos..].to_vec(),
-    };
+    let raw_primary = raw[pdf_pos..].to_vec();
     let payload_fallback = if pdf_pos > 0 {
         Some(raw.to_vec())
     } else {
         None
     };
+    let pdf_password = opts.pdf_password.clone();
     let timeout_secs = opts.pdf_timeout_secs.clamp(1, 120);
 
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel::<CoreResult<String>>();
     let spawn_res = std::thread::Builder::new()
         .name("pdf-extract-worker".into())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let _slot = PdfWorkerSlot;
+            // Decrypt password-protected PDFs inside the bounded worker thread.
+            let payload_primary = match try_decrypt_pdf_if_needed(&raw_primary, pdf_password.as_deref()) {
+                Ok(Some(buf)) => buf,
+                Ok(None) => raw_primary,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
             let run_one = |slice: &[u8]| {
                 crate::with_suppressed_panic_hook(|| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -844,7 +862,30 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
                     }
                 }
             }
-            let _ = tx.send(caught);
+            let mapped = match caught {
+                Ok(Ok(text)) => Ok(text.replace('\u{c}', "\n\n")),
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    let lower = msg.to_ascii_lowercase();
+                    if lower.contains("encrypt")
+                        || lower.contains("password")
+                        || lower.contains("decrypt")
+                    {
+                        Err(CoreError::ParseError(format!(
+                            "{PDF_ENCRYPTED_ERROR_TAG} PDF 已加密，请输入打开密码 / This PDF is encrypted; enter its password to unlock"
+                        )))
+                    } else {
+                        Err(CoreError::ParseError(format!(
+                            "无法从 PDF 提取文本层（可能是扫描件或无文本）: {msg} / Could not extract a PDF text layer (it may be a scan)"
+                        )))
+                    }
+                }
+                Err(_) => Err(CoreError::ParseError(
+                    "PDF 使用了当前引擎尚未支持的编码（例如部分中文预定义 CMap）。请另存为 DOCX，或改用十六进制对比。 / This PDF encoding is not supported yet. Save as DOCX or open Hex Compare."
+                        .into(),
+                )),
+            };
+            let _ = tx.send(mapped);
         });
 
     if let Err(err) = spawn_res {
@@ -854,8 +895,8 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
         )));
     }
 
-    let caught = match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-        Ok(res) => res,
+    let text = match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+        Ok(res) => res?,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             return Err(CoreError::ParseError(format!(
                 "PDF 解析超时（超过 {timeout_secs} 秒，文件可能构造畸形或过于复杂）。请另存为 DOCX 或改用十六进制对比 / PDF extraction timed out after {timeout_secs}s (malformed or overly complex PDF). Save as DOCX or use Hex Compare."
@@ -864,29 +905,6 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             return Err(CoreError::ParseError(
                 "PDF 解析工作线程意外中止 / PDF worker terminated unexpectedly".into(),
-            ));
-        }
-    };
-
-    let text = match caught {
-        Ok(Ok(text)) => text.replace('\u{c}', "\n\n"),
-        Ok(Err(err)) => {
-            let msg = err.to_string();
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("encrypt") || lower.contains("password") || lower.contains("decrypt")
-            {
-                return Err(CoreError::ParseError(format!(
-                    "{PDF_ENCRYPTED_ERROR_TAG} PDF 已加密，请输入打开密码 / This PDF is encrypted; enter its password to unlock"
-                )));
-            }
-            return Err(CoreError::ParseError(format!(
-                "无法从 PDF 提取文本层（可能是扫描件或无文本）: {msg} / Could not extract a PDF text layer (it may be a scan)"
-            )));
-        }
-        Err(_) => {
-            return Err(CoreError::ParseError(
-                "PDF 使用了当前引擎尚未支持的编码（例如部分中文预定义 CMap）。请另存为 DOCX，或改用十六进制对比。 / This PDF encoding is not supported yet. Save as DOCX or open Hex Compare."
-                    .into(),
             ));
         }
     };
@@ -1064,8 +1082,13 @@ fn extract_rtf(data: &[u8]) -> CoreResult<String> {
     let mut stack: Vec<(bool, usize)> = Vec::new();
     let mut skipping = false;
     let mut uc = 1usize;
+    const MAX_OUT_BYTES: usize = MAX_EXTRACTED_CHARS * 4;
+    const MAX_RTF_STACK_DEPTH: usize = 2048;
     let mut i = 0usize;
     while i < data.len() {
+        if out.len().saturating_add(pending.len()) >= MAX_OUT_BYTES {
+            break;
+        }
         match data[i] {
             b'\\' => {
                 let (next, next_uc) = consume_rtf_control(
@@ -1083,6 +1106,11 @@ fn extract_rtf(data: &[u8]) -> CoreResult<String> {
             }
             b'{' => {
                 pending_high_surrogate = None;
+                if stack.len() >= MAX_RTF_STACK_DEPTH {
+                    return Err(CoreError::ParseError(
+                        "RTF 嵌套层级超过安全上限 / RTF nesting depth exceeds safety limit".into(),
+                    ));
+                }
                 stack.push((skipping, uc));
                 i += 1;
                 if peek_skip_group(data, i) {
@@ -1745,7 +1773,11 @@ fn extract_html_text(html: &str) -> String {
     let mut skip_depth = 0i32;
     let mut in_head = false;
     let mut pre_depth = 0i32;
+    const MAX_OUT_BYTES: usize = MAX_EXTRACTED_CHARS * 4;
     while !rest.is_empty() {
+        if out.len() >= MAX_OUT_BYTES {
+            break;
+        }
         if rest.starts_with("<!--") {
             if let Some(end) = rest.find("-->") {
                 rest = &rest[end + 3..];
@@ -1877,25 +1909,37 @@ fn clean_word_doc_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut field_stack: Vec<bool> = Vec::new();
     let mut chars = raw.chars().peekable();
+    const MAX_FIELD_STACK_DEPTH: usize = 4096;
+    let mut hidden_depth: usize = 0;
     while let Some(ch) = chars.next() {
         match ch {
             '\u{0013}' => {
-                field_stack.push(false);
+                if field_stack.len() < MAX_FIELD_STACK_DEPTH {
+                    field_stack.push(false);
+                    hidden_depth += 1;
+                }
                 continue;
             }
             '\u{0014}' => {
                 if let Some(top) = field_stack.last_mut() {
-                    *top = true;
+                    if !*top {
+                        *top = true;
+                        hidden_depth = hidden_depth.saturating_sub(1);
+                    }
                 }
                 continue;
             }
             '\u{0015}' => {
-                field_stack.pop();
+                if let Some(in_result) = field_stack.pop() {
+                    if !in_result {
+                        hidden_depth = hidden_depth.saturating_sub(1);
+                    }
+                }
                 continue;
             }
             _ => {}
         }
-        if !field_stack.iter().all(|&in_result| in_result) {
+        if hidden_depth > 0 {
             continue;
         }
         match ch {

@@ -1247,7 +1247,10 @@ function onWindowKeydown(e: KeyboardEvent) {
 // Export
 // ---------------------------------------------------------------------------
 function csvField(v: string): string {
-  const risky = /^[=+\-@\t\r]/.test(v) && Number.isNaN(Number(v.trim()));
+  const trimmed = v.trim();
+  const lead = v.trimStart();
+  const isPlainNumeric = /^-?\d+(?:\.\d+)?$/.test(trimmed);
+  const risky = !isPlainNumeric && (/^[=+\-@\t\r\n]/.test(v) || /^[=+\-@]/.test(lead));
   const s = risky ? `'${v}` : v;
   return /[",\n\r;\t]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }

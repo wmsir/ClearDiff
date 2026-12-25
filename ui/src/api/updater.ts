@@ -85,14 +85,46 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-export function sanitizeReleaseUrl(raw: unknown, fallback: string = DOMESTIC_DOWNLOAD_PAGE): string {
+function parseSafeOrigin(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password) {
+      return null;
+    }
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeReleaseUrl(
+  raw: unknown,
+  fallback: string = DOMESTIC_DOWNLOAD_PAGE,
+  allowedCustomOrigin?: string | null,
+): string {
   if (typeof raw === 'string') {
     const trimmed = raw.trim();
-    if (
-      trimmed.startsWith('https://fwpt.cn/') ||
-      trimmed === 'https://fwpt.cn'
-    ) {
-      return trimmed;
+    if (!trimmed || /[\u0000-\u001f\u007f\\]/.test(trimmed)) {
+      return fallback;
+    }
+    try {
+      const u = new URL(trimmed);
+      if (u.username || u.password) return fallback;
+      if (u.protocol === 'https:' && u.hostname === 'fwpt.cn' && !u.port) {
+        return u.href;
+      }
+      if (
+        allowedCustomOrigin &&
+        (u.protocol === 'https:' || u.protocol === 'http:') &&
+        u.origin === allowedCustomOrigin
+      ) {
+        return u.href;
+      }
+    } catch {
+      return fallback;
     }
   }
   return fallback;
@@ -114,6 +146,7 @@ export function parseDomesticManifest(
   data: DomesticManifestPayload,
   currentVersion: string,
   channel: UpdateChannel = 'stable',
+  allowedCustomOrigin?: string | null,
 ): UpdateCheckResult | null {
   const rawVer =
     channel === 'beta' && data.betaVersion && compareSemver(data.betaVersion, data.version || '0.0.0') >= 0
@@ -127,7 +160,7 @@ export function parseDomesticManifest(
     currentVersion: currentNorm,
     latestVersion,
     hasUpdate: compareSemver(latestVersion, currentNorm) > 0,
-    releaseUrl: sanitizeReleaseUrl(rawUrl, DOMESTIC_DOWNLOAD_PAGE),
+    releaseUrl: sanitizeReleaseUrl(rawUrl, DOMESTIC_DOWNLOAD_PAGE, allowedCustomOrigin),
     releaseName: (data.releaseName || `v${latestVersion}`).trim(),
     releaseNotes: (data.notes || '').trim(),
     publishedAt: (data.publishedAt || data.pub_date || '').trim(),
@@ -211,33 +244,24 @@ export async function checkForUpdates(
   timeoutMs = 8000,
   customEndpoint?: string | null,
 ): Promise<UpdateCheckResult> {
+  const customOrigin = parseSafeOrigin(customEndpoint);
   if (isTauriDesktopRuntime()) {
     const nativeRes = await invoke<UpdateCheckResult>('check_for_update_cmd', {
       channel,
       customEndpoint: customEndpoint ?? null,
     });
-    const allowCustom = Boolean(
-      customEndpoint && (customEndpoint.startsWith('https://') || customEndpoint.startsWith('http://')),
-    );
     return {
       ...nativeRes,
-      releaseUrl: allowCustom
-        ? nativeRes.releaseUrl || DOMESTIC_DOWNLOAD_PAGE
-        : sanitizeReleaseUrl(nativeRes.releaseUrl, DOMESTIC_DOWNLOAD_PAGE),
+      releaseUrl: sanitizeReleaseUrl(nativeRes.releaseUrl, DOMESTIC_DOWNLOAD_PAGE, customOrigin),
       assetUrl: nativeRes.assetUrl
-        ? allowCustom
-          ? nativeRes.assetUrl
-          : sanitizeReleaseUrl(nativeRes.assetUrl, '')
+        ? sanitizeReleaseUrl(nativeRes.assetUrl, '', customOrigin)
         : '',
       source: nativeRes.source === 'github' ? 'github' : 'fwpt',
       channel: nativeRes.channel === 'beta' ? 'beta' : 'stable',
     };
   }
 
-  const manifestUrl =
-    customEndpoint && (customEndpoint.startsWith('https://') || customEndpoint.startsWith('http://'))
-      ? customEndpoint
-      : DOMESTIC_UPDATE_MANIFEST;
+  const manifestUrl = customOrigin && customEndpoint ? customEndpoint.trim() : DOMESTIC_UPDATE_MANIFEST;
   const isCustomEnterprise = manifestUrl !== DOMESTIC_UPDATE_MANIFEST;
 
   // Primary authoritative manifest on fwpt.cn (or enterprise intranet endpoint)
@@ -246,7 +270,7 @@ export async function checkForUpdates(
     { Accept: 'application/json' },
     Math.min(timeoutMs, 6000),
   );
-  const domesticResult = parseDomesticManifest(manifest, currentVersion, channel);
+  const domesticResult = parseDomesticManifest(manifest, currentVersion, channel, customOrigin);
   if (domesticResult) return domesticResult;
 
   if (isCustomEnterprise) {

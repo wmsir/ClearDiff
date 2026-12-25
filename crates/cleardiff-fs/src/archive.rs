@@ -549,21 +549,60 @@ fn scan_sevenz_archive(
     let mut cumulative_bytes = 0u64;
     let mut scan_err: Option<CoreError> = None;
 
+    // Drains skipped solid-block entries under the cumulative byte budget so `sevenz_rust`
+    // never decompresses an ignored/filtered bomb entry unboundedly into `io::sink()`.
+    let drain_skipped = |entry_size: u64, data: &mut dyn Read, cum: &mut u64| -> Result<(), CoreError> {
+        let remaining = MAX_ARCHIVE_SCAN_BYTES.saturating_sub(*cum);
+        if entry_size > remaining {
+            return Err(CoreError::InvalidInput(
+                "7Z 累计解压字节数超出安全上限 (1 GB)".into(),
+            ));
+        }
+        let mut buf = [0u8; 32 * 1024];
+        let mut seen = 0u64;
+        loop {
+            let n = data.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            seen = seen.saturating_add(n as u64);
+            if seen > remaining {
+                return Err(CoreError::InvalidInput(
+                    "7Z 累计解压字节数超出安全上限 (1 GB)".into(),
+                ));
+            }
+        }
+        *cum = cum.saturating_add(seen);
+        Ok(())
+    };
+
     // Single streaming pass computes SHA-256 + CRC32 + binary-sniff for all entries in O(ArchiveSize),
     // eliminating O(N × ArchiveSize) solid-block re-decompression on Binary/Sha256/Rename/Merge!
     reader
         .for_each_entries(|entry, data| {
+            let is_dir = entry.is_directory();
             if entry.is_anti_item() {
                 return Ok(true);
             }
             let Some(trimmed) = normalize_archive_rel(entry.name()) else {
+                if !is_dir {
+                    if let Err(e) = drain_skipped(entry.size(), data, &mut cumulative_bytes) {
+                        scan_err = Some(e);
+                        return Ok(false);
+                    }
+                }
                 return Ok(true);
             };
-            let is_dir = entry.is_directory();
             if exceeds_depth(&trimmed, max_depth)
                 || is_excluded(&trimmed, exclude_set)
                 || !is_included(&trimmed, is_dir, include_set)
             {
+                if !is_dir {
+                    if let Err(e) = drain_skipped(entry.size(), data, &mut cumulative_bytes) {
+                        scan_err = Some(e);
+                        return Ok(false);
+                    }
+                }
                 return Ok(true);
             }
 
@@ -731,17 +770,21 @@ fn read_from_zip_handle(
         return read_bounded(entry, MAX_ARCHIVE_ENTRY_BYTES, &label);
     }
 
-    // Fallback: match normalized names (handles "./foo" or backslash separators inside zips)
+    // Fallback: check entry name from central directory before seeking to local header
     for i in 0..zip.len() {
+        let Some(raw_name) = zip.name_for_index(i) else {
+            continue;
+        };
+        if normalize_archive_rel(raw_name).as_deref() != Some(target_rel) {
+            continue;
+        }
         let Ok(entry) = zip.by_index(i) else {
             continue;
         };
         if entry.is_dir() {
             continue;
         }
-        if normalize_archive_rel(entry.name()).as_deref() == Some(target_rel) {
-            return read_bounded(entry, MAX_ARCHIVE_ENTRY_BYTES, &label);
-        }
+        return read_bounded(entry, MAX_ARCHIVE_ENTRY_BYTES, &label);
     }
 
     Err(CoreError::NotFound(label))
@@ -836,8 +879,14 @@ fn read_gzip_entry(archive_path: &Path, target_rel: &str) -> CoreResult<Vec<u8>>
 fn read_sevenz_entry(archive_path: &Path, target_rel: &str) -> CoreResult<Vec<u8>> {
     let mut reader = sevenz_rust::SevenZReader::open(archive_path, sevenz_rust::Password::empty())
         .map_err(|e| CoreError::ParseError(format!("读取 7Z 压缩包失败: {e}")))?;
+    if reader.archive().files.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(CoreError::InvalidInput(format!(
+            "7Z 压缩包条目数超出上限 ({MAX_ARCHIVE_ENTRIES})"
+        )));
+    }
     let label = format!("{}!/{target_rel}", archive_path.display());
     let mut found: Option<CoreResult<Vec<u8>>> = None;
+    let mut cumulative_bytes = 0u64;
 
     reader
         .for_each_entries(|entry, data| {
@@ -848,6 +897,35 @@ fn read_sevenz_entry(archive_path: &Path, target_rel: &str) -> CoreResult<Vec<u8
                 found = Some(read_bounded(data, MAX_ARCHIVE_ENTRY_BYTES, &label));
                 return Ok(false);
             }
+            // Enforce cumulative decompressed byte budget across skipped preceding entries
+            let remaining = MAX_ARCHIVE_SCAN_BYTES.saturating_sub(cumulative_bytes);
+            if entry.size() > remaining {
+                found = Some(Err(CoreError::InvalidInput(
+                    "7Z 累计解压字节数超出安全上限 (1 GB)".into(),
+                )));
+                return Ok(false);
+            }
+            let mut buf = [0u8; 32 * 1024];
+            let mut seen = 0u64;
+            loop {
+                match data.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        seen = seen.saturating_add(n as u64);
+                        if seen > remaining {
+                            found = Some(Err(CoreError::InvalidInput(
+                                "7Z 累计解压字节数超出安全上限 (1 GB)".into(),
+                            )));
+                            return Ok(false);
+                        }
+                    }
+                    Err(e) => {
+                        found = Some(Err(CoreError::Io(e)));
+                        return Ok(false);
+                    }
+                }
+            }
+            cumulative_bytes = cumulative_bytes.saturating_add(seen);
             Ok(true)
         })
         .map_err(|e| CoreError::ParseError(format!("解压 7Z 条目失败: {e}")))?;

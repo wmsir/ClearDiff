@@ -184,7 +184,6 @@ const mergePreviews = computed(() => [
   padding: 20px 24px 24px;
   gap: 16px;
   background: var(--dz-scrim);
-  backdrop-filter: blur(6px);
 }
 
 .dz-top-pill {

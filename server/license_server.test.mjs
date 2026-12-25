@@ -387,6 +387,7 @@ test('official WeChat Pay APIv3 & Alipay RSA2 checkout, signed webhooks, and Ed2
     };
 
     const wcPayRes = await sendWcHook('TRANSACTION.SUCCESS', {
+      appid: 'wx1234567890abcdef',
       mchid: '1600000001',
       out_trade_no: wcOrder.order.orderId,
       transaction_id: '4200009999',
@@ -1178,11 +1179,192 @@ test('security headers and admin auth brute-force rate limiting work cleanly', a
     assert.equal(blocked.status, 429);
     assert.ok(Number(blocked.headers.get('retry-after')) >= 1);
 
-    // Legitimate admin token still succeeds immediately
-    const okResp = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+    // Locked-out IP stays blocked even when guessing a valid token
+    const lockedSameIp = await fetch(`${baseUrl}/api/v1/admin/overview`, {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
+    assert.equal(lockedSameIp.status, 429);
+
+    // Legitimate admin from another IP (forwarded by trusted local proxy) still succeeds
+    const okResp = await fetch(`${baseUrl}/api/v1/admin/overview`, {
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        'X-Forwarded-For': '198.51.100.25',
+      },
+    });
     assert.equal(okResp.status, 200);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Pass 2 security hardening: proto-pollution, XFF right-to-left, licenseId theft/PII, state machine, expired suite pass, NaN validation', async () => {
+  const dir = makeTempDir();
+  const kp = generateEd25519Keypair();
+  const adminToken = 'pass2-admin-secret';
+  const webhookSecret = 'pass2-webhook-secret';
+  const { server } = createLicenseServer({
+    dataDir: dir,
+    privateKeyPem: kp.privateKeyPem,
+    adminToken,
+    webhookSecret,
+    rateLimits: { windowMs: 60_000, ordersCreate: 2, licenseVerify: 30, orderPoll: 30, invoiceRequest: 10 },
+    fwptInquiryFetcher: async (apiPath) => {
+      if (apiPath === '/api/v1/inquiry/license/activate') {
+        return {
+          ok: true,
+          statusCode: 200,
+          data: {
+            activated: true,
+            licenseId: 'ULIC-FWP-EXP01',
+            customerName: 'Expired Suite User',
+            maxDevices: 3,
+            activeDevices: 1,
+            expiresAt: '2020-01-01 00:00:00',
+          },
+        };
+      }
+      return { ok: false, statusCode: 404, data: null };
+    },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` };
+
+  try {
+    // 1. Prototype-key lookup returns 404 (not 403/500 via Object.prototype.toString)
+    const protoPoll = await fetch(`${baseUrl}/api/v1/orders/toString`);
+    assert.equal(protoPoll.status, 404);
+    const protoConfirm = await fetch(`${baseUrl}/api/v1/orders/confirm`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ orderId: '__proto__' }),
+    });
+    assert.equal(protoConfirm.status, 404);
+
+    // 2. NaN quantity & non-object JSON rejected with 400
+    const nanQty = await fetch(`${baseUrl}/api/v1/orders/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.10' },
+      body: JSON.stringify({ planId: 'team_seat', quantity: 'NaN', payChannel: 'wechat', licenseeName: 'BadQty' }),
+    });
+    assert.equal(nanQty.status, 400);
+    const badJson = await fetch(`${baseUrl}/api/v1/orders/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.11' },
+      body: 'null',
+    });
+    assert.equal(badJson.status, 400);
+
+    // 3. X-Forwarded-For spoofing on left cannot bypass rate limit when rightmost real IP is identical
+    const mkOrd = (xff) =>
+      fetch(`${baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': xff },
+        body: JSON.stringify({ planId: 'pro_lifetime', payChannel: 'wechat', licenseeName: 'XFF User' }),
+      });
+    assert.equal((await mkOrd('198.51.100.1, 203.0.113.99')).status, 201);
+    assert.equal((await mkOrd('198.51.100.2, 203.0.113.99')).status, 201);
+    assert.equal((await mkOrd('198.51.100.3, 203.0.113.99')).status, 429);
+
+    // 4. Issue license -> bare public licenseId CANNOT activate or deactivate, and activate hides other users' devices/IPs
+    const issued = await (
+      await fetch(`${baseUrl}/api/v1/license/issue`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ edition: 'team', licensee: 'Sec Team', seats: 5 }),
+      })
+    ).json();
+    assert.equal(issued.ok, true);
+
+    const stealAct = await fetch(`${baseUrl}/api/v1/license/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: issued.licenseId, machineId: 'attacker-dev-01' }),
+    });
+    assert.equal(stealAct.status, 404);
+
+    // Valid activation with secret licenseCode succeeds on 2 devices, and device 2 does not see device 1 or any lastIp
+    const act1 = await (
+      await fetch(`${baseUrl}/api/v1/license/activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.50' },
+        body: JSON.stringify({ code: issued.licenseCode, machineId: 'dev-alice-01', deviceName: 'Alice PC' }),
+      })
+    ).json();
+    assert.equal(act1.ok, true);
+    assert.equal(act1.devices.length, 1);
+    assert.equal(act1.devices[0].lastIp, undefined);
+
+    const act2 = await (
+      await fetch(`${baseUrl}/api/v1/license/activate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.51' },
+        body: JSON.stringify({ code: issued.licenseCode, machineId: 'dev-bob-02', deviceName: 'Bob Mac' }),
+      })
+    ).json();
+    assert.equal(act2.ok, true);
+    assert.equal(act2.activeDevices, 2);
+    assert.equal(act2.devices.length, 1);
+    assert.equal(act2.devices[0].machineId, 'dev-bob-02');
+    assert.equal(act2.devices[0].lastIp, undefined);
+
+    // Bare public licenseId cannot deactivate a local license
+    const stealDeact = await fetch(`${baseUrl}/api/v1/license/deactivate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ licenseId: issued.licenseId, machineId: 'dev-alice-01' }),
+    });
+    assert.equal(stealDeact.status, 404);
+
+    // 5. Expired FWPT Suite Pass returns 403 LICENSE_EXPIRED (never upgrades to proLifetime)
+    const expSuite = await fetch(`${baseUrl}/api/v1/license/activate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'FWP-EXPIRED-1111-2222', machineId: 'dev-suite-01' }),
+    });
+    assert.equal(expSuite.status, 403);
+    assert.equal((await expSuite.json()).errorCode, 'LICENSE_EXPIRED');
+
+    // 6. Paid webhook cannot resurrect refunded order; invoice downloadUrl rejects javascript:
+    const ordRes = await (
+      await fetch(`${baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.70' },
+        body: JSON.stringify({ planId: 'pro_lifetime', payChannel: 'wechat', licenseeName: 'State User', contactEmail: 'st@fwpt.cn' }),
+      })
+    ).json();
+    await fetch(`${baseUrl}/api/v1/orders/confirm`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ orderId: ordRes.order.orderId }),
+    });
+    await fetch(`${baseUrl}/api/v1/invoices/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Order-Token': ordRes.orderToken },
+      body: JSON.stringify({ orderId: ordRes.order.orderId, invoiceType: 'personal', title: 'State User', receiverEmail: 'st@fwpt.cn' }),
+    });
+    const badInvUrl = await fetch(`${baseUrl}/api/v1/admin/invoices/issue`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ orderId: ordRes.order.orderId, invoiceNo: 'INV001', downloadUrl: 'javascript:alert(1)' }),
+    });
+    assert.equal(badInvUrl.status, 400);
+
+    await fetch(`${baseUrl}/api/v1/admin/orders/refund`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ orderId: ordRes.order.orderId, reason: 'test' }),
+    });
+    const paidBody = JSON.stringify({ event: 'paid', orderId: ordRes.order.orderId, amountFen: 7900 });
+    const paidSig = crypto.createHmac('sha256', webhookSecret).update(paidBody).digest('hex');
+    const resurrect = await fetch(`${baseUrl}/api/v1/webhooks/payment`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ClearDiff-Signature': paidSig },
+      body: paidBody,
+    });
+    assert.equal(resurrect.status, 409);
   } finally {
     await new Promise((r) => server.close(r));
     fs.rmSync(dir, { recursive: true, force: true });

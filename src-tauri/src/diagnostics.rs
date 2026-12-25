@@ -78,7 +78,21 @@ pub fn redact_sensitive_text(input: &str) -> String {
             continue;
         }
 
-        // 4. Redact `password=...`, `token=...`, `secret=...`, `apikey=...`, `access_key=...`, `authorization=...`
+        // 3b. Redact raw JWT tokens (`eyJ... . eyJ... . ...`)
+        if rest.starts_with("eyJ") {
+            let jwt_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.'))
+                .count();
+            let cand = &rest[..jwt_len];
+            if jwt_len >= 24 && cand.bytes().filter(|&b| b == b'.').count() == 2 {
+                out.push_str("[REDACTED-JWT]");
+                i += jwt_len;
+                continue;
+            }
+        }
+
+        // 4. Redact key=value / "key": "value" secrets (snake_case & camelCase, JSON & query/header)
         let mut matched_kv = false;
         let boundary_ok = i == 0
             || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
@@ -86,48 +100,76 @@ pub fn redact_sensitive_text(input: &str) -> String {
             for key in [
                 "password",
                 "passwd",
+                "passphrase",
                 "secret",
                 "token",
                 "apikey",
                 "api_key",
                 "access_key",
                 "secret_key",
-                "authorization",
+                "secretkey",
+                "access_token",
+                "accesstoken",
+                "refresh_token",
+                "refreshtoken",
                 "session_token",
+                "sessiontoken",
+                "private_key",
+                "privatekey",
+                "authorization",
+                "credential",
+                "signature",
             ] {
-                if rest.len() > key.len() + 1
-                    && rest[..key.len()].eq_ignore_ascii_case(key)
-                    && matches!(rest.as_bytes()[key.len()], b'=' | b':')
-                {
-                    let mut v_start = key.len() + 1;
-                    while v_start < rest.len()
-                        && matches!(rest.as_bytes()[v_start], b' ' | b'"' | b'\'')
-                    {
-                        v_start += 1;
+                if rest.len() > key.len() + 1 && rest[..key.len()].eq_ignore_ascii_case(key) {
+                    let mut sep_pos = key.len();
+                    // Allow optional closing quote and spaces in JSON fields like `"accessToken": "..."`
+                    if sep_pos < rest.len() && matches!(rest.as_bytes()[sep_pos], b'"' | b'\'') {
+                        sep_pos += 1;
                     }
-                    if key == "authorization" {
-                        for scheme in ["Bearer ", "Basic ", "Digest ", "Token ", "AWS4-HMAC-SHA256 "] {
-                            if rest.len() > v_start + scheme.len()
-                                && rest[v_start..v_start + scheme.len()].eq_ignore_ascii_case(scheme)
-                            {
-                                v_start += scheme.len();
-                                break;
+                    while sep_pos < rest.len() && rest.as_bytes()[sep_pos] == b' ' {
+                        sep_pos += 1;
+                    }
+                    if sep_pos < rest.len() && matches!(rest.as_bytes()[sep_pos], b'=' | b':') {
+                        let mut v_start = sep_pos + 1;
+                        while v_start < rest.len()
+                            && matches!(rest.as_bytes()[v_start], b' ' | b'"' | b'\'')
+                        {
+                            v_start += 1;
+                        }
+                        if key == "authorization" {
+                            for scheme in [
+                                "Bearer ",
+                                "Basic ",
+                                "Digest ",
+                                "Token ",
+                                "AWS4-HMAC-SHA256 ",
+                            ] {
+                                if rest.len() > v_start + scheme.len()
+                                    && rest[v_start..v_start + scheme.len()]
+                                        .eq_ignore_ascii_case(scheme)
+                                {
+                                    v_start += scheme.len();
+                                    break;
+                                }
                             }
                         }
-                    }
-                    let v_len = rest[v_start..]
-                        .bytes()
-                        .take_while(|b| {
-                            !b.is_ascii_whitespace()
-                                && !matches!(*b, b'&' | b';' | b',' | b'"' | b'\'' | b')' | b'}' | b']')
-                        })
-                        .count();
-                    if v_len > 0 {
-                        out.push_str(&rest[..v_start]);
-                        out.push_str("[REDACTED]");
-                        i += v_start + v_len;
-                        matched_kv = true;
-                        break;
+                        let v_len = rest[v_start..]
+                            .bytes()
+                            .take_while(|b| {
+                                !b.is_ascii_whitespace()
+                                    && !matches!(
+                                        *b,
+                                        b'&' | b';' | b',' | b'"' | b'\'' | b')' | b'}' | b']'
+                                    )
+                            })
+                            .count();
+                        if v_len > 0 {
+                            out.push_str(&rest[..v_start]);
+                            out.push_str("[REDACTED]");
+                            i += v_start + v_len;
+                            matched_kv = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -220,7 +262,25 @@ pub fn init(workspace_dir: &Path, portable: bool) {
             if let Some(dir) = LOG_DIR.get() {
                 let _ = fs::create_dir_all(dir);
                 let filename = format!("crash-{}.log", now.format("%Y%m%d-%H%M%S"));
-                let _ = fs::write(dir.join(filename), report.as_bytes());
+                let sanitized_report = redact_sensitive_text(&report);
+                let target = dir.join(filename);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&target)
+                    {
+                        let _ = f.write_all(sanitized_report.as_bytes());
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = fs::write(&target, sanitized_report.as_bytes());
+                }
             }
             log_event(
                 "PANIC",

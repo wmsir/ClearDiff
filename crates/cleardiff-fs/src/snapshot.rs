@@ -74,9 +74,17 @@ fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
 }
 
 fn sanitize_snapshot_rel(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return None;
+    }
     let normalized = raw.trim().replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./").trim_end_matches('/');
     if trimmed.is_empty() || trimmed.starts_with('/') {
+        return None;
+    }
+    // Reject Windows drive prefixes (e.g., "C:/foo" or "C:")
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return None;
     }
     if trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
@@ -194,8 +202,9 @@ pub(crate) fn scan_snapshot(
     }
 
     let snap_display = clean_display_path(path);
+    const MAX_SNAPSHOT_ENTRIES: usize = 500_000;
     let mut map = BTreeMap::new();
-    for entry in snap.entries {
+    for entry in snap.entries.into_iter().take(MAX_SNAPSHOT_ENTRIES) {
         let Some(rel) = sanitize_snapshot_rel(&entry.rel_path) else {
             continue;
         };

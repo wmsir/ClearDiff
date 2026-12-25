@@ -2,7 +2,7 @@
 """
 Single-source version synchronization tool for ClearDiff.
 
-Keeps all 7 version files in lockstep:
+Keeps all 8 version files in lockstep:
   1. Cargo.toml                           ([workspace.package] version)
   2. src-tauri/tauri.conf.json            (version)
   3. ui/package.json                      (version)
@@ -10,6 +10,7 @@ Keeps all 7 version files in lockstep:
   5. harmony-pc/AppScope/app.json5        (versionName & versionCode)
   6. harmony-pc/entry/oh-package.json5    (version)
   7. harmony-pc/entry/src/main/ets/bridge/HarmonyBridge.ets (appVersion)
+  8. server/license_server.mjs            (SERVER_VERSION)
 
 Usage:
   python scripts/bump_version.py --check
@@ -72,6 +73,10 @@ def read_versions() -> dict[str, str]:
     ).read_text(encoding="utf-8")
     bv = re.search(r"readonly\s+appVersion\s*:\s*string\s*=\s*'([^']+)'", bridge_ets)
     versions["harmony-pc/.../HarmonyBridge.ets"] = bv.group(1) if bv else "<missing>"
+
+    srv_mjs = (ROOT / "server" / "license_server.mjs").read_text(encoding="utf-8")
+    sv = re.search(r"export\s+const\s+SERVER_VERSION\s*=\s*'([^']+)'", srv_mjs)
+    versions["server/license_server.mjs"] = sv.group(1) if sv else "<missing>"
 
     return versions
 
@@ -198,7 +203,20 @@ def write_versions(new_version: str) -> int:
         raise RuntimeError("Failed to update appVersion in HarmonyBridge.ets")
     bridge_path.write_text(bridge_text, encoding="utf-8", newline="\n")
 
-    print(f"Updated all 7 version files to v{new_version} (HarmonyOS versionCode={new_code}).")
+    # 8. server/license_server.mjs
+    srv_path = ROOT / "server" / "license_server.mjs"
+    srv_text = srv_path.read_text(encoding="utf-8")
+    srv_text, n = re.subn(
+        r"(export\s+const\s+SERVER_VERSION\s*=\s*')([^']+)(')",
+        rf"\g<1>{new_version}\g<3>",
+        srv_text,
+        count=1,
+    )
+    if n != 1:
+        raise RuntimeError("Failed to update SERVER_VERSION in server/license_server.mjs")
+    srv_path.write_text(srv_text, encoding="utf-8", newline="\n")
+
+    print(f"Updated all 8 version files to v{new_version} (HarmonyOS versionCode={new_code}).")
     return check_versions()
 
 

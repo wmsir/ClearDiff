@@ -47,17 +47,49 @@ impl S3Client {
             return Err("S3 存储桶名称 (Bucket) 不能为空 / S3 bucket name is required".into());
         }
         reject_ctl(&bucket, "S3 bucket")?;
+        if bucket.len() > 255
+            || bucket.contains("..")
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(
+                "S3 存储桶名称包含非法字符（仅允许字母、数字、.、_、-） / Invalid S3 bucket name"
+                    .into(),
+            );
+        }
         let region = if profile.region.trim().is_empty() {
             "us-east-1".to_string()
         } else {
             profile.region.trim().to_string()
         };
         reject_ctl(&region, "S3 region")?;
+        if region.len() > 64
+            || !region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("S3 区域名称 (Region) 格式无效 / Invalid S3 region".into());
+        }
         let raw_host = profile.host.trim();
         reject_ctl(raw_host, "S3 endpoint")?;
         reject_ctl(&profile.username, "S3 access key")?;
+        if profile
+            .username
+            .trim()
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | ',' | '@'))
+        {
+            return Err("S3 Access Key 包含非法字符 / Invalid S3 access key".into());
+        }
         reject_ctl(&secret.password, "S3 secret key")?;
         reject_ctl(&secret.session_token, "S3 session token")?;
+        if raw_host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '?' | '#'))
+        {
+            return Err("S3 端点地址包含非法字符 / Invalid S3 endpoint host".into());
+        }
         let endpoint = if raw_host.is_empty() {
             format!("https://s3.{region}.amazonaws.com")
         } else if raw_host.starts_with("http://") || raw_host.starts_with("https://") {
@@ -83,6 +115,9 @@ impl S3Client {
             .next()
             .unwrap_or("")
             .to_string();
+        if host_only.is_empty() || host_only.contains('@') {
+            return Err("S3 端点主机无效 / Invalid S3 endpoint host".into());
+        }
         let (final_endpoint, host_header) = if profile.path_style {
             (endpoint.clone(), host_only)
         } else {
@@ -270,9 +305,16 @@ impl RemoteBackend for S3Client {
         };
         let mut out = Vec::new();
         let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+        let mut seen_tokens: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut next_token: Option<String> = None;
+        const MAX_S3_PAGES: usize = 500;
+        let mut pages = 0usize;
 
         loop {
+            if pages >= MAX_S3_PAGES {
+                break;
+            }
+            pages += 1;
             let (objects, cont) = self.list_page(&prefix, next_token.as_deref(), 1000)?;
             for (key, size, modified_ms) in objects {
                 let rel_raw = if !prefix.is_empty() {
@@ -320,7 +362,9 @@ impl RemoteBackend for S3Client {
                 break;
             }
             match cont {
-                Some(tok) if !tok.is_empty() => next_token = Some(tok),
+                Some(tok) if !tok.is_empty() && seen_tokens.insert(tok.clone()) => {
+                    next_token = Some(tok);
+                }
                 _ => break,
             }
         }

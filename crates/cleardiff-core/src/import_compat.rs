@@ -22,7 +22,8 @@ fn unescape_xml(raw: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi) = raw[i..].find(';') {
+            let win_end = raw.len().min(i + 16);
+            if let Some(semi) = raw[i..win_end].find(';') {
                 let ent = &raw[i + 1..i + semi];
                 let decoded = match ent {
                     "amp" => Some('&'),

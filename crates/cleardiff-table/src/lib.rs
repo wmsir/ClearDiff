@@ -421,9 +421,95 @@ fn read_table_file_bounded(path: &Path, label: &str) -> CoreResult<Vec<u8>> {
     Ok(raw)
 }
 
-/// Guards ZIP-based spreadsheet containers (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) against compressed bombs
-/// by checking central-directory entry count and total uncompressed size before `calamine` allocates.
+fn parse_a1_cell_ref(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut col = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        let digit = (bytes[i].to_ascii_uppercase() - b'A') as usize + 1;
+        col = col.checked_mul(26)?.checked_add(digit)?;
+        i += 1;
+    }
+    if col == 0 || i == bytes.len() {
+        return None;
+    }
+    let row = std::str::from_utf8(&bytes[i..]).ok()?.parse::<usize>().ok()?;
+    if row == 0 {
+        return None;
+    }
+    Some((col, row))
+}
+
+fn check_xlsx_sheet_bounds(xml_head: &str) -> CoreResult<()> {
+    // Guard against sparse-coordinate OOM bombs (e.g., single cell at XFD1048576) before calamine
+    // allocates a dense bounding-box matrix.
+    if let Some(dim_pos) = xml_head.find("<dimension") {
+        let rest = &xml_head[dim_pos..xml_head.len().min(dim_pos + 256)];
+        if let Some(ref_pos) = rest.find("ref=\"") {
+            let val_rest = &rest[ref_pos + 5..];
+            if let Some(end_q) = val_rest.find('"') {
+                let dim_ref = &val_rest[..end_q];
+                if let Some((start_s, end_s)) = dim_ref.split_once(':') {
+                    if let (Some((c1, r1)), Some((c2, r2))) =
+                        (parse_a1_cell_ref(start_s), parse_a1_cell_ref(end_s))
+                    {
+                        let cols = c2.saturating_sub(c1).saturating_add(1);
+                        let rows = r2.saturating_sub(r1).saturating_add(1);
+                        if rows > MAX_TABLE_ROWS + 1
+                            || cols > MAX_TABLE_COLS
+                            || rows.saturating_mul(cols) > MAX_TABLE_CELLS
+                        {
+                            return Err(CoreError::FileTooLarge(format!(
+                                "工作表坐标范围 ({rows} 行 × {cols} 列) 超过安全上限，已中止加载以防内存溢出 / Sheet dimension exceeds safety bounds"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Also inspect any explicit `<c r="...">` cell refs in the head slice for sheets without `<dimension>`
+    let mut min_c = usize::MAX;
+    let mut max_c = 0usize;
+    let mut min_r = usize::MAX;
+    let mut max_r = 0usize;
+    let mut scan = xml_head;
+    while let Some(pos) = scan.find("<c ") {
+        scan = &scan[pos + 3..];
+        let tag_end = scan.find('>').unwrap_or(scan.len().min(128));
+        let tag = &scan[..tag_end];
+        if let Some(rp) = tag.find("r=\"") {
+            let v = &tag[rp + 3..];
+            if let Some(eq) = v.find('"') {
+                if let Some((c, r)) = parse_a1_cell_ref(&v[..eq]) {
+                    min_c = min_c.min(c);
+                    max_c = max_c.max(c);
+                    min_r = min_r.min(r);
+                    max_r = max_r.max(r);
+                }
+            }
+        }
+    }
+    if max_c >= min_c && max_r >= min_r {
+        let cols = max_c - min_c + 1;
+        let rows = max_r - min_r + 1;
+        if rows > MAX_TABLE_ROWS + 1
+            || cols > MAX_TABLE_COLS
+            || rows.saturating_mul(cols) > MAX_TABLE_CELLS
+        {
+            return Err(CoreError::FileTooLarge(format!(
+                "工作表单元格跨度 ({rows} 行 × {cols} 列) 超过安全上限 / Sheet cell span exceeds safety bounds"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Guards ZIP-based spreadsheet containers (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) against forged
+/// central-directory ZIP bombs and sparse-coordinate OOM sheets by streaming actual decompressed
+/// bytes and inspecting worksheet bounds before `calamine` allocates.
 fn verify_zip_spreadsheet_budget(path: &Path) -> CoreResult<()> {
+    use std::io::Read as _;
     let file = std::fs::File::open(path)?;
     let Ok(mut archive) = zip::ZipArchive::new(file) else {
         return Ok(());
@@ -435,15 +521,46 @@ fn verify_zip_spreadsheet_budget(path: &Path) -> CoreResult<()> {
         )));
     }
     let mut total_uncompressed = 0u64;
+    let mut buf = [0u8; 64 * 1024];
     for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index_raw(i) {
-            total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        let Ok(mut entry) = archive.by_index(i) else {
+            continue;
+        };
+        if entry.size() > MAX_SPREADSHEET_UNCOMPRESSED_BYTES {
+            return Err(CoreError::FileTooLarge(
+                "工作簿解压体积超过安全上限 (512 MB)，疑似压缩炸弹 / Spreadsheet exceeds uncompressed safety budget"
+                    .to_string(),
+            ));
+        }
+        let is_worksheet_xml = {
+            let lower = entry.name().to_ascii_lowercase();
+            lower.starts_with("xl/worksheets/sheet") && lower.ends_with(".xml")
+        };
+        let mut xml_head = if is_worksheet_xml {
+            Vec::with_capacity(64 * 1024)
+        } else {
+            Vec::new()
+        };
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if is_worksheet_xml && xml_head.len() < 64 * 1024 {
+                let want = (64 * 1024 - xml_head.len()).min(n);
+                xml_head.extend_from_slice(&buf[..want]);
+            }
+            total_uncompressed = total_uncompressed.saturating_add(n as u64);
             if total_uncompressed > MAX_SPREADSHEET_UNCOMPRESSED_BYTES {
                 return Err(CoreError::FileTooLarge(
                     "工作簿解压体积超过安全上限 (512 MB)，疑似压缩炸弹 / Spreadsheet exceeds uncompressed safety budget"
                         .to_string(),
                 ));
             }
+        }
+        if is_worksheet_xml && !xml_head.is_empty() {
+            let head_str = String::from_utf8_lossy(&xml_head);
+            check_xlsx_sheet_bounds(&head_str)?;
         }
     }
     Ok(())

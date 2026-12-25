@@ -303,8 +303,8 @@ pub fn execute_folder_sync_with_options(
     validate_path(left_root)?;
     validate_path(right_root)?;
 
-    let left_is_arch = is_archive_path(left_root);
-    let right_is_arch = is_archive_path(right_root);
+    let left_is_arch = is_archive_path(left_root) || cleardiff_core::is_snapshot_path(left_root);
+    let right_is_arch = is_archive_path(right_root) || cleardiff_core::is_snapshot_path(right_root);
     let canon_left = if left_is_arch {
         left_root.to_path_buf()
     } else {

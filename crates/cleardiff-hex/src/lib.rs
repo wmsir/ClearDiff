@@ -289,8 +289,32 @@ pub fn find_hex_pattern(path: &Path, pattern: &[u8], start_offset: u64) -> CoreR
     }
     f.seek(SeekFrom::Start(start_offset))?;
 
-    let chunk = (256 * 1024).max(pattern.len());
-    let overlap = pattern.len().saturating_sub(1);
+    let plen = pattern.len();
+    // Precompute KMP prefix table once for guaranteed O(N + M) byte pattern search even on
+    // repetitive inputs (e.g. 0x00 runs with a long pattern up to MAX_PATTERN_BYTES).
+    let lps: Vec<usize> = if plen > 1 {
+        let mut tbl = vec![0usize; plen];
+        let mut len = 0usize;
+        let mut idx = 1usize;
+        while idx < plen {
+            if pattern[idx] == pattern[len] {
+                len += 1;
+                tbl[idx] = len;
+                idx += 1;
+            } else if len > 0 {
+                len = tbl[len - 1];
+            } else {
+                tbl[idx] = 0;
+                idx += 1;
+            }
+        }
+        tbl
+    } else {
+        Vec::new()
+    };
+
+    let chunk = (256 * 1024).max(plen);
+    let overlap = plen.saturating_sub(1);
     let mut buf = vec![0u8; chunk + overlap];
     let mut carried = 0usize;
     let mut file_pos = start_offset;
@@ -302,18 +326,27 @@ pub fn find_hex_pattern(path: &Path, pattern: &[u8], start_offset: u64) -> CoreR
         }
         let valid = carried + n;
         let hay = &buf[..valid];
-        let plen = pattern.len();
-        let first = pattern[0];
-        let mut off = 0usize;
-        while off + plen <= valid {
-            let Some(rel) = hay[off..valid - plen + 1].iter().position(|&b| b == first) else {
-                break;
-            };
-            let pos = off + rel;
-            if &hay[pos..pos + plen] == pattern {
+        if plen == 1 {
+            if let Some(pos) = hay.iter().position(|&b| b == pattern[0]) {
                 return Ok(Some(file_pos - carried as u64 + pos as u64));
             }
-            off = pos + 1;
+        } else {
+            let mut i = 0usize;
+            let mut j = 0usize;
+            while i < valid {
+                if hay[i] == pattern[j] {
+                    i += 1;
+                    j += 1;
+                    if j == plen {
+                        let pos = i - plen;
+                        return Ok(Some(file_pos - carried as u64 + pos as u64));
+                    }
+                } else if j > 0 {
+                    j = lps[j - 1];
+                } else {
+                    i += 1;
+                }
+            }
         }
         file_pos += n as u64;
         if overlap > 0 {

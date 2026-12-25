@@ -397,6 +397,21 @@ fn direct_pkce_auth(
         .ok_or_else(|| {
             "认证服务未返回授权码 / Auth server did not return an authorization code".to_string()
         })?;
+    if !redir.starts_with(REDIRECT_URI) {
+        return Err("认证回调地址不匹配 / Unexpected OAuth2 redirect URI".to_string());
+    }
+    let returned_state = extract_query_param(redir, "state").ok_or_else(|| {
+        "回调地址缺少安全状态参数 / OAuth2 state parameter missing from callback URL".to_string()
+    })?;
+    let state_eq = returned_state.len() == state.len()
+        && returned_state
+            .bytes()
+            .zip(state.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+    if !state_eq {
+        return Err("认证状态校验失败 / OAuth2 state mismatch".to_string());
+    }
     let code = extract_query_param(redir, "code").ok_or_else(|| {
         "回调地址缺少授权码 / Authorization code missing from callback URL".to_string()
     })?;
@@ -487,11 +502,18 @@ fn ensure_valid_access_token(workspace_dir: &Path, portable: bool) -> Result<Sto
         }),
     )?;
     if st != 200 {
-        clear_account(workspace_dir, portable);
-        return Err(
-            "登录会话已失效，请重新登录 FWPT 账号 / Session invalidated; please sign in again"
-                .into(),
-        );
+        // Only clear persisted credentials on hard auth rejection (400/401); preserve session
+        // across transient 429/5xx network or gateway hiccups.
+        if st == 400 || st == 401 {
+            clear_account(workspace_dir, portable);
+            return Err(
+                "登录会话已失效，请重新登录 FWPT 账号 / Session invalidated; please sign in again"
+                    .into(),
+            );
+        }
+        return Err(format!(
+            "刷新登录令牌暂时失败 (HTTP {st})，请稍后重试 / Temporary token refresh error (HTTP {st})"
+        ));
     }
     if let Some(at) = val.get("access_token").and_then(|v| v.as_str()) {
         acc.access_token = at.to_string();
@@ -605,7 +627,7 @@ pub fn submit_feedback(
     if content.chars().count() < 4 {
         return Err("反馈内容请至少填写 4 个字 / Please enter at least 4 characters of feedback".into());
     }
-    let agent = build_agent(3);
+    let agent = build_agent(0);
     let payload = json!({
         "app_key": "cleardiff",
         "app_name": "明镜比对 ClearDiff",
@@ -647,7 +669,7 @@ pub fn submit_feedback(
 
 pub fn list_my_feedbacks(workspace_dir: &Path, portable: bool) -> Result<Value, String> {
     let acc = ensure_valid_access_token(workspace_dir, portable)?;
-    let agent = build_agent(3);
+    let agent = build_agent(0);
     let (st, val) = parse_ureq_json(
         agent
             .get(&format!("{FEEDBACK_BASE}/mine?app_key=cleardiff"))
@@ -675,7 +697,7 @@ pub fn mark_feedback_read(
     all: bool,
 ) -> Result<(), String> {
     let acc = ensure_valid_access_token(workspace_dir, portable)?;
-    let agent = build_agent(3);
+    let agent = build_agent(0);
     let _ = post_json_body(
         agent
             .post(&format!("{FEEDBACK_BASE}/mark-read"))

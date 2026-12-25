@@ -960,12 +960,27 @@ pub fn batch_rename_entries(
         return Ok(report);
     }
 
-    // Phase 1: move all sources to unique sibling temp paths so swap/case-only renames never collide.
+    // Phase 1: move all sources to unique sibling temp paths so swap/case-only renames never collide
+    // and never clobber an existing file of the same temp name.
     let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let mut staged: Vec<(usize, PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(executable_pairs.len());
     for (seq, (idx, src, dst)) in executable_pairs.into_iter().enumerate() {
         let parent = src.parent().unwrap_or(root);
-        let tmp = parent.join(format!(".cleardiff-rename-{pid}-{seq}.tmp"));
+        let mut attempt = 0u32;
+        let tmp = loop {
+            let cand = parent.join(format!(".cleardiff-rename-{pid}-{nonce:x}-{seq}-{attempt}.tmp"));
+            if std::fs::symlink_metadata(&cand).is_err() {
+                break cand;
+            }
+            attempt = attempt.saturating_add(1);
+            if attempt > 64 {
+                break cand;
+            }
+        };
         match std::fs::rename(&src, &tmp) {
             Ok(()) => staged.push((idx, src, tmp, dst)),
             Err(e) => {

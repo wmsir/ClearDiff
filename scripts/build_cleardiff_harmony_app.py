@@ -129,14 +129,17 @@ def resolve_sign_jar(tools_dir: pathlib.Path) -> pathlib.Path:
 
 
 def run_redacted(cmd: list[str], env: dict[str, str] | None = None, step_name: str = "command") -> None:
-    """Run signing/keystore commands while redacting sensitive password arguments on error."""
+    """Run signing/keystore commands while redacting sensitive password arguments and output on error."""
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if proc.returncode != 0:
         secret_flags = {"-keyPwd", "-keystorePwd", "-storePassword", "-keyPassword"}
         redacted: list[str] = []
+        secret_values: list[str] = []
         mask_next = False
         for arg in cmd:
             if mask_next:
+                if arg:
+                    secret_values.append(arg)
                 redacted.append("***REDACTED***")
                 mask_next = False
             else:
@@ -144,11 +147,50 @@ def run_redacted(cmd: list[str], env: dict[str, str] | None = None, step_name: s
                 if arg in secret_flags:
                     mask_next = True
         stderr_tail = (proc.stderr or proc.stdout or "").strip()[-800:]
+        for sec in secret_values:
+            stderr_tail = stderr_tail.replace(sec, "***REDACTED***")
         raise RuntimeError(
             f"[Harmony] {step_name} failed (exit={proc.returncode})\n"
             f"  cmd: {' '.join(redacted)}\n"
             f"  detail: {stderr_tail}"
         )
+
+
+def strip_json5_comments_and_trailing_commas(raw: str) -> str:
+    """Minimal JSON5 -> JSON sanitizer for HarmonyOS build-profile.json5 (strips //, /* */, trailing commas)."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    in_str: str | None = None
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            nl = raw.find("\n", i + 2)
+            i = n if nl < 0 else nl
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            end = raw.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        out.append(ch)
+        i += 1
+    no_comments = "".join(out)
+    return re.sub(r",(\s*[}\]])", r"\1", no_comments)
 
 
 def restrict_file_acl(path: pathlib.Path) -> None:
@@ -266,8 +308,6 @@ def parse_credentials(secrets_dir: pathlib.Path) -> dict[str, str] | None:
         return None
 
     search_dirs = [secrets_dir]
-    if secrets_dir.parent != secrets_dir and secrets_dir.parent.is_dir():
-        search_dirs.append(secrets_dir.parent)
 
     for base in search_dirs:
         p12 = find_unique_ext(base, ".p12")
@@ -375,7 +415,7 @@ def main() -> int:
     orig_profile = BUILD_PROFILE.read_text(encoding="utf-8")
     profile_mutated = False
     try:
-        profile_obj = json.loads(orig_profile)
+        profile_obj = json.loads(strip_json5_comments_and_trailing_commas(orig_profile))
         if profile_obj.get("app", {}).get("signingConfigs"):
             profile_obj["app"]["signingConfigs"] = []
             atomic_write_text(BUILD_PROFILE, json.dumps(profile_obj, ensure_ascii=False, indent=2) + "\n")

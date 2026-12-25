@@ -52,23 +52,27 @@ const loadingTickets = ref(false);
 
 const deletePwd = ref('');
 const deleting = ref(false);
+let refreshSeq = 0;
 
 async function refreshState() {
+  const seq = ++refreshSeq;
   try {
     const acc = await getFwptAccount();
+    if (seq !== refreshSeq) return;
     account.value = acc;
     if (acc.loggedIn) {
       if (!contact.value && acc.email) contact.value = acc.email;
       loadingTickets.value = true;
       try {
         const res = await listMyFeedbacks();
+        if (seq !== refreshSeq) return;
         tickets.value = res.items || [];
         unread.value = res.unread_count || 0;
         emit('unread-change', unread.value);
       } catch {
         // ignore offline
       } finally {
-        loadingTickets.value = false;
+        if (seq === refreshSeq) loadingTickets.value = false;
       }
     } else {
       tickets.value = [];
@@ -85,10 +89,18 @@ watch(
   (val) => {
     if (val) {
       void refreshState();
+    } else {
+      pwdInput.value = '';
+      deletePwd.value = '';
     }
   },
   { immediate: true },
 );
+
+watch([authTab, viewTab], () => {
+  pwdInput.value = '';
+  deletePwd.value = '';
+});
 
 async function handleAuth() {
   authBusy.value = true;

@@ -164,14 +164,44 @@ pub fn compare_semver(a: &str, b: &str) -> i32 {
     0
 }
 
-pub fn sanitize_release_url(raw: Option<&str>, fallback: &str, allow_custom: bool) -> String {
+fn extract_url_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(format!("{scheme}://{}", authority.to_ascii_lowercase()))
+}
+
+pub fn sanitize_release_url(
+    raw: Option<&str>,
+    fallback: &str,
+    allowed_custom_origin: Option<&str>,
+) -> String {
     if let Some(val) = raw {
         let trimmed = val.trim();
-        if trimmed.starts_with("https://fwpt.cn/")
-            || trimmed == "https://fwpt.cn"
-            || (allow_custom && (trimmed.starts_with("https://") || trimmed.starts_with("http://")))
-        {
-            return trimmed.to_string();
+        if let Some(origin) = extract_url_origin(trimmed) {
+            if origin == "https://fwpt.cn" {
+                return trimmed.to_string();
+            }
+            if let Some(custom_origin) = allowed_custom_origin {
+                if origin == custom_origin {
+                    return trimmed.to_string();
+                }
+            }
         }
     }
     fallback.to_string()
@@ -312,7 +342,7 @@ pub fn pick_asset_for_mode_and_linux<'a>(
 fn pick_asset_fields(
     assets: &[RemoteAsset],
     prefer_portable: bool,
-    allow_custom: bool,
+    allowed_custom_origin: Option<&str>,
 ) -> (String, String, u64) {
     let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
     let linux_pref = detect_linux_pkg_pref();
@@ -333,7 +363,7 @@ fn pick_asset_fields(
     } else {
         asset.url.as_str()
     };
-    let asset_url = sanitize_release_url(Some(raw_url), "", allow_custom);
+    let asset_url = sanitize_release_url(Some(raw_url), "", allowed_custom_origin);
     if asset_url.is_empty() {
         return (String::new(), String::new(), 0);
     }
@@ -345,7 +375,7 @@ fn parse_domestic_manifest(
     current_version: &str,
     channel: &str,
     prefer_portable: bool,
-    allow_custom: bool,
+    allowed_custom_origin: Option<&str>,
 ) -> Option<UpdateCheckResult> {
     let stable_raw = data.version.or(data.tag_name).unwrap_or_default();
     let raw_ver = if channel == "beta" {
@@ -380,7 +410,7 @@ fn parse_domestic_manifest(
         data.release_url.or(data.html_url)
     };
     let (asset_url, asset_name, asset_size) =
-        pick_asset_fields(&data.assets, prefer_portable, allow_custom);
+        pick_asset_fields(&data.assets, prefer_portable, allowed_custom_origin);
 
     Some(UpdateCheckResult {
         current_version: current_norm.clone(),
@@ -391,7 +421,11 @@ fn parse_domestic_manifest(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("v{latest_version}")),
         latest_version,
-        release_url: sanitize_release_url(raw_url.as_deref(), DOMESTIC_DOWNLOAD_PAGE, allow_custom),
+        release_url: sanitize_release_url(
+            raw_url.as_deref(),
+            DOMESTIC_DOWNLOAD_PAGE,
+            allowed_custom_origin,
+        ),
         release_notes: data
             .notes
             .or(data.body)
@@ -469,13 +503,14 @@ pub fn check(
 
     let custom = custom_endpoint
         .map(str::trim)
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+        .filter(|u| extract_url_origin(u).is_some());
+    let custom_origin = custom.and_then(extract_url_origin);
     let is_custom_enterprise = custom.is_some();
     let manifest_base = custom.unwrap_or(DOMESTIC_MANIFEST_URL);
     let manifest_url = cache_busted_url(manifest_base, now_secs);
 
     let agent = ureq::AgentBuilder::new()
-        .redirects(2)
+        .redirects(0)
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(12))
         .build();
@@ -485,7 +520,13 @@ pub fn check(
         Ok(text) => serde_json::from_str::<DomesticManifest>(text.trim_start_matches('\u{feff}'))
             .ok()
             .and_then(|m| {
-                parse_domestic_manifest(m, current, ch, prefer_portable, is_custom_enterprise)
+                parse_domestic_manifest(
+                    m,
+                    current,
+                    ch,
+                    prefer_portable,
+                    custom_origin.as_deref(),
+                )
             }),
         Err(e) => {
             primary_err = Some(e);

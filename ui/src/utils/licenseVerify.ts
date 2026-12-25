@@ -17,16 +17,29 @@ const ED25519_SPKI_PREFIX = new Uint8Array([
   0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ]);
 
+const ALLOWED_COMMERCIAL_EDITIONS = new Set<LicenseEdition>([
+  'proYearly',
+  'proLifetime',
+  'team',
+  'enterprise',
+]);
+
 function hexToBytes(hex: string): Uint8Array {
   const clean = hex.trim();
-  const out = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < out.length; i++) {
+  if (!/^[0-9a-fA-F]{64}$/.test(clean)) {
+    throw new Error('验签公钥格式无效 / Invalid Ed25519 public key hex');
+  }
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
     out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
 }
 
 function base64UrlToBytes(b64url: string): Uint8Array {
+  if (!b64url || !/^[A-Za-z0-9_-]+$/.test(b64url)) {
+    throw new Error('授权编码格式无效 / Invalid base64url encoding');
+  }
   const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64url.length % 4)) % 4);
   const bin = atob(padded);
   const out = new Uint8Array(bin.length);
@@ -121,14 +134,23 @@ export async function verifyOfflineLicenseTokenWeb(
   if (!payload.licenseId || !payload.productId || !payload.licensee || !payload.edition) {
     throw new Error('授权凭证缺少必要字段 / License payload missing required fields');
   }
-  if (!payload.productId.startsWith('cn.fwpt.cleardiff')) {
+  if (
+    payload.productId !== 'cn.fwpt.cleardiff' &&
+    !payload.productId.startsWith('cn.fwpt.cleardiff.')
+  ) {
     throw new Error('授权产品标识不匹配 / Product ID mismatch');
   }
-  if (payload.edition === 'noncommercial') {
-    throw new Error('非商业凭证不可作为商业授权激活 / Noncommercial payload rejected');
+  if (!ALLOWED_COMMERCIAL_EDITIONS.has(payload.edition)) {
+    throw new Error('授权版本类型无效 / Unsupported license edition');
   }
 
-  const expiresAt = Number(payload.expiresAt || 0);
+  const expiresAt = Number(payload.expiresAt ?? 0);
+  if (!Number.isFinite(expiresAt) || expiresAt < 0) {
+    throw new Error('授权到期时间无效 / Invalid license expiry timestamp');
+  }
+  if (payload.edition === 'proYearly' && expiresAt <= 0) {
+    throw new Error('按年订阅授权缺少有效到期时间 / Yearly license missing expiry timestamp');
+  }
   const expired = expiresAt > 0 && nowMs > expiresAt;
   return {
     state: expired ? 'expired' : 'active',

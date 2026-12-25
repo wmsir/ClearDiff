@@ -33,6 +33,7 @@ import {
 } from '../composables/useDraftRecovery';
 import type { DiffRowKind, InlineSpan } from '../api/types';
 import { basename, countLines, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
+import { isPotentiallyUnsafeRegex } from '../utils/safeRegex';
 import {
   annotateMovedBlocks,
   type ExtendedDiffHunk,
@@ -2870,8 +2871,6 @@ interface TextFindMatch {
 const MAX_FIND_MATCHES = 50000;
 
 const MAX_SEARCH_REGEX_LEN = 512;
-// Reject obvious catastrophic nested quantifiers like `(a+)+`, `(.*)*`, `(\w+){2,}` that can stall JS RegExp (ReDoS).
-const NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/;
 
 function buildRawSearchRegex(
   query: string,
@@ -2879,11 +2878,9 @@ function buildRawSearchRegex(
 ): { re: RegExp | null; error: string | null } {
   if (!query) return { re: null, error: null };
   if (opts.regex) {
-    if (query.length > MAX_SEARCH_REGEX_LEN) {
-      return { re: null, error: `Regex exceeds ${MAX_SEARCH_REGEX_LEN} characters` };
-    }
-    if (NESTED_QUANTIFIER_RE.test(query)) {
-      return { re: null, error: 'Nested quantifiers are blocked to prevent regex backtracking stalls' };
+    const unsafeReason = isPotentiallyUnsafeRegex(query, MAX_SEARCH_REGEX_LEN);
+    if (unsafeReason) {
+      return { re: null, error: unsafeReason };
     }
   }
   try {

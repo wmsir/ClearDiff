@@ -1764,7 +1764,7 @@ function applyPreferences() {
               {{ t('licenseVerifyOnlineBtn') }}
             </button>
             <button
-              v-if="!isHarmony && !isMacAppStore"
+              v-if="!isHarmony && !isMacAppStore && !enterprisePolicy?.disableUpdateChecks"
               type="button"
               class="btn sm primary"
               @click="emit('open-checkout')"
@@ -1772,7 +1772,7 @@ function applyPreferences() {
               <Icon name="sparkle" :size="12" /> {{ t('licenseBuyOnlineBtn') }}
             </button>
             <button
-              v-if="!isHarmony && !isMacAppStore"
+              v-if="!isHarmony && !isMacAppStore && !enterprisePolicy?.disableUpdateChecks"
               type="button"
               class="btn sm"
               @click="handleOpenLink('https://fwpt.cn/cleardiff.html#pricing')"

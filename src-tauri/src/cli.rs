@@ -1396,8 +1396,9 @@ fn run_file_info(
                  <style>body{{font-family:system-ui,sans-serif;background:#1e1f22;color:#dfe1e5;margin:0;padding:16px}}\
                  table{{width:100%;border-collapse:collapse;font-size:13px}}th,td{{padding:6px 10px;border-bottom:1px solid #323438;text-align:left}}\
                  th{{background:#25272b}}tr.diff{{background:rgba(239,68,68,.16)}}</style></head>\
-                 <body><h2>ClearDiff Version / Audio Metadata Report</h2><p>{summary}</p>\
+                 <body><h2>ClearDiff Version / Audio Metadata Report</h2><p>{}</p>\
                  <table><thead><tr><th>Group</th><th>Field</th><th>{}</th><th>{}</th></tr></thead><tbody>{rows_html}</tbody></table></body></html>",
+                esc(&summary),
                 esc(&display(left)),
                 esc(&display(right)),
             ))
@@ -1935,7 +1936,20 @@ pub fn try_run_headless() -> Option<i32> {
     if let Some(ref raw_lic) = opts.activate_license {
         let ws = default_cli_workspace_dir();
         let content = if Path::new(raw_lic).is_file() {
-            match std::fs::read_to_string(raw_lic) {
+            const MAX_CLI_LICENSE_BYTES: u64 = 64 * 1024;
+            let read_res: Result<String, String> = (|| {
+                use std::io::Read as _;
+                let f = std::fs::File::open(raw_lic).map_err(|e| e.to_string())?;
+                let mut buf = Vec::new();
+                f.take(MAX_CLI_LICENSE_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| e.to_string())?;
+                if buf.len() as u64 > MAX_CLI_LICENSE_BYTES {
+                    return Err("license file exceeds 64 KB limit".to_string());
+                }
+                String::from_utf8(buf).map_err(|e| e.to_string())
+            })();
+            match read_res {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("ClearDiff license error: {e}");

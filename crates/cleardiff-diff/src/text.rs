@@ -581,16 +581,23 @@ fn detect_moved_blocks(
     }
 
     let deadline = Instant::now() + MOVED_TIMEOUT;
+    // Hash a bounded prefix seed (<=32 lines) so large `moved_min_lines` stays O(N) during indexing,
+    // and check `deadline` periodically inside the right-side indexing loop too.
+    let seed_len = min_len.min(32);
 
-    // Index all `min_len`-line windows on the right side by hash.
-    // Saturated buckets (> MOVED_MAX_BUCKET occurrences) are skipped to keep worst-case O(N).
     let mut right_index: HashMap<u64, Option<Vec<(usize, usize)>>> = HashMap::new();
     for (rs, rseg) in right_segs.iter().enumerate() {
         if rseg.len() < min_len {
             continue;
         }
+        if Instant::now() > deadline {
+            break;
+        }
         for ro in 0..=rseg.len() - min_len {
-            let h = hash_window(rseg, ro, min_len);
+            if (ro & 1023) == 0 && Instant::now() > deadline {
+                break;
+            }
+            let h = hash_window(rseg, ro, seed_len);
             let entry = right_index.entry(h).or_insert_with(|| Some(Vec::new()));
             if let Some(bucket) = entry {
                 if bucket.len() >= MOVED_MAX_BUCKET {
@@ -614,7 +621,7 @@ fn detect_moved_blocks(
             if (lo & 1023) == 0 && Instant::now() > deadline {
                 break;
             }
-            let h = hash_window(lseg, lo, min_len);
+            let h = hash_window(lseg, lo, seed_len);
             let Some(Some(bucket)) = right_index.get(&h) else {
                 continue;
             };

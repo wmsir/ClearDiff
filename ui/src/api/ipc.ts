@@ -1841,13 +1841,29 @@ function getClearDiffDeviceMeta(): { machineId: string; deviceName: string; plat
   return { machineId, deviceName, platform };
 }
 
+let cachedOfflinePolicyActive = false;
+
+export function setEnterpriseOfflinePolicy(disabled: boolean): void {
+  cachedOfflinePolicyActive = Boolean(disabled);
+}
+
 export async function activateLicense(rawOrPath: string): Promise<LicenseStatusDto> {
   const trimmed = rawOrPath.trim();
   let resolved = trimmed;
   const isShortCode = /^(CD|FWP|FWPT)-[A-Z0-9-]{8,}$/i.test(trimmed);
   const isInlineToken = /^CLEARDIFF1\./i.test(trimmed);
+  const onlineDisabled = isHarmonyRuntime() || isAppStoreBuild() || cachedOfflinePolicyActive;
 
-  if (isShortCode || isInlineToken) {
+  if (isShortCode && onlineDisabled) {
+    throw new Error(
+      trIpc(
+        '当前运行模式或企业离线策略已禁止在线激活，请导入离线 .cdlic 证书文件',
+        'Online activation is disabled by current build or enterprise offline policy; import an offline .cdlic certificate instead',
+      ),
+    );
+  }
+
+  if ((isShortCode || isInlineToken) && !onlineDisabled) {
     const dev = getClearDiffDeviceMeta();
     const appVersion =
       getHarmonyBridge()?.getAppVersion() ||
@@ -1882,10 +1898,12 @@ export async function activateLicense(rawOrPath: string): Promise<LicenseStatusD
       } else if (data.token) {
         resolved = data.certificate ? JSON.stringify(data.certificate, null, 2) : data.token;
         try {
+          const savedCode = data.licenseCode || (isShortCode ? trimmed.toUpperCase() : '');
           localStorage.setItem(
             CLEARDIFF_ACTIVE_CODE_KEY,
             JSON.stringify({
-              code: data.licenseCode || (isShortCode ? trimmed.toUpperCase() : ''),
+              code: savedCode,
+              token: savedCode ? '' : data.token,
               licenseId: data.licenseId || '',
               machineId: dev.machineId,
             }),
@@ -1917,11 +1935,17 @@ export async function activateLicense(rawOrPath: string): Promise<LicenseStatusD
 }
 
 export async function removeLicense(): Promise<LicenseStatusDto> {
+  const onlineDisabled = isHarmonyRuntime() || isAppStoreBuild() || cachedOfflinePolicyActive;
   try {
     const rawSaved = localStorage.getItem(CLEARDIFF_ACTIVE_CODE_KEY);
     if (rawSaved) {
-      const saved = JSON.parse(rawSaved) as { code?: string; licenseId?: string; machineId?: string };
-      if (saved.machineId && (saved.code || saved.licenseId)) {
+      const saved = JSON.parse(rawSaved) as {
+        code?: string;
+        token?: string;
+        licenseId?: string;
+        machineId?: string;
+      };
+      if (!onlineDisabled && saved.machineId && (saved.code || saved.token || saved.licenseId)) {
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const timer = ctrl ? setTimeout(() => ctrl.abort(), 10_000) : null;
         await fetch(`${CLEARDIFF_LICENSE_API}/api/v1/license/deactivate`, {
@@ -1929,6 +1953,7 @@ export async function removeLicense(): Promise<LicenseStatusDto> {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             code: saved.code || '',
+            token: saved.token || '',
             licenseId: saved.licenseId || '',
             machineId: saved.machineId,
           }),
@@ -1957,8 +1982,11 @@ export async function removeLicense(): Promise<LicenseStatusDto> {
 
 export async function getEnterprisePolicy(): Promise<EffectivePolicyDto> {
   if (isTauriRuntime()) {
-    return invoke<EffectivePolicyDto>('get_enterprise_policy_cmd');
+    const pol = await invoke<EffectivePolicyDto>('get_enterprise_policy_cmd');
+    cachedOfflinePolicyActive = Boolean(pol?.disableUpdateChecks);
+    return pol;
   }
+  cachedOfflinePolicyActive = false;
   return {
     active: false,
     sourcePath: null,

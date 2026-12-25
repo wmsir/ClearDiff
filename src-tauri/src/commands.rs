@@ -311,7 +311,7 @@ fn detect_initial_locale_blocking() -> Option<String> {
 pub async fn check_for_update_cmd(
     state: State<'_, AppState>,
     channel: Option<String>,
-    custom_endpoint: Option<String>,
+    _custom_endpoint: Option<String>,
 ) -> Result<crate::updater::UpdateCheckResult, String> {
     if cfg!(feature = "mac-app-store") {
         return Err(
@@ -325,7 +325,9 @@ pub async fn check_for_update_cmd(
         );
     }
     let ch = channel.unwrap_or_else(|| "stable".to_string());
-    let endpoint = state.policy.update_endpoint_url.clone().or(custom_endpoint);
+    // Security: custom update endpoints are strictly IT-policy controlled (`policy.json`);
+    // ignore frontend-supplied `_custom_endpoint` to prevent IPC SSRF or allowlist bypass.
+    let endpoint = state.policy.update_endpoint_url.clone();
     let prefer_portable = state.portable || crate::updater::is_running_portable();
     tokio::task::spawn_blocking(move || {
         crate::updater::check(&ch, endpoint.as_deref(), prefer_portable)
@@ -1004,7 +1006,11 @@ pub async fn pick_file_cmd(
     let picked = rx.await.map_err(map_err)?;
     Ok(picked.map(|p| {
         let cleaned = clean_display_path(&p);
-        crate::macos_bookmarks::remember_path(&state.workspace_dir, &cleaned);
+        let ws = state.workspace_dir.clone();
+        let bookmark_path = cleaned.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::macos_bookmarks::remember_path(&ws, &bookmark_path);
+        });
         cleaned
     }))
 }
@@ -1023,7 +1029,11 @@ pub async fn pick_folder_cmd(
     let picked = rx.await.map_err(map_err)?;
     Ok(picked.map(|p| {
         let cleaned = clean_display_path(&p);
-        crate::macos_bookmarks::remember_path(&state.workspace_dir, &cleaned);
+        let ws = state.workspace_dir.clone();
+        let bookmark_path = cleaned.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::macos_bookmarks::remember_path(&ws, &bookmark_path);
+        });
         cleaned
     }))
 }
@@ -1054,7 +1064,11 @@ pub async fn save_file_dialog_cmd(
     let picked = rx.await.map_err(map_err)?;
     Ok(picked.map(|p| {
         let cleaned = clean_display_path(&p);
-        crate::macos_bookmarks::remember_path(&state.workspace_dir, &cleaned);
+        let ws = state.workspace_dir.clone();
+        let bookmark_path = cleaned.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::macos_bookmarks::remember_path(&ws, &bookmark_path);
+        });
         cleaned
     }))
 }
@@ -2757,12 +2771,23 @@ pub async fn compare_git_commit_cmd(
     .map_err(map_err)
 }
 
+fn ensure_git_allowed() -> Result<(), String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 沙盒版不支持调用外部 Git 命令 / External Git CLI is unavailable in the Mac App Store sandboxed edition"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn read_git_file_content_cmd(
     repo_root: String,
     git_ref: String,
     rel_path: String,
 ) -> Result<TextFileDocument, String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         read_git_file_content(&r, &git_ref, &rel_path)
@@ -2778,6 +2803,7 @@ pub async fn get_git_file_history_cmd(
     rel_path: String,
     max_count: Option<usize>,
 ) -> Result<Vec<GitCommitInfo>, String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         get_git_file_history(&r, &rel_path, max_count.unwrap_or(30))
@@ -2793,6 +2819,7 @@ pub async fn get_git_file_blame_cmd(
     git_ref: String,
     rel_path: String,
 ) -> Result<Vec<GitBlameLine>, String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         get_git_file_blame(&r, &git_ref, &rel_path)
@@ -2807,6 +2834,7 @@ pub async fn read_git_conflict_stages_cmd(
     repo_root: String,
     rel_path: String,
 ) -> Result<GitConflictStages, String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         read_git_conflict_stages(&r, &rel_path)
@@ -2823,6 +2851,7 @@ pub async fn checkout_git_file_cmd(
     source_ref: String,
     rel_path: String,
 ) -> Result<(), String> {
+    ensure_git_allowed()?;
     if let Ok(r) = resolve_user_path(&repo_root) {
         state.watcher.mark_self_write(&r.join(&rel_path));
     }
@@ -2847,6 +2876,7 @@ pub async fn export_git_diff_patch_cmd(
     left_ref: String,
     right_ref: String,
 ) -> Result<String, String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         export_git_diff_patch(&r, &left_ref, &right_ref)
@@ -2863,6 +2893,7 @@ pub async fn export_git_diff_html_cmd(
     result: GitCompareResult,
     locale: Option<String>,
 ) -> Result<String, String> {
+    ensure_git_allowed()?;
     let active_locale = locale
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
@@ -2985,6 +3016,7 @@ pub async fn find_git_merge_base_cmd(
     left_ref: String,
     right_ref: String,
 ) -> Result<String, String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         find_git_merge_base(&r, &left_ref, &right_ref)
@@ -3000,6 +3032,7 @@ pub async fn compare_git_refs_merge_base_cmd(
     left_ref: String,
     right_ref: String,
 ) -> Result<GitCompareResult, String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         compare_git_refs_merge_base(&r, &left_ref, &right_ref)
@@ -3016,6 +3049,7 @@ pub async fn search_git_commits_cmd(
     all_refs: Option<bool>,
     max_count: Option<usize>,
 ) -> Result<Vec<GitCommitInfo>, String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         search_git_commits(
@@ -3032,6 +3066,7 @@ pub async fn search_git_commits_cmd(
 
 #[tauri::command]
 pub async fn get_git_status_entries_cmd(repo_root: String) -> Result<Vec<GitStatusEntry>, String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         get_git_status_entries(&r)
@@ -3043,6 +3078,7 @@ pub async fn get_git_status_entries_cmd(repo_root: String) -> Result<Vec<GitStat
 
 #[tauri::command]
 pub async fn stage_git_file_cmd(repo_root: String, rel_path: String) -> Result<(), String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         stage_git_file(&r, &rel_path)
@@ -3054,6 +3090,7 @@ pub async fn stage_git_file_cmd(repo_root: String, rel_path: String) -> Result<(
 
 #[tauri::command]
 pub async fn unstage_git_file_cmd(repo_root: String, rel_path: String) -> Result<(), String> {
+    ensure_git_allowed()?;
     tokio::task::spawn_blocking(move || {
         let r = resolve_user_path(&repo_root)?;
         unstage_git_file(&r, &rel_path)
@@ -3496,7 +3533,30 @@ pub async fn test_remote_profile_cmd(
                 s
             }
             _ if !profile.id.is_empty() => {
-                crate::remote_store::load_secret_for_profile(&dir, portable, &profile.id)
+                // Security: only attach persisted credentials when the target endpoint identity
+                // matches the saved profile on disk, preventing credential exfiltration by
+                // editing host/port/bucket/username before clicking "Test Connection".
+                let saved = crate::remote_store::load_profiles_raw(&dir)
+                    .into_iter()
+                    .find(|p| p.id == profile.id);
+                let identity_matches = saved.as_ref().is_some_and(|s| {
+                    s.protocol == profile.protocol
+                        && s.host.trim().eq_ignore_ascii_case(profile.host.trim())
+                        && s.port == profile.port
+                        && s.region.trim().eq_ignore_ascii_case(profile.region.trim())
+                        && s.bucket.trim() == profile.bucket.trim()
+                        && s.path_style == profile.path_style
+                        && s.use_tls == profile.use_tls
+                        && s.username.trim() == profile.username.trim()
+                });
+                if identity_matches {
+                    crate::remote_store::load_secret_for_profile(&dir, portable, &profile.id)
+                } else {
+                    return Err(
+                        "连接主机、端口、协议或用户名已变更，请重新输入密码/密钥后再测试连接 / Connection target changed; please re-enter credentials before testing"
+                            .to_string(),
+                    );
+                }
             }
             _ => RemoteSecret::default(),
         };

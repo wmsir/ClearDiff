@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from 'vue';
+import { computed, onBeforeUnmount, watch } from 'vue';
 import { tr } from '../i18n';
 import { writeClipboardText } from '../api/ipc';
 import type { SessionKind } from '../api/types';
@@ -70,14 +70,33 @@ function onGlobalKey(e: KeyboardEvent) {
   if (e.key === 'Escape' && props.menu) emit('close');
 }
 
-onMounted(() => {
+let globalListenersAttached = false;
+
+function attachGlobalListeners() {
+  if (globalListenersAttached) return;
   window.addEventListener('click', onGlobalClick);
   window.addEventListener('keydown', onGlobalKey);
-});
+  globalListenersAttached = true;
+}
 
-onBeforeUnmount(() => {
+function detachGlobalListeners() {
+  if (!globalListenersAttached) return;
   window.removeEventListener('click', onGlobalClick);
   window.removeEventListener('keydown', onGlobalKey);
+  globalListenersAttached = false;
+}
+
+watch(
+  () => Boolean(props.menu),
+  (open) => {
+    if (open) attachGlobalListeners();
+    else detachGlobalListeners();
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(() => {
+  detachGlobalListeners();
 });
 </script>
 

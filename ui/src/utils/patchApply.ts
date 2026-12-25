@@ -331,15 +331,10 @@ function collapseWs(line: string): string {
   return line.replace(/\s+/g, ' ').trim();
 }
 
-function linesEqual(a: string, b: string, ignoreWs: boolean): boolean {
-  if (a === b) return true;
-  return ignoreWs ? collapseWs(a) === collapseWs(b) : false;
-}
-
-function sliceMatches(haystack: string[], start: number, needle: string[], ignoreWs: boolean): boolean {
+function sliceMatchesNormalized(haystack: string[], start: number, needle: string[]): boolean {
   if (start + needle.length > haystack.length) return false;
   for (let k = 0; k < needle.length; k++) {
-    if (!linesEqual(haystack[start + k], needle[k], ignoreWs)) return false;
+    if (haystack[start + k] !== needle[k]) return false;
   }
   return true;
 }
@@ -350,7 +345,6 @@ function searchMatchPos(
   expectedIdx: number,
   minAllowed: number,
   maxOffset: number | null | undefined,
-  ignoreWs: boolean,
 ): number | null {
   if (pattern.length === 0) {
     return Math.max(minAllowed, Math.min(workLines.length, expectedIdx));
@@ -359,15 +353,31 @@ function searchMatchPos(
   const maxStart = workLines.length - pattern.length;
   if (minAllowed > maxStart) return null;
 
-  const limit = Math.min(
-    maxOffset ?? workLines.length + pattern.length + 1,
-    workLines.length + Math.abs(expectedIdx) + 1,
-  );
-  for (let dist = 0; dist <= limit; dist++) {
-    const cands = dist === 0 ? [expectedIdx] : [expectedIdx + dist, expectedIdx - dist];
-    for (const cand of cands) {
-      if (cand < minAllowed || cand > maxStart) continue;
-      if (sliceMatches(workLines, cand, pattern, ignoreWs)) return cand;
+  const limit = maxOffset ?? Math.max(Math.abs(expectedIdx - minAllowed), Math.abs(maxStart - expectedIdx));
+  // Clamp starting distance directly into the valid [minAllowed, maxStart] range to avoid wasted iterations.
+  let startDist = 0;
+  if (expectedIdx < minAllowed) {
+    startDist = minAllowed - expectedIdx;
+  } else if (expectedIdx > maxStart) {
+    startDist = expectedIdx - maxStart;
+  }
+  if (startDist > limit) return null;
+
+  for (let dist = startDist; dist <= limit; dist++) {
+    if (dist === 0) {
+      if (expectedIdx >= minAllowed && expectedIdx <= maxStart && sliceMatchesNormalized(workLines, expectedIdx, pattern)) {
+        return expectedIdx;
+      }
+      continue;
+    }
+    const up = expectedIdx + dist;
+    const down = expectedIdx - dist;
+    if (up > maxStart && down < minAllowed) break;
+    if (up >= minAllowed && up <= maxStart && sliceMatchesNormalized(workLines, up, pattern)) {
+      return up;
+    }
+    if (down >= minAllowed && down <= maxStart && sliceMatchesNormalized(workLines, down, pattern)) {
+      return down;
     }
   }
   return null;
@@ -413,7 +423,7 @@ function splitOriginal(original: string): { lines: string[]; eol: string; endsWi
   return { lines: body.split('\n').map(stripCr), eol, endsWithNewline };
 }
 
-/** Pure TypeScript mirror of `cleardiff_diff::apply_unified_patch_with` (Web / HarmonyOS fallback). */
+/** Pure TypeScript mirror of `cleardiff_diff::apply_unified_patch_with` (O(N+H) streaming output builder). */
 export function applyUnifiedPatch(
   original: string,
   filePatch: FilePatch,
@@ -426,12 +436,13 @@ export function applyUnifiedPatch(
     reverse: partialOpts?.reverse ?? false,
   };
 
-  const { lines: workLines, eol, endsWithNewline: initialEol } = splitOriginal(original);
+  const { lines: origLines, eol, endsWithNewline: initialEol } = splitOriginal(original);
+  const origNorm = opts.ignoreWhitespace ? origLines.map(collapseWs) : origLines;
   let endsWithNewline = initialEol;
+  const outLines: string[] = [];
   const appliedHunks: AppliedHunk[] = [];
   const rejectedHunks: RejectedHunk[] = [];
-  let runningDelta = 0;
-  let minAllowed = 0;
+  let srcCursor = 0; // next unread index in origLines (monotonic)
   let maxOffset = 0;
   let maxFuzz = 0;
   const totalHunks = filePatch.hunks.length;
@@ -450,16 +461,14 @@ export function applyUnifiedPatch(
     const hasEdits = hunk.lines.some((l) => l.kind !== 'context');
     const maxSafeFuzz = hasEdits ? Math.min(opts.fuzz, Math.max(leadCtx, trailCtx)) : 0;
 
-    const baseExpected =
-      hunk.oldCount === 0
-        ? hunk.oldStart + runningDelta
-        : Math.max(0, hunk.oldStart - 1) + runningDelta;
+    // Expected index in original source coordinates (running delta is already accounted for by outLines vs srcCursor).
+    const origExpected = hunk.oldCount === 0 ? hunk.oldStart : Math.max(0, hunk.oldStart - 1);
 
     let match: {
-      pos: number;
+      srcPos: number;
       fuzz: number;
       trimLead: number;
-      oldPat: string[];
+      oldLen: number;
       newPat: string[];
     } | null = null;
 
@@ -469,77 +478,86 @@ export function applyUnifiedPatch(
       if (hasEdits && trimLead + trimTrail >= hunk.lines.length) continue;
       const slice = hunk.lines.slice(trimLead, hunk.lines.length - trimTrail);
       const oldPat = slice.filter((l) => l.kind !== 'add').map((l) => l.text);
+      const oldPatNorm = opts.ignoreWhitespace ? oldPat.map(collapseWs) : oldPat;
       const newPat = slice.filter((l) => l.kind !== 'remove').map((l) => l.text);
 
       if (oldPat.length === 0) {
         if (fuzz > 0) continue;
-        if (baseExpected >= minAllowed && baseExpected <= workLines.length) {
-          match = { pos: baseExpected, fuzz, trimLead, oldPat, newPat };
+        if (origExpected >= srcCursor && origExpected <= origLines.length) {
+          match = { srcPos: origExpected, fuzz, trimLead, oldLen: 0, newPat };
           break;
         }
         continue;
       }
 
       const pos = searchMatchPos(
-        workLines,
-        oldPat,
-        baseExpected + trimLead,
-        minAllowed,
+        origNorm,
+        oldPatNorm,
+        origExpected + trimLead,
+        srcCursor,
         opts.maxOffset,
-        opts.ignoreWhitespace,
       );
       if (pos !== null) {
-        match = { pos, fuzz, trimLead, oldPat, newPat };
+        match = { srcPos: pos, fuzz, trimLead, oldLen: oldPat.length, newPat };
         break;
       }
     }
 
     if (match) {
-      const touchedEof = match.pos + match.oldPat.length === workLines.length;
-      workLines.splice(match.pos, match.oldPat.length, ...match.newPat);
+      // Stream untouched lines from srcCursor..match.srcPos into outLines in O(1) amortized
+      for (let k = srcCursor; k < match.srcPos; k++) {
+        outLines.push(origLines[k]);
+      }
+      const outStart = outLines.length;
+      for (let k = 0; k < match.newPat.length; k++) {
+        outLines.push(match.newPat[k]);
+      }
+      const touchedEof = match.srcPos + match.oldLen === origLines.length;
+      srcCursor = match.srcPos + match.oldLen;
 
-      if (workLines.length === 0) {
-        endsWithNewline = false;
-      } else if (touchedEof) {
-        const lastNew = [...hunk.lines].reverse().find((l) => l.kind !== 'remove');
-        const lastOld = [...hunk.lines].reverse().find((l) => l.kind !== 'add');
-        if (lastNew) {
-          if (lastNew.noNewline) endsWithNewline = false;
-          else if (lastNew.kind === 'add' || lastOld?.noNewline) endsWithNewline = true;
+      if (touchedEof) {
+        if (outLines.length === 0) {
+          endsWithNewline = false;
+        } else {
+          const lastNew = [...hunk.lines].reverse().find((l) => l.kind !== 'remove');
+          const lastOld = [...hunk.lines].reverse().find((l) => l.kind !== 'add');
+          if (lastNew) {
+            if (lastNew.noNewline) endsWithNewline = false;
+            else if (lastNew.kind === 'add' || lastOld?.noNewline) endsWithNewline = true;
+          }
         }
       }
 
-      const logicalStart = match.pos - match.trimLead;
-      const offset = logicalStart - baseExpected;
+      const logicalSrcStart = match.srcPos - match.trimLead;
+      const offset = logicalSrcStart - origExpected;
       if (Math.abs(offset) > Math.abs(maxOffset)) maxOffset = offset;
       if (match.fuzz > maxFuzz) maxFuzz = match.fuzz;
-      runningDelta += match.newPat.length - match.oldPat.length;
-      minAllowed = match.pos + match.newPat.length;
+      const logicalOutStart = outStart - match.trimLead;
 
       appliedHunks.push({
         index: hunkIdx,
         oldStart: hunk.oldStart,
-        appliedAt: Math.max(0, logicalStart) + 1,
+        appliedAt: Math.max(0, logicalOutStart) + 1,
         offset,
         fuzz: match.fuzz,
-        outputStart: match.pos + 1,
+        outputStart: outStart + 1,
         outputCount: match.newPat.length,
       });
     } else {
       const fullNew = hunk.lines.filter((l) => l.kind !== 'remove').map((l) => l.text);
+      const fullNewNorm = opts.ignoreWhitespace ? fullNew.map(collapseWs) : fullNew;
       const alreadyApplied =
         fullNew.length > 0 &&
-        searchMatchPos(workLines, fullNew, baseExpected, 0, opts.maxOffset, opts.ignoreWhitespace) !==
-          null;
+        searchMatchPos(origNorm, fullNewNorm, origExpected, 0, opts.maxOffset) !== null;
 
       let reason: PatchRejectReason;
       let message: string;
       if (alreadyApplied) {
         reason = 'alreadyApplied';
         message = `Hunk #${hunkIdx + 1} (line ${hunk.oldStart}) appears to be already applied`;
-      } else if (baseExpected > workLines.length || (hunk.oldCount > workLines.length && workLines.length > 0)) {
+      } else if (origExpected > origLines.length || (hunk.oldCount > origLines.length && origLines.length > 0)) {
         reason = 'outOfRange';
-        message = `Hunk #${hunkIdx + 1} expects line ${hunk.oldStart} (${hunk.oldCount} lines) beyond target length (${workLines.length} lines)`;
+        message = `Hunk #${hunkIdx + 1} expects line ${hunk.oldStart} (${hunk.oldCount} lines) beyond target length (${origLines.length} lines)`;
       } else {
         reason = 'contextMismatch';
         message = `Hunk #${hunkIdx + 1} failed at line ${hunk.oldStart} (context mismatch even with fuzz ${opts.fuzz})`;
@@ -555,8 +573,15 @@ export function applyUnifiedPatch(
     }
   }
 
+  for (let k = srcCursor; k < origLines.length; k++) {
+    outLines.push(origLines[k]);
+  }
+  if (outLines.length === 0) {
+    endsWithNewline = false;
+  }
+
   const output =
-    workLines.length === 0 ? '' : workLines.join(eol) + (endsWithNewline ? eol : '');
+    outLines.length === 0 ? '' : outLines.join(eol) + (endsWithNewline ? eol : '');
 
   return {
     output,

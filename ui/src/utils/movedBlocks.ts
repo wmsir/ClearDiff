@@ -5,6 +5,7 @@ import type {
   TextDiffResult,
   TextDiffStats,
 } from '../api/types';
+import { compileSafeRegex } from './safeRegex';
 
 export interface MovedBlock {
   id: number;
@@ -199,14 +200,11 @@ export function annotateMovedBlocks(
   }
 
   const minLen = Math.max(1, options.movedMinLines ?? 3);
+  const seedLen = Math.min(minLen, 32);
   const regexes: RegExp[] = [];
   for (const pat of options.unimportantRegexes ?? []) {
-    if (!pat.trim()) continue;
-    try {
-      regexes.push(new RegExp(pat, 'g'));
-    } catch {
-      // ignore invalid regex
-    }
+    const re = compileSafeRegex(pat, 'g');
+    if (re) regexes.push(re);
   }
 
   const rows = ext.rows;
@@ -233,7 +231,7 @@ export function annotateMovedBlocks(
         timedOut = true;
         break;
       }
-      const k = windowKey(rseg, ro, minLen);
+      const k = windowKey(rseg, ro, seedLen);
       const bucket = rightIndex.get(k);
       if (bucket === null) continue;
       if (!bucket) {
@@ -265,13 +263,13 @@ export function annotateMovedBlocks(
         timedOut = true;
         break;
       }
-      const k = windowKey(lseg, lo, minLen);
+      const k = windowKey(lseg, lo, seedLen);
       const bucket = rightIndex.get(k);
       if (!bucket) continue;
       for (const [rs, ro] of bucket) {
         const rseg = rightSegs[rs];
         if (lo > 0 && ro > 0 && lseg[lo - 1].key === rseg[ro - 1].key) continue;
-        let len = minLen;
+        let len = seedLen;
         while (
           lo + len < lseg.length &&
           ro + len < rseg.length &&
@@ -279,6 +277,7 @@ export function annotateMovedBlocks(
         ) {
           len++;
         }
+        if (len < minLen) continue;
         let hasContent = false;
         for (let d = 0; d < len; d++) {
           if (lseg[lo + d].key.trim().length > 0) {

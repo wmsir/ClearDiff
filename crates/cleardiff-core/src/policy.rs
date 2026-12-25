@@ -55,22 +55,28 @@ pub struct EffectivePolicyDto {
 
 pub fn policy_candidate_paths(exe_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Ok(raw) = std::env::var("CLEARDIFF_POLICY_PATH") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            paths.push(PathBuf::from(trimmed));
-        }
-    }
+    // Admin-owned system-wide policy locations MUST take precedence over user-settable env vars
+    // so an unprivileged user cannot bypass mandatory IT policy locks via `CLEARDIFF_POLICY_PATH`.
     #[cfg(target_os = "windows")]
     {
-        let program_data =
-            std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+        // Prefer canonical fixed `C:\ProgramData` first before env-overridable `PROGRAMDATA`.
         paths.push(
-            PathBuf::from(program_data)
+            PathBuf::from(r"C:\ProgramData")
                 .join("FWPT")
                 .join("ClearDiff")
                 .join("policy.json"),
         );
+        if let Ok(program_data) = std::env::var("PROGRAMDATA") {
+            let trimmed = program_data.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(r"C:\ProgramData") {
+                paths.push(
+                    PathBuf::from(trimmed)
+                        .join("FWPT")
+                        .join("ClearDiff")
+                        .join("policy.json"),
+                );
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -81,6 +87,12 @@ pub fn policy_candidate_paths(exe_dir: Option<&Path>) -> Vec<PathBuf> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         paths.push(PathBuf::from("/etc/cleardiff/policy.json"));
+    }
+    if let Ok(raw) = std::env::var("CLEARDIFF_POLICY_PATH") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            paths.push(PathBuf::from(trimmed));
+        }
     }
     if let Some(dir) = exe_dir {
         paths.push(dir.join("cleardiff-policy.json"));

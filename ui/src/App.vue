@@ -503,6 +503,7 @@ function restorePersistedTabsIfEnabled() {
         item.title,
         item.basePath,
         item.outputPath,
+        { skipRecent: true },
       );
       if (tabs.value.length > before) {
         openedIds.push(tabs.value[tabs.value.length - 1].id);
@@ -681,6 +682,7 @@ function openTab(
     initialRightText?: string;
     initialLeftLabel?: string;
     initialRightLabel?: string;
+    skipRecent?: boolean;
   },
 ) {
   if (kind === 'gitCompare' && isMacAppStore.value) {
@@ -713,7 +715,7 @@ function openTab(
     initialRightLabel: inlineOpts?.initialRightLabel,
   });
   activeTabId.value = id;
-  if (leftPath && rightPath) {
+  if (leftPath && rightPath && !inlineOpts?.skipRecent) {
     void recordRecent(kind, leftPath, rightPath, basePath).then((s) => {
       store.value = s;
     });
@@ -2776,12 +2778,14 @@ onMounted(async () => {
       openTab(cli.kind, cli.leftPath, cli.rightPath, undefined, cli.basePath ?? undefined, cli.outputPath ?? undefined);
     }
     if (isTauriRuntime()) {
-      void getFwptAccount()
-        .then((acc) => (acc.loggedIn ? listMyFeedbacks() : null))
-        .then((res) => {
-          if (res && !isUnmounted) feedbackUnread.value = res.unread_count || 0;
-        })
-        .catch(() => {});
+      if (!enterprisePolicy.value?.disableUpdateChecks) {
+        void getFwptAccount()
+          .then((acc) => (acc.loggedIn ? listMyFeedbacks() : null))
+          .then((res) => {
+            if (res && !isUnmounted) feedbackUnread.value = res.unread_count || 0;
+          })
+          .catch(() => {});
+      }
       const queued = await drainPendingOpenCompares().catch(() => []);
       if (!isUnmounted) {
         for (const item of queued) {
@@ -2906,6 +2910,7 @@ function handleOpenWorkspace(ws: SavedWorkspace) {
       item.title || undefined,
       item.basePath ?? undefined,
       item.outputPath ?? undefined,
+      { skipRecent: true },
     );
     opened++;
   }
@@ -3750,7 +3755,7 @@ onBeforeUnmount(() => {
       @toggle-shell-menu="toggleShellMenuIntegration"
       @open-compare="handleOpenDuplicateCompare"
       @license-updated="(st) => (licenseStatus = st)"
-      @open-checkout="activeModal = null; checkoutModalOpen = true"
+      @open-checkout="activeModal = null; if (!enterprisePolicy?.disableUpdateChecks) checkoutModalOpen = true"
       @store-updated="(next) => (store = next)"
       @notify="notify"
     />
@@ -3778,7 +3783,7 @@ onBeforeUnmount(() => {
     />
 
     <LicenseCheckoutModal
-      v-if="!isHarmony && !isMacAppStore && checkoutModalOpen"
+      v-if="!isHarmony && !isMacAppStore && !enterprisePolicy?.disableUpdateChecks && checkoutModalOpen"
       :open="checkoutModalOpen"
       @close="checkoutModalOpen = false"
       @activated="(st) => (licenseStatus = st)"

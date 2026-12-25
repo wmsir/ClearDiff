@@ -57,11 +57,17 @@ export function useVirtualList(opts: VirtualListOptions) {
     return heights.length;
   }
 
-  function recomputeOffsets() {
+  function recomputeOffsets(fromIdx = 0) {
     const len = heights.length;
-    if (offsets.length !== len + 1) offsets = new Float64Array(len + 1);
-    let acc = 0;
-    for (let i = 0; i < len; i++) {
+    let start = fromIdx;
+    if (offsets.length !== len + 1) {
+      offsets = new Float64Array(len + 1);
+      start = 0;
+    }
+    if (start < 0) start = 0;
+    if (start > len) start = len;
+    let acc = start > 0 ? offsets[start] : 0;
+    for (let i = start; i < len; i++) {
       offsets[i] = acc;
       acc += heights[i];
     }
@@ -153,14 +159,22 @@ export function useVirtualList(opts: VirtualListOptions) {
     const el = opts.scrollEl.value;
     if (!el) return false;
     const width = el.clientWidth;
+    // Hidden tabs (v-show="false") report clientWidth === 0; skip without discarding measured heights.
+    if (width <= 0) return false;
+    let widthChanged = false;
     if (opts.measure() && width !== lastWidth && lastWidth !== -1) {
-      // Width changed -> wrapped heights are stale everywhere.
+      // Genuine visible width change -> reset stale wrapped heights to fresh estimates.
       measured = new Map();
+      for (let i = 0; i < heights.length; i++) {
+        heights[i] = Math.max(1, opts.estimate(i));
+      }
+      widthChanged = true;
     }
     lastWidth = width;
     if (!opts.measure()) return false;
     const nodes = el.querySelectorAll<HTMLElement>('[data-vi]');
-    let changed = false;
+    let changed = widthChanged;
+    let minChangedIdx = widthChanged ? 0 : heights.length;
     for (const node of nodes) {
       const idx = Number(node.dataset.vi);
       if (!Number.isInteger(idx) || idx < 0 || idx >= n()) continue;
@@ -168,17 +182,16 @@ export function useVirtualList(opts: VirtualListOptions) {
       if (h <= 0) continue;
       measured.set(idx, h);
       if (Math.abs(heights[idx] - h) > 0.5) {
+        heights[idx] = h;
         changed = true;
+        if (idx < minChangedIdx) minChangedIdx = idx;
       }
     }
     if (!changed) return false;
     const scrollTop = Math.max(0, el.scrollTop - header());
     const anchor = indexAt(scrollTop);
     const anchorDelta = anchor >= 0 ? scrollTop - offsetOf(anchor) : 0;
-    for (const [idx, h] of measured) {
-      if (idx < heights.length) heights[idx] = h;
-    }
-    recomputeOffsets();
+    recomputeOffsets(minChangedIdx);
     if (anchor >= 0) {
       const nextTop = offsetOf(anchor) + Math.min(anchorDelta, heightOf(anchor)) + header();
       if (Math.abs(nextTop - el.scrollTop) > 0.5) el.scrollTop = nextTop;

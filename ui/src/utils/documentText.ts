@@ -947,18 +947,58 @@ function addBfChar(cmap: PdfToUnicodeCMap, byteLen: number, code: number, unicod
   cmap.entryCount += 1;
 }
 
-/** Parses PDF `/ToUnicode` CMap `begincodespacerange`, `beginbfchar`, and `beginbfrange` sections. */
+function isWordCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+function findKeywordToken(haystack: string, keyword: string, fromIdx: number): number {
+  let idx = haystack.indexOf(keyword, fromIdx);
+  while (idx >= 0) {
+    const beforeOk = idx === 0 || !isWordCharCode(haystack.charCodeAt(idx - 1));
+    const end = idx + keyword.length;
+    const afterOk = end >= haystack.length || !isWordCharCode(haystack.charCodeAt(end));
+    if (beforeOk && afterOk) return idx;
+    idx = haystack.indexOf(keyword, idx + keyword.length);
+  }
+  return -1;
+}
+
+function forEachCMapSection(
+  text: string,
+  beginKw: string,
+  endKw: string,
+  cb: (body: string) => void,
+): void {
+  let cursor = 0;
+  const MAX_SECTIONS = 4096;
+  let count = 0;
+  while (cursor < text.length && count < MAX_SECTIONS) {
+    const start = findKeywordToken(text, beginKw, cursor);
+    if (start < 0) break;
+    const bodyStart = start + beginKw.length;
+    const end = findKeywordToken(text, endKw, bodyStart);
+    if (end < 0) break;
+    cb(text.slice(bodyStart, end));
+    cursor = end + endKw.length;
+    count++;
+  }
+}
+
+/** Parses PDF `/ToUnicode` CMap `begincodespacerange`, `beginbfchar`, and `beginbfrange` sections (linear-time indexOf scan). */
 export function parseToUnicodeCMap(text: string): PdfToUnicodeCMap {
   const cmap = createEmptyCMap();
   // Strip PostScript/PDF comments so % inside CMap doesn't confuse scanners.
   const stripped = text.replace(/%[^\r\n]*/g, ' ');
 
-  const csRe = /begincodespacerange\b([\s\S]*?)endcodespacerange\b/g;
-  let m: RegExpExecArray | null;
-  while ((m = csRe.exec(stripped))) {
+  forEachCMapSection(stripped, 'begincodespacerange', 'endcodespacerange', (body) => {
     const pairRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
     let p: RegExpExecArray | null;
-    while ((p = pairRe.exec(m[1]))) {
+    while ((p = pairRe.exec(body))) {
       const lo = hexToUint(p[1]);
       const hi = hexToUint(p[2]);
       if (lo && hi && lo.byteLen === hi.byteLen && lo.value <= hi.value) {
@@ -966,25 +1006,22 @@ export function parseToUnicodeCMap(text: string): PdfToUnicodeCMap {
         recordCMapCodeLength(cmap, lo.byteLen);
       }
     }
-  }
+  });
 
-  const bfCharRe = /beginbfchar\b([\s\S]*?)endbfchar\b/g;
-  while ((m = bfCharRe.exec(stripped))) {
+  forEachCMapSection(stripped, 'beginbfchar', 'endbfchar', (body) => {
     const pairRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>/g;
     let p: RegExpExecArray | null;
-    while ((p = pairRe.exec(m[1]))) {
+    while ((p = pairRe.exec(body))) {
       const src = hexToUint(p[1]);
       if (!src) continue;
       const dst = decodeUtf16BeHex(p[2]);
       addBfChar(cmap, src.byteLen, src.value, dst);
     }
-  }
+  });
 
-  const bfRangeRe = /beginbfrange\b([\s\S]*?)endbfrange\b/g;
-  while ((m = bfRangeRe.exec(stripped))) {
-    const body = m[1];
-    // Matches both `<lo> <hi> <dstStart>` and `<lo> <hi> [<d1> <d2> ...]`
-    const entryRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:\[([\s\S]*?)\]|<([0-9A-Fa-f\s]+)>)/g;
+  forEachCMapSection(stripped, 'beginbfrange', 'endbfrange', (body) => {
+    // Linear scanner for `<lo> <hi> <dstStart>` and `<lo> <hi> [<d1> <d2> ...]` (avoids [\s\S]*? backtracking)
+    const entryRe = /<([0-9A-Fa-f\s]+)>\s*<([0-9A-Fa-f\s]+)>\s*(?:\[([^\]]*)\]|<([0-9A-Fa-f\s]+)>)/g;
     let e: RegExpExecArray | null;
     while ((e = entryRe.exec(body))) {
       const lo = hexToUint(e[1]);
@@ -1016,7 +1053,7 @@ export function parseToUnicodeCMap(text: string): PdfToUnicodeCMap {
         }
       }
     }
-  }
+  });
 
   return cmap;
 }

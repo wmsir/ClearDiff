@@ -232,13 +232,26 @@ impl SftpClient {
 
         let mut authed = false;
         if !self.private_key_path.is_empty() {
-            let key_path = Path::new(&self.private_key_path);
+            let expanded = if let Some(rest) = self
+                .private_key_path
+                .strip_prefix("~/")
+                .or_else(|| self.private_key_path.strip_prefix("~\\"))
+            {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| std::path::PathBuf::from(h).join(rest))
+                    .unwrap_or_else(|| std::path::PathBuf::from(&self.private_key_path))
+            } else {
+                std::path::PathBuf::from(&self.private_key_path)
+            };
+            cleardiff_core::validate_path(&expanded)
+                .map_err(|e| format!("SSH 私钥路径无效 ({}): {e}", self.private_key_path))?;
             let pass_opt = if self.passphrase.is_empty() {
                 None
             } else {
                 Some(self.passphrase.as_str())
             };
-            let key_pair = russh_keys::load_secret_key(key_path, pass_opt)
+            let key_pair = russh_keys::load_secret_key(&expanded, pass_opt)
                 .map_err(|e| format!("加载 SSH 私钥失败 ({}): {e}", self.private_key_path))?;
             let key_with_alg = PrivateKeyWithHashAlg::new(Arc::new(key_pair), None)
                 .map_err(|e| format!("SSH 密钥初始化失败: {e}"))?;
@@ -385,9 +398,15 @@ impl SftpSession {
         let mut all = Vec::new();
         while let Some(batch) = self.readdir(&handle).await? {
             for (name, is_dir, size, mtime) in batch {
-                if name != "." && name != ".." {
+                if crate::types::is_safe_remote_child_name(&name) {
                     all.push((name, is_dir, size, mtime));
+                    if all.len() >= MAX_REMOTE_ENTRIES {
+                        break;
+                    }
                 }
+            }
+            if all.len() >= MAX_REMOTE_ENTRIES {
+                break;
             }
         }
         self.close_handle(&handle).await;
@@ -443,11 +462,16 @@ impl SftpSession {
                     continue;
                 }
                 let resp_id = u32::from_be_bytes([rp[0], rp[1], rp[2], rp[3]]);
-                let req_off = batch_ids
+                let Some(req_off) = batch_ids
                     .iter()
                     .find(|(id, _)| *id == resp_id)
                     .map(|(_, o)| *o)
-                    .unwrap_or(offset);
+                else {
+                    first_err.get_or_insert_with(|| {
+                        format!("SFTP 响应序号不匹配 (resp_id={resp_id})")
+                    });
+                    continue;
+                };
                 if rt == SSH_FXP_STATUS {
                     match parse_status(&rp) {
                         Ok((code, _)) if code == SSH_FX_EOF => {
@@ -524,26 +548,54 @@ impl SftpSession {
         let (ptype, payload) = self.recv_packet().await?;
         let handle = parse_handle_or_error(ptype, &payload)?;
 
+        // 64 KB chunks with 8-way pipelined SSH_FXP_WRITE (cuts high-RTT upload time by ~8-16x)
+        const WRITE_CHUNK: usize = 64 * 1024;
+        const WRITE_PIPELINE: usize = 8;
         let mut offset: u64 = 0;
-        for chunk in data.chunks(32 * 1024) {
-            let wid = self.alloc_id();
-            let mut wbuf = Vec::new();
-            wbuf.extend_from_slice(&wid.to_be_bytes());
-            put_ssh_str(&mut wbuf, &handle);
-            wbuf.extend_from_slice(&offset.to_be_bytes());
-            put_ssh_str(&mut wbuf, chunk);
-            self.send_packet(SSH_FXP_WRITE, &wbuf).await?;
-            let (wt, wp) = self.recv_packet().await?;
-            if wt != SSH_FXP_STATUS {
-                self.close_handle(&handle).await;
-                return Err(format!("SFTP 写入意外响应类型 {wt}"));
+        let chunks: Vec<&[u8]> = data.chunks(WRITE_CHUNK).collect();
+        for batch in chunks.chunks(WRITE_PIPELINE) {
+            let mut pending_ids: Vec<u32> = Vec::with_capacity(batch.len());
+            for chunk in batch {
+                let wid = self.alloc_id();
+                let mut wbuf = Vec::with_capacity(handle.len() + chunk.len() + 24);
+                wbuf.extend_from_slice(&wid.to_be_bytes());
+                put_ssh_str(&mut wbuf, &handle);
+                wbuf.extend_from_slice(&offset.to_be_bytes());
+                put_ssh_str(&mut wbuf, chunk);
+                self.send_packet(SSH_FXP_WRITE, &wbuf).await?;
+                pending_ids.push(wid);
+                offset += chunk.len() as u64;
             }
-            let (code, msg) = parse_status(&wp)?;
-            if code != SSH_FX_OK {
-                self.close_handle(&handle).await;
-                return Err(format!("SFTP 写入失败 ({code}): {msg}"));
+            let mut first_err: Option<String> = None;
+            for _ in 0..pending_ids.len() {
+                let (wt, wp) = self.recv_packet().await?;
+                if wt != SSH_FXP_STATUS {
+                    first_err.get_or_insert_with(|| format!("SFTP 写入意外响应类型 {wt}"));
+                    continue;
+                }
+                if wp.len() >= 4 {
+                    let rid = u32::from_be_bytes([wp[0], wp[1], wp[2], wp[3]]);
+                    if !pending_ids.contains(&rid) {
+                        first_err.get_or_insert_with(|| {
+                            format!("SFTP 写入响应序号不匹配 (resp_id={rid})")
+                        });
+                        continue;
+                    }
+                }
+                match parse_status(&wp) {
+                    Ok((code, _)) if code == SSH_FX_OK => {}
+                    Ok((code, msg)) => {
+                        first_err.get_or_insert_with(|| format!("SFTP 写入失败 ({code}): {msg}"));
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
             }
-            offset += chunk.len() as u64;
+            if let Some(err) = first_err {
+                self.close_handle(&handle).await;
+                return Err(err);
+            }
         }
         self.close_handle(&handle).await;
         Ok(())
@@ -605,15 +657,19 @@ impl RemoteBackend for SftpClient {
         self.run_async(async {
             let mut sftp = self.open_sftp_session().await?;
             let root_sub = normalize_remote_rel_path(sub_path);
+            let eff_max_depth = max_depth
+                .map(|m| m.min(crate::types::DEFAULT_MAX_REMOTE_DEPTH))
+                .unwrap_or(crate::types::DEFAULT_MAX_REMOTE_DEPTH);
             let mut results = Vec::new();
             let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+            let mut visited_dirs: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            visited_dirs.insert(String::new());
             queue.push_back((String::new(), 0));
 
             while let Some((rel_dir, depth)) = queue.pop_front() {
-                if let Some(md) = max_depth {
-                    if depth > md {
-                        continue;
-                    }
+                if depth > eff_max_depth {
+                    continue;
                 }
                 let combined_rel = join_remote_paths(&root_sub, &rel_dir);
                 let query_path = self.remote_abs_path(&combined_rel);
@@ -633,7 +689,7 @@ impl RemoteBackend for SftpClient {
                         size,
                         modified_ms,
                     });
-                    if is_dir && max_depth.is_none_or(|md| depth < md) {
+                    if is_dir && depth < eff_max_depth && visited_dirs.insert(child_rel.clone()) {
                         queue.push_back((child_rel, depth + 1));
                     }
                 }

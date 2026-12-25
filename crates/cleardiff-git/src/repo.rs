@@ -33,6 +33,10 @@ pub fn git_command(repo_root: Option<&Path>) -> Command {
         "diff.external=",
         "-c",
         "protocol.ext.allow=never",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "credential.helper=",
     ]);
     #[cfg(target_os = "windows")]
     {
@@ -235,13 +239,20 @@ pub fn resolve_confined_worktree_path(repo_root: &Path, norm_rel: &str) -> CoreR
                         "拒绝跟随仓库外或符号链接路径 / Symlink or reparse point rejected: {norm_rel}"
                     )));
                 }
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    if !canon.starts_with(&canon_root) {
+                match std::fs::canonicalize(&cur) {
+                    Ok(canon) => {
+                        if !canon.starts_with(&canon_root) {
+                            return Err(CoreError::PermissionDenied(format!(
+                                "路径越界逃逸仓库根目录 / Path escapes repository root: {norm_rel}"
+                            )));
+                        }
+                        last_existing = canon;
+                    }
+                    Err(e) => {
                         return Err(CoreError::PermissionDenied(format!(
-                            "路径越界逃逸仓库根目录 / Path escapes repository root: {norm_rel}"
+                            "无法校验仓库内路径归属 / Failed to verify path containment ({norm_rel}): {e}"
                         )));
                     }
-                    last_existing = canon;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

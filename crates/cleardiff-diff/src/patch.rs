@@ -677,21 +677,24 @@ fn search_match_position(
         return None;
     }
 
+    let min_i = min_allowed as isize;
+    let max_i = max_start as isize;
+    let min_dist: usize = if expected_idx < min_i {
+        min_i.abs_diff(expected_idx)
+    } else if expected_idx > max_i {
+        expected_idx.abs_diff(max_i)
+    } else {
+        0
+    };
+    let max_needed = expected_idx.abs_diff(min_i).max(expected_idx.abs_diff(max_i));
     let search_limit = max_offset
-        .unwrap_or_else(|| {
-            work_lines
-                .len()
-                .saturating_add(pattern.len())
-                .saturating_add(1)
-        })
-        .min(
-            work_lines
-                .len()
-                .saturating_add(expected_idx.unsigned_abs())
-                .saturating_add(1),
-        );
+        .map(|m| m.min(max_needed))
+        .unwrap_or(max_needed);
+    if min_dist > search_limit {
+        return None;
+    }
 
-    for dist in 0..=search_limit {
+    for dist in min_dist..=search_limit {
         let candidates: [Option<isize>; 2] = if dist == 0 {
             [Some(expected_idx), None]
         } else if let Ok(d) = isize::try_from(dist) {
@@ -700,7 +703,7 @@ fn search_match_position(
             break;
         };
         for cand in candidates.into_iter().flatten() {
-            if cand < min_allowed as isize || cand > max_start as isize {
+            if cand < min_i || cand > max_i {
                 continue;
             }
             let idx = cand as usize;
@@ -723,11 +726,12 @@ pub fn apply_unified_patch_with(
     file_patch: &FilePatch,
     options: &PatchApplyOptions,
 ) -> PatchApplyResult {
-    let (mut work_lines, eol, mut ends_with_newline) = split_original_lines(original);
+    let (orig_lines, eol, mut ends_with_newline) = split_original_lines(original);
+    let mut out_lines: Vec<String> = Vec::with_capacity(orig_lines.len());
+    let mut orig_cursor: usize = 0;
     let mut applied_hunks: Vec<AppliedHunk> = Vec::new();
     let mut rejected_hunks: Vec<RejectedHunk> = Vec::new();
     let mut running_delta: isize = 0;
-    let mut min_allowed: usize = 0;
     let mut max_offset: isize = 0;
     let mut max_fuzz: usize = 0;
 
@@ -755,17 +759,18 @@ pub fn apply_unified_patch_with(
             0
         };
 
-        // Base 0-based start line for the untrimmed hunk (clamped & saturating to avoid isize overflow).
+        // Base 0-based start line in `orig_lines` (and expected position in output).
         let raw_start = if hunk.old_count == 0 {
             hunk.old_start
         } else {
             hunk.old_start.saturating_sub(1)
         }
         .min((isize::MAX / 4) as usize);
-        let base_expected: isize = (raw_start as isize).saturating_add(running_delta);
+        let orig_expected: isize = raw_start as isize;
+        let base_expected: isize = orig_expected.saturating_add(running_delta);
 
         struct HunkMatch<'a> {
-            pos: usize,
+            orig_pos: usize,
             fuzz: usize,
             trim_lead: usize,
             old_pat: Vec<&'a str>,
@@ -797,12 +802,12 @@ pub fn apply_unified_patch_with(
                 if fuzz > 0 {
                     continue;
                 }
-                if base_expected >= min_allowed as isize
-                    && base_expected <= work_lines.len() as isize
+                if orig_expected >= orig_cursor as isize
+                    && orig_expected <= orig_lines.len() as isize
                 {
-                    let idx = base_expected as usize;
+                    let idx = orig_expected as usize;
                     matched = Some(HunkMatch {
-                        pos: idx,
+                        orig_pos: idx,
                         fuzz,
                         trim_lead,
                         old_pat,
@@ -813,17 +818,17 @@ pub fn apply_unified_patch_with(
                 continue;
             }
 
-            let expected_trimmed = base_expected.saturating_add(trim_lead as isize);
+            let expected_trimmed = orig_expected.saturating_add(trim_lead as isize);
             if let Some(pos) = search_match_position(
-                &work_lines,
+                &orig_lines,
                 &old_pat,
                 expected_trimmed,
-                min_allowed,
+                orig_cursor,
                 options.max_offset,
                 options.ignore_whitespace,
             ) {
                 matched = Some(HunkMatch {
-                    pos,
+                    orig_pos: pos,
                     fuzz,
                     trim_lead,
                     old_pat,
@@ -834,24 +839,25 @@ pub fn apply_unified_patch_with(
         }
 
         if let Some(HunkMatch {
-            pos: match_idx,
+            orig_pos,
             fuzz: fuzz_used,
             trim_lead,
             old_pat,
             new_pat,
         }) = matched
         {
-            let old_len_before = work_lines.len();
-            let touched_eof = match_idx + old_pat.len() == old_len_before;
-
-            let replacement: Vec<String> = new_pat.iter().map(|s| (*s).to_string()).collect();
             let old_pat_len = old_pat.len();
-            let new_pat_len = replacement.len();
+            let new_pat_len = new_pat.len();
+            let touched_eof = orig_pos + old_pat_len == orig_lines.len();
 
-            work_lines.splice(match_idx..match_idx + old_pat_len, replacement);
+            // Stream untouched lines + replacement in O(1) amortized (no O(H * N) Vec::splice).
+            out_lines.extend(orig_lines[orig_cursor..orig_pos].iter().cloned());
+            let match_idx = out_lines.len();
+            out_lines.extend(new_pat.iter().map(|s| (*s).to_string()));
+            orig_cursor = orig_pos + old_pat_len;
 
             // Update trailing newline state when hunk reaches end of file.
-            if work_lines.is_empty() {
+            if touched_eof && out_lines.is_empty() {
                 ends_with_newline = false;
             } else if touched_eof {
                 let last_new = hunk
@@ -886,7 +892,6 @@ pub fn apply_unified_patch_with(
 
             let delta = (new_pat_len as isize).saturating_sub(old_pat_len as isize);
             running_delta = running_delta.saturating_add(delta);
-            min_allowed = match_idx.saturating_add(new_pat_len);
 
             applied_hunks.push(AppliedHunk {
                 index: hunk_idx,
@@ -907,9 +912,9 @@ pub fn apply_unified_patch_with(
                 .collect();
             let already_applied = !full_new.is_empty()
                 && search_match_position(
-                    &work_lines,
+                    &orig_lines,
                     &full_new,
-                    base_expected,
+                    orig_expected,
                     0,
                     options.max_offset,
                     options.ignore_whitespace,
@@ -925,8 +930,8 @@ pub fn apply_unified_patch_with(
                         hunk.old_start
                     ),
                 )
-            } else if base_expected > work_lines.len() as isize
-                || (hunk.old_count > work_lines.len() && !work_lines.is_empty())
+            } else if orig_expected > orig_lines.len() as isize
+                || (hunk.old_count > orig_lines.len() && !orig_lines.is_empty())
             {
                 (
                     PatchRejectReason::OutOfRange,
@@ -935,7 +940,7 @@ pub fn apply_unified_patch_with(
                         hunk_idx + 1,
                         hunk.old_start,
                         hunk.old_count,
-                        work_lines.len()
+                        orig_lines.len()
                     ),
                 )
             } else {
@@ -960,14 +965,16 @@ pub fn apply_unified_patch_with(
         }
     }
 
-    let output = if work_lines.is_empty() {
+    out_lines.extend(orig_lines[orig_cursor..].iter().cloned());
+
+    let output = if out_lines.is_empty() {
         String::new()
     } else if ends_with_newline {
-        let mut s = work_lines.join(eol);
+        let mut s = out_lines.join(eol);
         s.push_str(eol);
         s
     } else {
-        work_lines.join(eol)
+        out_lines.join(eol)
     };
 
     let clean = rejected_hunks.is_empty();

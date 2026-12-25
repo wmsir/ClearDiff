@@ -586,7 +586,7 @@ test('security & performance hardening: ReDoS guard, LRU highlight cache, remote
   const repoRoot = path.resolve(__dirname, '..', '..');
 
   const textView = fs.readFileSync(path.join(UI_SRC, 'components', 'TextCompareView.vue'), 'utf8');
-  assert.ok(textView.includes('NESTED_QUANTIFIER_RE'), 'TextCompareView must block ReDoS nested quantifiers');
+  assert.ok(textView.includes('isPotentiallyUnsafeRegex'), 'TextCompareView must block ReDoS nested quantifiers');
   assert.ok(textView.includes('MAX_HIGHLIGHT_CACHE = 2500'), 'TextCompareView must use 2500-entry LRU highlight cache');
   assert.ok(textView.includes('shallowRef<RibbonPath[]>'), 'TextCompareView ribbons must use shallowRef');
   assert.ok(

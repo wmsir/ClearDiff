@@ -17,7 +17,7 @@ fn profiles_path(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join(PROFILES_FILE)
 }
 
-fn load_profiles_raw(workspace_dir: &Path) -> Vec<RemoteProfile> {
+pub(crate) fn load_profiles_raw(workspace_dir: &Path) -> Vec<RemoteProfile> {
     let raw = match fs::read_to_string(profiles_path(workspace_dir)) {
         Ok(s) => s,
         Err(_) => return Vec::new(),

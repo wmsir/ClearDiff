@@ -22,6 +22,7 @@ uuid.workspace = true
 ureq = { version = "2", default-features = false, features = ["tls"] }
 quick-xml = "0.31"
 suppaftp = { version = "6.3", default-features = false, features = ["rustls"] }
+webpki-roots = "1.0"
 russh = "0.49"
 russh-keys = "0.49"
 async-trait = "0.1"

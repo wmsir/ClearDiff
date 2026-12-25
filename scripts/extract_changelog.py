@@ -23,7 +23,7 @@ def extract_section(changelog_text: str, version: str) -> str:
     for pat in patterns:
         m = re.search(pat, changelog_text, re.M | re.S)
         if m:
-            body = m.group(1).strip()
+            body = re.sub(r"(?:\r?\n)+\s*---\s*$", "", m.group(1).strip()).strip()
             if body:
                 return body
     return "完整更新记录请查阅仓库中的 `CHANGELOG.md`。"

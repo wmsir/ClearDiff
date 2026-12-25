@@ -9,6 +9,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify-cross-platform:
     name: Verify UI, License Server & Rust Tests (${{ matrix.label }})
@@ -79,5 +82,5 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Clippy for Mac App Store feature (-D warnings)
-        if: matrix.run_clippy
+        if: matrix.run_clippy && runner.os == 'macOS'
         run: cargo clippy -p cleardiff-app --no-default-features --features mac-app-store --all-targets -- -D warnings

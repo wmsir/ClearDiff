@@ -23,12 +23,13 @@ use std::sync::{Mutex, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use cleardiff_core::atomic_write_bytes;
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 
 const MAGIC_V1: &[u8; 8] = b"CDVLT01\0";
 const MAGIC_V2: &[u8; 8] = b"CDVLT02\0";
+const MAGIC_V3: &[u8; 8] = b"CDVLT03\0";
+const MASTER_KEY_FILE: &str = ".master.key";
 const KEYRING_CHUNK_BYTES: usize = 1_800;
 const MAX_KEYRING_CHUNKS: usize = 16;
 
@@ -140,19 +141,116 @@ fn derive_aead_key_v2(master_entropy: &[u8], salt: &[u8; 32]) -> [u8; 32] {
     key
 }
 
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("创建安全目录失败: {e}"))?;
+        }
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).map_err(|e| format!("创建安全目录失败: {e}"))
+    }
+}
+
+/// Atomically writes sensitive bytes with `0600` permissions from file creation onward on Unix,
+/// closing the `0644 -> chmod 0600` TOCTOU window.
+fn atomic_write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "无效凭证文件路径 / Invalid credential path".to_string())?;
+    ensure_private_dir(parent)?;
+    let mut rand_suffix = [0u8; 8];
+    let _ = getrandom::getrandom(&mut rand_suffix);
+    let suffix_hex: String = rand_suffix.iter().map(|b| format!("{b:02x}")).collect();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault");
+    let tmp_path = parent.join(format!(".{file_name}.{suffix_hex}.tmp"));
+
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("创建临时凭证文件失败: {e}"))?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入凭证文件失败: {e}"));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("替换凭证文件失败: {e}"));
+    }
+    Ok(())
+}
+
+fn load_or_create_vault_master_key(workspace_dir: &Path) -> Result<[u8; 32], String> {
+    let key_path = workspace_dir.join(".vault").join(MASTER_KEY_FILE);
+    if let Ok(existing) = fs::read(&key_path) {
+        if existing.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&existing);
+            return Ok(key);
+        }
+    }
+    let mut key = [0u8; 32];
+    fill_csprng(&mut key)?;
+    atomic_write_private_bytes(&key_path, &key)?;
+    Ok(key)
+}
+
+fn load_vault_master_key_if_present(workspace_dir: &Path) -> Option<[u8; 32]> {
+    let key_path = workspace_dir.join(".vault").join(MASTER_KEY_FILE);
+    let existing = fs::read(&key_path).ok()?;
+    if existing.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&existing);
+    Some(key)
+}
+
+fn derive_aead_key_v3(master_key: &[u8; 32], machine_entropy: &[u8], salt: &[u8; 32]) -> [u8; 32] {
+    let mut ikm = Vec::with_capacity(32 + machine_entropy.len());
+    ikm.extend_from_slice(master_key);
+    ikm.extend_from_slice(machine_entropy);
+    let hk = Hkdf::<Sha256>::new(Some(salt), &ikm);
+    let mut key = [0u8; 32];
+    hk.expand(b"cleardiff-vault-aes256gcm-v3", &mut key)
+        .expect("32-byte HKDF output is always valid for SHA-256");
+    key
+}
+
 fn seal_fallback_bytes(plaintext: &[u8], workspace_dir: &Path) -> Result<Vec<u8>, String> {
     let mut salt = [0u8; 32];
     fill_csprng(&mut salt)?;
     let mut nonce_bytes = [0u8; 12];
     fill_csprng(&mut nonce_bytes)?;
 
+    let master_key = load_or_create_vault_master_key(workspace_dir)?;
     let entropy = host_machine_entropy(workspace_dir);
-    let key = derive_aead_key_v2(&entropy, &salt);
+    let key = derive_aead_key_v3(&master_key, &entropy, &salt);
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| format!("初始化 AES-256-GCM 失败: {e} / Failed to init AES-256-GCM: {e}"))?;
 
     let mut header = Vec::with_capacity(8 + 32 + 12);
-    header.extend_from_slice(MAGIC_V2);
+    header.extend_from_slice(MAGIC_V3);
     header.extend_from_slice(&salt);
     header.extend_from_slice(&nonce_bytes);
 
@@ -171,6 +269,31 @@ fn seal_fallback_bytes(plaintext: &[u8], workspace_dir: &Path) -> Result<Vec<u8>
     out.extend_from_slice(&header);
     out.extend_from_slice(&ciphertext);
     Ok(out)
+}
+
+fn open_fallback_bytes_v3(blob: &[u8], workspace_dir: &Path) -> Option<Vec<u8>> {
+    if blob.len() < 8 + 32 + 12 + 16 || &blob[..8] != MAGIC_V3 {
+        return None;
+    }
+    let header = &blob[..52];
+    let mut salt = [0u8; 32];
+    salt.copy_from_slice(&header[8..40]);
+    let nonce = Nonce::from_slice(&header[40..52]);
+    let ciphertext = &blob[52..];
+
+    let master_key = load_vault_master_key_if_present(workspace_dir)?;
+    let entropy = host_machine_entropy(workspace_dir);
+    let key = derive_aead_key_v3(&master_key, &entropy, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: header,
+            },
+        )
+        .ok()
 }
 
 fn open_fallback_bytes_v2(blob: &[u8], workspace_dir: &Path) -> Option<Vec<u8>> {
@@ -223,8 +346,10 @@ fn open_legacy_v1_bytes(blob: &[u8], workspace_dir: &Path) -> Option<Vec<u8>> {
 }
 
 fn open_fallback_bytes(blob: &[u8], workspace_dir: &Path) -> Option<(Vec<u8>, bool)> {
-    if blob.starts_with(MAGIC_V2) {
-        open_fallback_bytes_v2(blob, workspace_dir).map(|plain| (plain, false))
+    if blob.starts_with(MAGIC_V3) {
+        open_fallback_bytes_v3(blob, workspace_dir).map(|plain| (plain, false))
+    } else if blob.starts_with(MAGIC_V2) {
+        open_fallback_bytes_v2(blob, workspace_dir).map(|plain| (plain, true))
     } else if blob.starts_with(MAGIC_V1) {
         open_legacy_v1_bytes(blob, workspace_dir).map(|plain| (plain, true))
     } else {
@@ -366,16 +491,9 @@ pub fn store_secret(
 
     // Encrypted atomic fallback (only for non-portable environments without a keyring daemon).
     let path = fallback_file_path(workspace_dir, service, key);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let sealed = seal_fallback_bytes(value.as_bytes(), workspace_dir)?;
-    atomic_write_bytes(&path, &sealed).map_err(|e| format!("加密保存凭证失败: {e} / Failed to save encrypted credential: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    atomic_write_private_bytes(&path, &sealed)
+        .map_err(|e| format!("加密保存凭证失败: {e} / Failed to save encrypted credential: {e}"))?;
     Ok(CredentialStorageMode::EncryptedFallback)
 }
 
@@ -398,11 +516,11 @@ pub fn load_secret(
 
     let path = fallback_file_path(workspace_dir, service, key);
     let blob = fs::read(&path).ok()?;
-    let (plain, needs_v2_upgrade) = open_fallback_bytes(&blob, workspace_dir)?;
-    if needs_v2_upgrade {
-        // Transparently re-seal legacy CDVLT01 vault file into standard AES-256-GCM (CDVLT02)
+    let (plain, needs_upgrade) = open_fallback_bytes(&blob, workspace_dir)?;
+    if needs_upgrade {
+        // Transparently re-seal legacy CDVLT01/CDVLT02 vault file into CDVLT03 (CSPRNG master key)
         if let Ok(upgraded) = seal_fallback_bytes(&plain, workspace_dir) {
-            let _ = atomic_write_bytes(&path, &upgraded);
+            let _ = atomic_write_private_bytes(&path, &upgraded);
         }
     }
     let text = String::from_utf8(plain).ok()?;
@@ -453,7 +571,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let secret = b"access_token=eyJhbGciOiJSUzI1NiJ9.secret_payload";
         let sealed = seal_fallback_bytes(secret, &dir).unwrap();
-        assert_eq!(&sealed[..8], MAGIC_V2, "must seal using AES-256-GCM CDVLT02 format");
+        assert_eq!(&sealed[..8], MAGIC_V3, "must seal using AES-256-GCM CDVLT03 format");
         assert!(
             !sealed
                 .windows(b"secret_payload".len())

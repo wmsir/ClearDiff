@@ -79,6 +79,7 @@ export function loadGatewayConfig(options = {}, env = process.env) {
   );
   const alipay = {
     appId: String(options.alipay?.appId ?? env.ALIPAY_APP_ID ?? '').trim(),
+    sellerId: String(options.alipay?.sellerId ?? env.ALIPAY_SELLER_ID ?? '').trim(),
     notifyUrl: String(options.alipay?.notifyUrl ?? env.ALIPAY_NOTIFY_URL ?? '').trim(),
     privateKeyPem: alipayPrivateKeyPem,
     alipayPublicKeyPem,
@@ -101,13 +102,13 @@ export function isWechatConfigured(wc) {
       wc.apiV3Key &&
       Buffer.byteLength(wc.apiV3Key, 'utf8') === 32 &&
       wc.notifyUrl &&
-      wc.privateKeyPem &&
-      wc.platformPublicKeyPem,
+      wc.privateKeyObj &&
+      wc.platformPublicKeyObj,
   );
 }
 
 export function isAlipayConfigured(ali) {
-  return Boolean(ali && ali.appId && ali.notifyUrl && ali.privateKeyPem && ali.alipayPublicKeyPem);
+  return Boolean(ali && ali.appId && ali.notifyUrl && ali.privateKeyObj && ali.alipayPublicKeyObj);
 }
 
 // ---------------------------------------------------------------------------
@@ -155,7 +156,7 @@ export async function createWechatNativeOrder(order, wc, fetchImpl = fetch) {
       'Content-Type': 'application/json',
       Accept: 'application/json',
       Authorization: authHeader,
-      'User-Agent': 'ClearDiff-LicenseServer/1.3',
+      'User-Agent': 'ClearDiff-LicenseServer/1.6',
     },
     body: bodyStr,
   });
@@ -310,7 +311,7 @@ export async function createAlipayPrecreateOrder(order, ali, fetchImpl = fetch) 
 
 export async function createWechatRefund(order, reason, wc, fetchImpl = fetch) {
   const canonicalPath = '/v3/refund/domestic/refunds';
-  const outRefundNo = `REF-${order.orderId}-${Date.now().toString(36).slice(-4)}`.slice(0, 64);
+  const outRefundNo = String(order.outRefundNo || `REF-${order.orderId}`).slice(0, 64);
   const payload = {
     out_trade_no: order.orderId,
     out_refund_no: outRefundNo,
@@ -330,7 +331,7 @@ export async function createWechatRefund(order, reason, wc, fetchImpl = fetch) {
       'Content-Type': 'application/json',
       Accept: 'application/json',
       Authorization: authHeader,
-      'User-Agent': 'ClearDiff-LicenseServer/1.4',
+      'User-Agent': 'ClearDiff-LicenseServer/1.6',
     },
     body: bodyStr,
   });
@@ -347,7 +348,7 @@ export async function createWechatRefund(order, reason, wc, fetchImpl = fetch) {
 }
 
 export async function createAlipayRefund(order, reason, ali, fetchImpl = fetch) {
-  const outRequestNo = `REF-${order.orderId}-${Date.now().toString(36).slice(-4)}`.slice(0, 64);
+  const outRequestNo = String(order.outRefundNo || `REF-${order.orderId}`).slice(0, 64);
   const bizContent = JSON.stringify({
     out_trade_no: order.orderId,
     refund_amount: (order.amountFen / 100).toFixed(2),

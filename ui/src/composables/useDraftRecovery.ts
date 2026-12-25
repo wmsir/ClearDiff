@@ -2,6 +2,16 @@ export const DRAFT_STORAGE_KEY = 'cleardiff.unsavedDrafts.v1';
 const MAX_DRAFT_CHARS = 1_000_000; // ~2 MB UTF-16 per draft
 const MAX_STORE_CHARS = 3_000_000; // ~6 MB UTF-16 total store
 const MAX_DRAFT_ENTRIES = 12;
+const DRAFT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // Auto-expire unsaved drafts after 7 days
+
+const SENSITIVE_DRAFT_PATH_RE =
+  /(?:^|\/)(?:\.env(?:\.[^/]+)?|id_rsa(?:\.[^/]+)?|id_ed25519(?:\.[^/]+)?|id_ecdsa(?:\.[^/]+)?|[^/]*\.(?:pem|key|p12|pfx|jks|keystore|cdlic|kdbx)|[^/]*(?:secret|credential|password|private[_-]?key)[^/]*)$/i;
+
+function isSensitiveDraftPath(path: string): boolean {
+  return Boolean(path) && SENSITIVE_DRAFT_PATH_RE.test(path);
+}
+
+let cachedStore: DraftStoreMap | null = null;
 
 export interface TextCompareDraftSnapshot {
   leftText: string;
@@ -70,26 +80,64 @@ export function makeDraftKey(
   const b = normalizeKeyPart(basePath);
   const o = normalizeKeyPart(outputPath);
   if (!l && !r && !b && !o) return null;
+  // Never persist sensitive key/secret/env files into browser localStorage
+  if (
+    isSensitiveDraftPath(l) ||
+    isSensitiveDraftPath(r) ||
+    isSensitiveDraftPath(b) ||
+    isSensitiveDraftPath(o)
+  ) {
+    return null;
+  }
   if (kind === 'textCompare') return `tc|${l}|${r}`;
   if (kind === 'tableCompare') return `tb|${l}|${r}`;
   return `tm|${l}|${b}|${r}|${o}`;
 }
 
+function pruneExpiredDrafts(store: DraftStoreMap, now = Date.now()): boolean {
+  let changed = false;
+  for (const [k, env] of Object.entries(store)) {
+    if (!env || typeof env !== 'object' || typeof env.savedAt !== 'number' || now - env.savedAt > DRAFT_TTL_MS) {
+      delete store[k];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function readStore(): DraftStoreMap {
+  if (cachedStore !== null) {
+    if (pruneExpiredDrafts(cachedStore)) {
+      writeStore(cachedStore);
+    }
+    return cachedStore;
+  }
   try {
     const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
-    if (!raw) return {};
+    if (!raw) {
+      cachedStore = {};
+      return cachedStore;
+    }
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed as DraftStoreMap;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      cachedStore = {};
+      return cachedStore;
+    }
+    cachedStore = parsed as DraftStoreMap;
+    if (pruneExpiredDrafts(cachedStore)) {
+      writeStore(cachedStore);
+    }
+    return cachedStore;
   } catch {
-    return {};
+    cachedStore = {};
+    return cachedStore;
   }
 }
 
 function writeStore(store: DraftStoreMap): boolean {
+  const now = Date.now();
   const entries = Object.entries(store)
-    .filter(([, v]) => v && typeof v === 'object' && typeof v.savedAt === 'number')
+    .filter(([, v]) => v && typeof v === 'object' && typeof v.savedAt === 'number' && now - v.savedAt <= DRAFT_TTL_MS)
     .sort((a, b) => b[1].savedAt - a[1].savedAt);
 
   const trimmed: DraftStoreMap = {};
@@ -102,6 +150,8 @@ function writeStore(store: DraftStoreMap): boolean {
     trimmed[k] = { savedAt: env.savedAt, size: sz, data: env.data };
     totalChars += sz;
   }
+
+  cachedStore = trimmed;
 
   try {
     if (Object.keys(trimmed).length === 0) {
@@ -119,6 +169,7 @@ function writeStore(store: DraftStoreMap): boolean {
         const subset: DraftStoreMap = {};
         for (const [k, v] of kept) subset[k] = v;
         localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(subset));
+        cachedStore = subset;
         return true;
       } catch {
         // Keep evicting oldest until storage accepts it

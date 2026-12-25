@@ -234,3 +234,75 @@ test('activateLicense accepts CD-, FWP-, and FWPT- Suite Pass codes and sends ap
   assert.match(ipcSrc, /\^\(CD\|FWP\|FWPT\)-/);
   assert.match(ipcSrc, /appVersion/);
 });
+
+test('Pass 2 frontend hardening: safeRegex ReDoS/glob, updater URL pinning, license strict checks, highlightCodeLine single-pass JSON', async () => {
+  const safeMod = await loadTsModule('src/utils/safeRegex.ts');
+  assert.notEqual(safeMod.isPotentiallyUnsafeRegex('(a+)+'), null);
+  assert.notEqual(safeMod.isPotentiallyUnsafeRegex('((a|b)*){2,}'), null);
+  assert.notEqual(safeMod.isPotentiallyUnsafeRegex('(foo|bar)+'), null);
+  assert.equal(safeMod.isPotentiallyUnsafeRegex('^\\d{4}-\\d{2}-\\d{2}$'), null);
+  assert.equal(safeMod.matchGlobLinear('**/*.ts', 'src/utils/safeRegex.ts'), true);
+  assert.equal(safeMod.matchGlobLinear('*.ts', 'src/utils/safeRegex.ts'), false);
+  assert.equal(safeMod.matchGlobLinear('*.ts', 'safeRegex.ts'), true);
+  assert.equal(safeMod.matchGlobLinear('a*a*a*a*a*a*b', 'a'.repeat(80)), false);
+
+  const updater = await loadTsModule('src/api/updater.ts');
+  assert.equal(
+    updater.sanitizeReleaseUrl('https://fwpt.cn@evil.com/x', 'https://fwpt.cn/cleardiff.html'),
+    'https://fwpt.cn/cleardiff.html',
+  );
+  assert.equal(
+    updater.sanitizeReleaseUrl('https://evil.com/pkg.exe', 'https://fwpt.cn/cleardiff.html', 'https://intranet.corp.local'),
+    'https://fwpt.cn/cleardiff.html',
+  );
+  assert.equal(
+    updater.sanitizeReleaseUrl('https://intranet.corp.local/pkg.exe', 'https://fwpt.cn/cleardiff.html', 'https://intranet.corp.local'),
+    'https://intranet.corp.local/pkg.exe',
+  );
+
+  const fmt = await loadTsModule('src/utils/format.ts');
+  const jsonHi = fmt.highlightCodeLine('  "msg": "value true 123 false"', 'json');
+  assert.ok(!jsonHi.includes('<span class="tok-str">&quot;value <span'), `Nested span corruption in JSON highlight: ${jsonHi}`);
+  const longLine = 'a'.repeat(3000);
+  assert.equal(fmt.highlightCodeLine(longLine, 'typescript'), longLine);
+
+  const licMod = await loadTsModule('src/utils/licenseVerify.ts');
+  const kp = generateEd25519Keypair();
+  const privKey = crypto.createPrivateKey(kp.privateKeyPem);
+  const badProdToken = signLicensePayload(
+    {
+      licenseId: 'CD-LIC-BAD1',
+      productId: 'cn.fwpt.cleardiff-evil',
+      edition: 'proLifetime',
+      licensee: 'Evil',
+      seats: 1,
+      issuedAt: Date.now(),
+      expiresAt: 0,
+      maintenanceUntil: 0,
+      features: ['desktop'],
+    },
+    privKey,
+  );
+  await assert.rejects(
+    () => licMod.verifyOfflineLicenseTokenWeb(badProdToken, kp.publicKeyHex),
+    /Product ID/i,
+  );
+  const badYearlyToken = signLicensePayload(
+    {
+      licenseId: 'CD-LIC-BAD2',
+      productId: 'cn.fwpt.cleardiff.pro.yearly',
+      edition: 'proYearly',
+      licensee: 'NoExpiry',
+      seats: 1,
+      issuedAt: Date.now(),
+      expiresAt: 0,
+      maintenanceUntil: 0,
+      features: ['desktop'],
+    },
+    privKey,
+  );
+  await assert.rejects(
+    () => licMod.verifyOfflineLicenseTokenWeb(badYearlyToken, kp.publicKeyHex),
+    /expiry/i,
+  );
+});

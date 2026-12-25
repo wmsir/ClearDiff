@@ -61,6 +61,7 @@ import {
   extractDocumentFromBytes,
 } from '../utils/documentText';
 import { detectLanguage } from '../utils/format';
+import { compileSafeRegex, matchGlobLinear } from '../utils/safeRegex';
 import {
   extractZipEntry,
   isXlsxPath,
@@ -191,12 +192,20 @@ function decUtf8(bytes: Uint8Array): string {
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let bin = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  // 30,720 bytes (multiple of 3) avoids base64 padding seams, call-stack spread limits,
+  // and quadratic binary string growth for large files.
+  const CHUNK = 30720;
+  if (bytes.length === 0) return '';
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    const end = Math.min(bytes.length, i + CHUNK);
+    let bin = '';
+    for (let j = i; j < end; j++) {
+      bin += String.fromCharCode(bytes[j]);
+    }
+    parts.push(btoa(bin));
   }
-  return btoa(bin);
+  return parts.join('');
 }
 
 function base64ToBytes(b64: string): Uint8Array {
@@ -1786,13 +1795,8 @@ export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions)
   const rightRaw = right === '' ? [] : right.split('\n');
   const regexes: RegExp[] = [];
   for (const p of opts.unimportantRegexes || []) {
-    if (p.trim()) {
-      try {
-        regexes.push(new RegExp(p, 'g'));
-      } catch {
-        // ignore invalid user regex
-      }
-    }
+    const re = compileSafeRegex(p, 'g');
+    if (re) regexes.push(re);
   }
   const fastExact =
     !opts.ignoreCase &&
@@ -2263,29 +2267,17 @@ async function scanFolderWeb(root: string, signal?: AbortSignal): Promise<WebFol
   return { entries: map, truncated };
 }
 
-function globToRegex(mask: string): RegExp {
-  const escaped = mask
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*/g, '::DOUBLE_STAR::')
-    .replace(/\*/g, '[^/]*')
-    .replace(/\?/g, '[^/]')
-    .replace(/::DOUBLE_STAR::/g, '.*');
-  return new RegExp(`^${escaped}$`, 'i');
-}
-
 interface CompiledMask {
   hasSlash: boolean;
-  re: RegExp;
+  pattern: string;
 }
 
 function compileMaskList(masks: string[]): CompiledMask[] {
   const out: CompiledMask[] = [];
   for (const raw of masks) {
-    const m = raw.trim();
+    const m = raw.trim().replace(/\\/g, '/');
     if (!m) continue;
-    out.push({ hasSlash: m.includes('/'), re: globToRegex(m) });
+    out.push({ hasSlash: m.includes('/'), pattern: m });
   }
   return out;
 }
@@ -2294,11 +2286,11 @@ function matchesCompiledMasks(relPath: string, name: string, masks: CompiledMask
   let segs: string[] | null = null;
   for (const cm of masks) {
     if (cm.hasSlash) {
-      if (cm.re.test(relPath)) return true;
+      if (matchGlobLinear(cm.pattern, relPath)) return true;
     } else {
-      if (cm.re.test(name)) return true;
+      if (matchGlobLinear(cm.pattern, name)) return true;
       if (!segs) segs = relPath.split('/');
-      if (segs.some((s) => cm.re.test(s))) return true;
+      if (segs.some((s) => matchGlobLinear(cm.pattern, s))) return true;
     }
   }
   return false;
@@ -2865,14 +2857,6 @@ function isLikelyTextBytes(bytes: Uint8Array): boolean {
   return !isProbablyBinary(bytes);
 }
 
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
 function isSafeRelPath(rel: string): boolean {
   return (
     Boolean(rel) &&
@@ -2888,12 +2872,14 @@ export async function compareFoldersThreeWayWeb(
   baseRoot: string,
   rightRoot: string,
   opts: FolderCompareOptions,
+  signal?: AbortSignal,
 ): Promise<FolderMergePlan> {
   const t0 = performance.now();
+  if (signal?.aborted) throw createAbortError();
   const [lScan, bScan, rScan] = await Promise.all([
-    scanFolderWeb(leftRoot),
-    scanFolderWeb(baseRoot),
-    scanFolderWeb(rightRoot),
+    scanFolderWeb(leftRoot, signal),
+    scanFolderWeb(baseRoot, signal),
+    scanFolderWeb(rightRoot, signal),
   ]);
   const lm = lScan.entries;
   const bm = bScan.entries;
@@ -2903,24 +2889,16 @@ export async function compareFoldersThreeWayWeb(
   const includeMasks = compileMaskList(opts.includeMasks ?? []);
   const excludeMasks = compileMaskList(opts.excludeMasks ?? []);
 
-  const entries: FolderMergeEntry[] = [];
-  const stats: FolderMergeStats = {
-    totalFiles: 0,
-    unchanged: 0,
-    changedLeft: 0,
-    changedRight: 0,
-    changedBothSame: 0,
-    conflicts: 0,
-    addedLeft: 0,
-    addedRight: 0,
-    addedBothSame: 0,
-    deletedLeft: 0,
-    deletedRight: 0,
-    deletedBoth: 0,
-    autoMergeableConflicts: 0,
-    elapsedMs: 0,
-  };
-
+  const filteredKeys: Array<{
+    rel: string;
+    name: string;
+    parentRel: string;
+    depth: number;
+    l?: WebFsItem;
+    b?: WebFsItem;
+    r?: WebFsItem;
+    isDir: boolean;
+  }> = [];
   for (const rel of keys) {
     const l = lm.get(rel);
     const b = bm.get(rel);
@@ -2932,8 +2910,50 @@ export async function compareFoldersThreeWayWeb(
     const name = parts[parts.length - 1];
     if (excludeMasks.length > 0 && matchesCompiledMasks(rel, name, excludeMasks)) continue;
     if (!isDir && includeMasks.length > 0 && !matchesCompiledMasks(rel, name, includeMasks)) continue;
-    const parentRel = parts.slice(0, -1).join('/');
+    filteredKeys.push({
+      rel,
+      name,
+      parentRel: parts.slice(0, -1).join('/'),
+      depth,
+      l,
+      b,
+      r,
+      isDir,
+    });
+  }
 
+  const MAX_TEXT_MERGE_BYTES = 4 * 1024 * 1024;
+  const checkTwoFilesEqual = async (
+    a: WebFsItem,
+    b: WebFsItem,
+  ): Promise<boolean | null> => {
+    if (a.size !== b.size) return false;
+    try {
+      return await compareFilesChunkedWeb(a.fullPath, b.fullPath, signal);
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') throw err;
+      return null;
+    }
+  };
+
+  const probeIsText = async (entry: WebFsItem, isDocContainer: boolean): Promise<boolean> => {
+    if (isDocContainer || entry.size > MAX_TEXT_MERGE_BYTES) return false;
+    try {
+      const src = await openByteSourceWeb(entry.fullPath, true);
+      const head = await src.read(0, Math.min(8192, src.size));
+      return isLikelyTextBytes(head);
+    } catch {
+      return false;
+    }
+  };
+
+  const results: Array<FolderMergeEntry | undefined> = new Array(filteredKeys.length);
+  const CONCURRENCY = 4;
+  let nextIdx = 0;
+
+  const evaluateItem = async (item: (typeof filteredKeys)[number]): Promise<FolderMergeEntry> => {
+    if (signal?.aborted) throw createAbortError();
+    const { rel, name, parentRel, depth, l, b, r, isDir } = item;
     let status: FolderMergeStatus = 'unchanged';
     let action: FolderMergeAction = 'skip';
     let isText = false;
@@ -2965,18 +2985,11 @@ export async function compareFoldersThreeWayWeb(
       }
     } else {
       const isDocContainer = documentKindFromPath(rel) !== null;
-      // Fast-path one-sided / deleted entries: avoid loading entire multi-MB files just to check isText.
       const presentCount = (l ? 1 : 0) + (b ? 1 : 0) + (r ? 1 : 0);
       if (presentCount === 1 || (!l && !r && b)) {
         const lone = l ?? r ?? b;
-        if (!isDocContainer && lone && lone.size <= 4 * 1024 * 1024) {
-          try {
-            const src = await openByteSourceWeb(lone.fullPath);
-            const head = await src.read(0, Math.min(8192, src.size));
-            isText = isLikelyTextBytes(head);
-          } catch {
-            isText = false;
-          }
+        if (lone) {
+          isText = await probeIsText(lone, isDocContainer);
         }
         if (!b && l) {
           status = 'addedLeft';
@@ -2988,65 +3001,93 @@ export async function compareFoldersThreeWayWeb(
           status = 'deletedBoth';
           action = 'delete';
         }
-      } else {
-        const [lb, bb, rb] = await Promise.all([
-          l ? readRawBytesWeb(l.fullPath).catch(() => null) : Promise.resolve(null),
-          b ? readRawBytesWeb(b.fullPath).catch(() => null) : Promise.resolve(null),
-          r ? readRawBytesWeb(r.fullPath).catch(() => null) : Promise.resolve(null),
+      } else if (b && l && r) {
+        // Streaming size-pruned equality checks work on files >64 MB without loading full buffers into RAM.
+        const [lEqB, rEqB] = await Promise.all([
+          checkTwoFilesEqual(l, b),
+          checkTwoFilesEqual(r, b),
         ]);
-        const sample = lb ?? rb ?? bb;
-        isText = !isDocContainer && sample ? sample.length <= 4 * 1024 * 1024 && isLikelyTextBytes(sample) : false;
-
-        if ((l && !lb) || (b && !bb) || (r && !rb)) {
-          // A side exists but could not be read: never treat it as missing (would plan a delete)
+        if (lEqB === null || rEqB === null) {
           status = 'conflict';
           autoMergeable = false;
           action = 'unresolved';
           detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
-        } else if (bb && lb && rb) {
-          const lEqB = bytesEqual(lb, bb);
-          const rEqB = bytesEqual(rb, bb);
-          const lEqR = bytesEqual(lb, rb);
-        if (lEqB && rEqB) {
+        } else if (lEqB && rEqB) {
           status = 'unchanged';
           action = 'takeBase';
+          isText = await probeIsText(l, isDocContainer);
         } else if (!lEqB && rEqB) {
           status = 'changedLeft';
           action = 'takeLeft';
+          isText = await probeIsText(l, isDocContainer);
         } else if (lEqB && !rEqB) {
           status = 'changedRight';
           action = 'takeRight';
-        } else if (lEqR) {
-          status = 'changedBothSame';
-          action = 'takeLeft';
+          isText = await probeIsText(r, isDocContainer);
         } else {
-          status = 'conflict';
-          if (isText) {
-            const mergeRes = mergeThreeWayWeb(decUtf8(lb), decUtf8(bb), decUtf8(rb));
-            autoMergeable = mergeRes.conflictCount === 0;
-            action = autoMergeable ? 'mergeText' : 'unresolved';
-            detail = autoMergeable
-              ? trWeb(
-                  `可自动三路文本合并（${mergeRes.autoMergedCount} 处非重叠改动）`,
-                  `Auto-mergeable (${mergeRes.autoMergedCount} non-overlapping changes)`,
-                )
-              : trWeb(
-                  `存在 ${mergeRes.conflictCount} 处文本冲突`,
-                  `${mergeRes.conflictCount} text conflict(s)`,
-                );
-          } else {
+          const lEqR = await checkTwoFilesEqual(l, r);
+          if (lEqR === null) {
+            status = 'conflict';
             autoMergeable = false;
             action = 'unresolved';
-            detail = isDocContainer
-              ? trWeb(
-                  '两侧文档文件同时改动，请手动选择保留版本',
-                  'Document file changed on both sides; choose a version to keep',
-                )
-              : trWeb('两侧二进制文件同时改动', 'Binary file changed on both sides');
+            detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
+          } else if (lEqR) {
+            status = 'changedBothSame';
+            action = 'takeLeft';
+            isText = await probeIsText(l, isDocContainer);
+          } else {
+            status = 'conflict';
+            const canTextMerge =
+              !isDocContainer &&
+              l.size <= MAX_TEXT_MERGE_BYTES &&
+              b.size <= MAX_TEXT_MERGE_BYTES &&
+              r.size <= MAX_TEXT_MERGE_BYTES;
+            if (canTextMerge) {
+              const [lb, bb, rb] = await Promise.all([
+                readRawBytesWeb(l.fullPath).catch(() => null),
+                readRawBytesWeb(b.fullPath).catch(() => null),
+                readRawBytesWeb(r.fullPath).catch(() => null),
+              ]);
+              if (lb && bb && rb && isLikelyTextBytes(lb) && isLikelyTextBytes(bb) && isLikelyTextBytes(rb)) {
+                isText = true;
+                const mergeRes = mergeThreeWayWeb(decUtf8(lb), decUtf8(bb), decUtf8(rb));
+                autoMergeable = mergeRes.conflictCount === 0;
+                action = autoMergeable ? 'mergeText' : 'unresolved';
+                detail = autoMergeable
+                  ? trWeb(
+                      `可自动三路文本合并（${mergeRes.autoMergedCount} 处非重叠改动）`,
+                      `Auto-mergeable (${mergeRes.autoMergedCount} non-overlapping changes)`,
+                    )
+                  : trWeb(
+                      `存在 ${mergeRes.conflictCount} 处文本冲突`,
+                      `${mergeRes.conflictCount} text conflict(s)`,
+                    );
+              } else {
+                autoMergeable = false;
+                action = 'unresolved';
+                detail = trWeb('两侧二进制文件同时改动', 'Binary file changed on both sides');
+              }
+            } else {
+              autoMergeable = false;
+              action = 'unresolved';
+              detail = isDocContainer
+                ? trWeb(
+                    '两侧文档文件同时改动，请手动选择保留版本',
+                    'Document file changed on both sides; choose a version to keep',
+                  )
+                : trWeb('两侧文件同时改动（大文件或二进制）', 'File changed on both sides (large or binary)');
+            }
           }
         }
-      } else if (!bb && lb && rb) {
-        if (bytesEqual(lb, rb)) {
+      } else if (!b && l && r) {
+        const lEqR = await checkTwoFilesEqual(l, r);
+        isText = await probeIsText(l, isDocContainer);
+        if (lEqR === null) {
+          status = 'conflict';
+          autoMergeable = false;
+          action = 'unresolved';
+          detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
+        } else if (lEqR) {
           status = 'addedBothSame';
           action = 'takeLeft';
         } else {
@@ -3058,17 +3099,15 @@ export async function compareFoldersThreeWayWeb(
             'Added on both sides with different content',
           );
         }
-      } else if (!bb && lb && !rb) {
-        status = 'addedLeft';
-        action = 'takeLeft';
-      } else if (!bb && !lb && rb) {
-        status = 'addedRight';
-        action = 'takeRight';
-      } else if (bb && !lb && !rb) {
-        status = 'deletedBoth';
-        action = 'delete';
-      } else if (bb && !lb && rb) {
-        if (bytesEqual(rb, bb)) {
+      } else if (b && !l && r) {
+        const rEqB = await checkTwoFilesEqual(r, b);
+        isText = await probeIsText(r, isDocContainer);
+        if (rEqB === null) {
+          status = 'conflict';
+          autoMergeable = false;
+          action = 'unresolved';
+          detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
+        } else if (rEqB) {
           status = 'deletedLeft';
           action = 'delete';
         } else {
@@ -3077,8 +3116,15 @@ export async function compareFoldersThreeWayWeb(
           action = 'unresolved';
           detail = trWeb('左侧删除但右侧有修改', 'Deleted on left, modified on right');
         }
-      } else if (bb && lb && !rb) {
-        if (bytesEqual(lb, bb)) {
+      } else if (b && l && !r) {
+        const lEqB = await checkTwoFilesEqual(l, b);
+        isText = await probeIsText(l, isDocContainer);
+        if (lEqB === null) {
+          status = 'conflict';
+          autoMergeable = false;
+          action = 'unresolved';
+          detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
+        } else if (lEqB) {
           status = 'deletedRight';
           action = 'delete';
         } else {
@@ -3088,25 +3134,9 @@ export async function compareFoldersThreeWayWeb(
           detail = trWeb('右侧删除但左侧有修改', 'Deleted on right, modified on left');
         }
       }
-      }
-
-      stats.totalFiles++;
-      if (status === 'unchanged') stats.unchanged++;
-      else if (status === 'changedLeft') stats.changedLeft++;
-      else if (status === 'changedRight') stats.changedRight++;
-      else if (status === 'changedBothSame') stats.changedBothSame++;
-      else if (status === 'conflict') {
-        stats.conflicts++;
-        if (autoMergeable) stats.autoMergeableConflicts++;
-      } else if (status === 'addedLeft') stats.addedLeft++;
-      else if (status === 'addedRight') stats.addedRight++;
-      else if (status === 'addedBothSame') stats.addedBothSame++;
-      else if (status === 'deletedLeft') stats.deletedLeft++;
-      else if (status === 'deletedRight') stats.deletedRight++;
-      else if (status === 'deletedBoth') stats.deletedBoth++;
     }
 
-    entries.push({
+    return {
       relPath: rel,
       name,
       parentRel,
@@ -3120,7 +3150,57 @@ export async function compareFoldersThreeWayWeb(
       isText,
       autoMergeable,
       detail,
-    });
+    };
+  };
+
+  const workerCount = Math.min(CONCURRENCY, Math.max(1, filteredKeys.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (signal?.aborted) throw createAbortError();
+        const idx = nextIdx++;
+        if (idx >= filteredKeys.length) break;
+        results[idx] = await evaluateItem(filteredKeys[idx]);
+      }
+    }),
+  );
+
+  const entries: FolderMergeEntry[] = [];
+  const stats: FolderMergeStats = {
+    totalFiles: 0,
+    unchanged: 0,
+    changedLeft: 0,
+    changedRight: 0,
+    changedBothSame: 0,
+    conflicts: 0,
+    addedLeft: 0,
+    addedRight: 0,
+    addedBothSame: 0,
+    deletedLeft: 0,
+    deletedRight: 0,
+    deletedBoth: 0,
+    autoMergeableConflicts: 0,
+    elapsedMs: 0,
+  };
+  for (const entry of results) {
+    if (!entry) continue;
+    entries.push(entry);
+    if (!entry.isDir) {
+      stats.totalFiles++;
+      if (entry.status === 'unchanged') stats.unchanged++;
+      else if (entry.status === 'changedLeft') stats.changedLeft++;
+      else if (entry.status === 'changedRight') stats.changedRight++;
+      else if (entry.status === 'changedBothSame') stats.changedBothSame++;
+      else if (entry.status === 'conflict') {
+        stats.conflicts++;
+        if (entry.autoMergeable) stats.autoMergeableConflicts++;
+      } else if (entry.status === 'addedLeft') stats.addedLeft++;
+      else if (entry.status === 'addedRight') stats.addedRight++;
+      else if (entry.status === 'addedBothSame') stats.addedBothSame++;
+      else if (entry.status === 'deletedLeft') stats.deletedLeft++;
+      else if (entry.status === 'deletedRight') stats.deletedRight++;
+      else if (entry.status === 'deletedBoth') stats.deletedBoth++;
+    }
   }
 
   stats.elapsedMs = Math.round(performance.now() - t0);
@@ -4112,11 +4192,20 @@ async function loadImageForCompareWeb(
   const img = await loadImg(url, label);
   const w = img.naturalWidth;
   const h = img.naturalHeight;
+  const MAX_IMAGE_COMPARE_PIXELS = 64_000_000;
   if (!(w > 0 && h > 0)) {
     throw new Error(
       trWeb(
         `图片尺寸无效（${w} × ${h}）：${label}`,
         `Invalid image dimensions (${w} × ${h}) for ${label}`,
+      ),
+    );
+  }
+  if (w * h > MAX_IMAGE_COMPARE_PIXELS) {
+    throw new Error(
+      trWeb(
+        `图片分辨率过高（${w} × ${h}，超过 6400 万像素安全上限）：${label}`,
+        `Image resolution too large (${w} × ${h}, exceeds 64 MP safety limit) for ${label}`,
       ),
     );
   }
@@ -4200,6 +4289,14 @@ export async function compareImagesWeb(
 
   const outW = Math.max(lImg.naturalWidth, rImg.naturalWidth, 1);
   const outH = Math.max(lImg.naturalHeight, rImg.naturalHeight, 1);
+  if (outW * outH > 64_000_000) {
+    throw new Error(
+      trWeb(
+        `组合画布分辨率过高（${outW} × ${outH}，超过 6400 万像素安全上限）`,
+        `Combined diff canvas too large (${outW} × ${outH}, exceeds 64 MP safety limit)`,
+      ),
+    );
+  }
 
   const diffCanvas = document.createElement('canvas');
   diffCanvas.width = outW;

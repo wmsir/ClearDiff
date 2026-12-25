@@ -142,10 +142,36 @@ pub fn build_remote_uri(profile_id: &str, sub_path: &str) -> String {
     }
 }
 
+/// Default recursion depth cap for remote directory walks to defend against server symlink cycles.
+pub const DEFAULT_MAX_REMOTE_DEPTH: usize = 64;
+
+/// Rejects CR, LF, NUL, and other ASCII control characters (prevents FTP/HTTP header/command injection).
+pub fn reject_control_chars(s: &str, field: &str) -> Result<(), String> {
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("{field} 包含非法控制字符 / {field} contains invalid control characters"));
+    }
+    Ok(())
+}
+
+/// Validates a single directory child name returned by a remote server (SFTP/FTP/WebDAV).
+pub fn is_safe_remote_child_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 pub fn normalize_remote_rel_path(raw: &str) -> String {
     raw.replace('\\', "/")
         .split('/')
-        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .filter(|seg| {
+            !seg.is_empty()
+                && *seg != "."
+                && *seg != ".."
+                && !seg.bytes().any(|b| b < 0x20 || b == 0x7f)
+        })
         .collect::<Vec<_>>()
         .join("/")
 }

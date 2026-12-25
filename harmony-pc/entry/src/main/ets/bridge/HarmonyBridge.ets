@@ -126,16 +126,58 @@ export class HarmonyRuntimeHolder {
     if (!trimmed.startsWith('file://') && !trimmed.startsWith('/storage/Users/')) {
       return false;
     }
-    const lower = trimmed.toLowerCase();
-    if (lower.includes('..') || lower.includes('/data/storage/')) {
+    let decodedPath = trimmed;
+    if (trimmed.startsWith('file://')) {
+      try {
+        decodedPath = new fileUri.FileUri(trimmed).path;
+      } catch {
+        return false;
+      }
+    }
+    // Reject percent-encoded traversal tricks (e.g. %2e%2e, %2f, double-encoding)
+    let cur = decodedPath;
+    for (let round = 0; round < 2; round++) {
+      if (!cur.includes('%')) break;
+      try {
+        const next = decodeURIComponent(cur);
+        if (next === cur) break;
+        cur = next;
+      } catch {
+        return false;
+      }
+    }
+    if (cur.includes('%') || cur.includes('\\') || /[\u0000-\u001f\u007f]/.test(cur)) {
       return false;
+    }
+    const lower = cur.toLowerCase();
+    const segs = lower.split('/');
+    for (let i = 0; i < segs.length; i++) {
+      if (segs[i] === '..' || segs[i] === '.') {
+        return false;
+      }
+    }
+    const blocked = ['/data/storage', '/data/app', '/system', '/vendor', '/proc', '/sys', '/dev', '/etc'];
+    for (let i = 0; i < blocked.length; i++) {
+      if (lower === blocked[i] || lower.startsWith(`${blocked[i]}/`)) {
+        return false;
+      }
     }
     const ctx = HarmonyRuntimeHolder.abilityContext;
     if (ctx) {
-      const filesDir = ctx.filesDir ? ctx.filesDir.toLowerCase() : '';
-      const cacheDir = ctx.cacheDir ? ctx.cacheDir.toLowerCase() : '';
-      if ((filesDir && lower.includes(filesDir)) || (cacheDir && lower.includes(cacheDir))) {
-        return false;
+      const privDirs = [
+        ctx.filesDir,
+        ctx.cacheDir,
+        ctx.tempDir,
+        ctx.preferencesDir,
+        ctx.databaseDir,
+        ctx.bundleCodeDir,
+        ctx.distributedFilesDir
+      ];
+      for (let i = 0; i < privDirs.length; i++) {
+        const d = privDirs[i] ? privDirs[i].replace(/\/+$/, '').toLowerCase() : '';
+        if (d && (lower === d || lower.startsWith(`${d}/`))) {
+          return false;
+        }
       }
     }
     return true;
@@ -325,7 +367,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.6.1';
+  readonly appVersion: string = '1.6.2';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -848,19 +890,37 @@ export class HarmonyBridge {
 
   private isPrivateOrSystemPath(posixPath: string): boolean {
     if (!posixPath) return true;
-    const blockedPrefixes = ['/proc', '/sys', '/dev', '/etc'];
+    const lower = posixPath.toLowerCase();
+    const blockedPrefixes = [
+      '/proc',
+      '/sys',
+      '/dev',
+      '/etc',
+      '/data/storage',
+      '/data/app',
+      '/system',
+      '/vendor'
+    ];
     for (const p of blockedPrefixes) {
-      if (posixPath === p || posixPath.startsWith(`${p}/`)) {
+      if (lower === p || lower.startsWith(`${p}/`)) {
         return true;
       }
     }
     const ctx = HarmonyRuntimeHolder.getContext();
     if (ctx) {
-      const appDirs = [ctx.filesDir, ctx.cacheDir, ctx.preferencesDir, ctx.databaseDir]
+      const appDirs = [
+        ctx.filesDir,
+        ctx.cacheDir,
+        ctx.tempDir,
+        ctx.preferencesDir,
+        ctx.databaseDir,
+        ctx.bundleCodeDir,
+        ctx.distributedFilesDir
+      ]
         .filter((d) => typeof d === 'string' && d.length > 0)
-        .map((d) => d.replace(/\/+$/, ''));
+        .map((d) => d.replace(/\/+$/, '').toLowerCase());
       for (const dir of appDirs) {
-        if (posixPath === dir || posixPath.startsWith(`${dir}/`)) {
+        if (lower === dir || lower.startsWith(`${dir}/`)) {
           return true;
         }
       }
@@ -870,32 +930,32 @@ export class HarmonyBridge {
 
   private grantFileAccess(uriOrPath: string): string {
     if (!uriOrPath) return '';
-    this.authorizedUris.add(uriOrPath);
     const posix = this.normalizePosixPath(this.toFsPath(uriOrPath));
-    if (posix && !this.isPrivateOrSystemPath(posix)) {
-      this.authorizedFiles.add(posix);
-      if (uriOrPath.startsWith('file://')) {
-        this.posixToUri.set(posix, uriOrPath);
-        this.recordPersistedGrant(uriOrPath, posix, false);
-      }
-      return posix;
+    if (!posix || this.isPrivateOrSystemPath(posix)) {
+      return '';
     }
-    return uriOrPath;
+    this.authorizedUris.add(uriOrPath);
+    this.authorizedFiles.add(posix);
+    if (uriOrPath.startsWith('file://')) {
+      this.posixToUri.set(posix, uriOrPath);
+      this.recordPersistedGrant(uriOrPath, posix, false);
+    }
+    return posix;
   }
 
   private grantFolderAccess(uriOrPath: string): string {
     if (!uriOrPath) return '';
-    this.authorizedUris.add(uriOrPath);
     const posix = this.normalizePosixPath(this.toFsPath(uriOrPath));
-    if (posix && !this.isPrivateOrSystemPath(posix)) {
-      this.authorizedRoots.add(posix);
-      if (uriOrPath.startsWith('file://')) {
-        this.posixToUri.set(posix, uriOrPath);
-        this.recordPersistedGrant(uriOrPath, posix, true);
-      }
-      return posix;
+    if (!posix || this.isPrivateOrSystemPath(posix)) {
+      return '';
     }
-    return uriOrPath;
+    this.authorizedUris.add(uriOrPath);
+    this.authorizedRoots.add(posix);
+    if (uriOrPath.startsWith('file://')) {
+      this.posixToUri.set(posix, uriOrPath);
+      this.recordPersistedGrant(uriOrPath, posix, true);
+    }
+    return posix;
   }
 
   private resolveUriForPosix(posixPath: string): string {
@@ -965,9 +1025,10 @@ export class HarmonyBridge {
   }
 
   private toArrayBufferView(bytes: Uint8Array): ArrayBuffer {
-    const copy = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(copy).set(bytes);
-    return copy;
+    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+      return bytes.buffer;
+    }
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   }
 
   readStorage(): string {
@@ -1116,13 +1177,16 @@ export class HarmonyBridge {
   }
 
   private async writeAllFd(fd: number, payload: ArrayBuffer): Promise<void> {
+    const WRITE_CHUNK = 1024 * 1024;
     if (payload.byteLength > 0) {
       let written = 0;
       while (written < payload.byteLength) {
-        const chunk: ArrayBuffer = written === 0 ? payload : payload.slice(written);
+        const end = Math.min(payload.byteLength, written + WRITE_CHUNK);
+        const chunk: ArrayBuffer =
+          written === 0 && end === payload.byteLength ? payload : payload.slice(written, end);
         let n = 0;
         try {
-          n = await fs.write(fd, chunk);
+          n = await fs.write(fd, chunk, { length: end - written });
         } catch (err) {
           const detail = err instanceof Error ? err.message : String(err);
           throw new Error(`${MSG_CANNOT_WRITE} (${detail})`);
@@ -1276,15 +1340,21 @@ export class HarmonyBridge {
       if (maxEnd > stat.size + MAX_BRIDGE_WRITE_BYTES) {
         throw new Error('修改位置超出文件范围 / Change position is beyond the end of the file');
       }
+      const PATCH_CHUNK = 1024 * 1024;
       for (let i = 0; i < buffers.length; i++) {
         const buf = buffers[i];
         let written = 0;
         while (written < buf.byteLength) {
-          const n = fs.writeSync(file.fd, buf.slice(written), { offset: offsets[i] + written });
+          const end = Math.min(buf.byteLength, written + PATCH_CHUNK);
+          const chunk = written === 0 && end === buf.byteLength ? buf : buf.slice(written, end);
+          const n = await fs.write(file.fd, chunk, { offset: offsets[i] + written, length: end - written });
           if (n <= 0) {
             throw new Error(MSG_CANNOT_WRITE);
           }
           written += n;
+        }
+        if ((i & 31) === 31) {
+          await this.yieldToEventLoop();
         }
       }
       try {
@@ -1489,22 +1559,40 @@ export class HarmonyBridge {
     return JSON.stringify(dto);
   }
 
-  private copyRecursiveSync(src: string, dst: string, depth: number): void {
+  private async copyRecursiveAsync(src: string, dst: string, depth: number, state: DirWalkState): Promise<void> {
     if (depth > MAX_WALK_DEPTH) {
       throw new Error('目录层级过深（超过 32 层），已中止复制 / Directory nesting exceeds 32 levels; copy aborted');
     }
     try {
       const st = fs.lstatSync(src);
       if (st.isSymbolicLink()) return;
+      // Refuse overwriting or descending into a destination symbolic link
+      try {
+        const dstSt = fs.lstatSync(dst);
+        if (dstSt.isSymbolicLink()) {
+          throw new Error('访问被拒绝：目标位置为符号链接 / Access denied: destination is a symbolic link');
+        }
+      } catch (dstErr) {
+        if (String(dstErr).includes('symbolic link')) {
+          throw new Error('访问被拒绝：目标位置为符号链接 / Access denied: destination is a symbolic link');
+        }
+      }
+      state.sinceYield++;
+      if (state.sinceYield >= WALK_YIELD_BATCH) {
+        state.sinceYield = 0;
+        await this.yieldToEventLoop();
+      }
       if (st.isDirectory()) {
         this.ensureDirRecursive(dst);
-        const names = fs.listFileSync(src);
-        for (const name of names) {
-          this.copyRecursiveSync(`${src}/${name}`, `${dst}/${name}`, depth + 1);
+        const names = await fs.listFile(src);
+        for (let i = 0; i < names.length; i++) {
+          const name = names[i];
+          if (name === '.' || name === '..' || name.includes('/') || name.includes('\\')) continue;
+          await this.copyRecursiveAsync(`${src}/${name}`, `${dst}/${name}`, depth + 1, state);
         }
       } else {
         this.ensureParentDir(dst);
-        fs.copyFileSync(src, dst);
+        await fs.copyFile(src, dst);
       }
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
@@ -1523,7 +1611,8 @@ export class HarmonyBridge {
       if (dst === src || dst.startsWith(`${src}/`)) {
         throw new Error('无法将文件夹复制到其自身或子目录中 / Cannot copy a folder into itself or its subfolder');
       }
-      this.copyRecursiveSync(src, dst, 0);
+      const state: DirWalkState = { truncated: false, sinceYield: 0 };
+      await this.copyRecursiveAsync(src, dst, 0, state);
       return true;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'copyFile failed: %{private}s', String(err));
@@ -1544,20 +1633,27 @@ export class HarmonyBridge {
     return isRoot;
   }
 
-  private deleteRecursiveSync(target: string, depth: number): void {
+  private async deleteRecursiveAsync(target: string, depth: number, state: DirWalkState): Promise<void> {
     if (depth > MAX_WALK_DEPTH) {
       throw new Error('目录层级过深（超过 32 层），已中止删除 / Directory nesting exceeds 32 levels; delete aborted');
     }
     try {
+      state.sinceYield++;
+      if (state.sinceYield >= WALK_YIELD_BATCH) {
+        state.sinceYield = 0;
+        await this.yieldToEventLoop();
+      }
       const st = fs.lstatSync(target);
       if (st.isDirectory() && !st.isSymbolicLink()) {
-        const names = fs.listFileSync(target);
-        for (const name of names) {
-          this.deleteRecursiveSync(`${target}/${name}`, depth + 1);
+        const names = await fs.listFile(target);
+        for (let i = 0; i < names.length; i++) {
+          const name = names[i];
+          if (name === '.' || name === '..' || name.includes('/') || name.includes('\\')) continue;
+          await this.deleteRecursiveAsync(`${target}/${name}`, depth + 1, state);
         }
-        fs.rmdirSync(target);
+        await fs.rmdir(target);
       } else {
-        fs.unlinkSync(target);
+        await fs.unlink(target);
       }
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
@@ -1576,7 +1672,8 @@ export class HarmonyBridge {
       if (normalizedTarget === '/' || this.isAuthorizedRoot(normalizedTarget)) {
         throw new Error('出于安全原因，禁止直接删除已授权的根目录 / Refusing to delete an authorized root folder');
       }
-      this.deleteRecursiveSync(normalizedTarget, 0);
+      const state: DirWalkState = { truncated: false, sinceYield: 0 };
+      await this.deleteRecursiveAsync(normalizedTarget, 0, state);
       return true;
     } catch (err) {
       hilog.error(DOMAIN, TAG, 'deletePath failed: %{private}s', String(err));
@@ -1709,7 +1806,11 @@ export class HarmonyBridge {
   async openExternalUrl(url: string): Promise<boolean> {
     const ctx = HarmonyRuntimeHolder.getContext();
     const trimmed = typeof url === 'string' ? url.trim() : '';
-    if (!ctx || trimmed.length > 2048 || !/^https:\/\/[^\s\u0000-\u001f\u007f"'`<>\\|;^]+$/i.test(trimmed)) {
+    if (
+      !ctx ||
+      trimmed.length > 2048 ||
+      !/^https:\/\/fwpt\.cn(?:\/[^\s\u0000-\u001f\u007f"'`<>\\|;^@]*)?$/i.test(trimmed)
+    ) {
       return false;
     }
     try {

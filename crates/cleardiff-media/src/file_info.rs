@@ -164,11 +164,21 @@ pub fn inspect_file_info_bytes(
         parse_mp3_info(data, &mut fields);
         ("audio".to_string(), "MP3 Audio".to_string())
     } else {
-        let ext = Path::new(path_label)
+        let raw_ext = Path::new(path_label)
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or("BIN")
-            .to_ascii_uppercase();
+            .unwrap_or("");
+        let clean_ext: String = raw_ext
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(12)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        let ext = if clean_ext.is_empty() {
+            "BIN".to_string()
+        } else {
+            clean_ext
+        };
         ("binary".to_string(), format!("{ext} File"))
     };
 
@@ -398,7 +408,7 @@ fn parse_pe_info(data: &[u8], fields: &mut Vec<(String, String)>) {
             if rva >= va && rva < va.saturating_add(vsz) {
                 let delta = rva - va;
                 if delta < rsz {
-                    return Some((rptr + delta) as usize);
+                    return rptr.checked_add(delta).map(|v| v as usize);
                 }
             }
         }
@@ -740,7 +750,9 @@ fn parse_mp3_info(data: &[u8], fields: &mut Vec<(String, String)>) {
 
         if ver_maj == 3 || ver_maj == 4 {
             let mut pos = 10usize;
-            while pos + 10 <= tag_end {
+            let mut frames = 0usize;
+            while pos.saturating_add(10) <= tag_end && frames < 4096 {
+                frames += 1;
                 let id = &data[pos..pos + 4];
                 if id == [0, 0, 0, 0] {
                     break;
@@ -753,10 +765,14 @@ fn parse_mp3_info(data: &[u8], fields: &mut Vec<(String, String)>) {
                 } else {
                     read_u32_be(data, pos + 4).unwrap_or(0) as usize
                 };
-                if frame_sz == 0 || pos + 10 + frame_sz > tag_end {
+                let Some(next_pos) = pos.checked_add(10).and_then(|p| p.checked_add(frame_sz))
+                else {
+                    break;
+                };
+                if frame_sz == 0 || next_pos > tag_end {
                     break;
                 }
-                let payload = &data[pos + 10..pos + 10 + frame_sz];
+                let payload = &data[pos + 10..next_pos];
                 let id_str = std::str::from_utf8(id).unwrap_or("");
                 if let Some(label) = id3_frame_label(id_str) {
                     let text = if id_str == "COMM" {
@@ -769,7 +785,7 @@ fn parse_mp3_info(data: &[u8], fields: &mut Vec<(String, String)>) {
                         seen_tags.insert(label.to_string(), cleaned);
                     }
                 }
-                pos += 10 + frame_sz;
+                pos = next_pos;
             }
         }
     }
@@ -878,6 +894,8 @@ fn decode_id3_comment(payload: &[u8]) -> String {
 }
 
 fn decode_id3_encoded(enc: u8, body: &[u8]) -> String {
+    // Cap decoded slice before allocation; `clean_value` truncates displayed tags to 240 chars.
+    let body = &body[..body.len().min(4096)];
     match enc {
         0 => body.iter().map(|&b| b as char).collect(),
         3 => String::from_utf8_lossy(body).to_string(),
@@ -924,7 +942,9 @@ fn decode_id3_encoded(enc: u8, body: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 fn parse_flac_info(data: &[u8], fields: &mut Vec<(String, String)>) {
     let mut pos = 4usize;
-    while pos + 4 <= data.len() {
+    let mut blocks = 0usize;
+    while pos.saturating_add(4) <= data.len() && blocks < 4096 && fields.len() < 256 {
+        blocks += 1;
         let header = data[pos];
         let is_last = (header & 0x80) != 0;
         let block_type = header & 0x7F;
@@ -932,10 +952,13 @@ fn parse_flac_info(data: &[u8], fields: &mut Vec<(String, String)>) {
             | ((data[pos + 2] as usize) << 8)
             | (data[pos + 3] as usize);
         pos += 4;
-        if pos + len > data.len() {
+        let Some(end) = pos.checked_add(len) else {
+            break;
+        };
+        if end > data.len() {
             break;
         }
-        let block = &data[pos..pos + len];
+        let block = &data[pos..end];
         if block_type == 0 && block.len() >= 18 {
             // STREAMINFO
             let sr = ((block[10] as u32) << 12)
@@ -1025,7 +1048,9 @@ fn parse_wav_info(data: &[u8], fields: &mut Vec<(String, String)>) {
     let mut pos = 12usize;
     let mut byte_rate = 0u32;
     let mut data_bytes = 0u32;
-    while pos + 8 <= data.len() {
+    let mut chunks = 0usize;
+    while pos.saturating_add(8) <= data.len() && chunks < 4096 && fields.len() < 256 {
+        chunks += 1;
         let id = &data[pos..pos + 4];
         let sz = read_u32_le(data, pos + 4).unwrap_or(0) as usize;
         pos += 8;
@@ -1050,7 +1075,9 @@ fn parse_wav_info(data: &[u8], fields: &mut Vec<(String, String)>) {
             data_bytes = sz as u32;
         } else if id == b"LIST" && chunk.len() >= 4 && &chunk[0..4] == b"INFO" {
             let mut p2 = 4usize;
-            while p2 + 8 <= chunk.len() {
+            let mut sub = 0usize;
+            while p2.saturating_add(8) <= chunk.len() && sub < 256 && fields.len() < 256 {
+                sub += 1;
                 let tid = &chunk[p2..p2 + 4];
                 let tsz = read_u32_le(chunk, p2 + 4).unwrap_or(0) as usize;
                 p2 += 8;
@@ -1088,7 +1115,8 @@ fn parse_wav_info(data: &[u8], fields: &mut Vec<(String, String)>) {
 // OGG Vorbis / Opus parser
 // ---------------------------------------------------------------------------
 fn parse_ogg_info(data: &[u8], fields: &mut Vec<(String, String)>) {
-    if let Some(pos) = data.windows(7).position(|w| w == b"\x01vorbis") {
+    let hdr_window = &data[..data.len().min(256 * 1024)];
+    if let Some(pos) = hdr_window.windows(7).position(|w| w == b"\x01vorbis") {
         if pos + 28 <= data.len() {
             let ch = data[pos + 11];
             let sr = read_u32_le(data, pos + 12).unwrap_or(0);

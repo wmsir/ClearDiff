@@ -149,15 +149,18 @@ impl RemoteBackend for WebDavClient {
         max_depth: Option<usize>,
     ) -> Result<Vec<RemoteEntry>, String> {
         let root_rel = normalize_remote_rel_path(sub_path);
+        let eff_max_depth = max_depth
+            .map(|m| m.min(crate::types::DEFAULT_MAX_REMOTE_DEPTH))
+            .unwrap_or(crate::types::DEFAULT_MAX_REMOTE_DEPTH);
         let mut results = Vec::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        let mut visited_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+        visited_dirs.insert(String::new());
         queue.push_back((String::new(), 0));
 
         while let Some((rel_dir, depth)) = queue.pop_front() {
-            if let Some(md) = max_depth {
-                if depth > md {
-                    continue;
-                }
+            if depth > eff_max_depth {
+                continue;
             }
             let query_path = join_remote_paths(&root_rel, &rel_dir);
             let children = self.propfind_depth_one(&query_path)?;
@@ -176,7 +179,7 @@ impl RemoteBackend for WebDavClient {
                     size,
                     modified_ms,
                 });
-                if is_dir && max_depth.is_none_or(|md| depth < md) {
+                if is_dir && depth < eff_max_depth && visited_dirs.insert(child_rel.clone()) {
                     queue.push_back((child_rel, depth + 1));
                 }
             }
@@ -371,7 +374,7 @@ fn parse_webdav_multistatus(
                     // Skip the directory itself
                     if trimmed != req_path && !trimmed.is_empty() {
                         let base_name = trimmed.rsplit('/').next().unwrap_or("").trim();
-                        if !base_name.is_empty() && base_name != "." && base_name != ".." {
+                        if crate::types::is_safe_remote_child_name(base_name) {
                             let dir_flag = is_dir || dec.ends_with('/');
                             items.push((base_name.to_string(), dir_flag, size, modified_ms));
                         }

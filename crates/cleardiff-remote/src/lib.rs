@@ -101,6 +101,12 @@ fn scan_local_side(
         if entry.depth() == 0 {
             continue;
         }
+        let ft = entry.file_type();
+        // Skip symlinks (when !follow_symlinks) and special files (FIFOs/sockets/devices) to
+        // prevent escaping root or hanging indefinitely on a FIFO during remote content compare.
+        if (!options.follow_symlinks && ft.is_symlink()) || (!ft.is_file() && !ft.is_dir()) {
+            continue;
+        }
         let Ok(rel_os) = entry.path().strip_prefix(root) else {
             continue;
         };

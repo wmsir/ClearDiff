@@ -253,18 +253,56 @@ function splitEscapedInlineComment(
 const MARKUP_ATTR_RE =
   /(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(&#?\w+;)|([A-Za-z_:@.#-][\w:@.#-]*)(?=\s*=)/g;
 
+const MAX_HIGHLIGHT_LINE_CHARS = 2000;
+
 function highlightMarkupLine(esc: string, allowSlashComment: boolean): string {
   const trimmed = esc.trimStart();
   if (allowSlashComment && trimmed.startsWith('//')) {
     return `<span class="tok-comment">${esc}</span>`;
   }
-  return esc.replace(
-    /(&lt;!--[\s\S]*?(?:--&gt;|$))|(&lt;\/?[A-Za-z_?!:][\w.:-]*)([\s\S]*?)(\/?&gt;)/g,
-    (_m, comment: string | undefined, openTag: string, attrs: string, closeTag: string) => {
-      if (comment) return `<span class="tok-comment">${comment}</span>`;
-      if (!attrs) {
-        return `<span class="tok-kw">${openTag}${closeTag}</span>`;
+  let out = '';
+  let pos = 0;
+  const len = esc.length;
+  while (pos < len) {
+    const lt = esc.indexOf('&lt;', pos);
+    if (lt < 0) {
+      out += esc.slice(pos);
+      break;
+    }
+    if (lt > pos) out += esc.slice(pos, lt);
+    // Comment `<!-- ... -->`
+    if (esc.startsWith('&lt;!--', lt)) {
+      const endComment = esc.indexOf('--&gt;', lt + 7);
+      if (endComment < 0) {
+        out += `<span class="tok-comment">${esc.slice(lt)}</span>`;
+        break;
       }
+      out += `<span class="tok-comment">${esc.slice(lt, endComment + 6)}</span>`;
+      pos = endComment + 6;
+      continue;
+    }
+    const gt = esc.indexOf('&gt;', lt + 4);
+    if (gt < 0) {
+      out += esc.slice(lt);
+      break;
+    }
+    const inner = esc.slice(lt + 4, gt);
+    const tagMatch = /^(\/?[A-Za-z_?!:][\w.:-]*)([\s\S]*?)$/.exec(inner);
+    if (!tagMatch) {
+      out += '&lt;';
+      pos = lt + 4;
+      continue;
+    }
+    const tagName = tagMatch[1];
+    let attrs = tagMatch[2];
+    let selfClose = '';
+    if (attrs.endsWith('/')) {
+      selfClose = '/';
+      attrs = attrs.slice(0, -1);
+    }
+    if (!attrs) {
+      out += `<span class="tok-kw">&lt;${tagName}${selfClose}&gt;</span>`;
+    } else {
       const hiAttrs = attrs.replace(
         MARKUP_ATTR_RE,
         (am, strTok: string | undefined, entTok: string | undefined, attrTok: string | undefined) => {
@@ -274,9 +312,11 @@ function highlightMarkupLine(esc: string, allowSlashComment: boolean): string {
           return am;
         },
       );
-      return `<span class="tok-kw">${openTag}</span>${hiAttrs}<span class="tok-kw">${closeTag}</span>`;
-    },
-  );
+      out += `<span class="tok-kw">&lt;${tagName}</span>${hiAttrs}<span class="tok-kw">${selfClose}&gt;</span>`;
+    }
+    pos = gt + 4;
+  }
+  return out;
 }
 
 const CSS_VALUE_RE =
@@ -502,12 +542,15 @@ const ESCAPED_PYTHON_TOKEN_RE =
 const ESCAPED_SQL_TOKEN_RE =
   /(&quot;(?:[^&]|&(?!quot;))*?&quot;|&#39;(?:[^&]|&(?!#39;))*?&#39;)|(--.*$)|(&#?\w+;)|\b(\d+(?:\.\d+)?)\b|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
 
+const ESCAPED_JSON_TOKEN_RE =
+  /(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;)(\s*:)?|(\/\/.*$)|(&#?\w+;)|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+
 /**
  * Lightweight, safe single-pass syntax highlighter for diff code lines (runs only on visible virtual rows).
  */
 export function highlightCodeLine(text: string, lang: string): string {
   const esc = escapeHtml(text);
-  if (!text || lang === 'plaintext') return esc;
+  if (!text || lang === 'plaintext' || text.length > MAX_HIGHLIGHT_LINE_CHARS) return esc;
 
   if (lang === 'html' || lang === 'xml' || lang === 'svg' || lang === 'vue') {
     return highlightMarkupLine(esc, lang === 'vue');
@@ -530,11 +573,29 @@ export function highlightCodeLine(text: string, lang: string): string {
   if (lang === 'json') {
     const trimmed = text.trimStart();
     if (trimmed.startsWith('//')) return `<span class="tok-comment">${esc}</span>`;
-    return esc
-      .replace(/(&quot;(?:[^&]|&(?!quot;))*&quot;)(\s*:)/g, '<span class="tok-key">$1</span>$2')
-      .replace(/(:\s*)(&quot;(?:[^&]|&(?!quot;))*&quot;)/g, '$1<span class="tok-str">$2</span>')
-      .replace(/\b(true|false|null)\b/g, '<span class="tok-kw">$1</span>')
-      .replace(/(:\s*)(-?\d+(?:\.\d+)?)/g, '$1<span class="tok-num">$2</span>');
+    return esc.replace(
+      ESCAPED_JSON_TOKEN_RE,
+      (
+        match,
+        strTok: string | undefined,
+        colonTok: string | undefined,
+        commentTok: string | undefined,
+        entTok: string | undefined,
+        kwTok: string | undefined,
+        numTok: string | undefined,
+      ) => {
+        if (strTok) {
+          return colonTok
+            ? `<span class="tok-key">${strTok}</span>${colonTok}`
+            : `<span class="tok-str">${strTok}</span>`;
+        }
+        if (commentTok) return `<span class="tok-comment">${commentTok}</span>`;
+        if (entTok) return entTok;
+        if (kwTok) return `<span class="tok-kw">${kwTok}</span>`;
+        if (numTok) return `<span class="tok-num">${numTok}</span>`;
+        return match;
+      },
+    );
   }
 
   const trimmed = text.trimStart();

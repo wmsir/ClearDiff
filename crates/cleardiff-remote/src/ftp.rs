@@ -1,8 +1,10 @@
 //! Pure-Rust FTP & Explicit FTPS client via `suppaftp` (`rustls` TLS backend).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Cursor, Read};
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{NaiveDateTime, TimeZone, Utc};
 use suppaftp::rustls::{ClientConfig, RootCertStore};
@@ -10,8 +12,9 @@ use suppaftp::types::FileType;
 use suppaftp::{FtpStream, RustlsConnector, RustlsFtpStream};
 
 use crate::types::{
-    join_remote_paths, normalize_remote_rel_path, RemoteBackend, RemoteEntry, RemoteProfile,
-    RemoteProtocol, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES,
+    is_safe_remote_child_name, join_remote_paths, normalize_remote_rel_path, reject_control_chars,
+    RemoteBackend, RemoteEntry, RemoteProfile, RemoteProtocol, RemoteSecret, RemoteTestResult,
+    DEFAULT_MAX_REMOTE_DEPTH, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES,
 };
 
 pub struct FtpClient {
@@ -155,16 +158,24 @@ impl FtpClient {
         if host.is_empty() {
             return Err("FTP 主机地址不能为空 / FTP host is required".into());
         }
+        reject_control_chars(&host, "FTP host")?;
+        if host.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#')) {
+            return Err("FTP 主机地址包含非法字符 / FTP host contains invalid characters".into());
+        }
+        let username = if profile.username.trim().is_empty() {
+            "anonymous".into()
+        } else {
+            profile.username.trim().to_string()
+        };
+        reject_control_chars(&username, "FTP username")?;
+        reject_control_chars(&secret.password, "FTP password")?;
+        reject_control_chars(&profile.base_path, "FTP base_path")?;
         let port = if profile.port == 0 { 21 } else { profile.port };
         let use_tls = profile.protocol == RemoteProtocol::Ftps || profile.use_tls;
         Ok(Self {
             host,
             port,
-            username: if profile.username.trim().is_empty() {
-                "anonymous".into()
-            } else {
-                profile.username.trim().to_string()
-            },
+            username,
             password: secret.password.clone(),
             base_path: normalize_remote_rel_path(&profile.base_path),
             use_tls,
@@ -172,11 +183,23 @@ impl FtpClient {
     }
 
     fn connect(&self) -> Result<AnyFtp, String> {
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+        const IO_TIMEOUT: Duration = Duration::from_secs(30);
         let addr = format!("{}:{}", self.host, self.port);
+        let sock_addr = addr
+            .to_socket_addrs()
+            .map_err(|e| format!("无法解析 FTP 主机地址 ({addr}): {e}"))?
+            .next()
+            .ok_or_else(|| format!("无法解析 FTP 主机地址 ({addr})"))?;
         let mut conn = if self.use_tls {
-            let stream = RustlsFtpStream::connect(&addr)
+            let stream = RustlsFtpStream::connect_timeout(sock_addr, CONNECT_TIMEOUT)
                 .map_err(|e| format!("无法连接 FTPS 服务器 ({addr}): {e}"))?;
-            let roots = RootCertStore::empty();
+            {
+                let sock = stream.get_ref();
+                let _ = sock.set_read_timeout(Some(IO_TIMEOUT));
+                let _ = sock.set_write_timeout(Some(IO_TIMEOUT));
+            }
+            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             #[allow(deprecated)]
             let provider = Arc::new(suppaftp::rustls::crypto::ring::default_provider());
             let tls_cfg = ClientConfig::builder_with_provider(provider)
@@ -190,8 +213,13 @@ impl FtpClient {
                 .map_err(|e| format!("FTPS TLS 握手失败: {e}"))?;
             AnyFtp::Tls(secured)
         } else {
-            let stream = FtpStream::connect(&addr)
+            let stream = FtpStream::connect_timeout(sock_addr, CONNECT_TIMEOUT)
                 .map_err(|e| format!("无法连接 FTP 服务器 ({addr}): {e}"))?;
+            {
+                let sock = stream.get_ref();
+                let _ = sock.set_read_timeout(Some(IO_TIMEOUT));
+                let _ = sock.set_write_timeout(Some(IO_TIMEOUT));
+            }
             AnyFtp::Plain(stream)
         };
         conn.login(&self.username, &self.password)?;
@@ -202,6 +230,7 @@ impl FtpClient {
 
 impl RemoteBackend for FtpClient {
     fn test_connection(&self, sub_path: &str) -> Result<RemoteTestResult, String> {
+        reject_control_chars(sub_path, "FTP path")?;
         let mut conn = self.connect()?;
         let target = join_remote_paths(&self.base_path, sub_path);
         let entries = conn.list_dir(&target)?;
@@ -227,21 +256,28 @@ impl RemoteBackend for FtpClient {
         sub_path: &str,
         max_depth: Option<usize>,
     ) -> Result<Vec<RemoteEntry>, String> {
+        reject_control_chars(sub_path, "FTP path")?;
         let mut conn = self.connect()?;
         let root_rel = join_remote_paths(&self.base_path, sub_path);
+        let eff_max_depth = max_depth
+            .map(|m| m.min(DEFAULT_MAX_REMOTE_DEPTH))
+            .unwrap_or(DEFAULT_MAX_REMOTE_DEPTH);
         let mut results = Vec::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        let mut visited_dirs: HashSet<String> = HashSet::new();
+        visited_dirs.insert(String::new());
         queue.push_back((String::new(), 0));
 
         while let Some((rel_dir, depth)) = queue.pop_front() {
-            if let Some(md) = max_depth {
-                if depth > md {
-                    continue;
-                }
+            if depth > eff_max_depth {
+                continue;
             }
             let query_dir = join_remote_paths(&root_rel, &rel_dir);
             let children = conn.list_dir(&query_dir)?;
             for (name, is_dir, size, modified_ms) in children {
+                if !is_safe_remote_child_name(&name) {
+                    continue;
+                }
                 if results.len() >= MAX_REMOTE_ENTRIES {
                     break;
                 }
@@ -256,7 +292,7 @@ impl RemoteBackend for FtpClient {
                     size,
                     modified_ms,
                 });
-                if is_dir && max_depth.is_none_or(|md| depth < md) {
+                if is_dir && depth < eff_max_depth && visited_dirs.insert(child_rel.clone()) {
                     queue.push_back((child_rel, depth + 1));
                 }
             }
@@ -269,6 +305,7 @@ impl RemoteBackend for FtpClient {
     }
 
     fn read_bytes(&self, full_rel_path: &str) -> Result<Vec<u8>, String> {
+        reject_control_chars(full_rel_path, "FTP path")?;
         let mut conn = self.connect()?;
         let path = join_remote_paths(&self.base_path, full_rel_path);
         let bytes = conn.retr_bytes(&path);
@@ -285,6 +322,7 @@ impl RemoteBackend for FtpClient {
     }
 
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
+        reject_control_chars(full_rel_path, "FTP path")?;
         let mut conn = self.connect()?;
         let path = join_remote_paths(&self.base_path, full_rel_path);
         if let Some((parent, _)) = path.rsplit_once('/') {
@@ -304,6 +342,7 @@ impl RemoteBackend for FtpClient {
     }
 
     fn create_dir(&self, full_rel_path: &str) -> Result<(), String> {
+        reject_control_chars(full_rel_path, "FTP path")?;
         let mut conn = self.connect()?;
         let path = join_remote_paths(&self.base_path, full_rel_path);
         let res = conn.mkdir(&path);
@@ -312,6 +351,7 @@ impl RemoteBackend for FtpClient {
     }
 
     fn delete_path(&self, full_rel_path: &str, is_dir: bool) -> Result<(), String> {
+        reject_control_chars(full_rel_path, "FTP path")?;
         let mut conn = self.connect()?;
         let path = join_remote_paths(&self.base_path, full_rel_path);
         let res = conn.remove(&path, is_dir);
@@ -327,6 +367,7 @@ struct FtpBatchReader<'a> {
 
 impl crate::types::RemoteReader for FtpBatchReader<'_> {
     fn read_bytes(&mut self, full_rel_path: &str) -> Result<Vec<u8>, String> {
+        reject_control_chars(full_rel_path, "FTP path")?;
         let path = join_remote_paths(&self.client.base_path, full_rel_path);
         if let Some(ref mut conn) = self.conn {
             if let Ok(bytes) = conn.retr_bytes(&path) {

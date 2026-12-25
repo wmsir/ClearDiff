@@ -366,9 +366,10 @@ pub fn apply_signed_revocation_attestation_with_key(
             .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
         atomic_write_bytes(&cache_path, json.as_bytes())?;
     } else if cache_path.is_file() {
-        // If server signs a fresh non-revoked attestation for the same license, clear stale cache.
+        // Require strictly newer checked_at timestamp so replaying an older pre-revocation
+        // signed attestation cannot wipe a newer local revocation cache.
         if let Some(prev) = load_verified_revocation_with_key(workspace_dir, pubkey_bytes) {
-            if prev.license_id == payload.license_id {
+            if prev.license_id == payload.license_id && payload.checked_at > prev.checked_at {
                 let _ = std::fs::remove_file(&cache_path);
             }
         }
