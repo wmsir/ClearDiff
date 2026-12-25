@@ -625,10 +625,10 @@ fn parse_canonical_date(s: &str) -> Option<(i32, u32, u32)> {
     None
 }
 
-fn build_column_rule_lut<'a>(
+fn build_column_rule_lut(
     columns_len: usize,
-    opts: &'a TableCompareOptions,
-) -> Vec<Option<&'a TableColumnRule>> {
+    opts: &TableCompareOptions,
+) -> Vec<Option<&TableColumnRule>> {
     let mut lut = vec![None; columns_len];
     if opts.column_rules.is_empty() {
         return lut;

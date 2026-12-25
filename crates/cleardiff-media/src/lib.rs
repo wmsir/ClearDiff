@@ -996,9 +996,10 @@ pub fn auto_align_rgba(left: &RgbaImage, right: &RgbaImage, max_shift: i32) -> I
         .reduce(
             || (0, 0, eval_offset(0, 0)),
             |a, b| {
-                if b.2 + 1e-6 < a.2 {
-                    b
-                } else if (b.2 - a.2).abs() <= 1e-6 && (b.0.abs() + b.1.abs()) < (a.0.abs() + a.1.abs()) {
+                if b.2 + 1e-6 < a.2
+                    || ((b.2 - a.2).abs() <= 1e-6
+                        && (b.0.abs() + b.1.abs()) < (a.0.abs() + a.1.abs()))
+                {
                     b
                 } else {
                     a
