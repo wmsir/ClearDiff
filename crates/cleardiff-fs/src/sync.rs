@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::compare::{FolderCompareResult, FolderDiffStatus};
 use crate::ops::{
-    batch_delete_files_with_mode, copy_path, delete_empty_dir_with_mode, resolve_confined_child,
-    validate_rel_path,
+    batch_delete_files_with_mode, copy_path_bulk, delete_empty_dir_with_mode,
+    resolve_confined_child_with_canon, validate_rel_path,
 };
+use rayon::prelude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -304,10 +305,23 @@ pub fn execute_folder_sync_with_options(
 
     let left_is_arch = is_archive_path(left_root);
     let right_is_arch = is_archive_path(right_root);
+    let canon_left = if left_is_arch {
+        left_root.to_path_buf()
+    } else {
+        std::fs::canonicalize(left_root).unwrap_or_else(|_| left_root.to_path_buf())
+    };
+    let canon_right = if right_is_arch {
+        right_root.to_path_buf()
+    } else {
+        std::fs::canonicalize(right_root).unwrap_or_else(|_| right_root.to_path_buf())
+    };
 
     let mut report = SyncExecutionReport::default();
 
-    // Perform copies first, then file deletions, then empty-directory removals (deepest first).
+    // Perform copies first (batched & parallelized for non-archive targets without per-file fsync),
+    // then file deletions, then empty-directory removals (deepest first).
+    let mut copy_jobs: Vec<(&'static str, String, std::path::PathBuf, std::path::PathBuf)> =
+        Vec::new();
     let mut file_deletes: Vec<(&SyncActionItem, std::path::PathBuf)> = Vec::new();
     let mut dir_deletes: Vec<(&SyncActionItem, std::path::PathBuf)> = Vec::new();
 
@@ -329,7 +343,7 @@ pub fn execute_folder_sync_with_options(
         let l_path = if left_is_arch {
             left_root.join(&safe_rel)
         } else {
-            match resolve_confined_child(left_root, &safe_rel) {
+            match resolve_confined_child_with_canon(left_root, &canon_left, &safe_rel) {
                 Ok(p) => p,
                 Err(e) => {
                     report
@@ -342,7 +356,7 @@ pub fn execute_folder_sync_with_options(
         let r_path = if right_is_arch {
             right_root.join(&safe_rel)
         } else {
-            match resolve_confined_child(right_root, &safe_rel) {
+            match resolve_confined_child_with_canon(right_root, &canon_right, &safe_rel) {
                 Ok(p) => p,
                 Err(e) => {
                     report
@@ -370,13 +384,7 @@ pub fn execute_folder_sync_with_options(
                 } else {
                     l_path
                 };
-                match copy_path(&src_path, &r_path) {
-                    Ok(n) => {
-                        report.copied_files += 1;
-                        report.bytes_transferred += n;
-                    }
-                    Err(e) => report.errors.push(format!("L→R {}: {e}", item.rel_path)),
-                }
+                copy_jobs.push(("L→R", item.rel_path.clone(), src_path, r_path));
             }
             SyncActionKind::CopyRightToLeft => {
                 if left_is_arch {
@@ -394,13 +402,7 @@ pub fn execute_folder_sync_with_options(
                 } else {
                     r_path
                 };
-                match copy_path(&src_path, &l_path) {
-                    Ok(n) => {
-                        report.copied_files += 1;
-                        report.bytes_transferred += n;
-                    }
-                    Err(e) => report.errors.push(format!("R→L {}: {e}", item.rel_path)),
-                }
+                copy_jobs.push(("R→L", item.rel_path.clone(), src_path, l_path));
             }
             SyncActionKind::DeleteLeft => {
                 if left_is_arch {
@@ -431,6 +433,30 @@ pub fn execute_folder_sync_with_options(
                 }
             }
             SyncActionKind::Conflict | SyncActionKind::Skip => {}
+        }
+    }
+
+    // 0. Execute planned file copies (parallelized for multi-file local copies without per-file fsync)
+    let any_arch = left_is_arch || right_is_arch;
+    let copy_results: Vec<(&'static str, String, CoreResult<u64>)> =
+        if !any_arch && copy_jobs.len() >= 8 {
+            copy_jobs
+                .par_iter()
+                .map(|(dir_lbl, rel, src, dst)| (*dir_lbl, rel.clone(), copy_path_bulk(src, dst)))
+                .collect()
+        } else {
+            copy_jobs
+                .iter()
+                .map(|(dir_lbl, rel, src, dst)| (*dir_lbl, rel.clone(), copy_path_bulk(src, dst)))
+                .collect()
+        };
+    for (dir_lbl, rel, res) in copy_results {
+        match res {
+            Ok(n) => {
+                report.copied_files += 1;
+                report.bytes_transferred += n;
+            }
+            Err(e) => report.errors.push(format!("{dir_lbl} {rel}: {e}")),
         }
     }
 

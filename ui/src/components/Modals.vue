@@ -987,6 +987,10 @@ const selectedFontPreset = computed({
   },
 });
 
+const DUP_PAGE_SIZE = 100;
+const dupDisplayLimit = ref(DUP_PAGE_SIZE);
+const visibleDupGroups = computed(() => dupGroups.value.slice(0, dupDisplayLimit.value));
+
 const dupWastedBytes = computed(() =>
   dupGroups.value.reduce((acc, g) => acc + g.size * Math.max(0, g.paths.length - 1), 0),
 );
@@ -1012,6 +1016,7 @@ async function scanDuplicates() {
   try {
     const groups = await findDuplicateFiles(root, { signal: abortCtrl.signal });
     if (seq !== dupScanSeq) return;
+    dupDisplayLimit.value = DUP_PAGE_SIZE;
     dupGroups.value = groups;
     dupSearched.value = true;
   } catch (err) {
@@ -1616,7 +1621,7 @@ function applyPreferences() {
         </div>
 
         <div v-else-if="dupGroups.length > 0" class="dup-groups">
-          <div v-for="group in dupGroups" :key="group.sha256" class="dup-group-card">
+          <div v-for="group in visibleDupGroups" :key="group.sha256" class="dup-group-card">
             <div class="dup-group-head">
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
                 <span class="stat-pill purple">{{ group.paths.length }} {{ t('dupCopiesUnit') }}</span>
@@ -1655,6 +1660,22 @@ function applyPreferences() {
                 </div>
               </div>
             </div>
+          </div>
+          <div
+            v-if="dupGroups.length > dupDisplayLimit"
+            style="display: flex; align-items: center; justify-content: center; gap: 10px; padding: 10px 0"
+          >
+            <span style="font-size: 12px; color: var(--text-muted)">
+              {{
+                tr(
+                  `已显示 ${visibleDupGroups.length} / ${dupGroups.length} 组`,
+                  `Showing ${visibleDupGroups.length} / ${dupGroups.length} groups`,
+                )
+              }}
+            </span>
+            <button class="btn sm" @click="dupDisplayLimit += DUP_PAGE_SIZE">
+              {{ tr(`加载更多 (+${Math.min(DUP_PAGE_SIZE, dupGroups.length - dupDisplayLimit)})`, `Show more (+${Math.min(DUP_PAGE_SIZE, dupGroups.length - dupDisplayLimit)})`) }}
+            </button>
           </div>
         </div>
       </div>

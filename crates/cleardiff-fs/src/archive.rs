@@ -278,7 +278,7 @@ fn scan_zip_archive(
     let mut map = BTreeMap::new();
 
     for i in 0..zip.len() {
-        let Ok(entry) = zip.by_index(i) else {
+        let Ok(entry) = zip.by_index_raw(i) else {
             continue;
         };
         let Some(trimmed) = normalize_archive_rel(entry.name()) else {
@@ -689,10 +689,36 @@ pub fn read_archive_entry_bytes(archive_path: &Path, entry_rel: &str) -> CoreRes
     }
 }
 
-fn read_zip_entry(archive_path: &Path, target_rel: &str) -> CoreResult<Vec<u8>> {
-    let file = File::open(archive_path)?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|e| CoreError::ParseError(format!("读取 ZIP 压缩包失败: {e}")))?;
+struct CachedZipHandle {
+    path: PathBuf,
+    len: u64,
+    mtime_nanos: u128,
+    archive: zip::ZipArchive<File>,
+}
+
+const ZIP_HANDLE_CACHE_CAP: usize = 4;
+
+thread_local! {
+    static ZIP_HANDLE_CACHE: std::cell::RefCell<Vec<CachedZipHandle>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn zip_file_stamp(archive_path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(archive_path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_nanos))
+}
+
+fn read_from_zip_handle(
+    zip: &mut zip::ZipArchive<File>,
+    archive_path: &Path,
+    target_rel: &str,
+) -> CoreResult<Vec<u8>> {
     let label = format!("{}!/{target_rel}", archive_path.display());
 
     // Fast path: direct lookup by canonical relative path
@@ -719,6 +745,48 @@ fn read_zip_entry(archive_path: &Path, target_rel: &str) -> CoreResult<Vec<u8>> 
     }
 
     Err(CoreError::NotFound(label))
+}
+
+fn read_zip_entry(archive_path: &Path, target_rel: &str) -> CoreResult<Vec<u8>> {
+    let stamp = zip_file_stamp(archive_path);
+    ZIP_HANDLE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some((len, mtime_nanos)) = stamp {
+            if let Some(pos) = cache.iter().position(|c| {
+                c.path == archive_path && c.len == len && c.mtime_nanos == mtime_nanos
+            }) {
+                if pos > 0 {
+                    let item = cache.remove(pos);
+                    cache.insert(0, item);
+                }
+                return read_from_zip_handle(&mut cache[0].archive, archive_path, target_rel);
+            }
+        }
+
+        let file = File::open(archive_path)?;
+        let mut zip = zip::ZipArchive::new(file)
+            .map_err(|e| CoreError::ParseError(format!("读取 ZIP 压缩包失败: {e}")))?;
+        let result = read_from_zip_handle(&mut zip, archive_path, target_rel);
+
+        if let Some((len, mtime_nanos)) = stamp {
+            if let Some(old_pos) = cache.iter().position(|c| c.path == archive_path) {
+                cache.remove(old_pos);
+            }
+            if cache.len() >= ZIP_HANDLE_CACHE_CAP {
+                cache.pop();
+            }
+            cache.insert(
+                0,
+                CachedZipHandle {
+                    path: archive_path.to_path_buf(),
+                    len,
+                    mtime_nanos,
+                    archive: zip,
+                },
+            );
+        }
+        result
+    })
 }
 
 fn read_tar_entry<R: Read>(

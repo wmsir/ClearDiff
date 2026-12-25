@@ -17,12 +17,16 @@ fn profiles_path(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join(PROFILES_FILE)
 }
 
-pub fn load_profiles(workspace_dir: &Path, portable: bool) -> Vec<RemoteProfile> {
+fn load_profiles_raw(workspace_dir: &Path) -> Vec<RemoteProfile> {
     let raw = match fs::read_to_string(profiles_path(workspace_dir)) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    let mut profiles: Vec<RemoteProfile> = serde_json::from_str(&raw).unwrap_or_default();
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn load_profiles(workspace_dir: &Path, portable: bool) -> Vec<RemoteProfile> {
+    let mut profiles = load_profiles_raw(workspace_dir);
     for p in &mut profiles {
         p.has_secret = credential_store::load_secret(
             REMOTE_KEYRING_SERVICE,
@@ -91,7 +95,7 @@ pub fn upsert_profile(
     )
     .is_some();
 
-    let mut list = load_profiles(workspace_dir, portable);
+    let mut list = load_profiles_raw(workspace_dir);
     if let Some(slot) = list.iter_mut().find(|p| p.id == profile.id) {
         *slot = profile.clone();
     } else {
@@ -102,7 +106,7 @@ pub fn upsert_profile(
 }
 
 pub fn delete_profile(workspace_dir: &Path, portable: bool, id: &str) -> Result<bool, String> {
-    let mut list = load_profiles(workspace_dir, portable);
+    let mut list = load_profiles_raw(workspace_dir);
     let before = list.len();
     list.retain(|p| p.id != id);
     credential_store::delete_secret(REMOTE_KEYRING_SERVICE, id, workspace_dir, portable);
@@ -130,8 +134,8 @@ pub fn resolve_remote_uri(
 ) -> Result<(RemoteProfile, RemoteSecret, String), String> {
     let (profile_id, sub_path) =
         parse_remote_uri(uri).ok_or_else(|| format!("无效的远程路径: {uri}"))?;
-    let profiles = load_profiles(workspace_dir, portable);
-    let profile = profiles
+    let profiles = load_profiles_raw(workspace_dir);
+    let mut profile = profiles
         .into_iter()
         .find(|p| p.id == profile_id)
         .ok_or_else(|| {
@@ -140,5 +144,8 @@ pub fn resolve_remote_uri(
             )
         })?;
     let secret = load_secret_for_profile(workspace_dir, portable, &profile.id);
+    profile.has_secret = !secret.password.is_empty()
+        || !secret.private_key_passphrase.is_empty()
+        || !secret.session_token.is_empty();
     Ok((profile, secret, sub_path))
 }

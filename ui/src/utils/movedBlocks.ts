@@ -48,13 +48,17 @@ export type ExtendedTextDiffResult = Omit<TextDiffResult, 'rows' | 'hunks' | 'st
 const MAX_BUCKET = 32;
 
 function hasClosingQuote(line: string, start: number, quote: string): boolean {
-  for (let j = start; j < line.length; j++) {
-    const ch = line[j];
-    if (ch === '\\' && j + 1 < line.length) {
-      j++;
-      continue;
+  let idx = line.indexOf(quote, start);
+  while (idx >= 0) {
+    // Count preceding consecutive backslashes to check if escaped
+    let bs = 0;
+    let k = idx - 1;
+    while (k >= start && line.charCodeAt(k) === 92) {
+      bs++;
+      k--;
     }
-    if (ch === quote) return true;
+    if ((bs & 1) === 0) return true;
+    idx = line.indexOf(quote, idx + 1);
   }
   return false;
 }
@@ -216,11 +220,19 @@ export function annotateMovedBlocks(
     return ext;
   }
 
+  const nowFn = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const deadline = nowFn() + 250;
+  let timedOut = false;
+
   const rightIndex = new Map<string, Array<[number, number]> | null>();
-  for (let rs = 0; rs < rightSegs.length; rs++) {
+  for (let rs = 0; rs < rightSegs.length && !timedOut; rs++) {
     const rseg = rightSegs[rs];
     if (rseg.length < minLen) continue;
     for (let ro = 0; ro <= rseg.length - minLen; ro++) {
+      if ((ro & 255) === 0 && nowFn() > deadline) {
+        timedOut = true;
+        break;
+      }
       const k = windowKey(rseg, ro, minLen);
       const bucket = rightIndex.get(k);
       if (bucket === null) continue;
@@ -245,13 +257,14 @@ export function annotateMovedBlocks(
   }
 
   const matches: RawMatch[] = [];
-  const deadline = typeof performance !== 'undefined' ? performance.now() + 250 : Date.now() + 250;
-  for (let ls = 0; ls < leftSegs.length; ls++) {
+  for (let ls = 0; ls < leftSegs.length && !timedOut; ls++) {
     const lseg = leftSegs[ls];
     if (lseg.length < minLen) continue;
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (now > deadline) break;
     for (let lo = 0; lo <= lseg.length - minLen; lo++) {
+      if ((lo & 255) === 0 && nowFn() > deadline) {
+        timedOut = true;
+        break;
+      }
       const k = windowKey(lseg, lo, minLen);
       const bucket = rightIndex.get(k);
       if (!bucket) continue;

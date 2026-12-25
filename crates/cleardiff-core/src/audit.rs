@@ -169,20 +169,41 @@ pub fn read_recent_audit_entries(
     limit: usize,
 ) -> Vec<AuditLogEntry> {
     let path = resolve_audit_log_path(workspace_dir, custom_path);
-    let Ok(f) = File::open(&path) else {
+    let Ok(mut f) = File::open(&path) else {
         return Vec::new();
     };
     let cap = limit.max(1);
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // Tail-seek for large audit logs so UI queries don't parse up to 16 MB from offset 0.
+    let tail_budget = (cap as u64).saturating_mul(2048).clamp(64 * 1024, 2 * 1024 * 1024);
+    let seek_start = file_len.saturating_sub(tail_budget);
     let mut ring = std::collections::VecDeque::with_capacity(cap.min(512));
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<AuditLogEntry>(&line) {
-            if ring.len() == cap {
-                ring.pop_front();
+    if seek_start > 0 && f.seek(SeekFrom::Start(seek_start)).is_ok() {
+        let mut br = BufReader::new(f);
+        let mut discard = String::new();
+        let _ = br.read_line(&mut discard); // drop partial first line
+        for line in br.lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
             }
-            ring.push_back(entry);
+            if let Ok(entry) = serde_json::from_str::<AuditLogEntry>(&line) {
+                if ring.len() == cap {
+                    ring.pop_front();
+                }
+                ring.push_back(entry);
+            }
+        }
+    } else {
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(entry) = serde_json::from_str::<AuditLogEntry>(&line) {
+                if ring.len() == cap {
+                    ring.pop_front();
+                }
+                ring.push_back(entry);
+            }
         }
     }
     let mut entries: Vec<AuditLogEntry> = ring.into_iter().collect();

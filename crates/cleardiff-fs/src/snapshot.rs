@@ -103,15 +103,29 @@ pub fn create_folder_snapshot(
                 && !item.meta.is_dir
                 && item.meta.size <= MAX_HASH_FILE_BYTES
             {
-                let c = item
-                    .meta
-                    .crc32
-                    .or_else(|| compute_file_crc32(&item).ok());
-                let h = item
-                    .sha256
-                    .or_else(|| compute_file_sha256(&item).ok())
-                    .map(|d| hex_encode_32(&d));
-                (c, h)
+                if item.meta.crc32.is_none()
+                    && item.sha256.is_none()
+                    && !item.meta.is_archive_entry
+                {
+                    // Single streaming pass computes both CRC32 and SHA-256 (avoids reading file twice)
+                    match compute_file_checksum(Path::new(&item.meta.full_path)) {
+                        Ok(dto) => (
+                            u32::from_str_radix(&dto.crc32, 16).ok(),
+                            Some(dto.sha256),
+                        ),
+                        Err(_) => (None, None),
+                    }
+                } else {
+                    let c = item
+                        .meta
+                        .crc32
+                        .or_else(|| compute_file_crc32(&item).ok());
+                    let h = item
+                        .sha256
+                        .or_else(|| compute_file_sha256(&item).ok())
+                        .map(|d| hex_encode_32(&d));
+                    (c, h)
+                }
             } else {
                 (item.meta.crc32, item.sha256.map(|d| hex_encode_32(&d)))
             };

@@ -161,6 +161,18 @@ pub fn join_remote_paths(base: &str, sub: &str) -> String {
     }
 }
 
+pub trait RemoteReader {
+    fn read_bytes(&mut self, full_rel_path: &str) -> Result<Vec<u8>, String>;
+}
+
+struct DefaultRemoteReader<'a, B: RemoteBackend + ?Sized>(&'a B);
+
+impl<B: RemoteBackend + ?Sized> RemoteReader for DefaultRemoteReader<'_, B> {
+    fn read_bytes(&mut self, full_rel_path: &str) -> Result<Vec<u8>, String> {
+        self.0.read_bytes(full_rel_path)
+    }
+}
+
 pub trait RemoteBackend: Send + Sync {
     fn test_connection(&self, sub_path: &str) -> Result<RemoteTestResult, String>;
     fn list_recursive(
@@ -169,6 +181,11 @@ pub trait RemoteBackend: Send + Sync {
         max_depth: Option<usize>,
     ) -> Result<Vec<RemoteEntry>, String>;
     fn read_bytes(&self, full_rel_path: &str) -> Result<Vec<u8>, String>;
+    /// Opens a reusable read session (reusing TCP/SSH/FTP connections across bulk file comparisons).
+    /// Backends that already pool connections (HTTP/WebDAV/S3) inherit the default delegation.
+    fn open_reader(&self) -> Result<Box<dyn RemoteReader + '_>, String> {
+        Ok(Box::new(DefaultRemoteReader(self)))
+    }
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String>;
     fn create_dir(&self, full_rel_path: &str) -> Result<(), String>;
     fn delete_path(&self, full_rel_path: &str, is_dir: bool) -> Result<(), String>;

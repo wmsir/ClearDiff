@@ -379,11 +379,47 @@ pub fn compare_git_refs(
         }
 
         if need_untracked {
-            for rel in untracked_paths {
-                if seen_paths.contains(&rel) {
-                    continue;
-                }
-                let (lines, is_binary) = inspect_working_tree_file_lines(&root, &rel);
+            let pending: Vec<String> = untracked_paths
+                .into_iter()
+                .filter(|rel| !seen_paths.contains(rel))
+                .collect();
+            let inspected: Vec<(String, usize, bool)> = if pending.len() >= 16 {
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8);
+                let chunk_sz = pending.len().div_ceil(workers).max(1);
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = pending
+                        .chunks(chunk_sz)
+                        .map(|chunk| {
+                            s.spawn(|| {
+                                chunk
+                                    .iter()
+                                    .map(|rel| {
+                                        let (lines, is_binary) =
+                                            inspect_working_tree_file_lines(&root, rel);
+                                        (rel.clone(), lines, is_binary)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap_or_default())
+                        .collect()
+                })
+            } else {
+                pending
+                    .into_iter()
+                    .map(|rel| {
+                        let (lines, is_binary) = inspect_working_tree_file_lines(&root, &rel);
+                        (rel, lines, is_binary)
+                    })
+                    .collect()
+            };
+            for (rel, lines, is_binary) in inspected {
                 if right_is_wt {
                     files.push(GitChangedFile {
                         path: rel,
@@ -407,7 +443,7 @@ pub fn compare_git_refs(
         }
     }
 
-    files.sort_by_key(|f| f.path.to_lowercase());
+    files.sort_by_cached_key(|f| f.path.to_lowercase());
 
     let mut stats = GitCompareStats {
         total_files: files.len(),

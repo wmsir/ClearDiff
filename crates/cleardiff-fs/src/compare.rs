@@ -313,15 +313,8 @@ pub(crate) fn scan_directory_cancellable(
         let ft = entry.file_type();
         // When not following symlinks, skip symlinks, Windows reparse points/junctions,
         // FIFOs, sockets, and device nodes so we never leak external files or hang on FIFOs.
-        if !opts.follow_symlinks {
-            if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
-                continue;
-            }
-            if let Ok(sym_meta) = std::fs::symlink_metadata(entry.path()) {
-                if is_symlink_or_reparse(&sym_meta) {
-                    continue;
-                }
-            }
+        if !opts.follow_symlinks && (ft.is_symlink() || (!ft.is_dir() && !ft.is_file())) {
+            continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
             continue;
@@ -338,7 +331,15 @@ pub(crate) fn scan_directory_cancellable(
             }
         }
 
+        // WalkDir with follow_links(false) reuses FindNextFileW metadata on Windows and lstat on Unix.
         let meta = entry.metadata().ok();
+        if !opts.follow_symlinks {
+            if let Some(ref m) = meta {
+                if is_symlink_or_reparse(m) {
+                    continue;
+                }
+            }
+        }
         let size = meta
             .as_ref()
             .map(|m| if is_dir { 0 } else { m.len() })
@@ -443,8 +444,7 @@ fn compute_file_crc32_cancellable(
         let bytes = read_item_bytes(item)?;
         return Ok(crc32fast::hash(&bytes));
     }
-    let f = File::open(&item.meta.full_path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut reader = File::open(&item.meta.full_path)?;
     let mut hasher = crc32fast::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -480,8 +480,7 @@ fn compute_file_sha256_cancellable(
         h.update(&bytes);
         return Ok(h.finalize().into());
     }
-    let f = File::open(&item.meta.full_path)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut reader = File::open(&item.meta.full_path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -528,8 +527,8 @@ fn compare_binary_streams_cancellable(
     if left.meta.is_archive_entry || right.meta.is_archive_entry {
         return Ok(read_item_bytes(left)? == read_item_bytes(right)?);
     }
-    let mut fl = BufReader::with_capacity(64 * 1024, File::open(&left.meta.full_path)?);
-    let mut fr = BufReader::with_capacity(64 * 1024, File::open(&right.meta.full_path)?);
+    let mut fl = File::open(&left.meta.full_path)?;
+    let mut fr = File::open(&right.meta.full_path)?;
     let mut bl = [0u8; 64 * 1024];
     let mut br = [0u8; 64 * 1024];
     loop {
@@ -1718,69 +1717,91 @@ fn read_node_text_for_patch(meta: &SideFileMeta) -> Option<String> {
 /// in a folder comparison result (capped at `max_files` text files and 2 MB per file).
 pub fn export_folder_diff_patch(result: &FolderCompareResult, max_files: usize) -> String {
     let cap = max_files.clamp(1, 500);
-    let mut out = String::with_capacity(4096);
-    let mut emitted = 0usize;
+    let candidates: Vec<&FolderEntry> = result
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && e.status != FolderDiffStatus::Same)
+        .take(cap)
+        .collect();
 
-    for e in &result.entries {
-        if e.is_dir || e.status == FolderDiffStatus::Same || emitted >= cap {
-            continue;
-        }
-        let rel = &e.rel_path;
-        let l_header = format!("a/{rel}");
-        let r_header = format!("b/{rel}");
-        match (&e.left, &e.right) {
-            (Some(lm), Some(rm)) if !lm.is_dir && !rm.is_dir => {
-                match (read_node_text_for_patch(lm), read_node_text_for_patch(rm)) {
-                    (Some(lt), Some(rt)) => {
-                        let patch =
-                            cleardiff_diff::export_unified_patch(&l_header, &r_header, &lt, &rt, 3);
-                        if !patch.trim().is_empty() {
-                            let _ = writeln!(out, "diff --git {l_header} {r_header}");
-                            out.push_str(&patch);
-                            if !patch.ends_with('\n') {
-                                out.push('\n');
+    let chunks: Vec<String> = candidates
+        .par_iter()
+        .map(|e| {
+            let mut chunk = String::new();
+            let rel = &e.rel_path;
+            let l_header = format!("a/{rel}");
+            let r_header = format!("b/{rel}");
+            match (&e.left, &e.right) {
+                (Some(lm), Some(rm)) if !lm.is_dir && !rm.is_dir => {
+                    match (read_node_text_for_patch(lm), read_node_text_for_patch(rm)) {
+                        (Some(lt), Some(rt)) => {
+                            let patch = cleardiff_diff::export_unified_patch(
+                                &l_header, &r_header, &lt, &rt, 3,
+                            );
+                            if !patch.trim().is_empty() {
+                                let _ = writeln!(chunk, "diff --git {l_header} {r_header}");
+                                chunk.push_str(&patch);
+                                if !patch.ends_with('\n') {
+                                    chunk.push('\n');
+                                }
                             }
-                            emitted += 1;
+                        }
+                        _ => {
+                            let _ =
+                                writeln!(chunk, "Binary files {l_header} and {r_header} differ");
                         }
                     }
-                    _ => {
-                        let _ = writeln!(out, "Binary files {l_header} and {r_header} differ");
-                        emitted += 1;
-                    }
                 }
-            }
-            (Some(lm), None) if !lm.is_dir => {
-                if let Some(lt) = read_node_text_for_patch(lm) {
-                    let patch = cleardiff_diff::export_unified_patch(&l_header, "/dev/null", &lt, "", 3);
-                    if !patch.trim().is_empty() {
-                        let _ = writeln!(out, "diff --git {l_header} {r_header}");
-                        out.push_str(&patch);
-                        if !patch.ends_with('\n') {
-                            out.push('\n');
+                (Some(lm), None) if !lm.is_dir => {
+                    if let Some(lt) = read_node_text_for_patch(lm) {
+                        let patch = cleardiff_diff::export_unified_patch(
+                            &l_header,
+                            "/dev/null",
+                            &lt,
+                            "",
+                            3,
+                        );
+                        if !patch.trim().is_empty() {
+                            let _ = writeln!(chunk, "diff --git {l_header} {r_header}");
+                            chunk.push_str(&patch);
+                            if !patch.ends_with('\n') {
+                                chunk.push('\n');
+                            }
                         }
-                        emitted += 1;
+                    } else {
+                        let _ = writeln!(chunk, "Only in left (binary): {rel}");
                     }
-                } else {
-                    let _ = writeln!(out, "Only in left (binary): {rel}");
                 }
-            }
-            (None, Some(rm)) if !rm.is_dir => {
-                if let Some(rt) = read_node_text_for_patch(rm) {
-                    let patch = cleardiff_diff::export_unified_patch("/dev/null", &r_header, "", &rt, 3);
-                    if !patch.trim().is_empty() {
-                        let _ = writeln!(out, "diff --git {l_header} {r_header}");
-                        out.push_str(&patch);
-                        if !patch.ends_with('\n') {
-                            out.push('\n');
+                (None, Some(rm)) if !rm.is_dir => {
+                    if let Some(rt) = read_node_text_for_patch(rm) {
+                        let patch = cleardiff_diff::export_unified_patch(
+                            "/dev/null",
+                            &r_header,
+                            "",
+                            &rt,
+                            3,
+                        );
+                        if !patch.trim().is_empty() {
+                            let _ = writeln!(chunk, "diff --git {l_header} {r_header}");
+                            chunk.push_str(&patch);
+                            if !patch.ends_with('\n') {
+                                chunk.push('\n');
+                            }
                         }
-                        emitted += 1;
+                    } else {
+                        let _ = writeln!(chunk, "Only in right (binary): {rel}");
                     }
-                } else {
-                    let _ = writeln!(out, "Only in right (binary): {rel}");
                 }
+                _ => {}
             }
-            _ => {}
-        }
+            chunk
+        })
+        .collect();
+
+    let total_len: usize = chunks.iter().map(String::len).sum();
+    let mut out = String::with_capacity(total_len.max(4096));
+    for c in chunks {
+        out.push_str(&c);
     }
     out
 }

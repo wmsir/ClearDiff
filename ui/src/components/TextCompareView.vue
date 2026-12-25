@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import { t, tr } from '../i18n';
-import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentText';
+import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentKinds';
 import {
   diffTexts,
   exportTextDiffHtml,
@@ -323,7 +323,7 @@ const rightLang = ref('plaintext');
 const filterMode = ref<'all' | 'diffs' | 'context' | 'same'>('all');
 const viewMode = ref<ViewMode>('sideBySide');
 const collapseUnchanged = ref(false);
-const expandedFolds = ref<Set<string>>(new Set());
+const expandedFolds = shallowRef<Set<string>>(new Set());
 const hoveredHunkId = ref<number | null>(null);
 const editRawMode = ref(false);
 const wordWrap = ref(Boolean(props.wordWrap));
@@ -752,8 +752,9 @@ function inferLanguage(hint: string, content: string): string {
   if (fromHint !== 'plaintext') return fromHint;
   const trimmed = content.trim();
   if (
-    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    trimmed.length <= 64 * 1024 &&
+    ((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']')))
   ) {
     try {
       JSON.parse(trimmed);
@@ -1531,6 +1532,7 @@ async function loadBoth() {
 
 // ---------- Unsaved Draft Auto-Recovery ----------
 const pendingDraft = ref<TextCompareDraftSnapshot | null>(null);
+let pendingDraftKey: string | null = null;
 let draftSaveTimer: number | null = null;
 /** Key under which THIS view last stored a draft (so it can be moved/cleared when paths change). */
 let lastSavedDraftKey: string | null = null;
@@ -1604,16 +1606,19 @@ function scheduleDraftSave() {
 function checkRecoverableDraft() {
   if (leftDirty.value || rightDirty.value) {
     pendingDraft.value = null;
+    pendingDraftKey = null;
     return;
   }
   const key = currentDraftKey();
   if (!key) {
     pendingDraft.value = null;
+    pendingDraftKey = null;
     return;
   }
   const draft = loadDraftSnapshot<TextCompareDraftSnapshot>(key);
   if (!draft) {
     pendingDraft.value = null;
+    pendingDraftKey = null;
     return;
   }
   const leftChanged = draft.leftDirty && draft.leftText !== leftText.value;
@@ -1621,8 +1626,10 @@ function checkRecoverableDraft() {
   if (!leftChanged && !rightChanged) {
     clearDraftSnapshot(key);
     pendingDraft.value = null;
+    pendingDraftKey = null;
     return;
   }
+  pendingDraftKey = key;
   pendingDraft.value = draft;
 }
 
@@ -1666,11 +1673,9 @@ watch([leftPathInput, rightPathInput], () => {
     clearOwnDraft();
     if (leftDirty.value || rightDirty.value) scheduleDraftSave();
   }
-  if (pendingDraft.value && key !== null) {
-    const stillSame = loadDraftSnapshot<TextCompareDraftSnapshot>(key);
-    if (!stillSame) pendingDraft.value = null;
-  } else if (key === null) {
+  if (pendingDraft.value && key !== pendingDraftKey) {
     pendingDraft.value = null;
+    pendingDraftKey = null;
   }
 });
 
@@ -2284,12 +2289,17 @@ function visualLineColumns(text: string | null | undefined, tabSize = 4): number
   if (!text) return 0;
   let cols = 0;
   const tab = Math.max(1, tabSize);
-  for (let i = 0; i < text.length; i++) {
-    const cp = text.codePointAt(i)!;
-    if (cp > 0xffff) i++;
-    if (cp === 9) {
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch >= 0x20 && ch <= 0x7e) {
+      cols += 1;
+    } else if (ch === 9) {
       cols += tab - (cols % tab);
-    } else if (cp > 0x2e7f) {
+    } else if (ch >= 0xd800 && ch <= 0xdbff) {
+      i++;
+      cols += 2;
+    } else if (ch > 0x2e7f) {
       cols += 2;
     } else {
       cols += 1;
@@ -2303,10 +2313,16 @@ const maxLineCols = computed<number>(() => {
   const tabSz = props.tabSize || 4;
   let max = 0;
   for (let i = 0; i < rows.length; i++) {
-    const l = visualLineColumns(rows[i].leftText, tabSz);
-    const r = visualLineColumns(rows[i].rightText, tabSz);
-    if (l > max) max = l;
-    if (r > max) max = r;
+    const lt = rows[i].leftText;
+    if (lt && lt.length * tabSz > max) {
+      const l = visualLineColumns(lt, tabSz);
+      if (l > max) max = l;
+    }
+    const rt = rows[i].rightText;
+    if (rt && rt.length * tabSz > max) {
+      const r = visualLineColumns(rt, tabSz);
+      if (r > max) max = r;
+    }
   }
   return max;
 });
@@ -2338,9 +2354,15 @@ const codeInnerStyle = computed<Record<string, string> | undefined>(() => {
   return { transform: `translateX(-${hScrollPx.value}px)` };
 });
 
+let hScrollRafId: number | null = null;
+
 function onHScrollBar() {
-  if (!hScrollBarRef.value) return;
-  hScrollPx.value = hScrollBarRef.value.scrollLeft;
+  if (hScrollRafId !== null) return;
+  hScrollRafId = window.requestAnimationFrame(() => {
+    hScrollRafId = null;
+    if (!hScrollBarRef.value) return;
+    hScrollPx.value = hScrollBarRef.value.scrollLeft;
+  });
 }
 
 function onWorkspaceWheel(ev: WheelEvent) {
@@ -2684,7 +2706,12 @@ function updateRibbonsNow() {
   if (totalH > 0) {
     const topPct = Math.max(0, Math.min(100, (sc.scrollTop / totalH) * 100));
     const heightPct = Math.max(4, Math.min(100, (sc.clientHeight / totalH) * 100));
-    viewportThumb.value = { topPct, heightPct };
+    if (
+      Math.abs(viewportThumb.value.topPct - topPct) > 0.01 ||
+      Math.abs(viewportThumb.value.heightPct - heightPct) > 0.01
+    ) {
+      viewportThumb.value = { topPct, heightPct };
+    }
   }
 
   if (viewMode.value !== 'sideBySide' || editRawMode.value || !diffResult.value) {
@@ -2700,13 +2727,20 @@ function updateRibbonsNow() {
 
   const scRect = sc.getBoundingClientRect();
   const midRect = midEl.getBoundingClientRect();
+  const nextLeft = midRect.left - scRect.left;
   const w = Math.max(1, Math.round(midRect.width));
   const vh = Math.max(1, sc.clientHeight);
-  ribbonBox.value = {
-    left: midRect.left - scRect.left,
-    width: w,
-    height: vh,
-  };
+  if (
+    ribbonBox.value.left !== nextLeft ||
+    ribbonBox.value.width !== w ||
+    ribbonBox.value.height !== vh
+  ) {
+    ribbonBox.value = {
+      left: nextLeft,
+      width: w,
+      height: vh,
+    };
+  }
 
   const spans = hunkRowSpans.value;
   if (spans.length === 0) {
@@ -3690,6 +3724,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeydown);
   window.removeEventListener('click', handleDocumentClick);
   if (ribbonRafId != null) window.cancelAnimationFrame(ribbonRafId);
+  if (hScrollRafId != null) window.cancelAnimationFrame(hScrollRafId);
   if (recomputeTimer != null) window.clearTimeout(recomputeTimer);
   if (flashMovedTimer != null) window.clearTimeout(flashMovedTimer);
   if (findDebounceTimer != null) window.clearTimeout(findDebounceTimer);
@@ -4373,7 +4408,7 @@ onBeforeUnmount(() => {
         class="td-scroll"
         :class="{ wrap: wordWrap }"
         :style="scrollPaneStyle"
-        @scroll="onScroll"
+        @scroll.passive="onScroll"
       >
         <div
           v-if="activeItemCount > 0"
@@ -4951,7 +4986,7 @@ onBeforeUnmount(() => {
       ref="hScrollBarRef"
       class="td-hscroll-bar"
       :title="tr('横向滚动长行（也支持 Shift+滚轮）', 'Horizontal scroll for long lines (Shift+Wheel)')"
-      @scroll="onHScrollBar"
+      @scroll.passive="onHScrollBar"
     >
       <div :style="{ width: `${hScrollContentWidth}px`, height: '1px' }" />
     </div>
@@ -5693,7 +5728,6 @@ onBeforeUnmount(() => {
 .code-line-inner {
   display: inline-block;
   min-width: 100%;
-  will-change: transform;
 }
 .td-scroll.wrap .td-code,
 .td-scroll.wrap .td-ucode {
@@ -5704,7 +5738,6 @@ onBeforeUnmount(() => {
 }
 .td-scroll.wrap .code-line-inner {
   display: inline;
-  will-change: auto;
 }
 .td-code.editing {
   padding: 0 2px;

@@ -371,6 +371,8 @@ function clearSort() {
   sortCol.value = null;
 }
 
+const tableCellCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 function compareTableCellValues(aRaw: string, bRaw: string, dir: 'asc' | 'desc'): number {
   const a = aRaw.trim();
   const b = bRaw.trim();
@@ -382,7 +384,7 @@ function compareTableCellValues(aRaw: string, bRaw: string, dir: 'asc' | 'desc')
   const cmp =
     Number.isFinite(an) && Number.isFinite(bn)
       ? an - bn
-      : a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+      : tableCellCollator.compare(a, b);
   return dir === 'asc' ? cmp : -cmp;
 }
 
@@ -594,6 +596,9 @@ const renderRows = computed(() => {
 
 // Column resizing
 let resizing: { col: number; startX: number; startW: number } | null = null;
+let resizeRafId: number | null = null;
+let resizePendingX = 0;
+
 function startResize(e: MouseEvent, col: number) {
   e.preventDefault();
   e.stopPropagation();
@@ -603,12 +608,22 @@ function startResize(e: MouseEvent, col: number) {
 }
 function onResizeMove(e: MouseEvent) {
   if (!resizing) return;
-  const next = [...colWidths.value];
-  next[resizing.col] = Math.max(48, Math.min(900, resizing.startW + e.clientX - resizing.startX));
-  colWidths.value = next;
+  resizePendingX = e.clientX;
+  if (resizeRafId !== null) return;
+  resizeRafId = window.requestAnimationFrame(() => {
+    resizeRafId = null;
+    if (!resizing) return;
+    const next = [...colWidths.value];
+    next[resizing.col] = Math.max(48, Math.min(900, resizing.startW + resizePendingX - resizing.startX));
+    colWidths.value = next;
+  });
 }
 function stopResize() {
   resizing = null;
+  if (resizeRafId !== null) {
+    window.cancelAnimationFrame(resizeRafId);
+    resizeRafId = null;
+  }
   window.removeEventListener('mousemove', onResizeMove);
   window.removeEventListener('mouseup', stopResize);
 }
@@ -616,8 +631,8 @@ function stopResize() {
 // ---------------------------------------------------------------------------
 // Inline cell editing
 // ---------------------------------------------------------------------------
-const leftEdits = ref<Map<string, string>>(new Map()); // key `${rowNo}:${srcCol}`
-const rightEdits = ref<Map<string, string>>(new Map());
+const leftEdits = shallowRef<Map<string, string>>(new Map()); // key `${rowNo}:${srcCol}`
+const rightEdits = shallowRef<Map<string, string>>(new Map());
 const pendingCount = computed(() => leftEdits.value.size + rightEdits.value.size);
 watch(pendingCount, (n) => emit('dirty-change', n > 0), { immediate: true });
 

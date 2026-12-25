@@ -599,6 +599,8 @@ function onTabDragEnd() {
   dragOverTabId.value = null;
 }
 
+const EMPTY_VIEW_DEFAULTS: Record<string, unknown> = Object.freeze({});
+
 function getViewDefaults(kind: SessionKind): Record<string, unknown> {
   const map = store.value.preferences.viewDefaults;
   if (map && typeof map === 'object' && !Array.isArray(map)) {
@@ -607,7 +609,7 @@ function getViewDefaults(kind: SessionKind): Record<string, unknown> {
       return entry;
     }
   }
-  return {};
+  return EMPTY_VIEW_DEFAULTS;
 }
 
 async function handleUpdateViewDefaults(kind: SessionKind, opts: Record<string, unknown>) {
@@ -726,8 +728,13 @@ function pushClosedTabSnapshot(tab: WorkbenchTab) {
     if (!text || hasPath) return undefined;
     return text.length <= MAX_CLOSED_TAB_INLINE_CHARS ? text : undefined;
   };
+  const trimDataPath = (p: string): string =>
+    p.startsWith('data:') && p.length > MAX_CLOSED_TAB_INLINE_CHARS ? '' : p;
   closedTabStack.value.unshift({
     ...tab,
+    leftPath: trimDataPath(tab.leftPath),
+    rightPath: trimDataPath(tab.rightPath),
+    basePath: tab.basePath ? trimDataPath(tab.basePath) : tab.basePath,
     dirty: false,
     refreshNonce: 0,
     refreshPaths: [],
@@ -2741,17 +2748,16 @@ onMounted(async () => {
   }
 
   try {
-    const info = await getAppInfo();
-    if (isUnmounted) return;
-    appInfo.value = info;
-    setDistributionChannel(info.distributionChannel);
-    const [loadedStore, loadedLicense, loadedPolicy, hostLoc] = await Promise.all([
+    const [info, loadedStore, loadedLicense, loadedPolicy, hostLoc] = await Promise.all([
+      getAppInfo(),
       loadSessionStore(),
       getLicenseStatus().catch(() => null),
       getEnterprisePolicy().catch(() => null),
       getInitialLocale().catch(() => null),
     ]);
     if (isUnmounted) return;
+    appInfo.value = info;
+    setDistributionChannel(info.distributionChannel);
     if (hostLoc) setHostInitialLocale(hostLoc);
     store.value = loadedStore;
     licenseStatus.value = loadedLicense;
@@ -3625,6 +3631,7 @@ onBeforeUnmount(() => {
             v-else-if="tab.kind === 'pictureCompare'"
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
+            :active="tab.id === activeTabId"
             :refresh-nonce="tab.refreshNonce"
             :refresh-paths="tab.refreshPaths"
             :default-options="getViewDefaults('pictureCompare')"

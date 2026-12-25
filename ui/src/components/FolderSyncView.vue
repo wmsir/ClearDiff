@@ -448,6 +448,32 @@ const bottomSpacerHeight = computed(() =>
 );
 
 let syncScrollRafId: number | null = null;
+let syncTableResizeObs: ResizeObserver | null = null;
+
+watch(
+  tableWrapRef,
+  (el) => {
+    syncTableResizeObs?.disconnect();
+    syncTableResizeObs = null;
+    if (!el) return;
+    viewportHeight.value = el.clientHeight || 640;
+    scrollTop.value = el.scrollTop;
+    if (typeof ResizeObserver !== 'undefined') {
+      syncTableResizeObs = new ResizeObserver(() => {
+        if (tableWrapRef.value && tableWrapRef.value.clientHeight > 0) {
+          viewportHeight.value = tableWrapRef.value.clientHeight;
+        }
+      });
+      syncTableResizeObs.observe(el);
+    }
+  },
+  { flush: 'post' },
+);
+
+watch(plan, () => {
+  scrollTop.value = 0;
+  if (tableWrapRef.value) tableWrapRef.value.scrollTop = 0;
+});
 
 function onTableScroll() {
   if (syncScrollRafId !== null) return;
@@ -465,6 +491,8 @@ onBeforeUnmount(() => {
     window.cancelAnimationFrame(syncScrollRafId);
     syncScrollRafId = null;
   }
+  syncTableResizeObs?.disconnect();
+  syncTableResizeObs = null;
 });
 
 function actionLabel(a: SyncActionItem['action']): string {
@@ -638,7 +666,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <div v-if="plan && plan.items.length > 0" ref="tableWrapRef" class="sync-table-wrap" @scroll="onTableScroll">
+    <div v-if="plan && plan.items.length > 0" ref="tableWrapRef" class="sync-table-wrap" @scroll.passive="onTableScroll">
       <table class="sync-table">
         <thead>
           <tr>

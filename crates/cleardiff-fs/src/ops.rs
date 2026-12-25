@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rayon::prelude::*;
 
 use cleardiff_core::{
     clean_display_path, split_archive_virtual_path, validate_path, CoreError, CoreResult,
@@ -124,6 +127,16 @@ fn is_same_or_descendant(src: &Path, dst: &Path) -> bool {
 /// Recursively copies a file, directory, or archive virtual entry (`archive!/inner`) from `src`
 /// to `dst`, preserving modified timestamp and guarding against symlink loops and self-descendant copies.
 pub fn copy_path(src: &Path, dst: &Path) -> CoreResult<u64> {
+    copy_path_inner(src, dst, true)
+}
+
+/// Bulk-copy variant for folder sync, merge, and multi-entry copy: keeps atomic temp-file + rename
+/// safety while omitting per-file `fsync` (`sync_all`) barriers so copying thousands of files stays fast.
+pub(crate) fn copy_path_bulk(src: &Path, dst: &Path) -> CoreResult<u64> {
+    copy_path_inner(src, dst, false)
+}
+
+fn copy_path_inner(src: &Path, dst: &Path, sync_durably: bool) -> CoreResult<u64> {
     validate_path(src)?;
     validate_path(dst)?;
     reject_archive_virtual(dst, "写入")?;
@@ -165,7 +178,7 @@ pub fn copy_path(src: &Path, dst: &Path) -> CoreResult<u64> {
     if dst.exists() && same_canonical_path(src, dst) {
         return Ok(0);
     }
-    copy_single_file(src, dst)
+    copy_single_file_opts(src, dst, sync_durably)
 }
 
 /// Returns `true` if `meta` is a symlink (including Windows symlinks and NTFS junctions,
@@ -178,8 +191,16 @@ pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 /// along intermediate or leaf components and verifying canonical containment under `root`.
 pub(crate) fn resolve_confined_child(root: &Path, safe_rel: &Path) -> CoreResult<PathBuf> {
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    resolve_confined_child_with_canon(root, &canon_root, safe_rel)
+}
+
+pub(crate) fn resolve_confined_child_with_canon(
+    root: &Path,
+    canon_root: &Path,
+    safe_rel: &Path,
+) -> CoreResult<PathBuf> {
     let mut cur = root.to_path_buf();
-    let mut last_existing = canon_root.clone();
+    let mut deepest_existing: Option<PathBuf> = None;
     for comp in safe_rel.components() {
         let std::path::Component::Normal(seg) = comp else {
             return Err(CoreError::PermissionDenied(format!(
@@ -196,43 +217,45 @@ pub(crate) fn resolve_confined_child(root: &Path, safe_rel: &Path) -> CoreResult
                         safe_rel.display()
                     )));
                 }
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    if !canon.starts_with(&canon_root) {
-                        return Err(CoreError::PermissionDenied(format!(
-                            "路径越界逃逸根目录 / Path escapes root directory: {}",
-                            safe_rel.display()
-                        )));
-                    }
-                    last_existing = canon;
-                }
+                deepest_existing = Some(cur.clone());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !last_existing.starts_with(&canon_root) {
-                    return Err(CoreError::PermissionDenied(format!(
-                        "路径越界逃逸根目录 / Path escapes root directory: {}",
-                        safe_rel.display()
-                    )));
-                }
+                // Remaining segments do not exist yet; containment of existing prefix checked below.
+                break;
             }
             Err(e) => return Err(CoreError::Io(e)),
         }
     }
-    Ok(cur)
+    // Append any remaining segments after the first missing segment
+    let full = root.join(safe_rel);
+    if let Some(existing) = deepest_existing {
+        if let Ok(canon) = std::fs::canonicalize(&existing) {
+            if !canon.starts_with(canon_root) {
+                return Err(CoreError::PermissionDenied(format!(
+                    "路径越界逃逸根目录 / Path escapes root directory: {}",
+                    safe_rel.display()
+                )));
+            }
+        }
+    }
+    Ok(full)
 }
 
 /// Guards against catastrophic deletion of filesystem roots (`/`, `C:\`) or the user's `$HOME`.
 fn is_dangerous_delete_target(target: &Path) -> bool {
+    static CANON_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
     let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
     if canon.parent().is_none() {
         return true;
     }
-    // Check user home directory
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    if let Some(h) = home {
-        let canon_home = std::fs::canonicalize(&h).unwrap_or(h);
-        if canon == canon_home {
+    let home = CANON_HOME.get_or_init(|| {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .map(|h| std::fs::canonicalize(&h).unwrap_or(h))
+    });
+    if let Some(canon_home) = home {
+        if &canon == canon_home {
             return true;
         }
     }
@@ -318,7 +341,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, visited: &mut HashSet<PathBuf>) ->
             }
             total += copy_dir_recursive(&child_src, &child_dst, visited)?;
         } else if sym_meta.is_file() {
-            total += copy_single_file(&child_src, &child_dst)?;
+            total += copy_single_file_opts(&child_src, &child_dst, false)?;
         }
     }
     Ok(total)
@@ -326,7 +349,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, visited: &mut HashSet<PathBuf>) ->
 
 static COPY_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn copy_single_file(src: &Path, dst: &Path) -> CoreResult<u64> {
+fn copy_single_file_opts(src: &Path, dst: &Path, sync_durably: bool) -> CoreResult<u64> {
     let parent = match dst.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
             std::fs::create_dir_all(p)?;
@@ -378,7 +401,9 @@ fn copy_single_file(src: &Path, dst: &Path) -> CoreResult<u64> {
 
     let copy_res: std::io::Result<u64> = (|| {
         let bytes = std::io::copy(&mut src_file, &mut out_file)?;
-        out_file.sync_all()?;
+        if sync_durably {
+            out_file.sync_all()?;
+        }
         if let Some(mtime) = mtime_opt {
             let _ = out_file.set_modified(mtime);
         }
@@ -686,6 +711,11 @@ pub fn copy_entries_to_folder(
     };
 
     let src_is_archive = cleardiff_core::is_archive_path(source_root);
+    let canon_src = std::fs::canonicalize(source_root).unwrap_or_else(|_| source_root.to_path_buf());
+    let canon_dst = std::fs::canonicalize(target_root).unwrap_or_else(|_| target_root.to_path_buf());
+    let src_display = clean_display_path(source_root);
+
+    let mut tasks: Vec<(&str, PathBuf, PathBuf)> = Vec::with_capacity(rel_paths.len());
     for rel in rel_paths {
         let safe_rel = match validate_rel_path(rel) {
             Ok(p) => p,
@@ -694,26 +724,37 @@ pub fn copy_entries_to_folder(
                 continue;
             }
         };
-        let dst = match resolve_confined_child(target_root, &safe_rel) {
+        let dst = match resolve_confined_child_with_canon(target_root, &canon_dst, &safe_rel) {
             Ok(p) => p,
             Err(e) => {
                 report.errors.push(format!("{rel}: {e}"));
                 continue;
             }
         };
-        let copy_res = if src_is_archive {
-            let vpath = PathBuf::from(format!(
-                "{}!/{}",
-                clean_display_path(source_root),
-                rel.replace('\\', "/")
-            ));
-            copy_path(&vpath, &dst)
+        if src_is_archive {
+            let vpath = PathBuf::from(format!("{src_display}!/{}", rel.replace('\\', "/")));
+            tasks.push((rel.as_str(), vpath, dst));
         } else {
-            match resolve_confined_child(source_root, &safe_rel) {
-                Ok(src) => copy_path(&src, &dst),
-                Err(e) => Err(e),
+            match resolve_confined_child_with_canon(source_root, &canon_src, &safe_rel) {
+                Ok(src) => tasks.push((rel.as_str(), src, dst)),
+                Err(e) => report.errors.push(format!("{rel}: {e}")),
             }
-        };
+        }
+    }
+
+    let results: Vec<(&str, CoreResult<u64>)> = if !src_is_archive && tasks.len() >= 8 {
+        tasks
+            .par_iter()
+            .map(|(rel, src, dst)| (*rel, copy_path_bulk(src, dst)))
+            .collect()
+    } else {
+        tasks
+            .iter()
+            .map(|(rel, src, dst)| (*rel, copy_path_bulk(src, dst)))
+            .collect()
+    };
+
+    for (rel, copy_res) in results {
         match copy_res {
             Ok(bytes) => {
                 report.copied_files += 1;
@@ -833,9 +874,14 @@ pub fn batch_rename_entries(
             root.display()
         )));
     }
-    let compiled_re = if opts.use_regex && !opts.find.is_empty() {
+    let compiled_re = if !opts.find.is_empty() && (opts.use_regex || !opts.case_sensitive) {
+        let pat = if opts.use_regex {
+            opts.find.clone()
+        } else {
+            regex::escape(&opts.find)
+        };
         Some(
-            regex::RegexBuilder::new(&opts.find)
+            regex::RegexBuilder::new(&pat)
                 .case_insensitive(!opts.case_sensitive)
                 .size_limit(2 * 1024 * 1024)
                 .build()
@@ -845,6 +891,7 @@ pub fn batch_rename_entries(
         None
     };
 
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let start_idx = opts.start_index.max(1);
     let mut items: Vec<BatchRenameItem> = Vec::with_capacity(rel_paths.len());
     let mut planned_sources: HashSet<PathBuf> = HashSet::new();
@@ -853,7 +900,7 @@ pub fn batch_rename_entries(
 
     for (idx, rel) in rel_paths.iter().enumerate() {
         let safe_rel = validate_rel_path(rel)?;
-        let src = resolve_confined_child(root, &safe_rel)?;
+        let src = resolve_confined_child_with_canon(root, &canon_root, &safe_rel)?;
         let old_name = src
             .file_name()
             .and_then(|n| n.to_str())

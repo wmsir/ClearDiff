@@ -4,9 +4,23 @@
  * accepted Word revisions, no headers/footers/images, and no write-back onto the original package.
  */
 import { extractZipEntry, parseZipIndex } from '../api/zipXlsxWeb';
+import {
+  documentExtractionNote,
+  documentKindFromPath,
+  isDocumentPath,
+  plainExportName,
+  type DocumentFormat,
+  type DocumentFormatId,
+} from './documentKinds';
 
-export type DocumentFormatId = 'docx' | 'doc' | 'odt' | 'pptx' | 'ppt' | 'odp' | 'rtf' | 'pdf';
-export type DocumentFormat = DocumentFormatId;
+export {
+  documentExtractionNote,
+  documentKindFromPath,
+  isDocumentPath,
+  plainExportName,
+  type DocumentFormat,
+  type DocumentFormatId,
+};
 
 const MAX_DOC_DECOMPRESSED_BYTES = 48 * 1024 * 1024; // 48 MiB cumulative XML / PDF budget
 const MAX_CFBF_STREAM_BYTES = 32 * 1024 * 1024; // 32 MiB per OLE2 / CFBF stream
@@ -14,81 +28,21 @@ const MAX_PDF_STREAM_BYTES = 16 * 1024 * 1024; // 16 MiB per PDF FlateDecode str
 const MAX_EXTRACTED_CHARS = 8_000_000;
 const MAX_BFRANGE_SPAN = 65_536;
 
-const DOCUMENT_EXT: Record<string, DocumentFormatId> = {
-  docx: 'docx',
-  docm: 'docx',
-  dotx: 'docx',
-  dotm: 'docx',
-  doc: 'doc',
-  dot: 'doc',
-  odt: 'odt',
-  ott: 'odt',
-  pptx: 'pptx',
-  pptm: 'pptx',
-  potx: 'pptx',
-  ppt: 'ppt',
-  pps: 'ppt',
-  pot: 'ppt',
-  odp: 'odp',
-  otp: 'odp',
-  rtf: 'rtf',
-  pdf: 'pdf',
-};
-
-export function documentKindFromPath(path: string): DocumentFormatId | null {
-  const base = path.split(/[\\/]/).pop() || path;
-  const dot = base.lastIndexOf('.');
-  if (dot < 0) return null;
-  return DOCUMENT_EXT[base.slice(dot + 1).toLowerCase()] ?? null;
-}
-
-export function isDocumentPath(path: string): boolean {
-  return documentKindFromPath(path) != null;
-}
-
-export function plainExportName(path: string): string {
-  const base = (path.split(/[\\/]/).pop() || 'document').replace(
-    /\.(docx|docm|dotx|dotm|doc|dot|odt|ott|pptx|pptm|potx|ppt|pps|pot|odp|otp|rtf|pdf)$/i,
-    '',
-  );
-  return `${base || 'document'}.txt`;
-}
-
-export function documentExtractionNote(kind: DocumentFormat, isEn = false): string {
-  switch (kind) {
-    case 'docx':
-      return isEn
-        ? 'Word body text extracted read-only (revisions accepted; headers, footers, and images are not included)'
-        : '已提取 Word 正文（只读，按接受全部修订处理，不含页眉页脚与图片）';
-    case 'doc':
-      return isEn
-        ? 'Legacy Word (.doc) body text extracted read-only (headers, footers, and images are not included)'
-        : '已提取旧版 Word (.doc) 正文（只读，不含页眉页脚与图片）';
-    case 'pptx':
-      return isEn
-        ? 'PowerPoint slide text extracted read-only (pictures and layout are not included)'
-        : '已提取演示文稿幻灯片正文（只读，不含图片与版式）';
-    case 'ppt':
-      return isEn
-        ? 'Legacy PowerPoint (.ppt) slide text extracted read-only (pictures and layout are not included)'
-        : '已提取旧版 PowerPoint (.ppt) 幻灯片正文（只读，不含图片与版式）';
-    case 'odt':
-      return isEn
-        ? 'ODT body text extracted read-only (images are not included)'
-        : '已提取 ODT 正文（只读，不含图片）';
-    case 'odp':
-      return isEn
-        ? 'ODP slide text extracted read-only (images are not included)'
-        : '已提取 ODP 幻灯片正文（只读，不含图片）';
-    case 'rtf':
-      return isEn
-        ? 'RTF body text extracted read-only (images, headers, and footers are not included)'
-        : '已提取 RTF 正文（只读，不含图片与页眉页脚）';
-    case 'pdf':
-      return isEn
-        ? 'PDF text layer extracted read-only (images and layout are not included; scanned or encrypted files may not extract)'
-        : '已提取 PDF 文本层（只读，不含图片与版式；扫描件或加密文件可能无法提取）';
+// Hoisted reusable TextDecoders eliminate hundreds of thousands of per-token allocations in RTF/PDF.
+const LATIN1_DECODER = new TextDecoder('latin1');
+const UTF16BE_DECODER = new TextDecoder('utf-16be');
+const DECODER_CACHE = new Map<string, TextDecoder>();
+function getCachedDecoder(label: string): TextDecoder {
+  let dec = DECODER_CACHE.get(label);
+  if (!dec) {
+    try {
+      dec = new TextDecoder(label);
+    } catch {
+      dec = DECODER_CACHE.get('windows-1252') ?? new TextDecoder('windows-1252');
+    }
+    DECODER_CACHE.set(label, dec);
   }
+  return dec;
 }
 
 async function extractOoxmlPackage(
@@ -297,40 +251,55 @@ interface XmlTag {
   selfClosing: boolean;
 }
 
-function splitTag(rest: string): { raw: string; after: string } | null {
-  if (!rest.startsWith('<')) return null;
-  let quote = '';
-  for (let i = 1; i < rest.length; i++) {
-    const ch = rest[i];
-    if (quote) {
-      if (ch === quote) quote = '';
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '>') {
-      return { raw: rest.slice(1, i), after: rest.slice(i + 1) };
-    }
-  }
-  return null;
-}
-
 function localName(tagBody: string): string {
-  const name = (tagBody.trim().split(/\s+/)[0] || '').replace(/^\/+|\/+$/g, '');
-  const colon = name.lastIndexOf(':');
-  return colon >= 0 ? name.slice(colon + 1) : name;
+  let start = 0;
+  const len = tagBody.length;
+  while (start < len && tagBody.charCodeAt(start) <= 32) start++;
+  while (start < len && tagBody.charCodeAt(start) === 47) start++; // leading '/'
+  let end = start;
+  while (end < len) {
+    const c = tagBody.charCodeAt(end);
+    if (c <= 32 || c === 47) break;
+    end++;
+  }
+  const colon = tagBody.lastIndexOf(':', end - 1);
+  return colon >= start ? tagBody.slice(colon + 1, end) : tagBody.slice(start, end);
 }
 
 function parseTag(raw: string): XmlTag {
-  const trimmed = raw.trim();
+  let start = 0;
+  let end = raw.length;
+  while (start < end && raw.charCodeAt(start) <= 32) start++;
+  while (end > start && raw.charCodeAt(end - 1) <= 32) end--;
   return {
     raw,
-    local: localName(trimmed),
-    closing: trimmed.startsWith('/'),
-    selfClosing: trimmed.endsWith('/'),
+    local: localName(raw),
+    closing: start < end && raw.charCodeAt(start) === 47,
+    selfClosing: end > start && raw.charCodeAt(end - 1) === 47,
   };
 }
 
-function trimTrailingSpaces(value: string): string {
-  return value.replace(/ +$/g, '');
+/** O(trailing spaces) tail trimmer over a string chunk array — avoids O(N²) full-string regex rescans. */
+function trimTrailingSpacesParts(parts: string[], alsoTabs = false): number {
+  let removed = 0;
+  while (parts.length > 0) {
+    const last = parts[parts.length - 1];
+    let end = last.length;
+    while (end > 0) {
+      const c = last.charCodeAt(end - 1);
+      if (c === 32 || (alsoTabs && c === 9)) end--;
+      else break;
+    }
+    if (end === last.length) break;
+    removed += last.length - end;
+    if (end === 0) {
+      parts.pop();
+    } else {
+      parts[parts.length - 1] = last.slice(0, end);
+      break;
+    }
+  }
+  return removed;
 }
 
 function plainInner(inner: string): string {
@@ -338,58 +307,64 @@ function plainInner(inner: string): string {
   if (!cleaned.includes('<![CDATA[')) {
     return xmlUnescape(cleaned);
   }
-  let out = '';
+  const out: string[] = [];
   let pos = 0;
   while (pos < cleaned.length) {
     const cdataStart = cleaned.indexOf('<![CDATA[', pos);
     if (cdataStart < 0) {
-      out += xmlUnescape(cleaned.slice(pos));
+      out.push(xmlUnescape(cleaned.slice(pos)));
       break;
     }
     if (cdataStart > pos) {
-      out += xmlUnescape(cleaned.slice(pos, cdataStart));
+      out.push(xmlUnescape(cleaned.slice(pos, cdataStart)));
     }
     const cdataEnd = cleaned.indexOf(']]>', cdataStart + 9);
     if (cdataEnd < 0) {
-      out += cleaned.slice(cdataStart + 9);
+      out.push(cleaned.slice(cdataStart + 9));
       break;
     }
-    out += cleaned.slice(cdataStart + 9, cdataEnd);
+    out.push(cleaned.slice(cdataStart + 9, cdataEnd));
     pos = cdataEnd + 3;
   }
-  return out;
+  return out.join('');
 }
 
 /** Word / PowerPoint text. Deletions and <mc:Fallback> branches are dropped; insertions are kept. */
 export function extractWordprocessingXml(xml: string): string {
-  let rest = xml.replace(/^\uFEFF/, '');
-  let out = '';
+  const src = xml.charCodeAt(0) === 0xfeff ? xml.slice(1) : xml;
+  const parts: string[] = [];
+  let outLen = 0;
+  let pos = 0;
   let delDepth = 0;
   let fallbackDepth = 0;
   let cellDepth = 0;
-  while (rest && out.length <= MAX_EXTRACTED_CHARS) {
-    if (rest.startsWith('<!--')) {
-      const end = rest.indexOf('-->');
+  const push = (s: string) => {
+    if (!s) return;
+    parts.push(s);
+    outLen += s.length;
+  };
+  while (pos < src.length && outLen <= MAX_EXTRACTED_CHARS) {
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) break;
+    pos = lt;
+    if (src.startsWith('<!--', pos)) {
+      const end = src.indexOf('-->', pos + 4);
       if (end < 0) break;
-      rest = rest.slice(end + 3);
+      pos = end + 3;
       continue;
     }
-    if (rest.startsWith('<![CDATA[')) {
-      const end = rest.indexOf(']]>');
+    if (src.startsWith('<![CDATA[', pos)) {
+      const end = src.indexOf(']]>', pos + 9);
       if (end < 0) break;
-      rest = rest.slice(end + 3);
+      pos = end + 3;
       continue;
     }
-    if (!rest.startsWith('<')) {
-      const end = rest.indexOf('<');
-      rest = end < 0 ? '' : rest.slice(end);
-      continue;
-    }
-    const split = splitTag(rest);
-    if (!split) break;
-    rest = split.after;
-    if (split.raw.startsWith('?') || split.raw.startsWith('!')) continue;
-    const tag = parseTag(split.raw);
+    const gt = findTagEnd(src, pos);
+    if (gt < 0) break;
+    const rawTag = src.slice(pos + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
     if (tag.local === 'Fallback') {
       if (tag.closing) fallbackDepth = Math.max(0, fallbackDepth - 1);
       else if (!tag.selfClosing) fallbackDepth += 1;
@@ -404,82 +379,100 @@ export function extractWordprocessingXml(xml: string): string {
     if (tag.local === 'tc' || tag.local === 'table-cell') {
       if (tag.closing) {
         cellDepth = Math.max(0, cellDepth - 1);
-        if (delDepth === 0) out = `${trimTrailingSpaces(out)}\t`;
+        if (delDepth === 0) {
+          outLen -= trimTrailingSpacesParts(parts);
+          push('\t');
+        }
       } else if (!tag.selfClosing) cellDepth += 1;
       continue;
     }
     if (delDepth > 0) continue;
     if (tag.closing && (tag.local === 'tr' || tag.local === 'table-row')) {
-      out = `${trimTrailingSpaces(out)}\n`;
+      outLen -= trimTrailingSpacesParts(parts);
+      push('\n');
       continue;
     }
     if (tag.closing && (tag.local === 'p' || tag.local === 'h')) {
-      out += cellDepth > 0 ? ' ' : '\n';
+      push(cellDepth > 0 ? ' ' : '\n');
       continue;
     }
     if (!tag.closing && (tag.local === 'tab' || tag.local === 'br' || tag.local === 'cr')) {
-      out += tag.local === 'tab' ? '\t' : '\n';
+      push(tag.local === 'tab' ? '\t' : '\n');
       continue;
     }
     if (!tag.closing && tag.local === 't' && !tag.selfClosing) {
-      const taken = takeUntilCloseT(rest);
-      rest = taken.after;
-      out += plainInner(taken.inner);
+      const taken = takeUntilCloseTAt(src, pos);
+      pos = taken.nextPos;
+      push(plainInner(taken.inner));
     }
   }
-  return out;
+  return parts.join('');
 }
 
-function takeUntilCloseT(rest: string): { inner: string; after: string } {
-  for (let i = 0; i + 1 < rest.length; i++) {
-    if (rest.startsWith('<![CDATA[', i)) {
-      const end = rest.indexOf(']]>', i + 9);
-      if (end < 0) return { inner: rest, after: '' };
-      i = end + 2;
+function takeUntilCloseTAt(src: string, start: number): { inner: string; nextPos: number } {
+  let i = start;
+  while (i + 1 < src.length) {
+    const lt = src.indexOf('<', i);
+    if (lt < 0) return { inner: src.slice(start), nextPos: src.length };
+    if (src.startsWith('<![CDATA[', lt)) {
+      const end = src.indexOf(']]>', lt + 9);
+      if (end < 0) return { inner: src.slice(start), nextPos: src.length };
+      i = end + 3;
       continue;
     }
-    if (rest[i] === '<' && rest[i + 1] === '/') {
-      const split = splitTag(rest.slice(i));
-      if (split && localName(split.raw.trim().replace(/^\//, '')) === 't') {
-        return { inner: rest.slice(0, i), after: split.after };
+    if (src.charCodeAt(lt + 1) === 47) {
+      const gt = findTagEnd(src, lt);
+      if (gt > lt && localName(src.slice(lt + 2, gt)) === 't') {
+        return { inner: src.slice(start, lt), nextPos: gt + 1 };
       }
     }
+    i = lt + 1;
   }
-  return { inner: rest, after: '' };
+  return { inner: src.slice(start), nextPos: src.length };
 }
 
 export function extractOdfXml(xml: string): string {
-  let rest = xml.replace(/^\uFEFF/, '');
-  let out = '';
+  const src = xml.charCodeAt(0) === 0xfeff ? xml.slice(1) : xml;
+  const parts: string[] = [];
+  let outLen = 0;
+  let pos = 0;
   let blockDepth = 0;
   let delDepth = 0;
   let cellDepth = 0;
-  while (rest && out.length <= MAX_EXTRACTED_CHARS) {
-    if (rest.startsWith('<!--')) {
-      const end = rest.indexOf('-->');
+  const push = (s: string) => {
+    if (!s) return;
+    parts.push(s);
+    outLen += s.length;
+  };
+  while (pos < src.length && outLen <= MAX_EXTRACTED_CHARS) {
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) {
+      if (blockDepth > 0 && delDepth === 0) push(xmlUnescape(src.slice(pos)));
+      break;
+    }
+    if (lt > pos) {
+      if (blockDepth > 0 && delDepth === 0) push(xmlUnescape(src.slice(pos, lt)));
+      pos = lt;
+    }
+    if (src.startsWith('<!--', pos)) {
+      const end = src.indexOf('-->', pos + 4);
       if (end < 0) break;
-      rest = rest.slice(end + 3);
+      pos = end + 3;
       continue;
     }
-    if (rest.startsWith('<![CDATA[')) {
-      const end = rest.indexOf(']]>');
-      const body = end < 0 ? rest.slice(9) : rest.slice(9, end);
-      if (blockDepth > 0 && delDepth === 0) out += body;
-      rest = end < 0 ? '' : rest.slice(end + 3);
+    if (src.startsWith('<![CDATA[', pos)) {
+      const end = src.indexOf(']]>', pos + 9);
+      const body = end < 0 ? src.slice(pos + 9) : src.slice(pos + 9, end);
+      if (blockDepth > 0 && delDepth === 0) push(body);
+      pos = end < 0 ? src.length : end + 3;
       continue;
     }
-    if (!rest.startsWith('<')) {
-      const end = rest.indexOf('<');
-      const text = end < 0 ? rest : rest.slice(0, end);
-      if (blockDepth > 0 && delDepth === 0) out += xmlUnescape(text);
-      rest = end < 0 ? '' : rest.slice(end);
-      continue;
-    }
-    const split = splitTag(rest);
-    if (!split) break;
-    rest = split.after;
-    if (split.raw.startsWith('?') || split.raw.startsWith('!')) continue;
-    const tag = parseTag(split.raw);
+    const gt = findTagEnd(src, pos);
+    if (gt < 0) break;
+    const rawTag = src.slice(pos + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
     if (tag.local === 'deletion' || tag.local === 'tracked-deletion') {
       if (tag.closing) delDepth = Math.max(0, delDepth - 1);
       else if (!tag.selfClosing) delDepth += 1;
@@ -489,12 +482,14 @@ export function extractOdfXml(xml: string): string {
     if (tag.local === 'table-cell') {
       if (tag.closing) {
         cellDepth = Math.max(0, cellDepth - 1);
-        out = `${trimTrailingSpaces(out)}\t`;
+        outLen -= trimTrailingSpacesParts(parts);
+        push('\t');
       } else if (!tag.selfClosing) cellDepth += 1;
       continue;
     }
     if (tag.closing && tag.local === 'table-row') {
-      out = `${trimTrailingSpaces(out)}\n`;
+      outLen -= trimTrailingSpacesParts(parts);
+      push('\n');
       continue;
     }
     if (!tag.closing && (tag.local === 'p' || tag.local === 'h') && !tag.selfClosing) {
@@ -503,24 +498,24 @@ export function extractOdfXml(xml: string): string {
     }
     if (tag.closing && (tag.local === 'p' || tag.local === 'h')) {
       blockDepth = Math.max(0, blockDepth - 1);
-      out += cellDepth > 0 ? ' ' : '\n';
+      push(cellDepth > 0 ? ' ' : '\n');
       continue;
     }
     if (!tag.closing && tag.local === 'tab') {
-      out += '\t';
+      push('\t');
       continue;
     }
     if (!tag.closing && tag.local === 'line-break') {
-      out += '\n';
+      push('\n');
       continue;
     }
     if (!tag.closing && tag.local === 's') {
       const match = /text:c="(\d+)"/.exec(tag.raw) || /c="(\d+)"/.exec(tag.raw);
       const count = Math.min(200, Math.max(1, match ? Number(match[1]) : 1));
-      out += ' '.repeat(count);
+      push(' '.repeat(count));
     }
   }
-  return out;
+  return parts.join('');
 }
 
 // Note: 'field' is intentionally NOT skipped so visible text inside {\fldrslt ...}
@@ -576,11 +571,20 @@ function rtfCodepage(data: Uint8Array): string {
 
 function decodeBytes(bytes: number[], label: string): string {
   if (bytes.length === 0) return '';
-  try {
-    return new TextDecoder(label).decode(new Uint8Array(bytes));
-  } catch {
-    return new TextDecoder('windows-1252').decode(new Uint8Array(bytes));
-  }
+  return getCachedDecoder(label).decode(new Uint8Array(bytes));
+}
+
+function asciiSlice(data: Uint8Array, start: number, end: number): string {
+  let s = '';
+  for (let k = start; k < end; k++) s += String.fromCharCode(data[k]);
+  return s;
+}
+
+function hexNibble(b: number): number {
+  if (b >= 48 && b <= 57) return b - 48;
+  if (b >= 65 && b <= 70) return b - 55;
+  if (b >= 97 && b <= 102) return b - 87;
+  return -1;
 }
 
 /**
@@ -723,7 +727,7 @@ function peekSkipGroup(data: Uint8Array, index: number): boolean {
   if (i < data.length && data[i] === 0x2a) return true;
   const start = i;
   while (i < data.length && isAsciiLetter(data[i])) i += 1;
-  const word = new TextDecoder('latin1').decode(data.subarray(start, i));
+  const word = asciiSlice(data, start, i);
   return RTF_SKIP.has(word);
 }
 
@@ -742,9 +746,9 @@ function consumeRtfControl(
     if (j + 2 >= data.length) return data.length;
     if (!skipping) {
       state.pendingHighSurrogate = null;
-      const hex = new TextDecoder('latin1').decode(data.subarray(j + 1, j + 3));
-      const byte = Number.parseInt(hex, 16);
-      if (Number.isFinite(byte)) state.pending.push(byte);
+      const hi = hexNibble(data[j + 1]);
+      const lo = hexNibble(data[j + 2]);
+      if (hi >= 0 && lo >= 0) state.pending.push((hi << 4) | lo);
     }
     return j + 3;
   }
@@ -764,16 +768,19 @@ function consumeRtfControl(
   }
   const start = j;
   while (j < data.length && isAsciiLetter(data[j])) j += 1;
-  const word = new TextDecoder('latin1').decode(data.subarray(start, j));
+  const word = asciiSlice(data, start, j);
   let negative = false;
   if (j < data.length && data[j] === 0x2d) {
     negative = true;
     j += 1;
   }
   const numStart = j;
-  while (j < data.length && data[j] >= 48 && data[j] <= 57) j += 1;
+  let number = 0;
+  while (j < data.length && data[j] >= 48 && data[j] <= 57) {
+    number = number * 10 + (data[j] - 48);
+    j += 1;
+  }
   const hasNum = negative || j > numStart;
-  let number = j > numStart ? Number.parseInt(new TextDecoder('latin1').decode(data.subarray(numStart, j)), 10) : 0;
   if (negative) number = -number;
   if (j < data.length && data[j] === 32) j += 1;
   if (word === 'bin') {
@@ -1041,16 +1048,32 @@ function mergeCMapInto(target: PdfToUnicodeCMap, source: PdfToUnicodeCMap): void
 function lookupCMap(cmap: PdfToUnicodeCMap, byteLen: number, code: number): string | null {
   const direct = cmap.bfChars.get(byteLen)?.get(code);
   if (direct !== undefined) return direct;
-  for (let i = 0; i < cmap.bfRanges.length; i++) {
-    const r = cmap.bfRanges[i];
+  const ranges = cmap.bfRanges;
+  for (let i = 0; i < ranges.length; i++) {
+    const r = ranges[i];
     if (r.byteLen === byteLen && code >= r.lo && code <= r.hi) {
       const delta = code - r.lo;
+      if (r.baseUnits.length === 1) {
+        return String.fromCharCode((r.baseUnits[0] + delta) & 0xffff);
+      }
       const units = r.baseUnits.slice();
       units[units.length - 1] = (units[units.length - 1] + delta) & 0xffff;
       return utf16UnitsToString(units);
     }
   }
   return null;
+}
+
+const cmapCodespaceLensCache = new WeakMap<PdfToUnicodeCMap, { count: number; lens: number[] }>();
+function getSortedCodespaceLengths(cmap: PdfToUnicodeCMap): number[] {
+  const count = cmap.codespaces.length;
+  const cached = cmapCodespaceLensCache.get(cmap);
+  if (cached && cached.count === count) return cached.lens;
+  const set = new Set<number>();
+  for (let i = 0; i < count; i++) set.add(cmap.codespaces[i].byteLen);
+  const lens = Array.from(set).sort((a, b) => a - b);
+  cmapCodespaceLensCache.set(cmap, { count, lens });
+  return lens;
 }
 
 function readBigEndianUint(bytes: Uint8Array, pos: number, byteLen: number): number {
@@ -1068,9 +1091,7 @@ function decodeBytesWithCMap(bytes: Uint8Array, cmap: PdfToUnicodeCMap): { text:
   const hasCodespaces = cmap.codespaces.length > 0;
   const lengths = cmap.codeLengths.length > 0 ? cmap.codeLengths : [2, 1];
   // When codespaces exist, check shortest-to-longest byte lengths per Adobe CMap spec.
-  const csLengths = hasCodespaces
-    ? Array.from(new Set(cmap.codespaces.map((c) => c.byteLen))).sort((a, b) => a - b)
-    : [];
+  const csLengths = hasCodespaces ? getSortedCodespaceLengths(cmap) : [];
 
   let pos = 0;
   while (pos < bytes.length) {
@@ -1138,7 +1159,7 @@ function decodeBytesWithCMap(bytes: Uint8Array, cmap: PdfToUnicodeCMap): { text:
 function decodePdfBytesFallback(bytes: Uint8Array): string {
   if (bytes.length === 0) return '';
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+    return UTF16BE_DECODER.decode(bytes.subarray(2));
   }
   let printable = 0;
   for (let i = 0; i < bytes.length; i++) {
@@ -1148,7 +1169,7 @@ function decodePdfBytesFallback(bytes: Uint8Array): string {
     }
   }
   if (printable < bytes.length * 0.6) return '';
-  return new TextDecoder('latin1').decode(bytes);
+  return LATIN1_DECODER.decode(bytes);
 }
 
 function decodePdfHex(
@@ -1159,7 +1180,7 @@ function decodePdfHex(
   const bytes = hexToBytes(hex);
   if (bytes.length === 0) return '';
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+    return UTF16BE_DECODER.decode(bytes.subarray(2));
   }
   // If active font explicitly resolved to a font with a ToUnicode CMap, use it.
   if (activeFontCMap && activeFontCMap.entryCount > 0) {
@@ -1180,13 +1201,13 @@ function decodePdfLiteralBytes(
 ): string {
   if (bytes.length === 0) return '';
   if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+    return UTF16BE_DECODER.decode(bytes.subarray(2));
   }
   if (activeFontCMap && activeFontCMap.entryCount > 0) {
     const res = decodeBytesWithCMap(bytes, activeFontCMap);
     if (res.mapped > 0) return res.text;
   }
-  return new TextDecoder('latin1').decode(bytes);
+  return LATIN1_DECODER.decode(bytes);
 }
 
 interface PdfStreamBlock {
@@ -2415,32 +2436,42 @@ function findRawCloseTag(src: string, from: number, tagName: string): number {
 function extractHtmlOrXmlText(bytes: Uint8Array): string {
   const src = decodeHtmlXmlBytes(bytes).replace(/^\uFEFF/, '');
   let pos = 0;
-  let out = '';
+  const parts: string[] = [];
+  let outLen = 0;
   const skipStack: string[] = [];
   let preDepth = 0;
   let cellDepth = 0;
 
+  const push = (s: string) => {
+    if (!s) return;
+    parts.push(s);
+    outLen += s.length;
+  };
+  const endsWithWsOrEmpty = (): boolean => {
+    if (parts.length === 0) return true;
+    const last = parts[parts.length - 1];
+    const c = last.charCodeAt(last.length - 1);
+    return c === 10 || c === 9 || c === 32;
+  };
+
   const appendText = (rawText: string) => {
-    if (!rawText || skipStack.length > 0 || out.length >= MAX_EXTRACTED_CHARS) return;
+    if (!rawText || skipStack.length > 0 || outLen >= MAX_EXTRACTED_CHARS) return;
     const unescaped = htmlUnescape(rawText);
     if (preDepth > 0) {
-      out += unescaped;
+      push(unescaped);
       return;
     }
     const collapsed = unescaped.replace(/[\t\r\n ]+/g, ' ');
     if (collapsed === ' ') {
-      if (out.length === 0 || out.endsWith('\n') || out.endsWith('\t') || out.endsWith(' ')) return;
-      out += ' ';
+      if (endsWithWsOrEmpty()) return;
+      push(' ');
       return;
     }
-    const cleaned =
-      out.length === 0 || out.endsWith('\n') || out.endsWith('\t') || out.endsWith(' ')
-        ? collapsed.replace(/^ +/, '')
-        : collapsed;
-    out += cleaned;
+    const cleaned = endsWithWsOrEmpty() ? collapsed.replace(/^ +/, '') : collapsed;
+    push(cleaned);
   };
 
-  while (pos < src.length && out.length < MAX_EXTRACTED_CHARS) {
+  while (pos < src.length && outLen < MAX_EXTRACTED_CHARS) {
     // When inside raw <script> or <style>, jump directly to its matching closing tag.
     if (skipStack.length > 0) {
       const top = skipStack[skipStack.length - 1];
@@ -2470,7 +2501,7 @@ function extractHtmlOrXmlText(bytes: Uint8Array): string {
     if (src.startsWith('<![CDATA[', lt)) {
       const end = src.indexOf(']]>', lt + 9);
       const body = end < 0 ? src.slice(lt + 9) : src.slice(lt + 9, end);
-      if (skipStack.length === 0) out += body;
+      if (skipStack.length === 0) push(body);
       pos = end < 0 ? src.length : end + 3;
       continue;
     }
@@ -2502,7 +2533,8 @@ function extractHtmlOrXmlText(bytes: Uint8Array): string {
     if (name === 'td' || name === 'th' || name === 'tc') {
       if (tag.closing) {
         cellDepth = Math.max(0, cellDepth - 1);
-        out = `${trimTrailingSpaces(out)}\t`;
+        outLen -= trimTrailingSpacesParts(parts);
+        push('\t');
       } else if (!tag.selfClosing) {
         cellDepth += 1;
       }
@@ -2510,22 +2542,25 @@ function extractHtmlOrXmlText(bytes: Uint8Array): string {
     }
 
     if (!tag.closing && (name === 'br' || name === 'hr' || name === 'cr')) {
-      out = `${trimTrailingSpaces(out)}\n`;
+      outLen -= trimTrailingSpacesParts(parts);
+      push('\n');
       continue;
     }
     if (!tag.closing && name === 'tab') {
-      out += '\t';
+      push('\t');
       continue;
     }
     if (tag.closing && HTML_BLOCK_CLOSE_TAGS.has(name)) {
       if (name === 'p' && cellDepth > 0) {
-        out = `${trimTrailingSpaces(out)} `;
+        outLen -= trimTrailingSpacesParts(parts);
+        push(' ');
       } else {
-        out = `${out.replace(/[ \t]+$/g, '')}\n`;
+        outLen -= trimTrailingSpacesParts(parts, true);
+        push('\n');
       }
     }
   }
-  return normalizeExtracted(out);
+  return normalizeExtracted(parts.join(''));
 }
 
 function cleanWordDocText(raw: string): string {

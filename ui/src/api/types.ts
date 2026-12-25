@@ -969,6 +969,7 @@ export interface ImageCompareOptions {
   offsetY: number;
   perceptual: boolean;
   diffMode: ImageDiffMode;
+  includeSources?: boolean;
 }
 
 export interface ImageAlignResult {

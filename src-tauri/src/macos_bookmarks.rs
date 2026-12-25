@@ -119,20 +119,38 @@ mod macos_impl {
     }
 
     pub fn remember_path(workspace_dir: &Path, raw_path: &str) {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() || trimmed.starts_with("remote://") || trimmed.starts_with("demo://")
-        {
+        remember_paths_batch(workspace_dir, &[raw_path.to_string()]);
+    }
+
+    pub fn remember_paths_batch(workspace_dir: &Path, raw_paths: &[String]) {
+        if raw_paths.is_empty() {
             return;
         }
-        let p = Path::new(trimmed);
-        if !p.exists() {
+        let mut updates: Vec<(String, String)> = Vec::new();
+        for raw_path in raw_paths {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("remote://")
+                || trimmed.starts_with("demo://")
+            {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            if !p.exists() {
+                continue;
+            }
+            if let Some(b64) = create_bookmark_b64(p) {
+                updates.push((trimmed.to_string(), b64));
+            }
+        }
+        if updates.is_empty() {
             return;
         }
-        if let Some(b64) = create_bookmark_b64(p) {
-            let mut store = load_store(workspace_dir);
-            store.entries.insert(trimmed.to_string(), b64);
-            save_store(workspace_dir, &store);
+        let mut store = load_store(workspace_dir);
+        for (k, v) in updates {
+            store.entries.insert(k, v);
         }
+        save_store(workspace_dir, &store);
     }
 
     pub fn restore_all_bookmarks(workspace_dir: &Path) -> usize {
@@ -213,6 +231,16 @@ pub fn remember_path(workspace_dir: &Path, raw_path: &str) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (workspace_dir, raw_path);
+    }
+}
+
+/// Persists a batch of macOS security-scoped bookmarks in a single disk read/write cycle.
+pub fn remember_paths_batch(workspace_dir: &Path, raw_paths: &[String]) {
+    #[cfg(target_os = "macos")]
+    macos_impl::remember_paths_batch(workspace_dir, raw_paths);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (workspace_dir, raw_paths);
     }
 }
 

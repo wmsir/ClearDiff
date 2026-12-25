@@ -301,8 +301,8 @@ const selRange = computed(() => {
 });
 
 // Pending patches (keyed by REAL file offset per side)
-const pendingLeftPatches = ref<Map<number, number>>(new Map());
-const pendingRightPatches = ref<Map<number, number>>(new Map());
+const pendingLeftPatches = shallowRef<Map<number, number>>(new Map());
+const pendingRightPatches = shallowRef<Map<number, number>>(new Map());
 const hasPendingPatches = computed(() => pendingLeftPatches.value.size > 0 || pendingRightPatches.value.size > 0);
 watch(hasPendingPatches, (d) => emit('dirty-change', d), { immediate: true });
 
@@ -848,13 +848,29 @@ function onCellMouseDown(e: MouseEvent, side: 'left' | 'right', vis: number) {
   }
 }
 
+let dragFocusRaf: number | null = null;
+let pendingDragVis: number | null = null;
+
 function onCellMouseEnter(vis: number) {
   if (!isDragging.value || vis >= totalVisualSize.value) return;
-  selFocus.value = vis;
+  pendingDragVis = vis;
+  if (dragFocusRaf != null) return;
+  dragFocusRaf = requestAnimationFrame(() => {
+    dragFocusRaf = null;
+    if (pendingDragVis != null && isDragging.value) {
+      selFocus.value = pendingDragVis;
+    }
+    pendingDragVis = null;
+  });
 }
 
 function stopDrag() {
   isDragging.value = false;
+  if (dragFocusRaf != null) {
+    cancelAnimationFrame(dragFocusRaf);
+    dragFocusRaf = null;
+  }
+  pendingDragVis = null;
 }
 
 function isInSelection(vis: number): boolean {
@@ -1215,6 +1231,21 @@ function applyPatch(side: 'left' | 'right', fileOffset: number, value: number) {
   }
 }
 
+/** O(N) batch patch helper: clones the patch Map ONCE instead of per-byte O(N²) copying. */
+function applyPatchesBatch(side: 'left' | 'right', entries: ReadonlyArray<readonly [number, number]>) {
+  if (entries.length === 0) return;
+  const src = side === 'left' ? pendingLeftPatches.value : pendingRightPatches.value;
+  const next = new Map(src);
+  for (let i = 0; i < entries.length; i++) {
+    next.set(entries[i][0], entries[i][1]);
+  }
+  if (side === 'left') {
+    pendingLeftPatches.value = next;
+  } else {
+    pendingRightPatches.value = next;
+  }
+}
+
 async function editByte(side: 'left' | 'right', fileOffset: number | null) {
   if (fileOffset == null) return;
   const cur = getEffectiveByteByFileOffset(side, fileOffset);
@@ -1240,27 +1271,26 @@ function copySelectedBytesAcross(direction: 'lr' | 'rl') {
     emit('notify', tr('请先缩小当前页内的选区再复制', 'Select bytes within the current page to copy across'), 'info');
     return;
   }
-  let copied = 0;
+  const batch: Array<[number, number]> = [];
   for (let vis = start; vis <= end; vis++) {
     const m = mapVisualSlot(vis);
     if (direction === 'lr') {
       const val = getEffectiveByteByFileOffset('left', m.leftOff);
       const dstOff = resyncEnabled.value ? m.rightOff : m.leftOff;
       if (val != null && dstOff != null) {
-        applyPatch('right', dstOff, val);
-        copied++;
+        batch.push([dstOff, val]);
       }
     } else {
       const val = getEffectiveByteByFileOffset('right', m.rightOff);
       const dstOff = resyncEnabled.value ? m.leftOff : m.rightOff;
       if (val != null && dstOff != null) {
-        applyPatch('left', dstOff, val);
-        copied++;
+        batch.push([dstOff, val]);
       }
     }
   }
-  if (copied > 0) {
-    emit('notify', tr(`已暂存复制 ${copied} 字节，点击保存生效`, `Staged ${copied} copied byte(s); click Save to write`), 'info');
+  if (batch.length > 0) {
+    applyPatchesBatch(direction === 'lr' ? 'right' : 'left', batch);
+    emit('notify', tr(`已暂存复制 ${batch.length} 字节，点击保存生效`, `Staged ${batch.length} copied byte(s); click Save to write`), 'info');
   }
 }
 
@@ -1412,6 +1442,8 @@ function onKeydown(e: KeyboardEvent) {
 // ---------------------------------------------------------------------------
 // Live Multi-Type Data Inspector (both Left & Right, LE/BE toggle)
 // ---------------------------------------------------------------------------
+const HEX_UTF8_DECODER = new TextDecoder('utf-8', { fatal: false });
+
 const inspector = computed(() => {
   const m = mapVisualSlot(selFocus.value);
   const le = littleEndian.value;
@@ -1432,7 +1464,7 @@ const inspector = computed(() => {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let utf8Char = '';
     try {
-      const dec = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(0, Math.min(4, bytes.length)));
+      const dec = HEX_UTF8_DECODER.decode(bytes.subarray(0, Math.min(4, bytes.length)));
       const first = Array.from(dec)[0] ?? '';
       utf8Char = first && first.charCodeAt(0) >= 0x20 ? first : '·';
     } catch {
@@ -1503,17 +1535,17 @@ async function fillSelectionWithByte() {
     emit('notify', t('hexFillTooLarge'), 'error');
     return;
   }
-  let patched = 0;
+  const batch: Array<[number, number]> = [];
   for (let vis = start; vis <= end; vis++) {
     const m = mapVisualSlot(vis);
     const off = selSide.value === 'left' ? m.leftOff : m.rightOff;
     if (off != null) {
-      applyPatch(selSide.value, off, val);
-      patched++;
+      batch.push([off, val]);
     }
   }
-  if (patched > 0) {
-    emit('notify', `${t('hexFillDone')} (${patched} B = 0x${val.toString(16).toUpperCase().padStart(2, '0')})`, 'success');
+  if (batch.length > 0) {
+    applyPatchesBatch(selSide.value, batch);
+    emit('notify', `${t('hexFillDone')} (${batch.length} B = 0x${val.toString(16).toUpperCase().padStart(2, '0')})`, 'success');
   }
 }
 

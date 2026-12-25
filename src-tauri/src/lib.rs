@@ -809,8 +809,14 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("cleardiff"));
             let (workspace_dir, portable) = resolve_workspace_dir(&fallback_app_data);
             let _ = std::fs::create_dir_all(workspace_dir.join("reports"));
-            // Restore persisted macOS App Sandbox security-scoped bookmarks before opening saved/recent sessions
-            let _ = macos_bookmarks::restore_all_bookmarks(&workspace_dir);
+            // Restore persisted macOS App Sandbox security-scoped bookmarks asynchronously so
+            // offline network volumes never block main window creation at startup.
+            {
+                let ws_bookmarks = workspace_dir.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = macos_bookmarks::restore_all_bookmarks(&ws_bookmarks);
+                });
+            }
             diagnostics::init(&workspace_dir, portable);
             let initial_win_state = load_window_state(&workspace_dir);
             restore_main_window_state(app, initial_win_state.as_ref());

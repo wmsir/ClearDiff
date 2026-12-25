@@ -301,11 +301,19 @@ pub fn find_hex_pattern(path: &Path, pattern: &[u8], start_offset: u64) -> CoreR
             break;
         }
         let valid = carried + n;
-        if let Some(pos) = buf[..valid]
-            .windows(pattern.len())
-            .position(|w| w == pattern)
-        {
-            return Ok(Some(file_pos - carried as u64 + pos as u64));
+        let hay = &buf[..valid];
+        let plen = pattern.len();
+        let first = pattern[0];
+        let mut off = 0usize;
+        while off + plen <= valid {
+            let Some(rel) = hay[off..valid - plen + 1].iter().position(|&b| b == first) else {
+                break;
+            };
+            let pos = off + rel;
+            if &hay[pos..pos + plen] == pattern {
+                return Ok(Some(file_pos - carried as u64 + pos as u64));
+            }
+            off = pos + 1;
         }
         file_pos += n as u64;
         if overlap > 0 {
@@ -616,6 +624,7 @@ struct StreamWindow {
     file: Option<File>,
     size: u64,
     buf: Vec<u8>,
+    scratch: Vec<u8>,
     base: u64,
 }
 
@@ -626,6 +635,7 @@ impl StreamWindow {
             file,
             size,
             buf: Vec::new(),
+            scratch: Vec::new(),
             base: 0,
         })
     }
@@ -644,13 +654,19 @@ impl StreamWindow {
         let have_end = self.base + self.buf.len() as u64;
         if have_end < want_end {
             let read_len = ((want_end - have_end) as usize).max(STREAM_CHUNK);
-            let mut block = Vec::new();
-            let got = read_block_into(&mut self.file, self.size, have_end, read_len, &mut block)?;
+            self.scratch.clear();
+            let got = read_block_into(
+                &mut self.file,
+                self.size,
+                have_end,
+                read_len,
+                &mut self.scratch,
+            )?;
             if got == 0 {
                 // File was truncated concurrently on disk; clamp logical size so readers never spin.
                 self.size = have_end;
             } else {
-                self.buf.extend_from_slice(&block);
+                self.buf.extend_from_slice(&self.scratch);
             }
         }
         Ok(())
@@ -824,30 +840,45 @@ pub fn scan_hex_aligned(
     let mut resync_points = 0usize;
     let mut truncated = false;
     let (mut i, mut j) = (0u64, 0u64);
+    let align_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
 
     while i < lw.size && j < rw.size {
-        if segs.len() >= MAX_ALIGN_SEGMENTS {
+        if segs.len() >= MAX_ALIGN_SEGMENTS || std::time::Instant::now() >= align_deadline {
             truncated = true;
             break;
         }
-        // Fast path: run of equal bytes.
+        // Fast path: run of equal bytes compared via SIMD slice `==` in chunks.
         lw.ensure(i, STREAM_CHUNK)?;
         rw.ensure(j, STREAM_CHUNK)?;
         let start = (i, j);
         while i < lw.size && j < rw.size {
-            match (lw.get(i), rw.get(j)) {
-                (Some(a), Some(b)) if a == b => {
-                    i += 1;
-                    j += 1;
+            let avail_l = (lw.base + lw.buf.len() as u64).saturating_sub(i) as usize;
+            let avail_r = (rw.base + rw.buf.len() as u64).saturating_sub(j) as usize;
+            let avail = avail_l.min(avail_r);
+            if avail == 0 {
+                lw.ensure(i, STREAM_CHUNK)?;
+                rw.ensure(j, STREAM_CHUNK)?;
+                if lw.get(i).is_none() || rw.get(j).is_none() {
+                    break;
                 }
-                (Some(_), Some(_)) => break,
-                _ => {
-                    lw.ensure(i, STREAM_CHUNK)?;
-                    rw.ensure(j, STREAM_CHUNK)?;
-                    if lw.get(i).is_none() || rw.get(j).is_none() {
-                        break;
-                    }
+                continue;
+            }
+            let ls = lw.slice(i, avail).unwrap_or(&[]);
+            let rs = rw.slice(j, avail).unwrap_or(&[]);
+            if ls == rs {
+                i += avail as u64;
+                j += avail as u64;
+            } else {
+                let mut k = 0usize;
+                while k + 64 <= avail && ls[k..k + 64] == rs[k..k + 64] {
+                    k += 64;
                 }
+                while k < avail && ls[k] == rs[k] {
+                    k += 1;
+                }
+                i += k as u64;
+                j += k as u64;
+                break;
             }
         }
         push_segment(
@@ -961,13 +992,42 @@ pub fn export_hex_diff_html_localized(
     bytes_per_row: usize,
     locale: &str,
 ) -> CoreResult<String> {
-    let summary = scan_hex_diff(left_path, right_path)?;
+    use std::fmt::Write as _;
+    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    const FULL_SCAN_THRESHOLD: u64 = 8 * 1024 * 1024;
+
     let bpr = match bytes_per_row {
         8 | 16 | 32 => bytes_per_row,
         _ => 16,
     };
     let cap = max_bytes.clamp(bpr, MAX_HEX_PAGE_BYTES);
     let page = read_hex_page(left_path, right_path, start_offset, cap)?;
+
+    // Avoid scanning multi-GB binaries from 0 to EOF just to display header counts for a 64 KB window.
+    let (diff_bytes_total, range_count) =
+        if page.left_size.max(page.right_size) <= FULL_SCAN_THRESHOLD {
+            let summary = scan_hex_diff(left_path, right_path)?;
+            (summary.diff_bytes, summary.diff_ranges.len())
+        } else {
+            let mut win_diffs = 0u64;
+            let mut win_ranges = 0usize;
+            let mut in_diff = false;
+            let max_len = page.left_bytes.len().max(page.right_bytes.len());
+            for idx in 0..max_len {
+                let d = page.left_bytes.get(idx) != page.right_bytes.get(idx);
+                if d {
+                    win_diffs += 1;
+                    if !in_diff {
+                        win_ranges += 1;
+                        in_diff = true;
+                    }
+                } else {
+                    in_diff = false;
+                }
+            }
+            (win_diffs, win_ranges)
+        };
+
     let lbl = cleardiff_core::ReportLabels::for_locale(locale);
     let row_count = page
         .left_bytes
@@ -976,13 +1036,38 @@ pub fn export_hex_diff_html_localized(
         .div_ceil(bpr);
 
     let mut rows_html = String::with_capacity(row_count * 260);
+    let mut l_hex = String::with_capacity(bpr * 24);
+    let mut l_asc = String::with_capacity(bpr * 24);
+    let mut r_hex = String::with_capacity(bpr * 24);
+    let mut r_asc = String::with_capacity(bpr * 24);
+
+    let push_ascii_escaped = |out: &mut String, byte_opt: Option<u8>| match byte_opt {
+        None => out.push(' '),
+        Some(b) if (0x20..=0x7E).contains(&b) => match b {
+            b'&' => out.push_str("&amp;"),
+            b'<' => out.push_str("&lt;"),
+            b'>' => out.push_str("&gt;"),
+            b'"' => out.push_str("&quot;"),
+            b'\'' => out.push_str("&#39;"),
+            _ => out.push(b as char),
+        },
+        Some(_) => out.push('.'),
+    };
+    let push_hex_byte = |out: &mut String, byte_opt: Option<u8>| match byte_opt {
+        Some(b) => {
+            out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+            out.push(HEX_DIGITS[(b & 0x0F) as usize] as char);
+        }
+        None => out.push_str("  "),
+    };
+
     for r in 0..row_count {
         let base = r * bpr;
         let abs_off = page.offset + base as u64;
-        let mut l_hex = String::new();
-        let mut l_asc = String::new();
-        let mut r_hex = String::new();
-        let mut r_asc = String::new();
+        l_hex.clear();
+        l_asc.clear();
+        r_hex.clear();
+        r_asc.clear();
         let mut row_diff = false;
         for c in 0..bpr {
             let idx = base + c;
@@ -992,33 +1077,39 @@ pub fn export_hex_diff_html_localized(
             if differs {
                 row_diff = true;
             }
-            let gap = if c > 0 && c % 4 == 0 { " " } else { "" };
-            let lh = lb.map(|b| format!("{b:02X}")).unwrap_or_else(|| "  ".into());
-            let rh = rb.map(|b| format!("{b:02X}")).unwrap_or_else(|| "  ".into());
-            let la = lb
-                .map(|b| if (0x20..=0x7E).contains(&b) { (b as char).to_string() } else { ".".into() })
-                .unwrap_or_else(|| " ".into());
-            let ra = rb
-                .map(|b| if (0x20..=0x7E).contains(&b) { (b as char).to_string() } else { ".".into() })
-                .unwrap_or_else(|| " ".into());
+            if c > 0 && c % 4 == 0 {
+                l_hex.push(' ');
+                r_hex.push(' ');
+            }
             if differs {
-                l_hex.push_str(&format!("{gap}<mark class=\"dl\">{lh}</mark> "));
-                r_hex.push_str(&format!("{gap}<mark class=\"dr\">{rh}</mark> "));
-                l_asc.push_str(&format!("<mark class=\"dl\">{}</mark>", escape_html_hex(&la)));
-                r_asc.push_str(&format!("<mark class=\"dr\">{}</mark>", escape_html_hex(&ra)));
+                l_hex.push_str("<mark class=\"dl\">");
+                push_hex_byte(&mut l_hex, lb);
+                l_hex.push_str("</mark> ");
+                r_hex.push_str("<mark class=\"dr\">");
+                push_hex_byte(&mut r_hex, rb);
+                r_hex.push_str("</mark> ");
+                l_asc.push_str("<mark class=\"dl\">");
+                push_ascii_escaped(&mut l_asc, lb);
+                l_asc.push_str("</mark>");
+                r_asc.push_str("<mark class=\"dr\">");
+                push_ascii_escaped(&mut r_asc, rb);
+                r_asc.push_str("</mark>");
             } else {
-                l_hex.push_str(&format!("{gap}{lh} "));
-                r_hex.push_str(&format!("{gap}{rh} "));
-                l_asc.push_str(&escape_html_hex(&la));
-                r_asc.push_str(&escape_html_hex(&ra));
+                push_hex_byte(&mut l_hex, lb);
+                l_hex.push(' ');
+                push_hex_byte(&mut r_hex, rb);
+                r_hex.push(' ');
+                push_ascii_escaped(&mut l_asc, lb);
+                push_ascii_escaped(&mut r_asc, rb);
             }
         }
         let tr_cls = if row_diff { " class=\"diff-row\"" } else { "" };
-        rows_html.push_str(&format!(
+        let _ = writeln!(
+            rows_html,
             "<tr{tr_cls}><td class=\"off\">0x{abs_off:08X}</td>\
              <td class=\"hex\">{l_hex}</td><td class=\"asc\">{l_asc}</td>\
-             <td class=\"hex\">{r_hex}</td><td class=\"asc\">{r_asc}</td></tr>\n"
-        ));
+             <td class=\"hex\">{r_hex}</td><td class=\"asc\">{r_asc}</td></tr>"
+        );
     }
 
     let left_label = escape_html_hex(&cleardiff_core::clean_display_path(left_path));
@@ -1066,10 +1157,10 @@ pub fn export_hex_diff_html_localized(
 </html>"#,
         html_lang = lbl.html_lang,
         html_dir = lbl.html_dir,
-        left_sz = summary.left_size,
-        right_sz = summary.right_size,
-        diff_bytes = summary.diff_bytes,
-        ranges = summary.diff_ranges.len(),
+        left_sz = page.left_size,
+        right_sz = page.right_size,
+        diff_bytes = diff_bytes_total,
+        ranges = range_count,
         off = page.offset,
         rows = row_count,
     ))

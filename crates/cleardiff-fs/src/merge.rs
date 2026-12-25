@@ -18,7 +18,7 @@ use crate::compare::{
     SideFileMeta,
 };
 use crate::ops::{
-    batch_delete_files_with_mode, copy_path, delete_empty_dir_with_mode, resolve_confined_child,
+    batch_delete_files_with_mode, delete_empty_dir_with_mode, resolve_confined_child,
     validate_rel_path,
 };
 
@@ -311,7 +311,7 @@ fn classify_entry(
                 (
                     FolderMergeStatus::Unchanged,
                     FolderMergeAction::TakeBase,
-                    sniff_is_text(b),
+                    false,
                     None,
                     None,
                 )
@@ -664,6 +664,7 @@ pub fn execute_folder_merge_with_options(
         ..Default::default()
     };
 
+    let canon_out = std::fs::canonicalize(output_dir).unwrap_or_else(|_| output_dir.to_path_buf());
     let mut file_deletes: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut dir_deletes: Vec<(&FolderMergeEntry, std::path::PathBuf)> = Vec::new();
 
@@ -678,7 +679,11 @@ pub fn execute_folder_merge_with_options(
                 continue;
             }
         };
-        let out_path = match resolve_confined_child(output_dir, &safe_rel) {
+        let out_path = match crate::ops::resolve_confined_child_with_canon(
+            output_dir,
+            &canon_out,
+            &safe_rel,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 report
@@ -735,7 +740,7 @@ pub fn execute_folder_merge_with_options(
                         &safe_rel,
                         &entry.rel_path,
                     )
-                    .and_then(|src| copy_path(&src, &out_path))
+                    .and_then(|src| crate::ops::copy_path_bulk(&src, &out_path))
                     {
                         Ok(bytes) => {
                             report.written_files += 1;
@@ -759,7 +764,7 @@ pub fn execute_folder_merge_with_options(
                         &safe_rel,
                         &entry.rel_path,
                     )
-                    .and_then(|src| copy_path(&src, &out_path))
+                    .and_then(|src| crate::ops::copy_path_bulk(&src, &out_path))
                     {
                         Ok(bytes) => {
                             report.written_files += 1;
@@ -783,7 +788,7 @@ pub fn execute_folder_merge_with_options(
                         &safe_rel,
                         &entry.rel_path,
                     )
-                    .and_then(|src| copy_path(&src, &out_path))
+                    .and_then(|src| crate::ops::copy_path_bulk(&src, &out_path))
                     {
                         Ok(bytes) => {
                             report.written_files += 1;

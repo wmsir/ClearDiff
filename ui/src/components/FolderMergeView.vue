@@ -163,14 +163,30 @@ const filterMode = ref<FilterMode>(readOpt(OPT_FILTER, FILTER_MODES, 'all'));
 const criteria = ref<CompareCriteria>(readOpt(OPT_CRITERIA, CRITERIA, 'timestampSize'));
 const maskInput = ref(typeof props.defaultOptions?.[OPT_MASKS] === 'string' ? (props.defaultOptions[OPT_MASKS] as string) : '');
 const searchQuery = ref('');
+const debouncedSearchQuery = ref('');
+let searchDebounceTimer: number | null = null;
+watch(searchQuery, (val) => {
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  if (!val.trim()) {
+    debouncedSearchQuery.value = '';
+    return;
+  }
+  searchDebounceTimer = window.setTimeout(() => {
+    searchDebounceTimer = null;
+    debouncedSearchQuery.value = val;
+  }, 120);
+});
 const loading = ref(false);
 const executing = ref(false);
 const plan = shallowRef<FolderMergePlan | null>(null);
 const defaultActions = shallowRef<Map<string, FolderMergeAction>>(new Map());
 const report = shallowRef<FolderMergeReport | null>(null);
 const confirmOpen = ref(false);
-const collapsedDirs = ref<Set<string>>(new Set());
-const selectedRels = ref<Set<string>>(new Set());
+const collapsedDirs = shallowRef<Set<string>>(new Set());
+const selectedRels = shallowRef<Set<string>>(new Set());
 const activeRel = ref<string | null>(null);
 const ctxMenu = ref<{ x: number; y: number; entry: FolderMergeEntry } | null>(null);
 let compareSeq = 0;
@@ -479,7 +495,7 @@ const visibleEntries = computed<FolderMergeEntry[]>(() => {
   if (!plan.value) return [];
   const entries = plan.value.entries;
   const fm = filterMode.value;
-  const q = searchQuery.value.trim().toLowerCase();
+  const q = debouncedSearchQuery.value.trim().toLowerCase();
   const collapsed = collapsedDirs.value;
 
   const hiddenByCollapse = (e: FolderMergeEntry) => {
@@ -736,10 +752,7 @@ function autoMerge() {
   );
 }
 
-const overrideCount = computed(() => {
-  if (!plan.value) return 0;
-  return plan.value.entries.filter((e) => defaultActions.value.get(e.relPath) !== e.action).length;
-});
+const overrideCount = manualOverrideCount;
 
 const unresolvedCount = computed(
   () => plan.value?.entries.filter((e) => !e.isDir && e.action === 'unresolved').length ?? 0,
@@ -1001,6 +1014,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (searchDebounceTimer !== null) {
+    window.clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
   window.removeEventListener('keydown', onKeyDown);
 });
 </script>
@@ -1240,7 +1257,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Tree table (virtualized for large folder merges) -->
-    <div v-if="plan && plan.entries.length" ref="tableWrapEl" class="fm-table-wrap" @scroll="fmVirtual.onScroll()">
+    <div v-if="plan && plan.entries.length" ref="tableWrapEl" class="fm-table-wrap" @scroll.passive="fmVirtual.onScroll()">
       <table class="fm-table">
         <thead>
           <tr>

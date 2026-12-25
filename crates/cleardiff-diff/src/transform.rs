@@ -835,30 +835,33 @@ pub fn format_ini(text: &str, sort_keys: bool) -> Result<String, String> {
         return Err("No INI sections or key=value pairs detected".into());
     }
 
-    // Merge duplicate sections while keeping order unless sort_keys is true.
+    // Merge duplicate sections in O(S) using a section-name index map.
     let mut merged: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut sec_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (sec, items) in sections {
         if sec.is_empty() && items.is_empty() {
             continue;
         }
-        if let Some(existing) = merged.iter_mut().find(|(n, _)| n == &sec) {
-            existing.1.extend(items);
+        if let Some(&idx) = sec_idx.get(&sec) {
+            merged[idx].1.extend(items);
         } else {
+            let idx = merged.len();
+            sec_idx.insert(sec.clone(), idx);
             merged.push((sec, items));
         }
     }
 
     if sort_keys {
-        // Keep root (empty section) first, sort named sections alphabetically.
+        // Keep root (empty section) first, sort named sections alphabetically using cached lowercase keys.
         let root_idx = merged.iter().position(|(n, _)| n.is_empty());
         let root = root_idx.map(|idx| merged.remove(idx));
-        merged.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+        merged.sort_by_cached_key(|a| (a.0.to_lowercase(), a.0.clone()));
         if let Some(mut r) = root {
-            r.1.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+            r.1.sort_by_cached_key(|a| (a.0.to_lowercase(), a.0.clone()));
             merged.insert(0, r);
         }
         for (_, items) in &mut merged {
-            items.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+            items.sort_by_cached_key(|a| (a.0.to_lowercase(), a.0.clone()));
         }
     }
 

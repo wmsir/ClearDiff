@@ -169,11 +169,16 @@ fn extract_ooxml_package(
     let mut total_xml_bytes = 0u64;
     if slides {
         let mut slide_entries: Vec<(u32, usize, String)> = Vec::new();
+        let mut name_to_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(archive.len());
         for i in 0..archive.len() {
             let Some(raw_name) = archive.name_for_index(i) else {
                 continue;
             };
             let name = raw_name.replace('\\', "/");
+            if include_extras && name.starts_with("ppt/notesSlides/") {
+                name_to_idx.insert(name.clone(), i);
+            }
             let Some(idx) = slide_index(&name) else {
                 continue;
             };
@@ -198,11 +203,16 @@ fn extract_ooxml_package(
             let mut slide_text = normalize_extracted(&extract_ooxml(&xml));
             if include_extras {
                 let notes_name = format!("ppt/notesSlides/notesSlide{slide_num}.xml");
-                if let Some(notes_bytes) =
-                    read_zip_named(&mut archive, &notes_name, &mut total_xml_bytes)?
-                {
-                    let notes_txt =
-                        normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&notes_bytes)));
+                if let Some(&notes_idx) = name_to_idx.get(&notes_name) {
+                    let rem = MAX_TOTAL_XML_BYTES.saturating_sub(total_xml_bytes);
+                    let notes_bytes = {
+                        let mut nf = archive.by_index(notes_idx).map_err(zip_err)?;
+                        read_limited(&mut nf, &notes_name, rem)?
+                    };
+                    total_xml_bytes = total_xml_bytes.saturating_add(notes_bytes.len() as u64);
+                    let notes_txt = normalize_extracted(&extract_ooxml(
+                        &String::from_utf8_lossy(&notes_bytes),
+                    ));
                     if !notes_txt.is_empty() {
                         if !slide_text.is_empty() {
                             slide_text.push('\n');
@@ -724,6 +734,11 @@ fn try_decrypt_pdf_if_needed(
     slice: &[u8],
     password: Option<&str>,
 ) -> Result<Option<Vec<u8>>, CoreError> {
+    // Fast-path: per ISO 32000-1, encrypted PDFs declare `/Encrypt` in their trailer/xref dict.
+    // Skipping `lopdf::Document::load_mem` on unencrypted PDFs avoids double-parsing every PDF.
+    if password.is_none() && !slice.windows(8).any(|w| w == b"/Encrypt") {
+        return Ok(None);
+    }
     let load_res = crate::with_suppressed_panic_hook(|| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             lopdf::Document::load_mem(slice)

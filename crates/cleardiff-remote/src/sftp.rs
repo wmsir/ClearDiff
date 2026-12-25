@@ -407,38 +407,106 @@ impl SftpSession {
 
         let mut out = Vec::new();
         let mut offset: u64 = 0;
-        let chunk_len: u32 = 32 * 1024;
-        loop {
-            let rid = self.alloc_id();
-            let mut rbuf = Vec::new();
-            rbuf.extend_from_slice(&rid.to_be_bytes());
-            put_ssh_str(&mut rbuf, &handle);
-            rbuf.extend_from_slice(&offset.to_be_bytes());
-            rbuf.extend_from_slice(&chunk_len.to_be_bytes());
-            self.send_packet(SSH_FXP_READ, &rbuf).await?;
-            let (rt, rp) = self.recv_packet().await?;
-            if rt == SSH_FXP_STATUS {
-                let (code, msg) = parse_status(&rp)?;
-                if code == SSH_FX_EOF {
+        // 64 KB SFTP read chunks with 8-way pipelining cuts high-RTT transfer time by ~8-16x
+        const CHUNK_LEN: u32 = 64 * 1024;
+        const PIPELINE: usize = 8;
+
+        let mut eof_reached = false;
+        while !eof_reached {
+            let mut batch_ids: Vec<(u32, u64)> = Vec::with_capacity(PIPELINE);
+            for k in 0..PIPELINE {
+                let req_off = offset + (k as u64) * (CHUNK_LEN as u64);
+                if req_off > MAX_REMOTE_FILE_BYTES {
                     break;
                 }
-                self.close_handle(&handle).await;
-                return Err(format!("SFTP 读取失败 ({code}): {msg}"));
+                let rid = self.alloc_id();
+                let mut rbuf = Vec::with_capacity(handle.len() + 20);
+                rbuf.extend_from_slice(&rid.to_be_bytes());
+                put_ssh_str(&mut rbuf, &handle);
+                rbuf.extend_from_slice(&req_off.to_be_bytes());
+                rbuf.extend_from_slice(&CHUNK_LEN.to_be_bytes());
+                self.send_packet(SSH_FXP_READ, &rbuf).await?;
+                batch_ids.push((rid, req_off));
             }
-            if rt != SSH_FXP_DATA {
-                self.close_handle(&handle).await;
-                return Err(format!("SFTP 读取意外响应类型 {rt}"));
-            }
-            let mut cur = 4usize; // skip req id
-            let data = read_ssh_bytes(&rp, &mut cur)?;
-            if data.is_empty() {
-                break;
-            }
-            out.extend_from_slice(data);
-            offset += data.len() as u64;
-            if out.len() as u64 > MAX_REMOTE_FILE_BYTES {
+            if batch_ids.is_empty() {
                 self.close_handle(&handle).await;
                 return Err("SFTP 文件体积超过 64 MB 限制 / SFTP file exceeds 64 MB limit".into());
+            }
+
+            let mut received: std::collections::BTreeMap<u64, Option<Vec<u8>>> =
+                std::collections::BTreeMap::new();
+            let mut first_err: Option<String> = None;
+            for _ in 0..batch_ids.len() {
+                let (rt, rp) = self.recv_packet().await?;
+                if rp.len() < 4 {
+                    first_err.get_or_insert_with(|| "SFTP 响应包过短".into());
+                    continue;
+                }
+                let resp_id = u32::from_be_bytes([rp[0], rp[1], rp[2], rp[3]]);
+                let req_off = batch_ids
+                    .iter()
+                    .find(|(id, _)| *id == resp_id)
+                    .map(|(_, o)| *o)
+                    .unwrap_or(offset);
+                if rt == SSH_FXP_STATUS {
+                    match parse_status(&rp) {
+                        Ok((code, _)) if code == SSH_FX_EOF => {
+                            received.insert(req_off, None);
+                        }
+                        Ok((code, msg)) => {
+                            first_err.get_or_insert_with(|| format!("SFTP 读取失败 ({code}): {msg}"));
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
+                    }
+                } else if rt == SSH_FXP_DATA {
+                    let mut cur = 4usize;
+                    match read_ssh_bytes(&rp, &mut cur) {
+                        Ok(data) => {
+                            received.insert(req_off, Some(data.to_vec()));
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
+                    }
+                } else {
+                    first_err.get_or_insert_with(|| format!("SFTP 读取意外响应类型 {rt}"));
+                }
+            }
+            if let Some(err) = first_err {
+                self.close_handle(&handle).await;
+                return Err(err);
+            }
+
+            // Reassemble strictly in ascending offset order; if server returned a short chunk,
+            // resume cleanly from the exact end of the contiguous data we received.
+            for (_, req_off) in &batch_ids {
+                match received.remove(req_off) {
+                    Some(Some(data)) if !data.is_empty() => {
+                        if *req_off != offset {
+                            // Earlier chunk was short; restart pipeline from exact `offset`
+                            break;
+                        }
+                        out.extend_from_slice(&data);
+                        offset += data.len() as u64;
+                        if out.len() as u64 > MAX_REMOTE_FILE_BYTES {
+                            self.close_handle(&handle).await;
+                            return Err(
+                                "SFTP 文件体积超过 64 MB 限制 / SFTP file exceeds 64 MB limit"
+                                    .into(),
+                            );
+                        }
+                        if (data.len() as u32) < CHUNK_LEN {
+                            // Short read — next iteration will resume at exact `offset` (or hit EOF)
+                            break;
+                        }
+                    }
+                    _ => {
+                        eof_reached = true;
+                        break;
+                    }
+                }
             }
         }
         self.close_handle(&handle).await;
@@ -585,6 +653,19 @@ impl RemoteBackend for SftpClient {
         })
     }
 
+    fn open_reader(&self) -> Result<Box<dyn crate::types::RemoteReader + '_>, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("初始化 SFTP 运行时失败: {e} / Failed to start SFTP runtime: {e}"))?;
+        let sftp = rt.block_on(self.open_sftp_session())?;
+        Ok(Box::new(SftpBatchReader {
+            client: self,
+            rt,
+            sftp: Some(sftp),
+        }))
+    }
+
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
         self.run_async(async {
             let mut sftp = self.open_sftp_session().await?;
@@ -619,6 +700,32 @@ impl RemoteBackend for SftpClient {
             let path = self.remote_abs_path(full_rel_path);
             sftp.remove(&path, is_dir).await
         })
+    }
+}
+
+struct SftpBatchReader<'a> {
+    client: &'a SftpClient,
+    rt: tokio::runtime::Runtime,
+    sftp: Option<SftpSession>,
+}
+
+impl crate::types::RemoteReader for SftpBatchReader<'_> {
+    fn read_bytes(&mut self, full_rel_path: &str) -> Result<Vec<u8>, String> {
+        let abs = self.client.remote_abs_path(full_rel_path);
+        if let Some(ref mut sftp) = self.sftp {
+            if let Ok(bytes) = self.rt.block_on(sftp.read_file(&abs)) {
+                return Ok(bytes);
+            }
+        }
+        // Reconnect once if the server closed the idle channel, then propagate exact error.
+        let mut sftp = self.rt.block_on(self.client.open_sftp_session())?;
+        let res = self.rt.block_on(sftp.read_file(&abs));
+        if res.is_ok() {
+            self.sftp = Some(sftp);
+        } else {
+            self.sftp = None;
+        }
+        res
     }
 }
 

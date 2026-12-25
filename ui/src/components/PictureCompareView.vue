@@ -111,6 +111,7 @@ interface InspectedPixel {
 const props = defineProps<{
   leftPath: string;
   rightPath: string;
+  active?: boolean;
   refreshNonce?: number;
   refreshPaths?: string[];
   defaultOptions?: Record<string, unknown>;
@@ -208,8 +209,29 @@ const flipV = ref(false);
 const swipePercent = ref(50);
 const blendOpacity = ref(50);
 
+const gridUid = `cd-px-${Math.random().toString(36).slice(2, 8)}`;
+const gridPatternId = `${gridUid}-blend`;
+const gridBlinkPatternId = `${gridUid}-blink`;
+
 const hasTransform = computed(() => rotationDeg.value !== 0 || flipH.value || flipV.value);
 const showGridOverlay = computed(() => showPixelGrid.value && scale.value >= 6);
+
+// Clip SVG pixel grid strictly to visible viewport bounds in image coordinates so 16x zoom on
+// 12MP images rasterizes ~150x100 visible cells instead of 12 million cells.
+const visibleGridBounds = computed(() => {
+  if (!showGridOverlay.value || !result.value) return null;
+  const s = Math.max(1, scale.value);
+  const vpEl = vpOverlayRef.value ?? vpLeftRef.value;
+  const vpW = vpEl?.clientWidth || 1200;
+  const vpH = vpEl?.clientHeight || 800;
+  const halfW = (vpW / 2) / s + 4;
+  const halfH = (vpH / 2) / s + 4;
+  const x0 = Math.max(0, Math.floor(viewCenterX.value - halfW));
+  const y0 = Math.max(0, Math.floor(viewCenterY.value - halfH));
+  const x1 = Math.min(stageW.value, Math.ceil(viewCenterX.value + halfW));
+  const y1 = Math.min(stageH.value, Math.ceil(viewCenterY.value + halfH));
+  return { x: x0, y: y0, width: Math.max(1, x1 - x0), height: Math.max(1, y1 - y0) };
+});
 
 function stopBlinkTimer() {
   if (blinkTimer !== null) {
@@ -220,13 +242,15 @@ function stopBlinkTimer() {
 
 function restartBlinkTimer() {
   stopBlinkTimer();
-  if (viewMode.value !== 'blink' || !blinkPlaying.value) return;
+  const isTabActive = props.active !== false;
+  if (!isTabActive || document.hidden || viewMode.value !== 'blink' || !blinkPlaying.value) return;
   blinkTimer = window.setInterval(() => {
+    if (document.hidden || props.active === false) return;
     blinkSide.value = blinkSide.value === 'left' ? 'right' : 'left';
   }, Math.max(120, Math.min(2000, blinkIntervalMs.value)));
 }
 
-watch([viewMode, blinkPlaying, blinkIntervalMs], () => {
+watch([viewMode, blinkPlaying, blinkIntervalMs, () => props.active], () => {
   restartBlinkTimer();
 });
 
@@ -518,19 +542,34 @@ function onViewportPointerDown(e: PointerEvent) {
   }
 }
 
-function onViewportPointerMove(e: PointerEvent, pane: PaneKind) {
-  const el = e.currentTarget as HTMLElement | null;
-  if (!el || !result.value) return;
-  if (isPanning.value && panPointerId === e.pointerId) {
-    const dx = e.clientX - panStartClientX;
-    const dy = e.clientY - panStartClientY;
+let moveRafId: number | null = null;
+let pendingMove: { el: HTMLElement; clientX: number; clientY: number; pane: PaneKind; pointerId: number } | null = null;
+
+function flushPendingPointerMove() {
+  moveRafId = null;
+  const mv = pendingMove;
+  pendingMove = null;
+  if (!mv || !result.value) return;
+  if (isPanning.value && panPointerId === mv.pointerId) {
+    const dx = mv.clientX - panStartClientX;
+    const dy = mv.clientY - panStartClientY;
     if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
       panMoved = true;
     }
     viewCenterX.value = clampCenterX(panStartCenterX - dx / scale.value);
     viewCenterY.value = clampCenterY(panStartCenterY - dy / scale.value);
   }
-  updateHoverAtClient(el, e.clientX, e.clientY, pane);
+  ensureBuffersDecoded();
+  updateHoverAtClient(mv.el, mv.clientX, mv.clientY, mv.pane);
+}
+
+function onViewportPointerMove(e: PointerEvent, pane: PaneKind) {
+  const el = e.currentTarget as HTMLElement | null;
+  if (!el || !result.value) return;
+  pendingMove = { el, clientX: e.clientX, clientY: e.clientY, pane, pointerId: e.pointerId };
+  if (moveRafId === null) {
+    moveRafId = requestAnimationFrame(flushPendingPointerMove);
+  }
 }
 
 function onViewportPointerUp(e: PointerEvent, pane: PaneKind) {
@@ -610,37 +649,89 @@ function onSwipeHandlePointerUp(e: PointerEvent) {
   }
 }
 
-// ---------- Client-side Canvas Pixel Buffer & Pixel Inspector ----------
+// ---------- Client-side Canvas Pixel Buffer & Pixel Inspector (Lazy + ShallowRef + Async Blob) ----------
 
-const leftBuffer = ref<PixelBuffer | null>(null);
-const rightBuffer = ref<PixelBuffer | null>(null);
-const diffBuffer = ref<PixelBuffer | null>(null);
+const leftBuffer = shallowRef<PixelBuffer | null>(null);
+const rightBuffer = shallowRef<PixelBuffer | null>(null);
+const diffBuffer = shallowRef<PixelBuffer | null>(null);
 const clientFallbackBbox = ref<DiffBoundingBox | null>(null);
+const isolatedLeftBlobUrl = ref<string | null>(null);
+const isolatedRightBlobUrl = ref<string | null>(null);
+let isolatedSeq = 0;
 
-function renderIsolatedChannelDataUrl(buf: PixelBuffer | null, mode: ColorChannelMode): string | null {
-  if (!buf || mode === 'rgb') return null;
+function revokeIsolatedUrls() {
+  if (isolatedLeftBlobUrl.value) {
+    URL.revokeObjectURL(isolatedLeftBlobUrl.value);
+    isolatedLeftBlobUrl.value = null;
+  }
+  if (isolatedRightBlobUrl.value) {
+    URL.revokeObjectURL(isolatedRightBlobUrl.value);
+    isolatedRightBlobUrl.value = null;
+  }
+}
+
+function renderIsolatedChannelBlobUrl(buf: PixelBuffer | null, mode: ColorChannelMode): Promise<string | null> {
+  if (!buf || mode === 'rgb') return Promise.resolve(null);
   const canvas = document.createElement('canvas');
   canvas.width = buf.width;
   canvas.height = buf.height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  if (!ctx) return Promise.resolve(null);
   const isolated = isolateColorChannelRgba(buf.data, mode);
   const imgData = ctx.createImageData(buf.width, buf.height);
   imgData.data.set(isolated);
   ctx.putImageData(imgData, 0, 0);
-  return canvas.toDataURL('image/png');
+  return new Promise((resolve) => {
+    if (typeof canvas.toBlob === 'function') {
+      canvas.toBlob((blob) => {
+        resolve(blob ? URL.createObjectURL(blob) : null);
+      }, 'image/png');
+    } else {
+      resolve(canvas.toDataURL('image/png'));
+    }
+  });
 }
+
+watch([channelMode, leftBuffer, rightBuffer], () => {
+  const mode = channelMode.value;
+  const seq = ++isolatedSeq;
+  if (mode === 'rgb') {
+    revokeIsolatedUrls();
+    return;
+  }
+  ensureBuffersDecoded();
+  const lb = leftBuffer.value;
+  const rb = rightBuffer.value;
+  if (!lb && !rb) return;
+  void Promise.all([
+    renderIsolatedChannelBlobUrl(lb, mode),
+    renderIsolatedChannelBlobUrl(rb, mode),
+  ]).then(([lUrl, rUrl]) => {
+    if (seq !== isolatedSeq) {
+      if (lUrl && lUrl.startsWith('blob:')) URL.revokeObjectURL(lUrl);
+      if (rUrl && rUrl.startsWith('blob:')) URL.revokeObjectURL(rUrl);
+      return;
+    }
+    revokeIsolatedUrls();
+    isolatedLeftBlobUrl.value = lUrl;
+    isolatedRightBlobUrl.value = rUrl;
+  });
+});
+
+watch(showHistogram, (open) => {
+  if (open) ensureBuffersDecoded();
+});
 
 const displayLeftUrl = computed<string>(() => {
   if (!result.value) return '';
   if (channelMode.value === 'rgb') return result.value.left.dataUrl;
-  return renderIsolatedChannelDataUrl(leftBuffer.value, channelMode.value) ?? result.value.left.dataUrl;
+  return isolatedLeftBlobUrl.value ?? result.value.left.dataUrl;
 });
 
 const displayRightUrl = computed<string>(() => {
   if (!result.value) return '';
   if (channelMode.value === 'rgb') return result.value.right.dataUrl;
-  return renderIsolatedChannelDataUrl(rightBuffer.value, channelMode.value) ?? result.value.right.dataUrl;
+  return isolatedRightBlobUrl.value ?? result.value.right.dataUrl;
 });
 
 const leftHistogram = computed<ChannelHistogram | null>(() => {
@@ -651,6 +742,28 @@ const leftHistogram = computed<ChannelHistogram | null>(() => {
 const rightHistogram = computed<ChannelHistogram | null>(() => {
   if (!showHistogram.value || !rightBuffer.value) return null;
   return computeRgbHistogram(rightBuffer.value.data, rightBuffer.value.width, rightBuffer.value.height);
+});
+
+const leftHistogramSvg = computed(() => {
+  const h = leftHistogram.value;
+  if (!h) return null;
+  return {
+    luma: histogramToSvgPoints(h.luma, h.maxCount, 256, 64),
+    r: histogramToSvgPoints(h.r, h.maxCount, 256, 64),
+    g: histogramToSvgPoints(h.g, h.maxCount, 256, 64),
+    b: histogramToSvgPoints(h.b, h.maxCount, 256, 64),
+  };
+});
+
+const rightHistogramSvg = computed(() => {
+  const h = rightHistogram.value;
+  if (!h) return null;
+  return {
+    luma: histogramToSvgPoints(h.luma, h.maxCount, 256, 64),
+    r: histogramToSvgPoints(h.r, h.maxCount, 256, 64),
+    g: histogramToSvgPoints(h.g, h.maxCount, 256, 64),
+    b: histogramToSvgPoints(h.b, h.maxCount, 256, 64),
+  };
 });
 
 const hoverPixel = ref<InspectedPixel | null>(null);
@@ -835,6 +948,16 @@ function computeClientBbox(
 }
 
 let pixelDecodeSeq = 0;
+let buffersDecodedForSeq = -1;
+let pendingDecodeArgs: { res: ImageCompareResultExt; tol: number; ignAlpha: boolean } | null = null;
+
+function ensureBuffersDecoded() {
+  if (!pendingDecodeArgs) return;
+  if (buffersDecodedForSeq === compareSeq) return;
+  buffersDecodedForSeq = compareSeq;
+  const { res, tol, ignAlpha } = pendingDecodeArgs;
+  void decodeResultBuffers(res, tol, ignAlpha);
+}
 
 async function decodeResultBuffers(res: ImageCompareResultExt, tol: number, ignAlpha: boolean) {
   const seq = ++pixelDecodeSeq;
@@ -1031,6 +1154,14 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
   emit('update-paths', l, r);
   loading.value = true;
   try {
+    const canReuseSources =
+      !isNewPair &&
+      Boolean(result.value?.left.dataUrl) &&
+      Boolean(result.value?.right.dataUrl) &&
+      !opts?.silentReloadNotify;
+    const prevLeftUrl = canReuseSources ? result.value!.left.dataUrl : '';
+    const prevRightUrl = canReuseSources ? result.value!.right.dataUrl : '';
+
     const [cmpRes, backendMeta] = await Promise.all([
       compareImagesEx(l, r, {
         tolerance: tol,
@@ -1039,23 +1170,46 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
         offsetY: offsetY.value,
         perceptual: perceptualDiff.value,
         diffMode: diffMode.value,
+        includeSources: !canReuseSources,
       }) as Promise<ImageCompareResultExt>,
-      tryBackendMetadataCompare(l, r),
+      isNewPair || opts?.silentReloadNotify || !metaCompare.value
+        ? tryBackendMetadataCompare(l, r)
+        : Promise.resolve(null),
     ]);
     if (seq !== compareSeq) return;
+
+    if (canReuseSources) {
+      if (!cmpRes.left.dataUrl) cmpRes.left.dataUrl = prevLeftUrl;
+      if (!cmpRes.right.dataUrl) cmpRes.right.dataUrl = prevRightUrl;
+    }
 
     result.value = cmpRes;
     lastLoadedKey = pairKey;
     if (backendMeta) {
       metaCompare.value = backendMeta;
       metaSource.value = 'backend';
-    } else {
+    } else if (isNewPair || !metaCompare.value) {
       metaCompare.value = buildFallbackMetadataCompare(cmpRes);
       metaSource.value = 'fallback';
     }
 
     emitStatusSummary(cmpRes);
-    void decodeResultBuffers(cmpRes, tol, ignAlpha);
+    pendingDecodeArgs = { res: cmpRes, tol, ignAlpha };
+    buffersDecodedForSeq = -1;
+    // Decode full-res RGBA buffers lazily unless immediately needed by histogram, channel isolation,
+    // pinned inspector, or fallback bbox calculation.
+    if (
+      showHistogram.value ||
+      channelMode.value !== 'rgb' ||
+      pinnedPixel.value !== null ||
+      cmpRes.stats.diffBbox === undefined
+    ) {
+      ensureBuffersDecoded();
+    } else {
+      leftBuffer.value = null;
+      rightBuffer.value = null;
+      diffBuffer.value = null;
+    }
 
     if (isNewPair) {
       await nextTick();
@@ -1144,14 +1298,25 @@ watch(activeLocale, () => {
   }
 });
 
+function onDocVisibilityChange() {
+  restartBlinkTimer();
+}
+
 onMounted(() => {
+  document.addEventListener('visibilitychange', onDocVisibilityChange);
   if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
     void runCompare();
   }
 });
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', onDocVisibilityChange);
   stopBlinkTimer();
+  if (moveRafId !== null) {
+    cancelAnimationFrame(moveRafId);
+    moveRafId = null;
+  }
+  revokeIsolatedUrls();
   compareSeq++;
   pixelDecodeSeq++;
 });
@@ -1524,11 +1689,11 @@ onUnmounted(() => {
             {{ tr('histogramMean') }} {{ leftHistogram.meanLuma.toFixed(1) }} · {{ tr('histogramStd') }} {{ leftHistogram.stdLuma.toFixed(1) }}
           </span>
         </div>
-        <svg v-if="leftHistogram" class="pic-hist-svg" viewBox="0 0 256 64" preserveAspectRatio="none">
-          <polygon :points="histogramToSvgPoints(leftHistogram.luma, leftHistogram.maxCount, 256, 64)" class="hist-luma" />
-          <polygon :points="histogramToSvgPoints(leftHistogram.r, leftHistogram.maxCount, 256, 64)" class="hist-r" />
-          <polygon :points="histogramToSvgPoints(leftHistogram.g, leftHistogram.maxCount, 256, 64)" class="hist-g" />
-          <polygon :points="histogramToSvgPoints(leftHistogram.b, leftHistogram.maxCount, 256, 64)" class="hist-b" />
+        <svg v-if="leftHistogramSvg" class="pic-hist-svg" viewBox="0 0 256 64" preserveAspectRatio="none">
+          <polygon :points="leftHistogramSvg.luma" class="hist-luma" />
+          <polygon :points="leftHistogramSvg.r" class="hist-r" />
+          <polygon :points="leftHistogramSvg.g" class="hist-g" />
+          <polygon :points="leftHistogramSvg.b" class="hist-b" />
         </svg>
       </div>
       <div class="pic-hist-card">
@@ -1538,11 +1703,11 @@ onUnmounted(() => {
             {{ tr('histogramMean') }} {{ rightHistogram.meanLuma.toFixed(1) }} · {{ tr('histogramStd') }} {{ rightHistogram.stdLuma.toFixed(1) }}
           </span>
         </div>
-        <svg v-if="rightHistogram" class="pic-hist-svg" viewBox="0 0 256 64" preserveAspectRatio="none">
-          <polygon :points="histogramToSvgPoints(rightHistogram.luma, rightHistogram.maxCount, 256, 64)" class="hist-luma" />
-          <polygon :points="histogramToSvgPoints(rightHistogram.r, rightHistogram.maxCount, 256, 64)" class="hist-r" />
-          <polygon :points="histogramToSvgPoints(rightHistogram.g, rightHistogram.maxCount, 256, 64)" class="hist-g" />
-          <polygon :points="histogramToSvgPoints(rightHistogram.b, rightHistogram.maxCount, 256, 64)" class="hist-b" />
+        <svg v-if="rightHistogramSvg" class="pic-hist-svg" viewBox="0 0 256 64" preserveAspectRatio="none">
+          <polygon :points="rightHistogramSvg.luma" class="hist-luma" />
+          <polygon :points="rightHistogramSvg.r" class="hist-r" />
+          <polygon :points="rightHistogramSvg.g" class="hist-g" />
+          <polygon :points="rightHistogramSvg.b" class="hist-b" />
         </svg>
       </div>
     </div>
@@ -1876,12 +2041,19 @@ onUnmounted(() => {
                 alt="Right"
               />
               <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
-                <defs v-if="showGridOverlay">
-                  <pattern id="cd-px-grid" width="1" height="1" patternUnits="userSpaceOnUse">
+                <defs v-if="showGridOverlay && visibleGridBounds">
+                  <pattern :id="gridPatternId" width="1" height="1" patternUnits="userSpaceOnUse">
                     <path d="M 1 0 L 0 0 0 1" fill="none" stroke="rgba(128,128,128,0.45)" stroke-width="0.06" />
                   </pattern>
                 </defs>
-                <rect v-if="showGridOverlay" x="0" y="0" :width="stageW" :height="stageH" fill="url(#cd-px-grid)" />
+                <rect
+                  v-if="showGridOverlay && visibleGridBounds"
+                  :x="visibleGridBounds.x"
+                  :y="visibleGridBounds.y"
+                  :width="visibleGridBounds.width"
+                  :height="visibleGridBounds.height"
+                  :fill="`url(#${gridPatternId})`"
+                />
                 <rect
                   v-if="showBbox && effectiveBbox"
                   class="bbox-rect"
@@ -1947,12 +2119,19 @@ onUnmounted(() => {
                 alt="Right"
               />
               <svg class="stage-overlay-svg" :viewBox="`0 0 ${stageW} ${stageH}`" :width="stageW" :height="stageH">
-                <defs v-if="showGridOverlay">
-                  <pattern id="cd-px-grid-blink" width="1" height="1" patternUnits="userSpaceOnUse">
+                <defs v-if="showGridOverlay && visibleGridBounds">
+                  <pattern :id="gridBlinkPatternId" width="1" height="1" patternUnits="userSpaceOnUse">
                     <path d="M 1 0 L 0 0 0 1" fill="none" stroke="rgba(128,128,128,0.45)" stroke-width="0.06" />
                   </pattern>
                 </defs>
-                <rect v-if="showGridOverlay" x="0" y="0" :width="stageW" :height="stageH" fill="url(#cd-px-grid-blink)" />
+                <rect
+                  v-if="showGridOverlay && visibleGridBounds"
+                  :x="visibleGridBounds.x"
+                  :y="visibleGridBounds.y"
+                  :width="visibleGridBounds.width"
+                  :height="visibleGridBounds.height"
+                  :fill="`url(#${gridBlinkPatternId})`"
+                />
                 <rect
                   v-if="showBbox && effectiveBbox"
                   class="bbox-rect"

@@ -143,14 +143,21 @@ impl AppState {
         if !enabled {
             return;
         }
-        let _ = append_audit_event(
-            &self.workspace_dir,
-            self.policy.audit_log_path.as_deref(),
-            action,
-            outcome,
-            targets,
-            detail,
-        );
+        let ws = self.workspace_dir.clone();
+        let custom_path = self.policy.audit_log_path.clone();
+        let action_s = action.to_string();
+        let outcome_s = outcome.to_string();
+        let detail_s = detail.into();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = append_audit_event(
+                &ws,
+                custom_path.as_deref(),
+                &action_s,
+                &outcome_s,
+                targets,
+                detail_s,
+            );
+        });
     }
 }
 
@@ -168,7 +175,14 @@ fn brand_dialog_title(title: Option<String>) -> String {
 }
 
 #[tauri::command]
-pub fn get_initial_locale_cmd() -> Option<String> {
+pub async fn get_initial_locale_cmd() -> Option<String> {
+    tokio::task::spawn_blocking(detect_initial_locale_blocking)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn detect_initial_locale_blocking() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
         #[link(name = "advapi32")]
@@ -1138,9 +1152,7 @@ async fn persist_store_snapshot(
     let store = state.store.clone();
     let save_lock = state.store_save_lock.clone();
     tokio::task::spawn_blocking(move || {
-        for path in &bookmark_paths {
-            crate::macos_bookmarks::remember_path(&ws, path);
-        }
+        crate::macos_bookmarks::remember_paths_batch(&ws, &bookmark_paths);
         let _io_guard = save_lock.lock().map_err(map_err)?;
         let snapshot = {
             let guard = store.read().map_err(map_err)?;
@@ -2050,8 +2062,27 @@ pub async fn copy_path_cmd(
                 let (p, s, sub) = crate::remote_store::resolve_remote_uri(&dir, portable, &src)?;
                 connect_remote(&p, &s)?.read_bytes(&sub)?
             } else {
+                use std::io::Read as _;
                 let lp = resolve_user_path(&src).map_err(map_err)?;
-                std::fs::read(&lp).map_err(|e| format!("读取本地文件失败: {e}"))?
+                let max_bytes = cleardiff_remote::MAX_REMOTE_FILE_BYTES;
+                let file = std::fs::File::open(&lp)
+                    .map_err(|e| format!("读取本地文件失败: {e}"))?;
+                if let Ok(meta) = file.metadata() {
+                    if meta.len() > max_bytes {
+                        return Err(format!(
+                            "本地文件超过远程传输 64 MB 安全上限 ({} MB)",
+                            meta.len() / (1024 * 1024)
+                        ));
+                    }
+                }
+                let mut buf = Vec::new();
+                file.take(max_bytes.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("读取本地文件失败: {e}"))?;
+                if buf.len() as u64 > max_bytes {
+                    return Err("本地文件超过远程传输 64 MB 安全上限".into());
+                }
+                buf
             };
             let len = bytes.len() as u64;
             if is_remote_uri(&dst) {
@@ -2296,8 +2327,16 @@ pub async fn compute_file_checksums_cmd(
     tokio::task::spawn_blocking(move || -> Result<DualFileChecksumsDto, String> {
         let lp = resolve_user_path(&left_path).map_err(map_err)?;
         let rp = resolve_user_path(&right_path).map_err(map_err)?;
-        let left = compute_file_checksum(&lp).map_err(map_err)?;
-        let right = compute_file_checksum(&rp).map_err(map_err)?;
+        let (left_res, right_res) = std::thread::scope(|s| {
+            let lh = s.spawn(|| compute_file_checksum(&lp).map_err(map_err));
+            let r = compute_file_checksum(&rp).map_err(map_err);
+            let l = lh
+                .join()
+                .unwrap_or_else(|_| Err("左侧校验计算线程异常".into()));
+            (l, r)
+        });
+        let left = left_res?;
+        let right = right_res?;
         let identical =
             left.size == right.size && left.crc32 == right.crc32 && left.sha256 == right.sha256;
         Ok(DualFileChecksumsDto {

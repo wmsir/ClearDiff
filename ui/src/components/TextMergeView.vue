@@ -4,7 +4,7 @@ import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { t, tr } from '../i18n';
 import { exportThreeWayMergeHtml, mergeThreeWayEx, pickFile, readTextFile, saveExportReport, saveFileDialog, saveTextFile } from '../api/ipc';
-import { isDocumentPath, plainExportName } from '../utils/documentText';
+import { isDocumentPath, plainExportName } from '../utils/documentKinds';
 import type { InlineSpan, MergeHunk, MergeResolution, SessionKind, ThreeWayMergeResult } from '../api/types';
 import { basename, countLines } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
@@ -123,6 +123,30 @@ function inlineSpansAgainst(line: string, refLine: string | undefined): InlineSp
   return out.length > 0 ? out : [{ text: line || ' ', changed: false }];
 }
 
+const hunkInlineSpanCache = new WeakMap<
+  MergeHunk,
+  { left: Map<number, InlineSpan[]>; right: Map<number, InlineSpan[]> }
+>();
+
+function getHunkInlineSpans(
+  hunk: MergeHunk,
+  side: 'left' | 'right',
+  lineIdx: number,
+  line: string,
+): InlineSpan[] {
+  let entry = hunkInlineSpanCache.get(hunk);
+  if (!entry) {
+    entry = { left: new Map(), right: new Map() };
+    hunkInlineSpanCache.set(hunk, entry);
+  }
+  const sideCache = entry[side];
+  const cached = sideCache.get(lineIdx);
+  if (cached) return cached;
+  const spans = inlineSpansAgainst(line, hunk.baseLines[lineIdx]);
+  sideCache.set(lineIdx, spans);
+  return spans;
+}
+
 async function doExportMergeHtml() {
   if (!result.value) return;
   try {
@@ -159,30 +183,54 @@ const hasManualResolutions = ref(false);
 const activeConflictHunkId = ref<number | null>(null);
 
 interface MergeUndoSnapshot {
-  hunkStates: Array<{ id: number; resolution: MergeResolution; mergedLines: string[] }>;
+  hunkStates: Array<{ id: number; resolution: MergeResolution }>;
   customOutputMode: boolean;
-  customOutputText: string;
+  customOutputText: string | null;
   customOutputDirty: boolean;
   hasManualResolutions: boolean;
 }
 
+const initialHunkMergedLines = new WeakMap<MergeHunk, string[]>();
 const undoStack = shallowRef<MergeUndoSnapshot[]>([]);
 const redoStack = shallowRef<MergeUndoSnapshot[]>([]);
 const MAX_UNDO_STEPS = 50;
+const MAX_UNDO_CUSTOM_TEXT_CHARS = 8 * 1024 * 1024;
 let customUndoCaptured = false;
 let customUndoResetTimer: number | null = null;
 const customGutterEl = ref<HTMLElement | null>(null);
+const customEditorEl = ref<HTMLTextAreaElement | null>(null);
+const previewScrollEl = ref<HTMLElement | null>(null);
+const previewScrollTop = ref(0);
+const previewViewportH = ref(360);
+const customEditorScrollTop = ref(0);
+const customEditorViewportH = ref(360);
+let previewResizeObserver: ResizeObserver | null = null;
+let customEditorResizeObserver: ResizeObserver | null = null;
+
+function trimUndoHistory(stack: MergeUndoSnapshot[]): MergeUndoSnapshot[] {
+  const sliced = stack.length > MAX_UNDO_STEPS ? stack.slice(-MAX_UNDO_STEPS) : stack;
+  let totalChars = 0;
+  for (const s of sliced) totalChars += s.customOutputText ? s.customOutputText.length : 0;
+  if (totalChars <= MAX_UNDO_CUSTOM_TEXT_CHARS || sliced.length <= 1) return sliced;
+  let start = 0;
+  while (totalChars > MAX_UNDO_CUSTOM_TEXT_CHARS && start < sliced.length - 1) {
+    const ct = sliced[start].customOutputText;
+    if (ct) totalChars -= ct.length;
+    start++;
+  }
+  return sliced.slice(start);
+}
 
 function captureMergeSnapshot(): MergeUndoSnapshot {
   const hunks = result.value?.hunks ?? [];
+  const storeCustomText = customOutputMode.value || customOutputDirty.value;
   return {
     hunkStates: hunks.map((h) => ({
       id: h.id,
       resolution: h.resolution,
-      mergedLines: [...h.mergedLines],
     })),
     customOutputMode: customOutputMode.value,
-    customOutputText: customOutputText.value,
+    customOutputText: storeCustomText ? customOutputText.value : null,
     customOutputDirty: customOutputDirty.value,
     hasManualResolutions: hasManualResolutions.value,
   };
@@ -194,15 +242,26 @@ function restoreMergeSnapshot(snap: MergeUndoSnapshot) {
     for (const h of result.value.hunks) {
       const saved = byId.get(h.id);
       if (saved) {
-        h.resolution = saved.resolution;
-        h.mergedLines = [...saved.mergedLines];
+        if (
+          saved.resolution === 'takeLeft' ||
+          saved.resolution === 'takeRight' ||
+          saved.resolution === 'takeBase' ||
+          saved.resolution === 'takeLeftRight' ||
+          saved.resolution === 'takeRightLeft'
+        ) {
+          applyHunkChoice(h, saved.resolution);
+        } else {
+          h.resolution = saved.resolution;
+          const orig = initialHunkMergedLines.get(h);
+          if (orig) h.mergedLines = orig;
+        }
       }
     }
     result.value.mergedText = rebuildMergedText();
     triggerRef(result);
   }
   customOutputMode.value = snap.customOutputMode;
-  customOutputText.value = snap.customOutputText;
+  customOutputText.value = snap.customOutputText ?? (result.value?.mergedText ?? '');
   customOutputDirty.value = snap.customOutputDirty;
   hasManualResolutions.value = snap.hasManualResolutions;
   customUndoCaptured = false;
@@ -210,8 +269,7 @@ function restoreMergeSnapshot(snap: MergeUndoSnapshot) {
 }
 
 function pushMergeUndo() {
-  const next = [...undoStack.value, captureMergeSnapshot()].slice(-MAX_UNDO_STEPS);
-  undoStack.value = next;
+  undoStack.value = trimUndoHistory([...undoStack.value, captureMergeSnapshot()]);
   redoStack.value = [];
 }
 
@@ -220,7 +278,7 @@ function undoMerge() {
   if (list.length === 0) return;
   const prev = list[list.length - 1];
   undoStack.value = list.slice(0, -1);
-  redoStack.value = [...redoStack.value, captureMergeSnapshot()].slice(-MAX_UNDO_STEPS);
+  redoStack.value = trimUndoHistory([...redoStack.value, captureMergeSnapshot()]);
   restoreMergeSnapshot(prev);
 }
 
@@ -229,7 +287,7 @@ function redoMerge() {
   if (list.length === 0) return;
   const next = list[list.length - 1];
   redoStack.value = list.slice(0, -1);
-  undoStack.value = [...undoStack.value, captureMergeSnapshot()].slice(-MAX_UNDO_STEPS);
+  undoStack.value = trimUndoHistory([...undoStack.value, captureMergeSnapshot()]);
   restoreMergeSnapshot(next);
 }
 
@@ -273,16 +331,30 @@ function onCustomEditorBlur() {
 }
 
 function onCustomEditorScroll() {
-  if (customEditorEl.value && customGutterEl.value) {
-    customGutterEl.value.scrollTop = customEditorEl.value.scrollTop;
+  const ta = customEditorEl.value;
+  if (!ta) return;
+  customEditorScrollTop.value = ta.scrollTop;
+  if (ta.clientHeight > 0) customEditorViewportH.value = ta.clientHeight;
+  if (customGutterEl.value) {
+    customGutterEl.value.scrollTop = ta.scrollTop;
   }
+}
+
+function onPreviewScroll() {
+  const el = previewScrollEl.value;
+  if (!el) return;
+  previewScrollTop.value = el.scrollTop;
+  if (el.clientHeight > 0) previewViewportH.value = el.clientHeight;
 }
 
 let mergeSeq = 0;
 
+const previewLineHeightPx = computed(() => Math.max(18, Math.round((props.fontSize || 12.5) * 1.55)));
+
 const codePaneStyle = computed<Record<string, string>>(() => {
   const s: Record<string, string> = {
     fontSize: `${props.fontSize || 12.5}px`,
+    lineHeight: `${previewLineHeightPx.value}px`,
     tabSize: String(props.tabSize || 4),
   };
   if (props.fontFamily && props.fontFamily.trim()) {
@@ -633,9 +705,102 @@ const mergedPreviewLines = computed<string[]>(() => {
   return txt === '' ? [''] : txt.split('\n');
 });
 
-const customOutputLineNumbers = computed<number[]>(() => {
-  const total = Math.max(1, countLines(customOutputText.value));
-  return Array.from({ length: total }, (_, i) => i + 1);
+const PREVIEW_VIRTUAL_THRESHOLD = 300;
+const PREVIEW_OVERSCAN = 30;
+
+const usePreviewVirtual = computed(
+  () => !localWordWrap.value && mergedPreviewLines.value.length > PREVIEW_VIRTUAL_THRESHOLD,
+);
+
+const previewVirtualStart = computed(() => {
+  if (!usePreviewVirtual.value) return 0;
+  return Math.max(0, Math.floor(previewScrollTop.value / previewLineHeightPx.value) - PREVIEW_OVERSCAN);
+});
+
+const previewVirtualEnd = computed(() => {
+  const total = mergedPreviewLines.value.length;
+  if (!usePreviewVirtual.value) return total;
+  const count = Math.ceil(previewViewportH.value / previewLineHeightPx.value) + PREVIEW_OVERSCAN * 2;
+  return Math.min(total, previewVirtualStart.value + count);
+});
+
+const visiblePreviewLines = computed<Array<{ idx: number; text: string }>>(() => {
+  const src = mergedPreviewLines.value;
+  const start = previewVirtualStart.value;
+  const end = previewVirtualEnd.value;
+  const out: Array<{ idx: number; text: string }> = [];
+  for (let i = start; i < end; i++) {
+    out.push({ idx: i, text: src[i] });
+  }
+  return out;
+});
+
+const previewTopPadPx = computed(() =>
+  usePreviewVirtual.value ? previewVirtualStart.value * previewLineHeightPx.value : 0,
+);
+const previewBottomPadPx = computed(() =>
+  usePreviewVirtual.value
+    ? Math.max(0, (mergedPreviewLines.value.length - previewVirtualEnd.value) * previewLineHeightPx.value)
+    : 0,
+);
+
+const customOutputLineCount = computed<number>(() => Math.max(1, countLines(customOutputText.value)));
+
+const customGutterWindow = computed(() => {
+  const total = customOutputLineCount.value;
+  const lh = previewLineHeightPx.value;
+  if (total <= PREVIEW_VIRTUAL_THRESHOLD) {
+    const lines: number[] = new Array(total);
+    for (let i = 0; i < total; i++) lines[i] = i + 1;
+    return { topPad: 0, bottomPad: 0, lines };
+  }
+  const start = Math.max(0, Math.floor(customEditorScrollTop.value / lh) - PREVIEW_OVERSCAN);
+  const count = Math.ceil(customEditorViewportH.value / lh) + PREVIEW_OVERSCAN * 2;
+  const end = Math.min(total, start + count);
+  const lines: number[] = new Array(Math.max(0, end - start));
+  for (let i = start; i < end; i++) lines[i - start] = i + 1;
+  return {
+    topPad: start * lh,
+    bottomPad: Math.max(0, (total - end) * lh),
+    lines,
+  };
+});
+
+watch(previewScrollEl, (el) => {
+  previewResizeObserver?.disconnect();
+  previewResizeObserver = null;
+  if (!el) return;
+  previewViewportH.value = el.clientHeight || 360;
+  previewScrollTop.value = el.scrollTop;
+  if (typeof ResizeObserver !== 'undefined') {
+    previewResizeObserver = new ResizeObserver(() => {
+      if (previewScrollEl.value && previewScrollEl.value.clientHeight > 0) {
+        previewViewportH.value = previewScrollEl.value.clientHeight;
+      }
+    });
+    previewResizeObserver.observe(el);
+  }
+});
+
+watch(customEditorEl, (el) => {
+  customEditorResizeObserver?.disconnect();
+  customEditorResizeObserver = null;
+  if (!el) return;
+  customEditorViewportH.value = el.clientHeight || 360;
+  customEditorScrollTop.value = el.scrollTop;
+  if (typeof ResizeObserver !== 'undefined') {
+    customEditorResizeObserver = new ResizeObserver(() => {
+      if (customEditorEl.value && customEditorEl.value.clientHeight > 0) {
+        customEditorViewportH.value = customEditorEl.value.clientHeight;
+      }
+    });
+    customEditorResizeObserver.observe(el);
+  }
+});
+
+watch(result, () => {
+  previewScrollTop.value = 0;
+  if (previewScrollEl.value) previewScrollEl.value.scrollTop = 0;
 });
 
 function rebuildMergedText(): string {
@@ -665,6 +830,9 @@ async function confirmOverwriteFreeEdit(): Promise<boolean> {
 }
 
 function applyHunkChoice(hunk: MergeHunk, choice: MergeResolution) {
+  if (!initialHunkMergedLines.has(hunk)) {
+    initialHunkMergedLines.set(hunk, hunk.mergedLines);
+  }
   hunk.resolution = choice;
   if (choice === 'takeLeft') hunk.mergedLines = [...hunk.leftLines];
   else if (choice === 'takeRight') hunk.mergedLines = [...hunk.rightLines];
@@ -832,24 +1000,53 @@ async function saveMergedOutput() {
 // ---------- Search (Ctrl+F / F3) & Context Menu ----------
 const mergeSearchOpen = ref(false);
 const mergeSearchQuery = ref('');
+const debouncedMergeSearchQuery = ref('');
+let mergeSearchDebounceTimer: number | null = null;
 const mergeSearchInputEl = ref<HTMLInputElement | null>(null);
-const customEditorEl = ref<HTMLTextAreaElement | null>(null);
 const mergeSearchIdx = ref(0);
 const sessionCtxMenu = ref<SessionCtxMenuState | null>(null);
 
+watch(mergeSearchQuery, (val) => {
+  if (mergeSearchDebounceTimer !== null) {
+    window.clearTimeout(mergeSearchDebounceTimer);
+    mergeSearchDebounceTimer = null;
+  }
+  if (!val.trim()) {
+    debouncedMergeSearchQuery.value = '';
+    return;
+  }
+  mergeSearchDebounceTimer = window.setTimeout(() => {
+    mergeSearchDebounceTimer = null;
+    debouncedMergeSearchQuery.value = val;
+  }, 120);
+});
+
+function linesContainLower(lines: string[], qLower: string): boolean {
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].toLowerCase().includes(qLower)) return true;
+  }
+  return false;
+}
+
 const mergeHunkMatches = computed<number[]>(() => {
-  const q = mergeSearchQuery.value.trim().toLowerCase();
+  const q = debouncedMergeSearchQuery.value.trim().toLowerCase();
   if (!q || !result.value) return [];
   const ids: number[] = [];
   for (const h of result.value.hunks) {
-    const joined = [...h.leftLines, ...h.baseLines, ...h.rightLines, ...h.mergedLines].join('\n').toLowerCase();
-    if (joined.includes(q)) ids.push(h.id);
+    if (
+      linesContainLower(h.leftLines, q) ||
+      linesContainLower(h.baseLines, q) ||
+      linesContainLower(h.rightLines, q) ||
+      linesContainLower(h.mergedLines, q)
+    ) {
+      ids.push(h.id);
+    }
   }
   return ids;
 });
 
 const mergeFreeEditMatches = computed<Array<{ start: number; end: number }>>(() => {
-  const q = mergeSearchQuery.value.trim().toLowerCase();
+  const q = debouncedMergeSearchQuery.value.trim().toLowerCase();
   if (!q || !customOutputMode.value) return [];
   const hay = customOutputText.value.toLowerCase();
   const hits: Array<{ start: number; end: number }> = [];
@@ -921,6 +1118,11 @@ function closeMergeSearch(focusActiveMatch = false) {
       ? mergeFreeEditMatches.value[mergeSearchIdx.value] ?? null
       : null;
   mergeSearchQuery.value = '';
+  debouncedMergeSearchQuery.value = '';
+  if (mergeSearchDebounceTimer !== null) {
+    window.clearTimeout(mergeSearchDebounceTimer);
+    mergeSearchDebounceTimer = null;
+  }
   mergeSearchIdx.value = 0;
   mergeSearchOpen.value = false;
   if (focusActiveMatch && customOutputMode.value && customEditorEl.value) {
@@ -934,7 +1136,7 @@ function closeMergeSearch(focusActiveMatch = false) {
   }
 }
 
-watch([mergeSearchQuery, customOutputMode], () => {
+watch([debouncedMergeSearchQuery, customOutputMode], () => {
   mergeSearchIdx.value = 0;
   if (mergeSearchMatches.value.length > 0) scrollToMergeMatch(0, false);
 });
@@ -1034,6 +1236,14 @@ onBeforeUnmount(() => {
     window.clearTimeout(customUndoResetTimer);
     customUndoResetTimer = null;
   }
+  if (mergeSearchDebounceTimer !== null) {
+    window.clearTimeout(mergeSearchDebounceTimer);
+    mergeSearchDebounceTimer = null;
+  }
+  previewResizeObserver?.disconnect();
+  previewResizeObserver = null;
+  customEditorResizeObserver?.disconnect();
+  customEditorResizeObserver = null;
   window.removeEventListener('keydown', handleKeydown);
 });
 </script>
@@ -1336,7 +1546,7 @@ onBeforeUnmount(() => {
                   <span class="mh-code">
                     <template v-if="hunk.kind !== 'equal'">
                       <span
-                        v-for="(sp, si) in inlineSpansAgainst(line, hunk.baseLines[li])"
+                        v-for="(sp, si) in getHunkInlineSpans(hunk, 'left', li, line)"
                         :key="si"
                         :class="{ 'mh-hl-l': sp.changed }"
                       >{{ sp.text }}</span>
@@ -1369,7 +1579,7 @@ onBeforeUnmount(() => {
                   <span class="mh-code">
                     <template v-if="hunk.kind !== 'equal'">
                       <span
-                        v-for="(sp, si) in inlineSpansAgainst(line, hunk.baseLines[ri])"
+                        v-for="(sp, si) in getHunkInlineSpans(hunk, 'right', ri, line)"
                         :key="si"
                         :class="{ 'mh-hl-r': sp.changed }"
                       >{{ sp.text }}</span>
@@ -1431,7 +1641,9 @@ onBeforeUnmount(() => {
             :style="codePaneStyle"
             aria-hidden="true"
           >
-            <div v-for="ln in customOutputLineNumbers" :key="ln">{{ ln }}</div>
+            <div v-if="customGutterWindow.topPad > 0" :style="{ height: `${customGutterWindow.topPad}px` }" />
+            <div v-for="ln in customGutterWindow.lines" :key="ln">{{ ln }}</div>
+            <div v-if="customGutterWindow.bottomPad > 0" :style="{ height: `${customGutterWindow.bottomPad}px` }" />
           </div>
           <textarea
             ref="customEditorEl"
@@ -1443,19 +1655,28 @@ onBeforeUnmount(() => {
             @beforeinput="onCustomEditorBeforeEdit"
             @input="onCustomEditorInput"
             @blur="onCustomEditorBlur"
-            @scroll="onCustomEditorScroll"
+            @scroll.passive="onCustomEditorScroll"
           />
         </div>
         <div
           v-else-if="showLineNums"
+          ref="previewScrollEl"
           class="mo-preview mo-preview-lines selectable"
           :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }"
           :style="codePaneStyle"
+          @scroll.passive="onPreviewScroll"
         >
-          <div v-for="(line, idx) in mergedPreviewLines" :key="idx" class="mo-line">
-            <span class="mo-ln">{{ idx + 1 }}</span>
-            <span class="mo-code">{{ line || ' ' }}</span>
+          <div v-if="previewTopPadPx > 0" :style="{ height: `${previewTopPadPx}px` }" aria-hidden="true" />
+          <div
+            v-for="row in visiblePreviewLines"
+            :key="row.idx"
+            class="mo-line"
+            :style="usePreviewVirtual ? { height: `${previewLineHeightPx}px` } : undefined"
+          >
+            <span class="mo-ln">{{ row.idx + 1 }}</span>
+            <span class="mo-code">{{ row.text || ' ' }}</span>
           </div>
+          <div v-if="previewBottomPadPx > 0" :style="{ height: `${previewBottomPadPx}px` }" aria-hidden="true" />
         </div>
         <pre
           v-else
@@ -1518,6 +1739,8 @@ onBeforeUnmount(() => {
 }
 .merge-hunk-block {
   border-bottom: 1px solid var(--border-subtle);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
 }
 .mh-bar {
   display: flex;

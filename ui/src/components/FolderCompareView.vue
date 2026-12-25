@@ -46,7 +46,7 @@ import type {
   SideFileMeta,
 } from '../api/types';
 import { basename, formatBytes, formatTime } from '../utils/format';
-import { isDocumentPath } from '../utils/documentText';
+import { isDocumentPath } from '../utils/documentKinds';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
 const minSizeKb = ref('');
@@ -108,12 +108,26 @@ async function copySelectedToFolder(side: 'left' | 'right') {
   }
 }
 
+let batchPreviewSeq = 0;
+let batchPreviewTimer: number | null = null;
+
+function scheduleBatchRenamePreview() {
+  if (batchPreviewTimer !== null) {
+    window.clearTimeout(batchPreviewTimer);
+  }
+  batchPreviewTimer = window.setTimeout(() => {
+    batchPreviewTimer = null;
+    void refreshBatchRenamePreview();
+  }, 150);
+}
+
 async function refreshBatchRenamePreview() {
   if (!result.value || batchRenameRels.value.length === 0) return;
+  const seq = ++batchPreviewSeq;
   batchBusy.value = true;
   try {
     const root = batchRenameSide.value === 'left' ? result.value.leftRoot : result.value.rightRoot;
-    batchPreview.value = await batchRenameEntries(root, batchRenameRels.value, {
+    const preview = await batchRenameEntries(root, batchRenameRels.value, {
       find: batchFind.value,
       replace: batchReplace.value,
       useRegex: batchRegex.value,
@@ -124,10 +138,12 @@ async function refreshBatchRenamePreview() {
       startIndex: Math.max(1, Number(batchStartIndex.value) || 1),
       dryRun: true,
     });
+    if (seq !== batchPreviewSeq) return;
+    batchPreview.value = preview;
   } catch (err) {
-    emit('notify', String(err), 'error');
+    if (seq === batchPreviewSeq) emit('notify', String(err), 'error');
   } finally {
-    batchBusy.value = false;
+    if (seq === batchPreviewSeq) batchBusy.value = false;
   }
 }
 
@@ -354,8 +370,8 @@ watch(searchQuery, (q) => {
 });
 const sortKey = ref<SortKey>('default');
 const sortDir = ref<SortDir>('asc');
-const collapsedDirs = ref<Set<string>>(new Set());
-const selectedRels = ref<Set<string>>(new Set());
+const collapsedDirs = shallowRef<Set<string>>(new Set());
+const selectedRels = shallowRef<Set<string>>(new Set());
 const activeRel = ref<string | null>(null);
 const hoveredRel = ref<string | null>(null);
 const ctxMenu = ref<{ x: number; y: number; entry: ExtFolderEntryNode } | null>(null);
@@ -418,12 +434,23 @@ function startQuickPreviewResize(ev: PointerEvent) {
   stopQuickPreviewResize?.();
   const startY = ev.clientY;
   const startH = quickPreviewHeight.value;
+  let pendingY = startY;
+  let rafId: number | null = null;
   const onMove = (e: PointerEvent) => {
-    const delta = startY - e.clientY;
-    const maxH = Math.max(260, Math.round(window.innerHeight * 0.65));
-    quickPreviewHeight.value = Math.max(130, Math.min(maxH, startH + delta));
+    pendingY = e.clientY;
+    if (rafId !== null) return;
+    rafId = window.requestAnimationFrame(() => {
+      rafId = null;
+      const delta = startY - pendingY;
+      const maxH = Math.max(260, Math.round(window.innerHeight * 0.65));
+      quickPreviewHeight.value = Math.max(130, Math.min(maxH, startH + delta));
+    });
   };
   const onUp = () => {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', onUp);
     window.removeEventListener('pointercancel', onUp);
@@ -1409,6 +1436,29 @@ function onTableScroll() {
   });
 }
 
+const linkedRelSet = computed<Set<string>>(() => {
+  const s = new Set<string>();
+  const entries = result.value?.entries ?? [];
+  for (const e of entries) {
+    if (e.pairedRelPath) {
+      s.add(e.relPath);
+      s.add(e.pairedRelPath);
+    }
+  }
+  return s;
+});
+
+watch(
+  () => visibleEntries.value.length,
+  (len) => {
+    const maxScroll = Math.max(0, len * ROW_HEIGHT - viewportHeight.value);
+    if (scrollTop.value > maxScroll) {
+      scrollTop.value = 0;
+      if (tableWrapRef.value) tableWrapRef.value.scrollTop = 0;
+    }
+  },
+);
+
 const hoveredPairRel = computed<string | null>(() => {
   if (!hoveredRel.value) return null;
   const e = entryByRel.value.get(hoveredRel.value);
@@ -2269,6 +2319,10 @@ onBeforeUnmount(() => {
     window.clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
   }
+  if (batchPreviewTimer !== null) {
+    window.clearTimeout(batchPreviewTimer);
+    batchPreviewTimer = null;
+  }
   if (tableScrollRafId !== null) {
     window.cancelAnimationFrame(tableScrollRafId);
     tableScrollRafId = null;
@@ -2773,7 +2827,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Main Split Tree Table (virtualized for > 250 rows) -->
-    <div v-if="result" ref="tableWrapRef" class="fc-table-wrap" @scroll="onTableScroll">
+    <div v-if="result" ref="tableWrapRef" class="fc-table-wrap" @scroll.passive="onTableScroll">
       <table class="fc-table">
         <thead>
           <tr>
@@ -2878,7 +2932,7 @@ onBeforeUnmount(() => {
             @dblclick="openEntryDiff(entry)"
             @contextmenu="openContextMenu(entry, $event)"
             @keydown="onRowKeyDown(entry, $event)"
-            @mouseenter="hoveredRel = entry.relPath"
+            @mouseenter="hoveredRel = linkedRelSet.has(entry.relPath) ? entry.relPath : hoveredRel"
             @mouseleave="hoveredRel = hoveredRel === entry.relPath ? null : hoveredRel"
           >
             <!-- Left Side -->
@@ -3329,10 +3383,10 @@ onBeforeUnmount(() => {
         </div>
         <div class="fc-modal-body">
           <div class="fc-br-form">
-            <input v-model="batchFind" class="input mono" :placeholder="t('fcBatchFind')" @input="refreshBatchRenamePreview" />
-            <input v-model="batchReplace" class="input mono" :placeholder="t('fcBatchReplace')" @input="refreshBatchRenamePreview" />
-            <input v-model="batchPrefix" class="input mono" :placeholder="t('fcBatchPrefix')" @input="refreshBatchRenamePreview" />
-            <input v-model="batchSuffix" class="input mono" :placeholder="t('fcBatchSuffix')" @input="refreshBatchRenamePreview" />
+            <input v-model="batchFind" class="input mono" :placeholder="t('fcBatchFind')" @input="scheduleBatchRenamePreview" />
+            <input v-model="batchReplace" class="input mono" :placeholder="t('fcBatchReplace')" @input="scheduleBatchRenamePreview" />
+            <input v-model="batchPrefix" class="input mono" :placeholder="t('fcBatchPrefix')" @input="scheduleBatchRenamePreview" />
+            <input v-model="batchSuffix" class="input mono" :placeholder="t('fcBatchSuffix')" @input="scheduleBatchRenamePreview" />
             <select v-model="batchCaseMode" class="select" @change="refreshBatchRenamePreview">
               <option value="keep">{{ t('fcBatchCaseKeep') }}</option>
               <option value="lower">lowercase</option>

@@ -265,11 +265,17 @@ function timingSafeStrEqual(a, b) {
   return crypto.timingSafeEqual(ba, bb);
 }
 
-function atomicWriteJson(filePath, obj) {
+function atomicWriteJsonSync(filePath, obj) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
   fs.renameSync(tmp, filePath);
+}
+
+async function atomicWriteJsonAsync(filePath, jsonStr) {
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  await fs.promises.writeFile(tmp, jsonStr, 'utf8');
+  await fs.promises.rename(tmp, filePath);
 }
 
 export function createLicenseServer(options = {}) {
@@ -402,12 +408,34 @@ export function createLicenseServer(options = {}) {
     orderPoll: Math.max(1, Number(options.rateLimits?.orderPoll ?? 120)),
     invoiceRequest: Math.max(1, Number(options.rateLimits?.invoiceRequest ?? 15)),
     adminAuthFail: Math.max(1, Number(options.rateLimits?.adminAuthFail ?? 20)),
+    webhooks: Math.max(1, Number(options.rateLimits?.webhooks ?? 120)),
   };
+  const MAX_RATE_BUCKETS = 20_000;
+  const MAX_ENTERPRISE_DEVICES = 2_000;
+  const LAST_SEEN_PERSIST_INTERVAL_MS = 15 * 60 * 1000;
+  const EXPIRED_ORDER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
   const rateBuckets = new Map();
 
+  function isTrustedProxySocket(remoteAddr) {
+    const raw = String(remoteAddr || '').trim();
+    if (!raw) return false;
+    const addr = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+    return (
+      addr === '127.0.0.1' ||
+      addr === '::1' ||
+      addr.startsWith('10.') ||
+      addr.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(addr)
+    );
+  }
+
   function getClientIp(req) {
-    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    return xff || String(req.socket?.remoteAddress || 'unknown');
+    const remote = String(req.socket?.remoteAddress || 'unknown');
+    if (isTrustedProxySocket(remote)) {
+      const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      if (xff) return xff;
+    }
+    return remote;
   }
 
   function checkRateLimit(bucketName, req, limit) {
@@ -416,23 +444,29 @@ export function createLicenseServer(options = {}) {
     const key = `${bucketName}:${ip}`;
     const now = Date.now();
     const cutoff = now - rateLimitConfig.windowMs;
-    const arr = (rateBuckets.get(key) || []).filter((ts) => ts > cutoff);
+    const existing = rateBuckets.get(key);
+    const arr = existing ? existing.filter((ts) => ts > cutoff) : [];
     if (arr.length >= limit) {
       const oldest = arr[0] || now;
       const retryAfterSecs = Math.max(1, Math.ceil((oldest + rateLimitConfig.windowMs - now) / 1000));
+      // Refresh LRU position
+      rateBuckets.delete(key);
       rateBuckets.set(key, arr);
       return { allowed: false, retryAfterSecs };
     }
     arr.push(now);
+    rateBuckets.delete(key);
     rateBuckets.set(key, arr);
-    if (rateBuckets.size > 5000) {
-      for (const [k, v] of rateBuckets.entries()) {
-        if (!v.length || v[v.length - 1] <= cutoff) rateBuckets.delete(k);
-      }
+    // O(1) LRU eviction prevents O(N) per-request full-map scan DoS and bounds memory strictly.
+    while (rateBuckets.size > MAX_RATE_BUCKETS) {
+      const oldestKey = rateBuckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      rateBuckets.delete(oldestKey);
     }
     return { allowed: true, retryAfterSecs: 0 };
   }
 
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
   let ledger = { orders: {}, licenses: {}, revoked: {}, invoices: {}, refunds: {} };
   if (fs.existsSync(statePath)) {
     try {
@@ -451,8 +485,119 @@ export function createLicenseServer(options = {}) {
     }
   }
 
+  // O(1) secondary lookup indices for licenses (avoids O(L) Object.values().find() scans).
+  const licenseByCode = new Map();
+  const licenseByIdUpper = new Map();
+  const licenseByToken = new Map();
+  function indexLicense(lic) {
+    if (!lic || !lic.licenseId) return;
+    licenseByIdUpper.set(String(lic.licenseId).toUpperCase(), lic);
+    if (lic.licenseCode) {
+      licenseByCode.set(String(lic.licenseCode).toUpperCase(), lic);
+    }
+    if (lic.token) {
+      licenseByToken.set(String(lic.token), lic);
+    }
+  }
+  function findLicenseByInput(rawInput, normCode) {
+    return (
+      licenseByCode.get(normCode) ||
+      licenseByIdUpper.get(normCode) ||
+      licenseByToken.get(rawInput) ||
+      null
+    );
+  }
+  for (const lic of Object.values(ledger.licenses)) {
+    indexLicense(lic);
+  }
+
+  function pruneEnterpriseDevices(licRec) {
+    const seats = Number(licRec.payload?.seats ?? 1);
+    if (seats > 0 || !licRec.devices) return;
+    const keys = Object.keys(licRec.devices);
+    if (keys.length <= MAX_ENTERPRISE_DEVICES) return;
+    keys.sort((a, b) => Number(licRec.devices[a]?.lastSeenAt || 0) - Number(licRec.devices[b]?.lastSeenAt || 0));
+    const excess = keys.length - MAX_ENTERPRISE_DEVICES;
+    for (let i = 0; i < excess; i++) {
+      delete licRec.devices[keys[i]];
+    }
+  }
+
+  // Debounced single-flight async persistence prevents blocking the Node event loop on every request,
+  // while still guaranteeing atomic writes and synchronous flush on server shutdown.
+  let persistDirty = false;
+  let persistWriting = false;
+  let persistTimer = null;
+
+  async function runAsyncPersistLoop() {
+    if (persistWriting) return;
+    persistWriting = true;
+    try {
+      while (persistDirty) {
+        persistDirty = false;
+        const jsonStr = JSON.stringify(ledger);
+        await atomicWriteJsonAsync(statePath, jsonStr);
+      }
+    } catch {
+      // Best-effort async write; next mutation or close will retry cleanly.
+    } finally {
+      persistWriting = false;
+    }
+  }
+
   function persist() {
-    atomicWriteJson(statePath, ledger);
+    persistDirty = true;
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      void runAsyncPersistLoop();
+    }, 25);
+    if (typeof persistTimer.unref === 'function') {
+      persistTimer.unref();
+    }
+  }
+
+  function flushPersistSync() {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (persistDirty) {
+      persistDirty = false;
+      try {
+        atomicWriteJsonSync(statePath, ledger);
+      } catch {
+        // ignore shutdown flush failure if temp dir already removed
+      }
+    }
+  }
+
+  // Periodic background maintenance: sweep expired rate buckets and prune ancient unpaid expired orders.
+  const maintenanceTimer = setInterval(() => {
+    const now = Date.now();
+    const cutoff = now - rateLimitConfig.windowMs;
+    for (const [k, v] of rateBuckets.entries()) {
+      if (!v.length || v[v.length - 1] <= cutoff) {
+        rateBuckets.delete(k);
+      }
+    }
+    let prunedOrders = false;
+    for (const [oid, o] of Object.entries(ledger.orders)) {
+      if (
+        o &&
+        (o.status === 'expired' || (o.status === 'pending' && now > Number(o.expiresAt || 0))) &&
+        now - Number(o.createdAt || 0) > EXPIRED_ORDER_RETENTION_MS
+      ) {
+        delete ledger.orders[oid];
+        prunedOrders = true;
+      }
+    }
+    if (prunedOrders) {
+      persist();
+    }
+  }, 30_000);
+  if (typeof maintenanceTimer.unref === 'function') {
+    maintenanceTimer.unref();
   }
 
   function isAdminAuthorized(req) {
@@ -516,6 +661,7 @@ export function createLicenseServer(options = {}) {
       createdAt: nowMs,
     };
     ledger.licenses[licenseId] = rec;
+    indexLicense(rec);
     order.status = 'paid';
     order.paidAt = nowMs;
     order.licenseId = licenseId;
@@ -824,6 +970,11 @@ export function createLicenseServer(options = {}) {
 
       // Official WeChat Pay APIv3 Webhook (RSA-SHA256 + AEAD_AES_256_GCM)
       if (method === 'POST' && pathname === '/api/v1/webhooks/wechat') {
+        const rl = checkRateLimit('webhook_wechat', req, rateLimitConfig.webhooks);
+        if (!rl.allowed) {
+          res.setHeader('Retry-After', String(rl.retryAfterSecs));
+          return sendJson(res, 429, { code: 'FAIL', message: 'Too many webhook requests' });
+        }
         if (!wechatReady) {
           return sendJson(res, 503, { code: 'FAIL', message: 'WeChat Pay APIv3 gateway not configured' });
         }
@@ -876,6 +1027,13 @@ export function createLicenseServer(options = {}) {
 
       // Official Alipay OpenAPI RSA2 Async Notification (application/x-www-form-urlencoded)
       if (method === 'POST' && pathname === '/api/v1/webhooks/alipay') {
+        const rl = checkRateLimit('webhook_alipay', req, rateLimitConfig.webhooks);
+        if (!rl.allowed) {
+          res.setHeader('Retry-After', String(rl.retryAfterSecs));
+          res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('fail');
+          return;
+        }
         if (!alipayReady) {
           res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('fail');
@@ -883,7 +1041,10 @@ export function createLicenseServer(options = {}) {
         }
         const raw = await readBody(req);
         const paramsObj = Object.fromEntries(new URLSearchParams(raw).entries());
-        const sigCheck = verifyAlipayRsa2Notify(paramsObj, gateways.alipay.alipayPublicKeyPem);
+        const sigCheck = verifyAlipayRsa2Notify(
+          paramsObj,
+          gateways.alipay.alipayPublicKeyObj || gateways.alipay.alipayPublicKeyPem,
+        );
         if (!sigCheck.ok) {
           res.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('fail');
@@ -989,7 +1150,7 @@ export function createLicenseServer(options = {}) {
         };
         const token = signLicensePayload(payload, privateKeyObj);
         const certificate = buildCdlicEnvelope(token, payload);
-        ledger.licenses[licenseId] = {
+        const issuedRec = {
           licenseId,
           licenseCode,
           orderId: payload.orderId || null,
@@ -1003,6 +1164,8 @@ export function createLicenseServer(options = {}) {
           certificate,
           createdAt: now,
         };
+        ledger.licenses[licenseId] = issuedRec;
+        indexLicense(issuedRec);
         persist();
         return sendJson(res, 201, { ok: true, licenseId, licenseCode, token, certificate, payload });
       }
@@ -1099,12 +1262,7 @@ export function createLicenseServer(options = {}) {
           });
         }
 
-        let lic = Object.values(ledger.licenses).find((l) => {
-          if (l.licenseCode && l.licenseCode.toUpperCase() === normCode) return true;
-          if (l.licenseId && l.licenseId.toUpperCase() === normCode) return true;
-          if (l.token && l.token === rawInput) return true;
-          return false;
-        });
+        let lic = findLicenseByInput(rawInput, normCode);
         if (!lic && rawInput.startsWith('CLEARDIFF1.')) {
           const chk = verifyLicenseToken(rawInput, publicKeyObj);
           if (chk.payload?.licenseId && ledger.licenses[chk.payload.licenseId]) {
@@ -1147,6 +1305,7 @@ export function createLicenseServer(options = {}) {
           activatedAt: existing?.activatedAt || now,
           lastSeenAt: now,
         };
+        pruneEnterpriseDevices(lic);
         persist();
         const devicesList = Object.values(lic.devices);
         return sendJson(res, 200, {
@@ -1163,6 +1322,11 @@ export function createLicenseServer(options = {}) {
       }
 
       if (method === 'POST' && pathname === '/api/v1/license/deactivate') {
+        const rl = checkRateLimit('license_deactivate', req, rateLimitConfig.licenseVerify);
+        if (!rl.allowed) {
+          res.setHeader('Retry-After', String(rl.retryAfterSecs));
+          return sendJson(res, 429, { ok: false, error: '解绑请求过于频繁，请稍后重试', retryAfterSecs: rl.retryAfterSecs });
+        }
         const raw = await readBody(req);
         const body = raw ? JSON.parse(raw) : {};
         const rawCode = String(body.licenseCode || body.code || '').trim();
@@ -1230,11 +1394,7 @@ export function createLicenseServer(options = {}) {
         }
 
         const normCode = rawInput.toUpperCase().replace(/[^A-Z0-9-]/g, '');
-        const lic = Object.values(ledger.licenses).find((l) =>
-          (l.licenseCode && l.licenseCode.toUpperCase() === normCode) ||
-          (l.licenseId && l.licenseId.toUpperCase() === normCode) ||
-          (l.token && l.token === rawInput),
-        );
+        const lic = findLicenseByInput(rawInput, normCode);
         if (!lic) return sendJson(res, 404, { ok: false, error: '未找到对应授权记录' });
         if (lic.devices && typeof lic.devices === 'object' && lic.devices[machineId]) {
           delete lic.devices[machineId];
@@ -1297,8 +1457,10 @@ export function createLicenseServer(options = {}) {
           delete ledger.revoked[licenseId];
         }
         if (payloadChanged) {
+          if (lic.token) licenseByToken.delete(lic.token);
           lic.token = signLicensePayload(lic.payload, privateKeyObj);
           lic.certificate = buildCdlicEnvelope(lic.token, lic.payload);
+          indexLicense(lic);
         }
         persist();
         return sendJson(res, 200, {
@@ -1452,16 +1614,30 @@ export function createLicenseServer(options = {}) {
           const seats = Number(licRec.payload?.seats ?? 1);
           const existing = licRec.devices[machineId];
           if (existing || seats <= 0 || Object.keys(licRec.devices).length < seats) {
+            const nextName = String(body.deviceName || existing?.deviceName || '未命名设备').trim().slice(0, 80);
+            const nextPlatform = String(body.platform || existing?.platform || 'unknown').trim().slice(0, 40);
+            const nextAppVer = String(body.appVersion || existing?.appVersion || '').trim().slice(0, 32);
+            const nextIp = getClientIp(req);
+            const metaChanged =
+              !existing ||
+              existing.deviceName !== nextName ||
+              existing.platform !== nextPlatform ||
+              existing.appVersion !== nextAppVer ||
+              existing.lastIp !== nextIp;
+            const staleLastSeen = !existing || checkedAt - Number(existing.lastSeenAt || 0) >= LAST_SEEN_PERSIST_INTERVAL_MS;
             licRec.devices[machineId] = {
               machineId,
-              deviceName: String(body.deviceName || existing?.deviceName || '未命名设备').trim().slice(0, 80),
-              platform: String(body.platform || existing?.platform || 'unknown').trim().slice(0, 40),
-              appVersion: String(body.appVersion || existing?.appVersion || '').trim().slice(0, 32),
-              lastIp: getClientIp(req),
+              deviceName: nextName,
+              platform: nextPlatform,
+              appVersion: nextAppVer,
+              lastIp: nextIp,
               activatedAt: existing?.activatedAt || checkedAt,
               lastSeenAt: checkedAt,
             };
-            persist();
+            pruneEnterpriseDevices(licRec);
+            if (metaChanged || staleLastSeen) {
+              persist();
+            }
           }
         }
         const attestation = signRevocationAttestation(
@@ -1718,6 +1894,11 @@ export function createLicenseServer(options = {}) {
 
       const invoiceGetMatch = pathname.match(/^\/api\/v1\/invoices\/([A-Za-z0-9_-]+)$/);
       if (method === 'GET' && invoiceGetMatch) {
+        const rl = checkRateLimit('invoice_poll', req, rateLimitConfig.orderPoll);
+        if (!rl.allowed) {
+          res.setHeader('Retry-After', String(rl.retryAfterSecs));
+          return sendJson(res, 429, { ok: false, error: 'Too many invoice queries', retryAfterSecs: rl.retryAfterSecs });
+        }
         const orderId = invoiceGetMatch[1];
         const order = ledger.orders[orderId];
         if (!order) {
@@ -1886,6 +2067,14 @@ export function createLicenseServer(options = {}) {
       const code = err?.statusCode || 500;
       return sendJson(res, code, { ok: false, error: err?.message || 'Internal error' });
     }
+  });
+
+  server.headersTimeout = 10_000;
+  server.requestTimeout = 30_000;
+  server.keepAliveTimeout = 15_000;
+  server.on('close', () => {
+    clearInterval(maintenanceTimer);
+    flushPersistSync();
   });
 
   return { server, publicKeyHex: pubKeyHex, ledger };

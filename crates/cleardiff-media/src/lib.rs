@@ -79,6 +79,15 @@ pub struct ImageCompareOptions {
     pub perceptual: bool,
     /// Visualization style for the generated diff overlay PNG.
     pub diff_mode: ImageDiffMode,
+    /// Whether to include full source `left.dataUrl` / `right.dataUrl` in the response.
+    /// Frontend sets `false` when tweaking tolerance/offset/diffMode on an already-loaded pair
+    /// to avoid cloning & JSON-serializing 10-30 MB of unchanged base64 source images across IPC.
+    #[serde(default = "default_include_sources")]
+    pub include_sources: bool,
+}
+
+fn default_include_sources() -> bool {
+    true
 }
 
 impl Default for ImageCompareOptions {
@@ -90,6 +99,7 @@ impl Default for ImageCompareOptions {
             offset_y: 0,
             perceptual: false,
             diff_mode: ImageDiffMode::Highlight,
+            include_sources: true,
         }
     }
 }
@@ -377,7 +387,7 @@ fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>)> {
     let (width, height) = dyn_img.dimensions();
     check_image_dimensions(width, height, &display)?;
     let color_type = format!("{:?}", dyn_img.color());
-    let rgba = Arc::new(dyn_img.to_rgba8());
+    let rgba = Arc::new(dyn_img.into_rgba8());
     let mime = match format.as_str() {
         "JPEG" => "image/jpeg",
         "GIF" => "image/gif",
@@ -826,6 +836,39 @@ pub fn diff_rgba_images_with_options(
     )
 }
 
+/// Fast RGBA-only loader for auto-alignment: reuses the decoded cache on hit, and avoids
+/// SHA-256 hashing & base64 PNG re-encoding on miss.
+fn load_rgba_only(path: &Path) -> CoreResult<Arc<RgbaImage>> {
+    let key_opt = cache_key_for_path(path);
+    if let Some(ref key) = key_opt {
+        if let Ok(mut guard) = decoded_image_cache().lock() {
+            if let Some(pos) = guard.iter().position(|e| &e.key == key) {
+                if let Some(hit) = guard.remove(pos) {
+                    let rgba = Arc::clone(&hit.rgba);
+                    guard.push_front(hit);
+                    return Ok(rgba);
+                }
+            }
+        }
+    }
+    let raw = read_validated(path)?;
+    let display = cleardiff_core::clean_display_path(path);
+    let mut reader = image::ImageReader::new(Cursor::new(&raw))
+        .with_guessed_format()
+        .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display}): {e}")))?;
+    reader.limits(image_limits());
+    let decoder = reader
+        .into_decoder()
+        .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display}): {e}")))?;
+    let (hdr_w, hdr_h) = decoder.dimensions();
+    check_image_dimensions(hdr_w, hdr_h, &display)?;
+    let dyn_img = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
+    let (width, height) = dyn_img.dimensions();
+    check_image_dimensions(width, height, &display)?;
+    Ok(Arc::new(dyn_img.into_rgba8()))
+}
+
 /// Extended image comparison supporting X/Y alignment offsets, perceptual color distance,
 /// and Highlight / Heatmap / Grayscale diff visualizations.
 pub fn compare_images_with_options(
@@ -837,8 +880,12 @@ pub fn compare_images_with_options(
         || load_image_info(left_path),
         || load_image_info(right_path),
     );
-    let (left_meta, left_img) = left_res?;
-    let (right_meta, right_img) = right_res?;
+    let (mut left_meta, left_img) = left_res?;
+    let (mut right_meta, right_img) = right_res?;
+    if !opts.include_sources {
+        left_meta.data_url = String::new();
+        right_meta.data_url = String::new();
+    }
     let out_w = left_meta.width.max(right_meta.width).max(1);
     let out_h = left_meta.height.max(right_meta.height).max(1);
     check_image_dimensions(out_w, out_h, "diff canvas")?;
@@ -861,11 +908,11 @@ pub fn auto_align_images(
     max_shift: i32,
 ) -> CoreResult<ImageAlignResult> {
     let (left_res, right_res) = rayon::join(
-        || load_image_info(left_path),
-        || load_image_info(right_path),
+        || load_rgba_only(left_path),
+        || load_rgba_only(right_path),
     );
-    let (_, left_img) = left_res?;
-    let (_, right_img) = right_res?;
+    let left_img = left_res?;
+    let right_img = right_res?;
     Ok(auto_align_rgba(&left_img, &right_img, max_shift))
 }
 
@@ -881,39 +928,42 @@ pub fn auto_align_rgba(left: &RgbaImage, right: &RgbaImage, max_shift: i32) -> I
         };
     }
 
-    // Build a fast strided sample grid (at most ~64x64 sample points).
+    // Pre-extract left's compact <= 64x64 sample grid into L1-friendly contiguous memory
+    // and evaluate candidate offsets in parallel via rayon.
     let step_x = ((lw.min(rw) / 64).max(1)) as usize;
     let step_y = ((lh.min(rh) / 64).max(1)) as usize;
     let l_raw = left.as_raw();
     let r_raw = right.as_raw();
     let lw_u = left.width() as usize;
     let rw_u = right.width() as usize;
+    let lh_u = left.height() as usize;
+
+    let mut left_samples: Vec<(i32, i32, u8, u8, u8)> = Vec::with_capacity(4225);
+    let mut sy = 0usize;
+    while sy < lh_u {
+        let row_off = sy * lw_u;
+        let mut sx = 0usize;
+        while sx < lw_u {
+            let lo = (row_off + sx) * 4;
+            left_samples.push((sx as i32, sy as i32, l_raw[lo], l_raw[lo + 1], l_raw[lo + 2]));
+            sx += step_x;
+        }
+        sy += step_y;
+    }
 
     let eval_offset = |dx: i32, dy: i32| -> f64 {
         let mut sum = 0u64;
         let mut count = 0u64;
-        let x0 = dx.max(0) as usize;
-        let x1 = lw.min(rw + dx).max(0) as usize;
-        let y0 = dy.max(0) as usize;
-        let y1 = lh.min(rh + dy).max(0) as usize;
-        if x1 <= x0 || y1 <= y0 {
-            return f64::INFINITY;
-        }
-        let mut y = y0;
-        while y < y1 {
-            let ry = (y as i32 - dy) as usize;
-            let mut x = x0;
-            while x < x1 {
-                let rx = (x as i32 - dx) as usize;
-                let lo = (y * lw_u + x) * 4;
-                let ro = (ry * rw_u + rx) * 4;
-                sum += u64::from(l_raw[lo].abs_diff(r_raw[ro]))
-                    + u64::from(l_raw[lo + 1].abs_diff(r_raw[ro + 1]))
-                    + u64::from(l_raw[lo + 2].abs_diff(r_raw[ro + 2]));
+        for &(lx, ly, lr, lg, lb) in &left_samples {
+            let rx = lx - dx;
+            let ry = ly - dy;
+            if rx >= 0 && rx < rw && ry >= 0 && ry < rh {
+                let ro = ((ry as usize) * rw_u + (rx as usize)) * 4;
+                sum += u64::from(lr.abs_diff(r_raw[ro]))
+                    + u64::from(lg.abs_diff(r_raw[ro + 1]))
+                    + u64::from(lb.abs_diff(r_raw[ro + 2]));
                 count += 1;
-                x += step_x;
             }
-            y += step_y;
         }
         if count == 0 {
             f64::INFINITY
@@ -922,25 +972,46 @@ pub fn auto_align_rgba(left: &RgbaImage, right: &RgbaImage, max_shift: i32) -> I
         }
     };
 
-    // Coarse search (stride 2) then fine refinement (±2 around coarse winner).
-    let mut best_dx = 0;
-    let mut best_dy = 0;
-    let mut best_score = eval_offset(0, 0);
+    // Coarse search (stride 2) in parallel across dy rows, then fine refinement (±2 around winner).
+    let coarse_step = if limit > 12 { 2usize } else { 1usize };
+    let dys: Vec<i32> = (-limit..=limit).step_by(coarse_step).collect();
+    let dxs: Vec<i32> = (-limit..=limit).step_by(coarse_step).collect();
 
-    let coarse_step = if limit > 12 { 2 } else { 1 };
-    let mut dy = -limit;
-    while dy <= limit {
-        let mut dx = -limit;
-        while dx <= limit {
-            let s = eval_offset(dx, dy);
-            if s + 1e-6 < best_score {
-                best_score = s;
-                best_dx = dx;
-                best_dy = dy;
+    let (mut best_dx, mut best_dy, mut best_score) = dys
+        .par_iter()
+        .map(|&dy| {
+            let mut row_dx = 0i32;
+            let mut row_dy = dy;
+            let mut row_best = f64::INFINITY;
+            for &dx in &dxs {
+                let s = eval_offset(dx, dy);
+                if s + 1e-6 < row_best {
+                    row_best = s;
+                    row_dx = dx;
+                    row_dy = dy;
+                }
             }
-            dx += coarse_step;
-        }
-        dy += coarse_step;
+            (row_dx, row_dy, row_best)
+        })
+        .reduce(
+            || (0, 0, eval_offset(0, 0)),
+            |a, b| {
+                if b.2 + 1e-6 < a.2 {
+                    b
+                } else if (b.2 - a.2).abs() <= 1e-6 && (b.0.abs() + b.1.abs()) < (a.0.abs() + a.1.abs()) {
+                    b
+                } else {
+                    a
+                }
+            },
+        );
+
+    // Ensure (0, 0) ties are respected cleanly
+    let zero_score = eval_offset(0, 0);
+    if zero_score <= best_score + 1e-6 && (best_dx != 0 || best_dy != 0) && zero_score + 1e-6 < best_score {
+        best_dx = 0;
+        best_dy = 0;
+        best_score = zero_score;
     }
 
     if coarse_step > 1 {

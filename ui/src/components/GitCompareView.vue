@@ -37,7 +37,7 @@ import type {
   TextFileDocument,
 } from '../api/types';
 import { basename, detectLanguage, formatBytes } from '../utils/format';
-import { isDocumentPath } from '../utils/documentText';
+import { isDocumentPath } from '../utils/documentKinds';
 
 export interface GitMergeConflictPayload {
   repoRoot: string;
@@ -172,9 +172,36 @@ const compactFolders = ref(
     ? props.defaultOptions.compactFolders
     : true,
 );
-const collapsedDirs = ref<Set<string>>(new Set());
+const gitCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+const collapsedDirs = shallowRef<Set<string>>(new Set());
 const statusFilter = ref<StatusFilter>('all');
 const searchQuery = ref('');
+const debouncedSearchQuery = ref('');
+let searchQueryTimer: ReturnType<typeof setTimeout> | null = null;
+const hoveredFilePath = ref<string | null>(null);
+const sidebarScrollTop = ref(0);
+const sidebarViewportH = ref(560);
+let sidebarResizeObserver: ResizeObserver | null = null;
+const revBodyRef = ref<HTMLElement | null>(null);
+const revScrollTop = ref(0);
+const revViewportH = ref(520);
+let revResizeObserver: ResizeObserver | null = null;
+
+watch(searchQuery, (val) => {
+  if (searchQueryTimer !== null) {
+    clearTimeout(searchQueryTimer);
+    searchQueryTimer = null;
+  }
+  if (!val.trim()) {
+    debouncedSearchQuery.value = '';
+    return;
+  }
+  searchQueryTimer = setTimeout(() => {
+    searchQueryTimer = null;
+    debouncedSearchQuery.value = val;
+  }, 120);
+});
 const commitSearchQuery = ref('');
 const commitScope = ref<'range' | 'repo'>('repo');
 const searchAllBranches = ref<boolean>(
@@ -1030,7 +1057,7 @@ const conflictFilesInResultCount = computed<number>(() => {
 
 const filteredFiles = computed<GitChangedFile[]>(() => {
   if (!result.value) return [];
-  const q = searchQuery.value.trim().toLowerCase();
+  const q = debouncedSearchQuery.value.trim().toLowerCase();
   const st = statusFilter.value;
   return result.value.files.filter((f: GitChangedFile) => {
     if (st === 'conflict') {
@@ -1093,21 +1120,21 @@ const directoryTree = computed<TreeNode[]>(() => {
 
     const childDirs = Array.from(cur.dirs.values())
       .map((d) => buildDirNode(d))
-      .sort((a, b) => a.label.localeCompare(b.label));
+      .sort((a, b) => gitCollator.compare(a.label, b.label));
 
-    const childFiles: FileTreeNode[] = [...cur.files]
-      .sort((a, b) => splitDirAndName(a.path).name.localeCompare(splitDirAndName(b.path).name))
+    const childFiles: FileTreeNode[] = cur.files
       .map((f) => {
         const { dir, name } = splitDirAndName(f.path);
         return {
-          kind: 'file',
+          kind: 'file' as const,
           key: f.path,
           name,
           dir,
           file: f,
           isConflict: conflicts.has(f.path),
         };
-      });
+      })
+      .sort((a, b) => gitCollator.compare(a.name, b.name));
 
     let fileCount = childFiles.length;
     let additions = 0;
@@ -1139,10 +1166,10 @@ const directoryTree = computed<TreeNode[]>(() => {
 
   const topDirs = Array.from(root.dirs.values())
     .map((d) => buildDirNode(d))
-    .sort((a, b) => a.label.localeCompare(b.label));
+    .sort((a, b) => gitCollator.compare(a.label, b.label));
 
   const topFiles: FileTreeNode[] = [...root.files]
-    .sort((a, b) => a.path.localeCompare(b.path))
+    .sort((a, b) => gitCollator.compare(a.path, b.path))
     .map((f) => ({
       kind: 'file',
       key: f.path,
@@ -1177,7 +1204,77 @@ const visibleTreeRows = computed<FlatTreeRow[]>(() => {
 });
 
 const flatSortedFiles = computed<GitChangedFile[]>(() => {
-  return [...filteredFiles.value].sort((a, b) => a.path.localeCompare(b.path));
+  return [...filteredFiles.value].sort((a, b) => gitCollator.compare(a.path, b.path));
+});
+
+const SIDEBAR_VIRTUAL_THRESHOLD = 250;
+const SIDEBAR_OVERSCAN = 24;
+const TREE_ROW_H = 25;
+const FLAT_ROW_H = 38;
+
+const useTreeVirtual = computed(
+  () => fileViewMode.value === 'tree' && visibleTreeRows.value.length > SIDEBAR_VIRTUAL_THRESHOLD,
+);
+const treeWindow = computed(() => {
+  const rows = visibleTreeRows.value;
+  if (!useTreeVirtual.value) return { rows, topPad: 0, bottomPad: 0 };
+  const start = Math.max(0, Math.floor(sidebarScrollTop.value / TREE_ROW_H) - SIDEBAR_OVERSCAN);
+  const count = Math.ceil(sidebarViewportH.value / TREE_ROW_H) + SIDEBAR_OVERSCAN * 2;
+  const end = Math.min(rows.length, start + count);
+  return {
+    rows: rows.slice(start, end),
+    topPad: start * TREE_ROW_H,
+    bottomPad: Math.max(0, (rows.length - end) * TREE_ROW_H),
+  };
+});
+
+const useFlatVirtual = computed(
+  () => fileViewMode.value === 'flat' && flatSortedFiles.value.length > SIDEBAR_VIRTUAL_THRESHOLD,
+);
+const flatWindow = computed(() => {
+  const files = flatSortedFiles.value;
+  if (!useFlatVirtual.value) return { files, topPad: 0, bottomPad: 0 };
+  const start = Math.max(0, Math.floor(sidebarScrollTop.value / FLAT_ROW_H) - SIDEBAR_OVERSCAN);
+  const count = Math.ceil(sidebarViewportH.value / FLAT_ROW_H) + SIDEBAR_OVERSCAN * 2;
+  const end = Math.min(files.length, start + count);
+  return {
+    files: files.slice(start, end),
+    topPad: start * FLAT_ROW_H,
+    bottomPad: Math.max(0, (files.length - end) * FLAT_ROW_H),
+  };
+});
+
+function onSidebarScroll() {
+  const el = sidebarScrollRef.value;
+  if (!el) return;
+  sidebarScrollTop.value = el.scrollTop;
+  if (el.clientHeight > 0) sidebarViewportH.value = el.clientHeight;
+}
+
+watch(sidebarScrollRef, (el) => {
+  sidebarResizeObserver?.disconnect();
+  sidebarResizeObserver = null;
+  if (!el) return;
+  sidebarViewportH.value = el.clientHeight || 560;
+  sidebarScrollTop.value = el.scrollTop;
+  if (typeof ResizeObserver !== 'undefined') {
+    sidebarResizeObserver = new ResizeObserver(() => {
+      if (sidebarScrollRef.value && sidebarScrollRef.value.clientHeight > 0) {
+        sidebarViewportH.value = sidebarScrollRef.value.clientHeight;
+      }
+    });
+    sidebarResizeObserver.observe(el);
+  }
+});
+
+watch([fileViewMode, filteredFiles], () => {
+  const el = sidebarScrollRef.value;
+  if (!el) return;
+  const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+  if (sidebarScrollTop.value > maxScroll) {
+    sidebarScrollTop.value = 0;
+    el.scrollTop = 0;
+  }
 });
 
 const orderedVisibleFiles = computed<GitChangedFile[]>(() => {
@@ -1251,6 +1348,32 @@ function scrollActiveFileIntoView(filePath: string) {
   void nextTick(() => {
     const container = sidebarScrollRef.value;
     if (!container) return;
+    if (useTreeVirtual.value) {
+      const idx = visibleTreeRows.value.findIndex((r) => r.kind === 'file' && r.key === filePath);
+      if (idx >= 0) {
+        const top = idx * TREE_ROW_H;
+        const viewTop = container.scrollTop;
+        const viewBot = viewTop + container.clientHeight;
+        if (top < viewTop || top + TREE_ROW_H > viewBot) {
+          container.scrollTop = Math.max(0, top - Math.floor(container.clientHeight / 3));
+          sidebarScrollTop.value = container.scrollTop;
+        }
+      }
+      return;
+    }
+    if (useFlatVirtual.value) {
+      const idx = flatSortedFiles.value.findIndex((f) => f.path === filePath);
+      if (idx >= 0) {
+        const top = idx * FLAT_ROW_H;
+        const viewTop = container.scrollTop;
+        const viewBot = viewTop + container.clientHeight;
+        if (top < viewTop || top + FLAT_ROW_H > viewBot) {
+          container.scrollTop = Math.max(0, top - Math.floor(container.clientHeight / 3));
+          sidebarScrollTop.value = container.scrollTop;
+        }
+      }
+      return;
+    }
     const rows = container.querySelectorAll<HTMLElement>('[data-git-file]');
     for (const el of rows) {
       if (el.dataset.gitFile === filePath) {
@@ -1813,6 +1936,55 @@ const revisionLines = computed<Array<{ lineNo: number; segments: RevisionLineSeg
   });
 });
 
+const REV_VIRTUAL_THRESHOLD = 300;
+const REV_LINE_H = 19;
+const REV_OVERSCAN = 30;
+
+const useRevisionVirtual = computed(
+  () => !revisionWrap.value && revisionLines.value.length > REV_VIRTUAL_THRESHOLD,
+);
+
+const revisionWindow = computed(() => {
+  const rows = revisionLines.value;
+  if (!useRevisionVirtual.value) return { rows, topPad: 0, bottomPad: 0 };
+  const start = Math.max(0, Math.floor(revScrollTop.value / REV_LINE_H) - REV_OVERSCAN);
+  const count = Math.ceil(revViewportH.value / REV_LINE_H) + REV_OVERSCAN * 2;
+  const end = Math.min(rows.length, start + count);
+  return {
+    rows: rows.slice(start, end),
+    topPad: start * REV_LINE_H,
+    bottomPad: Math.max(0, (rows.length - end) * REV_LINE_H),
+  };
+});
+
+function onRevBodyScroll() {
+  const el = revBodyRef.value;
+  if (!el) return;
+  revScrollTop.value = el.scrollTop;
+  if (el.clientHeight > 0) revViewportH.value = el.clientHeight;
+}
+
+watch(revBodyRef, (el) => {
+  revResizeObserver?.disconnect();
+  revResizeObserver = null;
+  if (!el) return;
+  revViewportH.value = el.clientHeight || 520;
+  revScrollTop.value = el.scrollTop;
+  if (typeof ResizeObserver !== 'undefined') {
+    revResizeObserver = new ResizeObserver(() => {
+      if (revBodyRef.value && revBodyRef.value.clientHeight > 0) {
+        revViewportH.value = revBodyRef.value.clientHeight;
+      }
+    });
+    revResizeObserver.observe(el);
+  }
+});
+
+watch(revisionViewer, () => {
+  revScrollTop.value = 0;
+  if (revBodyRef.value) revBodyRef.value.scrollTop = 0;
+});
+
 const revisionMatchCount = computed<number>(() => {
   if (!debouncedRevisionSearch.value) return 0;
   let count = 0;
@@ -2362,6 +2534,8 @@ function handleSaveSession() {
 // Resizable Splitter Handlers
 let resizeStartX = 0;
 let resizeStartWidth = DEFAULT_SIDEBAR_WIDTH;
+let resizeRafId: number | null = null;
+let resizePendingX = 0;
 
 function startResizeSidebar(ev: PointerEvent) {
   ev.preventDefault();
@@ -2374,13 +2548,25 @@ function startResizeSidebar(ev: PointerEvent) {
 
 function onResizeMove(ev: PointerEvent) {
   if (!isResizing.value) return;
-  const delta = ev.clientX - resizeStartX;
-  const next = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, resizeStartWidth + delta));
-  sidebarWidth.value = next;
+  resizePendingX = ev.clientX;
+  if (resizeRafId !== null) return;
+  resizeRafId = window.requestAnimationFrame(() => {
+    resizeRafId = null;
+    if (!isResizing.value) return;
+    const delta = resizePendingX - resizeStartX;
+    sidebarWidth.value = Math.min(
+      MAX_SIDEBAR_WIDTH,
+      Math.max(MIN_SIDEBAR_WIDTH, resizeStartWidth + delta),
+    );
+  });
 }
 
 function stopResizeSidebar() {
   isResizing.value = false;
+  if (resizeRafId !== null) {
+    window.cancelAnimationFrame(resizeRafId);
+    resizeRafId = null;
+  }
   window.removeEventListener('pointermove', onResizeMove);
   window.removeEventListener('pointerup', stopResizeSidebar);
 }
@@ -2443,6 +2629,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleKeydown);
   stopResizeSidebar();
+  if (searchQueryTimer !== null) {
+    clearTimeout(searchQueryTimer);
+    searchQueryTimer = null;
+  }
   if (commitSearchTimer !== null) {
     clearTimeout(commitSearchTimer);
     commitSearchTimer = null;
@@ -2451,6 +2641,10 @@ onBeforeUnmount(() => {
     clearTimeout(revisionSearchTimer);
     revisionSearchTimer = null;
   }
+  sidebarResizeObserver?.disconnect();
+  sidebarResizeObserver = null;
+  revResizeObserver?.disconnect();
+  revResizeObserver = null;
 });
 </script>
 
@@ -2935,7 +3129,7 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- File Tree or Flat List -->
-          <div ref="sidebarScrollRef" class="git-sidebar-scroll">
+          <div ref="sidebarScrollRef" class="git-sidebar-scroll" @scroll.passive="onSidebarScroll">
             <div v-if="filteredFiles.length === 0" class="git-sidebar-empty">
               <Icon name="check" :size="26" />
               <div>
@@ -2953,7 +3147,8 @@ onBeforeUnmount(() => {
 
             <!-- DIRECTORY TREE VIEW (Compact Middle Packages) -->
             <div v-else-if="fileViewMode === 'tree'" class="git-tree-list" role="tree">
-              <template v-for="row in visibleTreeRows" :key="row.kind + ':' + row.key">
+              <div v-if="treeWindow.topPad > 0" :style="{ height: `${treeWindow.topPad}px` }" aria-hidden="true" />
+              <template v-for="row in treeWindow.rows" :key="row.kind + ':' + row.key">
                 <!-- Collapsible Folder Node -->
                 <div
                   v-if="row.kind === 'dir' && row.dirNode"
@@ -2961,7 +3156,11 @@ onBeforeUnmount(() => {
                   role="treeitem"
                   tabindex="0"
                   :aria-expanded="!collapsedDirs.has(row.dirNode.key)"
-                  :style="{ paddingLeft: `${row.depth * 14 + 8}px` }"
+                  :style="
+                    useTreeVirtual
+                      ? { paddingLeft: `${row.depth * 14 + 8}px`, height: `${TREE_ROW_H}px` }
+                      : { paddingLeft: `${row.depth * 14 + 8}px` }
+                  "
                   :title="row.dirNode.key"
                   @click="toggleDirCollapse(row.dirNode.key)"
                   @keydown.enter.prevent="toggleDirCollapse(row.dirNode.key)"
@@ -2987,12 +3186,19 @@ onBeforeUnmount(() => {
                   :aria-selected="activeFile?.path === row.fileNode.file.path"
                   :class="{ active: activeFile?.path === row.fileNode.file.path }"
                   :data-git-file="row.fileNode.file.path"
-                  :style="{ paddingLeft: `${row.depth * 14 + 20}px` }"
+                  :style="
+                    useTreeVirtual
+                      ? { paddingLeft: `${row.depth * 14 + 20}px`, height: `${TREE_ROW_H}px` }
+                      : { paddingLeft: `${row.depth * 14 + 20}px` }
+                  "
                   :title="
                     row.fileNode.file.oldPath
                       ? `${row.fileNode.file.oldPath} → ${row.fileNode.file.path}`
                       : row.fileNode.file.path
                   "
+                  @mouseenter="hoveredFilePath = row.fileNode.file.path"
+                  @mouseleave="hoveredFilePath = hoveredFilePath === row.fileNode.file.path ? null : hoveredFilePath"
+                  @focusin="hoveredFilePath = row.fileNode.file.path"
                   @click="selectFile(row.fileNode.file)"
                   @keydown.enter.prevent="selectFile(row.fileNode.file)"
                   @keydown.space.prevent="selectFile(row.fileNode.file)"
@@ -3044,7 +3250,11 @@ onBeforeUnmount(() => {
                   </span>
 
                   <!-- Inline Hover / Focus Quick Actions -->
-                  <div class="git-row-hover-actions" @click.stop>
+                  <div
+                    v-if="hoveredFilePath === row.fileNode.file.path || activeFile?.path === row.fileNode.file.path"
+                    class="git-row-hover-actions"
+                    @click.stop
+                  >
                     <button
                       v-if="row.fileNode.isConflict"
                       class="git-mini-act conflict"
@@ -3113,12 +3323,14 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </template>
+              <div v-if="treeWindow.bottomPad > 0" :style="{ height: `${treeWindow.bottomPad}px` }" aria-hidden="true" />
             </div>
 
             <!-- FLAT LIST VIEW -->
             <div v-else class="git-flat-list" role="listbox">
+              <div v-if="flatWindow.topPad > 0" :style="{ height: `${flatWindow.topPad}px` }" aria-hidden="true" />
               <div
-                v-for="file in flatSortedFiles"
+                v-for="file in flatWindow.files"
                 :key="`${file.oldPath || ''}:${file.path}`"
                 class="git-file-row flat"
                 role="option"
@@ -3126,7 +3338,11 @@ onBeforeUnmount(() => {
                 :aria-selected="activeFile?.path === file.path"
                 :class="{ active: activeFile?.path === file.path }"
                 :data-git-file="file.path"
+                :style="useFlatVirtual ? { height: `${FLAT_ROW_H}px`, overflow: 'hidden' } : undefined"
                 :title="file.oldPath ? `${file.oldPath} → ${file.path}` : file.path"
+                @mouseenter="hoveredFilePath = file.path"
+                @mouseleave="hoveredFilePath = hoveredFilePath === file.path ? null : hoveredFilePath"
+                @focusin="hoveredFilePath = file.path"
                 @click="selectFile(file)"
                 @keydown.enter.prevent="selectFile(file)"
                 @keydown.space.prevent="selectFile(file)"
@@ -3179,7 +3395,11 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <div class="git-row-hover-actions" @click.stop>
+                <div
+                  v-if="hoveredFilePath === file.path || activeFile?.path === file.path"
+                  class="git-row-hover-actions"
+                  @click.stop
+                >
                   <button
                     v-if="isFileConflicted(file)"
                     class="git-mini-act conflict"
@@ -3247,6 +3467,7 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </div>
+              <div v-if="flatWindow.bottomPad > 0" :style="{ height: `${flatWindow.bottomPad}px` }" aria-hidden="true" />
             </div>
           </div>
         </template>
@@ -3990,7 +4211,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="git-rev-body">
+        <div ref="revBodyRef" class="git-rev-body" @scroll.passive="onRevBodyScroll">
           <div v-if="revisionViewer.loading" class="git-history-empty">
             {{ gt('gitLoading') }}
           </div>
@@ -4004,7 +4225,13 @@ onBeforeUnmount(() => {
             {{ gt('gitRevisionEmpty') }}
           </div>
           <div v-else class="git-rev-viewer mono" :class="{ wrap: revisionWrap }">
-            <div v-for="line in revisionLines" :key="line.lineNo" class="git-rev-line">
+            <div v-if="revisionWindow.topPad > 0" :style="{ height: `${revisionWindow.topPad}px` }" aria-hidden="true" />
+            <div
+              v-for="line in revisionWindow.rows"
+              :key="line.lineNo"
+              class="git-rev-line"
+              :style="useRevisionVirtual ? { height: `${REV_LINE_H}px`, lineHeight: `${REV_LINE_H}px` } : undefined"
+            >
               <span class="git-rev-ln">{{ line.lineNo }}</span>
               <span class="git-rev-code">
                 <template v-for="(seg, idx) in line.segments" :key="idx">
@@ -4013,6 +4240,7 @@ onBeforeUnmount(() => {
                 </template>
               </span>
             </div>
+            <div v-if="revisionWindow.bottomPad > 0" :style="{ height: `${revisionWindow.bottomPad}px` }" aria-hidden="true" />
           </div>
         </div>
 
@@ -4921,6 +5149,8 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 3px;
   transition: background 0.1s ease;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 66px;
 }
 .git-commit-card:hover {
   background: var(--bg-hover);

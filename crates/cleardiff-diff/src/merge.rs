@@ -147,7 +147,7 @@ pub fn merge_three_way_with_options(
     let right_lines = to_lines(right);
 
     let use_norm = opts.ignore_case || opts.ignore_whitespace;
-    let (left_edits, right_edits) = if use_norm {
+    let (norm_vecs, (left_edits, right_edits)) = if use_norm {
         let base_norm: Vec<String> = base_lines
             .iter()
             .map(|l| normalize_merge_line(l, opts))
@@ -160,15 +160,35 @@ pub fn merge_three_way_with_options(
             .iter()
             .map(|l| normalize_merge_line(l, opts))
             .collect();
-        (
-            collect_edits(&base_norm, &left_norm),
-            collect_edits(&base_norm, &right_norm),
-        )
+        let edits = if base_norm.len() >= 1000 {
+            std::thread::scope(|s| {
+                let lh = s.spawn(|| collect_edits(&base_norm, &left_norm));
+                let r = collect_edits(&base_norm, &right_norm);
+                let l = lh.join().unwrap_or_else(|_| collect_edits(&base_norm, &left_norm));
+                (l, r)
+            })
+        } else {
+            (
+                collect_edits(&base_norm, &left_norm),
+                collect_edits(&base_norm, &right_norm),
+            )
+        };
+        (Some((left_norm, right_norm)), edits)
     } else {
-        (
-            collect_edits(&base_lines, &left_lines),
-            collect_edits(&base_lines, &right_lines),
-        )
+        let edits = if base_lines.len() >= 1000 {
+            std::thread::scope(|s| {
+                let lh = s.spawn(|| collect_edits(&base_lines, &left_lines));
+                let r = collect_edits(&base_lines, &right_lines);
+                let l = lh.join().unwrap_or_else(|_| collect_edits(&base_lines, &left_lines));
+                (l, r)
+            })
+        } else {
+            (
+                collect_edits(&base_lines, &left_lines),
+                collect_edits(&base_lines, &right_lines),
+            )
+        };
+        (None, edits)
     };
 
     let mut hunks: Vec<MergeHunk> = Vec::new();
@@ -295,12 +315,8 @@ pub fn merge_three_way_with_options(
         let l_seg = left_lines[left_pos..span_left_end].to_vec();
         let r_seg = right_lines[right_pos..span_right_end].to_vec();
 
-        let sides_equivalent = if use_norm {
-            l_seg.len() == r_seg.len()
-                && l_seg
-                    .iter()
-                    .zip(r_seg.iter())
-                    .all(|(a, b)| normalize_merge_line(a, opts) == normalize_merge_line(b, opts))
+        let sides_equivalent = if let Some((ref ln, ref rn)) = norm_vecs {
+            ln[left_pos..span_left_end] == rn[right_pos..span_right_end]
         } else {
             l_seg == r_seg
         };

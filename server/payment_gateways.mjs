@@ -16,38 +16,74 @@ function loadPemFromConfig(inlinePem, filePath) {
   return '';
 }
 
+function tryCreatePrivateKey(pem) {
+  if (!pem) return null;
+  try {
+    return crypto.createPrivateKey(pem);
+  } catch {
+    return null;
+  }
+}
+
+function tryCreatePublicKey(pem) {
+  if (!pem) return null;
+  try {
+    return crypto.createPublicKey(pem);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWithTimeout(fetchImpl, url, init, timeoutMs = 10_000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetchImpl(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function loadGatewayConfig(options = {}, env = process.env) {
+  const wechatPrivateKeyPem = loadPemFromConfig(
+    options.wechat?.privateKeyPem ?? env.WECHAT_PRIVATE_KEY_PEM,
+    options.wechat?.privateKeyFile ?? env.WECHAT_PRIVATE_KEY_FILE,
+  );
+  const wechatPlatformPublicKeyPem = loadPemFromConfig(
+    options.wechat?.platformPublicKeyPem ?? env.WECHAT_PLATFORM_PUBLIC_KEY_PEM,
+    options.wechat?.platformPublicKeyFile ?? env.WECHAT_PLATFORM_PUBLIC_KEY_FILE,
+  );
   const wechat = {
     mchId: String(options.wechat?.mchId ?? env.WECHAT_MCH_ID ?? '').trim(),
     appId: String(options.wechat?.appId ?? env.WECHAT_APP_ID ?? '').trim(),
     serialNo: String(options.wechat?.serialNo ?? env.WECHAT_SERIAL_NO ?? '').trim(),
     apiV3Key: String(options.wechat?.apiV3Key ?? env.WECHAT_APIV3_KEY ?? '').trim(),
     notifyUrl: String(options.wechat?.notifyUrl ?? env.WECHAT_NOTIFY_URL ?? '').trim(),
-    privateKeyPem: loadPemFromConfig(
-      options.wechat?.privateKeyPem ?? env.WECHAT_PRIVATE_KEY_PEM,
-      options.wechat?.privateKeyFile ?? env.WECHAT_PRIVATE_KEY_FILE,
-    ),
-    platformPublicKeyPem: loadPemFromConfig(
-      options.wechat?.platformPublicKeyPem ?? env.WECHAT_PLATFORM_PUBLIC_KEY_PEM,
-      options.wechat?.platformPublicKeyFile ?? env.WECHAT_PLATFORM_PUBLIC_KEY_FILE,
-    ),
+    privateKeyPem: wechatPrivateKeyPem,
+    platformPublicKeyPem: wechatPlatformPublicKeyPem,
+    privateKeyObj: tryCreatePrivateKey(wechatPrivateKeyPem),
+    platformPublicKeyObj: tryCreatePublicKey(wechatPlatformPublicKeyPem),
     apiBase: String(options.wechat?.apiBase ?? env.WECHAT_API_BASE ?? 'https://api.mch.weixin.qq.com').replace(
       /\/+$/,
       '',
     ),
   };
 
+  const alipayPrivateKeyPem = loadPemFromConfig(
+    options.alipay?.privateKeyPem ?? env.ALIPAY_PRIVATE_KEY_PEM,
+    options.alipay?.privateKeyFile ?? env.ALIPAY_PRIVATE_KEY_FILE,
+  );
+  const alipayPublicKeyPem = loadPemFromConfig(
+    options.alipay?.alipayPublicKeyPem ?? env.ALIPAY_PUBLIC_KEY_PEM,
+    options.alipay?.alipayPublicKeyFile ?? env.ALIPAY_PUBLIC_KEY_FILE,
+  );
   const alipay = {
     appId: String(options.alipay?.appId ?? env.ALIPAY_APP_ID ?? '').trim(),
     notifyUrl: String(options.alipay?.notifyUrl ?? env.ALIPAY_NOTIFY_URL ?? '').trim(),
-    privateKeyPem: loadPemFromConfig(
-      options.alipay?.privateKeyPem ?? env.ALIPAY_PRIVATE_KEY_PEM,
-      options.alipay?.privateKeyFile ?? env.ALIPAY_PRIVATE_KEY_FILE,
-    ),
-    alipayPublicKeyPem: loadPemFromConfig(
-      options.alipay?.alipayPublicKeyPem ?? env.ALIPAY_PUBLIC_KEY_PEM,
-      options.alipay?.alipayPublicKeyFile ?? env.ALIPAY_PUBLIC_KEY_FILE,
-    ),
+    privateKeyPem: alipayPrivateKeyPem,
+    alipayPublicKeyPem,
+    privateKeyObj: tryCreatePrivateKey(alipayPrivateKeyPem),
+    alipayPublicKeyObj: tryCreatePublicKey(alipayPublicKeyPem),
     gatewayUrl: String(
       options.alipay?.gatewayUrl ?? env.ALIPAY_GATEWAY_URL ?? 'https://openapi.alipay.com/gateway.do',
     ).trim(),
@@ -90,7 +126,8 @@ export function buildWechatV3AuthorizationHeader(
   const signer = crypto.createSign('RSA-SHA256');
   signer.update(message, 'utf8');
   signer.end();
-  const signature = signer.sign(crypto.createPrivateKey(wc.privateKeyPem), 'base64');
+  const keyObj = wc.privateKeyObj || crypto.createPrivateKey(wc.privateKeyPem);
+  const signature = signer.sign(keyObj, 'base64');
   return (
     `WECHATPAY2-SHA256-RSA2048 ` +
     `mchid="${wc.mchId}",nonce_str="${nonceStr}",timestamp="${timestampSecs}",serial_no="${wc.serialNo}",signature="${signature}"`
@@ -112,7 +149,7 @@ export async function createWechatNativeOrder(order, wc, fetchImpl = fetch) {
   };
   const bodyStr = JSON.stringify(payload);
   const authHeader = buildWechatV3AuthorizationHeader('POST', canonicalPath, bodyStr, wc);
-  const resp = await fetchImpl(`${wc.apiBase}${canonicalPath}`, {
+  const resp = await fetchWithTimeout(fetchImpl, `${wc.apiBase}${canonicalPath}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -145,7 +182,8 @@ export function verifyWechatWebhookSignature(headers, rawBody, wc, nowSecs = Mat
     const verifier = crypto.createVerify('RSA-SHA256');
     verifier.update(message, 'utf8');
     verifier.end();
-    const valid = verifier.verify(crypto.createPublicKey(wc.platformPublicKeyPem), sig, 'base64');
+    const keyObj = wc.platformPublicKeyObj || crypto.createPublicKey(wc.platformPublicKeyPem);
+    const valid = verifier.verify(keyObj, sig, 'base64');
     return valid ? { ok: true } : { ok: false, error: 'Invalid WeChat Pay RSA-SHA256 signature' };
   } catch (err) {
     return { ok: false, error: `WeChat Pay signature verification error: ${err.message}` };
@@ -201,15 +239,19 @@ export function buildAlipaySignString(params, skipSignType = false) {
     .join('&');
 }
 
-export function signAlipayRsa2(params, privateKeyPem) {
+export function signAlipayRsa2(params, privateKeyPemOrObj) {
   const signContent = buildAlipaySignString(params, false);
   const signer = crypto.createSign('RSA-SHA256');
   signer.update(signContent, 'utf8');
   signer.end();
-  return signer.sign(crypto.createPrivateKey(privateKeyPem), 'base64');
+  const keyObj =
+    typeof privateKeyPemOrObj === 'string'
+      ? crypto.createPrivateKey(privateKeyPemOrObj)
+      : privateKeyPemOrObj;
+  return signer.sign(keyObj, 'base64');
 }
 
-export function verifyAlipayRsa2Notify(paramsObj, alipayPublicKeyPem) {
+export function verifyAlipayRsa2Notify(paramsObj, alipayPublicKeyPemOrObj) {
   const sig = String(paramsObj.sign || '').trim();
   if (!sig) return { ok: false, error: 'Missing Alipay sign parameter' };
   const signContent = buildAlipaySignString(paramsObj, true);
@@ -217,7 +259,11 @@ export function verifyAlipayRsa2Notify(paramsObj, alipayPublicKeyPem) {
     const verifier = crypto.createVerify('RSA-SHA256');
     verifier.update(signContent, 'utf8');
     verifier.end();
-    const valid = verifier.verify(crypto.createPublicKey(alipayPublicKeyPem), sig, 'base64');
+    const keyObj =
+      typeof alipayPublicKeyPemOrObj === 'string'
+        ? crypto.createPublicKey(alipayPublicKeyPemOrObj)
+        : alipayPublicKeyPemOrObj;
+    const valid = verifier.verify(keyObj, sig, 'base64');
     return valid ? { ok: true } : { ok: false, error: 'Invalid Alipay RSA2 signature' };
   } catch (err) {
     return { ok: false, error: `Alipay RSA2 verify error: ${err.message}` };
@@ -241,9 +287,9 @@ export async function createAlipayPrecreateOrder(order, ali, fetchImpl = fetch) 
     notify_url: ali.notifyUrl,
     biz_content: bizContent,
   };
-  params.sign = signAlipayRsa2(params, ali.privateKeyPem);
+  params.sign = signAlipayRsa2(params, ali.privateKeyObj || ali.privateKeyPem);
   const body = new URLSearchParams(params).toString();
-  const resp = await fetchImpl(ali.gatewayUrl, {
+  const resp = await fetchWithTimeout(fetchImpl, ali.gatewayUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8' },
     body,
@@ -278,7 +324,7 @@ export async function createWechatRefund(order, reason, wc, fetchImpl = fetch) {
   };
   const bodyStr = JSON.stringify(payload);
   const authHeader = buildWechatV3AuthorizationHeader('POST', canonicalPath, bodyStr, wc);
-  const resp = await fetchImpl(`${wc.apiBase}${canonicalPath}`, {
+  const resp = await fetchWithTimeout(fetchImpl, `${wc.apiBase}${canonicalPath}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -318,9 +364,9 @@ export async function createAlipayRefund(order, reason, ali, fetchImpl = fetch) 
     version: '1.0',
     biz_content: bizContent,
   };
-  params.sign = signAlipayRsa2(params, ali.privateKeyPem);
+  params.sign = signAlipayRsa2(params, ali.privateKeyObj || ali.privateKeyPem);
   const body = new URLSearchParams(params).toString();
-  const resp = await fetchImpl(ali.gatewayUrl, {
+  const resp = await fetchWithTimeout(fetchImpl, ali.gatewayUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8' },
     body,

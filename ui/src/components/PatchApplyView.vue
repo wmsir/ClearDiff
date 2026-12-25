@@ -8,7 +8,7 @@ import { isHarmonyRuntime, pickFile, readClipboardText, readTextFile, saveFileDi
 import type { SessionKind } from '../api/types';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import { basename, countLines, detectLanguage } from '../utils/format';
-import { isDocumentPath, plainExportName } from '../utils/documentText';
+import { isDocumentPath, plainExportName } from '../utils/documentKinds';
 import {
   invokeApplyPatchText,
   invokeParseUnifiedPatch,
@@ -99,7 +99,9 @@ const outputEditedManually = ref(false);
 const outputDirty = ref(false);
 watch([outputDirty, outputEditedManually], ([d, m]) => emit('dirty-change', d || m), { immediate: true });
 const showRawInputs = ref(!props.leftPath && !props.rightPath && !props.initialPatchText);
-const expandedRejected = ref<Set<number>>(new Set());
+const expandedRejected = shallowRef<Set<number>>(new Set());
+const targetLineCount = computed(() => countLines(targetText.value));
+const patchLineCount = computed(() => countLines(patchText.value));
 const computing = ref(false);
 
 let applySeq = 0;
@@ -789,7 +791,7 @@ onBeforeUnmount(() => {
       <div class="pa-raw-col">
         <div class="pa-raw-hdr">
           <span>{{ tr('目标原文', 'Target Original Text') }}</span>
-          <span class="pa-raw-meta">{{ countLines(targetText) }} {{ tr('行', 'lines') }}</span>
+          <span class="pa-raw-meta">{{ targetLineCount }} {{ tr('行', 'lines') }}</span>
         </div>
         <textarea
           v-model="targetText"
@@ -802,7 +804,7 @@ onBeforeUnmount(() => {
       <div class="pa-raw-col">
         <div class="pa-raw-hdr">
           <span>{{ tr('Unified Patch 内容 (--- a/ +++ b/ @@ ... @@)', 'Unified Patch Text (--- a/ +++ b/ @@ ... @@)') }}</span>
-          <span class="pa-raw-meta">{{ countLines(patchText) }} {{ tr('行', 'lines') }}</span>
+          <span class="pa-raw-meta">{{ patchLineCount }} {{ tr('行', 'lines') }}</span>
         </div>
         <textarea
           v-model="patchText"

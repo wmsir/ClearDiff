@@ -31,8 +31,8 @@ use walkdir::WalkDir;
 
 pub use types::{
     build_remote_uri, is_remote_uri, join_remote_paths, normalize_remote_rel_path,
-    parse_remote_uri, RemoteBackend, RemoteEntry, RemoteProfile, RemoteProtocol, RemoteSecret,
-    RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES, REMOTE_URI_SCHEME,
+    parse_remote_uri, RemoteBackend, RemoteEntry, RemoteProfile, RemoteProtocol, RemoteReader,
+    RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES, REMOTE_URI_SCHEME,
 };
 
 pub fn connect_remote(
@@ -167,17 +167,50 @@ fn scan_remote_side(
     Ok(map)
 }
 
+fn read_local_bounded(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = fs::File::open(path)
+        .map_err(|e| format!("读取本地文件失败 ({path}): {e}"))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_REMOTE_FILE_BYTES {
+            return Err(format!(
+                "本地文件体积 ({} MB) 超过远程内容比对上限 ({} MB): {path}",
+                meta.len() / (1024 * 1024),
+                MAX_REMOTE_FILE_BYTES / (1024 * 1024)
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_REMOTE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取本地文件失败 ({path}): {e}"))?;
+    if buf.len() as u64 > MAX_REMOTE_FILE_BYTES {
+        return Err(format!(
+            "本地文件体积超过远程内容比对上限 ({} MB): {path}",
+            MAX_REMOTE_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
+}
+
 fn read_side_bytes(
     side: &SideSource,
     backend: Option<&dyn RemoteBackend>,
+    reader_slot: &mut Option<Box<dyn RemoteReader + '_>>,
     item: &ScannedItem,
 ) -> Result<Vec<u8>, String> {
     match side {
-        SideSource::Local(_) => fs::read(&item.meta.full_path)
-            .map_err(|e| format!("读取本地文件失败 ({}): {e}", item.meta.full_path)),
-        SideSource::Remote { .. } => backend
-            .ok_or_else(|| "远程连接未初始化".to_string())?
-            .read_bytes(&item.rel_for_fetch),
+        SideSource::Local(_) => read_local_bounded(&item.meta.full_path),
+        SideSource::Remote { .. } => {
+            if reader_slot.is_none() {
+                let b = backend.ok_or_else(|| "远程连接未初始化".to_string())?;
+                *reader_slot = Some(b.open_reader()?);
+            }
+            reader_slot
+                .as_mut()
+                .unwrap()
+                .read_bytes(&item.rel_for_fetch)
+        }
     }
 }
 
@@ -201,34 +234,51 @@ pub fn compare_sides_with_remote(
         SideSource::Local(_) => None,
     };
 
-    let (left_root_display, left_map) = match &left {
-        SideSource::Local(p) => (clean_display_path(p), scan_local_side(p, options)?),
-        SideSource::Remote {
-            profile, sub_path, ..
-        } => (
-            build_remote_uri(&profile.id, sub_path),
-            scan_remote_side(
-                profile,
-                left_backend.as_deref().unwrap(),
-                sub_path,
-                options,
-            )?,
-        ),
-    };
-    let (right_root_display, right_map) = match &right {
-        SideSource::Local(p) => (clean_display_path(p), scan_local_side(p, options)?),
-        SideSource::Remote {
-            profile, sub_path, ..
-        } => (
-            build_remote_uri(&profile.id, sub_path),
-            scan_remote_side(
-                profile,
-                right_backend.as_deref().unwrap(),
-                sub_path,
-                options,
-            )?,
-        ),
-    };
+    // Scan both sides concurrently so Remote <-> Local and Remote <-> Remote halve wall-clock time.
+    let (left_res, right_res) = std::thread::scope(|s| {
+        let lh = s.spawn(|| match &left {
+            SideSource::Local(p) => Ok((clean_display_path(p), scan_local_side(p, options)?)),
+            SideSource::Remote {
+                profile, sub_path, ..
+            } => Ok((
+                build_remote_uri(&profile.id, sub_path),
+                scan_remote_side(
+                    profile,
+                    left_backend.as_deref().unwrap(),
+                    sub_path,
+                    options,
+                )?,
+            )),
+        });
+        let rh = s.spawn(|| match &right {
+            SideSource::Local(p) => Ok((clean_display_path(p), scan_local_side(p, options)?)),
+            SideSource::Remote {
+                profile, sub_path, ..
+            } => Ok((
+                build_remote_uri(&profile.id, sub_path),
+                scan_remote_side(
+                    profile,
+                    right_backend.as_deref().unwrap(),
+                    sub_path,
+                    options,
+                )?,
+            )),
+        });
+        let l: Result<(String, BTreeMap<String, ScannedItem>), String> = lh
+            .join()
+            .unwrap_or_else(|_| Err("左侧扫描线程异常退出".into()));
+        let r: Result<(String, BTreeMap<String, ScannedItem>), String> = rh
+            .join()
+            .unwrap_or_else(|_| Err("右侧扫描线程异常退出".into()));
+        (l, r)
+    });
+    let (left_root_display, left_map) = left_res?;
+    let (right_root_display, right_map) = right_res?;
+
+    let mut left_reader: Option<Box<dyn RemoteReader + '_>> = None;
+    let mut right_reader: Option<Box<dyn RemoteReader + '_>> = None;
+    let mut rules_no_inline = options.text_rules.clone();
+    rules_no_inline.compute_inline = false;
 
     let include_set = compile_glob_set(&options.include_masks);
     let exclude_set = compile_glob_set(&options.exclude_masks);
@@ -306,8 +356,18 @@ pub fn compare_sides_with_remote(
                                 (st, true, None)
                             } else {
                                 match (
-                                    read_side_bytes(&left, left_backend.as_deref(), li),
-                                    read_side_bytes(&right, right_backend.as_deref(), ri),
+                                    read_side_bytes(
+                                        &left,
+                                        left_backend.as_deref(),
+                                        &mut left_reader,
+                                        li,
+                                    ),
+                                    read_side_bytes(
+                                        &right,
+                                        right_backend.as_deref(),
+                                        &mut right_reader,
+                                        ri,
+                                    ),
                                 ) {
                                     (Ok(lb), Ok(rb)) => {
                                         let equal = match options.criteria {
@@ -333,8 +393,18 @@ pub fn compare_sides_with_remote(
                         }
                         CompareCriteria::RulesBased => {
                             match (
-                                read_side_bytes(&left, left_backend.as_deref(), li),
-                                read_side_bytes(&right, right_backend.as_deref(), ri),
+                                read_side_bytes(
+                                    &left,
+                                    left_backend.as_deref(),
+                                    &mut left_reader,
+                                    li,
+                                ),
+                                read_side_bytes(
+                                    &right,
+                                    right_backend.as_deref(),
+                                    &mut right_reader,
+                                    ri,
+                                ),
                             ) {
                                 (Ok(lb), Ok(rb)) => {
                                     if lb == rb {
@@ -344,7 +414,7 @@ pub fn compare_sides_with_remote(
                                     } else {
                                         let (lt, _, _, _) = decode_bytes(&lb, None);
                                         let (rt, _, _, _) = decode_bytes(&rb, None);
-                                        let d = diff_texts(&lt, &rt, &options.text_rules);
+                                        let d = diff_texts(&lt, &rt, &rules_no_inline);
                                         if d.stats.changed_lines == 0
                                             && d.stats.left_only_lines == 0
                                             && d.stats.right_only_lines == 0

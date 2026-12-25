@@ -2964,25 +2964,49 @@ export async function compareFoldersThreeWayWeb(
         action = 'delete';
       }
     } else {
-      const [lb, bb, rb] = await Promise.all([
-        l ? readRawBytesWeb(l.fullPath).catch(() => null) : Promise.resolve(null),
-        b ? readRawBytesWeb(b.fullPath).catch(() => null) : Promise.resolve(null),
-        r ? readRawBytesWeb(r.fullPath).catch(() => null) : Promise.resolve(null),
-      ]);
-      const sample = lb ?? rb ?? bb;
       const isDocContainer = documentKindFromPath(rel) !== null;
-      isText = !isDocContainer && sample ? sample.length <= 4 * 1024 * 1024 && isLikelyTextBytes(sample) : false;
+      // Fast-path one-sided / deleted entries: avoid loading entire multi-MB files just to check isText.
+      const presentCount = (l ? 1 : 0) + (b ? 1 : 0) + (r ? 1 : 0);
+      if (presentCount === 1 || (!l && !r && b)) {
+        const lone = l ?? r ?? b;
+        if (!isDocContainer && lone && lone.size <= 4 * 1024 * 1024) {
+          try {
+            const src = await openByteSourceWeb(lone.fullPath);
+            const head = await src.read(0, Math.min(8192, src.size));
+            isText = isLikelyTextBytes(head);
+          } catch {
+            isText = false;
+          }
+        }
+        if (!b && l) {
+          status = 'addedLeft';
+          action = 'takeLeft';
+        } else if (!b && r) {
+          status = 'addedRight';
+          action = 'takeRight';
+        } else if (b && !l && !r) {
+          status = 'deletedBoth';
+          action = 'delete';
+        }
+      } else {
+        const [lb, bb, rb] = await Promise.all([
+          l ? readRawBytesWeb(l.fullPath).catch(() => null) : Promise.resolve(null),
+          b ? readRawBytesWeb(b.fullPath).catch(() => null) : Promise.resolve(null),
+          r ? readRawBytesWeb(r.fullPath).catch(() => null) : Promise.resolve(null),
+        ]);
+        const sample = lb ?? rb ?? bb;
+        isText = !isDocContainer && sample ? sample.length <= 4 * 1024 * 1024 && isLikelyTextBytes(sample) : false;
 
-      if ((l && !lb) || (b && !bb) || (r && !rb)) {
-        // A side exists but could not be read: never treat it as missing (would plan a delete)
-        status = 'conflict';
-        autoMergeable = false;
-        action = 'unresolved';
-        detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
-      } else if (bb && lb && rb) {
-        const lEqB = bytesEqual(lb, bb);
-        const rEqB = bytesEqual(rb, bb);
-        const lEqR = bytesEqual(lb, rb);
+        if ((l && !lb) || (b && !bb) || (r && !rb)) {
+          // A side exists but could not be read: never treat it as missing (would plan a delete)
+          status = 'conflict';
+          autoMergeable = false;
+          action = 'unresolved';
+          detail = trWeb('无法读取，未能比较内容', 'Unreadable — content not compared');
+        } else if (bb && lb && rb) {
+          const lEqB = bytesEqual(lb, bb);
+          const rEqB = bytesEqual(rb, bb);
+          const lEqR = bytesEqual(lb, rb);
         if (lEqB && rEqB) {
           status = 'unchanged';
           action = 'takeBase';
@@ -3063,6 +3087,7 @@ export async function compareFoldersThreeWayWeb(
           action = 'unresolved';
           detail = trWeb('右侧删除但左侧有修改', 'Deleted on right, modified on left');
         }
+      }
       }
 
       stats.totalFiles++;
@@ -3301,7 +3326,12 @@ export async function executeFolderMergeWeb(
 // ---------- Table Compare Engine ----------
 
 function parseCsvText(text: string, delimiter?: string | null): string[][] {
-  const delim = delimiter === '\\t' || delimiter === 'tab' ? '\t' : delimiter || (text.split('\n')[0]?.includes('\t') ? '\t' : ',');
+  const nlIdx = text.indexOf('\n');
+  const firstLine = nlIdx >= 0 ? text.slice(0, nlIdx) : text;
+  const delim =
+    delimiter === '\\t' || delimiter === 'tab'
+      ? '\t'
+      : delimiter || (firstLine.includes('\t') ? '\t' : ',');
   const rows: string[][] = [];
   let row: string[] = [];
   let field = '';
@@ -3345,7 +3375,10 @@ interface ParsedTableMatrix {
 function matrixFromGrid(all: string[][], hasHeader: boolean): { headers: string[]; rows: string[][] } {
   if (all.length === 0) return { headers: [], rows: [] };
   if (hasHeader) return { headers: all[0], rows: all.slice(1) };
-  const cols = Math.max(...all.map((r) => r.length));
+  let cols = 0;
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].length > cols) cols = all[i].length;
+  }
   return { headers: Array.from({ length: cols }, (_, i) => `Col ${i + 1}`), rows: all };
 }
 
@@ -3438,13 +3471,13 @@ function compareTableMatricesWeb(
       });
     });
   } else {
-    const cols = Math.max(
-      l.headers.length,
-      r.headers.length,
-      ...l.rows.map((x) => x.length),
-      ...r.rows.map((x) => x.length),
-      0,
-    );
+    let cols = Math.max(l.headers.length, r.headers.length);
+    for (let i = 0; i < l.rows.length; i++) {
+      if (l.rows[i].length > cols) cols = l.rows[i].length;
+    }
+    for (let i = 0; i < r.rows.length; i++) {
+      if (r.rows[i].length > cols) cols = r.rows[i].length;
+    }
     headers = Array.from({ length: cols }, (_, i) => l.headers[i] || r.headers[i] || `Col ${i + 1}`);
     leftColMap = Array.from({ length: cols }, (_, i) => i);
     rightColMap = Array.from({ length: cols }, (_, i) => i);
@@ -3811,6 +3844,38 @@ export async function readHexPageWeb(
   };
 }
 
+export async function readHexSliceWeb(
+  path: string,
+  offset: number,
+  len: number,
+): Promise<{ size: number; bytes: number[] }> {
+  if (!path) return { size: 0, bytes: [] };
+  const h = getHarmonyBridge();
+  if (
+    h &&
+    isNativeFsPath(path) &&
+    typeof h.statFileJson === 'function' &&
+    typeof h.readFileSliceBase64 === 'function'
+  ) {
+    try {
+      const [statJson, sliceB64] = await Promise.all([
+        h.statFileJson(path),
+        h.readFileSliceBase64(path, offset, len),
+      ]);
+      const stat = JSON.parse(statJson) as { size?: number };
+      return {
+        size: Number(stat.size) || 0,
+        bytes: sliceB64 ? Array.from(base64ToBytes(sliceB64)) : [],
+      };
+    } catch (err) {
+      throw friendlyReadError(err);
+    }
+  }
+  const src = await openByteSourceWeb(path);
+  const chunk = await src.read(offset, len);
+  return { size: src.size, bytes: Array.from(chunk) };
+}
+
 export async function findHexPatternWeb(
   path: string,
   pattern: number[],
@@ -3818,6 +3883,7 @@ export async function findHexPatternWeb(
 ): Promise<number | null> {
   if (!pattern || pattern.length === 0) return null;
   const pat = pattern.map((b) => b & 0xff);
+  const first = pat[0];
   const src = await openByteSourceWeb(path);
   const start = Math.max(0, Math.floor(startOffset) || 0);
   const overlap = pat.length - 1;
@@ -3825,15 +3891,17 @@ export async function findHexPatternWeb(
     // Read chunk plus (pattern.length - 1) overlap bytes so matches spanning chunk boundaries are found
     const bytes = await src.read(base, SLICE_CHUNK_BYTES + overlap);
     const lastStart = Math.min(SLICE_CHUNK_BYTES - 1, bytes.length - pat.length);
-    for (let i = 0; i <= lastStart; i++) {
+    let i = bytes.indexOf(first, 0);
+    while (i >= 0 && i <= lastStart) {
       let ok = true;
-      for (let j = 0; j < pat.length; j++) {
+      for (let j = 1; j < pat.length; j++) {
         if (bytes[i + j] !== pat[j]) {
           ok = false;
           break;
         }
       }
       if (ok) return base + i;
+      i = bytes.indexOf(first, i + 1);
     }
     if (bytes.length < SLICE_CHUNK_BYTES + overlap) break;
   }
@@ -4960,11 +5028,22 @@ async function detectRenamesWeb(
       const rUsed = new Uint8Array(rList.length);
       const lUnmatched: number[] = [];
 
-      // Pass 1: prefer identical filename (pure directory move)
+      // Pass 1: prefer identical filename (pure directory move) in O(K) via name->positions map
+      const rByName = new Map<string, number[]>();
+      for (let idx = 0; idx < rList.length; idx++) {
+        const nm = entries[rList[idx]].name;
+        const arr = rByName.get(nm);
+        if (arr) arr.push(idx);
+        else rByName.set(nm, [idx]);
+      }
+      const rNameCursor = new Map<string, number>();
       for (const li of lList) {
         const name = entries[li].name;
-        const pos = rList.findIndex((ri, idx) => !rUsed[idx] && entries[ri].name === name);
-        if (pos >= 0) {
+        const bucket = rByName.get(name);
+        const cur = rNameCursor.get(name) ?? 0;
+        if (bucket && cur < bucket.length) {
+          const pos = bucket[cur];
+          rNameCursor.set(name, cur + 1);
           rUsed[pos] = 1;
           linkPair(li, rList[pos]);
         } else {
@@ -5125,7 +5204,7 @@ export async function findDuplicateFilesWeb(root: string, signal?: AbortSignal):
     for (const item of candidates) {
       checkAbort();
       try {
-        const hash = await hashFileStreamingWeb(item.fullPath, size);
+        const hash = await hashFileStreamingWeb(item.fullPath, size, signal);
         const arr = byHash.get(hash);
         if (arr) arr.push(item.fullPath);
         else byHash.set(hash, [item.fullPath]);

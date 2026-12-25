@@ -259,13 +259,16 @@ pub fn load_table_from_text(
     let mut all_rows: Vec<Vec<String>> = Vec::new();
     let row_limit = MAX_TABLE_ROWS + usize::from(has_header);
     let mut total_cells = 0usize;
-    for rec in rdr.records() {
+    let mut rec = csv::StringRecord::new();
+    while rdr
+        .read_record(&mut rec)
+        .map_err(|e| CoreError::ParseError(format!("CSV 解析失败: {e}")))?
+    {
         if all_rows.len() >= row_limit {
             return Err(CoreError::FileTooLarge(format!(
                 "表格行数超过上限 {MAX_TABLE_ROWS} 行 (Table exceeds {MAX_TABLE_ROWS} rows)"
             )));
         }
-        let rec = rec.map_err(|e| CoreError::ParseError(format!("CSV 解析失败: {e}")))?;
         if rec.len() > MAX_TABLE_COLS {
             return Err(CoreError::FileTooLarge(format!(
                 "表格列数 ({}) 超过上限 {MAX_TABLE_COLS} 列 (Table exceeds {MAX_TABLE_COLS} columns)",
@@ -322,11 +325,11 @@ fn load_json_table(text: &str) -> CoreResult<LoadedTable> {
         )));
     }
     let mut header_order: Vec<String> = Vec::new();
-    let mut header_seen: HashSet<String> = HashSet::new();
+    let mut header_seen: HashSet<&str> = HashSet::new();
     for item in arr {
         if let Some(obj) = item.as_object() {
             for k in obj.keys() {
-                if header_seen.insert(k.clone()) {
+                if header_seen.insert(k.as_str()) {
                     if header_order.len() >= MAX_TABLE_COLS {
                         return Err(CoreError::FileTooLarge(format!(
                             "JSON 表格列数超过上限 {MAX_TABLE_COLS} 列 (Table exceeds {MAX_TABLE_COLS} columns)"
@@ -555,21 +558,41 @@ fn parse_flexible_number(s: &str) -> Option<f64> {
     if t.is_empty() {
         return None;
     }
+    let first_b = t.as_bytes()[0];
+    let maybe_num = first_b.is_ascii_digit()
+        || matches!(first_b, b'+' | b'-' | b'.' | b'$' | 0xC2 | 0xE2);
+    if !maybe_num {
+        return None;
+    }
     if let Ok(v) = t.parse::<f64>() {
         return v.is_finite().then_some(v);
     }
-    // Strip common currency prefixes, thousands commas, and trailing `%`
+    // Strip common currency prefixes, thousands commas, and trailing `%` using a stack buffer.
     let stripped = t
         .trim_start_matches(['$', '¥', '€', '£', '₹'])
         .trim_end_matches('%')
         .trim();
-    let compact: String = stripped.chars().filter(|&c| c != ',' && c != '_').collect();
-    compact.parse::<f64>().ok().filter(|v| v.is_finite())
+    if stripped.is_empty() || stripped.len() > 64 || !stripped.is_ascii() {
+        return None;
+    }
+    let mut stack_buf = [0u8; 64];
+    let mut len = 0usize;
+    for &b in stripped.as_bytes() {
+        if b == b',' || b == b'_' {
+            continue;
+        }
+        stack_buf[len] = b;
+        len += 1;
+    }
+    std::str::from_utf8(&stack_buf[..len])
+        .ok()
+        .and_then(|compact| compact.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
 }
 
 fn parse_canonical_date(s: &str) -> Option<(i32, u32, u32)> {
     let t = s.trim();
-    if t.len() < 8 {
+    if t.len() < 8 || !t.as_bytes()[0].is_ascii_digit() {
         return None;
     }
     let date_part = t.split(['T', ' ']).next().unwrap_or(t);
@@ -582,25 +605,43 @@ fn parse_canonical_date(s: &str) -> Option<(i32, u32, u32)> {
     } else {
         return None;
     };
-    let parts: Vec<&str> = date_part.split(sep).collect();
-    if parts.len() != 3 {
+    let mut it = date_part.split(sep);
+    let s0 = it.next()?;
+    let s1 = it.next()?;
+    let s2 = it.next()?;
+    if it.next().is_some() {
         return None;
     }
-    let p0 = parts[0].parse::<i32>().ok()?;
-    let p1 = parts[1].parse::<u32>().ok()?;
-    let p2 = parts[2].parse::<u32>().ok()?;
-    if parts[0].len() == 4 && (1..=12).contains(&p1) && (1..=31).contains(&p2) {
+    let p0 = s0.parse::<i32>().ok()?;
+    let p1 = s1.parse::<u32>().ok()?;
+    let p2 = s2.parse::<u32>().ok()?;
+    if s0.len() == 4 && (1..=12).contains(&p1) && (1..=31).contains(&p2) {
         return Some((p0, p1, p2));
     }
     // MM/DD/YYYY
-    if parts[2].len() == 4 && (1..=12).contains(&p0) && (1..=31).contains(&p1) {
+    if s2.len() == 4 && (1..=12).contains(&p0) && (1..=31).contains(&p1) {
         return Some((p2 as i32, p0 as u32, p1));
     }
     None
 }
 
-fn rule_for_column(opts: &TableCompareOptions, col_idx: usize) -> Option<&TableColumnRule> {
-    opts.column_rules.iter().find(|r| r.col_index == col_idx)
+fn build_column_rule_lut<'a>(
+    columns_len: usize,
+    opts: &'a TableCompareOptions,
+) -> Vec<Option<&'a TableColumnRule>> {
+    let mut lut = vec![None; columns_len];
+    if opts.column_rules.is_empty() {
+        return lut;
+    }
+    for (ci, slot) in lut.iter_mut().enumerate() {
+        let rule_idx = if !opts.column_order.is_empty() {
+            opts.column_order.get(ci).copied().unwrap_or(ci)
+        } else {
+            ci
+        };
+        *slot = opts.column_rules.iter().find(|r| r.col_index == rule_idx);
+    }
+    lut
 }
 
 fn cells_equal_with_rule(
@@ -875,6 +916,7 @@ fn compare_tables_keyless_aligned(
     left: &LoadedTable,
     right: &LoadedTable,
     columns: &[TableColumnInfo],
+    rule_lut: &[Option<&TableColumnRule>],
     opts: &TableCompareOptions,
     aligned: &mut Vec<TableAlignedRow>,
     stats: &mut TableCompareStats,
@@ -887,6 +929,7 @@ fn compare_tables_keyless_aligned(
                 aligned,
                 stats,
                 columns,
+                rule_lut,
                 left.rows.get(i).map(|r| (i + 1, r)),
                 right.rows.get(i).map(|r| (i + 1, r)),
                 None,
@@ -919,7 +962,13 @@ fn compare_tables_keyless_aligned(
         r_ids.push(id);
     }
 
-    let ops = similar::capture_diff_slices(similar::Algorithm::Myers, &l_ids, &r_ids);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let ops = similar::capture_diff_slices_deadline(
+        similar::Algorithm::Myers,
+        &l_ids,
+        &r_ids,
+        Some(deadline),
+    );
     for op in ops {
         match op {
             similar::DiffOp::Equal {
@@ -934,6 +983,7 @@ fn compare_tables_keyless_aligned(
                         aligned,
                         stats,
                         columns,
+                        rule_lut,
                         Some((li + 1, &left.rows[li])),
                         Some((ri + 1, &right.rows[ri])),
                         None,
@@ -952,6 +1002,7 @@ fn compare_tables_keyless_aligned(
                         aligned,
                         stats,
                         columns,
+                        rule_lut,
                         Some((li + 1, &left.rows[li])),
                         None,
                         None,
@@ -970,6 +1021,7 @@ fn compare_tables_keyless_aligned(
                         aligned,
                         stats,
                         columns,
+                        rule_lut,
                         None,
                         Some((ri + 1, &right.rows[ri])),
                         None,
@@ -991,6 +1043,7 @@ fn compare_tables_keyless_aligned(
                         aligned,
                         stats,
                         columns,
+                        rule_lut,
                         Some((li + 1, &left.rows[li])),
                         Some((ri + 1, &right.rows[ri])),
                         None,
@@ -1003,6 +1056,7 @@ fn compare_tables_keyless_aligned(
                         aligned,
                         stats,
                         columns,
+                        rule_lut,
                         Some((li + 1, &left.rows[li])),
                         None,
                         None,
@@ -1015,6 +1069,7 @@ fn compare_tables_keyless_aligned(
                         aligned,
                         stats,
                         columns,
+                        rule_lut,
                         None,
                         Some((ri + 1, &right.rows[ri])),
                         None,
@@ -1033,6 +1088,7 @@ pub fn compare_tables(
 ) -> TableCompareResult {
     let mut columns = build_column_layout(left, right, opts);
     let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+    let rule_lut = build_column_rule_lut(columns.len(), opts);
 
     let key_infos: Vec<&TableColumnInfo> = columns.iter().filter(|c| c.is_key).collect();
     let left_keys: Vec<Option<usize>> = key_infos.iter().map(|c| c.left_index).collect();
@@ -1073,6 +1129,7 @@ pub fn compare_tables(
                     &mut aligned,
                     &mut stats,
                     &columns,
+                    &rule_lut,
                     l_list.get(p).copied(),
                     r_list.get(p).copied(),
                     Some(display_key.clone()),
@@ -1083,7 +1140,15 @@ pub fn compare_tables(
     } else {
         // Keyless row-sequence alignment (Myers LCS over row signatures so inserting/deleting rows
         // in the middle does not cause all subsequent rows to cascade as diffs).
-        compare_tables_keyless_aligned(left, right, &columns, opts, &mut aligned, &mut stats);
+        compare_tables_keyless_aligned(
+            left,
+            right,
+            &columns,
+            &rule_lut,
+            opts,
+            &mut aligned,
+            &mut stats,
+        );
     }
 
     for row in &aligned {
@@ -1122,6 +1187,7 @@ fn push_aligned_row(
     out: &mut Vec<TableAlignedRow>,
     stats: &mut TableCompareStats,
     columns: &[TableColumnInfo],
+    rule_lut: &[Option<&TableColumnRule>],
     left: Option<(usize, &Vec<String>)>,
     right: Option<(usize, &Vec<String>)>,
     key_label: Option<String>,
@@ -1135,12 +1201,7 @@ fn push_aligned_row(
             for (ci, col) in columns.iter().enumerate() {
                 let lv = cell_value(lr, col.left_index);
                 let rv = cell_value(rr, col.right_index);
-                let rule_idx = if !opts.column_order.is_empty() {
-                    opts.column_order.get(ci).copied().unwrap_or(ci)
-                } else {
-                    ci
-                };
-                let rule = rule_for_column(opts, rule_idx);
+                let rule = rule_lut.get(ci).copied().flatten();
                 let eq = col.ignored || cells_equal_with_rule(&lv, &rv, opts, rule);
                 if !eq {
                     row_diff_cells += 1;

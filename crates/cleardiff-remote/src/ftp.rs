@@ -276,6 +276,14 @@ impl RemoteBackend for FtpClient {
         bytes
     }
 
+    fn open_reader(&self) -> Result<Box<dyn crate::types::RemoteReader + '_>, String> {
+        let conn = self.connect()?;
+        Ok(Box::new(FtpBatchReader {
+            client: self,
+            conn: Some(conn),
+        }))
+    }
+
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
         let mut conn = self.connect()?;
         let path = join_remote_paths(&self.base_path, full_rel_path);
@@ -309,6 +317,39 @@ impl RemoteBackend for FtpClient {
         let res = conn.remove(&path, is_dir);
         conn.quit();
         res
+    }
+}
+
+struct FtpBatchReader<'a> {
+    client: &'a FtpClient,
+    conn: Option<FtpConn>,
+}
+
+impl crate::types::RemoteReader for FtpBatchReader<'_> {
+    fn read_bytes(&mut self, full_rel_path: &str) -> Result<Vec<u8>, String> {
+        let path = join_remote_paths(&self.client.base_path, full_rel_path);
+        if let Some(ref mut conn) = self.conn {
+            if let Ok(bytes) = conn.retr_bytes(&path) {
+                return Ok(bytes);
+            }
+        }
+        let mut conn = self.client.connect()?;
+        let res = conn.retr_bytes(&path);
+        if res.is_ok() {
+            self.conn = Some(conn);
+        } else {
+            conn.quit();
+            self.conn = None;
+        }
+        res
+    }
+}
+
+impl Drop for FtpBatchReader<'_> {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            conn.quit();
+        }
     }
 }
 

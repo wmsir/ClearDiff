@@ -324,31 +324,54 @@ function getElementsByLocalName(root: Document | Element, localName: string): El
 }
 
 function extractTextIgnoringPhonetic(root: Element): string {
-  const tNodes = getElementsByLocalName(root, 't');
-  if (tNodes.length > 0) {
-    let joined = '';
-    for (const t of tNodes) {
-      let insideRPh = false;
-      let cur: Element | null = t.parentElement;
-      while (cur && cur !== root) {
-        if (isElementLocalName(cur, 'rPh')) {
-          insideRPh = true;
-          break;
+  // Fast direct-child traversal avoids allocating live `getElementsByTagName('*')` HTMLCollections
+  // for every single <si> or inlineStr cell in large workbooks.
+  const children = root.children;
+  if (children.length === 0) return root.textContent ?? '';
+  let joined = '';
+  let foundT = false;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    if (isElementLocalName(child, 'rPh')) continue;
+    if (isElementLocalName(child, 't')) {
+      foundT = true;
+      joined += child.textContent ?? '';
+    } else if (isElementLocalName(child, 'r') || isElementLocalName(child, 'is')) {
+      const sub = child.children;
+      for (let j = 0; j < sub.length; j++) {
+        const sc = sub[j];
+        if (isElementLocalName(sc, 'rPh')) continue;
+        if (isElementLocalName(sc, 't')) {
+          foundT = true;
+          joined += sc.textContent ?? '';
+        } else if (isElementLocalName(sc, 'r')) {
+          const grand = sc.children;
+          for (let k = 0; k < grand.length; k++) {
+            if (isElementLocalName(grand[k], 't')) {
+              foundT = true;
+              joined += grand[k].textContent ?? '';
+            }
+          }
         }
-        cur = cur.parentElement;
-      }
-      if (!insideRPh) {
-        joined += t.textContent ?? '';
       }
     }
-    return joined;
   }
-  return root.textContent ?? '';
+  return foundT ? joined : (root.textContent ?? '');
 }
 
 function parseSharedStringsXml(xmlText: string): string[] {
   const sstDoc = parseXmlDocument(xmlText);
   const sharedStrings: string[] = [];
+  const root = sstDoc.documentElement;
+  if (root && isElementLocalName(root, 'sst')) {
+    const kids = root.children;
+    for (let i = 0; i < kids.length; i++) {
+      if (isElementLocalName(kids[i], 'si')) {
+        sharedStrings.push(extractTextIgnoringPhonetic(kids[i]));
+      }
+    }
+    return sharedStrings;
+  }
   for (const si of getElementsByLocalName(sstDoc, 'si')) {
     sharedStrings.push(extractTextIgnoringPhonetic(si));
   }
@@ -571,19 +594,33 @@ export async function parseXlsxSheet(
     sharedStrings = parseSharedStringsXml(dec.decode(sstBytes));
   }
 
-  // 4. Parse target worksheet XML
+  // 4. Parse target worksheet XML via direct `.children` traversal (zero nested `*` scans)
   const wsBytes = await extractZipEntry(zip, targetPath);
   const wsDoc = parseXmlDocument(dec.decode(wsBytes));
-  const rowEls = getElementsByLocalName(wsDoc, 'row');
+  let sheetDataEl: Element | null = null;
+  const wsRoot = wsDoc.documentElement;
+  if (wsRoot) {
+    for (let i = 0; i < wsRoot.children.length; i++) {
+      if (isElementLocalName(wsRoot.children[i], 'sheetData')) {
+        sheetDataEl = wsRoot.children[i];
+        break;
+      }
+    }
+  }
+  const rowSource: HTMLCollection | Element[] = sheetDataEl
+    ? sheetDataEl.children
+    : getElementsByLocalName(wsDoc, 'row');
   const rows: string[][] = [];
   let maxCols = 0;
 
-  for (let rIdx = 0; rIdx < rowEls.length && rows.length < MAX_XLSX_ROWS; rIdx++) {
-    const rowEl = rowEls[rIdx];
+  for (let rIdx = 0; rIdx < rowSource.length && rows.length < MAX_XLSX_ROWS; rIdx++) {
+    const rowEl = rowSource[rIdx];
+    if (sheetDataEl && !isElementLocalName(rowEl, 'row')) continue;
     const rowVals: string[] = [];
-    const cellEls = getElementsByLocalName(rowEl, 'c');
+    const cellEls = rowEl.children;
     for (let cIdx = 0; cIdx < cellEls.length; cIdx++) {
       const c = cellEls[cIdx];
+      if (!isElementLocalName(c, 'c')) continue;
       const refAttr = c.getAttribute('r') || '';
       const colIndex = refAttr ? colLettersToIndex(refAttr) : rowVals.length;
       if (colIndex < 0 || colIndex >= MAX_XLSX_COLS) continue;
@@ -593,8 +630,14 @@ export async function parseXlsxSheet(
       if (cellType === 'inlineStr') {
         val = extractTextIgnoringPhonetic(c);
       } else {
-        const vNodes = getElementsByLocalName(c, 'v');
-        const rawVal = vNodes.length > 0 ? (vNodes[0].textContent ?? '') : '';
+        let rawVal = '';
+        const cKids = c.children;
+        for (let k = 0; k < cKids.length; k++) {
+          if (isElementLocalName(cKids[k], 'v')) {
+            rawVal = cKids[k].textContent ?? '';
+            break;
+          }
+        }
         if (cellType === 's') {
           const sIdx = Number(rawVal);
           val = Number.isInteger(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length ? sharedStrings[sIdx] : rawVal;

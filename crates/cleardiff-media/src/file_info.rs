@@ -71,13 +71,27 @@ fn read_bounded(path: &Path) -> CoreResult<(Vec<u8>, u64, String)> {
     let meta = std::fs::metadata(path)?;
     let file_size = meta.len();
     if file_size > MAX_INFO_FILE_BYTES {
-        // For files > 64 MB, read first 8 MB for headers/tags and compute streaming SHA-256.
+        // For files > 64 MB, read first 8 MB completely for headers/tags and continue
+        // streaming SHA-256 on the same file handle without re-reading the prefix.
+        use sha2::{Digest, Sha256};
         let mut f = std::fs::File::open(path)?;
-        let mut buf = vec![0u8; MAX_SCAN_BUFFER];
-        let n = f.read(&mut buf)?;
-        buf.truncate(n);
-        let sha = hash_file_streaming(path)?;
-        return Ok((buf, file_size, sha));
+        let mut prefix = Vec::with_capacity(MAX_SCAN_BUFFER);
+        f.by_ref()
+            .take(MAX_SCAN_BUFFER as u64)
+            .read_to_end(&mut prefix)?;
+        let mut hasher = Sha256::new();
+        hasher.update(&prefix);
+        let mut chunk = vec![0u8; 256 * 1024];
+        loop {
+            let n = f.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+        }
+        let digest = hasher.finalize();
+        let sha: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        return Ok((prefix, file_size, sha));
     }
     let f = std::fs::File::open(path)?;
     let mut raw = Vec::with_capacity((file_size as usize).min(4 * 1024 * 1024));
@@ -85,22 +99,6 @@ fn read_bounded(path: &Path) -> CoreResult<(Vec<u8>, u64, String)> {
         .read_to_end(&mut raw)?;
     let sha = sha256_hex(&raw);
     Ok((raw, file_size, sha))
-}
-
-fn hash_file_streaming(path: &Path) -> CoreResult<String> {
-    use sha2::{Digest, Sha256};
-    let mut f = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> Option<u16> {
@@ -196,9 +194,11 @@ pub fn inspect_file_info(path: &Path) -> CoreResult<FileInfoSummary> {
 
 /// Compares version / binary header / audio tag metadata of two files side-by-side.
 pub fn compare_file_info(left_path: &Path, right_path: &Path) -> CoreResult<FileInfoCompare> {
-    let left = inspect_file_info(left_path)?;
-    let right = inspect_file_info(right_path)?;
-    Ok(build_file_info_compare(left, right))
+    let (left_res, right_res) = rayon::join(
+        || inspect_file_info(left_path),
+        || inspect_file_info(right_path),
+    );
+    Ok(build_file_info_compare(left_res?, right_res?))
 }
 
 pub fn build_file_info_compare(left: FileInfoSummary, right: FileInfoSummary) -> FileInfoCompare {
@@ -1100,12 +1100,18 @@ fn parse_ogg_info(data: &[u8], fields: &mut Vec<(String, String)>) {
                 fields.push(("Bitrate".into(), format!("{} kbps", br_nom / 1000)));
             }
         }
-        if let Some(cpos) = data.windows(7).position(|w| w == b"\x03vorbis") {
+        if let Some(cpos) = data[..data.len().min(256 * 1024)]
+            .windows(7)
+            .position(|w| w == b"\x03vorbis")
+        {
             if cpos + 7 < data.len() {
                 parse_vorbis_comment_block(&data[cpos + 7..], fields);
             }
         }
-    } else if let Some(pos) = data.windows(8).position(|w| w == b"OpusHead") {
+    } else if let Some(pos) = data[..data.len().min(256 * 1024)]
+        .windows(8)
+        .position(|w| w == b"OpusHead")
+    {
         if pos + 16 <= data.len() {
             let ch = data[pos + 9];
             let sr = read_u32_le(data, pos + 12).unwrap_or(0);
@@ -1115,7 +1121,10 @@ fn parse_ogg_info(data: &[u8], fields: &mut Vec<(String, String)>) {
                 fields.push(("Input Sample Rate".into(), format!("{sr} Hz")));
             }
         }
-        if let Some(cpos) = data.windows(8).position(|w| w == b"OpusTags") {
+        if let Some(cpos) = data[..data.len().min(256 * 1024)]
+            .windows(8)
+            .position(|w| w == b"OpusTags")
+        {
             if cpos + 8 < data.len() {
                 parse_vorbis_comment_block(&data[cpos + 8..], fields);
             }
@@ -1124,8 +1133,83 @@ fn parse_ogg_info(data: &[u8], fields: &mut Vec<(String, String)>) {
 }
 
 // ---------------------------------------------------------------------------
-// MP4 / M4A `ftyp` + `ilst` atom parser
+// MP4 / M4A `ftyp` + `ilst` box-header walker (skips `mdat` in O(1))
 // ---------------------------------------------------------------------------
+fn mp4_atom_label(fourcc: &[u8]) -> Option<&'static str> {
+    match fourcc {
+        b"\xA9nam" => Some("Title"),
+        b"\xA9ART" => Some("Artist"),
+        b"\xA9alb" => Some("Album"),
+        b"aART" => Some("Album Artist"),
+        b"\xA9day" => Some("Year"),
+        b"\xA9gen" => Some("Genre"),
+        b"\xA9cmt" => Some("Comment"),
+        b"\xA9too" => Some("Encoder"),
+        _ => None,
+    }
+}
+
+fn walk_mp4_boxes(slice: &[u8], depth: usize, fields: &mut Vec<(String, String)>) {
+    if depth > 8 {
+        return;
+    }
+    let mut off = 0usize;
+    while off + 8 <= slice.len() {
+        let size32 = read_u32_be(slice, off).unwrap_or(0) as usize;
+        let fourcc = &slice[off + 4..off + 8];
+        let (hdr_len, box_size) = if size32 == 1 {
+            if off + 16 > slice.len() {
+                break;
+            }
+            let hi = read_u32_be(slice, off + 8).unwrap_or(0) as u64;
+            let lo = read_u32_be(slice, off + 12).unwrap_or(0) as u64;
+            let sz64 = (hi << 32) | lo;
+            (16usize, sz64.min((slice.len() - off) as u64) as usize)
+        } else if size32 == 0 {
+            (8usize, slice.len() - off)
+        } else {
+            (8usize, size32)
+        };
+        if box_size < hdr_len || off.saturating_add(box_size) > slice.len() {
+            break;
+        }
+        let body = &slice[off + hdr_len..off + box_size];
+        match fourcc {
+            b"moov" | b"udta" | b"ilst" => {
+                walk_mp4_boxes(body, depth + 1, fields);
+            }
+            b"meta" => {
+                // ISO BMFF `meta` is a FullBox with 4 bytes of version/flags before child boxes.
+                if body.len() > 4 {
+                    walk_mp4_boxes(&body[4..], depth + 1, fields);
+                }
+            }
+            other => {
+                if let Some(label) = mp4_atom_label(other) {
+                    // Find child `data` box directly inside this iTunes metadata item atom
+                    let mut child_off = 0usize;
+                    while child_off + 16 <= body.len() {
+                        let csz = read_u32_be(body, child_off).unwrap_or(0) as usize;
+                        if csz < 8 || child_off.saturating_add(csz) > body.len() {
+                            break;
+                        }
+                        if &body[child_off + 4..child_off + 8] == b"data" && csz > 16 {
+                            let val_bytes = &body[child_off + 16..child_off + csz];
+                            let val = clean_value(&String::from_utf8_lossy(val_bytes));
+                            if !val.is_empty() && !fields.iter().any(|(k, _)| k == label) {
+                                fields.push((label.into(), val));
+                            }
+                            break;
+                        }
+                        child_off += csz;
+                    }
+                }
+            }
+        }
+        off += box_size;
+    }
+}
+
 fn parse_mp4_audio_info(data: &[u8], fields: &mut Vec<(String, String)>) {
     if data.len() >= 12 {
         let brand = clean_value(&String::from_utf8_lossy(&data[8..12]));
@@ -1133,38 +1217,7 @@ fn parse_mp4_audio_info(data: &[u8], fields: &mut Vec<(String, String)>) {
             fields.push(("Major Brand".into(), brand));
         }
     }
-    const ATOMS: &[(&[u8; 4], &str)] = &[
-        (b"\xA9nam", "Title"),
-        (b"\xA9ART", "Artist"),
-        (b"\xA9alb", "Album"),
-        (b"aART", "Album Artist"),
-        (b"\xA9day", "Year"),
-        (b"\xA9gen", "Genre"),
-        (b"\xA9cmt", "Comment"),
-        (b"\xA9too", "Encoder"),
-    ];
-    for &(atom, label) in ATOMS {
-        if let Some(pos) = data.windows(4).position(|w| w == atom) {
-            // Standard iTunes atom: <4 len><4 atom><4 data_len>"data"<4 type><4 locale><value>
-            let search_end = (pos + 256).min(data.len());
-            if let Some(drel) = data[pos..search_end]
-                .windows(4)
-                .position(|w| w == b"data")
-            {
-                let data_box_start = pos + drel;
-                if data_box_start >= 4 && data_box_start + 12 <= data.len() {
-                    let box_len = read_u32_be(data, data_box_start - 4).unwrap_or(0) as usize;
-                    if box_len > 16 && data_box_start - 4 + box_len <= data.len() {
-                        let val_bytes = &data[data_box_start + 12..data_box_start - 4 + box_len];
-                        let val = clean_value(&String::from_utf8_lossy(val_bytes));
-                        if !val.is_empty() {
-                            fields.push((label.into(), val));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    walk_mp4_boxes(data, 0, fields);
 }
 
 #[cfg(test)]

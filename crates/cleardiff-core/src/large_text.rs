@@ -14,7 +14,6 @@ use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::encoding::{decode_bytes, is_probably_binary, LineEnding};
 use crate::{clean_display_path, detect_language_from_path, validate_path, CoreError, CoreResult};
@@ -61,7 +60,7 @@ pub struct LargeTextWindowPair {
 
 #[derive(Debug, Clone)]
 struct CachedFileIndex {
-    cache_key: (String, u64, i64, usize),
+    cache_key: (String, u64, i64, usize, String),
     meta: LargeTextFileMeta,
     /// Byte offset where each window `i` starts (`checkpoints[0] == 0`).
     checkpoints: Vec<u64>,
@@ -90,22 +89,22 @@ fn build_or_get_index(
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64);
     let display = clean_display_path(path);
+    let enc_key = encoding_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let key = (
         display.clone(),
         byte_size,
         modified_ms.unwrap_or(0),
         lines_per,
+        enc_key,
     );
 
-    if encoding_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        if let Ok(guard) = index_cache().lock() {
-            if let Some(hit) = guard.iter().find(|entry| entry.cache_key == key) {
-                return Ok((hit.meta.clone(), hit.checkpoints.clone()));
-            }
+    if let Ok(guard) = index_cache().lock() {
+        if let Some(hit) = guard.iter().find(|entry| entry.cache_key == key) {
+            return Ok((hit.meta.clone(), hit.checkpoints.clone()));
         }
     }
 
@@ -180,27 +179,46 @@ fn build_or_get_index(
         modified_ms,
     };
 
-    if encoding_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        if let Ok(mut guard) = index_cache().lock() {
-            if let Some(pos) = guard.iter().position(|e| e.cache_key == key) {
-                guard.remove(pos);
-            }
-            if guard.len() >= INDEX_CACHE_CAPACITY {
-                guard.pop_front();
-            }
-            guard.push_back(CachedFileIndex {
-                cache_key: key,
-                meta: meta.clone(),
-                checkpoints: checkpoints.clone(),
-            });
+    if let Ok(mut guard) = index_cache().lock() {
+        if let Some(pos) = guard.iter().position(|e| e.cache_key == key) {
+            guard.remove(pos);
         }
+        if guard.len() >= INDEX_CACHE_CAPACITY {
+            guard.pop_front();
+        }
+        guard.push_back(CachedFileIndex {
+            cache_key: key,
+            meta: meta.clone(),
+            checkpoints: checkpoints.clone(),
+        });
     }
 
     Ok((meta, checkpoints))
+}
+
+fn read_window_from_file(
+    file: &mut File,
+    checkpoints: &[u64],
+    byte_size: u64,
+    window_index: usize,
+    out: &mut Vec<u8>,
+) -> CoreResult<()> {
+    out.clear();
+    if window_index >= checkpoints.len() {
+        return Ok(());
+    }
+    let start = checkpoints[window_index];
+    let end = checkpoints
+        .get(window_index + 1)
+        .copied()
+        .unwrap_or(byte_size);
+    let len = end.saturating_sub(start).min(MAX_CHUNK_WINDOW_BYTES as u64) as usize;
+    if len == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(start))?;
+    file.by_ref().take(len as u64).read_to_end(out)?;
+    Ok(())
 }
 
 fn read_window_raw_bytes(
@@ -212,19 +230,9 @@ fn read_window_raw_bytes(
     if window_index >= checkpoints.len() {
         return Ok(Vec::new());
     }
-    let start = checkpoints[window_index];
-    let end = checkpoints
-        .get(window_index + 1)
-        .copied()
-        .unwrap_or(byte_size);
-    let len = end.saturating_sub(start).min(MAX_CHUNK_WINDOW_BYTES as u64) as usize;
-    if len == 0 {
-        return Ok(Vec::new());
-    }
     let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(start))?;
-    let mut raw = Vec::with_capacity(len.min(2 * 1024 * 1024));
-    file.take(len as u64).read_to_end(&mut raw)?;
+    let mut raw = Vec::new();
+    read_window_from_file(&mut file, checkpoints, byte_size, window_index, &mut raw)?;
     Ok(raw)
 }
 
@@ -238,9 +246,16 @@ pub fn read_large_text_window_pair(
     right_encoding_override: Option<&str>,
 ) -> CoreResult<LargeTextWindowPair> {
     let lines_per = lines_per_window.clamp(MIN_CHUNK_LINES, MAX_CHUNK_LINES);
-    let (left_meta, left_cp) = build_or_get_index(left_path, lines_per, left_encoding_override)?;
-    let (right_meta, right_cp) =
-        build_or_get_index(right_path, lines_per, right_encoding_override)?;
+    let (left_res, right_res) = std::thread::scope(|s| {
+        let lh = s.spawn(|| build_or_get_index(left_path, lines_per, left_encoding_override));
+        let r = build_or_get_index(right_path, lines_per, right_encoding_override);
+        let l = lh
+            .join()
+            .unwrap_or_else(|_| Err(CoreError::Internal("大文本索引线程异常".into())));
+        (l, r)
+    });
+    let (left_meta, left_cp) = left_res?;
+    let (right_meta, right_cp) = right_res?;
     let total_windows = left_meta
         .total_windows
         .max(right_meta.total_windows)
@@ -292,8 +307,8 @@ pub fn read_large_text_window_pair(
     })
 }
 
-/// Streams chunk SHA-256 digests forward from `from_window + 1` to locate the next window where
-/// the two files differ, without ever loading either file fully into memory.
+/// Streams window byte buffers forward from `from_window + 1` reusing open file handles and
+/// comparing directly with SIMD slice equality (`memcmp`), without loading either file into memory.
 pub fn find_next_large_text_diff_window(
     left_path: &Path,
     right_path: &Path,
@@ -301,23 +316,31 @@ pub fn find_next_large_text_diff_window(
     lines_per_window: usize,
 ) -> CoreResult<Option<usize>> {
     let lines_per = lines_per_window.clamp(MIN_CHUNK_LINES, MAX_CHUNK_LINES);
-    let (left_meta, left_cp) = build_or_get_index(left_path, lines_per, None)?;
-    let (right_meta, right_cp) = build_or_get_index(right_path, lines_per, None)?;
+    let (left_res, right_res) = std::thread::scope(|s| {
+        let lh = s.spawn(|| build_or_get_index(left_path, lines_per, None));
+        let r = build_or_get_index(right_path, lines_per, None);
+        let l = lh
+            .join()
+            .unwrap_or_else(|_| Err(CoreError::Internal("大文本索引线程异常".into())));
+        (l, r)
+    });
+    let (left_meta, left_cp) = left_res?;
+    let (right_meta, right_cp) = right_res?;
     let total_windows = left_meta
         .total_windows
         .max(right_meta.total_windows)
         .max(1);
 
+    let mut lf = File::open(left_path)?;
+    let mut rf = File::open(right_path)?;
+    let mut l_raw = Vec::new();
+    let mut r_raw = Vec::new();
+
     let start_idx = from_window.saturating_add(1);
     for idx in start_idx..total_windows {
-        let l_raw = read_window_raw_bytes(left_path, &left_cp, left_meta.byte_size, idx)?;
-        let r_raw = read_window_raw_bytes(right_path, &right_cp, right_meta.byte_size, idx)?;
-        if l_raw.len() != r_raw.len() {
-            return Ok(Some(idx));
-        }
-        let lh = Sha256::digest(&l_raw);
-        let rh = Sha256::digest(&r_raw);
-        if lh != rh {
+        read_window_from_file(&mut lf, &left_cp, left_meta.byte_size, idx, &mut l_raw)?;
+        read_window_from_file(&mut rf, &right_cp, right_meta.byte_size, idx, &mut r_raw)?;
+        if l_raw != r_raw {
             return Ok(Some(idx));
         }
     }

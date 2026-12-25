@@ -1,5 +1,24 @@
 import { ref } from 'vue';
-import { zhHansToZhHant } from './zhHant';
+
+let zhHantConverter: ((input: string) => string) | null = null;
+let zhHantLoadPromise: Promise<void> | null = null;
+function ensureZhHantLoaded(): Promise<void> {
+  if (zhHantConverter) return Promise.resolve();
+  if (!zhHantLoadPromise) {
+    zhHantLoadPromise = import('./zhHant')
+      .then((mod) => {
+        zhHantConverter = mod.zhHansToZhHant;
+      })
+      .catch(() => {
+        zhHantLoadPromise = null;
+      });
+  }
+  return zhHantLoadPromise;
+}
+
+export function zhHansToZhHant(input: string): string {
+  return zhHantConverter ? zhHantConverter(input) : input;
+}
 
 export type Locale =
   | 'en'
@@ -79,7 +98,7 @@ function indexPhraseMap(target: Map<string, string>, dict: LocaleDict): void {
   }
 }
 
-function loadSingleLocale(loc: Locale): Promise<LocaleDict> {
+function loadSingleLocale(loc: Locale, notify = true): Promise<LocaleDict> {
   const cached = LOCALE_MESSAGES[loc];
   if (cached) return Promise.resolve(cached);
   const inFlight = localeLoadPromises[loc];
@@ -96,7 +115,7 @@ function loadSingleLocale(loc: Locale): Promise<LocaleDict> {
       LOCALE_MESSAGES[loc] = dict;
       if (loc === 'en') indexPhraseMap(EN_PHRASE_TO_KEY, dict);
       else if (loc === 'zh-CN') indexPhraseMap(ZH_PHRASE_TO_KEY, dict);
-      localeLoadVersion.value += 1;
+      if (notify) localeLoadVersion.value += 1;
       return dict;
     })
     .catch(() => {
@@ -109,17 +128,19 @@ function loadSingleLocale(loc: Locale): Promise<LocaleDict> {
 }
 
 export async function ensureLocaleLoaded(loc: Locale = activeLocale.value): Promise<void> {
-  const tasks: Array<Promise<LocaleDict>> = [loadSingleLocale(loc)];
+  const tasks: Array<Promise<unknown>> = [loadSingleLocale(loc, false)];
   if (loc === 'zh-TW') {
-    tasks.push(loadSingleLocale('zh-CN'));
+    tasks.push(loadSingleLocale('zh-CN', false), ensureZhHantLoaded());
   } else if (loc !== 'en' && loc !== 'zh-CN') {
-    tasks.push(loadSingleLocale('en'), loadSingleLocale('zh-CN'));
+    tasks.push(loadSingleLocale('en', false), loadSingleLocale('zh-CN', false));
   }
   await Promise.all(tasks);
+  localeLoadVersion.value += 1;
 }
 
 export async function loadAllLocales(): Promise<void> {
-  await Promise.all(SUPPORTED_LOCALES.map((loc) => loadSingleLocale(loc)));
+  await Promise.all([...SUPPORTED_LOCALES.map((loc) => loadSingleLocale(loc, false)), ensureZhHantLoaded()]);
+  localeLoadVersion.value += 1;
 }
 
 let hostInitialLocale: Locale | null = null;
@@ -368,7 +389,37 @@ export function localizeDisplayText(raw: string): string {
   return cleaned;
 }
 
-export { zhHansToZhHant };
+const DATE_FMT_CACHE = new Map<string, Intl.DateTimeFormat>();
+const NUM_FMT_CACHE = new Map<string, Intl.NumberFormat>();
+const INTL_CACHE_MAX = 64;
+
+function getDateFormatter(lang: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const key = `${lang}|${JSON.stringify(options)}`;
+  let fmt = DATE_FMT_CACHE.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(lang, options);
+    if (DATE_FMT_CACHE.size >= INTL_CACHE_MAX) {
+      const first = DATE_FMT_CACHE.keys().next().value;
+      if (first !== undefined) DATE_FMT_CACHE.delete(first);
+    }
+    DATE_FMT_CACHE.set(key, fmt);
+  }
+  return fmt;
+}
+
+function getNumberFormatter(lang: string, options?: Intl.NumberFormatOptions): Intl.NumberFormat {
+  const key = options ? `${lang}|${JSON.stringify(options)}` : lang;
+  let fmt = NUM_FMT_CACHE.get(key);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(lang, options);
+    if (NUM_FMT_CACHE.size >= INTL_CACHE_MAX) {
+      const first = NUM_FMT_CACHE.keys().next().value;
+      if (first !== undefined) NUM_FMT_CACHE.delete(first);
+    }
+    NUM_FMT_CACHE.set(key, fmt);
+  }
+  return fmt;
+}
 
 export function t(key: string, params?: Record<string, string | number>): string {
   void localeLoadVersion.value;
@@ -403,7 +454,7 @@ export function formatLocaleDate(
   const d = input instanceof Date ? input : new Date(input);
   if (Number.isNaN(d.getTime())) return '—';
   try {
-    return new Intl.DateTimeFormat(
+    return getDateFormatter(
       htmlLangTag(loc),
       options ?? { year: 'numeric', month: 'short', day: 'numeric' },
     ).format(d);
@@ -432,7 +483,7 @@ export function formatLocaleNumber(
 ): string {
   if (!Number.isFinite(value)) return '0';
   try {
-    return new Intl.NumberFormat(htmlLangTag(loc), options).format(value);
+    return getNumberFormatter(htmlLangTag(loc), options).format(value);
   } catch {
     return String(value);
   }
@@ -445,7 +496,7 @@ export function formatLocaleCurrency(
 ): string {
   if (!Number.isFinite(amount)) return '—';
   try {
-    return new Intl.NumberFormat(htmlLangTag(loc), {
+    return getNumberFormatter(htmlLangTag(loc), {
       style: 'currency',
       currency,
       maximumFractionDigits: Number.isInteger(amount) ? 0 : 2,

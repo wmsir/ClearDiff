@@ -1060,6 +1060,18 @@ export interface DualFileChecksumsDto {
   identical: boolean;
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let b = 0; b < 8; b++) {
+      c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
 export async function computeFileChecksums(
   leftPath: string,
   rightPath: string,
@@ -1078,17 +1090,18 @@ export async function computeFileChecksums(
   const calc = async (bytes: Uint8Array): Promise<FileChecksumDto> => {
     let crc = 0xffffffff;
     for (let i = 0; i < bytes.length; i++) {
-      crc ^= bytes[i];
-      for (let b = 0; b < 8; b++) {
-        crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-      }
+      crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ bytes[i]) & 0xff];
     }
     const crcHex = ((crc ^ 0xffffffff) >>> 0).toString(16).toUpperCase().padStart(8, '0');
     let shaHex = '';
     if (globalThis.crypto?.subtle) {
-      const digest = new Uint8Array(
-        await globalThis.crypto.subtle.digest('SHA-256', bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer),
-      );
+      const buf: ArrayBuffer =
+        bytes.buffer instanceof ArrayBuffer &&
+        bytes.byteOffset === 0 &&
+        bytes.byteLength === bytes.buffer.byteLength
+          ? bytes.buffer
+          : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+      const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', buf));
       shaHex = Array.from(digest)
         .map((x) => x.toString(16).padStart(2, '0'))
         .join('');
@@ -1224,12 +1237,16 @@ export async function exportTableDiffHtml(
   return web.exportTableDiffHtmlWeb(result, leftLabel, rightLabel, onlyDiffs);
 }
 
+let cachedWebHexScan: { key: string; ts: number; summary: HexScanSummary } | null = null;
+
 export async function scanHexDiff(leftPath: string, rightPath: string): Promise<HexScanSummary> {
   if (isTauriRuntime()) {
     return invoke<HexScanSummary>('scan_hex_diff_cmd', { leftPath, rightPath });
   }
   const web = await loadWebEngine();
-  return web.scanHexDiffWeb(leftPath, rightPath);
+  const summary = await web.scanHexDiffWeb(leftPath, rightPath);
+  cachedWebHexScan = { key: `${leftPath}\0${rightPath}`, ts: Date.now(), summary };
+  return summary;
 }
 
 export async function readHexPage(
@@ -1285,8 +1302,15 @@ export async function findNextHexDiff(
       backward,
     });
   }
-  const web = await loadWebEngine();
-  const summary = await web.scanHexDiffWeb(leftPath, rightPath);
+  const key = `${leftPath}\0${rightPath}`;
+  let summary: HexScanSummary;
+  if (cachedWebHexScan && cachedWebHexScan.key === key && Date.now() - cachedWebHexScan.ts < 30_000) {
+    summary = cachedWebHexScan.summary;
+  } else {
+    const web = await loadWebEngine();
+    summary = await web.scanHexDiffWeb(leftPath, rightPath);
+    cachedWebHexScan = { key, ts: Date.now(), summary };
+  }
   if (summary.diffRanges.length === 0) return null;
   if (fromOffset == null) {
     return backward ? summary.diffRanges[summary.diffRanges.length - 1] : summary.diffRanges[0];
@@ -1352,17 +1376,17 @@ export async function readHexDualSlice(
     });
   }
   const web = await loadWebEngine();
-  const [lPage, rPage] = await Promise.all([
-    web.readHexPageWeb(leftPath, leftPath, leftOffset, leftLen),
-    web.readHexPageWeb(rightPath, rightPath, rightOffset, rightLen),
+  const [lSide, rSide] = await Promise.all([
+    web.readHexSliceWeb(leftPath, leftOffset, leftLen),
+    web.readHexSliceWeb(rightPath, rightOffset, rightLen),
   ]);
   return {
     leftOffset,
     rightOffset,
-    leftSize: lPage.leftSize,
-    rightSize: rPage.leftSize,
-    leftBytes: lPage.leftBytes,
-    rightBytes: rPage.leftBytes,
+    leftSize: lSide.size,
+    rightSize: rSide.size,
+    leftBytes: lSide.bytes,
+    rightBytes: rSide.bytes,
   };
 }
 
@@ -1828,6 +1852,8 @@ export async function activateLicense(rawOrPath: string): Promise<LicenseStatusD
     const appVersion =
       getHarmonyBridge()?.getAppVersion() ||
       (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '');
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 10_000) : null;
     try {
       const resp = await fetch(`${CLEARDIFF_LICENSE_API}/api/v1/license/activate`, {
         method: 'POST',
@@ -1839,6 +1865,7 @@ export async function activateLicense(rawOrPath: string): Promise<LicenseStatusD
           platform: dev.platform,
           appVersion,
         }),
+        ...(ctrl ? { signal: ctrl.signal } : {}),
       });
       const data = (await resp.json().catch(() => ({}))) as {
         ok?: boolean;
@@ -1872,6 +1899,8 @@ export async function activateLicense(rawOrPath: string): Promise<LicenseStatusD
         throw err instanceof Error ? err : new Error(String(err));
       }
       // Offline fallback for CLEARDIFF1. offline certificates when network is unreachable
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
@@ -1893,6 +1922,8 @@ export async function removeLicense(): Promise<LicenseStatusDto> {
     if (rawSaved) {
       const saved = JSON.parse(rawSaved) as { code?: string; licenseId?: string; machineId?: string };
       if (saved.machineId && (saved.code || saved.licenseId)) {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 10_000) : null;
         await fetch(`${CLEARDIFF_LICENSE_API}/api/v1/license/deactivate`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1901,7 +1932,12 @@ export async function removeLicense(): Promise<LicenseStatusDto> {
             licenseId: saved.licenseId || '',
             machineId: saved.machineId,
           }),
-        }).catch(() => {});
+          ...(ctrl ? { signal: ctrl.signal } : {}),
+        })
+          .catch(() => {})
+          .finally(() => {
+            if (timer) clearTimeout(timer);
+          });
       }
       localStorage.removeItem(CLEARDIFF_ACTIVE_CODE_KEY);
     }
