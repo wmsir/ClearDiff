@@ -171,10 +171,8 @@ fn extract_url_origin(raw: &str) -> Option<String> {
     }
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r)
     } else {
-        return None;
+        ("http", trimmed.strip_prefix("http://")?)
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty()
