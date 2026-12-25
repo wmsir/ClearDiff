@@ -5232,7 +5232,7 @@ onBeforeUnmount(() => {
   color: var(--accent);
 }
 .format-hint {
-  font-size: 10.8px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 .format-sep {
@@ -5265,7 +5265,7 @@ onBeforeUnmount(() => {
 }
 
 .moved-stat-pill {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 9px;
@@ -5274,7 +5274,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 .approx-pill {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 9px;
@@ -5406,7 +5406,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 10px;
+  font-size: 11px;
   font-family: var(--font-mono);
 }
 
@@ -5540,7 +5540,7 @@ onBeforeUnmount(() => {
 .fold-range {
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10.8px;
+  font-size: 11px;
 }
 
 /* Unified Inline Diff View */
@@ -5561,7 +5561,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 .td-uh-tag {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   padding: 0 6px;
   border-radius: 8px;
@@ -5787,7 +5787,7 @@ onBeforeUnmount(() => {
   background: var(--bg-panel);
   color: var(--diff-moved, #0f9f9a);
   font-family: var(--font-ui);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 16px;
   cursor: pointer;
@@ -5918,7 +5918,7 @@ mark.find-hl {
   border-bottom: 1px solid var(--border-subtle);
 }
 .ld-tag {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   padding: 0 5px;
   border-radius: 3px;

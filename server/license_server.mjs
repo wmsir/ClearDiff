@@ -44,7 +44,7 @@ import {
   verifyWechatWebhookSignature,
 } from './payment_gateways.mjs';
 
-export const SERVER_VERSION = '1.6.2';
+export const SERVER_VERSION = '1.6.3';
 export const CLIENT_EMBEDDED_PUBLIC_KEY_HEX =
   'c7bb10b015278b14ba70ba71a2d18a3e23f49862a28e6f23f6452d729f202b2d';
 export const LICENSE_PREFIX = 'CLEARDIFF1';

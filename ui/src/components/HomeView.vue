@@ -710,10 +710,10 @@ function formatRelativeTime(iso: string): string {
   padding: 2px 4px;
 }
 .hs-empty {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
   padding: 8px 6px;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 .hs-item {
   display: flex;
@@ -763,8 +763,9 @@ function formatRelativeTime(iso: string): string {
 }
 .hs-time {
   flex-shrink: 0;
-  font-size: 10.5px;
-  opacity: 0.85;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
 }
 .hs-item-actions {
   display: flex;
@@ -888,7 +889,7 @@ function formatRelativeTime(iso: string): string {
   justify-content: center;
 }
 .sc-demo-btn {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .sc-title {
   font-weight: 700;
@@ -898,9 +899,9 @@ function formatRelativeTime(iso: string): string {
   gap: 6px;
 }
 .sc-sample-pill {
-  font-size: 10.5px;
-  font-weight: 500;
-  padding: 1px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
   border-radius: 999px;
   background: var(--diff-amber-bg);
   color: var(--diff-amber);
@@ -918,13 +919,13 @@ function formatRelativeTime(iso: string): string {
 }
 .hs-mini-btn {
   border: 1px solid var(--border);
-  background: var(--bg-surface);
+  background: var(--bg-panel);
   color: var(--text-secondary);
-  border-radius: 4px;
-  padding: 1px 6px;
-  font-size: 10.5px;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 11px;
   cursor: pointer;
-  line-height: 1.5;
+  line-height: 1.45;
 }
 .hs-mini-btn:hover {
   background: var(--bg-hover);
@@ -937,14 +938,14 @@ function formatRelativeTime(iso: string): string {
   border-color: var(--diff-red);
 }
 .quick-start-card {
-  background: color-mix(in srgb, var(--accent-soft) 32%, var(--bg-surface));
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 24%, var(--bg-surface));
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--border));
   border-radius: 10px;
-  padding: 13px 16px;
+  padding: 14px 18px;
   margin-bottom: 18px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 .qs-head {
   display: flex;
@@ -961,30 +962,29 @@ function formatRelativeTime(iso: string): string {
   color: var(--text-primary);
 }
 .qs-sub {
-  font-size: 11.8px;
+  font-size: 12px;
   color: var(--text-secondary);
-  margin-top: 2px;
+  margin-top: 3px;
 }
 .qs-steps {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 10px;
+  gap: 14px 20px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--accent) 16%, var(--border));
 }
 .qs-step {
-  background: var(--bg-panel);
-  border: 1px solid var(--border-subtle);
-  border-radius: 7px;
-  padding: 9px 11px;
+  padding: 2px 4px;
 }
 .qs-step-title {
-  font-size: 12.2px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--text-primary);
-  margin-bottom: 3px;
+  margin-bottom: 4px;
 }
 .qs-step-desc {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
-  line-height: 1.48;
+  line-height: 1.55;
 }
 </style>

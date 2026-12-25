@@ -550,11 +550,12 @@ async function handleMarkAllRead() {
 .cd-fb-badge {
   display: inline-block;
   margin-left: 4px;
-  padding: 0 5px;
+  padding: 1px 6px;
   border-radius: 999px;
-  background: #ef4444;
+  background: #b91c1c;
   color: #fff;
-  font-size: 10px;
+  font-size: 11px;
+  font-weight: 600;
 }
 .cd-fb-list-wrap {
   display: flex;

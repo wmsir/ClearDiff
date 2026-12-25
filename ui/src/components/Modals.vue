@@ -1972,14 +1972,14 @@ function applyPreferences() {
   flex-shrink: 0;
   padding: 1px 6px;
   border-radius: 10px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   color: var(--text-secondary);
 }
 .cmd-badge.saved {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent);
   background: var(--accent-soft);
 }

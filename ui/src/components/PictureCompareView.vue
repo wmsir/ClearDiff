@@ -2291,7 +2291,7 @@ onUnmounted(() => {
   padding: 0 4px;
   margin-left: 3px;
   border-radius: 8px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   background: var(--diff-amber-bg);
   color: var(--diff-amber);
@@ -2349,7 +2349,7 @@ onUnmounted(() => {
   display: inline-block;
   padding: 0 5px;
   border-radius: 4px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -2650,7 +2650,7 @@ onUnmounted(() => {
   display: inline-block;
   padding: 0 6px;
   border-radius: 9px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   background: var(--bg-elevated);
   color: var(--text-secondary);

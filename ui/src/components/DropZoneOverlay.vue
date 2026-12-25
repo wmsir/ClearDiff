@@ -397,7 +397,7 @@ const mergePreviews = computed(() => [
 .dz-pair-arrow {
   font-size: 16px;
   font-weight: 700;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .dz-pair-chip {
@@ -411,7 +411,7 @@ const mergePreviews = computed(() => [
   max-width: 240px;
 }
 .dz-chip-tag {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   padding: 1px 6px;
   border-radius: 4px;

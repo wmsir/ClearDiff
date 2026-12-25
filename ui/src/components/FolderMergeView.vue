@@ -1539,7 +1539,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   background: var(--diff-red-bg);
   color: var(--diff-red);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
 }
 .fm-search-box {

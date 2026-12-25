@@ -4643,7 +4643,7 @@ onBeforeUnmount(() => {
 .git-tab-cnt {
   padding: 0 5px;
   border-radius: 8px;
-  font-size: 10.5px;
+  font-size: 11px;
   background: var(--bg-elevated);
   color: var(--text-secondary);
 }
@@ -4759,7 +4759,7 @@ onBeforeUnmount(() => {
   background: var(--bg-elevated);
   color: var(--text-secondary);
   font-family: inherit;
-  font-size: 10.8px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -4814,7 +4814,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 10.8px;
+  font-size: 11px;
 }
 .git-scb-sha {
   color: var(--diff-blue);
@@ -4835,14 +4835,14 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 10.8px;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 .git-scb-link {
   border: none;
   background: transparent;
   color: var(--accent);
-  font-size: 10.8px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   padding: 0;
@@ -4908,7 +4908,7 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 .git-dir-count {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   flex-shrink: 0;
 }
@@ -4945,7 +4945,7 @@ onBeforeUnmount(() => {
   height: 16px;
   border-radius: 3px;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   flex-shrink: 0;
 }
@@ -4955,7 +4955,7 @@ onBeforeUnmount(() => {
   justify-content: center;
   padding: 1px 5px;
   border-radius: 4px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
 }
 .st-added {
@@ -5007,7 +5007,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 .git-ren-hint {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   max-width: 72px;
   overflow: hidden;
@@ -5021,7 +5021,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 4px;
   font-family: var(--font-mono);
-  font-size: 10.6px;
+  font-size: 11px;
   font-weight: 600;
   flex-shrink: 0;
 }
@@ -5053,7 +5053,7 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 .git-flat-dir {
-  font-size: 10.6px;
+  font-size: 11px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5174,7 +5174,7 @@ onBeforeUnmount(() => {
   border-radius: 3px;
 }
 .git-cc-date {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 .git-cc-subj {
@@ -5213,7 +5213,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 10.2px;
+  font-size: 11px;
   border-radius: 3px;
   padding: 1px 5px;
   cursor: pointer;
@@ -5603,7 +5603,7 @@ onBeforeUnmount(() => {
   accent-color: var(--accent);
 }
 .git-search-status {
-  font-size: 10.6px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 .git-search-err {
@@ -5644,7 +5644,7 @@ onBeforeUnmount(() => {
   padding: 0 6px;
   height: 18px;
   border-radius: 9px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
 }
 .git-stage-pill.staged {
@@ -5786,7 +5786,7 @@ onBeforeUnmount(() => {
 .git-rev-match-cnt {
   position: absolute;
   right: 7px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--accent);
   font-weight: 600;
   pointer-events: none;

@@ -1043,7 +1043,7 @@ onBeforeUnmount(() => {
   color: var(--diff-red);
 }
 .mf-hunks {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -1144,7 +1144,7 @@ onBeforeUnmount(() => {
   background: var(--bg-panel);
 }
 .pa-m-lbl {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 .pa-m-val {
@@ -1219,7 +1219,7 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
 }
 .pa-hc-badge {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 8px;
@@ -1234,7 +1234,7 @@ onBeforeUnmount(() => {
 }
 .pa-hc-line {
   margin-left: auto;
-  font-size: 10.8px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -1250,7 +1250,7 @@ onBeforeUnmount(() => {
   margin-top: 4px;
 }
 .pa-tag {
-  font-size: 10px;
+  font-size: 11px;
   font-family: var(--font-mono);
   padding: 0 5px;
   border-radius: 4px;
@@ -1276,7 +1276,7 @@ onBeforeUnmount(() => {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   font-family: var(--font-mono);
-  font-size: 10.8px;
+  font-size: 11px;
   line-height: 1.45;
   overflow-x: auto;
   max-height: 160px;
@@ -1284,7 +1284,7 @@ onBeforeUnmount(() => {
 }
 .pa-hc-toggle {
   margin-top: 4px;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--accent);
 }
 

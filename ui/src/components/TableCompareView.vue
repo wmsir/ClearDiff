@@ -1910,7 +1910,7 @@ onUnmounted(() => {
   margin-left: 4px;
   padding: 0 4px;
   border-radius: 8px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   background: var(--diff-red-bg);
   color: var(--diff-red);
@@ -2058,7 +2058,7 @@ onUnmounted(() => {
   color: var(--text-primary);
   border-radius: 3px;
   cursor: pointer;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
   padding: 2px 3px;
 }
@@ -2122,7 +2122,7 @@ onUnmounted(() => {
 }
 .h-sort-ind {
   color: var(--accent);
-  font-size: 10px;
+  font-size: 11px;
 }
 .h-btn {
   flex: none;

@@ -2880,7 +2880,7 @@ defineExpose({
   border-radius: 8px;
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 10px;
+  font-size: 11px;
   font-family: var(--font-mono);
 }
 
@@ -2984,7 +2984,7 @@ defineExpose({
 
 .mid-chip {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--diff-blue);
 }
@@ -3012,7 +3012,7 @@ defineExpose({
 }
 
 .editable-badge {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 9px;
@@ -3022,14 +3022,14 @@ defineExpose({
 }
 
 .dirty-badge {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--diff-amber);
   flex-shrink: 0;
 }
 
 .moved-stat-pill {
-  font-size: 10.2px;
+  font-size: 11px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 9px;
@@ -3039,7 +3039,7 @@ defineExpose({
 }
 
 .approx-pill {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 9px;
@@ -3049,7 +3049,7 @@ defineExpose({
 }
 
 .lang-chip {
-  font-size: 10px;
+  font-size: 11px;
   font-family: var(--font-mono);
   text-transform: uppercase;
   padding: 1px 5px;
@@ -3243,7 +3243,7 @@ defineExpose({
 .fold-range {
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10.8px;
+  font-size: 11px;
 }
 
 /* Side-by-Side Diff Row */
@@ -3362,7 +3362,7 @@ defineExpose({
   background: var(--bg-panel);
   color: var(--diff-moved, #0f9f9a);
   font-family: var(--font-ui);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 16px;
   cursor: pointer;
@@ -3489,7 +3489,7 @@ mark.find-hl {
   border-right: 1px solid var(--border-subtle);
   border-left: 3px solid var(--blame-bar, transparent);
   font-family: var(--font-ui);
-  font-size: 10.6px;
+  font-size: 11px;
   color: var(--text-secondary);
   overflow: hidden;
   white-space: nowrap;
@@ -3509,7 +3509,7 @@ mark.find-hl {
 }
 .blame-sha {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--accent);
   flex-shrink: 0;
 }
@@ -3521,7 +3521,7 @@ mark.find-hl {
 }
 .blame-date {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-muted);
   flex-shrink: 0;
 }
@@ -3560,7 +3560,7 @@ mark.find-hl {
   font-weight: 600;
 }
 .uh-tag {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   padding: 0 6px;
   border-radius: 8px;
@@ -3749,7 +3749,7 @@ mark.find-hl {
 .li-pos {
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-size: 10.8px;
+  font-size: 11px;
 }
 .li-row {
   display: flex;

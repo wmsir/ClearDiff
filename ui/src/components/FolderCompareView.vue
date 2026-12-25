@@ -3584,7 +3584,7 @@ onBeforeUnmount(() => {
 }
 .fc-preset-summary {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   max-width: 100%;
   overflow: hidden;
@@ -3614,7 +3614,7 @@ onBeforeUnmount(() => {
   border-radius: 8px;
   background: var(--diff-purple-bg);
   color: var(--diff-purple);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
 }
 .fc-search-box {
@@ -3716,7 +3716,7 @@ onBeforeUnmount(() => {
   color: var(--accent);
 }
 .fc-sort-ind {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--accent);
 }
 .fc-row {
@@ -4009,7 +4009,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--accent);
   background: var(--accent);
   color: #ffffff;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.4;
   cursor: pointer;
