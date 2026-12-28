@@ -12,7 +12,10 @@ FROM debian:11-slim
 ARG DEBIAN_FRONTEND=noninteractive
 ARG NODE_MAJOR=20
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Debian 11 (Bullseye) moved to archive.debian.org after LTS EOL; configure archive mirrors cleanly.
+RUN printf 'deb http://archive.debian.org/debian bullseye main contrib non-free\ndeb http://archive.debian.org/debian-security bullseye-security main contrib non-free\n' > /etc/apt/sources.list \
+    && printf 'Acquire::Check-Valid-Until "false";\n' > /etc/apt/apt.conf.d/99no-check-valid-until \
+    && apt-get update && apt-get install -y --no-install-recommends \
     bash \
     binutils \
     build-essential \

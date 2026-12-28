@@ -269,15 +269,17 @@ jobs:
   build-macos:
     name: Build macOS (${{ matrix.arch_label }})
     needs: verify
-    runs-on: macos-15
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
             arch_label: arm64
+            os: macos-latest
           - target: x86_64-apple-darwin
             arch_label: x64
+            os: macos-15-intel
     env:
       VERSION: ${{ needs.verify.outputs.version }}
       HAS_UPDATER_KEY: ${{ needs.verify.outputs.has_updater_key }}
@@ -379,7 +381,7 @@ jobs:
     name: Build macOS App Store (Universal Sandbox)
     needs: verify
     if: ${{ inputs.build_mas == true }}
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       VERSION: ${{ needs.verify.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: '11.0'
