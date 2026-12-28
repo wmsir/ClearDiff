@@ -492,7 +492,7 @@ fn decode_hex_fixed<const N: usize>(raw: &str) -> Result<[u8; N], String> {
         ));
     }
     let mut out = [0u8; N];
-    for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    for (dst, chunk) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
         let hi = decode_hex_nibble(chunk[0])
             .ok_or_else(|| "包含非法十六进制字符 / Invalid hex character".to_string())?;
         let lo = decode_hex_nibble(chunk[1])

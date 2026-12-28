@@ -849,8 +849,10 @@ fn mat_mul(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
 fn decode_pdf_string_fallback(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -1004,15 +1006,17 @@ fn extract_positioned_text_items(doc: &Document, page_id: ObjectId) -> Vec<Posit
                             Object::String(bytes, _) => {
                                 combined.push_str(&decode_str(bytes, cur_font.as_deref()));
                             }
-                            Object::Integer(n) if *n <= -200 => {
-                                if !combined.ends_with(' ') && !combined.is_empty() {
-                                    combined.push(' ');
-                                }
+                            Object::Integer(n)
+                                if *n <= -200 && !combined.ends_with(' ') && !combined.is_empty() =>
+                            {
+                                combined.push(' ');
                             }
-                            Object::Real(n) if *n <= -200.0 => {
-                                if !combined.ends_with(' ') && !combined.is_empty() {
-                                    combined.push(' ');
-                                }
+                            Object::Real(n)
+                                if *n <= -200.0
+                                    && !combined.ends_with(' ')
+                                    && !combined.is_empty() =>
+                            {
+                                combined.push(' ');
                             }
                             _ => {}
                         }
@@ -1268,28 +1272,28 @@ pub fn render_pdf_page_png(
         };
 
         let rendered_external: Option<(PdfRenderBackend, PathBuf)> =
-            if let Some(p) = render_via_pdftoppm(&input_pdf, page_number, effective_dpi, temp_dir.path()) {
-                Some((PdfRenderBackend::Pdftoppm, p))
-            } else if let Some(p) =
-                render_via_mutool(&input_pdf, page_number, effective_dpi, temp_dir.path())
-            {
-                Some((PdfRenderBackend::Mutool, p))
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    render_via_macos_qlmanage(
-                        &loaded.doc,
-                        page_number,
-                        default_w_px.max(default_h_px),
-                        temp_dir.path(),
-                    )
-                    .map(|p| (PdfRenderBackend::MacOsQuickLook, p))
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    None
-                }
-            };
+            render_via_pdftoppm(&input_pdf, page_number, effective_dpi, temp_dir.path())
+                .map(|p| (PdfRenderBackend::Pdftoppm, p))
+                .or_else(|| {
+                    render_via_mutool(&input_pdf, page_number, effective_dpi, temp_dir.path())
+                        .map(|p| (PdfRenderBackend::Mutool, p))
+                })
+                .or_else(|| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        render_via_macos_qlmanage(
+                            &loaded.doc,
+                            page_number,
+                            default_w_px.max(default_h_px),
+                            temp_dir.path(),
+                        )
+                        .map(|p| (PdfRenderBackend::MacOsQuickLook, p))
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        None
+                    }
+                });
 
         if let Some((backend, png_path)) = rendered_external {
             if let Ok(png_bytes) = std::fs::read(png_path) {
