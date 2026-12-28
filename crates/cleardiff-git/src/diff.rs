@@ -16,13 +16,202 @@ use crate::repo::{
 };
 use crate::{
     format_git_virtual_path, GitBlameLine, GitChangedFile, GitCommitInfo, GitCompareResult,
-    GitCompareStats, GitConflictStages, GitFileStatus, GIT_EMPTY_TREE_SHA, REF_INDEX,
-    REF_WORKING_TREE,
+    GitCompareStats, GitConflictStages, GitFileStatus, GitLfsPointer, GIT_EMPTY_TREE_SHA,
+    REF_INDEX, REF_WORKING_TREE,
 };
 
 const LITERAL_PATHSPECS: &[(&str, &str)] = &[("GIT_LITERAL_PATHSPECS", "1")];
 const MAX_PATCH_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_BLAME_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_LFS_POINTER_BYTES: usize = 1024;
+
+/// Parses a Git LFS pointer file (`version https://git-lfs.github.com/spec/v1`, `oid sha256:...`,
+/// `size <u64>`). Returns `None` for ordinary files or payloads larger than 1024 bytes.
+pub fn parse_git_lfs_pointer(raw: &[u8]) -> Option<GitLfsPointer> {
+    if raw.is_empty() || raw.len() > MAX_LFS_POINTER_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut has_version = false;
+    let mut oid: Option<String> = None;
+    let mut size: Option<u64> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == "version https://git-lfs.github.com/spec/v1" {
+            has_version = true;
+        } else if let Some(rest) = line.strip_prefix("oid sha256:") {
+            if rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                oid = Some(format!("sha256:{}", rest.to_ascii_lowercase()));
+            }
+        } else if let Some(rest) = line.strip_prefix("size ") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                size = Some(n);
+            }
+        }
+    }
+
+    if has_version {
+        Some(GitLfsPointer {
+            oid: oid?,
+            size: size?,
+        })
+    } else {
+        None
+    }
+}
+
+fn populate_lfs_pointers(
+    root: &Path,
+    left_ref: &str,
+    right_ref: &str,
+    files: &mut [GitChangedFile],
+) {
+    let mut wt_indices: Vec<usize> = Vec::new();
+    let mut git_specs: Vec<(usize, String)> = Vec::new();
+
+    for (idx, f) in files.iter().enumerate() {
+        // LFS pointers are tiny 3-line UTF-8 text stubs; skip binary & large line-delta files.
+        if f.is_binary || f.additions > 5 || f.deletions > 5 {
+            continue;
+        }
+        let target_ref = if f.status == GitFileStatus::Deleted {
+            left_ref
+        } else {
+            right_ref
+        };
+        if target_ref == GIT_EMPTY_TREE_SHA {
+            continue;
+        }
+        if target_ref == REF_WORKING_TREE {
+            wt_indices.push(idx);
+        } else {
+            let spec = if target_ref == REF_INDEX {
+                format!(":{}", f.path)
+            } else {
+                format!("{target_ref}:{}", f.path)
+            };
+            git_specs.push((idx, spec));
+        }
+    }
+
+    // Check working-tree candidates with a bounded 1024-byte read.
+    for idx in wt_indices {
+        let Ok(norm_rel) = validate_rel_path(&files[idx].path) else {
+            continue;
+        };
+        let Ok(full) = resolve_confined_worktree_path(root, &norm_rel) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LFS_POINTER_BYTES as u64 {
+            continue;
+        }
+        if let Ok(bytes) = read_file_bounded(&full, MAX_LFS_POINTER_BYTES as u64) {
+            if let Some(ptr) = parse_git_lfs_pointer(&bytes) {
+                files[idx].is_lfs_pointer = true;
+                files[idx].lfs_oid = Some(ptr.oid);
+                files[idx].lfs_size = Some(ptr.size);
+            }
+        }
+    }
+
+    if git_specs.is_empty() {
+        return;
+    }
+
+    // Step 1: Single batched `--batch-check` to filter to blobs <= 1024 bytes without reading big objects.
+    let mut check_in = String::with_capacity(git_specs.len() * 48);
+    for (_, spec) in &git_specs {
+        check_in.push_str(spec);
+        check_in.push('\n');
+    }
+    let Ok(check_out) = run_git_with_stdin_owned(
+        Some(root),
+        &[],
+        &["cat-file", "--batch-check=%(objecttype) %(objectsize)"],
+        check_in.into_bytes(),
+        8 * 1024 * 1024,
+        "git cat-file --batch-check",
+    ) else {
+        return;
+    };
+    if !check_out.status.success() {
+        return;
+    }
+
+    let mut small_specs: Vec<(usize, &str)> = Vec::new();
+    let check_text = String::from_utf8_lossy(&check_out.stdout);
+    for ((file_idx, spec), line) in git_specs.iter().zip(check_text.lines()) {
+        let mut parts = line.split_whitespace();
+        let obj_type = parts.next().unwrap_or("");
+        let size_ok = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|sz| sz > 0 && sz <= MAX_LFS_POINTER_BYTES);
+        if obj_type == "blob" && size_ok {
+            small_specs.push((*file_idx, spec.as_str()));
+        }
+    }
+    if small_specs.is_empty() {
+        return;
+    }
+
+    // Step 2: Single batched `git cat-file --batch` for only the small <= 1024B blobs.
+    let mut batch_in = String::with_capacity(small_specs.len() * 48);
+    for (_, spec) in &small_specs {
+        batch_in.push_str(spec);
+        batch_in.push('\n');
+    }
+    let max_batch_out = (small_specs.len() as u64)
+        .saturating_mul((MAX_LFS_POINTER_BYTES as u64) + 128)
+        .max(64 * 1024);
+    let Ok(batch_out) = run_git_with_stdin_owned(
+        Some(root),
+        &[],
+        &["cat-file", "--batch"],
+        batch_in.into_bytes(),
+        max_batch_out,
+        "git cat-file --batch",
+    ) else {
+        return;
+    };
+    if !batch_out.status.success() {
+        return;
+    }
+
+    let stdout = &batch_out.stdout;
+    let mut pos = 0usize;
+    for &(file_idx, _) in &small_specs {
+        if pos >= stdout.len() {
+            break;
+        }
+        let Some(nl_rel) = stdout[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let hdr = String::from_utf8_lossy(&stdout[pos..pos + nl_rel]);
+        pos += nl_rel + 1;
+        let parts: Vec<&str> = hdr.split_whitespace().collect();
+        if parts.len() != 3 || parts[1] != "blob" {
+            continue;
+        }
+        let Ok(sz) = parts[2].parse::<usize>() else {
+            continue;
+        };
+        if pos.saturating_add(sz) > stdout.len() {
+            break;
+        }
+        let content = &stdout[pos..pos + sz];
+        if let Some(ptr) = parse_git_lfs_pointer(content) {
+            files[file_idx].is_lfs_pointer = true;
+            files[file_idx].lfs_oid = Some(ptr.oid);
+            files[file_idx].lfs_size = Some(ptr.size);
+        }
+        pos = pos.saturating_add(sz).saturating_add(1);
+    }
+}
 
 enum DiffSpec {
     Identical,
@@ -375,6 +564,9 @@ pub fn compare_git_refs(
                 additions: stat.map_or(0, |s| s.additions),
                 deletions: stat.map_or(0, |s| s.deletions),
                 is_binary: stat.is_some_and(|s| s.is_binary),
+                is_lfs_pointer: false,
+                lfs_oid: None,
+                lfs_size: None,
             });
         }
 
@@ -428,6 +620,9 @@ pub fn compare_git_refs(
                         additions: lines,
                         deletions: 0,
                         is_binary,
+                        is_lfs_pointer: false,
+                        lfs_oid: None,
+                        lfs_size: None,
                     });
                 } else {
                     files.push(GitChangedFile {
@@ -437,12 +632,16 @@ pub fn compare_git_refs(
                         additions: 0,
                         deletions: lines,
                         is_binary,
+                        is_lfs_pointer: false,
+                        lfs_oid: None,
+                        lfs_size: None,
                     });
                 }
             }
         }
     }
 
+    populate_lfs_pointers(&root, left, right, &mut files);
     files.sort_by_cached_key(|f| f.path.to_lowercase());
 
     let mut stats = GitCompareStats {
@@ -884,15 +1083,43 @@ fn build_text_document(
 
 /// Reads a single file from `WORKING_TREE`, `INDEX`, or any commit/branch/tag ref and decodes it
 /// into a `TextFileDocument`. Returns an empty document gracefully if the file does not exist
-/// in the specified side (e.g. Added or Deleted files).
+/// in the specified side (e.g. Added or Deleted files). Automatically falls back to the pure-Rust
+/// `.git/` object reader when the external `git` binary is unavailable.
 pub fn read_git_file_content(
     repo_root: &Path,
     git_ref: &str,
     rel_path: &str,
 ) -> CoreResult<TextFileDocument> {
-    let root = ensure_git_repo_root(repo_root)?;
     let valid_ref = validate_git_ref(git_ref)?;
     let norm_rel = validate_rel_path(rel_path)?;
+    let root = match ensure_git_repo_root(repo_root) {
+        Ok(r) => r,
+        Err(err) if crate::pure_git_fallback::is_git_unavailable_err(&err) => {
+            let (wt_root, _, _) = crate::pure_git_fallback::resolve_git_dir(repo_root)?;
+            let display_root = clean_display_path(&wt_root);
+            let display_path = if valid_ref == REF_WORKING_TREE {
+                clean_display_path(&resolve_confined_worktree_path(&wt_root, &norm_rel)?)
+            } else {
+                format_git_virtual_path(&display_root, valid_ref, &norm_rel)
+            };
+            let raw = crate::pure_git_fallback::read_blob_fallback(&wt_root, valid_ref, &norm_rel)?;
+            if raw.is_empty() {
+                return Ok(empty_text_document(
+                    display_path,
+                    &norm_rel,
+                    valid_ref != REF_WORKING_TREE,
+                ));
+            }
+            return build_text_document(
+                display_path,
+                &norm_rel,
+                &raw,
+                valid_ref != REF_WORKING_TREE,
+                None,
+            );
+        }
+        Err(err) => return Err(err),
+    };
 
     if valid_ref == REF_WORKING_TREE {
         let disk_path = resolve_confined_worktree_path(&root, &norm_rel)?;

@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Module principal ClearDiff"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff – Outil local hors ligne de comparaison et de fusion de fichiers et dossiers"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "Comparer avec ClearDiff"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "Définir comme côté gauche dans ClearDiff"
+    }
+  ]
+}

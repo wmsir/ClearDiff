@@ -105,10 +105,55 @@ export interface LargeTextWindowPair {
   linesPerWindow: number;
   leftStartLine: number;
   rightStartLine: number;
+  resyncDeltaLines?: number;
   leftContent: string;
   rightContent: string;
   hasMoreLeft: boolean;
   hasMoreRight: boolean;
+}
+
+export interface LargeTextSearchMatch {
+  lineNumber: number;
+  windowIndex: number;
+  byteOffset: number;
+  column: number;
+  matchLen: number;
+  linePreview: string;
+}
+
+export interface LargeTextSearchResult {
+  path: string;
+  query: string;
+  matches: LargeTextSearchMatch[];
+  scannedLines: number;
+  totalMatchesFound: number;
+  truncated: boolean;
+  nextStartLine: number | null;
+}
+
+export interface LargeTextLineEdit {
+  startLine: number;
+  endLine: number;
+  newLines: string[];
+}
+
+export interface LargeTextEditSummary {
+  path: string;
+  editsApplied: number;
+  linesRemoved: number;
+  linesInserted: number;
+  newByteSize: number;
+  newTotalLines: number;
+}
+
+export interface LargeTextPatchSummary {
+  outputPath: string;
+  hunksWritten: number;
+  linesAdded: number;
+  linesRemoved: number;
+  windowsCompared: number;
+  differingWindows: number;
+  bytesWritten: number;
 }
 
 export type RemoteProtocol =
@@ -163,6 +208,32 @@ export interface RemoteEntry {
   isDir: boolean;
   size: number;
   modifiedMs: number;
+}
+
+export interface KnownHostEntry {
+  hostPattern: string;
+  port?: number | null;
+  keyType: string;
+  fingerprintSha256: string;
+  isHashed: boolean;
+}
+
+export interface SshConfigHint {
+  hostAlias: string;
+  hostname?: string | null;
+  user?: string | null;
+  port?: number | null;
+  identityFile?: string | null;
+  proxyJump?: string | null;
+}
+
+export interface AwsProfileCredentials {
+  profile: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string | null;
+  region?: string | null;
+  endpointUrl?: string | null;
 }
 
 export type RemoteSyncDirection =
@@ -334,6 +405,16 @@ export interface CliLaunchArgs {
   outputPath?: string | null;
 }
 
+export interface LicenseImportIntent {
+  path: string;
+  valid: boolean;
+  state: string;
+  edition?: string | null;
+  licensee?: string | null;
+  seats: number;
+  error?: string | null;
+}
+
 export interface DemoPathsDto {
   folderLeft: string;
   folderRight: string;
@@ -355,6 +436,7 @@ export interface DemoPathsDto {
 export interface TextReadOptions {
   encodingOverride?: string | null;
   pdfPassword?: string | null;
+  archivePassword?: string | null;
   includeCommentsAndHeaders?: boolean;
   includeFormatting?: boolean;
   includeMediaManifest?: boolean;
@@ -397,7 +479,14 @@ export type WhitespaceRule =
   | 'ignoreChanges'
   | 'ignoreAll';
 
-export type DiffAlgorithmKind = 'myers' | 'patience';
+export type DiffAlgorithmKind = 'myers' | 'patience' | 'histogram';
+
+export interface ReplacementRule {
+  leftPattern: string;
+  rightPattern: string;
+  isRegex?: boolean;
+  caseSensitive?: boolean;
+}
 
 export interface TextDiffOptions {
   ignoreCase: boolean;
@@ -406,6 +495,7 @@ export interface TextDiffOptions {
   ignoreLineEndings: boolean;
   ignoreComments: boolean;
   unimportantRegexes: string[];
+  replacements?: ReplacementRule[];
   algorithm: DiffAlgorithmKind;
   computeInline: boolean;
   wordLevelInline?: boolean;
@@ -545,6 +635,31 @@ export interface PatchApplyResult {
   endsWithNewline: boolean;
 }
 
+export type DirectoryPatchAction = 'create' | 'modify' | 'delete' | 'rename';
+
+export interface DirectoryPatchFileStatus {
+  path: string;
+  oldPath?: string | null;
+  action: DirectoryPatchAction;
+  appliedHunks: number;
+  rejectedHunks: number;
+  clean: boolean;
+  message?: string | null;
+}
+
+export interface DirectoryPatchResult {
+  rootDir: string;
+  dryRun: boolean;
+  reverse: boolean;
+  clean: boolean;
+  applied: boolean;
+  rolledBack: boolean;
+  filesTotal: number;
+  filesSucceeded: number;
+  filesFailed: number;
+  files: DirectoryPatchFileStatus[];
+}
+
 export type MergeHunkKind = 'equal' | 'leftChanged' | 'rightChanged' | 'bothSame' | 'conflict';
 export type MergeResolution =
   | 'autoMerged'
@@ -596,6 +711,9 @@ export interface FolderCompareOptions {
   maxSizeBytes?: number | null;
   modifiedAfterMs?: number | null;
   modifiedBeforeMs?: number | null;
+  comparePermissions?: boolean;
+  compareSymlinks?: boolean;
+  archivePassword?: string | null;
 }
 
 export interface CopyToFolderReport {
@@ -652,6 +770,9 @@ export interface SideFileMeta {
   isDir: boolean;
   isArchiveEntry: boolean;
   crc32?: number | null;
+  isExecutable?: boolean | null;
+  posixMode?: number | null;
+  symlinkTarget?: string | null;
 }
 
 export interface FolderEntryNode {
@@ -668,6 +789,17 @@ export interface FolderEntryNode {
   pairedRelPath?: string | null;
   contentDiff?: boolean;
   diffChildCount?: number;
+  metadataDiffNote?: string | null;
+}
+
+export interface NestedArchiveEntry {
+  relPath: string;
+  fullVirtualPath: string;
+  isDir: boolean;
+  isNestedArchive: boolean;
+  size: number;
+  modifiedMs: number;
+  crc32?: number | null;
 }
 
 export interface FolderCompareStats {
@@ -772,6 +904,8 @@ export interface FolderMergeReport {
   errors: string[];
 }
 
+export type FolderMergeExecutionResult = FolderMergeReport;
+
 export interface FolderCompareResult {
   leftRoot: string;
   rightRoot: string;
@@ -820,13 +954,22 @@ export interface SyncPlan {
   truncated?: boolean;
 }
 
+export interface SyncOptions {
+  permanentDelete?: boolean;
+  backupDir?: string | null;
+  syncPermissions?: boolean;
+}
+
 export interface SyncExecutionReport {
   copiedFiles: number;
   deletedItems: number;
   skippedItems: number;
   bytesTransferred: number;
+  backedUpCount?: number;
   errors: string[];
 }
+
+export type SyncExecutionResult = SyncExecutionReport;
 
 export type TableColumnType = 'auto' | 'text' | 'number' | 'date';
 
@@ -851,6 +994,7 @@ export interface TableCompareOptions {
   ignoredColumns?: number[];
   columnRules?: TableColumnRule[];
   columnOrder?: number[];
+  compareFormulas?: boolean;
 }
 
 export interface TableColumnInfo {
@@ -868,6 +1012,31 @@ export interface TableCellEdit {
   rowNo: number;
   column: number;
   value: string;
+}
+
+export type SheetDiffStatus = 'equal' | 'modified' | 'leftOnly' | 'rightOnly';
+
+export interface SheetDiffSummary {
+  sheetName: string;
+  status: SheetDiffStatus | string;
+  diffRows: number;
+  leftRows: number;
+  rightRows: number;
+}
+
+export type TableStructuralEdit =
+  | { kind: 'updateCell'; row: number; col: number; value: string }
+  | { kind: 'insertRow'; atRow: number; values?: string[] }
+  | { kind: 'deleteRow'; row: number }
+  | { kind: 'insertCol'; atCol: number; header?: string; values?: string[] }
+  | { kind: 'deleteCol'; col: number };
+
+export interface TableEditResult {
+  path: string;
+  sheetName: string | null;
+  appliedEdits: number;
+  rowCount: number;
+  colCount: number;
 }
 
 export type TableRowStatus = 'same' | 'diff' | 'leftOnly' | 'rightOnly';
@@ -936,6 +1105,44 @@ export interface HexBytePatch {
   value: number;
 }
 
+export type HexEditOp =
+  | { kind: 'replace'; offset: number; bytes: number[] }
+  | { kind: 'insert'; offset: number; bytes: number[] }
+  | { kind: 'delete'; offset: number; length: number };
+
+export interface HexEditResult {
+  path: string;
+  oldSize: number;
+  newSize: number;
+  appliedOps: number;
+  sha256: string;
+}
+
+export interface BinaryFieldNode {
+  name: string;
+  offset: number;
+  length: number;
+  valueDisplay: string;
+  fieldType: string;
+  children: BinaryFieldNode[];
+}
+
+export interface BinaryStructureReport {
+  formatName: string;
+  fileSize: number;
+  nodes: BinaryFieldNode[];
+}
+
+export interface HexScanOptions {
+  signal?: AbortSignal;
+  jobId?: string;
+  pageSize?: number;
+  maxScanBytes?: number;
+  onProgress?: (scannedBytes: number, totalBytes: number) => void;
+}
+
+export interface HexAlignedScanOptions extends HexResyncOptions, HexScanOptions {}
+
 export interface HexDualSlice {
   leftOffset: number;
   rightOffset: number;
@@ -997,6 +1204,7 @@ export interface ImageMetadataDto {
   fileSize: number;
   sha256: string;
   exif: ExifTagDto[];
+  exifOrientation?: number | null;
 }
 
 export interface MetadataRow {
@@ -1015,6 +1223,16 @@ export interface ImageMetadataCompare {
   differingRows: number;
 }
 
+export interface SvgDiffStats {
+  leftElements: number;
+  rightElements: number;
+  leftLines: number;
+  rightLines: number;
+  addedLines: number;
+  removedLines: number;
+  identicalMarkup: boolean;
+}
+
 export interface ImageMetaDto {
   path: string;
   width: number;
@@ -1024,6 +1242,7 @@ export interface ImageMetaDto {
   fileSize: number;
   sha256: string;
   dataUrl: string;
+  exifOrientation?: number | null;
 }
 
 export interface ImageDiffStats {
@@ -1034,6 +1253,7 @@ export interface ImageDiffStats {
   identical: boolean;
   sameDimensions: boolean;
   diffBbox?: DiffBoundingBox | null;
+  svgDiffStats?: SvgDiffStats | null;
 }
 
 export type ImageDiffMode = 'highlight' | 'heatmap' | 'grayscale';
@@ -1046,6 +1266,7 @@ export interface ImageCompareOptions {
   perceptual: boolean;
   diffMode: ImageDiffMode;
   includeSources?: boolean;
+  frameIndex?: number | null;
 }
 
 export interface ImageAlignResult {
@@ -1075,6 +1296,9 @@ export interface ImageCompareResult {
   right: ImageMetaDto;
   diffDataUrl: string;
   stats: ImageDiffStats;
+  leftFrameCount?: number;
+  rightFrameCount?: number;
+  activeFrameIndex?: number;
 }
 
 export interface DuplicateGroup {
@@ -1130,6 +1354,21 @@ export interface GitRepoInfo {
   conflictFiles?: string[];
 }
 
+export interface GitCommitResult {
+  hash: string;
+  shortHash: string;
+  branch: string;
+  summary: string;
+  amended: boolean;
+}
+
+export interface GitSubmoduleStatus {
+  path: string;
+  commitHash: string;
+  describe?: string | null;
+  status: 'clean' | 'uninitialized' | 'modified' | 'conflict' | string;
+}
+
 export interface GitChangedFile {
   path: string;
   oldPath?: string | null;
@@ -1137,6 +1376,9 @@ export interface GitChangedFile {
   additions: number;
   deletions: number;
   isBinary: boolean;
+  isLfsPointer?: boolean;
+  lfsOid?: string | null;
+  lfsSize?: number | null;
 }
 
 export interface GitCompareStats {

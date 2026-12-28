@@ -1,0 +1,53 @@
+﻿Licentieovereenkomst voor eindgebruikers van ClearDiff (EULA)
+
+Ingangsdatum: 13 december 2026
+Licentiegever & beheerder: FWPT.CN
+Website: https://fwpt.cn/cleardiff.html
+Ondersteuning & licenties: admin@fwpt.cn
+
+======================================================================
+1. Aanvaarding, licentieomvang en offline digitale certificaten
+======================================================================
+Door ClearDiff (de "Software") te installeren, te kopiëren of te gebruiken, gaat u akkoord met deze Overeenkomst:
+
+1. Gratis niet-commercieel gebruik (PolyForm Noncommercial 1.0.0):
+   Onder de bijgevoegde PolyForm Noncommercial License 1.0.0 (zie LICENSE) mogen particulieren, academische onderzoekers, non-profitorganisaties en in aanmerking komende publieke instellingen de Software gratis gebruiken, uitsluitend voor niet-commerciële doeleinden. Opmerking: historische versies v1.0.16 en eerder blijven onder de oorspronkelijke MIT-licentie vallen; deze wijziging geldt alleen voor latere versies.
+
+2. Commerciële licenties, offline Ed25519-certificaten en automatische permanente upgrade:
+   Elk gebruik voor interne bedrijfsproductie, commerciële projectlevering, geautomatiseerde CI/CD-pijplijnen (headless CLI), commerciële herdistributie, OEM/white-label-integratie of enige directe of indirecte winstgevende activiteit vereist een geldige Commerciële Licentie (Personal Pro CNY 29/jaar of CNY 79 permanent; Team CNY 199/werkplek inclusief headless CLI; Enterprise-locatie- en maatwerkedities — zie COMMERCIAL-LICENSE.md).
+   - Commerciële licenties worden geleverd als offline ondertekende Ed25519-certificaten (.cdlic / CLEARDIFF1.-token) die lokaal worden geverifieerd met de ingebouwde alleen-lezen publieke sleutel, zonder verplichte online activering of hardwarebinding.
+   - Jaarlijkse Personal Pro-licenties worden na 3 gecumuleerde betaalde jaren automatisch omgezet in een permanente licentie voor dezelfde hoofdversie (tot 3 persoonlijke apparaten).
+
+3. Overdrachtsbeperkingen:
+   Zonder voorafgaande schriftelijke toestemming van de Licentiegever mogen commerciële licentiecertificaten niet worden verhuurd, doorverkocht, openbaar gedeeld met onbevoegde derden of gebruikt boven het gelicentieerde aantal werkplekken. Licenties voor één gebruiker mogen worden gemigreerd wanneer de houder een eigen apparaat vervangt.
+
+======================================================================
+2. Optioneel FWPT OneID-account en feedbackvoorwaarden
+======================================================================
+1. Alle kernfuncties voor bestand-/mapvergelijking, samenvoegen en rapportage werken 100% offline zonder aan te melden. FWPT OneID is een optionele desktopdienst uitsluitend voor het indienen van traceerbare feedback en het lezen van officiële antwoorden.
+2. Aanmeldingsgegevens worden opgeslagen in de beveiligde referentiekluis van het besturingssysteem (in draagbare modus uitsluitend in het werkgeheugen en nooit naar verwisselbare stations geschreven). U kunt uw account op elk moment definitief verwijderen vanuit de app (persoonsgegevens worden binnen 15 werkdagen gewist of onomkeerbaar geanonimiseerd), zonder gevolgen voor geldig aangeschafte offline .cdlic-certificaten.
+
+======================================================================
+3. Lokale en externe bestandsveiligheid, bedrijfsbeheer en aansprakelijkheidslimiet
+======================================================================
+1. ClearDiff voert kernvergelijkingen lokaal offline uit. Mapsynchronisatie, spiegelopschoning, 3-weg samenvoegen, patches toepassen, direct opslaan, hernoemen, verwijderen en door de gebruiker gestarte externe vergelijking/synchronisatie (FTP/FTPS, SFTP, WebDAV, S3) wijzigen rechtstreeks de door u gekozen lokale of externe doelen. Controleer vóór groepsbewerkingen altijd het voorbeeld en maak een back-up van belangrijke gegevens.
+2. Bedrijfsbeheerders kunnen een machinebrede policy.json inzetten om updatecontroles uit te schakelen, permanent verwijderen te blokkeren of lokale manipulatiebestendige auditlogboeken met hashketen (audit.jsonl) in te schakelen. Alle auditlogboeken blijven strikt op het apparaat en worden nooit automatisch geüpload.
+3. De Software wordt geleverd "IN DE HUIDIGE STAAT", zonder enige garantie. Voor zover maximaal toegestaan door toepasselijk recht is de Licentiegever niet aansprakelijk voor indirecte schade, winstderving of gegevensverlies door gebruikersfouten, storingen van opslag of externe diensten van derden, netwerkuitval of overmacht. Voor betaalde commerciële licenties is de totale aansprakelijkheid strikt beperkt tot de werkelijk betaalde licentievergoeding voor de lopende licentieperiode.
+
+======================================================================
+4. Upgradebeleid, restitutiebeleid en intrekking
+======================================================================
+1. Upgrades:
+   - Foutoplossingen, beveiligingsupdates en kleine verbeteringen binnen dezelfde hoofdversie (bijv. v1.x.y) worden kosteloos geleverd aan gelicentieerde gebruikers. Desktopversies ondersteunen optionele ondertekende updates met één klik (uitschakelbaar via Voorkeuren of policy.json).
+   - Upgrades naar een nieuwe hoofdversie (bijv. v1.x naar v2.0) volgen de onderhoudsperiode van uw commerciële licentie: gratis tijdens actief onderhoud; daarna kunt u de aangeschafte hoofdversie blijvend gebruiken of met trouwkorting upgraden.
+2. Restitutie en intrekking:
+   - Omdat ClearDiff een volledige gratis niet-commerciële evaluatie biedt, raden wij aan compatibiliteit en geschiktheid te controleren voordat u een commerciële licentie aanschaft.
+   - Binnen 14 kalenderdagen na betaling kunt u met uw betalingsbewijs 100% restitutie aanvragen indien een geverifieerd kritiek defect installatie of opstarten op een officieel ondersteund besturingssysteem verhindert en technische ondersteuning (admin@fwpt.cn) dit niet binnen 7 werkdagen kan verhelpen.
+   - Terugbetaalde certificaten worden als ingetrokken gemarkeerd in het officiële register. Offline installaties zonder netwerk worden nooit gedwongen online te gaan, terwijl verbonden desktopclients handmatige of vrijwillige periodieke controles op ondertekende intrekkingen ondersteunen. Ongeacht netwerkverbinding is voortgezet commercieel gebruik van een terugbetaald certificaat verboden.
+
+======================================================================
+5. Privacy, open-sourcevermeldingen van derden en toepasselijk recht
+======================================================================
+1. Alle bestands- en mapvergelijkingen op desktop en HarmonyOS PC draaien lokaal offline zonder upload van bestandsinhoud, lokale paden of niet-goedgekeurde telemetrie. Desktopversies vragen alleen openbare releasemetadata op bij het officiële kanaal fwpt.cn wanneer automatische updatecontroles zijn ingeschakeld. Volledig privacybeleid: https://fwpt.cn/cleardiff-privacy.html
+2. De Software bevat open-sourcecomponenten van derden onder MIT-, Apache-2.0-, BSD- en vergelijkbare licenties. Volledige auteursrecht- en licentievermeldingen staan in THIRD-PARTY-NOTICES.md en op https://fwpt.cn/cleardiff-notices.html.
+3. Op deze Overeenkomst is het recht van de Volksrepubliek China van toepassing. Eventuele geschillen worden eerst in der minne via overleg opgelost.

@@ -7,12 +7,15 @@ pub mod ops;
 pub mod snapshot;
 pub mod sync;
 
-pub use archive::MAX_ARCHIVE_ENTRY_BYTES;
-pub use archive_write::{
-    apply_zip_mutations, copy_file_into_zip, delete_zip_entry, validate_zip_inner_path,
-    write_zip_entry, ArchiveMutation, ArchiveWriteSummary,
+pub use archive::{
+    list_nested_archive_entries, read_archive_entry_bytes_with_password,
+    read_nested_archive_entry_bytes, NestedArchiveEntry, ARCHIVE_ENCRYPTED_ERROR_TAG,
+    MAX_ARCHIVE_ENTRY_BYTES, MAX_NESTED_ARCHIVE_DEPTH, MAX_NESTED_ARCHIVE_TOTAL_BYTES,
 };
-pub use mtp::{list_portable_devices, PortableDeviceInfo};
+pub use archive_write::{
+    apply_zip_mutations, copy_file_into_zip, delete_zip_entry, rename_zip_entry,
+    validate_zip_inner_path, write_zip_entry, ArchiveMutation, ArchiveWriteSummary,
+};
 pub use compare::{
     compare_folders, compare_folders_with_control, export_folder_diff_csv, export_folder_diff_html,
     export_folder_diff_html_localized, export_folder_diff_patch, find_duplicate_files,
@@ -25,6 +28,7 @@ pub use merge::{
     FolderMergeAction, FolderMergeConflict, FolderMergeEntry, FolderMergePlan, FolderMergeReport,
     FolderMergeStats, FolderMergeStatus,
 };
+pub use mtp::{list_portable_devices, PortableDeviceInfo};
 pub use ops::{
     batch_rename_entries, copy_entries_to_folder, copy_path, create_dir_path, delete_path,
     delete_path_with_mode, read_archive_entry_bytes, rename_path, touch_path, BatchRenameCase,
@@ -35,6 +39,7 @@ pub use snapshot::{
     FolderSnapshot, FolderSnapshotEntry, SNAPSHOT_FORMAT, SNAPSHOT_VERSION,
 };
 pub use sync::{
-    execute_folder_sync, execute_folder_sync_with_options, plan_folder_sync, SyncActionItem,
-    SyncActionKind, SyncExecutionReport, SyncPlan, SyncPreset,
+    execute_folder_sync, execute_folder_sync_with_config, execute_folder_sync_with_options,
+    plan_folder_sync, SyncActionItem, SyncActionKind, SyncExecutionReport, SyncExecutionResult,
+    SyncOptions, SyncPlan, SyncPreset,
 };

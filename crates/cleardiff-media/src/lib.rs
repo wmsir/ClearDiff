@@ -5,17 +5,24 @@ pub use file_info::{
     is_version_or_audio_path, FileInfoCompare, FileInfoSummary,
 };
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{Cursor, Read as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use cleardiff_core::{sha256_hex, validate_path, CoreError, CoreResult};
+use image::codecs::gif::GifDecoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{GenericImageView, ImageDecoder, ImageEncoder, ImageFormat, RgbaImage};
+use image::codecs::webp::WebPDecoder;
+use image::{
+    AnimationDecoder as _, DynamicImage, GenericImageView, ImageDecoder, ImageEncoder, ImageFormat,
+    RgbaImage,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+pub const MAX_ANIMATION_FRAMES: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +35,22 @@ pub struct ImageMetaDto {
     pub file_size: u64,
     pub sha256: String,
     pub data_url: String,
+    /// Primary-IFD EXIF orientation tag (1..=8) when present.
+    #[serde(default)]
+    pub exif_orientation: Option<u32>,
+}
+
+/// Structural text/element diff summary populated when comparing SVG vector graphics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SvgDiffStats {
+    pub left_elements: usize,
+    pub right_elements: usize,
+    pub left_lines: usize,
+    pub right_lines: usize,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub identical_markup: bool,
 }
 
 /// Axis-aligned bounding box (image pixel coordinates, top-left origin) enclosing every
@@ -55,6 +78,9 @@ pub struct ImageDiffStats {
     /// `None` when no pixel differs.
     #[serde(default)]
     pub diff_bbox: Option<DiffBoundingBox>,
+    /// Structural SVG markup comparison stats when comparing `.svg` vector files.
+    #[serde(default)]
+    pub svg_diff_stats: Option<SvgDiffStats>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -84,10 +110,17 @@ pub struct ImageCompareOptions {
     /// to avoid cloning & JSON-serializing 10-30 MB of unchanged base64 source images across IPC.
     #[serde(default = "default_include_sources")]
     pub include_sources: bool,
+    /// Optional 0-based frame / page index for animated GIF/WebP or multi-page TIFF files.
+    #[serde(default)]
+    pub frame_index: Option<usize>,
 }
 
 fn default_include_sources() -> bool {
     true
+}
+
+fn default_one() -> usize {
+    1
 }
 
 impl Default for ImageCompareOptions {
@@ -100,6 +133,7 @@ impl Default for ImageCompareOptions {
             perceptual: false,
             diff_mode: ImageDiffMode::Highlight,
             include_sources: true,
+            frame_index: None,
         }
     }
 }
@@ -119,6 +153,15 @@ pub struct ImageCompareResult {
     pub right: ImageMetaDto,
     pub diff_data_url: String,
     pub stats: ImageDiffStats,
+    /// Total frames/pages detected on the left image (capped at [`MAX_ANIMATION_FRAMES`]).
+    #[serde(default = "default_one")]
+    pub left_frame_count: usize,
+    /// Total frames/pages detected on the right image (capped at [`MAX_ANIMATION_FRAMES`]).
+    #[serde(default = "default_one")]
+    pub right_frame_count: usize,
+    /// Effective 0-based frame/page index rendered for this comparison.
+    #[serde(default)]
+    pub active_frame_index: usize,
 }
 
 /// One EXIF field of the primary image IFD (thumbnail IFD is skipped).
@@ -149,6 +192,9 @@ pub struct ImageMetadataDto {
     pub file_size: u64,
     pub sha256: String,
     pub exif: Vec<ExifTagDto>,
+    /// Primary-IFD EXIF orientation tag (1..=8) when present.
+    #[serde(default)]
+    pub exif_orientation: Option<u32>,
 }
 
 /// One row of the left/right metadata comparison table.
@@ -251,6 +297,7 @@ struct DecodedCacheKey {
     path: String,
     len: u64,
     mtime_nanos: u128,
+    frame_index: usize,
 }
 
 #[derive(Clone)]
@@ -258,6 +305,7 @@ struct DecodedCacheEntry {
     key: DecodedCacheKey,
     meta: ImageMetaDto,
     rgba: Arc<RgbaImage>,
+    frame_count: usize,
 }
 
 impl DecodedCacheEntry {
@@ -336,7 +384,7 @@ fn decoded_image_cache() -> &'static Mutex<VecDeque<DecodedCacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(DECODED_IMAGE_CACHE_CAP)))
 }
 
-fn cache_key_for_path(path: &Path) -> Option<DecodedCacheKey> {
+fn cache_key_for_path(path: &Path, frame_index: usize) -> Option<DecodedCacheKey> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime_nanos = meta
         .modified()
@@ -348,16 +396,610 @@ fn cache_key_for_path(path: &Path) -> Option<DecodedCacheKey> {
         path: cleardiff_core::clean_display_path(path),
         len: meta.len(),
         mtime_nanos,
+        frame_index,
     })
 }
 
-fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>)> {
-    let key_opt = cache_key_for_path(path);
+/// Reads the primary-IFD EXIF `Orientation` tag (1..=8) from JPEG/TIFF/WebP/PNG containers.
+pub fn read_exif_orientation(raw: &[u8]) -> Option<u32> {
+    let mut cursor = Cursor::new(raw);
+    let exif = exif::Reader::new().read_from_container(&mut cursor).ok()?;
+    let field = exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)?;
+    let val = field.value.get_uint(0)?;
+    (1..=8).contains(&val).then_some(val)
+}
+
+/// Applies the exact EXIF Orientation (1..=8) pixel transform to a decoded image.
+pub fn apply_exif_orientation(img: DynamicImage, orientation: Option<u32>) -> DynamicImage {
+    match orientation {
+        Some(2) => img.fliph(),
+        Some(3) => img.rotate180(),
+        Some(4) => img.flipv(),
+        Some(5) => img.rotate90().fliph(),
+        Some(6) => img.rotate90(),
+        Some(7) => img.rotate270().fliph(),
+        Some(8) => img.rotate270(),
+        _ => img,
+    }
+}
+
+fn apply_exif_orientation_rgba(rgba: RgbaImage, orientation: Option<u32>) -> RgbaImage {
+    match orientation {
+        Some(2) => image::imageops::flip_horizontal(&rgba),
+        Some(3) => image::imageops::rotate180(&rgba),
+        Some(4) => image::imageops::flip_vertical(&rgba),
+        Some(5) => image::imageops::flip_horizontal(&image::imageops::rotate90(&rgba)),
+        Some(6) => image::imageops::rotate90(&rgba),
+        Some(7) => image::imageops::flip_horizontal(&image::imageops::rotate270(&rgba)),
+        Some(8) => image::imageops::rotate270(&rgba),
+        _ => rgba,
+    }
+}
+
+fn tiff_read_u16(raw: &[u8], off: usize, big_endian: bool) -> Option<u16> {
+    let b: [u8; 2] = raw.get(off..off + 2)?.try_into().ok()?;
+    Some(if big_endian {
+        u16::from_be_bytes(b)
+    } else {
+        u16::from_le_bytes(b)
+    })
+}
+
+fn tiff_read_u32(raw: &[u8], off: usize, big_endian: bool) -> Option<u32> {
+    let b: [u8; 4] = raw.get(off..off + 4)?.try_into().ok()?;
+    Some(if big_endian {
+        u32::from_be_bytes(b)
+    } else {
+        u32::from_le_bytes(b)
+    })
+}
+
+fn tiff_read_u64(raw: &[u8], off: usize, big_endian: bool) -> Option<u64> {
+    let b: [u8; 8] = raw.get(off..off + 8)?.try_into().ok()?;
+    Some(if big_endian {
+        u64::from_be_bytes(b)
+    } else {
+        u64::from_le_bytes(b)
+    })
+}
+
+/// Walks the TIFF / BigTIFF IFD chain (cycle-guarded, capped at [`MAX_ANIMATION_FRAMES`])
+/// returning `(big_endian, is_big_tiff, ifd_offsets)`.
+fn scan_tiff_ifd_offsets(raw: &[u8]) -> Option<(bool, bool, Vec<u64>)> {
+    if raw.len() < 8 {
+        return None;
+    }
+    let big_endian = match &raw[0..2] {
+        b"II" => false,
+        b"MM" => true,
+        _ => return None,
+    };
+    let magic = tiff_read_u16(raw, 2, big_endian)?;
+    let mut offsets = Vec::new();
+    let mut visited = HashSet::new();
+    let len = raw.len() as u64;
+
+    if magic == 42 {
+        let mut off = u64::from(tiff_read_u32(raw, 4, big_endian)?);
+        while off != 0 && offsets.len() < MAX_ANIMATION_FRAMES && visited.insert(off) {
+            if off.saturating_add(2) > len {
+                break;
+            }
+            let off_u = usize::try_from(off).ok()?;
+            let count = u64::from(tiff_read_u16(raw, off_u, big_endian)?);
+            let next_pos = off
+                .checked_add(2)?
+                .checked_add(count.checked_mul(12)?)?;
+            offsets.push(off);
+            if next_pos.saturating_add(4) > len {
+                break;
+            }
+            let next_u = usize::try_from(next_pos).ok()?;
+            off = u64::from(tiff_read_u32(raw, next_u, big_endian)?);
+        }
+        (!offsets.is_empty()).then_some((big_endian, false, offsets))
+    } else if magic == 43 && raw.len() >= 16 {
+        let mut off = tiff_read_u64(raw, 8, big_endian)?;
+        while off != 0 && offsets.len() < MAX_ANIMATION_FRAMES && visited.insert(off) {
+            if off.saturating_add(8) > len {
+                break;
+            }
+            let off_u = usize::try_from(off).ok()?;
+            let count = tiff_read_u64(raw, off_u, big_endian)?;
+            let next_pos = off
+                .checked_add(8)?
+                .checked_add(count.checked_mul(20)?)?;
+            offsets.push(off);
+            if next_pos.saturating_add(8) > len {
+                break;
+            }
+            let next_u = usize::try_from(next_pos).ok()?;
+            off = tiff_read_u64(raw, next_u, big_endian)?;
+        }
+        (!offsets.is_empty()).then_some((big_endian, true, offsets))
+    } else {
+        None
+    }
+}
+
+fn decode_animation_frame<'a, D: AnimationDecoder<'a>>(
+    decoder: D,
+    requested_frame: usize,
+    display: &str,
+) -> CoreResult<(RgbaImage, usize)> {
+    let mut selected: Option<RgbaImage> = None;
+    let mut frame_count = 0usize;
+    for frame_res in decoder.into_frames() {
+        let frame = frame_res
+            .map_err(|e| CoreError::ParseError(format!("解码动图帧失败 ({display}): {e}")))?;
+        if frame_count <= requested_frame || selected.is_none() {
+            selected = Some(frame.into_buffer());
+        }
+        frame_count += 1;
+        if frame_count >= MAX_ANIMATION_FRAMES {
+            break;
+        }
+    }
+    let rgba = selected.ok_or_else(|| {
+        CoreError::ParseError(format!("动图不包含任何有效帧 ({display})"))
+    })?;
+    Ok((rgba, frame_count.max(1)))
+}
+
+struct DecodedRaster {
+    rgba: RgbaImage,
+    format: String,
+    color_type: String,
+    exif_orientation: Option<u32>,
+    frame_count: usize,
+    /// True when pixel buffer differs from raw file bytes (rotated or non-primary frame).
+    transformed_pixels: bool,
+}
+
+fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> CoreResult<DecodedRaster> {
+    let mut reader = image::ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display}): {e}")))?;
+    let detected_fmt = reader.format();
+    let format = detected_fmt
+        .map(format_name)
+        .unwrap_or_else(|| "UNKNOWN".into());
+
+    // Multi-frame GIF via GifDecoder + AnimationDecoder
+    if detected_fmt == Some(ImageFormat::Gif) {
+        let mut gif_dec = GifDecoder::new(Cursor::new(raw))
+            .map_err(|e| CoreError::ParseError(format!("读取 GIF 头失败 ({display}): {e}")))?;
+        let (hdr_w, hdr_h) = gif_dec.dimensions();
+        check_image_dimensions(hdr_w, hdr_h, display)?;
+        gif_dec
+            .set_limits(image_limits())
+            .map_err(|e| CoreError::FileTooLarge(format!("GIF 超出安全尺寸限制 ({display}): {e}")))?;
+        let (rgba, frame_count) = decode_animation_frame(gif_dec, requested_frame, display)?;
+        let (w, h) = rgba.dimensions();
+        check_image_dimensions(w, h, display)?;
+        return Ok(DecodedRaster {
+            rgba,
+            format,
+            color_type: "Rgba8".to_string(),
+            exif_orientation: None,
+            frame_count,
+            transformed_pixels: frame_count > 1,
+        });
+    }
+
+    // Animated WebP via WebPDecoder + AnimationDecoder
+    if detected_fmt == Some(ImageFormat::WebP) {
+        if let Ok(mut webp_dec) = WebPDecoder::new(Cursor::new(raw)) {
+            if webp_dec.has_animation() {
+                let (hdr_w, hdr_h) = webp_dec.dimensions();
+                check_image_dimensions(hdr_w, hdr_h, display)?;
+                webp_dec.set_limits(image_limits()).map_err(|e| {
+                    CoreError::FileTooLarge(format!("WebP 超出安全尺寸限制 ({display}): {e}"))
+                })?;
+                let orientation = read_exif_orientation(raw);
+                let (raw_rgba, frame_count) =
+                    decode_animation_frame(webp_dec, requested_frame, display)?;
+                let rgba = apply_exif_orientation_rgba(raw_rgba, orientation);
+                let (w, h) = rgba.dimensions();
+                check_image_dimensions(w, h, display)?;
+                return Ok(DecodedRaster {
+                    rgba,
+                    format,
+                    color_type: "Rgba8".to_string(),
+                    exif_orientation: orientation,
+                    frame_count,
+                    transformed_pixels: true,
+                });
+            }
+        }
+    }
+
+    // Multi-page TIFF: walk IFD chain and retarget IFD0 pointer for requested page
+    if detected_fmt == Some(ImageFormat::Tiff) {
+        if let Some((big_endian, is_big_tiff, offsets)) = scan_tiff_ifd_offsets(raw) {
+            let frame_count = offsets.len();
+            let actual_idx = requested_frame.min(frame_count.saturating_sub(1));
+            if frame_count > 1 && actual_idx > 0 {
+                let mut patched = raw.to_vec();
+                let target_off = offsets[actual_idx];
+                if is_big_tiff {
+                    let bytes = if big_endian {
+                        target_off.to_be_bytes()
+                    } else {
+                        target_off.to_le_bytes()
+                    };
+                    patched[8..16].copy_from_slice(&bytes);
+                } else {
+                    let off32 = u32::try_from(target_off).map_err(|_| {
+                        CoreError::ParseError(format!("TIFF 页偏移溢出 ({display})"))
+                    })?;
+                    let bytes = if big_endian {
+                        off32.to_be_bytes()
+                    } else {
+                        off32.to_le_bytes()
+                    };
+                    patched[4..8].copy_from_slice(&bytes);
+                }
+                let mut p_reader =
+                    image::ImageReader::with_format(Cursor::new(&patched), ImageFormat::Tiff);
+                p_reader.limits(image_limits());
+                let dec = p_reader.into_decoder().map_err(|e| {
+                    CoreError::ParseError(format!("读取 TIFF 第 {} 页失败 ({display}): {e}", actual_idx + 1))
+                })?;
+                let (hdr_w, hdr_h) = dec.dimensions();
+                check_image_dimensions(hdr_w, hdr_h, display)?;
+                let dyn_img = DynamicImage::from_decoder(dec).map_err(|e| {
+                    CoreError::ParseError(format!("解码 TIFF 第 {} 页失败 ({display}): {e}", actual_idx + 1))
+                })?;
+                let orientation = read_exif_orientation(&patched);
+                let color_type = format!("{:?}", dyn_img.color());
+                let oriented = apply_exif_orientation(dyn_img, orientation);
+                let (w, h) = oriented.dimensions();
+                check_image_dimensions(w, h, display)?;
+                return Ok(DecodedRaster {
+                    rgba: oriented.into_rgba8(),
+                    format,
+                    color_type,
+                    exif_orientation: orientation,
+                    frame_count,
+                    transformed_pixels: true,
+                });
+            }
+            // Page 0 of single- or multi-page TIFF
+            reader.limits(image_limits());
+            let dec = reader
+                .into_decoder()
+                .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display}): {e}")))?;
+            let (hdr_w, hdr_h) = dec.dimensions();
+            check_image_dimensions(hdr_w, hdr_h, display)?;
+            let dyn_img = DynamicImage::from_decoder(dec)
+                .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
+            let orientation = read_exif_orientation(raw);
+            let color_type = format!("{:?}", dyn_img.color());
+            let oriented = apply_exif_orientation(dyn_img, orientation);
+            let (w, h) = oriented.dimensions();
+            check_image_dimensions(w, h, display)?;
+            return Ok(DecodedRaster {
+                rgba: oriented.into_rgba8(),
+                format,
+                color_type,
+                exif_orientation: orientation,
+                frame_count,
+                transformed_pixels: true,
+            });
+        }
+    }
+
+    // Standard single-frame raster (JPEG / PNG / BMP / ICO / static WebP / fallback)
+    reader.limits(image_limits());
+    let decoder = reader
+        .into_decoder()
+        .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display}): {e}")))?;
+    let (hdr_w, hdr_h) = decoder.dimensions();
+    check_image_dimensions(hdr_w, hdr_h, display)?;
+
+    let dyn_img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
+    let orientation = read_exif_orientation(raw);
+    let color_type = format!("{:?}", dyn_img.color());
+    let rotated = orientation.is_some_and(|o| (2..=8).contains(&o));
+    let oriented = apply_exif_orientation(dyn_img, orientation);
+    let (width, height) = oriented.dimensions();
+    check_image_dimensions(width, height, display)?;
+    Ok(DecodedRaster {
+        rgba: oriented.into_rgba8(),
+        format,
+        color_type,
+        exif_orientation: orientation,
+        frame_count: 1,
+        transformed_pixels: rotated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Intrinsic SVG vector support
+// ---------------------------------------------------------------------------
+
+fn is_svg_path_or_bytes(path_or_name: &str, raw: &[u8]) -> bool {
+    if Path::new(path_or_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
+        return true;
+    }
+    let head = &raw[..raw.len().min(4096)];
+    let head = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('<') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("<svg")
+        && (lower.starts_with("<svg")
+            || lower.starts_with("<?xml")
+            || lower.starts_with("<!doctype")
+            || lower.starts_with("<!--"))
+}
+
+fn parse_svg_length_px(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    if t.is_empty() || t.ends_with('%') {
+        return None;
+    }
+    let (num_str, scale) = if let Some(v) = t.strip_suffix("px") {
+        (v, 1.0)
+    } else if let Some(v) = t.strip_suffix("pt") {
+        (v, 96.0 / 72.0)
+    } else if let Some(v) = t.strip_suffix("pc") {
+        (v, 16.0)
+    } else if let Some(v) = t.strip_suffix("in") {
+        (v, 96.0)
+    } else if let Some(v) = t.strip_suffix("cm") {
+        (v, 96.0 / 2.54)
+    } else if let Some(v) = t.strip_suffix("mm") {
+        (v, 96.0 / 25.4)
+    } else {
+        (t, 1.0)
+    };
+    let n = num_str.trim().parse::<f64>().ok()?;
+    (n.is_finite() && n > 0.0).then_some(n * scale)
+}
+
+fn extract_svg_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let key = &tag[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let q = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != q {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let val = &tag[val_start..i];
+        i += 1;
+        if key.eq_ignore_ascii_case(name) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Parses intrinsic `(width, height)` from an SVG document's `<svg>` root element (`width`,
+/// `height`, and `viewBox` attributes), falling back to `(300, 150)` per the SVG specification.
+pub fn parse_svg_dimensions(raw: &[u8]) -> (u32, u32) {
+    let head = &raw[..raw.len().min(16 * 1024)];
+    let text = String::from_utf8_lossy(head);
+    let lower = text.to_ascii_lowercase();
+    let Some(svg_pos) = lower.find("<svg") else {
+        return (300, 150);
+    };
+    let rest = &text[svg_pos..];
+    let Some(end_pos) = rest.find('>') else {
+        return (300, 150);
+    };
+    let tag = &rest[..=end_pos];
+
+    let attr_w = extract_svg_attr(tag, "width").and_then(parse_svg_length_px);
+    let attr_h = extract_svg_attr(tag, "height").and_then(parse_svg_length_px);
+    let viewbox = extract_svg_attr(tag, "viewBox").and_then(|vb| {
+        let nums: Vec<f64> = vb
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+            Some((nums[2], nums[3]))
+        } else {
+            None
+        }
+    });
+
+    let (wf, hf) = match (attr_w, attr_h, viewbox) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some((vw, vh))) => (w, w * vh / vw),
+        (None, Some(h), Some((vw, vh))) => (h * vw / vh, h),
+        (None, None, Some((vw, vh))) => (vw, vh),
+        (Some(w), None, None) => (w, 150.0),
+        (None, Some(h), None) => (300.0, h),
+        (None, None, None) => (300.0, 150.0),
+    };
+    let w = (wf.round() as u32).clamp(1, MAX_IMAGE_DIMENSION);
+    let h = (hf.round() as u32).clamp(1, MAX_IMAGE_DIMENSION);
+    (w, h)
+}
+
+fn encode_svg_data_url(raw: &[u8]) -> String {
+    const PREFIX: &str = "data:image/svg+xml;base64,";
+    let mut out = String::with_capacity(PREFIX.len() + raw.len().div_ceil(3) * 4);
+    out.push_str(PREFIX);
+    base64::engine::general_purpose::STANDARD.encode_string(raw, &mut out);
+    out
+}
+
+fn normalize_svg_structural_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Split minified adjacent tags (`><`) into individual structural elements.
+        let mut start = 0usize;
+        for (i, pair) in trimmed.as_bytes().windows(2).enumerate() {
+            if pair == b"><" {
+                let seg = trimmed[start..=i].trim();
+                if !seg.is_empty() {
+                    lines.push(seg.to_string());
+                }
+                start = i + 1;
+            }
+        }
+        let tail = trimmed[start..].trim();
+        if !tail.is_empty() {
+            lines.push(tail.to_string());
+        }
+    }
+    lines
+}
+
+fn count_svg_elements(text: &str) -> usize {
+    text.as_bytes()
+        .windows(2)
+        .filter(|w| w[0] == b'<' && w[1].is_ascii_alphabetic())
+        .count()
+}
+
+fn compute_svg_diff_stats(left_raw: &[u8], right_raw: &[u8]) -> SvgDiffStats {
+    let left_text = String::from_utf8_lossy(left_raw);
+    let right_text = String::from_utf8_lossy(right_raw);
+    let left_elements = count_svg_elements(&left_text);
+    let right_elements = count_svg_elements(&right_text);
+    let left_lines = normalize_svg_structural_lines(&left_text);
+    let right_lines = normalize_svg_structural_lines(&right_text);
+    let identical_markup = left_lines == right_lines;
+
+    if identical_markup {
+        return SvgDiffStats {
+            left_elements,
+            right_elements,
+            left_lines: left_lines.len(),
+            right_lines: right_lines.len(),
+            added_lines: 0,
+            removed_lines: 0,
+            identical_markup: true,
+        };
+    }
+
+    // Multiset line-frequency diff (O(N), handles arbitrary large SVGs without O(N^2) LCS blowup).
+    let mut left_freq: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in &left_lines {
+        *left_freq.entry(line.as_str()).or_insert(0) += 1;
+    }
+    let mut right_freq: BTreeMap<&str, usize> = BTreeMap::new();
+    for line in &right_lines {
+        *right_freq.entry(line.as_str()).or_insert(0) += 1;
+    }
+    let mut removed_lines = 0usize;
+    for (k, &lc) in &left_freq {
+        let rc = right_freq.get(k).copied().unwrap_or(0);
+        removed_lines += lc.saturating_sub(rc);
+    }
+    let mut added_lines = 0usize;
+    for (k, &rc) in &right_freq {
+        let lc = left_freq.get(k).copied().unwrap_or(0);
+        added_lines += rc.saturating_sub(lc);
+    }
+
+    SvgDiffStats {
+        left_elements,
+        right_elements,
+        left_lines: left_lines.len(),
+        right_lines: right_lines.len(),
+        added_lines,
+        removed_lines,
+        identical_markup: false,
+    }
+}
+
+fn build_svg_meta(raw: &[u8], display: String, include_source: bool) -> ImageMetaDto {
+    let (width, height) = parse_svg_dimensions(raw);
+    let data_url = if include_source {
+        encode_svg_data_url(raw)
+    } else {
+        String::new()
+    };
+    ImageMetaDto {
+        path: display,
+        width,
+        height,
+        format: "SVG".to_string(),
+        color_type: "Vector".to_string(),
+        file_size: raw.len() as u64,
+        sha256: sha256_hex(raw),
+        data_url,
+        exif_orientation: None,
+    }
+}
+
+fn build_svg_overlay_preview(
+    left_w: u32,
+    left_h: u32,
+    right_w: u32,
+    right_h: u32,
+    left_url: &str,
+    right_url: &str,
+) -> String {
+    let w = left_w.max(right_w).max(1);
+    let h = left_h.max(right_h).max(1);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect width="100%" height="100%" fill="transparent"/><image href="{left_url}" width="{left_w}" height="{left_h}" opacity="0.55"/><image href="{right_url}" width="{right_w}" height="{right_h}" opacity="0.55"/></svg>"#
+    );
+    encode_svg_data_url(svg.as_bytes())
+}
+
+fn load_image_info(path: &Path, frame_index: usize) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>, usize)> {
+    let key_opt = cache_key_for_path(path, frame_index);
     if let Some(ref key) = key_opt {
         if let Ok(mut guard) = decoded_image_cache().lock() {
             if let Some(pos) = guard.iter().position(|e| &e.key == key) {
                 if let Some(hit) = guard.remove(pos) {
-                    let out = (hit.meta.clone(), Arc::clone(&hit.rgba));
+                    let out = (hit.meta.clone(), Arc::clone(&hit.rgba), hit.frame_count);
                     guard.push_front(hit);
                     return Ok(out);
                 }
@@ -367,28 +1009,10 @@ fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>)> {
 
     let raw = read_validated(path)?;
     let display = cleardiff_core::clean_display_path(path);
-    let mut reader = image::ImageReader::new(Cursor::new(&raw))
-        .with_guessed_format()
-        .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display}): {e}")))?;
-    let format = reader
-        .format()
-        .map(format_name)
-        .unwrap_or_else(|| "UNKNOWN".into());
-    reader.limits(image_limits());
-
-    let decoder = reader
-        .into_decoder()
-        .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display}): {e}")))?;
-    let (hdr_w, hdr_h) = decoder.dimensions();
-    check_image_dimensions(hdr_w, hdr_h, &display)?;
-
-    let dyn_img = image::DynamicImage::from_decoder(decoder)
-        .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
-    let (width, height) = dyn_img.dimensions();
-    check_image_dimensions(width, height, &display)?;
-    let color_type = format!("{:?}", dyn_img.color());
-    let rgba = Arc::new(dyn_img.into_rgba8());
-    let mime = match format.as_str() {
+    let decoded = decode_raster_frame(&raw, &display, frame_index)?;
+    let (width, height) = decoded.rgba.dimensions();
+    let rgba = Arc::new(decoded.rgba);
+    let mime = match decoded.format.as_str() {
         "JPEG" => "image/jpeg",
         "GIF" => "image/gif",
         "WEBP" => "image/webp",
@@ -396,10 +1020,11 @@ fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>)> {
         "ICO" => "image/x-icon",
         _ => "image/png",
     };
-    let data_url = if matches!(
-        format.as_str(),
-        "PNG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "ICO"
-    ) {
+    let data_url = if !decoded.transformed_pixels
+        && matches!(
+            decoded.format.as_str(),
+            "PNG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "ICO"
+        ) {
         let prefix = format!("data:{mime};base64,");
         let mut out = String::with_capacity(prefix.len() + raw.len().div_ceil(3) * 4);
         out.push_str(&prefix);
@@ -413,18 +1038,21 @@ fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>)> {
         path: display,
         width,
         height,
-        format,
-        color_type,
+        format: decoded.format,
+        color_type: decoded.color_type,
         file_size: raw.len() as u64,
         sha256: sha256_hex(&raw),
         data_url,
+        exif_orientation: decoded.exif_orientation,
     };
+    let frame_count = decoded.frame_count;
 
     if let Some(key) = key_opt {
         let entry = DecodedCacheEntry {
             key,
             meta: meta.clone(),
             rgba: Arc::clone(&rgba),
+            frame_count,
         };
         let entry_bytes = entry.approx_bytes();
         if entry_bytes <= DECODED_IMAGE_CACHE_MAX_BYTES {
@@ -448,7 +1076,7 @@ fn load_image_info(path: &Path) -> CoreResult<(ImageMetaDto, Arc<RgbaImage>)> {
         }
     }
 
-    Ok((meta, rgba))
+    Ok((meta, rgba, frame_count))
 }
 
 /// Incrementally tracks the bounding box of mismatched pixels.
@@ -632,6 +1260,7 @@ pub fn diff_rgba_images(
             identical,
             same_dimensions,
             diff_bbox: bbox.finish(),
+            svg_diff_stats: None,
         },
     )
 }
@@ -832,6 +1461,7 @@ pub fn diff_rgba_images_with_options(
             identical,
             same_dimensions,
             diff_bbox: bbox.finish(),
+            svg_diff_stats: None,
         },
     )
 }
@@ -839,7 +1469,7 @@ pub fn diff_rgba_images_with_options(
 /// Fast RGBA-only loader for auto-alignment: reuses the decoded cache on hit, and avoids
 /// SHA-256 hashing & base64 PNG re-encoding on miss.
 fn load_rgba_only(path: &Path) -> CoreResult<Arc<RgbaImage>> {
-    let key_opt = cache_key_for_path(path);
+    let key_opt = cache_key_for_path(path, 0);
     if let Some(ref key) = key_opt {
         if let Ok(mut guard) = decoded_image_cache().lock() {
             if let Some(pos) = guard.iter().position(|e| &e.key == key) {
@@ -853,35 +1483,140 @@ fn load_rgba_only(path: &Path) -> CoreResult<Arc<RgbaImage>> {
     }
     let raw = read_validated(path)?;
     let display = cleardiff_core::clean_display_path(path);
-    let mut reader = image::ImageReader::new(Cursor::new(&raw))
-        .with_guessed_format()
-        .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display}): {e}")))?;
-    reader.limits(image_limits());
-    let decoder = reader
-        .into_decoder()
-        .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display}): {e}")))?;
-    let (hdr_w, hdr_h) = decoder.dimensions();
-    check_image_dimensions(hdr_w, hdr_h, &display)?;
-    let dyn_img = image::DynamicImage::from_decoder(decoder)
-        .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
-    let (width, height) = dyn_img.dimensions();
-    check_image_dimensions(width, height, &display)?;
-    Ok(Arc::new(dyn_img.into_rgba8()))
+    let decoded = decode_raster_frame(&raw, &display, 0)?;
+    Ok(Arc::new(decoded.rgba))
 }
 
 /// Extended image comparison supporting X/Y alignment offsets, perceptual color distance,
+/// EXIF orientation auto-rotation, animated GIF/WebP & multi-page TIFF frames, intrinsic SVG,
 /// and Highlight / Heatmap / Grayscale diff visualizations.
 pub fn compare_images_with_options(
     left_path: &Path,
     right_path: &Path,
     opts: &ImageCompareOptions,
 ) -> CoreResult<ImageCompareResult> {
+    let left_display = cleardiff_core::clean_display_path(left_path);
+    let right_display = cleardiff_core::clean_display_path(right_path);
+    let left_ext_svg = left_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+    let right_ext_svg = right_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+
+    // Check SVG cleanly (either by .svg extension or XML <svg> sniffing) before raster decode.
+    if left_ext_svg || right_ext_svg {
+        let left_raw = read_validated(left_path)?;
+        let right_raw = read_validated(right_path)?;
+        let l_svg = is_svg_path_or_bytes(&left_display, &left_raw);
+        let r_svg = is_svg_path_or_bytes(&right_display, &right_raw);
+        if l_svg && r_svg {
+            let left_full_url = encode_svg_data_url(&left_raw);
+            let right_full_url = encode_svg_data_url(&right_raw);
+            let left_meta = build_svg_meta(&left_raw, left_display, opts.include_sources);
+            let right_meta = build_svg_meta(&right_raw, right_display, opts.include_sources);
+            let svg_stats = compute_svg_diff_stats(&left_raw, &right_raw);
+            let total_lines = (svg_stats.left_lines.max(svg_stats.right_lines)).max(1) as u64;
+            let diff_lines = (svg_stats.added_lines + svg_stats.removed_lines) as u64;
+            let mismatch_percent = if svg_stats.identical_markup {
+                0.0
+            } else {
+                ((diff_lines as f64 / total_lines as f64) * 100.0).min(100.0)
+            };
+            let same_dimensions =
+                left_meta.width == right_meta.width && left_meta.height == right_meta.height;
+            let identical = svg_stats.identical_markup && same_dimensions;
+            let diff_data_url = build_svg_overlay_preview(
+                left_meta.width,
+                left_meta.height,
+                right_meta.width,
+                right_meta.height,
+                &left_full_url,
+                &right_full_url,
+            );
+            return Ok(ImageCompareResult {
+                left: left_meta,
+                right: right_meta,
+                diff_data_url,
+                stats: ImageDiffStats {
+                    total_pixels: total_lines,
+                    mismatched_pixels: diff_lines,
+                    mismatch_percent,
+                    max_channel_delta: if identical { 0 } else { 255 },
+                    identical,
+                    same_dimensions,
+                    diff_bbox: None,
+                    svg_diff_stats: Some(svg_stats),
+                },
+                left_frame_count: 1,
+                right_frame_count: 1,
+                active_frame_index: 0,
+            });
+        }
+        if l_svg || r_svg {
+            let req_frame = opts.frame_index.unwrap_or(0);
+            let (left_meta, left_frames) = if l_svg {
+                (build_svg_meta(&left_raw, left_display, opts.include_sources), 1)
+            } else {
+                let (mut m, _, fc) = load_image_info(left_path, req_frame)?;
+                if !opts.include_sources {
+                    m.data_url = String::new();
+                }
+                (m, fc)
+            };
+            let (right_meta, right_frames) = if r_svg {
+                (build_svg_meta(&right_raw, right_display, opts.include_sources), 1)
+            } else {
+                let (mut m, _, fc) = load_image_info(right_path, req_frame)?;
+                if !opts.include_sources {
+                    m.data_url = String::new();
+                }
+                (m, fc)
+            };
+            let same_dimensions =
+                left_meta.width == right_meta.width && left_meta.height == right_meta.height;
+            let total_pixels = u64::from(left_meta.width.max(right_meta.width).max(1))
+                * u64::from(left_meta.height.max(right_meta.height).max(1));
+            let active_frame_index =
+                req_frame.min(left_frames.max(right_frames).saturating_sub(1));
+            let diff_data_url = build_svg_overlay_preview(
+                left_meta.width,
+                left_meta.height,
+                right_meta.width,
+                right_meta.height,
+                &left_meta.data_url,
+                &right_meta.data_url,
+            );
+            return Ok(ImageCompareResult {
+                left: left_meta,
+                right: right_meta,
+                diff_data_url,
+                stats: ImageDiffStats {
+                    total_pixels,
+                    mismatched_pixels: total_pixels,
+                    mismatch_percent: 100.0,
+                    max_channel_delta: 255,
+                    identical: false,
+                    same_dimensions,
+                    diff_bbox: None,
+                    svg_diff_stats: None,
+                },
+                left_frame_count: left_frames,
+                right_frame_count: right_frames,
+                active_frame_index,
+            });
+        }
+    }
+
+    let req_frame = opts.frame_index.unwrap_or(0);
     let (left_res, right_res) = rayon::join(
-        || load_image_info(left_path),
-        || load_image_info(right_path),
+        || load_image_info(left_path, req_frame),
+        || load_image_info(right_path, req_frame),
     );
-    let (mut left_meta, left_img) = left_res?;
-    let (mut right_meta, right_img) = right_res?;
+    let (mut left_meta, left_img, left_frame_count) = left_res?;
+    let (mut right_meta, right_img, right_frame_count) = right_res?;
     if !opts.include_sources {
         left_meta.data_url = String::new();
         right_meta.data_url = String::new();
@@ -891,12 +1626,17 @@ pub fn compare_images_with_options(
     check_image_dimensions(out_w, out_h, "diff canvas")?;
     let (diff_img, stats) = diff_rgba_images_with_options(&left_img, &right_img, opts);
     let diff_data_url = encode_png_data_url(&diff_img)?;
+    let active_frame_index =
+        req_frame.min(left_frame_count.max(right_frame_count).saturating_sub(1));
 
     Ok(ImageCompareResult {
         left: left_meta,
         right: right_meta,
         diff_data_url,
         stats,
+        left_frame_count,
+        right_frame_count,
+        active_frame_index,
     })
 }
 
@@ -1084,11 +1824,28 @@ pub fn extract_exif_tags(raw: &[u8]) -> Vec<ExifTagDto> {
 }
 
 /// Reads header-level metadata (format, dimensions, color type) + EXIF from in-memory bytes
-/// without decoding pixel data.
+/// without decoding pixel data (with native SVG vector metadata fallback).
 pub fn read_image_metadata_from_bytes(
     raw: &[u8],
     display_path: &str,
 ) -> CoreResult<ImageMetadataDto> {
+    if is_svg_path_or_bytes(display_path, raw) {
+        let (width, height) = parse_svg_dimensions(raw);
+        return Ok(ImageMetadataDto {
+            path: display_path.to_string(),
+            format: "SVG".to_string(),
+            width,
+            height,
+            color_type: "Vector".to_string(),
+            bits_per_pixel: 0,
+            has_alpha: true,
+            file_size: raw.len() as u64,
+            sha256: sha256_hex(raw),
+            exif: Vec::new(),
+            exif_orientation: None,
+        });
+    }
+
     let mut reader = image::ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display_path}): {e}")))?;
@@ -1116,6 +1873,7 @@ pub fn read_image_metadata_from_bytes(
         file_size: raw.len() as u64,
         sha256: sha256_hex(raw),
         exif: extract_exif_tags(raw),
+        exif_orientation: read_exif_orientation(raw),
     })
 }
 
@@ -1415,6 +2173,7 @@ mod tests {
                     value: "\"R5\"".into(),
                 },
             ],
+            exif_orientation: None,
         };
         let mut other = base.clone();
         other.exif = vec![
@@ -1537,5 +2296,319 @@ mod tests {
         // Unaligned has >500 interior diffs; aligned has only the 3px left + 2px top border overhang (234 px).
         assert_eq!(aligned_stats.mismatched_pixels, 3 * 48 + 2 * 48 - 6);
         assert!(unaligned_stats.mismatched_pixels > aligned_stats.mismatched_pixels);
+    }
+
+    #[test]
+    fn exif_orientation_transforms_all_eight_orientations_and_auto_rotates_jpeg() {
+        // Asymmetric 3x2 image with unique corner colors:
+        // (0,0)=Red, (2,0)=Green, (0,1)=Blue, (2,1)=White
+        let mut src = RgbaImage::from_pixel(3, 2, Rgba([0, 0, 0, 255]));
+        let red = Rgba([255, 0, 0, 255]);
+        let green = Rgba([0, 255, 0, 255]);
+        let blue = Rgba([0, 0, 255, 255]);
+        let white = Rgba([255, 255, 255, 255]);
+        src.put_pixel(0, 0, red);
+        src.put_pixel(2, 0, green);
+        src.put_pixel(0, 1, blue);
+        src.put_pixel(2, 1, white);
+
+        // Orientation 2: fliph -> (0,0)=Green, (2,0)=Red
+        let o2 = apply_exif_orientation(DynamicImage::ImageRgba8(src.clone()), Some(2)).into_rgba8();
+        assert_eq!(o2.dimensions(), (3, 2));
+        assert_eq!(*o2.get_pixel(0, 0), green);
+        assert_eq!(*o2.get_pixel(2, 0), red);
+
+        // Orientation 3: rotate180 -> (0,0)=White, (2,1)=Red
+        let o3 = apply_exif_orientation(DynamicImage::ImageRgba8(src.clone()), Some(3)).into_rgba8();
+        assert_eq!(o3.dimensions(), (3, 2));
+        assert_eq!(*o3.get_pixel(0, 0), white);
+        assert_eq!(*o3.get_pixel(2, 1), red);
+
+        // Orientation 4: flipv -> (0,0)=Blue, (0,1)=Red
+        let o4 = apply_exif_orientation(DynamicImage::ImageRgba8(src.clone()), Some(4)).into_rgba8();
+        assert_eq!(*o4.get_pixel(0, 0), blue);
+        assert_eq!(*o4.get_pixel(0, 1), red);
+
+        // Orientation 5: rotate90 + fliph (transpose) -> 2x3, (0,0)=Red, (1,0)=Blue, (0,2)=Green
+        let o5 = apply_exif_orientation(DynamicImage::ImageRgba8(src.clone()), Some(5)).into_rgba8();
+        assert_eq!(o5.dimensions(), (2, 3));
+        assert_eq!(*o5.get_pixel(0, 0), red);
+        assert_eq!(*o5.get_pixel(1, 0), blue);
+        assert_eq!(*o5.get_pixel(0, 2), green);
+
+        // Orientation 6: rotate90 CW -> 2x3, (1,0)=Red, (0,0)=Blue, (1,2)=Green
+        let o6 = apply_exif_orientation(DynamicImage::ImageRgba8(src.clone()), Some(6)).into_rgba8();
+        assert_eq!(o6.dimensions(), (2, 3));
+        assert_eq!(*o6.get_pixel(1, 0), red);
+        assert_eq!(*o6.get_pixel(0, 0), blue);
+        assert_eq!(*o6.get_pixel(1, 2), green);
+
+        // Orientation 7: rotate270 + fliph (transverse) -> 2x3, (0,0)=White, (1,2)=Red
+        let o7 = apply_exif_orientation(DynamicImage::ImageRgba8(src.clone()), Some(7)).into_rgba8();
+        assert_eq!(o7.dimensions(), (2, 3));
+        assert_eq!(*o7.get_pixel(0, 0), white);
+        assert_eq!(*o7.get_pixel(1, 2), red);
+
+        // Orientation 8: rotate270 CW -> 2x3, (0,2)=Red, (0,0)=Green
+        let o8 = apply_exif_orientation(DynamicImage::ImageRgba8(src), Some(8)).into_rgba8();
+        assert_eq!(o8.dimensions(), (2, 3));
+        assert_eq!(*o8.get_pixel(0, 2), red);
+        assert_eq!(*o8.get_pixel(0, 0), green);
+
+        // End-to-end JPEG with injected EXIF Orientation = 6 (90° CW):
+        // Stored landscape 16x8 becomes portrait 8x16 after auto-rotation.
+        let tmp = tmp_dir("exif_rot");
+        let landscape_jpg = tmp.join("rot6.jpg");
+        let portrait_png = tmp.join("expected.png");
+
+        let mut rgb = image::RgbImage::from_pixel(16, 8, image::Rgb([30, 30, 30]));
+        for y in 0..8 {
+            for x in 0..8 {
+                rgb.put_pixel(x, y, image::Rgb([220, 40, 40]));
+            }
+        }
+        let mut raw_jpg = Vec::new();
+        image::DynamicImage::ImageRgb8(rgb.clone())
+            .write_to(&mut Cursor::new(&mut raw_jpg), ImageFormat::Jpeg)
+            .unwrap();
+
+        // Build APP1 Exif segment with IFD0 Orientation = 6 (SHORT)
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Tag::Orientation
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend_from_slice(&tiff);
+        let mut with_exif = Vec::with_capacity(raw_jpg.len() + app1.len() + 4);
+        with_exif.extend_from_slice(&raw_jpg[..2]); // SOI 0xFF 0xD8
+        with_exif.extend_from_slice(&[0xFF, 0xE1]);
+        with_exif.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        with_exif.extend_from_slice(&app1);
+        with_exif.extend_from_slice(&raw_jpg[2..]);
+        std::fs::write(&landscape_jpg, &with_exif).unwrap();
+
+        assert_eq!(read_exif_orientation(&with_exif), Some(6));
+        image::DynamicImage::ImageRgb8(rgb)
+            .rotate90()
+            .save(&portrait_png)
+            .unwrap();
+
+        let cmp = compare_images(&landscape_jpg, &portrait_png, 20, true).unwrap();
+        assert_eq!((cmp.left.width, cmp.left.height), (8, 16));
+        assert_eq!(cmp.left.exif_orientation, Some(6));
+        assert!(cmp.stats.same_dimensions);
+        assert!(cmp.stats.identical);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decodes_animated_gif_frames_and_clamps_frame_index() {
+        let tmp = tmp_dir("gif_anim");
+        let p_left = tmp.join("anim_left.gif");
+        let p_right = tmp.join("anim_right.gif");
+
+        let make_gif = |path: &Path, colors: &[[u8; 4]]| {
+            let mut out = Vec::new();
+            {
+                let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
+                for &px in colors {
+                    let buf = RgbaImage::from_pixel(6, 6, Rgba(px));
+                    let frame = image::Frame::from_parts(
+                        buf,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(100, 1),
+                    );
+                    enc.encode_frame(frame).unwrap();
+                }
+            }
+            std::fs::write(path, out).unwrap();
+        };
+
+        make_gif(
+            &p_left,
+            &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]],
+        );
+        make_gif(
+            &p_right,
+            &[[255, 0, 0, 255], [255, 255, 0, 255], [0, 0, 255, 255]],
+        );
+
+        // Frame 0: both red -> identical
+        let f0 = compare_images_with_options(
+            &p_left,
+            &p_right,
+            &ImageCompareOptions {
+                tolerance: 4,
+                frame_index: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(f0.left_frame_count, 3);
+        assert_eq!(f0.right_frame_count, 3);
+        assert_eq!(f0.active_frame_index, 0);
+        assert!(f0.stats.identical);
+
+        // Frame 1: green vs yellow -> differs
+        let f1 = compare_images_with_options(
+            &p_left,
+            &p_right,
+            &ImageCompareOptions {
+                tolerance: 4,
+                frame_index: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(f1.active_frame_index, 1);
+        assert!(!f1.stats.identical);
+        assert_eq!(f1.stats.mismatched_pixels, 36);
+
+        // Out-of-bounds frame_index clamps cleanly to last frame (index 2: both blue -> identical)
+        let f_clamp = compare_images_with_options(
+            &p_left,
+            &p_right,
+            &ImageCompareOptions {
+                tolerance: 4,
+                frame_index: Some(99),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(f_clamp.active_frame_index, 2);
+        assert!(f_clamp.stats.identical);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compares_svg_files_with_viewbox_dimensions_and_structural_stats() {
+        let tmp = tmp_dir("svg");
+        let svg_a = tmp.join("a.svg");
+        let svg_b = tmp.join("b.svg");
+
+        let a_xml = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120"><rect x="0" y="0" width="240" height="120" fill="#111"/><circle cx="60" cy="60" r="24" fill="#0f0"/></svg>"#;
+        let b_xml = r#"<svg xmlns="http://www.w3.org/2000/svg" width="240px" height="120px" viewBox="0 0 240 120"><rect x="0" y="0" width="240" height="120" fill="#111"/><circle cx="60" cy="60" r="24" fill="#f00"/><line x1="0" y1="0" x2="240" y2="120"/></svg>"#;
+        std::fs::write(&svg_a, a_xml).unwrap();
+        std::fs::write(&svg_b, b_xml).unwrap();
+
+        let cmp_same = compare_images(&svg_a, &svg_a, 0, false).unwrap();
+        assert_eq!(cmp_same.left.format, "SVG");
+        assert_eq!((cmp_same.left.width, cmp_same.left.height), (240, 120));
+        assert!(cmp_same.left.data_url.starts_with("data:image/svg+xml;base64,"));
+        assert!(cmp_same.stats.identical);
+        assert_eq!(
+            cmp_same.stats.svg_diff_stats.as_ref().map(|s| s.identical_markup),
+            Some(true)
+        );
+
+        let cmp_diff = compare_images(&svg_a, &svg_b, 0, false).unwrap();
+        assert!(!cmp_diff.stats.identical);
+        assert!(cmp_diff.stats.same_dimensions);
+        let svg_st = cmp_diff.stats.svg_diff_stats.expect("svgDiffStats");
+        assert!(!svg_st.identical_markup);
+        assert_eq!(svg_st.left_elements, 3);
+        assert_eq!(svg_st.right_elements, 4);
+        assert!(svg_st.added_lines > 0);
+        assert!(svg_st.removed_lines > 0);
+
+        let meta = read_image_metadata(&svg_a).unwrap();
+        assert_eq!(meta.format, "SVG");
+        assert_eq!((meta.width, meta.height), (240, 120));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decodes_multipage_tiff_pages_via_frame_index() {
+        let tmp = tmp_dir("multipage_tiff");
+        let tiff_a = tmp.join("a.tif");
+        let tiff_b = tmp.join("b.tif");
+
+        let build_two_page_gray_tiff = |p0: u8, p1: u8| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(224);
+            let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, cnt: u32, val: u32| {
+                b.extend_from_slice(&tag.to_le_bytes());
+                b.extend_from_slice(&ty.to_le_bytes());
+                b.extend_from_slice(&cnt.to_le_bytes());
+                if ty == 3 && cnt == 1 {
+                    b.extend_from_slice(&(val as u16).to_le_bytes());
+                    b.extend_from_slice(&0u16.to_le_bytes());
+                } else {
+                    b.extend_from_slice(&val.to_le_bytes());
+                }
+            };
+            // Header: little-endian TIFF magic 42, IFD0 at 8
+            buf.extend_from_slice(b"II");
+            buf.extend_from_slice(&42u16.to_le_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            // IFD0 (offset 8..110), pixels at 110..114, IFD1 at 114
+            buf.extend_from_slice(&8u16.to_le_bytes());
+            push_entry(&mut buf, 256, 4, 1, 2);
+            push_entry(&mut buf, 257, 4, 1, 2);
+            push_entry(&mut buf, 258, 3, 1, 8);
+            push_entry(&mut buf, 259, 3, 1, 1);
+            push_entry(&mut buf, 262, 3, 1, 1);
+            push_entry(&mut buf, 273, 4, 1, 110);
+            push_entry(&mut buf, 277, 3, 1, 1);
+            push_entry(&mut buf, 279, 4, 1, 4);
+            buf.extend_from_slice(&114u32.to_le_bytes());
+            buf.extend_from_slice(&[p0, p0, p0, p0]);
+            // IFD1 (offset 114..216), pixels at 216..220, next IFD = 0
+            buf.extend_from_slice(&8u16.to_le_bytes());
+            push_entry(&mut buf, 256, 4, 1, 2);
+            push_entry(&mut buf, 257, 4, 1, 2);
+            push_entry(&mut buf, 258, 3, 1, 8);
+            push_entry(&mut buf, 259, 3, 1, 1);
+            push_entry(&mut buf, 262, 3, 1, 1);
+            push_entry(&mut buf, 273, 4, 1, 216);
+            push_entry(&mut buf, 277, 3, 1, 1);
+            push_entry(&mut buf, 279, 4, 1, 4);
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&[p1, p1, p1, p1]);
+            buf
+        };
+
+        std::fs::write(&tiff_a, build_two_page_gray_tiff(30, 50)).unwrap();
+        std::fs::write(&tiff_b, build_two_page_gray_tiff(30, 220)).unwrap();
+
+        let page0 = compare_images_with_options(
+            &tiff_a,
+            &tiff_b,
+            &ImageCompareOptions {
+                tolerance: 0,
+                frame_index: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page0.left_frame_count, 2);
+        assert_eq!(page0.right_frame_count, 2);
+        assert_eq!(page0.active_frame_index, 0);
+        assert!(page0.stats.identical);
+
+        let page1 = compare_images_with_options(
+            &tiff_a,
+            &tiff_b,
+            &ImageCompareOptions {
+                tolerance: 0,
+                frame_index: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page1.active_frame_index, 1);
+        assert!(!page1.stats.identical);
+        assert_eq!(page1.stats.mismatched_pixels, 4);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

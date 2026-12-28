@@ -1,220 +1,65 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { t, tr } from '../i18n';
 import {
+  applyHexEdits,
   compareFileInfo,
   computeFileChecksums,
   exportHexDiffHtml,
   findHexPattern,
-  isTauriRuntime,
+  findNextHexDiff,
+  inspectBinaryStructure,
   patchHexFile,
   pickFile,
+  readHexDualSlice,
   readHexPage,
   saveExportReport,
+  scanHexAligned,
   scanHexDiff,
   writeClipboardText,
   type DualFileChecksumsDto,
 } from '../api/ipc';
-import type { FileInfoCompare, HexBytePatch, HexDiffRange, HexPageResult, HexScanSummary, SessionKind } from '../api/types';
+import type {
+  BinaryFieldNode,
+  BinaryStructureReport,
+  FileInfoCompare,
+  HexAlignedScan,
+  HexAlignSegment,
+  HexBytePatch,
+  HexDualSlice,
+  HexEditOp,
+  HexPageResult,
+  HexScanSummary,
+  HexSegmentKind,
+  SessionKind,
+} from '../api/types';
 import { formatBytes } from '../utils/format';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
-// ---------------------------------------------------------------------------
-// v1.0.3 IPC contract (declared locally until @platform wires ipc.ts / types.ts)
-// ---------------------------------------------------------------------------
-interface HexResyncOptions {
-  window: number;
-  minMatch: number;
-}
-type HexSegmentKind = 'equal' | 'replace' | 'insert' | 'delete';
-interface HexAlignSegment {
-  kind: HexSegmentKind;
-  leftOffset: number;
-  leftLen: number;
-  rightOffset: number;
-  rightLen: number;
-}
-interface HexAlignedScan {
-  leftSize: number;
-  rightSize: number;
-  segments: HexAlignSegment[];
-  diffSegments: number;
-  leftDiffBytes: number;
-  rightDiffBytes: number;
-  resyncPoints: number;
-  truncated: boolean;
-}
-interface HexDualSlice {
-  leftOffset: number;
-  rightOffset: number;
-  leftSize: number;
-  rightSize: number;
-  leftBytes: number[];
-  rightBytes: number[];
-}
+type HexHistoryEntry =
+  | {
+      kind: 'patch';
+      prevLeft: Map<number, number>;
+      prevRight: Map<number, number>;
+      nextLeft: Map<number, number>;
+      nextRight: Map<number, number>;
+    }
+  | {
+      kind: 'structural';
+      side: 'left' | 'right';
+      path: string;
+      forwardOp: HexEditOp;
+      inverseOp: HexEditOp;
+    };
 
-async function findNextHexDiffIpc(
-  leftPath: string,
-  rightPath: string,
-  fromOffset: number | null,
-  backward: boolean,
-): Promise<HexDiffRange | null> {
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<HexDiffRange | null>('find_next_hex_diff_cmd', {
-        leftPath,
-        rightPath,
-        fromOffset,
-        backward,
-      });
-    } catch {
-      /* command not wired yet: fall through to local range lookup */
-    }
-  }
-  return null;
-}
-
-async function scanHexAlignedIpc(leftPath: string, rightPath: string, options: HexResyncOptions): Promise<HexAlignedScan> {
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<HexAlignedScan>('scan_hex_aligned_cmd', { leftPath, rightPath, options });
-    } catch {
-      /* command not wired yet: fall back to client-side resync for small files */
-    }
-  }
-  return scanHexAlignedFallback(leftPath, rightPath, options);
-}
-
-async function readHexDualSliceIpc(
-  leftPath: string,
-  leftOffset: number,
-  leftLen: number,
-  rightPath: string,
-  rightOffset: number,
-  rightLen: number,
-): Promise<HexDualSlice> {
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<HexDualSlice>('read_hex_dual_slice_cmd', {
-        leftPath,
-        leftOffset,
-        leftLen,
-        rightPath,
-        rightOffset,
-        rightLen,
-      });
-    } catch {
-      /* command not wired yet: fall back to parallel readHexPage calls */
-    }
-  }
-  const [lp, rp] = await Promise.all([
-    leftLen > 0 ? readHexPage(leftPath, leftPath, leftOffset, Math.max(16, leftLen)) : Promise.resolve(null),
-    rightLen > 0 ? readHexPage(rightPath, rightPath, rightOffset, Math.max(16, rightLen)) : Promise.resolve(null),
-  ]);
-  return {
-    leftOffset,
-    rightOffset,
-    leftSize: lp?.leftSize ?? summary.value?.leftSize ?? 0,
-    rightSize: rp?.rightSize ?? summary.value?.rightSize ?? 0,
-    leftBytes: lp ? lp.leftBytes.slice(0, leftLen) : [],
-    rightBytes: rp ? rp.rightBytes.slice(0, rightLen) : [],
-  };
-}
-
-// Client-side bounded resync fallback for web/HarmonyOS demo mode (files up to 64KB per read)
-async function scanHexAlignedFallback(leftPath: string, rightPath: string, opts: HexResyncOptions): Promise<HexAlignedScan> {
-  const p = await readHexPage(leftPath, rightPath, 0, 64 * 1024);
-  const lb = p.leftBytes;
-  const rb = p.rightBytes;
-  const ls = lb.length;
-  const rs = rb.length;
-  const win = Math.max(16, Math.min(4096, opts.window));
-  const m = Math.max(2, Math.min(32, opts.minMatch));
-  const segs: HexAlignSegment[] = [];
-  const push = (kind: HexSegmentKind, lo: number, ll: number, ro: number, rl: number) => {
-    if (ll === 0 && rl === 0) return;
-    const k: HexSegmentKind = kind === 'replace' && ll === 0 ? 'insert' : kind === 'replace' && rl === 0 ? 'delete' : kind;
-    const last = segs[segs.length - 1];
-    if (last && last.kind === k && last.leftOffset + last.leftLen === lo && last.rightOffset + last.rightLen === ro) {
-      last.leftLen += ll;
-      last.rightLen += rl;
-      return;
-    }
-    segs.push({ kind: k, leftOffset: lo, leftLen: ll, rightOffset: ro, rightLen: rl });
-  };
-  let i = 0;
-  let j = 0;
-  let resyncPoints = 0;
-  while (i < ls && j < rs) {
-    const si = i;
-    const sj = j;
-    while (i < ls && j < rs && lb[i] === rb[j]) {
-      i++;
-      j++;
-    }
-    push('equal', si, i - si, sj, j - sj);
-    if (i >= ls || j >= rs) break;
-    let bestA = -1;
-    let bestB = -1;
-    let bestCost = Infinity;
-    const maxA = Math.min(win, ls - i - m);
-    const maxB = Math.min(win, rs - j - m);
-    for (let a = 0; a <= maxA && a <= bestCost; a++) {
-      for (let b = 0; b <= maxB; b++) {
-        if (a === 0 && b === 0) continue;
-        const cost = a + b;
-        if (cost > bestCost) break;
-        let ok = true;
-        for (let k = 0; k < m; k++) {
-          if (lb[i + a + k] !== rb[j + b + k]) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok && (cost < bestCost || Math.abs(a - b) < Math.abs(bestA - bestB))) {
-          bestA = a;
-          bestB = b;
-          bestCost = cost;
-        }
-      }
-    }
-    if (bestA >= 0) {
-      push('replace', i, bestA, j, bestB);
-      resyncPoints++;
-      i += bestA;
-      j += bestB;
-    } else {
-      const step = Math.max(1, Math.min(win, ls - i, rs - j));
-      push('replace', i, step, j, step);
-      i += step;
-      j += step;
-    }
-  }
-  push('delete', i, ls - i, j, 0);
-  push('insert', i, 0, j, rs - j);
-  let diffSegments = 0;
-  let leftDiffBytes = 0;
-  let rightDiffBytes = 0;
-  for (const s of segs) {
-    if (s.kind !== 'equal') {
-      diffSegments++;
-      leftDiffBytes += s.leftLen;
-      rightDiffBytes += s.rightLen;
-    }
-  }
-  return {
-    leftSize: p.leftSize,
-    rightSize: p.rightSize,
-    segments: segs,
-    diffSegments,
-    leftDiffBytes,
-    rightDiffBytes,
-    resyncPoints,
-    truncated: p.leftSize > ls || p.rightSize > rs,
-  };
+interface FlatBinaryFieldRow {
+  key: string;
+  node: BinaryFieldNode;
+  depth: number;
+  hasChildren: boolean;
+  isExpanded: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -279,6 +124,7 @@ watch([bytesPerRow, resyncEnabled, resyncWindow, littleEndian], () => {
 
 // Loaded data state
 const loading = ref(false);
+const scanProgressPct = ref<number | null>(null);
 const summary = shallowRef<HexScanSummary | null>(null);
 const alignedScan = shallowRef<HexAlignedScan | null>(null);
 const page = shallowRef<HexPageResult | null>(null);
@@ -286,6 +132,45 @@ const dualSlice = shallowRef<HexDualSlice | null>(null);
 const currentVisualOffset = ref(0);
 let loadSeq = 0;
 let pageSeq = 0;
+
+// Undo / Redo & structural byte edit state
+const MAX_HEX_HISTORY = 100;
+const hexUndoStack = shallowRef<HexHistoryEntry[]>([]);
+const hexRedoStack = shallowRef<HexHistoryEntry[]>([]);
+const hexEditBusy = ref(false);
+
+// Binary Structure Template Drawer state
+const showStructDrawer = ref(false);
+const structSide = ref<'left' | 'right'>('left');
+const structLoading = ref(false);
+const structReport = shallowRef<BinaryStructureReport | null>(null);
+const collapsedStructKeys = shallowRef<Set<string>>(new Set());
+let structSeq = 0;
+
+const flatStructNodes = computed<FlatBinaryFieldRow[]>(() => {
+  const report = structReport.value;
+  if (!report || !report.nodes.length) return [];
+  const collapsed = collapsedStructKeys.value;
+  const out: FlatBinaryFieldRow[] = [];
+  const walk = (nodes: BinaryFieldNode[], depth: number, prefix: string) => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const key = `${prefix}/${i}:${node.name}:${node.offset}`;
+      const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+      const isExpanded = hasChildren && !collapsed.has(key);
+      out.push({ key, node, depth, hasChildren, isExpanded });
+      if (isExpanded) {
+        walk(node.children, depth + 1, key);
+      }
+    }
+  };
+  walk(report.nodes, 0, '');
+  return out;
+});
+
+const scanTruncated = computed(
+  () => Boolean(summary.value?.truncatedRanges || (resyncEnabled.value && alignedScan.value?.truncated)),
+);
 
 // Selection range (in visual slots: equal to file offset in positional mode)
 const selSide = ref<'left' | 'right'>('left');
@@ -378,7 +263,7 @@ async function copyChecksumValue(label: string, val: string) {
   if (!val) return;
   try {
     await writeClipboardText(val);
-    emit('notify', tr(`已复制 ${label}: ${val}`, `Copied ${label}: ${val}`), 'info');
+    emit('notify', t('msg.hex.copiedChecksum', { label, val }), 'info');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -514,7 +399,9 @@ watch(
   },
 );
 
-async function loadAll(opts: { forceDiscard?: boolean; keepOffset?: boolean; preserveSide?: 'left' | 'right' } = {}) {
+async function loadAll(
+  opts: { forceDiscard?: boolean; keepOffset?: boolean; preserveSide?: 'left' | 'right'; keepHistory?: boolean } = {},
+) {
   const l = opts.preserveSide ? loadedLeftPath.value : leftPathIn.value.trim();
   const r = opts.preserveSide ? loadedRightPath.value : rightPathIn.value.trim();
   if (!l || !r) {
@@ -533,10 +420,15 @@ async function loadAll(opts: { forceDiscard?: boolean; keepOffset?: boolean; pre
   const seq = ++loadSeq;
   const pathsChanged = l !== loadedLeftPath.value || r !== loadedRightPath.value;
   loading.value = true;
+  scanProgressPct.value = null;
+  const onProgress = (scanned: number, total: number) => {
+    if (seq !== loadSeq || total <= 0) return;
+    scanProgressPct.value = Math.min(100, Math.round((scanned / total) * 100));
+  };
   try {
-    const scanPromise = scanHexDiff(l, r);
+    const scanPromise = scanHexDiff(l, r, { onProgress });
     const resyncPromise = resyncEnabled.value
-      ? scanHexAlignedIpc(l, r, { window: resyncWindow.value, minMatch: resyncMinMatch.value })
+      ? scanHexAligned(l, r, { window: resyncWindow.value, minMatch: resyncMinMatch.value, onProgress })
       : Promise.resolve(null);
     const [scanRes, alignedRes] = await Promise.all([scanPromise, resyncPromise]);
     if (seq !== loadSeq) return;
@@ -553,9 +445,15 @@ async function loadAll(opts: { forceDiscard?: boolean; keepOffset?: boolean; pre
       pendingLeftPatches.value = new Map();
       pendingRightPatches.value = new Map();
     }
+    if (pathsChanged || !opts.keepHistory) {
+      hexUndoStack.value = [];
+      hexRedoStack.value = [];
+    }
     if (pathsChanged) {
       bookmarks.value = [];
       activeRangeIdx.value = -1;
+      structReport.value = null;
+      collapsedStructKeys.value = new Set();
     }
     checksums.value = null;
     checksumSeq++;
@@ -567,6 +465,9 @@ async function loadAll(opts: { forceDiscard?: boolean; keepOffset?: boolean; pre
     await loadPage(targetVis);
     if (seq !== loadSeq) return;
     emitStatus();
+    if (showStructDrawer.value) {
+      void loadBinaryStructure();
+    }
   } catch (err) {
     if (seq !== loadSeq) return;
     if (pathsChanged) {
@@ -579,7 +480,10 @@ async function loadAll(opts: { forceDiscard?: boolean; keepOffset?: boolean; pre
     }
     emit('notify', String(err), 'error');
   } finally {
-    if (seq === loadSeq) loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+      scanProgressPct.value = null;
+    }
   }
 }
 
@@ -588,19 +492,24 @@ function emitStatus() {
     const a = alignedScan.value;
     emit(
       'status',
-      tr(
-        `十六进制重同步对比 · 左 ${formatBytes(a.leftSize)} / 右 ${formatBytes(a.rightSize)} · ${a.diffSegments} 处差异段 (重同步 ${a.resyncPoints} 次)`,
-        `Hex resync compare · L ${formatBytes(a.leftSize)} / R ${formatBytes(a.rightSize)} · ${a.diffSegments} diff segments (${a.resyncPoints} resyncs)`,
-      ),
+      t('msg.hex.resyncStatus', {
+        leftSize: formatBytes(a.leftSize),
+        rightSize: formatBytes(a.rightSize),
+        segments: a.diffSegments,
+        resyncs: a.resyncPoints,
+      }),
     );
   } else if (summary.value) {
     const s = summary.value;
     emit(
       'status',
-      tr(
-        `十六进制对比 · 左 ${formatBytes(s.leftSize)} / 右 ${formatBytes(s.rightSize)} · 差异字节 ${s.diffBytes} (${s.diffRanges.length}${s.truncatedRanges ? '+' : ''} 段)`,
-        `Hex compare · L ${formatBytes(s.leftSize)} / R ${formatBytes(s.rightSize)} · ${s.diffBytes} diff bytes (${s.diffRanges.length}${s.truncatedRanges ? '+' : ''} ranges)`,
-      ),
+      t('msg.hex.compareStatus', {
+        leftSize: formatBytes(s.leftSize),
+        rightSize: formatBytes(s.rightSize),
+        diffBytes: s.diffBytes,
+        ranges: s.diffRanges.length,
+        plus: s.truncatedRanges ? '+' : '',
+      }),
     );
   }
 }
@@ -646,7 +555,7 @@ async function loadPage(visOffset: number, scrollTargetVis?: number) {
       const leftLen = lMin === Infinity ? 0 : Math.max(0, lMax - lMin);
       const rightStart = rMin === Infinity ? 0 : rMin;
       const rightLen = rMin === Infinity ? 0 : Math.max(0, rMax - rMin);
-      const slice = await readHexDualSliceIpc(l, leftStart, leftLen, r, rightStart, rightLen);
+      const slice = await readHexDualSlice(l, leftStart, leftLen, r, rightStart, rightLen);
       if (seq !== pageSeq) return;
       currentVisualOffset.value = aligned;
       dualSlice.value = slice;
@@ -680,11 +589,16 @@ async function onToggleResync() {
   if (!loadedLeftPath.value || !loadedRightPath.value) return;
   const seq = ++loadSeq;
   loading.value = true;
+  scanProgressPct.value = null;
   try {
     if (resyncEnabled.value) {
-      alignedScan.value = await scanHexAlignedIpc(loadedLeftPath.value, loadedRightPath.value, {
+      alignedScan.value = await scanHexAligned(loadedLeftPath.value, loadedRightPath.value, {
         window: resyncWindow.value,
         minMatch: resyncMinMatch.value,
+        onProgress: (scanned, total) => {
+          if (seq !== loadSeq || total <= 0) return;
+          scanProgressPct.value = Math.min(100, Math.round((scanned / total) * 100));
+        },
       });
     } else {
       alignedScan.value = null;
@@ -699,7 +613,10 @@ async function onToggleResync() {
     if (seq !== loadSeq) return;
     emit('notify', String(err), 'error');
   } finally {
-    if (seq === loadSeq) loading.value = false;
+    if (seq === loadSeq) {
+      loading.value = false;
+      scanProgressPct.value = null;
+    }
   }
 }
 
@@ -888,7 +805,7 @@ async function collectSelectedBytes(side: 'left' | 'right'): Promise<number[]> {
   const count = end - start + 1;
   if (count <= 0) return [];
   if (count > MAX_COPY_BYTES) {
-    throw new Error(tr(`单次复制不能超过 ${MAX_COPY_BYTES} 字节`, `Selection copy is limited to ${MAX_COPY_BYTES} bytes`));
+    throw new Error(t('msg.hex.copyLimit', { max: MAX_COPY_BYTES }));
   }
   const pageStart = currentVisualOffset.value;
   const pageEnd = pageStart + pageSize.value - 1;
@@ -928,7 +845,7 @@ async function collectSelectedBytes(side: 'left' | 'right'): Promise<number[]> {
   if (offs.length === 0) return [];
   const span = maxOff - minOff + 1;
   if (span > MAX_COPY_BYTES) {
-    throw new Error(tr(`单次复制不能超过 ${MAX_COPY_BYTES} 字节`, `Selection copy is limited to ${MAX_COPY_BYTES} bytes`));
+    throw new Error(t('msg.hex.copyLimit', { max: MAX_COPY_BYTES }));
   }
   const fetched = await readHexPage(path, path, minOff, Math.max(16, span));
   return offs
@@ -973,7 +890,7 @@ async function copySelection(fmt: 'hex' | 'c' | 'base64' = copyFormat.value) {
     }
     await copyText(formatBytesAs(bytes, fmt));
     const label = fmt === 'hex' ? 'Hex' : fmt === 'c' ? 'C Array' : 'Base64';
-    emit('notify', tr(`已复制 ${bytes.length} 字节 (${label})`, `Copied ${bytes.length} byte(s) as ${label}`), 'success');
+    emit('notify', t('msg.hex.copiedBytesAs', { count: bytes.length, label }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -1103,11 +1020,11 @@ async function jumpDiffRange(step: 1 | -1) {
   const s = summary.value;
   if (!s || s.diffBytes === 0) return;
 
-  // Use streaming Rust search when ranges are truncated (large files with >20k diff segments)
+  // Use streaming search when ranges are truncated (large files with >20k diff segments)
   if (s.truncatedRanges) {
-    let hit = await findNextHexDiffIpc(loadedLeftPath.value, loadedRightPath.value, cur, step === -1);
+    let hit = await findNextHexDiff(loadedLeftPath.value, loadedRightPath.value, cur, step === -1);
     if (!hit) {
-      hit = await findNextHexDiffIpc(loadedLeftPath.value, loadedRightPath.value, null, step === -1);
+      hit = await findNextHexDiff(loadedLeftPath.value, loadedRightPath.value, null, step === -1);
       if (hit) emit('notify', step === 1 ? tr('已回到首个差异', 'Wrapped to first diff') : tr('已回到末尾差异', 'Wrapped to last diff'), 'info');
     }
     if (hit) {
@@ -1158,7 +1075,7 @@ async function doGotoOffset() {
   const maxBound = Math.max(0, (resyncEnabled.value ? sideSize : totalVisualSize.value) - 1);
   const bounded = Math.min(val, maxBound);
   if (val > maxBound) {
-    emit('notify', tr(`偏移超出文件末尾，已跳转至 0x${toOffsetHex(bounded)}`, `Offset past EOF; clamped to 0x${toOffsetHex(bounded)}`), 'info');
+    emit('notify', t('msg.hex.offsetClamped', { offset: toOffsetHex(bounded) }), 'info');
   }
   const vis = resyncEnabled.value ? fileOffsetToVisual(selSide.value, bounded) : bounded;
   await navigateToVisualRange(vis, 1);
@@ -1204,8 +1121,8 @@ async function doFindHex() {
       emit(
         'notify',
         wrapped
-          ? tr(`已从文件开头找到匹配: 0x${toOffsetHex(hit)}`, `Wrapped to start; match at 0x${toOffsetHex(hit)}`)
-          : tr(`在偏移 0x${toOffsetHex(hit)} 找到匹配`, `Match found at 0x${toOffsetHex(hit)}`),
+          ? t('msg.hex.searchWrapped', { offset: toOffsetHex(hit) })
+          : t('msg.hex.searchFound', { offset: toOffsetHex(hit) }),
         'success',
       );
     } else {
@@ -1217,33 +1134,287 @@ async function doFindHex() {
 }
 
 // ---------------------------------------------------------------------------
-// Editing & Patching (preserving the other side's pending patches)
+// Editing, Structural Insert/Delete, Undo/Redo & Binary Structure Inspector
 // ---------------------------------------------------------------------------
-function applyPatch(side: 'left' | 'right', fileOffset: number, value: number) {
+function pushHexHistory(entry: HexHistoryEntry) {
+  const next = [...hexUndoStack.value, entry];
+  hexUndoStack.value = next.length > MAX_HEX_HISTORY ? next.slice(-MAX_HEX_HISTORY) : next;
+  hexRedoStack.value = [];
+}
+
+function applyPatch(side: 'left' | 'right', fileOffset: number, value: number, coalesceWithTop = false) {
+  const prevLeft = new Map(pendingLeftPatches.value);
+  const prevRight = new Map(pendingRightPatches.value);
+  let nextLeft = prevLeft;
+  let nextRight = prevRight;
   if (side === 'left') {
-    const next = new Map(pendingLeftPatches.value);
-    next.set(fileOffset, value);
-    pendingLeftPatches.value = next;
+    nextLeft = new Map(prevLeft);
+    nextLeft.set(fileOffset, value);
+    pendingLeftPatches.value = nextLeft;
   } else {
-    const next = new Map(pendingRightPatches.value);
-    next.set(fileOffset, value);
-    pendingRightPatches.value = next;
+    nextRight = new Map(prevRight);
+    nextRight.set(fileOffset, value);
+    pendingRightPatches.value = nextRight;
+  }
+  const stack = hexUndoStack.value;
+  if (coalesceWithTop && stack.length > 0 && stack[stack.length - 1].kind === 'patch') {
+    const top = stack[stack.length - 1] as Extract<HexHistoryEntry, { kind: 'patch' }>;
+    const updated = [...stack.slice(0, -1), { ...top, nextLeft: new Map(nextLeft), nextRight: new Map(nextRight) }];
+    hexUndoStack.value = updated;
+    hexRedoStack.value = [];
+  } else {
+    pushHexHistory({
+      kind: 'patch',
+      prevLeft,
+      prevRight,
+      nextLeft: new Map(nextLeft),
+      nextRight: new Map(nextRight),
+    });
   }
 }
 
 /** O(N) batch patch helper: clones the patch Map ONCE instead of per-byte O(N²) copying. */
 function applyPatchesBatch(side: 'left' | 'right', entries: ReadonlyArray<readonly [number, number]>) {
   if (entries.length === 0) return;
-  const src = side === 'left' ? pendingLeftPatches.value : pendingRightPatches.value;
+  const prevLeft = new Map(pendingLeftPatches.value);
+  const prevRight = new Map(pendingRightPatches.value);
+  const src = side === 'left' ? prevLeft : prevRight;
   const next = new Map(src);
   for (let i = 0; i < entries.length; i++) {
     next.set(entries[i][0], entries[i][1]);
   }
   if (side === 'left') {
     pendingLeftPatches.value = next;
+    pushHexHistory({
+      kind: 'patch',
+      prevLeft,
+      prevRight,
+      nextLeft: new Map(next),
+      nextRight: prevRight,
+    });
   } else {
     pendingRightPatches.value = next;
+    pushHexHistory({
+      kind: 'patch',
+      prevLeft,
+      prevRight,
+      nextLeft: prevLeft,
+      nextRight: new Map(next),
+    });
   }
+}
+
+function parseHexByteSequence(raw: string): number[] | null {
+  const compact = raw.trim().replace(/0x/gi, '').replace(/[\s,_-]+/g, '');
+  if (!compact || compact.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(compact)) {
+    return null;
+  }
+  const bytes: number[] = [];
+  for (let i = 0; i < compact.length; i += 2) {
+    bytes.push(parseInt(compact.slice(i, i + 2), 16));
+  }
+  return bytes;
+}
+
+async function insertBytesAtCursor() {
+  if (!hasLoadedData.value || hexEditBusy.value) return;
+  const cur = currentSelectedFileOffset() ?? { side: selSide.value, offset: 0 };
+  const path = cur.side === 'left' ? loadedLeftPath.value : loadedRightPath.value;
+  if (!path) return;
+  const raw = await appPrompt(t('hexFillPrompt'), {
+    title: t('hex.adv.insertBytes'),
+    defaultValue: '00',
+  });
+  if (raw == null) return;
+  const bytes = parseHexByteSequence(raw);
+  if (!bytes || bytes.length === 0) {
+    emit('notify', t('hexFillInvalid'), 'error');
+    return;
+  }
+  hexEditBusy.value = true;
+  try {
+    const forwardOp: HexEditOp = { kind: 'insert', offset: cur.offset, bytes };
+    const inverseOp: HexEditOp = { kind: 'delete', offset: cur.offset, length: bytes.length };
+    await applyHexEdits(path, [forwardOp]);
+    pushHexHistory({ kind: 'structural', side: cur.side, path, forwardOp, inverseOp });
+    emit('notify', `${t('hex.adv.insertBytes')} (+${bytes.length} B)`, 'success');
+    await loadAll({
+      forceDiscard: true,
+      keepOffset: true,
+      preserveSide: cur.side === 'left' ? 'right' : 'left',
+      keepHistory: true,
+    });
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    hexEditBusy.value = false;
+  }
+}
+
+async function deleteSelectedBytes() {
+  if (!hasLoadedData.value || hexEditBusy.value) return;
+  const side = selSide.value;
+  const path = side === 'left' ? loadedLeftPath.value : loadedRightPath.value;
+  if (!path) return;
+
+  const { start, end } = selRange.value;
+  const rawOffsets: number[] = [];
+  for (let vis = start; vis <= end && rawOffsets.length <= 65536; vis++) {
+    const m = mapVisualSlot(vis);
+    const off = side === 'left' ? m.leftOff : m.rightOff;
+    if (off != null) rawOffsets.push(off);
+  }
+  if (rawOffsets.length === 0) return;
+  if (rawOffsets.length > 65536) {
+    emit('notify', t('hexFillTooLarge'), 'error');
+    return;
+  }
+  const offset = rawOffsets[0];
+  let contiguousLen = 1;
+  while (
+    contiguousLen < rawOffsets.length &&
+    rawOffsets[contiguousLen] === offset + contiguousLen
+  ) {
+    contiguousLen++;
+  }
+
+  hexEditBusy.value = true;
+  try {
+    const fetched = await readHexPage(path, path, offset, Math.max(16, contiguousLen));
+    const deletedBytes = fetched.leftBytes.slice(0, contiguousLen);
+    if (deletedBytes.length === 0) return;
+    const forwardOp: HexEditOp = { kind: 'delete', offset, length: deletedBytes.length };
+    const inverseOp: HexEditOp = { kind: 'insert', offset, bytes: deletedBytes };
+    await applyHexEdits(path, [forwardOp]);
+    pushHexHistory({ kind: 'structural', side, path, forwardOp, inverseOp });
+    emit('notify', `${t('hex.adv.deleteBytes')} (-${deletedBytes.length} B)`, 'success');
+    await loadAll({
+      forceDiscard: true,
+      keepOffset: true,
+      preserveSide: side === 'left' ? 'right' : 'left',
+      keepHistory: true,
+    });
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    hexEditBusy.value = false;
+  }
+}
+
+async function undoHexEdit() {
+  if (hexEditBusy.value) return;
+  const stack = hexUndoStack.value;
+  if (stack.length === 0) return;
+  const entry = stack[stack.length - 1];
+  pendingNibble.value = null;
+
+  if (entry.kind === 'patch') {
+    hexUndoStack.value = stack.slice(0, -1);
+    hexRedoStack.value = [...hexRedoStack.value, entry].slice(-MAX_HEX_HISTORY);
+    pendingLeftPatches.value = new Map(entry.prevLeft);
+    pendingRightPatches.value = new Map(entry.prevRight);
+    return;
+  }
+
+  hexEditBusy.value = true;
+  try {
+    await applyHexEdits(entry.path, [entry.inverseOp]);
+    hexUndoStack.value = stack.slice(0, -1);
+    hexRedoStack.value = [...hexRedoStack.value, entry].slice(-MAX_HEX_HISTORY);
+    await loadAll({
+      forceDiscard: true,
+      keepOffset: true,
+      preserveSide: entry.side === 'left' ? 'right' : 'left',
+      keepHistory: true,
+    });
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    hexEditBusy.value = false;
+  }
+}
+
+async function redoHexEdit() {
+  if (hexEditBusy.value) return;
+  const stack = hexRedoStack.value;
+  if (stack.length === 0) return;
+  const entry = stack[stack.length - 1];
+  pendingNibble.value = null;
+
+  if (entry.kind === 'patch') {
+    hexRedoStack.value = stack.slice(0, -1);
+    hexUndoStack.value = [...hexUndoStack.value, entry].slice(-MAX_HEX_HISTORY);
+    pendingLeftPatches.value = new Map(entry.nextLeft);
+    pendingRightPatches.value = new Map(entry.nextRight);
+    return;
+  }
+
+  hexEditBusy.value = true;
+  try {
+    await applyHexEdits(entry.path, [entry.forwardOp]);
+    hexRedoStack.value = stack.slice(0, -1);
+    hexUndoStack.value = [...hexUndoStack.value, entry].slice(-MAX_HEX_HISTORY);
+    await loadAll({
+      forceDiscard: true,
+      keepOffset: true,
+      preserveSide: entry.side === 'left' ? 'right' : 'left',
+      keepHistory: true,
+    });
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    hexEditBusy.value = false;
+  }
+}
+
+async function loadBinaryStructure() {
+  const path = structSide.value === 'left' ? loadedLeftPath.value : loadedRightPath.value;
+  if (!path) {
+    structReport.value = null;
+    return;
+  }
+  const seq = ++structSeq;
+  structLoading.value = true;
+  try {
+    const rep = await inspectBinaryStructure(path);
+    if (seq !== structSeq) return;
+    structReport.value = rep;
+    collapsedStructKeys.value = new Set();
+  } catch (err) {
+    if (seq !== structSeq) return;
+    structReport.value = null;
+    emit('notify', String(err), 'error');
+  } finally {
+    if (seq === structSeq) structLoading.value = false;
+  }
+}
+
+function toggleStructDrawer() {
+  showStructDrawer.value = !showStructDrawer.value;
+  if (showStructDrawer.value) {
+    void loadBinaryStructure();
+  }
+}
+
+function setStructSide(side: 'left' | 'right') {
+  if (structSide.value === side) return;
+  structSide.value = side;
+  if (showStructDrawer.value) {
+    void loadBinaryStructure();
+  }
+}
+
+function toggleStructNode(key: string) {
+  const next = new Set(collapsedStructKeys.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  collapsedStructKeys.value = next;
+}
+
+async function jumpToStructNode(node: BinaryFieldNode) {
+  const vis = fileOffsetToVisual(structSide.value, node.offset);
+  selSide.value = structSide.value;
+  await navigateToVisualRange(vis, Math.min(Math.max(1, node.length), 64));
 }
 
 async function editByte(side: 'left' | 'right', fileOffset: number | null) {
@@ -1251,7 +1422,7 @@ async function editByte(side: 'left' | 'right', fileOffset: number | null) {
   const cur = getEffectiveByteByFileOffset(side, fileOffset);
   const sideLabel = side === 'left' ? tr('左侧', 'Left') : tr('右侧', 'Right');
   const input = await appPrompt(
-    tr(`修改${sideLabel} 偏移 0x${toOffsetHex(fileOffset)} 的字节值 (00-FF):`, `Edit ${sideLabel} byte at 0x${toOffsetHex(fileOffset)} (00-FF):`),
+    t('msg.hex.editBytePrompt', { side: sideLabel, offset: toOffsetHex(fileOffset) }),
     cur != null ? toHex(cur) : '00',
     { title: tr('修改字节', 'Edit Byte') },
   );
@@ -1290,7 +1461,7 @@ function copySelectedBytesAcross(direction: 'lr' | 'rl') {
   }
   if (batch.length > 0) {
     applyPatchesBatch(direction === 'lr' ? 'right' : 'left', batch);
-    emit('notify', tr(`已暂存复制 ${batch.length} 字节，点击保存生效`, `Staged ${batch.length} copied byte(s); click Save to write`), 'info');
+    emit('notify', t('msg.hex.stagedCopyBytes', { count: batch.length }), 'info');
   }
 }
 
@@ -1301,7 +1472,7 @@ async function savePatches(side: 'left' | 'right') {
   const patches: HexBytePatch[] = Array.from(map.entries()).map(([offset, value]) => ({ offset, value }));
   try {
     await patchHexFile(path, patches);
-    emit('notify', tr(`已写入 ${patches.length} 处字节修改`, `Saved ${patches.length} byte patch(es)`), 'success');
+    emit('notify', t('msg.hex.savedBytePatches', { count: patches.length }), 'success');
     // Preserve the OTHER side's unsaved patches and keep current page offset!
     await loadAll({ forceDiscard: true, keepOffset: true, preserveSide: side === 'left' ? 'right' : 'left' });
   } catch (err) {
@@ -1363,6 +1534,17 @@ function onHexWindowKeydown(e: KeyboardEvent) {
     return;
   }
   if (inInput) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && key === 'z') {
+    e.preventDefault();
+    if (e.shiftKey) void redoHexEdit();
+    else void undoHexEdit();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'y') {
+    e.preventDefault();
+    void redoHexEdit();
+    return;
+  }
   if (e.key === 'F2' && hasLoadedData.value) {
     e.preventDefault();
     void jumpBookmarkStep(e.shiftKey ? -1 : 1);
@@ -1426,7 +1608,7 @@ function onKeydown(e: KeyboardEvent) {
     if (pendingNibble.value && pendingNibble.value.side === cur.side && pendingNibble.value.fileOffset === cur.offset) {
       const byteVal = (pendingNibble.value.high << 4) | nib;
       pendingNibble.value = null;
-      applyPatch(cur.side, cur.offset, byteVal);
+      applyPatch(cur.side, cur.offset, byteVal, true);
       if (selFocus.value + 1 < totalVisualSize.value) {
         selFocus.value += 1;
         selAnchor.value = selFocus.value;
@@ -1434,7 +1616,7 @@ function onKeydown(e: KeyboardEvent) {
     } else {
       const existing = getEffectiveByteByFileOffset(cur.side, cur.offset) ?? 0;
       pendingNibble.value = { side: cur.side, fileOffset: cur.offset, high: nib };
-      applyPatch(cur.side, cur.offset, (nib << 4) | (existing & 0x0f));
+      applyPatch(cur.side, cur.offset, (nib << 4) | (existing & 0x0f), false);
     }
   }
 }
@@ -1612,7 +1794,7 @@ async function exportHexSummary() {
     for (const seg of a.segments) {
       if (seg.kind === 'equal') continue;
       if (shown >= 200) {
-        lines.push(tr(`... 其余 ${a.diffSegments - shown} 段已省略`, `... ${a.diffSegments - shown} more segment(s) omitted`));
+        lines.push(t('msg.hex.moreSegmentsOmitted', { count: a.diffSegments - shown }));
         break;
       }
       lines.push(
@@ -1635,13 +1817,13 @@ async function exportHexSummary() {
       lines.push(`#${i + 1} 0x${toOffsetHex(r.startOffset)} .. 0x${toOffsetHex(r.startOffset + r.length - 1)} (${r.length} B)`);
     }
     if (s.diffRanges.length > cap) {
-      lines.push(tr(`... 其余 ${s.diffRanges.length - cap} 段已省略`, `... ${s.diffRanges.length - cap} more range(s) omitted`));
+      lines.push(t('msg.hex.moreRangesOmitted', { count: s.diffRanges.length - cap }));
     }
   }
   try {
     const saved = await saveExportReport('hex-diff-summary.txt', `${lines.join('\n')}\n`, 'Text Report', ['txt']);
     if (saved) {
-      emit('notify', tr(`已导出十六进制差异摘要：${saved}`, `Exported hex diff summary: ${saved}`), 'success');
+      emit('notify', t('msg.hex.exportedSummary', { path: saved }), 'success');
     }
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -1751,7 +1933,7 @@ onUnmounted(() => {
         {{ tr('上一页', 'Prev') }}
       </button>
       <span style="font-size: 11.5px; color: var(--text-secondary)">
-        {{ tr(`页 ${currentPageNum} / ${totalPages}`, `Page ${currentPageNum} / ${totalPages}`) }}
+        {{ t('msg.hex.pageOf', { current: currentPageNum, total: totalPages }) }}
       </span>
       <button
         class="btn sm"
@@ -1761,6 +1943,16 @@ onUnmounted(() => {
         {{ tr('下一页', 'Next') }}
       </button>
       <div class="toolbar-sep" />
+      <button
+        class="btn sm"
+        :class="{ active: showStructDrawer }"
+        :disabled="!hasLoadedData"
+        data-testid="btn-hex-struct-template"
+        :title="t('hex.adv.structTemplate')"
+        @click="toggleStructDrawer"
+      >
+        {{ t('hex.adv.structTemplate') }}
+      </button>
       <button
         class="btn sm"
         :disabled="!hasLoadedData || fileInfoLoading"
@@ -1827,16 +2019,58 @@ onUnmounted(() => {
         <button class="bm-x" :aria-label="tr('删除书签', 'Remove bookmark')" @click.stop="removeBookmark(bm.id)">×</button>
       </span>
       <div style="flex: 1" />
+      <span v-if="loading" class="stat-pill blue" data-testid="hex-scan-progress" role="status">
+        {{ t('hex.adv.scanProgress') }}<template v-if="scanProgressPct !== null"> ({{ scanProgressPct }}%)</template>
+      </span>
       <span v-if="resyncEnabled && alignedScan" class="stat-pill blue">
-        {{ tr(`重同步: ${alignedScan.resyncPoints} 次 · ${alignedScan.diffSegments} 差异段`, `Resync: ${alignedScan.resyncPoints} · ${alignedScan.diffSegments} diff segs`) }}
+        {{ t('msg.hex.resyncBadge', { resyncs: alignedScan.resyncPoints, segments: alignedScan.diffSegments }) }}
       </span>
       <span
-        v-if="resyncEnabled && alignedScan?.truncated"
+        v-if="scanTruncated"
         class="stat-pill amber"
-        :title="tr('文件超出重同步预览窗口，已仅对齐前部区间；关闭重同步可按偏移浏览完整文件', 'File exceeded resync window — only leading region aligned; disable Resync for full offset browsing')"
+        data-testid="hex-scan-truncated"
+        role="status"
       >
-        ⚠ {{ tr('重同步已截断', 'Resync Truncated') }}
+        ⚠ {{ t('hex.adv.scanTruncated') }}
       </span>
+      <button
+        class="btn xs"
+        data-testid="btn-hex-undo"
+        :disabled="hexUndoStack.length === 0 || hexEditBusy"
+        :title="`${t('hex.adv.undo')} (Ctrl+Z)`"
+        :aria-label="t('hex.adv.undo')"
+        @click="undoHexEdit"
+      >
+        ↶ {{ t('hex.adv.undo') }}
+      </button>
+      <button
+        class="btn xs"
+        data-testid="btn-hex-redo"
+        :disabled="hexRedoStack.length === 0 || hexEditBusy"
+        :title="`${t('hex.adv.redo')} (Ctrl+Y)`"
+        :aria-label="t('hex.adv.redo')"
+        @click="redoHexEdit"
+      >
+        ↷ {{ t('hex.adv.redo') }}
+      </button>
+      <button
+        class="btn xs"
+        data-testid="btn-hex-insert"
+        :disabled="!hasLoadedData || hexEditBusy"
+        :title="t('hex.adv.insertBytes')"
+        @click="insertBytesAtCursor"
+      >
+        + {{ t('hex.adv.insertBytes') }}
+      </button>
+      <button
+        class="btn xs"
+        data-testid="btn-hex-delete"
+        :disabled="!hasLoadedData || hexEditBusy"
+        :title="t('hex.adv.deleteBytes')"
+        @click="deleteSelectedBytes"
+      >
+        − {{ t('hex.adv.deleteBytes') }}
+      </button>
       <button class="btn xs" @click="copySelectedBytesAcross('lr')">{{ tr('复制字节 →', 'Copy →') }}</button>
       <button class="btn xs" @click="copySelectedBytesAcross('rl')">{{ tr('← 复制字节', '← Copy') }}</button>
       <button class="btn xs" :title="t('hexFillTitle')" @click="fillSelectionWithByte">{{ t('hexFillBtn') }}</button>
@@ -1897,8 +2131,9 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Dual Hex + ASCII Grid -->
-    <div v-if="hasLoadedData" ref="scrollEl" class="hex-scroll" :class="{ 'no-select': isDragging }">
+    <!-- Dual Hex + ASCII Grid + Optional Binary Structure Drawer -->
+    <div v-if="hasLoadedData" class="hex-main-body">
+      <div ref="scrollEl" class="hex-scroll" :class="{ 'no-select': isDragging }">
       <div class="hex-row header" :style="gridStyle">
         <div class="hx-off">{{ resyncEnabled ? tr('左偏移', 'L Offset') : tr('偏移', 'Offset') }}</div>
         <div class="hx-bytes">
@@ -2003,6 +2238,81 @@ onUnmounted(() => {
           >{{ toAscii(c.rb) }}</span>
         </div>
       </div>
+      </div>
+
+      <aside
+        v-if="showStructDrawer"
+        class="hex-struct-drawer"
+        data-testid="hex-struct-drawer"
+        role="region"
+        :aria-label="t('hex.adv.structTemplate')"
+      >
+        <div class="hex-struct-head">
+          <strong>{{ t('hex.adv.structTemplate') }}</strong>
+          <span v-if="structReport?.formatName" class="stat-pill blue mono">{{ structReport.formatName }}</span>
+          <div style="flex: 1" />
+          <div class="hex-struct-side-switch">
+            <button
+              type="button"
+              class="btn xs"
+              :class="{ active: structSide === 'left' }"
+              @click="setStructSide('left')"
+            >
+              {{ t('leftSide') }}
+            </button>
+            <button
+              type="button"
+              class="btn xs"
+              :class="{ active: structSide === 'right' }"
+              @click="setStructSide('right')"
+            >
+              {{ t('rightSide') }}
+            </button>
+          </div>
+          <button
+            type="button"
+            class="btn xs ghost"
+            :aria-label="t('close')"
+            @click="showStructDrawer = false"
+          >
+            <Icon name="close" :size="12" />
+          </button>
+        </div>
+        <div class="hex-struct-body">
+          <div v-if="structLoading" class="hex-struct-empty">
+            {{ t('hex.adv.scanProgress') }}
+          </div>
+          <div v-else-if="flatStructNodes.length === 0" class="hex-struct-empty">
+            {{ t('hex.adv.structEmpty') }}
+          </div>
+          <div v-else class="hex-struct-tree" role="tree">
+            <div
+              v-for="item in flatStructNodes"
+              :key="item.key"
+              class="hex-struct-row"
+              role="treeitem"
+              :aria-expanded="item.hasChildren ? item.isExpanded : undefined"
+              :style="{ paddingInlineStart: `${8 + item.depth * 14}px` }"
+              @click="jumpToStructNode(item.node)"
+            >
+              <button
+                v-if="item.hasChildren"
+                type="button"
+                class="hex-struct-toggle"
+                :aria-label="item.node.name"
+                @click.stop="toggleStructNode(item.key)"
+              >
+                {{ item.isExpanded ? '▾' : '▸' }}
+              </button>
+              <span v-else class="hex-struct-leaf-spacer" aria-hidden="true" />
+              <span class="hex-struct-name" :title="item.node.name">{{ item.node.name }}</span>
+              <span class="hex-struct-type mono">{{ item.node.fieldType }}</span>
+              <span class="hex-struct-off mono">0x{{ toOffsetHex(item.node.offset) }}</span>
+              <span class="hex-struct-val mono" :title="item.node.valueDisplay">{{ item.node.valueDisplay }}</span>
+            </div>
+          </div>
+        </div>
+      </aside>
     </div>
 
     <div v-else class="empty-state">
@@ -2132,12 +2442,123 @@ onUnmounted(() => {
   font-size: 12px;
   line-height: 1;
 }
+.hex-main-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
 .hex-scroll {
   flex: 1;
+  min-width: 0;
   overflow: auto;
   font-family: var(--font-mono);
   font-size: 12.2px;
   background: var(--bg-panel);
+}
+.hex-struct-drawer {
+  width: 340px;
+  min-width: 260px;
+  max-width: 44%;
+  display: flex;
+  flex-direction: column;
+  border-inline-start: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+.hex-struct-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.hex-struct-side-switch {
+  display: inline-flex;
+  gap: 3px;
+}
+.hex-struct-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--bg-panel);
+}
+.hex-struct-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.hex-struct-tree {
+  display: flex;
+  flex-direction: column;
+}
+.hex-struct-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+  padding-inline-end: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.hex-struct-row:hover {
+  background: var(--bg-hover);
+}
+.hex-struct-toggle {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.hex-struct-toggle:hover {
+  background: var(--bg-elevated);
+  color: var(--accent);
+}
+.hex-struct-leaf-spacer {
+  width: 16px;
+  flex-shrink: 0;
+}
+.hex-struct-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 120px;
+}
+.hex-struct-type {
+  font-size: 11px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+.hex-struct-off {
+  font-size: 11px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.hex-struct-val {
+  font-size: 11px;
+  color: var(--text-secondary);
+  margin-inline-start: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 110px;
 }
 .hex-scroll.no-select {
   user-select: none;

@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "ClearDiff メインモジュール"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff ローカル・オフライン対応のファイルおよびフォルダー比較・マージツール"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "ClearDiff で比較"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "ClearDiff の左側に設定"
+    }
+  ]
+}

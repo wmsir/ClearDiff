@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "الوحدة الرئيسية لتطبيق ClearDiff"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff – أداة محلية تعمل دون إنترنت لمقارنة ودمج الملفات والمجلدات"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "المقارنة باستخدام ClearDiff"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "تعيين كجانب أيسر في ClearDiff"
+    }
+  ]
+}

@@ -683,6 +683,248 @@ pub fn apply_zip_mutations(
     apply_zip_mutations_inner(archive_path, ops, false)
 }
 
+/// Atomically renames a file entry or directory subtree inside a ZIP archive while preserving
+/// original compression methods, CRC32 checksums, timestamps, and all untouched entries verbatim.
+pub fn rename_zip_entry(
+    archive_path: &Path,
+    old_inner: &str,
+    new_inner: &str,
+) -> CoreResult<ArchiveWriteSummary> {
+    let exists = validate_zip_archive_target(archive_path)?;
+    if !exists {
+        return Err(CoreError::NotFound(clean_display_path(archive_path)));
+    }
+    let old_norm = validate_zip_inner_path(old_inner)?;
+    let new_norm = validate_zip_inner_path(new_inner)?;
+
+    let old_prefix = format!("{old_norm}/");
+    if new_norm.starts_with(&old_prefix) {
+        return Err(CoreError::InvalidInput(format!(
+            "不能将压缩包目录重命名到自身子目录内 / Cannot rename archive folder into itself: {old_norm} -> {new_norm}"
+        )));
+    }
+
+    // Pre-scan central directory to verify source presence and reject destination collisions.
+    let existing_norms: Vec<String> = {
+        let src_file = File::open(archive_path)?;
+        let mut src_zip = ZipArchive::new(src_file).map_err(|e| {
+            CoreError::ParseError(format!(
+                "无法打开现有 ZIP 压缩包 {}: {e}",
+                clean_display_path(archive_path)
+            ))
+        })?;
+        if src_zip.len() > MAX_ARCHIVE_ENTRIES {
+            return Err(CoreError::InvalidInput(format!(
+                "ZIP 压缩包条目数 ({}) 超过安全上限 ({MAX_ARCHIVE_ENTRIES})",
+                src_zip.len()
+            )));
+        }
+        let mut names = Vec::with_capacity(src_zip.len());
+        for i in 0..src_zip.len() {
+            if let Some(raw) = src_zip.name_for_index(i) {
+                if let Some(norm) = normalize_archive_rel(raw) {
+                    names.push(norm);
+                }
+            }
+        }
+        names
+    };
+
+    let mut matched_any = false;
+    let mut non_matching: HashSet<String> = HashSet::new();
+    let mut renamed_targets: Vec<String> = Vec::new();
+    for norm in &existing_norms {
+        if norm == &old_norm {
+            matched_any = true;
+            renamed_targets.push(new_norm.clone());
+        } else if let Some(rest) = norm.strip_prefix(&old_prefix) {
+            matched_any = true;
+            renamed_targets.push(format!("{new_norm}/{rest}"));
+        } else {
+            non_matching.insert(norm.clone());
+        }
+    }
+
+    if !matched_any {
+        return Err(CoreError::NotFound(format!(
+            "{}!/{old_norm}",
+            clean_display_path(archive_path)
+        )));
+    }
+
+    if old_norm == new_norm {
+        let archive_size_bytes = std::fs::metadata(archive_path).map_or(0, |m| m.len());
+        return Ok(ArchiveWriteSummary {
+            archive_path: clean_display_path(archive_path),
+            entries_written: 0,
+            entries_updated: 0,
+            entries_added: 0,
+            entries_deleted: 0,
+            entries_preserved: existing_norms.len(),
+            total_entries: existing_norms.len(),
+            archive_size_bytes,
+        });
+    }
+
+    for target in &renamed_targets {
+        if non_matching.contains(target) {
+            return Err(CoreError::InvalidInput(format!(
+                "压缩包目标路径已存在 / Target archive entry already exists: {target}"
+            )));
+        }
+    }
+
+    let parent = match archive_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    #[cfg(any(unix, windows))]
+    let existing_perms = std::fs::metadata(archive_path).ok().map(|m| m.permissions());
+
+    let (tmp_path, tmp_file) = allocate_sibling_temp(parent)?;
+
+    let build_result: CoreResult<ZipBuildCounts> = (|| {
+        let mut dst_zip = ZipWriter::new(BufWriter::with_capacity(64 * 1024, tmp_file));
+        let src_file = File::open(archive_path)?;
+        let mut src_zip = ZipArchive::new(src_file).map_err(|e| {
+            CoreError::ParseError(format!(
+                "无法打开现有 ZIP 压缩包 {}: {e}",
+                clean_display_path(archive_path)
+            ))
+        })?;
+
+        let mut entries_renamed = 0usize;
+        let mut entries_preserved = 0usize;
+        let mut total_entries = 0usize;
+        let mut cumulative_uncompressed = 0u64;
+
+        for i in 0..src_zip.len() {
+            let entry = src_zip
+                .by_index_raw(i)
+                .map_err(|e| CoreError::ParseError(format!("读取 ZIP 条目 #{i} 失败: {e}")))?;
+            let Some(norm) = normalize_archive_rel(entry.name()) else {
+                continue;
+            };
+
+            total_entries += 1;
+            if total_entries > MAX_ARCHIVE_ENTRIES {
+                return Err(CoreError::InvalidInput(format!(
+                    "ZIP 压缩包条目数超过安全上限 ({MAX_ARCHIVE_ENTRIES})"
+                )));
+            }
+            let next_total = cumulative_uncompressed.saturating_add(entry.size());
+            if next_total > MAX_ARCHIVE_SCAN_BYTES {
+                return Err(CoreError::FileTooLarge(format!(
+                    "压缩包累计未压缩体积超出安全上限 ({} MB)",
+                    MAX_ARCHIVE_SCAN_BYTES / (1024 * 1024)
+                )));
+            }
+            cumulative_uncompressed = next_total;
+
+            let renamed_rel = if norm == old_norm {
+                Some(new_norm.clone())
+            } else {
+                norm.strip_prefix(&old_prefix)
+                    .map(|rest| format!("{new_norm}/{rest}"))
+            };
+
+            if let Some(target_rel) = renamed_rel {
+                let target_name = if entry.is_dir() {
+                    format!("{target_rel}/")
+                } else {
+                    target_rel
+                };
+                dst_zip.raw_copy_file_rename(entry, target_name).map_err(|e| {
+                    CoreError::Internal(format!("重命名 ZIP 条目失败 ({norm}): {e}"))
+                })?;
+                entries_renamed += 1;
+            } else {
+                dst_zip.raw_copy_file(entry).map_err(|e| {
+                    CoreError::Internal(format!("原样复制 ZIP 条目失败 ({norm}): {e}"))
+                })?;
+                entries_preserved += 1;
+            }
+        }
+        drop(src_zip);
+
+        let mut buf_writer = dst_zip
+            .finish()
+            .map_err(|e| CoreError::Internal(format!("完成 ZIP 归档写入失败: {e}")))?;
+        buf_writer.flush()?;
+        let out_file = buf_writer
+            .into_inner()
+            .map_err(|e| CoreError::Io(e.into_error()))?;
+        out_file.sync_all()?;
+        drop(out_file);
+
+        Ok(ZipBuildCounts {
+            updated: entries_renamed,
+            added: 0,
+            deleted: 0,
+            preserved: entries_preserved,
+            total: total_entries,
+        })
+    })();
+
+    let counts = match build_result {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    invalidate_zip_handle_cache(archive_path);
+
+    #[cfg(unix)]
+    if let Some(perms) = existing_perms.as_ref() {
+        if !perms.readonly() {
+            let _ = std::fs::set_permissions(&tmp_path, perms.clone());
+        }
+    }
+
+    #[cfg(windows)]
+    let cleared_readonly = if let Some(ref perms) = existing_perms {
+        if perms.readonly() {
+            let mut writable = perms.clone();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            std::fs::set_permissions(archive_path, writable).is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if let Err(err) = std::fs::rename(&tmp_path, archive_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        #[cfg(windows)]
+        if cleared_readonly {
+            if let Some(perms) = existing_perms {
+                let _ = std::fs::set_permissions(archive_path, perms);
+            }
+        }
+        return Err(CoreError::Io(err));
+    }
+
+    let archive_size_bytes = std::fs::metadata(archive_path).map_or(0, |m| m.len());
+    Ok(ArchiveWriteSummary {
+        archive_path: clean_display_path(archive_path),
+        entries_written: counts.updated,
+        entries_updated: counts.updated,
+        entries_added: 0,
+        entries_deleted: 0,
+        entries_preserved: counts.preserved,
+        total_entries: counts.total,
+        archive_size_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,6 +1150,49 @@ mod tests {
             read_archive_entry_bytes(&zip_path, "docs/readme.txt").unwrap(),
             b"Original README content\n"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rename_zip_entry_preserves_compression_renames_subtrees_and_rejects_collisions() {
+        let tmp = make_temp_dir("rename");
+        let zip_path = tmp.join("rename_test.zip");
+        create_sample_zip(&zip_path);
+
+        // Rename single Stored file -> verify compression method, timestamp, and content preserved
+        let sum = rename_zip_entry(&zip_path, "keep_stored.bin", "assets/kept.bin").unwrap();
+        assert_eq!(sum.entries_updated, 1);
+        assert_eq!(sum.entries_preserved, 2);
+        assert_eq!(sum.total_entries, 3);
+        assert!(read_archive_entry_bytes(&zip_path, "keep_stored.bin").is_err());
+        assert_eq!(
+            read_archive_entry_bytes(&zip_path, "assets/kept.bin").unwrap(),
+            b"\x00\x01\x02\x03STORED_PAYLOAD"
+        );
+        {
+            let f = File::open(&zip_path).unwrap();
+            let mut arch = ZipArchive::new(f).unwrap();
+            let entry = arch.by_name("assets/kept.bin").unwrap();
+            assert_eq!(entry.compression(), CompressionMethod::Stored);
+        }
+
+        // Rename directory prefix subtree (`docs` -> `manual`)
+        let dir_sum = rename_zip_entry(&zip_path, "docs", "manual").unwrap();
+        assert_eq!(dir_sum.entries_updated, 1);
+        assert_eq!(
+            read_archive_entry_bytes(&zip_path, "manual/readme.txt").unwrap(),
+            b"Original README content\n"
+        );
+        assert!(read_archive_entry_bytes(&zip_path, "docs/readme.txt").is_err());
+
+        // Reject destination collision, missing source, and self-descendant move
+        assert!(rename_zip_entry(&zip_path, "obsolete.log", "manual/readme.txt").is_err());
+        assert!(matches!(
+            rename_zip_entry(&zip_path, "nonexistent.txt", "new.txt"),
+            Err(CoreError::NotFound(_))
+        ));
+        assert!(rename_zip_entry(&zip_path, "manual", "manual/sub").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

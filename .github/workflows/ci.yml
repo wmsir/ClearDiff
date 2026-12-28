@@ -61,6 +61,7 @@ jobs:
           npm ci
           npm run lint
           npm test
+          npm run test:components
           npm run build
 
       - name: Run real-browser Playwright E2E regression suite

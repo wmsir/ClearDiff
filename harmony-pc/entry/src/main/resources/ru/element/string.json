@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Основной модуль ClearDiff"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff — локальный офлайн-инструмент для сравнения и объединения файлов и папок"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "Сравнить в ClearDiff"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "Выбрать как левую сторону в ClearDiff"
+    }
+  ]
+}

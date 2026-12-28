@@ -688,10 +688,22 @@ fn parse_cli_args_from(raw: &[String], cwd: Option<&Path>) -> Option<CliLaunchAr
     shell_integration::build_launch_args_from_paths(&raw_args)
 }
 
-fn parse_cli_args() -> Option<CliLaunchArgs> {
+fn detect_single_license_launch_arg(raw: &[String], cwd: Option<&Path>) -> Option<String> {
+    let raw_args = collect_gui_positional_args(raw, cwd);
+    if raw_args.len() == 1 && shell_integration::is_license_file_path(&raw_args[0]) {
+        Some(raw_args[0].clone())
+    } else {
+        None
+    }
+}
+
+fn parse_cli_launch() -> (Option<CliLaunchArgs>, Option<String>) {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let cwd = std::env::current_dir().ok();
-    parse_cli_args_from(&raw, cwd.as_deref())
+    if let Some(lic) = detect_single_license_launch_arg(&raw, cwd.as_deref()) {
+        return (None, Some(lic));
+    }
+    (parse_cli_args_from(&raw, cwd.as_deref()), None)
 }
 
 #[cfg(target_os = "windows")]
@@ -745,20 +757,25 @@ fn install_webview2_permission_guard(app: &tauri::App) {
 pub fn run() {
     // Dispatch OS context-menu verbs before headless CLI parsing so paths named `-o` or `--report=...`
     // passed via right-click `--shell-compare` never trigger headless mode.
-    let cli_launch = match shell_integration::handle_shell_cli_early() {
+    let (cli_launch, initial_license_import) = match shell_integration::handle_shell_cli_early() {
         shell_integration::ShellEarlyAction::Exit(code) => std::process::exit(code),
-        shell_integration::ShellEarlyAction::LaunchGui(args) => Some(args),
+        shell_integration::ShellEarlyAction::LaunchGui(args) => (Some(args), None),
+        shell_integration::ShellEarlyAction::ImportLicense(path) => (None, Some(path)),
         shell_integration::ShellEarlyAction::Normal => {
             if let Some(exit_code) = cli::try_run_headless() {
                 std::process::exit(exit_code);
             }
-            let parsed = parse_cli_args();
-            if let Some(ref args) = parsed {
+            let (parsed, lic_path) = parse_cli_launch();
+            if let Some(ref lp) = lic_path {
+                if shell_integration::try_forward_license_to_running_instance(lp) {
+                    std::process::exit(0);
+                }
+            } else if let Some(ref args) = parsed {
                 if shell_integration::try_forward_compare_to_running_instance(args) {
                     std::process::exit(0);
                 }
             }
-            parsed
+            (parsed, lic_path)
         }
     };
 
@@ -852,6 +869,9 @@ pub fn run() {
                 });
             }
             let app_state = AppState::new(workspace_dir, portable, cli_launch);
+            if let Some(lic_path) = initial_license_import {
+                app_state.enqueue_initial_license_import(lic_path);
+            }
 
             #[cfg(target_os = "macos")]
             {
@@ -889,6 +909,7 @@ pub fn run() {
             commands::export_diagnostics_cmd,
             commands::get_cli_launch_args_cmd,
             commands::drain_pending_open_compares_cmd,
+            commands::drain_pending_license_imports_cmd,
             commands::read_clipboard_text_cmd,
             commands::write_clipboard_text_cmd,
             commands::get_shell_integration_status_cmd,
@@ -914,12 +935,15 @@ pub fn run() {
             commands::read_text_file_cmd,
             commands::read_large_text_window_cmd,
             commands::find_next_large_text_diff_window_cmd,
-            commands::read_archive_text_entry_cmd,
+            commands::search_large_text_file_cmd,
+            commands::apply_large_text_window_edits_cmd,
+            commands::export_large_text_patch_cmd,
             commands::save_text_file_cmd,
             commands::diff_texts_cmd,
             commands::merge_three_way_cmd,
             commands::parse_unified_patch_cmd,
             commands::apply_unified_patch_cmd,
+            commands::apply_patch_to_directory_cmd,
             commands::export_unified_patch_cmd,
             commands::export_text_diff_html_cmd,
             commands::compare_folders_cmd,
@@ -934,13 +958,17 @@ pub fn run() {
             commands::export_folder_diff_html_cmd,
             commands::save_folder_snapshot_cmd,
             commands::compare_table_files_cmd,
+            commands::compare_workbook_sheets_cmd,
             commands::compare_table_texts_cmd,
             commands::save_table_cell_edits_cmd,
+            commands::apply_table_structural_edits_cmd,
             commands::export_table_diff_html_cmd,
             commands::scan_hex_diff_cmd,
             commands::read_hex_page_cmd,
             commands::find_hex_pattern_cmd,
             commands::patch_hex_file_cmd,
+            commands::apply_hex_edits_cmd,
+            commands::inspect_binary_structure_cmd,
             commands::find_next_hex_diff_cmd,
             commands::scan_hex_aligned_cmd,
             commands::read_hex_dual_slice_cmd,
@@ -971,6 +999,13 @@ pub fn run() {
             commands::get_git_status_entries_cmd,
             commands::stage_git_file_cmd,
             commands::unstage_git_file_cmd,
+            commands::git_commit_staged_cmd,
+            commands::git_stage_hunk_cmd,
+            commands::git_stash_push_cmd,
+            commands::git_stash_apply_cmd,
+            commands::git_stash_pop_cmd,
+            commands::git_stash_drop_cmd,
+            commands::git_list_submodules_cmd,
             commands::get_license_status_cmd,
             commands::activate_license_cmd,
             commands::remove_license_cmd,
@@ -1003,8 +1038,14 @@ pub fn run() {
             commands::write_archive_entry_cmd,
             commands::copy_file_into_archive_cmd,
             commands::delete_archive_entry_cmd,
+            commands::rename_archive_entry_cmd,
+            commands::list_nested_archive_entries_cmd,
             commands::list_portable_devices_cmd,
             commands::list_remote_dir_cmd,
+            commands::rename_remote_entry_cmd,
+            commands::import_ssh_known_hosts_cmd,
+            commands::parse_ssh_config_cmd,
+            commands::load_aws_profile_cmd,
             commands::sync_remote_to_remote_cmd,
             commands::compare_semantic_code_cmd,
             commands::checkout_floating_seat_cmd,
@@ -1058,7 +1099,9 @@ pub fn run() {
                         macos_bookmarks::remember_path(&state.workspace_dir, p);
                     }
                 }
-                if let Some(args) = shell_integration::build_launch_args_from_paths(&paths) {
+                if paths.len() == 1 && shell_integration::is_license_file_path(&paths[0]) {
+                    shell_integration::dispatch_license_import(app_handle, paths[0].clone());
+                } else if let Some(args) = shell_integration::build_launch_args_from_paths(&paths) {
                     shell_integration::dispatch_open_compare(app_handle, args);
                 }
             }
@@ -1154,6 +1197,16 @@ mod tests {
             .expect("single folder arg should open FolderCompare");
         assert_eq!(dir_res.kind, cleardiff_core::SessionKind::FolderCompare);
         assert!(dir_res.right_path.is_empty());
+
+        let snap_res = parse_cli_args_from(&["baseline.cdsnap".to_string()], Some(&cwd))
+            .expect("single .cdsnap arg should open FolderCompare");
+        assert_eq!(snap_res.kind, cleardiff_core::SessionKind::FolderCompare);
+        assert!(snap_res.left_path.ends_with("baseline.cdsnap"));
+
+        assert!(parse_cli_args_from(&["corp.cdlic".to_string()], Some(&cwd)).is_none());
+        let lic = detect_single_license_launch_arg(&["corp.cdlic".to_string()], Some(&cwd))
+            .expect("single .cdlic should produce license import launch path");
+        assert!(lic.ends_with("corp.cdlic"));
 
         assert!(parse_cli_args_from(&[], Some(&cwd)).is_none());
     }

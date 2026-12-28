@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { tr } from '../i18n';
+import { t, tr } from '../i18n';
 import { diffTexts } from '../api/ipc';
 import type { DiffRowKind, InlineSpan, WhitespaceRule } from '../api/types';
 import { countLines, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
@@ -1977,9 +1977,9 @@ defineExpose({
         v-if="debouncedFindQuery"
         class="stat-pill"
         :class="totalMatchCount > 0 ? 'amber' : 'red'"
-        :title="tr(`匹配分布在 ${matchedRowSet.size} 行`, `Matches across ${matchedRowSet.size} rows`)"
+        :title="t('msg.diff.matchesAcrossRows', { count: matchedRowSet.size })"
       >
-        {{ tr(`${totalMatchCount} 处匹配`, `${totalMatchCount} matches`) }}
+        {{ t('msg.diff.totalMatches', { count: totalMatchCount }) }}
       </span>
       <button
         class="btn sm"
@@ -2027,7 +2027,7 @@ defineExpose({
         <div class="pane-hdr left">
           <span class="side-pill left">{{ tr('左', 'L') }}</span>
           <span class="pane-label mono" :title="leftLabel">{{ leftLabel || tr('左侧基准', 'Left Base') }}</span>
-          <span class="pane-meta">{{ tr(`${leftLineCount} 行`, `${leftLineCount} lines`) }}</span>
+          <span class="pane-meta">{{ t('msg.diff.lineCount', { count: leftLineCount }) }}</span>
           <span v-if="diffResult && diffResult.stats.leftOnlyLines > 0" class="stat-pill red">
             -{{ diffResult.stats.leftOnlyLines }}
           </span>
@@ -2062,7 +2062,7 @@ defineExpose({
           >
             {{ tr('快速模式', 'Fast Mode') }}
           </span>
-          <span class="pane-meta">{{ tr(`${rightLineCount} 行`, `${rightLineCount} lines`) }}</span>
+          <span class="pane-meta">{{ t('msg.diff.lineCount', { count: rightLineCount }) }}</span>
           <span v-if="diffResult && diffResult.stats.rightOnlyLines > 0" class="stat-pill green">
             +{{ diffResult.stats.rightOnlyLines }}
           </span>
@@ -2159,12 +2159,7 @@ defineExpose({
                 >
                   <span class="fold-dots">⋯</span>
                   <span class="fold-text">
-                    {{
-                      tr(
-                        `展开 ${(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).count} 行未变更代码`,
-                        `Expand ${(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).count} unchanged lines`,
-                      )
-                    }}
+                    {{ t('msg.diff.expandUnchanged', { count: (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).count }) }}
                   </span>
                   <span
                     v-if="
@@ -2238,12 +2233,7 @@ defineExpose({
                         )
                       "
                     >
-                      ⇄ {{
-                        tr(
-                          `移至 R${leftMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.rightStartLine}`,
-                          `Moved → R${leftMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.rightStartLine}`,
-                        )
-                      }}
+                      ⇄ {{ t('msg.diff.movedToRight', { line: leftMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.rightStartLine }) }}
                     </button>
                     <span class="code-line-inner" :style="codeInnerStyle">
                       <template v-if="(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftSpans">
@@ -2302,12 +2292,7 @@ defineExpose({
                             ? 'dk-moved'
                             : `dk-${hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.kind}`
                         "
-                        :title="
-                          tr(
-                            `差异块 #${hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.id + 1}`,
-                            `Diff hunk #${hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.id + 1}`,
-                          )
-                        "
+                        :title="t('msg.diff.hunkNum', { num: hunkStartRowMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.id + 1 })"
                       />
                     </template>
                   </div>
@@ -2398,12 +2383,7 @@ defineExpose({
                         )
                       "
                     >
-                      ⇄ {{
-                        tr(
-                          `来自 L${rightMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.leftStartLine}`,
-                          `From L${rightMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.leftStartLine}`,
-                        )
-                      }}
+                      ⇄ {{ t('msg.diff.movedFromLeft', { line: rightMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.leftStartLine }) }}
                     </button>
                     <input
                       v-if="isEditingRight((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)"
@@ -2461,12 +2441,7 @@ defineExpose({
                 >
                   <span class="fold-dots">⋯</span>
                   <span class="fold-text">
-                    {{
-                      tr(
-                        `展开 ${(unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).count} 行未变更代码`,
-                        `Expand ${(unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).count} unchanged lines`,
-                      )
-                    }}
+                    {{ t('msg.diff.expandUnchanged', { count: (unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).count }) }}
                   </span>
                   <span
                     v-if="

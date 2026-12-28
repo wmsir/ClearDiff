@@ -364,6 +364,19 @@ export function tr(zh: string, enFallback: string): string {
   return enFallback;
 }
 
+export function selectBilingualLegalText(zh: string, enFallback: string): string {
+  void localeLoadVersion.value;
+  const loc = activeLocale.value;
+  if (loc === 'zh-CN') return zh;
+  if (loc === 'zh-TW') {
+    if (!LOCALE_MESSAGES['zh-TW']) {
+      void ensureLocaleLoaded('zh-TW');
+    }
+    return zhHansToZhHant(zh);
+  }
+  return enFallback;
+}
+
 /**
  * Formats bilingual backend error/status messages (`"中文提示 / English message"`) strictly into
  * the active UI language so non-Chinese users never see raw Chinese characters and zh-TW users see

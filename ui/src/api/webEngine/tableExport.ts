@@ -8,6 +8,7 @@ import type {
 } from '../types';
 import { htmlLangTag, t, tr as trWeb } from '../../i18n';
 import { isXlsxPath, parseXlsxSheet } from '../zipXlsxWeb';
+import { isOdsPath, parseOdsSheet } from './archiveXlsx';
 import { assertFullReadableWeb } from './bridgeDemo';
 import { readRawBytesWeb, readTextFileWeb, saveTextFileWeb } from './encodingBinary';
 import { lcsDiffOps } from './textDiffAlgo';
@@ -343,6 +344,18 @@ export async function compareTableFilesWeb(
       await assertFullReadableWeb(path);
       const bytes = await readRawBytesWeb(path);
       const parsed = await parseXlsxSheet(bytes, requestedSheet);
+      const { headers, rows } = matrixFromGrid(parsed.rows, opts.hasHeader);
+      return {
+        headers,
+        rows,
+        sheets: parsed.sheetNames,
+        activeSheet: parsed.activeSheet,
+      };
+    }
+    if (isOdsPath(path)) {
+      await assertFullReadableWeb(path);
+      const bytes = await readRawBytesWeb(path);
+      const parsed = await parseOdsSheet(bytes, requestedSheet);
       const { headers, rows } = matrixFromGrid(parsed.rows, opts.hasHeader);
       return {
         headers,

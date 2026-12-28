@@ -513,6 +513,11 @@ LangString choowHowToInstall 0 ""
   !include "${FWPT_WINDOWS_DIR}\licenses.nsh"
 !endif
 
+!if "${DISPLAYLANGUAGESELECTOR}" == "true"
+  Var FWPT_LangDlgTitle
+  Var FWPT_LangDlgInfo
+!endif
+
 Function .onInit
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
@@ -530,6 +535,9 @@ Function .onInit
   ${EndIf}
 
   !if "${DISPLAYLANGUAGESELECTOR}" == "true"
+    !ifmacrodef FWPT_SET_LANGDLL_TEXT
+      !insertmacro FWPT_SET_LANGDLL_TEXT
+    !endif
     !insertmacro MUI_LANGDLL_DISPLAY
   !endif
 

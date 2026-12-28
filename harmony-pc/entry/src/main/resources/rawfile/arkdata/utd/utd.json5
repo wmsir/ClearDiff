@@ -1,0 +1,32 @@
+{
+  "UniformDataTypeDeclarations": [
+    {
+      "TypeId": "cn.fwpt.cleardiff.snapshot",
+      "BelongingToTypes": [
+        "general.json"
+      ],
+      "FilenameExtensions": [
+        ".cdsnap"
+      ],
+      "MIMETypes": [
+        "application/x-cleardiff-snapshot"
+      ],
+      "Description": "ClearDiff Directory Snapshot",
+      "ReferenceURL": "https://fwpt.cn/cleardiff.html"
+    },
+    {
+      "TypeId": "cn.fwpt.cleardiff.license",
+      "BelongingToTypes": [
+        "general.plain-text"
+      ],
+      "FilenameExtensions": [
+        ".cdlic"
+      ],
+      "MIMETypes": [
+        "application/x-cleardiff-license"
+      ],
+      "Description": "ClearDiff License Certificate",
+      "ReferenceURL": "https://fwpt.cn/cleardiff.html"
+    }
+  ]
+}

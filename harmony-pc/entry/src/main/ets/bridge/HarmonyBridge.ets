@@ -10,7 +10,10 @@ const TAG = 'ClearDiffBridge';
 const MAX_BRIDGE_READ_BYTES = 64 * 1024 * 1024;
 const MAX_BRIDGE_WRITE_BYTES = 64 * 1024 * 1024;
 const MAX_BRIDGE_SLICE_BYTES = 2 * 1024 * 1024;
+const MAX_BRIDGE_CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_STORAGE_BYTES = 5 * 1024 * 1024;
+const MAX_TRASH_ENTRIES = 500;
+const MAX_STAT_PATHS = 512;
 const MAX_ENTRY_NAME_LEN = 255;
 const MAX_PENDING_OPEN_QUEUE = 8;
 const MAX_PATCH_RUNS = 100000;
@@ -55,6 +58,30 @@ interface DirListResultDto {
 }
 
 interface FileStatDto {
+  size: number;
+  modifiedMs: number;
+  isDir: boolean;
+}
+
+export interface FileChunkDto {
+  base64: string;
+  bytesRead: number;
+  fileSize: number;
+  eof: boolean;
+}
+
+interface TrashManifestEntryDto {
+  id: string;
+  originalPath: string;
+  trashPath: string;
+  isDir: boolean;
+  size: number;
+  deletedAt: number;
+}
+
+interface PathStatItemDto {
+  path: string;
+  exists: boolean;
   size: number;
   modifiedMs: number;
   isDir: boolean;
@@ -367,7 +394,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.7.0';
+  readonly appVersion: string = '1.8.0';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -376,6 +403,7 @@ export class HarmonyBridge {
   private persistedRestored: boolean = false;
   private activationPromise: Promise<void> | null = null;
   private pendingRevokePromise: Promise<void> | null = null;
+  private scanCancelled: boolean = false;
 
   getPlatform(): string {
     return 'harmonyos-pc';
@@ -1294,6 +1322,184 @@ export class HarmonyBridge {
     }
   }
 
+  /** 分块读取文件（单次上限 4 MB），返回 Base64、本次读取字节数、总大小与 EOF 标记 */
+  async readFileChunkBase64(uriOrPath: string, offset: number, length: number): Promise<FileChunkDto> {
+    await this.ensurePersistedGrantsActivated();
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+    const safeLen = Math.min(MAX_BRIDGE_CHUNK_BYTES, Math.max(0, Math.floor(Number(length) || 0)));
+    const file = this.openAuthorized(uriOrPath, fs.OpenMode.READ_ONLY, MSG_CANNOT_READ);
+    try {
+      const stat = await fs.stat(file.fd);
+      const fileSize = stat.size;
+      if (safeLen === 0 || safeOffset >= fileSize) {
+        const emptyDto: FileChunkDto = {
+          base64: '',
+          bytesRead: 0,
+          fileSize,
+          eof: safeOffset >= fileSize
+        };
+        return emptyDto;
+      }
+      const toRead = Math.min(safeLen, fileSize - safeOffset);
+      const out = new Uint8Array(toRead);
+      let totalRead = 0;
+      const subChunkSize = Math.min(toRead, 1024 * 1024);
+      const subBuf = new ArrayBuffer(subChunkSize);
+      while (totalRead < toRead) {
+        const want = Math.min(subChunkSize, toRead - totalRead);
+        const n = await fs.read(file.fd, subBuf, { offset: safeOffset + totalRead, length: want });
+        if (n <= 0) break;
+        out.set(new Uint8Array(subBuf, 0, n), totalRead);
+        totalRead += n;
+      }
+      const helper = new util.Base64Helper();
+      const base64 = totalRead > 0 ? helper.encodeToStringSync(out.subarray(0, totalRead)) : '';
+      const dto: FileChunkDto = {
+        base64,
+        bytesRead: totalRead,
+        fileSize,
+        eof: safeOffset + totalRead >= fileSize || totalRead === 0
+      };
+      return dto;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'readFileChunkBase64 failed: %{private}s', String(err));
+      throw new Error(MSG_CANNOT_READ);
+    } finally {
+      this.safeClose(file);
+    }
+  }
+
+  /** 分块写入文件（单次上限 4 MB），支持指定偏移量写入与可选截断 */
+  async writeFileChunkBase64(uriOrPath: string, offset: number, contentBase64: string, truncate: boolean): Promise<number> {
+    await this.ensurePersistedGrantsActivated();
+    const rawOffset = Number(offset);
+    if (!Number.isFinite(rawOffset) || rawOffset < 0 || Math.floor(rawOffset) !== rawOffset) {
+      throw new Error('分块写入偏移量无效 / Invalid chunk write offset');
+    }
+    const safeOffset = rawOffset;
+    if (typeof contentBase64 !== 'string' || contentBase64.length > Math.ceil(MAX_BRIDGE_CHUNK_BYTES * 4 / 3) + 16) {
+      throw new Error('单次分块写入超过 4 MB 上限 / Chunk write exceeds the 4 MB limit');
+    }
+    let bytes: Uint8Array;
+    try {
+      const helper = new util.Base64Helper();
+      bytes = contentBase64.length > 0 ? helper.decodeSync(contentBase64) : new Uint8Array(0);
+    } catch {
+      throw new Error('分块内容编码无效 / Invalid chunk Base64 payload');
+    }
+    if (bytes.byteLength > MAX_BRIDGE_CHUNK_BYTES) {
+      throw new Error('单次分块写入超过 4 MB 上限 / Chunk write exceeds the 4 MB limit');
+    }
+    const posix = this.resolveAuthorizedPath(uriOrPath);
+    if (!uriOrPath.startsWith('file://') && posix) {
+      this.ensureParentDir(posix);
+    }
+    const openTarget = uriOrPath.startsWith('file://') ? uriOrPath : posix;
+    const shouldTruncateOnOpen = Boolean(truncate) && safeOffset === 0;
+    const mode = shouldTruncateOnOpen
+      ? (fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC)
+      : (fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+    const file = this.openWithFallback(openTarget, mode);
+    try {
+      const st = await fs.stat(file.fd);
+      if (safeOffset > st.size + MAX_BRIDGE_WRITE_BYTES) {
+        throw new Error('写入偏移量超出允许范围 / Write offset exceeds allowed range');
+      }
+      let written = 0;
+      if (bytes.byteLength > 0) {
+        const payload = this.toArrayBufferView(bytes);
+        const subChunkSize = 1024 * 1024;
+        while (written < payload.byteLength) {
+          const end = Math.min(payload.byteLength, written + subChunkSize);
+          const sub = written === 0 && end === payload.byteLength ? payload : payload.slice(written, end);
+          const n = await fs.write(file.fd, sub, { offset: safeOffset + written, length: end - written });
+          if (n <= 0) {
+            throw new Error(MSG_CANNOT_WRITE);
+          }
+          written += n;
+        }
+      }
+      if (Boolean(truncate) && safeOffset > 0) {
+        fs.truncateSync(file.fd, safeOffset + written);
+      }
+      try {
+        fs.fsyncSync(file.fd);
+      } catch {
+        // ignore fsync failure
+      }
+      return written;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'writeFileChunkBase64 failed: %{private}s', String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, MSG_CANNOT_WRITE));
+    } finally {
+      this.safeClose(file);
+    }
+  }
+
+  /** 请求取消当前进行中的目录扫描 */
+  cancelCurrentScan(): boolean {
+    this.scanCancelled = true;
+    return true;
+  }
+
+  /** 查询当前是否处于已取消扫描状态 */
+  isScanCancelled(): boolean {
+    return this.scanCancelled;
+  }
+
+  /** 重置扫描取消标记，用于发起新一轮目录扫描前 */
+  resetScanCancel(): void {
+    this.scanCancelled = false;
+  }
+
+  /** 批量查询已授权路径的快速 mtime 与大小元信息（用于文件变更监听） */
+  statPaths(pathsJson: string): string {
+    if (!this.persistedRestored) {
+      this.restorePersistedGrants();
+    }
+    let parsed: string[] = [];
+    try {
+      const raw = JSON.parse(pathsJson) as string[];
+      if (Array.isArray(raw)) {
+        parsed = raw;
+      }
+    } catch {
+      return '[]';
+    }
+    const results: PathStatItemDto[] = [];
+    const limit = Math.min(parsed.length, MAX_STAT_PATHS);
+    for (let i = 0; i < limit; i++) {
+      const rawPath = typeof parsed[i] === 'string' ? parsed[i] : '';
+      if (!rawPath) continue;
+      let item: PathStatItemDto = {
+        path: rawPath,
+        exists: false,
+        size: 0,
+        modifiedMs: 0,
+        isDir: false
+      };
+      try {
+        const posix = this.resolveAuthorizedPath(rawPath);
+        const st = fs.lstatSync(posix);
+        if (!st.isSymbolicLink()) {
+          const isDir = st.isDirectory();
+          item = {
+            path: rawPath,
+            exists: true,
+            size: isDir ? 0 : st.size,
+            modifiedMs: st.mtime * 1000,
+            isDir
+          };
+        }
+      } catch {
+        // Missing, moved, or unauthorized path -> report exists: false
+      }
+      results.push(item);
+    }
+    return JSON.stringify(results);
+  }
+
   /**
    * 就地修补文件字节（不截断、不整体重写）：patchesJson 为 [{offset, bytesBase64}] 数组。
    * 写入位置超过文件末尾时按原语义扩展文件（与整体写回一致），但拒绝远超文件末尾的异常偏移。
@@ -1487,6 +1693,9 @@ export class HarmonyBridge {
     visited: Set<string>,
     state: DirWalkState,
   ): Promise<void> {
+    if (this.scanCancelled) {
+      throw new Error('已取消扫描 / Comparison cancelled');
+    }
     if (depth > MAX_WALK_DEPTH) {
       state.truncated = true;
       return;
@@ -1509,6 +1718,9 @@ export class HarmonyBridge {
       return;
     }
     for (let i = 0; i < names.length; i++) {
+      if (this.scanCancelled) {
+        throw new Error('已取消扫描 / Comparison cancelled');
+      }
       if (out.length >= MAX_WALK_ENTRIES) {
         state.truncated = true;
         break;
@@ -1517,6 +1729,9 @@ export class HarmonyBridge {
       if (state.sinceYield >= WALK_YIELD_BATCH) {
         state.sinceYield = 0;
         await this.yieldToEventLoop();
+        if (this.scanCancelled) {
+          throw new Error('已取消扫描 / Comparison cancelled');
+        }
       }
       const name = names[i];
       const relPath = curRel ? `${curRel}/${name}` : name;
@@ -1545,6 +1760,9 @@ export class HarmonyBridge {
 
   async listDirectoryJson(dirPath: string): Promise<string> {
     await this.ensurePersistedGrantsActivated();
+    if (this.scanCancelled) {
+      throw new Error('已取消扫描 / Comparison cancelled');
+    }
     const out: DirScanEntry[] = [];
     const state: DirWalkState = { truncated: false, sinceYield: 0 };
     const clean = this.resolveAuthorizedPath(dirPath);
@@ -1658,6 +1876,178 @@ export class HarmonyBridge {
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       throw new Error(this.cleanErrorMessage(raw, '删除失败 / Delete failed'));
+    }
+  }
+
+  private getTrashRoot(): string {
+    const ctx = HarmonyRuntimeHolder.getContext();
+    if (!ctx) {
+      throw new Error('无法访问应用上下文 / Cannot access application context');
+    }
+    const trashRoot = `${ctx.filesDir}/cleardiff-trash`;
+    this.ensureDirRecursive(trashRoot);
+    return trashRoot;
+  }
+
+  private readTrashManifest(trashRoot: string): TrashManifestEntryDto[] {
+    const manifestPath = `${trashRoot}/manifest.json`;
+    try {
+      if (!fs.accessSync(manifestPath)) return [];
+      const raw = fs.readTextSync(manifestPath);
+      const parsed = JSON.parse(raw) as TrashManifestEntryDto[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeTrashManifest(trashRoot: string, entries: TrashManifestEntryDto[]): void {
+    const trimmed = entries.length > MAX_TRASH_ENTRIES
+      ? entries.slice(entries.length - MAX_TRASH_ENTRIES)
+      : entries;
+    this.writeAtomicText(`${trashRoot}/manifest.json`, JSON.stringify(trimmed));
+  }
+
+  /** 将文件或文件夹安全移入应用沙箱回收站（<filesDir>/cleardiff-trash/<timestamp>_<name>），记录清单以便恢复 */
+  async moveToTrash(targetPath: string): Promise<string> {
+    await this.ensurePersistedGrantsActivated();
+    try {
+      const target = this.resolveAuthorizedPath(targetPath);
+      const normalizedTarget = this.normalizePosixPath(target);
+      if (!normalizedTarget) {
+        throw new Error('路径无效 / Invalid path');
+      }
+      if (normalizedTarget === '/' || this.isAuthorizedRoot(normalizedTarget)) {
+        throw new Error('出于安全原因，禁止将已授权的根目录移入回收站 / Refusing to move an authorized root folder to trash');
+      }
+      const st = fs.lstatSync(normalizedTarget);
+      if (st.isSymbolicLink()) {
+        throw new Error('出于安全原因，不支持将符号链接移入回收站 / Refusing to move symbolic link to trash');
+      }
+      const isDir = st.isDirectory();
+      const size = isDir ? 0 : st.size;
+      const trashRoot = this.getTrashRoot();
+      const slashIdx = normalizedTarget.lastIndexOf('/');
+      const rawName = slashIdx >= 0 ? normalizedTarget.slice(slashIdx + 1) : normalizedTarget;
+      const safeName = rawName.replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, '_').slice(0, 120) || 'item';
+      const trashId = `${Date.now()}_${util.generateRandomUUID(false).slice(0, 8)}_${safeName}`;
+      const trashPath = `${trashRoot}/${trashId}`;
+
+      let moved = false;
+      try {
+        fs.renameSync(normalizedTarget, trashPath);
+        moved = true;
+      } catch {
+        const copyState: DirWalkState = { truncated: false, sinceYield: 0 };
+        try {
+          await this.copyRecursiveAsync(normalizedTarget, trashPath, 0, copyState);
+          if (!fs.accessSync(trashPath)) {
+            throw new Error('移入回收站校验失败 / Trash copy verification failed');
+          }
+          const delState: DirWalkState = { truncated: false, sinceYield: 0 };
+          await this.deleteRecursiveAsync(normalizedTarget, 0, delState);
+          moved = true;
+        } catch (moveErr) {
+          try {
+            if (fs.accessSync(trashPath)) {
+              const cleanupState: DirWalkState = { truncated: false, sinceYield: 0 };
+              await this.deleteRecursiveAsync(trashPath, 0, cleanupState);
+            }
+          } catch {
+            // ignore partial trash cleanup failure
+          }
+          throw moveErr;
+        }
+      }
+      if (!moved) {
+        throw new Error('移入回收站失败 / Failed to move to trash');
+      }
+
+      const entries = this.readTrashManifest(trashRoot);
+      const entry: TrashManifestEntryDto = {
+        id: trashId,
+        originalPath: normalizedTarget,
+        trashPath,
+        isDir,
+        size,
+        deletedAt: Date.now()
+      };
+      entries.push(entry);
+      this.writeTrashManifest(trashRoot, entries);
+      return trashPath;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'moveToTrash failed: %{private}s', String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, '移入回收站失败 / Failed to move to trash'));
+    }
+  }
+
+  /** 从应用沙箱回收站还原指定条目到原始路径 */
+  async restoreFromTrash(trashIdOrPath: string): Promise<string> {
+    await this.ensurePersistedGrantsActivated();
+    try {
+      const key = typeof trashIdOrPath === 'string' ? trashIdOrPath.trim() : '';
+      if (!key || key.includes('\0')) {
+        throw new Error('回收站条目标识无效 / Invalid trash item identifier');
+      }
+      const trashRoot = this.getTrashRoot();
+      const entries = this.readTrashManifest(trashRoot);
+      let idx = -1;
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i].id === key || entries[i].trashPath === key) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0) {
+        throw new Error('未在回收站中找到对应条目 / Trash entry not found');
+      }
+      const entry = entries[idx];
+      const normalizedTrash = this.normalizePosixPath(entry.trashPath);
+      if (!normalizedTrash || !normalizedTrash.startsWith(`${trashRoot}/`)) {
+        throw new Error('回收站路径无效 / Invalid trash path');
+      }
+      if (!fs.accessSync(normalizedTrash)) {
+        throw new Error('回收站中的备份文件已不存在 / Trashed item no longer exists');
+      }
+      const dst = this.resolveAuthorizedPath(entry.originalPath);
+      let dstExists = false;
+      try {
+        dstExists = fs.accessSync(dst);
+      } catch {
+        dstExists = false;
+      }
+      if (dstExists) {
+        throw new Error('目标位置已存在同名文件或文件夹，无法还原 / Destination already exists; cannot restore from trash');
+      }
+      this.ensureParentDir(dst);
+      try {
+        fs.renameSync(normalizedTrash, dst);
+      } catch {
+        const copyState: DirWalkState = { truncated: false, sinceYield: 0 };
+        try {
+          await this.copyRecursiveAsync(normalizedTrash, dst, 0, copyState);
+          const delState: DirWalkState = { truncated: false, sinceYield: 0 };
+          await this.deleteRecursiveAsync(normalizedTrash, 0, delState);
+        } catch (restoreErr) {
+          try {
+            if (fs.accessSync(dst)) {
+              const cleanupState: DirWalkState = { truncated: false, sinceYield: 0 };
+              await this.deleteRecursiveAsync(dst, 0, cleanupState);
+            }
+          } catch {
+            // ignore partial restore cleanup failure
+          }
+          throw restoreErr;
+        }
+      }
+      entries.splice(idx, 1);
+      this.writeTrashManifest(trashRoot, entries);
+      return dst;
+    } catch (err) {
+      hilog.error(DOMAIN, TAG, 'restoreFromTrash failed: %{private}s', String(err));
+      const raw = err instanceof Error ? err.message : String(err);
+      throw new Error(this.cleanErrorMessage(raw, '从回收站还原失败 / Failed to restore from trash'));
     }
   }
 
@@ -1823,6 +2213,31 @@ export class HarmonyBridge {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  async readClipboardText(): Promise<string> {
+    try {
+      const sysPasteboard = pasteboard.getSystemPasteboard();
+      const hasData = await sysPasteboard.hasData();
+      if (!hasData) return '';
+      const data = await sysPasteboard.getData();
+      if (!data) return '';
+      const primary = data.getPrimaryText();
+      if (typeof primary === 'string' && primary.length > 0) {
+        return primary;
+      }
+      const count = data.getRecordCount();
+      for (let i = 0; i < count; i++) {
+        const rec = data.getRecord(i);
+        if (rec && typeof rec.plainText === 'string' && rec.plainText.length > 0) {
+          return rec.plainText;
+        }
+      }
+      return '';
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'readClipboardText failed: %{private}s', String(err));
+      return '';
     }
   }
 

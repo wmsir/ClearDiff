@@ -1,0 +1,53 @@
+﻿Thỏa thuận Cấp phép Người dùng Cuối ClearDiff (EULA)
+
+Ngày có hiệu lực: 13 tháng 12 năm 2026
+Bên cấp phép & vận hành: FWPT.CN
+Trang web: https://fwpt.cn/cleardiff.html
+Hỗ trợ & cấp phép: admin@fwpt.cn
+
+======================================================================
+1. Chấp nhận, phạm vi cấp phép và chứng chỉ số ngoại tuyến
+======================================================================
+Bằng việc cài đặt, sao chép hoặc sử dụng ClearDiff ("Phần mềm"), bạn đồng ý chịu sự ràng buộc của Thỏa thuận này:
+
+1. Sử dụng miễn phí phi thương mại (PolyForm Noncommercial 1.0.0):
+   Theo giấy phép PolyForm Noncommercial License 1.0.0 đính kèm (xem LICENSE), người dùng cá nhân, nhà nghiên cứu học thuật, tổ chức phi lợi nhuận và cơ quan công lập đủ điều kiện có thể sử dụng Phần mềm miễn phí hoàn toàn cho mục đích phi thương mại. Lưu ý: các phiên bản lịch sử v1.0.16 trở về trước vẫn áp dụng Giấy phép MIT như khi phát hành ban đầu; thay đổi này chỉ áp dụng cho các phiên bản sau đó.
+
+2. Cấp phép thương mại, chứng chỉ Ed25519 ngoại tuyến và tự động nâng cấp vĩnh viễn:
+   Mọi việc sử dụng cho vận hành sản xuất nội bộ doanh nghiệp, bàn giao dự án thương mại, quy trình CI/CD tự động (CLI không giao diện), phân phối lại thương mại, tích hợp OEM/nhãn trắng hoặc bất kỳ hoạt động tạo doanh thu trực tiếp hay gián tiếp nào đều cần Giấy phép Thương mại hợp lệ (Personal Pro 29 CNY/năm hoặc 79 CNY vĩnh viễn; Team 199 CNY/chỗ bao gồm CLI không giao diện; các phiên bản Enterprise theo địa điểm và tùy chỉnh — xem COMMERCIAL-LICENSE.md).
+   - Giấy phép thương mại được cấp dưới dạng chứng chỉ ký số Ed25519 ngoại tuyến (.cdlic / mã CLEARDIFF1.), xác minh cục bộ bằng khóa công khai chỉ đọc tích hợp sẵn, không bắt buộc kích hoạt trực tuyến hay khóa theo phần cứng.
+   - Giấy phép Personal Pro trả theo năm sẽ tự động nâng cấp thành giấy phép vĩnh viễn cho cùng phiên bản chính sau 3 năm thanh toán tích lũy (tối đa 3 thiết bị cá nhân).
+
+3. Hạn chế chuyển nhượng:
+   Nếu không có sự đồng ý trước bằng văn bản của Bên cấp phép, chứng chỉ giấy phép thương mại không được cho thuê, bán lại, chia sẻ công khai cho bên thứ ba không được ủy quyền hoặc sử dụng vượt quá số chỗ được cấp phép. Giấy phép cá nhân có thể chuyển sang thiết bị mới khi chủ sở hữu thay đổi máy của mình.
+
+======================================================================
+2. Tài khoản FWPT OneID tùy chọn và điều khoản phản hồi
+======================================================================
+1. Toàn bộ tính năng cốt lõi về so sánh tệp/thư mục, hợp nhất và xuất báo cáo đều hoạt động 100% ngoại tuyến mà không cần đăng nhập. FWPT OneID là dịch vụ tùy chọn trên máy tính chỉ dùng để gửi phản hồi có theo dõi và đọc phản hồi chính thức.
+2. Thông tin đăng nhập được lưu trong kho thông tin xác thực an toàn của hệ điều hành (ở chế độ di động chỉ giữ trong bộ nhớ và không bao giờ ghi ra ổ đĩa rời). Bạn có thể xóa vĩnh viễn tài khoản bất cứ lúc nào trong ứng dụng (dữ liệu cá nhân sẽ bị xóa hoặc ẩn danh không thể đảo ngược trong vòng 15 ngày làm việc) mà không ảnh hưởng đến các chứng chỉ thương mại ngoại tuyến .cdlic đã mua hợp lệ.
+
+======================================================================
+3. An toàn dữ liệu cục bộ & từ xa, quản trị doanh nghiệp và giới hạn trách nhiệm
+======================================================================
+1. ClearDiff thực hiện các phép so sánh cốt lõi hoàn toàn cục bộ ngoại tuyến. Đồng bộ thư mục, dọn dẹp phản chiếu, hợp nhất 3 chiều, áp dụng bản vá, lưu trực tiếp, đổi tên, xóa và các tác vụ so sánh/đồng bộ từ xa do người dùng khởi chạy (FTP/FTPS, SFTP, WebDAV, S3) sẽ sửa đổi trực tiếp mục tiêu cục bộ hoặc từ xa đã chọn. Luôn xem kỹ bản xem trước và sao lưu dữ liệu quan trọng trước khi ghi hàng loạt.
+2. Quản trị viên doanh nghiệp có thể triển khai tệp policy.json cấp máy để tắt kiểm tra cập nhật, cấm xóa vĩnh viễn hoặc bật nhật ký kiểm toán cục bộ có chuỗi băm chống giả mạo (audit.jsonl). Mọi nhật ký kiểm toán chỉ lưu trên thiết bị và không bao giờ tự động tải lên.
+3. Phần mềm được cung cấp "NGUYÊN TRẠNG", không kèm bất kỳ bảo đảm nào. Trong phạm vi tối đa pháp luật cho phép, Bên cấp phép không chịu trách nhiệm đối với thiệt hại gián tiếp, mất lợi nhuận hoặc mất dữ liệu do lỗi người dùng, sự cố lưu trữ hoặc dịch vụ từ xa của bên thứ ba, gián đoạn mạng hoặc bất khả kháng. Đối với giấy phép thương mại trả phí, tổng trách nhiệm bồi thường được giới hạn nghiêm ngặt trong mức phí giấy phép thực tế đã thanh toán cho kỳ hạn hiện hành.
+
+======================================================================
+4. Chính sách nâng cấp, hoàn tiền và thu hồi chứng chỉ
+======================================================================
+1. Nâng cấp:
+   - Các bản sửa lỗi, cập nhật bảo mật và cải tiến nhỏ trong cùng phiên bản chính (ví dụ v1.x.y) được cung cấp miễn phí cho người dùng có giấy phép. Phiên bản máy tính hỗ trợ cập nhật ký số một nhấp tùy chọn (có thể tắt trong Tùy chọn hoặc policy.json).
+   - Nâng cấp phiên bản chính (ví dụ v1.x lên v2.0) tuân theo thời hạn bảo trì đi kèm giấy phép thương mại của bạn: miễn phí trong thời gian bảo trì còn hiệu lực, sau đó bạn vẫn có thể sử dụng vĩnh viễn phiên bản chính đã mua hoặc nâng cấp với ưu đãi khách hàng cũ.
+2. Hoàn tiền và thu hồi:
+   - Vì ClearDiff cung cấp bản đánh giá phi thương mại miễn phí đầy đủ, vui lòng kiểm tra khả năng tương thích và mức độ phù hợp trước khi mua giấy phép thương mại.
+   - Trong vòng 14 ngày dương lịch kể từ ngày thanh toán, nếu một lỗi nghiêm trọng đã được xác minh khiến Phần mềm không thể cài đặt hoặc khởi chạy trên hệ điều hành được hỗ trợ chính thức và bộ phận hỗ trợ kỹ thuật (admin@fwpt.cn) không thể khắc phục trong 7 ngày làm việc, bạn có thể yêu cầu hoàn tiền 100% kèm biên lai đơn hàng.
+   - Chứng chỉ đã hoàn tiền sẽ bị đánh dấu thu hồi trong sổ cái chính thức. Các hệ thống ngoại tuyến tách mạng không bao giờ bị ép kết nối trực tuyến, trong khi ứng dụng máy tính có mạng hỗ trợ kiểm tra danh sách thu hồi có chữ ký theo cách thủ công hoặc định kỳ tự nguyện. Bất kể có kết nối mạng hay không, việc tiếp tục sử dụng thương mại chứng chỉ đã hoàn tiền đều bị nghiêm cấm.
+
+======================================================================
+5. Quyền riêng tư, thông báo mã nguồn mở bên thứ ba và luật áp dụng
+======================================================================
+1. Mọi tác vụ so sánh tệp và thư mục trên máy tính và HarmonyOS PC đều chạy cục bộ ngoại tuyến, tuyệt đối không tải lên nội dung tệp, đường dẫn cục bộ hoặc dữ liệu đo từ xa khi chưa được đồng ý. Bản máy tính chỉ truy vấn siêu dữ liệu phát hành công khai từ kênh phân phối chính thức fwpt.cn khi bật tự động kiểm tra cập nhật. Chính sách quyền riêng tư đầy đủ: https://fwpt.cn/cleardiff-privacy.html
+2. Phần mềm bao gồm các thành phần mã nguồn mở của bên thứ ba theo giấy phép MIT, Apache-2.0, BSD và tương tự. Thông báo bản quyền và giấy phép đầy đủ có trong THIRD-PARTY-NOTICES.md và tại https://fwpt.cn/cleardiff-notices.html.
+3. Thỏa thuận này chịu sự điều chỉnh của pháp luật Cộng hòa Nhân dân Trung Hoa. Mọi tranh chấp phát sinh trước hết sẽ được giải quyết thông qua thương lượng hữu nghị.

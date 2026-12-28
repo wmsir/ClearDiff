@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "ClearDiff-hoofdmodule"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff – Lokale offline tool voor het vergelijken en samenvoegen van bestanden en mappen"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "Vergelijken met ClearDiff"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "Instellen als linkerzijde in ClearDiff"
+    }
+  ]
+}

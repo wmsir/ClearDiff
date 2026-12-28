@@ -10,8 +10,9 @@ pub use merge::{
     MergeResolution, ThreeWayMergeResult,
 };
 pub use patch::{
-    apply_patch_text, apply_unified_patch, apply_unified_patch_with, parse_unified_patch,
-    AppliedHunk, FilePatch, PatchApplyOptions, PatchApplyResult, PatchHunk, PatchLine,
+    apply_patch_text, apply_patch_to_directory, apply_unified_patch, apply_unified_patch_with,
+    parse_unified_patch, AppliedHunk, DirectoryPatchAction, DirectoryPatchFileStatus,
+    DirectoryPatchResult, FilePatch, PatchApplyOptions, PatchApplyResult, PatchHunk, PatchLine,
     PatchLineKind, PatchParseError, PatchRejectReason, RejectedHunk, UnifiedPatch,
 };
 pub use report::{
@@ -25,8 +26,8 @@ pub use semantic::{
 };
 pub use text::{
     compute_inline_spans, compute_word_inline_spans, diff_texts, AlignedDiffRow, DiffAlgorithmKind,
-    DiffHunkSummary, DiffRowKind, InlineSpan, MovedBlock, TextDiffOptions, TextDiffResult,
-    TextDiffStats, WhitespaceRule,
+    DiffHunkSummary, DiffRowKind, InlineSpan, MovedBlock, ReplacementRule, TextDiffOptions,
+    TextDiffResult, TextDiffStats, WhitespaceRule,
 };
 pub use transform::{
     format_ini, format_json, format_structured_text, format_toml, format_xml,

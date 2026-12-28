@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "ClearDiff 기본 모듈"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff 로컬 오프라인 파일 및 폴더 비교·병합 도구"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "ClearDiff로 비교"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "ClearDiff 왼쪽 비교 대상으로 설정"
+    }
+  ]
+}

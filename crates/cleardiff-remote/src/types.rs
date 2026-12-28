@@ -434,4 +434,18 @@ pub trait RemoteBackend: Send + Sync {
     fn supports_byte_resume(&self) -> bool {
         false
     }
+
+    /// Renames or moves a remote file or directory from `old_path` to `new_path`
+    /// (both relative to the profile's `base_path`).
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        let _ = (old_path, new_path);
+        Err("当前远程协议不支持重命名操作 / Rename is not supported by this remote backend".into())
+    }
+
+    /// Updates a remote file's modification timestamp (`unix_secs` UTC epoch seconds) when
+    /// supported by the protocol, falling back gracefully with `Ok(())` otherwise.
+    fn set_mtime(&self, path: &str, unix_secs: i64) -> Result<(), String> {
+        let _ = (path, unix_secs);
+        Ok(())
+    }
 }

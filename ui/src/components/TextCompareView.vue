@@ -9,6 +9,7 @@ import {
   compareSemanticCode,
   detectOcrEngine,
   diffTexts,
+  exportLargeTextPatch,
   exportTextDiffHtml,
   exportUnifiedPatch,
   findNextLargeTextDiffWindow,
@@ -25,6 +26,7 @@ import {
   saveExportReport,
   saveFileDialog,
   saveTextFile,
+  searchLargeTextFile,
   writeClipboardText,
 } from '../api/ipc';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
@@ -41,6 +43,8 @@ import type {
   DiffRowKind,
   EffectivePolicyDto,
   InlineSpan,
+  LargeTextSearchMatch,
+  ReplacementRule,
   SemanticDiffEntry,
   SemanticDiffResult,
 } from '../api/types';
@@ -333,7 +337,7 @@ async function copyRowTextToClipboard(text: string | null | undefined, label: st
   if (text == null) return;
   try {
     await writeClipboardText(text);
-    emit('notify', tr(`已复制${label}内容到剪贴板`, `Copied ${label} line to clipboard`), 'success');
+    emit('notify', t('msg.text.copiedLine', { label }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -351,7 +355,7 @@ const wordWrap = ref(Boolean(props.wordWrap));
 const showRules = ref(false);
 const showFind = ref(false);
 const showGoto = ref(false);
-type ToolbarPopoverKind = 'format' | 'bookmarks' | 'fold' | 'macros' | 'multicursor' | 'export';
+type ToolbarPopoverKind = 'format' | 'bookmarks' | 'fold' | 'macros' | 'multicursor' | 'replacements' | 'export';
 const activePopover = ref<ToolbarPopoverKind | null>(null);
 const showFormatMenu = computed({
   get: () => activePopover.value === 'format',
@@ -387,8 +391,23 @@ const chunkTotalWindows = ref(1);
 const chunkLinesPerWindow = ref(2000);
 const chunkLeftStartLine = ref(1);
 const chunkRightStartLine = ref(1);
+const chunkResyncDeltaLines = ref(0);
 const chunkScanningNext = ref(false);
 const chunkJumpInput = ref('1');
+
+const showLargeSearch = ref(false);
+const largeSearchSide = ref<'left' | 'right'>('left');
+const largeSearchQuery = ref('');
+const largeSearchRegex = ref(false);
+const largeSearchRunning = ref(false);
+const largeSearchMatches = shallowRef<LargeTextSearchMatch[]>([]);
+const largeSearchTruncated = ref(false);
+const largePatchExporting = ref(false);
+
+const replacementRules = ref<ReplacementRule[]>([]);
+const newReplLeft = ref('');
+const newReplRight = ref('');
+const newReplRegex = ref(false);
 
 const findInputRef = ref<HTMLInputElement | null>(null);
 const replaceInputRef = ref<HTMLInputElement | null>(null);
@@ -398,6 +417,7 @@ const bookmarksMenuRef = ref<HTMLElement | null>(null);
 const foldMenuRef = ref<HTMLElement | null>(null);
 const macrosMenuRef = ref<HTMLElement | null>(null);
 const multiCursorMenuRef = ref<HTMLElement | null>(null);
+const replacementsMenuRef = ref<HTMLElement | null>(null);
 const exportMenuRef = ref<HTMLElement | null>(null);
 const multiCursorFindInputRef = ref<HTMLInputElement | null>(null);
 const scrollContainer = ref<HTMLElement | null>(null);
@@ -907,8 +927,23 @@ function applyInitialDefaultOptions(raw: Record<string, unknown> | undefined) {
   ) {
     diffOptions.value.whitespace = raw.whitespace;
   }
-  if (raw.algorithm === 'myers' || raw.algorithm === 'patience') {
+  if (raw.algorithm === 'myers' || raw.algorithm === 'patience' || raw.algorithm === 'histogram') {
     diffOptions.value.algorithm = raw.algorithm;
+  }
+  if (Array.isArray(raw.replacements)) {
+    replacementRules.value = raw.replacements
+      .filter(
+        (r): r is ReplacementRule =>
+          Boolean(r) &&
+          typeof r === 'object' &&
+          typeof (r as ReplacementRule).leftPattern === 'string' &&
+          typeof (r as ReplacementRule).rightPattern === 'string',
+      )
+      .map((r) => ({
+        leftPattern: r.leftPattern,
+        rightPattern: r.rightPattern,
+        isRegex: Boolean(r.isRegex),
+      }));
   }
 }
 
@@ -926,7 +961,38 @@ function emitDefaultOptions() {
     algorithm: diffOptions.value.algorithm,
     detectMoved: diffOptions.value.detectMoved,
     movedMinLines: diffOptions.value.movedMinLines,
+    replacements: replacementRules.value.map((r) => ({ ...r })),
   });
+}
+
+function addReplacementRule() {
+  const leftPattern = newReplLeft.value;
+  const rightPattern = newReplRight.value;
+  if (!leftPattern) return;
+  if (newReplRegex.value) {
+    if (isPotentiallyUnsafeRegex(leftPattern)) {
+      emit('notify', t('findInvalidRegex'), 'error');
+      return;
+    }
+    try {
+      new RegExp(leftPattern);
+    } catch {
+      emit('notify', t('findInvalidRegex'), 'error');
+      return;
+    }
+  }
+  replacementRules.value = [
+    ...replacementRules.value,
+    { leftPattern, rightPattern, isRegex: newReplRegex.value },
+  ];
+  newReplLeft.value = '';
+  newReplRight.value = '';
+  onRuleChange();
+}
+
+function removeReplacementRule(idx: number) {
+  replacementRules.value = replacementRules.value.filter((_, i) => i !== idx);
+  onRuleChange();
 }
 
 const diffResult = shallowRef<ExtendedTextDiffResult | null>(null);
@@ -955,10 +1021,7 @@ function setPendingAlignLeft(lineNo: number | null) {
   pendingAlignLeftLine.value = lineNo;
   emit(
     'notify',
-    tr(
-      `已选中左侧第 ${lineNo} 行作为对齐基准，请右键右侧目标行选择「与此行对齐」`,
-      `Selected Left line ${lineNo} as alignment anchor — right-click a Right line and choose "Align With L${lineNo}"`,
-    ),
+    t('msg.text.alignAnchorSelected', { line: lineNo }),
     'info',
   );
 }
@@ -971,7 +1034,7 @@ function alignRightWithPendingLeft(rightLineNo: number | null) {
   void computeDiff();
   emit(
     'notify',
-    tr(`已强制对齐 L${l} ⇄ R${rightLineNo}`, `Manually aligned L${l} ⇄ R${rightLineNo}`),
+    t('msg.text.manualAligned', { left: l, right: rightLineNo }),
     'success',
   );
 }
@@ -1072,10 +1135,7 @@ async function confirmDiscardSideDirty(side: 'left' | 'right' | 'both'): Promise
         ? tr('右侧', 'Right')
         : tr('当前', 'current');
   return appConfirm(
-    tr(
-      `${label}包含未保存修改，继续操作将丢弃这些修改，确定继续吗？`,
-      `${label} pane has unsaved edits that will be discarded. Continue?`,
-    ),
+    t('msg.text.unsavedEditsDiscard', { label }),
     {
       title: tr('丢弃未保存修改', 'Discard Unsaved Edits'),
       danger: true,
@@ -1667,7 +1727,7 @@ async function applyTransform(kind: TransformKind) {
     try {
       nextLeft = await runTransformPreferred(leftText.value, kind);
     } catch (err) {
-      emit('notify', tr(`左侧${label}失败: ${String(err)}`, `Left ${label} failed: ${String(err)}`), 'error');
+      emit('notify', t('msg.text.leftTransformFailed', { label, error: String(err) }), 'error');
       return;
     }
   }
@@ -1675,13 +1735,13 @@ async function applyTransform(kind: TransformKind) {
     try {
       nextRight = await runTransformPreferred(rightText.value, kind);
     } catch (err) {
-      emit('notify', tr(`右侧${label}失败: ${String(err)}`, `Right ${label} failed: ${String(err)}`), 'error');
+      emit('notify', t('msg.text.rightTransformFailed', { label, error: String(err) }), 'error');
       return;
     }
   }
 
   if (nextLeft === leftText.value && nextRight === rightText.value) {
-    emit('notify', tr(`双侧内容已满足「${label}」，无需变更`, `Both sides already satisfy "${label}"`), 'info');
+    emit('notify', t('msg.text.transformNoChange', { label }), 'info');
     return;
   }
 
@@ -1713,7 +1773,7 @@ async function applyTransform(kind: TransformKind) {
     recordMacroStepIfActive({ type: 'sortLines', unique: kind === 'lines-sort-unique' });
   }
   void computeDiff();
-  emit('notify', tr(`已完成双侧「${label}」（可撤销）`, `Applied "${label}" to both sides (undoable)`), 'success');
+  emit('notify', t('msg.text.transformApplied', { label }), 'success');
 }
 
 // ---------- Diff Computation & File I/O ----------
@@ -1743,6 +1803,7 @@ async function computeDiff() {
       .split('\n')
       .map((s) => s.trim())
       .filter(Boolean),
+    replacements: replacementRules.value.length > 0 ? replacementRules.value : undefined,
   };
   try {
     const rawRes =
@@ -1802,14 +1863,18 @@ async function computeDiff() {
     const s = res.stats;
     const movedSuffix =
       (res.movedBlocks?.length ?? 0) > 0
-        ? tr(` · 移动 ${res.movedBlocks!.length} 块`, ` · Moved ${res.movedBlocks!.length}`)
+        ? t('msg.text.movedSuffix', { count: res.movedBlocks!.length })
         : '';
     emit(
       'status',
-      tr(
-        `文本对比 · ${s.totalHunks} 处差异块 · 修改 ${s.changedLines} 行 · 仅左 ${s.leftOnlyLines} · 仅右 ${s.rightOnlyLines} · 相同 ${s.sameLines}${movedSuffix}`,
-        `Text Compare · ${s.totalHunks} hunks · Modified ${s.changedLines} · Left-only ${s.leftOnlyLines} · Right-only ${s.rightOnlyLines} · Same ${s.sameLines}${movedSuffix}`,
-      ),
+      t('msg.text.compareStatus', {
+        hunks: s.totalHunks,
+        changed: s.changedLines,
+        leftOnly: s.leftOnlyLines,
+        rightOnly: s.rightOnlyLines,
+        same: s.sameLines,
+        movedSuffix,
+      }),
     );
     await nextTick();
     vList.rebuild(false);
@@ -1837,6 +1902,7 @@ async function loadLargeChunkWindow(targetWindow: number) {
     chunkLinesPerWindow.value = win.linesPerWindow;
     chunkLeftStartLine.value = win.leftStartLine;
     chunkRightStartLine.value = win.rightStartLine;
+    chunkResyncDeltaLines.value = win.resyncDeltaLines ?? 0;
     chunkJumpInput.value = String(win.windowIndex + 1);
 
     leftText.value = win.leftContent;
@@ -1889,6 +1955,73 @@ async function handleJumpChunkSubmit() {
   await loadLargeChunkWindow(clamped - 1);
 }
 
+async function runLargeTextSearch() {
+  const query = largeSearchQuery.value.trim();
+  const targetPath = (largeSearchSide.value === 'left' ? leftPathInput.value : rightPathInput.value).trim();
+  if (!query || !targetPath || largeSearchRunning.value) return;
+  if (largeSearchRegex.value) {
+    if (isPotentiallyUnsafeRegex(query)) {
+      emit('notify', t('findInvalidRegex'), 'error');
+      return;
+    }
+    try {
+      new RegExp(query);
+    } catch {
+      emit('notify', t('findInvalidRegex'), 'error');
+      return;
+    }
+  }
+  largeSearchRunning.value = true;
+  try {
+    const enc = largeSearchSide.value === 'left' ? leftEncoding.value : rightEncoding.value;
+    const res = await searchLargeTextFile(targetPath, query, {
+      caseSensitive: findCaseSensitive.value,
+      isRegex: largeSearchRegex.value,
+      startLine: 1,
+      maxMatches: 100,
+      encodingOverride: enc || null,
+    });
+    largeSearchMatches.value = res.matches;
+    largeSearchTruncated.value = res.truncated;
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    largeSearchRunning.value = false;
+  }
+}
+
+async function jumpToLargeSearchMatch(match: LargeTextSearchMatch) {
+  await loadLargeChunkWindow(match.windowIndex);
+  await nextTick();
+  jumpToLineForSide(largeSearchSide.value, match.lineNumber);
+}
+
+async function runLargeExportPatch() {
+  const lp = leftPathInput.value.trim();
+  const rp = rightPathInput.value.trim();
+  if (!lp || !rp || largePatchExporting.value) return;
+  const target = await saveFileDialog(
+    t('text.adv.largeExportPatch'),
+    `large-diff-${Date.now()}.patch`,
+    'Patch File',
+    ['patch', 'diff'],
+  );
+  if (!target) return;
+  largePatchExporting.value = true;
+  try {
+    const summary = await exportLargeTextPatch(lp, rp, target);
+    emit(
+      'notify',
+      `${t('exportPatch')}: ${summary.outputPath} (${summary.hunksWritten}, +${summary.linesAdded}/-${summary.linesRemoved})`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    largePatchExporting.value = false;
+  }
+}
+
 async function loadSide(
   side: 'left' | 'right',
   encodingOverride?: string | null,
@@ -1902,10 +2035,7 @@ async function loadSide(
       const sizeMb = (fileSize / (1024 * 1024)).toFixed(1);
       if (fileSize > 64 * 1024 * 1024) {
         const openHex = await appConfirm(
-          tr(
-            `文件「${basename(path)}」体积为 ${sizeMb} MB，超出文本对比上限（64 MB）。\n是否改用「十六进制对比」打开以流畅查看大文件？`,
-            `"${basename(path)}" is ${sizeMb} MB, exceeding the 64 MB text compare limit.\nOpen in Hex Compare instead?`,
-          ),
+          t('msg.text.fileTooLargeHexPrompt', { name: basename(path), sizeMb }),
           {
             title: tr('文件过大', 'File Too Large'),
             confirmText: tr('用十六进制对比打开', 'Open in Hex Compare'),
@@ -1918,10 +2048,7 @@ async function loadSide(
       }
       if (fileSize > 20 * 1024 * 1024) {
         const proceed = await appConfirm(
-          tr(
-            `文件「${basename(path)}」较大（${sizeMb} MB），直接作为文本载入可能较慢。\n是否继续以文本模式打开？`,
-            `"${basename(path)}" is large (${sizeMb} MB) and may load slowly as text.\nContinue opening in Text Compare?`,
-          ),
+          t('msg.text.fileLargeSlowPrompt', { name: basename(path), sizeMb }),
           {
             title: tr('大文本文件提示', 'Large Text File'),
             confirmText: tr('继续打开', 'Continue'),
@@ -1954,14 +2081,8 @@ async function loadSide(
         if (msg.includes('[CLEARDIFF_PDF_ENCRYPTED]')) {
           const entered = await appPrompt(
             attempt === 0
-              ? tr(
-                  `PDF 文件「${basename(path)}」已加密，请输入打开密码：`,
-                  `PDF "${basename(path)}" is encrypted. Enter its password to unlock:`,
-                )
-              : tr(
-                  `密码不正确，请重新输入「${basename(path)}」的打开密码：`,
-                  `Incorrect password. Re-enter password for "${basename(path)}":`,
-                ),
+              ? t('msg.text.pdfPasswordPrompt', { name: basename(path) })
+              : t('msg.text.pdfPasswordRetry', { name: basename(path) }),
             {
               title: tr('输入 PDF 解密密码', 'Encrypted PDF Password'),
               placeholder: tr('请输入 PDF 密码', 'Enter PDF password'),
@@ -1981,6 +2102,9 @@ async function loadSide(
     chunkTotalWindows.value = 1;
     chunkLeftStartLine.value = 1;
     chunkRightStartLine.value = 1;
+    chunkResyncDeltaLines.value = 0;
+    showLargeSearch.value = false;
+    largeSearchMatches.value = [];
     if (side === 'left') {
       leftText.value = doc.content;
       leftSourceFormat.value = doc.sourceFormat || '';
@@ -2269,10 +2393,10 @@ async function pasteFromClipboard(side: 'left' | 'right') {
   const lineCount = clipText.split('\n').length;
   emit(
     'notify',
-    tr(
-      `已粘贴到${side === 'left' ? '左侧' : '右侧'} (${lineCount} 行)`,
-      `Pasted to ${side === 'left' ? 'Left' : 'Right'} (${lineCount} lines)`,
-    ),
+    t('msg.text.pastedToSide', {
+      side: side === 'left' ? t('leftSide') : t('rightSide'),
+      lines: lineCount,
+    }),
     'success',
   );
 }
@@ -2706,7 +2830,7 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
     } else {
       flushDraftNow();
     }
-    emit('notify', tr(`已保存 ${basename(finalPath)} (${enc} / ${eol})`, `Saved ${basename(finalPath)} (${enc} / ${eol})`), 'success');
+    emit('notify', t('msg.text.savedFile', { name: basename(finalPath), encoding: enc, eol }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -3809,10 +3933,10 @@ function jumpToLineNumber() {
     .find((r) => (gotoSide.value === 'left' ? r.leftLineNo != null : r.rightLineNo != null));
   if (lastMatchingSide) {
     jumpToRow(lastMatchingSide.rowIndex);
-    const maxLine = gotoSide.value === 'left' ? lastMatchingSide.leftLineNo : lastMatchingSide.rightLineNo;
+    const maxLine = (gotoSide.value === 'left' ? lastMatchingSide.leftLineNo : lastMatchingSide.rightLineNo) ?? 0;
     emit(
       'notify',
-      tr(`超出最大行号，已跳转至第 ${maxLine} 行`, `Exceeds last line; jumped to line ${maxLine}`),
+      t('msg.text.jumpedMaxLine', { line: maxLine }),
       'info',
     );
   }
@@ -3854,7 +3978,7 @@ function findStep(step: 1 | -1) {
   const list = allFindMatches.value;
   if (list.length === 0) {
     activeMatchIndex.value = -1;
-    emit('notify', tr(`未找到 "${q}"`, `Not found: "${q}"`), 'info');
+    emit('notify', t('msg.text.notFound', { query: q }), 'info');
     return;
   }
   let nextIdx: number;
@@ -3896,7 +4020,7 @@ async function replaceCurrentMatch(advanceAfter: boolean) {
   }
   const list = allFindMatches.value;
   if (list.length === 0) {
-    emit('notify', tr(`未找到 "${q}"`, `Not found: "${q}"`), 'info');
+    emit('notify', t('msg.text.notFound', { query: q }), 'info');
     return;
   }
   let matchIdx = activeMatchIndex.value;
@@ -3913,10 +4037,10 @@ async function replaceCurrentMatch(advanceAfter: boolean) {
     if (picked < 0) {
       emit(
         'notify',
-        tr(
-          `${side === 'left' ? '左侧' : '右侧'}未找到 "${q}"`,
-          `No matches for "${q}" on ${side === 'left' ? 'Left' : 'Right'}`,
-        ),
+        t('msg.text.notFoundOnSide', {
+          side: side === 'left' ? t('leftSide') : t('rightSide'),
+          query: q,
+        }),
         'info',
       );
       return;
@@ -3996,10 +4120,10 @@ function replaceAll(side: 'left' | 'right') {
   if (replacements === 0) {
     emit(
       'notify',
-      tr(
-        `${side === 'left' ? '左侧' : '右侧'}未找到 "${q}"，未作修改`,
-        `No matches for "${q}" on ${side === 'left' ? 'Left' : 'Right'}`,
-      ),
+      t('msg.text.replaceNoMatch', {
+        side: side === 'left' ? t('leftSide') : t('rightSide'),
+        query: q,
+      }),
       'info',
     );
     return;
@@ -4022,10 +4146,10 @@ function replaceAll(side: 'left' | 'right') {
   void computeDiff();
   emit(
     'notify',
-    tr(
-      `已在${side === 'left' ? '左侧' : '右侧'}替换 ${replacements} 处`,
-      `Replaced ${replacements} occurrence(s) on ${side === 'left' ? 'Left' : 'Right'}`,
-    ),
+    t('msg.text.replacedCount', {
+      side: side === 'left' ? t('leftSide') : t('rightSide'),
+      count: replacements,
+    }),
     'success',
   );
 }
@@ -4055,7 +4179,7 @@ async function doExportPatch() {
     const rightName = rightPathInput.value || rightLabel.value || 'right.txt';
     const patch = await exportUnifiedPatch(leftName, rightName, leftText.value, rightText.value, 3);
     const saved = await saveExportReport(`diff-${Date.now()}.patch`, patch, 'Unified Patch', ['patch', 'diff']);
-    if (saved) emit('notify', tr(`补丁文件已导出: ${saved}`, `Patch exported: ${saved}`), 'success');
+    if (saved) emit('notify', t('msg.text.exportedPatch', { path: saved }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -4075,7 +4199,7 @@ async function doExportHtml() {
       diffOptions.value,
     );
     const saved = await saveExportReport(`text-diff-${Date.now()}.html`, html, 'HTML Report', ['html']);
-    if (saved) emit('notify', tr(`HTML 对比报告已导出: ${saved}`, `HTML report exported: ${saved}`), 'success');
+    if (saved) emit('notify', t('msg.text.exportedHtml', { path: saved }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -4293,6 +4417,7 @@ function handleDocumentClick(ev: MouseEvent) {
     fold: foldMenuRef.value,
     macros: macrosMenuRef.value,
     multicursor: multiCursorMenuRef.value,
+    replacements: replacementsMenuRef.value,
     export: exportMenuRef.value,
   };
   const activeContainer = containerMap[activePopover.value];
@@ -4622,8 +4747,8 @@ onBeforeUnmount(() => {
       >
         📌 {{
           pendingAlignLeftLine != null
-            ? tr(`待对齐 L${pendingAlignLeftLine} (清除)`, `Align L${pendingAlignLeftLine}… (Clear)`)
-            : tr(`手动对齐 ${manualAlignAnchors.length} (清除)`, `Aligned ${manualAlignAnchors.length} (Clear)`)
+            ? t('msg.text.pendingAlignClear', { line: pendingAlignLeftLine })
+            : t('msg.text.alignedCountClear', { count: manualAlignAnchors.length })
         }}
       </button>
 
@@ -4890,6 +5015,101 @@ onBeforeUnmount(() => {
       <button class="btn sm" :class="{ active: showRules }" @click="showRules = !showRules">
         <Icon name="sliders" :size="13" /> {{ t('rules') }}
       </button>
+
+      <!-- Replacement Equivalence Rules Popover -->
+      <div ref="replacementsMenuRef" class="pro-dropdown">
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: activePopover === 'replacements' || replacementRules.length > 0 }"
+          :aria-expanded="activePopover === 'replacements'"
+          data-testid="btn-replacements-menu"
+          :title="t('text.adv.replacements')"
+          @click.stop="togglePopover('replacements')"
+        >
+          <span>{{ t('text.adv.replacements') }}</span>
+          <span v-if="replacementRules.length > 0" class="fold-count-pill">{{ replacementRules.length }}</span>
+        </button>
+        <div
+          v-if="activePopover === 'replacements'"
+          class="pro-popover align-right"
+          data-testid="replacements-popover"
+          role="region"
+          :aria-label="t('text.adv.replacements')"
+          @click.stop
+        >
+          <div class="pro-popover-head">
+            <span class="pro-popover-title">{{ t('text.adv.replacements') }}</span>
+            <button
+              type="button"
+              class="btn ghost sm pro-icon-close"
+              :aria-label="t('close')"
+              @click="activePopover = null"
+            >
+              <Icon name="close" :size="12" />
+            </button>
+          </div>
+          <div class="pro-popover-form">
+            <input
+              v-model="newReplLeft"
+              class="input mono"
+              data-testid="replacement-left-input"
+              :placeholder="t('text.adv.leftPattern')"
+              :aria-label="t('text.adv.leftPattern')"
+              @keydown.enter.prevent="addReplacementRule"
+            />
+            <input
+              v-model="newReplRight"
+              class="input mono"
+              data-testid="replacement-right-input"
+              :placeholder="t('text.adv.rightPattern')"
+              :aria-label="t('text.adv.rightPattern')"
+              @keydown.enter.prevent="addReplacementRule"
+            />
+            <div class="pro-mc-footer">
+              <label class="rule-check">
+                <input
+                  v-model="newReplRegex"
+                  type="checkbox"
+                  data-testid="replacement-regex-checkbox"
+                />
+                {{ t('text.adv.isRegex') }}
+              </label>
+              <button
+                type="button"
+                class="btn sm primary"
+                data-testid="btn-add-replacement"
+                :disabled="!newReplLeft"
+                @click="addReplacementRule"
+              >
+                {{ t('text.adv.addReplacement') }}
+              </button>
+            </div>
+          </div>
+          <ul v-if="replacementRules.length > 0" class="pro-popover-list" role="list">
+            <li
+              v-for="(rule, idx) in replacementRules"
+              :key="`${idx}:${rule.leftPattern}:${rule.rightPattern}`"
+              class="pro-popover-list-row"
+            >
+              <span class="pro-item-preview mono" :title="`${rule.leftPattern} → ${rule.rightPattern}`">
+                {{ rule.leftPattern }} → {{ rule.rightPattern }}
+              </span>
+              <span v-if="rule.isRegex" class="stat-pill blue mono">.*</span>
+              <button
+                type="button"
+                class="btn ghost sm pro-item-remove"
+                :data-testid="`btn-remove-replacement-${idx}`"
+                :title="t('trRemove')"
+                :aria-label="t('trRemove')"
+                @click="removeReplacementRule(idx)"
+              >
+                <Icon name="close" :size="11" />
+              </button>
+            </li>
+          </ul>
+        </div>
+      </div>
       <button
         class="btn sm"
         :class="{ active: showFind }"
@@ -5055,9 +5275,10 @@ onBeforeUnmount(() => {
       </label>
       <label class="rule-select">
         {{ tr('算法', 'Algorithm') }}:
-        <select v-model="diffOptions.algorithm" class="select" @change="onRuleChange">
+        <select v-model="diffOptions.algorithm" class="select" data-testid="select-diff-algorithm" @change="onRuleChange">
           <option value="myers">{{ tr('Myers (默认)', 'Myers (Default)') }}</option>
           <option value="patience">{{ tr('Patience (结构对齐)', 'Patience (Structural)') }}</option>
+          <option value="histogram">{{ t('text.adv.algoHistogram') }}</option>
         </select>
       </label>
       <input
@@ -5121,7 +5342,7 @@ onBeforeUnmount(() => {
         v-if="debouncedFindQuery"
         class="stat-pill"
         :class="!findRegexError && totalMatchCount > 0 ? 'amber' : 'red'"
-        :title="findRegexError || tr(`共分布在 ${matchedRowSet.size} 行`, `Across ${matchedRowSet.size} rows`)"
+        :title="findRegexError || t('msg.text.acrossRows', { count: matchedRowSet.size })"
       >
         {{ findMatchCounterText }}
       </span>
@@ -5189,7 +5410,7 @@ onBeforeUnmount(() => {
       />
       <button class="btn sm primary" @click="jumpToLineNumber">{{ tr('跳转', 'Go') }}</button>
       <span style="color: var(--text-muted)">
-        {{ tr(`共左侧 ${leftLineTotal} 行 · 右侧 ${rightLineTotal} 行`, `Left ${leftLineTotal} lines · Right ${rightLineTotal} lines`) }}
+        {{ t('msg.text.leftRightLineTotals', { left: leftLineTotal, right: rightLineTotal }) }}
       </span>
       <button
         class="btn ghost sm"
@@ -5205,12 +5426,7 @@ onBeforeUnmount(() => {
     <!-- Unsaved Draft Recovery Banner -->
     <div v-if="pendingDraft" class="draft-recovery-banner" role="status">
       <span class="draft-banner-text">
-        {{
-          tr(
-            `检测到上次未保存的草稿（保存于 ${formatDraftTime(pendingDraft.savedAt)}），是否恢复？`,
-            `Unsaved draft found (saved at ${formatDraftTime(pendingDraft.savedAt)}). Restore it?`,
-          )
-        }}
+        {{ t('msg.text.draftFoundBanner', { time: formatDraftTime(pendingDraft.savedAt) }) }}
       </span>
       <div class="draft-banner-actions">
         <button class="btn sm primary" @click="restorePendingDraft">
@@ -5338,16 +5554,25 @@ onBeforeUnmount(() => {
 
     <!-- Large-File (>64 MB) Streaming Chunk Navigation Bar -->
     <div v-if="chunkModeActive" class="td-chunk-bar">
-      <span class="td-chunk-info">
-        {{
-          t('largeChunkBanner', {
-            cur: chunkWindowIndex + 1,
-            total: chunkTotalWindows,
-            leftStart: chunkLeftStartLine,
-            rightStart: chunkRightStartLine,
-          })
-        }}
-      </span>
+      <div class="td-chunk-meta">
+        <span class="td-chunk-info">
+          {{
+            t('largeChunkBanner', {
+              cur: chunkWindowIndex + 1,
+              total: chunkTotalWindows,
+              leftStart: chunkLeftStartLine,
+              rightStart: chunkRightStartLine,
+            })
+          }}
+        </span>
+        <span
+          v-if="chunkResyncDeltaLines !== 0"
+          class="stat-pill amber mono"
+          data-testid="large-resync-delta-badge"
+        >
+          Δ {{ chunkResyncDeltaLines > 0 ? `+${chunkResyncDeltaLines}` : chunkResyncDeltaLines }} L
+        </span>
+      </div>
       <div class="td-chunk-actions">
         <button
           type="button"
@@ -5373,6 +5598,24 @@ onBeforeUnmount(() => {
         >
           {{ chunkScanningNext ? t('largeChunkScanning') : t('largeChunkNextDiff') }}
         </button>
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showLargeSearch }"
+          data-testid="btn-large-search"
+          @click="showLargeSearch = !showLargeSearch"
+        >
+          <Icon name="search" :size="12" /> {{ t('text.adv.largeSearch') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-large-export-patch"
+          :disabled="largePatchExporting"
+          @click="runLargeExportPatch"
+        >
+          <Icon name="export" :size="12" /> {{ t('text.adv.largeExportPatch') }}
+        </button>
         <form style="display: inline-flex; align-items: center; gap: 4px" @submit.prevent="handleJumpChunkSubmit">
           <input
             v-model="chunkJumpInput"
@@ -5386,6 +5629,62 @@ onBeforeUnmount(() => {
           <button type="submit" class="btn sm ghost">{{ t('largeChunkJumpLabel') }}</button>
         </form>
       </div>
+    </div>
+
+    <!-- Large-File Cross-Window Streaming Search Panel -->
+    <div v-if="chunkModeActive && showLargeSearch" class="td-large-search" data-testid="large-search-panel">
+      <div class="td-large-search-row">
+        <select v-model="largeSearchSide" class="select" style="width: 82px" :aria-label="t('replaceSideLabel')">
+          <option value="left">{{ t('leftSide') }}</option>
+          <option value="right">{{ t('rightSide') }}</option>
+        </select>
+        <input
+          v-model="largeSearchQuery"
+          class="input mono"
+          style="width: 240px"
+          data-testid="large-search-input"
+          :placeholder="t('text.adv.largeSearch')"
+          :aria-label="t('text.adv.largeSearch')"
+          @keydown.enter.prevent="runLargeTextSearch"
+        />
+        <label class="rule-check">
+          <input v-model="largeSearchRegex" type="checkbox" />
+          {{ t('text.adv.isRegex') }}
+        </label>
+        <button
+          type="button"
+          class="btn sm primary"
+          data-testid="btn-large-search-run"
+          :disabled="largeSearchRunning || !largeSearchQuery.trim()"
+          @click="runLargeTextSearch"
+        >
+          {{ t('find') }}
+        </button>
+        <span v-if="largeSearchMatches.length > 0" class="stat-pill blue mono">
+          {{ largeSearchMatches.length }}{{ largeSearchTruncated ? '+' : '' }}
+        </span>
+        <button
+          type="button"
+          class="btn xs ghost"
+          style="margin-inline-start: auto"
+          :aria-label="t('close')"
+          @click="showLargeSearch = false"
+        >
+          <Icon name="close" :size="12" />
+        </button>
+      </div>
+      <ul v-if="largeSearchMatches.length > 0" class="td-large-search-list" role="list">
+        <li v-for="(m, idx) in largeSearchMatches" :key="`${m.windowIndex}:${m.lineNumber}:${idx}`">
+          <button
+            type="button"
+            class="pro-popover-item"
+            @click="jumpToLargeSearchMatch(m)"
+          >
+            <span class="side-pill" :class="largeSearchSide">L{{ m.lineNumber }} (#{{ m.windowIndex + 1 }})</span>
+            <span class="pro-item-preview mono">{{ m.linePreview }}</span>
+          </button>
+        </li>
+      </ul>
     </div>
 
     <!-- Raw Direct Dual Editor Mode -->
@@ -5532,12 +5831,7 @@ onBeforeUnmount(() => {
                 >
                   <span class="fold-dots">⋯</span>
                   <span>
-                    {{
-                      tr(
-                        `展开 ${(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).count} 行未变更代码`,
-                        `Expand ${(sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).count} unchanged lines`,
-                      )
-                    }}
+                    {{ t('msg.diff.expandUnchanged', { count: (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'fold' }>).count }) }}
                   </span>
                   <span
                     v-if="
@@ -5695,12 +5989,7 @@ onBeforeUnmount(() => {
                         )
                       "
                     >
-                      ⇄ {{
-                        tr(
-                          `移至 R${leftMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.rightStartLine}`,
-                          `Moved → R${leftMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.rightStartLine}`,
-                        )
-                      }}
+                      ⇄ {{ t('msg.diff.movedToRight', { line: leftMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.rightStartLine }) }}
                     </button>
                     <input
                       v-if="isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'left')"
@@ -5891,12 +6180,7 @@ onBeforeUnmount(() => {
                         )
                       "
                     >
-                      ⇄ {{
-                        tr(
-                          `来自 L${rightMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.leftStartLine}`,
-                          `From L${rightMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.leftStartLine}`,
-                        )
-                      }}
+                      ⇄ {{ t('msg.diff.movedFromLeft', { line: rightMovedStartMap.get((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)!.leftStartLine }) }}
                     </button>
                     <input
                       v-if="isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'right')"
@@ -5954,12 +6238,7 @@ onBeforeUnmount(() => {
                 >
                   <span class="fold-dots">⋯</span>
                   <span>
-                    {{
-                      tr(
-                        `展开 ${(unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).count} 行未变更代码`,
-                        `Expand ${(unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).count} unchanged lines`,
-                      )
-                    }}
+                    {{ t('msg.diff.expandUnchanged', { count: (unifiedItems[vi] as Extract<UnifiedItem, { type: 'fold' }>).count }) }}
                   </span>
                   <span
                     v-if="
@@ -6310,7 +6589,7 @@ onBeforeUnmount(() => {
         >
           📌 {{
             rowCtxMenu.row.leftLineNo != null
-              ? tr(`手动对齐：选定左侧第 ${rowCtxMenu.row.leftLineNo} 行`, `Align With: Pick Left L${rowCtxMenu.row.leftLineNo}`)
+              ? t('msg.text.ctxAlignPickLeft', { line: rowCtxMenu.row.leftLineNo })
               : tr('手动对齐：选定左侧行', 'Align With: Pick Left Line')
           }}
         </button>
@@ -6321,10 +6600,10 @@ onBeforeUnmount(() => {
           @click="alignRightWithPendingLeft(rowCtxMenu.row.rightLineNo ?? null); rowCtxMenu = null"
         >
           📌 {{
-            tr(
-              `与左侧第 ${pendingAlignLeftLine} 行强制对齐 (⇄ R${rowCtxMenu.row.rightLineNo ?? '?'})`,
-              `Align Left L${pendingAlignLeftLine} With Right R${rowCtxMenu.row.rightLineNo ?? '?'}`,
-            )
+            t('msg.text.ctxAlignWithRight', {
+              left: pendingAlignLeftLine,
+              right: rowCtxMenu.row.rightLineNo ?? '?',
+            })
           }}
         </button>
         <button
@@ -6332,7 +6611,7 @@ onBeforeUnmount(() => {
           class="td-ctx-item"
           @click="clearManualAlignAnchors(); rowCtxMenu = null"
         >
-          {{ tr(`清除手动对齐 (${manualAlignAnchors.length})`, `Clear Manual Alignments (${manualAlignAnchors.length})`) }}
+          {{ t('msg.text.ctxClearAlignments', { count: manualAlignAnchors.length }) }}
         </button>
       </template>
     </div>
@@ -7205,6 +7484,12 @@ mark.find-hl {
   font-size: 12px;
   flex-wrap: wrap;
 }
+.td-chunk-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .td-chunk-info {
   font-weight: 600;
   color: var(--accent, #2563eb);
@@ -7214,6 +7499,29 @@ mark.find-hl {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+.td-large-search {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.td-large-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.td-large-search-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 150px;
+  overflow-y: auto;
+  border-top: 1px solid var(--border-subtle);
 }
 
 /* Pro Editor Flat Popovers & Fold Controls */

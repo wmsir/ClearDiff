@@ -1,5 +1,7 @@
-import { invoke } from '@tauri-apps/api/core';
-import { isTauriRuntime } from '../api/ipc';
+import {
+  applyPatchText as ipcApplyPatchText,
+  parseUnifiedPatch as ipcParseUnifiedPatch,
+} from '../api/ipc';
 
 export type PatchLineKind = 'context' | 'add' | 'remove';
 
@@ -613,22 +615,10 @@ export function applyPatchText(
 }
 
 /**
- * IPC wrapper used by PatchApplyView until/alongside `ipc.ts` wiring:
- * calls Rust `parse_unified_patch_cmd` in Tauri runtime and transparently falls back to
- * client-side TS parser in Web/HarmonyOS mode or if command isn't registered yet.
+ * Async IPC entry points routed cleanly through `../api/ipc` (desktop IPC + Web/HarmonyOS fallback).
  */
 export async function invokeParseUnifiedPatch(patchText: string): Promise<UnifiedPatch> {
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<UnifiedPatch>('parse_unified_patch_cmd', { patchText });
-    } catch (err) {
-      const msg = String(err);
-      if (!msg.includes('not found') && !msg.includes('unknown command')) {
-        throw err;
-      }
-    }
-  }
-  return parseUnifiedPatch(patchText);
+  return ipcParseUnifiedPatch(patchText);
 }
 
 export async function invokeApplyPatchText(
@@ -643,20 +633,5 @@ export async function invokeApplyPatchText(
     ignoreWhitespace: options?.ignoreWhitespace ?? false,
     reverse: options?.reverse ?? false,
   };
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<PatchApplyResult>('apply_unified_patch_cmd', {
-        original,
-        patchText,
-        fileIndex,
-        options: fullOpts,
-      });
-    } catch (err) {
-      const msg = String(err);
-      if (!msg.includes('not found') && !msg.includes('unknown command')) {
-        throw err;
-      }
-    }
-  }
-  return applyPatchText(original, patchText, fileIndex, fullOpts);
+  return ipcApplyPatchText(original, patchText, fileIndex, fullOpts);
 }

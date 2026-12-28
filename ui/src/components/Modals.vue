@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { localizeDisplayText, localeNativeName, SUPPORTED_LOCALES, t, tr } from '../i18n';
+import { localizeDisplayText, localeNativeName, selectBilingualLegalText, SUPPORTED_LOCALES, t, tr } from '../i18n';
 import {
   activateLicense,
   checkoutFloatingSeat,
@@ -1737,18 +1737,18 @@ function applyPreferences() {
                 </template>
               </template>
               <pre v-else-if="prefLegalTab === 'privacy'" class="harmony-legal-pre">{{ isHarmony
-                ? tr(HARMONY_PRIVACY_TEXT, HARMONY_PRIVACY_TEXT_EN)
+                ? selectBilingualLegalText(HARMONY_PRIVACY_TEXT, HARMONY_PRIVACY_TEXT_EN)
                 : isMacAppStore
-                  ? tr(MAS_PRIVACY_TEXT, MAS_PRIVACY_TEXT_EN)
-                  : tr(DESKTOP_PRIVACY_TEXT, DESKTOP_PRIVACY_TEXT_EN) }}</pre>
+                  ? selectBilingualLegalText(MAS_PRIVACY_TEXT, MAS_PRIVACY_TEXT_EN)
+                  : selectBilingualLegalText(DESKTOP_PRIVACY_TEXT, DESKTOP_PRIVACY_TEXT_EN) }}</pre>
               <pre v-else-if="prefLegalTab === 'terms'" class="harmony-legal-pre">{{ isHarmony
-                ? tr(HARMONY_TERMS_TEXT, HARMONY_TERMS_TEXT_EN)
+                ? selectBilingualLegalText(HARMONY_TERMS_TEXT, HARMONY_TERMS_TEXT_EN)
                 : isMacAppStore
-                  ? tr(MAS_EULA_TEXT, MAS_EULA_TEXT_EN)
-                  : tr(DESKTOP_EULA_TEXT, DESKTOP_EULA_TEXT_EN) }}</pre>
+                  ? selectBilingualLegalText(MAS_EULA_TEXT, MAS_EULA_TEXT_EN)
+                  : selectBilingualLegalText(DESKTOP_EULA_TEXT, DESKTOP_EULA_TEXT_EN) }}</pre>
               <pre v-else class="harmony-legal-pre">{{ isHarmony
-                ? tr(HARMONY_NOTICES_SUMMARY, HARMONY_NOTICES_SUMMARY_EN)
-                : tr(THIRD_PARTY_NOTICES_SUMMARY, THIRD_PARTY_NOTICES_SUMMARY_EN) }}</pre>
+                ? selectBilingualLegalText(HARMONY_NOTICES_SUMMARY, HARMONY_NOTICES_SUMMARY_EN)
+                : selectBilingualLegalText(THIRD_PARTY_NOTICES_SUMMARY, THIRD_PARTY_NOTICES_SUMMARY_EN) }}</pre>
             </div>
           </div>
 
@@ -1915,15 +1915,10 @@ function applyPreferences() {
             style="display: flex; align-items: center; justify-content: center; gap: 10px; padding: 10px 0"
           >
             <span style="font-size: 12px; color: var(--text-muted)">
-              {{
-                tr(
-                  `已显示 ${visibleDupGroups.length} / ${dupGroups.length} 组`,
-                  `Showing ${visibleDupGroups.length} / ${dupGroups.length} groups`,
-                )
-              }}
+              {{ t('msg.dup.showingGroups', { visible: visibleDupGroups.length, total: dupGroups.length }) }}
             </span>
             <button class="btn sm" @click="dupDisplayLimit += DUP_PAGE_SIZE">
-              {{ tr(`加载更多 (+${Math.min(DUP_PAGE_SIZE, dupGroups.length - dupDisplayLimit)})`, `Show more (+${Math.min(DUP_PAGE_SIZE, dupGroups.length - dupDisplayLimit)})`) }}
+              {{ t('msg.dup.showMore', { count: Math.min(DUP_PAGE_SIZE, dupGroups.length - dupDisplayLimit) }) }}
             </button>
           </div>
         </div>
@@ -2240,18 +2235,18 @@ function applyPreferences() {
               </template>
             </template>
             <pre v-else-if="aboutLegalTab === 'privacy'" class="harmony-legal-pre">{{ isHarmony
-              ? tr(HARMONY_PRIVACY_TEXT, HARMONY_PRIVACY_TEXT_EN)
+              ? selectBilingualLegalText(HARMONY_PRIVACY_TEXT, HARMONY_PRIVACY_TEXT_EN)
               : isMacAppStore
-                ? tr(MAS_PRIVACY_TEXT, MAS_PRIVACY_TEXT_EN)
-                : tr(DESKTOP_PRIVACY_TEXT, DESKTOP_PRIVACY_TEXT_EN) }}</pre>
+                ? selectBilingualLegalText(MAS_PRIVACY_TEXT, MAS_PRIVACY_TEXT_EN)
+                : selectBilingualLegalText(DESKTOP_PRIVACY_TEXT, DESKTOP_PRIVACY_TEXT_EN) }}</pre>
             <pre v-else-if="aboutLegalTab === 'terms'" class="harmony-legal-pre">{{ isHarmony
-              ? tr(HARMONY_TERMS_TEXT, HARMONY_TERMS_TEXT_EN)
+              ? selectBilingualLegalText(HARMONY_TERMS_TEXT, HARMONY_TERMS_TEXT_EN)
               : isMacAppStore
-                ? tr(MAS_EULA_TEXT, MAS_EULA_TEXT_EN)
-                : tr(DESKTOP_EULA_TEXT, DESKTOP_EULA_TEXT_EN) }}</pre>
+                ? selectBilingualLegalText(MAS_EULA_TEXT, MAS_EULA_TEXT_EN)
+                : selectBilingualLegalText(DESKTOP_EULA_TEXT, DESKTOP_EULA_TEXT_EN) }}</pre>
             <pre v-else class="harmony-legal-pre">{{ isHarmony
-              ? tr(HARMONY_NOTICES_SUMMARY, HARMONY_NOTICES_SUMMARY_EN)
-              : tr(THIRD_PARTY_NOTICES_SUMMARY, THIRD_PARTY_NOTICES_SUMMARY_EN) }}</pre>
+              ? selectBilingualLegalText(HARMONY_NOTICES_SUMMARY, HARMONY_NOTICES_SUMMARY_EN)
+              : selectBilingualLegalText(THIRD_PARTY_NOTICES_SUMMARY, THIRD_PARTY_NOTICES_SUMMARY_EN) }}</pre>
           </div>
         </div>
       </div>

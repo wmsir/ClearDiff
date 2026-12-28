@@ -288,6 +288,42 @@ impl RemoteBackend for WebDavClient {
     fn supports_byte_resume(&self) -> bool {
         true
     }
+
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        reject_ctl(old_path, "WebDAV old_path")?;
+        reject_ctl(new_path, "WebDAV new_path")?;
+        let old_clean = normalize_remote_rel_path(old_path);
+        let new_clean = normalize_remote_rel_path(new_path);
+        if old_clean.is_empty() || new_clean.is_empty() {
+            return Err("WebDAV 重命名路径不能为空 / WebDAV rename paths cannot be empty".into());
+        }
+        if old_clean == new_clean {
+            return Ok(());
+        }
+        if let Some((parent, _)) = new_clean.rsplit_once('/') {
+            let mut acc = String::new();
+            for seg in parent.split('/') {
+                acc = if acc.is_empty() {
+                    seg.to_string()
+                } else {
+                    format!("{acc}/{seg}")
+                };
+                let _ = self.create_dir(&acc);
+            }
+        }
+        let src_url = self.build_url(&old_clean, false);
+        let dst_url = self.build_url(&new_clean, false);
+        self.apply_auth(self.agent.request("MOVE", &src_url))
+            .set("Destination", &dst_url)
+            .set("Overwrite", "T")
+            .call()
+            .map_err(|e| format!("WebDAV MOVE 重命名失败 ({src_url} -> {dst_url}): {e}"))?;
+        Ok(())
+    }
+
+    fn set_mtime(&self, _path: &str, _unix_secs: i64) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub(crate) fn percent_encode_segment(input: &str) -> String {
@@ -453,7 +489,7 @@ mod tests {
         let store_srv = Arc::clone(&store);
 
         std::thread::spawn(move || {
-            for stream in listener.incoming().take(6).flatten() {
+            for stream in listener.incoming().take(8).flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
                 if reader.read_line(&mut first).is_err() {
@@ -466,6 +502,7 @@ mod tests {
                 let method = parts[0];
                 let target = parts[1];
                 let mut content_len = 0usize;
+                let mut dest_header = String::new();
                 loop {
                     let mut h = String::new();
                     if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
@@ -474,6 +511,8 @@ mod tests {
                     if let Some((k, v)) = h.split_once(':') {
                         if k.eq_ignore_ascii_case("Content-Length") {
                             content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("Destination") {
+                            dest_header = v.trim().to_string();
                         }
                     }
                 }
@@ -521,6 +560,16 @@ mod tests {
                         store_srv.lock().unwrap().insert(target.to_string(), body);
                         let _ = sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     }
+                    "MOVE" => {
+                        let dst_path = strip_url_origin(&dest_header);
+                        let mut guard = store_srv.lock().unwrap();
+                        if let Some(val) = guard.remove(target) {
+                            guard.insert(dst_path, val);
+                            let _ = sock.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    }
                     "DELETE" => {
                         store_srv.lock().unwrap().remove(target);
                         let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -562,7 +611,11 @@ mod tests {
         client.write_bytes("new.txt", b"Uploaded!").unwrap();
         assert_eq!(client.read_bytes("new.txt").unwrap(), b"Uploaded!");
 
-        client.delete_path("new.txt", false).unwrap();
-        assert!(client.read_bytes("new.txt").is_err());
+        client.rename_entry("new.txt", "renamed.txt").unwrap();
+        assert_eq!(client.read_bytes("renamed.txt").unwrap(), b"Uploaded!");
+        client.set_mtime("renamed.txt", 1_700_000_000).unwrap();
+
+        client.delete_path("renamed.txt", false).unwrap();
+        assert!(client.read_bytes("renamed.txt").is_err());
     }
 }

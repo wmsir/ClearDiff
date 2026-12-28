@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cleardiff_core::{
-    clean_display_path, detect_session_kind, is_archive_path, resolve_report_locale, SessionKind,
+    clean_display_path, detect_session_kind, is_archive_path, is_snapshot_path,
+    resolve_report_locale, validate_path, verify_license_content, LicenseEdition, LicenseState,
+    SessionKind,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
@@ -23,12 +25,26 @@ pub struct ShellMenuStatus {
     pub saved_left_path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LicenseImportIntent {
+    pub path: String,
+    pub valid: bool,
+    pub state: String,
+    pub edition: Option<String>,
+    pub licensee: Option<String>,
+    pub seats: u32,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ShellEarlyAction {
     /// Proceed with normal GUI startup (no special shell-integration flag).
     Normal,
     /// Proceed with GUI startup pre-populated with resolved comparison paths.
     LaunchGui(CliLaunchArgs),
+    /// Proceed with GUI startup and dispatch a verified `.cdlic` license import intent.
+    ImportLicense(String),
     /// Handled silently (e.g. merged into peer process, forwarded to running instance, or reg op).
     Exit(i32),
 }
@@ -46,6 +62,7 @@ struct InstanceInfo {
 enum InstanceMessage {
     Ping,
     OpenCompare { token: String, args: CliLaunchArgs },
+    ImportLicense { token: String, path: String },
     ShellNotice { token: String, message: String },
 }
 
@@ -391,17 +408,160 @@ fn is_patch_file_path(path: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("patch") || e.eq_ignore_ascii_case("diff"))
 }
 
+pub fn is_snapshot_file_path(path: &str) -> bool {
+    is_snapshot_path(Path::new(path))
+}
+
+pub fn is_license_file_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cdlic"))
+}
+
+fn license_state_label(state: LicenseState) -> &'static str {
+    match state {
+        LicenseState::Noncommercial => "noncommercial",
+        LicenseState::Active => "active",
+        LicenseState::Expired => "expired",
+        LicenseState::Revoked => "revoked",
+        LicenseState::Invalid => "invalid",
+    }
+}
+
+fn license_edition_label(edition: LicenseEdition) -> &'static str {
+    match edition {
+        LicenseEdition::Noncommercial => "noncommercial",
+        LicenseEdition::ProYearly => "proYearly",
+        LicenseEdition::ProLifetime => "proLifetime",
+        LicenseEdition::Team => "team",
+        LicenseEdition::Enterprise => "enterprise",
+    }
+}
+
+/// Reads and cryptographically verifies a double-clicked `.cdlic` file without mutating
+/// workspace state, producing a structured intent for the frontend activation dialog.
+pub fn inspect_license_file_intent(path: &str) -> LicenseImportIntent {
+    let trimmed = path.trim().to_string();
+    if cfg!(feature = "mac-app-store") {
+        return LicenseImportIntent {
+            path: trimmed,
+            valid: false,
+            state: "invalid".into(),
+            edition: None,
+            licensee: None,
+            seats: 0,
+            error: Some(
+                "Mac App Store 版本不适用外部授权证书 / External license certificates are not used in the Mac App Store edition"
+                    .into(),
+            ),
+        };
+    }
+    let p = Path::new(&trimmed);
+    if let Err(e) = validate_path(p) {
+        return LicenseImportIntent {
+            path: trimmed,
+            valid: false,
+            state: "invalid".into(),
+            edition: None,
+            licensee: None,
+            seats: 0,
+            error: Some(e.to_string()),
+        };
+    }
+    const MAX_LIC_BYTES: u64 = 64 * 1024;
+    let raw = match std::fs::File::open(p).and_then(|f| {
+        let mut buf = Vec::new();
+        f.take(MAX_LIC_BYTES + 1).read_to_end(&mut buf)?;
+        Ok(buf)
+    }) {
+        Ok(buf) if (buf.len() as u64) <= MAX_LIC_BYTES => match String::from_utf8(buf) {
+            Ok(s) => s,
+            Err(e) => {
+                return LicenseImportIntent {
+                    path: trimmed,
+                    valid: false,
+                    state: "invalid".into(),
+                    edition: None,
+                    licensee: None,
+                    seats: 0,
+                    error: Some(format!("授权证书编码无效 / Invalid UTF-8 license file: {e}")),
+                };
+            }
+        },
+        Ok(_) => {
+            return LicenseImportIntent {
+                path: trimmed,
+                valid: false,
+                state: "invalid".into(),
+                edition: None,
+                licensee: None,
+                seats: 0,
+                error: Some("授权证书体积超出 64 KB 上限 / License file exceeds 64 KB limit".into()),
+            };
+        }
+        Err(e) => {
+            return LicenseImportIntent {
+                path: trimmed,
+                valid: false,
+                state: "invalid".into(),
+                edition: None,
+                licensee: None,
+                seats: 0,
+                error: Some(format!("无法读取授权证书 / Failed to read license file: {e}")),
+            };
+        }
+    };
+
+    match verify_license_content(&raw) {
+        Ok((payload, st)) => LicenseImportIntent {
+            path: trimmed,
+            valid: st == LicenseState::Active,
+            state: license_state_label(st).into(),
+            edition: Some(license_edition_label(payload.edition).into()),
+            licensee: Some(payload.licensee),
+            seats: payload.seats,
+            error: if st == LicenseState::Expired {
+                Some("授权证书已过期 / License certificate has expired".into())
+            } else {
+                None
+            },
+        },
+        Err(err) => LicenseImportIntent {
+            path: trimmed,
+            valid: false,
+            state: "invalid".into(),
+            edition: None,
+            licensee: None,
+            seats: 0,
+            error: Some(err),
+        },
+    }
+}
+
 pub fn build_launch_args_from_paths(paths: &[String]) -> Option<CliLaunchArgs> {
     if paths.is_empty() {
         return None;
     }
     if paths.len() == 1 {
         let single = &paths[0];
+        if is_license_file_path(single) {
+            return None;
+        }
         if is_patch_file_path(single) {
             return Some(CliLaunchArgs {
                 kind: SessionKind::PatchApply,
                 left_path: String::new(),
                 right_path: single.clone(),
+                base_path: None,
+                output_path: None,
+            });
+        }
+        if is_snapshot_file_path(single) {
+            return Some(CliLaunchArgs {
+                kind: SessionKind::FolderCompare,
+                left_path: single.clone(),
+                right_path: String::new(),
                 base_path: None,
                 output_path: None,
             });
@@ -428,13 +588,17 @@ pub fn build_launch_args_from_paths(paths: &[String]) -> Option<CliLaunchArgs> {
     let lp = Path::new(&left_path);
     let rp = Path::new(&right_path);
     let bp = base_path.as_deref().map(Path::new);
+    let left_is_folder_like = lp.is_dir() || is_archive_path(lp) || is_snapshot_file_path(&left_path);
+    let right_is_folder_like =
+        rp.is_dir() || is_archive_path(rp) || is_snapshot_file_path(&right_path);
     let kind = if bp.is_none() && is_patch_file_path(&right_path) && !is_patch_file_path(&left_path)
     {
         SessionKind::PatchApply
-    } else if bp.is_some()
-        && (lp.is_dir() || is_archive_path(lp))
-        && (rp.is_dir() || is_archive_path(rp))
+    } else if bp.is_none()
+        && (is_snapshot_file_path(&left_path) || is_snapshot_file_path(&right_path))
     {
+        SessionKind::FolderCompare
+    } else if bp.is_some() && left_is_folder_like && right_is_folder_like {
         SessionKind::FolderMerge
     } else {
         detect_session_kind(lp, rp, bp)
@@ -624,6 +788,14 @@ pub fn try_forward_compare_to_running_instance(args: &CliLaunchArgs) -> bool {
     })
 }
 
+pub fn try_forward_license_to_running_instance(path: &str) -> bool {
+    let owned = path.to_string();
+    try_send_instance_message(|token| InstanceMessage::ImportLicense {
+        token,
+        path: owned,
+    })
+}
+
 fn try_notify_running_instance(message: String) -> bool {
     try_send_instance_message(|token| InstanceMessage::ShellNotice { token, message })
 }
@@ -639,6 +811,32 @@ fn is_existing_instance_alive(info_path: &Path) -> bool {
         return false;
     }
     probe_instance_ping(&info, Duration::from_millis(150))
+}
+
+/// Focuses the main window and dispatches a verified `.cdlic` license-import launch intent
+/// either directly to the frontend event listener or into `AppState::pending_license_imports`
+/// if the webview has not finished mounting yet.
+pub fn dispatch_license_import(app: &tauri::AppHandle, path: String) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    let intent = inspect_license_file_intent(&path);
+    let mut should_emit = true;
+    if let Some(state) = app.try_state::<crate::commands::AppState>() {
+        if let Ok(mut pending) = state.pending_license_imports.lock() {
+            if !state.open_compare_listener_ready.load(Ordering::Acquire) {
+                if pending.len() < 16 {
+                    pending.push(intent.clone());
+                }
+                should_emit = false;
+            }
+        }
+    }
+    if should_emit {
+        let _ = app.emit("cleardiff://import-license", &intent);
+    }
 }
 
 /// Focuses the main window and dispatches a compare request either directly to the frontend event
@@ -741,6 +939,17 @@ pub fn start_instance_ipc_server(app: tauri::AppHandle) {
                         let _ = stream.write_all(b"OK\n");
                         dispatch_open_compare(&app_clone, args);
                     }
+                    InstanceMessage::ImportLicense {
+                        token: req_token,
+                        path,
+                    } => {
+                        if !constant_time_eq(req_token.as_bytes(), token_clone.as_bytes()) {
+                            let _ = stream.write_all(b"DENIED\n");
+                            return;
+                        }
+                        let _ = stream.write_all(b"OK\n");
+                        dispatch_license_import(&app_clone, path);
+                    }
                     InstanceMessage::ShellNotice {
                         token: req_token,
                         message,
@@ -834,6 +1043,12 @@ pub fn handle_shell_cli_early() -> ShellEarlyAction {
             let Some(collected) = collect_batched_shell_paths(raw_paths) else {
                 return ShellEarlyAction::Exit(0);
             };
+            if collected.len() == 1 && is_license_file_path(&collected[0]) {
+                if try_forward_license_to_running_instance(&collected[0]) {
+                    return ShellEarlyAction::Exit(0);
+                }
+                return ShellEarlyAction::ImportLicense(collected[0].clone());
+            }
             if collected.len() == 1 && !is_patch_file_path(&collected[0]) {
                 write_saved_left_path(&collected[0]);
                 let _ = update_compare_with_left_menu(&collected[0]);
@@ -1385,5 +1600,53 @@ mod tests {
         let ar = shell_menu_labels("ar-SA");
         assert!(ar.compare.contains("ClearDiff"));
         assert!(!ar.compare.contains("Compare"));
+    }
+
+    #[test]
+    fn handles_cdsnap_and_cdlic_double_click_launch_intents() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_assoc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let snap1 = tmp.join("baseline.cdsnap");
+        let snap2 = tmp.join("current.CDSNAP");
+        let dir = tmp.join("project");
+        let lic = tmp.join("corp.cdlic");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&snap1, "{}").unwrap();
+        std::fs::write(&snap2, "{}").unwrap();
+        std::fs::write(&lic, "CLEARDIFF1.invalid.sig").unwrap();
+
+        let s1 = clean_display_path(&snap1);
+        let s2 = clean_display_path(&snap2);
+        let d = clean_display_path(&dir);
+        let l = clean_display_path(&lic);
+
+        // Single .cdsnap -> FolderCompare with snapshot preloaded on left
+        let one_snap = build_launch_args_from_paths(&[s1.clone()]).expect("single .cdsnap");
+        assert_eq!(one_snap.kind, SessionKind::FolderCompare);
+        assert_eq!(one_snap.left_path, s1);
+        assert!(one_snap.right_path.is_empty());
+
+        // Two args (.cdsnap + dir or .cdsnap + .cdsnap) -> FolderCompare
+        let snap_vs_dir =
+            build_launch_args_from_paths(&[s1.clone(), d.clone()]).expect("snap + dir");
+        assert_eq!(snap_vs_dir.kind, SessionKind::FolderCompare);
+        assert_eq!(snap_vs_dir.left_path, s1);
+        assert_eq!(snap_vs_dir.right_path, d);
+
+        let snap_vs_snap =
+            build_launch_args_from_paths(&[s1.clone(), s2.clone()]).expect("snap + snap");
+        assert_eq!(snap_vs_snap.kind, SessionKind::FolderCompare);
+
+        // Single .cdlic -> NOT opened as TextCompare; inspected as license import intent
+        assert!(is_license_file_path(&l));
+        assert!(build_launch_args_from_paths(&[l.clone()]).is_none());
+        let intent = inspect_license_file_intent(&l);
+        assert_eq!(intent.path, l);
+        assert!(!intent.valid);
+        assert_eq!(intent.state, "invalid");
+        assert!(intent.error.is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -64,6 +64,20 @@ export function triggerBrowserBlobDownload(
   return true;
 }
 
+export interface HarmonyFileChunkBase64Dto {
+  base64: string;
+  bytesRead: number;
+  fileSize: number;
+  eof: boolean;
+}
+
+export interface HarmonyFileChunkResult {
+  bytes: Uint8Array;
+  bytesRead: number;
+  fileSize: number;
+  eof: boolean;
+}
+
 export interface HarmonyBridgeApi {
   getPlatform(): string;
   getAppVersion(): string;
@@ -81,12 +95,25 @@ export interface HarmonyBridgeApi {
   readFileBase64(uriOrPath: string): Promise<string>;
   statFileJson?(uriOrPath: string): Promise<string>;
   readFileSliceBase64?(uriOrPath: string, offset: number, length: number): Promise<string>;
+  readFileChunkBase64?(
+    uriOrPath: string,
+    offset: number,
+    length: number,
+  ): Promise<string | HarmonyFileChunkBase64Dto>;
   writeFileBase64(uriOrPath: string, contentBase64: string): Promise<boolean>;
+  writeFileChunkBase64?(
+    uriOrPath: string,
+    offset: number,
+    base64: string,
+    truncate: boolean,
+  ): Promise<number>;
   /** In-place byte patch (no truncation). patchesJson = JSON [{offset:number, bytesBase64:string}] */
   patchFileBytes?(uriOrPath: string, patchesJson: string): Promise<boolean>;
   listDirectoryJson(dirPath: string): Promise<string>;
   copyFile(srcPath: string, dstPath: string): Promise<boolean>;
   deletePath(targetPath: string): Promise<boolean>;
+  moveToTrash?(targetPath: string): Promise<string | boolean>;
+  restoreFromTrash?(trashIdOrPath: string): Promise<string | boolean>;
   renamePath?(srcPath: string, newName: string): Promise<string>;
   createDir?(parentPath: string, dirName: string): Promise<string>;
   touchPath?(targetPath: string, timestampMs: number): Promise<boolean>;
@@ -97,6 +124,10 @@ export interface HarmonyBridgeApi {
   exitApp?(): Promise<void>;
   readClipboardText?(): Promise<string>;
   writeClipboardText?(text: string): Promise<boolean>;
+  cancelCurrentScan?(): boolean;
+  isScanCancelled?(): boolean;
+  resetScanCancel?(): void;
+  statPaths?(pathsJson: string): string;
 }
 
 declare global {
@@ -109,6 +140,247 @@ export function getHarmonyBridge(): HarmonyBridgeApi | null {
   return typeof window !== 'undefined' && window.__CLEARDIFF_HARMONY__
     ? window.__CLEARDIFF_HARMONY__
     : null;
+}
+
+const MAX_HARMONY_CHUNK_BYTES = 4 * 1024 * 1024;
+
+/** Reads plain text from HarmonyOS system pasteboard when supported by the native bridge. */
+export async function harmonyReadClipboardText(): Promise<string | null> {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.readClipboardText !== 'function') {
+    return null;
+  }
+  const text = await harmony.readClipboardText();
+  return typeof text === 'string' ? text : '';
+}
+
+/** Moves a file or directory to HarmonyOS recoverable trash when supported by the native bridge. */
+export async function harmonyMoveToTrash(path: string): Promise<string | null> {
+  const harmony = getHarmonyBridge();
+  if (!harmony || !isNativeFsPath(path) || typeof harmony.moveToTrash !== 'function') {
+    return null;
+  }
+  const res = await harmony.moveToTrash(path);
+  if (typeof res === 'string') {
+    return res.trim() ? res.trim() : null;
+  }
+  return res ? path : null;
+}
+
+/**
+ * Reads a bounded binary chunk from a HarmonyOS native file via `readFileChunkBase64`
+ * (falling back to `readFileSliceBase64` + `statFileJson`). Returns `null` when no native
+ * chunk API is available for the given path.
+ */
+export async function harmonyReadFileChunk(
+  path: string,
+  offset: number,
+  length: number,
+): Promise<HarmonyFileChunkResult | null> {
+  const harmony = getHarmonyBridge();
+  if (!harmony || !isNativeFsPath(path)) return null;
+  const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+  const safeLen = Math.max(0, Math.min(MAX_HARMONY_CHUNK_BYTES, Math.floor(Number(length) || 0)));
+
+  if (typeof harmony.readFileChunkBase64 === 'function') {
+    let raw: string | HarmonyFileChunkBase64Dto;
+    try {
+      raw = await harmony.readFileChunkBase64(path, safeOffset, safeLen);
+    } catch (err) {
+      throw friendlyReadError(err);
+    }
+    const dto: Partial<HarmonyFileChunkBase64Dto> =
+      typeof raw === 'string'
+        ? (JSON.parse(raw || '{}') as Partial<HarmonyFileChunkBase64Dto>)
+        : (raw ?? {});
+    const bytes = dto.base64 ? base64ToBytes(dto.base64) : new Uint8Array();
+    const bytesRead = typeof dto.bytesRead === 'number' && Number.isFinite(dto.bytesRead)
+      ? Math.min(bytes.length, Math.max(0, dto.bytesRead))
+      : bytes.length;
+    const sliced = bytesRead === bytes.length ? bytes : bytes.subarray(0, bytesRead);
+    const fileSize = typeof dto.fileSize === 'number' && Number.isFinite(dto.fileSize)
+      ? Math.max(0, dto.fileSize)
+      : safeOffset + sliced.length;
+    const eof = typeof dto.eof === 'boolean'
+      ? dto.eof
+      : safeOffset + sliced.length >= fileSize || sliced.length === 0;
+    return { bytes: sliced, bytesRead: sliced.length, fileSize, eof };
+  }
+
+  if (
+    typeof harmony.readFileSliceBase64 === 'function' &&
+    typeof harmony.statFileJson === 'function'
+  ) {
+    const st = await statFileWeb(path, true);
+    const fileSize = st ? st.size : 0;
+    if (safeOffset >= fileSize || safeLen === 0) {
+      return { bytes: new Uint8Array(), bytesRead: 0, fileSize, eof: safeOffset >= fileSize };
+    }
+    const want = Math.min(safeLen, fileSize - safeOffset);
+    const bytes = await readSliceNativeWeb(path, safeOffset, want);
+    return {
+      bytes,
+      bytesRead: bytes.length,
+      fileSize,
+      eof: safeOffset + bytes.length >= fileSize || bytes.length === 0,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Writes a binary chunk to a HarmonyOS native file via `writeFileChunkBase64` (up to 4 MB per IPC call).
+ * Returns total bytes written, or `null` when the native chunk write API is unavailable.
+ */
+export async function harmonyWriteFileChunk(
+  path: string,
+  offset: number,
+  bytes: Uint8Array,
+  truncate = false,
+): Promise<number | null> {
+  const harmony = getHarmonyBridge();
+  if (!harmony || !isNativeFsPath(path) || typeof harmony.writeFileChunkBase64 !== 'function') {
+    return null;
+  }
+  const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+  if (bytes.byteLength === 0) {
+    const written = await harmony.writeFileChunkBase64(path, safeOffset, '', Boolean(truncate));
+    return Number(written) || 0;
+  }
+  let totalWritten = 0;
+  for (let pos = 0; pos < bytes.byteLength; pos += MAX_HARMONY_CHUNK_BYTES) {
+    const part = bytes.subarray(pos, Math.min(bytes.byteLength, pos + MAX_HARMONY_CHUNK_BYTES));
+    const b64 = bytesToBase64(part);
+    const written = await harmony.writeFileChunkBase64(
+      path,
+      safeOffset + pos,
+      b64,
+      pos === 0 && Boolean(truncate),
+    );
+    totalWritten += typeof written === 'number' && Number.isFinite(written) ? written : part.byteLength;
+  }
+  return totalWritten;
+}
+
+/** Signals the native HarmonyOS bridge to cancel any active background directory scan. */
+export function harmonyCancelScan(): boolean {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.cancelCurrentScan !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(harmony.cancelCurrentScan());
+  } catch {
+    return false;
+  }
+}
+
+export function harmonyIsScanCancelled(): boolean {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.isScanCancelled !== 'function') {
+    return false;
+  }
+  try {
+    return Boolean(harmony.isScanCancelled());
+  } catch {
+    return false;
+  }
+}
+
+export function harmonyResetScanCancel(): void {
+  const harmony = getHarmonyBridge();
+  if (!harmony || typeof harmony.resetScanCancel !== 'function') return;
+  try {
+    harmony.resetScanCancel();
+  } catch {
+    // ignore
+  }
+}
+
+// ---------- Cooperative Scan Job Cancellation Registry ----------
+
+const ACTIVE_SCAN_JOBS = new Map<string, AbortController>();
+let scanJobAutoSeq = 1;
+
+export interface RegisteredScanJob {
+  jobId: string;
+  controller: AbortController;
+  signal: AbortSignal;
+  cleanup: () => void;
+}
+
+export function registerScanJobWeb(
+  jobId?: string,
+  externalSignal?: AbortSignal,
+): RegisteredScanJob {
+  if (ACTIVE_SCAN_JOBS.size === 0 && !externalSignal?.aborted) {
+    harmonyResetScanCancel();
+  }
+  const id = (jobId && jobId.trim()) || `scan-${Date.now().toString(36)}-${scanJobAutoSeq++}`;
+  const controller = new AbortController();
+  const prev = ACTIVE_SCAN_JOBS.get(id);
+  if (prev && !prev.signal.aborted) {
+    prev.abort();
+  }
+  ACTIVE_SCAN_JOBS.set(id, controller);
+
+  const onExternalAbort = () => {
+    if (!controller.signal.aborted) {
+      controller.abort();
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const cleanup = () => {
+    if (ACTIVE_SCAN_JOBS.get(id) === controller) {
+      ACTIVE_SCAN_JOBS.delete(id);
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  return { jobId: id, controller, signal: controller.signal, cleanup };
+}
+
+/**
+ * Cooperatively cancels an active web/HarmonyOS scan job by `jobId` (or all active jobs when omitted / `'*'`).
+ * Also triggers `harmonyCancelScan()` when running on HarmonyOS.
+ */
+export function cancelScanJobWeb(jobId?: string): boolean {
+  const trimmed = jobId?.trim() ?? '';
+  let cancelled = false;
+  if (!trimmed || trimmed === '*') {
+    for (const [id, ctrl] of Array.from(ACTIVE_SCAN_JOBS.entries())) {
+      ACTIVE_SCAN_JOBS.delete(id);
+      if (!ctrl.signal.aborted) {
+        ctrl.abort();
+        cancelled = true;
+      }
+    }
+  } else {
+    const ctrl = ACTIVE_SCAN_JOBS.get(trimmed);
+    if (ctrl) {
+      ACTIVE_SCAN_JOBS.delete(trimmed);
+      if (!ctrl.signal.aborted) {
+        ctrl.abort();
+        cancelled = true;
+      }
+    }
+  }
+  const nativeCancelled = harmonyCancelScan();
+  return cancelled || nativeCancelled;
+}
+
+export function getActiveScanJobIdsWeb(): string[] {
+  return Array.from(ACTIVE_SCAN_JOBS.keys());
 }
 
 // Built-in virtual demo filesystem for HarmonyOS / Web instant preview
@@ -571,8 +843,13 @@ export function detectSessionKindWeb(leftPath: string, rightPath: string, basePa
   if (documentKindFromPath(leftPath) || documentKindFromPath(rightPath)) return 'textCompare';
   const ext = ((leftPath || rightPath).split('.').pop() || '').toLowerCase();
   if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'avif'].includes(ext)) return 'pictureCompare';
-  if (['csv', 'tsv', 'xlsx', 'xlsm', 'xls'].includes(ext)) return 'tableCompare';
-  if (isZipArchivePath(leftPath) || isZipArchivePath(rightPath)) return 'folderCompare';
+  if (['csv', 'tsv', 'xlsx', 'xlsm', 'xls', 'ods'].includes(ext)) return 'tableCompare';
+  const isFolderContainer = (p: string): boolean => {
+    const clean = p.trim();
+    if (!clean || clean.includes('!/')) return false;
+    return isZipArchivePath(clean) || /\.(tar|tar\.gz|tgz|cdsnap)$/i.test(clean);
+  };
+  if (isFolderContainer(leftPath) || isFolderContainer(rightPath)) return 'folderCompare';
   if (['bin', 'exe', 'dll', 'so', 'dylib', 'wasm', 'dat'].includes(ext)) return 'hexCompare';
   if (!ext || leftPath.endsWith('/') || rightPath.endsWith('/')) return 'folderCompare';
   return 'textCompare';

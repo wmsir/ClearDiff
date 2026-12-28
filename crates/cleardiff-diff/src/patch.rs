@@ -1,5 +1,13 @@
+use std::collections::HashMap;
 use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
+use cleardiff_core::{
+    atomic_write_bytes, clean_display_path, decode_bytes_raw, detect_line_ending, encode_text,
+    validate_path, CoreError, CoreResult,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,6 +505,10 @@ pub fn parse_unified_patch(patch_text: &str) -> Result<UnifiedPatch, PatchParseE
                     fp.is_new_file = true;
                 } else if line.starts_with("deleted file mode") {
                     fp.is_deleted_file = true;
+                } else if let Some(rf) = line.strip_prefix("rename from ") {
+                    fp.old_path = unquote_patch_path(rf);
+                } else if let Some(rt) = line.strip_prefix("rename to ") {
+                    fp.new_path = unquote_patch_path(rt);
                 }
                 fp.header.push(line.to_string());
                 i += 1;
@@ -1010,6 +1022,754 @@ pub fn apply_patch_text(
     Ok(apply_unified_patch_with(original, fp, options))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectoryPatchAction {
+    Create,
+    Modify,
+    Delete,
+    Rename,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryPatchFileStatus {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub action: DirectoryPatchAction,
+    pub applied_hunks: usize,
+    pub rejected_hunks: usize,
+    pub clean: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryPatchResult {
+    pub root_dir: String,
+    pub dry_run: bool,
+    pub reverse: bool,
+    pub clean: bool,
+    pub applied: bool,
+    pub rolled_back: bool,
+    pub files_total: usize,
+    pub files_succeeded: usize,
+    pub files_failed: usize,
+    pub files: Vec<DirectoryPatchFileStatus>,
+}
+
+enum StagedFsOp {
+    WriteFile { path: PathBuf, bytes: Vec<u8> },
+    DeleteFile { path: PathBuf },
+}
+
+enum RollbackOp {
+    RestoreFile {
+        path: PathBuf,
+        original_bytes: Vec<u8>,
+    },
+    RemoveFile {
+        path: PathBuf,
+    },
+    RemoveDir {
+        path: PathBuf,
+    },
+}
+
+fn is_rename_patch(fp: &FilePatch) -> bool {
+    fp.header
+        .iter()
+        .any(|h| h.starts_with("rename from ") || h.starts_with("rename to "))
+        || (!fp.is_new_file
+            && !fp.is_deleted_file
+            && !fp.old_path.is_empty()
+            && !fp.new_path.is_empty()
+            && fp.old_path != "/dev/null"
+            && fp.new_path != "/dev/null"
+            && fp.old_path != fp.new_path)
+}
+
+fn is_binary_patch(fp: &FilePatch) -> bool {
+    fp.header
+        .iter()
+        .any(|h| h.starts_with("Binary files ") || h == "GIT binary patch")
+}
+
+/// Validates a relative path from a patch file against `canonical_root`, rejecting absolute paths,
+/// Windows drive prefixes, `..` traversal, and any symlink ancestor or target escaping `root_dir`.
+fn resolve_safe_patch_target(canonical_root: &Path, raw_rel: &str) -> CoreResult<PathBuf> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty() || trimmed == "/dev/null" {
+        return Err(CoreError::InvalidInput(
+            "补丁目标路径无效 / Invalid patch target path".into(),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(CoreError::InvalidInput(
+            "补丁路径包含非法空字符 / Patch path contains NUL byte".into(),
+        ));
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.as_bytes().get(1) == Some(&b':')
+    {
+        return Err(CoreError::PermissionDenied(format!(
+            "拒绝绝对路径补丁目标 / Absolute patch target rejected: {trimmed}"
+        )));
+    }
+
+    let normalized = trimmed.replace('\\', "/");
+    let mut safe_rel = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                if seg.to_string_lossy().contains(':') {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "补丁路径包含非法盘符或流名 / Illegal colon in patch path: {trimmed}"
+                    )));
+                }
+                safe_rel.push(seg);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::PermissionDenied(format!(
+                    "拒绝越界补丁路径 / Traversal patch path rejected: {trimmed}"
+                )));
+            }
+        }
+    }
+    if safe_rel.as_os_str().is_empty() {
+        return Err(CoreError::InvalidInput(format!(
+            "补丁目标路径为空 / Empty normalized patch path: {trimmed}"
+        )));
+    }
+
+    // Verify every existing path prefix (and the target itself) is neither a symlink nor outside root.
+    let mut cur = canonical_root.to_path_buf();
+    for comp in safe_rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "拒绝通过符号链接应用补丁 / Symlink escape rejected: {trimmed}"
+                    )));
+                }
+                let canon = fs::canonicalize(&cur)?;
+                if !canon.starts_with(canonical_root) {
+                    return Err(CoreError::PermissionDenied(format!(
+                        "补丁目标逃逸根目录 / Patch path escapes root directory: {trimmed}"
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+    }
+
+    let full = canonical_root.join(&safe_rel);
+    if let Ok(meta) = fs::symlink_metadata(&full) {
+        if meta.file_type().is_symlink() {
+            return Err(CoreError::PermissionDenied(format!(
+                "拒绝覆盖符号链接目标 / Symlink target rejected: {trimmed}"
+            )));
+        }
+        if meta.is_dir() {
+            return Err(CoreError::InvalidInput(format!(
+                "补丁目标是一个目录而非文件 / Patch target is a directory: {trimmed}"
+            )));
+        }
+    }
+
+    Ok(full)
+}
+
+fn read_virtual_file(
+    path: &Path,
+    virtual_fs: &HashMap<PathBuf, Option<Vec<u8>>>,
+) -> CoreResult<Option<Vec<u8>>> {
+    if let Some(entry) = virtual_fs.get(path) {
+        return Ok(entry.clone());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::PermissionDenied(format!(
+                    "拒绝读取符号链接补丁目标 / Symlink target rejected: {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                return Err(CoreError::InvalidInput(format!(
+                    "补丁目标是目录而非文件 / Patch target is a directory: {}",
+                    path.display()
+                )));
+            }
+            Ok(Some(fs::read(path)?))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CoreError::Io(e)),
+    }
+}
+
+fn encode_patched_bytes(output: &str, encoding: &str, has_bom: bool) -> Vec<u8> {
+    let upper = encoding.trim().to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "UTF-8" | "UTF8" | "UTF-8 BOM" | "UTF-8-BOM" | "UTF8-BOM"
+    ) {
+        let mut out = Vec::with_capacity(output.len() + 3);
+        if has_bom {
+            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        }
+        out.extend_from_slice(output.as_bytes());
+        return out;
+    }
+    let eol = detect_line_ending(output);
+    encode_text(output, encoding, eol.as_str(), has_bom)
+}
+
+fn ensure_parent_dirs_tracked(
+    parent: &Path,
+    canonical_root: &Path,
+    rollback: &mut Vec<RollbackOp>,
+) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = parent.to_path_buf();
+    while cur != canonical_root && !cur.exists() {
+        missing.push(cur.clone());
+        let Some(next) = cur.parent() else {
+            break;
+        };
+        cur = next.to_path_buf();
+    }
+    for dir in missing.into_iter().rev() {
+        fs::create_dir(&dir)?;
+        rollback.push(RollbackOp::RemoveDir { path: dir });
+    }
+    Ok(())
+}
+
+fn rollback_all(rollback_ops: Vec<RollbackOp>) {
+    for op in rollback_ops.into_iter().rev() {
+        match op {
+            RollbackOp::RestoreFile {
+                path,
+                original_bytes,
+            } => {
+                let _ = atomic_write_bytes(&path, &original_bytes);
+            }
+            RollbackOp::RemoveFile { path } => {
+                let _ = fs::remove_file(&path);
+            }
+            RollbackOp::RemoveDir { path } => {
+                let _ = fs::remove_dir(&path);
+            }
+        }
+    }
+}
+
+fn commit_staged_ops_with_hook<F>(
+    canonical_root: &Path,
+    ops: &[StagedFsOp],
+    mut before_op: F,
+) -> io::Result<()>
+where
+    F: FnMut(usize) -> io::Result<()>,
+{
+    let mut rollback_ops: Vec<RollbackOp> = Vec::with_capacity(ops.len() * 2);
+
+    for (idx, op) in ops.iter().enumerate() {
+        if let Err(err) = before_op(idx) {
+            rollback_all(rollback_ops);
+            return Err(err);
+        }
+
+        match op {
+            StagedFsOp::WriteFile { path, bytes } => {
+                if let Some(parent) = path.parent() {
+                    if let Err(err) =
+                        ensure_parent_dirs_tracked(parent, canonical_root, &mut rollback_ops)
+                    {
+                        rollback_all(rollback_ops);
+                        return Err(err);
+                    }
+                }
+                match fs::read(path) {
+                    Ok(orig) => rollback_ops.push(RollbackOp::RestoreFile {
+                        path: path.clone(),
+                        original_bytes: orig,
+                    }),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        rollback_ops.push(RollbackOp::RemoveFile { path: path.clone() });
+                    }
+                    Err(err) => {
+                        rollback_all(rollback_ops);
+                        return Err(err);
+                    }
+                }
+                if let Err(err) = atomic_write_bytes(path, bytes) {
+                    rollback_all(rollback_ops);
+                    return Err(err);
+                }
+            }
+            StagedFsOp::DeleteFile { path } => {
+                let orig = match fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        rollback_all(rollback_ops);
+                        return Err(err);
+                    }
+                };
+                rollback_ops.push(RollbackOp::RestoreFile {
+                    path: path.clone(),
+                    original_bytes: orig,
+                });
+                if let Err(err) = fs::remove_file(path) {
+                    rollback_all(rollback_ops);
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Applies a multi-file unified / Git patch to `root_dir` with full two-phase preflight
+/// verification, path-traversal & symlink-escape rejection, and atomic staging with full rollback.
+///
+/// Supports `/dev/null` file creation, `/dev/null` file deletion, `rename from`/`rename to`
+/// (with or without content hunks), `dry_run` preview, and `reverse` unapply.
+pub fn apply_patch_to_directory(
+    root_dir: &Path,
+    patch_text: &str,
+    dry_run: bool,
+    reverse: bool,
+) -> CoreResult<DirectoryPatchResult> {
+    validate_path(root_dir)?;
+    if !root_dir.is_dir() {
+        return Err(CoreError::NotFound(format!(
+            "目标目录不存在 / Target directory not found: {}",
+            root_dir.display()
+        )));
+    }
+    let canonical_root = fs::canonicalize(root_dir)?;
+    let parsed = parse_unified_patch(patch_text)
+        .map_err(|e| CoreError::ParseError(e.to_string()))?;
+
+    let apply_opts = PatchApplyOptions {
+        reverse,
+        ..Default::default()
+    };
+
+    let mut virtual_fs: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
+    let mut staged_ops: Vec<StagedFsOp> = Vec::new();
+    let mut statuses: Vec<DirectoryPatchFileStatus> = Vec::with_capacity(parsed.files.len());
+    let mut all_clean = true;
+
+    for fp in &parsed.files {
+        let is_new = fp.is_new_file || fp.old_path == "/dev/null";
+        let is_deleted = fp.is_deleted_file || fp.new_path == "/dev/null";
+        let is_rename = is_rename_patch(fp);
+
+        let action = if is_new {
+            if reverse {
+                DirectoryPatchAction::Delete
+            } else {
+                DirectoryPatchAction::Create
+            }
+        } else if is_deleted {
+            if reverse {
+                DirectoryPatchAction::Create
+            } else {
+                DirectoryPatchAction::Delete
+            }
+        } else if is_rename {
+            DirectoryPatchAction::Rename
+        } else {
+            DirectoryPatchAction::Modify
+        };
+
+        let (src_rel_opt, dst_rel_opt) = match action {
+            DirectoryPatchAction::Create => {
+                let target = if is_new { &fp.new_path } else { &fp.old_path };
+                (None, Some(target.as_str()))
+            }
+            DirectoryPatchAction::Delete => {
+                let target = if is_deleted {
+                    &fp.old_path
+                } else {
+                    &fp.new_path
+                };
+                (Some(target.as_str()), None)
+            }
+            DirectoryPatchAction::Rename => {
+                if reverse {
+                    (Some(fp.new_path.as_str()), Some(fp.old_path.as_str()))
+                } else {
+                    (Some(fp.old_path.as_str()), Some(fp.new_path.as_str()))
+                }
+            }
+            DirectoryPatchAction::Modify => {
+                let target = if !fp.new_path.is_empty() && fp.new_path != "/dev/null" {
+                    fp.new_path.as_str()
+                } else {
+                    fp.old_path.as_str()
+                };
+                (Some(target), Some(target))
+            }
+        };
+
+        let display_rel = dst_rel_opt.or(src_rel_opt).unwrap_or("").to_string();
+        let old_rel_display = if action == DirectoryPatchAction::Rename {
+            src_rel_opt.map(str::to_string)
+        } else {
+            None
+        };
+
+        // Security checks run unconditionally before any file I/O.
+        let src_abs = match src_rel_opt {
+            Some(rel) => Some(resolve_safe_patch_target(&canonical_root, rel)?),
+            None => None,
+        };
+        let dst_abs = match dst_rel_opt {
+            Some(rel) => Some(resolve_safe_patch_target(&canonical_root, rel)?),
+            None => None,
+        };
+
+        if is_binary_patch(fp) {
+            all_clean = false;
+            statuses.push(DirectoryPatchFileStatus {
+                path: display_rel,
+                old_path: old_rel_display,
+                action,
+                applied_hunks: 0,
+                rejected_hunks: fp.hunks.len().max(1),
+                clean: false,
+                message: Some(
+                    "不支持直接应用二进制补丁 / Binary patches are not supported".into(),
+                ),
+            });
+            continue;
+        }
+
+        match action {
+            DirectoryPatchAction::Create => {
+                let dst = dst_abs.ok_or_else(|| {
+                    CoreError::InvalidInput("新增文件补丁缺少目标路径".into())
+                })?;
+                if read_virtual_file(&dst, &virtual_fs)?.is_some() {
+                    all_clean = false;
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: None,
+                        action,
+                        applied_hunks: 0,
+                        rejected_hunks: fp.hunks.len().max(1),
+                        clean: false,
+                        message: Some(
+                            "目标文件已存在，无法创建 / Target file already exists".into(),
+                        ),
+                    });
+                    continue;
+                }
+                let res = apply_unified_patch_with("", fp, &apply_opts);
+                if res.clean {
+                    let new_bytes = res.output.into_bytes();
+                    virtual_fs.insert(dst.clone(), Some(new_bytes.clone()));
+                    staged_ops.push(StagedFsOp::WriteFile {
+                        path: dst,
+                        bytes: new_bytes,
+                    });
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: None,
+                        action,
+                        applied_hunks: res.applied_hunks.len(),
+                        rejected_hunks: 0,
+                        clean: true,
+                        message: None,
+                    });
+                } else {
+                    all_clean = false;
+                    let msg = res
+                        .rejected_hunks
+                        .first()
+                        .map(|r| r.message.clone())
+                        .unwrap_or_else(|| "补丁块应用失败".into());
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: None,
+                        action,
+                        applied_hunks: res.applied_hunks.len(),
+                        rejected_hunks: res.rejected_hunks.len(),
+                        clean: false,
+                        message: Some(msg),
+                    });
+                }
+            }
+            DirectoryPatchAction::Delete => {
+                let src = src_abs.ok_or_else(|| {
+                    CoreError::InvalidInput("删除文件补丁缺少源路径".into())
+                })?;
+                let Some(orig_bytes) = read_virtual_file(&src, &virtual_fs)? else {
+                    all_clean = false;
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: None,
+                        action,
+                        applied_hunks: 0,
+                        rejected_hunks: fp.hunks.len().max(1),
+                        clean: false,
+                        message: Some(
+                            "待删除目标文件不存在 / Target file to delete does not exist".into(),
+                        ),
+                    });
+                    continue;
+                };
+                if fp.hunks.is_empty() {
+                    virtual_fs.insert(src.clone(), None);
+                    staged_ops.push(StagedFsOp::DeleteFile { path: src });
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: None,
+                        action,
+                        applied_hunks: 0,
+                        rejected_hunks: 0,
+                        clean: true,
+                        message: None,
+                    });
+                } else {
+                    let (raw_text, _, _, _) = decode_bytes_raw(&orig_bytes, None);
+                    let res = apply_unified_patch_with(&raw_text, fp, &apply_opts);
+                    if res.clean && res.output.is_empty() {
+                        virtual_fs.insert(src.clone(), None);
+                        staged_ops.push(StagedFsOp::DeleteFile { path: src });
+                        statuses.push(DirectoryPatchFileStatus {
+                            path: display_rel,
+                            old_path: None,
+                            action,
+                            applied_hunks: res.applied_hunks.len(),
+                            rejected_hunks: 0,
+                            clean: true,
+                            message: None,
+                        });
+                    } else {
+                        all_clean = false;
+                        let msg = if let Some(rej) = res.rejected_hunks.first() {
+                            rej.message.clone()
+                        } else {
+                            "删除补丁未能清空目标文件全部内容 / Delete patch did not match full file content"
+                                .into()
+                        };
+                        statuses.push(DirectoryPatchFileStatus {
+                            path: display_rel,
+                            old_path: None,
+                            action,
+                            applied_hunks: res.applied_hunks.len(),
+                            rejected_hunks: res.rejected_hunks.len().max(1),
+                            clean: false,
+                            message: Some(msg),
+                        });
+                    }
+                }
+            }
+            DirectoryPatchAction::Rename => {
+                let src = src_abs.ok_or_else(|| {
+                    CoreError::InvalidInput("重命名补丁缺少源路径".into())
+                })?;
+                let dst = dst_abs.ok_or_else(|| {
+                    CoreError::InvalidInput("重命名补丁缺少目标路径".into())
+                })?;
+                let Some(orig_bytes) = read_virtual_file(&src, &virtual_fs)? else {
+                    all_clean = false;
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: old_rel_display,
+                        action,
+                        applied_hunks: 0,
+                        rejected_hunks: fp.hunks.len().max(1),
+                        clean: false,
+                        message: Some(
+                            "待重命名源文件不存在 / Source file for rename does not exist".into(),
+                        ),
+                    });
+                    continue;
+                };
+                if dst != src && read_virtual_file(&dst, &virtual_fs)?.is_some() {
+                    all_clean = false;
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: old_rel_display,
+                        action,
+                        applied_hunks: 0,
+                        rejected_hunks: fp.hunks.len().max(1),
+                        clean: false,
+                        message: Some(
+                            "重命名目标文件已存在 / Destination file for rename already exists"
+                                .into(),
+                        ),
+                    });
+                    continue;
+                }
+                if fp.hunks.is_empty() {
+                    let same_path = dst == src;
+                    virtual_fs.insert(src.clone(), None);
+                    virtual_fs.insert(dst.clone(), Some(orig_bytes.clone()));
+                    staged_ops.push(StagedFsOp::WriteFile {
+                        path: dst,
+                        bytes: orig_bytes,
+                    });
+                    if !same_path {
+                        staged_ops.push(StagedFsOp::DeleteFile { path: src });
+                    }
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: old_rel_display,
+                        action,
+                        applied_hunks: 0,
+                        rejected_hunks: 0,
+                        clean: true,
+                        message: None,
+                    });
+                } else {
+                    let (raw_text, enc_name, has_bom, _) = decode_bytes_raw(&orig_bytes, None);
+                    let res = apply_unified_patch_with(&raw_text, fp, &apply_opts);
+                    if res.clean {
+                        let new_bytes = encode_patched_bytes(&res.output, &enc_name, has_bom);
+                        let same_path = dst == src;
+                        virtual_fs.insert(src.clone(), None);
+                        virtual_fs.insert(dst.clone(), Some(new_bytes.clone()));
+                        staged_ops.push(StagedFsOp::WriteFile {
+                            path: dst,
+                            bytes: new_bytes,
+                        });
+                        if !same_path {
+                            staged_ops.push(StagedFsOp::DeleteFile { path: src });
+                        }
+                        statuses.push(DirectoryPatchFileStatus {
+                            path: display_rel,
+                            old_path: old_rel_display,
+                            action,
+                            applied_hunks: res.applied_hunks.len(),
+                            rejected_hunks: 0,
+                            clean: true,
+                            message: None,
+                        });
+                    } else {
+                        all_clean = false;
+                        let msg = res
+                            .rejected_hunks
+                            .first()
+                            .map(|r| r.message.clone())
+                            .unwrap_or_else(|| "重命名补丁块应用失败".into());
+                        statuses.push(DirectoryPatchFileStatus {
+                            path: display_rel,
+                            old_path: old_rel_display,
+                            action,
+                            applied_hunks: res.applied_hunks.len(),
+                            rejected_hunks: res.rejected_hunks.len(),
+                            clean: false,
+                            message: Some(msg),
+                        });
+                    }
+                }
+            }
+            DirectoryPatchAction::Modify => {
+                let target = dst_abs.ok_or_else(|| {
+                    CoreError::InvalidInput("修改补丁缺少目标路径".into())
+                })?;
+                let Some(orig_bytes) = read_virtual_file(&target, &virtual_fs)? else {
+                    all_clean = false;
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: None,
+                        action,
+                        applied_hunks: 0,
+                        rejected_hunks: fp.hunks.len().max(1),
+                        clean: false,
+                        message: Some("目标文件不存在 / Target file does not exist".into()),
+                    });
+                    continue;
+                };
+                let (raw_text, enc_name, has_bom, _) = decode_bytes_raw(&orig_bytes, None);
+                let res = apply_unified_patch_with(&raw_text, fp, &apply_opts);
+                if res.clean {
+                    let new_bytes = encode_patched_bytes(&res.output, &enc_name, has_bom);
+                    virtual_fs.insert(target.clone(), Some(new_bytes.clone()));
+                    staged_ops.push(StagedFsOp::WriteFile {
+                        path: target,
+                        bytes: new_bytes,
+                    });
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: None,
+                        action,
+                        applied_hunks: res.applied_hunks.len(),
+                        rejected_hunks: 0,
+                        clean: true,
+                        message: None,
+                    });
+                } else {
+                    all_clean = false;
+                    let msg = res
+                        .rejected_hunks
+                        .first()
+                        .map(|r| r.message.clone())
+                        .unwrap_or_else(|| "补丁块应用失败".into());
+                    statuses.push(DirectoryPatchFileStatus {
+                        path: display_rel,
+                        old_path: None,
+                        action,
+                        applied_hunks: res.applied_hunks.len(),
+                        rejected_hunks: res.rejected_hunks.len(),
+                        clean: false,
+                        message: Some(msg),
+                    });
+                }
+            }
+        }
+    }
+
+    let files_total = statuses.len();
+    let files_succeeded = statuses.iter().filter(|s| s.clean).count();
+    let files_failed = files_total.saturating_sub(files_succeeded);
+    let root_display = clean_display_path(&canonical_root);
+
+    if dry_run || !all_clean {
+        return Ok(DirectoryPatchResult {
+            root_dir: root_display,
+            dry_run,
+            reverse,
+            clean: all_clean,
+            applied: false,
+            rolled_back: !dry_run && !all_clean,
+            files_total,
+            files_succeeded,
+            files_failed,
+            files: statuses,
+        });
+    }
+
+    commit_staged_ops_with_hook(&canonical_root, &staged_ops, |_| Ok(()))?;
+
+    Ok(DirectoryPatchResult {
+        root_dir: root_display,
+        dry_run: false,
+        reverse,
+        clean: true,
+        applied: true,
+        rolled_back: false,
+        files_total,
+        files_succeeded,
+        files_failed,
+        files: statuses,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1249,5 +2009,217 @@ new file mode 100644
             err.to_string().contains("exceeds remaining"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn directory_batch_patch_create_modify_delete_rename_reverse_and_rollback() {
+        let dir = std::env::temp_dir().join(format!(
+            "cleardiff-dirpatch-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        fs::write(dir.join("src/app.rs"), "fn main() {\n    old_call();\n}\n").unwrap();
+        fs::write(dir.join("src/obsolete.txt"), "remove line 1\nremove line 2\n").unwrap();
+        fs::write(dir.join("src/legacy.rs"), "pub fn work() {\n    v1();\n}\n").unwrap();
+
+        let patch = "\
+diff --git a/src/app.rs b/src/app.rs
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -1,3 +1,3 @@
+ fn main() {
+-    old_call();
++    new_call();
+ }
+diff --git a/src/created.txt b/src/created.txt
+new file mode 100644
+--- /dev/null
++++ b/src/created.txt
+@@ -0,0 +1,2 @@
++created line 1
++created line 2
+diff --git a/src/obsolete.txt b/src/obsolete.txt
+deleted file mode 100644
+--- a/src/obsolete.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-remove line 1
+-remove line 2
+diff --git a/src/legacy.rs b/src/modern.rs
+similarity index 80%
+rename from src/legacy.rs
+rename to src/modern.rs
+--- a/src/legacy.rs
++++ b/src/modern.rs
+@@ -1,3 +1,3 @@
+ pub fn work() {
+-    v1();
++    v2();
+ }
+";
+
+        // 1. Dry-run validates all 4 files cleanly without mutating disk.
+        let dry = apply_patch_to_directory(&dir, patch, true, false).unwrap();
+        assert!(dry.clean);
+        assert!(dry.dry_run);
+        assert!(!dry.applied);
+        assert_eq!(dry.files_total, 4);
+        assert_eq!(dry.files_succeeded, 4);
+        assert!(!dir.join("src/created.txt").exists());
+        assert!(dir.join("src/obsolete.txt").exists());
+        assert!(dir.join("src/legacy.rs").exists());
+
+        // 2. Real apply creates, modifies, deletes, and renames atomically.
+        let applied = apply_patch_to_directory(&dir, patch, false, false).unwrap();
+        assert!(applied.clean);
+        assert!(applied.applied);
+        assert!(!applied.rolled_back);
+        assert_eq!(
+            fs::read_to_string(dir.join("src/app.rs")).unwrap(),
+            "fn main() {\n    new_call();\n}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("src/created.txt")).unwrap(),
+            "created line 1\ncreated line 2\n"
+        );
+        assert!(!dir.join("src/obsolete.txt").exists());
+        assert!(!dir.join("src/legacy.rs").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("src/modern.rs")).unwrap(),
+            "pub fn work() {\n    v2();\n}\n"
+        );
+
+        // 3. Reverse apply restores the exact initial directory state.
+        let reversed = apply_patch_to_directory(&dir, patch, false, true).unwrap();
+        assert!(reversed.clean);
+        assert!(reversed.applied);
+        assert_eq!(
+            fs::read_to_string(dir.join("src/app.rs")).unwrap(),
+            "fn main() {\n    old_call();\n}\n"
+        );
+        assert!(!dir.join("src/created.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("src/obsolete.txt")).unwrap(),
+            "remove line 1\nremove line 2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("src/legacy.rs")).unwrap(),
+            "pub fn work() {\n    v1();\n}\n"
+        );
+        assert!(!dir.join("src/modern.rs").exists());
+
+        // 4. Atomic preflight abort: when file #2 fails a hunk, file #1 is NOT modified on disk.
+        let failing_patch = "\
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -1,3 +1,3 @@
+ fn main() {
+-    old_call();
++    should_never_land();
+ }
+--- a/src/legacy.rs
++++ b/src/legacy.rs
+@@ -1,3 +1,3 @@
+ pub fn work() {
+-    NONEXISTENT_LINE();
++    v3();
+ }
+";
+        let failed = apply_patch_to_directory(&dir, failing_patch, false, false).unwrap();
+        assert!(!failed.clean);
+        assert!(!failed.applied);
+        assert!(failed.rolled_back);
+        assert_eq!(failed.files_succeeded, 1);
+        assert_eq!(failed.files_failed, 1);
+        assert_eq!(
+            fs::read_to_string(dir.join("src/app.rs")).unwrap(),
+            "fn main() {\n    old_call();\n}\n"
+        );
+
+        // 5. Mid-commit I/O failure rolls back earlier writes, deletions, created files & dirs completely.
+        let canon_root = fs::canonicalize(&dir).unwrap();
+        let staged = vec![
+            StagedFsOp::WriteFile {
+                path: canon_root.join("src/app.rs"),
+                bytes: b"mutated\n".to_vec(),
+            },
+            StagedFsOp::DeleteFile {
+                path: canon_root.join("src/obsolete.txt"),
+            },
+            StagedFsOp::WriteFile {
+                path: canon_root.join("nested_new/file.txt"),
+                bytes: b"created\n".to_vec(),
+            },
+            StagedFsOp::WriteFile {
+                path: canon_root.join("src/legacy.rs"),
+                bytes: b"never_written\n".to_vec(),
+            },
+        ];
+        let err = commit_staged_ops_with_hook(&canon_root, &staged, |idx| {
+            if idx == 3 {
+                Err(io::Error::other("simulated disk failure"))
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("simulated commit error must fail and trigger rollback");
+        assert!(err.to_string().contains("simulated disk failure"));
+        assert_eq!(
+            fs::read_to_string(dir.join("src/app.rs")).unwrap(),
+            "fn main() {\n    old_call();\n}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("src/obsolete.txt")).unwrap(),
+            "remove line 1\nremove line 2\n"
+        );
+        assert!(!dir.join("nested_new/file.txt").exists());
+        assert!(!dir.join("nested_new").exists());
+
+        // 6. Path traversal rejection.
+        let evil_patch = "\
+--- /dev/null
++++ b/../escape.txt
+@@ -0,0 +1,1 @@
++evil
+";
+        let sec_err = apply_patch_to_directory(&dir, evil_patch, false, false)
+            .expect_err("path traversal must be rejected");
+        assert!(matches!(sec_err, CoreError::PermissionDenied(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_batch_patch_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "cleardiff-dirpatch-sym-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "safe\n").unwrap();
+        symlink(&outside, root.join("linkdir")).unwrap();
+
+        let patch = "\
+--- a/linkdir/secret.txt
++++ b/linkdir/secret.txt
+@@ -1,1 +1,1 @@
+-safe
++pwned
+";
+        let err = apply_patch_to_directory(&root, patch, false, false)
+            .expect_err("symlink escape must be rejected");
+        assert!(matches!(err, CoreError::PermissionDenied(_)));
+        assert_eq!(fs::read_to_string(outside.join("secret.txt")).unwrap(), "safe\n");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

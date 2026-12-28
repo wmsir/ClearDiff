@@ -2,18 +2,25 @@
 //! Supports both password authentication and OpenSSH private key authentication (with optional passphrase).
 
 use std::collections::VecDeque;
+use std::io::Read;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::Engine as _;
 use russh::client;
 use russh_keys::key::PrivateKeyWithHashAlg;
 use russh_keys::{HashAlg, PublicKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::types::{
-    join_remote_paths, normalize_remote_rel_path, RemoteBackend, RemoteEntry, RemoteProfile,
-    RemoteProtocol, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES,
+    join_remote_paths, normalize_remote_rel_path, reject_control_chars, RemoteBackend, RemoteEntry,
+    RemoteProfile, RemoteProtocol, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES,
+    MAX_REMOTE_FILE_BYTES,
 };
 
 // SFTP v3 packet types (draft-ietf-secsh-filexfer-02)
@@ -23,11 +30,13 @@ const SSH_FXP_OPEN: u8 = 3;
 const SSH_FXP_CLOSE: u8 = 4;
 const SSH_FXP_READ: u8 = 5;
 const SSH_FXP_WRITE: u8 = 6;
+const SSH_FXP_SETSTAT: u8 = 9;
 const SSH_FXP_OPENDIR: u8 = 11;
 const SSH_FXP_READDIR: u8 = 12;
 const SSH_FXP_REMOVE: u8 = 13;
 const SSH_FXP_MKDIR: u8 = 14;
 const SSH_FXP_RMDIR: u8 = 15;
+const SSH_FXP_RENAME: u8 = 18;
 const SSH_FXP_STATUS: u8 = 101;
 const SSH_FXP_HANDLE: u8 = 102;
 const SSH_FXP_DATA: u8 = 103;
@@ -651,6 +660,41 @@ impl SftpSession {
             Err(format!("SFTP 删除失败 ({code}): {msg}"))
         }
     }
+
+    async fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
+        let id = self.alloc_id();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&id.to_be_bytes());
+        put_ssh_str(&mut buf, old_path.as_bytes());
+        put_ssh_str(&mut buf, new_path.as_bytes());
+        self.send_packet(SSH_FXP_RENAME, &buf).await?;
+        let (_, payload) = self.recv_packet().await?;
+        let (code, msg) = parse_status(&payload)?;
+        if code == SSH_FX_OK {
+            Ok(())
+        } else {
+            Err(format!("SFTP 重命名失败 ({code}): {msg}"))
+        }
+    }
+
+    async fn set_mtime(&mut self, path: &str, unix_secs: i64) -> Result<(), String> {
+        let id = self.alloc_id();
+        let ts = u32::try_from(unix_secs.max(0)).unwrap_or(u32::MAX);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&id.to_be_bytes());
+        put_ssh_str(&mut buf, path.as_bytes());
+        buf.extend_from_slice(&SSH_FILEXFER_ATTR_ACMODTIME.to_be_bytes());
+        buf.extend_from_slice(&ts.to_be_bytes()); // atime
+        buf.extend_from_slice(&ts.to_be_bytes()); // mtime
+        self.send_packet(SSH_FXP_SETSTAT, &buf).await?;
+        let (_, payload) = self.recv_packet().await?;
+        let (code, msg) = parse_status(&payload)?;
+        if code == SSH_FX_OK {
+            Ok(())
+        } else {
+            Err(format!("SFTP SETSTAT 修改时间失败 ({code}): {msg}"))
+        }
+    }
 }
 
 impl RemoteBackend for SftpClient {
@@ -814,6 +858,49 @@ impl RemoteBackend for SftpClient {
     fn supports_byte_resume(&self) -> bool {
         true
     }
+
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        reject_control_chars(old_path, "SFTP old_path")?;
+        reject_control_chars(new_path, "SFTP new_path")?;
+        let old_clean = normalize_remote_rel_path(old_path);
+        let new_clean = normalize_remote_rel_path(new_path);
+        if old_clean.is_empty() || new_clean.is_empty() {
+            return Err("SFTP 重命名路径不能为空 / SFTP rename paths cannot be empty".into());
+        }
+        if old_clean == new_clean {
+            return Ok(());
+        }
+        self.run_async(async {
+            let mut sftp = self.open_sftp_session().await?;
+            if let Some((parent, _)) = new_clean.rsplit_once('/') {
+                let mut acc = String::new();
+                for seg in parent.split('/') {
+                    acc = if acc.is_empty() {
+                        seg.to_string()
+                    } else {
+                        format!("{acc}/{seg}")
+                    };
+                    let _ = sftp.mkdir(&self.remote_abs_path(&acc)).await;
+                }
+            }
+            let src = self.remote_abs_path(&old_clean);
+            let dst = self.remote_abs_path(&new_clean);
+            sftp.rename(&src, &dst).await
+        })
+    }
+
+    fn set_mtime(&self, path: &str, unix_secs: i64) -> Result<(), String> {
+        reject_control_chars(path, "SFTP path")?;
+        let clean = normalize_remote_rel_path(path);
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.run_async(async {
+            let mut sftp = self.open_sftp_session().await?;
+            let abs = self.remote_abs_path(&clean);
+            sftp.set_mtime(&abs, unix_secs).await
+        })
+    }
 }
 
 struct SftpBatchReader<'a> {
@@ -951,6 +1038,303 @@ pub(crate) fn parse_name_entries(payload: &[u8]) -> Result<Vec<(String, bool, u6
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Pure-Rust SSH Known Hosts, ~/.ssh/config & Agent Socket Helpers
+// ---------------------------------------------------------------------------
+
+const MAX_SSH_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// A parsed OpenSSH host key record imported from `~/.ssh/known_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostEntry {
+    pub host_pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub key_type: String,
+    pub fingerprint_sha256: String,
+    pub is_hashed: bool,
+}
+
+/// Connection hints resolved for a target host from `~/.ssh/config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfigHint {
+    pub host_alias: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_jump: Option<String>,
+}
+
+fn ssh_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn read_bounded_utf8(path: &std::path::Path, max_bytes: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_host_and_port(token: &str) -> (String, Option<u16>, bool) {
+    if token.starts_with("|1|") {
+        return (token.to_string(), None, true);
+    }
+    if let Some(rest) = token.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (host.to_string(), port, false);
+        }
+    }
+    (token.to_string(), None, false)
+}
+
+/// Parses OpenSSH `known_hosts` text content into structured host key fingerprints (`SHA256:...`).
+pub fn parse_known_hosts_str(content: &str) -> Vec<KnownHostEntry> {
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let hosts_field = if first == "@revoked" {
+            continue;
+        } else if first == "@cert-authority" {
+            let Some(next) = parts.next() else {
+                continue;
+            };
+            next
+        } else {
+            first
+        };
+        let (Some(key_type), Some(key_b64)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let Ok(key_bytes) = STANDARD.decode(key_b64) else {
+            continue;
+        };
+        if key_bytes.is_empty() {
+            continue;
+        }
+        let digest = Sha256::digest(&key_bytes);
+        let fp = format!("SHA256:{}", STANDARD_NO_PAD.encode(digest));
+
+        for raw_host in hosts_field.split(',') {
+            let raw_host = raw_host.trim();
+            if raw_host.is_empty() {
+                continue;
+            }
+            let (host_pattern, port, is_hashed) = parse_host_and_port(raw_host);
+            if host_pattern.is_empty() {
+                continue;
+            }
+            entries.push(KnownHostEntry {
+                host_pattern,
+                port,
+                key_type: key_type.to_string(),
+                fingerprint_sha256: fp.clone(),
+                is_hashed,
+            });
+        }
+    }
+    entries
+}
+
+/// Reads and parses `~/.ssh/known_hosts` safely (returns empty vec if absent or unreadable).
+pub fn import_system_known_hosts() -> Vec<KnownHostEntry> {
+    let Some(home) = ssh_home_dir() else {
+        return Vec::new();
+    };
+    let path = home.join(".ssh").join("known_hosts");
+    let Some(content) = read_bounded_utf8(&path, MAX_SSH_CONFIG_BYTES) else {
+        return Vec::new();
+    };
+    parse_known_hosts_str(&content)
+}
+
+fn ssh_wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn ssh_host_block_matches(patterns_str: &str, host: &str) -> bool {
+    let mut matched_positive = false;
+    for tok in patterns_str.split_whitespace() {
+        let clean = tok.trim_matches('"');
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(neg) = clean.strip_prefix('!') {
+            if ssh_wildcard_match(neg, host) {
+                return false;
+            }
+        } else if ssh_wildcard_match(clean, host) {
+            matched_positive = true;
+        }
+    }
+    matched_positive
+}
+
+fn strip_ssh_inline_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return line[..idx].trim(),
+            _ => {}
+        }
+    }
+    line.trim()
+}
+
+fn split_ssh_directive(line: &str) -> Option<(&str, &str)> {
+    let clean = strip_ssh_inline_comment(line);
+    if clean.is_empty() {
+        return None;
+    }
+    let split_idx = clean.find(|c: char| c.is_whitespace() || c == '=')?;
+    let key = clean[..split_idx].trim();
+    let rest = clean[split_idx..].trim_start();
+    let val = rest.strip_prefix('=').unwrap_or(rest).trim();
+    if key.is_empty() || val.is_empty() {
+        return None;
+    }
+    Some((key, val))
+}
+
+fn expand_ssh_tilde(raw: &str) -> String {
+    let unquoted = raw.trim().trim_matches('"');
+    if let Some(rest) = unquoted
+        .strip_prefix("~/")
+        .or_else(|| unquoted.strip_prefix("~\\"))
+    {
+        if let Some(home) = ssh_home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    unquoted.to_string()
+}
+
+/// Parses OpenSSH config text for `host` following OpenSSH first-match-wins semantics.
+pub fn parse_ssh_config_str_for_host(content: &str, host: &str) -> Option<SshConfigHint> {
+    let target = host.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let mut hint = SshConfigHint {
+        host_alias: target.to_string(),
+        ..Default::default()
+    };
+    let mut active = true;
+    let mut matched_any_directive = false;
+
+    for raw_line in content.lines() {
+        let Some((key, val)) = split_ssh_directive(raw_line) else {
+            continue;
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "host" => {
+                active = ssh_host_block_matches(val, target);
+            }
+            "match" => {
+                active = false;
+            }
+            "hostname" if active => {
+                if hint.hostname.is_none() {
+                    hint.hostname = Some(val.trim_matches('"').to_string());
+                    matched_any_directive = true;
+                }
+            }
+            "user" if active => {
+                if hint.user.is_none() {
+                    hint.user = Some(val.trim_matches('"').to_string());
+                    matched_any_directive = true;
+                }
+            }
+            "port" if active => {
+                if hint.port.is_none() {
+                    if let Ok(p) = val.trim_matches('"').parse::<u16>() {
+                        hint.port = Some(p);
+                        matched_any_directive = true;
+                    }
+                }
+            }
+            "identityfile" if active => {
+                if hint.identity_file.is_none() {
+                    hint.identity_file = Some(expand_ssh_tilde(val));
+                    matched_any_directive = true;
+                }
+            }
+            "proxyjump" if active => {
+                if hint.proxy_jump.is_none() {
+                    hint.proxy_jump = Some(val.trim_matches('"').to_string());
+                    matched_any_directive = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if matched_any_directive {
+        Some(hint)
+    } else {
+        None
+    }
+}
+
+/// Resolves SSH connection hints for `host` from `~/.ssh/config`.
+pub fn parse_ssh_config_for_host(host: &str) -> Option<SshConfigHint> {
+    let home = ssh_home_dir()?;
+    let path = home.join(".ssh").join("config");
+    let content = read_bounded_utf8(&path, MAX_SSH_CONFIG_BYTES)?;
+    parse_ssh_config_str_for_host(&content, host)
+}
+
+/// Inspects `SSH_AUTH_SOCK` to detect an active local SSH agent socket path.
+pub fn detect_ssh_agent_socket() -> Option<String> {
+    std::env::var("SSH_AUTH_SOCK")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,5 +1419,83 @@ mod tests {
         );
         let msg_mismatch = format_host_key_rejection("example.com", 22, &dec_mismatch);
         assert!(msg_mismatch.starts_with("[CLEARDIFF_SFTP_HOST_KEY_MISMATCH|example.com|22|ssh-ed25519|"));
+    }
+
+    #[test]
+    fn parses_known_hosts_and_ssh_config_with_first_match_wins() {
+        // Test known_hosts with standard host, [host]:port, multiple aliases, hashed host, and @revoked
+        let key_b64 = STANDARD.encode(b"mock-ed25519-public-key-blob");
+        let kh = format!(
+            "# comment line\n\
+             prod.example.com,10.0.0.5 ssh-ed25519 {key_b64} ops@prod\n\
+             [bastion.internal]:2222 ssh-ed25519 {key_b64}\n\
+             |1|abc123=|def456= ssh-ed25519 {key_b64}\n\
+             @revoked evil.example.com ssh-ed25519 {key_b64}\n"
+        );
+        let parsed = parse_known_hosts_str(&kh);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].host_pattern, "prod.example.com");
+        assert_eq!(parsed[0].port, None);
+        assert!(!parsed[0].is_hashed);
+        assert!(parsed[0].fingerprint_sha256.starts_with("SHA256:"));
+        assert_eq!(parsed[1].host_pattern, "10.0.0.5");
+        assert_eq!(parsed[2].host_pattern, "bastion.internal");
+        assert_eq!(parsed[2].port, Some(2222));
+        assert!(parsed[3].is_hashed);
+
+        // Test ~/.ssh/config parsing (first-match-wins, wildcards, negation, ProxyJump, = syntax)
+        let cfg = r#"
+            Host prod-app
+                HostName 192.0.2.10
+                User deploy
+                Port 2200
+                IdentityFile "~/.ssh/id_prod"
+                ProxyJump bastion.example.com
+
+            Host prod-* !prod-staging
+                User fallback_user
+                Port 2222
+                IdentityFile ~/.ssh/id_fallback
+
+            Host *
+                User default_user
+                Port 22
+        "#;
+        let prod = parse_ssh_config_str_for_host(cfg, "prod-app").unwrap();
+        assert_eq!(prod.hostname.as_deref(), Some("192.0.2.10"));
+        assert_eq!(prod.user.as_deref(), Some("deploy"));
+        assert_eq!(prod.port, Some(2200));
+        assert_eq!(prod.proxy_jump.as_deref(), Some("bastion.example.com"));
+        assert!(prod
+            .identity_file
+            .as_deref()
+            .is_some_and(|p| p.ends_with("id_prod")));
+
+        let staging = parse_ssh_config_str_for_host(cfg, "prod-staging").unwrap();
+        assert_eq!(staging.user.as_deref(), Some("default_user"));
+        assert_eq!(staging.port, Some(22));
+
+        let other = parse_ssh_config_str_for_host(cfg, "prod-db").unwrap();
+        assert_eq!(other.user.as_deref(), Some("fallback_user"));
+        assert_eq!(other.port, Some(2222));
+    }
+
+    #[test]
+    fn encodes_sftp_rename_and_setstat_packets() {
+        let mut rename_payload = Vec::new();
+        rename_payload.extend_from_slice(&11u32.to_be_bytes());
+        put_ssh_str(&mut rename_payload, b"/old.txt");
+        put_ssh_str(&mut rename_payload, b"/new.txt");
+        let pkt = encode_sftp_packet(SSH_FXP_RENAME, &rename_payload);
+        assert_eq!(pkt[4], SSH_FXP_RENAME);
+
+        let mut setstat_payload = Vec::new();
+        setstat_payload.extend_from_slice(&12u32.to_be_bytes());
+        put_ssh_str(&mut setstat_payload, b"/new.txt");
+        setstat_payload.extend_from_slice(&SSH_FILEXFER_ATTR_ACMODTIME.to_be_bytes());
+        setstat_payload.extend_from_slice(&1_700_000_000u32.to_be_bytes());
+        setstat_payload.extend_from_slice(&1_700_000_000u32.to_be_bytes());
+        let stat_pkt = encode_sftp_packet(SSH_FXP_SETSTAT, &setstat_payload);
+        assert_eq!(stat_pkt[4], SSH_FXP_SETSTAT);
     }
 }

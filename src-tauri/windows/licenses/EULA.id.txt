@@ -1,0 +1,53 @@
+﻿Perjanjian Lisensi Pengguna Akhir ClearDiff (EULA)
+
+Tanggal Berlaku: 13 Desember 2026
+Pemberi Lisensi & Pengelola: FWPT.CN
+Situs Web: https://fwpt.cn/cleardiff.html
+Dukungan & Lisensi: admin@fwpt.cn
+
+======================================================================
+1. Persetujuan, Ruang Lingkup Lisensi, dan Sertifikat Digital Luring
+======================================================================
+Dengan menginstal, menyalin, atau menggunakan ClearDiff ("Perangkat Lunak"), Anda setuju untuk terikat oleh Perjanjian ini:
+
+1. Penggunaan Gratis Nonkomersial (PolyForm Noncommercial 1.0.0):
+   Berdasarkan PolyForm Noncommercial License 1.0.0 terlampir (lihat LICENSE), pengguna individu, peneliti akademis, organisasi nirlaba, dan lembaga publik yang memenuhi syarat dapat menggunakan Perangkat Lunak secara gratis khusus untuk tujuan nonkomersial. Catatan: rilis historis v1.0.16 dan sebelumnya tetap berada di bawah Lisensi MIT asli; perubahan ini hanya berlaku untuk rilis berikutnya.
+
+2. Lisensi Komersial, Sertifikat Ed25519 Luring, dan Peningkatan Permanen Otomatis:
+   Setiap penggunaan untuk produksi bisnis internal, pengiriman proyek komersial, alur kerja otomatis CI/CD (CLI tanpa antarmuka), redistribusi komersial, integrasi OEM/white-label, atau aktivitas penghasil pendapatan langsung maupun tidak langsung memerlukan Lisensi Komersial yang sah (Personal Pro CNY 29/tahun atau CNY 79 permanen; Team CNY 199/kursi termasuk CLI tanpa antarmuka; edisi Enterprise situs dan kustom — lihat COMMERCIAL-LICENSE.md).
+   - Lisensi komersial diberikan sebagai sertifikat bertanda tangan Ed25519 luring (.cdlic / token CLEARDIFF1.) yang diverifikasi secara lokal menggunakan kunci publik baca-saja bawaan, tanpa aktivasi daring wajib atau penguncian perangkat keras.
+   - Lisensi tahunan Personal Pro otomatis ditingkatkan menjadi lisensi permanen untuk versi mayor yang sama setelah 3 tahun pembayaran kumulatif (hingga 3 perangkat pribadi).
+
+3. Pembatasan Pengalihan:
+   Tanpa persetujuan tertulis sebelumnya dari Pemberi Lisensi, sertifikat lisensi komersial tidak boleh disewakan, dijual kembali, dibagikan secara publik kepada pihak ketiga yang tidak berwenang, atau digunakan melebihi jumlah kursi berlisensi. Lisensi pengguna tunggal dapat dipindahkan saat pemegangnya mengganti perangkat pribadi.
+
+======================================================================
+2. Akun Opsional FWPT OneID dan Ketentuan Umpan Balik
+======================================================================
+1. Semua fitur inti perbandingan berkas/folder, penggabungan, dan laporan bekerja 100% luring tanpa masuk akun. FWPT OneID adalah layanan desktop opsional khusus untuk mengirim umpan balik terlacak dan membaca balasan resmi.
+2. Kredensial masuk disimpan dalam brankas kredensial aman sistem operasi (pada mode portabel hanya disimpan di memori dan tidak pernah ditulis ke drive lepas-pasang). Anda dapat menghapus akun secara permanen kapan saja di dalam aplikasi (data pribadi dihapus atau dianonimkan secara permanen dalam 15 hari kerja) tanpa memengaruhi sertifikat komersial luring .cdlic yang dibeli secara sah.
+
+======================================================================
+3. Keamanan Berkas Lokal & Jarak Jauh, Tata Kelola Perusahaan, dan Batas Tanggung Jawab
+======================================================================
+1. ClearDiff menjalankan perbandingan inti secara lokal dan luring. Sinkronisasi folder, pembersihan cermin, penggabungan 3 arah, penerapan patch, penyimpanan langsung, ubah nama, penghapusan, serta perbandingan/sinkronisasi jarak jauh yang dimulai pengguna (FTP/FTPS, SFTP, WebDAV, S3) secara langsung mengubah target lokal atau jarak jauh yang Anda pilih. Selalu periksa pratinjau simulasi dan cadangkan data penting sebelum menjalankan penulisan massal.
+2. Administrator perusahaan dapat menerapkan policy.json tingkat mesin untuk menonaktifkan pemeriksaan pembaruan, melarang penghapusan permanen, atau mengaktifkan log audit lokal berantai hash anti-perusakan (audit.jsonl). Seluruh log audit tetap berada sepenuhnya di perangkat dan tidak pernah diunggah secara otomatis.
+3. Perangkat Lunak disediakan "SEBAGAIMANA ADANYA" tanpa jaminan apa pun. Sejauh diizinkan oleh hukum yang berlaku, Pemberi Lisensi tidak bertanggung jawab atas kerugian tidak langsung, kehilangan keuntungan, atau kehilangan data akibat kesalahan pengguna, kegagalan penyimpanan atau layanan jarak jauh pihak ketiga, gangguan jaringan, atau keadaan kahar. Untuk lisensi komersial berbayar, tanggung jawab agregat dibatasi secara ketat pada biaya lisensi yang benar-benar dibayarkan untuk periode lisensi berjalan.
+
+======================================================================
+4. Kebijakan Pemutakhiran, Pengembalian Dana, dan Pencabutan
+======================================================================
+1. Pemutakhiran:
+   - Perbaikan bug, pembaruan keamanan, dan peningkatan minor dalam versi mayor yang sama (mis. v1.x.y) diberikan gratis kepada pengguna berlisensi. Versi desktop mendukung pembaruan satu klik bertanda tangan secara opsional (dapat dinonaktifkan di Preferensi atau policy.json).
+   - Pemutakhiran versi mayor (mis. v1.x ke v2.0) mengikuti masa pemeliharaan dalam lisensi komersial Anda: gratis selama pemeliharaan aktif; setelahnya Anda tetap dapat menggunakan versi mayor yang dibeli selamanya atau meningkatkan dengan diskon loyalitas.
+2. Pengembalian Dana & Pencabutan:
+   - Karena ClearDiff menawarkan evaluasi nonkomersial gratis yang lengkap, pastikan kompatibilitas dan kesesuaian alur kerja sebelum membeli lisensi komersial.
+   - Dalam 14 hari kalender setelah pembayaran, jika cacat kritis terverifikasi mencegah instalasi atau peluncuran pada sistem operasi yang didukung secara resmi dan dukungan teknis (admin@fwpt.cn) tidak dapat menyelesaikannya dalam 7 hari kerja, Anda dapat meminta pengembalian dana 100% dengan bukti pesanan.
+   - Sertifikat yang dikembalikan dananya ditandai dicabut pada catatan resmi. Instalasi luring terisolasi tidak pernah dipaksa daring, sedangkan klien desktop terhubung mendukung pemeriksaan pencabutan bertanda tangan secara manual atau berkala opsional. Terlepas dari koneksi jaringan, penggunaan komersial lanjutan atas sertifikat yang telah dikembalikan dananya dilarang.
+
+======================================================================
+5. Privasi, Pemberitahuan Sumber Terbuka Pihak Ketiga, dan Hukum yang Berlaku
+======================================================================
+1. Semua perbandingan berkas dan direktori pada desktop dan HarmonyOS PC berjalan lokal secara luring tanpa mengunggah isi berkas, jalur lokal, atau telemetri tanpa persetujuan. Versi desktop hanya meminta metadata rilis publik dari saluran distribusi resmi fwpt.cn saat pemeriksaan pembaruan otomatis diaktifkan. Kebijakan Privasi lengkap: https://fwpt.cn/cleardiff-privacy.html
+2. Perangkat Lunak menyertakan komponen sumber terbuka pihak ketiga di bawah lisensi MIT, Apache-2.0, BSD, dan sejenisnya. Pemberitahuan lengkap tersedia di THIRD-PARTY-NOTICES.md dan https://fwpt.cn/cleardiff-notices.html.
+3. Perjanjian ini diatur oleh hukum Republik Rakyat Tiongkok. Setiap perselisihan yang timbul akan terlebih dahulu diselesaikan melalui musyawarah secara damai.

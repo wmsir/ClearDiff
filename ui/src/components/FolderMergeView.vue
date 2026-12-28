@@ -6,92 +6,26 @@ import {
   compareFoldersThreeWay,
   detectSessionKind,
   executeFolderMerge,
+  isHarmonyRuntime,
   isTauriRuntime,
   pickFolder,
   revealInExplorer,
 } from '../api/ipc';
-import type { CompareCriteria, FolderCompareOptions, SessionKind, SideFileMeta } from '../api/types';
+import type {
+  CompareCriteria,
+  FolderCompareOptions,
+  FolderMergeAction,
+  FolderMergeConflict,
+  FolderMergeEntry,
+  FolderMergeExecutionResult,
+  FolderMergePlan,
+  FolderMergeStatus,
+  SessionKind,
+  SideFileMeta,
+} from '../api/types';
 import { basename, formatBytes, formatTime } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
 import { useVirtualList } from '../composables/useVirtualList';
-
-// ---------------------------------------------------------------------------
-// Local IPC contract (not yet wired into ui/src/api/**)
-// ---------------------------------------------------------------------------
-type FolderMergeStatus =
-  | 'unchanged'
-  | 'changedLeft'
-  | 'changedRight'
-  | 'changedBothSame'
-  | 'conflict'
-  | 'addedLeft'
-  | 'addedRight'
-  | 'addedBothSame'
-  | 'deletedLeft'
-  | 'deletedRight'
-  | 'deletedBoth';
-type FolderMergeAction = 'takeLeft' | 'takeRight' | 'takeBase' | 'delete' | 'mergeText' | 'unresolved' | 'skip';
-
-interface FolderMergeEntry {
-  relPath: string;
-  name: string;
-  parentRel: string;
-  depth: number;
-  isDir: boolean;
-  status: FolderMergeStatus;
-  action: FolderMergeAction;
-  left?: SideFileMeta | null;
-  base?: SideFileMeta | null;
-  right?: SideFileMeta | null;
-  isText: boolean;
-  autoMergeable?: boolean | null;
-  detail?: string | null;
-}
-interface FolderMergeStats {
-  totalFiles: number;
-  unchanged: number;
-  changedLeft: number;
-  changedRight: number;
-  changedBothSame: number;
-  conflicts: number;
-  addedLeft: number;
-  addedRight: number;
-  addedBothSame: number;
-  deletedLeft: number;
-  deletedRight: number;
-  deletedBoth: number;
-  autoMergeableConflicts: number;
-  elapsedMs: number;
-}
-interface FolderMergePlan {
-  leftRoot: string;
-  baseRoot: string;
-  rightRoot: string;
-  entries: FolderMergeEntry[];
-  stats: FolderMergeStats;
-  permanentDelete: boolean;
-  truncated?: boolean;
-}
-interface FolderMergeConflict {
-  relPath: string;
-  reason: string;
-  leftPath?: string | null;
-  basePath?: string | null;
-  rightPath?: string | null;
-  outputPath: string;
-  isText: boolean;
-}
-interface FolderMergeReport {
-  outputRoot: string;
-  writtenFiles: number;
-  autoMergedFiles: number;
-  deletedItems: number;
-  createdDirs: number;
-  skippedItems: number;
-  bytesWritten: number;
-  conflicts: FolderMergeConflict[];
-  errors: string[];
-}
 
 type FilterMode = 'all' | 'changes' | 'conflicts' | 'leftChanges' | 'rightChanges';
 type Side = 'left' | 'base' | 'right';
@@ -183,7 +117,7 @@ const loading = ref(false);
 const executing = ref(false);
 const plan = shallowRef<FolderMergePlan | null>(null);
 const defaultActions = shallowRef<Map<string, FolderMergeAction>>(new Map());
-const report = shallowRef<FolderMergeReport | null>(null);
+const report = shallowRef<FolderMergeExecutionResult | null>(null);
 const confirmOpen = ref(false);
 const collapsedDirs = shallowRef<Set<string>>(new Set());
 const selectedRels = shallowRef<Set<string>>(new Set());
@@ -285,7 +219,7 @@ function buildOptions(): FolderCompareOptions {
   };
 }
 
-const forcePermanentDelete = computed(() => !isTauriRuntime());
+const forcePermanentDelete = computed(() => !isTauriRuntime() && !isHarmonyRuntime());
 
 const manualOverrideCount = computed(() => {
   if (!plan.value) return 0;
@@ -300,10 +234,7 @@ const manualOverrideCount = computed(() => {
 async function confirmDiscardOverrides(): Promise<boolean> {
   if (manualOverrideCount.value === 0) return true;
   return appConfirm(
-    tr(
-      `当前有 ${manualOverrideCount.value} 项手动调整的合并动作，重新对比将清除这些覆盖设置，确定继续吗？`,
-      `${manualOverrideCount.value} manual merge action override(s) will be cleared on recompare. Continue?`,
-    ),
+    t('msg.fmerge.recompareClearOverrides', { count: manualOverrideCount.value }),
     {
       title: tr('清除手动合并覆盖', 'Discard Manual Overrides'),
       danger: true,
@@ -360,10 +291,12 @@ async function runCompare(opts: { silent?: boolean; forceDiscard?: boolean } = {
       const s = next.stats;
       emit(
         'status',
-        tr(
-          `三方对比完成 (${s.elapsedMs}ms) · 共 ${s.totalFiles} 文件 · 冲突 ${s.conflicts}（可自动合并 ${s.autoMergeableConflicts}）`,
-          `3-way compare done (${s.elapsedMs}ms) · ${s.totalFiles} files · ${s.conflicts} conflicts (${s.autoMergeableConflicts} auto-mergeable)`,
-        ),
+        t('msg.fmerge.compareSummary', {
+          ms: s.elapsedMs,
+          total: s.totalFiles,
+          conflicts: s.conflicts,
+          autoMergeable: s.autoMergeableConflicts,
+        }),
       );
     }
     return true;
@@ -696,7 +629,7 @@ function applyToSelection(action: FolderMergeAction) {
   if (changed > 0) triggerRef(plan);
   emit(
     'status',
-    tr(`已将 ${changed} 项设为「${actionLabel(action)}」`, `Set ${changed} item(s) to "${actionLabel(action)}"`),
+    t('msg.fmerge.bulkActionSet', { count: changed, action: actionLabel(action) }),
   );
 }
 
@@ -744,10 +677,7 @@ function autoMerge() {
   if (restored > 0) triggerRef(plan);
   emit(
     'notify',
-    tr(
-      `已恢复自动合并方案（重置 ${restored} 项手动覆盖）· 未解决冲突 ${unresolvedCount.value} 项`,
-      `Auto-merge plan restored (${restored} override(s) reset) · ${unresolvedCount.value} unresolved conflict(s)`,
-    ),
+    t('msg.fmerge.restoredAutoPlan', { restored, unresolved: unresolvedCount.value }),
     'info',
   );
 }
@@ -821,21 +751,26 @@ async function executeMerge() {
   executing.value = true;
   emit('status', tr('正在执行三方文件夹合并...', 'Executing folder merge...'));
   try {
-    const res = await executeFolderMerge(plainPlan, outputDir);
+    const res = await executeFolderMerge(plainPlan, outputDir, {
+      useTrash: !forcePermanentDelete.value && !plainPlan.permanentDelete,
+    });
     report.value = res;
     const hasProblems = res.errors.length > 0;
     emit(
       'notify',
-      tr(
-        `合并完成：写入 ${res.writtenFiles} 文件（自动合并 ${res.autoMergedFiles}），删除 ${res.deletedItems} 项，冲突 ${res.conflicts.length}，错误 ${res.errors.length}`,
-        `Merge finished: ${res.writtenFiles} written (${res.autoMergedFiles} auto-merged), ${res.deletedItems} deleted, ${res.conflicts.length} conflicts, ${res.errors.length} errors`,
-      ),
+      t('msg.fmerge.mergeDone', {
+        written: res.writtenFiles,
+        autoMerged: res.autoMergedFiles,
+        deleted: res.deletedItems,
+        conflicts: res.conflicts.length,
+        errors: res.errors.length,
+      }),
       hasProblems ? 'error' : 'success',
     );
-    emit('status', tr(`合并输出: ${res.outputRoot}`, `Merge output: ${res.outputRoot}`));
+    emit('status', t('msg.fmerge.mergeOutputStatus', { path: res.outputRoot }));
     if (inPlace) await runCompare({ silent: true });
   } catch (err) {
-    emit('notify', tr(`合并失败: ${String(err)}`, `Merge failed: ${String(err)}`), 'error');
+    emit('notify', t('msg.fmerge.mergeFailed', { error: String(err) }), 'error');
   } finally {
     executing.value = false;
   }
@@ -936,7 +871,7 @@ async function reveal(path?: string | null) {
   try {
     const mode = await revealInExplorer(path);
     if (mode === 'copied') {
-      emit('notify', tr(`已复制路径，可在文件管理器中定位: ${path}`, `Copied path to clipboard: ${path}`), 'info');
+      emit('notify', t('msg.folder.copiedPathReveal', { path }), 'info');
     }
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -1201,11 +1136,11 @@ onBeforeUnmount(() => {
       </span>
       <span style="margin-left: auto; color: var(--text-muted)">
         <template v-if="unresolvedCount">
-          <span class="fm-unresolved-note">{{ tr(`未解决 ${unresolvedCount}`, `${unresolvedCount} unresolved`) }}</span> ·
+          <span class="fm-unresolved-note">{{ t('msg.fmerge.unresolvedBadge', { count: unresolvedCount }) }}</span> ·
         </template>
-        <template v-if="overrideCount">{{ tr(`手动覆盖 ${overrideCount}`, `${overrideCount} override(s)`) }} · </template>
+        <template v-if="overrideCount">{{ t('msg.fmerge.overrideBadge', { count: overrideCount }) }} · </template>
         <template v-if="searchQuery || filterMode !== 'all'">
-          {{ tr(`显示 ${visibleEntries.length} 项`, `${visibleEntries.length} shown`) }} ·
+          {{ t('msg.folder.shownCount', { count: visibleEntries.length }) }} ·
         </template>
         {{ plan.stats.elapsedMs }} ms
       </span>
@@ -1361,7 +1296,7 @@ onBeforeUnmount(() => {
               <span
                 v-if="defaultActions.get(entry.relPath) !== entry.action"
                 class="fm-override-dot"
-                :title="tr(`已手动覆盖（默认：${actionLabel(defaultActions.get(entry.relPath) ?? 'skip')}）`, `Overridden (default: ${actionLabel(defaultActions.get(entry.relPath) ?? 'skip')})`)"
+                :title="t('msg.fmerge.overriddenTooltip', { defaultAction: actionLabel(defaultActions.get(entry.relPath) ?? 'skip') })"
               />
             </td>
           </tr>
@@ -1463,7 +1398,7 @@ onBeforeUnmount(() => {
             <span class="mono">{{ outputInput.trim() }}</span>
           </div>
           <div v-if="outputCollision" class="fm-warn-box">
-            {{ tr(`输出文件夹与「${outputCollision}」相同，将直接覆盖其中的文件（原地合并）。`, `The output folder is the ${outputCollision} folder — files there will be overwritten in place.`) }}
+            {{ t('msg.fmerge.outputCollisionWarn', { side: outputCollision }) }}
           </div>
           <table class="fm-confirm-table">
             <tbody>

@@ -8,23 +8,33 @@
  *   Signing input: UTF-8 bytes of "CLEARDIFF1." + base64url(payload_json)
  *
  * Endpoints:
- *   GET  /healthz                  - Service health, public key hex, order & license counts
- *   GET  /api/v1/plans             - Pricing catalog (¥29/年, ¥79 永久, ¥199/席位 团队版)
- *   POST /api/v1/orders/create     - Create WeChat/Alipay checkout order (returns guest orderToken)
- *   GET  /api/v1/orders/:orderId   - Poll order status & retrieve signed CLEARDIFF1 certificate once paid
- *   POST /api/v1/orders/confirm    - (Admin Bearer) Idempotently mark order paid & auto-mint certificate
- *   POST /api/v1/webhooks/payment  - (HMAC X-ClearDiff-Signature or Admin) Auto-mint on paid / revoke on refund
- *   POST /api/v1/webhooks/einvoice - (HMAC X-EInvoice-Signature) External e-invoice provider issuance callback
- *   POST /api/v1/license/issue     - (Admin Bearer) Mint custom Pro / Team / Enterprise Site offline certificate
- *   POST /api/v1/license/verify    - Verify Ed25519 token + expiry + revocation status
- *   POST /api/v1/license/revoke    - (Admin Bearer) Revoke a license ID (e.g. refund)
- *   GET  /api/v1/license/crl       - Ed25519-signed Certificate Revocation List for offline verification
- *   POST /api/v1/seats/checkout    - Checkout fixed/floating seat lease enforcing team/enterprise seats cap
- *   POST /api/v1/seats/heartbeat   - Renew sliding TTL on an active floating/fixed seat lease
- *   POST /api/v1/seats/release     - Authenticated immediate seat release for a device
- *   GET  /api/v1/seats/status      - (License token or Admin Bearer) Seat pool utilization & active devices
+ *   GET  /healthz                       - Service health, public key hex, gateways, storage, mailer & counts
+ *   GET  /api/v1/plans                  - Multi-currency pricing catalog (CNY / USD / EUR)
+ *   POST /api/v1/checkout               - Unified checkout (wechat | alipay | stripe | paddle | paypal)
+ *   POST /api/v1/checkout/paypal/capture - Capture approved PayPal order & mint certificate
+ *   POST /api/v1/orders/create          - Create checkout order (returns guest orderToken)
+ *   GET  /api/v1/orders/:orderId        - Poll order status & retrieve signed CLEARDIFF1 certificate once paid
+ *   POST /api/v1/orders/confirm         - (Admin Bearer) Idempotently mark order paid & auto-mint certificate
+ *   POST /api/v1/webhooks/payment       - (HMAC X-ClearDiff-Signature or Admin) Auto-mint on paid / revoke on refund
+ *   POST /api/v1/webhooks/wechat        - Official WeChat Pay APIv3 webhook
+ *   POST /api/v1/webhooks/alipay        - Official Alipay OpenAPI RSA2 notification
+ *   POST /api/v1/webhooks/stripe        - Official Stripe webhook (Stripe-Signature HMAC-SHA256)
+ *   POST /api/v1/webhooks/paddle        - Official Paddle Billing v2 webhook (Paddle-Signature HMAC-SHA256)
+ *   POST /api/v1/webhooks/paypal        - Official PayPal webhook (REST v1 verify-webhook-signature)
+ *   POST /api/v1/webhooks/einvoice      - (HMAC X-EInvoice-Signature) External e-invoice provider issuance callback
+ *   POST /api/v1/self-service/request-code  - Send 6-digit recovery OTP to email (anti-enumeration, rate-limited)
+ *   POST /api/v1/self-service/recover       - Verify OTP & return active licenses, .cdlic envelopes & bound devices
+ *   POST /api/v1/self-service/unbind-device - Verify OTP & ownership, immediately unbind device / floating seat
+ *   POST /api/v1/license/issue          - (Admin Bearer) Mint custom Pro / Team / Enterprise Site offline certificate
+ *   POST /api/v1/license/verify         - Verify Ed25519 token + expiry + revocation status
+ *   POST /api/v1/license/revoke         - (Admin Bearer) Revoke a license ID (e.g. refund)
+ *   GET  /api/v1/license/crl            - Ed25519-signed Certificate Revocation List for offline verification
+ *   POST /api/v1/seats/checkout         - Checkout fixed/floating seat lease enforcing team/enterprise seats cap
+ *   POST /api/v1/seats/heartbeat        - Renew sliding TTL on an active floating/fixed seat lease
+ *   POST /api/v1/seats/release          - Authenticated immediate seat release for a device
+ *   GET  /api/v1/seats/status           - (License token or Admin Bearer) Seat pool utilization & active devices
  *   POST /api/v1/admin/seats/revoke-device - (Admin Bearer) Force-release a device from a seat pool
- *   GET  /api/v1/admin/overview    - (Admin Bearer) Orders, revenue & issued certificates summary
+ *   GET  /api/v1/admin/overview         - (Admin Bearer) Orders, revenue & issued certificates summary
  *
  * CLI utility:
  *   node server/license_server.mjs --keygen
@@ -39,15 +49,27 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  capturePayPalOrder,
   createAlipayPrecreateOrder,
   createAlipayRefund,
+  createPaddleTransaction,
+  createPayPalOrder,
+  createStripeCheckoutSession,
   createWechatNativeOrder,
   createWechatRefund,
   decryptWechatV3Resource,
   isAlipayConfigured,
+  isPaddleConfigured,
+  isPayPalConfigured,
+  isStripeConfigured,
   isWechatConfigured,
   loadGatewayConfig,
+  refundPayPalCapture,
+  refundStripePayment,
   verifyAlipayRsa2Notify,
+  verifyPaddleWebhookSignature,
+  verifyPayPalWebhookSignature,
+  verifyStripeWebhookSignature,
   verifyWechatWebhookSignature,
 } from './payment_gateways.mjs';
 import {
@@ -57,8 +79,16 @@ import {
   validateEInvoiceEndpointUrl,
   verifyEInvoiceWebhookSignature,
 } from './einvoice_adapter.mjs';
+import {
+  getMailerMode,
+  isValidEmailAddress,
+  loadMailerConfig,
+  sendLicenseDeliveryEmail,
+  sendRecoveryCodeEmail,
+} from './mailer.mjs';
+import { createLedgerStorage } from './storage.mjs';
 
-export const SERVER_VERSION = '1.7.0';
+export const SERVER_VERSION = '1.8.0';
 export const CLIENT_EMBEDDED_PUBLIC_KEY_HEX =
   'c7bb10b015278b14ba70ba71a2d18a3e23f49862a28e6f23f6452d729f202b2d';
 export const LICENSE_PREFIX = 'CLEARDIFF1';
@@ -73,6 +103,16 @@ export const YEAR_MS = 365 * MS_PER_DAY;
 export const ORDER_TTL_MS = 30 * 60 * 1000;
 export const MAX_BODY_BYTES = 128 * 1024;
 export const AUTO_UPGRADE_LIFETIME_YEARS = 3;
+export const RECOVERY_CODE_TTL_MS = 10 * 60 * 1000;
+export const RECOVERY_CODE_MAX_ATTEMPTS = 5;
+export const SUPPORTED_CURRENCIES = Object.freeze(['CNY', 'USD', 'EUR']);
+export const SUPPORTED_PAYMENT_METHODS = Object.freeze([
+  'wechat',
+  'alipay',
+  'stripe',
+  'paddle',
+  'paypal',
+]);
 
 export function isFwptSuiteCode(code) {
   return /^(FWP|FWPT)-[A-Z0-9-]{8,}$/i.test(String(code || '').trim());
@@ -101,7 +141,9 @@ export const COMMERCIAL_PLANS = Object.freeze([
     name: '个人商业 Pro · 按年订阅',
     edition: 'proYearly',
     productId: 'cn.fwpt.cleardiff.pro.yearly',
+    currency: 'CNY',
     priceFen: 2900,
+    priceMinor: 2900,
     priceYuan: 29,
     priceLabel: '¥29 / 年',
     unitLabel: '年',
@@ -117,7 +159,9 @@ export const COMMERCIAL_PLANS = Object.freeze([
     name: '个人商业 Pro · 永久买断',
     edition: 'proLifetime',
     productId: 'cn.fwpt.cleardiff.pro.lifetime',
+    currency: 'CNY',
     priceFen: 7900,
+    priceMinor: 7900,
     priceYuan: 79,
     priceLabel: '¥79',
     unitLabel: '一次买断',
@@ -134,7 +178,9 @@ export const COMMERCIAL_PLANS = Object.freeze([
     name: '团队商业版（含无头 CLI）',
     edition: 'team',
     productId: 'cn.fwpt.cleardiff.team.seat',
+    currency: 'CNY',
     priceFen: 19900,
+    priceMinor: 19900,
     priceYuan: 199,
     priceLabel: '¥199 / 席位',
     unitLabel: '席位（永久）',
@@ -145,9 +191,150 @@ export const COMMERCIAL_PLANS = Object.freeze([
     features: ['desktop', 'cli', 'offline-cert', 'enterprise-policy', 'audit-log'],
     description: '永久席位授权，含 CI/CD 无头 CLI 商业许可、企业策略管控与审计套件、离线证书文件及对公开票支持',
   }),
+  Object.freeze({
+    planId: 'pro_yearly_usd',
+    name: 'Personal Pro · Yearly (USD)',
+    edition: 'proYearly',
+    productId: 'cn.fwpt.cleardiff.pro.yearly',
+    currency: 'USD',
+    priceFen: 499,
+    priceCents: 499,
+    priceMinor: 499,
+    priceUsd: 4.99,
+    priceLabel: '$4.99 / yr',
+    unitLabel: 'year',
+    minQty: 1,
+    maxQty: 3,
+    defaultSeats: 1,
+    durationDays: 365,
+    features: ['desktop', 'offline-cert'],
+    description: 'Per-user license (up to 3 personal machines) with 1-year updates; 3 years auto-upgrades to Lifetime',
+  }),
+  Object.freeze({
+    planId: 'pro_lifetime_usd',
+    name: 'Personal Pro · Lifetime (USD)',
+    edition: 'proLifetime',
+    productId: 'cn.fwpt.cleardiff.pro.lifetime',
+    currency: 'USD',
+    priceFen: 1299,
+    priceCents: 1299,
+    priceMinor: 1299,
+    priceUsd: 12.99,
+    priceLabel: '$12.99',
+    unitLabel: 'one-time',
+    badge: 'Best Value',
+    minQty: 1,
+    maxQty: 1,
+    defaultSeats: 1,
+    durationDays: 0,
+    features: ['desktop', 'offline-cert'],
+    description: 'One-time perpetual license (up to 3 personal machines) with all v1.x updates and offline certificate',
+  }),
+  Object.freeze({
+    planId: 'team_seat_usd',
+    name: 'Team Commercial · Perpetual Seat (USD)',
+    edition: 'team',
+    productId: 'cn.fwpt.cleardiff.team.seat',
+    currency: 'USD',
+    priceFen: 2900,
+    priceCents: 2900,
+    priceMinor: 2900,
+    priceUsd: 29,
+    priceLabel: '$29.00 / seat',
+    unitLabel: 'seat (perpetual)',
+    minQty: 1,
+    maxQty: 200,
+    defaultSeats: 1,
+    durationDays: 0,
+    features: ['desktop', 'cli', 'offline-cert', 'enterprise-policy', 'audit-log'],
+    description: 'Perpetual team seat including headless CI/CD CLI license, enterprise policies, audit logs & offline cert',
+  }),
+  Object.freeze({
+    planId: 'pro_yearly_eur',
+    name: 'Personal Pro · Yearly (EUR)',
+    edition: 'proYearly',
+    productId: 'cn.fwpt.cleardiff.pro.yearly',
+    currency: 'EUR',
+    priceFen: 499,
+    priceCents: 499,
+    priceMinor: 499,
+    priceEur: 4.99,
+    priceLabel: '€4.99 / yr',
+    unitLabel: 'year',
+    minQty: 1,
+    maxQty: 3,
+    defaultSeats: 1,
+    durationDays: 365,
+    features: ['desktop', 'offline-cert'],
+    description: 'Per-user license (up to 3 personal machines) with 1-year updates; 3 years auto-upgrades to Lifetime',
+  }),
+  Object.freeze({
+    planId: 'pro_lifetime_eur',
+    name: 'Personal Pro · Lifetime (EUR)',
+    edition: 'proLifetime',
+    productId: 'cn.fwpt.cleardiff.pro.lifetime',
+    currency: 'EUR',
+    priceFen: 1299,
+    priceCents: 1299,
+    priceMinor: 1299,
+    priceEur: 12.99,
+    priceLabel: '€12.99',
+    unitLabel: 'one-time',
+    badge: 'Best Value',
+    minQty: 1,
+    maxQty: 1,
+    defaultSeats: 1,
+    durationDays: 0,
+    features: ['desktop', 'offline-cert'],
+    description: 'One-time perpetual license (up to 3 personal machines) with all v1.x updates and offline certificate',
+  }),
+  Object.freeze({
+    planId: 'team_seat_eur',
+    name: 'Team Commercial · Perpetual Seat (EUR)',
+    edition: 'team',
+    productId: 'cn.fwpt.cleardiff.team.seat',
+    currency: 'EUR',
+    priceFen: 2900,
+    priceCents: 2900,
+    priceMinor: 2900,
+    priceEur: 29,
+    priceLabel: '€29.00 / seat',
+    unitLabel: 'seat (perpetual)',
+    minQty: 1,
+    maxQty: 200,
+    defaultSeats: 1,
+    durationDays: 0,
+    features: ['desktop', 'cli', 'offline-cert', 'enterprise-policy', 'audit-log'],
+    description: 'Perpetual team seat including headless CI/CD CLI license, enterprise policies, audit logs & offline cert',
+  }),
 ]);
 
 export const PLANS_BY_ID = new Map(COMMERCIAL_PLANS.map((p) => [p.planId, p]));
+
+function resolvePlanWithCurrency(rawPlanId, rawCurrency) {
+  const id = String(rawPlanId || 'pro_lifetime').trim();
+  const curr = rawCurrency ? String(rawCurrency).trim().toUpperCase() : '';
+  if (curr && !SUPPORTED_CURRENCIES.includes(curr)) {
+    return { error: `不支持的结算币种 '${curr}' / Supported currencies: ${SUPPORTED_CURRENCIES.join(', ')}` };
+  }
+  let plan = PLANS_BY_ID.get(id);
+  if (plan && curr && plan.currency !== curr) {
+    const baseId = id.replace(/_(usd|eur|cny)$/i, '');
+    const mappedId = curr === 'CNY' ? baseId : `${baseId}_${curr.toLowerCase()}`;
+    const mapped = PLANS_BY_ID.get(mappedId);
+    if (mapped && mapped.currency === curr && baseId === id) {
+      plan = mapped;
+    } else {
+      return {
+        error: `方案 '${id}' 的币种为 ${plan.currency}，与请求的 ${curr} 不匹配 / Currency mismatch for plan`,
+      };
+    }
+  }
+  if (!plan) {
+    return { error: '无效的授权方案 / Invalid planId' };
+  }
+  return { plan };
+}
 
 export function generateEd25519Keypair() {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
@@ -420,8 +607,21 @@ export function verifySignedCrl(crlOrJson, publicKeyObjOrHex) {
 const PLANS_RESPONSE_JSON = JSON.stringify({
   ok: true,
   currency: 'CNY',
+  supportedCurrencies: SUPPORTED_CURRENCIES,
   plans: COMMERCIAL_PLANS,
 });
+
+const PLANS_BY_CURRENCY_JSON = Object.fromEntries(
+  SUPPORTED_CURRENCIES.map((curr) => [
+    curr,
+    JSON.stringify({
+      ok: true,
+      currency: curr,
+      supportedCurrencies: SUPPORTED_CURRENCIES,
+      plans: COMMERCIAL_PLANS.filter((p) => p.currency === curr),
+    }),
+  ]),
+);
 
 function isUnsafeKey(key) {
   return key === '__proto__' || key === 'constructor' || key === 'prototype';
@@ -519,28 +719,21 @@ function timingSafeStrEqual(a, b) {
   return crypto.timingSafeEqual(ha, hb);
 }
 
-function atomicWriteJsonSync(filePath, obj) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj), 'utf8');
-  fs.renameSync(tmp, filePath);
-}
-
-async function atomicWriteJsonAsync(filePath, jsonStr) {
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  await fs.promises.writeFile(tmp, jsonStr, 'utf8');
-  await fs.promises.rename(tmp, filePath);
-}
-
 export function createLicenseServer(options = {}) {
   const dataDir = options.dataDir || process.env.CLEARDIFF_DATA_DIR || path.resolve(process.cwd(), 'data');
-  const statePath = path.join(dataDir, 'cleardiff_ledger.json');
   const adminToken = String(options.adminToken ?? process.env.CLEARDIFF_ADMIN_TOKEN ?? '').trim();
   const webhookSecret = String(options.webhookSecret ?? process.env.CLEARDIFF_WEBHOOK_SECRET ?? '').trim();
   const allowEphemeralKey =
     options.allowEphemeralKey === true || process.env.CLEARDIFF_ALLOW_EPHEMERAL_KEY === '1';
   const gateways = loadGatewayConfig(options.gateways || {}, process.env);
+  const mailerConfig = loadMailerConfig(options.mailer || {}, process.env);
   const fetchImpl = options.fetchImpl || fetch;
+  const mailSenderOptions = {
+    fetchImpl,
+    customSender: typeof options.mailSender === 'function' ? options.mailSender : undefined,
+    dnsLookup: options.mailDnsLookup,
+    resolveDns: options.mailResolveDns,
+  };
   const fwptInquiryUrl = String(
     options.fwptInquiryUrl ??
       process.env.CLEARDIFF_FWPT_INQUIRY_URL ??
@@ -653,6 +846,9 @@ export function createLicenseServer(options = {}) {
 
   const wechatReady = isWechatConfigured(gateways.wechat);
   const alipayReady = isAlipayConfigured(gateways.alipay);
+  const stripeReady = isStripeConfigured(gateways.stripe);
+  const paddleReady = isPaddleConfigured(gateways.paddle);
+  const paypalReady = isPayPalConfigured(gateways.paypal);
   const einvoiceConfig = loadEInvoiceConfig(options.einvoice || {}, process.env);
   const einvoiceReady = isEInvoiceConfigured(einvoiceConfig);
 
@@ -669,7 +865,7 @@ export function createLicenseServer(options = {}) {
   const floatingLeaseSec = Math.max(1, Math.round(floatingLeaseMs / 1000));
   const floatingHeartbeatIntervalSec = Math.max(1, Math.min(300, Math.floor(floatingLeaseSec / 3)));
 
-  // Sliding-window per-IP rate limiter to protect checkout, polling, verification, and invoice endpoints
+  // Sliding-window per-IP & per-email rate limiter to protect checkout, polling, verification, self-service & invoice endpoints
   const rateLimitConfig = {
     windowMs: Math.max(1000, Number(options.rateLimits?.windowMs ?? 60_000)),
     ordersCreate: Math.max(1, Number(options.rateLimits?.ordersCreate ?? 15)),
@@ -680,33 +876,57 @@ export function createLicenseServer(options = {}) {
     webhooks: Math.max(1, Number(options.rateLimits?.webhooks ?? 120)),
     seats: Math.max(1, Number(options.rateLimits?.seats ?? 120)),
     crl: Math.max(1, Number(options.rateLimits?.crl ?? 120)),
+    selfServiceRequestIp: Math.max(1, Number(options.rateLimits?.selfServiceRequestIp ?? 10)),
+    selfServiceRequestEmail: Math.max(1, Number(options.rateLimits?.selfServiceRequestEmail ?? 5)),
+    selfServiceVerifyIp: Math.max(1, Number(options.rateLimits?.selfServiceVerifyIp ?? 20)),
+    selfServiceVerifyEmail: Math.max(1, Number(options.rateLimits?.selfServiceVerifyEmail ?? 10)),
   };
   const MAX_RATE_BUCKETS = 20_000;
   const MAX_ENTERPRISE_DEVICES = 2_000;
   const MAX_UNPAID_ORDERS = 5_000;
-  const MAX_WEBHOOK_REPLAY_ENTRIES = 10_000;
   const WEBHOOK_REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
   const LAST_SEEN_PERSIST_INTERVAL_MS = 15 * 60 * 1000;
   const EXPIRED_ORDER_RETENTION_MS = 2 * 60 * 60 * 1000;
   const rateBuckets = new Map();
-  const seenWebhookEvents = new Map();
   const refundInFlight = new Set();
+  const pendingEmails = new Set();
 
-  function markWebhookEventSeen(eventKey) {
+  function dispatchEmailAsync(promiseFactory) {
+    const p = Promise.resolve()
+      .then(promiseFactory)
+      .catch((err) => {
+        console.error('[cleardiff-license-server] Async email delivery failed:', err?.message || err);
+        return { ok: false, delivered: false, status: 'failed', error: String(err?.message || err) };
+      })
+      .finally(() => {
+        pendingEmails.delete(p);
+      });
+    pendingEmails.add(p);
+    return p;
+  }
+
+  async function flushPendingEmails() {
+    while (pendingEmails.size > 0) {
+      await Promise.allSettled(Array.from(pendingEmails));
+    }
+  }
+
+  const storage = createLedgerStorage(
+    {
+      dataDir,
+      backend: options.storageBackend ?? process.env.CLEARDIFF_STORAGE_BACKEND,
+      dbFileName: options.dbFileName,
+      jsonFileName: options.jsonFileName,
+      legacyJsonNames: options.legacyJsonNames,
+      forceJsonFallback: options.forceJsonFallback === true,
+    },
+    process.env,
+  );
+  const ledger = storage.loadLedgerSnapshot();
+
+  function markWebhookEventSeen(eventKey, provider = '') {
     if (!eventKey) return false;
-    const now = Date.now();
-    const prev = seenWebhookEvents.get(eventKey);
-    if (prev !== undefined && now - prev < WEBHOOK_REPLAY_TTL_MS) {
-      return true;
-    }
-    seenWebhookEvents.delete(eventKey);
-    seenWebhookEvents.set(eventKey, now);
-    while (seenWebhookEvents.size > MAX_WEBHOOK_REPLAY_ENTRIES) {
-      const oldestKey = seenWebhookEvents.keys().next().value;
-      if (oldestKey === undefined) break;
-      seenWebhookEvents.delete(oldestKey);
-    }
-    return false;
+    return storage.markWebhookEventSeen(eventKey, provider, WEBHOOK_REPLAY_TTL_MS, Date.now());
   }
 
   function isTrustedProxySocket(remoteAddr) {
@@ -775,10 +995,9 @@ export function createLicenseServer(options = {}) {
     return { saturated: false, retryAfterSecs: 0 };
   }
 
-  function checkRateLimit(bucketName, req, limit) {
+  function checkRateLimitByKey(bucketName, identityKey, limit) {
     if (options.disableRateLimit === true) return { allowed: true, retryAfterSecs: 0 };
-    const ip = getClientIp(req);
-    const key = `${bucketName}:${ip}`;
+    const key = `${bucketName}:${String(identityKey || 'unknown')}`;
     const now = Date.now();
     const cutoff = now - rateLimitConfig.windowMs;
     const existing = rateBuckets.get(key);
@@ -786,7 +1005,6 @@ export function createLicenseServer(options = {}) {
     if (arr.length >= limit) {
       const oldest = arr[0] || now;
       const retryAfterSecs = Math.max(1, Math.ceil((oldest + rateLimitConfig.windowMs - now) / 1000));
-      // Refresh LRU position
       rateBuckets.delete(key);
       rateBuckets.set(key, arr);
       return { allowed: false, retryAfterSecs };
@@ -803,43 +1021,8 @@ export function createLicenseServer(options = {}) {
     return { allowed: true, retryAfterSecs: 0 };
   }
 
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
-  let ledger = {
-    orders: Object.create(null),
-    licenses: Object.create(null),
-    revoked: Object.create(null),
-    invoices: Object.create(null),
-    refunds: Object.create(null),
-    seatLeases: Object.create(null),
-    meta: { crlVersion: 1 },
-  };
-  if (fs.existsSync(statePath)) {
-    try {
-      const loaded = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-      if (loaded && typeof loaded === 'object') {
-        const rawSeatPools = toNullProto(loaded.seatLeases);
-        const cleanSeatPools = Object.create(null);
-        for (const [lid, pool] of Object.entries(rawSeatPools)) {
-          if (pool && typeof pool === 'object' && !Array.isArray(pool)) {
-            cleanSeatPools[lid] = toNullProto(pool);
-          }
-        }
-        const loadedCrlVer = Number(loaded.meta?.crlVersion);
-        ledger = {
-          orders: toNullProto(loaded.orders),
-          licenses: toNullProto(loaded.licenses),
-          revoked: toNullProto(loaded.revoked),
-          invoices: toNullProto(loaded.invoices),
-          refunds: toNullProto(loaded.refunds),
-          seatLeases: cleanSeatPools,
-          meta: {
-            crlVersion: Number.isSafeInteger(loadedCrlVer) && loadedCrlVer >= 1 ? loadedCrlVer : 1,
-          },
-        };
-      }
-    } catch {
-      // keep clean ledger on corrupted boot file
-    }
+  function checkRateLimit(bucketName, req, limit) {
+    return checkRateLimitByKey(bucketName, getClientIp(req), limit);
   }
 
   // O(1) secondary lookup indices for licenses & counts (avoids O(L) scans).
@@ -859,13 +1042,25 @@ export function createLicenseServer(options = {}) {
       } else {
         unpaidOrderIds.delete(orderId);
       }
+      storage.upsertOrder(order);
     }
+  }
+
+  function saveOrder(order) {
+    if (!order || !order.orderId) return;
+    if (order.status === 'pending' || order.status === 'expired') {
+      unpaidOrderIds.add(order.orderId);
+    } else {
+      unpaidOrderIds.delete(order.orderId);
+    }
+    storage.upsertOrder(order);
   }
 
   function deleteOrder(orderId) {
     if (safeDel(ledger.orders, orderId)) {
       ordersCount = Math.max(0, ordersCount - 1);
       unpaidOrderIds.delete(orderId);
+      storage.deleteOrder(orderId);
       return true;
     }
     return false;
@@ -876,6 +1071,85 @@ export function createLicenseServer(options = {}) {
     if (safeSet(ledger.licenses, licenseId, lic)) {
       if (!existed) licensesCount += 1;
       indexLicense(lic);
+      storage.upsertLicenseWithDevices(lic);
+    }
+  }
+
+  function saveLicense(lic) {
+    if (!lic || !lic.licenseId) return;
+    indexLicense(lic);
+    storage.upsertLicense(lic);
+  }
+
+  function saveDevice(lic, machineId, devRec) {
+    if (!lic || !lic.licenseId || !machineId || !devRec) return;
+    if (!lic.devices || typeof lic.devices !== 'object' || Array.isArray(lic.devices)) {
+      lic.devices = Object.create(null);
+    }
+    if (safeSet(lic.devices, machineId, devRec)) {
+      storage.upsertDevice(lic.licenseId, machineId, devRec);
+    }
+  }
+
+  function removeDevice(lic, machineId) {
+    if (!lic || !lic.licenseId || !machineId) return false;
+    const existed = Boolean(lic.devices && safeDel(lic.devices, machineId));
+    if (existed) {
+      storage.deleteDevice(lic.licenseId, machineId);
+    }
+    return existed;
+  }
+
+  function clearLicenseDevices(lic) {
+    if (!lic || !lic.licenseId) return;
+    lic.devices = Object.create(null);
+    storage.clearDevices(lic.licenseId);
+  }
+
+  function saveSeatLease(licenseId, deviceId, leaseRec) {
+    const pool = getOrCreateSeatPool(licenseId);
+    if (safeSet(pool, deviceId, leaseRec)) {
+      storage.upsertSeatLease(licenseId, deviceId, leaseRec);
+    }
+  }
+
+  function removeSeatLease(licenseId, deviceId) {
+    const pool = safeGet(ledger.seatLeases, licenseId);
+    const existed = Boolean(pool && safeDel(pool, deviceId));
+    if (existed) {
+      storage.deleteSeatLease(licenseId, deviceId);
+      if (Object.keys(pool).length === 0) {
+        safeDel(ledger.seatLeases, licenseId);
+      }
+    }
+    return existed;
+  }
+
+  function removeSeatPool(licenseId) {
+    const existed = safeDel(ledger.seatLeases, licenseId);
+    if (existed) {
+      storage.deleteSeatPool(licenseId);
+    }
+    return existed;
+  }
+
+  function saveInvoice(orderId, invRec) {
+    if (safeSet(ledger.invoices, orderId, invRec)) {
+      storage.upsertInvoice(orderId, invRec);
+    }
+  }
+
+  function removeInvoice(orderId) {
+    if (safeDel(ledger.invoices, orderId)) {
+      storage.deleteInvoice(orderId);
+      return true;
+    }
+    return false;
+  }
+
+  function saveRefund(orderId, refundRec) {
+    if (safeSet(ledger.refunds, orderId, refundRec)) {
+      storage.upsertRefund(orderId, refundRec);
     }
   }
 
@@ -932,9 +1206,13 @@ export function createLicenseServer(options = {}) {
     if (keys.length <= MAX_ENTERPRISE_DEVICES) return;
     keys.sort((a, b) => Number(licRec.devices[a]?.lastSeenAt || 0) - Number(licRec.devices[b]?.lastSeenAt || 0));
     const excess = keys.length - MAX_ENTERPRISE_DEVICES;
-    for (let i = 0; i < excess; i++) {
-      safeDel(licRec.devices, keys[i]);
-    }
+    storage.runTransaction(() => {
+      for (let i = 0; i < excess; i++) {
+        if (safeDel(licRec.devices, keys[i])) {
+          storage.deleteDevice(licRec.licenseId, keys[i]);
+        }
+      }
+    });
   }
 
   function bumpCrlVersion() {
@@ -943,32 +1221,44 @@ export function createLicenseServer(options = {}) {
     }
     const cur = Number(ledger.meta.crlVersion || 1);
     ledger.meta.crlVersion = Number.isSafeInteger(cur) && cur >= 1 ? cur + 1 : 2;
+    storage.setMeta('crlVersion', ledger.meta.crlVersion);
   }
 
   function revokeLicenseInLedger(licenseId, reason, now = Date.now()) {
     if (!licenseId || isUnsafeKey(licenseId)) return;
-    safeSet(ledger.revoked, licenseId, {
-      revokedAt: now,
-      reason: String(reason || 'revoked'),
+    storage.runTransaction(() => {
+      const revRec = {
+        revokedAt: now,
+        reason: String(reason || 'revoked'),
+      };
+      safeSet(ledger.revoked, licenseId, revRec);
+      storage.upsertRevocation(licenseId, revRec);
+      const lic = safeGet(ledger.licenses, licenseId);
+      if (lic) {
+        lic.status = 'revoked';
+        storage.upsertLicense(lic);
+      }
+      removeSeatPool(licenseId);
+      bumpCrlVersion();
     });
-    const lic = safeGet(ledger.licenses, licenseId);
-    if (lic) {
-      lic.status = 'revoked';
-    }
-    safeDel(ledger.seatLeases, licenseId);
-    bumpCrlVersion();
   }
 
   function unrevokeLicenseInLedger(licenseId) {
     if (!licenseId || isUnsafeKey(licenseId)) return;
-    const hadRev = safeDel(ledger.revoked, licenseId);
-    const lic = safeGet(ledger.licenses, licenseId);
-    if (lic) {
-      lic.status = 'active';
-    }
-    if (hadRev) {
-      bumpCrlVersion();
-    }
+    storage.runTransaction(() => {
+      const hadRev = safeDel(ledger.revoked, licenseId);
+      if (hadRev) {
+        storage.deleteRevocation(licenseId);
+      }
+      const lic = safeGet(ledger.licenses, licenseId);
+      if (lic) {
+        lic.status = 'active';
+        storage.upsertLicense(lic);
+      }
+      if (hadRev) {
+        bumpCrlVersion();
+      }
+    });
   }
 
   function maskIdentifier(raw) {
@@ -1020,15 +1310,17 @@ export function createLicenseServer(options = {}) {
       const pool = safeGet(ledger.seatLeases, lid);
       if (!pool || typeof pool !== 'object') continue;
       if (safeGet(ledger.revoked, lid)) {
-        safeDel(ledger.seatLeases, lid);
+        removeSeatPool(lid);
         changed = true;
         continue;
       }
       for (const [devId, lease] of Object.entries(pool)) {
         const exp = Number(lease?.expiresAt || 0);
         if (!lease || (lease.mode === 'floating' && exp > 0 && now >= exp)) {
-          safeDel(pool, devId);
-          changed = true;
+          if (safeDel(pool, devId)) {
+            storage.deleteSeatLease(lid, devId);
+            changed = true;
+          }
         }
       }
       if (Object.keys(pool).length === 0) {
@@ -1039,7 +1331,7 @@ export function createLicenseServer(options = {}) {
     return changed;
   }
 
-  function pruneEnterpriseSeatPool(pool, seatsTotal) {
+  function pruneEnterpriseSeatPool(licenseId, pool, seatsTotal) {
     if (seatsTotal > 0 || !pool) return;
     const keys = Object.keys(pool);
     if (keys.length <= MAX_ENTERPRISE_DEVICES) return;
@@ -1049,9 +1341,13 @@ export function createLicenseServer(options = {}) {
         Number(pool[b]?.lastHeartbeatAt || pool[b]?.issuedAt || 0),
     );
     const excess = keys.length - MAX_ENTERPRISE_DEVICES;
-    for (let i = 0; i < excess; i += 1) {
-      safeDel(pool, keys[i]);
-    }
+    storage.runTransaction(() => {
+      for (let i = 0; i < excess; i += 1) {
+        if (safeDel(pool, keys[i])) {
+          storage.deleteSeatLease(licenseId, keys[i]);
+        }
+      }
+    });
   }
 
   function resolveLicenseFromSeatInput(rawToken, rawCode, now = Date.now()) {
@@ -1120,75 +1416,21 @@ export function createLicenseServer(options = {}) {
     return '';
   }
 
-  // Debounced single-flight async persistence prevents blocking the Node event loop on every request,
-  // while still guaranteeing atomic writes, error retry, and synchronous flush on server shutdown.
-  let persistDirty = false;
-  let persistWriting = false;
-  let persistTimer = null;
-  let persistRetryTimer = null;
   let serverClosed = false;
 
-  async function runAsyncPersistLoop() {
-    if (persistWriting || serverClosed) return;
-    persistWriting = true;
-    try {
-      while (persistDirty && !serverClosed) {
-        persistDirty = false;
-        const jsonStr = JSON.stringify(ledger);
-        await atomicWriteJsonAsync(statePath, jsonStr);
-      }
-    } catch (err) {
-      if (!serverClosed) {
-        console.error('[cleardiff-license-server] Async ledger persist failed, scheduling retry:', err?.message || err);
-        persistDirty = true;
-        if (!persistRetryTimer) {
-          persistRetryTimer = setTimeout(() => {
-            persistRetryTimer = null;
-            void runAsyncPersistLoop();
-          }, 1_000);
-          if (typeof persistRetryTimer.unref === 'function') {
-            persistRetryTimer.unref();
-          }
-        }
-      }
-    } finally {
-      persistWriting = false;
-    }
+  async function flushLedger() {
+    await flushPendingEmails();
+    await storage.flush();
   }
 
-  function persist() {
+  function cleanupResourcesSync() {
     if (serverClosed) return;
-    persistDirty = true;
-    if (persistTimer) return;
-    persistTimer = setTimeout(() => {
-      persistTimer = null;
-      void runAsyncPersistLoop();
-    }, 25);
-    if (typeof persistTimer.unref === 'function') {
-      persistTimer.unref();
-    }
+    serverClosed = true;
+    clearInterval(maintenanceTimer);
+    storage.close();
   }
 
-  function flushPersistSync() {
-    if (persistTimer) {
-      clearTimeout(persistTimer);
-      persistTimer = null;
-    }
-    if (persistRetryTimer) {
-      clearTimeout(persistRetryTimer);
-      persistRetryTimer = null;
-    }
-    if (persistDirty) {
-      persistDirty = false;
-      try {
-        atomicWriteJsonSync(statePath, ledger);
-      } catch (err) {
-        console.error('[cleardiff-license-server] Sync ledger flush failed:', err?.message || err);
-      }
-    }
-  }
-
-  // Periodic background maintenance: sweep expired rate buckets, replay cache, and expired unpaid orders.
+  // Periodic background maintenance: sweep expired rate buckets, replay cache, recovery codes & expired unpaid orders.
   const maintenanceTimer = setInterval(() => {
     const now = Date.now();
     const cutoff = now - rateLimitConfig.windowMs;
@@ -1197,14 +1439,10 @@ export function createLicenseServer(options = {}) {
         rateBuckets.delete(k);
       }
     }
-    for (const [k, ts] of seenWebhookEvents.entries()) {
-      if (now - ts >= WEBHOOK_REPLAY_TTL_MS) {
-        seenWebhookEvents.delete(k);
-      }
-    }
-    if (pruneExpiredUnpaidOrders(now, false) || sweepStaleSeatLeases(now)) {
-      persist();
-    }
+    storage.pruneExpiredWebhookEvents(now);
+    storage.pruneExpiredRecoveryCodes(now);
+    pruneExpiredUnpaidOrders(now, false);
+    sweepStaleSeatLeases(now);
   }, 30_000);
   if (typeof maintenanceTimer.unref === 'function') {
     maintenanceTimer.unref();
@@ -1215,6 +1453,110 @@ export function createLicenseServer(options = {}) {
     const auth = String(req.headers.authorization || '').trim();
     if (!auth.startsWith('Bearer ')) return false;
     return timingSafeStrEqual(auth.slice(7).trim(), adminToken);
+  }
+
+  function hashRecoveryCode(emailNorm, code) {
+    return crypto.createHash('sha256').update(`${emailNorm}:${code}`, 'utf8').digest('hex');
+  }
+
+  function verifyRecoveryCodeForEmail(emailNorm, rawCode, now = Date.now()) {
+    const code = String(rawCode || '').trim();
+    if (!/^\d{6}$/.test(code)) {
+      return { ok: false, statusCode: 400, error: 'INVALID_CODE_FORMAT', message: '请输入 6 位数字验证码' };
+    }
+    const rec = storage.getLatestRecoveryCode(emailNorm);
+    if (!rec || rec.consumedAt > 0) {
+      return {
+        ok: false,
+        statusCode: 401,
+        error: 'INVALID_OR_EXPIRED_CODE',
+        message: '验证码无效或已使用，请重新获取 / Invalid or already used recovery code',
+      };
+    }
+    if (now > rec.expiresAt) {
+      return {
+        ok: false,
+        statusCode: 401,
+        error: 'CODE_EXPIRED',
+        message: '验证码已过期，请重新获取 / Recovery code has expired',
+      };
+    }
+    if (rec.attempts >= rec.maxAttempts) {
+      return {
+        ok: false,
+        statusCode: 429,
+        error: 'CODE_ATTEMPTS_EXCEEDED',
+        message: '验证码尝试次数已达上限，请重新获取 / Maximum verification attempts exceeded',
+      };
+    }
+    const candidateHash = hashRecoveryCode(emailNorm, code);
+    if (!timingSafeStrEqual(candidateHash, rec.codeHash)) {
+      storage.incrementRecoveryCodeAttempts(rec.codeId);
+      const nextAttempts = rec.attempts + 1;
+      const remainingAttempts = Math.max(0, rec.maxAttempts - nextAttempts);
+      return {
+        ok: false,
+        statusCode: remainingAttempts === 0 ? 429 : 401,
+        error: remainingAttempts === 0 ? 'CODE_ATTEMPTS_EXCEEDED' : 'INVALID_CODE',
+        message:
+          remainingAttempts === 0
+            ? '验证码错误次数已达上限，请重新获取'
+            : '验证码不正确，请核对后重试',
+        remainingAttempts,
+      };
+    }
+    return { ok: true, record: rec };
+  }
+
+  function findOwnedLicensesForEmail(emailNorm) {
+    const seenIds = new Set();
+    const result = [];
+    for (const rowLic of storage.findLicensesByEmail(emailNorm)) {
+      const live = safeGet(ledger.licenses, rowLic.licenseId) || rowLic;
+      if (live && !seenIds.has(live.licenseId)) {
+        seenIds.add(live.licenseId);
+        result.push(live);
+      }
+    }
+    for (const lic of Object.values(ledger.licenses)) {
+      if (!lic || seenIds.has(lic.licenseId)) continue;
+      const licEmail = String(lic.payload?.email || lic.email || '').trim().toLowerCase();
+      const ord = lic.orderId ? safeGet(ledger.orders, lic.orderId) : null;
+      const ordEmail = String(ord?.contactEmail || '').trim().toLowerCase();
+      if (licEmail === emailNorm || ordEmail === emailNorm) {
+        seenIds.add(lic.licenseId);
+        result.push(lic);
+      }
+    }
+    return result.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+  }
+
+  function isLicenseOwnedByEmail(lic, emailNorm) {
+    if (!lic || !emailNorm) return false;
+    const licEmail = String(lic.payload?.email || lic.email || '').trim().toLowerCase();
+    if (licEmail === emailNorm) return true;
+    const ord = lic.orderId ? safeGet(ledger.orders, lic.orderId) : null;
+    return String(ord?.contactEmail || '').trim().toLowerCase() === emailNorm;
+  }
+
+  function findOrderByGatewayReference(orderIdHint, sessionIdHint, tradeNoHint) {
+    if (orderIdHint) {
+      const direct = safeGet(ledger.orders, String(orderIdHint).trim());
+      if (direct) return direct;
+    }
+    if (sessionIdHint) {
+      const fromStorage = storage.findOrderByGatewaySessionId(String(sessionIdHint).trim());
+      if (fromStorage?.orderId) {
+        return safeGet(ledger.orders, fromStorage.orderId) || fromStorage;
+      }
+    }
+    if (tradeNoHint) {
+      const fromStorage = storage.findOrderByGatewayTradeNo(String(tradeNoHint).trim());
+      if (fromStorage?.orderId) {
+        return safeGet(ledger.orders, fromStorage.orderId) || fromStorage;
+      }
+    }
+    return null;
   }
 
   function mintCertificateForOrder(order, nowMs = Date.now()) {
@@ -1231,7 +1573,7 @@ export function createLicenseServer(options = {}) {
     let seats = plan.defaultSeats;
     let autoUpgradedToLifetime = false;
 
-    if (plan.planId === 'pro_yearly') {
+    if (plan.edition === 'proYearly') {
       const qtyYears = Math.max(1, Math.min(3, Number(order.quantity || 1)));
       if (qtyYears >= AUTO_UPGRADE_LIFETIME_YEARS) {
         edition = 'proLifetime';
@@ -1241,7 +1583,7 @@ export function createLicenseServer(options = {}) {
       } else {
         expiresAt = nowMs + qtyYears * YEAR_MS;
       }
-    } else if (plan.planId === 'team_seat') {
+    } else if (plan.edition === 'team') {
       seats = Math.max(1, Math.min(200, Number(order.quantity || 1)));
     }
 
@@ -1272,14 +1614,41 @@ export function createLicenseServer(options = {}) {
       certificate,
       createdAt: nowMs,
     };
-    setLicense(licenseId, rec);
-    order.status = 'paid';
-    order.paidAt = nowMs;
-    order.licenseId = licenseId;
-    order.licenseToken = token;
-    order.certificate = certificate;
-    unpaidOrderIds.delete(order.orderId);
-    persist();
+
+    storage.runTransaction(() => {
+      setLicense(licenseId, rec);
+      order.status = 'paid';
+      order.paidAt = nowMs;
+      order.licenseId = licenseId;
+      order.licenseToken = token;
+      order.certificate = certificate;
+      saveOrder(order);
+    });
+
+    // Asynchronously email the .cdlic certificate to the customer without blocking webhook response
+    if (order.contactEmail && isValidEmailAddress(order.contactEmail)) {
+      dispatchEmailAsync(async () => {
+        const res = await sendLicenseDeliveryEmail(
+          mailerConfig,
+          {
+            to: order.contactEmail,
+            licensee: payload.licensee,
+            licenseId,
+            licenseCode: rec.licenseCode || '',
+            edition: payload.edition,
+            orderId: order.orderId,
+            certificate,
+          },
+          mailSenderOptions,
+        );
+        order.emailDeliveryStatus = res?.status || 'sent';
+        if (!serverClosed) {
+          saveOrder(order);
+        }
+        return res;
+      });
+    }
+
     return rec;
   }
 
@@ -1371,6 +1740,7 @@ export function createLicenseServer(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/healthz') {
+        const storageInfo = storage.getInfo();
         return sendJson(res, 200, {
           ok: true,
           service: 'cleardiff-license-server',
@@ -1379,7 +1749,16 @@ export function createLicenseServer(options = {}) {
           paymentGateways: {
             wechat: wechatReady ? 'wechat_v3' : 'manual',
             alipay: alipayReady ? 'alipay_rsa2' : 'manual',
+            stripe: stripeReady ? 'stripe_checkout' : 'manual',
+            paddle: paddleReady ? 'paddle_v2' : 'manual',
+            paypal: paypalReady ? 'paypal_v2' : 'manual',
           },
+          storage: {
+            backend: storageInfo.backend,
+            walMode: storageInfo.walMode,
+          },
+          mailer: getMailerMode(mailerConfig),
+          supportedCurrencies: SUPPORTED_CURRENCIES,
           einvoice: einvoiceReady ? 'external_api' : 'pending_manual',
           floatingLeaseSec,
           ordersCount,
@@ -1388,12 +1767,24 @@ export function createLicenseServer(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/api/v1/plans') {
+        const currParam = String(url.searchParams.get('currency') || '').trim().toUpperCase();
+        if (currParam && currParam !== 'ALL') {
+          if (!PLANS_BY_CURRENCY_JSON[currParam]) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `Unsupported currency '${currParam}'. Supported: ${SUPPORTED_CURRENCIES.join(', ')}`,
+            });
+          }
+          return sendJson(res, 200, PLANS_BY_CURRENCY_JSON[currParam], {
+            'Cache-Control': 'public, max-age=300',
+          });
+        }
         return sendJson(res, 200, PLANS_RESPONSE_JSON, {
           'Cache-Control': 'public, max-age=300',
         });
       }
 
-      if (method === 'POST' && pathname === '/api/v1/orders/create') {
+      if (method === 'POST' && (pathname === '/api/v1/orders/create' || pathname === '/api/v1/checkout')) {
         const rl = checkRateLimit('orders_create', req, rateLimitConfig.ordersCreate);
         if (!rl.allowed) {
           return sendJson(
@@ -1419,10 +1810,11 @@ export function createLicenseServer(options = {}) {
         }
         const raw = await readBody(req);
         const body = parseJsonObject(raw);
-        const plan = PLANS_BY_ID.get(String(body.planId || 'pro_lifetime').trim());
-        if (!plan) {
-          return sendJson(res, 400, { ok: false, error: '无效的授权方案 / Invalid planId' });
+        const resolvedPlan = resolvePlanWithCurrency(body.planId, body.currency);
+        if (resolvedPlan.error) {
+          return sendJson(res, 400, { ok: false, error: resolvedPlan.error });
         }
+        const plan = resolvedPlan.plan;
         const rawQty = body.quantity === undefined || body.quantity === null || body.quantity === '' ? 1 : Number(body.quantity);
         if (!Number.isFinite(rawQty) || !Number.isInteger(rawQty) || rawQty < plan.minQty || rawQty > plan.maxQty) {
           return sendJson(res, 400, {
@@ -1431,70 +1823,219 @@ export function createLicenseServer(options = {}) {
           });
         }
         const qty = rawQty;
-        const payChannel = String(body.payChannel || body.channel || 'wechat').trim().toLowerCase();
-        if (payChannel !== 'wechat' && payChannel !== 'alipay') {
-          return sendJson(res, 400, { ok: false, error: '仅支持微信或支付宝渠道 / Supported channels: wechat, alipay' });
+        const defaultMethod = plan.currency === 'CNY' ? 'wechat' : 'stripe';
+        const payChannel = String(
+          body.paymentMethod || body.payChannel || body.channel || defaultMethod,
+        )
+          .trim()
+          .toLowerCase();
+        if (!SUPPORTED_PAYMENT_METHODS.includes(payChannel)) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `不支持的支付渠道 '${payChannel}' / Supported payment methods: ${SUPPORTED_PAYMENT_METHODS.join(', ')}`,
+          });
+        }
+        if ((payChannel === 'wechat' || payChannel === 'alipay') && plan.currency !== 'CNY') {
+          return sendJson(res, 400, {
+            ok: false,
+            error: '微信/支付宝仅支持人民币 (CNY) 方案 / WeChat & Alipay support CNY plans only',
+          });
+        }
+        if ((payChannel === 'paddle' || payChannel === 'paypal') && plan.currency === 'CNY') {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `${payChannel} 仅支持 USD/EUR 国际方案 / ${payChannel} supports USD/EUR plans only`,
+          });
         }
         const licenseeName = String(body.licenseeName || body.licensee || '').trim().slice(0, 120);
         const contactEmail = String(body.contactEmail || body.email || '').trim().slice(0, 120);
         if (!licenseeName && !contactEmail) {
           return sendJson(res, 400, { ok: false, error: '请填写授权持有人姓名/企业名称或接收邮箱' });
         }
+        if (contactEmail && !isValidEmailAddress(contactEmail)) {
+          return sendJson(res, 400, { ok: false, error: '联系邮箱格式无效 / Invalid contactEmail format' });
+        }
         const now = Date.now();
         const orderId = randomId('CDORD', 5);
         const guestToken = crypto.randomBytes(24).toString('base64url');
-        const amountFen = plan.priceFen * qty;
+        const amountMinor = Number(plan.priceMinor ?? plan.priceFen) * qty;
         const order = {
           orderId,
           guestToken,
           planId: plan.planId,
           planName: plan.name,
+          currency: plan.currency,
           quantity: qty,
-          amountFen,
+          amountFen: amountMinor,
+          amountMinor,
           payChannel,
+          paymentMethod: payChannel,
           licenseeName: licenseeName || contactEmail,
           contactEmail,
           status: 'pending',
           createdAt: now,
           expiresAt: now + ORDER_TTL_MS,
           paidAt: 0,
+          gatewaySessionId: null,
+          gatewayTradeNo: '',
+          checkoutUrl: null,
           licenseId: null,
           licenseToken: null,
           certificate: null,
         };
         let paymentInfo = {
-          mode: 'manual_qr',
+          mode: payChannel === 'wechat' || payChannel === 'alipay' ? 'manual_qr' : 'manual_checkout',
           channel: payChannel,
+          provider: payChannel,
+          currency: plan.currency,
+          amountMinor,
           qrCodeUrl: null,
+          checkoutUrl: null,
         };
         if (payChannel === 'wechat' && wechatReady) {
           const wcRes = await createWechatNativeOrder(order, gateways.wechat, fetchImpl);
-          paymentInfo = { mode: 'official_api', channel: 'wechat', qrCodeUrl: wcRes.codeUrl };
+          paymentInfo = { mode: 'official_api', channel: 'wechat', provider: 'wechat', currency: 'CNY', amountMinor, qrCodeUrl: wcRes.codeUrl };
         } else if (payChannel === 'alipay' && alipayReady) {
           const aliRes = await createAlipayPrecreateOrder(order, gateways.alipay, fetchImpl);
-          paymentInfo = { mode: 'official_api', channel: 'alipay', qrCodeUrl: aliRes.qrCode };
+          paymentInfo = { mode: 'official_api', channel: 'alipay', provider: 'alipay', currency: 'CNY', amountMinor, qrCodeUrl: aliRes.qrCode };
+        } else if (payChannel === 'stripe' && gateways.stripe.secretKey) {
+          const stRes = await createStripeCheckoutSession(order, gateways.stripe, fetchImpl);
+          order.gatewaySessionId = stRes.sessionId;
+          order.checkoutUrl = stRes.checkoutUrl;
+          paymentInfo = {
+            mode: 'official_api',
+            channel: 'stripe',
+            provider: 'stripe',
+            currency: plan.currency,
+            amountMinor,
+            sessionId: stRes.sessionId,
+            checkoutUrl: stRes.checkoutUrl,
+          };
+        } else if (payChannel === 'paddle' && gateways.paddle.apiKey) {
+          const pdRes = await createPaddleTransaction(order, gateways.paddle, fetchImpl);
+          order.gatewaySessionId = pdRes.transactionId;
+          order.checkoutUrl = pdRes.checkoutUrl;
+          paymentInfo = {
+            mode: 'official_api',
+            channel: 'paddle',
+            provider: 'paddle',
+            currency: plan.currency,
+            amountMinor,
+            transactionId: pdRes.transactionId,
+            checkoutUrl: pdRes.checkoutUrl,
+          };
+        } else if (payChannel === 'paypal' && paypalReady) {
+          const ppRes = await createPayPalOrder(order, gateways.paypal, fetchImpl);
+          order.gatewaySessionId = ppRes.paypalOrderId;
+          order.checkoutUrl = ppRes.approveUrl;
+          paymentInfo = {
+            mode: 'official_api',
+            channel: 'paypal',
+            provider: 'paypal',
+            currency: plan.currency,
+            amountMinor,
+            paypalOrderId: ppRes.paypalOrderId,
+            approveUrl: ppRes.approveUrl,
+            checkoutUrl: ppRes.approveUrl,
+          };
         }
         order.paymentMode = paymentInfo.mode;
-        order.qrCodeUrl = paymentInfo.qrCodeUrl;
+        order.qrCodeUrl = paymentInfo.qrCodeUrl || null;
         setOrder(orderId, order);
-        persist();
         return sendJson(res, 201, {
           ok: true,
           order: {
             orderId: order.orderId,
             planId: order.planId,
             planName: order.planName,
+            currency: order.currency,
             quantity: order.quantity,
             amountFen: order.amountFen,
+            amountMinor: order.amountMinor,
             payChannel: order.payChannel,
+            paymentMethod: order.paymentMethod,
             licenseeName: order.licenseeName,
             contactEmail: order.contactEmail,
             status: order.status,
+            gatewaySessionId: order.gatewaySessionId,
+            checkoutUrl: order.checkoutUrl,
             createdAt: order.createdAt,
             expiresAt: order.expiresAt,
           },
           payment: paymentInfo,
           orderToken: guestToken,
+        });
+      }
+
+      // PayPal Return Capture Endpoint (authenticated via X-Order-Token or Admin Bearer)
+      if (method === 'POST' && pathname === '/api/v1/checkout/paypal/capture') {
+        const rl = checkRateLimit('orders_create', req, rateLimitConfig.ordersCreate);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many capture requests', retryAfterSecs: rl.retryAfterSecs },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        if (!paypalReady) {
+          return sendJson(res, 503, { ok: false, error: 'PayPal gateway is not configured' });
+        }
+        const raw = await readBody(req);
+        const body = parseJsonObject(raw);
+        const orderId = String(body.orderId || '').trim();
+        const order = safeGet(ledger.orders, orderId);
+        if (!order) {
+          return sendJson(res, 404, { ok: false, error: 'Order not found' });
+        }
+        const headerToken = String(req.headers['x-order-token'] || body.orderToken || '').trim();
+        if (!isAdminAuthorized(req) && !timingSafeStrEqual(headerToken, order.guestToken)) {
+          return sendJson(res, 403, { ok: false, error: 'Unauthorized order token' });
+        }
+        if (order.payChannel !== 'paypal') {
+          return sendJson(res, 400, { ok: false, error: 'Order payment method is not PayPal' });
+        }
+        if (order.status === 'refunded' || order.status === 'cancelled') {
+          return sendJson(res, 409, { ok: false, error: `Cannot capture ${order.status} order` });
+        }
+        const paypalOrderId = String(body.paypalOrderId || order.gatewaySessionId || '').trim();
+        if (!paypalOrderId) {
+          return sendJson(res, 400, { ok: false, error: 'paypalOrderId is required' });
+        }
+        if (order.gatewaySessionId && paypalOrderId !== order.gatewaySessionId) {
+          return sendJson(res, 400, { ok: false, error: 'paypalOrderId does not match order session' });
+        }
+        const cap = await capturePayPalOrder(paypalOrderId, gateways.paypal, fetchImpl);
+        if (cap.status !== 'COMPLETED') {
+          return sendJson(res, 409, { ok: false, error: `PayPal capture status is ${cap.status || 'UNKNOWN'}` });
+        }
+        const expectedCurrency = String(order.currency || 'USD').toUpperCase();
+        const expectedMinor = Number(order.amountMinor ?? order.amountFen);
+        if (cap.currency !== expectedCurrency || cap.amountMinor !== expectedMinor) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `PayPal captured currency/amount mismatch (expected ${expectedCurrency} ${expectedMinor}, got ${cap.currency} ${cap.amountMinor})`,
+          });
+        }
+        if (cap.customId && cap.customId !== order.orderId) {
+          return sendJson(res, 400, { ok: false, error: 'PayPal capture custom_id mismatch' });
+        }
+        order.gatewayTradeNo = cap.captureId || cap.paypalOrderId;
+        const rec = mintCertificateForOrder(order);
+        return sendJson(res, 200, {
+          ok: true,
+          orderId: order.orderId,
+          status: 'paid',
+          currency: expectedCurrency,
+          amountMinor: expectedMinor,
+          licenseId: rec.licenseId,
+          licenseToken: rec.token,
+          certificate: rec.certificate,
+          capture: {
+            paypalOrderId: cap.paypalOrderId,
+            captureId: cap.captureId,
+            status: cap.status,
+          },
         });
       }
 
@@ -1520,7 +2061,7 @@ export function createLicenseServer(options = {}) {
         }
         if (order.status === 'pending' && Date.now() > order.expiresAt) {
           order.status = 'expired';
-          persist();
+          saveOrder(order);
         }
         return sendJson(res, 200, {
           ok: true,
@@ -1528,9 +2069,12 @@ export function createLicenseServer(options = {}) {
             orderId: order.orderId,
             planId: order.planId,
             planName: order.planName,
+            currency: order.currency || 'CNY',
             quantity: order.quantity,
             amountFen: order.amountFen,
+            amountMinor: order.amountMinor ?? order.amountFen,
             payChannel: order.payChannel,
+            paymentMethod: order.paymentMethod || order.payChannel,
             licenseeName: order.licenseeName,
             contactEmail: order.contactEmail,
             status: order.status,
@@ -1636,6 +2180,15 @@ export function createLicenseServer(options = {}) {
               error: 'Payment amountFen is required and must strictly match order.amountFen',
             });
           }
+          if (body.currency !== undefined && String(body.currency).trim() !== '') {
+            const expectedCurrency = String(order.currency || 'CNY').toUpperCase();
+            if (String(body.currency).trim().toUpperCase() !== expectedCurrency) {
+              return sendJson(res, 400, {
+                ok: false,
+                error: 'Payment currency mismatch',
+              });
+            }
+          }
           const rec = mintCertificateForOrder(order);
           return sendJson(res, 200, {
             ok: true,
@@ -1645,12 +2198,13 @@ export function createLicenseServer(options = {}) {
           });
         }
         if (event === 'refunded' || event === 'payment.refunded') {
-          order.status = 'refunded';
-          unpaidOrderIds.delete(order.orderId);
-          if (order.licenseId) {
-            revokeLicenseInLedger(order.licenseId, String(body.reason || 'refund'));
-          }
-          persist();
+          storage.runTransaction(() => {
+            order.status = 'refunded';
+            saveOrder(order);
+            if (order.licenseId) {
+              revokeLicenseInLedger(order.licenseId, String(body.reason || 'refund'));
+            }
+          });
           return sendJson(res, 200, { ok: true, orderId: order.orderId, status: 'refunded' });
         }
         return sendJson(res, 400, { ok: false, error: `Unsupported event '${event}'` });
@@ -1677,7 +2231,7 @@ export function createLicenseServer(options = {}) {
         }
         const body = parseJsonObject(raw);
         const eventId = String(body.id || '').trim();
-        if (eventId && markWebhookEventSeen(`wechat:${eventId}`)) {
+        if (eventId && markWebhookEventSeen(`wechat:${eventId}`, 'wechat')) {
           return sendJson(res, 200, { code: 'SUCCESS', message: 'duplicate_ignored' });
         }
         const eventType = String(body.event_type || '').trim();
@@ -1714,12 +2268,13 @@ export function createLicenseServer(options = {}) {
           return sendJson(res, 200, { code: 'SUCCESS', message: '成功' });
         }
         if (eventType === 'REFUND.SUCCESS' && plain.refund_status === 'SUCCESS') {
-          order.status = 'refunded';
-          unpaidOrderIds.delete(order.orderId);
-          if (order.licenseId) {
-            revokeLicenseInLedger(order.licenseId, 'wechat_refund');
-          }
-          persist();
+          storage.runTransaction(() => {
+            order.status = 'refunded';
+            saveOrder(order);
+            if (order.licenseId) {
+              revokeLicenseInLedger(order.licenseId, 'wechat_refund');
+            }
+          });
           return sendJson(res, 200, { code: 'SUCCESS', message: '成功' });
         }
         return sendJson(res, 200, { code: 'SUCCESS', message: 'ignored' });
@@ -1779,7 +2334,7 @@ export function createLicenseServer(options = {}) {
           }
         }
         const notifyId = String(paramsObj.notify_id || '').trim();
-        if (notifyId && markWebhookEventSeen(`alipay:${notifyId}`)) {
+        if (notifyId && markWebhookEventSeen(`alipay:${notifyId}`, 'alipay')) {
           res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('success');
           return;
@@ -1811,16 +2366,626 @@ export function createLicenseServer(options = {}) {
           order.gatewayTradeNo = String(paramsObj.trade_no || '');
           mintCertificateForOrder(order);
         } else if (status === 'TRADE_CLOSED' && Number(paramsObj.refund_fee || 0) > 0) {
-          order.status = 'refunded';
-          unpaidOrderIds.delete(order.orderId);
-          if (order.licenseId) {
-            revokeLicenseInLedger(order.licenseId, 'alipay_refund');
-          }
-          persist();
+          storage.runTransaction(() => {
+            order.status = 'refunded';
+            saveOrder(order);
+            if (order.licenseId) {
+              revokeLicenseInLedger(order.licenseId, 'alipay_refund');
+            }
+          });
         }
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('success');
         return;
+      }
+
+      // Official Stripe Webhook (Stripe-Signature HMAC-SHA256 + ±300s Replay Guard + Strict Amount/Currency Check)
+      if (method === 'POST' && pathname === '/api/v1/webhooks/stripe') {
+        const rl = checkRateLimit('webhook_stripe', req, rateLimitConfig.webhooks);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many Stripe webhook requests' },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        if (!gateways.stripe.webhookSecret) {
+          return sendJson(res, 503, { ok: false, error: 'Stripe webhook secret is not configured' });
+        }
+        const raw = await readBody(req);
+        const sigCheck = verifyStripeWebhookSignature(
+          raw,
+          req.headers['stripe-signature'],
+          gateways.stripe.webhookSecret,
+        );
+        if (!sigCheck.ok) {
+          return sendJson(res, 401, { ok: false, error: sigCheck.error });
+        }
+        const body = parseJsonObject(raw);
+        const eventId = String(body.id || '').trim();
+        if (eventId && markWebhookEventSeen(`stripe:${eventId}`, 'stripe')) {
+          return sendJson(res, 200, { ok: true, received: true, duplicate: true });
+        }
+        const eventType = String(body.type || '').trim();
+        const obj = body.data?.object && typeof body.data.object === 'object' ? body.data.object : {};
+
+        if (eventType === 'checkout.session.completed' || eventType === 'checkout.session.async_payment_succeeded') {
+          if (String(obj.payment_status || '').toLowerCase() !== 'paid') {
+            return sendJson(res, 200, { ok: true, received: true, ignored: 'payment_not_paid' });
+          }
+          const order = findOrderByGatewayReference(
+            obj.client_reference_id || obj.metadata?.order_id,
+            obj.id,
+            obj.payment_intent,
+          );
+          if (!order) {
+            return sendJson(res, 404, { ok: false, error: 'Order not found' });
+          }
+          if (order.payChannel !== 'stripe') {
+            return sendJson(res, 400, { ok: false, error: 'Order payment method mismatch' });
+          }
+          if (order.status === 'refunded' || order.status === 'cancelled') {
+            return sendJson(res, 409, { ok: false, error: `Order is already ${order.status}` });
+          }
+          const paidCurrency = String(obj.currency || '').trim().toUpperCase();
+          const expectedCurrency = String(order.currency || 'USD').trim().toUpperCase();
+          if (!paidCurrency || paidCurrency !== expectedCurrency) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `Stripe currency mismatch (expected ${expectedCurrency}, got ${paidCurrency || 'missing'})`,
+            });
+          }
+          const paidAmount = Number(obj.amount_total);
+          const expectedMinor = Number(order.amountMinor ?? order.amountFen);
+          if (!Number.isInteger(paidAmount) || paidAmount <= 0 || paidAmount !== expectedMinor) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `Stripe amount_total mismatch (expected ${expectedMinor}, got ${obj.amount_total})`,
+            });
+          }
+          order.gatewaySessionId = String(obj.id || order.gatewaySessionId || '');
+          order.gatewayTradeNo = String(obj.payment_intent || obj.id || '');
+          order.gatewayPaymentIntentId = obj.payment_intent ? String(obj.payment_intent) : order.gatewayPaymentIntentId;
+          const rec = mintCertificateForOrder(order);
+          return sendJson(res, 200, {
+            ok: true,
+            received: true,
+            orderId: order.orderId,
+            status: 'paid',
+            licenseId: rec.licenseId,
+          });
+        }
+
+        if (eventType === 'charge.refunded') {
+          const order = findOrderByGatewayReference(
+            obj.metadata?.order_id,
+            null,
+            obj.payment_intent || obj.id,
+          );
+          if (!order) {
+            return sendJson(res, 404, { ok: false, error: 'Order not found' });
+          }
+          storage.runTransaction(() => {
+            order.status = 'refunded';
+            order.refundedAt = Date.now();
+            saveOrder(order);
+            if (order.licenseId) {
+              revokeLicenseInLedger(order.licenseId, 'stripe_refund', order.refundedAt);
+            }
+          });
+          return sendJson(res, 200, { ok: true, received: true, orderId: order.orderId, status: 'refunded' });
+        }
+
+        return sendJson(res, 200, { ok: true, received: true, ignored: eventType || 'unknown' });
+      }
+
+      // Official Paddle Billing v2 Webhook (Paddle-Signature HMAC-SHA256 + Strict Amount/Currency Check)
+      if (method === 'POST' && pathname === '/api/v1/webhooks/paddle') {
+        const rl = checkRateLimit('webhook_paddle', req, rateLimitConfig.webhooks);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many Paddle webhook requests' },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        if (!gateways.paddle.webhookSecret) {
+          return sendJson(res, 503, { ok: false, error: 'Paddle webhook secret is not configured' });
+        }
+        const raw = await readBody(req);
+        const sigCheck = verifyPaddleWebhookSignature(
+          raw,
+          req.headers['paddle-signature'],
+          gateways.paddle.webhookSecret,
+        );
+        if (!sigCheck.ok) {
+          return sendJson(res, 401, { ok: false, error: sigCheck.error });
+        }
+        const body = parseJsonObject(raw);
+        const eventId = String(body.event_id || body.notification_id || '').trim();
+        if (eventId && markWebhookEventSeen(`paddle:${eventId}`, 'paddle')) {
+          return sendJson(res, 200, { ok: true, received: true, duplicate: true });
+        }
+        const eventType = String(body.event_type || '').trim();
+        const data = body.data && typeof body.data === 'object' ? body.data : {};
+
+        if (eventType === 'transaction.completed' || eventType === 'transaction.paid') {
+          const order = findOrderByGatewayReference(
+            data.custom_data?.order_id,
+            data.id,
+            data.id,
+          );
+          if (!order) {
+            return sendJson(res, 404, { ok: false, error: 'Order not found' });
+          }
+          if (order.payChannel !== 'paddle') {
+            return sendJson(res, 400, { ok: false, error: 'Order payment method mismatch' });
+          }
+          if (order.status === 'refunded' || order.status === 'cancelled') {
+            return sendJson(res, 409, { ok: false, error: `Order is already ${order.status}` });
+          }
+          const paidCurrency = String(
+            data.currency_code || data.details?.totals?.currency_code || '',
+          )
+            .trim()
+            .toUpperCase();
+          const expectedCurrency = String(order.currency || 'USD').trim().toUpperCase();
+          if (!paidCurrency || paidCurrency !== expectedCurrency) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `Paddle currency mismatch (expected ${expectedCurrency}, got ${paidCurrency || 'missing'})`,
+            });
+          }
+          const rawTotal = data.details?.totals?.grand_total ?? data.details?.totals?.total ?? data.details?.totals?.subtotal;
+          const totalStr = String(rawTotal ?? '').trim();
+          const paidMinor = /^\d+$/.test(totalStr) ? Number(totalStr) : null;
+          const expectedMinor = Number(order.amountMinor ?? order.amountFen);
+          if (paidMinor === null || !Number.isSafeInteger(paidMinor) || paidMinor <= 0 || paidMinor !== expectedMinor) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `Paddle amount mismatch (expected ${expectedMinor}, got ${rawTotal})`,
+            });
+          }
+          order.gatewaySessionId = String(data.id || order.gatewaySessionId || '');
+          order.gatewayTradeNo = String(data.id || '');
+          const rec = mintCertificateForOrder(order);
+          return sendJson(res, 200, {
+            ok: true,
+            received: true,
+            orderId: order.orderId,
+            status: 'paid',
+            licenseId: rec.licenseId,
+          });
+        }
+
+        const isPaddleRefund =
+          eventType === 'transaction.refunded' ||
+          ((eventType === 'adjustment.created' || eventType === 'adjustment.updated') &&
+            String(data.action || '').toLowerCase() === 'refund' &&
+            String(data.status || '').toLowerCase() === 'approved');
+        if (isPaddleRefund) {
+          const order = findOrderByGatewayReference(
+            data.custom_data?.order_id,
+            data.transaction_id || data.id,
+            data.transaction_id || data.id,
+          );
+          if (!order) {
+            return sendJson(res, 404, { ok: false, error: 'Order not found' });
+          }
+          storage.runTransaction(() => {
+            order.status = 'refunded';
+            order.refundedAt = Date.now();
+            saveOrder(order);
+            if (order.licenseId) {
+              revokeLicenseInLedger(order.licenseId, 'paddle_refund', order.refundedAt);
+            }
+          });
+          return sendJson(res, 200, { ok: true, received: true, orderId: order.orderId, status: 'refunded' });
+        }
+
+        return sendJson(res, 200, { ok: true, received: true, ignored: eventType || 'unknown' });
+      }
+
+      // Official PayPal REST API v2 Webhook (verify-webhook-signature + Strict Amount/Currency Check)
+      if (method === 'POST' && pathname === '/api/v1/webhooks/paypal') {
+        const rl = checkRateLimit('webhook_paypal', req, rateLimitConfig.webhooks);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many PayPal webhook requests' },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        if (!paypalReady || !gateways.paypal.webhookId) {
+          return sendJson(res, 503, { ok: false, error: 'PayPal webhook gateway is not configured' });
+        }
+        const raw = await readBody(req);
+        const sigCheck = await verifyPayPalWebhookSignature(req.headers, raw, gateways.paypal, fetchImpl);
+        if (!sigCheck.ok) {
+          return sendJson(res, 401, { ok: false, error: sigCheck.error });
+        }
+        const body = parseJsonObject(raw);
+        const eventId = String(body.id || '').trim();
+        if (eventId && markWebhookEventSeen(`paypal:${eventId}`, 'paypal')) {
+          return sendJson(res, 200, { ok: true, received: true, duplicate: true });
+        }
+        const eventType = String(body.event_type || '').trim().toUpperCase();
+        const resource = body.resource && typeof body.resource === 'object' ? body.resource : {};
+
+        if (eventType === 'PAYMENT.CAPTURE.COMPLETED' || eventType === 'CHECKOUT.ORDER.COMPLETED') {
+          const pu = Array.isArray(resource.purchase_units) ? resource.purchase_units[0] : null;
+          const capObj = Array.isArray(pu?.payments?.captures) ? pu.payments.captures[0] : null;
+          const orderHint =
+            resource.custom_id ||
+            resource.invoice_id ||
+            capObj?.custom_id ||
+            pu?.custom_id ||
+            pu?.reference_id ||
+            '';
+          const sessionHint = resource.supplementary_data?.related_ids?.order_id || resource.id || '';
+          const order = findOrderByGatewayReference(orderHint, sessionHint, resource.id);
+          if (!order) {
+            return sendJson(res, 404, { ok: false, error: 'Order not found' });
+          }
+          if (order.payChannel !== 'paypal') {
+            return sendJson(res, 400, { ok: false, error: 'Order payment method mismatch' });
+          }
+          if (order.status === 'refunded' || order.status === 'cancelled') {
+            return sendJson(res, 409, { ok: false, error: `Order is already ${order.status}` });
+          }
+          const amtObj = resource.amount || capObj?.amount || pu?.amount || {};
+          const paidCurrency = String(amtObj.currency_code || '').trim().toUpperCase();
+          const expectedCurrency = String(order.currency || 'USD').trim().toUpperCase();
+          if (!paidCurrency || paidCurrency !== expectedCurrency) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `PayPal currency mismatch (expected ${expectedCurrency}, got ${paidCurrency || 'missing'})`,
+            });
+          }
+          const paidMinor = parseStrictFenFromYuanStr(amtObj.value);
+          const expectedMinor = Number(order.amountMinor ?? order.amountFen);
+          if (paidMinor === null || paidMinor <= 0 || paidMinor !== expectedMinor) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: `PayPal amount mismatch (expected ${expectedMinor}, got ${amtObj.value})`,
+            });
+          }
+          order.gatewayTradeNo = String(capObj?.id || resource.id || '');
+          const rec = mintCertificateForOrder(order);
+          return sendJson(res, 200, {
+            ok: true,
+            received: true,
+            orderId: order.orderId,
+            status: 'paid',
+            licenseId: rec.licenseId,
+          });
+        }
+
+        if (eventType === 'PAYMENT.CAPTURE.REFUNDED' || eventType === 'PAYMENT.CAPTURE.REVERSED') {
+          const order = findOrderByGatewayReference(
+            resource.custom_id || resource.invoice_id,
+            resource.supplementary_data?.related_ids?.order_id,
+            resource.id,
+          );
+          if (!order) {
+            return sendJson(res, 404, { ok: false, error: 'Order not found' });
+          }
+          storage.runTransaction(() => {
+            order.status = 'refunded';
+            order.refundedAt = Date.now();
+            saveOrder(order);
+            if (order.licenseId) {
+              revokeLicenseInLedger(order.licenseId, 'paypal_refund', order.refundedAt);
+            }
+          });
+          return sendJson(res, 200, { ok: true, received: true, orderId: order.orderId, status: 'refunded' });
+        }
+
+        return sendJson(res, 200, { ok: true, received: true, ignored: eventType || 'unknown' });
+      }
+
+      // Self-Service License Recovery & Device Unbind: Step 1 — Request 6-Digit Email OTP
+      if (method === 'POST' && pathname === '/api/v1/self-service/request-code') {
+        const ipRl = checkRateLimit('self_service_req_ip', req, rateLimitConfig.selfServiceRequestIp);
+        if (!ipRl.allowed) {
+          return sendJson(
+            res,
+            429,
+            {
+              ok: false,
+              error: '请求过于频繁，请稍后重试 / Too many recovery code requests',
+              retryAfterSecs: ipRl.retryAfterSecs,
+            },
+            { 'Retry-After': String(ipRl.retryAfterSecs) },
+          );
+        }
+        const raw = await readBody(req);
+        const body = parseJsonObject(raw);
+        const rawEmail = String(body.email || '').trim().slice(0, 120);
+        if (!rawEmail || !isValidEmailAddress(rawEmail)) {
+          return sendJson(res, 400, { ok: false, error: '请提供有效的邮箱地址 / Valid email address is required' });
+        }
+        const emailNorm = rawEmail.toLowerCase();
+        const emailRl = checkRateLimitByKey(
+          'self_service_req_email',
+          emailNorm,
+          rateLimitConfig.selfServiceRequestEmail,
+        );
+        if (!emailRl.allowed) {
+          return sendJson(
+            res,
+            429,
+            {
+              ok: false,
+              error: '该邮箱验证码发送过于频繁，请稍后重试 / Too many recovery requests for this email',
+              retryAfterSecs: emailRl.retryAfterSecs,
+            },
+            { 'Retry-After': String(emailRl.retryAfterSecs) },
+          );
+        }
+
+        // Anti-enumeration: only generate & email code when licenses exist, but ALWAYS return identical 200 response
+        const owned = findOwnedLicensesForEmail(emailNorm);
+        if (owned.length > 0) {
+          const now = Date.now();
+          const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+          storage.createRecoveryCode({
+            codeId: randomId('CDRC', 6),
+            email: emailNorm,
+            codeHash: hashRecoveryCode(emailNorm, code),
+            attempts: 0,
+            maxAttempts: RECOVERY_CODE_MAX_ATTEMPTS,
+            createdAt: now,
+            expiresAt: now + RECOVERY_CODE_TTL_MS,
+            consumedAt: 0,
+            ipAddress: getClientIp(req),
+          });
+          dispatchEmailAsync(() =>
+            sendRecoveryCodeEmail(
+              mailerConfig,
+              {
+                to: emailNorm,
+                code,
+                ttlMinutes: Math.round(RECOVERY_CODE_TTL_MS / 60_000),
+              },
+              mailSenderOptions,
+            ),
+          );
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          sent: true,
+          expiresInSec: Math.round(RECOVERY_CODE_TTL_MS / 1000),
+          message:
+            '如果该邮箱存在授权记录，我们已发送 6 位一次性验证码（10 分钟内有效） / If licenses exist for this email, a 6-digit verification code has been sent (valid for 10 minutes).',
+        });
+      }
+
+      // Self-Service License Recovery & Device Unbind: Step 2 — Verify OTP & Return Active Licenses + Bound Devices
+      if (method === 'POST' && pathname === '/api/v1/self-service/recover') {
+        const ipRl = checkRateLimit('self_service_ver_ip', req, rateLimitConfig.selfServiceVerifyIp);
+        if (!ipRl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: '验证请求过于频繁，请稍后重试 / Too many verification attempts', retryAfterSecs: ipRl.retryAfterSecs },
+            { 'Retry-After': String(ipRl.retryAfterSecs) },
+          );
+        }
+        const raw = await readBody(req);
+        const body = parseJsonObject(raw);
+        const rawEmail = String(body.email || '').trim().slice(0, 120);
+        if (!rawEmail || !isValidEmailAddress(rawEmail)) {
+          return sendJson(res, 400, { ok: false, error: '请提供有效的邮箱地址 / Valid email address is required' });
+        }
+        const emailNorm = rawEmail.toLowerCase();
+        const emailRl = checkRateLimitByKey(
+          'self_service_ver_email',
+          emailNorm,
+          rateLimitConfig.selfServiceVerifyEmail,
+        );
+        if (!emailRl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: '该邮箱验证过于频繁，请稍后重试 / Too many verification attempts for this email', retryAfterSecs: emailRl.retryAfterSecs },
+            { 'Retry-After': String(emailRl.retryAfterSecs) },
+          );
+        }
+        const now = Date.now();
+        const ver = verifyRecoveryCodeForEmail(emailNorm, body.code, now);
+        if (!ver.ok) {
+          return sendJson(res, ver.statusCode, {
+            ok: false,
+            error: ver.error,
+            message: ver.message,
+            ...(ver.remainingAttempts !== undefined ? { remainingAttempts: ver.remainingAttempts } : {}),
+          });
+        }
+
+        const owned = findOwnedLicensesForEmail(emailNorm);
+        const activeLicenses = [];
+        for (const lic of owned) {
+          const revRec = safeGet(ledger.revoked, lic.licenseId);
+          if (revRec || lic.status === 'revoked') continue;
+          const p = lic.payload || {};
+          const exp = Number(p.expiresAt || 0);
+          if (exp > 0 && now > exp) continue;
+
+          sweepStaleSeatLeases(now, lic.licenseId);
+          const devices = Object.values(lic.devices || {}).map((d) => ({
+            deviceId: d.machineId,
+            machineId: d.machineId,
+            deviceName: String(d.deviceName || 'Device').slice(0, 80),
+            platform: String(d.platform || 'unknown').slice(0, 40),
+            appVersion: String(d.appVersion || '').slice(0, 32),
+            activatedAt: Number(d.activatedAt || 0),
+            lastSeenAt: Number(d.lastSeenAt || 0),
+            bindingType: 'device',
+          }));
+          const pool = safeGet(ledger.seatLeases, lic.licenseId) || {};
+          const seatLeases = Object.values(pool).map((lease) => ({
+            leaseId: lease.leaseId,
+            deviceId: lease.deviceId,
+            deviceName: String(lease.deviceName || 'Device').slice(0, 80),
+            mode: lease.mode === 'fixed' ? 'fixed' : 'floating',
+            appVersion: String(lease.appVersion || '').slice(0, 32),
+            issuedAt: Number(lease.issuedAt || 0),
+            lastHeartbeatAt: Number(lease.lastHeartbeatAt || 0),
+            expiresAt: Number(lease.expiresAt || 0),
+            bindingType: 'seat_lease',
+          }));
+          const seenDevIds = new Set();
+          const boundDevices = [];
+          for (const d of devices) {
+            seenDevIds.add(d.deviceId);
+            boundDevices.push(d);
+          }
+          for (const s of seatLeases) {
+            if (!seenDevIds.has(s.deviceId)) {
+              seenDevIds.add(s.deviceId);
+              boundDevices.push(s);
+            }
+          }
+          activeLicenses.push({
+            licenseId: lic.licenseId,
+            licenseCode: lic.licenseCode || '',
+            orderId: lic.orderId || p.orderId || null,
+            edition: p.edition || '',
+            licensee: p.licensee || '',
+            email: p.email || emailNorm,
+            seats: Number(p.seats ?? 1),
+            issuedAt: Number(p.issuedAt || lic.createdAt || 0),
+            expiresAt: exp,
+            maintenanceUntil: Number(p.maintenanceUntil || 0),
+            token: lic.token,
+            certificate: lic.certificate,
+            devices,
+            seatLeases,
+            boundDevices,
+          });
+        }
+
+        let emailResent = false;
+        if (body.resendEmail === true && activeLicenses.length > 0) {
+          emailResent = true;
+          for (const item of activeLicenses.slice(0, 10)) {
+            dispatchEmailAsync(() =>
+              sendLicenseDeliveryEmail(
+                mailerConfig,
+                {
+                  to: emailNorm,
+                  licensee: item.licensee,
+                  licenseId: item.licenseId,
+                  licenseCode: item.licenseCode,
+                  edition: item.edition,
+                  orderId: item.orderId || '',
+                  certificate: item.certificate,
+                },
+                mailSenderOptions,
+              ),
+            );
+          }
+        }
+
+        return sendJson(res, 200, {
+          ok: true,
+          email: emailNorm,
+          count: activeLicenses.length,
+          licenses: activeLicenses,
+          emailResent,
+        });
+      }
+
+      // Self-Service License Recovery & Device Unbind: Step 3 — Verify OTP + Ownership & Unbind Device/Seat
+      if (method === 'POST' && pathname === '/api/v1/self-service/unbind-device') {
+        const ipRl = checkRateLimit('self_service_ver_ip', req, rateLimitConfig.selfServiceVerifyIp);
+        if (!ipRl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: '请求过于频繁，请稍后重试 / Too many unbind requests', retryAfterSecs: ipRl.retryAfterSecs },
+            { 'Retry-After': String(ipRl.retryAfterSecs) },
+          );
+        }
+        const raw = await readBody(req);
+        const body = parseJsonObject(raw);
+        const rawEmail = String(body.email || '').trim().slice(0, 120);
+        if (!rawEmail || !isValidEmailAddress(rawEmail)) {
+          return sendJson(res, 400, { ok: false, error: '请提供有效的邮箱地址 / Valid email address is required' });
+        }
+        const emailNorm = rawEmail.toLowerCase();
+        const emailRl = checkRateLimitByKey(
+          'self_service_ver_email',
+          emailNorm,
+          rateLimitConfig.selfServiceVerifyEmail,
+        );
+        if (!emailRl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: '该邮箱解绑请求过于频繁，请稍后重试 / Too many requests for this email', retryAfterSecs: emailRl.retryAfterSecs },
+            { 'Retry-After': String(emailRl.retryAfterSecs) },
+          );
+        }
+        const licenseId = String(body.licenseId || '').trim();
+        const deviceId = String(body.deviceId || body.machineId || '').trim();
+        if (!licenseId || isUnsafeKey(licenseId)) {
+          return sendJson(res, 400, { ok: false, error: '缺少有效 licenseId / licenseId is required' });
+        }
+        if (!isValidMachineId(deviceId)) {
+          return sendJson(res, 400, { ok: false, error: '缺少有效 deviceId / Valid deviceId is required' });
+        }
+
+        const now = Date.now();
+        const ver = verifyRecoveryCodeForEmail(emailNorm, body.code, now);
+        if (!ver.ok) {
+          return sendJson(res, ver.statusCode, {
+            ok: false,
+            error: ver.error,
+            message: ver.message,
+            ...(ver.remainingAttempts !== undefined ? { remainingAttempts: ver.remainingAttempts } : {}),
+          });
+        }
+
+        const lic = safeGet(ledger.licenses, licenseId);
+        if (!lic) {
+          return sendJson(res, 404, { ok: false, error: 'LICENSE_NOT_FOUND', message: '未找到对应授权记录' });
+        }
+        if (!isLicenseOwnedByEmail(lic, emailNorm)) {
+          return sendJson(res, 403, {
+            ok: false,
+            error: 'OWNERSHIP_MISMATCH',
+            message: '该授权不属于当前验证邮箱，禁止解绑 / License does not belong to this email',
+          });
+        }
+        if (safeGet(ledger.revoked, licenseId) || lic.status === 'revoked') {
+          return sendJson(res, 403, { ok: false, error: 'LICENSE_REVOKED', message: '该授权已被吊销' });
+        }
+
+        let removedDevice = false;
+        let removedSeatLease = false;
+        storage.runTransaction(() => {
+          sweepStaleSeatLeases(now, licenseId);
+          removedDevice = removeDevice(lic, deviceId);
+          removedSeatLease = removeSeatLease(licenseId, deviceId);
+          storage.consumeRecoveryCode(ver.record.codeId, now);
+        });
+
+        const remainingPool = safeGet(ledger.seatLeases, licenseId);
+        return sendJson(res, 200, {
+          ok: true,
+          unbound: removedDevice || removedSeatLease,
+          removedDevice,
+          removedSeatLease,
+          licenseId,
+          deviceId,
+          activeDevices: Object.keys(lic.devices || {}).length,
+          seatsUsed: remainingPool ? Object.keys(remainingPool).length : 0,
+        });
       }
 
       if (method === 'POST' && pathname === '/api/v1/license/issue') {
@@ -1920,7 +3085,6 @@ export function createLicenseServer(options = {}) {
           createdAt: now,
         };
         setLicense(licenseId, issuedRec);
-        persist();
         return sendJson(res, 201, { ok: true, licenseId, licenseCode, token, certificate, payload });
       }
 
@@ -2073,9 +3237,8 @@ export function createLicenseServer(options = {}) {
           activatedAt: existing?.activatedAt || now,
           lastSeenAt: now,
         };
-        safeSet(lic.devices, machineId, devRecord);
+        saveDevice(lic, machineId, devRecord);
         pruneEnterpriseDevices(lic);
-        persist();
         const activeCount = Object.keys(lic.devices).length;
         return sendJson(res, 200, {
           ok: true,
@@ -2191,8 +3354,7 @@ export function createLicenseServer(options = {}) {
         }
         if (!lic) return sendJson(res, 404, { ok: false, error: '未找到对应授权记录或凭证不足' });
         if (lic.devices && typeof lic.devices === 'object' && safeGet(lic.devices, machineId)) {
-          safeDel(lic.devices, machineId);
-          persist();
+          removeDevice(lic, machineId);
         }
         return sendJson(res, 200, { ok: true, licenseId: lic.licenseId, activeDevices: Object.keys(lic.devices || {}).length });
       }
@@ -2270,9 +3432,8 @@ export function createLicenseServer(options = {}) {
           if (lic.token) licenseByToken.delete(lic.token);
           lic.token = signLicensePayload(lic.payload, privateKeyObj);
           lic.certificate = buildCdlicEnvelope(lic.token, lic.payload);
-          indexLicense(lic);
         }
-        persist();
+        saveLicense(lic);
         return sendJson(res, 200, {
           ok: true,
           licenseId,
@@ -2297,11 +3458,10 @@ export function createLicenseServer(options = {}) {
           lic.devices = Object.create(null);
         }
         if (machineId) {
-          safeDel(lic.devices, machineId);
+          removeDevice(lic, machineId);
         } else {
-          lic.devices = Object.create(null);
+          clearLicenseDevices(lic);
         }
-        persist();
         return sendJson(res, 200, { ok: true, licenseId, activeDevices: Object.keys(lic.devices).length });
       }
 
@@ -2442,7 +3602,7 @@ export function createLicenseServer(options = {}) {
               existing.appVersion !== nextAppVer ||
               existing.lastIp !== nextIp;
             const staleLastSeen = !existing || checkedAt - Number(existing.lastSeenAt || 0) >= LAST_SEEN_PERSIST_INTERVAL_MS;
-            safeSet(licRec.devices, machineId, {
+            const updatedDev = {
               machineId,
               deviceName: nextName,
               platform: nextPlatform,
@@ -2450,11 +3610,12 @@ export function createLicenseServer(options = {}) {
               lastIp: nextIp,
               activatedAt: existing?.activatedAt || checkedAt,
               lastSeenAt: checkedAt,
-            });
-            pruneEnterpriseDevices(licRec);
+            };
+            safeSet(licRec.devices, machineId, updatedDev);
             if (metaChanged || staleLastSeen) {
-              persist();
+              saveDevice(licRec, machineId, updatedDev);
             }
+            pruneEnterpriseDevices(licRec);
           }
         }
         const attestation = signRevocationAttestation(
@@ -2489,7 +3650,6 @@ export function createLicenseServer(options = {}) {
           return sendJson(res, 400, { ok: false, error: 'licenseId is required' });
         }
         revokeLicenseInLedger(licenseId, String(body.reason || 'revoked'));
-        persist();
         return sendJson(res, 200, { ok: true, licenseId, revoked: true, crlVersion: ledger.meta.crlVersion });
       }
 
@@ -2552,9 +3712,7 @@ export function createLicenseServer(options = {}) {
           });
         }
         const { licenseId, payload } = resolved;
-        if (sweepStaleSeatLeases(now, licenseId)) {
-          persist();
-        }
+        sweepStaleSeatLeases(now, licenseId);
 
         const pool = getOrCreateSeatPool(licenseId);
         const seatsTotal = Math.max(0, Math.trunc(Number(payload?.seats ?? 1)));
@@ -2612,9 +3770,8 @@ export function createLicenseServer(options = {}) {
           leaseToken: signed.leaseToken,
           signatureHex: signed.signatureHex,
         };
-        safeSet(pool, deviceId, leaseRec);
-        pruneEnterpriseSeatPool(pool, seatsTotal);
-        persist();
+        saveSeatLease(licenseId, deviceId, leaseRec);
+        pruneEnterpriseSeatPool(licenseId, pool, seatsTotal);
 
         const seatsUsed = Object.keys(pool).length;
         return sendJson(res, 200, {
@@ -2699,8 +3856,7 @@ export function createLicenseServer(options = {}) {
         const lic = safeGet(ledger.licenses, licenseId) || null;
         const revRec = safeGet(ledger.revoked, licenseId) || null;
         if (revRec || lic?.status === 'revoked') {
-          safeDel(ledger.seatLeases, licenseId);
-          persist();
+          removeSeatPool(licenseId);
           return sendJson(res, 403, {
             ok: false,
             error: 'LICENSE_REVOKED',
@@ -2712,9 +3868,7 @@ export function createLicenseServer(options = {}) {
           return sendJson(res, 403, { ok: false, error: 'LICENSE_EXPIRED', message: '授权已过期' });
         }
 
-        if (sweepStaleSeatLeases(now, licenseId)) {
-          persist();
-        }
+        sweepStaleSeatLeases(now, licenseId);
         const pool = safeGet(ledger.seatLeases, licenseId);
         const leaseRec = pool ? safeGet(pool, deviceId) : null;
         if (!leaseRec) {
@@ -2760,7 +3914,7 @@ export function createLicenseServer(options = {}) {
         );
         leaseRec.leaseToken = signed.leaseToken;
         leaseRec.signatureHex = signed.signatureHex;
-        persist();
+        saveSeatLease(licenseId, deviceId, leaseRec);
 
         return sendJson(res, 200, {
           ok: true,
@@ -2856,15 +4010,9 @@ export function createLicenseServer(options = {}) {
         }
         licenseId = authLicenseId;
 
-        const swept = sweepStaleSeatLeases(now, licenseId);
+        sweepStaleSeatLeases(now, licenseId);
+        const existed = removeSeatLease(licenseId, deviceId);
         const pool = safeGet(ledger.seatLeases, licenseId);
-        const existed = Boolean(pool && safeDel(pool, deviceId));
-        if (pool && Object.keys(pool).length === 0) {
-          safeDel(ledger.seatLeases, licenseId);
-        }
-        if (existed || swept) {
-          persist();
-        }
         const lic = safeGet(ledger.licenses, licenseId);
         const seatsTotal = Math.max(0, Math.trunc(Number(lic?.payload?.seats ?? 0)));
         const seatsUsed = pool ? Object.keys(pool).length : 0;
@@ -2915,9 +4063,7 @@ export function createLicenseServer(options = {}) {
         }
 
         if (isAdmin && !licenseId) {
-          if (sweepStaleSeatLeases(now)) {
-            persist();
-          }
+          sweepStaleSeatLeases(now);
           const pools = Object.entries(ledger.seatLeases).map(([lid, pool]) => {
             const lic = safeGet(ledger.licenses, lid);
             const seatsTotal = Math.max(0, Math.trunc(Number(lic?.payload?.seats ?? 0)));
@@ -2944,9 +4090,7 @@ export function createLicenseServer(options = {}) {
           return sendJson(res, 400, { ok: false, error: 'INVALID_LICENSE_ID', message: '无效 licenseId' });
         }
 
-        if (sweepStaleSeatLeases(now, licenseId)) {
-          persist();
-        }
+        sweepStaleSeatLeases(now, licenseId);
         const lic = safeGet(ledger.licenses, licenseId) || null;
         const effectivePayload = lic?.payload || tokenPayload;
         if (!effectivePayload) {
@@ -2997,31 +4141,27 @@ export function createLicenseServer(options = {}) {
           return sendJson(res, 400, { ok: false, error: 'deviceId is required (or set all: true)' });
         }
         const now = Date.now();
-        const swept = sweepStaleSeatLeases(now, licenseId);
+        sweepStaleSeatLeases(now, licenseId);
         const pool = safeGet(ledger.seatLeases, licenseId);
         let removedCount = 0;
-        if (pool) {
-          if (body.all === true) {
-            removedCount = Object.keys(pool).length;
-            safeDel(ledger.seatLeases, licenseId);
-          } else if (safeDel(pool, deviceId)) {
-            removedCount = 1;
-            if (Object.keys(pool).length === 0) {
-              safeDel(ledger.seatLeases, licenseId);
+        const lic = safeGet(ledger.licenses, licenseId);
+        storage.runTransaction(() => {
+          if (pool) {
+            if (body.all === true) {
+              removedCount = Object.keys(pool).length;
+              removeSeatPool(licenseId);
+            } else if (removeSeatLease(licenseId, deviceId)) {
+              removedCount = 1;
             }
           }
-        }
-        const lic = safeGet(ledger.licenses, licenseId);
-        if (lic && lic.devices && typeof lic.devices === 'object') {
-          if (body.all === true) {
-            lic.devices = Object.create(null);
-          } else if (deviceId) {
-            safeDel(lic.devices, deviceId);
+          if (lic && lic.devices && typeof lic.devices === 'object') {
+            if (body.all === true) {
+              clearLicenseDevices(lic);
+            } else if (deviceId) {
+              removeDevice(lic, deviceId);
+            }
           }
-        }
-        if (removedCount > 0 || swept) {
-          persist();
-        }
+        });
         const remainingPool = safeGet(ledger.seatLeases, licenseId);
         const seatsTotal = Math.max(0, Math.trunc(Number(lic?.payload?.seats ?? 0)));
         const seatsUsed = remainingPool ? Object.keys(remainingPool).length : 0;
@@ -3068,7 +4208,7 @@ export function createLicenseServer(options = {}) {
         try {
           if (!order.outRefundNo) {
             order.outRefundNo = `REF-${orderId}`.slice(0, 64);
-            persist();
+            saveOrder(order);
           }
           let gatewayResult = {
             mode: 'manual',
@@ -3082,17 +4222,21 @@ export function createLicenseServer(options = {}) {
           } else if (order.payChannel === 'alipay' && alipayReady) {
             const aliRef = await createAlipayRefund(order, reason, gateways.alipay, fetchImpl);
             gatewayResult = { mode: 'alipay_rsa2', ...aliRef };
+          } else if (order.payChannel === 'stripe' && gateways.stripe.secretKey && (order.gatewayPaymentIntentId || order.gatewayTradeNo)) {
+            const stRef = await refundStripePayment(order, reason, gateways.stripe, fetchImpl);
+            gatewayResult = { mode: 'stripe', ...stRef };
+          } else if (order.payChannel === 'paypal' && paypalReady && order.gatewayTradeNo) {
+            const ppRef = await refundPayPalCapture(order, reason, gateways.paypal, fetchImpl);
+            gatewayResult = { mode: 'paypal', ...ppRef };
           }
           order.status = 'refunded';
           order.refundedAt = Date.now();
-          unpaidOrderIds.delete(orderId);
-          if (order.licenseId) {
-            revokeLicenseInLedger(order.licenseId, `refund:${reason}`, order.refundedAt);
-          }
           const refundRec = {
             orderId,
             licenseId: order.licenseId || null,
+            currency: order.currency || 'CNY',
             amountFen: order.amountFen,
+            amountMinor: order.amountMinor ?? order.amountFen,
             payChannel: order.payChannel,
             reason,
             mode: gatewayResult.mode,
@@ -3101,8 +4245,13 @@ export function createLicenseServer(options = {}) {
             gatewayStatus: gatewayResult.status,
             refundedAt: order.refundedAt,
           };
-          safeSet(ledger.refunds, orderId, refundRec);
-          persist();
+          storage.runTransaction(() => {
+            saveOrder(order);
+            if (order.licenseId) {
+              revokeLicenseInLedger(order.licenseId, `refund:${reason}`, order.refundedAt);
+            }
+            saveRefund(orderId, refundRec);
+          });
           return sendJson(res, 200, {
             ok: true,
             orderId,
@@ -3143,19 +4292,22 @@ export function createLicenseServer(options = {}) {
             return sendJson(res, 400, { ok: false, error: '订单金额格式无效' });
           }
           order.amountFen = Math.round(fen);
+          order.amountMinor = order.amountFen;
         } else if (body.amountYuan !== undefined && String(body.amountYuan).trim() !== '') {
           const yuan = Number(body.amountYuan);
           if (!Number.isFinite(yuan) || yuan < 0 || yuan > 1_000_000) {
             return sendJson(res, 400, { ok: false, error: '订单金额格式无效' });
           }
           order.amountFen = Math.round(yuan * 100);
+          order.amountMinor = order.amountFen;
         }
         if (body.payChannel !== undefined && String(body.payChannel).trim() !== '') {
           const ch = String(body.payChannel).trim().toLowerCase();
-          if (!['wechat', 'alipay', 'manual'].includes(ch)) {
-            return sendJson(res, 400, { ok: false, error: '支付渠道仅支持 wechat / alipay / manual' });
+          if (!['wechat', 'alipay', 'stripe', 'paddle', 'paypal', 'manual'].includes(ch)) {
+            return sendJson(res, 400, { ok: false, error: '支付渠道仅支持 wechat / alipay / stripe / paddle / paypal / manual' });
           }
           order.payChannel = ch;
+          order.paymentMethod = ch;
         }
         if (body.licenseeName !== undefined) order.licenseeName = String(body.licenseeName || '').trim().slice(0, 120);
         if (body.contactEmail !== undefined) order.contactEmail = String(body.contactEmail || '').trim().slice(0, 120);
@@ -3170,14 +4322,9 @@ export function createLicenseServer(options = {}) {
             return sendJson(res, 400, { ok: false, error: '待确认订单请使用「确认收款发证」自动签发证书' });
           }
           order.status = st;
-          if (st === 'pending' || st === 'expired') {
-            unpaidOrderIds.add(orderId);
-          } else {
-            unpaidOrderIds.delete(orderId);
-          }
         }
         order.updatedAt = Date.now();
-        persist();
+        saveOrder(order);
         return sendJson(res, 200, { ok: true, orderId, order });
       }
 
@@ -3196,12 +4343,13 @@ export function createLicenseServer(options = {}) {
         if (order.status === 'paid' && order.licenseId && !force) {
           return sendJson(res, 409, { ok: false, error: '该订单已支付并关联证书，请先主动退款或勾选强制删除' });
         }
-        deleteOrder(orderId);
-        const inv = safeGet(ledger.invoices, orderId);
-        if (inv && inv.status !== 'issued') {
-          safeDel(ledger.invoices, orderId);
-        }
-        persist();
+        storage.runTransaction(() => {
+          deleteOrder(orderId);
+          const inv = safeGet(ledger.invoices, orderId);
+          if (inv && inv.status !== 'issued') {
+            removeInvoice(orderId);
+          }
+        });
         return sendJson(res, 200, { ok: true, deleted: true, orderId });
       }
 
@@ -3291,8 +4439,7 @@ export function createLicenseServer(options = {}) {
         } else if (einvoiceResult.dispatched) {
           invoiceRec.status = 'processing';
         }
-        safeSet(ledger.invoices, orderId, invoiceRec);
-        persist();
+        saveInvoice(orderId, invoiceRec);
         return sendJson(res, 201, { ok: true, invoice: invoiceRec, einvoice: einvoiceResult });
       }
 
@@ -3317,7 +4464,7 @@ export function createLicenseServer(options = {}) {
         }
         const body = parseJsonObject(raw);
         const eventId = String(body.eventId || body.id || '').trim();
-        if (eventId && markWebhookEventSeen(`einvoice:${eventId}`)) {
+        if (eventId && markWebhookEventSeen(`einvoice:${eventId}`, 'einvoice')) {
           return sendJson(res, 200, { ok: true, duplicate: true });
         }
         const orderId = String(body.orderId || '').trim();
@@ -3370,7 +4517,7 @@ export function createLicenseServer(options = {}) {
           if (ofdChk.url) inv.ofdUrl = ofdChk.url;
           inv.downloadUrl = dlChk.url || inv.pdfUrl || inv.ofdUrl || inv.downloadUrl;
           inv.issuedAt = Date.now();
-          persist();
+          saveInvoice(inv.orderId, inv);
           return sendJson(res, 200, { ok: true, invoice: inv });
         }
         if (ev === 'failed' || ev === 'invoice.failed') {
@@ -3379,7 +4526,7 @@ export function createLicenseServer(options = {}) {
             inv.providerMode = 'pending_manual';
             inv.dispatchState = 'failed';
             inv.providerError = String(body.error || body.message || 'Provider issuance failed').slice(0, 240);
-            persist();
+            saveInvoice(inv.orderId, inv);
           }
           return sendJson(res, 200, { ok: true, invoice: inv });
         }
@@ -3456,7 +4603,7 @@ export function createLicenseServer(options = {}) {
         inv.ofdUrl = ofdUrl;
         inv.downloadUrl = downloadUrl || pdfUrl || ofdUrl;
         inv.issuedAt = Date.now();
-        persist();
+        saveInvoice(orderId, inv);
         return sendJson(res, 200, { ok: true, invoice: inv });
       }
 
@@ -3473,13 +4620,18 @@ export function createLicenseServer(options = {}) {
             orderId: o.orderId,
             planId: o.planId,
             planName: o.planName,
+            currency: o.currency || 'CNY',
             quantity: o.quantity,
             amountFen: o.amountFen,
+            amountMinor: o.amountMinor ?? o.amountFen,
             payChannel: o.payChannel,
+            paymentMethod: o.paymentMethod || o.payChannel,
             paymentMode: o.paymentMode || 'manual_qr',
+            gatewaySessionId: o.gatewaySessionId || '',
             gatewayTradeNo: o.gatewayTradeNo || '',
             licenseeName: o.licenseeName,
             contactEmail: o.contactEmail,
+            emailDeliveryStatus: o.emailDeliveryStatus || null,
             status: o.status,
             createdAt: o.createdAt,
             expiresAt: o.expiresAt || 0,
@@ -3570,7 +4722,13 @@ export function createLicenseServer(options = {}) {
         const paidOrders = orders.filter((o) => o.status === 'paid');
         const pendingOrders = orders.filter((o) => o.status === 'pending');
         const refundedOrders = orders.filter((o) => o.status === 'refunded');
-        const revenueFen = paidOrders.reduce((acc, o) => acc + Number(o.amountFen || 0), 0);
+        const revenueByCurrency = { CNY: 0, USD: 0, EUR: 0 };
+        for (const o of paidOrders) {
+          const curr = String(o.currency || 'CNY').toUpperCase();
+          const minor = Number(o.amountMinor ?? o.amountFen ?? 0);
+          revenueByCurrency[curr] = (revenueByCurrency[curr] || 0) + minor;
+        }
+        const revenueFen = revenueByCurrency.CNY;
         const pendingInvoices = Object.values(ledger.invoices).filter(
           (i) => i.status === 'requested' || i.status === 'processing',
         ).length;
@@ -3584,12 +4742,14 @@ export function createLicenseServer(options = {}) {
         return sendJson(res, 200, {
           ok: true,
           version: SERVER_VERSION,
+          storageBackend: storage.backend,
           totalOrders: orders.length,
           paidOrders: paidOrders.length,
           pendingOrders: pendingOrders.length,
           refundedOrders: refundedOrders.length,
           revenueFen,
           revenueYuan: revenueFen / 100,
+          revenueByCurrency,
           activeLicenses: Object.values(ledger.licenses).filter((l) => l.status === 'active' && !safeGet(ledger.revoked, l.licenseId)).length,
           revokedLicenses: Object.keys(ledger.revoked).length,
           crlVersion: Number(ledger.meta?.crlVersion || 1),
@@ -3615,12 +4775,17 @@ export function createLicenseServer(options = {}) {
   server.requestTimeout = 30_000;
   server.keepAliveTimeout = 15_000;
   server.on('close', () => {
-    serverClosed = true;
-    clearInterval(maintenanceTimer);
-    flushPersistSync();
+    cleanupResourcesSync();
   });
+  const origServerClose = server.close.bind(server);
+  server.close = (cb) => {
+    if (!server.listening) {
+      cleanupResourcesSync();
+    }
+    return origServerClose(cb);
+  };
 
-  return { server, publicKeyHex: pubKeyHex, ledger };
+  return { server, publicKeyHex: pubKeyHex, ledger, storage, flushLedger, flushPendingEmails };
 }
 
 function runCli(argv) {
@@ -3695,10 +4860,17 @@ if (isMain) {
   if (!runCli(process.argv.slice(2))) {
     const port = Number(process.env.PORT || 8790);
     const host = process.env.HOST || '0.0.0.0';
-    const { server, publicKeyHex } = createLicenseServer({ enforceClientPublicKey: true });
+    const { server, publicKeyHex, flushLedger } = createLicenseServer({ enforceClientPublicKey: true });
     const gracefulShutdown = (sig) => {
       console.log(`[cleardiff-license-server] received ${sig}, flushing ledger and shutting down...`);
-      server.close(() => process.exit(0));
+      server.close(async () => {
+        try {
+          await flushLedger();
+        } catch {
+          // ignore
+        }
+        process.exit(0);
+      });
       setTimeout(() => process.exit(0), 5_000).unref();
     };
     process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));

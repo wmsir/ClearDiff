@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Read as _;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Cursor, Read as _, Write as _};
 use std::path::Path;
 
-use calamine::{open_workbook_auto, Data, Reader};
+use calamine::{open_workbook_auto, Data, Range, Reader};
 use cleardiff_core::{
-    decode_bytes, validate_path, write_text_file, CoreError, CoreResult, LineEnding,
+    atomic_write_bytes, clean_display_path, decode_bytes, validate_path, write_text_file,
+    CoreError, CoreResult, LineEnding,
 };
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,10 @@ pub struct TableCompareOptions {
     /// Optional custom column display/export order (indices into the base merged columns).
     #[serde(default)]
     pub column_order: Vec<usize>,
+    /// When `true` on `.xlsx`/`.xlsm`/`.xls`/`.xlsb`/`.ods`, compare cell formulas (prefixed with `=`)
+    /// instead of cached evaluated values, falling back to the cell value when no formula is present.
+    #[serde(default)]
+    pub compare_formulas: bool,
 }
 
 fn default_true() -> bool {
@@ -87,6 +92,7 @@ impl Default for TableCompareOptions {
             ignored_columns: Vec::new(),
             column_rules: Vec::new(),
             column_order: Vec::new(),
+            compare_formulas: false,
         }
     }
 }
@@ -110,7 +116,7 @@ pub struct TableColumnInfo {
     pub diff_cells: usize,
 }
 
-/// A single edited cell to write back into a CSV/TSV file.
+/// A single edited cell to write back into a CSV/TSV/XLSX file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableCellEdit {
@@ -119,6 +125,60 @@ pub struct TableCellEdit {
     /// 0-based source column index in that file (`leftIndex` / `rightIndex`).
     pub column: usize,
     pub value: String,
+}
+
+/// Structural edit operation supporting cell updates, row insertion/deletion,
+/// and column insertion/deletion across CSV, TSV, and XLSX/XLSM files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TableStructuralEdit {
+    #[serde(rename_all = "camelCase")]
+    UpdateCell {
+        row: usize,
+        col: usize,
+        value: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    InsertRow {
+        at_row: usize,
+        #[serde(default)]
+        values: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    DeleteRow { row: usize },
+    #[serde(rename_all = "camelCase")]
+    InsertCol {
+        at_col: usize,
+        #[serde(default)]
+        header: String,
+        #[serde(default)]
+        values: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    DeleteCol { col: usize },
+}
+
+/// Summary returned after applying structural edits to a table file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableEditResult {
+    pub path: String,
+    pub sheet_name: Option<String>,
+    pub applied_edits: usize,
+    pub row_count: usize,
+    pub col_count: usize,
+}
+
+/// Per-sheet overview produced by [`compare_workbook_sheets`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetDiffSummary {
+    pub sheet_name: String,
+    /// `"equal" | "modified" | "leftOnly" | "rightOnly"`
+    pub status: String,
+    pub diff_rows: usize,
+    pub left_rows: usize,
+    pub right_rows: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -509,7 +569,6 @@ fn check_xlsx_sheet_bounds(xml_head: &str) -> CoreResult<()> {
 /// central-directory ZIP bombs and sparse-coordinate OOM sheets by streaming actual decompressed
 /// bytes and inspecting worksheet bounds before `calamine` allocates.
 fn verify_zip_spreadsheet_budget(path: &Path) -> CoreResult<()> {
-    use std::io::Read as _;
     let file = std::fs::File::open(path)?;
     let Ok(mut archive) = zip::ZipArchive::new(file) else {
         return Ok(());
@@ -566,11 +625,163 @@ fn verify_zip_spreadsheet_budget(path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
+fn extract_sheet_rows_from_ranges(
+    target_sheet: &str,
+    range: &Range<Data>,
+    formula_range: Option<&Range<String>>,
+    has_header: bool,
+) -> CoreResult<Vec<Vec<String>>> {
+    let row_limit = MAX_TABLE_ROWS + usize::from(has_header);
+
+    let Some(formulas) = formula_range else {
+        if range.height() > row_limit {
+            return Err(CoreError::FileTooLarge(format!(
+                "工作表 {target_sheet} 行数 ({}) 超过上限 {MAX_TABLE_ROWS} 行",
+                range.height()
+            )));
+        }
+        if range.width() > MAX_TABLE_COLS {
+            return Err(CoreError::FileTooLarge(format!(
+                "工作表 {target_sheet} 列数 ({}) 超过上限 {MAX_TABLE_COLS} 列",
+                range.width()
+            )));
+        }
+        let total_cells = range.height().saturating_mul(range.width());
+        if total_cells > MAX_TABLE_CELLS {
+            return Err(CoreError::FileTooLarge(format!(
+                "工作表 {target_sheet} 单元格总数 ({total_cells}) 超过上限 {MAX_TABLE_CELLS}"
+            )));
+        }
+        return Ok(range
+            .rows()
+            .map(|r| r.iter().map(cell_data_to_string).collect())
+            .collect());
+    };
+
+    let (min_r, min_c, max_r, max_c) = match (
+        range.start().zip(range.end()),
+        formulas.start().zip(formulas.end()),
+    ) {
+        (Some(((r1, c1), (r2, c2))), Some(((fr1, fc1), (fr2, fc2)))) => {
+            (r1.min(fr1), c1.min(fc1), r2.max(fr2), c2.max(fc2))
+        }
+        (Some(((r1, c1), (r2, c2))), None) | (None, Some(((r1, c1), (r2, c2)))) => (r1, c1, r2, c2),
+        (None, None) => return Ok(Vec::new()),
+    };
+
+    let height = (max_r - min_r) as usize + 1;
+    let width = (max_c - min_c) as usize + 1;
+    if height > row_limit {
+        return Err(CoreError::FileTooLarge(format!(
+            "工作表 {target_sheet} 行数 ({height}) 超过上限 {MAX_TABLE_ROWS} 行"
+        )));
+    }
+    if width > MAX_TABLE_COLS {
+        return Err(CoreError::FileTooLarge(format!(
+            "工作表 {target_sheet} 列数 ({width}) 超过上限 {MAX_TABLE_COLS} 列"
+        )));
+    }
+    let total_cells = height.saturating_mul(width);
+    if total_cells > MAX_TABLE_CELLS {
+        return Err(CoreError::FileTooLarge(format!(
+            "工作表 {target_sheet} 单元格总数 ({total_cells}) 超过上限 {MAX_TABLE_CELLS}"
+        )));
+    }
+
+    let mut all_rows = Vec::with_capacity(height);
+    for r in min_r..=max_r {
+        let mut row = Vec::with_capacity(width);
+        for c in min_c..=max_c {
+            let cell_str = formulas
+                .get_value((r, c))
+                .filter(|f| !f.is_empty())
+                .map(|f| {
+                    if f.starts_with('=') {
+                        f.clone()
+                    } else {
+                        format!("={f}")
+                    }
+                })
+                .unwrap_or_else(|| {
+                    range
+                        .get_value((r, c))
+                        .map(cell_data_to_string)
+                        .unwrap_or_default()
+                });
+            row.push(cell_str);
+        }
+        all_rows.push(row);
+    }
+    Ok(all_rows)
+}
+
+fn load_sheet_from_workbook<RS: std::io::Read + std::io::Seek>(
+    wb: &mut calamine::Sheets<RS>,
+    target_sheet: &str,
+    sheets: Vec<String>,
+    has_header: bool,
+    compare_formulas: bool,
+) -> CoreResult<LoadedTable> {
+    let range = wb
+        .worksheet_range(target_sheet)
+        .map_err(|e| CoreError::ParseError(format!("读取工作表 {target_sheet} 失败: {e}")))?;
+    let formula_range = if compare_formulas {
+        wb.worksheet_formula(target_sheet).ok()
+    } else {
+        None
+    };
+
+    let all_rows =
+        extract_sheet_rows_from_ranges(target_sheet, &range, formula_range.as_ref(), has_header)?;
+
+    if all_rows.is_empty() {
+        return Ok(LoadedTable {
+            headers: Vec::new(),
+            rows: Vec::new(),
+            sheets,
+            active_sheet: Some(target_sheet.to_string()),
+        });
+    }
+
+    let (headers, rows) = if has_header {
+        let mut it = all_rows.into_iter();
+        let h = it.next().unwrap_or_default();
+        (h, it.collect())
+    } else {
+        let max_cols = all_rows.iter().map(Vec::len).max().unwrap_or(0);
+        let h = (0..max_cols).map(|i| format!("Col {}", i + 1)).collect();
+        (h, all_rows)
+    };
+
+    Ok(LoadedTable {
+        headers,
+        rows,
+        sheets,
+        active_sheet: Some(target_sheet.to_string()),
+    })
+}
+
+fn is_spreadsheet_ext(ext: &str) -> bool {
+    matches!(ext, "xlsx" | "xls" | "xlsm" | "xlsb" | "ods")
+}
+
 pub fn load_table_file(
     path: &Path,
     sheet_opt: Option<&str>,
     delimiter: Option<&str>,
     has_header: bool,
+) -> CoreResult<LoadedTable> {
+    load_table_file_with_options(path, sheet_opt, delimiter, has_header, false)
+}
+
+/// Loads a CSV, TSV, JSON, or spreadsheet table file, optionally reading spreadsheet formulas
+/// (prefixed with `=`) instead of cached values when `compare_formulas` is `true`.
+pub fn load_table_file_with_options(
+    path: &Path,
+    sheet_opt: Option<&str>,
+    delimiter: Option<&str>,
+    has_header: bool,
+    compare_formulas: bool,
 ) -> CoreResult<LoadedTable> {
     validate_path(path)?;
     if !path.is_file() {
@@ -589,7 +800,7 @@ pub fn load_table_file(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    if matches!(ext.as_str(), "xlsx" | "xls" | "xlsm" | "xlsb" | "ods") {
+    if is_spreadsheet_ext(&ext) {
         if matches!(ext.as_str(), "xlsx" | "xlsm" | "xlsb" | "ods") {
             verify_zip_spreadsheet_budget(path)?;
         }
@@ -609,60 +820,13 @@ pub fn load_table_file(
             .map(String::from)
             .unwrap_or_else(|| sheets[0].clone());
 
-        let range = wb
-            .worksheet_range(&target_sheet)
-            .map_err(|e| CoreError::ParseError(format!("读取工作表 {target_sheet} 失败: {e}")))?;
-
-        let row_limit = MAX_TABLE_ROWS + usize::from(has_header);
-        if range.height() > row_limit {
-            return Err(CoreError::FileTooLarge(format!(
-                "工作表 {target_sheet} 行数 ({}) 超过上限 {MAX_TABLE_ROWS} 行",
-                range.height()
-            )));
-        }
-        if range.width() > MAX_TABLE_COLS {
-            return Err(CoreError::FileTooLarge(format!(
-                "工作表 {target_sheet} 列数 ({}) 超过上限 {MAX_TABLE_COLS} 列",
-                range.width()
-            )));
-        }
-        let total_cells = range.height().saturating_mul(range.width());
-        if total_cells > MAX_TABLE_CELLS {
-            return Err(CoreError::FileTooLarge(format!(
-                "工作表 {target_sheet} 单元格总数 ({total_cells}) 超过上限 {MAX_TABLE_CELLS}"
-            )));
-        }
-
-        let all_rows: Vec<Vec<String>> = range
-            .rows()
-            .map(|r| r.iter().map(cell_data_to_string).collect())
-            .collect();
-
-        if all_rows.is_empty() {
-            return Ok(LoadedTable {
-                headers: Vec::new(),
-                rows: Vec::new(),
-                sheets,
-                active_sheet: Some(target_sheet),
-            });
-        }
-
-        let (headers, rows) = if has_header {
-            let mut it = all_rows.into_iter();
-            let h = it.next().unwrap_or_default();
-            (h, it.collect())
-        } else {
-            let max_cols = all_rows.iter().map(Vec::len).max().unwrap_or(0);
-            let h = (0..max_cols).map(|i| format!("Col {}", i + 1)).collect();
-            (h, all_rows)
-        };
-
-        return Ok(LoadedTable {
-            headers,
-            rows,
+        return load_sheet_from_workbook(
+            &mut wb,
+            &target_sheet,
             sheets,
-            active_sheet: Some(target_sheet),
-        });
+            has_header,
+            compare_formulas,
+        );
     }
 
     let raw = read_table_file_bounded(path, "对比")?;
@@ -1382,46 +1546,1327 @@ pub fn compare_table_files(
 ) -> CoreResult<TableCompareResult> {
     let (left_res, right_res) = rayon::join(
         || {
-            load_table_file(
+            load_table_file_with_options(
                 left_path,
                 opts.left_sheet.as_deref(),
                 opts.delimiter.as_deref(),
                 opts.has_header,
+                opts.compare_formulas,
             )
         },
         || {
-            load_table_file(
+            load_table_file_with_options(
                 right_path,
                 opts.right_sheet.as_deref(),
                 opts.delimiter.as_deref(),
                 opts.has_header,
+                opts.compare_formulas,
             )
         },
     );
     Ok(compare_tables(&left_res?, &right_res?, opts))
 }
 
+enum WorkbookHandle {
+    Spreadsheet {
+        wb: Box<calamine::Sheets<std::io::BufReader<std::fs::File>>>,
+        sheets: Vec<String>,
+    },
+    Single {
+        sheet_name: String,
+        table: LoadedTable,
+    },
+}
+
+impl WorkbookHandle {
+    fn open(path: &Path, opts: &TableCompareOptions) -> CoreResult<Self> {
+        validate_path(path)?;
+        if !path.is_file() {
+            return Err(CoreError::NotFound(path.display().to_string()));
+        }
+        let meta = std::fs::metadata(path)?;
+        if meta.len() > MAX_TABLE_FILE_BYTES {
+            return Err(CoreError::FileTooLarge(format!(
+                "{} 超过表格对比文件大小上限 128 MB",
+                path.display()
+            )));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if is_spreadsheet_ext(&ext) {
+            if matches!(ext.as_str(), "xlsx" | "xlsm" | "xlsb" | "ods") {
+                verify_zip_spreadsheet_budget(path)?;
+            }
+            let wb = open_workbook_auto(path)
+                .map_err(|e| CoreError::ParseError(format!("打开 Excel 工作簿失败: {e}")))?;
+            let sheets = wb.sheet_names().to_vec();
+            Ok(Self::Spreadsheet {
+                wb: Box::new(wb),
+                sheets,
+            })
+        } else {
+            let table = load_table_file_with_options(
+                path,
+                None,
+                opts.delimiter.as_deref(),
+                opts.has_header,
+                opts.compare_formulas,
+            )?;
+            Ok(Self::Single {
+                sheet_name: "Sheet1".to_string(),
+                table,
+            })
+        }
+    }
+
+    fn sheet_names(&self) -> Vec<String> {
+        match self {
+            Self::Spreadsheet { sheets, .. } => sheets.clone(),
+            Self::Single { sheet_name, .. } => vec![sheet_name.clone()],
+        }
+    }
+
+    fn has_sheet(&self, name: &str) -> bool {
+        match self {
+            Self::Spreadsheet { sheets, .. } => sheets.iter().any(|s| s == name),
+            Self::Single { sheet_name, .. } => sheet_name == name,
+        }
+    }
+
+    fn load_sheet(&mut self, name: &str, opts: &TableCompareOptions) -> CoreResult<LoadedTable> {
+        match self {
+            Self::Spreadsheet { wb, sheets } => load_sheet_from_workbook(
+                wb.as_mut(),
+                name,
+                sheets.clone(),
+                opts.has_header,
+                opts.compare_formulas,
+            ),
+            Self::Single { table, .. } => Ok(table.clone()),
+        }
+    }
+}
+
+/// Compares all sheets across two workbooks (`.xlsx`/`.xlsm`/`.xls`/`.xlsb`/`.ods` or single-sheet
+/// text tables) and returns a per-sheet overview (`equal` / `modified` / `leftOnly` / `rightOnly`).
+pub fn compare_workbook_sheets(
+    left_path: &Path,
+    right_path: &Path,
+    options: &TableCompareOptions,
+) -> CoreResult<Vec<SheetDiffSummary>> {
+    let mut left_wb = WorkbookHandle::open(left_path, options)?;
+    let mut right_wb = WorkbookHandle::open(right_path, options)?;
+
+    let mut ordered_sheets = Vec::new();
+    let mut seen = HashSet::new();
+    for s in left_wb.sheet_names() {
+        if seen.insert(s.clone()) {
+            ordered_sheets.push(s);
+        }
+    }
+    for s in right_wb.sheet_names() {
+        if seen.insert(s.clone()) {
+            ordered_sheets.push(s);
+        }
+    }
+
+    let mut summaries = Vec::with_capacity(ordered_sheets.len());
+    for sheet_name in ordered_sheets {
+        let in_left = left_wb.has_sheet(&sheet_name);
+        let in_right = right_wb.has_sheet(&sheet_name);
+        match (in_left, in_right) {
+            (true, false) => {
+                let l = left_wb.load_sheet(&sheet_name, options)?;
+                summaries.push(SheetDiffSummary {
+                    sheet_name,
+                    status: "leftOnly".to_string(),
+                    diff_rows: l.rows.len(),
+                    left_rows: l.rows.len(),
+                    right_rows: 0,
+                });
+            }
+            (false, true) => {
+                let r = right_wb.load_sheet(&sheet_name, options)?;
+                summaries.push(SheetDiffSummary {
+                    sheet_name,
+                    status: "rightOnly".to_string(),
+                    diff_rows: r.rows.len(),
+                    left_rows: 0,
+                    right_rows: r.rows.len(),
+                });
+            }
+            (true, true) => {
+                let l = left_wb.load_sheet(&sheet_name, options)?;
+                let r = right_wb.load_sheet(&sheet_name, options)?;
+                let cmp = compare_tables(&l, &r, options);
+                let diff_rows =
+                    cmp.stats.diff_rows + cmp.stats.left_only_rows + cmp.stats.right_only_rows;
+                let headers_differ =
+                    options.has_header && !options.align_by_header && l.headers != r.headers;
+                let status = if diff_rows > 0 || headers_differ {
+                    "modified"
+                } else {
+                    "equal"
+                };
+                summaries.push(SheetDiffSummary {
+                    sheet_name,
+                    status: status.to_string(),
+                    diff_rows,
+                    left_rows: l.rows.len(),
+                    right_rows: r.rows.len(),
+                });
+            }
+            (false, false) => {}
+        }
+    }
+
+    Ok(summaries)
+}
+
 // ---------------------------------------------------------------------------
-// Inline edit write-back (CSV / TSV)
+// Inline & structural edit write-back (CSV / TSV / XLSX / XLSM)
 // ---------------------------------------------------------------------------
 
-/// Returns true when `path` is a delimited text table that can be edited and saved in place.
+fn is_xlsx_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx") || e.eq_ignore_ascii_case("xlsm"))
+}
+
+/// Returns true when `path` is a delimited text table or an `.xlsx`/`.xlsm` workbook that can be
+/// edited and saved in place.
 pub fn is_table_editable(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    !matches!(
-        ext.as_str(),
-        "xlsx" | "xls" | "xlsm" | "xlsb" | "ods" | "json"
+    !matches!(ext.as_str(), "xls" | "xlsb" | "ods" | "json")
+}
+
+fn col_index_to_a1(mut col: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn xml_unescape_attr(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn is_xlsx_plain_number(s: &str) -> bool {
+    if s.is_empty() || s != s.trim() {
+        return false;
+    }
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    if unsigned.starts_with('+') {
+        return false;
+    }
+    if unsigned.len() > 1 && unsigned.starts_with('0') && !unsigned.starts_with("0.") {
+        return false;
+    }
+    s.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let name_bytes = attr_name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let key = &bytes[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let val = &tag[val_start..i];
+        i += 1;
+        if key == name_bytes {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_zip_entry_name_ci<R: std::io::Read + std::io::Seek>(
+    archive: &zip::ZipArchive<R>,
+    wanted: &str,
+) -> Option<String> {
+    archive
+        .file_names()
+        .find(|n| n.eq_ignore_ascii_case(wanted))
+        .map(String::from)
+}
+
+fn read_zip_entry_utf8<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> CoreResult<String> {
+    let mut entry = archive
+        .by_name(name)
+        .map_err(|e| CoreError::ParseError(format!("读取工作簿成员 {name} 失败: {e}")))?;
+    let mut raw = Vec::new();
+    entry
+        .by_ref()
+        .take(MAX_SPREADSHEET_UNCOMPRESSED_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_SPREADSHEET_UNCOMPRESSED_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "工作簿成员 {name} 解压体积超过安全上限"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+fn normalize_xlsx_rel_target(target: &str) -> CoreResult<String> {
+    let cleaned = target.trim().replace('\\', "/");
+    let joined = if let Some(stripped) = cleaned.strip_prefix('/') {
+        stripped.to_string()
+    } else if cleaned.to_ascii_lowercase().starts_with("xl/") {
+        cleaned
+    } else {
+        format!("xl/{cleaned}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if parts.pop().is_none() {
+                return Err(CoreError::PermissionDenied(format!(
+                    "工作簿关系路径越界 / Workbook relationship target escapes archive: {target}"
+                )));
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn resolve_xlsx_sheet_entry<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    sheet_name: Option<&str>,
+) -> CoreResult<(String, String)> {
+    let wb_entry = find_zip_entry_name_ci(archive, "xl/workbook.xml");
+    let rels_entry = find_zip_entry_name_ci(archive, "xl/_rels/workbook.xml.rels");
+
+    if let Some(wb_name) = wb_entry {
+        let wb_xml = read_zip_entry_utf8(archive, &wb_name)?;
+        let mut sheets: Vec<(String, String)> = Vec::new();
+        let mut pos = 0usize;
+        while let Some(rel) = wb_xml[pos..].find('<') {
+            let tag_start = pos + rel;
+            let Some(tag_end) = find_xml_tag_end(&wb_xml, tag_start) else {
+                break;
+            };
+            let tag = &wb_xml[tag_start..=tag_end];
+            let local_name = tag
+                .trim_start_matches('<')
+                .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                .next()
+                .unwrap_or("");
+            let bare = local_name.rsplit(':').next().unwrap_or(local_name);
+            if bare == "sheet" {
+                if let Some(raw_name) = extract_xml_attr(tag, "name") {
+                    let rid = extract_xml_attr(tag, "r:id")
+                        .or_else(|| extract_xml_attr(tag, "id"))
+                        .unwrap_or("");
+                    if !rid.is_empty() {
+                        sheets.push((xml_unescape_attr(raw_name), rid.to_string()));
+                    }
+                }
+            }
+            pos = tag_end + 1;
+        }
+
+        let selected = match sheet_name {
+            Some(wanted) => sheets
+                .iter()
+                .find(|(n, _)| n == wanted)
+                .cloned()
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!(
+                        "工作簿中不存在工作表 {wanted} / Worksheet not found: {wanted}"
+                    ))
+                })?,
+            None => sheets.into_iter().next().ok_or_else(|| {
+                CoreError::ParseError("工作簿不包含任何工作表 / Workbook has no sheets".into())
+            })?,
+        };
+
+        if let Some(rels_name) = rels_entry {
+            let rels_xml = read_zip_entry_utf8(archive, &rels_name)?;
+            let mut rel_pos = 0usize;
+            while let Some(rel) = rels_xml[rel_pos..].find('<') {
+                let tag_start = rel_pos + rel;
+                let Some(tag_end) = find_xml_tag_end(&rels_xml, tag_start) else {
+                    break;
+                };
+                let tag = &rels_xml[tag_start..=tag_end];
+                let local_name = tag
+                    .trim_start_matches('<')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                    .next()
+                    .unwrap_or("");
+                let bare = local_name.rsplit(':').next().unwrap_or(local_name);
+                if bare == "Relationship"
+                    && extract_xml_attr(tag, "Id").is_some_and(|id| id == selected.1)
+                {
+                    if let Some(target) = extract_xml_attr(tag, "Target") {
+                        let norm = normalize_xlsx_rel_target(target)?;
+                        if let Some(actual_name) = find_zip_entry_name_ci(archive, &norm) {
+                            return Ok((selected.0, actual_name));
+                        }
+                    }
+                }
+                rel_pos = tag_end + 1;
+            }
+        }
+    }
+
+    if sheet_name.is_none() {
+        if let Some(fallback) = find_zip_entry_name_ci(archive, "xl/worksheets/sheet1.xml") {
+            return Ok(("Sheet1".to_string(), fallback));
+        }
+    }
+    Err(CoreError::ParseError(
+        "无法在工作簿中定位目标工作表 XML / Unable to locate target worksheet XML in archive"
+            .into(),
+    ))
+}
+
+#[derive(Debug, Clone)]
+enum XlsxCellXml {
+    Raw {
+        style_attr: Option<String>,
+        raw_xml: String,
+    },
+    Updated {
+        style_attr: Option<String>,
+        value: String,
+    },
+}
+
+impl XlsxCellXml {
+    fn style_attr(&self) -> Option<&str> {
+        match self {
+            Self::Raw { style_attr, .. } | Self::Updated { style_attr, .. } => {
+                style_attr.as_deref()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct XlsxRowXml {
+    extra_attrs: String,
+    cells: BTreeMap<usize, XlsxCellXml>,
+}
+
+fn strip_row_r_and_spans_attrs(opening_tag: &str) -> String {
+    let inner = opening_tag
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim_end_matches('/')
+        .trim();
+    let Some(first_ws) = inner.find(|c: char| c.is_ascii_whitespace()) else {
+        return String::new();
+    };
+    let rest = &inner[first_ws..];
+    let bytes = rest.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let attr_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = &rest[attr_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let q = bytes[i];
+        i += 1;
+        while i < bytes.len() && bytes[i] != q {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        i += 1;
+        if key != "r" && key != "spans" {
+            out.push(' ');
+            out.push_str(&rest[attr_start..i]);
+        }
+    }
+    out
+}
+
+fn rewrite_raw_cell_ref(raw_xml: &str, new_ref: &str) -> String {
+    let Some(open_end) = find_xml_tag_end(raw_xml, 0) else {
+        return raw_xml.to_string();
+    };
+    let open_tag = &raw_xml[..=open_end];
+    let tail = &raw_xml[open_end + 1..];
+    let bytes = open_tag.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let key = &bytes[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if key == b"r" {
+            let mut rebuilt = String::with_capacity(raw_xml.len() + 4);
+            rebuilt.push_str(&open_tag[..val_start]);
+            rebuilt.push_str(new_ref);
+            rebuilt.push_str(&open_tag[i..]);
+            rebuilt.push_str(tail);
+            return rebuilt;
+        }
+        i += 1;
+    }
+    // No existing `r` attribute: inject after `<c` / `<prefix:c`.
+    let insert_pos = open_tag
+        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .unwrap_or(open_tag.len());
+    format!(
+        "{} r=\"{new_ref}\"{}{tail}",
+        &open_tag[..insert_pos],
+        &open_tag[insert_pos..]
     )
 }
 
-/// Applies cell edits to a CSV/TSV file in place, preserving delimiter, encoding, BOM, line ending
-/// and the presence/absence of a trailing newline. Returns the number of cells actually changed.
+fn render_updated_xlsx_cell(
+    tag_prefix: &str,
+    row_1based: usize,
+    col_0based: usize,
+    style_attr: Option<&str>,
+    value: &str,
+) -> String {
+    let cell_ref = format!("{}{}", col_index_to_a1(col_0based), row_1based);
+    let style_part = match style_attr {
+        Some(s) if !s.is_empty() => format!(" s=\"{}\"", xml_escape(s)),
+        _ => String::new(),
+    };
+    let c_tag = if tag_prefix.is_empty() {
+        "c".to_string()
+    } else {
+        format!("{tag_prefix}:c")
+    };
+    if value.is_empty() {
+        return format!("<{c_tag} r=\"{cell_ref}\"{style_part}/>");
+    }
+    if is_xlsx_plain_number(value) {
+        let v_tag = if tag_prefix.is_empty() {
+            "v".to_string()
+        } else {
+            format!("{tag_prefix}:v")
+        };
+        return format!(
+            "<{c_tag} r=\"{cell_ref}\"{style_part}><{v_tag}>{value}</{v_tag}></{c_tag}>"
+        );
+    }
+    let is_tag = if tag_prefix.is_empty() {
+        "is".to_string()
+    } else {
+        format!("{tag_prefix}:is")
+    };
+    let t_tag = if tag_prefix.is_empty() {
+        "t".to_string()
+    } else {
+        format!("{tag_prefix}:t")
+    };
+    let space_attr = if value.starts_with(char::is_whitespace)
+        || value.ends_with(char::is_whitespace)
+        || value.contains('\n')
+    {
+        " xml:space=\"preserve\""
+    } else {
+        ""
+    };
+    format!(
+        "<{c_tag} r=\"{cell_ref}\"{style_part} t=\"inlineStr\"><{is_tag}><{t_tag}{space_attr}>{}</{t_tag}></{is_tag}></{c_tag}>",
+        xml_escape(value)
+    )
+}
+
+fn find_matching_close_tag(xml: &str, from: usize, full_tag_name: &str) -> Option<(usize, usize)> {
+    let close_pat = format!("</{full_tag_name}>");
+    let rel = xml[from..].find(&close_pat)?;
+    let start = from + rel;
+    Some((start, start + close_pat.len()))
+}
+
+struct ParsedSheetXml {
+    prefix: String,
+    suffix: String,
+    tag_prefix: String,
+    sheet_data_attrs: String,
+    rows: BTreeMap<usize, XlsxRowXml>,
+}
+
+fn parse_xlsx_sheet_xml(xml: &str) -> CoreResult<ParsedSheetXml> {
+    let mut pos = 0usize;
+    let mut found: Option<(usize, usize, String, String, bool)> = None;
+    while let Some(rel) = xml[pos..].find('<') {
+        let tag_start = pos + rel;
+        let Some(tag_end) = find_xml_tag_end(xml, tag_start) else {
+            break;
+        };
+        let tag = &xml[tag_start..=tag_end];
+        let full_name = tag
+            .trim_start_matches('<')
+            .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        let (tag_prefix, bare) = match full_name.split_once(':') {
+            Some((p, b)) => (p.to_string(), b),
+            None => (String::new(), full_name),
+        };
+        if bare == "sheetData" {
+            let self_closing = tag.ends_with("/>");
+            let attrs = tag
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .trim_end_matches('/')
+                .strip_prefix(full_name)
+                .unwrap_or("")
+                .trim_end()
+                .to_string();
+            found = Some((tag_start, tag_end, tag_prefix, attrs, self_closing));
+            break;
+        }
+        pos = tag_end + 1;
+    }
+
+    let Some((sd_start, sd_open_end, tag_prefix, sheet_data_attrs, self_closing)) = found else {
+        return Err(CoreError::ParseError(
+            "工作表 XML 缺少 <sheetData> 节点 / Worksheet XML missing <sheetData>".into(),
+        ));
+    };
+
+    let sd_full = if tag_prefix.is_empty() {
+        "sheetData".to_string()
+    } else {
+        format!("{tag_prefix}:sheetData")
+    };
+    let row_full = if tag_prefix.is_empty() {
+        "row".to_string()
+    } else {
+        format!("{tag_prefix}:row")
+    };
+    let cell_full = if tag_prefix.is_empty() {
+        "c".to_string()
+    } else {
+        format!("{tag_prefix}:c")
+    };
+
+    if self_closing {
+        return Ok(ParsedSheetXml {
+            prefix: xml[..sd_start].to_string(),
+            suffix: xml[sd_open_end + 1..].to_string(),
+            tag_prefix,
+            sheet_data_attrs,
+            rows: BTreeMap::new(),
+        });
+    }
+
+    let Some((sd_close_start, sd_close_end)) =
+        find_matching_close_tag(xml, sd_open_end + 1, &sd_full)
+    else {
+        return Err(CoreError::ParseError(
+            "工作表 XML 缺少 </sheetData> 闭合标签 / Worksheet XML missing </sheetData>".into(),
+        ));
+    };
+
+    let inner = &xml[sd_open_end + 1..sd_close_start];
+    let mut rows: BTreeMap<usize, XlsxRowXml> = BTreeMap::new();
+    let mut rpos = 0usize;
+    let mut last_row_num = 0usize;
+
+    while let Some(rel) = inner[rpos..].find('<') {
+        let tag_start = rpos + rel;
+        let Some(tag_end) = find_xml_tag_end(inner, tag_start) else {
+            break;
+        };
+        let open_tag = &inner[tag_start..=tag_end];
+        let full_name = open_tag
+            .trim_start_matches('<')
+            .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        if full_name != row_full {
+            rpos = tag_end + 1;
+            continue;
+        }
+
+        let row_num = extract_xml_attr(open_tag, "r")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(last_row_num + 1);
+        last_row_num = row_num;
+        let extra_attrs = strip_row_r_and_spans_attrs(open_tag);
+
+        let (row_body, next_pos) = if open_tag.ends_with("/>") {
+            ("", tag_end + 1)
+        } else if let Some((rc_start, rc_end)) =
+            find_matching_close_tag(inner, tag_end + 1, &row_full)
+        {
+            (&inner[tag_end + 1..rc_start], rc_end)
+        } else {
+            return Err(CoreError::ParseError(
+                "工作表 XML 存在未闭合的 <row> 标签 / Unclosed <row> element in worksheet XML"
+                    .into(),
+            ));
+        };
+
+        let mut cells = BTreeMap::new();
+        let mut cpos = 0usize;
+        let mut next_col = 0usize;
+        while let Some(crel) = row_body[cpos..].find('<') {
+            let c_start = cpos + crel;
+            let Some(c_open_end) = find_xml_tag_end(row_body, c_start) else {
+                break;
+            };
+            let c_open = &row_body[c_start..=c_open_end];
+            let c_name = c_open
+                .trim_start_matches('<')
+                .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                .next()
+                .unwrap_or("");
+            if c_name != cell_full {
+                cpos = c_open_end + 1;
+                continue;
+            }
+            let (c_end_excl, cell_xml) = if c_open.ends_with("/>") {
+                (c_open_end + 1, &row_body[c_start..=c_open_end])
+            } else if let Some((_, cc_end)) =
+                find_matching_close_tag(row_body, c_open_end + 1, &cell_full)
+            {
+                (cc_end, &row_body[c_start..cc_end])
+            } else {
+                return Err(CoreError::ParseError(
+                    "工作表 XML 存在未闭合的 <c> 标签 / Unclosed <c> element in worksheet XML"
+                        .into(),
+                ));
+            };
+            let col_idx = extract_xml_attr(c_open, "r")
+                .and_then(parse_a1_cell_ref)
+                .map(|(col_1, _)| col_1.saturating_sub(1))
+                .unwrap_or(next_col);
+            next_col = col_idx + 1;
+            let style_attr = extract_xml_attr(c_open, "s").map(xml_unescape_attr);
+            cells.insert(
+                col_idx,
+                XlsxCellXml::Raw {
+                    style_attr,
+                    raw_xml: cell_xml.to_string(),
+                },
+            );
+            cpos = c_end_excl;
+        }
+
+        rows.insert(row_num, XlsxRowXml { extra_attrs, cells });
+        rpos = next_pos;
+    }
+
+    Ok(ParsedSheetXml {
+        prefix: xml[..sd_start].to_string(),
+        suffix: xml[sd_close_end..].to_string(),
+        tag_prefix,
+        sheet_data_attrs,
+        rows,
+    })
+}
+
+fn update_dimension_ref_in_prefix(prefix: &str, new_dim: &str) -> String {
+    let mut pos = 0usize;
+    while let Some(rel) = prefix[pos..].find('<') {
+        let tag_start = pos + rel;
+        let Some(tag_end) = find_xml_tag_end(prefix, tag_start) else {
+            break;
+        };
+        let tag = &prefix[tag_start..=tag_end];
+        let full_name = tag
+            .trim_start_matches('<')
+            .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        let bare = full_name.rsplit(':').next().unwrap_or(full_name);
+        if bare == "dimension" {
+            if let Some(ref_pos) = tag.find("ref=") {
+                let quote_pos = tag_start + ref_pos + 4;
+                let bytes = prefix.as_bytes();
+                if quote_pos < bytes.len()
+                    && (bytes[quote_pos] == b'"' || bytes[quote_pos] == b'\'')
+                {
+                    let q = bytes[quote_pos];
+                    let val_start = quote_pos + 1;
+                    if let Some(end_rel) = prefix[val_start..=tag_end].find(q as char) {
+                        let val_end = val_start + end_rel;
+                        let mut out = String::with_capacity(prefix.len() + 16);
+                        out.push_str(&prefix[..val_start]);
+                        out.push_str(new_dim);
+                        out.push_str(&prefix[val_end..]);
+                        return out;
+                    }
+                }
+            }
+            break;
+        }
+        pos = tag_end + 1;
+    }
+    prefix.to_string()
+}
+
+fn serialize_xlsx_sheet_xml(sheet: &ParsedSheetXml) -> (String, usize, usize) {
+    use std::fmt::Write as _;
+    let mut min_r = usize::MAX;
+    let mut max_r = 0usize;
+    let mut min_c = usize::MAX;
+    let mut max_c = 0usize;
+    for (&r, row) in &sheet.rows {
+        if !row.cells.is_empty() {
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+            for &c in row.cells.keys() {
+                min_c = min_c.min(c);
+                max_c = max_c.max(c);
+            }
+        }
+    }
+
+    let updated_prefix = if max_r >= min_r && max_c >= min_c {
+        let dim = format!(
+            "{}{}:{}{}",
+            col_index_to_a1(min_c),
+            min_r,
+            col_index_to_a1(max_c),
+            max_r
+        );
+        update_dimension_ref_in_prefix(&sheet.prefix, &dim)
+    } else {
+        update_dimension_ref_in_prefix(&sheet.prefix, "A1")
+    };
+
+    let sd_full = if sheet.tag_prefix.is_empty() {
+        "sheetData".to_string()
+    } else {
+        format!("{}:sheetData", sheet.tag_prefix)
+    };
+    let row_full = if sheet.tag_prefix.is_empty() {
+        "row".to_string()
+    } else {
+        format!("{}:row", sheet.tag_prefix)
+    };
+
+    let mut out = String::with_capacity(
+        updated_prefix.len() + sheet.suffix.len() + sheet.rows.len() * 128 + 64,
+    );
+    out.push_str(&updated_prefix);
+    out.push('<');
+    out.push_str(&sd_full);
+    out.push_str(&sheet.sheet_data_attrs);
+    out.push('>');
+
+    for (&row_num, row) in &sheet.rows {
+        let _ = write!(out, "<{row_full} r=\"{row_num}\"{}>", row.extra_attrs);
+        for (&col_idx, cell) in &row.cells {
+            match cell {
+                XlsxCellXml::Raw { raw_xml, .. } => {
+                    let expected_ref = format!("{}{}", col_index_to_a1(col_idx), row_num);
+                    if extract_xml_attr(raw_xml, "r").is_some_and(|r| r == expected_ref) {
+                        out.push_str(raw_xml);
+                    } else {
+                        out.push_str(&rewrite_raw_cell_ref(raw_xml, &expected_ref));
+                    }
+                }
+                XlsxCellXml::Updated { style_attr, value } => {
+                    out.push_str(&render_updated_xlsx_cell(
+                        &sheet.tag_prefix,
+                        row_num,
+                        col_idx,
+                        style_attr.as_deref(),
+                        value,
+                    ));
+                }
+            }
+        }
+        let _ = write!(out, "</{row_full}>");
+    }
+
+    out.push_str("</");
+    out.push_str(&sd_full);
+    out.push('>');
+    out.push_str(&sheet.suffix);
+
+    let row_count = max_r;
+    let col_count = if max_r >= min_r && max_c >= min_c {
+        max_c + 1
+    } else {
+        0
+    };
+    (out, row_count, col_count)
+}
+
+fn rewrite_xlsx_zip_entry(
+    path: &Path,
+    raw_zip: &[u8],
+    target_entry: &str,
+    patched_xml: &str,
+) -> CoreResult<()> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(raw_zip))
+        .map_err(|e| CoreError::ParseError(format!("打开工作簿 ZIP 失败: {e}")))?;
+    let mut out_cursor = Cursor::new(Vec::with_capacity(raw_zip.len() + 4096));
+    {
+        let mut writer = zip::ZipWriter::new(&mut out_cursor);
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index_raw(i)
+                .map_err(|e| CoreError::ParseError(format!("读取工作簿 ZIP 成员失败: {e}")))?;
+            if entry.name() == target_entry {
+                drop(entry);
+                let options = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                writer
+                    .start_file(target_entry, options)
+                    .map_err(|e| CoreError::Internal(format!("写入工作表成员失败: {e}")))?;
+                writer
+                    .write_all(patched_xml.as_bytes())
+                    .map_err(|e| CoreError::Internal(format!("写入工作表 XML 失败: {e}")))?;
+            } else {
+                writer
+                    .raw_copy_file(entry)
+                    .map_err(|e| CoreError::Internal(format!("复制工作簿未修改成员失败: {e}")))?;
+            }
+        }
+        writer
+            .finish()
+            .map_err(|e| CoreError::Internal(format!("封装工作簿 ZIP 失败: {e}")))?;
+    }
+    let final_bytes = out_cursor.into_inner();
+    atomic_write_bytes(path, &final_bytes)?;
+    Ok(())
+}
+
+fn apply_structural_edits_to_xlsx(
+    path: &Path,
+    sheet_name: Option<&str>,
+    edits: &[TableStructuralEdit],
+) -> CoreResult<TableEditResult> {
+    verify_zip_spreadsheet_budget(path)?;
+    let raw_zip = read_table_file_bounded(path, "编辑")?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(raw_zip.as_slice()))
+        .map_err(|e| CoreError::ParseError(format!("打开工作簿 ZIP 失败: {e}")))?;
+    let (resolved_sheet, sheet_zip_path) = resolve_xlsx_sheet_entry(&mut archive, sheet_name)?;
+    let xml = read_zip_entry_utf8(&mut archive, &sheet_zip_path)?;
+    drop(archive);
+
+    let mut sheet = parse_xlsx_sheet_xml(&xml)?;
+    let mut applied = 0usize;
+
+    for edit in edits {
+        match edit {
+            TableStructuralEdit::UpdateCell { row, col, value } => {
+                if *row >= MAX_TABLE_ROWS + 1 {
+                    return Err(CoreError::InvalidInput(format!(
+                        "行索引 {row} 超出上限 {MAX_TABLE_ROWS}"
+                    )));
+                }
+                if *col >= MAX_TABLE_COLS {
+                    return Err(CoreError::InvalidInput(format!(
+                        "列索引 {col} 超出上限 {MAX_TABLE_COLS}"
+                    )));
+                }
+                let row_1based = row + 1;
+                let row_entry = sheet.rows.entry(row_1based).or_default();
+                let style_attr = row_entry
+                    .cells
+                    .get(col)
+                    .and_then(XlsxCellXml::style_attr)
+                    .map(String::from);
+                row_entry.cells.insert(
+                    *col,
+                    XlsxCellXml::Updated {
+                        style_attr,
+                        value: value.clone(),
+                    },
+                );
+                applied += 1;
+            }
+            TableStructuralEdit::InsertRow { at_row, values } => {
+                let max_row = sheet.rows.keys().next_back().copied().unwrap_or(0);
+                if *at_row > max_row {
+                    return Err(CoreError::InvalidInput(format!(
+                        "插入行位置 {at_row} 超出当前行数 {max_row}"
+                    )));
+                }
+                if max_row >= MAX_TABLE_ROWS + 1 {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "表格行数超过编辑上限 {MAX_TABLE_ROWS} 行"
+                    )));
+                }
+                if values.len() > MAX_TABLE_COLS {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "插入行列数 ({}) 超过上限 {MAX_TABLE_COLS} 列",
+                        values.len()
+                    )));
+                }
+                let insert_1based = at_row + 1;
+                let mut shifted = BTreeMap::new();
+                for (r, row_xml) in std::mem::take(&mut sheet.rows) {
+                    if r >= insert_1based {
+                        shifted.insert(r + 1, row_xml);
+                    } else {
+                        shifted.insert(r, row_xml);
+                    }
+                }
+                let mut new_cells = BTreeMap::new();
+                for (ci, val) in values.iter().enumerate() {
+                    new_cells.insert(
+                        ci,
+                        XlsxCellXml::Updated {
+                            style_attr: None,
+                            value: val.clone(),
+                        },
+                    );
+                }
+                shifted.insert(
+                    insert_1based,
+                    XlsxRowXml {
+                        extra_attrs: String::new(),
+                        cells: new_cells,
+                    },
+                );
+                sheet.rows = shifted;
+                applied += 1;
+            }
+            TableStructuralEdit::DeleteRow { row } => {
+                let max_row = sheet.rows.keys().next_back().copied().unwrap_or(0);
+                let target_1based = row + 1;
+                if target_1based > max_row || max_row == 0 {
+                    return Err(CoreError::InvalidInput(format!(
+                        "删除行 {row} 不存在 (当前行数 {max_row})"
+                    )));
+                }
+                let mut shifted = BTreeMap::new();
+                for (r, row_xml) in std::mem::take(&mut sheet.rows) {
+                    if r < target_1based {
+                        shifted.insert(r, row_xml);
+                    } else if r > target_1based {
+                        shifted.insert(r - 1, row_xml);
+                    }
+                }
+                sheet.rows = shifted;
+                applied += 1;
+            }
+            TableStructuralEdit::InsertCol {
+                at_col,
+                header,
+                values,
+            } => {
+                let max_cols = sheet
+                    .rows
+                    .values()
+                    .flat_map(|r| r.cells.keys().copied())
+                    .max()
+                    .map_or(0, |c| c + 1);
+                if *at_col > max_cols {
+                    return Err(CoreError::InvalidInput(format!(
+                        "插入列位置 {at_col} 超出当前列数 {max_cols}"
+                    )));
+                }
+                if max_cols >= MAX_TABLE_COLS {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "表格列数超过编辑上限 {MAX_TABLE_COLS} 列"
+                    )));
+                }
+                // Shift existing columns >= at_col right by 1 in every row.
+                for row_xml in sheet.rows.values_mut() {
+                    let mut shifted_cells = BTreeMap::new();
+                    for (c, cell) in std::mem::take(&mut row_xml.cells) {
+                        if c >= *at_col {
+                            shifted_cells.insert(c + 1, cell);
+                        } else {
+                            shifted_cells.insert(c, cell);
+                        }
+                    }
+                    row_xml.cells = shifted_cells;
+                }
+                let target_rows = sheet
+                    .rows
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .unwrap_or(0)
+                    .max(if header.is_empty() && values.is_empty() {
+                        0
+                    } else {
+                        values.len() + 1
+                    });
+                if target_rows > 0 {
+                    let hdr_row = sheet.rows.entry(1).or_default();
+                    hdr_row.cells.insert(
+                        *at_col,
+                        XlsxCellXml::Updated {
+                            style_attr: None,
+                            value: header.clone(),
+                        },
+                    );
+                    for (idx, val) in values.iter().enumerate() {
+                        let r1 = idx + 2;
+                        let data_row = sheet.rows.entry(r1).or_default();
+                        data_row.cells.insert(
+                            *at_col,
+                            XlsxCellXml::Updated {
+                                style_attr: None,
+                                value: val.clone(),
+                            },
+                        );
+                    }
+                }
+                applied += 1;
+            }
+            TableStructuralEdit::DeleteCol { col } => {
+                let max_cols = sheet
+                    .rows
+                    .values()
+                    .flat_map(|r| r.cells.keys().copied())
+                    .max()
+                    .map_or(0, |c| c + 1);
+                if *col >= max_cols {
+                    return Err(CoreError::InvalidInput(format!(
+                        "删除列 {col} 不存在 (当前列数 {max_cols})"
+                    )));
+                }
+                for row_xml in sheet.rows.values_mut() {
+                    let mut shifted_cells = BTreeMap::new();
+                    for (c, cell) in std::mem::take(&mut row_xml.cells) {
+                        if c < *col {
+                            shifted_cells.insert(c, cell);
+                        } else if c > *col {
+                            shifted_cells.insert(c - 1, cell);
+                        }
+                    }
+                    row_xml.cells = shifted_cells;
+                }
+                applied += 1;
+            }
+        }
+    }
+
+    let (patched_xml, row_count, col_count) = serialize_xlsx_sheet_xml(&sheet);
+    if applied > 0 {
+        rewrite_xlsx_zip_entry(path, &raw_zip, &sheet_zip_path, &patched_xml)?;
+    }
+
+    Ok(TableEditResult {
+        path: clean_display_path(path),
+        sheet_name: Some(resolved_sheet),
+        applied_edits: applied,
+        row_count,
+        col_count,
+    })
+}
+
+fn save_xlsx_cell_edits(
+    path: &Path,
+    sheet_name: Option<&str>,
+    has_header: bool,
+    edits: &[TableCellEdit],
+) -> CoreResult<usize> {
+    if edits.is_empty() {
+        return Ok(0);
+    }
+    verify_zip_spreadsheet_budget(path)?;
+    let loaded = load_table_file_with_options(path, sheet_name, None, has_header, false)?;
+    let resolved_sheet = loaded.active_sheet.clone();
+    let header_offset = usize::from(has_header);
+
+    let mut structural: Vec<TableStructuralEdit> = Vec::new();
+    for e in edits {
+        if e.row_no == 0 {
+            return Err(CoreError::InvalidInput(
+                "行号必须从 1 开始 (rowNo must be >= 1)".into(),
+            ));
+        }
+        if e.column >= MAX_TABLE_COLS {
+            return Err(CoreError::InvalidInput(format!(
+                "列索引超出上限 {MAX_TABLE_COLS} (column {} out of bounds)",
+                e.column
+            )));
+        }
+        let Some(existing_row) = loaded.rows.get(e.row_no - 1) else {
+            return Err(CoreError::InvalidInput(format!(
+                "行 {} 不存在，文件可能已在外部修改 (row {} not found)",
+                e.row_no, e.row_no
+            )));
+        };
+        let old_val = existing_row
+            .get(e.column)
+            .map(String::as_str)
+            .unwrap_or("");
+        if old_val != e.value {
+            structural.push(TableStructuralEdit::UpdateCell {
+                row: e.row_no - 1 + header_offset,
+                col: e.column,
+                value: e.value.clone(),
+            });
+        }
+    }
+    if structural.is_empty() {
+        return Ok(0);
+    }
+    let res = apply_structural_edits_to_xlsx(path, resolved_sheet.as_deref(), &structural)?;
+    Ok(res.applied_edits)
+}
+
+/// Applies cell edits to a CSV, TSV, or XLSX/XLSM file in place, preserving delimiter/encoding/BOM
+/// (for text tables) or untouched sheets, styles, themes, and ZIP entries (for XLSX/XLSM).
+/// Returns the number of cells actually changed.
 pub fn save_table_cell_edits(
     path: &Path,
+    delimiter: Option<&str>,
+    has_header: bool,
+    edits: &[TableCellEdit],
+) -> CoreResult<usize> {
+    save_table_cell_edits_for_sheet(path, None, delimiter, has_header, edits)
+}
+
+/// Applies cell edits to a specific worksheet of an XLSX/XLSM file (or any CSV/TSV file) in place.
+pub fn save_table_cell_edits_for_sheet(
+    path: &Path,
+    sheet_name: Option<&str>,
     delimiter: Option<&str>,
     has_header: bool,
     edits: &[TableCellEdit],
@@ -1432,7 +2877,8 @@ pub fn save_table_cell_edits(
     }
     if !is_table_editable(path) {
         return Err(CoreError::InvalidInput(
-            "仅支持将编辑保存回 CSV / TSV 文本表格 (Only CSV/TSV files can be saved)".into(),
+            "仅支持将编辑保存回 CSV / TSV / XLSX 表格 (Only CSV/TSV/XLSX files can be saved)"
+                .into(),
         ));
     }
     if edits.is_empty() {
@@ -1445,6 +2891,10 @@ pub fn save_table_cell_edits(
             path.display()
         )));
     }
+    if is_xlsx_path(path) {
+        return save_xlsx_cell_edits(path, sheet_name, has_header, edits);
+    }
+
     let raw = read_table_file_bounded(path, "编辑")?;
     let (text, encoding, has_bom, line_ending) = decode_bytes(&raw, None);
     let delim = detect_delimiter(&text, delimiter)?;
@@ -1522,6 +2972,196 @@ pub fn save_table_cell_edits(
     };
     write_text_file(path, &out, &encoding, eol, has_bom)?;
     Ok(applied)
+}
+
+/// Applies structural edits (cell update, row insert/delete, column insert/delete) to a CSV, TSV,
+/// or XLSX/XLSM file atomically, preserving formatting/encoding or untouched workbook ZIP entries.
+pub fn apply_table_structural_edits(
+    path: &Path,
+    sheet_name: Option<&str>,
+    edits: &[TableStructuralEdit],
+) -> CoreResult<TableEditResult> {
+    validate_path(path)?;
+    if !path.is_file() {
+        return Err(CoreError::NotFound(path.display().to_string()));
+    }
+    if !is_table_editable(path) {
+        return Err(CoreError::InvalidInput(
+            "仅支持对 CSV / TSV / XLSX 表格执行结构化编辑 (Only CSV/TSV/XLSX files support structural edits)"
+                .into(),
+        ));
+    }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_TABLE_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过表格编辑文件大小上限 128 MB",
+            path.display()
+        )));
+    }
+    if is_xlsx_path(path) {
+        return apply_structural_edits_to_xlsx(path, sheet_name, edits);
+    }
+
+    let raw = read_table_file_bounded(path, "编辑")?;
+    let (text, encoding, has_bom, line_ending) = decode_bytes(&raw, None);
+    let delim = detect_delimiter(&text, None)?;
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(delim)
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
+    let row_limit = MAX_TABLE_ROWS + 1;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for rec in rdr.records() {
+        if rows.len() >= row_limit {
+            return Err(CoreError::FileTooLarge(format!(
+                "表格行数超过编辑上限 {MAX_TABLE_ROWS} 行"
+            )));
+        }
+        let rec = rec.map_err(|e| CoreError::ParseError(format!("CSV 解析失败: {e}")))?;
+        rows.push(rec.iter().map(String::from).collect());
+    }
+
+    let mut applied = 0usize;
+    for edit in edits {
+        match edit {
+            TableStructuralEdit::UpdateCell { row, col, value } => {
+                if *col >= MAX_TABLE_COLS {
+                    return Err(CoreError::InvalidInput(format!(
+                        "列索引 {col} 超出上限 {MAX_TABLE_COLS}"
+                    )));
+                }
+                let Some(target) = rows.get_mut(*row) else {
+                    return Err(CoreError::InvalidInput(format!(
+                        "行 {row} 不存在 (当前行数 {})",
+                        rows.len()
+                    )));
+                };
+                if target.len() <= *col {
+                    target.resize(*col + 1, String::new());
+                }
+                target[*col] = value.clone();
+                applied += 1;
+            }
+            TableStructuralEdit::InsertRow { at_row, values } => {
+                if *at_row > rows.len() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "插入行位置 {at_row} 超出当前行数 {}",
+                        rows.len()
+                    )));
+                }
+                if rows.len() >= row_limit {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "表格行数超过编辑上限 {MAX_TABLE_ROWS} 行"
+                    )));
+                }
+                if values.len() > MAX_TABLE_COLS {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "插入行列数 ({}) 超过上限 {MAX_TABLE_COLS} 列",
+                        values.len()
+                    )));
+                }
+                rows.insert(*at_row, values.clone());
+                applied += 1;
+            }
+            TableStructuralEdit::DeleteRow { row } => {
+                if *row >= rows.len() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "删除行 {row} 不存在 (当前行数 {})",
+                        rows.len()
+                    )));
+                }
+                rows.remove(*row);
+                applied += 1;
+            }
+            TableStructuralEdit::InsertCol {
+                at_col,
+                header,
+                values,
+            } => {
+                let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                if *at_col > max_cols {
+                    return Err(CoreError::InvalidInput(format!(
+                        "插入列位置 {at_col} 超出当前列数 {max_cols}"
+                    )));
+                }
+                if max_cols >= MAX_TABLE_COLS {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "表格列数超过编辑上限 {MAX_TABLE_COLS} 列"
+                    )));
+                }
+                if rows.is_empty() && (!header.is_empty() || !values.is_empty()) {
+                    rows.push(vec![header.clone()]);
+                    for v in values {
+                        rows.push(vec![v.clone()]);
+                    }
+                } else {
+                    for (ri, r) in rows.iter_mut().enumerate() {
+                        if r.len() < *at_col {
+                            r.resize(*at_col, String::new());
+                        }
+                        let cell = if ri == 0 {
+                            header.clone()
+                        } else {
+                            values.get(ri - 1).cloned().unwrap_or_default()
+                        };
+                        r.insert(*at_col, cell);
+                    }
+                }
+                applied += 1;
+            }
+            TableStructuralEdit::DeleteCol { col } => {
+                let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                if *col >= max_cols {
+                    return Err(CoreError::InvalidInput(format!(
+                        "删除列 {col} 不存在 (当前列数 {max_cols})"
+                    )));
+                }
+                for r in &mut rows {
+                    if *col < r.len() {
+                        r.remove(*col);
+                    }
+                }
+                applied += 1;
+            }
+        }
+    }
+
+    let row_count = rows.len();
+    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+
+    if applied > 0 {
+        let mut wtr = csv::WriterBuilder::new()
+            .delimiter(delim)
+            .flexible(true)
+            .terminator(csv::Terminator::Any(b'\n'))
+            .from_writer(Vec::new());
+        for r in &rows {
+            wtr.write_record(r)
+                .map_err(|e| CoreError::Internal(format!("CSV 写入失败: {e}")))?;
+        }
+        let bytes = wtr
+            .into_inner()
+            .map_err(|e| CoreError::Internal(format!("CSV 写入失败: {e}")))?;
+        let mut out = String::from_utf8(bytes).map_err(|e| CoreError::Internal(e.to_string()))?;
+        if !text.ends_with('\n') && out.ends_with('\n') {
+            out.pop();
+        }
+        let eol = match line_ending {
+            LineEnding::CrLf => "CRLF",
+            LineEnding::Cr => "CR",
+            LineEnding::Lf | LineEnding::Mixed => "LF",
+        };
+        write_text_file(path, &out, &encoding, eol, has_bom)?;
+    }
+
+    Ok(TableEditResult {
+        path: clean_display_path(path),
+        sheet_name: None,
+        applied_edits: applied,
+        row_count,
+        col_count,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1986,5 +3626,255 @@ mod tests {
         assert_eq!(res.stats.diff_rows, 1); // row 2 price 50 vs 51 differs
         assert_eq!(res.columns[2].diff_cells, 1); // price col has 1 differing cell
         assert_eq!(res.columns[1].diff_cells, 0); // tag col has 0 differing cells
+    }
+
+    fn write_test_xlsx(path: &Path, sheets: &[(&str, &str)], extra_entries: &[(&str, &[u8])]) {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            let mut overrides = String::new();
+            let mut wb_sheets = String::new();
+            let mut wb_rels = String::new();
+            for (idx, (name, _)) in sheets.iter().enumerate() {
+                let n = idx + 1;
+                overrides.push_str(&format!(
+                    r#"<Override PartName="/xl/worksheets/sheet{n}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+                ));
+                wb_sheets.push_str(&format!(
+                    r#"<sheet name="{}" sheetId="{n}" r:id="rId{n}"/>"#,
+                    xml_escape(name)
+                ));
+                wb_rels.push_str(&format!(
+                    r#"<Relationship Id="rId{n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{n}.xml"/>"#
+                ));
+            }
+
+            let content_types = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>{overrides}</Types>"#
+            );
+            let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+            let workbook = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{wb_sheets}</sheets></workbook>"#
+            );
+            let workbook_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{wb_rels}</Relationships>"#
+            );
+
+            w.start_file("[Content_Types].xml", opts).unwrap();
+            w.write_all(content_types.as_bytes()).unwrap();
+            w.start_file("_rels/.rels", opts).unwrap();
+            w.write_all(root_rels.as_bytes()).unwrap();
+            w.start_file("xl/workbook.xml", opts).unwrap();
+            w.write_all(workbook.as_bytes()).unwrap();
+            w.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            w.write_all(workbook_rels.as_bytes()).unwrap();
+
+            for (idx, (_, sheet_xml)) in sheets.iter().enumerate() {
+                let n = idx + 1;
+                w.start_file(format!("xl/worksheets/sheet{n}.xml"), opts)
+                    .unwrap();
+                w.write_all(sheet_xml.as_bytes()).unwrap();
+            }
+            for (entry_name, bytes) in extra_entries {
+                w.start_file(*entry_name, opts).unwrap();
+                w.write_all(bytes).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        std::fs::write(path, buf.into_inner()).unwrap();
+    }
+
+    #[test]
+    fn xlsx_cell_and_structural_edits_round_trip_preserving_styles_and_other_sheets() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_xlsx_edit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("book.xlsx");
+
+        let sheet1 = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:C3"/><sheetData><row r="1"><c r="A1" s="5" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Qty</t></is></c><c r="C1" t="inlineStr"><is><t>Note</t></is></c></row><row r="2" ht="20"><c r="A2" s="7" t="inlineStr"><is><t>Apple</t></is></c><c r="B2" s="3"><v>10</v></c><c r="C2" t="inlineStr"><is><t>Fresh</t></is></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>Banana</t></is></c><c r="B3"><v>20</v></c><c r="C3" t="inlineStr"><is><t>Ripe</t></is></c></row></sheetData></worksheet>"#;
+        let sheet2 = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A2"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>KeepMe</t></is></c></row><row r="2"><c r="A2"><v>999</v></c></row></sheetData></worksheet>"#;
+        let theme_marker = b"<theme>CUSTOM_THEME_UNTOUCHED</theme>";
+
+        write_test_xlsx(
+            &path,
+            &[("Sales", sheet1), ("Archive", sheet2)],
+            &[("xl/theme/theme1.xml", theme_marker)],
+        );
+        assert!(is_table_editable(&path));
+
+        // 1. Cell edit write-back via save_table_cell_edits (numeric + inline string with XML chars)
+        let changed = save_table_cell_edits(
+            &path,
+            None,
+            true,
+            &[
+                TableCellEdit {
+                    row_no: 1,
+                    column: 1,
+                    value: "42".into(),
+                },
+                TableCellEdit {
+                    row_no: 2,
+                    column: 2,
+                    value: "A & B <sweet>".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(changed, 2);
+
+        let reloaded = load_table_file(&path, Some("Sales"), None, true).unwrap();
+        assert_eq!(reloaded.headers, vec!["Item", "Qty", "Note"]);
+        assert_eq!(reloaded.rows[0], vec!["Apple", "42", "Fresh"]);
+        assert_eq!(reloaded.rows[1], vec!["Banana", "20", "A & B <sweet>"]);
+
+        // Untouched sheet and theme entry must remain byte-for-byte intact, and style s="3" preserved.
+        let reloaded_s2 = load_table_file(&path, Some("Archive"), None, true).unwrap();
+        assert_eq!(reloaded_s2.headers, vec!["KeepMe"]);
+        assert_eq!(reloaded_s2.rows[0], vec!["999"]);
+        let raw_after = std::fs::read(&path).unwrap();
+        let mut z = zip::ZipArchive::new(Cursor::new(raw_after)).unwrap();
+        let mut theme_out = Vec::new();
+        z.by_name("xl/theme/theme1.xml")
+            .unwrap()
+            .read_to_end(&mut theme_out)
+            .unwrap();
+        assert_eq!(theme_out, theme_marker);
+        let s1_xml = read_zip_entry_utf8(&mut z, "xl/worksheets/sheet1.xml").unwrap();
+        assert!(s1_xml.contains(r#"s="3""#));
+        assert!(s1_xml.contains(r#"ht="20""#));
+        drop(z);
+
+        // 2. Structural edits on XLSX: InsertRow, InsertCol, DeleteRow, DeleteCol
+        let struct_res = apply_table_structural_edits(
+            &path,
+            Some("Sales"),
+            &[
+                TableStructuralEdit::InsertRow {
+                    at_row: 1,
+                    values: vec!["Cherry".into(), "5".into(), "Tart".into()],
+                },
+                TableStructuralEdit::InsertCol {
+                    at_col: 1,
+                    header: "SKU".into(),
+                    values: vec!["C-01".into(), "A-01".into(), "B-01".into()],
+                },
+                TableStructuralEdit::DeleteCol { col: 3 },
+                TableStructuralEdit::DeleteRow { row: 3 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(struct_res.applied_edits, 4);
+        assert_eq!(struct_res.sheet_name.as_deref(), Some("Sales"));
+        assert_eq!(struct_res.row_count, 3);
+        assert_eq!(struct_res.col_count, 3);
+
+        let after_struct = load_table_file(&path, Some("Sales"), None, true).unwrap();
+        assert_eq!(after_struct.headers, vec!["Item", "SKU", "Qty"]);
+        assert_eq!(after_struct.rows.len(), 2);
+        assert_eq!(after_struct.rows[0], vec!["Cherry", "C-01", "5"]);
+        assert_eq!(after_struct.rows[1], vec!["Apple", "A-01", "42"]);
+
+        // 3. Structural edits on CSV as well
+        let csv_path = tmp.join("items.csv");
+        std::fs::write(&csv_path, "id,name\n1,One\n2,Two\n").unwrap();
+        let csv_res = apply_table_structural_edits(
+            &csv_path,
+            None,
+            &[
+                TableStructuralEdit::InsertCol {
+                    at_col: 2,
+                    header: "flag".into(),
+                    values: vec!["Y".into(), "N".into()],
+                },
+                TableStructuralEdit::InsertRow {
+                    at_row: 2,
+                    values: vec!["1.5".into(), "Mid".into(), "M".into()],
+                },
+                TableStructuralEdit::UpdateCell {
+                    row: 1,
+                    col: 1,
+                    value: "Uno".into(),
+                },
+                TableStructuralEdit::DeleteRow { row: 3 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(csv_res.applied_edits, 4);
+        let csv_tbl = load_table_file(&csv_path, None, Some(","), true).unwrap();
+        assert_eq!(csv_tbl.headers, vec!["id", "name", "flag"]);
+        assert_eq!(csv_tbl.rows, vec![vec!["1", "Uno", "Y"], vec!["1.5", "Mid", "M"]]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compares_workbook_sheets_and_excel_formulas() {
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_xlsx_formula_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let left_path = tmp.join("left.xlsx");
+        let right_path = tmp.join("right.xlsx");
+
+        let s_eq = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B2"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>K</t></is></c><c r="B1" t="inlineStr"><is><t>V</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>x</t></is></c><c r="B2"><v>10</v></c></row></sheetData></worksheet>"#;
+        let s_formula = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B2"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Label</t></is></c><c r="B1" t="inlineStr"><is><t>Total</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Sum</t></is></c><c r="B2"><f>SUM(A1:A5)</f><v>150</v></c></row></sheetData></worksheet>"#;
+        let s_hardcoded = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B2"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Label</t></is></c><c r="B1" t="inlineStr"><is><t>Total</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Sum</t></is></c><c r="B2"><v>150</v></c></row></sheetData></worksheet>"#;
+        let s_only = r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A3"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>H</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row><row r="3"><c r="A3"><v>2</v></c></row></sheetData></worksheet>"#;
+
+        write_test_xlsx(
+            &left_path,
+            &[("Common", s_eq), ("Totals", s_formula), ("LeftOnly", s_only)],
+            &[],
+        );
+        write_test_xlsx(
+            &right_path,
+            &[("Common", s_eq), ("Totals", s_hardcoded), ("RightOnly", s_only)],
+            &[],
+        );
+
+        // Value mode: Totals evaluates to 150 on both sides -> equal!
+        let val_opts = TableCompareOptions {
+            left_sheet: Some("Totals".into()),
+            right_sheet: Some("Totals".into()),
+            compare_formulas: false,
+            ..Default::default()
+        };
+        let val_cmp = compare_table_files(&left_path, &right_path, &val_opts).unwrap();
+        assert_eq!(val_cmp.stats.same_rows, 1);
+        assert_eq!(val_cmp.stats.diff_rows, 0);
+
+        // Formula mode: =SUM(A1:A5) vs hardcoded 150 -> detected diff!
+        let fml_opts = TableCompareOptions {
+            compare_formulas: true,
+            ..val_opts
+        };
+        let fml_cmp = compare_table_files(&left_path, &right_path, &fml_opts).unwrap();
+        assert_eq!(fml_cmp.stats.diff_rows, 1);
+        assert_eq!(
+            fml_cmp.rows[0].cells[1].left.as_deref(),
+            Some("=SUM(A1:A5)")
+        );
+        assert_eq!(fml_cmp.rows[0].cells[1].right.as_deref(), Some("150"));
+
+        // Multi-sheet workbook overview with compare_formulas = true
+        let summaries = compare_workbook_sheets(&left_path, &right_path, &fml_opts).unwrap();
+        assert_eq!(summaries.len(), 4);
+        assert_eq!(summaries[0].sheet_name, "Common");
+        assert_eq!(summaries[0].status, "equal");
+        assert_eq!(summaries[1].sheet_name, "Totals");
+        assert_eq!(summaries[1].status, "modified");
+        assert_eq!(summaries[1].diff_rows, 1);
+        assert_eq!(summaries[2].sheet_name, "LeftOnly");
+        assert_eq!(summaries[2].status, "leftOnly");
+        assert_eq!(summaries[2].left_rows, 2);
+        assert_eq!(summaries[3].sheet_name, "RightOnly");
+        assert_eq!(summaries[3].status, "rightOnly");
+        assert_eq!(summaries[3].right_rows, 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

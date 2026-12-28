@@ -1,13 +1,16 @@
 //! Pure-Rust S3 & S3-Compatible (AWS S3, Aliyun OSS, Tencent COS, MinIO, R2) client
 //! implementing official AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::Read;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::types::{
@@ -181,6 +184,17 @@ impl S3Client {
         query_pairs: &[(&str, &str)],
         payload: &[u8],
     ) -> Result<ureq::Request, String> {
+        self.signed_request_with_headers(method, object_key, query_pairs, &[], payload)
+    }
+
+    fn signed_request_with_headers(
+        &self,
+        method: &str,
+        object_key: Option<&str>,
+        query_pairs: &[(&str, &str)],
+        extra_headers: &[(&str, &str)],
+        payload: &[u8],
+    ) -> Result<ureq::Request, String> {
         let uri = self.canonical_uri(object_key);
         let mut sorted_q: Vec<(String, String)> = query_pairs
             .iter()
@@ -205,22 +219,39 @@ impl S3Client {
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
 
+        let mut header_map: BTreeMap<String, String> = BTreeMap::new();
+        header_map.insert("host".to_string(), self.host_header.clone());
+        header_map.insert("x-amz-content-sha256".to_string(), payload_hash.clone());
+        header_map.insert("x-amz-date".to_string(), amz_date.clone());
+        if !self.session_token.is_empty() {
+            header_map.insert("x-amz-security-token".to_string(), self.session_token.clone());
+        }
+        for (k, v) in extra_headers {
+            header_map.insert(k.to_ascii_lowercase(), v.trim().to_string());
+        }
+
         req = req
             .set("Host", &self.host_header)
             .set("x-amz-content-sha256", &payload_hash)
             .set("x-amz-date", &amz_date);
+        if !self.session_token.is_empty() {
+            req = req.set("x-amz-security-token", &self.session_token);
+        }
+        for (k, v) in extra_headers {
+            req = req.set(k, v);
+        }
 
         if !self.access_key.is_empty() && !self.secret_key.is_empty() {
-            let mut canonical_headers = format!(
-                "host:{}\nx-amz-content-sha256:{}\nx-amz-date:{}\n",
-                self.host_header, payload_hash, amz_date
-            );
-            let mut signed_headers = "host;x-amz-content-sha256;x-amz-date".to_string();
-            if !self.session_token.is_empty() {
-                canonical_headers.push_str(&format!("x-amz-security-token:{}\n", self.session_token));
-                signed_headers.push_str(";x-amz-security-token");
-                req = req.set("x-amz-security-token", &self.session_token);
+            let mut canonical_headers = String::new();
+            let mut signed_keys = Vec::with_capacity(header_map.len());
+            for (k, v) in &header_map {
+                canonical_headers.push_str(k);
+                canonical_headers.push(':');
+                canonical_headers.push_str(v);
+                canonical_headers.push('\n');
+                signed_keys.push(k.as_str());
             }
+            let signed_headers = signed_keys.join(";");
 
             let canonical_request = format!(
                 "{}\n{}\n{}\n{}\n{}\n{}",
@@ -529,6 +560,210 @@ impl RemoteBackend for S3Client {
     fn supports_byte_resume(&self) -> bool {
         true
     }
+
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        reject_ctl(old_path, "S3 old_path")?;
+        reject_ctl(new_path, "S3 new_path")?;
+        let old_key = join_remote_paths(&self.base_prefix, old_path);
+        let new_key = join_remote_paths(&self.base_prefix, new_path);
+        if old_key.is_empty() || new_key.is_empty() {
+            return Err("S3 重命名对象键不能为空 / S3 rename keys cannot be empty".into());
+        }
+        if old_key == new_key {
+            return Ok(());
+        }
+        let encoded_old = old_key
+            .split('/')
+            .map(percent_encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        let copy_source = format!("/{}/{}", percent_encode_segment(&self.bucket), encoded_old);
+        let req = self.signed_request_with_headers(
+            "PUT",
+            Some(&new_key),
+            &[],
+            &[("x-amz-copy-source", &copy_source)],
+            b"",
+        )?;
+        req.send_bytes(b"")
+            .map_err(|e| format!("S3 CopyObject 重命名失败 ({old_key} -> {new_key}): {e}"))?;
+        self.delete_path(old_path, false)
+    }
+
+    fn set_mtime(&self, _path: &str, _unix_secs: i64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust AWS Shared Credentials & Config Profile Helper (~/.aws/*)
+// ---------------------------------------------------------------------------
+
+const MAX_AWS_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+/// IAM credentials and region loaded from `~/.aws/credentials` and `~/.aws/config`.
+/// Custom `Debug` redacts `secret_access_key` and `session_token`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwsProfileCredentials {
+    pub profile: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+}
+
+impl fmt::Debug for AwsProfileCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsProfileCredentials")
+            .field("profile", &self.profile)
+            .field("access_key_id", &self.access_key_id)
+            .field(
+                "secret_access_key",
+                &if self.secret_access_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("region", &self.region)
+            .field("endpoint_url", &self.endpoint_url)
+            .finish()
+    }
+}
+
+fn parse_ini_sections(content: &str) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some(name) = rest.strip_suffix(']') {
+                current = Some(name.trim().to_string());
+                continue;
+            }
+        }
+        if let (Some(ref sec), Some((k, v))) = (&current, trimmed.split_once('=')) {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if !key.is_empty() && !val.is_empty() {
+                sections.entry(sec.clone()).or_default().insert(key, val);
+            }
+        }
+    }
+    sections
+}
+
+/// Parses an IAM profile from raw AWS `credentials` and `config` INI text contents.
+pub fn parse_aws_credentials_profile(
+    credentials_ini: Option<&str>,
+    config_ini: Option<&str>,
+    profile_name: &str,
+) -> Option<AwsProfileCredentials> {
+    let target = profile_name.trim();
+    let eff_profile = if target.is_empty() { "default" } else { target };
+
+    let mut creds = AwsProfileCredentials {
+        profile: eff_profile.to_string(),
+        ..Default::default()
+    };
+
+    if let Some(cfg_str) = config_ini {
+        let secs = parse_ini_sections(cfg_str);
+        let cfg_key = if eff_profile == "default" {
+            "default".to_string()
+        } else {
+            format!("profile {eff_profile}")
+        };
+        if let Some(map) = secs.get(&cfg_key).or_else(|| secs.get(eff_profile)) {
+            if let Some(v) = map.get("region") {
+                creds.region = Some(v.clone());
+            }
+            if let Some(v) = map.get("endpoint_url") {
+                creds.endpoint_url = Some(v.clone());
+            }
+            if let Some(v) = map.get("aws_access_key_id") {
+                creds.access_key_id = v.clone();
+            }
+            if let Some(v) = map.get("aws_secret_access_key") {
+                creds.secret_access_key = v.clone();
+            }
+            if let Some(v) = map.get("aws_session_token") {
+                creds.session_token = Some(v.clone());
+            }
+        }
+    }
+
+    if let Some(cred_str) = credentials_ini {
+        let secs = parse_ini_sections(cred_str);
+        if let Some(map) = secs.get(eff_profile) {
+            if let Some(v) = map.get("aws_access_key_id") {
+                creds.access_key_id = v.clone();
+            }
+            if let Some(v) = map.get("aws_secret_access_key") {
+                creds.secret_access_key = v.clone();
+            }
+            if let Some(v) = map.get("aws_session_token") {
+                creds.session_token = Some(v.clone());
+            }
+            if let Some(v) = map.get("region") {
+                creds.region = Some(v.clone());
+            }
+            if let Some(v) = map.get("endpoint_url") {
+                creds.endpoint_url = Some(v.clone());
+            }
+        }
+    }
+
+    if creds.access_key_id.is_empty() && creds.secret_access_key.is_empty() && creds.region.is_none()
+    {
+        None
+    } else {
+        Some(creds)
+    }
+}
+
+fn aws_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn read_aws_file_bounded(path: &std::path::Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_AWS_CONFIG_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Loads IAM credentials and region settings for `profile_name` from `~/.aws/credentials`
+/// (or `AWS_SHARED_CREDENTIALS_FILE`) and `~/.aws/config` (or `AWS_CONFIG_FILE`).
+pub fn load_aws_credentials_profile(profile_name: &str) -> Option<AwsProfileCredentials> {
+    let home = aws_home_dir();
+    let creds_path = std::env::var_os("AWS_SHARED_CREDENTIALS_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".aws").join("credentials")));
+    let cfg_path = std::env::var_os("AWS_CONFIG_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".aws").join("config")));
+
+    let creds_str = creds_path.as_deref().and_then(read_aws_file_bounded);
+    let cfg_str = cfg_path.as_deref().and_then(read_aws_file_bounded);
+    parse_aws_credentials_profile(creds_str.as_deref(), cfg_str.as_deref(), profile_name)
 }
 
 pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -708,7 +943,7 @@ mod tests {
         let saw_srv = Arc::clone(&saw_sigv4);
 
         std::thread::spawn(move || {
-            for stream in listener.incoming().take(5).flatten() {
+            for stream in listener.incoming().take(8).flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
                 if reader.read_line(&mut first).is_err() {
@@ -721,6 +956,7 @@ mod tests {
                 let method = parts[0];
                 let target = parts[1];
                 let mut content_len = 0usize;
+                let mut copy_source = String::new();
                 loop {
                     let mut h = String::new();
                     if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
@@ -729,8 +965,9 @@ mod tests {
                     if let Some((k, v)) = h.split_once(':') {
                         if k.eq_ignore_ascii_case("Content-Length") {
                             content_len = v.trim().parse().unwrap_or(0);
-                        }
-                        if k.eq_ignore_ascii_case("Authorization")
+                        } else if k.eq_ignore_ascii_case("x-amz-copy-source") {
+                            copy_source = v.trim().to_string();
+                        } else if k.eq_ignore_ascii_case("Authorization")
                             && v.trim().starts_with("AWS4-HMAC-SHA256 Credential=AKIDTEST/")
                         {
                             *saw_srv.lock().unwrap() = true;
@@ -775,8 +1012,19 @@ mod tests {
                         let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     }
                 } else if method == "PUT" {
-                    store_srv.lock().unwrap().insert(key.to_string(), body);
-                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    if !copy_source.is_empty() {
+                        let src_key = copy_source.strip_prefix("/my-bucket/").unwrap_or("");
+                        let mut guard = store_srv.lock().unwrap();
+                        if let Some(src_val) = guard.get(src_key).cloned() {
+                            guard.insert(key.to_string(), src_val);
+                            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        } else {
+                            let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
+                    } else {
+                        store_srv.lock().unwrap().insert(key.to_string(), body);
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
                 } else if method == "DELETE" {
                     store_srv.lock().unwrap().remove(key);
                     let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -815,6 +1063,54 @@ mod tests {
         assert_eq!(client.read_bytes("v1/app.conf").unwrap(), b"mode=prod\n");
         client.write_bytes("v1/new.conf", b"ok=1").unwrap();
         assert_eq!(client.read_bytes("v1/new.conf").unwrap(), b"ok=1");
-        client.delete_path("v1/new.conf", false).unwrap();
+        client.rename_entry("v1/new.conf", "v1/moved.conf").unwrap();
+        assert_eq!(client.read_bytes("v1/moved.conf").unwrap(), b"ok=1");
+        client.set_mtime("v1/moved.conf", 1_700_000_000).unwrap();
+        client.delete_path("v1/moved.conf", false).unwrap();
+    }
+
+    #[test]
+    fn parses_aws_credentials_and_config_profiles_and_redacts_debug() {
+        let creds_ini = r#"
+            [default]
+            aws_access_key_id = AKIA_DEFAULT
+            aws_secret_access_key = SECRET_DEFAULT
+
+            [prod]
+            aws_access_key_id = AKIA_PROD_123
+            aws_secret_access_key = SUPER_SECRET_PROD
+            aws_session_token = SESSION_TOK_XYZ
+        "#;
+        let config_ini = r#"
+            [default]
+            region = us-east-1
+
+            [profile prod]
+            region = ap-southeast-1
+            endpoint_url = https://s3.custom.internal
+        "#;
+
+        let prod = parse_aws_credentials_profile(Some(creds_ini), Some(config_ini), "prod").unwrap();
+        assert_eq!(prod.profile, "prod");
+        assert_eq!(prod.access_key_id, "AKIA_PROD_123");
+        assert_eq!(prod.secret_access_key, "SUPER_SECRET_PROD");
+        assert_eq!(prod.session_token.as_deref(), Some("SESSION_TOK_XYZ"));
+        assert_eq!(prod.region.as_deref(), Some("ap-southeast-1"));
+        assert_eq!(
+            prod.endpoint_url.as_deref(),
+            Some("https://s3.custom.internal")
+        );
+
+        let dbg = format!("{prod:?}");
+        assert!(!dbg.contains("SUPER_SECRET_PROD"));
+        assert!(!dbg.contains("SESSION_TOK_XYZ"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let def = parse_aws_credentials_profile(Some(creds_ini), Some(config_ini), "").unwrap();
+        assert_eq!(def.profile, "default");
+        assert_eq!(def.access_key_id, "AKIA_DEFAULT");
+        assert_eq!(def.region.as_deref(), Some("us-east-1"));
+
+        assert!(parse_aws_credentials_profile(Some(creds_ini), Some(config_ini), "missing").is_none());
     }
 }

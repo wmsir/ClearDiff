@@ -3,19 +3,104 @@ import type {
   DiffHunkSummary,
   DiffRowKind,
   InlineSpan,
+  LargeTextFileMeta,
+  LargeTextWindowPair,
   MergeHunk,
   TextDiffOptions,
   TextDiffResult,
   ThreeWayMergeResult,
 } from '../types';
 import { htmlLangTag, tr as trWeb } from '../../i18n';
+import { detectLanguage } from '../../utils/format';
 import { annotateMovedBlocks } from '../../utils/movedBlocks';
 import { compileSafeRegex } from '../../utils/safeRegex';
+import {
+  base64ToBytes,
+  DEMO_FILES,
+  DEMO_MTIMES,
+  decUtf8,
+  ensureDemoSeeded,
+  friendlyReadError,
+  getHarmonyBridge,
+  harmonyReadFileChunk,
+  isNativeFsPath,
+  MSG_CANNOT_READ_FILE,
+  statFileWeb,
+} from './bridgeDemo';
 
-// ---------- Text Diff Engine (Linear-Space Myers O(ND) + Patience + Inline Diff) ----------
+export type DiffAlgorithmKindWeb = TextDiffOptions['algorithm'] | 'histogram';
 
-function normalizeLine(line: string, opts: TextDiffOptions, regexes: RegExp[]): string {
+export interface TextReplacementRule {
+  leftPattern: string;
+  rightPattern: string;
+  isRegex?: boolean;
+  caseSensitive?: boolean;
+}
+
+export type TextDiffOptionsWeb = Omit<TextDiffOptions, 'algorithm'> & {
+  algorithm: DiffAlgorithmKindWeb;
+  replacements?: TextReplacementRule[];
+};
+
+type CompiledReplacement = (line: string) => string;
+
+const MAX_REPLACEMENT_RULES = 32;
+
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function compileReplacementRules(rules?: TextReplacementRule[]): CompiledReplacement[] {
+  if (!rules || rules.length === 0) return [];
+  const compiled: CompiledReplacement[] = [];
+  const limit = Math.min(rules.length, MAX_REPLACEMENT_RULES);
+  for (let i = 0; i < limit; i++) {
+    const rule = rules[i];
+    if (!rule || typeof rule.leftPattern !== 'string' || rule.leftPattern.length === 0) {
+      continue;
+    }
+    const rightVal = typeof rule.rightPattern === 'string' ? rule.rightPattern : '';
+    const caseSensitive = Boolean(rule.caseSensitive);
+    if (rule.isRegex) {
+      const re = compileSafeRegex(rule.leftPattern, caseSensitive ? 'g' : 'gi');
+      if (!re) continue;
+      compiled.push((line: string) => line.replace(re, rightVal));
+    } else if (caseSensitive) {
+      const needle = rule.leftPattern;
+      compiled.push((line: string) => (line.includes(needle) ? line.split(needle).join(rightVal) : line));
+    } else {
+      const escaped = escapeRegexLiteral(rule.leftPattern);
+      try {
+        const re = new RegExp(escaped, 'gi');
+        compiled.push((line: string) => line.replace(re, () => rightVal));
+      } catch {
+        // skip invalid pattern
+      }
+    }
+  }
+  return compiled;
+}
+
+function applyReplacementRules(line: string, rules: CompiledReplacement[]): string {
+  let out = line;
+  for (let i = 0; i < rules.length; i++) {
+    out = rules[i](out);
+  }
+  return out;
+}
+
+// ---------- Text Diff Engine (Linear-Space Myers O(ND) + Patience + Histogram + Inline Diff) ----------
+
+function normalizeLine(
+  line: string,
+  opts: TextDiffOptionsWeb,
+  regexes: RegExp[],
+  replacements?: CompiledReplacement[],
+): string {
   let s = opts.ignoreLineEndings ? line.replace(/\r$/, '') : line;
+  if (replacements && replacements.length > 0) {
+    s = applyReplacementRules(s, replacements);
+  }
   if (opts.ignoreComments) {
     const t = s.trimStart();
     if (t.startsWith('//') || t.startsWith('#') || t.startsWith('--')) return '';
@@ -42,6 +127,108 @@ export interface DiffOp {
 
 const MAX_MYERS_D = 4096;
 const MAX_MYERS_STEP_BUDGET = 12_000_000;
+const MAX_HISTOGRAM_OCCURRENCES = 64;
+
+interface HistogramAnchorResult {
+  found: boolean;
+  hasCommon: boolean;
+  a0: number;
+  a1: number;
+  b0: number;
+  b1: number;
+}
+
+/**
+ * Git-style Histogram LCS anchor finder over integer-interned token arrays.
+ * Uses reusable O(vocab) scratch arrays cleaned in O(a1 - a0) per call so recursive
+ * subproblems perform zero heap allocations. Selects the lowest-occurrence common
+ * contiguous region (ties broken by longest matching run).
+ */
+function findHistogramAnchorInt(
+  a: Int32Array,
+  b: Int32Array,
+  a0: number,
+  a1: number,
+  b0: number,
+  b1: number,
+  histCount: Int32Array,
+  histHead: Int32Array,
+  histNext: Int32Array,
+): HistogramAnchorResult {
+  // Build singly-linked position lists in ascending order for a[a0..a1)
+  for (let i = a1 - 1; i >= a0; i--) {
+    const id = a[i];
+    histCount[id]++;
+    histNext[i] = histHead[id];
+    histHead[id] = i;
+  }
+
+  let bestOcc = MAX_HISTOGRAM_OCCURRENCES + 1;
+  let bestLen = 0;
+  let bestA = -1;
+  let bestB = -1;
+  let hasCommon = false;
+
+  let j = b0;
+  while (j < b1) {
+    const id = b[j];
+    const cnt = histCount[id];
+    if (cnt === 0) {
+      j++;
+      continue;
+    }
+    hasCommon = true;
+    if (cnt > MAX_HISTOGRAM_OCCURRENCES || cnt > bestOcc) {
+      j++;
+      continue;
+    }
+    let nextJ = j + 1;
+    for (let i = histHead[id]; i !== -1; i = histNext[i]) {
+      let loA = i;
+      let loB = j;
+      while (loA > a0 && loB > b0 && a[loA - 1] === b[loB - 1]) {
+        loA--;
+        loB--;
+      }
+      let hiA = i + 1;
+      let hiB = j + 1;
+      while (hiA < a1 && hiB < b1 && a[hiA] === b[hiB]) {
+        hiA++;
+        hiB++;
+      }
+      let minOcc = cnt;
+      for (let k = loA; k < hiA; k++) {
+        const occ = histCount[a[k]];
+        if (occ < minOcc) minOcc = occ;
+      }
+      const len = hiA - loA;
+      if (minOcc < bestOcc || (minOcc === bestOcc && len > bestLen)) {
+        bestOcc = minOcc;
+        bestLen = len;
+        bestA = loA;
+        bestB = loB;
+      }
+      if (hiB > nextJ) nextJ = hiB;
+    }
+    j = nextJ;
+  }
+
+  // Reset only touched entries in O(a1 - a0)
+  for (let i = a0; i < a1; i++) {
+    const id = a[i];
+    histCount[id] = 0;
+    histHead[id] = -1;
+  }
+
+  return {
+    found: bestLen > 0,
+    hasCommon,
+    a0: bestA,
+    a1: bestA + bestLen,
+    b0: bestB,
+    b1: bestB + bestLen,
+  };
+}
 
 /** Finds Patience unique-line anchors over integer-interned token arrays in O((N+M) + U log U). */
 function findPatienceAnchorsInt(
@@ -267,13 +454,13 @@ function pushCoalescedOp(ops: DiffOp[], next: DiffOp): void {
 
 /**
  * Exact O((N+M)D) linear-space Myers divide-and-conquer diff with optional Patience
- * unique-line anchoring. Trims common prefix/suffix upfront and interns the middle
- * slices into dense Int32Array token IDs for ~2-3x faster runtime comparisons.
+ * unique-line anchoring or Git-style Histogram lowest-occurrence anchoring. Trims common
+ * prefix/suffix upfront and interns the middle slices into dense Int32Array token IDs.
  */
 export function lcsDiffOps(
   a: string[],
   b: string[],
-  algorithm: 'myers' | 'patience' = 'myers',
+  algorithm: DiffAlgorithmKindWeb = 'myers',
 ): { ops: DiffOp[]; approximate: boolean } {
   const ops: DiffOp[] = [];
   let approximate = false;
@@ -341,13 +528,25 @@ export function lcsDiffOps(
   const vb = new Int32Array(vOffset * 2 + 1).fill(-1);
   const budget = { remaining: MAX_MYERS_STEP_BUDGET };
 
+  // Scratch buffers for Histogram diff (allocated only when algorithm === 'histogram')
+  const histCount = algorithm === 'histogram' ? new Int32Array(nextId) : null;
+  const histHead = algorithm === 'histogram' ? new Int32Array(nextId).fill(-1) : null;
+  const histNext = algorithm === 'histogram' ? new Int32Array(midLenA) : null;
+
   // Explicit iterative task stack avoids call-stack overflow on deep diffs.
   type DiffTask =
     | { kind: 'emit'; op: DiffOp }
-    | { kind: 'diff'; a0: number; a1: number; b0: number; b1: number; tryPatience: boolean };
+    | {
+        kind: 'diff';
+        a0: number;
+        a1: number;
+        b0: number;
+        b1: number;
+        strategy: DiffAlgorithmKindWeb;
+      };
 
   const stack: DiffTask[] = [
-    { kind: 'diff', a0: 0, a1: midLenA, b0: 0, b1: midLenB, tryPatience: algorithm === 'patience' },
+    { kind: 'diff', a0: 0, a1: midLenA, b0: 0, b1: midLenB, strategy: algorithm },
   ];
 
   const emitShifted = (op: DiffOp) => {
@@ -405,8 +604,55 @@ export function lcsDiffOps(
       continue;
     }
 
+    // Histogram pass: pick lowest-occurrence longest common contiguous anchor recursively
+    if (task.strategy === 'histogram' && histCount && histHead && histNext) {
+      const hist = findHistogramAnchorInt(
+        aIds,
+        bIds,
+        a0,
+        a1,
+        b0,
+        b1,
+        histCount,
+        histHead,
+        histNext,
+      );
+      if (hist.found) {
+        if (hist.a1 < a1 || hist.b1 < b1) {
+          stack.push({
+            kind: 'diff',
+            a0: hist.a1,
+            a1,
+            b0: hist.b1,
+            b1,
+            strategy: 'histogram',
+          });
+        }
+        stack.push({
+          kind: 'emit',
+          op: { type: 'equal', a0: hist.a0, a1: hist.a1, b0: hist.b0, b1: hist.b1 },
+        });
+        if (a0 < hist.a0 || b0 < hist.b0) {
+          stack.push({
+            kind: 'diff',
+            a0,
+            a1: hist.a0,
+            b0,
+            b1: hist.b0,
+            strategy: 'histogram',
+          });
+        }
+        continue;
+      }
+      if (!hist.hasCommon) {
+        emitShifted({ type: 'replace', a0, a1, b0, b1 });
+        continue;
+      }
+      // Every common line occurred > MAX_HISTOGRAM_OCCURRENCES times: fall through to Myers
+    }
+
     // Optional Patience pass: split large regions at unique-line LIS anchors first.
-    if (task.tryPatience && n + m >= 8) {
+    if (task.strategy === 'patience' && n + m >= 8) {
       const anchors = findPatienceAnchorsInt(aIds, bIds, a0, a1, b0, b1, nextId);
       if (anchors.length > 0) {
         let prevA = a1;
@@ -420,7 +666,7 @@ export function lcsDiffOps(
               a1: prevA,
               b0: bi + 1,
               b1: prevB,
-              tryPatience: true,
+              strategy: 'patience',
             });
           }
           stack.push({
@@ -437,7 +683,7 @@ export function lcsDiffOps(
             a1: prevA,
             b0,
             b1: prevB,
-            tryPatience: true,
+            strategy: 'patience',
           });
         }
         continue;
@@ -459,7 +705,7 @@ export function lcsDiffOps(
               a1: prevA,
               b0: bi + 1,
               b1: prevB,
-              tryPatience: false,
+              strategy: 'myers',
             });
           }
           stack.push({
@@ -476,7 +722,7 @@ export function lcsDiffOps(
             a1: prevA,
             b0,
             b1: prevB,
-            tryPatience: false,
+            strategy: 'myers',
           });
         }
         continue;
@@ -506,7 +752,7 @@ export function lcsDiffOps(
         a1,
         b0: midB1,
         b1,
-        tryPatience: false,
+        strategy: 'myers',
       });
     }
     if (midA1 > midA0) {
@@ -522,7 +768,7 @@ export function lcsDiffOps(
         a1: midA0,
         b0,
         b1: midB0,
-        tryPatience: false,
+        strategy: 'myers',
       });
     }
   }
@@ -570,7 +816,11 @@ function computeInlineWeb(
   return [ls, rs];
 }
 
-export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions): TextDiffResult {
+export function diffTextsWeb(
+  left: string,
+  right: string,
+  opts: TextDiffOptionsWeb,
+): TextDiffResult {
   const leftRaw = left === '' ? [] : left.split('\n');
   const rightRaw = right === '' ? [] : right.split('\n');
   const regexes: RegExp[] = [];
@@ -578,21 +828,29 @@ export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions)
     const re = compileSafeRegex(p, 'g');
     if (re) regexes.push(re);
   }
+  const compiledReplacements = compileReplacementRules(opts.replacements);
   const fastExact =
     !opts.ignoreCase &&
     !opts.ignoreComments &&
     !opts.ignoreNumbers &&
     !opts.ignoreBlankLines &&
     opts.whitespace === 'exact' &&
-    regexes.length === 0;
+    regexes.length === 0 &&
+    compiledReplacements.length === 0;
   const stripCr = (s: string) => (s.length > 0 && s.charCodeAt(s.length - 1) === 13 ? s.slice(0, -1) : s);
   const lk = fastExact
     ? (opts.ignoreLineEndings ? leftRaw.map(stripCr) : leftRaw)
-    : leftRaw.map((l) => normalizeLine(l, opts, regexes));
+    : leftRaw.map((l) => normalizeLine(l, opts, regexes, compiledReplacements));
   const rk = fastExact
     ? (opts.ignoreLineEndings ? rightRaw.map(stripCr) : rightRaw)
     : rightRaw.map((r) => normalizeLine(r, opts, regexes));
-  const { ops, approximate } = lcsDiffOps(lk, rk, opts.algorithm === 'patience' ? 'patience' : 'myers');
+  const algo: DiffAlgorithmKindWeb =
+    opts.algorithm === 'histogram'
+      ? 'histogram'
+      : opts.algorithm === 'patience'
+        ? 'patience'
+        : 'myers';
+  const { ops, approximate } = lcsDiffOps(lk, rk, algo);
 
   const rows: AlignedDiffRow[] = [];
   const hunks: DiffHunkSummary[] = [];
@@ -778,9 +1036,18 @@ export function diffTextsWeb(left: string, right: string, opts: TextDiffOptions)
   stats.totalHunks = hunks.length;
   const result: TextDiffResult = approximate ? { rows, hunks, stats, approximate: true } : { rows, hunks, stats };
   if (opts.detectMoved) {
-    return annotateMovedBlocks(result, opts);
+    return annotateMovedBlocks(result, opts as TextDiffOptions);
   }
   return result;
+}
+
+/** Alias matching Wave 2 naming (`computeTextDiffWeb`) with full Histogram & replacement rule parity. */
+export function computeTextDiffWeb(
+  left: string,
+  right: string,
+  opts: TextDiffOptionsWeb,
+): TextDiffResult {
+  return diffTextsWeb(left, right, opts);
 }
 
 // ---------- 3-Way Merge Engine ----------
@@ -1101,5 +1368,461 @@ export function formatStructuredTextWeb(text: string, kind: string, sortKeys = f
       .join('\n');
   }
   return text;
+}
+
+// ---------- Chunked Streaming Large-Text Reader (HarmonyOS PC & Web) ----------
+
+const MIN_LARGE_TEXT_LINES = 200;
+const MAX_LARGE_TEXT_LINES = 10_000;
+const DEFAULT_LARGE_TEXT_LINES = 2_000;
+const MIN_LARGE_TEXT_CHUNK_BYTES = 256 * 1024;
+const DEFAULT_LARGE_TEXT_CHUNK_BYTES = 512 * 1024;
+const MAX_LARGE_TEXT_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_LARGE_TEXT_WINDOW_BYTES = 8 * 1024 * 1024;
+const LARGE_TEXT_INDEX_CACHE_CAP = 16;
+
+interface LargeTextCachedIndex {
+  cacheKey: string;
+  meta: LargeTextFileMeta;
+  checkpoints: number[];
+}
+
+const LARGE_TEXT_INDEX_CACHE = new Map<string, LargeTextCachedIndex>();
+
+function trimIncompleteTrailingUtf8(bytes: Uint8Array): Uint8Array {
+  const len = bytes.length;
+  if (len === 0) return bytes;
+  let back = 0;
+  while (back < 3 && back < len && (bytes[len - 1 - back] & 0xc0) === 0x80) {
+    back++;
+  }
+  if (back < len) {
+    const leadIdx = len - 1 - back;
+    const lead = bytes[leadIdx];
+    let expected = 1;
+    if ((lead & 0x80) === 0) expected = 1;
+    else if ((lead & 0xe0) === 0xc0) expected = 2;
+    else if ((lead & 0xf0) === 0xe0) expected = 3;
+    else if ((lead & 0xf8) === 0xf0) expected = 4;
+    else return bytes.subarray(0, leadIdx);
+    const actual = len - leadIdx;
+    if (actual < expected) {
+      return bytes.subarray(0, leadIdx);
+    }
+  }
+  return bytes;
+}
+
+function isBinaryProbeBytes(bytes: Uint8Array): boolean {
+  if (bytes.length === 0) return false;
+  if (
+    bytes.length >= 2 &&
+    ((bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff))
+  ) {
+    return false;
+  }
+  const sampleLen = Math.min(bytes.length, 8192);
+  let ctrl = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) return true;
+    if (b < 0x09 || (b > 0x0d && b < 0x20 && b !== 0x1b)) ctrl++;
+  }
+  return ctrl * 100 > sampleLen * 30;
+}
+
+function decodeWindowBytesWeb(
+  bytes: Uint8Array,
+  encodingOverride?: string | null,
+  isProbeTruncated = false,
+): { text: string; encoding: string; hasBom: boolean; lineEnding: string } {
+  let hasBom = false;
+  let encoding = 'UTF-8';
+  let slice = bytes;
+  const ov = (encodingOverride || '').trim();
+  const upperOv = ov.toUpperCase();
+
+  let decoded: string;
+  if (ov && ov.toLowerCase() !== 'auto') {
+    let label = ov.toLowerCase();
+    if (upperOv.includes('GB18030') || upperOv.includes('GBK') || upperOv.includes('GB2312')) {
+      label = 'gb18030';
+      encoding = 'GB18030';
+    } else if (upperOv.includes('UTF-16LE') || upperOv.includes('UTF-16 LE')) {
+      label = 'utf-16le';
+      encoding = 'UTF-16 LE';
+      if (slice.length >= 2 && slice[0] === 0xff && slice[1] === 0xfe) {
+        hasBom = true;
+        slice = slice.subarray(2);
+      }
+    } else if (upperOv.includes('UTF-16BE') || upperOv.includes('UTF-16 BE')) {
+      label = 'utf-16be';
+      encoding = 'UTF-16 BE';
+      if (slice.length >= 2 && slice[0] === 0xfe && slice[1] === 0xff) {
+        hasBom = true;
+        slice = slice.subarray(2);
+      }
+    } else if (upperOv.includes('BOM')) {
+      label = 'utf-8';
+      encoding = 'UTF-8 BOM';
+      if (slice.length >= 3 && slice[0] === 0xef && slice[1] === 0xbb && slice[2] === 0xbf) {
+        hasBom = true;
+        slice = slice.subarray(3);
+      }
+    } else {
+      encoding = ov;
+    }
+    const target = label === 'utf-8' && isProbeTruncated ? trimIncompleteTrailingUtf8(slice) : slice;
+    try {
+      decoded = new TextDecoder(label, { fatal: false }).decode(target);
+    } catch {
+      decoded = decUtf8(target);
+      encoding = 'UTF-8';
+    }
+  } else if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    hasBom = true;
+    encoding = 'UTF-8 BOM';
+    const target = isProbeTruncated ? trimIncompleteTrailingUtf8(bytes.subarray(3)) : bytes.subarray(3);
+    decoded = new TextDecoder('utf-8', { fatal: false }).decode(target);
+  } else if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    hasBom = true;
+    encoding = 'UTF-16 LE';
+    decoded = new TextDecoder('utf-16le', { fatal: false }).decode(bytes.subarray(2));
+  } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    hasBom = true;
+    encoding = 'UTF-16 BE';
+    decoded = new TextDecoder('utf-16be', { fatal: false }).decode(bytes.subarray(2));
+  } else {
+    const utf8Target = isProbeTruncated ? trimIncompleteTrailingUtf8(bytes) : bytes;
+    try {
+      decoded = new TextDecoder('utf-8', { fatal: true }).decode(utf8Target);
+      encoding = 'UTF-8';
+    } catch {
+      try {
+        decoded = new TextDecoder('gb18030', { fatal: false }).decode(bytes);
+        encoding = 'GB18030';
+      } catch {
+        decoded = decUtf8(utf8Target);
+        encoding = 'UTF-8';
+      }
+    }
+  }
+  const lineEnding = decoded.includes('\r\n') ? 'CRLF' : decoded.includes('\r') ? 'CR' : 'LF';
+  return {
+    text: decoded.replace(/\r\n/g, '\n').replace(/\r/g, '\n'),
+    encoding,
+    hasBom,
+    lineEnding,
+  };
+}
+
+interface LargeTextByteReader {
+  byteSize: number;
+  modifiedMs: number | null;
+  readChunk(offset: number, length: number): Promise<Uint8Array>;
+}
+
+async function openLargeTextReaderWeb(path: string): Promise<LargeTextByteReader> {
+  ensureDemoSeeded();
+  if (DEMO_FILES.has(path)) {
+    const full = DEMO_FILES.get(path)!;
+    const mtime = DEMO_MTIMES.get(path) ?? null;
+    return {
+      byteSize: full.length,
+      modifiedMs: mtime,
+      readChunk: async (offset: number, length: number) =>
+        full.subarray(offset, Math.min(full.length, offset + length)),
+    };
+  }
+  const harmony = getHarmonyBridge();
+  if (
+    harmony &&
+    isNativeFsPath(path) &&
+    (typeof harmony.readFileChunkBase64 === 'function' ||
+      (typeof harmony.readFileSliceBase64 === 'function' && typeof harmony.statFileJson === 'function'))
+  ) {
+    const st = await statFileWeb(path);
+    const probeChunk = await harmonyReadFileChunk(path, 0, 1);
+    if (probeChunk) {
+      const byteSize = probeChunk.fileSize || st?.size || 0;
+      const modifiedMs = st && st.modifiedMs > 0 ? st.modifiedMs : null;
+      return {
+        byteSize,
+        modifiedMs,
+        readChunk: async (offset: number, length: number) => {
+          const want = Math.max(0, Math.min(length, byteSize - offset));
+          if (want === 0) return new Uint8Array();
+          const res = await harmonyReadFileChunk(path, offset, want);
+          return res ? res.bytes : new Uint8Array();
+        },
+      };
+    }
+  }
+  if (harmony && isNativeFsPath(path) && typeof harmony.readFileBase64 === 'function') {
+    let b64: string;
+    try {
+      b64 = await harmony.readFileBase64(path);
+    } catch (err) {
+      throw friendlyReadError(err);
+    }
+    const full = b64 ? base64ToBytes(b64) : new Uint8Array();
+    const st = await statFileWeb(path);
+    return {
+      byteSize: full.length,
+      modifiedMs: st && st.modifiedMs > 0 ? st.modifiedMs : null,
+      readChunk: async (offset: number, length: number) =>
+        full.subarray(offset, Math.min(full.length, offset + length)),
+    };
+  }
+  throw new Error(`${MSG_CANNOT_READ_FILE}: ${path}`);
+}
+
+async function readRangeChunkedWeb(
+  reader: LargeTextByteReader,
+  start: number,
+  length: number,
+  chunkBytes: number,
+): Promise<Uint8Array> {
+  const safeLen = Math.max(0, Math.min(length, reader.byteSize - start));
+  if (safeLen === 0) return new Uint8Array();
+  const out = new Uint8Array(safeLen);
+  let filled = 0;
+  while (filled < safeLen) {
+    const want = Math.min(chunkBytes, safeLen - filled);
+    const part = await reader.readChunk(start + filled, want);
+    if (part.length === 0) break;
+    const take = Math.min(part.length, safeLen - filled);
+    out.set(part.subarray(0, take), filled);
+    filled += take;
+  }
+  return filled === safeLen ? out : out.subarray(0, filled);
+}
+
+async function buildOrGetLargeTextIndexWeb(
+  path: string,
+  reader: LargeTextByteReader,
+  linesPer: number,
+  encodingOverride: string | null | undefined,
+  chunkBytes: number,
+): Promise<{ meta: LargeTextFileMeta; checkpoints: number[] }> {
+  const encKey = (encodingOverride || '').trim().toLowerCase();
+  const cacheKey = `${path}\0${reader.byteSize}\0${reader.modifiedMs ?? 0}\0${linesPer}\0${encKey}`;
+  const hit = LARGE_TEXT_INDEX_CACHE.get(cacheKey);
+  if (hit) {
+    LARGE_TEXT_INDEX_CACHE.delete(cacheKey);
+    LARGE_TEXT_INDEX_CACHE.set(cacheKey, hit);
+    return { meta: hit.meta, checkpoints: hit.checkpoints };
+  }
+
+  const probeLen = Math.min(reader.byteSize, 64 * 1024);
+  const probe = probeLen > 0 ? await readRangeChunkedWeb(reader, 0, probeLen, chunkBytes) : new Uint8Array();
+  const isBinary = isBinaryProbeBytes(probe);
+  const probed = decodeWindowBytesWeb(probe, encodingOverride, probe.length < reader.byteSize);
+
+  const checkpoints: number[] = [0];
+  let totalLines = 0;
+  let linesInWindow = 0;
+  let bytesInWindow = 0;
+  let offset = 0;
+  let lastByte = -1;
+
+  while (offset < reader.byteSize) {
+    const want = Math.min(chunkBytes, reader.byteSize - offset);
+    const chunk = await reader.readChunk(offset, want);
+    if (chunk.length === 0) break;
+    for (let i = 0; i < chunk.length; i++) {
+      const b = chunk[i];
+      bytesInWindow++;
+      lastByte = b;
+      const absNext = offset + i + 1;
+      if (b === 0x0a) {
+        totalLines++;
+        linesInWindow++;
+        if (
+          (linesInWindow >= linesPer || bytesInWindow >= MAX_LARGE_TEXT_WINDOW_BYTES) &&
+          absNext < reader.byteSize
+        ) {
+          checkpoints.push(absNext);
+          linesInWindow = 0;
+          bytesInWindow = 0;
+        }
+      } else if (bytesInWindow >= MAX_LARGE_TEXT_WINDOW_BYTES && absNext < reader.byteSize) {
+        checkpoints.push(absNext);
+        linesInWindow = 0;
+        bytesInWindow = 0;
+      }
+    }
+    offset += chunk.length;
+  }
+
+  if (reader.byteSize > 0) {
+    // Final trailing line (consistent with Rust large_text.rs & readTextFileWeb)
+    if (lastByte === 0x0a) totalLines++;
+    else totalLines++;
+  }
+
+  const fileName = path.split(/[\\/]/).pop() || path;
+  const meta: LargeTextFileMeta = {
+    path,
+    fileName,
+    byteSize: reader.byteSize,
+    totalLines,
+    totalWindows: Math.max(1, checkpoints.length),
+    linesPerWindow: linesPer,
+    encoding: probed.encoding,
+    hasBom: probed.hasBom,
+    lineEnding: reader.byteSize === 0 ? 'LF' : probed.lineEnding,
+    language: detectLanguage(path),
+    isBinary,
+    modifiedMs: reader.modifiedMs,
+  };
+
+  while (LARGE_TEXT_INDEX_CACHE.size >= LARGE_TEXT_INDEX_CACHE_CAP) {
+    const oldest = LARGE_TEXT_INDEX_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    LARGE_TEXT_INDEX_CACHE.delete(oldest);
+  }
+  LARGE_TEXT_INDEX_CACHE.set(cacheKey, { cacheKey, meta, checkpoints });
+  return { meta, checkpoints };
+}
+
+/**
+ * Streams a single line-aligned window from both large text files using chunked HarmonyOS
+ * `harmonyReadFileChunk` reads (256 KB–2 MB per chunk) so huge files never trigger full-file Base64 OOM.
+ */
+export async function readLargeTextWindowWeb(
+  leftPath: string,
+  rightPath: string,
+  windowIndex: number,
+  linesPerWindow = DEFAULT_LARGE_TEXT_LINES,
+  leftEncoding?: string | null,
+  rightEncoding?: string | null,
+  chunkSizeBytes = DEFAULT_LARGE_TEXT_CHUNK_BYTES,
+): Promise<LargeTextWindowPair> {
+  const linesPer = Math.max(
+    MIN_LARGE_TEXT_LINES,
+    Math.min(MAX_LARGE_TEXT_LINES, Math.floor(Number(linesPerWindow) || DEFAULT_LARGE_TEXT_LINES)),
+  );
+  const chunkBytes = Math.max(
+    MIN_LARGE_TEXT_CHUNK_BYTES,
+    Math.min(MAX_LARGE_TEXT_CHUNK_BYTES, Math.floor(Number(chunkSizeBytes) || DEFAULT_LARGE_TEXT_CHUNK_BYTES)),
+  );
+
+  const [leftReader, rightReader] = await Promise.all([
+    openLargeTextReaderWeb(leftPath),
+    openLargeTextReaderWeb(rightPath),
+  ]);
+  const [leftIdx, rightIdx] = await Promise.all([
+    buildOrGetLargeTextIndexWeb(leftPath, leftReader, linesPer, leftEncoding, chunkBytes),
+    buildOrGetLargeTextIndexWeb(rightPath, rightReader, linesPer, rightEncoding, chunkBytes),
+  ]);
+
+  const totalWindows = Math.max(1, leftIdx.meta.totalWindows, rightIdx.meta.totalWindows);
+  const clampedIdx = Math.max(0, Math.min(Math.floor(windowIndex) || 0, totalWindows - 1));
+
+  const readWindowBytes = async (
+    reader: LargeTextByteReader,
+    checkpoints: number[],
+    idx: number,
+  ): Promise<Uint8Array> => {
+    if (idx >= checkpoints.length) return new Uint8Array();
+    const start = checkpoints[idx];
+    const end = idx + 1 < checkpoints.length ? checkpoints[idx + 1] : reader.byteSize;
+    const len = Math.min(Math.max(0, end - start), MAX_LARGE_TEXT_WINDOW_BYTES);
+    return readRangeChunkedWeb(reader, start, len, chunkBytes);
+  };
+
+  const [leftRaw, rightRaw] = await Promise.all([
+    readWindowBytes(leftReader, leftIdx.checkpoints, clampedIdx),
+    readWindowBytes(rightReader, rightIdx.checkpoints, clampedIdx),
+  ]);
+
+  const leftEnc = leftEncoding?.trim() ? leftEncoding.trim() : leftIdx.meta.encoding;
+  const rightEnc = rightEncoding?.trim() ? rightEncoding.trim() : rightIdx.meta.encoding;
+  const hasMoreLeft = clampedIdx + 1 < leftIdx.checkpoints.length;
+  const hasMoreRight = clampedIdx + 1 < rightIdx.checkpoints.length;
+
+  let leftContent = decodeWindowBytesWeb(leftRaw, leftEnc, hasMoreLeft).text;
+  let rightContent = decodeWindowBytesWeb(rightRaw, rightEnc, hasMoreRight).text;
+
+  if (hasMoreLeft && leftContent.endsWith('\n')) {
+    leftContent = leftContent.slice(0, -1);
+  }
+  if (hasMoreRight && rightContent.endsWith('\n')) {
+    rightContent = rightContent.slice(0, -1);
+  }
+
+  const startLine = clampedIdx * linesPer + 1;
+  return {
+    leftMeta: leftIdx.meta,
+    rightMeta: rightIdx.meta,
+    windowIndex: clampedIdx,
+    totalWindows,
+    linesPerWindow: linesPer,
+    leftStartLine: startLine,
+    rightStartLine: startLine,
+    leftContent,
+    rightContent,
+    hasMoreLeft,
+    hasMoreRight,
+  };
+}
+
+/**
+ * Streams chunked windows forward from `fromWindow + 1` to locate the next differing window
+ * without loading either large text file into memory.
+ */
+export async function findNextLargeTextDiffWindowWeb(
+  leftPath: string,
+  rightPath: string,
+  fromWindow: number,
+  linesPerWindow = DEFAULT_LARGE_TEXT_LINES,
+  chunkSizeBytes = DEFAULT_LARGE_TEXT_CHUNK_BYTES,
+): Promise<number | null> {
+  const linesPer = Math.max(
+    MIN_LARGE_TEXT_LINES,
+    Math.min(MAX_LARGE_TEXT_LINES, Math.floor(Number(linesPerWindow) || DEFAULT_LARGE_TEXT_LINES)),
+  );
+  const chunkBytes = Math.max(
+    MIN_LARGE_TEXT_CHUNK_BYTES,
+    Math.min(MAX_LARGE_TEXT_CHUNK_BYTES, Math.floor(Number(chunkSizeBytes) || DEFAULT_LARGE_TEXT_CHUNK_BYTES)),
+  );
+
+  const [leftReader, rightReader] = await Promise.all([
+    openLargeTextReaderWeb(leftPath),
+    openLargeTextReaderWeb(rightPath),
+  ]);
+  const [leftIdx, rightIdx] = await Promise.all([
+    buildOrGetLargeTextIndexWeb(leftPath, leftReader, linesPer, null, chunkBytes),
+    buildOrGetLargeTextIndexWeb(rightPath, rightReader, linesPer, null, chunkBytes),
+  ]);
+
+  const totalWindows = Math.max(1, leftIdx.meta.totalWindows, rightIdx.meta.totalWindows);
+  const startIdx = Math.max(0, Math.floor(fromWindow) + 1);
+
+  for (let idx = startIdx; idx < totalWindows; idx++) {
+    const lStart = idx < leftIdx.checkpoints.length ? leftIdx.checkpoints[idx] : leftReader.byteSize;
+    const lEnd = idx + 1 < leftIdx.checkpoints.length ? leftIdx.checkpoints[idx + 1] : leftReader.byteSize;
+    const rStart = idx < rightIdx.checkpoints.length ? rightIdx.checkpoints[idx] : rightReader.byteSize;
+    const rEnd = idx + 1 < rightIdx.checkpoints.length ? rightIdx.checkpoints[idx + 1] : rightReader.byteSize;
+    const lLen = Math.min(Math.max(0, lEnd - lStart), MAX_LARGE_TEXT_WINDOW_BYTES);
+    const rLen = Math.min(Math.max(0, rEnd - rStart), MAX_LARGE_TEXT_WINDOW_BYTES);
+    if (lLen !== rLen) return idx;
+    let pos = 0;
+    while (pos < lLen) {
+      const step = Math.min(chunkBytes, lLen - pos);
+      const [lb, rb] = await Promise.all([
+        leftReader.readChunk(lStart + pos, step),
+        rightReader.readChunk(rStart + pos, step),
+      ]);
+      if (lb.length !== rb.length) return idx;
+      for (let i = 0; i < lb.length; i++) {
+        if (lb[i] !== rb[i]) return idx;
+      }
+      if (lb.length === 0) break;
+      pos += lb.length;
+    }
+  }
+  return null;
 }
 

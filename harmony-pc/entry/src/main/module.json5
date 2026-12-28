@@ -5,7 +5,8 @@
     "description": "$string:module_desc",
     "mainElement": "EntryAbility",
     "deviceTypes": [
-      "2in1"
+      "2in1",
+      "tablet"
     ],
     "deliveryWithInstall": true,
     "installationFree": false,
@@ -141,6 +142,11 @@
               },
               {
                 "scheme": "file",
+                "utd": "com.microsoft.excel.xls",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
                 "utd": "org.oasis.opendocument.text",
                 "maxFileSupported": 3
               },
@@ -161,13 +167,48 @@
               },
               {
                 "scheme": "file",
+                "utd": "general.tar-archive",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "org.gnu.gnu-zip-archive",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
                 "utd": "general.image",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "general.audio",
                 "maxFileSupported": 3
               },
               {
                 "scheme": "file",
                 "utd": "general.source-code",
                 "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "cn.fwpt.cleardiff.snapshot",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "type": "application/x-cleardiff-snapshot",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "utd": "cn.fwpt.cleardiff.license",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "type": "application/x-cleardiff-license",
+                "maxFileSupported": 1
               }
             ]
           }

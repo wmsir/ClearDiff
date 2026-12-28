@@ -267,10 +267,7 @@ async function handleTest() {
     if (untrustedMatch) {
       const [, host, port, alg, fp] = untrustedMatch;
       const ok = await appConfirm(
-        tr(
-          `首次连接 SFTP 主机 ${host}:${port}，请向服务器管理员核对主机密钥指纹：\n\n算法：${alg}\n指纹：${fp}\n\n确认信任并记住此主机指纹吗？`,
-          `First connection to SFTP host ${host}:${port}. Please verify the server host key fingerprint:\n\nAlgorithm: ${alg}\nFingerprint: ${fp}\n\nTrust and pin this host key fingerprint?`,
-        ),
+        t('msg.remote.sftpTrustPrompt', { host, port, alg, fp }),
         {
           title: tr('确认 SFTP 主机指纹 (TOFU)', 'Verify SFTP Host Key Fingerprint'),
           confirmText: tr('信任并记住指纹', 'Trust & Save Fingerprint'),
@@ -302,10 +299,7 @@ async function handleTest() {
       const [, host, port, alg, expected, actual] = mismatchMatch;
       emit(
         'notify',
-        tr(
-          `安全警告：${host}:${port} (${alg}) 主机指纹已变更！已保存：${expected}，实际：${actual}。为防范中间人攻击已拒绝连接；如确认服务器已重装，请先在下方重置指纹。`,
-          `SECURITY WARNING: Host key for ${host}:${port} (${alg}) CHANGED! Expected ${expected}, got ${actual}. Connection blocked to prevent MITM; reset the pinned fingerprint below only if the server was legitimately rebuilt.`,
-        ),
+        t('msg.remote.sftpMitmWarning', { host, port, alg, expected, actual }),
         'error',
       );
       return;
@@ -320,10 +314,7 @@ async function handleDelete(id: string) {
   const target = profiles.value.find((p) => p.id === id);
   const label = target?.name?.trim() || id;
   const ok = await appConfirm(
-    tr(
-      `确定删除远程连接配置「${label}」及其已保存的凭据吗？此操作无法撤销。`,
-      `Delete remote profile "${label}" and its stored credentials? This action cannot be undone.`,
-    ),
+    t('msg.remote.deleteProfileConfirm', { label }),
     {
       title: t('remoteDeleteBtn'),
       confirmText: t('remoteDeleteBtn'),

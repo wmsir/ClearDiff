@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "明镜比对 ClearDiff 主模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "明镜比对 ClearDiff 专业离线文件与目录对比合并工作台"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "明镜比对 ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "使用明镜比对对比"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "设为明镜比对左侧对比项"
+    }
+  ]
+}

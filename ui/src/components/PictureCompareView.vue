@@ -1,11 +1,25 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { activeLocale, t } from '../i18n';
-import { autoAlignImages, compareImagesEx, isTauriRuntime, pickFile, saveBinaryDataUrl } from '../api/ipc';
-import type { ImageCompareResult, ImageDiffMode, ImageDiffStats, ImageMetaDto } from '../api/types';
+import {
+  autoAlignImages,
+  compareImageMetadata,
+  compareImagesEx,
+  pickFile,
+  saveBinaryDataUrl,
+} from '../api/ipc';
+import type {
+  DiffBoundingBox,
+  ExifTagDto,
+  ImageCompareResult,
+  ImageDiffMode,
+  ImageMetaDto,
+  ImageMetadataCompare,
+  ImageMetadataDto,
+  MetadataRow,
+} from '../api/types';
 import { formatBytes } from '../utils/format';
 import {
   computeRgbHistogram,
@@ -18,59 +32,9 @@ import {
   type RotationDeg,
 } from '../utils/imageAnalysis';
 
-// ---------- Local types mirroring crates/cleardiff-media (until wired in api/types.ts) ----------
+export type { DiffBoundingBox, ExifTagDto, ImageMetadataCompare, ImageMetadataDto, MetadataRow };
 
-export interface DiffBoundingBox {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  pixelCount: number;
-}
-
-export interface ExifTagDto {
-  key: string;
-  name: string;
-  group: string;
-  value: string;
-}
-
-export interface ImageMetadataDto {
-  path: string;
-  format: string;
-  width: number;
-  height: number;
-  colorType: string;
-  bitsPerPixel: number;
-  hasAlpha: boolean;
-  fileSize: number;
-  sha256: string;
-  exif: ExifTagDto[];
-}
-
-export interface MetadataRow {
-  key: string;
-  group: string;
-  label: string;
-  left: string | null;
-  right: string | null;
-  differs: boolean;
-}
-
-export interface ImageMetadataCompare {
-  left: ImageMetadataDto;
-  right: ImageMetadataDto;
-  rows: MetadataRow[];
-  differingRows: number;
-}
-
-type ImageDiffStatsExt = ImageDiffStats & {
-  diffBbox?: DiffBoundingBox | null;
-};
-
-type ImageCompareResultExt = Omit<ImageCompareResult, 'stats'> & {
-  stats: ImageDiffStatsExt;
-};
+type ImageCompareResultExt = ImageCompareResult;
 
 type ViewMode = 'diff' | 'sideBySide' | 'swipe' | 'blend' | 'blink';
 type PaneKind = 'left' | 'right' | 'diff' | 'swipe' | 'blend';
@@ -184,6 +148,29 @@ const result = shallowRef<ImageCompareResultExt | null>(null);
 const metaCompare = shallowRef<ImageMetadataCompare | null>(null);
 const metaSource = ref<'backend' | 'fallback'>('fallback');
 const loading = ref(false);
+const activeFrameIndex = ref(0);
+
+const leftFrameCount = computed(() => Math.max(1, result.value?.leftFrameCount ?? 1));
+const rightFrameCount = computed(() => Math.max(1, result.value?.rightFrameCount ?? 1));
+const maxFrames = computed(() => Math.max(leftFrameCount.value, rightFrameCount.value));
+const hasMultipleFrames = computed(() => leftFrameCount.value > 1 || rightFrameCount.value > 1);
+
+const leftExifOrientation = computed(
+  () => result.value?.left.exifOrientation ?? metaCompare.value?.left.exifOrientation ?? 1,
+);
+const rightExifOrientation = computed(
+  () => result.value?.right.exifOrientation ?? metaCompare.value?.right.exifOrientation ?? 1,
+);
+const hasExifRotation = computed(
+  () => (leftExifOrientation.value ?? 1) > 1 || (rightExifOrientation.value ?? 1) > 1,
+);
+
+function setFrameIndex(nextIdx: number) {
+  const clamped = Math.max(0, Math.min(maxFrames.value - 1, Math.round(nextIdx)));
+  if (clamped === activeFrameIndex.value) return;
+  activeFrameIndex.value = clamped;
+  void runCompare();
+}
 
 const viewMode = ref<ViewMode>(readOptMode(props.defaultOptions));
 const tolerance = ref(readOptNum(props.defaultOptions, 'tolerance', 5, 0, 128));
@@ -1063,12 +1050,8 @@ async function tryBackendMetadataCompare(
   leftPath: string,
   rightPath: string,
 ): Promise<ImageMetadataCompare | null> {
-  if (!isTauriRuntime()) return null;
   try {
-    return await invoke<ImageMetadataCompare>('compare_image_metadata_cmd', {
-      leftPath,
-      rightPath,
-    });
+    return await compareImageMetadata(leftPath, rightPath);
   } catch {
     return null;
   }
@@ -1119,6 +1102,7 @@ const displayedMetaRows = computed<MetadataRow[]>(() => {
 
 let compareSeq = 0;
 let lastLoadedKey = '';
+let lastLoadedFrameIndex = 0;
 
 function clearVisualState() {
   result.value = null;
@@ -1129,6 +1113,8 @@ function clearVisualState() {
   clientFallbackBbox.value = null;
   hoverPixel.value = null;
   pinnedPixel.value = null;
+  activeFrameIndex.value = 0;
+  lastLoadedFrameIndex = 0;
   pixelDecodeSeq++;
 }
 
@@ -1150,12 +1136,18 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
   const ignAlpha = ignoreAlpha.value;
   const pairKey = `${l}\0${r}`;
   const isNewPair = pairKey !== lastLoadedKey;
+  if (isNewPair) {
+    activeFrameIndex.value = 0;
+  }
+  const requestedFrame = activeFrameIndex.value;
+  const isNewFrame = requestedFrame !== lastLoadedFrameIndex;
 
   emit('update-paths', l, r);
   loading.value = true;
   try {
     const canReuseSources =
       !isNewPair &&
+      !isNewFrame &&
       Boolean(result.value?.left.dataUrl) &&
       Boolean(result.value?.right.dataUrl) &&
       !opts?.silentReloadNotify;
@@ -1171,6 +1163,7 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
         perceptual: perceptualDiff.value,
         diffMode: diffMode.value,
         includeSources: !canReuseSources,
+        frameIndex: requestedFrame,
       }) as Promise<ImageCompareResultExt>,
       isNewPair || opts?.silentReloadNotify || !metaCompare.value
         ? tryBackendMetadataCompare(l, r)
@@ -1185,6 +1178,9 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
 
     result.value = cmpRes;
     lastLoadedKey = pairKey;
+    const resolvedFrame = cmpRes.activeFrameIndex ?? requestedFrame;
+    lastLoadedFrameIndex = resolvedFrame;
+    activeFrameIndex.value = resolvedFrame;
     if (backendMeta) {
       metaCompare.value = backendMeta;
       metaSource.value = 'backend';
@@ -1556,6 +1552,56 @@ onUnmounted(() => {
         {{ tr('rightShort') }}: {{ result.right.width }}×{{ result.right.height }} {{ result.right.format }} ({{ formatBytes(result.right.fileSize) }})
       </span>
       <span class="stat-pill amber">{{ tr('maxDelta') }}: {{ result.stats.maxChannelDelta }}</span>
+
+      <span
+        v-if="hasExifRotation"
+        class="stat-pill blue"
+        data-testid="exif-rotated-badge"
+        :title="`L:${leftExifOrientation} / R:${rightExifOrientation}`"
+      >
+        ↻ {{ t('picture.adv.exifRotated') }}
+      </span>
+
+      <div
+        v-if="hasMultipleFrames"
+        class="pic-frame-controls"
+        data-testid="picture-frame-controls"
+      >
+        <button
+          type="button"
+          class="btn xs"
+          data-testid="btn-picture-prev-frame"
+          :disabled="loading || activeFrameIndex <= 0"
+          :aria-label="t('prevDiff')"
+          @click="setFrameIndex(activeFrameIndex - 1)"
+        >
+          ‹
+        </button>
+        <span class="pic-frame-label mono" data-testid="picture-frame-label">
+          {{ t('picture.adv.frameLabel', { current: activeFrameIndex + 1, total: maxFrames }) }}
+        </span>
+        <input
+          type="range"
+          class="pic-frame-slider"
+          data-testid="picture-frame-slider"
+          :min="0"
+          :max="maxFrames - 1"
+          :value="activeFrameIndex"
+          :disabled="loading"
+          :aria-label="t('picture.adv.frameLabel', { current: activeFrameIndex + 1, total: maxFrames })"
+          @change="setFrameIndex(Number(($event.target as HTMLInputElement).value))"
+        />
+        <button
+          type="button"
+          class="btn xs"
+          data-testid="btn-picture-next-frame"
+          :disabled="loading || activeFrameIndex + 1 >= maxFrames"
+          :aria-label="t('nextDiff')"
+          @click="setFrameIndex(activeFrameIndex + 1)"
+        >
+          ›
+        </button>
+      </div>
 
       <button
         v-if="effectiveBbox"
@@ -2315,6 +2361,27 @@ onUnmounted(() => {
 
 .pic-bbox-pill:hover {
   filter: brightness(0.95);
+}
+
+.pic-frame-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.pic-frame-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.pic-frame-slider {
+  width: 84px;
 }
 
 .pic-inspector {

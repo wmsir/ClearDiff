@@ -2,12 +2,17 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use cleardiff_core::{validate_path, CoreError, CoreResult};
+use cleardiff_core::{
+    atomic_write_bytes, clean_display_path, sha256_hex, validate_path, CoreError, CoreResult,
+};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_HEX_PAGE_BYTES: usize = 4096; // 256 rows x 16 bytes
 pub const MAX_HEX_PAGE_BYTES: usize = 64 * 1024;
+pub const MAX_HEX_EDIT_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DIFF_RANGES_RECORDED: usize = 20_000;
+const MAX_STRUCTURE_HEAD_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STRUCTURE_TAIL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +60,48 @@ pub struct HexDualSlice {
 pub struct HexBytePatch {
     pub offset: u64,
     pub value: u8,
+}
+
+/// Structural hex editing operation supporting byte replacement, insertion, and deletion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum HexEditOp {
+    Replace { offset: u64, bytes: Vec<u8> },
+    Insert { offset: u64, bytes: Vec<u8> },
+    Delete { offset: u64, length: usize },
+}
+
+/// Result returned after atomically applying [`HexEditOp`] mutations to a binary file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexEditResult {
+    pub path: String,
+    pub old_size: u64,
+    pub new_size: u64,
+    pub applied_ops: usize,
+    pub sha256: String,
+}
+
+/// One parsed structural field inside a binary file header/container template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinaryFieldNode {
+    pub name: String,
+    pub offset: u64,
+    pub length: u64,
+    pub value_display: String,
+    pub field_type: String,
+    #[serde(default)]
+    pub children: Vec<BinaryFieldNode>,
+}
+
+/// Complete structural inspection report for a binary file (PE, ELF, Mach-O, PNG, ZIP, PDF, Protobuf).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinaryStructureReport {
+    pub format_name: String,
+    pub file_size: u64,
+    pub nodes: Vec<BinaryFieldNode>,
 }
 
 /// Reads until `buf` is full or EOF is reached (handles OS short reads cleanly).
@@ -432,6 +479,1552 @@ pub fn patch_hex_file(path: &Path, patches: &[HexBytePatch]) -> CoreResult<u64> 
     }
 
     Ok(f.metadata()?.len())
+}
+
+/// Applies an ordered list of [`HexEditOp`] edits (`Replace`, `Insert`, `Delete`) to a binary
+/// file with strict bounds validation, writes the resulting bytes atomically via
+/// [`atomic_write_bytes`], and returns updated file size & SHA-256 digest.
+pub fn apply_hex_edits(path: &Path, ops: &[HexEditOp]) -> CoreResult<HexEditResult> {
+    validate_path(path)?;
+    if !path.is_file() {
+        return Err(CoreError::NotFound(path.display().to_string()));
+    }
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_HEX_EDIT_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过二进制结构化编辑大小上限 128 MB / Exceeds 128 MB hex edit limit",
+            clean_display_path(path)
+        )));
+    }
+    let mut file = File::open(path)?;
+    let mut data = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
+    file.by_ref()
+        .take(MAX_HEX_EDIT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_HEX_EDIT_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过二进制结构化编辑大小上限 128 MB / Exceeds 128 MB hex edit limit",
+            clean_display_path(path)
+        )));
+    }
+    let old_size = data.len() as u64;
+
+    for op in ops {
+        match op {
+            HexEditOp::Replace { offset, bytes } => {
+                let off = usize::try_from(*offset).map_err(|_| {
+                    CoreError::InvalidInput(format!("替换偏移越界: 0x{offset:X}"))
+                })?;
+                let end = off.checked_add(bytes.len()).ok_or_else(|| {
+                    CoreError::InvalidInput(format!("替换范围溢出: 0x{offset:X}"))
+                })?;
+                if end > data.len() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "替换范围 [0x{offset:X}..0x{end:X}) 超出当前文件大小 0x{:X}",
+                        data.len()
+                    )));
+                }
+                data[off..end].copy_from_slice(bytes);
+            }
+            HexEditOp::Insert { offset, bytes } => {
+                let off = usize::try_from(*offset).map_err(|_| {
+                    CoreError::InvalidInput(format!("插入偏移越界: 0x{offset:X}"))
+                })?;
+                if off > data.len() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "插入偏移 0x{offset:X} 超出当前文件大小 0x{:X}",
+                        data.len()
+                    )));
+                }
+                let new_len = data.len().checked_add(bytes.len()).ok_or_else(|| {
+                    CoreError::FileTooLarge("插入后文件大小溢出 / Inserted file size overflow".into())
+                })?;
+                if new_len as u64 > MAX_HEX_EDIT_FILE_BYTES {
+                    return Err(CoreError::FileTooLarge(
+                        "插入后文件体积超过 128 MB 上限 / Resulting file exceeds 128 MB limit".into(),
+                    ));
+                }
+                data.splice(off..off, bytes.iter().copied());
+            }
+            HexEditOp::Delete { offset, length } => {
+                let off = usize::try_from(*offset).map_err(|_| {
+                    CoreError::InvalidInput(format!("删除偏移越界: 0x{offset:X}"))
+                })?;
+                let end = off.checked_add(*length).ok_or_else(|| {
+                    CoreError::InvalidInput(format!("删除范围溢出: 0x{offset:X}"))
+                })?;
+                if end > data.len() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "删除范围 [0x{offset:X}..0x{end:X}) 超出当前文件大小 0x{:X}",
+                        data.len()
+                    )));
+                }
+                data.drain(off..end);
+            }
+        }
+    }
+
+    if !ops.is_empty() {
+        atomic_write_bytes(path, &data)?;
+    }
+    let sha256 = sha256_hex(&data);
+    Ok(HexEditResult {
+        path: clean_display_path(path),
+        old_size,
+        new_size: data.len() as u64,
+        applied_ops: ops.len(),
+        sha256,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Binary Structure Templates Parser (PE / ELF / Mach-O / PNG / ZIP / PDF / Protobuf)
+// ---------------------------------------------------------------------------
+
+fn read_u16_le(d: &[u8], off: usize) -> Option<u16> {
+    let b: [u8; 2] = d.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(b))
+}
+
+fn read_u16_be(d: &[u8], off: usize) -> Option<u16> {
+    let b: [u8; 2] = d.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_be_bytes(b))
+}
+
+fn read_u32_le(d: &[u8], off: usize) -> Option<u32> {
+    let b: [u8; 4] = d.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn read_u32_be(d: &[u8], off: usize) -> Option<u32> {
+    let b: [u8; 4] = d.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(b))
+}
+
+fn read_u64_le(d: &[u8], off: usize) -> Option<u64> {
+    let b: [u8; 8] = d.get(off..off + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+fn read_u64_be(d: &[u8], off: usize) -> Option<u64> {
+    let b: [u8; 8] = d.get(off..off + 8)?.try_into().ok()?;
+    Some(u64::from_be_bytes(b))
+}
+
+fn read_u16_endian(d: &[u8], off: usize, big_endian: bool) -> Option<u16> {
+    if big_endian {
+        read_u16_be(d, off)
+    } else {
+        read_u16_le(d, off)
+    }
+}
+
+fn read_u32_endian(d: &[u8], off: usize, big_endian: bool) -> Option<u32> {
+    if big_endian {
+        read_u32_be(d, off)
+    } else {
+        read_u32_le(d, off)
+    }
+}
+
+fn read_u64_endian(d: &[u8], off: usize, big_endian: bool) -> Option<u64> {
+    if big_endian {
+        read_u64_be(d, off)
+    } else {
+        read_u64_le(d, off)
+    }
+}
+
+fn field_node(
+    name: impl Into<String>,
+    offset: u64,
+    length: u64,
+    value_display: impl Into<String>,
+    field_type: impl Into<String>,
+    children: Vec<BinaryFieldNode>,
+) -> BinaryFieldNode {
+    BinaryFieldNode {
+        name: name.into(),
+        offset,
+        length,
+        value_display: value_display.into(),
+        field_type: field_type.into(),
+        children,
+    }
+}
+
+fn format_hex_preview(bytes: &[u8], max_bytes: usize) -> String {
+    use std::fmt::Write as _;
+    let shown = bytes.len().min(max_bytes);
+    let mut out = String::with_capacity(shown * 3 + 4);
+    for (i, &b) in bytes[..shown].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let _ = write!(out, "{b:02X}");
+    }
+    if bytes.len() > shown {
+        out.push_str(" ...");
+    }
+    out
+}
+
+fn parse_pe_structure(data: &[u8]) -> Option<(&'static str, Vec<BinaryFieldNode>)> {
+    if data.len() < 64 || &data[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = read_u32_le(data, 0x3C)? as usize;
+    if e_lfanew.checked_add(24)? > data.len() || &data[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return None;
+    }
+
+    let dos_node = field_node(
+        "DOS Header",
+        0,
+        64,
+        format!("MZ (e_lfanew=0x{e_lfanew:X})"),
+        "struct",
+        vec![
+            field_node("e_magic", 0, 2, "MZ (0x5A4D)", "char[2]", Vec::new()),
+            field_node(
+                "e_lfanew",
+                0x3C,
+                4,
+                format!("0x{e_lfanew:08X}"),
+                "u32",
+                Vec::new(),
+            ),
+        ],
+    );
+
+    let pe_sig = field_node(
+        "PE Signature",
+        e_lfanew as u64,
+        4,
+        "PE\\0\\0",
+        "bytes[4]",
+        Vec::new(),
+    );
+
+    let coff_off = e_lfanew + 4;
+    let machine = read_u16_le(data, coff_off)?;
+    let num_sections = read_u16_le(data, coff_off + 2)?;
+    let timestamp = read_u32_le(data, coff_off + 4)?;
+    let size_of_opt = read_u16_le(data, coff_off + 16)?;
+    let characteristics = read_u16_le(data, coff_off + 18)?;
+
+    let machine_name = match machine {
+        0x014C => "x86 (I386)",
+        0x8664 => "x86_64 (AMD64)",
+        0xAA64 => "ARM64",
+        0x01C0 => "ARM",
+        0x01C4 => "ARMNT",
+        0x5064 => "RISC-V 64",
+        _ => "Unknown",
+    };
+
+    let coff_node = field_node(
+        "COFF File Header",
+        coff_off as u64,
+        20,
+        format!("{machine_name}, {num_sections} section(s)"),
+        "struct",
+        vec![
+            field_node(
+                "Machine",
+                coff_off as u64,
+                2,
+                format!("{machine_name} (0x{machine:04X})"),
+                "u16",
+                Vec::new(),
+            ),
+            field_node(
+                "NumberOfSections",
+                (coff_off + 2) as u64,
+                2,
+                num_sections.to_string(),
+                "u16",
+                Vec::new(),
+            ),
+            field_node(
+                "TimeDateStamp",
+                (coff_off + 4) as u64,
+                4,
+                format!("0x{timestamp:08X}"),
+                "u32",
+                Vec::new(),
+            ),
+            field_node(
+                "SizeOfOptionalHeader",
+                (coff_off + 16) as u64,
+                2,
+                format!("{size_of_opt} B"),
+                "u16",
+                Vec::new(),
+            ),
+            field_node(
+                "Characteristics",
+                (coff_off + 18) as u64,
+                2,
+                format!("0x{characteristics:04X}"),
+                "u16",
+                Vec::new(),
+            ),
+        ],
+    );
+
+    let mut nodes = vec![dos_node, pe_sig, coff_node];
+
+    let opt_off = coff_off + 20;
+    let opt_len = usize::from(size_of_opt);
+    let mut format_label = "PE (Portable Executable)";
+    if opt_len >= 24 && opt_off + opt_len <= data.len() {
+        let opt_magic = read_u16_le(data, opt_off)?;
+        let is_pe32_plus = opt_magic == 0x020B;
+        let magic_label = match opt_magic {
+            0x010B => {
+                format_label = "PE32 (Portable Executable)";
+                "PE32 (0x010B)"
+            }
+            0x020B => {
+                format_label = "PE32+ (64-bit Portable Executable)";
+                "PE32+ (0x020B)"
+            }
+            _ => "Unknown",
+        };
+        let entry_rva = read_u32_le(data, opt_off + 16).unwrap_or(0);
+        let mut opt_children = vec![
+            field_node(
+                "Magic",
+                opt_off as u64,
+                2,
+                magic_label,
+                "u16",
+                Vec::new(),
+            ),
+            field_node(
+                "AddressOfEntryPoint",
+                (opt_off + 16) as u64,
+                4,
+                format!("0x{entry_rva:08X}"),
+                "u32",
+                Vec::new(),
+            ),
+        ];
+        if is_pe32_plus && opt_len >= 32 {
+            let img_base = read_u64_le(data, opt_off + 24).unwrap_or(0);
+            opt_children.push(field_node(
+                "ImageBase",
+                (opt_off + 24) as u64,
+                8,
+                format!("0x{img_base:016X}"),
+                "u64",
+                Vec::new(),
+            ));
+        } else if !is_pe32_plus && opt_len >= 32 {
+            let img_base = read_u32_le(data, opt_off + 28).unwrap_or(0);
+            opt_children.push(field_node(
+                "ImageBase",
+                (opt_off + 28) as u64,
+                4,
+                format!("0x{img_base:08X}"),
+                "u32",
+                Vec::new(),
+            ));
+        }
+        if opt_len >= 70 {
+            let subsystem = read_u16_le(data, opt_off + 68).unwrap_or(0);
+            let sub_name = match subsystem {
+                1 => "Native",
+                2 => "Windows GUI",
+                3 => "Windows CUI",
+                10 => "EFI Application",
+                _ => "Other",
+            };
+            opt_children.push(field_node(
+                "Subsystem",
+                (opt_off + 68) as u64,
+                2,
+                format!("{sub_name} ({subsystem})"),
+                "u16",
+                Vec::new(),
+            ));
+        }
+        nodes.push(field_node(
+            "Optional Header",
+            opt_off as u64,
+            opt_len as u64,
+            magic_label,
+            "struct",
+            opt_children,
+        ));
+    }
+
+    let sec_off = opt_off + opt_len;
+    let sec_count = usize::from(num_sections).min(96);
+    let mut sec_children = Vec::new();
+    for s in 0..sec_count {
+        let entry_off = sec_off + s * 40;
+        if entry_off + 40 > data.len() {
+            break;
+        }
+        let raw_name = &data[entry_off..entry_off + 8];
+        let end_nul = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+        let name = String::from_utf8_lossy(&raw_name[..end_nul]).into_owned();
+        let vsize = read_u32_le(data, entry_off + 8).unwrap_or(0);
+        let vaddr = read_u32_le(data, entry_off + 12).unwrap_or(0);
+        let raw_sz = read_u32_le(data, entry_off + 16).unwrap_or(0);
+        let raw_ptr = read_u32_le(data, entry_off + 20).unwrap_or(0);
+        let sec_chars = read_u32_le(data, entry_off + 36).unwrap_or(0);
+        sec_children.push(field_node(
+            if name.is_empty() {
+                format!("Section #{s}")
+            } else {
+                name
+            },
+            entry_off as u64,
+            40,
+            format!("VA=0x{vaddr:X}, RawSize={raw_sz} B"),
+            "section",
+            vec![
+                field_node(
+                    "VirtualSize",
+                    (entry_off + 8) as u64,
+                    4,
+                    format!("0x{vsize:08X}"),
+                    "u32",
+                    Vec::new(),
+                ),
+                field_node(
+                    "VirtualAddress",
+                    (entry_off + 12) as u64,
+                    4,
+                    format!("0x{vaddr:08X}"),
+                    "u32",
+                    Vec::new(),
+                ),
+                field_node(
+                    "SizeOfRawData",
+                    (entry_off + 16) as u64,
+                    4,
+                    format!("{raw_sz} B"),
+                    "u32",
+                    Vec::new(),
+                ),
+                field_node(
+                    "PointerToRawData",
+                    (entry_off + 20) as u64,
+                    4,
+                    format!("0x{raw_ptr:08X}"),
+                    "u32",
+                    Vec::new(),
+                ),
+                field_node(
+                    "Characteristics",
+                    (entry_off + 36) as u64,
+                    4,
+                    format!("0x{sec_chars:08X}"),
+                    "u32",
+                    Vec::new(),
+                ),
+            ],
+        ));
+    }
+    if !sec_children.is_empty() {
+        let total_sec_bytes = (sec_children.len() * 40) as u64;
+        let count_disp = format!("{} section(s)", sec_children.len());
+        nodes.push(field_node(
+            "Section Table",
+            sec_off as u64,
+            total_sec_bytes,
+            count_disp,
+            "array",
+            sec_children,
+        ));
+    }
+
+    Some((format_label, nodes))
+}
+
+fn parse_elf_structure(data: &[u8]) -> Option<(&'static str, Vec<BinaryFieldNode>)> {
+    if data.len() < 52 || &data[0..4] != b"\x7FELF" {
+        return None;
+    }
+    let class = data[4];
+    let endian = data[5];
+    let version = data[6];
+    let osabi = data[7];
+    let is_64 = match class {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    let big_endian = match endian {
+        1 => false,
+        2 => true,
+        _ => return None,
+    };
+    let hdr_len = if is_64 { 64 } else { 52 };
+    if data.len() < hdr_len {
+        return None;
+    }
+
+    let e_type = read_u16_endian(data, 16, big_endian)?;
+    let e_machine = read_u16_endian(data, 18, big_endian)?;
+    let (e_entry, e_phoff, e_shoff, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx) =
+        if is_64 {
+            (
+                read_u64_endian(data, 24, big_endian)?,
+                read_u64_endian(data, 32, big_endian)?,
+                read_u64_endian(data, 40, big_endian)?,
+                read_u16_endian(data, 54, big_endian)?,
+                read_u16_endian(data, 56, big_endian)?,
+                read_u16_endian(data, 58, big_endian)?,
+                read_u16_endian(data, 60, big_endian)?,
+                read_u16_endian(data, 62, big_endian)?,
+            )
+        } else {
+            (
+                u64::from(read_u32_endian(data, 24, big_endian)?),
+                u64::from(read_u32_endian(data, 28, big_endian)?),
+                u64::from(read_u32_endian(data, 32, big_endian)?),
+                read_u16_endian(data, 42, big_endian)?,
+                read_u16_endian(data, 44, big_endian)?,
+                read_u16_endian(data, 46, big_endian)?,
+                read_u16_endian(data, 48, big_endian)?,
+                read_u16_endian(data, 50, big_endian)?,
+            )
+        };
+
+    let type_name = match e_type {
+        1 => "Relocatable (ET_REL)",
+        2 => "Executable (ET_EXEC)",
+        3 => "Shared Object / PIE (ET_DYN)",
+        4 => "Core Dump (ET_CORE)",
+        _ => "Other",
+    };
+    let arch_name = match e_machine {
+        0x03 => "x86",
+        0x28 => "ARM",
+        0x3E => "x86_64",
+        0xB7 => "AArch64",
+        0xF3 => "RISC-V",
+        _ => "Unknown",
+    };
+
+    let ident_node = field_node(
+        "ELF Identification (e_ident)",
+        0,
+        16,
+        format!(
+            "{} {}",
+            if is_64 { "ELF64" } else { "ELF32" },
+            if big_endian { "Big-Endian" } else { "Little-Endian" }
+        ),
+        "struct",
+        vec![
+            field_node("Magic", 0, 4, "7F 45 4C 46 (\\x7FELF)", "bytes[4]", Vec::new()),
+            field_node(
+                "Class",
+                4,
+                1,
+                if is_64 { "64-bit (2)" } else { "32-bit (1)" },
+                "u8",
+                Vec::new(),
+            ),
+            field_node(
+                "Data",
+                5,
+                1,
+                if big_endian {
+                    "Big-Endian (2)"
+                } else {
+                    "Little-Endian (1)"
+                },
+                "u8",
+                Vec::new(),
+            ),
+            field_node("Version", 6, 1, version.to_string(), "u8", Vec::new()),
+            field_node("OS/ABI", 7, 1, format!("0x{osabi:02X}"), "u8", Vec::new()),
+        ],
+    );
+
+    let header_node = field_node(
+        "ELF Header",
+        0,
+        hdr_len as u64,
+        format!("{type_name}, {arch_name}"),
+        "struct",
+        vec![
+            field_node("e_type", 16, 2, type_name, "u16", Vec::new()),
+            field_node(
+                "e_machine",
+                18,
+                2,
+                format!("{arch_name} (0x{e_machine:04X})"),
+                "u16",
+                Vec::new(),
+            ),
+            field_node(
+                "e_entry",
+                24,
+                if is_64 { 8 } else { 4 },
+                format!("0x{e_entry:X}"),
+                if is_64 { "u64" } else { "u32" },
+                Vec::new(),
+            ),
+            field_node(
+                "e_phoff",
+                if is_64 { 32 } else { 28 },
+                if is_64 { 8 } else { 4 },
+                format!("0x{e_phoff:X} ({e_phnum} entries)"),
+                if is_64 { "u64" } else { "u32" },
+                Vec::new(),
+            ),
+            field_node(
+                "e_shoff",
+                if is_64 { 40 } else { 32 },
+                if is_64 { 8 } else { 4 },
+                format!("0x{e_shoff:X} ({e_shnum} entries)"),
+                if is_64 { "u64" } else { "u32" },
+                Vec::new(),
+            ),
+        ],
+    );
+
+    let mut nodes = vec![ident_node, header_node];
+
+    // Program Headers
+    let ph_ent = usize::from(e_phentsize);
+    let min_ph = if is_64 { 56 } else { 32 };
+    if e_phoff > 0 && ph_ent >= min_ph && e_phnum > 0 {
+        if let Ok(ph_base) = usize::try_from(e_phoff) {
+            let mut ph_children = Vec::new();
+            for i in 0..usize::from(e_phnum).min(64) {
+                let Some(off) = ph_base.checked_add(i.saturating_mul(ph_ent)) else {
+                    break;
+                };
+                if off + min_ph > data.len() {
+                    break;
+                }
+                let p_type = read_u32_endian(data, off, big_endian).unwrap_or(0);
+                let p_type_name = match p_type {
+                    0 => "PT_NULL",
+                    1 => "PT_LOAD",
+                    2 => "PT_DYNAMIC",
+                    3 => "PT_INTERP",
+                    4 => "PT_NOTE",
+                    6 => "PT_PHDR",
+                    7 => "PT_TLS",
+                    0x6474_E551 => "PT_GNU_STACK",
+                    0x6474_E552 => "PT_GNU_RELRO",
+                    _ => "PT_OTHER",
+                };
+                let (p_offset, p_vaddr, p_filesz) = if is_64 {
+                    (
+                        read_u64_endian(data, off + 8, big_endian).unwrap_or(0),
+                        read_u64_endian(data, off + 16, big_endian).unwrap_or(0),
+                        read_u64_endian(data, off + 32, big_endian).unwrap_or(0),
+                    )
+                } else {
+                    (
+                        u64::from(read_u32_endian(data, off + 4, big_endian).unwrap_or(0)),
+                        u64::from(read_u32_endian(data, off + 8, big_endian).unwrap_or(0)),
+                        u64::from(read_u32_endian(data, off + 16, big_endian).unwrap_or(0)),
+                    )
+                };
+                ph_children.push(field_node(
+                    format!("PHDR #{i} ({p_type_name})"),
+                    off as u64,
+                    ph_ent as u64,
+                    format!("Off=0x{p_offset:X}, VAddr=0x{p_vaddr:X}, FileSz={p_filesz} B"),
+                    "program_header",
+                    Vec::new(),
+                ));
+            }
+            if !ph_children.is_empty() {
+                let total = (ph_children.len() * ph_ent) as u64;
+                let disp = format!("{} header(s)", ph_children.len());
+                nodes.push(field_node("Program Headers", e_phoff, total, disp, "array", ph_children));
+            }
+        }
+    }
+
+    // Section Headers (resolving names from `.shstrtab` when resident in buffer)
+    let sh_ent = usize::from(e_shentsize);
+    let min_sh = if is_64 { 64 } else { 40 };
+    if e_shoff > 0 && sh_ent >= min_sh && e_shnum > 0 {
+        if let Ok(sh_base) = usize::try_from(e_shoff) {
+            let shstrtab: Option<&[u8]> = if e_shstrndx < e_shnum {
+                sh_base
+                    .checked_add(usize::from(e_shstrndx).saturating_mul(sh_ent))
+                    .filter(|&o| o + min_sh <= data.len())
+                    .and_then(|o| {
+                        let (str_off, str_sz) = if is_64 {
+                            (
+                                usize::try_from(read_u64_endian(data, o + 24, big_endian)?).ok()?,
+                                usize::try_from(read_u64_endian(data, o + 32, big_endian)?).ok()?,
+                            )
+                        } else {
+                            (
+                                read_u32_endian(data, o + 16, big_endian)? as usize,
+                                read_u32_endian(data, o + 20, big_endian)? as usize,
+                            )
+                        };
+                        data.get(str_off..str_off.checked_add(str_sz)?)
+                    })
+            } else {
+                None
+            };
+
+            let mut sh_children = Vec::new();
+            for i in 0..usize::from(e_shnum).min(64) {
+                let Some(off) = sh_base.checked_add(i.saturating_mul(sh_ent)) else {
+                    break;
+                };
+                if off + min_sh > data.len() {
+                    break;
+                }
+                let sh_name_off = read_u32_endian(data, off, big_endian).unwrap_or(0) as usize;
+                let sh_type = read_u32_endian(data, off + 4, big_endian).unwrap_or(0);
+                let (sh_offset, sh_size) = if is_64 {
+                    (
+                        read_u64_endian(data, off + 24, big_endian).unwrap_or(0),
+                        read_u64_endian(data, off + 32, big_endian).unwrap_or(0),
+                    )
+                } else {
+                    (
+                        u64::from(read_u32_endian(data, off + 16, big_endian).unwrap_or(0)),
+                        u64::from(read_u32_endian(data, off + 20, big_endian).unwrap_or(0)),
+                    )
+                };
+                let sec_name = shstrtab
+                    .and_then(|tbl| tbl.get(sh_name_off..))
+                    .map(|slice| {
+                        let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                        String::from_utf8_lossy(&slice[..nul]).into_owned()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Section #{i}"));
+                sh_children.push(field_node(
+                    sec_name,
+                    off as u64,
+                    sh_ent as u64,
+                    format!("Type={sh_type}, Off=0x{sh_offset:X}, Size={sh_size} B"),
+                    "section_header",
+                    Vec::new(),
+                ));
+            }
+            if !sh_children.is_empty() {
+                let total = (sh_children.len() * sh_ent) as u64;
+                let disp = format!("{} section(s)", sh_children.len());
+                nodes.push(field_node("Section Headers", e_shoff, total, disp, "array", sh_children));
+            }
+        }
+    }
+
+    let label = if is_64 {
+        "ELF64 (Executable and Linkable Format)"
+    } else {
+        "ELF32 (Executable and Linkable Format)"
+    };
+    Some((label, nodes))
+}
+
+fn macho_cpu_name(cputype: u32) -> &'static str {
+    match cputype {
+        0x0000_0007 => "x86",
+        0x0100_0007 => "x86_64",
+        0x0000_000C => "ARM",
+        0x0100_000C => "ARM64",
+        0x0000_0012 => "PowerPC",
+        0x0100_0012 => "PowerPC64",
+        _ => "Unknown",
+    }
+}
+
+fn parse_macho_structure(data: &[u8]) -> Option<(&'static str, Vec<BinaryFieldNode>)> {
+    if data.len() < 8 {
+        return None;
+    }
+    let magic_be = read_u32_be(data, 0)?;
+    // Universal / Fat Mach-O (`0xCAFEBABE`): guard against Java `.class` files (major version >= 45).
+    if magic_be == 0xCAFE_BABE {
+        let nfat_arch = read_u32_be(data, 4)?;
+        if nfat_arch == 0 || nfat_arch > 32 || data.len() < 8 + (nfat_arch as usize) * 20 {
+            return None;
+        }
+        let mut arch_nodes = Vec::new();
+        for i in 0..(nfat_arch as usize) {
+            let off = 8 + i * 20;
+            let cputype = read_u32_be(data, off)?;
+            let slice_off = read_u32_be(data, off + 8)?;
+            let slice_sz = read_u32_be(data, off + 12)?;
+            arch_nodes.push(field_node(
+                format!("Arch #{i} ({})", macho_cpu_name(cputype)),
+                off as u64,
+                20,
+                format!("Offset=0x{slice_off:X}, Size={slice_sz} B"),
+                "fat_arch",
+                Vec::new(),
+            ));
+        }
+        let header = field_node(
+            "Fat Header",
+            0,
+            8,
+            format!("0xCAFEBABE ({nfat_arch} architecture(s))"),
+            "struct",
+            vec![
+                field_node("magic", 0, 4, "0xCAFEBABE", "u32", Vec::new()),
+                field_node("nfat_arch", 4, 4, nfat_arch.to_string(), "u32", Vec::new()),
+            ],
+        );
+        return Some((
+            "Mach-O Universal (Fat Binary)",
+            vec![
+                header,
+                field_node(
+                    "Fat Architectures",
+                    8,
+                    (arch_nodes.len() * 20) as u64,
+                    format!("{nfat_arch} slice(s)"),
+                    "array",
+                    arch_nodes,
+                ),
+            ],
+        ));
+    }
+
+    let (is_64, big_endian) = match magic_be {
+        0xFEED_FACE => (false, true),
+        0xCEFA_EDFE => (false, false),
+        0xFEED_FACF => (true, true),
+        0xCFFA_EDFE => (true, false),
+        _ => return None,
+    };
+    let hdr_len = if is_64 { 32 } else { 28 };
+    if data.len() < hdr_len {
+        return None;
+    }
+    let cputype = read_u32_endian(data, 4, big_endian)?;
+    let cpusubtype = read_u32_endian(data, 8, big_endian)?;
+    let filetype = read_u32_endian(data, 12, big_endian)?;
+    let ncmds = read_u32_endian(data, 16, big_endian)?;
+    let sizeofcmds = read_u32_endian(data, 20, big_endian)?;
+    let flags = read_u32_endian(data, 24, big_endian)?;
+
+    let cpu_label = macho_cpu_name(cputype);
+    let ft_label = match filetype {
+        1 => "MH_OBJECT",
+        2 => "MH_EXECUTE",
+        6 => "MH_DYLIB",
+        7 => "MH_DYLINKER",
+        8 => "MH_BUNDLE",
+        _ => "MH_OTHER",
+    };
+
+    let header_node = field_node(
+        "Mach-O Header",
+        0,
+        hdr_len as u64,
+        format!("{cpu_label}, {ft_label}, {ncmds} load cmd(s)"),
+        "struct",
+        vec![
+            field_node("magic", 0, 4, format!("0x{magic_be:08X}"), "u32", Vec::new()),
+            field_node(
+                "cputype",
+                4,
+                4,
+                format!("{cpu_label} (0x{cputype:08X})"),
+                "u32",
+                Vec::new(),
+            ),
+            field_node(
+                "cpusubtype",
+                8,
+                4,
+                format!("0x{cpusubtype:08X}"),
+                "u32",
+                Vec::new(),
+            ),
+            field_node(
+                "filetype",
+                12,
+                4,
+                format!("{ft_label} ({filetype})"),
+                "u32",
+                Vec::new(),
+            ),
+            field_node("ncmds", 16, 4, ncmds.to_string(), "u32", Vec::new()),
+            field_node(
+                "sizeofcmds",
+                20,
+                4,
+                format!("{sizeofcmds} B"),
+                "u32",
+                Vec::new(),
+            ),
+            field_node("flags", 24, 4, format!("0x{flags:08X}"), "u32", Vec::new()),
+        ],
+    );
+
+    let mut lc_children = Vec::new();
+    let mut pos = hdr_len;
+    let lc_limit = hdr_len.saturating_add(sizeofcmds as usize).min(data.len());
+    for i in 0..(ncmds as usize).min(64) {
+        if pos + 8 > lc_limit {
+            break;
+        }
+        let cmd = read_u32_endian(data, pos, big_endian).unwrap_or(0);
+        let cmdsize = read_u32_endian(data, pos + 4, big_endian).unwrap_or(0) as usize;
+        if cmdsize < 8 || pos + cmdsize > data.len() {
+            break;
+        }
+        let cmd_name = match cmd {
+            0x01 => "LC_SEGMENT",
+            0x02 => "LC_SYMTAB",
+            0x0B => "LC_DYSYMTAB",
+            0x0C => "LC_LOAD_DYLIB",
+            0x0D => "LC_ID_DYLIB",
+            0x0E => "LC_LOAD_DYLINKER",
+            0x19 => "LC_SEGMENT_64",
+            0x1B => "LC_UUID",
+            0x1D => "LC_CODE_SIGNATURE",
+            0x8000_0028 => "LC_MAIN",
+            0x32 => "LC_BUILD_VERSION",
+            _ => "LC_OTHER",
+        };
+        let extra = if (cmd == 0x01 || cmd == 0x19) && cmdsize >= 24 {
+            let seg_raw = &data[pos + 8..pos + 24];
+            let nul = seg_raw.iter().position(|&b| b == 0).unwrap_or(16);
+            let seg = String::from_utf8_lossy(&seg_raw[..nul]);
+            format!(" {seg}")
+        } else {
+            String::new()
+        };
+        lc_children.push(field_node(
+            format!("Cmd #{i} {cmd_name}{extra}"),
+            pos as u64,
+            cmdsize as u64,
+            format!("cmd=0x{cmd:X}, size={cmdsize} B"),
+            "load_command",
+            Vec::new(),
+        ));
+        pos += cmdsize;
+    }
+
+    let mut nodes = vec![header_node];
+    if !lc_children.is_empty() {
+        let disp = format!("{} command(s)", lc_children.len());
+        nodes.push(field_node(
+            "Load Commands",
+            hdr_len as u64,
+            u64::from(sizeofcmds),
+            disp,
+            "array",
+            lc_children,
+        ));
+    }
+    let label = if is_64 {
+        "Mach-O 64-bit"
+    } else {
+        "Mach-O 32-bit"
+    };
+    Some((label, nodes))
+}
+
+fn parse_png_structure(data: &[u8]) -> Option<(&'static str, Vec<BinaryFieldNode>)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1A\n";
+    if data.len() < 8 || &data[0..8] != PNG_SIG {
+        return None;
+    }
+    let sig_node = field_node(
+        "PNG Signature",
+        0,
+        8,
+        "89 50 4E 47 0D 0A 1A 0A",
+        "bytes[8]",
+        Vec::new(),
+    );
+    let mut chunks = Vec::new();
+    let mut pos = 8usize;
+    while pos + 12 <= data.len() && chunks.len() < 128 {
+        let chunk_len = read_u32_be(data, pos)? as usize;
+        let chunk_type = std::str::from_utf8(&data[pos + 4..pos + 8])
+            .unwrap_or("????")
+            .to_string();
+        let data_start = pos + 8;
+        let Some(crc_off) = data_start.checked_add(chunk_len) else {
+            break;
+        };
+        let total_len = 12u64.saturating_add(chunk_len as u64);
+        let crc_opt = if crc_off + 4 <= data.len() {
+            read_u32_be(data, crc_off)
+        } else {
+            None
+        };
+        let mut children = vec![
+            field_node("Length", pos as u64, 4, format!("{chunk_len} B"), "u32", Vec::new()),
+            field_node("Type", (pos + 4) as u64, 4, &chunk_type, "char[4]", Vec::new()),
+        ];
+        if chunk_type == "IHDR" && chunk_len == 13 && data_start + 13 <= data.len() {
+            let w = read_u32_be(data, data_start).unwrap_or(0);
+            let h = read_u32_be(data, data_start + 4).unwrap_or(0);
+            let bit_depth = data[data_start + 8];
+            let color_type = data[data_start + 9];
+            let color_name = match color_type {
+                0 => "Grayscale",
+                2 => "RGB",
+                3 => "Indexed",
+                4 => "Grayscale+Alpha",
+                6 => "RGBA",
+                _ => "Unknown",
+            };
+            let interlace = data[data_start + 12];
+            children.push(field_node("Width", data_start as u64, 4, format!("{w} px"), "u32", Vec::new()));
+            children.push(field_node("Height", (data_start + 4) as u64, 4, format!("{h} px"), "u32", Vec::new()));
+            children.push(field_node("BitDepth", (data_start + 8) as u64, 1, bit_depth.to_string(), "u8", Vec::new()));
+            children.push(field_node(
+                "ColorType",
+                (data_start + 9) as u64,
+                1,
+                format!("{color_name} ({color_type})"),
+                "u8",
+                Vec::new(),
+            ));
+            children.push(field_node("Interlace", (data_start + 12) as u64, 1, interlace.to_string(), "u8", Vec::new()));
+        }
+        let crc_disp = match crc_opt {
+            Some(crc) => {
+                children.push(field_node(
+                    "CRC-32",
+                    crc_off as u64,
+                    4,
+                    format!("0x{crc:08X}"),
+                    "u32",
+                    Vec::new(),
+                ));
+                format!("{chunk_len} B, CRC=0x{crc:08X}")
+            }
+            None => format!("{chunk_len} B (truncated)"),
+        };
+        chunks.push(field_node(
+            format!("Chunk {chunk_type}"),
+            pos as u64,
+            total_len,
+            crc_disp,
+            "chunk",
+            children,
+        ));
+        if chunk_type == "IEND" || crc_opt.is_none() {
+            break;
+        }
+        pos = crc_off + 4;
+    }
+
+    let mut nodes = vec![sig_node];
+    if !chunks.is_empty() {
+        let disp = format!("{} chunk(s)", chunks.len());
+        nodes.push(field_node(
+            "PNG Chunks",
+            8,
+            data.len().saturating_sub(8) as u64,
+            disp,
+            "array",
+            chunks,
+        ));
+    }
+    Some(("PNG Image", nodes))
+}
+
+fn find_zip_eocd(tail: &[u8]) -> Option<usize> {
+    if tail.len() < 22 {
+        return None;
+    }
+    let mut i = tail.len() - 22;
+    loop {
+        if &tail[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = read_u16_le(tail, i + 20)? as usize;
+            if i + 22 + comment_len == tail.len() {
+                return Some(i);
+            }
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    None
+}
+
+fn parse_zip_structure(
+    head: &[u8],
+    tail: &[u8],
+    tail_offset: u64,
+) -> Option<(&'static str, Vec<BinaryFieldNode>)> {
+    let starts_with_pk = head.len() >= 4
+        && (&head[0..4] == b"PK\x03\x04" || &head[0..4] == b"PK\x05\x06");
+    let eocd_rel = find_zip_eocd(tail);
+    if !starts_with_pk && eocd_rel.is_none() {
+        return None;
+    }
+
+    let mut nodes = Vec::new();
+    // Parse contiguous Local File Headers from offset 0 (up to 64 entries)
+    let mut local_entries = Vec::new();
+    let mut pos = 0usize;
+    while pos + 30 <= head.len() && &head[pos..pos + 4] == b"PK\x03\x04" && local_entries.len() < 64
+    {
+        let flags = read_u16_le(head, pos + 6).unwrap_or(0);
+        let method = read_u16_le(head, pos + 8).unwrap_or(0);
+        let crc = read_u32_le(head, pos + 14).unwrap_or(0);
+        let comp_sz = read_u32_le(head, pos + 18).unwrap_or(0) as usize;
+        let uncomp_sz = read_u32_le(head, pos + 22).unwrap_or(0);
+        let name_len = read_u16_le(head, pos + 26).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(head, pos + 28).unwrap_or(0) as usize;
+        let hdr_end = pos + 30 + name_len + extra_len;
+        if hdr_end > head.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&head[pos + 30..pos + 30 + name_len]).into_owned();
+        let method_name = match method {
+            0 => "Stored",
+            8 => "Deflate",
+            9 => "Deflate64",
+            12 => "BZip2",
+            14 => "LZMA",
+            93 => "Zstd",
+            _ => "Other",
+        };
+        local_entries.push(field_node(
+            if name.is_empty() {
+                format!("Entry #{}", local_entries.len())
+            } else {
+                name
+            },
+            pos as u64,
+            (30 + name_len + extra_len) as u64,
+            format!("{method_name}, {comp_sz} -> {uncomp_sz} B, CRC=0x{crc:08X}"),
+            "local_file_header",
+            vec![
+                field_node(
+                    "CompressionMethod",
+                    (pos + 8) as u64,
+                    2,
+                    format!("{method_name} ({method})"),
+                    "u16",
+                    Vec::new(),
+                ),
+                field_node(
+                    "CRC-32",
+                    (pos + 14) as u64,
+                    4,
+                    format!("0x{crc:08X}"),
+                    "u32",
+                    Vec::new(),
+                ),
+                field_node(
+                    "CompressedSize",
+                    (pos + 18) as u64,
+                    4,
+                    format!("{comp_sz} B"),
+                    "u32",
+                    Vec::new(),
+                ),
+                field_node(
+                    "UncompressedSize",
+                    (pos + 22) as u64,
+                    4,
+                    format!("{uncomp_sz} B"),
+                    "u32",
+                    Vec::new(),
+                ),
+            ],
+        ));
+        // If data-descriptor bit (bit 3) is set and compressed size is 0, cannot skip blindly.
+        if (flags & 0x0008) != 0 && comp_sz == 0 {
+            break;
+        }
+        let Some(next) = hdr_end.checked_add(comp_sz) else {
+            break;
+        };
+        pos = next;
+    }
+
+    if !local_entries.is_empty() {
+        let disp = format!("{} entry header(s)", local_entries.len());
+        nodes.push(field_node(
+            "Local File Headers",
+            0,
+            pos as u64,
+            disp,
+            "array",
+            local_entries,
+        ));
+    }
+
+    if let Some(eocd_pos) = eocd_rel {
+        let disk_no = read_u16_le(tail, eocd_pos + 4).unwrap_or(0);
+        let disk_entries = read_u16_le(tail, eocd_pos + 8).unwrap_or(0);
+        let total_entries = read_u16_le(tail, eocd_pos + 10).unwrap_or(0);
+        let cd_size = read_u32_le(tail, eocd_pos + 12).unwrap_or(0);
+        let cd_offset = read_u32_le(tail, eocd_pos + 16).unwrap_or(0);
+        let comment_len = read_u16_le(tail, eocd_pos + 20).unwrap_or(0);
+        let abs_eocd = tail_offset + eocd_pos as u64;
+        nodes.push(field_node(
+            "End of Central Directory (EOCD)",
+            abs_eocd,
+            22 + u64::from(comment_len),
+            format!("{total_entries} entries, CD @ 0x{cd_offset:X} ({cd_size} B)"),
+            "struct",
+            vec![
+                field_node("DiskNumber", abs_eocd + 4, 2, disk_no.to_string(), "u16", Vec::new()),
+                field_node("EntriesOnDisk", abs_eocd + 8, 2, disk_entries.to_string(), "u16", Vec::new()),
+                field_node("TotalEntries", abs_eocd + 10, 2, total_entries.to_string(), "u16", Vec::new()),
+                field_node("CentralDirSize", abs_eocd + 12, 4, format!("{cd_size} B"), "u32", Vec::new()),
+                field_node("CentralDirOffset", abs_eocd + 16, 4, format!("0x{cd_offset:08X}"), "u32", Vec::new()),
+                field_node("CommentLength", abs_eocd + 20, 2, format!("{comment_len} B"), "u16", Vec::new()),
+            ],
+        ));
+    }
+
+    Some(("ZIP Archive", nodes))
+}
+
+fn parse_pdf_structure(
+    head: &[u8],
+    tail: &[u8],
+    tail_offset: u64,
+) -> Option<(&'static str, Vec<BinaryFieldNode>)> {
+    let scan_len = head.len().min(1024);
+    let hdr_pos = head[..scan_len]
+        .windows(5)
+        .position(|w| w == b"%PDF-")?;
+    let line_end = head[hdr_pos..head.len().min(hdr_pos + 32)]
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(head.len().min(hdr_pos + 16) - hdr_pos);
+    let hdr_text = String::from_utf8_lossy(&head[hdr_pos..hdr_pos + line_end]).into_owned();
+    let version = hdr_text.strip_prefix("%PDF-").unwrap_or("").trim().to_string();
+
+    let header_node = field_node(
+        "PDF Header",
+        hdr_pos as u64,
+        line_end as u64,
+        format!("PDF {version}"),
+        "header",
+        vec![field_node(
+            "Version",
+            (hdr_pos + 5) as u64,
+            line_end.saturating_sub(5) as u64,
+            version,
+            "ascii",
+            Vec::new(),
+        )],
+    );
+
+    let mut nodes = vec![header_node];
+
+    // Count indirect object markers ` obj` in head buffer as a structural overview
+    let obj_count = head.windows(4).filter(|w| *w == b" obj").count();
+    nodes.push(field_node(
+        "Indirect Objects (Scanned)",
+        hdr_pos as u64,
+        head.len().saturating_sub(hdr_pos) as u64,
+        format!("{obj_count} object(s) in inspected window"),
+        "summary",
+        Vec::new(),
+    ));
+
+    // Parse trailer / startxref / %%EOF from tail
+    let tail_str = String::from_utf8_lossy(tail);
+    let mut trailer_children = Vec::new();
+    let mut trailer_start_rel: Option<usize> = None;
+
+    if let Some(tpos) = tail_str.rfind("trailer") {
+        trailer_start_rel = Some(tpos);
+        let tslice = &tail_str[tpos..];
+        for key in ["/Size", "/Root", "/Info", "/Encrypt"] {
+            if let Some(kpos) = tslice.find(key) {
+                let after = tslice[kpos + key.len()..].trim_start();
+                let val_end = after
+                    .find(|c: char| c == '/' || c == '>' || c == '\r' || c == '\n')
+                    .unwrap_or(after.len().min(40));
+                let val = after[..val_end].trim();
+                if !val.is_empty() {
+                    trailer_children.push(field_node(
+                        key,
+                        tail_offset + (tpos + kpos) as u64,
+                        (key.len() + val_end) as u64,
+                        val,
+                        "pdf_dict_entry",
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(spos) = tail_str.rfind("startxref") {
+        trailer_start_rel = Some(trailer_start_rel.map_or(spos, |prev| prev.min(spos)));
+        let after = tail_str[spos + "startxref".len()..].trim_start();
+        let xref_off = after
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !xref_off.is_empty() {
+            trailer_children.push(field_node(
+                "startxref",
+                tail_offset + spos as u64,
+                ("startxref".len() + xref_off.len() + 1) as u64,
+                xref_off,
+                "u64",
+                Vec::new(),
+            ));
+        }
+    }
+    if let Some(epos) = tail_str.rfind("%%EOF") {
+        trailer_children.push(field_node(
+            "EOF Marker",
+            tail_offset + epos as u64,
+            5,
+            "%%EOF",
+            "ascii",
+            Vec::new(),
+        ));
+    }
+    if let Some(t_rel) = trailer_start_rel {
+        nodes.push(field_node(
+            "PDF Trailer",
+            tail_offset + t_rel as u64,
+            (tail.len() - t_rel) as u64,
+            format!("{} trailer field(s)", trailer_children.len()),
+            "trailer",
+            trailer_children,
+        ));
+    }
+
+    Some(("PDF Document", nodes))
+}
+
+fn read_protobuf_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let &b = data.get(*pos)?;
+        *pos += 1;
+        result |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn parse_protobuf_fields(
+    data: &[u8],
+    base_offset: u64,
+    depth: usize,
+) -> Option<Vec<BinaryFieldNode>> {
+    if data.is_empty() || depth > 4 {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut fields = Vec::new();
+    while pos < data.len() && fields.len() < 128 {
+        let field_start = pos;
+        let tag = read_protobuf_varint(data, &mut pos)?;
+        let field_num = tag >> 3;
+        let wire_type = (tag & 0x07) as u8;
+        if field_num == 0 || field_num > 536_870_911 {
+            return None;
+        }
+        let (field_type, value_display, children) = match wire_type {
+            0 => {
+                let val = read_protobuf_varint(data, &mut pos)?;
+                ("varint", format!("{val} (0x{val:X})"), Vec::new())
+            }
+            1 => {
+                let val = read_u64_le(data, pos)?;
+                pos += 8;
+                (
+                    "fixed64",
+                    format!("0x{val:016X} (f64={:.4})", f64::from_bits(val)),
+                    Vec::new(),
+                )
+            }
+            2 => {
+                let len_u64 = read_protobuf_varint(data, &mut pos)?;
+                let len = usize::try_from(len_u64).ok()?;
+                let end = pos.checked_add(len)?;
+                if end > data.len() {
+                    return None;
+                }
+                let payload = &data[pos..end];
+                let payload_abs = base_offset + pos as u64;
+                pos = end;
+                let printable_utf8 = std::str::from_utf8(payload).ok().filter(|s| {
+                    !s.is_empty()
+                        && s.chars()
+                            .all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                });
+                if let Some(text) = printable_utf8 {
+                    let preview: String = text.chars().take(48).collect();
+                    let suffix = if text.chars().count() > 48 { "..." } else { "" };
+                    (
+                        "length-delimited",
+                        format!("\"{preview}{suffix}\" ({len} B)"),
+                        Vec::new(),
+                    )
+                } else if depth < 4 && payload.len() >= 2 {
+                    if let Some(nested) = parse_protobuf_fields(payload, payload_abs, depth + 1) {
+                        (
+                            "length-delimited",
+                            format!("{len} B (nested message, {} field(s))", nested.len()),
+                            nested,
+                        )
+                    } else {
+                        (
+                            "length-delimited",
+                            format!("{len} B [{}]", format_hex_preview(payload, 12)),
+                            Vec::new(),
+                        )
+                    }
+                } else {
+                    (
+                        "length-delimited",
+                        format!("{len} B [{}]", format_hex_preview(payload, 12)),
+                        Vec::new(),
+                    )
+                }
+            }
+            5 => {
+                let val = read_u32_le(data, pos)?;
+                pos += 4;
+                (
+                    "fixed32",
+                    format!("0x{val:08X} (f32={:.4})", f32::from_bits(val)),
+                    Vec::new(),
+                )
+            }
+            _ => return None,
+        };
+        fields.push(field_node(
+            format!("Field #{field_num}"),
+            base_offset + field_start as u64,
+            (pos - field_start) as u64,
+            value_display,
+            field_type,
+            children,
+        ));
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    // Require exact coverage (or cap reached after consuming most of buffer) so arbitrary noise does not false-positive.
+    if pos == data.len() || (fields.len() == 128 && pos * 5 >= data.len() * 4) {
+        Some(fields)
+    } else {
+        None
+    }
+}
+
+fn inspect_binary_structure_with_tail(
+    head: &[u8],
+    tail: &[u8],
+    tail_offset: u64,
+    file_size: u64,
+) -> BinaryStructureReport {
+    if let Some((fmt, nodes)) = parse_pe_structure(head)
+        .or_else(|| parse_elf_structure(head))
+        .or_else(|| parse_macho_structure(head))
+        .or_else(|| parse_png_structure(head))
+        .or_else(|| parse_zip_structure(head, tail, tail_offset))
+        .or_else(|| parse_pdf_structure(head, tail, tail_offset))
+    {
+        return BinaryStructureReport {
+            format_name: fmt.to_string(),
+            file_size,
+            nodes,
+        };
+    }
+
+    if head.len() >= 2 && (head.len() as u64) == file_size {
+        if let Some(proto_nodes) = parse_protobuf_fields(head, 0, 0) {
+            return BinaryStructureReport {
+                format_name: "Protobuf (Wire Format)".to_string(),
+                file_size,
+                nodes: proto_nodes,
+            };
+        }
+    }
+
+    let nodes = if head.is_empty() {
+        Vec::new()
+    } else {
+        let preview_len = head.len().min(16);
+        vec![field_node(
+            "Header Bytes",
+            0,
+            preview_len as u64,
+            format_hex_preview(head, 16),
+            "bytes",
+            Vec::new(),
+        )]
+    };
+    BinaryStructureReport {
+        format_name: "Raw Binary".to_string(),
+        file_size,
+        nodes,
+    }
+}
+
+/// Inspects an in-memory binary buffer against built-in structure templates
+/// (PE, ELF, Mach-O, PNG, ZIP, PDF, and Protobuf wire format).
+pub fn inspect_binary_structure_bytes(data: &[u8], file_size: u64) -> BinaryStructureReport {
+    let tail_start = data.len().saturating_sub(MAX_STRUCTURE_TAIL_BYTES);
+    inspect_binary_structure_with_tail(data, &data[tail_start..], tail_start as u64, file_size)
+}
+
+/// Inspects a binary file on disk against built-in structure templates
+/// (PE, ELF, Mach-O, PNG, ZIP, PDF, and Protobuf wire format) using bounded head/tail reads.
+pub fn inspect_binary_structure(path: &Path) -> CoreResult<BinaryStructureReport> {
+    validate_path(path)?;
+    if !path.is_file() {
+        return Err(CoreError::NotFound(path.display().to_string()));
+    }
+    let mut f = File::open(path)?;
+    let file_size = f.metadata()?.len();
+    let head_len = (file_size as usize).min(MAX_STRUCTURE_HEAD_BYTES);
+    let mut head = vec![0u8; head_len];
+    let got_head = read_up_to(&mut f, &mut head)?;
+    head.truncate(got_head);
+
+    if file_size <= MAX_STRUCTURE_HEAD_BYTES as u64 {
+        let tail_start = head.len().saturating_sub(MAX_STRUCTURE_TAIL_BYTES);
+        return Ok(inspect_binary_structure_with_tail(
+            &head,
+            &head[tail_start..],
+            tail_start as u64,
+            file_size,
+        ));
+    }
+
+    let tail_offset = file_size.saturating_sub(MAX_STRUCTURE_TAIL_BYTES as u64);
+    f.seek(SeekFrom::Start(tail_offset))?;
+    let tail_len = (file_size - tail_offset) as usize;
+    let mut tail = vec![0u8; tail_len];
+    let got_tail = read_up_to(&mut f, &mut tail)?;
+    tail.truncate(got_tail);
+
+    Ok(inspect_binary_structure_with_tail(
+        &head,
+        &tail,
+        tail_offset,
+        file_size,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1492,6 +3085,190 @@ mod tests {
         );
         assert_eq!(scan.left_size, a.len() as u64);
         assert_eq!(scan.right_size, b.len() as u64);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn applies_hex_replace_insert_delete_atomically_with_bounds_checks() {
+        let tmp = tmp_dir("hex_edits");
+        let p = tmp.join("payload.bin");
+        std::fs::write(&p, b"ABCDEF").unwrap();
+
+        let res = apply_hex_edits(
+            &p,
+            &[
+                HexEditOp::Replace {
+                    offset: 1,
+                    bytes: b"bc".to_vec(),
+                },
+                HexEditOp::Insert {
+                    offset: 3,
+                    bytes: b"123".to_vec(),
+                },
+                HexEditOp::Delete {
+                    offset: 0,
+                    length: 1,
+                },
+            ],
+        )
+        .unwrap();
+        // ABCDEF -> AbcDEF -> Abc123DEF -> bc123DEF
+        assert_eq!(res.old_size, 6);
+        assert_eq!(res.new_size, 8);
+        assert_eq!(res.applied_ops, 3);
+        let final_bytes = std::fs::read(&p).unwrap();
+        assert_eq!(final_bytes, b"bc123DEF");
+        assert_eq!(res.sha256, sha256_hex(&final_bytes));
+
+        // Out-of-bounds Replace / Insert / Delete must be rejected without modifying file
+        assert!(apply_hex_edits(
+            &p,
+            &[HexEditOp::Replace {
+                offset: 7,
+                bytes: vec![0xAA, 0xBB],
+            }]
+        )
+        .is_err());
+        assert!(apply_hex_edits(
+            &p,
+            &[HexEditOp::Insert {
+                offset: 99,
+                bytes: vec![0x01],
+            }]
+        )
+        .is_err());
+        assert!(apply_hex_edits(
+            &p,
+            &[HexEditOp::Delete {
+                offset: 5,
+                length: 10,
+            }]
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"bc123DEF");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspects_pe_elf_macho_png_zip_pdf_and_protobuf_structures() {
+        let tmp = tmp_dir("bin_struct");
+
+        // 1. Minimal PE32+ (DOS + PE signature + COFF + Optional Header + 1 Section ".text")
+        let mut pe = vec![0u8; 0x160];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        pe[0x94..0x96].copy_from_slice(&0x70u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        pe[0xA8..0xAC].copy_from_slice(&0x1000u32.to_le_bytes()); // EntryPoint
+        pe[0xDC..0xDE].copy_from_slice(&3u16.to_le_bytes()); // Windows CUI
+        let sec0 = 0x98 + 0x70;
+        pe[sec0..sec0 + 5].copy_from_slice(b".text");
+        pe[sec0 + 16..sec0 + 20].copy_from_slice(&512u32.to_le_bytes());
+        let pe_path = tmp.join("sample.exe");
+        std::fs::write(&pe_path, &pe).unwrap();
+        let pe_rep = inspect_binary_structure(&pe_path).unwrap();
+        assert!(pe_rep.format_name.contains("PE32+"));
+        assert!(pe_rep.nodes.iter().any(|n| n.name == "COFF File Header"));
+        assert!(pe_rep.nodes.iter().any(|n| n.name == "Section Table"));
+
+        // 2. Minimal ELF64 LE
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7FELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // LE
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&0x3Eu16.to_le_bytes()); // x86_64
+        let elf_rep = inspect_binary_structure_bytes(&elf, elf.len() as u64);
+        assert!(elf_rep.format_name.contains("ELF64"));
+        assert!(elf_rep.nodes.iter().any(|n| n.name == "ELF Header"));
+
+        // 3. Minimal Mach-O 64-bit LE with one LC_SEGMENT_64
+        let mut macho = vec![0u8; 32 + 24];
+        macho[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        macho[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes()); // ARM64
+        macho[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        macho[16..20].copy_from_slice(&1u32.to_le_bytes()); // 1 cmd
+        macho[20..24].copy_from_slice(&24u32.to_le_bytes());
+        macho[32..36].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+        macho[36..40].copy_from_slice(&24u32.to_le_bytes());
+        macho[40..46].copy_from_slice(b"__TEXT");
+        let macho_rep = inspect_binary_structure_bytes(&macho, macho.len() as u64);
+        assert!(macho_rep.format_name.contains("Mach-O 64-bit"));
+        assert!(macho_rep.nodes.iter().any(|n| n.name == "Load Commands"));
+
+        // 4. Minimal PNG (Signature + IHDR + IEND)
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1A\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&0xAE42_6082u32.to_be_bytes());
+        let png_rep = inspect_binary_structure_bytes(&png, png.len() as u64);
+        assert_eq!(png_rep.format_name, "PNG Image");
+        let chunks = png_rep.nodes.iter().find(|n| n.name == "PNG Chunks").unwrap();
+        assert_eq!(chunks.children.len(), 2);
+        assert!(chunks.children[0]
+            .children
+            .iter()
+            .any(|c| c.name == "Width" && c.value_display == "640 px"));
+
+        // 5. Minimal ZIP (1 Local File Header + EOCD)
+        let mut zip_bytes = Vec::new();
+        zip_bytes.extend_from_slice(b"PK\x03\x04");
+        zip_bytes.extend_from_slice(&20u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes()); // Stored
+        zip_bytes.extend_from_slice(&[0u8; 4]); // time/date
+        zip_bytes.extend_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+        zip_bytes.extend_from_slice(&5u32.to_le_bytes());
+        zip_bytes.extend_from_slice(&5u32.to_le_bytes());
+        zip_bytes.extend_from_slice(&5u16.to_le_bytes()); // "a.txt"
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        zip_bytes.extend_from_slice(b"a.txt");
+        zip_bytes.extend_from_slice(b"hello");
+        let cd_off = zip_bytes.len() as u32;
+        zip_bytes.extend_from_slice(b"PK\x05\x06");
+        zip_bytes.extend_from_slice(&[0u8; 4]);
+        zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&1u16.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u32.to_le_bytes());
+        zip_bytes.extend_from_slice(&cd_off.to_le_bytes());
+        zip_bytes.extend_from_slice(&0u16.to_le_bytes());
+        let zip_rep = inspect_binary_structure_bytes(&zip_bytes, zip_bytes.len() as u64);
+        assert_eq!(zip_rep.format_name, "ZIP Archive");
+        assert!(zip_rep.nodes.iter().any(|n| n.name == "Local File Headers"));
+        assert!(zip_rep
+            .nodes
+            .iter()
+            .any(|n| n.name.contains("End of Central Directory")));
+
+        // 6. Minimal PDF
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n50\n%%EOF\n";
+        let pdf_rep = inspect_binary_structure_bytes(pdf, pdf.len() as u64);
+        assert_eq!(pdf_rep.format_name, "PDF Document");
+        assert!(pdf_rep.nodes.iter().any(|n| n.name == "PDF Trailer"));
+
+        // 7. Protobuf wire format: Field #1 varint=150 (0x08 0x96 0x01), Field #2 string="testing" (0x12 0x07 ...)
+        let mut proto = vec![0x08, 0x96, 0x01, 0x12, 0x07];
+        proto.extend_from_slice(b"testing");
+        let proto_rep = inspect_binary_structure_bytes(&proto, proto.len() as u64);
+        assert_eq!(proto_rep.format_name, "Protobuf (Wire Format)");
+        assert_eq!(proto_rep.nodes.len(), 2);
+        assert_eq!(proto_rep.nodes[0].name, "Field #1");
+        assert!(proto_rep.nodes[0].value_display.contains("150"));
+        assert_eq!(proto_rep.nodes[1].name, "Field #2");
+        assert!(proto_rep.nodes[1].value_display.contains("testing"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

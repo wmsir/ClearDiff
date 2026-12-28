@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Modul Utama ClearDiff"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff – Alat perbandingan dan penggabungan berkas serta folder luring lokal"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "Bandingkan dengan ClearDiff"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "Atur sebagai sisi kiri di ClearDiff"
+    }
+  ]
+}

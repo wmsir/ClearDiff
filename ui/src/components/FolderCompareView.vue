@@ -19,6 +19,7 @@ import {
   exportFolderDiffCsv,
   exportFolderDiffHtml,
   exportFolderDiffPatch,
+  isHarmonyRuntime,
   isTauriRuntime,
   listPortableDevices,
   loadSessionStore,
@@ -274,25 +275,22 @@ const ROW_HEIGHT = 28;
 const VIRTUAL_THRESHOLD = 250;
 const VIRTUAL_OVERSCAN = 14;
 
-const BUILTIN_PRESETS: Array<{ id: string; zh: string; en: string; includeMasks: string[]; excludeMasks: string[] }> = [
+const BUILTIN_PRESETS: Array<{ id: string; labelKey: string; includeMasks: string[]; excludeMasks: string[] }> = [
   {
     id: 'src',
-    zh: '常见源码',
-    en: 'Source Code',
+    labelKey: 'folder.preset.sourceCode',
     includeMasks: ['*.ts', '*.tsx', '*.js', '*.vue', '*.rs', '*.py', '*.go', '*.java', '*.c', '*.cpp', '*.h', '*.cs'],
     excludeMasks: ['node_modules', 'target', 'dist', 'build', '.git'],
   },
   {
     id: 'no-build',
-    zh: '忽略构建产物',
-    en: 'Ignore Build Artifacts',
+    labelKey: 'folder.preset.noBuild',
     includeMasks: [],
     excludeMasks: ['node_modules', 'target', 'dist', 'build', 'out', '.next', '__pycache__', '*.log', '.git'],
   },
   {
     id: 'docs',
-    zh: '文档与配置',
-    en: 'Docs & Config',
+    labelKey: 'folder.preset.docsConfig',
     includeMasks: ['*.md', '*.txt', '*.json', '*.yaml', '*.yml', '*.toml', '*.xml', '*.ini'],
     excludeMasks: ['node_modules', 'target', '.git'],
   },
@@ -352,6 +350,12 @@ const ignoreEmptyDirs = ref(readBoolOpt('folderCompare.ignoreEmptyDirs', false))
 const useDefaultExcludes = ref(readBoolOpt('folderCompare.useDefaultExcludes', true));
 const detectRenames = ref(readBoolOpt('folderCompare.detectRenames', false));
 const flattenView = ref(readBoolOpt('folderCompare.flattenView', false));
+const comparePermissions = ref(readBoolOpt('folderCompare.comparePermissions', false));
+const compareSymlinks = ref(readBoolOpt('folderCompare.compareSymlinks', false));
+const archivePassword = ref<string | null>(null);
+const isLeftRemote = computed(() => leftInput.value.trim().startsWith('remote://'));
+const isRightRemote = computed(() => rightInput.value.trim().startsWith('remote://'));
+const hasRemoteRoot = computed(() => isLeftRemote.value || isRightRemote.value);
 const searchQuery = ref('');
 const debouncedSearchQuery = ref('');
 let searchDebounceTimer: number | null = null;
@@ -389,7 +393,7 @@ const storePermanentDelete = ref(false);
 const storeConfirmDelete = ref(true);
 const storeTimestampTolerance = ref(2);
 
-const forcePermanentDelete = computed(() => !isTauriRuntime());
+const forcePermanentDelete = computed(() => !isTauriRuntime() && !isHarmonyRuntime());
 const effectivePermanentDelete = computed(
   () => forcePermanentDelete.value || (props.permanentDelete ?? storePermanentDelete.value),
 );
@@ -474,6 +478,8 @@ function persistOptions() {
     'folderCompare.useDefaultExcludes': useDefaultExcludes.value,
     'folderCompare.detectRenames': detectRenames.value,
     'folderCompare.flattenView': flattenView.value,
+    'folderCompare.comparePermissions': comparePermissions.value,
+    'folderCompare.compareSymlinks': compareSymlinks.value,
   });
 }
 
@@ -749,7 +755,7 @@ async function saveCurrentPreset() {
   try {
     savedPresets.value = await upsertFilterPreset(preset);
     newPresetName.value = '';
-    emit('notify', tr(`已保存筛选预设「${name}」`, `Saved filter preset "${name}"`), 'success');
+    emit('notify', t('msg.folder.presetSaved', { name }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   } finally {
@@ -760,7 +766,7 @@ async function saveCurrentPreset() {
 async function removePreset(name: string) {
   try {
     savedPresets.value = await deleteFilterPreset(name);
-    emit('notify', tr(`已删除预设「${name}」`, `Deleted preset "${name}"`), 'info');
+    emit('notify', t('msg.folder.presetDeleted', { name }), 'info');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -782,7 +788,7 @@ function cancelCompare() {
   emit('notify', tr('已取消当前文件夹扫描', 'Cancelled folder scan'), 'info');
 }
 
-async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> {
+async function runCompare(runOpts: { silent?: boolean; fromPasswordRetry?: boolean } = {}): Promise<boolean> {
   // A background refresh must never abort (and strand the spinner of) a foreground scan in progress
   if (runOpts.silent && loading.value) return false;
   const l = runOpts.silent && result.value ? result.value.leftRoot : leftInput.value.trim();
@@ -798,6 +804,9 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
     !result.value ||
     normPath(result.value.leftRoot) !== normPath(l) ||
     normPath(result.value.rightRoot) !== normPath(r);
+  if (rootsChanged && !runOpts.fromPasswordRetry) {
+    archivePassword.value = null;
+  }
   if (!runOpts.silent) {
     emit('update-paths', l, r);
     loading.value = true;
@@ -817,6 +826,9 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
       followSymlinks: false,
       maxDepth: null,
       detectRenames: detectRenames.value,
+      comparePermissions: comparePermissions.value,
+      compareSymlinks: compareSymlinks.value,
+      archivePassword: archivePassword.value,
       minSizeBytes: attrBounds.minSizeBytes,
       maxSizeBytes: attrBounds.maxSizeBytes,
       modifiedAfterMs: attrBounds.modifiedAfterMs,
@@ -836,13 +848,13 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
       signal: abortCtrl.signal,
       onScanProgress: (scanned: number) => {
         if (seq !== compareSeq || runOpts.silent) return;
-        emit('status', tr(`正在扫描文件夹，已发现 ${scanned} 项...`, `Scanning folders — ${scanned} item(s) found...`));
+        emit('status', t('msg.folder.scanningProgress', { count: scanned }));
       },
       onProgress: (done, total, currentRel) => {
         if (seq !== compareSeq || runOpts.silent) return;
         compareProgress.value = { done, total, current: currentRel };
         const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-        emit('status', tr(`正在比对内容 ${done}/${total} (${pct}%) · ${currentRel}`, `Comparing ${done}/${total} (${pct}%) · ${currentRel}`));
+        emit('status', t('msg.folder.comparingProgress', { done, total, pct, path: currentRel }));
       },
     })) as unknown as ExtFolderCompareResult;
     if (seq !== compareSeq) return false;
@@ -856,42 +868,39 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
     const contentDiffCnt = computeContentDiffCount(nextRes);
     const totalChanged = Math.max(0, s.totalItems - s.sameFiles);
     const renamedPart = s.renamedFiles
-      ? tr(` · 重命名 ${s.renamedFiles}`, ` · Renamed ${s.renamedFiles}`)
+      ? t('msg.folder.renamedPart', { count: s.renamedFiles })
       : '';
     emit(
       'status',
-      tr(
-        `对比完成 (${s.elapsedMs}ms) · 共 ${s.totalItems} 文件 · 内容差异 ${contentDiffCnt} · 仅左 ${s.leftOrphanFiles} · 仅右 ${s.rightOrphanFiles}${renamedPart}`,
-        `Compared (${s.elapsedMs}ms) · ${s.totalItems} files · ${contentDiffCnt} content diff · ${s.leftOrphanFiles} left-only · ${s.rightOrphanFiles} right-only${renamedPart}`,
-      ),
+      t('msg.folder.compareSummary', {
+        ms: s.elapsedMs,
+        total: s.totalItems,
+        diffs: contentDiffCnt,
+        leftOnly: s.leftOrphanFiles,
+        rightOnly: s.rightOrphanFiles,
+        renamedPart,
+      }),
     );
     if (!runOpts.silent && s.totalItems > 0) {
       if (contentDiffCnt > 0) {
         const orphanTotal = s.leftOrphanFiles + s.rightOrphanFiles;
         emit(
           'notify',
-          tr(
-            `发现 ${contentDiffCnt} 个文件内容存在差异${orphanTotal > 0 ? `，另有 ${orphanTotal} 项仅单侧存在` : ''} — 单击可快速预览，双击或点击「对比」查看详情`,
-            `Found ${contentDiffCnt} file(s) with content differences${orphanTotal > 0 ? ` and ${orphanTotal} orphan item(s)` : ''} — click to quick-preview or open diff`,
-          ),
+          orphanTotal > 0
+            ? t('msg.folder.foundContentDiffsWithOrphans', { diffs: contentDiffCnt, orphans: orphanTotal })
+            : t('msg.folder.foundContentDiffs', { diffs: contentDiffCnt }),
           'info',
         );
       } else if (totalChanged > 0) {
         emit(
           'notify',
-          tr(
-            `发现 ${totalChanged} 项目录差异（仅单侧存在或时间不同）`,
-            `Found ${totalChanged} folder difference(s) (orphans or timestamp changes)`,
-          ),
+          t('msg.folder.foundFolderDiffs', { count: totalChanged }),
           'info',
         );
       } else {
         emit(
           'notify',
-          tr(
-            `两侧文件夹内容完全一致（共 ${s.totalItems} 个文件）`,
-            `Both folders are identical (${s.totalItems} files)`,
-          ),
+          t('msg.folder.foldersIdentical', { total: s.totalItems }),
           'success',
         );
       }
@@ -908,6 +917,22 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
     return true;
   } catch (err) {
     if ((err as { name?: string })?.name === 'AbortError' || seq !== compareSeq) {
+      return false;
+    }
+    if (
+      seq === compareSeq &&
+      !runOpts.silent &&
+      String(err).includes('[CLEARDIFF_ARCHIVE_ENCRYPTED]')
+    ) {
+      loading.value = false;
+      compareProgress.value = null;
+      const pwd = await appPrompt(t('folder.adv.archivePasswordPrompt'), '', {
+        title: t('folder.adv.archivePasswordPrompt'),
+      });
+      if (pwd !== null && pwd.length > 0 && seq === compareSeq) {
+        archivePassword.value = pwd;
+        return runCompare({ ...runOpts, fromPasswordRetry: true });
+      }
       return false;
     }
     if (seq === compareSeq) {
@@ -959,7 +984,7 @@ async function saveSideSnapshot(side: 'left' | 'right') {
   snapshotBusy.value = true;
   try {
     const { include, exclude } = parseMasks(maskInput.value);
-    const snapOpts = {
+    const snapOpts: ExtFolderCompareOptions = {
       criteria: criteria.value,
       timestampToleranceSecs: effectiveToleranceSecs.value,
       includeMasks: include,
@@ -968,6 +993,9 @@ async function saveSideSnapshot(side: 'left' | 'right') {
       followSymlinks: false,
       maxDepth: null,
       detectRenames: detectRenames.value,
+      comparePermissions: comparePermissions.value,
+      compareSymlinks: compareSymlinks.value,
+      archivePassword: archivePassword.value,
       textRules: {
         ignoreCase: false,
         whitespace: 'exact' as const,
@@ -983,10 +1011,7 @@ async function saveSideSnapshot(side: 'left' | 'right') {
     if (saved) {
       emit(
         'notify',
-        tr(
-          `已保存目录快照（含 SHA-256 哈希，共 ${saved.count} 项）：${saved.path}`,
-          `Saved folder snapshot (${saved.count} entries with SHA-256): ${saved.path}`,
-        ),
+        t('msg.folder.snapshotSaved', { count: saved.count, path: saved.path }),
         'success',
       );
     }
@@ -1005,14 +1030,26 @@ function swapSides() {
   if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
 }
 
-function toggleOptionAndCompare(which: 'detectRenames' | 'ignoreEmptyDirs' | 'useDefaultExcludes') {
+function toggleOptionAndCompare(
+  which: 'detectRenames' | 'ignoreEmptyDirs' | 'useDefaultExcludes' | 'comparePermissions' | 'compareSymlinks',
+) {
   if (which === 'detectRenames') detectRenames.value = !detectRenames.value;
   else if (which === 'ignoreEmptyDirs') ignoreEmptyDirs.value = !ignoreEmptyDirs.value;
+  else if (which === 'comparePermissions') comparePermissions.value = !comparePermissions.value;
+  else if (which === 'compareSymlinks') compareSymlinks.value = !compareSymlinks.value;
   else useDefaultExcludes.value = !useDefaultExcludes.value;
   persistOptions();
   if (leftInput.value.trim() && rightInput.value.trim()) {
     void runCompare();
   }
+}
+
+function formatPosixMode(meta?: SideFileMeta | null): string {
+  if (!meta) return '';
+  if (typeof meta.posixMode === 'number') {
+    return `0${(meta.posixMode & 0o777).toString(8).padStart(3, '0')}`;
+  }
+  return meta.isExecutable ? '+x' : '';
 }
 
 function toggleFlatten() {
@@ -1055,7 +1092,7 @@ function expandDiffsOnly() {
   emit(
     'status',
     expandedCount > 0
-      ? tr(`已仅展开 ${expandedCount} 个包含差异的目录`, `Expanded ${expandedCount} folder(s) containing diffs`)
+      ? t('msg.folder.expandedDiffFolders', { count: expandedCount })
       : tr('所有子目录均无差异，已折叠全部目录', 'No sub-folder diffs found — collapsed all folders'),
   );
 }
@@ -1071,10 +1108,7 @@ function pinForManualCompare(entry: ExtFolderEntryNode, side: 'left' | 'right') 
   };
   emit(
     'notify',
-    tr(
-      `已设为手动对比起点「${entry.name}」，请右键任意另一文件或文件夹选择「与「${entry.name}」手动对比」`,
-      `Pinned "${entry.name}" — right-click any other file or folder and choose "Compare with ${entry.name}"`,
-    ),
+    t('msg.folder.pinnedSource', { name: entry.name }),
     'info',
   );
 }
@@ -1112,7 +1146,7 @@ async function createSubfolderOnSide(entry: ExtFolderEntryNode, side: 'left' | '
       : sideRoot;
   const sideLabel = side === 'left' ? t('leftSide') : t('rightSide');
   const dirNameRaw = await appPrompt(
-    tr(`在${sideLabel}目录「${basename(targetParent) || targetParent}」中新建子文件夹：`, `New folder name inside ${sideLabel} "${basename(targetParent) || targetParent}":`),
+    t('msg.folder.newFolderPrompt', { side: sideLabel, parent: basename(targetParent) || targetParent }),
     '',
     {
       title: tr('新建文件夹', 'New Folder'),
@@ -1127,10 +1161,10 @@ async function createSubfolderOnSide(entry: ExtFolderEntryNode, side: 'left' | '
   }
   try {
     await createDirPath(targetParent, dirName);
-    emit('notify', tr(`已新建文件夹: ${dirName}`, `Created folder: ${dirName}`), 'success');
+    emit('notify', t('msg.folder.createdFolder', { name: dirName }), 'success');
     await runCompare();
   } catch (err) {
-    emit('notify', tr(`新建文件夹失败: ${String(err)}`, `Create folder failed: ${String(err)}`), 'error');
+    emit('notify', t('msg.folder.createFolderFailed', { error: String(err) }), 'error');
   }
 }
 
@@ -1156,14 +1190,14 @@ async function copyDiffSummaryToClipboard() {
       lines.push(`| ${formatEntryBadge(e)} | \`${e.relPath}\` | ${ls} | ${rs} |`);
     }
     if (changed.length > 500) {
-      lines.push('', tr(`… 另有 ${changed.length - 500} 项未列出`, `… and ${changed.length - 500} more item(s)`));
+      lines.push('', t('msg.folder.moreItemsOmitted', { count: changed.length - 500 }));
     }
   }
   try {
     await writeClipboardText(lines.join('\n'));
     emit(
       'notify',
-      tr(`已复制 Markdown 差异清单到剪贴板（共 ${changed.length} 项差异）`, `Copied Markdown diff summary (${changed.length} items) to clipboard`),
+      t('msg.folder.copiedMarkdownSummary', { count: changed.length }),
       'success',
     );
   } catch (err) {
@@ -1213,8 +1247,8 @@ function formatEntryBadge(e: ExtFolderEntryNode): string {
     const cnt = e.diffChildCount ?? 0;
     if (cnt > 0) {
       return e.contentDiff
-        ? tr(`含 ${cnt} 处内容差异`, `${cnt} diff(s)`)
-        : tr(`含 ${cnt} 处差异`, `${cnt} change(s)`);
+        ? t('msg.folder.badgeDiffs', { count: cnt })
+        : t('msg.folder.badgeChanges', { count: cnt });
     }
     return statusLabel(e.status);
   }
@@ -1487,7 +1521,7 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
       leftOnlyCount: 0,
       rightOnlyCount: 0,
       rows: [],
-      summary: tr(`两侧文件内容完全一致 (${formatBytes(leftMeta.size)})`, `Both files are identical (${formatBytes(leftMeta.size)})`),
+      summary: t('msg.folder.previewIdentical', { size: formatBytes(leftMeta.size) }),
     };
     return;
   }
@@ -1508,10 +1542,10 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
       rows: [],
       leftPath: leftMeta.fullPath,
       rightPath: rightMeta.fullPath,
-      summary: tr(
-        `文件较大（左 ${formatBytes(leftMeta.size)} / 右 ${formatBytes(rightMeta.size)}），请点击「展开完整对比」查看全部差异`,
-        `Large file (L ${formatBytes(leftMeta.size)} / R ${formatBytes(rightMeta.size)}) — click "Open Full Diff" to inspect`,
-      ),
+      summary: t('msg.folder.previewLargeFile', {
+        leftSize: formatBytes(leftMeta.size),
+        rightSize: formatBytes(rightMeta.size),
+      }),
     };
     return;
   }
@@ -1531,9 +1565,10 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
   };
 
   try {
+    const readOpts = archivePassword.value ? { archivePassword: archivePassword.value } : undefined;
     const [docL, docR] = await Promise.all([
-      readTextFile(leftMeta.fullPath),
-      readTextFile(rightMeta.fullPath),
+      readTextFile(leftMeta.fullPath, readOpts),
+      readTextFile(rightMeta.fullPath, readOpts),
     ]);
     if (seq !== previewSeq) return;
     if (docL.isBinary || docR.isBinary) {
@@ -1548,10 +1583,10 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
         rows: [],
         leftPath: leftMeta.fullPath,
         rightPath: rightMeta.fullPath,
-        summary: tr(
-          `二进制/图片文件存在差异（左 ${formatBytes(leftMeta.size)} / 右 ${formatBytes(rightMeta.size)}）— 点击「展开完整对比」查看`,
-          `Binary/media file differs (L ${formatBytes(leftMeta.size)} / R ${formatBytes(rightMeta.size)}) — click "Open Full Diff"`,
-        ),
+        summary: t('msg.folder.previewBinaryDiff', {
+          leftSize: formatBytes(leftMeta.size),
+          rightSize: formatBytes(rightMeta.size),
+        }),
       };
       return;
     }
@@ -1594,10 +1629,12 @@ async function loadQuickPreview(entry: ExtFolderEntryNode) {
       sourceFormat,
       leftPath: leftMeta.fullPath,
       rightPath: rightMeta.fullPath,
-      summary: tr(
-        `共 ${st.totalHunks} 处差异块 · 修改 ${st.changedLines} 行 · 仅左 ${st.leftOnlyLines} 行 · 仅右 ${st.rightOnlyLines} 行`,
-        `${st.totalHunks} hunk(s) · ${st.changedLines} changed · ${st.leftOnlyLines} left-only · ${st.rightOnlyLines} right-only`,
-      ),
+      summary: t('msg.folder.previewTextSummary', {
+        hunks: st.totalHunks,
+        changed: st.changedLines,
+        leftOnly: st.leftOnlyLines,
+        rightOnly: st.rightOnlyLines,
+      }),
     };
   } catch (err) {
     if (seq !== previewSeq) return;
@@ -1810,7 +1847,7 @@ function batchSelect(mode: 'diffs' | 'leftOrphan' | 'rightOrphan' | 'newer' | 'r
     }
   }
   selectedRels.value = next;
-  emit('status', tr(`已选中 ${next.size} 个文件`, `Selected ${next.size} file(s)`));
+  emit('status', t('msg.folder.selectedCount', { count: next.size }));
 }
 
 const selectedEntries = computed<ExtFolderEntryNode[]>(() => {
@@ -1948,7 +1985,7 @@ async function copySelected(direction: 'lr' | 'rl') {
         if (e.left.isArchiveEntry && e.left.isDir) {
           emit(
             'notify',
-            tr(`暂不支持直接复制压缩包内目录 (${e.name})，请选择具体文件`, `Select individual files to extract from archive (${e.name})`),
+            t('msg.folder.extractArchiveDirUnsupported', { name: e.name }),
             'info',
           );
           continue;
@@ -1960,7 +1997,7 @@ async function copySelected(direction: 'lr' | 'rl') {
         if (e.right.isArchiveEntry && e.right.isDir) {
           emit(
             'notify',
-            tr(`暂不支持直接复制压缩包内目录 (${e.name})，请选择具体文件`, `Select individual files to extract from archive (${e.name})`),
+            t('msg.folder.extractArchiveDirUnsupported', { name: e.name }),
             'info',
           );
           continue;
@@ -1970,11 +2007,11 @@ async function copySelected(direction: 'lr' | 'rl') {
         copied++;
       }
     } catch (err) {
-      emit('notify', tr(`复制失败 (${e.name}): ${String(err)}`, `Copy failed (${e.name}): ${String(err)}`), 'error');
+      emit('notify', t('msg.folder.copyFailed', { name: e.name, error: String(err) }), 'error');
     }
   }
   if (copied > 0) {
-    emit('notify', tr(`已复制 ${copied} 项`, `Copied ${copied} item(s)`), 'success');
+    emit('notify', t('msg.folder.copiedItems', { count: copied }), 'success');
     await runCompare();
   }
 }
@@ -2000,15 +2037,10 @@ async function deleteSelected(side: 'left' | 'right') {
   const permanent = effectivePermanentDelete.value;
   if (effectiveConfirmDelete.value) {
     const sideName = side === 'left' ? tr('左侧', 'left') : tr('右侧', 'right');
+    const preview = targets.slice(0, 5).join('\n');
     const promptMsg = permanent
-      ? tr(
-          `确定要永久删除${sideName}选中的 ${targets.length} 项吗？（此操作不可恢复）\n${targets.slice(0, 5).join('\n')}`,
-          `Permanently delete ${targets.length} selected ${sideName} item(s)? (Cannot be undone)\n${targets.slice(0, 5).join('\n')}`,
-        )
-      : tr(
-          `确定要将${sideName}选中的 ${targets.length} 项移至回收站吗？\n${targets.slice(0, 5).join('\n')}`,
-          `Move ${targets.length} selected ${sideName} item(s) to the Recycle Bin / Trash?\n${targets.slice(0, 5).join('\n')}`,
-        );
+      ? t('msg.folder.deletePermanentConfirm', { side: sideName, count: targets.length, preview })
+      : t('msg.folder.deleteTrashConfirm', { side: sideName, count: targets.length, preview });
     if (!(await appConfirm(promptMsg, {
       title: permanent ? tr('永久删除确认', 'Confirm Permanent Delete') : tr('移至回收站确认', 'Move to Recycle Bin'),
       danger: permanent,
@@ -2028,8 +2060,8 @@ async function deleteSelected(side: 'left' | 'right') {
     emit(
       'notify',
       permanent
-        ? tr(`已永久删除 ${count} 项`, `Permanently deleted ${count} item(s)`)
-        : tr(`已移至回收站 ${count} 项`, `Moved ${count} item(s) to Trash`),
+        ? t('msg.folder.deletedPermanent', { count })
+        : t('msg.folder.movedToTrash', { count }),
       'success',
     );
     await runCompare();
@@ -2056,7 +2088,7 @@ async function touchSelected(direction: 'lr' | 'rl') {
     }
   }
   if (count > 0) {
-    emit('notify', tr(`已同步 ${count} 项时间戳`, `Synced timestamps for ${count} item(s)`), 'success');
+    emit('notify', t('msg.folder.syncedTimestamps', { count }), 'success');
     await runCompare();
   }
 }
@@ -2066,7 +2098,7 @@ async function revealEntrySide(meta: SideFileMeta) {
   try {
     const mode = await revealInExplorer(target);
     if (mode === 'copied') {
-      emit('notify', tr(`已复制路径，可在文件管理器中定位: ${target}`, `Copied path to clipboard: ${target}`), 'info');
+      emit('notify', t('msg.folder.copiedPathReveal', { path: target }), 'info');
     }
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -2076,9 +2108,9 @@ async function revealEntrySide(meta: SideFileMeta) {
 async function copyFullPathToClipboard(path: string, sideLabel: string) {
   try {
     await writeClipboardText(path);
-    emit('notify', tr(`已复制${sideLabel}完整路径: ${path}`, `Copied ${sideLabel} path: ${path}`), 'success');
+    emit('notify', t('msg.folder.copiedSidePath', { side: sideLabel, path }), 'success');
   } catch (err) {
-    emit('notify', tr(`复制路径失败: ${String(err)}`, `Copy path failed: ${String(err)}`), 'error');
+    emit('notify', t('msg.folder.copyPathFailed', { error: String(err) }), 'error');
   }
 }
 
@@ -2091,7 +2123,7 @@ async function renameSideEntry(entry: ExtFolderEntryNode, side: 'left' | 'right'
   }
   const sideLabel = side === 'left' ? t('leftSide') : t('rightSide');
   const nextRaw = await appPrompt(
-    tr(`重命名${sideLabel}项目 "${entry.name}" 为：`, `Rename ${sideLabel} item "${entry.name}" to:`),
+    t('msg.folder.renamePrompt', { side: sideLabel, name: entry.name }),
     entry.name,
     { title: tr('重命名', 'Rename') },
   );
@@ -2104,10 +2136,10 @@ async function renameSideEntry(entry: ExtFolderEntryNode, side: 'left' | 'right'
   }
   try {
     const renamed = await renamePath(meta.fullPath, newName);
-    emit('notify', tr(`已重命名为: ${basename(renamed)}`, `Renamed to: ${basename(renamed)}`), 'success');
+    emit('notify', t('msg.folder.renamedTo', { name: basename(renamed) }), 'success');
     await runCompare();
   } catch (err) {
-    emit('notify', tr(`重命名失败: ${String(err)}`, `Rename failed: ${String(err)}`), 'error');
+    emit('notify', t('msg.folder.renameFailed', { error: String(err) }), 'error');
   }
 }
 
@@ -2117,7 +2149,7 @@ async function exportHtmlReport() {
     const title = `${basename(result.value.leftRoot)} vs ${basename(result.value.rightRoot)}`;
     const html = await exportFolderDiffHtml(title, result.value as unknown as FolderCompareResult);
     const saved = await saveExportReport(`folder-diff-${Date.now()}.html`, html, 'HTML Report', ['html']);
-    if (saved) emit('notify', tr(`文件夹对比报告已导出: ${saved}`, `HTML report exported: ${saved}`), 'success');
+    if (saved) emit('notify', t('msg.folder.exportedHtml', { path: saved }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -2129,7 +2161,7 @@ async function exportCsvReport() {
     const rawCsv = await exportFolderDiffCsv(result.value as unknown as FolderCompareResult);
     const withBom = rawCsv.startsWith('\uFEFF') ? rawCsv : `\uFEFF${rawCsv}`;
     const saved = await saveExportReport(`folder-diff-${Date.now()}.csv`, withBom, 'CSV Report', ['csv']);
-    if (saved) emit('notify', tr(`CSV 对比报告已导出: ${saved}`, `CSV report exported: ${saved}`), 'success');
+    if (saved) emit('notify', t('msg.folder.exportedCsv', { path: saved }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -2338,6 +2370,24 @@ onBeforeUnmount(() => {
             />
             {{ tr('忽略空文件夹', 'Ignore empty folders') }}
           </label>
+          <label class="fc-preset-check">
+            <input
+              type="checkbox"
+              data-testid="chk-folder-compare-permissions"
+              :checked="comparePermissions"
+              @change="toggleOptionAndCompare('comparePermissions')"
+            />
+            {{ t('folder.adv.comparePermissions') }}
+          </label>
+          <label class="fc-preset-check">
+            <input
+              type="checkbox"
+              data-testid="chk-folder-compare-symlinks"
+              :checked="compareSymlinks"
+              @change="toggleOptionAndCompare('compareSymlinks')"
+            />
+            {{ t('folder.adv.compareSymlinks') }}
+          </label>
 
           <div v-if="savedPresets.length > 0" class="fc-preset-section-title">
             {{ tr('已保存预设', 'Saved Presets') }}
@@ -2363,7 +2413,7 @@ onBeforeUnmount(() => {
           <div class="fc-preset-section-title">{{ tr('内置快捷预设', 'Quick Built-in Presets') }}</div>
           <div v-for="b in BUILTIN_PRESETS" :key="b.id" class="fc-preset-row">
             <button class="fc-preset-apply" @click="applyPreset(b)">
-              <span class="fc-preset-name">{{ tr(b.zh, b.en) }}</span>
+              <span class="fc-preset-name">{{ t(b.labelKey) }}</span>
               <span class="fc-preset-summary">{{ formatMasksToInput(b.includeMasks, b.excludeMasks) }}</span>
             </button>
           </div>
@@ -2569,29 +2619,31 @@ onBeforeUnmount(() => {
 
       <button
         class="btn sm"
+        data-testid="btn-folder-remote-sync"
         :disabled="!leftInput || !rightInput"
-        @click="emit('open-tab', 'folderSync', leftInput, rightInput, tr(`同步: ${basename(leftInput)}`, `Sync: ${basename(leftInput)}`))"
+        @click="emit('open-tab', 'folderSync', leftInput, rightInput, t('msg.folder.syncTabTitle', { name: basename(leftInput) }))"
       >
         <Icon name="folderSync" :size="13" />
-        {{ t('openSyncTab') }}
+        {{ hasRemoteRoot ? t('folder.adv.remoteSync') : t('openSyncTab') }}
       </button>
       <button
         class="btn sm"
         :disabled="!leftInput || !rightInput"
         :title="tr('以当前左右目录打开三方文件夹合并', 'Open 3-way Folder Merge with current left & right folders')"
-        @click="emit('open-tab', 'folderMerge', leftInput, rightInput, tr(`合并: ${basename(leftInput)}`, `Merge: ${basename(leftInput)}`))"
+        @click="emit('open-tab', 'folderMerge', leftInput, rightInput, t('msg.folder.mergeTabTitle', { name: basename(leftInput) }))"
       >
         <Icon name="textMerge" :size="13" />
         {{ tr('三方合并', '3-Way Merge') }}
       </button>
       <button
         class="btn sm"
-        :disabled="!leftInput || snapshotBusy"
-        :title="tr('将左侧目录保存为轻量离线快照 (.cdsnap，含 SHA-256)，日后无需保留原文件即可随时对比变更', 'Save Left folder as portable .cdsnap snapshot (with SHA-256) for future baseline comparisons')"
-        @click="saveSideSnapshot('left')"
+        data-testid="btn-folder-remote-snapshot"
+        :disabled="(!leftInput && !isRightRemote) || snapshotBusy"
+        :title="hasRemoteRoot ? t('folder.adv.remoteSnapshot') : tr('将左侧目录保存为轻量离线快照 (.cdsnap，含 SHA-256)，日后无需保留原文件即可随时对比变更', 'Save Left folder as portable .cdsnap snapshot (with SHA-256) for future baseline comparisons')"
+        @click="saveSideSnapshot(isRightRemote && !isLeftRemote ? 'right' : 'left')"
       >
         <Icon name="archive" :size="12" />
-        {{ tr('保存快照', 'Snapshot') }}
+        {{ hasRemoteRoot ? t('folder.adv.remoteSnapshot') : tr('保存快照', 'Snapshot') }}
       </button>
       <button class="btn sm" :disabled="!result" @click="exportPatchReport">
         <Icon name="download" :size="13" />
@@ -2746,13 +2798,13 @@ onBeforeUnmount(() => {
           class="btn sm ghost"
           @click="batchSelect('clear')"
         >
-          {{ tr(`清空(${selectedRels.size})`, `Clear(${selectedRels.size})`) }}
+          {{ t('msg.folder.clearSelectionCount', { count: selectedRels.size }) }}
         </button>
       </div>
 
       <span style="margin-left: auto; color: var(--text-muted)">
         <template v-if="searchQuery || flattenView || filterMode !== 'all'">
-          {{ tr(`显示 ${visibleEntries.length} 项`, `${visibleEntries.length} shown`) }} ·
+          {{ t('msg.folder.shownCount', { count: visibleEntries.length }) }} ·
         </template>
         {{ tr('左', 'L') }} {{ formatBytes(result.stats.totalLeftBytes) }} / {{ tr('右', 'R') }} {{ formatBytes(result.stats.totalRightBytes) }} · {{ result.stats.elapsedMs }} ms
       </span>
@@ -2763,19 +2815,19 @@ onBeforeUnmount(() => {
       <div class="fc-diff-banner-left">
         <span class="fc-diff-dot" />
         <template v-if="contentDiffCount > 0">
-          <strong>{{ tr(`发现 ${contentDiffCount} 个文件内容存在差异`, `${contentDiffCount} file(s) have content differences`) }}</strong>
+          <strong>{{ t('msg.folder.bannerContentDiffs', { count: contentDiffCount }) }}</strong>
           <span v-if="result.stats.leftOrphanFiles + result.stats.rightOrphanFiles > 0" class="fc-diff-sub">
-            {{ tr(`（另有 ${result.stats.leftOrphanFiles + result.stats.rightOrphanFiles} 项单侧独有文件）`, `(+ ${result.stats.leftOrphanFiles + result.stats.rightOrphanFiles} orphan item(s))`) }}
+            {{ t('msg.folder.bannerOrphansSuffix', { count: result.stats.leftOrphanFiles + result.stats.rightOrphanFiles }) }}
           </span>
           <span class="fc-diff-hint">
             {{ tr('· 单击行快速预览，双击或点击「对比」展开完整视图', '· Click row for quick preview, double-click or click Compare for full view') }}
           </span>
         </template>
         <template v-else-if="totalDiffCount > 0">
-          <strong>{{ tr(`发现 ${totalDiffCount} 项目录差异（单侧独有或修改时间不同）`, `${totalDiffCount} folder difference(s) (orphans or timestamps)`) }}</strong>
+          <strong>{{ t('msg.folder.bannerFolderDiffs', { count: totalDiffCount }) }}</strong>
         </template>
         <template v-else>
-          <strong>{{ tr(`两侧文件夹内容完全一致（共 ${result.stats.totalItems} 个文件）`, `Folders are completely identical (${result.stats.totalItems} files)`) }}</strong>
+          <strong>{{ t('msg.folder.bannerIdentical', { total: result.stats.totalItems }) }}</strong>
         </template>
       </div>
       <div class="fc-diff-banner-actions">
@@ -2787,7 +2839,7 @@ onBeforeUnmount(() => {
           ⚠ {{ tr('目录结果已截断', 'Listing Truncated') }}
         </span>
         <span v-if="pinnedCompareSource" class="fc-pin-banner-chip">
-          {{ tr(`手动对比起点: ${pinnedCompareSource.name}`, `Pinned: ${pinnedCompareSource.name}`) }}
+          {{ t('msg.folder.pinnedBadge', { name: pinnedCompareSource.name }) }}
           <button type="button" class="fc-pin-clear" @click="pinnedCompareSource = null">×</button>
         </span>
         <template v-if="totalDiffCount > 0">
@@ -2962,12 +3014,28 @@ onBeforeUnmount(() => {
                   <button
                     v-else-if="entry.status === 'renamed' && entry.pairedRelPath"
                     class="fc-pair-link"
-                    :title="tr(`点击跳转到对应左侧文件: ${entry.pairedRelPath}`, `Jump to linked left file: ${entry.pairedRelPath}`)"
+                    :title="t('msg.folder.jumpLinkedLeft', { path: entry.pairedRelPath })"
                     @click.stop="jumpToRel(entry.pairedRelPath)"
                   >
                     ↩ {{ entry.pairedRelPath }}
                   </button>
                   <template v-else>—</template>
+                </span>
+                <span
+                  v-if="entry.left?.isExecutable"
+                  class="fc-meta-chip exec"
+                  data-testid="folder-exec-badge"
+                  :title="formatPosixMode(entry.left)"
+                >
+                  +x
+                </span>
+                <span
+                  v-if="entry.left?.symlinkTarget"
+                  class="fc-meta-chip symlink"
+                  data-testid="folder-symlink-badge"
+                  :title="entry.left.symlinkTarget"
+                >
+                  → {{ entry.left.symlinkTarget }}
                 </span>
               </div>
             </td>
@@ -2987,6 +3055,14 @@ onBeforeUnmount(() => {
                   :title="entry.detail || formatEntryBadge(entry)"
                 >
                   {{ formatEntryBadge(entry) }}
+                </span>
+                <span
+                  v-if="entry.metadataDiffNote"
+                  class="fc-meta-diff-badge"
+                  data-testid="folder-metadata-diff-badge"
+                  :title="entry.metadataDiffNote"
+                >
+                  {{ entry.metadataDiffNote }}
                 </span>
                 <button
                   v-if="!isPureDir(entry) && entry.left && entry.right && entry.status !== 'same'"
@@ -3023,12 +3099,28 @@ onBeforeUnmount(() => {
                   <button
                     v-else-if="entry.status === 'renamed' && entry.pairedRelPath"
                     class="fc-pair-link"
-                    :title="tr(`点击跳转到对应右侧文件: ${entry.pairedRelPath}`, `Jump to linked right file: ${entry.pairedRelPath}`)"
+                    :title="t('msg.folder.jumpLinkedRight', { path: entry.pairedRelPath })"
                     @click.stop="jumpToRel(entry.pairedRelPath)"
                   >
                     ↪ {{ entry.pairedRelPath }}
                   </button>
                   <template v-else>—</template>
+                </span>
+                <span
+                  v-if="entry.right?.isExecutable"
+                  class="fc-meta-chip exec"
+                  data-testid="folder-exec-badge"
+                  :title="formatPosixMode(entry.right)"
+                >
+                  +x
+                </span>
+                <span
+                  v-if="entry.right?.symlinkTarget"
+                  class="fc-meta-chip symlink"
+                  data-testid="folder-symlink-badge"
+                  :title="entry.right.symlinkTarget"
+                >
+                  → {{ entry.right.symlinkTarget }}
                 </span>
               </div>
             </td>
@@ -3156,7 +3248,7 @@ onBeforeUnmount(() => {
         style="font-weight: 600; color: var(--accent)"
         @click="compareTwoSelectedEntries(); ctxMenu = null"
       >
-        <Icon name="swap" :size="13" /> {{ tr(`对比选中的 2 项：${twoSelectedCompareTargets.leftName} ⇄ ${twoSelectedCompareTargets.rightName}`, `Compare 2 Selected: ${twoSelectedCompareTargets.leftName} ⇄ ${twoSelectedCompareTargets.rightName}`) }}
+        <Icon name="swap" :size="13" /> {{ t('msg.folder.compareTwoSelected', { left: twoSelectedCompareTargets.leftName, right: twoSelectedCompareTargets.rightName }) }}
       </button>
       <button v-if="!isPureDir(ctxMenu.entry)" class="fc-ctx-item" @click="openEntryDiff(ctxMenu.entry); ctxMenu = null">
         <Icon name="textCompare" :size="13" /> {{ t('openDiffTab') }}
@@ -3166,14 +3258,14 @@ onBeforeUnmount(() => {
         class="fc-ctx-item"
         @click="compareWithPinned(ctxMenu.entry, 'left'); ctxMenu = null"
       >
-        <Icon name="swap" :size="13" /> {{ tr(`与「${pinnedCompareSource.name}」手动对比 (${t('leftSide')})`, `Compare Left with "${pinnedCompareSource.name}"`) }}
+        <Icon name="swap" :size="13" /> {{ t('msg.folder.comparePinnedSide', { name: pinnedCompareSource.name, side: t('leftSide') }) }}
       </button>
       <button
         v-if="pinnedCompareSource && ctxMenu.entry.right && ctxMenu.entry.right.fullPath !== pinnedCompareSource.path"
         class="fc-ctx-item"
         @click="compareWithPinned(ctxMenu.entry, 'right'); ctxMenu = null"
       >
-        <Icon name="swap" :size="13" /> {{ tr(`与「${pinnedCompareSource.name}」手动对比 (${t('rightSide')})`, `Compare Right with "${pinnedCompareSource.name}"`) }}
+        <Icon name="swap" :size="13" /> {{ t('msg.folder.comparePinnedSide', { name: pinnedCompareSource.name, side: t('rightSide') }) }}
       </button>
       <button
         v-if="ctxMenu.entry.left"
@@ -4111,6 +4203,44 @@ onBeforeUnmount(() => {
   justify-content: center;
   gap: 5px;
   max-width: 100%;
+  flex-wrap: wrap;
+}
+.fc-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  flex-shrink: 0;
+}
+.fc-meta-chip.exec {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+  font-weight: 700;
+}
+.fc-meta-chip.symlink {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-meta-diff-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .fc-badge.is-content-diff {
   background: var(--diff-red-bg);

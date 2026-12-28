@@ -39,12 +39,14 @@ import {
   type Locale,
 } from './i18n';
 import {
+  activateLicense,
   clearRecents,
   consumeHarmonyPendingOpenPayload,
   deleteRecent,
   deleteSession,
   deleteWorkspace,
   detectSessionKind,
+  drainPendingLicenseImports,
   drainPendingOpenCompares,
   ensureDemoWorkspace,
   exitHarmonyApp,
@@ -95,6 +97,7 @@ import type {
   AppPreferences,
   CliLaunchArgs,
   EffectivePolicyDto,
+  LicenseImportIntent,
   LicenseStatusDto,
   RecentComparison,
   SavedSession,
@@ -227,9 +230,11 @@ const dragItemCount = ref(0);
 let unlistenDragDrop: (() => void) | null = null;
 let unlistenExternalChange: (() => void) | null = null;
 let unlistenOpenCompare: (() => void) | null = null;
+let unlistenImportLicense: (() => void) | null = null;
 let unlistenShellNotice: (() => void) | null = null;
 let unlistenMenuAction: (() => void) | null = null;
 let unlistenCloseRequested: (() => void) | null = null;
+let licenseImportInFlight = false;
 let allowWindowCloseOnce = false;
 let closeConfirmInFlight = false;
 let persistTabsTimer: number | null = null;
@@ -756,10 +761,7 @@ async function closeTab(id: string, skipConfirm = false): Promise<boolean> {
   const tab = tabs.value[idx];
   if (!skipConfirm && tab.dirty) {
     const ok = await appConfirm(
-      tr(
-        `标签页「${tab.title}」有未保存的修改，确定关闭并放弃修改吗？`,
-        `Tab "${tab.title}" has unsaved changes. Close and discard them?`,
-      ),
+      t('msg.app.closeDirtyTab', { title: tab.title }),
       {
         title: t('tabUnsavedTitle'),
         confirmText: t('tabDiscardClose'),
@@ -789,10 +791,7 @@ async function closeTabBatch(targetIds: string[]) {
   if (dirtyTabs.length > 0) {
     const names = dirtyTabs.slice(0, 5).map((t) => `• ${t.title}`).join('\n');
     const ok = await appConfirm(
-      tr(
-        `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定全部关闭并放弃这些修改吗？`,
-        `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nClose all selected tabs and discard changes?`,
-      ),
+      t('msg.app.closeDirtyTabs', { count: dirtyTabs.length, names }),
       {
         title: t('tabUnsavedTitle'),
         confirmText: t('tabDiscardClose'),
@@ -1021,10 +1020,7 @@ async function handleDeleteSaved(id: string) {
   const target = store.value.sessions.find((s) => s.id === id);
   const label = target?.name?.trim() || id;
   const ok = await appConfirm(
-    tr(
-      `确定删除已保存会话「${label}」吗？此操作无法撤销。`,
-      `Delete saved session "${label}"? This action cannot be undone.`,
-    ),
+    t('msg.app.deleteSessionConfirm', { label }),
     {
       title: tr('删除已保存会话', 'Delete Saved Session'),
       confirmText: tr('删除', 'Delete'),
@@ -1060,10 +1056,7 @@ async function handleDeleteRecent(id: string) {
 async function handleClearRecents() {
   if (store.value.recents.length === 0) return;
   const ok = await appConfirm(
-    tr(
-      `确定清空全部 ${store.value.recents.length} 条最近对比记录吗？`,
-      `Clear all ${store.value.recents.length} recent comparison history entries?`,
-    ),
+    t('msg.app.clearRecentsConfirm', { count: store.value.recents.length }),
     {
       title: t('tabClearRecentsConfirmTitle'),
       confirmText: t('tabClearRecentsConfirmBtn'),
@@ -1103,10 +1096,7 @@ async function handleExportSessions() {
     );
     if (saved) {
       notify(
-        tr(
-          `已导出 ${store.value.sessions.length} 个会话至 ${saved}`,
-          `Exported ${store.value.sessions.length} session(s) to ${saved}`,
-        ),
+        t('msg.app.exportedSessions', { count: store.value.sessions.length, path: saved }),
         'success',
       );
     }
@@ -1225,7 +1215,7 @@ async function handleImportSessions() {
     store.value = await loadSessionStore();
     notify(
       imported > 0
-        ? tr(`已成功导入 ${imported} 个会话`, `Imported ${imported} saved session(s)`)
+        ? t('msg.app.importedSessions', { count: imported })
         : tr('文件中未找到有效的会话数据', 'No valid sessions found in the JSON file'),
       imported > 0 ? 'success' : 'info',
     );
@@ -1606,10 +1596,12 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       if (existing) {
         activeTabId.value = existing.id;
         notify(
-          tr(
-            `已切换到已有「${t(targetKind)}」标签: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
-            `Switched to existing ${t(targetKind)}: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
-          ),
+          t('msg.app.switched3WayTab', {
+            kind: t(targetKind),
+            left: basename(leftP),
+            base: basename(baseP),
+            right: basename(rightP),
+          }),
           'info',
         );
         return;
@@ -1620,10 +1612,12 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
         openTab(targetKind, leftP, rightP, undefined, baseP);
       }
       notify(
-        tr(
-          `已开启「${t(targetKind)}」: 左 ${basename(leftP)} / 基准 ${basename(baseP)} / 右 ${basename(rightP)}`,
-          `Opened ${t(targetKind)}: ${basename(leftP)} / ${basename(baseP)} / ${basename(rightP)}`,
-        ),
+        t('msg.app.opened3WayTab', {
+          kind: t(targetKind),
+          left: basename(leftP),
+          base: basename(baseP),
+          right: basename(rightP),
+        }),
         'success',
       );
       return;
@@ -1645,10 +1639,7 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       if (existing) {
         activeTabId.value = existing.id;
         notify(
-          tr(
-            `已切换到已有对比标签: ${basename(p0)} ⇄ ${basename(p1)}`,
-            `Switched to existing compare tab: ${basename(p0)} ⇄ ${basename(p1)}`,
-          ),
+          t('msg.app.switchedCompareTab', { left: basename(p0), right: basename(p1) }),
           'info',
         );
         return;
@@ -1663,10 +1654,11 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
         openTab(kind, p0, p1);
       }
       notify(
-        tr(
-          `已自动识别「${t(kind)}」并开始对比: ${basename(p0)} ⇄ ${basename(p1)}`,
-          `Auto-detected "${t(kind)}" and comparing ${basename(p0)} ⇄ ${basename(p1)}`,
-        ),
+        t('msg.app.autoDetectedCompare', {
+          kind: t(kind),
+          left: basename(p0),
+          right: basename(p1),
+        }),
         'success',
       );
       return;
@@ -1677,8 +1669,8 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
     const detectedKind: SessionKind = /\.(patch|diff)$/i.test(single)
       ? 'patchApply'
       : await detectSessionKind(single, single);
-    const sideLabelZh = side === 'left' ? '左侧' : '右侧';
-    const sideLabelEn = side === 'left' ? 'Left' : 'Right';
+    const sideLabel = side === 'left' ? t('leftSide') : t('rightSide');
+    const otherSideLabel = side === 'left' ? t('rightSide') : t('leftSide');
 
     // Active tab is Git Compare and a folder was dropped -> update repo root
     if (cur && cur.kind === 'gitCompare' && detectedKind === 'folderCompare') {
@@ -1686,10 +1678,7 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
         const info = await inspectGitRepo(single);
         updateTabPaths(cur, info.repoRoot, cur.rightPath);
         notify(
-          tr(
-            `已切换 Git 仓库: ${basename(info.repoRoot)} (${info.currentBranch})`,
-            `Switched Git repo: ${basename(info.repoRoot)} (${info.currentBranch})`,
-          ),
+          t('msg.app.switchedGitRepo', { repo: basename(info.repoRoot), branch: info.currentBranch }),
           'success',
         );
         return;
@@ -1702,10 +1691,7 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
     if (cur && isItemCompatibleWithTab(cur.kind, detectedKind)) {
       if (cur.dirty) {
         const ok = await appConfirm(
-          tr(
-            `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开拖入项？`,
-            `Current tab "${cur.title}" has unsaved edits. Open dropped item in a new tab instead?`,
-          ),
+          t('msg.app.dropDirtyNewTab', { title: cur.title }),
           {
             title: t('tabDropUnsavedTitle'),
             confirmText: t('tabOpenInNewTab'),
@@ -1734,14 +1720,12 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       const bothReady = Boolean(cur.leftPath.trim() && cur.rightPath.trim());
       notify(
         bothReady
-          ? tr(
-              `已放入${sideLabelZh}「${basename(single)}」并立即开始对比`,
-              `Placed "${basename(single)}" on ${sideLabelEn} — comparing now`,
-            )
-          : tr(
-              `已放入${sideLabelZh}「${basename(single)}」，请再拖入${side === 'left' ? '右侧' : '左侧'}项目开始对比`,
-              `Placed "${basename(single)}" on ${sideLabelEn} — drop another item on the ${side === 'left' ? 'Right' : 'Left'} to compare`,
-            ),
+          ? t('msg.app.placedOnSideComparing', { side: sideLabel, name: basename(single) })
+          : t('msg.app.placedOnSideWaitOther', {
+              side: sideLabel,
+              name: basename(single),
+              otherSide: otherSideLabel,
+            }),
         bothReady ? 'success' : 'info',
       );
       return;
@@ -1756,10 +1740,12 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       openTab(detectedKind, '', single);
     }
     notify(
-      tr(
-        `已自动识别「${t(detectedKind)}」并放入${sideLabelZh}「${basename(single)}」，再拖入${side === 'left' ? '右侧' : '左侧'}即可对比`,
-        `Opened "${t(detectedKind)}" with "${basename(single)}" on ${sideLabelEn}`,
-      ),
+      t('msg.app.autoDetectedSingleItem', {
+        kind: t(detectedKind),
+        side: sideLabel,
+        name: basename(single),
+        otherSide: otherSideLabel,
+      }),
       'info',
     );
   } catch (err) {
@@ -1874,7 +1860,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         openTab('pictureCompare', leftImg, rightImg, title);
       }
       notify(
-        tr(`已载入图片 ${title} 并立即对比`, `Loaded images ${title} for comparison`),
+        t('msg.app.loadedImagesCompare', { title }),
         'success',
       );
       return;
@@ -1898,10 +1884,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         initialRightText: patchRes.text,
       });
       notify(
-        tr(
-          `已载入目标「${targetFile.name}」与补丁「${patchFile.name}」`,
-          `Loaded target "${targetFile.name}" + patch "${patchFile.name}"`,
-        ),
+        t('msg.app.loadedTargetAndPatch', { target: targetFile.name, patch: patchFile.name }),
         'success',
       );
       return;
@@ -1958,18 +1941,15 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         });
       }
       notify(
-        tr(
-          `已载入 ${leftFile.name} ⇄ ${rightFile.name} 并立即对比`,
-          `Loaded ${leftFile.name} ⇄ ${rightFile.name} for comparison`,
-        ),
+        t('msg.app.loadedPairCompare', { left: leftFile.name, right: rightFile.name }),
         'success',
       );
       return;
     }
 
     const file = files[0];
-    const sideLabelZh = side === 'left' ? '左侧' : '右侧';
-    const sideLabelEn = side === 'left' ? 'Left' : 'Right';
+    const sideLabel = side === 'left' ? t('leftSide') : t('rightSide');
+    const otherSideLabel = side === 'left' ? t('rightSide') : t('leftSide');
 
     // Single image file -> Picture Compare
     if (isBrowserImageFile(file)) {
@@ -1986,7 +1966,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         );
       }
       notify(
-        tr(`已载入图片「${file.name}」到${sideLabelZh}`, `Loaded image "${file.name}" on ${sideLabelEn}`),
+        t('msg.app.loadedImageOnSide', { name: file.name, side: sideLabel }),
         'info',
       );
       return;
@@ -2008,10 +1988,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         });
       }
       notify(
-        tr(
-          `已载入补丁「${file.name}」到应用补丁视图`,
-          `Loaded patch "${file.name}" into Apply Patch`,
-        ),
+        t('msg.app.loadedPatchFile', { name: file.name }),
         'info',
       );
       return;
@@ -2027,10 +2004,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
     if (cur && cur.kind === 'textCompare') {
       if (cur.dirty) {
         const ok = await appConfirm(
-          tr(
-            `当前标签页「${cur.title}」包含未保存修改。改为在新标签页中打开「${file.name}」？`,
-            `Current tab "${cur.title}" has unsaved edits. Open dropped file "${file.name}" in a new tab instead?`,
-          ),
+          t('msg.app.dropFileDirtyNewTab', { title: cur.title, name: file.name }),
           {
             title: t('tabDropUnsavedTitle'),
             confirmText: t('tabOpenInNewTab'),
@@ -2073,14 +2047,12 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
       );
       notify(
         bothReady
-          ? tr(
-              `已放入${sideLabelZh}「${file.name}」并立即对比`,
-              `Loaded "${file.name}" into ${sideLabelEn} — comparing now`,
-            )
-          : tr(
-              `已放入${sideLabelZh}「${file.name}」，请再拖入${side === 'left' ? '右侧' : '左侧'}文件`,
-              `Loaded "${file.name}" into ${sideLabelEn} — drop another file on the ${side === 'left' ? 'Right' : 'Left'}`,
-            ),
+          ? t('msg.app.loadedFileIntoSideComparing', { side: sideLabel, name: file.name })
+          : t('msg.app.loadedFileIntoSideWaitOther', {
+              side: sideLabel,
+              name: file.name,
+              otherSide: otherSideLabel,
+            }),
         bothReady ? 'success' : 'info',
       );
       return;
@@ -2098,10 +2070,7 @@ async function handleDroppedBrowserFiles(files: File[], side: DropSide) {
         : { initialRightText: content, initialRightLabel: file.name },
     );
     notify(
-      tr(
-        `已打开文本比较并将「${file.name}」放入${sideLabelZh}`,
-        `Opened Text Compare with "${file.name}" on ${sideLabelEn}`,
-      ),
+      t('msg.app.openedTextWithFile', { name: file.name, side: sideLabel }),
       'info',
     );
   } catch (err) {
@@ -2318,10 +2287,11 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
       if (i0.isDir && i1.isDir && i2.isDir) {
         openTab('folderMerge', i0.path, i2.path, undefined, i1.path);
         notify(
-          tr(
-            `已开启「三方文件夹合并」: ${basename(i0.path)} / ${basename(i1.path)} / ${basename(i2.path)}`,
-            `Opened 3-Way Folder Merge: ${basename(i0.path)} / ${basename(i1.path)} / ${basename(i2.path)}`,
-          ),
+          t('msg.app.opened3WayFolderMerge', {
+            left: basename(i0.path),
+            base: basename(i1.path),
+            right: basename(i2.path),
+          }),
           'success',
         );
         return;
@@ -2345,10 +2315,7 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
           openTab('folderCompare', i0.path, i1.path);
         }
         notify(
-          tr(
-            `已直接开启文件夹对比: ${basename(i0.path)} ⇄ ${basename(i1.path)}`,
-            `Comparing: ${basename(i0.path)} ⇄ ${basename(i1.path)}`,
-          ),
+          t('msg.app.openedFolderCompare', { left: basename(i0.path), right: basename(i1.path) }),
           'success',
         );
         return;
@@ -2380,10 +2347,7 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
         openTab(detectedKind, single.path, '');
       }
       notify(
-        tr(
-          `已将「${basename(single.path)}」设为左侧对比项，再右键选择另一项即可立即对比`,
-          `Set "${basename(single.path)}" as Left side — select or right-click a second item to compare`,
-        ),
+        t('msg.app.setLeftWaitSecond', { name: basename(single.path) }),
         'info',
       );
       return;
@@ -2401,10 +2365,7 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
       const targetTab = cur;
       updateTabPaths(cur, cur.leftPath, single.path, cur.basePath, cur.outputPath);
       notify(
-        tr(
-          `已放入右侧「${basename(single.path)}」并立即开始对比`,
-          `Placed "${basename(single.path)}" on Right — comparing now`,
-        ),
+        t('msg.app.placedRightComparing', { name: basename(single.path) }),
         'success',
         {
           label: t('tabOpenInNewTabAction'),
@@ -2434,10 +2395,7 @@ async function processHarmonyOpenPayload(payload: NonNullable<ReturnType<typeof 
       openTab(detectedKind, single.path, '');
     }
     notify(
-      tr(
-        `已将「${basename(single.path)}」设为左侧对比项，再右键选择另一项即可立即对比`,
-        `Loaded "${basename(single.path)}" on Left — select or right-click a second item to compare`,
-      ),
+      t('msg.app.loadedLeftWaitSecond', { name: basename(single.path) }),
       'info',
     );
   } catch (err) {
@@ -2500,10 +2458,7 @@ async function handleHarmonyWindowCloseRequest() {
   try {
     const names = dirtyTabs.slice(0, 5).map((tab) => `• ${tab.title || t(tab.kind)}`).join('\n');
     const ok = await appConfirm(
-      tr(
-        `有 ${dirtyTabs.length} 个标签页包含未保存的修改：\n${names}\n\n确定退出并放弃未保存的修改吗？`,
-        `${dirtyTabs.length} tab(s) have unsaved changes:\n${names}\n\nExit ClearDiff and discard unsaved changes?`,
-      ),
+      t('msg.app.exitDirtyTabs', { count: dirtyTabs.length, names }),
       {
         title: t('tabUnsavedTitle'),
         confirmText: t('tabDiscardExit'),
@@ -2527,6 +2482,48 @@ function handleBeforeUnload(ev: BeforeUnloadEvent) {
   if (allowWindowCloseOnce || isTauriRuntime() || !hasAnyDirtyTab.value) return;
   ev.preventDefault();
   ev.returnValue = '';
+}
+
+async function handleLicenseImportIntent(intent: LicenseImportIntent) {
+  if (!intent || !intent.path || isMacAppStore.value || isHarmony.value || isUnmounted) return;
+  if (licenseImportInFlight) return;
+  licenseImportInFlight = true;
+  try {
+    if (!intent.valid) {
+      notify(intent.error || t('licenseInvalidTag'), 'error');
+      activeModal.value = 'about';
+      return;
+    }
+    const details = [
+      `${t('licenseImportFileBtn')}: ${basename(intent.path)}`,
+      intent.licensee ? `${t('licenseeLabel')}: ${intent.licensee}` : '',
+      intent.edition ? `${t('licenseEditionLabel')}: ${intent.edition}` : '',
+      `${t('licenseSeatsLabel')}: ${intent.seats > 0 ? intent.seats : t('licenseSeatsUnlimited')}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const confirmed = await appConfirm(details, {
+      title: t('licensePasteTitle'),
+      confirmText: t('confirm'),
+      cancelText: t('cancel'),
+    });
+    if (!confirmed || isUnmounted) return;
+    const status = await activateLicense(intent.path);
+    if (isUnmounted) return;
+    licenseStatus.value = status;
+    notify(
+      t('licenseActivatedToast', {
+        licensee: status.licensee || '-',
+        edition: status.edition,
+      }),
+      'success',
+    );
+    activeModal.value = 'about';
+  } catch (err) {
+    if (!isUnmounted) notify(formatUserError(err), 'error');
+  } finally {
+    licenseImportInFlight = false;
+  }
 }
 
 let darkMediaQuery: MediaQueryList | null = null;
@@ -2632,10 +2629,7 @@ onMounted(async () => {
         );
         if (cli.leftPath && !cli.rightPath) {
           notify(
-            tr(
-              `已载入左侧「${basename(cli.leftPath)}」，请选择或拖入右侧对比目标`,
-              `Loaded "${basename(cli.leftPath)}" on Left — select or drop a target on the Right`,
-            ),
+            t('msg.app.cliLoadedLeftWaitRight', { name: basename(cli.leftPath) }),
             'info',
           );
         }
@@ -2704,10 +2698,7 @@ onMounted(async () => {
         try {
           const names = dirtyList.slice(0, 5).map((x) => `• ${x.title}`).join('\n');
           const ok = await appConfirm(
-            tr(
-              `当前有 ${dirtyList.length} 个标签页包含未保存修改：\n${names}\n\n确定退出 ClearDiff 并放弃这些修改吗？`,
-              `${dirtyList.length} open tab(s) have unsaved edits:\n${names}\n\nExit ClearDiff and discard unsaved changes?`,
-            ),
+            t('msg.app.exitDirtyTabs', { count: dirtyList.length, names }),
             {
               title: t('tabExitConfirmTitle'),
               confirmText: t('tabDiscardExit'),
@@ -2778,6 +2769,22 @@ onMounted(async () => {
       openTab(cli.kind, cli.leftPath, cli.rightPath, undefined, cli.basePath ?? undefined, cli.outputPath ?? undefined);
     }
     if (isTauriRuntime()) {
+      if (!isMacAppStore.value && !isHarmony.value) {
+        try {
+          const { listen } = await import('@tauri-apps/api/event');
+          const unlistenLic = await listen<LicenseImportIntent>('cleardiff://import-license', (event) => {
+            if (!event.payload || isMacAppStore.value || isHarmony.value) return;
+            void handleLicenseImportIntent(event.payload);
+          });
+          if (isUnmounted) {
+            unlistenLic();
+          } else {
+            unlistenImportLicense = unlistenLic;
+          }
+        } catch {
+          // Non-fatal if event listener is unavailable
+        }
+      }
       if (!enterprisePolicy.value?.disableUpdateChecks) {
         void getFwptAccount()
           .then((acc) => (acc.loggedIn ? listMyFeedbacks() : null))
@@ -2790,6 +2797,14 @@ onMounted(async () => {
       if (!isUnmounted) {
         for (const item of queued) {
           openTab(item.kind, item.leftPath, item.rightPath, undefined, item.basePath ?? undefined, item.outputPath ?? undefined);
+        }
+      }
+      if (!isMacAppStore.value && !isHarmony.value) {
+        const pendingLicenses = await drainPendingLicenseImports().catch(() => []);
+        if (!isUnmounted) {
+          for (const intent of pendingLicenses) {
+            await handleLicenseImportIntent(intent);
+          }
         }
       }
     }
@@ -2991,6 +3006,10 @@ onBeforeUnmount(() => {
   if (unlistenOpenCompare) {
     unlistenOpenCompare();
     unlistenOpenCompare = null;
+  }
+  if (unlistenImportLicense) {
+    unlistenImportLicense();
+    unlistenImportLicense = null;
   }
   if (unlistenShellNotice) {
     unlistenShellNotice();

@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ClearDiff",
   "mainBinaryName": "ClearDiff",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "identifier": "cn.fwpt.cleardiff",
   "build": {
     "beforeDevCommand": {
@@ -59,6 +59,24 @@
         "description": "ClearDiff Unified Diff / Git Patch File",
         "role": "Editor",
         "mimeType": "text/x-diff"
+      },
+      {
+        "ext": [
+          "cdsnap"
+        ],
+        "name": "ClearDiff Directory Snapshot",
+        "description": "ClearDiff Directory Snapshot File",
+        "role": "Editor",
+        "mimeType": "application/x-cleardiff-snapshot"
+      },
+      {
+        "ext": [
+          "cdlic"
+        ],
+        "name": "ClearDiff License Certificate",
+        "description": "ClearDiff Commercial License Certificate",
+        "role": "Viewer",
+        "mimeType": "application/x-cleardiff-license"
       }
     ],
     "icon": [
@@ -122,11 +140,24 @@
           "Vietnamese"
         ],
         "customLanguageFiles": {
-          "Hindi": "nsis/Hindi.nsh",
-          "Indonesian": "nsis/Indonesian.nsh",
-          "SimpChinese": "nsis/SimpChinese.nsh",
-          "English": "nsis/English.nsh",
-          "TradChinese": "nsis/TradChinese.nsh"
+          "English": "windows/lang/English.nsh",
+          "SimpChinese": "windows/lang/SimpChinese.nsh",
+          "TradChinese": "windows/lang/TradChinese.nsh",
+          "German": "windows/lang/German.nsh",
+          "Japanese": "windows/lang/Japanese.nsh",
+          "Hindi": "windows/lang/Hindi.nsh",
+          "French": "windows/lang/French.nsh",
+          "Russian": "windows/lang/Russian.nsh",
+          "Italian": "windows/lang/Italian.nsh",
+          "PortugueseBR": "windows/lang/PortugueseBR.nsh",
+          "Portuguese": "windows/lang/Portuguese.nsh",
+          "Korean": "windows/lang/Korean.nsh",
+          "Spanish": "windows/lang/Spanish.nsh",
+          "Turkish": "windows/lang/Turkish.nsh",
+          "Indonesian": "windows/lang/Indonesian.nsh",
+          "Dutch": "windows/lang/Dutch.nsh",
+          "Arabic": "windows/lang/Arabic.nsh",
+          "Vietnamese": "windows/lang/Vietnamese.nsh"
         },
         "displayLanguageSelector": true,
         "template": "./windows/installer.nsi",
@@ -139,10 +170,17 @@
     },
     "linux": {
       "deb": {
-        "depends": []
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1 | libappindicator3-1"
+        ]
       },
       "rpm": {
-        "depends": []
+        "depends": [
+          "webkit2gtk4.1",
+          "gtk3"
+        ]
       }
     }
   },

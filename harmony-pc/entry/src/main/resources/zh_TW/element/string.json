@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "明鏡比對 ClearDiff 主模組"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "明鏡比對 ClearDiff 專業離線檔案與資料夾比較合併工作台"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "明鏡比對 ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "使用明鏡比對比較"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "設為明鏡比對左側比較項目"
+    }
+  ]
+}

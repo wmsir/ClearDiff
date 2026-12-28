@@ -21,19 +21,21 @@ use cleardiff_core::{
     decode_bytes_raw, detect_language_from_path, detect_session_kind, document_format_of_path,
     install_license, load_enterprise_policy, load_license_status, read_text_file,
     read_text_file_with_options, resolve_user_path, run_local_ocr_on_image, run_local_ocr_on_pdf,
-    validate_path, DocumentExtractOptions, LineEnding, OcrOptions, SessionKind, SessionStoreData,
-    TextFileDocument, TextReadOptions,
+    validate_path, DocumentExtractOptions, EffectivePolicyDto, LineEnding, OcrOptions, SessionKind,
+    SessionStoreData, TextFileDocument, TextReadOptions,
 };
 use cleardiff_diff::{
-    apply_patch_text, compare_semantic, diff_texts, export_text_diff_html, export_unified_patch,
-    merge_three_way, DiffAlgorithmKind, DiffRowKind, MergeHunkKind, PatchApplyOptions,
-    SemanticChangeKind, TextDiffOptions, WhitespaceRule,
+    apply_patch_text, apply_patch_to_directory, compare_semantic, diff_texts,
+    export_text_diff_html, export_unified_patch, merge_three_way, DiffAlgorithmKind, DiffRowKind,
+    DirectoryPatchAction, MergeHunkKind, PatchApplyOptions, SemanticChangeKind, TextDiffOptions,
+    WhitespaceRule,
 };
 use cleardiff_fs::{
     compare_folders, compare_folders_three_way, execute_folder_merge_with_options,
     execute_folder_sync_with_options, export_folder_diff_csv, export_folder_diff_html,
     list_portable_devices, plan_folder_sync, save_folder_snapshot, CompareCriteria,
-    FolderCompareOptions, FolderDiffStatus, FolderMergeAction, SyncPreset,
+    FolderCompareOptions, FolderCompareResult, FolderDiffStatus, FolderMergeAction, SyncActionKind,
+    SyncPreset,
 };
 use cleardiff_git::{
     compare_git_refs, compare_git_refs_merge_base, export_git_diff_html, export_git_diff_patch,
@@ -41,9 +43,15 @@ use cleardiff_git::{
 };
 use cleardiff_hex::scan_hex_diff;
 use cleardiff_media::{compare_file_info, compare_images, is_version_or_audio_path};
+use cleardiff_remote::{
+    compare_sides_with_remote_cancellable, execute_remote_folder_sync, is_remote_uri,
+    parse_remote_uri, plan_remote_folder_sync, read_remote_file, RemoteFolderSyncOptions,
+    SideSource, MAX_REMOTE_FILE_BYTES,
+};
 use cleardiff_table::{
     compare_table_files, export_table_diff_csv, export_table_diff_html, TableCompareOptions,
 };
+use serde::Serialize;
 
 pub const EXIT_IDENTICAL: i32 = 0;
 pub const EXIT_DIFFERENT: i32 = 1;
@@ -115,9 +123,26 @@ pub enum ReportFormat {
     Html,
     Patch,
     Csv,
+    Json,
+    Junit,
+    Sarif,
 }
 
 impl ReportFormat {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "html" | "htm" => Ok(Self::Html),
+            "patch" | "diff" | "txt" => Ok(Self::Patch),
+            "csv" => Ok(Self::Csv),
+            "json" => Ok(Self::Json),
+            "junit" | "junit-xml" | "xml" => Ok(Self::Junit),
+            "sarif" | "sarif-json" => Ok(Self::Sarif),
+            other => Err(format!(
+                "unsupported --format '{other}' (expected html|patch|csv|json|junit|sarif)"
+            )),
+        }
+    }
+
     fn from_path(path: &str) -> Result<Self, String> {
         if path == "-" {
             return Ok(Self::Patch);
@@ -131,11 +156,267 @@ impl ReportFormat {
             "html" | "htm" => Ok(Self::Html),
             "patch" | "diff" | "txt" => Ok(Self::Patch),
             "csv" => Ok(Self::Csv),
+            "json" => Ok(Self::Json),
+            "xml" | "junit" => Ok(Self::Junit),
+            "sarif" => Ok(Self::Sarif),
             other => Err(format!(
-                "unsupported report extension '.{other}' (expected .html, .patch/.diff or .csv)"
+                "unsupported report extension '.{other}' (expected .html, .patch/.diff, .csv, .json, .xml/.junit, or .sarif)"
             )),
         }
     }
+
+    fn is_structured(self) -> bool {
+        matches!(self, Self::Json | Self::Junit | Self::Sarif)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliFinding {
+    pub rule_id: String,
+    pub level: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliStructuredSummary {
+    pub tool: String,
+    pub version: String,
+    pub kind: String,
+    pub left: String,
+    pub right: String,
+    pub identical: bool,
+    pub summary: String,
+    pub finding_count: usize,
+    pub findings: Vec<CliFinding>,
+}
+
+struct CompareRunOutput {
+    identical: bool,
+    summary: String,
+    report: Option<String>,
+    findings: Vec<CliFinding>,
+}
+
+const MAX_STRUCTURED_FINDINGS: usize = 2_000;
+
+fn esc_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(ch),
+            c if (c as u32) < 0x20 => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Renders a machine-readable CI/CD report in JSON, JUnit XML, or SARIF v2.1.0 format.
+pub fn render_structured_report(
+    format: ReportFormat,
+    summary: &CliStructuredSummary,
+) -> Result<String, String> {
+    match format {
+        ReportFormat::Json => {
+            let mut s = serde_json::to_string_pretty(summary).map_err(|e| e.to_string())?;
+            s.push('\n');
+            Ok(s)
+        }
+        ReportFormat::Junit => {
+            let suite_name = format!("cleardiff.{}", summary.kind);
+            let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+            if summary.identical && summary.findings.is_empty() {
+                let case_name = format!("{} vs {}", summary.left, summary.right);
+                let _ = writeln!(
+                    out,
+                    "<testsuites name=\"ClearDiff\" tests=\"1\" failures=\"0\">"
+                );
+                let _ = writeln!(
+                    out,
+                    "  <testsuite name=\"{}\" tests=\"1\" failures=\"0\">",
+                    esc_xml(&suite_name)
+                );
+                let _ = writeln!(
+                    out,
+                    "    <testcase classname=\"{}\" name=\"{}\"/>",
+                    esc_xml(&suite_name),
+                    esc_xml(&case_name)
+                );
+                out.push_str("  </testsuite>\n</testsuites>\n");
+                return Ok(out);
+            }
+            if summary.findings.is_empty() {
+                let case_name = format!("{} vs {}", summary.left, summary.right);
+                let _ = writeln!(
+                    out,
+                    "<testsuites name=\"ClearDiff\" tests=\"1\" failures=\"1\">"
+                );
+                let _ = writeln!(
+                    out,
+                    "  <testsuite name=\"{}\" tests=\"1\" failures=\"1\">",
+                    esc_xml(&suite_name)
+                );
+                let _ = writeln!(
+                    out,
+                    "    <testcase classname=\"{}\" name=\"{}\">",
+                    esc_xml(&suite_name),
+                    esc_xml(&case_name)
+                );
+                let _ = writeln!(
+                    out,
+                    "      <failure message=\"{}\" type=\"cleardiff.{}.diff\">{}</failure>",
+                    esc_xml(&summary.summary),
+                    esc_xml(&summary.kind),
+                    esc_xml(&summary.summary)
+                );
+                out.push_str("    </testcase>\n  </testsuite>\n</testsuites>\n");
+                return Ok(out);
+            }
+            let total = summary.findings.len();
+            let _ = writeln!(
+                out,
+                "<testsuites name=\"ClearDiff\" tests=\"{total}\" failures=\"{total}\">"
+            );
+            let _ = writeln!(
+                out,
+                "  <testsuite name=\"{}\" tests=\"{total}\" failures=\"{total}\">",
+                esc_xml(&suite_name)
+            );
+            for f in &summary.findings {
+                let case_name = match f.line {
+                    Some(ln) if ln > 0 => format!("{}:{ln}", f.path),
+                    _ => f.path.clone(),
+                };
+                let _ = writeln!(
+                    out,
+                    "    <testcase classname=\"{}\" name=\"{}\">",
+                    esc_xml(&suite_name),
+                    esc_xml(&case_name)
+                );
+                let _ = writeln!(
+                    out,
+                    "      <failure message=\"{}\" type=\"{}\">{}</failure>",
+                    esc_xml(&f.message),
+                    esc_xml(&f.rule_id),
+                    esc_xml(&format!("[{}] {}: {}", f.level, case_name, f.message))
+                );
+                out.push_str("    </testcase>\n");
+            }
+            out.push_str("  </testsuite>\n</testsuites>\n");
+            Ok(out)
+        }
+        ReportFormat::Sarif => {
+            let mut seen_rules = std::collections::BTreeSet::new();
+            let mut rules_json = Vec::new();
+            let mut results_json = Vec::new();
+
+            for f in &summary.findings {
+                if seen_rules.insert(f.rule_id.clone()) {
+                    rules_json.push(serde_json::json!({
+                        "id": f.rule_id,
+                        "shortDescription": { "text": format!("ClearDiff {} finding ({})", summary.kind, f.rule_id) }
+                    }));
+                }
+                let norm_uri = f.path.replace('\\', "/");
+                let phys_loc = if let Some(ln) = f.line.filter(|&n| n >= 1) {
+                    serde_json::json!({
+                        "artifactLocation": { "uri": norm_uri },
+                        "region": { "startLine": ln }
+                    })
+                } else {
+                    serde_json::json!({
+                        "artifactLocation": { "uri": norm_uri }
+                    })
+                };
+                results_json.push(serde_json::json!({
+                    "ruleId": f.rule_id,
+                    "level": f.level,
+                    "message": { "text": f.message },
+                    "locations": [{ "physicalLocation": phys_loc }]
+                }));
+            }
+
+            if !summary.identical && results_json.is_empty() {
+                let rule_id = format!("cleardiff.{}.diff", summary.kind);
+                rules_json.push(serde_json::json!({
+                    "id": rule_id,
+                    "shortDescription": { "text": format!("ClearDiff {} difference detected", summary.kind) }
+                }));
+                results_json.push(serde_json::json!({
+                    "ruleId": rule_id,
+                    "level": "warning",
+                    "message": { "text": summary.summary },
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": summary.right.replace('\\', "/") }
+                        }
+                    }]
+                }));
+            }
+
+            let sarif = serde_json::json!({
+                "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+                "version": "2.1.0",
+                "runs": [{
+                    "tool": {
+                        "driver": {
+                            "name": summary.tool,
+                            "version": summary.version,
+                            "informationUri": "https://fwpt.cn/cleardiff.html",
+                            "rules": rules_json
+                        }
+                    },
+                    "results": results_json
+                }]
+            });
+            let mut s = serde_json::to_string_pretty(&sarif).map_err(|e| e.to_string())?;
+            s.push('\n');
+            Ok(s)
+        }
+        _ => Err("render_structured_report requires json, junit, or sarif format".into()),
+    }
+}
+
+fn resolve_report_format(opts: &CliOptions) -> Result<Option<ReportFormat>, String> {
+    match (&opts.format, &opts.report) {
+        (Some(f), _) => Ok(Some(ReportFormat::parse(f)?)),
+        (None, Some(path)) => Ok(Some(ReportFormat::from_path(path)?)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn write_cli_report_output(
+    opts: &CliOptions,
+    content: &str,
+) -> Result<Option<String>, String> {
+    if let Some(ref path) = opts.report {
+        if path == "-" {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(content.as_bytes());
+            let _ = out.flush();
+            return Ok(Some("-".to_string()));
+        }
+        let p = resolve_cli_path(path)?;
+        atomic_write_bytes(&p, content.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+        return Ok(Some(clean_display_path(&p)));
+    }
+    if opts.format.is_some() {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(content.as_bytes());
+        let _ = out.flush();
+        return Ok(Some("-".to_string()));
+    }
+    Ok(None)
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -186,6 +467,7 @@ pub struct CliOptions {
 const HEADLESS_FLAGS: &[&str] = &[
     "--report",
     "-o",
+    "--format",
     "--sync",
     "--merge",
     "--apply-patch",
@@ -353,6 +635,7 @@ fn parse_rules(raw: &[String]) -> Result<Rules, String> {
             "ignore-comments" => rules.text.ignore_comments = true,
             "ignore-numbers" => rules.text.ignore_numbers = true,
             "patience" => rules.text.algorithm = DiffAlgorithmKind::Patience,
+            "histogram" => rules.text.algorithm = DiffAlgorithmKind::Histogram,
             "myers" => rules.text.algorithm = DiffAlgorithmKind::Myers,
             "unimportant" | "regex" => {
                 let v = value
@@ -650,13 +933,15 @@ fn display(path: &Path) -> String {
 fn run_text_or_document(
     left: &Path,
     right: &Path,
+    left_label: &str,
+    right_label: &str,
     rules: &Rules,
     format: Option<ReportFormat>,
     pdf_password: Option<&str>,
     is_document: bool,
     rich_doc: bool,
     enable_ocr: bool,
-) -> Result<(bool, String, Option<String>), String> {
+) -> Result<CompareRunOutput, String> {
     if is_document
         && document_format_of_path(left).is_none()
         && document_format_of_path(right).is_none()
@@ -682,23 +967,54 @@ fn run_text_or_document(
     let s = &diff.stats;
     let identical = s.changed_lines + s.left_only_lines + s.right_only_lines == 0;
     let title_kind = if is_document { "Document" } else { "Text" };
+    let rule_prefix = if is_document {
+        "cleardiff.document"
+    } else {
+        "cleardiff.text"
+    };
     let summary = format!(
         "{} hunk(s): {} changed, {} left-only, {} right-only, {} same line(s)",
         s.total_hunks, s.changed_lines, s.left_only_lines, s.right_only_lines, s.same_lines
     );
-    let report = format.map(|f| match f {
-        ReportFormat::Html => export_text_diff_html(
-            &format!(
-                "ClearDiff {title_kind} Report: {} ⇄ {}",
-                display(left),
-                display(right)
-            ),
-            &display(left),
-            &display(right),
+    let mut findings = Vec::new();
+    if format.is_some_and(ReportFormat::is_structured) {
+        for h in diff.hunks.iter().take(MAX_STRUCTURED_FINDINGS) {
+            if matches!(h.kind, DiffRowKind::Equal | DiffRowKind::Unimportant) {
+                continue;
+            }
+            let kind_str = match h.kind {
+                DiffRowKind::Changed => "changed",
+                DiffRowKind::LeftOnly => "leftOnly",
+                DiffRowKind::RightOnly => "rightOnly",
+                DiffRowKind::Equal => "equal",
+                DiffRowKind::Unimportant => "unimportant",
+            };
+            findings.push(CliFinding {
+                rule_id: format!("{rule_prefix}.{kind_str}"),
+                level: "warning".into(),
+                path: right_label.to_string(),
+                line: Some(h.right_start_line.max(1)),
+                message: format!(
+                    "Hunk #{} ({kind_str}): left L{}+{} vs right L{}+{}",
+                    h.id + 1,
+                    h.left_start_line,
+                    h.left_line_count,
+                    h.right_start_line,
+                    h.right_line_count
+                ),
+            });
+        }
+    }
+    let report = match format {
+        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        Some(ReportFormat::Html) => Some(export_text_diff_html(
+            &format!("ClearDiff {title_kind} Report: {left_label} ⇄ {right_label}"),
+            left_label,
+            right_label,
             &diff,
-        ),
-        ReportFormat::Patch => export_unified_patch(&display(left), &display(right), &l, &r, 3),
-        ReportFormat::Csv => {
+        )),
+        Some(ReportFormat::Patch) => Some(export_unified_patch(left_label, right_label, &l, &r, 3)),
+        Some(ReportFormat::Csv) => {
             let mut out = csv_row(&[
                 "kind".into(),
                 "left_line".into(),
@@ -722,34 +1038,36 @@ fn run_text_or_document(
                     row.right_text.clone().unwrap_or_default(),
                 ]));
             }
-            out
+            Some(out)
         }
-    });
-    Ok((identical, summary, report))
+    };
+    Ok(CompareRunOutput {
+        identical,
+        summary,
+        report,
+        findings,
+    })
 }
 
-fn run_folder(
-    left: &Path,
-    right: &Path,
-    rules: &Rules,
-    include: &[String],
-    exclude: &[String],
+fn folder_status_label(status: FolderDiffStatus) -> &'static str {
+    match status {
+        FolderDiffStatus::Same => "same",
+        FolderDiffStatus::Diff => "diff",
+        FolderDiffStatus::LeftNewer => "leftNewer",
+        FolderDiffStatus::RightNewer => "rightNewer",
+        FolderDiffStatus::LeftOrphan => "leftOrphan",
+        FolderDiffStatus::RightOrphan => "rightOrphan",
+        FolderDiffStatus::Renamed => "renamed",
+        FolderDiffStatus::Error => "error",
+    }
+}
+
+fn format_folder_compare_outcome(
+    left_label: &str,
+    right_label: &str,
+    result: &FolderCompareResult,
     format: Option<ReportFormat>,
-) -> Result<(bool, String, Option<String>), String> {
-    let mut opts = FolderCompareOptions {
-        text_rules: rules.text.clone(),
-        ..Default::default()
-    };
-    if let Some(c) = rules.criteria {
-        opts.criteria = c;
-    }
-    if !include.is_empty() {
-        opts.include_masks = include.to_vec();
-    }
-    if !exclude.is_empty() {
-        opts.exclude_masks.extend(exclude.iter().cloned());
-    }
-    let result = compare_folders(left, right, &opts).map_err(|e| e.to_string())?;
+) -> CompareRunOutput {
     let st = &result.stats;
     let errors = result
         .entries
@@ -774,24 +1092,47 @@ fn run_folder(
         st.right_orphan_files,
         errors
     );
+    let mut findings = Vec::new();
+    if format.is_some_and(ReportFormat::is_structured) {
+        for e in result
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && e.status != FolderDiffStatus::Same)
+            .take(MAX_STRUCTURED_FINDINGS)
+        {
+            let st_label = folder_status_label(e.status);
+            let level = if e.status == FolderDiffStatus::Error {
+                "error"
+            } else {
+                "warning"
+            };
+            let msg = match e.detail.as_deref() {
+                Some(d) if !d.trim().is_empty() => format!("{st_label}: {d}"),
+                _ => format!("Folder entry differs ({st_label}): {}", e.rel_path),
+            };
+            findings.push(CliFinding {
+                rule_id: format!("cleardiff.folder.{st_label}"),
+                level: level.into(),
+                path: e.rel_path.clone(),
+                line: None,
+                message: msg,
+            });
+        }
+    }
     let report = match format {
-        None => None,
+        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
         Some(ReportFormat::Html) => Some(export_folder_diff_html(
-            &format!(
-                "ClearDiff Folder Report: {} ⇄ {}",
-                display(left),
-                display(right)
-            ),
-            &result,
+            &format!("ClearDiff Folder Report: {left_label} ⇄ {right_label}"),
+            result,
         )),
-        Some(ReportFormat::Csv) => Some(export_folder_diff_csv(&result)),
+        Some(ReportFormat::Csv) => Some(export_folder_diff_csv(result)),
         Some(ReportFormat::Patch) => {
             let mut out = String::new();
             let load_patch_side = |meta: &Option<cleardiff_fs::SideFileMeta>| -> Option<String> {
                 let Some(m) = meta.as_ref() else {
                     return Some(String::new());
                 };
-                if m.is_archive_entry {
+                if m.is_archive_entry || is_remote_uri(&m.full_path) {
                     return None;
                 }
                 let path = Path::new(&m.full_path);
@@ -835,7 +1176,51 @@ fn run_folder(
             Some(out)
         }
     };
-    Ok((identical, summary, report))
+    CompareRunOutput {
+        identical,
+        summary,
+        report,
+        findings,
+    }
+}
+
+fn build_folder_compare_options(
+    rules: &Rules,
+    include: &[String],
+    exclude: &[String],
+) -> FolderCompareOptions {
+    let mut opts = FolderCompareOptions {
+        text_rules: rules.text.clone(),
+        ..Default::default()
+    };
+    if let Some(c) = rules.criteria {
+        opts.criteria = c;
+    }
+    if !include.is_empty() {
+        opts.include_masks = include.to_vec();
+    }
+    if !exclude.is_empty() {
+        opts.exclude_masks.extend(exclude.iter().cloned());
+    }
+    opts
+}
+
+fn run_folder(
+    left: &Path,
+    right: &Path,
+    rules: &Rules,
+    include: &[String],
+    exclude: &[String],
+    format: Option<ReportFormat>,
+) -> Result<CompareRunOutput, String> {
+    let opts = build_folder_compare_options(rules, include, exclude);
+    let result = compare_folders(left, right, &opts).map_err(|e| e.to_string())?;
+    Ok(format_folder_compare_outcome(
+        &display(left),
+        &display(right),
+        &result,
+        format,
+    ))
 }
 
 fn is_binary_spreadsheet(path: &Path) -> bool {
@@ -848,9 +1233,11 @@ fn is_binary_spreadsheet(path: &Path) -> bool {
 fn run_table(
     left: &Path,
     right: &Path,
+    left_label: &str,
+    right_label: &str,
     rules: &Rules,
     format: Option<ReportFormat>,
-) -> Result<(bool, String, Option<String>), String> {
+) -> Result<CompareRunOutput, String> {
     let opts = TableCompareOptions {
         ignore_case: rules.text.ignore_case,
         ignore_whitespace: rules.text.whitespace != WhitespaceRule::Exact,
@@ -870,40 +1257,66 @@ fn run_table(
         st.left_only_rows,
         st.right_only_rows
     );
+    let mut findings = Vec::new();
+    if format.is_some_and(ReportFormat::is_structured) {
+        for row in result
+            .rows
+            .iter()
+            .filter(|r| r.status != cleardiff_table::TableRowStatus::Same)
+            .take(MAX_STRUCTURED_FINDINGS)
+        {
+            let status_str = match row.status {
+                cleardiff_table::TableRowStatus::Same => "same",
+                cleardiff_table::TableRowStatus::Diff => "diff",
+                cleardiff_table::TableRowStatus::LeftOnly => "leftOnly",
+                cleardiff_table::TableRowStatus::RightOnly => "rightOnly",
+            };
+            findings.push(CliFinding {
+                rule_id: format!("cleardiff.table.{status_str}"),
+                level: "warning".into(),
+                path: right_label.to_string(),
+                line: row.right_row_no.or(row.left_row_no),
+                message: format!(
+                    "Row {} ({status_str}) differs",
+                    row.right_row_no
+                        .or(row.left_row_no)
+                        .unwrap_or(row.row_index + 1)
+                ),
+            });
+        }
+    }
     let report = match format {
-        None => None,
+        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
         Some(ReportFormat::Csv) => Some(export_table_diff_csv(&result, true)),
-        Some(ReportFormat::Html) => Some(export_table_diff_html(
-            &result,
-            &display(left),
-            &display(right),
-            true,
-        )),
+        Some(ReportFormat::Html) => {
+            Some(export_table_diff_html(&result, left_label, right_label, true))
+        }
         Some(ReportFormat::Patch) => {
             if is_binary_spreadsheet(left) || is_binary_spreadsheet(right) {
                 return Err(
-                    "table compare cannot produce a .patch report for binary spreadsheets (.xlsx/.xls/.xlsb/.ods); use .html or .csv".into(),
+                    "table compare cannot produce a .patch report for binary spreadsheets (.xlsx/.xls/.xlsb/.ods); use .html, .csv, .json, .xml, or .sarif".into(),
                 );
             }
             let l = read_text(left)?;
             let r = read_text(right)?;
-            Some(export_unified_patch(
-                &display(left),
-                &display(right),
-                &l,
-                &r,
-                3,
-            ))
+            Some(export_unified_patch(left_label, right_label, &l, &r, 3))
         }
     };
-    Ok((identical, summary, report))
+    Ok(CompareRunOutput {
+        identical,
+        summary,
+        report,
+        findings,
+    })
 }
 
 fn run_hex(
     left: &Path,
     right: &Path,
+    left_label: &str,
+    right_label: &str,
     format: Option<ReportFormat>,
-) -> Result<(bool, String, Option<String>), String> {
+) -> Result<CompareRunOutput, String> {
     let s = scan_hex_diff(left, right).map_err(|e| e.to_string())?;
     let identical = s.diff_bytes == 0 && s.left_size == s.right_size;
     let summary = format!(
@@ -929,8 +1342,23 @@ fn run_hex(
             ]
         })
         .collect();
+    let mut findings = Vec::new();
+    if format.is_some_and(ReportFormat::is_structured) {
+        for r in s.diff_ranges.iter().take(MAX_STRUCTURED_FINDINGS) {
+            findings.push(CliFinding {
+                rule_id: "cleardiff.hex.diff".into(),
+                level: "warning".into(),
+                path: right_label.to_string(),
+                line: None,
+                message: format!(
+                    "Binary difference at offset 0x{:08X} ({} byte(s))",
+                    r.start_offset, r.length
+                ),
+            });
+        }
+    }
     let report = match format {
-        None => None,
+        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
         Some(ReportFormat::Csv) => {
             let mut out = csv_row(&["offset_hex".into(), "offset".into(), "length".into()]);
             for r in &rows {
@@ -939,19 +1367,20 @@ fn run_hex(
             Some(out)
         }
         Some(ReportFormat::Html) => Some(simple_html(
-            &format!(
-                "ClearDiff Hex Report: {} ⇄ {}",
-                display(left),
-                display(right)
-            ),
+            &format!("ClearDiff Hex Report: {left_label} ⇄ {right_label}"),
             &summary,
             &["Offset (hex)", "Offset", "Length"],
             &rows,
         )),
         Some(ReportFormat::Patch) => {
-            let mut out = format!("--- {}\n+++ {}\n", display(left), display(right));
+            let mut out = format!("--- {left_label}\n+++ {right_label}\n");
             if identical {
-                return Ok((identical, summary, Some(String::new())));
+                return Ok(CompareRunOutput {
+                    identical,
+                    summary,
+                    report: Some(String::new()),
+                    findings,
+                });
             }
             let _ = writeln!(out, "Binary files differ: {summary}");
             for r in &rows {
@@ -960,15 +1389,22 @@ fn run_hex(
             Some(out)
         }
     };
-    Ok((identical, summary, report))
+    Ok(CompareRunOutput {
+        identical,
+        summary,
+        report,
+        findings,
+    })
 }
 
 fn run_picture(
     left: &Path,
     right: &Path,
+    left_label: &str,
+    right_label: &str,
     rules: &Rules,
     format: Option<ReportFormat>,
-) -> Result<(bool, String, Option<String>), String> {
+) -> Result<CompareRunOutput, String> {
     let tol = rules.tolerance.unwrap_or(0.0).clamp(0.0, 255.0) as u8;
     let res = compare_images(left, right, tol, rules.ignore_alpha).map_err(|e| e.to_string())?;
     let st = &res.stats;
@@ -984,8 +1420,18 @@ fn run_picture(
         st.mismatch_percent,
         st.max_channel_delta
     );
+    let mut findings = Vec::new();
+    if format.is_some_and(ReportFormat::is_structured) && !identical {
+        findings.push(CliFinding {
+            rule_id: "cleardiff.picture.diff".into(),
+            level: "warning".into(),
+            path: right_label.to_string(),
+            line: None,
+            message: summary.clone(),
+        });
+    }
     let report = match format {
-        None => None,
+        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
         Some(ReportFormat::Csv) => {
             let mut out = csv_row(&[
                 "left".into(),
@@ -998,8 +1444,8 @@ fn run_picture(
                 "identical".into(),
             ]);
             out.push_str(&csv_row(&[
-                display(left),
-                display(right),
+                left_label.to_string(),
+                right_label.to_string(),
                 format!("{}x{}", res.left.width, res.left.height),
                 format!("{}x{}", res.right.width, res.right.height),
                 st.mismatched_pixels.to_string(),
@@ -1011,11 +1457,7 @@ fn run_picture(
         }
         Some(ReportFormat::Html) => {
             let mut html = simple_html(
-                &format!(
-                    "ClearDiff Picture Report: {} ⇄ {}",
-                    display(left),
-                    display(right)
-                ),
+                &format!("ClearDiff Picture Report: {left_label} ⇄ {right_label}"),
                 &summary,
                 &["Left", "Right"],
                 &[vec![res.left.sha256.clone(), res.right.sha256.clone()]],
@@ -1030,10 +1472,17 @@ fn run_picture(
             Some(html)
         }
         Some(ReportFormat::Patch) => {
-            return Err("picture compare cannot produce a .patch report (use .html or .csv)".into())
+            return Err(
+                "picture compare cannot produce a .patch report (use .html, .csv, .json, .xml, or .sarif)".into(),
+            )
         }
     };
-    Ok((identical, summary, report))
+    Ok(CompareRunOutput {
+        identical,
+        summary,
+        report,
+        findings,
+    })
 }
 
 fn run_git(
@@ -1041,7 +1490,7 @@ fn run_git(
     refs: &str,
     right_ref_arg: Option<&str>,
     format: Option<ReportFormat>,
-) -> Result<(bool, String, Option<String>), String> {
+) -> Result<CompareRunOutput, String> {
     let (left_ref, right_ref, three_dot) = if let Some(rr) = right_ref_arg {
         (refs.trim().to_string(), rr.trim().to_string(), false)
     } else if let Some((l, r)) = refs.split_once("...") {
@@ -1091,8 +1540,24 @@ fn run_git(
         "{left_ref}{sep}{right_ref}: {} file(s) changed (+{} / -{}), {} added, {} modified, {} deleted, {} renamed",
         st.total_files, st.total_additions, st.total_deletions, st.added, st.modified, st.deleted, st.renamed
     );
+    let mut findings = Vec::new();
+    if format.is_some_and(ReportFormat::is_structured) {
+        for f in result.files.iter().take(MAX_STRUCTURED_FINDINGS) {
+            let status = serde_json::to_value(f.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "modified".into());
+            findings.push(CliFinding {
+                rule_id: format!("cleardiff.git.{status}"),
+                level: "warning".into(),
+                path: f.path.clone(),
+                line: None,
+                message: format!("{status}: +{} / -{}", f.additions, f.deletions),
+            });
+        }
+    }
     let report = match format {
-        None => None,
+        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
         Some(ReportFormat::Html) => Some(export_git_diff_html(repo, &result)),
         Some(ReportFormat::Patch) => Some(
             export_git_diff_patch(repo, &result.left_ref, &result.right_ref)
@@ -1124,7 +1589,12 @@ fn run_git(
             Some(out)
         }
     };
-    Ok((identical, summary, report))
+    Ok(CompareRunOutput {
+        identical,
+        summary,
+        report,
+        findings,
+    })
 }
 
 fn parse_sync_preset(raw: &str) -> Result<SyncPreset, String> {
@@ -1140,7 +1610,8 @@ fn parse_sync_preset(raw: &str) -> Result<SyncPreset, String> {
     }
 }
 
-/// Executes headless folder synchronization (`--sync <preset> [--dry-run] <leftDir> <rightDir>`).
+/// Executes headless folder synchronization (`--sync <preset> [--dry-run] <leftDir> <rightDir>`),
+/// supporting both local directories and saved `remote://<profile_id>/<subpath>` URIs.
 pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     if opts.positional.len() < 2 {
         return Err("--sync expects <leftDir> <rightDir>".into());
@@ -1148,23 +1619,95 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     let preset_raw = opts.sync_preset.as_deref().unwrap_or("update-lr");
     let preset = parse_sync_preset(preset_raw)?;
     let rules = parse_rules(&opts.rules)?;
-    let left = resolve_cli_path(&opts.positional[0])?;
-    let right = resolve_cli_path(&opts.positional[1])?;
+    let cmp_opts = build_folder_compare_options(&rules, &opts.include, &opts.exclude);
+    let left_raw = &opts.positional[0];
+    let right_raw = &opts.positional[1];
+    let policy = load_enterprise_policy();
+    let perm = opts.permanent_delete && !policy.disable_permanent_delete;
+
+    if is_remote_uri(left_raw) || is_remote_uri(right_raw) {
+        let (ws, portable) = default_cli_workspace_info();
+        let left_src = resolve_cli_side_source(left_raw, &ws, portable, &policy)?;
+        let right_src = resolve_cli_side_source(right_raw, &ws, portable, &policy)?;
+        let cmp = compare_sides_with_remote_cancellable(
+            left_src.clone(),
+            right_src.clone(),
+            &cmp_opts,
+            None,
+            None,
+        )?;
+        let plan = plan_remote_folder_sync(&cmp, preset);
+        let actionable = plan.items.iter().filter(|i| i.enabled).count();
+        if opts.dry_run {
+            let summary = format!(
+                "[sync dry-run] {} planned action(s): {} copy L->R, {} copy R->L, {} del L, {} del R, {} conflict(s)",
+                actionable,
+                plan.copy_to_right_count,
+                plan.copy_to_left_count,
+                plan.delete_left_count,
+                plan.delete_right_count,
+                plan.conflict_count
+            );
+            return Ok(HeadlessOutcome {
+                identical: actionable == 0 && plan.conflict_count == 0,
+                summary,
+                report: None,
+            });
+        }
+        if policy.disable_permanent_delete {
+            let left_remote = is_remote_uri(left_raw);
+            let right_remote = is_remote_uri(right_raw);
+            let has_remote_delete = plan.items.iter().any(|item| {
+                item.enabled
+                    && ((left_remote && item.action == SyncActionKind::DeleteLeft)
+                        || (right_remote && item.action == SyncActionKind::DeleteRight))
+            });
+            if has_remote_delete {
+                return Err(
+                    "enterprise policy blocks permanent/remote deletion during --sync".into(),
+                );
+            }
+        }
+        let remote_opts = RemoteFolderSyncOptions {
+            preset,
+            dry_run: false,
+            backup_dir: None,
+            permanent_delete: perm,
+            preserve_mtime: true,
+        };
+        let exec = execute_remote_folder_sync(
+            &left_src,
+            &right_src,
+            &plan.items,
+            &remote_opts,
+            None,
+            None,
+        )?;
+        if !exec.errors.is_empty() {
+            return Err(format!(
+                "remote sync completed with errors: {}",
+                exec.errors.join("; ")
+            ));
+        }
+        let summary = format!(
+            "[sync-remote] copied {} file(s) ({} bytes), deleted {} item(s), skipped {}, conflicts {}",
+            exec.copied_files,
+            exec.bytes_transferred,
+            exec.deleted_items,
+            exec.skipped_items,
+            plan.conflict_count
+        );
+        return Ok(HeadlessOutcome {
+            identical: plan.conflict_count == 0,
+            summary,
+            report: None,
+        });
+    }
+
+    let left = resolve_cli_path(left_raw)?;
+    let right = resolve_cli_path(right_raw)?;
     if !left.is_dir() || !right.is_dir() {
         return Err("--sync requires two existing directory paths".into());
-    }
-    let mut cmp_opts = FolderCompareOptions {
-        text_rules: rules.text.clone(),
-        ..Default::default()
-    };
-    if let Some(c) = rules.criteria {
-        cmp_opts.criteria = c;
-    }
-    if !opts.include.is_empty() {
-        cmp_opts.include_masks = opts.include.clone();
-    }
-    if !opts.exclude.is_empty() {
-        cmp_opts.exclude_masks.extend(opts.exclude.iter().cloned());
     }
     let cmp = compare_folders(&left, &right, &cmp_opts).map_err(|e| e.to_string())?;
     let plan = plan_folder_sync(&cmp, preset);
@@ -1185,8 +1728,6 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
             report: None,
         });
     }
-    let policy = load_enterprise_policy();
-    let perm = opts.permanent_delete && !policy.disable_permanent_delete;
     let exec = execute_folder_sync_with_options(&left, &right, &plan.items, perm)
         .map_err(|e| e.to_string())?;
     if !exec.errors.is_empty() {
@@ -1363,14 +1904,83 @@ pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
     })
 }
 
-/// Executes headless unified patch application (`--apply-patch <patchFile> <targetFile> [--output <out>]`).
+fn directory_patch_action_label(action: DirectoryPatchAction) -> &'static str {
+    match action {
+        DirectoryPatchAction::Create => "create",
+        DirectoryPatchAction::Modify => "modify",
+        DirectoryPatchAction::Delete => "delete",
+        DirectoryPatchAction::Rename => "rename",
+    }
+}
+
+/// Executes headless unified patch application (`--apply-patch <patchFile> <targetFile|targetDir>`).
+/// When `<target>` is a directory, runs atomic multi-file directory batch patching with full
+/// `--dry-run`, `--reverse`, and `--format json|junit|sarif` support.
 pub fn run_headless_patch(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     if opts.positional.len() < 2 {
-        return Err("--apply-patch expects <patchFile> <targetFile>".into());
+        return Err("--apply-patch expects <patchFile> <targetFile|targetDir>".into());
     }
     let patch_path = resolve_cli_path(&opts.positional[0])?;
     let target_path = resolve_cli_path(&opts.positional[1])?;
     let patch_raw = read_text(&patch_path)?;
+    let format = resolve_report_format(opts)?;
+
+    if target_path.is_dir() {
+        let res = apply_patch_to_directory(&target_path, &patch_raw, opts.dry_run, opts.reverse)
+            .map_err(|e| e.to_string())?;
+        let summary = format!(
+            "[apply-patch-dir] {}/{} file(s) succeeded, {} failed (dryRun={}, reverse={}, applied={}, rolledBack={})",
+            res.files_succeeded,
+            res.files_total,
+            res.files_failed,
+            res.dry_run,
+            res.reverse,
+            res.applied,
+            res.rolled_back
+        );
+        let mut written = None;
+        if let Some(fmt) = format.filter(|f| f.is_structured()) {
+            let findings: Vec<CliFinding> = res
+                .files
+                .iter()
+                .filter(|f| !f.clean || f.rejected_hunks > 0)
+                .map(|f| {
+                    let act = directory_patch_action_label(f.action);
+                    CliFinding {
+                        rule_id: format!("cleardiff.patch.{act}"),
+                        level: "error".into(),
+                        path: f.path.clone(),
+                        line: None,
+                        message: f.message.clone().unwrap_or_else(|| {
+                            format!(
+                                "Patch failed on {} ({act}): {} applied, {} rejected",
+                                f.path, f.applied_hunks, f.rejected_hunks
+                            )
+                        }),
+                    }
+                })
+                .collect();
+            let structured = CliStructuredSummary {
+                tool: "ClearDiff".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                kind: "patch".into(),
+                left: display(&patch_path),
+                right: display(&target_path),
+                identical: res.clean,
+                summary: summary.clone(),
+                finding_count: findings.len(),
+                findings,
+            };
+            let body = render_structured_report(fmt, &structured)?;
+            written = write_cli_report_output(opts, &body)?;
+        }
+        return Ok(HeadlessOutcome {
+            identical: res.clean,
+            summary,
+            report: written,
+        });
+    }
+
     let target_raw = read_text(&target_path)?;
     let apply_opts = PatchApplyOptions {
         fuzz: opts.fuzz.unwrap_or(2),
@@ -1398,21 +2008,49 @@ pub fn run_headless_patch(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
                 .map_err(|e| format!("{}: {e}", display(&dest)))?;
         }
     }
+    let summary = format!(
+        "[apply-patch] {}/{} hunk(s) applied, {} rejected (max offset={}, max fuzz={})",
+        res.applied_hunks.len(),
+        res.total_hunks,
+        res.rejected_hunks.len(),
+        res.max_offset,
+        res.max_fuzz
+    );
+    let mut report_out = opts.output.clone();
+    if let Some(fmt) = format.filter(|f| f.is_structured()) {
+        let findings: Vec<CliFinding> = res
+            .rejected_hunks
+            .iter()
+            .map(|rj| CliFinding {
+                rule_id: "cleardiff.patch.rejected".into(),
+                level: "error".into(),
+                path: display(&target_path),
+                line: Some(rj.old_start.max(1)),
+                message: format!("Hunk #{} rejected: {}", rj.index + 1, rj.message),
+            })
+            .collect();
+        let structured = CliStructuredSummary {
+            tool: "ClearDiff".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            kind: "patch".into(),
+            left: display(&patch_path),
+            right: display(&target_path),
+            identical: res.clean,
+            summary: summary.clone(),
+            finding_count: findings.len(),
+            findings,
+        };
+        let body = render_structured_report(fmt, &structured)?;
+        report_out = write_cli_report_output(opts, &body)?;
+    }
     Ok(HeadlessOutcome {
         identical: res.clean,
-        summary: format!(
-            "[apply-patch] {}/{} hunk(s) applied, {} rejected (max offset={}, max fuzz={})",
-            res.applied_hunks.len(),
-            res.total_hunks,
-            res.rejected_hunks.len(),
-            res.max_offset,
-            res.max_fuzz
-        ),
-        report: opts.output.clone(),
+        summary,
+        report: report_out,
     })
 }
 
-fn default_cli_workspace_dir() -> PathBuf {
+fn default_cli_workspace_info() -> (PathBuf, bool) {
     let exe = std::env::current_exe().ok();
     #[cfg(target_os = "windows")]
     let fallback = std::env::var_os("APPDATA")
@@ -1432,15 +2070,176 @@ fn default_cli_workspace_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(std::env::temp_dir)
         .join("cn.fwpt.cleardiff");
-    crate::resolve_workspace_dir_for_exe(exe.as_deref(), &fallback, cfg!(target_os = "macos")).0
+    crate::resolve_workspace_dir_for_exe(exe.as_deref(), &fallback, cfg!(target_os = "macos"))
+}
+
+fn default_cli_workspace_dir() -> PathBuf {
+    default_cli_workspace_info().0
+}
+
+fn resolve_cli_side_source(
+    raw: &str,
+    workspace_dir: &Path,
+    portable: bool,
+    policy: &EffectivePolicyDto,
+) -> Result<SideSource, String> {
+    if is_remote_uri(raw) {
+        let (profile, secret, sub_path) =
+            crate::remote_store::resolve_remote_uri(workspace_dir, portable, raw)?;
+        if policy.disable_cloud_drives && profile.protocol.is_cloud() {
+            return Err(format!(
+                "enterprise policy blocks cloud drive connector ({})",
+                profile.protocol.label()
+            ));
+        }
+        Ok(SideSource::Remote {
+            profile,
+            secret,
+            sub_path,
+        })
+    } else {
+        let p = resolve_cli_path(raw)?;
+        if !p.exists() {
+            return Err(format!("path not found: {raw}"));
+        }
+        Ok(SideSource::Local(p))
+    }
+}
+
+struct CliTempMaterialized {
+    path: PathBuf,
+    temp_to_delete: Option<PathBuf>,
+}
+
+impl CliTempMaterialized {
+    fn as_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CliTempMaterialized {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.temp_to_delete {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn materialize_cli_side(
+    raw: &str,
+    workspace_dir: &Path,
+    portable: bool,
+    policy: &EffectivePolicyDto,
+) -> Result<CliTempMaterialized, String> {
+    if is_remote_uri(raw) {
+        let (profile, secret, sub_path) =
+            crate::remote_store::resolve_remote_uri(workspace_dir, portable, raw)?;
+        if policy.disable_cloud_drives && profile.protocol.is_cloud() {
+            return Err(format!(
+                "enterprise policy blocks cloud drive connector ({})",
+                profile.protocol.label()
+            ));
+        }
+        let bytes = read_remote_file(&profile, &secret, &sub_path)?;
+        if bytes.len() as u64 > MAX_REMOTE_FILE_BYTES {
+            return Err("remote file exceeds 64 MB limit".into());
+        }
+        let ext = Path::new(&sub_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 12 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("bin");
+        let tmp_dir = crate::shell_integration::shell_ipc_dir().join("cli-remote");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let tmp_path = tmp_dir.join(format!("cd-cli-{}.{ext}", uuid::Uuid::new_v4()));
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| e.to_string())?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+        drop(file);
+        return Ok(CliTempMaterialized {
+            path: tmp_path.clone(),
+            temp_to_delete: Some(tmp_path),
+        });
+    }
+    let p = resolve_cli_path(raw)?;
+    if !p.exists() {
+        return Err(format!("path not found: {raw}"));
+    }
+    Ok(CliTempMaterialized {
+        path: p,
+        temp_to_delete: None,
+    })
+}
+
+fn infer_remote_cli_kind(left_raw: &str, right_raw: &str, rich_doc: bool) -> CliKind {
+    let remote_looks_like_dir = |uri: &str| -> bool {
+        let Some((_, sub)) = parse_remote_uri(uri) else {
+            return true;
+        };
+        let trimmed = sub.trim();
+        if trimmed.is_empty() || trimmed.ends_with('/') {
+            return true;
+        }
+        let last = trimmed.rsplit('/').next().unwrap_or("");
+        !last.contains('.')
+    };
+    let side_is_dir = |raw: &str| -> bool {
+        if is_remote_uri(raw) {
+            remote_looks_like_dir(raw)
+        } else {
+            resolve_cli_path(raw).is_ok_and(|p| p.is_dir())
+        }
+    };
+    if side_is_dir(left_raw) || side_is_dir(right_raw) {
+        return CliKind::Folder;
+    }
+    let fake_path = |raw: &str| -> PathBuf {
+        if let Some((_, sub)) = parse_remote_uri(raw) {
+            PathBuf::from(sub)
+        } else {
+            PathBuf::from(raw)
+        }
+    };
+    let lp = fake_path(left_raw);
+    let rp = fake_path(right_raw);
+    if rich_doc
+        || cleardiff_core::document::document_format_of_name(&lp.to_string_lossy()).is_some()
+        || cleardiff_core::document::document_format_of_name(&rp.to_string_lossy()).is_some()
+    {
+        return CliKind::Document;
+    }
+    if is_version_or_audio_path(&lp) && is_version_or_audio_path(&rp) {
+        return CliKind::Info;
+    }
+    CliKind::from_session(detect_session_kind(&lp, &rp, None))
 }
 
 /// Runs headless file version / audio metadata comparison.
 fn run_file_info(
     left: &Path,
     right: &Path,
+    left_label: &str,
+    right_label: &str,
     format: Option<ReportFormat>,
-) -> Result<(bool, String, Option<String>), String> {
+) -> Result<CompareRunOutput, String> {
     let cmp = compare_file_info(left, right).map_err(|e| e.to_string())?;
     let identical = cmp.differing_rows == 0;
     let summary = format!(
@@ -1450,8 +2249,30 @@ fn run_file_info(
         cmp.rows.len(),
         cmp.differing_rows
     );
+    let mut findings = Vec::new();
+    if format.is_some_and(ReportFormat::is_structured) {
+        for r in cmp
+            .rows
+            .iter()
+            .filter(|r| r.differs)
+            .take(MAX_STRUCTURED_FINDINGS)
+        {
+            findings.push(CliFinding {
+                rule_id: format!("cleardiff.info.{}", r.key),
+                level: "warning".into(),
+                path: right_label.to_string(),
+                line: None,
+                message: format!(
+                    "{}: {} -> {}",
+                    r.label,
+                    r.left.as_deref().unwrap_or("-"),
+                    r.right.as_deref().unwrap_or("-")
+                ),
+            });
+        }
+    }
     let report = match format {
-        None => None,
+        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
         Some(ReportFormat::Csv) => {
             let mut csv = String::from("Group,Field,Status,Left,Right\n");
             for r in &cmp.rows {
@@ -1470,9 +2291,7 @@ fn run_file_info(
         }
         Some(ReportFormat::Patch) => {
             let mut txt = format!(
-                "ClearDiff Version / Audio Metadata Report\nLeft:  {}\nRight: {}\nDiffs: {}\n\n",
-                display(left),
-                display(right),
+                "ClearDiff Version / Audio Metadata Report\nLeft:  {left_label}\nRight: {right_label}\nDiffs: {}\n\n",
                 cmp.differing_rows
             );
             for r in &cmp.rows {
@@ -1508,12 +2327,17 @@ fn run_file_info(
                  <body><h2>ClearDiff Version / Audio Metadata Report</h2><p>{}</p>\
                  <table><thead><tr><th>Group</th><th>Field</th><th>{}</th><th>{}</th></tr></thead><tbody>{rows_html}</tbody></table></body></html>",
                 esc(&summary),
-                esc(&display(left)),
-                esc(&display(right)),
+                esc(left_label),
+                esc(right_label),
             ))
         }
     };
-    Ok((identical, summary, report))
+    Ok(CompareRunOutput {
+        identical,
+        summary,
+        report,
+        findings,
+    })
 }
 
 /// Executes headless folder snapshot creation (`--snapshot <dir> --output <out.cdsnap>`).
@@ -1839,13 +2663,15 @@ fn semantic_change_label(change: SemanticChangeKind) -> &'static str {
 fn run_semantic(
     left: &Path,
     right: &Path,
+    left_label: &str,
+    right_label: &str,
     format: Option<ReportFormat>,
-) -> Result<(bool, String, Option<String>), String> {
+) -> Result<CompareRunOutput, String> {
     let l = read_text(left)?;
     let r = read_text(right)?;
-    let mut lang = detect_language_from_path(&display(left));
+    let mut lang = detect_language_from_path(left_label);
     if lang == "plaintext" {
-        lang = detect_language_from_path(&display(right));
+        lang = detect_language_from_path(right_label);
     }
     let sem = compare_semantic(&l, &r, &lang);
     let st = &sem.summary;
@@ -1863,6 +2689,24 @@ fn run_semantic(
         st.deleted,
         st.cosmetic_only,
     );
+    let mut findings = Vec::new();
+    if format.is_some_and(ReportFormat::is_structured) {
+        for e in sem
+            .flat_entries
+            .iter()
+            .filter(|e| !matches!(e.change, SemanticChangeKind::Unchanged | SemanticChangeKind::CosmeticOnly))
+            .take(MAX_STRUCTURED_FINDINGS)
+        {
+            let lbl = semantic_change_label(e.change);
+            findings.push(CliFinding {
+                rule_id: format!("cleardiff.semantic.{lbl}"),
+                level: "warning".into(),
+                path: right_label.to_string(),
+                line: e.right_range.or(e.left_range).map(|rg| rg.start_line),
+                message: format!("{lbl} {:?} {}", e.kind, e.qualified_name),
+            });
+        }
+    }
     let rows: Vec<Vec<String>> = sem
         .flat_entries
         .iter()
@@ -1886,13 +2730,9 @@ fn run_semantic(
         })
         .collect();
     let report = match format {
-        None => None,
+        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
         Some(ReportFormat::Html) => Some(simple_html(
-            &format!(
-                "ClearDiff Semantic Report: {} ⇄ {}",
-                display(left),
-                display(right)
-            ),
+            &format!("ClearDiff Semantic Report: {left_label} ⇄ {right_label}"),
             &summary,
             &["Change", "Kind", "Symbol", "Left Lines", "Right Lines"],
             &rows,
@@ -1912,11 +2752,8 @@ fn run_semantic(
         }
         Some(ReportFormat::Patch) => {
             let mut out = format!(
-                "# ClearDiff Semantic Diff ({})\n# Left:  {}\n# Right: {}\n# Summary: {}\n",
+                "# ClearDiff Semantic Diff ({})\n# Left:  {left_label}\n# Right: {right_label}\n# Summary: {summary}\n",
                 sem.language,
-                display(left),
-                display(right),
-                summary
             );
             for row in &rows {
                 let _ = writeln!(
@@ -1928,7 +2765,12 @@ fn run_semantic(
             Some(out)
         }
     };
-    Ok((identical, summary, report))
+    Ok(CompareRunOutput {
+        identical,
+        summary,
+        report,
+        findings,
+    })
 }
 
 fn run_single_file_ocr(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
@@ -2049,96 +2891,198 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     let left_raw = &opts.positional[0];
     let right_raw = &opts.positional[1];
     let rules = parse_rules(&opts.rules)?;
+    let format = resolve_report_format(opts)?;
+    let has_remote = is_remote_uri(left_raw) || is_remote_uri(right_raw);
 
-    let format = match (&opts.format, &opts.report) {
-        (Some(f), _) => Some(ReportFormat::from_path(&format!("x.{f}"))?),
-        (None, Some(path)) => Some(ReportFormat::from_path(path)?),
-        (None, None) => None,
-    };
-
-    let left: PathBuf = resolve_cli_path(left_raw)?;
-    let kind = if opts.semantic {
-        CliKind::Semantic
+    let (kind, left_label, right_label, run_out) = if has_remote {
+        let (ws, portable) = default_cli_workspace_info();
+        let policy = load_enterprise_policy();
+        let kind = if opts.semantic {
+            CliKind::Semantic
+        } else {
+            match &opts.kind {
+                Some(k) => CliKind::parse(k)?,
+                None => infer_remote_cli_kind(left_raw, right_raw, opts.rich_doc),
+            }
+        };
+        if kind == CliKind::Git {
+            return Err("--kind git does not accept remote:// URIs".into());
+        }
+        let out = if kind == CliKind::Folder {
+            let left_src = resolve_cli_side_source(left_raw, &ws, portable, &policy)?;
+            let right_src = resolve_cli_side_source(right_raw, &ws, portable, &policy)?;
+            let folder_opts = build_folder_compare_options(&rules, &opts.include, &opts.exclude);
+            let cmp =
+                compare_sides_with_remote_cancellable(left_src, right_src, &folder_opts, None, None)?;
+            format_folder_compare_outcome(left_raw, right_raw, &cmp, format)
+        } else {
+            let l_mat = materialize_cli_side(left_raw, &ws, portable, &policy)?;
+            let r_mat = materialize_cli_side(right_raw, &ws, portable, &policy)?;
+            match kind {
+                CliKind::Text => run_text_or_document(
+                    l_mat.as_path(),
+                    r_mat.as_path(),
+                    left_raw,
+                    right_raw,
+                    &rules,
+                    format,
+                    opts.pdf_password.as_deref(),
+                    false,
+                    opts.rich_doc,
+                    opts.ocr,
+                )?,
+                CliKind::Document => run_text_or_document(
+                    l_mat.as_path(),
+                    r_mat.as_path(),
+                    left_raw,
+                    right_raw,
+                    &rules,
+                    format,
+                    opts.pdf_password.as_deref(),
+                    true,
+                    opts.rich_doc,
+                    opts.ocr,
+                )?,
+                CliKind::Semantic => {
+                    run_semantic(l_mat.as_path(), r_mat.as_path(), left_raw, right_raw, format)?
+                }
+                CliKind::Table => run_table(
+                    l_mat.as_path(),
+                    r_mat.as_path(),
+                    left_raw,
+                    right_raw,
+                    &rules,
+                    format,
+                )?,
+                CliKind::Hex => {
+                    run_hex(l_mat.as_path(), r_mat.as_path(), left_raw, right_raw, format)?
+                }
+                CliKind::Picture => run_picture(
+                    l_mat.as_path(),
+                    r_mat.as_path(),
+                    left_raw,
+                    right_raw,
+                    &rules,
+                    format,
+                )?,
+                CliKind::Info => {
+                    run_file_info(l_mat.as_path(), r_mat.as_path(), left_raw, right_raw, format)?
+                }
+                CliKind::Folder | CliKind::Git => unreachable!(),
+            }
+        };
+        (kind, left_raw.to_string(), right_raw.to_string(), out)
     } else {
-        match &opts.kind {
-            Some(k) => CliKind::parse(k)?,
-            None => {
-                let r = resolve_cli_path(right_raw)?;
-                if opts.rich_doc
-                    || document_format_of_path(&left).is_some()
-                    || document_format_of_path(&r).is_some()
-                {
-                    CliKind::Document
-                } else if is_version_or_audio_path(&left) && is_version_or_audio_path(&r) {
-                    CliKind::Info
-                } else {
-                    CliKind::from_session(detect_session_kind(&left, &r, None))
+        let left: PathBuf = resolve_cli_path(left_raw)?;
+        let kind = if opts.semantic {
+            CliKind::Semantic
+        } else {
+            match &opts.kind {
+                Some(k) => CliKind::parse(k)?,
+                None => {
+                    let r = resolve_cli_path(right_raw)?;
+                    if opts.rich_doc
+                        || document_format_of_path(&left).is_some()
+                        || document_format_of_path(&r).is_some()
+                    {
+                        CliKind::Document
+                    } else if is_version_or_audio_path(&left) && is_version_or_audio_path(&r) {
+                        CliKind::Info
+                    } else {
+                        CliKind::from_session(detect_session_kind(&left, &r, None))
+                    }
                 }
             }
-        }
-    };
+        };
 
-    if !left.exists() {
-        return Err(format!("left path not found: {left_raw}"));
-    }
-    let (identical, summary, report) = if kind == CliKind::Git {
-        let extra_ref = opts.positional.get(2).map(String::as_str);
-        run_git(&left, right_raw, extra_ref, format)?
-    } else {
-        let right: PathBuf = resolve_cli_path(right_raw)?;
-        if !right.exists() {
-            return Err(format!("right path not found: {right_raw}"));
+        if !left.exists() {
+            return Err(format!("left path not found: {left_raw}"));
         }
-        match kind {
-            CliKind::Text => run_text_or_document(
-                &left,
-                &right,
-                &rules,
-                format,
-                opts.pdf_password.as_deref(),
-                false,
-                opts.rich_doc,
-                opts.ocr,
-            )?,
-            CliKind::Document => run_text_or_document(
-                &left,
-                &right,
-                &rules,
-                format,
-                opts.pdf_password.as_deref(),
-                true,
-                opts.rich_doc,
-                opts.ocr,
-            )?,
-            CliKind::Semantic => run_semantic(&left, &right, format)?,
-            CliKind::Folder => {
-                run_folder(&left, &right, &rules, &opts.include, &opts.exclude, format)?
-            }
-            CliKind::Table => run_table(&left, &right, &rules, format)?,
-            CliKind::Hex => run_hex(&left, &right, format)?,
-            CliKind::Picture => run_picture(&left, &right, &rules, format)?,
-            CliKind::Info => run_file_info(&left, &right, format)?,
-            CliKind::Git => unreachable!(),
-        }
-    };
-
-    let mut written = None;
-    if let (Some(path), Some(content)) = (&opts.report, report) {
-        if path == "-" {
-            let mut out = std::io::stdout().lock();
-            let _ = out.write_all(content.as_bytes());
-            let _ = out.flush();
-            written = Some("-".to_string());
+        let left_disp = display(&left);
+        if kind == CliKind::Git {
+            let extra_ref = opts.positional.get(2).map(String::as_str);
+            let out = run_git(&left, right_raw, extra_ref, format)?;
+            (kind, left_disp, right_raw.to_string(), out)
         } else {
-            let p = resolve_cli_path(path)?;
-            atomic_write_bytes(&p, content.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
-            written = Some(clean_display_path(&p));
+            let right: PathBuf = resolve_cli_path(right_raw)?;
+            if !right.exists() {
+                return Err(format!("right path not found: {right_raw}"));
+            }
+            let right_disp = display(&right);
+            let out = match kind {
+                CliKind::Text => run_text_or_document(
+                    &left,
+                    &right,
+                    &left_disp,
+                    &right_disp,
+                    &rules,
+                    format,
+                    opts.pdf_password.as_deref(),
+                    false,
+                    opts.rich_doc,
+                    opts.ocr,
+                )?,
+                CliKind::Document => run_text_or_document(
+                    &left,
+                    &right,
+                    &left_disp,
+                    &right_disp,
+                    &rules,
+                    format,
+                    opts.pdf_password.as_deref(),
+                    true,
+                    opts.rich_doc,
+                    opts.ocr,
+                )?,
+                CliKind::Semantic => {
+                    run_semantic(&left, &right, &left_disp, &right_disp, format)?
+                }
+                CliKind::Folder => {
+                    run_folder(&left, &right, &rules, &opts.include, &opts.exclude, format)?
+                }
+                CliKind::Table => {
+                    run_table(&left, &right, &left_disp, &right_disp, &rules, format)?
+                }
+                CliKind::Hex => run_hex(&left, &right, &left_disp, &right_disp, format)?,
+                CliKind::Picture => {
+                    run_picture(&left, &right, &left_disp, &right_disp, &rules, format)?
+                }
+                CliKind::Info => {
+                    run_file_info(&left, &right, &left_disp, &right_disp, format)?
+                }
+                CliKind::Git => unreachable!(),
+            };
+            (kind, left_disp, right_disp, out)
         }
-    }
+    };
+
+    let final_report_content = match format {
+        Some(f) if f.is_structured() => {
+            let structured = CliStructuredSummary {
+                tool: "ClearDiff".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                kind: kind.label().into(),
+                left: left_label,
+                right: right_label,
+                identical: run_out.identical,
+                summary: run_out.summary.clone(),
+                finding_count: run_out.findings.len(),
+                findings: run_out.findings,
+            };
+            Some(render_structured_report(f, &structured)?)
+        }
+        _ => run_out.report,
+    };
+
+    let written = if let Some(content) = final_report_content {
+        write_cli_report_output(opts, &content)?
+    } else {
+        None
+    };
 
     Ok(HeadlessOutcome {
-        identical,
-        summary: format!("[{}] {summary}", kind.label()),
+        identical: run_out.identical,
+        summary: format!("[{}] {}", kind.label(), run_out.summary),
         report: written,
     })
 }
@@ -2147,17 +3091,21 @@ pub const HELP_TEXT: &str = "ClearDiff command line
 
 GUI:
   ClearDiff <left> <right> [base] [output]     open a compare (or 3-way merge) window
+  ClearDiff <baseline.cdsnap> [dir]            open Folder Compare with snapshot preloaded
+  ClearDiff <certificate.cdlic>                verify & open license activation dialog
 
 Headless Compare (no window, for CI):
-  ClearDiff --report <out.html|out.patch|out.csv|-> [options] <left> <right>
+  ClearDiff --report <out.(html|patch|diff|csv|json|xml|sarif)|-> [options] <left> <right>
+  ClearDiff --format <json|junit|sarif> [--report <out>] [options] <left> <right>
   ClearDiff --exit-code [--quiet] [options] <left> <right>
+  (Supports saved remote://<profile_id>/<subpath> URIs for folder/file compare & sync)
 
 Headless Sync / 3-Way Merge / Patch Apply / Batch Script / Snapshot:
   ClearDiff --sync <update-lr|update-rl|mirror-lr|mirror-rl|two-way> [--dry-run] <leftDir> <rightDir>
   ClearDiff --merge <left> <base> <right> --output <out> [--conflict-policy markers|ours|theirs|fail]
-  ClearDiff --apply-patch <patchFile> <targetFile> [--output <out>] [--fuzz N] [--reverse] [--dry-run]
+  ClearDiff --apply-patch <patchFile> <targetFile|targetDir> [--output <out>] [--fuzz N] [--reverse] [--dry-run] [--format json|junit|sarif]
   ClearDiff --script <script.cdscript> [arg1 arg2 ...]   (or: ClearDiff @script.cdscript [args...])
-  ClearDiff --session \"<savedSessionName>\" [--report <out.html|csv|patch>] [--exit-code]
+  ClearDiff --session \"<savedSessionName>\" [--report <out.html|csv|patch|json|xml|sarif>] [--exit-code]
   ClearDiff --snapshot <folder> --output <baseline.cdsnap>
 
 License Management (Offline Ed25519):
@@ -2173,12 +3121,12 @@ Options:
   --pdf-password <pwd>    password for decrypting encrypted PDF documents
   --rules <r1,r2,...>     ignore-case, ignore-ws, ignore-ws-change, ignore-leading-ws,
                           ignore-trailing-ws, ignore-blank-lines, ignore-comments,
-                          ignore-numbers, strict-eol, patience, unimportant=<regex>,
+                          ignore-numbers, strict-eol, patience, histogram, unimportant=<regex>,
                           folder criteria: timestamp|binary|crc32|sha256|rules,
                           table: key=<col>[+<col>], tolerance=<n>; picture: tolerance=<0-255>, ignore-alpha
   --include <globs>       folder compare/sync include masks (comma separated)
   --exclude <globs>       folder compare/sync extra exclude masks (comma separated)
-  --format <html|patch|csv>  override the report format inferred from the extension
+  --format <html|patch|csv|json|junit|sarif>  report format (writes to stdout if --report is omitted)
   --dry-run               simulate sync/merge/patch without modifying files on disk
   --permanent-delete      bypass Recycle Bin during --sync/--merge (blocked if enterprise policy locks it)
   --quiet, -q             print nothing (except output written to '-')
@@ -2188,6 +3136,9 @@ Options:
 
 Examples:
   ClearDiff --kind document --report diff.html old.docx new.docx
+  ClearDiff --format sarif --report diff.sarif --exit-code old/ new/
+  ClearDiff --format junit --report ci.xml left.txt right.txt
+  ClearDiff --apply-patch release.patch ./project --dry-run --format json
   ClearDiff --kind git --report out.patch <repo> <leftRef>..<rightRef>
   ClearDiff --sync update-lr --exclude \"node_modules,target\" src/ dst/
   ClearDiff --merge ours.rs base.rs theirs.rs --output merged.rs --conflict-policy fail
@@ -2233,12 +3184,17 @@ pub fn try_run_headless() -> Option<i32> {
         return Some(0);
     }
     if let Some(ref raw_lic) = opts.activate_license {
+        if cfg!(feature = "mac-app-store") {
+            eprintln!("ClearDiff license error: external license activation is not used in the Mac App Store edition");
+            return Some(EXIT_ERROR);
+        }
         let ws = default_cli_workspace_dir();
-        let content = if Path::new(raw_lic).is_file() {
+        let resolved_candidate = resolve_cli_path(raw_lic).ok();
+        let content = if let Some(ref lic_path) = resolved_candidate.filter(|p| p.is_file()) {
             const MAX_CLI_LICENSE_BYTES: u64 = 64 * 1024;
             let read_res: Result<String, String> = (|| {
                 use std::io::Read as _;
-                let f = std::fs::File::open(raw_lic).map_err(|e| e.to_string())?;
+                let f = std::fs::File::open(lic_path).map_err(|e| e.to_string())?;
                 let mut buf = Vec::new();
                 f.take(MAX_CLI_LICENSE_BYTES + 1)
                     .read_to_end(&mut buf)
@@ -2749,6 +3705,178 @@ mod tests {
         assert!(!changed_res.identical, "{}", changed_res.summary);
         let csv_body = std::fs::read_to_string(&changed_csv).unwrap();
         assert!(csv_body.contains("modified") && csv_body.contains("add"), "{csv_body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_json_junit_and_sarif_v21_reports_and_parses_format_flag() {
+        assert!(wants_headless(&s(&["--format", "json", "a.txt", "b.txt"])));
+        assert!(wants_headless(&s(&["--format=sarif", "a.txt", "b.txt"])));
+        assert_eq!(ReportFormat::parse("json").unwrap(), ReportFormat::Json);
+        assert_eq!(ReportFormat::parse("junit").unwrap(), ReportFormat::Junit);
+        assert_eq!(ReportFormat::parse("sarif").unwrap(), ReportFormat::Sarif);
+        assert_eq!(ReportFormat::from_path("out.json").unwrap(), ReportFormat::Json);
+        assert_eq!(ReportFormat::from_path("out.xml").unwrap(), ReportFormat::Junit);
+        assert_eq!(ReportFormat::from_path("out.sarif").unwrap(), ReportFormat::Sarif);
+
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_v18_fmt_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let left = dir.join("old.txt");
+        let right = dir.join("new.txt");
+        std::fs::write(&left, "alpha\nbeta\ngamma\n").unwrap();
+        std::fs::write(&right, "alpha\nBETA\ngamma\n").unwrap();
+
+        let json_out = dir.join("summary.json");
+        let json_res = run_compare(&CliOptions {
+            format: Some("json".into()),
+            report: Some(json_out.to_string_lossy().into_owned()),
+            positional: vec![
+                left.to_string_lossy().into_owned(),
+                right.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!json_res.identical);
+        let json_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+        assert_eq!(json_val["tool"], "ClearDiff");
+        assert_eq!(json_val["identical"], false);
+        assert!(json_val["findingCount"].as_u64().unwrap() >= 1);
+
+        let junit_out = dir.join("results.xml");
+        let junit_res = run_compare(&CliOptions {
+            format: Some("junit".into()),
+            report: Some(junit_out.to_string_lossy().into_owned()),
+            positional: vec![
+                left.to_string_lossy().into_owned(),
+                right.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!junit_res.identical);
+        let junit_xml = std::fs::read_to_string(&junit_out).unwrap();
+        assert!(junit_xml.contains("<testsuites"), "{junit_xml}");
+        assert!(junit_xml.contains("<testsuite name=\"cleardiff.text\""), "{junit_xml}");
+        assert!(junit_xml.contains("<failure "), "{junit_xml}");
+
+        let sarif_out = dir.join("results.sarif");
+        let sarif_res = run_compare(&CliOptions {
+            format: Some("sarif".into()),
+            report: Some(sarif_out.to_string_lossy().into_owned()),
+            positional: vec![
+                left.to_string_lossy().into_owned(),
+                right.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!sarif_res.identical);
+        let sarif_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sarif_out).unwrap()).unwrap();
+        assert_eq!(sarif_val["version"], "2.1.0");
+        assert!(sarif_val["$schema"].as_str().unwrap().contains("sarif-2.1.0"));
+        assert!(!sarif_val["runs"][0]["results"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_patch_supports_directory_batch_dry_run_reverse_and_structured_reports() {
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_dirpatch_{}", uuid::Uuid::new_v4()));
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("a.txt"), "hello\nworld\n").unwrap();
+        let patch_path = dir.join("batch.patch");
+        std::fs::write(
+            &patch_path,
+            concat!(
+                "--- a/a.txt\n",
+                "+++ b/a.txt\n",
+                "@@ -1,2 +1,2 @@\n",
+                " hello\n",
+                "-world\n",
+                "+cleardiff\n",
+                "--- /dev/null\n",
+                "+++ b/added.txt\n",
+                "@@ -0,0 +1,1 @@\n",
+                "+created line\n",
+            ),
+        )
+        .unwrap();
+
+        // 1. CLI parsing with --apply-patch --dry-run --reverse --format json
+        let parsed = parse_args(&s(&[
+            "--apply-patch",
+            "--dry-run",
+            "--format",
+            "json",
+            &patch_path.to_string_lossy(),
+            &proj.to_string_lossy(),
+        ]))
+        .unwrap();
+        assert!(parsed.apply_patch && parsed.dry_run);
+        assert_eq!(parsed.format.as_deref(), Some("json"));
+
+        // 2. Dry run leaves directory untouched and writes valid JSON report
+        let dry_report = dir.join("dry.json");
+        let dry_res = run_compare(&CliOptions {
+            apply_patch: true,
+            dry_run: true,
+            format: Some("json".into()),
+            report: Some(dry_report.to_string_lossy().into_owned()),
+            positional: vec![
+                patch_path.to_string_lossy().into_owned(),
+                proj.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(dry_res.identical, "{}", dry_res.summary);
+        assert_eq!(std::fs::read_to_string(proj.join("a.txt")).unwrap(), "hello\nworld\n");
+        assert!(!proj.join("added.txt").exists());
+        let dry_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&dry_report).unwrap()).unwrap();
+        assert_eq!(dry_json["identical"], true);
+
+        // 3. Real batch apply mutates existing + creates new file
+        let apply_res = run_compare(&CliOptions {
+            apply_patch: true,
+            positional: vec![
+                patch_path.to_string_lossy().into_owned(),
+                proj.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(apply_res.identical, "{}", apply_res.summary);
+        assert_eq!(
+            std::fs::read_to_string(proj.join("a.txt")).unwrap(),
+            "hello\ncleardiff\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proj.join("added.txt")).unwrap(),
+            "created line\n"
+        );
+
+        // 4. Reverse batch apply cleanly reverts both files
+        let rev_res = run_compare(&CliOptions {
+            apply_patch: true,
+            reverse: true,
+            positional: vec![
+                patch_path.to_string_lossy().into_owned(),
+                proj.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(rev_res.identical, "{}", rev_res.summary);
+        assert_eq!(std::fs::read_to_string(proj.join("a.txt")).unwrap(), "hello\nworld\n");
+        assert!(!proj.join("added.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

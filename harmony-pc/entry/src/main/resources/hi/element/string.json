@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "ClearDiff मुख्य मॉड्यूल"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff स्थानीय ऑफ़लाइन फ़ाइल और फ़ोल्डर तुलना व मर्ज कार्यक्षेत्र"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "ClearDiff से तुलना करें"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "ClearDiff के बाएँ पक्ष के रूप में सेट करें"
+    }
+  ]
+}

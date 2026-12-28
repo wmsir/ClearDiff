@@ -1,0 +1,53 @@
+﻿ClearDiff Son Kullanıcı Lisans Sözleşmesi (EULA)
+
+Yürürlük Tarihi: 13 Aralık 2026
+Lisans Veren ve İşletmeci: FWPT.CN
+Web Sitesi: https://fwpt.cn/cleardiff.html
+Destek ve Lisanslama: admin@fwpt.cn
+
+======================================================================
+1. Kabul, Lisans Kapsamı ve Çevrimdışı Dijital Sertifikalar
+======================================================================
+ClearDiff'i ("Yazılım") yükleyerek, kopyalayarak veya kullanarak bu Sözleşme şartlarını kabul etmiş olursunuz:
+
+1. Ticari Olmayan Ücretsiz Kullanım (PolyForm Noncommercial 1.0.0):
+   Ekteki PolyForm Noncommercial License 1.0.0 (bkz. LICENSE) kapsamında bireysel kullanıcılar, akademik araştırmacılar, kâr amacı gütmeyen kuruluşlar ve uygun kamu kurumları Yazılımı yalnızca ticari olmayan amaçlarla ücretsiz kullanabilir. Not: v1.0.16 ve önceki sürümler ilk yayımlandıkları MIT Lisansı altında kalır; bu değişiklik yalnızca sonraki sürümler için geçerlidir.
+
+2. Ticari Lisanslama, Çevrimdışı Ed25519 Sertifikaları ve Otomatik Süresiz Yükseltme:
+   Kurum içi üretim, ticari proje teslimatı, CI/CD otomatik işlem hatları (başsız CLI), ticari yeniden dağıtım, OEM/özel markalı entegrasyon veya doğrudan ya da dolaylı gelir getiren her türlü kullanım için geçerli bir Ticari Lisans gerekir (Personal Pro: yıllık 29 CNY veya süresiz 79 CNY; Team: koltuk başına 199 CNY, başsız CLI dahil; kurumsal site ve özel sürümler — bkz. COMMERCIAL-LICENSE.md).
+   - Ticari lisanslar, zorunlu çevrimiçi etkinleştirme veya donanım kilidi gerektirmeden yerleşik salt okunur açık anahtarla yerel olarak doğrulanan çevrimdışı Ed25519 imzalı sertifikalar (.cdlic / CLEARDIFF1. belirteci) şeklinde teslim edilir.
+   - Personal Pro yıllık lisansları, toplam 3 ücretli yıl tamamlandığında aynı ana sürüm için otomatik olarak süresiz lisansa yükseltilir (en fazla 3 kişisel cihaz).
+
+3. Devir Kısıtlamaları:
+   Lisans Verenin önceden yazılı izni olmadan ticari lisans sertifikaları kiralanamaz, yeniden satılamaz, yetkisiz üçüncü taraflarla herkese açık biçimde paylaşılamaz veya lisanslanan koltuk sayısının üzerinde kullanılamaz. Tek kullanıcılı lisanslar, hak sahibi kendi cihazını değiştirdiğinde taşınabilir.
+
+======================================================================
+2. İsteğe Bağlı FWPT OneID Hesabı ve Geri Bildirim Koşulları
+======================================================================
+1. Tüm temel dosya/klasör karşılaştırma, birleştirme ve raporlama özellikleri oturum açmadan %100 çevrimdışı çalışır. FWPT OneID yalnızca takip edilebilir geri bildirim göndermek ve resmi yanıtları okumak için sunulan isteğe bağlı bir masaüstü hizmetidir.
+2. Oturum bilgileri işletim sisteminin güvenli kimlik bilgisi kasasında saklanır (taşınabilir modda yalnızca bellekte tutulur ve çıkarılabilir sürücülere asla yazılmaz). Hesabınızı uygulama içinden istediğiniz zaman kalıcı olarak silebilirsiniz (kişisel veriler 15 iş günü içinde silinir veya geri döndürülemez biçimde anonimleştirilir); bu işlem geçerli çevrimdışı .cdlic ticari sertifikalarınızı etkilemez.
+
+======================================================================
+3. Yerel ve Uzak Dosya Güvenliği, Kurumsal Yönetim ve Sorumluluk Sınırı
+======================================================================
+1. ClearDiff temel karşılaştırmaları yerel ve çevrimdışı olarak yürütür. Klasör eşitleme, ayna temizleme, 3 yönlü birleştirme, yama uygulama, yerinde kaydetme, yeniden adlandırma, silme ve kullanıcı tarafından başlatılan uzak karşılaştırma/eşitleme (FTP/FTPS, SFTP, WebDAV, S3) seçtiğiniz yerel veya uzak hedefleri doğrudan değiştirir. Toplu yazma işlemlerinden önce daima önizlemeyi inceleyin ve önemli verilerinizi yedekleyin.
+2. Kurumsal yöneticiler güncelleme denetimlerini kapatmak, kalıcı silmeyi yasaklamak veya kurcalamaya karşı korumalı karma zincirli yerel denetim günlüğünü (audit.jsonl) etkinleştirmek için makine genelinde policy.json dağıtabilir. Tüm denetim günlükleri yalnızca cihazda kalır ve asla otomatik olarak yüklenmez.
+3. Yazılım herhangi bir garanti olmaksızın "OLDUĞU GİBİ" sunulur. Yürürlükteki yasaların izin verdiği azami ölçüde Lisans Veren; kullanıcı hatası, üçüncü taraf depolama veya uzak servis arızaları, ağ kesintileri veya mücbir sebeplerden doğan dolaylı zararlardan, kâr kaybından veya veri kaybından sorumlu değildir. Ücretli ticari lisanslarda toplam sorumluluk, ilgili lisans dönemi için Lisans Verene fiilen ödenen lisans bedeli ile sınırlıdır.
+
+======================================================================
+4. Yükseltme Politikası, İade Politikası ve İptal
+======================================================================
+1. Yükseltmeler:
+   - Aynı ana sürüm içindeki (ör. v1.x.y) hata düzeltmeleri, güvenlik güncellemeleri ve küçük iyileştirmeler lisanslı kullanıcılara ücretsiz sağlanır. Masaüstü sürümleri isteğe bağlı imzalı tek tıkla güncellemeleri destekler (Tercihler veya policy.json üzerinden kapatılabilir).
+   - Ana sürüm yükseltmeleri (ör. v1.x'ten v2.0'a) ticari lisansınıza dahil bakım süresine tabidir: aktif bakım süresince ücretsizdir; sonrasında satın aldığınız ana sürümü süresiz kullanmaya devam edebilir veya sadakat indirimiyle yükseltebilirsiniz.
+2. İade ve İptal:
+   - ClearDiff ticari olmayan tam ücretsiz değerlendirme sunduğundan, ticari lisans satın almadan önce uyumluluk ve iş akışı uygunluğunu doğrulamanız önerilir.
+   - Ödemeden sonraki 14 takvim günü içinde, doğrulanmış kritik bir Yazılım hatası resmi olarak desteklenen bir işletim sisteminde kurulumu veya başlatmayı engelliyorsa ve teknik destek (admin@fwpt.cn) bunu 7 iş günü içinde çözemezse, sipariş makbuzunuzla %100 iade talep edebilirsiniz.
+   - İade edilen sertifikalar resmi kayıtta iptal edilmiş olarak işaretlenir. Ağdan izole çevrimdışı kurulumlar asla çevrimiçi olmaya zorlanmaz; ağa bağlı masaüstü istemciler manuel veya isteğe bağlı periyodik imzalı iptal kontrolünü destekler. Ağ bağlantısından bağımsız olarak iade edilmiş bir sertifikanın ticari kullanımına devam edilmesi yasaktır.
+
+======================================================================
+5. Gizlilik, Üçüncü Taraf Açık Kaynak Bildirimleri ve Geçerli Hukuk
+======================================================================
+1. Masaüstü ve HarmonyOS PC üzerindeki tüm dosya ve klasör karşılaştırmaları yerel ve çevrimdışı çalışır; dosya içeriği, yerel yol veya izinsiz telemetri kesinlikle yüklenmez. Masaüstü sürümleri yalnızca otomatik güncelleme denetimi açıkken resmi fwpt.cn dağıtım kanalından herkese açık sürüm üst verilerini sorgular. Tam Gizlilik Politikası: https://fwpt.cn/cleardiff-privacy.html
+2. Yazılım, MIT, Apache-2.0, BSD ve benzeri lisanslar altında lisanslanmış üçüncü taraf açık kaynak bileşenler içerir. Tam telif hakkı ve lisans bildirimleri THIRD-PARTY-NOTICES.md dosyasında ve https://fwpt.cn/cleardiff-notices.html adresinde yer alır.
+3. Bu Sözleşme Çin Halk Cumhuriyeti yasalarına tabidir. Ortaya çıkabilecek uyuşmazlıklar öncelikle dostane görüşmeler yoluyla çözümlenir.

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
 import { t, tr } from '../i18n';
@@ -8,11 +7,21 @@ import {
   checkoutGitFile,
   compareGitCommit,
   compareGitRefs,
+  compareGitRefsMergeBase,
   configureGitExternalTool,
   exportGitDiffHtml,
   exportGitDiffPatch,
+  exportUnifiedPatch,
   getGitFileBlame,
   getGitFileHistory,
+  getGitStatusEntries,
+  gitCommitStaged,
+  gitListSubmodules,
+  gitStageHunk,
+  gitStashApply,
+  gitStashDrop,
+  gitStashPop,
+  gitStashPush,
   inspectGitRepo,
   isTauriRuntime,
   pickFolder,
@@ -21,9 +30,12 @@ import {
   revealInExplorer,
   saveExportReport,
   saveTextFile,
+  searchGitCommits,
+  stageGitFile,
+  unstageGitFile,
   writeClipboardText,
 } from '../api/ipc';
-import { appConfirm } from '../composables/useAppDialog';
+import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import {
   buildGitDirectoryTree,
   classifyGitFileStatus,
@@ -53,6 +65,7 @@ import {
   type GitFlatTreeRow,
   type GitStatusFilter,
   type GitTreeNode,
+  type ParsedGitHunk,
 } from '../composables/useGitDiffHelpers';
 import type {
   GitBlameLine,
@@ -60,14 +73,17 @@ import type {
   GitCommitInfo,
   GitCompareResult,
   GitConflictStages,
-  GitFileStatus,
   GitRepoInfo,
   GitStashInfo,
+  GitStatusEntry,
+  GitSubmoduleStatus,
   SessionKind,
   TextFileDocument,
 } from '../api/types';
 import { basename, detectLanguage, formatBytes } from '../utils/format';
 import { isDocumentPath } from '../utils/documentKinds';
+
+export type { GitStatusEntry };
 
 export interface GitMergeConflictPayload {
   repoRoot: string;
@@ -84,20 +100,6 @@ export interface GitCompareResultV2 extends GitCompareResult {
   mergeBase?: string | null;
   requestedLeftRef?: string | null;
 }
-
-/** Matches cleardiff_git::GitStatusEntry (serde camelCase). */
-export interface GitStatusEntry {
-  path: string;
-  oldPath?: string | null;
-  indexStatus: string;
-  worktreeStatus: string;
-  isStaged: boolean;
-  hasUnstaged: boolean;
-  isUntracked: boolean;
-  isConflicted: boolean;
-}
-
-const DEMO_GIT_MERGE_BASE_SHA = '7d21c034f8a12b6e9c0d1234567890abcdef0003';
 
 const DEFAULT_SIDEBAR_WIDTH = 312;
 const MIN_SIDEBAR_WIDTH = 220;
@@ -157,6 +159,18 @@ const threeDotActive = ref<boolean>(false);
 const gitStatusEntries = shallowRef<GitStatusEntry[]>([]);
 const demoStagedOverrides = ref<Record<string, 'staged' | 'unstaged'>>({});
 let statusLoadSeq = 0;
+
+// v1.8.0 Commit, Hunk Staging, Stash Actions & Submodules state
+const commitMessage = ref('');
+const commitAmend = ref(false);
+const commitBusy = ref(false);
+const stashPanelOpen = ref(false);
+const stashBusy = ref(false);
+const submodules = shallowRef<GitSubmoduleStatus[]>([]);
+const submodulesOpen = ref(false);
+const activeFileHunks = shallowRef<ParsedGitHunk[]>([]);
+const hunkBusyIdx = ref<number | null>(null);
+let hunkComputeSeq = 0;
 
 // Resizable Sidebar & Navigation State
 const sidebarWidth = ref(DEFAULT_SIDEBAR_WIDTH);
@@ -301,6 +315,9 @@ const gitStatusMap = computed<Map<string, GitStatusEntry>>(() => {
   }
   return m;
 });
+const stagedFilesCount = computed<number>(
+  () => gitStatusEntries.value.filter((e) => e.isStaged).length,
+);
 
 function emitDefaultOptions() {
   emit('update-default-options', {
@@ -331,55 +348,14 @@ function toggleSearchAllBranches() {
   }
 }
 
-// ---------- Local IPC Wrappers (graceful degradation for Web / HarmonyOS demo & unwired IPC) ----------
-
-function isMissingIpcCommandError(err: unknown): boolean {
-  const msg = String(err ?? '');
-  return /command\s+.*not found|unknown command|not implemented|__TAURI_INTERNALS__/i.test(msg);
-}
-
-function filterDemoCommits(list: GitCommitInfo[], query: string, maxCount: number): GitCommitInfo[] {
-  return filterGitCommits(list, { query, maxCount });
-}
+// ---------- Unified IPC Wrappers (routed strictly via ../api/ipc) ----------
 
 async function compareGitRefsMergeBaseLocal(
   repoRoot: string,
   left: string,
   right: string,
 ): Promise<GitCompareResultV2> {
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<GitCompareResultV2>('compare_git_refs_merge_base_cmd', {
-        repoRoot,
-        leftRef: left,
-        rightRef: right,
-      });
-    } catch (err) {
-      if (!isMissingIpcCommandError(err)) {
-        throw err;
-      }
-    }
-  }
-  // Web / HarmonyOS demo fallback (or before Tauri command is wired)
-  const isDemoRepo = repoRoot.startsWith('demo://');
-  if (
-    isDemoRepo &&
-    left !== REF_WORKING_TREE &&
-    left !== REF_INDEX &&
-    left !== GIT_EMPTY_TREE_SHA &&
-    right !== GIT_EMPTY_TREE_SHA
-  ) {
-    const baseSha = DEMO_GIT_MERGE_BASE_SHA;
-    const baseRes = await compareGitRefs(repoRoot, baseSha, right);
-    return {
-      ...baseRes,
-      leftRef: baseSha,
-      mergeBase: baseSha,
-      requestedLeftRef: left,
-    };
-  }
-  const fallback = await compareGitRefs(repoRoot, left, right);
-  return { ...fallback, mergeBase: null, requestedLeftRef: null };
+  return compareGitRefsMergeBase(repoRoot, left, right);
 }
 
 async function searchGitCommitsLocal(
@@ -388,90 +364,18 @@ async function searchGitCommitsLocal(
   allRefs: boolean,
   maxCount = 80,
 ): Promise<{ commits: GitCommitInfo[]; fromBackend: boolean }> {
-  if (isTauriRuntime()) {
-    try {
-      const commits = await invoke<GitCommitInfo[]>('search_git_commits_cmd', {
-        repoRoot,
-        query,
-        allRefs,
-        maxCount,
-      });
-      return { commits, fromBackend: true };
-    } catch (err) {
-      if (!isMissingIpcCommandError(err)) {
-        throw err;
-      }
-    }
-  }
-  const local = filterDemoCommits(repoInfo.value?.commits ?? [], query, maxCount);
-  return { commits: local, fromBackend: false };
+  const commits = await searchGitCommits(repoRoot, query, allRefs, maxCount);
+  return { commits, fromBackend: isTauriRuntime() };
 }
 
 async function getGitStatusEntriesLocal(repoRoot: string): Promise<GitStatusEntry[]> {
-  if (isTauriRuntime()) {
-    try {
-      return await invoke<GitStatusEntry[]>('get_git_status_entries_cmd', { repoRoot });
-    } catch (err) {
-      if (!isMissingIpcCommandError(err)) {
-        return [];
-      }
-    }
-  }
-  // Demo / unwired fallback: synthesize status entries from HEAD..INDEX and INDEX..WORKING_TREE
   try {
-    const [stagedDiff, unstagedDiff] = await Promise.all([
-      compareGitRefs(repoRoot, 'HEAD', REF_INDEX),
-      compareGitRefs(repoRoot, REF_INDEX, REF_WORKING_TREE),
-    ]);
+    const entries = await getGitStatusEntries(repoRoot);
+    if (isTauriRuntime()) return entries;
     const map = new Map<string, GitStatusEntry>();
-    const codeFor = (st: GitFileStatus): string => {
-      switch (st) {
-        case 'added':
-          return 'A';
-        case 'deleted':
-          return 'D';
-        case 'renamed':
-          return 'R';
-        case 'typeChanged':
-          return 'T';
-        default:
-          return 'M';
-      }
-    };
-    for (const f of stagedDiff.files) {
-      const c = codeFor(f.status);
-      map.set(f.path, {
-        path: f.path,
-        oldPath: f.oldPath,
-        indexStatus: c,
-        worktreeStatus: ' ',
-        isStaged: true,
-        hasUnstaged: false,
-        isUntracked: false,
-        isConflicted: conflictSet.value.has(f.path),
-      });
+    for (const entry of entries) {
+      map.set(entry.path, { ...entry });
     }
-    for (const f of unstagedDiff.files) {
-      const c = codeFor(f.status);
-      const prev = map.get(f.path);
-      if (prev) {
-        prev.worktreeStatus = c;
-        prev.hasUnstaged = !prev.isConflicted;
-      } else {
-        const isUntracked = f.status === 'added';
-        map.set(f.path, {
-          path: f.path,
-          oldPath: f.oldPath,
-          indexStatus: isUntracked ? '?' : ' ',
-          worktreeStatus: isUntracked ? '?' : c,
-          isStaged: false,
-          hasUnstaged: !isUntracked && !conflictSet.value.has(f.path),
-          isUntracked,
-          isConflicted: conflictSet.value.has(f.path),
-        });
-      }
-    }
-    // Apply any in-memory demo stage/unstage toggles so Web/HarmonyOS preview feels interactive
     for (const [p, state] of Object.entries(demoStagedOverrides.value)) {
       const existing = map.get(p);
       if (state === 'staged') {
@@ -499,33 +403,172 @@ async function getGitStatusEntriesLocal(repoRoot: string): Promise<GitStatusEntr
 }
 
 async function stageGitFileLocal(repoRoot: string, relPath: string): Promise<'backend' | 'demo'> {
-  if (isTauriRuntime()) {
-    try {
-      await invoke<void>('stage_git_file_cmd', { repoRoot, relPath });
-      return 'backend';
-    } catch (err) {
-      if (!isMissingIpcCommandError(err)) {
-        throw err;
-      }
-    }
+  await stageGitFile(repoRoot, relPath);
+  if (!isTauriRuntime()) {
+    demoStagedOverrides.value = { ...demoStagedOverrides.value, [relPath]: 'staged' };
+    return 'demo';
   }
-  demoStagedOverrides.value = { ...demoStagedOverrides.value, [relPath]: 'staged' };
-  return 'demo';
+  return 'backend';
 }
 
 async function unstageGitFileLocal(repoRoot: string, relPath: string): Promise<'backend' | 'demo'> {
-  if (isTauriRuntime()) {
-    try {
-      await invoke<void>('unstage_git_file_cmd', { repoRoot, relPath });
-      return 'backend';
-    } catch (err) {
-      if (!isMissingIpcCommandError(err)) {
-        throw err;
-      }
-    }
+  await unstageGitFile(repoRoot, relPath);
+  if (!isTauriRuntime()) {
+    demoStagedOverrides.value = { ...demoStagedOverrides.value, [relPath]: 'unstaged' };
+    return 'demo';
   }
-  demoStagedOverrides.value = { ...demoStagedOverrides.value, [relPath]: 'unstaged' };
-  return 'demo';
+  return 'backend';
+}
+
+async function refreshSubmodules(repoRoot: string) {
+  try {
+    submodules.value = await gitListSubmodules(repoRoot);
+  } catch {
+    submodules.value = [];
+  }
+}
+
+async function handleCommitStaged() {
+  const root = (result.value?.repoRoot || repoInfo.value?.repoRoot || repoInput.value).trim();
+  const msg = commitMessage.value.trim();
+  if (!root || !msg || commitBusy.value) return;
+  commitBusy.value = true;
+  try {
+    const res = await gitCommitStaged(root, msg, commitAmend.value);
+    commitMessage.value = '';
+    commitAmend.value = false;
+    emit('notify', `${t('git.adv.commitBtn')}: ${res.shortHash} — ${res.summary}`, 'success');
+    await softRefreshAfterFileMutation(true);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    commitBusy.value = false;
+  }
+}
+
+async function handleStashPush() {
+  const root = (result.value?.repoRoot || repoInfo.value?.repoRoot || repoInput.value).trim();
+  if (!root || stashBusy.value) return;
+  const msg = await appPrompt(t('git.adv.stashPush'), '', {
+    title: t('git.adv.stashPush'),
+    placeholder: t('git.adv.commitPlaceholder'),
+  });
+  if (msg === null) return;
+  stashBusy.value = true;
+  try {
+    const out = await gitStashPush(root, msg.trim() || null, false);
+    emit('notify', out || t('git.adv.stashPush'), 'success');
+    await softRefreshAfterFileMutation(true);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    stashBusy.value = false;
+  }
+}
+
+async function handleStashAction(action: 'apply' | 'pop' | 'drop', stashRef: string) {
+  const root = (result.value?.repoRoot || repoInfo.value?.repoRoot || repoInput.value).trim();
+  if (!root || stashBusy.value) return;
+  if (action === 'drop') {
+    const ok = await appConfirm(`${t('git.adv.stashDrop')}: ${stashRef}`, {
+      title: t('git.adv.stashDrop'),
+      confirmText: t('confirm'),
+      cancelText: t('cancel'),
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  stashBusy.value = true;
+  try {
+    if (action === 'apply') await gitStashApply(root, stashRef);
+    else if (action === 'pop') await gitStashPop(root, stashRef);
+    else await gitStashDrop(root, stashRef);
+    const label =
+      action === 'apply'
+        ? t('git.adv.stashApply')
+        : action === 'pop'
+          ? t('git.adv.stashPop')
+          : t('git.adv.stashDrop');
+    emit('notify', `${label}: ${stashRef}`, 'success');
+    await softRefreshAfterFileMutation(true);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    stashBusy.value = false;
+  }
+}
+
+function openSubmoduleRepo(sub: GitSubmoduleStatus) {
+  const root = (result.value?.repoRoot || repoInfo.value?.repoRoot || repoInput.value).trim();
+  if (!root) return;
+  repoInput.value = joinRepoPath(root, sub.path);
+  submodulesOpen.value = false;
+  void loadRepo(true);
+}
+
+function buildSingleHunkPatch(file: GitChangedFile, hunk: ParsedGitHunk): string {
+  const oldRel = (file.oldPath || file.path).replace(/\\/g, '/');
+  const newRel = file.path.replace(/\\/g, '/');
+  const isCreate = file.status === 'added' && hunk.oldStart === 0 && hunk.oldCount === 0;
+  const isDelete = file.status === 'deleted' && hunk.newStart === 0 && hunk.newCount === 0;
+  const lines: string[] = [
+    isCreate ? '--- /dev/null' : `--- a/${oldRel}`,
+    isDelete ? '+++ /dev/null' : `+++ b/${newRel}`,
+    hunk.header,
+  ];
+  for (const hl of hunk.lines) {
+    if (hl.kind === 'add') lines.push(`+${hl.text}`);
+    else if (hl.kind === 'remove') lines.push(`-${hl.text}`);
+    else if (hl.kind === 'context') lines.push(` ${hl.text}`);
+    else lines.push(hl.text);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+async function refreshActiveFileHunks() {
+  const file = activeFile.value;
+  if (!file || isActiveFileBinary.value || !isComparingWorkingOrIndex.value) {
+    activeFileHunks.value = [];
+    return;
+  }
+  const seq = ++hunkComputeSeq;
+  try {
+    const oldRel = (file.oldPath || file.path).replace(/\\/g, '/');
+    const newRel = file.path.replace(/\\/g, '/');
+    const patchText = await exportUnifiedPatch(
+      `a/${oldRel}`,
+      `b/${newRel}`,
+      activeLeftText.value,
+      editableRightText.value,
+      3,
+    );
+    if (seq !== hunkComputeSeq) return;
+    const parsed = parseGitUnifiedDiff(patchText);
+    activeFileHunks.value = parsed[0]?.hunks ?? [];
+  } catch {
+    if (seq === hunkComputeSeq) activeFileHunks.value = [];
+  }
+}
+
+async function handleStageOrUnstageHunk(hunk: ParsedGitHunk, idx: number, reverse: boolean) {
+  const root = (result.value?.repoRoot || repoInfo.value?.repoRoot || repoInput.value).trim();
+  const file = activeFile.value;
+  if (!root || !file || hunkBusyIdx.value !== null) return;
+  hunkBusyIdx.value = idx;
+  try {
+    const patch = buildSingleHunkPatch(file, hunk);
+    await gitStageHunk(root, patch, reverse);
+    emit(
+      'notify',
+      `${reverse ? t('git.adv.unstageHunk') : t('git.adv.stageHunk')} (#${idx + 1})`,
+      'success',
+    );
+    await softRefreshAfterFileMutation(true);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    hunkBusyIdx.value = null;
+  }
 }
 
 async function refreshGitStatusEntries(repoRoot: string) {
@@ -608,6 +651,7 @@ async function refreshRepoFromExternal() {
     const info = await inspectGitRepo(root);
     repoInfo.value = info;
     void refreshGitStatusEntries(info.repoRoot);
+    void refreshSubmodules(info.repoRoot);
     await runCompare({ skipDirtyCheck: true, keepActivePath: true });
     emit('notify', gt('externalReloaded'), 'info');
   } catch (err) {
@@ -724,15 +768,21 @@ async function loadRepo(autoCompare = true) {
     threeDotActive.value = nextThreeDot;
 
     void refreshGitStatusEntries(info.repoRoot);
+    void refreshSubmodules(info.repoRoot);
 
     const stashesCount = info.stashes?.length ?? 0;
     const conflictsCount = info.conflictFiles?.length ?? 0;
     emit(
       'status',
-      tr(
-        `Git 仓库: ${basename(info.repoRoot)} · 分支 ${info.currentBranch} (${info.headShortSha || 'init'}) · ${info.localBranches.length} 分支 · ${info.tags.length} 标签${stashesCount ? ` · ${stashesCount} 储藏` : ''}${conflictsCount ? ` · ⚠ ${conflictsCount} 冲突` : ''}`,
-        `Git Repo: ${basename(info.repoRoot)} · ${info.currentBranch} (${info.headShortSha || 'init'}) · ${info.localBranches.length} branches · ${info.tags.length} tags${stashesCount ? ` · ${stashesCount} stashes` : ''}${conflictsCount ? ` · ⚠ ${conflictsCount} conflicts` : ''}`,
-      ),
+      t('msg.git.repoBanner', {
+        repo: basename(info.repoRoot),
+        branch: info.currentBranch,
+        sha: info.headShortSha || 'init',
+        branches: info.localBranches.length,
+        tags: info.tags.length,
+        stashesPart: stashesCount ? t('msg.git.repoBannerStashes', { count: stashesCount }) : '',
+        conflictsPart: conflictsCount ? t('msg.git.repoBannerConflicts', { count: conflictsCount }) : '',
+      }),
     );
     if (autoCompare) {
       await runCompare({ skipDirtyCheck: true });
@@ -776,10 +826,12 @@ async function applyCompareResult(res: GitCompareResultV2, keepActivePath = true
       : `${formatRefBadge(res.leftRef)} ⇄ ${formatRefBadge(res.rightRef)}`;
   emit(
     'status',
-    tr(
-      `Git 对比完成 (${compareHeader}) · ${s.totalFiles} 文件 · +${s.totalAdditions} / -${s.totalDeletions}`,
-      `Git compare ready (${compareHeader}) · ${s.totalFiles} files · +${s.totalAdditions} / -${s.totalDeletions}`,
-    ),
+    t('msg.git.compareDone', {
+      header: compareHeader,
+      files: s.totalFiles,
+      additions: s.totalAdditions,
+      deletions: s.totalDeletions,
+    }),
   );
 
   // Preserve or pick first visible file
@@ -830,10 +882,11 @@ async function runCompare(opts?: RunCompareOptions): Promise<boolean> {
   loadingDiff.value = true;
   emit(
     'status',
-    tr(
-      `正在对比 Git 引用: ${nextLeft} ${effectiveThreeDot ? '...' : '⇄'} ${nextRight}...`,
-      `Comparing Git refs: ${nextLeft} ${effectiveThreeDot ? '...' : '⇄'} ${nextRight}...`,
-    ),
+    t('msg.git.comparingRefs', {
+      left: nextLeft,
+      op: effectiveThreeDot ? '...' : '⇄',
+      right: nextRight,
+    }),
   );
   try {
     const res: GitCompareResultV2 = effectiveThreeDot
@@ -864,7 +917,7 @@ async function inspectSingleCommit(commit: GitCommitInfo) {
   loadingDiff.value = true;
   emit(
     'status',
-    tr(`正在加载提交 ${commit.shortHash} 的变更...`, `Loading changes for commit ${commit.shortHash}...`),
+    t('msg.git.loadingCommit', { sha: commit.shortHash }),
   );
   try {
     const res = await compareGitCommit(root, commit.hash);
@@ -925,7 +978,7 @@ async function copyMergeBaseSha() {
     await writeClipboardText(mb);
     emit(
       'notify',
-      tr(`已复制 merge-base SHA: ${mb.slice(0, 12)}`, `Copied merge-base SHA: ${mb.slice(0, 12)}`),
+      t('msg.git.copiedMergeBase', { sha: mb.slice(0, 12) }),
       'info',
     );
   } catch (err) {
@@ -1249,6 +1302,7 @@ function clearActiveDiff() {
   blameLines.value = [];
   fileHistory.value = [];
   historySnapshot.value = null;
+  activeFileHunks.value = [];
 }
 
 const isActiveFileBinary = computed<boolean>(() => {
@@ -1367,6 +1421,7 @@ async function loadBlobsForActiveFile(
     editableRightText.value = rDoc.content;
     savedRightText.value = rDoc.content;
     rightDirty.value = false;
+    void refreshActiveFileHunks();
   } catch (err) {
     if (seq !== fileLoadSeq) return;
     diffPaneError.value = String(err);
@@ -1440,10 +1495,11 @@ async function handleSaveRightWorkingTree() {
     if (seqBeforeSave === fileLoadSeq && activeFile.value?.path === savedPath) {
       savedRightText.value = editableRightText.value;
       rightDirty.value = false;
+      void refreshActiveFileHunks();
     }
     emit(
       'notify',
-      tr(`已保存工作区文件: ${savedPath}`, `Saved working-tree file: ${savedPath}`),
+      t('msg.git.savedWorkingFile', { path: savedPath }),
       'success',
     );
 
@@ -1472,10 +1528,12 @@ async function handleSaveRightWorkingTree() {
       const s = freshCompare.stats;
       emit(
         'status',
-        tr(
-          `已保存 ${savedPath} · ${s.totalFiles} 变更文件 · +${s.totalAdditions} / -${s.totalDeletions}`,
-          `Saved ${savedPath} · ${s.totalFiles} changed files · +${s.totalAdditions} / -${s.totalDeletions}`,
-        ),
+        t('msg.git.savedWorkingStatus', {
+          path: savedPath,
+          files: s.totalFiles,
+          additions: s.totalAdditions,
+          deletions: s.totalDeletions,
+        }),
       );
     } catch {
       // Non-fatal stats refresh error; file save itself succeeded
@@ -1503,7 +1561,7 @@ async function loadBlameForActiveFile() {
     blameLines.value = [];
     emit(
       'notify',
-      tr(`加载 Git Blame 失败: ${String(err)}`, `Failed to load Git Blame: ${String(err)}`),
+      t('msg.git.blameFailed', { error: String(err) }),
       'error',
     );
   } finally {
@@ -1750,10 +1808,7 @@ async function restoreRevisionToWorkingTree() {
   const root = (result.value?.repoRoot || repoInfo.value?.repoRoot || repoInput.value).trim();
   if (!rv || !root) return;
   const ok = await appConfirm(
-    tr(
-      `确定将工作区文件 "${rv.resolvedPath}" 恢复为提交 ${rv.commit.shortHash} 版本吗？\n当前工作区未提交的改动将被覆盖。`,
-      `Restore working-tree file "${rv.resolvedPath}" to commit ${rv.commit.shortHash}?\nUncommitted changes in the working tree will be overwritten.`,
-    ),
+    t('msg.git.restoreCommitConfirm', { path: rv.resolvedPath, sha: rv.commit.shortHash }),
     { title: tr('恢复工作区文件', 'Restore Working-Tree File'), danger: true },
   );
   if (!ok) return;
@@ -1761,10 +1816,7 @@ async function restoreRevisionToWorkingTree() {
     await checkoutGitFile(root, rv.commit.hash, rv.resolvedPath);
     emit(
       'notify',
-      tr(
-        `已从 ${rv.commit.shortHash} 恢复 ${rv.resolvedPath}`,
-        `Restored ${rv.resolvedPath} from ${rv.commit.shortHash}`,
-      ),
+      t('msg.git.restoredFromCommit', { sha: rv.commit.shortHash, path: rv.resolvedPath }),
       'success',
     );
     const touchedActive = activeFile.value?.path === rv.resolvedPath;
@@ -1815,6 +1867,28 @@ const isComparingWorkingOrIndex = computed<boolean>(() => {
   );
 });
 
+const canStageActiveHunk = computed<boolean>(() => {
+  if (!activeFile.value || !result.value || activeCommit.value || isFileConflicted(activeFile.value)) {
+    return false;
+  }
+  return (
+    result.value.rightRef === REF_WORKING_TREE ||
+    result.value.leftRef === REF_WORKING_TREE ||
+    canStageFile(activeFile.value)
+  );
+});
+
+const canUnstageActiveHunk = computed<boolean>(() => {
+  if (!activeFile.value || !result.value || activeCommit.value || isFileConflicted(activeFile.value)) {
+    return false;
+  }
+  return (
+    result.value.rightRef === REF_INDEX ||
+    result.value.leftRef === REF_INDEX ||
+    canUnstageFile(activeFile.value)
+  );
+});
+
 const hasUnsafeRelPath = hasUnsafeGitRelPath;
 
 function requestStageAction(file: GitChangedFile, action: 'stage' | 'unstage') {
@@ -1822,7 +1896,7 @@ function requestStageAction(file: GitChangedFile, action: 'stage' | 'unstage') {
   if (hasUnsafeRelPath(file.path)) {
     emit(
       'notify',
-      tr(`拒绝不安全的文件路径: ${file.path}`, `Rejected unsafe file path: ${file.path}`),
+      t('msg.git.unsafePath', { path: file.path }),
       'error',
     );
     return;
@@ -1842,6 +1916,7 @@ async function softRefreshAfterFileMutation(reloadActiveFile: boolean) {
     const info = await inspectGitRepo(root);
     repoInfo.value = info;
     await refreshGitStatusEntries(info.repoRoot);
+    void refreshSubmodules(info.repoRoot);
     await runCompare({ skipDirtyCheck: true, keepActivePath: true });
     return;
   }
@@ -1881,22 +1956,16 @@ async function confirmStageAction() {
       emit(
         'notify',
         mode === 'backend'
-          ? tr(`已暂存文件: ${relPath}`, `Staged file: ${relPath}`)
-          : tr(
-              `[示例预览] 已模拟暂存: ${relPath}`,
-              `[Sample Preview] Simulated staging: ${relPath}`,
-            ),
+          ? t('msg.git.stagedFile', { path: relPath })
+          : t('msg.git.demoStagedFile', { path: relPath }),
         'success',
       );
     } else {
       emit(
         'notify',
         mode === 'backend'
-          ? tr(`已取消暂存: ${relPath}`, `Unstaged file: ${relPath}`)
-          : tr(
-              `[示例预览] 已模拟取消暂存: ${relPath}`,
-              `[Sample Preview] Simulated unstaging: ${relPath}`,
-            ),
+          ? t('msg.git.unstagedFile', { path: relPath })
+          : t('msg.git.demoUnstagedFile', { path: relPath }),
         'success',
       );
     }
@@ -1927,7 +1996,7 @@ async function resolveConflictFile(relPath: string) {
     });
     emit(
       'notify',
-      tr(`已打开三路合并解决冲突: ${relPath}`, `Opened 3-way conflict merge for: ${relPath}`),
+      t('msg.git.openedConflictMerge', { path: relPath }),
       'info',
     );
   } catch (err) {
@@ -1944,7 +2013,7 @@ async function markConflictResolvedAndStage(relPath: string) {
   if (hasUnsafeRelPath(relPath)) {
     emit(
       'notify',
-      tr(`拒绝不安全的文件路径: ${relPath}`, `Rejected unsafe file path: ${relPath}`),
+      t('msg.git.unsafePath', { path: relPath }),
       'error',
     );
     return;
@@ -2063,10 +2132,7 @@ async function checkoutSide(file: GitChangedFile, side: 'left' | 'right') {
     return;
   }
   const ok = await appConfirm(
-    tr(
-      `确定将工作区文件 "${targetRel}" 恢复为 ${formatRefBadge(sourceRef)} 版本吗？\n当前工作区未提交的改动将被覆盖。`,
-      `Restore working-tree file "${targetRel}" to ${formatRefBadge(sourceRef)}?\nUncommitted working-tree changes will be overwritten.`,
-    ),
+    t('msg.git.checkoutRefConfirm', { path: targetRel, ref: formatRefBadge(sourceRef) }),
     { title: tr('检出覆盖确认', 'Confirm Checkout Overwrite'), danger: true },
   );
   if (!ok) return;
@@ -2075,10 +2141,7 @@ async function checkoutSide(file: GitChangedFile, side: 'left' | 'right') {
     await checkoutGitFile(result.value.repoRoot, sourceRef, targetRel);
     emit(
       'notify',
-      tr(
-        `已从 ${formatRefBadge(sourceRef)} 检出 ${targetRel}`,
-        `Checked out ${targetRel} from ${formatRefBadge(sourceRef)}`,
-      ),
+      t('msg.git.checkedOutFromRef', { ref: formatRefBadge(sourceRef), path: targetRel }),
       'success',
     );
     // Audit #65 item 2: ONLY clear rightDirty if the checked-out file IS the active file;
@@ -2102,7 +2165,7 @@ function openContextMenu(file: GitChangedFile, ev: MouseEvent) {
 async function copyFilePath(relPath: string) {
   try {
     await writeClipboardText(relPath);
-    emit('notify', tr(`已复制路径: ${relPath}`, `Copied path: ${relPath}`), 'info');
+    emit('notify', t('msg.git.copiedPath', { path: relPath }), 'info');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -2114,7 +2177,7 @@ async function revealFileOnDisk(file: GitChangedFile) {
   try {
     const mode = await revealInExplorer(full);
     if (mode === 'copied') {
-      emit('notify', tr(`已复制路径: ${full}`, `Copied path: ${full}`), 'info');
+      emit('notify', t('msg.git.copiedPath', { path: full }), 'info');
     }
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -2155,7 +2218,7 @@ async function handleExportPatch() {
     if (saved) {
       const hunkTotal = parsedFiles.reduce((sum, f) => sum + f.hunks.length, 0);
       const hunkSuffix = hunkTotal > 0 ? ` (${parsedFiles.length} / ${hunkTotal} hunks)` : '';
-      emit('notify', tr(`Git Patch 已导出: ${saved}${hunkSuffix}`, `Exported Git Patch: ${saved}${hunkSuffix}`), 'success');
+      emit('notify', t('msg.git.exportedPatch', { path: saved, hunkSuffix }), 'success');
     }
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -2173,7 +2236,7 @@ async function handleExportHtml() {
     if (saved) {
       emit(
         'notify',
-        tr(`Git 对比 HTML 报告已导出: ${saved}`, `Exported Git HTML report: ${saved}`),
+        t('msg.git.exportedHtml', { path: saved }),
         'success',
       );
     }
@@ -2395,9 +2458,25 @@ onBeforeUnmount(() => {
         <span class="stat-pill" :class="repoInfo.isDirty ? 'amber' : 'green'">
           {{ repoInfo.isDirty ? gt('gitDirty') : gt('gitClean') }}
         </span>
-        <span v-if="repoStashes.length > 0" class="stat-pill purple" :title="gt('gitStashesTip')">
+        <button
+          v-if="repoStashes.length > 0"
+          type="button"
+          class="stat-pill purple git-pill-btn"
+          data-testid="btn-git-stash-toggle"
+          :title="gt('gitStashesTip')"
+          @click="stashPanelOpen = !stashPanelOpen"
+        >
           Stash {{ repoStashes.length }}
-        </span>
+        </button>
+        <button
+          v-if="submodules.length > 0"
+          type="button"
+          class="stat-pill blue git-pill-btn"
+          data-testid="btn-git-submodules"
+          @click="submodulesOpen = !submodulesOpen"
+        >
+          {{ t('git.adv.submodules') }} {{ submodules.length }}
+        </button>
         <span v-if="conflictFiles.length > 0" class="stat-pill red" :title="gt('gitConflictsTip')">
           ⚠ {{ conflictFiles.length }} {{ gt('gitFilterConflict') }}
         </span>
@@ -2587,6 +2666,17 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="btn-git-stash-push"
+          :disabled="stashBusy"
+          @click="handleStashPush"
+        >
+          <Icon name="archive" :size="12" />
+          {{ t('git.adv.stashPush') }}
+        </button>
+
+        <button
           v-if="result?.mergeBase"
           class="git-merge-base-pill"
           :title="`${gt('gitMergeBaseCopyHint')}: ${result.mergeBase} (${result.requestedLeftRef || leftRef}...${result.rightRef})`"
@@ -2620,6 +2710,84 @@ onBeforeUnmount(() => {
         <span v-if="result.stats.added" class="stat-pill green">A {{ result.stats.added }}</span>
         <span v-if="result.stats.deleted" class="stat-pill red">D {{ result.stats.deleted }}</span>
         <span v-if="result.stats.renamed" class="stat-pill purple">R {{ result.stats.renamed }}</span>
+      </div>
+    </div>
+
+    <!-- Collapsible Stash Management Strip -->
+    <div v-if="repoInfo && stashPanelOpen && repoStashes.length > 0" class="git-aux-panel" data-testid="git-stash-panel">
+      <div class="git-aux-head">
+        <strong>Stash ({{ repoStashes.length }})</strong>
+        <div class="git-aux-actions">
+          <button type="button" class="btn sm" :disabled="stashBusy" @click="handleStashPush">
+            {{ t('git.adv.stashPush') }}
+          </button>
+          <button type="button" class="btn ghost sm" :aria-label="t('close')" @click="stashPanelOpen = false">
+            <Icon name="close" :size="12" />
+          </button>
+        </div>
+      </div>
+      <div class="git-aux-list">
+        <div v-for="st in repoStashes" :key="st.reference" class="git-aux-row">
+          <span class="mono git-aux-ref">{{ st.reference }}</span>
+          <span class="git-aux-desc" :title="st.subject">{{ st.subject }}</span>
+          <span class="mono git-aux-date">{{ st.date }}</span>
+          <div class="git-aux-row-btns">
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="btn-git-stash-apply"
+              :disabled="stashBusy"
+              @click="handleStashAction('apply', st.reference)"
+            >
+              {{ t('git.adv.stashApply') }}
+            </button>
+            <button
+              type="button"
+              class="btn sm primary"
+              data-testid="btn-git-stash-pop"
+              :disabled="stashBusy"
+              @click="handleStashAction('pop', st.reference)"
+            >
+              {{ t('git.adv.stashPop') }}
+            </button>
+            <button
+              type="button"
+              class="btn sm danger"
+              data-testid="btn-git-stash-drop"
+              :disabled="stashBusy"
+              @click="handleStashAction('drop', st.reference)"
+            >
+              {{ t('git.adv.stashDrop') }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Collapsible Submodules Strip -->
+    <div v-if="repoInfo && submodulesOpen && submodules.length > 0" class="git-aux-panel" data-testid="git-submodules-panel">
+      <div class="git-aux-head">
+        <strong>{{ t('git.adv.submodules') }} ({{ submodules.length }})</strong>
+        <button type="button" class="btn ghost sm" :aria-label="t('close')" @click="submodulesOpen = false">
+          <Icon name="close" :size="12" />
+        </button>
+      </div>
+      <div class="git-aux-list">
+        <div v-for="sub in submodules" :key="sub.path" class="git-aux-row">
+          <span class="mono git-aux-ref">{{ sub.path }}</span>
+          <span class="mono git-aux-date">{{ sub.commitHash.slice(0, 8) }}</span>
+          <span v-if="sub.describe" class="git-aux-desc">{{ sub.describe }}</span>
+          <span
+            class="stat-pill"
+            :class="sub.status === 'clean' ? 'green' : sub.status === 'conflict' ? 'red' : 'amber'"
+          >
+            {{ sub.status }}
+          </span>
+          <button type="button" class="btn sm" @click="openSubmoduleRepo(sub)">
+            <Icon name="folder" :size="12" />
+            {{ t('openDiffTab') }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -2920,6 +3088,14 @@ onBeforeUnmount(() => {
                   <span v-if="row.fileNode.file.oldPath" class="git-ren-hint mono">
                     ← {{ basename(row.fileNode.file.oldPath) }}
                   </span>
+                  <span
+                    v-if="row.fileNode.file.isLfsPointer"
+                    class="git-lfs-badge"
+                    data-testid="git-lfs-badge"
+                    :title="row.fileNode.file.lfsOid ? `${t('git.adv.lfsPointer')} (${row.fileNode.file.lfsOid.slice(0, 12)})` : t('git.adv.lfsPointer')"
+                  >
+                    {{ t('git.adv.lfsPointer') }}
+                  </span>
 
                   <!-- Compact Staged / Unstaged Badges when viewing Working Tree / Index -->
                   <span
@@ -3064,6 +3240,14 @@ onBeforeUnmount(() => {
                       {{ splitDirAndName(file.path).name }}
                     </span>
                     <span
+                      v-if="file.isLfsPointer"
+                      class="git-lfs-badge"
+                      data-testid="git-lfs-badge"
+                      :title="file.lfsOid ? `${t('git.adv.lfsPointer')} (${file.lfsOid.slice(0, 12)})` : t('git.adv.lfsPointer')"
+                    >
+                      {{ t('git.adv.lfsPointer') }}
+                    </span>
+                    <span
                       v-if="isComparingWorkingOrIndex && getFileStatusEntry(file)?.isStaged"
                       class="git-stage-badge staged"
                       :title="gt('gitStagedBadge')"
@@ -3176,6 +3360,43 @@ onBeforeUnmount(() => {
               <div v-if="flatWindow.bottomPad > 0" :style="{ height: `${flatWindow.bottomPad}px` }" aria-hidden="true" />
             </div>
           </div>
+
+          <!-- Commit Staged Changes Panel -->
+          <div class="git-commit-panel" data-testid="git-commit-panel">
+            <div class="git-commit-head">
+              <span class="git-commit-title">{{ t('git.adv.commitTitle') }}</span>
+              <span v-if="stagedFilesCount > 0" class="stat-pill green">{{ stagedFilesCount }}</span>
+            </div>
+            <textarea
+              v-model="commitMessage"
+              class="git-commit-textarea"
+              data-testid="git-commit-message"
+              rows="2"
+              :placeholder="t('git.adv.commitPlaceholder')"
+              @keydown.ctrl.enter.prevent="handleCommitStaged"
+              @keydown.meta.enter.prevent="handleCommitStaged"
+            />
+            <div class="git-commit-footer">
+              <label class="git-check-opt">
+                <input
+                  v-model="commitAmend"
+                  type="checkbox"
+                  data-testid="git-commit-amend"
+                />
+                <span>{{ t('git.adv.amendCommit') }}</span>
+              </label>
+              <button
+                type="button"
+                class="btn sm primary"
+                data-testid="btn-git-commit"
+                :disabled="commitBusy || !commitMessage.trim()"
+                @click="handleCommitStaged"
+              >
+                <Icon name="check" :size="12" />
+                {{ t('git.adv.commitBtn') }}
+              </button>
+            </div>
+          </div>
         </template>
 
         <!-- TAB 2: COMMIT HISTORY (with Backend Message / Author / Hash Search) -->
@@ -3244,8 +3465,8 @@ onBeforeUnmount(() => {
               >
                 {{
                   commitSearchFromBackend
-                    ? tr(`找到 ${filteredCommits.length} 条提交`, `${filteredCommits.length} commits found`)
-                    : tr(`本地匹配 ${filteredCommits.length} 条`, `${filteredCommits.length} local matches`)
+                    ? t('msg.git.commitsFound', { count: filteredCommits.length })
+                    : t('msg.git.localCommitMatches', { count: filteredCommits.length })
                 }}
               </span>
             </div>
@@ -3338,12 +3559,7 @@ onBeforeUnmount(() => {
         <div v-else-if="activeFile && isFileConflicted(activeFile)" class="git-inline-conflict-bar">
           <span>
             ⚠
-            {{
-              tr(
-                `当前文件 ${activeFile.path} 存在未解决的 Git 合并冲突`,
-                `File ${activeFile.path} has unresolved Git merge conflicts`,
-              )
-            }}
+            {{ t('msg.git.fileHasConflicts', { path: activeFile.path }) }}
           </span>
           <div class="git-inline-conflict-actions">
             <button
@@ -3413,6 +3629,43 @@ onBeforeUnmount(() => {
                 <path d="M5 12h14" />
               </svg>
               {{ gt('gitUnstageFile') }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Per-Hunk Stage / Unstage Strip -->
+        <div
+          v-if="
+            activeFile &&
+            !isActiveFileBinary &&
+            isComparingWorkingOrIndex &&
+            activeFileHunks.length > 0 &&
+            (canStageActiveHunk || canUnstageActiveHunk)
+          "
+          class="git-hunks-strip"
+          data-testid="git-hunks-strip"
+        >
+          <div v-for="(hunk, hIdx) in activeFileHunks" :key="`${hIdx}-${hunk.header}`" class="git-hunk-chip">
+            <span class="mono git-hunk-range">#{{ hIdx + 1 }} @@ -{{ hunk.oldStart }},{{ hunk.oldCount }} +{{ hunk.newStart }},{{ hunk.newCount }} @@</span>
+            <button
+              v-if="canStageActiveHunk"
+              type="button"
+              class="btn sm git-stage-btn"
+              data-testid="btn-git-stage-hunk"
+              :disabled="hunkBusyIdx !== null"
+              @click="handleStageOrUnstageHunk(hunk, hIdx, false)"
+            >
+              {{ t('git.adv.stageHunk') }}
+            </button>
+            <button
+              v-if="canUnstageActiveHunk"
+              type="button"
+              class="btn sm git-unstage-btn"
+              data-testid="btn-git-unstage-hunk"
+              :disabled="hunkBusyIdx !== null"
+              @click="handleStageOrUnstageHunk(hunk, hIdx, true)"
+            >
+              {{ t('git.adv.unstageHunk') }}
             </button>
           </div>
         </div>
@@ -3488,6 +3741,9 @@ onBeforeUnmount(() => {
                   <Icon :name="isActiveFileImage ? 'pictureCompare' : 'hexCompare'" :size="36" />
                 </div>
                 <div class="git-binary-name mono">{{ basename(activeFile.path) }}</div>
+                <span v-if="activeFile.isLfsPointer" class="git-lfs-badge" data-testid="git-lfs-badge">
+                  {{ t('git.adv.lfsPointer') }}
+                </span>
                 <div class="git-binary-path mono">{{ activeFile.path }}</div>
                 <div class="git-binary-refs">
                   <span class="side-pill left">{{ formatRefBadge(historySnapshot ? `${historySnapshot.shortHash}^` : result.leftRef) }}</span>
@@ -3611,7 +3867,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="fileHistoryLoading" class="git-history-empty">
-            {{ tr(`正在加载 ${activeFile.path} 的提交历史...`, `Loading commit history for ${activeFile.path}...`) }}
+            {{ t('msg.git.loadingFileHistory', { path: activeFile.path }) }}
           </div>
           <div v-else-if="fileHistoryError" class="git-history-empty" style="color: var(--diff-red)">
             {{ fileHistoryError }}
@@ -5544,6 +5800,153 @@ onBeforeUnmount(() => {
   color: var(--text-primary);
   border-radius: 2px;
   outline: 1px solid var(--diff-amber);
+}
+
+.git-pill-btn {
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.git-pill-btn:hover {
+  border-color: var(--accent);
+}
+.git-aux-panel {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-surface);
+  padding: 6px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.git-aux-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.git-aux-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.git-aux-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+.git-aux-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+.git-aux-ref {
+  font-weight: 600;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.git-aux-desc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.git-aux-date {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.git-aux-row-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.git-lfs-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 4px;
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.git-commit-panel {
+  border-top: 1px solid var(--border);
+  background: var(--bg-surface);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.git-commit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.git-commit-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.git-commit-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 48px;
+  max-height: 120px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  box-sizing: border-box;
+}
+.git-commit-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.git-hunks-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.git-hunk-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.git-hunk-range {
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 
 .mono {

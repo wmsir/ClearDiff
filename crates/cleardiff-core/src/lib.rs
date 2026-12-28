@@ -54,15 +54,17 @@ pub use document::{
 };
 pub use encoding::{
     apply_document_extraction, apply_document_extraction_with_options, decode_bytes,
-    decode_bytes_raw, detect_line_ending, encode_text, is_probably_binary, read_text_file,
-    read_text_file_with_options, write_text_file, LineEnding, TextFileDocument, TextFileStats,
-    TextReadOptions,
+    decode_bytes_probe, decode_bytes_raw, detect_line_ending, encode_text, is_probably_binary,
+    read_text_file, read_text_file_with_options, trim_incomplete_trailing_utf8, write_text_file,
+    LineEnding, TextFileDocument, TextFileStats, TextReadOptions,
 };
 pub use error::{CoreError, CoreResult};
 pub use import_compat::{import_external_config, ExternalImportReport};
 pub use large_text::{
-    find_next_large_text_diff_window, read_large_text_window_pair, LargeTextFileMeta,
-    LargeTextWindowPair, DEFAULT_CHUNK_LINES,
+    apply_large_text_window_edits, export_large_text_patch, find_next_large_text_diff_window,
+    read_large_text_window_pair, read_large_text_window_pair_aligned, search_large_text_file,
+    LargeTextEditSummary, LargeTextFileMeta, LargeTextLineEdit, LargeTextPatchSummary,
+    LargeTextSearchMatch, LargeTextSearchResult, LargeTextWindowPair, DEFAULT_CHUNK_LINES,
 };
 pub use license::{
     apply_signed_revocation_attestation, clear_seat_lease, crl_signing_input,
@@ -107,6 +109,12 @@ pub enum ArchiveKind {
     Tar,
     /// Gzip-compressed tarball `.tar.gz` / `.tgz`
     TarGz,
+    /// XZ/LZMA-compressed tarball `.tar.xz` / `.txz`
+    TarXz,
+    /// Bzip2-compressed tarball `.tar.bz2` / `.tbz2` / `.tbz`
+    TarBz2,
+    /// Zstandard-compressed tarball `.tar.zst` / `.tzst`
+    TarZst,
     /// Single-file gzip stream `.gz` (exposes exactly one inner entry)
     Gzip,
     /// 7-Zip `.7z` container (pure-Rust LZMA/LZMA2)
@@ -118,6 +126,15 @@ pub fn archive_kind_from_name(name: &str) -> Option<ArchiveKind> {
     let lower = name.trim_end_matches(['/', '\\']).to_ascii_lowercase();
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         return Some(ArchiveKind::TarGz);
+    }
+    if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        return Some(ArchiveKind::TarXz);
+    }
+    if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") || lower.ends_with(".tbz") {
+        return Some(ArchiveKind::TarBz2);
+    }
+    if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
+        return Some(ArchiveKind::TarZst);
     }
     let ext = lower.rsplit_once('.').map(|(_, e)| e)?;
     match ext {
@@ -139,14 +156,41 @@ pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
     archive_kind_from_name(path.file_name()?.to_str()?)
 }
 
-/// Splits a virtual archive entry path `C:\x\pkg.tar.gz!/dir/file.txt` into
-/// `("C:\x\pkg.tar.gz", "dir/file.txt")`. Returns `None` for ordinary paths.
+/// Splits an arbitrarily nested virtual archive entry path such as
+/// `outer.zip!/inner.tar.gz!/dir/file.txt` into its non-empty path segments
+/// `["outer.zip", "inner.tar.gz", "dir/file.txt"]`.
+///
+/// Every segment preceding the final entry must be a recognized archive file name.
+/// Returns `None` for ordinary filesystem paths or malformed chains.
+pub fn split_nested_archive_virtual_path(raw: &str) -> Option<Vec<&str>> {
+    if !raw.contains("!/") {
+        return None;
+    }
+    let parts: Vec<&str> = raw.split("!/").collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    if parts.iter().any(|p| p.trim().is_empty()) {
+        return None;
+    }
+    for &container in &parts[..parts.len() - 1] {
+        archive_kind_from_name(container)?;
+    }
+    Some(parts)
+}
+
+/// Splits a virtual archive entry path `C:\x\pkg.tar.gz!/dir/file.txt` (or a nested chain
+/// `outer.zip!/inner.tar.gz!/dir/file.txt`) into `(outer_archive, remainder)`.
+/// Returns `None` for ordinary paths or malformed nested chains.
 pub fn split_archive_virtual_path(raw: &str) -> Option<(&str, &str)> {
     let (arch, inner) = raw.split_once("!/")?;
     if arch.trim().is_empty() || inner.trim().is_empty() {
         return None;
     }
     archive_kind_from_name(arch)?;
+    if inner.contains("!/") {
+        split_nested_archive_virtual_path(raw)?;
+    }
     Some((arch, inner))
 }
 
@@ -320,12 +364,12 @@ pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> Se
     if l_dir && r_dir {
         return SessionKind::FolderCompare;
     }
-    // Support virtual archive entry paths (`archive.zip!/inner/file.png`) by inspecting the inner name.
+    // Support single and nested virtual archive entry paths (`outer.zip!/inner.tar.gz!/file.png`).
     let effective_left = left.to_string_lossy();
     let effective_right = right.to_string_lossy();
     fn effective_name(raw: &str) -> &str {
-        split_archive_virtual_path(raw)
-            .map(|(_, inner)| inner)
+        split_nested_archive_virtual_path(raw)
+            .and_then(|parts| parts.last().copied())
             .unwrap_or(raw)
     }
     // Route to TextCompare whenever either side is a supported document format (including
@@ -337,8 +381,9 @@ pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> Se
         return SessionKind::TextCompare;
     }
     let ext_from = |raw: &str, p: &Path| -> Option<String> {
-        let target = split_archive_virtual_path(raw)
-            .map(|(_, inner)| Path::new(inner))
+        let target = split_nested_archive_virtual_path(raw)
+            .and_then(|parts| parts.last().copied())
+            .map(Path::new)
             .unwrap_or(p);
         target
             .extension()
@@ -465,6 +510,19 @@ mod tests {
         assert_eq!(archive_kind_from_name("x.tar"), Some(ArchiveKind::Tar));
         assert_eq!(archive_kind_from_name("x.tar.gz"), Some(ArchiveKind::TarGz));
         assert_eq!(archive_kind_from_name("x.TGZ"), Some(ArchiveKind::TarGz));
+        assert_eq!(archive_kind_from_name("x.tar.xz"), Some(ArchiveKind::TarXz));
+        assert_eq!(archive_kind_from_name("x.TXZ"), Some(ArchiveKind::TarXz));
+        assert_eq!(
+            archive_kind_from_name("x.tar.bz2"),
+            Some(ArchiveKind::TarBz2)
+        );
+        assert_eq!(archive_kind_from_name("x.TBZ2"), Some(ArchiveKind::TarBz2));
+        assert_eq!(archive_kind_from_name("x.tbz"), Some(ArchiveKind::TarBz2));
+        assert_eq!(
+            archive_kind_from_name("x.tar.zst"),
+            Some(ArchiveKind::TarZst)
+        );
+        assert_eq!(archive_kind_from_name("x.TZST"), Some(ArchiveKind::TarZst));
         assert_eq!(
             archive_kind_from_name("log.txt.gz"),
             Some(ArchiveKind::Gzip)
@@ -476,6 +534,27 @@ mod tests {
             split_archive_virtual_path(r"C:\d\p.tgz!/src/a.rs"),
             Some((r"C:\d\p.tgz", "src/a.rs"))
         );
+        assert_eq!(
+            split_archive_virtual_path("outer.zip!/inner.tar.xz!/dir/file.txt"),
+            Some(("outer.zip", "inner.tar.xz!/dir/file.txt"))
+        );
+        assert_eq!(
+            split_nested_archive_virtual_path("outer.zip!/inner.tar.gz!/dir/file.txt"),
+            Some(vec!["outer.zip", "inner.tar.gz", "dir/file.txt"])
+        );
+        assert_eq!(
+            split_nested_archive_virtual_path("outer.zip!/sub/a.tar.bz2!/b.tar.zst!/doc.md"),
+            Some(vec!["outer.zip", "sub/a.tar.bz2", "b.tar.zst", "doc.md"])
+        );
+        assert_eq!(
+            split_nested_archive_virtual_path("outer.zip!/plain_dir!/file.txt"),
+            None
+        );
+        assert_eq!(
+            split_archive_virtual_path("outer.zip!/plain_dir!/file.txt"),
+            None
+        );
+        assert_eq!(split_nested_archive_virtual_path("/plain/file.txt"), None);
         assert_eq!(split_archive_virtual_path("/plain/file!/x"), None);
         assert_eq!(split_archive_virtual_path("/a.zip!/"), None);
 

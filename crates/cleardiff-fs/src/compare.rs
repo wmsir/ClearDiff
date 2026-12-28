@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use crate::archive::{read_archive_entry_bytes, scan_archive, MAX_ARCHIVE_ENTRY_BYTES};
+use crate::archive::{
+    read_archive_entry_bytes, read_archive_entry_bytes_with_password, scan_archive_with_password,
+    MAX_ARCHIVE_ENTRY_BYTES,
+};
 use crate::ops::is_symlink_or_reparse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -68,6 +71,15 @@ pub struct FolderCompareOptions {
     /// Optional maximum modified timestamp filter in Unix epoch milliseconds (inclusive).
     #[serde(default)]
     pub modified_before_ms: Option<i64>,
+    /// Compare POSIX permission / executable bits on Unix platforms.
+    #[serde(default)]
+    pub compare_permissions: bool,
+    /// Compare symbolic links by their raw link targets without dereferencing unsafe loops.
+    #[serde(default)]
+    pub compare_symlinks: bool,
+    /// Optional password for decrypting password-protected ZIP / 7z archives during comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_password: Option<String>,
 }
 
 fn default_ts_tol() -> i64 {
@@ -90,6 +102,9 @@ impl Default for FolderCompareOptions {
             max_size_bytes: None,
             modified_after_ms: None,
             modified_before_ms: None,
+            compare_permissions: false,
+            compare_symlinks: false,
+            archive_password: None,
         }
     }
 }
@@ -107,7 +122,7 @@ pub enum FolderDiffStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SideFileMeta {
     pub full_path: String,
@@ -116,6 +131,12 @@ pub struct SideFileMeta {
     pub is_dir: bool,
     pub is_archive_entry: bool,
     pub crc32: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_executable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posix_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,6 +163,9 @@ pub struct FolderEntryNode {
     /// For directories, total number of non-identical descendant files nested inside.
     #[serde(default)]
     pub diff_child_count: usize,
+    /// Optional human-readable note when POSIX permissions or symlink targets differ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_diff_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -251,6 +275,52 @@ pub(crate) fn scan_directory(
     scan_directory_cancellable(root, opts, include_set, exclude_set, None, None)
 }
 
+#[cfg(unix)]
+fn extract_posix_mode_and_exec(
+    meta: Option<&std::fs::Metadata>,
+    is_dir: bool,
+) -> (Option<u32>, Option<bool>) {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(m) = meta else {
+        return (None, None);
+    };
+    let mode = m.permissions().mode() & 0o7777;
+    let is_exec = if is_dir {
+        None
+    } else {
+        Some((mode & 0o111) != 0)
+    };
+    (Some(mode), is_exec)
+}
+
+#[cfg(not(unix))]
+fn extract_posix_mode_and_exec(
+    _meta: Option<&std::fs::Metadata>,
+    _is_dir: bool,
+) -> (Option<u32>, Option<bool>) {
+    (None, None)
+}
+
+fn compare_posix_permissions(l: &SideFileMeta, r: &SideFileMeta) -> Option<String> {
+    match (l.posix_mode, r.posix_mode) {
+        (Some(lm), Some(rm)) if (lm & 0o7777) != (rm & 0o7777) => {
+            let l_bits = lm & 0o7777;
+            let r_bits = rm & 0o7777;
+            Some(format!(
+                "权限不同 ({l_bits:04o} ≠ {r_bits:04o}) / Permissions differ ({l_bits:04o} vs {r_bits:04o})"
+            ))
+        }
+        _ => match (l.is_executable, r.is_executable) {
+            (Some(le), Some(re)) if le != re => Some(format!(
+                "可执行权限不同 ({} ≠ {}) / Executable bit differs ({le} vs {re})",
+                if le { "+x" } else { "-x" },
+                if re { "+x" } else { "-x" }
+            )),
+            _ => None,
+        },
+    }
+}
+
 pub(crate) fn scan_directory_cancellable(
     root: &Path,
     opts: &FolderCompareOptions,
@@ -266,7 +336,13 @@ pub(crate) fn scan_directory_cancellable(
         return Err(CoreError::NotFound(root.display().to_string()));
     }
     if is_archive_path(root) {
-        return scan_archive(root, include_set, exclude_set, opts.max_depth);
+        return scan_archive_with_password(
+            root,
+            include_set,
+            exclude_set,
+            opts.max_depth,
+            opts.archive_password.as_deref(),
+        );
     }
     if is_snapshot_path(root) {
         return crate::snapshot::scan_snapshot(root, include_set, exclude_set, opts.max_depth);
@@ -279,7 +355,9 @@ pub(crate) fn scan_directory_cancellable(
     }
 
     let mut map = BTreeMap::new();
-    let mut walker = WalkDir::new(root).follow_links(opts.follow_symlinks);
+    // Never follow symlinks into recursive directory loops when raw symlink comparison is enabled.
+    let follow_links = opts.follow_symlinks && !opts.compare_symlinks;
+    let mut walker = WalkDir::new(root).follow_links(follow_links);
     if let Some(d) = opts.max_depth {
         walker = walker.max_depth(d);
     }
@@ -311,15 +389,64 @@ pub(crate) fn scan_directory_cancellable(
             continue;
         }
         let ft = entry.file_type();
-        // When not following symlinks, skip symlinks, Windows reparse points/junctions,
-        // FIFOs, sockets, and device nodes so we never leak external files or hang on FIFOs.
-        if !opts.follow_symlinks && (ft.is_symlink() || (!ft.is_dir() && !ft.is_file())) {
+        let is_symlink_ft = ft.is_symlink();
+        if is_symlink_ft {
+            if !opts.compare_symlinks && !follow_links {
+                continue;
+            }
+        } else if !ft.is_dir() && !ft.is_file() {
+            // Skip FIFOs, sockets, and device nodes so we never hang.
             continue;
         }
         let Ok(rel) = entry.path().strip_prefix(root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
+
+        if opts.compare_symlinks && is_symlink_ft {
+            if let Some(inc) = include_set {
+                let name = entry.file_name().to_string_lossy();
+                if !inc.is_match(&rel_str) && !inc.is_match(name.as_ref()) {
+                    continue;
+                }
+            }
+            let sym_meta = std::fs::symlink_metadata(entry.path()).ok();
+            let target = std::fs::read_link(entry.path())
+                .ok()
+                .map(|t| t.to_string_lossy().into_owned());
+            let modified_ms = sym_meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let target_len = target.as_ref().map_or(0, |s| s.len() as u64);
+            map.insert(
+                rel_str.clone(),
+                ScannedItem {
+                    rel_path: rel_str,
+                    meta: SideFileMeta {
+                        full_path: clean_display_path(entry.path()),
+                        size: target_len,
+                        modified_ms,
+                        is_dir: false,
+                        is_archive_entry: false,
+                        crc32: None,
+                        is_executable: None,
+                        posix_mode: None,
+                        symlink_target: target,
+                    },
+                    source_root: root.to_path_buf(),
+                    sha256: None,
+                    is_binary: None,
+                },
+            );
+            if let Some(cb) = on_item {
+                cb();
+            }
+            continue;
+        }
+
         let is_dir = ft.is_dir();
 
         if !is_dir {
@@ -333,9 +460,44 @@ pub(crate) fn scan_directory_cancellable(
 
         // WalkDir with follow_links(false) reuses FindNextFileW metadata on Windows and lstat on Unix.
         let meta = entry.metadata().ok();
-        if !opts.follow_symlinks {
+        if !follow_links {
             if let Some(ref m) = meta {
                 if is_symlink_or_reparse(m) {
+                    if opts.compare_symlinks {
+                        let target = std::fs::read_link(entry.path())
+                            .ok()
+                            .map(|t| t.to_string_lossy().into_owned());
+                        let modified_ms = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        let target_len = target.as_ref().map_or(0, |s| s.len() as u64);
+                        map.insert(
+                            rel_str.clone(),
+                            ScannedItem {
+                                rel_path: rel_str,
+                                meta: SideFileMeta {
+                                    full_path: clean_display_path(entry.path()),
+                                    size: target_len,
+                                    modified_ms,
+                                    is_dir: false,
+                                    is_archive_entry: false,
+                                    crc32: None,
+                                    is_executable: None,
+                                    posix_mode: None,
+                                    symlink_target: target,
+                                },
+                                source_root: root.to_path_buf(),
+                                sha256: None,
+                                is_binary: None,
+                            },
+                        );
+                        if let Some(cb) = on_item {
+                            cb();
+                        }
+                    }
                     continue;
                 }
             }
@@ -350,6 +512,7 @@ pub(crate) fn scan_directory_cancellable(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
+        let (posix_mode, is_executable) = extract_posix_mode_and_exec(meta.as_ref(), is_dir);
 
         map.insert(
             rel_str.clone(),
@@ -362,6 +525,9 @@ pub(crate) fn scan_directory_cancellable(
                     is_dir,
                     is_archive_entry: false,
                     crc32: None,
+                    is_executable,
+                    posix_mode,
+                    symlink_target: None,
                 },
                 source_root: root.to_path_buf(),
                 sha256: None,
@@ -381,8 +547,15 @@ pub(crate) fn scan_directory_cancellable(
 }
 
 pub(crate) fn read_item_bytes(item: &ScannedItem) -> CoreResult<Vec<u8>> {
+    read_item_bytes_with_password(item, None)
+}
+
+pub(crate) fn read_item_bytes_with_password(
+    item: &ScannedItem,
+    password: Option<&str>,
+) -> CoreResult<Vec<u8>> {
     if item.meta.is_archive_entry {
-        read_archive_entry_bytes(&item.source_root, &item.rel_path)
+        read_archive_entry_bytes_with_password(&item.source_root, &item.rel_path, password)
     } else {
         let file = File::open(&item.meta.full_path)?;
         let mut buf = Vec::with_capacity((item.meta.size as usize).min(4 * 1024 * 1024));
@@ -427,12 +600,13 @@ fn read_chunk_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<u
 }
 
 pub(crate) fn compute_file_crc32(item: &ScannedItem) -> CoreResult<u32> {
-    compute_file_crc32_cancellable(item, None)
+    compute_file_crc32_cancellable(item, None, None)
 }
 
 fn compute_file_crc32_cancellable(
     item: &ScannedItem,
     cancel: Option<&AtomicBool>,
+    archive_password: Option<&str>,
 ) -> CoreResult<u32> {
     if is_cancelled(cancel) {
         return Err(CoreError::Cancelled);
@@ -441,7 +615,7 @@ fn compute_file_crc32_cancellable(
         return Ok(c);
     }
     if item.meta.is_archive_entry {
-        let bytes = read_item_bytes(item)?;
+        let bytes = read_item_bytes_with_password(item, archive_password)?;
         return Ok(crc32fast::hash(&bytes));
     }
     let mut reader = File::open(&item.meta.full_path)?;
@@ -461,12 +635,13 @@ fn compute_file_crc32_cancellable(
 }
 
 pub(crate) fn compute_file_sha256(item: &ScannedItem) -> CoreResult<[u8; 32]> {
-    compute_file_sha256_cancellable(item, None)
+    compute_file_sha256_cancellable(item, None, None)
 }
 
 fn compute_file_sha256_cancellable(
     item: &ScannedItem,
     cancel: Option<&AtomicBool>,
+    archive_password: Option<&str>,
 ) -> CoreResult<[u8; 32]> {
     if is_cancelled(cancel) {
         return Err(CoreError::Cancelled);
@@ -475,7 +650,7 @@ fn compute_file_sha256_cancellable(
         return Ok(digest);
     }
     if item.meta.is_archive_entry {
-        let bytes = read_item_bytes(item)?;
+        let bytes = read_item_bytes_with_password(item, archive_password)?;
         let mut h = Sha256::new();
         h.update(&bytes);
         return Ok(h.finalize().into());
@@ -497,13 +672,14 @@ fn compute_file_sha256_cancellable(
 }
 
 pub(crate) fn compare_binary_streams(left: &ScannedItem, right: &ScannedItem) -> CoreResult<bool> {
-    compare_binary_streams_cancellable(left, right, None)
+    compare_binary_streams_cancellable(left, right, None, None)
 }
 
 fn compare_binary_streams_cancellable(
     left: &ScannedItem,
     right: &ScannedItem,
     cancel: Option<&AtomicBool>,
+    archive_password: Option<&str>,
 ) -> CoreResult<bool> {
     if is_cancelled(cancel) {
         return Err(CoreError::Cancelled);
@@ -520,12 +696,19 @@ fn compare_binary_streams_cancellable(
     // Fast-path precomputed SHA-256 (avoids re-decompressing .tar/.tar.gz/.7z per entry)
     match (left.sha256, right.sha256) {
         (Some(hl), Some(hr)) => return Ok(hl == hr),
-        (Some(hl), None) => return Ok(hl == compute_file_sha256_cancellable(right, cancel)?),
-        (None, Some(hr)) => return Ok(compute_file_sha256_cancellable(left, cancel)? == hr),
+        (Some(hl), None) => {
+            return Ok(hl == compute_file_sha256_cancellable(right, cancel, archive_password)?);
+        }
+        (None, Some(hr)) => {
+            return Ok(compute_file_sha256_cancellable(left, cancel, archive_password)? == hr);
+        }
         (None, None) => {}
     }
     if left.meta.is_archive_entry || right.meta.is_archive_entry {
-        return Ok(read_item_bytes(left)? == read_item_bytes(right)?);
+        return Ok(
+            read_item_bytes_with_password(left, archive_password)?
+                == read_item_bytes_with_password(right, archive_password)?,
+        );
     }
     let mut fl = File::open(&left.meta.full_path)?;
     let mut fr = File::open(&right.meta.full_path)?;
@@ -596,19 +779,26 @@ fn compare_file_pair_cancellable(
                 Ok((FolderDiffStatus::Diff, Some("文件大小不同".into())))
             }
         }
-        CompareCriteria::Binary => match compare_binary_streams_cancellable(left, right, cancel) {
-            Ok(true) => Ok((FolderDiffStatus::Same, None)),
-            Ok(false) => Ok((newer_status, Some("二进制内容不同".into()))),
-            Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
-            Err(e) => Ok((FolderDiffStatus::Error, Some(e.to_string()))),
-        },
+        CompareCriteria::Binary => {
+            match compare_binary_streams_cancellable(
+                left,
+                right,
+                cancel,
+                opts.archive_password.as_deref(),
+            ) {
+                Ok(true) => Ok((FolderDiffStatus::Same, None)),
+                Ok(false) => Ok((newer_status, Some("二进制内容不同".into()))),
+                Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+                Err(e) => Ok((FolderDiffStatus::Error, Some(e.to_string()))),
+            }
+        }
         CompareCriteria::Crc32 => {
             if left.meta.size != right.meta.size {
                 return Ok((newer_status, Some("大小/CRC 不同".into())));
             }
             match (
-                compute_file_crc32_cancellable(left, cancel),
-                compute_file_crc32_cancellable(right, cancel),
+                compute_file_crc32_cancellable(left, cancel, opts.archive_password.as_deref()),
+                compute_file_crc32_cancellable(right, cancel, opts.archive_password.as_deref()),
             ) {
                 (Ok(cl), Ok(cr)) if cl == cr => {
                     Ok((FolderDiffStatus::Same, Some(format!("CRC:{cl:08X}"))))
@@ -625,8 +815,8 @@ fn compare_file_pair_cancellable(
                 return Ok((newer_status, Some("大小/SHA-256 不同".into())));
             }
             match (
-                compute_file_sha256_cancellable(left, cancel),
-                compute_file_sha256_cancellable(right, cancel),
+                compute_file_sha256_cancellable(left, cancel, opts.archive_password.as_deref()),
+                compute_file_sha256_cancellable(right, cancel, opts.archive_password.as_deref()),
             ) {
                 (Ok(hl), Ok(hr)) if hl == hr => Ok((FolderDiffStatus::Same, None)),
                 (Ok(_), Ok(_)) => Ok((newer_status, Some("SHA-256 不同".into()))),
@@ -665,7 +855,10 @@ fn compare_file_pair_cancellable(
                         }
                     }
                 }
-                return match (read_item_bytes(left), read_item_bytes(right)) {
+                return match (
+                    read_item_bytes_with_password(left, opts.archive_password.as_deref()),
+                    read_item_bytes_with_password(right, opts.archive_password.as_deref()),
+                ) {
                     (Ok(bl), Ok(br)) => {
                         if is_cancelled(cancel) {
                             return Err(CoreError::Cancelled);
@@ -704,7 +897,12 @@ fn compare_file_pair_cancellable(
                 || sniff_item_is_binary(left) == Some(true)
                 || sniff_item_is_binary(right) == Some(true)
             {
-                return match compare_binary_streams_cancellable(left, right, cancel) {
+                return match compare_binary_streams_cancellable(
+                    left,
+                    right,
+                    cancel,
+                    opts.archive_password.as_deref(),
+                ) {
                     Ok(true) => Ok((FolderDiffStatus::Same, None)),
                     Ok(false) => Ok((newer_status, Some("二进制不同".into()))),
                     Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
@@ -719,7 +917,10 @@ fn compare_file_pair_cancellable(
                     }
                 }
             }
-            match (read_item_bytes(left), read_item_bytes(right)) {
+            match (
+                read_item_bytes_with_password(left, opts.archive_password.as_deref()),
+                read_item_bytes_with_password(right, opts.archive_password.as_deref()),
+            ) {
                 (Ok(bl), Ok(br)) => {
                     if is_cancelled(cancel) {
                         return Err(CoreError::Cancelled);
@@ -981,7 +1182,7 @@ fn detect_renamed_files(
                 return Some(((0, zero_hash), idx));
             }
             let item = left_map.get(&nodes[idx].rel_path)?;
-            compute_file_sha256_cancellable(item, cancel)
+            compute_file_sha256_cancellable(item, cancel, None)
                 .ok()
                 .map(|h| ((size, h), idx))
         })
@@ -999,7 +1200,7 @@ fn detect_renamed_files(
                 return Some(((0, zero_hash), idx));
             }
             let item = right_map.get(&nodes[idx].rel_path)?;
-            compute_file_sha256_cancellable(item, cancel)
+            compute_file_sha256_cancellable(item, cancel, None)
                 .ok()
                 .map(|h| ((size, h), idx))
         })
@@ -1206,18 +1407,62 @@ where
             let depth = rel.matches('/').count();
             let is_archive = !is_dir && archive_kind_from_name(&name).is_some();
 
-            let (status, detail, content_diff) = match (l_opt, r_opt) {
+            let (status, detail, content_diff, metadata_diff_note) = match (l_opt, r_opt) {
                 (Some(l), Some(r)) => {
-                    if l.meta.is_dir && r.meta.is_dir {
-                        (FolderDiffStatus::Same, None, false)
+                    if opts.compare_symlinks
+                        && (l.meta.symlink_target.is_some() || r.meta.symlink_target.is_some())
+                    {
+                        match (&l.meta.symlink_target, &r.meta.symlink_target) {
+                            (Some(lt), Some(rt)) if lt == rt => (
+                                FolderDiffStatus::Same,
+                                Some(format!("符号链接一致 → {lt}")),
+                                false,
+                                None,
+                            ),
+                            (Some(lt), Some(rt)) => {
+                                let note = format!(
+                                    "符号链接目标不同: {lt} ≠ {rt} / Symlink target differs: {lt} vs {rt}"
+                                );
+                                (FolderDiffStatus::Diff, Some(note.clone()), true, Some(note))
+                            }
+                            (Some(lt), None) => {
+                                let note = format!(
+                                    "左侧为符号链接 (→ {lt})，右侧为普通条目 / Left is symlink (-> {lt}), right is regular entry"
+                                );
+                                (FolderDiffStatus::Diff, Some(note.clone()), true, Some(note))
+                            }
+                            (None, Some(rt)) => {
+                                let note = format!(
+                                    "右侧为符号链接 (→ {rt})，左侧为普通条目 / Right is symlink (-> {rt}), left is regular entry"
+                                );
+                                (FolderDiffStatus::Diff, Some(note.clone()), true, Some(note))
+                            }
+                            (None, None) => unreachable!(),
+                        }
+                    } else if l.meta.is_dir && r.meta.is_dir {
+                        if opts.compare_permissions {
+                            if let Some(note) = compare_posix_permissions(&l.meta, &r.meta) {
+                                (
+                                    FolderDiffStatus::Diff,
+                                    Some(note.clone()),
+                                    false,
+                                    Some(note),
+                                )
+                            } else {
+                                (FolderDiffStatus::Same, None, false, None)
+                            }
+                        } else {
+                            (FolderDiffStatus::Same, None, false, None)
+                        }
                     } else if l.meta.is_dir != r.meta.is_dir {
                         (
                             FolderDiffStatus::Diff,
                             Some("类型不同 (文件 vs 文件夹)".into()),
                             true,
+                            None,
                         )
                     } else {
-                        let (st, det) = compare_file_pair_cancellable(l, r, opts, cancel)?;
+                        let (mut st, mut det) = compare_file_pair_cancellable(l, r, opts, cancel)?;
                         let is_content_diff = match opts.criteria {
                             CompareCriteria::TimestampSize => l.meta.size != r.meta.size,
                             CompareCriteria::Binary
@@ -1227,11 +1472,25 @@ where
                                 !matches!(st, FolderDiffStatus::Same | FolderDiffStatus::Error)
                             }
                         };
-                        (st, det, is_content_diff)
+                        let meta_note = if opts.compare_permissions {
+                            compare_posix_permissions(&l.meta, &r.meta)
+                        } else {
+                            None
+                        };
+                        if let Some(ref note) = meta_note {
+                            if st == FolderDiffStatus::Same {
+                                st = FolderDiffStatus::Diff;
+                            }
+                            det = match det {
+                                Some(existing) => Some(format!("{existing} · {note}")),
+                                None => Some(note.clone()),
+                            };
+                        }
+                        (st, det, is_content_diff, meta_note)
                     }
                 }
-                (Some(_), None) => (FolderDiffStatus::LeftOrphan, None, false),
-                (None, Some(_)) => (FolderDiffStatus::RightOrphan, None, false),
+                (Some(_), None) => (FolderDiffStatus::LeftOrphan, None, false, None),
+                (None, Some(_)) => (FolderDiffStatus::RightOrphan, None, false, None),
                 (None, None) => unreachable!(),
             };
 
@@ -1274,6 +1533,7 @@ where
                 paired_rel_path: None,
                 content_diff,
                 diff_child_count: 0,
+                metadata_diff_note,
             })
         })
         .collect::<CoreResult<Vec<FolderEntryNode>>>()?;
@@ -2038,6 +2298,7 @@ mod tests {
                         is_dir: true,
                         is_archive_entry: false,
                         crc32: None,
+                        ..Default::default()
                     }),
                     right: Some(SideFileMeta {
                         full_path: "/right/docs".into(),
@@ -2046,11 +2307,13 @@ mod tests {
                         is_dir: true,
                         is_archive_entry: false,
                         crc32: None,
+                        ..Default::default()
                     }),
                     detail: None,
                     paired_rel_path: None,
                     content_diff: true,
                     diff_child_count: 1,
+                    metadata_diff_note: None,
                 },
                 FolderEntryNode {
                     rel_path: "docs/report, \"v1\".txt".into(),
@@ -2067,6 +2330,7 @@ mod tests {
                         is_dir: false,
                         is_archive_entry: false,
                         crc32: None,
+                        ..Default::default()
                     }),
                     right: Some(SideFileMeta {
                         full_path: "/right/docs/report, \"v1\".txt".into(),
@@ -2075,11 +2339,13 @@ mod tests {
                         is_dir: false,
                         is_archive_entry: false,
                         crc32: None,
+                        ..Default::default()
                     }),
                     detail: Some("大小, \"不同\"".into()),
                     paired_rel_path: None,
                     content_diff: true,
                     diff_child_count: 0,
+                    metadata_diff_note: None,
                 },
                 FolderEntryNode {
                     rel_path: "=CMD()|evil.txt".into(),
@@ -2097,11 +2363,13 @@ mod tests {
                         is_dir: false,
                         is_archive_entry: false,
                         crc32: None,
+                        ..Default::default()
                     }),
                     detail: Some("+SUM(A1:A2)".into()),
                     paired_rel_path: None,
                     content_diff: false,
                     diff_child_count: 0,
+                    metadata_diff_note: None,
                 },
             ],
             stats: FolderCompareStats::default(),
@@ -2544,6 +2812,139 @@ mod tests {
         let patch = export_folder_diff_patch(&filtered, 50);
         assert!(patch.contains("diff --git a/big.txt b/big.txt"), "{patch}");
         assert!(patch.contains("-old") && patch.contains("+new"), "{patch}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn posix_permission_comparison_flags_mode_and_executable_differences() {
+        let m_exec = SideFileMeta {
+            full_path: "/l/run.sh".into(),
+            size: 12,
+            modified_ms: 0,
+            is_dir: false,
+            is_archive_entry: false,
+            crc32: None,
+            is_executable: Some(true),
+            posix_mode: Some(0o755),
+            symlink_target: None,
+        };
+        let m_plain = SideFileMeta {
+            full_path: "/r/run.sh".into(),
+            size: 12,
+            modified_ms: 0,
+            is_dir: false,
+            is_archive_entry: false,
+            crc32: None,
+            is_executable: Some(false),
+            posix_mode: Some(0o644),
+            symlink_target: None,
+        };
+        let note = compare_posix_permissions(&m_exec, &m_plain).unwrap();
+        assert!(note.contains("0755") && note.contains("0644"), "{note}");
+        assert!(compare_posix_permissions(&m_exec, &m_exec).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = std::env::temp_dir()
+                .join(format!("cleardiff_posix_perm_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let l = tmp.join("l");
+            let r = tmp.join("r");
+            std::fs::create_dir_all(&l).unwrap();
+            std::fs::create_dir_all(&r).unwrap();
+            std::fs::write(l.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+            std::fs::write(r.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+            std::fs::set_permissions(l.join("run.sh"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::set_permissions(r.join("run.sh"), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+
+            let cmp_off = compare_folders(&l, &r, &FolderCompareOptions::default()).unwrap();
+            assert_eq!(cmp_off.entries[0].status, FolderDiffStatus::Same);
+            assert_eq!(
+                cmp_off.entries[0].left.as_ref().unwrap().is_executable,
+                Some(true)
+            );
+            assert_eq!(
+                cmp_off.entries[0].right.as_ref().unwrap().is_executable,
+                Some(false)
+            );
+
+            let cmp_on = compare_folders(
+                &l,
+                &r,
+                &FolderCompareOptions {
+                    compare_permissions: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(cmp_on.entries[0].status, FolderDiffStatus::Diff);
+            assert!(cmp_on.entries[0].metadata_diff_note.is_some());
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_symlinks_detects_target_differences_without_looping() {
+        use std::os::unix::fs::symlink;
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_symlink_cmp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let l = tmp.join("l");
+        let r = tmp.join("r");
+        std::fs::create_dir_all(&l).unwrap();
+        std::fs::create_dir_all(&r).unwrap();
+
+        symlink("target_a.txt", l.join("same_link")).unwrap();
+        symlink("target_a.txt", r.join("same_link")).unwrap();
+        symlink("target_v1.txt", l.join("diff_link")).unwrap();
+        symlink("target_v2.txt", r.join("diff_link")).unwrap();
+        // Self-referencing directory symlink must never cause infinite recursion
+        symlink(".", l.join("self_loop")).unwrap();
+        symlink(".", r.join("self_loop")).unwrap();
+
+        let cmp = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                compare_symlinks: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let same = cmp
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "same_link")
+            .unwrap();
+        assert_eq!(same.status, FolderDiffStatus::Same);
+        assert_eq!(
+            same.left.as_ref().unwrap().symlink_target.as_deref(),
+            Some("target_a.txt")
+        );
+
+        let diff = cmp
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "diff_link")
+            .unwrap();
+        assert_eq!(diff.status, FolderDiffStatus::Diff);
+        assert!(diff
+            .metadata_diff_note
+            .as_deref()
+            .is_some_and(|n| n.contains("target_v1.txt") && n.contains("target_v2.txt")));
+
+        let loop_node = cmp
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "self_loop")
+            .unwrap();
+        assert_eq!(loop_node.status, FolderDiffStatus::Same);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

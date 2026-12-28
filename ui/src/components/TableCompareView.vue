@@ -4,14 +4,26 @@ import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { htmlLangTag, t, tr } from '../i18n';
 import {
+  applyTableStructuralEdits,
   compareTableFiles,
+  compareWorkbookSheets,
   exportTableDiffHtml as exportTableDiffHtmlIpc,
   pickFile,
   saveExportReport,
   saveTableCellEdits,
 } from '../api/ipc';
-import type { SessionKind, TableAlignedRow, TableCellEdit, TableColumnRule, TableColumnType, TableCompareOptions, TableCompareResult } from '../api/types';
-import { appConfirm } from '../composables/useAppDialog';
+import type {
+  SessionKind,
+  SheetDiffSummary,
+  TableAlignedRow,
+  TableCellEdit,
+  TableColumnRule,
+  TableColumnType,
+  TableCompareOptions,
+  TableCompareResult,
+  TableStructuralEdit,
+} from '../api/types';
+import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import {
   clearDraftSnapshot,
   formatDraftTime,
@@ -101,11 +113,21 @@ const ignoreCase = ref(pick('ignoreCase', false));
 const ignoreWhitespace = ref(pick('ignoreWhitespace', true));
 const numericTol = ref<string>(pick('numericTol', ''));
 const onlyDiffCols = ref(pick('onlyDiffCols', false));
+const compareFormulas = ref(pick('compareFormulas', false));
 const leftSheet = ref<string>('');
 const rightSheet = ref<string>('');
 const addKeySelect = ref<string>('');
 
-watch([delimiter, hasHeader, alignByHeader, ignoreCase, ignoreWhitespace, numericTol, onlyDiffCols], () => {
+const sheetSummaries = shallowRef<SheetDiffSummary[]>([]);
+const sheetOverviewLoading = ref(false);
+let sheetOverviewSeq = 0;
+
+const selectedRowIdx = ref<number>(-1);
+const selectedColIdx = ref<number>(-1);
+const structSide = ref<'left' | 'right'>('left');
+const structBusy = ref(false);
+
+watch([delimiter, hasHeader, alignByHeader, ignoreCase, ignoreWhitespace, numericTol, onlyDiffCols, compareFormulas], () => {
   emit('update-default-options', {
     delimiter: delimiter.value,
     hasHeader: hasHeader.value,
@@ -114,6 +136,7 @@ watch([delimiter, hasHeader, alignByHeader, ignoreCase, ignoreWhitespace, numeri
     ignoreWhitespace: ignoreWhitespace.value,
     numericTol: numericTol.value,
     onlyDiffCols: onlyDiffCols.value,
+    compareFormulas: compareFormulas.value,
   });
 });
 
@@ -138,6 +161,7 @@ watch(
       if (!nextR) {
         result.value = null;
         loadedRightPath.value = '';
+        sheetSummaries.value = [];
         clearEdits();
         const key = currentTableDraftKey();
         if (key) clearDraftSnapshot(key);
@@ -218,6 +242,7 @@ async function runCompare(skipConfirm = false) {
       ignoredColumns: ignoredCols.value,
       columnRules: activeRules,
       columnOrder: columnOrder.value,
+      compareFormulas: compareFormulas.value,
     };
     const res = (await compareTableFiles(l, r, opts)) as TableCompareResultV3;
     if (seq !== compareSeq) return;
@@ -228,19 +253,34 @@ async function runCompare(skipConfirm = false) {
     loadedHasHeader.value = hasHeader.value;
     if (res.activeLeftSheet) leftSheet.value = res.activeLeftSheet;
     if (res.activeRightSheet) rightSheet.value = res.activeRightSheet;
+    const hasMultiSheets =
+      (res.leftSheets?.length ?? 0) > 1 ||
+      (res.rightSheets?.length ?? 0) > 1 ||
+      (res.leftSheets?.length === 1 && res.rightSheets?.length === 1 && res.leftSheets[0] !== res.rightSheets[0]);
+    if (hasMultiSheets) {
+      void refreshWorkbookSheetOverview(l, r, opts);
+    } else {
+      sheetOverviewSeq++;
+      sheetSummaries.value = [];
+    }
     const colCount = res.headers.length;
     keyCols.value = keyCols.value.filter((c) => c < colCount);
     ignoredCols.value = ignoredCols.value.filter((c) => c < colCount);
     if (sortCol.value !== null && sortCol.value >= colCount) sortCol.value = null;
+    if (selectedColIdx.value >= colCount) selectedColIdx.value = -1;
+    if (selectedRowIdx.value >= res.rows.length) selectedRowIdx.value = -1;
     autoSizeColumns();
     const s = res.stats;
     checkRecoverableTableDraft();
     emit(
       'status',
-      tr(
-        `表格对比 · 共 ${s.totalRows} 行 · 差异行 ${s.diffRows} (差异单元格 ${s.diffCells}) · 仅左 ${s.leftOnlyRows} · 仅右 ${s.rightOnlyRows}`,
-        `Table compare · ${s.totalRows} rows · ${s.diffRows} differing (${s.diffCells} cells) · ${s.leftOnlyRows} left-only · ${s.rightOnlyRows} right-only`,
-      ),
+      t('msg.table.compareStatus', {
+        total: s.totalRows,
+        diffRows: s.diffRows,
+        diffCells: s.diffCells,
+        leftOnly: s.leftOnlyRows,
+        rightOnly: s.rightOnlyRows,
+      }),
     );
   } catch (err) {
     if (seq !== compareSeq) return;
@@ -248,11 +288,60 @@ async function runCompare(skipConfirm = false) {
       result.value = null;
       loadedLeftPath.value = '';
       loadedRightPath.value = '';
+      sheetSummaries.value = [];
     }
     emit('notify', String(err), 'error');
   } finally {
     if (seq === compareSeq) loading.value = false;
   }
+}
+
+async function refreshWorkbookSheetOverview(l: string, r: string, opts: TableCompareOptionsV3) {
+  const seq = ++sheetOverviewSeq;
+  sheetOverviewLoading.value = true;
+  try {
+    const list = await compareWorkbookSheets(l, r, opts);
+    if (seq !== sheetOverviewSeq) return;
+    sheetSummaries.value = list;
+  } catch {
+    if (seq !== sheetOverviewSeq) return;
+    sheetSummaries.value = [];
+  } finally {
+    if (seq === sheetOverviewSeq) sheetOverviewLoading.value = false;
+  }
+}
+
+function sheetStatusLabel(status: string): string {
+  if (status === 'modified') return t('table.adv.sheetModified');
+  if (status === 'equal') return t('table.adv.sheetEqual');
+  if (status === 'leftOnly') return t('table.adv.sheetLeftOnly');
+  if (status === 'rightOnly') return t('table.adv.sheetRightOnly');
+  return status;
+}
+
+function isOverviewSheetActive(sh: SheetDiffSummary): boolean {
+  if (sh.status === 'leftOnly') return leftSheet.value === sh.sheetName;
+  if (sh.status === 'rightOnly') return rightSheet.value === sh.sheetName;
+  return leftSheet.value === sh.sheetName && rightSheet.value === sh.sheetName;
+}
+
+async function selectOverviewSheet(sh: SheetDiffSummary) {
+  if (isOverviewSheetActive(sh)) return;
+  if (!(await confirmDiscardPendingEdits())) return;
+  if (sh.status === 'leftOnly') {
+    leftSheet.value = sh.sheetName;
+  } else if (sh.status === 'rightOnly') {
+    rightSheet.value = sh.sheetName;
+  } else {
+    leftSheet.value = sh.sheetName;
+    rightSheet.value = sh.sheetName;
+  }
+  void runCompare(true);
+}
+
+function toggleCompareFormulas() {
+  compareFormulas.value = !compareFormulas.value;
+  void runCompare();
 }
 
 async function browseSide(side: 'left' | 'right') {
@@ -728,7 +817,7 @@ async function restorePendingTableDraft() {
   leftEdits.value = new Map(draft.leftEdits);
   rightEdits.value = new Map(draft.rightEdits);
   if (key) lastSavedTableDraftKey = key;
-  emit('notify', tr(`已恢复 ${pendingCount.value} 处未保存的表格编辑`, `Restored ${pendingCount.value} unsaved table edit(s)`), 'success');
+  emit('notify', t('msg.table.restoredDraft', { count: pendingCount.value }), 'success');
 }
 
 function discardPendingTableDraft() {
@@ -771,14 +860,131 @@ const editorLeftEl = ref<HTMLInputElement | null>(null);
 function extOf(p: string): string {
   return (p.split('.').pop() || '').toLowerCase();
 }
+function isXlsxPath(p: string): boolean {
+  const ext = extOf(p.trim());
+  return ext === 'xlsx' || ext === 'xlsm';
+}
 function isEditablePath(p: string): boolean {
   const trimmed = p.trim();
   if (!trimmed) return false;
   if (trimmed.includes('!/') || trimmed.startsWith('git::')) return false;
-  return !['xlsx', 'xls', 'xlsm', 'xlsb', 'ods', 'json'].includes(extOf(trimmed));
+  return !['xls', 'xlsb', 'ods', 'json'].includes(extOf(trimmed));
 }
 const leftEditable = computed(() => isEditablePath(loadedLeftPath.value));
 const rightEditable = computed(() => isEditablePath(loadedRightPath.value));
+
+watch([leftEditable, rightEditable], ([le, re]) => {
+  if (structSide.value === 'left' && !le && re) structSide.value = 'right';
+  else if (structSide.value === 'right' && !re && le) structSide.value = 'left';
+});
+
+function resolveStructTarget(): { side: 'left' | 'right'; path: string; sheetName: string | null } | null {
+  const side: 'left' | 'right' =
+    structSide.value === 'left'
+      ? (leftEditable.value ? 'left' : 'right')
+      : (rightEditable.value ? 'right' : 'left');
+  if (side === 'left' && leftEditable.value && loadedLeftPath.value) {
+    return { side: 'left', path: loadedLeftPath.value, sheetName: leftSheet.value || result.value?.activeLeftSheet || null };
+  }
+  if (side === 'right' && rightEditable.value && loadedRightPath.value) {
+    return { side: 'right', path: loadedRightPath.value, sheetName: rightSheet.value || result.value?.activeRightSheet || null };
+  }
+  return null;
+}
+
+function maxDataRowNoForSide(side: 'left' | 'right'): number {
+  let max = 0;
+  for (const r of result.value?.rows ?? []) {
+    const n = side === 'left' ? r.leftRowNo : r.rightRowNo;
+    if (n != null && n > max) max = n;
+  }
+  return max;
+}
+
+function sourceColCountForSide(side: 'left' | 'right'): number {
+  let maxIdx = -1;
+  for (const col of columns.value) {
+    const idx = side === 'left' ? col.leftIndex : col.rightIndex;
+    if (idx != null && idx > maxIdx) maxIdx = idx;
+  }
+  return maxIdx + 1;
+}
+
+async function runTableStructuralEdit(edit: TableStructuralEdit) {
+  if (!result.value || structBusy.value) return;
+  const target = resolveStructTarget();
+  if (!target) return;
+  if (!(await confirmDiscardPendingEdits())) return;
+  structBusy.value = true;
+  try {
+    const res = await applyTableStructuralEdits(target.path, target.sheetName, [edit]);
+    emit(
+      'notify',
+      isXlsxPath(target.path)
+        ? t('table.adv.saveXlsxDone')
+        : t('msg.table.savedCellEdits', { count: res.appliedEdits }),
+      'success',
+    );
+    await runCompare(true);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    structBusy.value = false;
+  }
+}
+
+async function insertTableRow() {
+  const target = resolveStructTarget();
+  if (!target || !result.value) return;
+  const headerOffset = loadedHasHeader.value ? 1 : 0;
+  const rowIdx = selectedRowIdx.value >= 0 ? selectedRowIdx.value : activeDiffRowIdx.value;
+  const selRow = rowIdx >= 0 ? visibleRows.value[rowIdx] : null;
+  const rowNo = selRow ? (target.side === 'left' ? selRow.leftRowNo : selRow.rightRowNo) : null;
+  const atRow = rowNo != null ? rowNo + headerOffset : maxDataRowNoForSide(target.side) + headerOffset;
+  await runTableStructuralEdit({ kind: 'insertRow', atRow });
+}
+
+async function deleteTableRow() {
+  const target = resolveStructTarget();
+  if (!target || !result.value) return;
+  const headerOffset = loadedHasHeader.value ? 1 : 0;
+  const rowIdx = selectedRowIdx.value >= 0 ? selectedRowIdx.value : activeDiffRowIdx.value;
+  const selRow = rowIdx >= 0 ? visibleRows.value[rowIdx] : null;
+  const rowNo = selRow
+    ? (target.side === 'left' ? selRow.leftRowNo : selRow.rightRowNo)
+    : maxDataRowNoForSide(target.side);
+  if (!rowNo || rowNo < 1) return;
+  await runTableStructuralEdit({ kind: 'deleteRow', row: rowNo - 1 + headerOffset });
+}
+
+async function insertTableCol() {
+  const target = resolveStructTarget();
+  if (!target || !result.value) return;
+  const entered = await appPrompt(t('table.adv.insertCol'), {
+    title: t('table.adv.insertCol'),
+    defaultValue: '',
+  });
+  if (entered == null) return;
+  const selCol = selectedColIdx.value >= 0 ? columns.value[selectedColIdx.value] : null;
+  const srcIdx = selCol ? (target.side === 'left' ? selCol.leftIndex : selCol.rightIndex) : null;
+  const atCol = srcIdx != null ? srcIdx + 1 : sourceColCountForSide(target.side);
+  await runTableStructuralEdit({
+    kind: 'insertCol',
+    atCol,
+    header: entered.trim() || undefined,
+  });
+}
+
+async function deleteTableCol() {
+  const target = resolveStructTarget();
+  if (!target || !result.value) return;
+  const colCount = sourceColCountForSide(target.side);
+  if (colCount <= 0) return;
+  const selCol = selectedColIdx.value >= 0 ? columns.value[selectedColIdx.value] : null;
+  const srcIdx = selCol ? (target.side === 'left' ? selCol.leftIndex : selCol.rightIndex) : null;
+  const col = srcIdx != null ? srcIdx : colCount - 1;
+  await runTableStructuralEdit({ kind: 'deleteCol', col });
+}
 
 function clearEdits() {
   leftEdits.value = new Map();
@@ -927,7 +1133,7 @@ function copyRowAcross(row: TableAlignedRow, direction: 'lr' | 'rl') {
     else leftEdits.value = map;
     emit(
       'notify',
-      tr(`已暂存整行复制 (${changed} 个差异单元格)，Ctrl+S 保存`, `Staged row copy (${changed} differing cell(s)); press Ctrl+S to save`),
+      t('msg.table.stagedRowCopy', { count: changed }),
       'info',
     );
   }
@@ -963,11 +1169,17 @@ async function saveEdits() {
   if (rightEdits.value.size && loadedRightPath.value) jobs.push({ side: 'right', path: loadedRightPath.value, edits: buildEdits(rightEdits.value) });
   if (jobs.length === 0) return;
   const summary = jobs.map((j) => `• ${j.path} (${j.edits.length})`).join('\n');
-  if (!(await appConfirm(tr(`将单元格修改写回以下文件？\n${summary}`, `Write cell edits back to:\n${summary}`), { title: tr('保存表格修改', 'Save Table Edits') }))) return;
+  if (!(await appConfirm(t('msg.table.writeEditsConfirm', { summary }), { title: tr('保存表格修改', 'Save Table Edits') }))) return;
   let total = 0;
+  let savedXlsx = false;
   try {
     for (const j of jobs) {
-      total += await saveTableCellEdits(j.path, loadedDelimiter.value || null, loadedHasHeader.value, j.edits);
+      const sheetName =
+        j.side === 'left'
+          ? (leftSheet.value || result.value?.activeLeftSheet || null)
+          : (rightSheet.value || result.value?.activeRightSheet || null);
+      total += await saveTableCellEdits(j.path, loadedDelimiter.value || null, loadedHasHeader.value, j.edits, sheetName);
+      if (isXlsxPath(j.path)) savedXlsx = true;
       if (j.side === 'left') leftEdits.value = new Map();
       else rightEdits.value = new Map();
     }
@@ -976,7 +1188,7 @@ async function saveEdits() {
     if (key) clearDraftSnapshot(key);
     lastSavedTableDraftKey = null;
     pendingTableDraft.value = null;
-    emit('notify', tr(`已保存 ${total} 处单元格修改`, `Saved ${total} cell edit(s)`), 'success');
+    emit('notify', savedXlsx ? t('table.adv.saveXlsxDone') : t('msg.table.savedCellEdits', { count: total }), 'success');
     await runCompare(true);
   } catch (err) {
     flushTableDraftNow();
@@ -1286,7 +1498,7 @@ async function exportDiffCsv() {
       lines.push(vals.map(csvField).join(','));
     }
     const saved = await saveExportReport(`table-diff-${Date.now()}.csv`, '\uFEFF' + lines.join('\n'), 'CSV File', ['csv']);
-    if (saved) emit('notify', tr(`差异 CSV 已导出: ${saved}`, `Diff CSV exported: ${saved}`), 'success');
+    if (saved) emit('notify', t('msg.table.exportedCsv', { path: saved }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -1342,7 +1554,7 @@ async function exportDiffHtml() {
   try {
     const html = await exportTableDiffHtml(result.value, loadedLeftPath.value || leftPathIn.value.trim(), loadedRightPath.value || rightPathIn.value.trim(), filterMode.value === 'diffs');
     const saved = await saveExportReport(`table-diff-${Date.now()}.html`, html, 'HTML Report', ['html']);
-    if (saved) emit('notify', tr(`HTML 报告已导出: ${saved}`, `HTML report exported: ${saved}`), 'success');
+    if (saved) emit('notify', t('msg.table.exportedHtml', { path: saved }), 'success');
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -1472,6 +1684,66 @@ onUnmounted(() => {
         <input v-model="numericTol" class="input mono" style="width: 66px" placeholder="0.001" @change="runCompare()" />
       </label>
       <label class="tbl-opt"><input v-model="onlyDiffCols" type="checkbox" /> {{ tr('仅差异列', 'Diff columns only') }}</label>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: compareFormulas }"
+        :aria-pressed="compareFormulas"
+        data-testid="btn-table-compare-formulas"
+        @click="toggleCompareFormulas"
+      >
+        ƒx {{ t('table.adv.compareFormulas') }}
+      </button>
+
+      <template v-if="result && (leftEditable || rightEditable)">
+        <div class="toolbar-sep" />
+        <select
+          v-if="leftEditable && rightEditable"
+          v-model="structSide"
+          class="select sm-select"
+          data-testid="select-table-struct-side"
+          :aria-label="t('replaceSideLabel')"
+        >
+          <option value="left">{{ t('leftSide') }}</option>
+          <option value="right">{{ t('rightSide') }}</option>
+        </select>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-table-insert-row"
+          :disabled="structBusy"
+          @click="insertTableRow"
+        >
+          + {{ t('table.adv.insertRow') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-table-delete-row"
+          :disabled="structBusy"
+          @click="deleteTableRow"
+        >
+          − {{ t('table.adv.deleteRow') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-table-insert-col"
+          :disabled="structBusy"
+          @click="insertTableCol"
+        >
+          + {{ t('table.adv.insertCol') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-table-delete-col"
+          :disabled="structBusy"
+          @click="deleteTableCol"
+        >
+          − {{ t('table.adv.deleteCol') }}
+        </button>
+      </template>
 
       <div style="flex: 1" />
       <template v-if="pendingCount > 0">
@@ -1505,10 +1777,10 @@ onUnmounted(() => {
     <div v-if="pendingTableDraft" class="draft-recovery-banner" role="status">
       <span class="draft-banner-text">
         {{
-          tr(
-            `检测到上次未保存的表格单元格编辑（${pendingTableDraft.leftEdits.length + pendingTableDraft.rightEdits.length} 处，保存于 ${formatDraftTime(pendingTableDraft.savedAt)}），是否恢复？`,
-            `Unsaved table edits found (${pendingTableDraft.leftEdits.length + pendingTableDraft.rightEdits.length} cell(s), saved at ${formatDraftTime(pendingTableDraft.savedAt)}). Restore them?`,
-          )
+          t('msg.table.draftFoundBanner', {
+            count: pendingTableDraft.leftEdits.length + pendingTableDraft.rightEdits.length,
+            time: formatDraftTime(pendingTableDraft.savedAt),
+          })
         }}
       </span>
       <div class="draft-banner-actions">
@@ -1547,6 +1819,33 @@ onUnmounted(() => {
         </select>
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
       </div>
+    </div>
+
+    <!-- Multi-Sheet Workbook Diff Overview Strip -->
+    <div
+      v-if="result && (sheetSummaries.length > 0 || sheetOverviewLoading)"
+      class="tbl-sheet-overview"
+      data-testid="table-sheet-overview"
+      role="tablist"
+      :aria-label="t('table.adv.sheetOverview')"
+    >
+      <span class="tbl-sheet-overview-label">{{ t('table.adv.sheetOverview') }}:</span>
+      <button
+        v-for="sh in sheetSummaries"
+        :key="sh.sheetName"
+        type="button"
+        role="tab"
+        class="tbl-sheet-tab"
+        :class="[`sh-${sh.status}`, { active: isOverviewSheetActive(sh) }]"
+        :aria-selected="isOverviewSheetActive(sh)"
+        :data-testid="`sheet-tab-${sh.sheetName}`"
+        @click="selectOverviewSheet(sh)"
+      >
+        <span class="tbl-sheet-name">{{ sh.sheetName }}</span>
+        <span class="tbl-sheet-badge" :class="`sh-${sh.status}`">
+          {{ sheetStatusLabel(sh.status) }}<template v-if="sh.status === 'modified' && sh.diffRows > 0"> ({{ sh.diffRows }})</template>
+        </span>
+      </button>
     </div>
 
     <!-- Stats, composite key & ignored columns -->
@@ -1693,9 +1992,10 @@ onUnmounted(() => {
             v-for="ci in renderCols"
             :key="ci"
             class="h-cell"
-            :class="{ 'is-key': keyCols.includes(ci), 'is-ign': ignoredCols.includes(ci), 'side-l': columns[ci]?.rightIndex == null, 'side-r': columns[ci]?.leftIndex == null }"
+            :class="{ 'is-key': keyCols.includes(ci), 'is-ign': ignoredCols.includes(ci), 'side-l': columns[ci]?.rightIndex == null, 'side-r': columns[ci]?.leftIndex == null, 'is-selected-col': selectedColIdx === ci }"
             :style="{ width: `${colWidths[ci] ?? 120}px` }"
             :title="columns[ci]?.rightIndex == null ? tr('仅左侧存在此列', 'Column only on the left') : columns[ci]?.leftIndex == null ? tr('仅右侧存在此列', 'Column only on the right') : columns[ci]?.name"
+            @click="selectedColIdx = ci"
           >
             <span
               class="h-name h-sortable"
@@ -1727,9 +2027,9 @@ onUnmounted(() => {
           v-for="item in renderRows"
           :key="item.row.rowIndex"
           class="t-row"
-          :class="[`tr-${item.row.status}`, { 'tr-active-diff': item.idx === activeDiffRowIdx }]"
+          :class="[`tr-${item.row.status}`, { 'tr-active-diff': item.idx === activeDiffRowIdx || item.idx === selectedRowIdx }]"
           :style="{ top: `${item.top}px`, height: `${item.h}px`, width: `${totalWidth}px` }"
-          @click="item.row.status !== 'same' && (activeDiffRowIdx = item.idx)"
+          @click="selectedRowIdx = item.idx; if (item.row.status !== 'same') activeDiffRowIdx = item.idx"
         >
           <div class="fx">
             <div class="c-st">
@@ -1767,6 +2067,7 @@ onUnmounted(() => {
               }"
               :style="{ width: `${colWidths[ci] ?? 120}px` }"
               :title="item.row.status === 'diff' && !v.equal ? `L: ${v.l}\nR: ${v.r}` : undefined"
+              @click="selectedColIdx = ci"
               @dblclick="openEditor(item.idx, ci)"
             >
               <template v-if="item.row.status === 'leftOnly'"><span class="val-l">{{ v.l }}</span></template>
@@ -1931,6 +2232,68 @@ onUnmounted(() => {
   border-bottom: 1px solid var(--border);
   font-size: 11.5px;
   flex-wrap: wrap;
+}
+.tbl-sheet-overview {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  overflow-x: auto;
+  flex-wrap: wrap;
+}
+.tbl-sheet-overview-label {
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.tbl-sheet-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tbl-sheet-tab:hover {
+  border-color: var(--accent);
+}
+.tbl-sheet-tab.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.tbl-sheet-badge {
+  padding: 1px 6px;
+  border-radius: 9px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.tbl-sheet-badge.sh-modified {
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+}
+.tbl-sheet-badge.sh-equal {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+.tbl-sheet-badge.sh-leftOnly {
+  background: var(--diff-purple-bg);
+  color: var(--diff-purple);
+}
+.tbl-sheet-badge.sh-rightOnly {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+}
+.h-cell.is-selected-col {
+  background: var(--accent-soft);
 }
 .tbl-keys {
   padding-top: 3px;

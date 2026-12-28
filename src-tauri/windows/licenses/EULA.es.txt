@@ -1,0 +1,53 @@
+﻿Contrato de Licencia de Usuario Final de ClearDiff (EULA)
+
+Fecha de entrada en vigor: 13 de diciembre de 2026
+Licenciante y operador: FWPT.CN
+Sitio web: https://fwpt.cn/cleardiff.html
+Soporte y licencias: admin@fwpt.cn
+
+======================================================================
+1. Aceptación, alcance de la licencia y certificados digitales sin conexión
+======================================================================
+Al instalar, copiar o utilizar ClearDiff (el "Software"), usted acepta quedar vinculado por este Contrato:
+
+1. Uso gratuito no comercial (PolyForm Noncommercial 1.0.0):
+   En virtud de la licencia adjunta PolyForm Noncommercial License 1.0.0 (véase LICENSE), usuarios individuales, investigadores académicos, organizaciones sin fines de lucro e instituciones públicas elegibles pueden utilizar el Software gratuitamente estrictamente para fines no comerciales. Nota: las versiones históricas v1.0.16 y anteriores permanecen bajo la Licencia MIT original; este cambio se aplica solo a las versiones posteriores.
+
+2. Licencias comerciales, certificados Ed25519 sin conexión y actualización perpetua automática:
+   Cualquier uso en producción empresarial interna, entrega de proyectos comerciales, canalizaciones automatizadas de CI/CD (CLI sin interfaz), redistribución comercial, integración OEM/marca blanca o cualquier actividad directa o indirectamente lucrativa requiere una Licencia Comercial válida (Personal Pro CNY 29/año o CNY 79 perpetua; Team CNY 199/puesto con CLI sin interfaz; ediciones Enterprise corporativas y personalizadas — véase COMMERCIAL-LICENSE.md).
+   - Las licencias comerciales se entregan como certificados firmados Ed25519 sin conexión (.cdlic / token CLEARDIFF1.), verificados localmente mediante la clave pública integrada de solo lectura, sin activación en línea obligatoria ni bloqueo de hardware.
+   - Las licencias anuales Personal Pro se actualizan automáticamente a una licencia perpetua para la misma versión principal tras 3 años pagados acumulados (hasta 3 dispositivos personales).
+
+3. Restricciones de transferencia:
+   Sin consentimiento previo por escrito del Licenciante, los certificados de licencia comercial no podrán alquilarse, revenderse, compartirse públicamente con terceros no autorizados ni utilizarse superando el número de puestos contratados. Las licencias de un solo usuario pueden migrarse cuando el titular sustituya su propio dispositivo.
+
+======================================================================
+2. Cuenta opcional FWPT OneID y condiciones de comentarios
+======================================================================
+1. Todas las funciones principales de comparación, combinación e informes funcionan 100 % sin conexión y sin iniciar sesión. FWPT OneID es un servicio de escritorio opcional exclusivamente para enviar comentarios con seguimiento y leer respuestas oficiales.
+2. Las credenciales se almacenan en el almacén seguro de credenciales del sistema operativo (en modo portátil solo permanecen en memoria y nunca se escriben en unidades extraíbles). Puede eliminar permanentemente su cuenta en cualquier momento desde la aplicación (los datos personales se borran o anonimizan de forma irreversible en 15 días hábiles), sin afectar a los certificados comerciales .cdlic adquiridos válidamente.
+
+======================================================================
+3. Seguridad de archivos locales y remotos, gobernanza empresarial y límite de responsabilidad
+======================================================================
+1. ClearDiff realiza las comparaciones principales de forma local y sin conexión. La sincronización de carpetas, limpieza espejo, combinación a 3 vías, aplicación de parches, guardado directo, cambio de nombre, eliminación y comparaciones/sincronizaciones remotas iniciadas por el usuario (FTP/FTPS, SFTP, WebDAV, S3) modifican directamente los destinos seleccionados. Revise siempre la vista previa y realice copias de seguridad antes de ejecutar operaciones por lotes.
+2. Los administradores de empresas pueden implementar policy.json a nivel de equipo para desactivar las comprobaciones de actualización, prohibir el borrado permanente o habilitar registros locales de auditoría con cadena de hash a prueba de manipulaciones (audit.jsonl). Todos los registros permanecen estrictamente en el dispositivo y nunca se cargan automáticamente.
+3. El Software se proporciona "TAL CUAL", sin garantía de ningún tipo. En la máxima medida permitida por la legislación aplicable, el Licenciante no será responsable por daños indirectos, pérdida de beneficios o pérdida de datos derivados de errores del usuario, fallos de almacenamiento o servicios remotos de terceros, cortes de red o fuerza mayor. Para licencias comerciales de pago, la responsabilidad total se limita estrictamente a las tarifas efectivamente pagadas por el periodo de licencia vigente.
+
+======================================================================
+4. Política de actualizaciones, reembolsos y revocación
+======================================================================
+1. Actualizaciones:
+   - Las correcciones de errores, actualizaciones de seguridad y mejoras menores dentro de la misma versión principal (p. ej., v1.x.y) se proporcionan sin costo adicional a los usuarios con licencia. Las versiones de escritorio admiten actualizaciones firmadas opcionales en un clic (desactivables en Preferencias o policy.json).
+   - Las actualizaciones de versión principal (p. ej., de v1.x a v2.0) siguen el periodo de mantenimiento incluido en su licencia comercial: gratuitas durante el mantenimiento activo; después podrá seguir utilizando de forma perpetua la versión adquirida o actualizar con descuento de fidelidad.
+2. Reembolsos y revocación:
+   - Dado que ClearDiff ofrece evaluación no comercial gratuita completa, verifique la compatibilidad y el ajuste a su flujo de trabajo antes de comprar una licencia comercial.
+   - Dentro de los 14 días naturales posteriores al pago, si un defecto crítico verificado impide la instalación o el inicio en un sistema operativo oficialmente compatible y el soporte técnico (admin@fwpt.cn) no puede resolverlo en 7 días hábiles, podrá solicitar un reembolso del 100 % presentando el recibo del pedido.
+   - Los certificados reembolsados quedan marcados como revocados en el registro oficial. Las instalaciones aisladas sin conexión nunca se ven obligadas a conectarse, mientras que los clientes conectados admiten comprobaciones manuales o periódicas opcionales de revocación firmada. Con o sin conexión de red, queda prohibido continuar el uso comercial de un certificado reembolsado.
+
+======================================================================
+5. Privacidad, avisos de código abierto de terceros y legislación aplicable
+======================================================================
+1. Todas las comparaciones de archivos y carpetas en escritorio y HarmonyOS PC se ejecutan localmente sin conexión, sin carga alguna de contenido de archivos, rutas locales ni telemetría sin consentimiento. Las versiones de escritorio consultan metadatos públicos de publicación en el canal oficial fwpt.cn únicamente cuando las comprobaciones automáticas de actualización están habilitadas. Política de Privacidad completa: https://fwpt.cn/cleardiff-privacy.html
+2. El Software incluye componentes de código abierto de terceros bajo licencias MIT, Apache-2.0, BSD y similares. Los avisos completos figuran en THIRD-PARTY-NOTICES.md y en https://fwpt.cn/cleardiff-notices.html.
+3. Este Contrato se rige por las leyes de la República Popular China. Cualquier controversia se procurará resolver primero mediante negociación amistosa.

@@ -10,12 +10,12 @@ use cleardiff_core::{CoreError, CoreResult};
 
 use crate::diff::compare_git_refs;
 use crate::repo::{
-    collect_git_log, ensure_git_repo_root, run_git_env, run_git_raw, validate_git_ref,
-    validate_rel_path,
+    collect_git_log, ensure_git_repo_root, run_git_env, run_git_optional, run_git_raw,
+    run_git_with_stdin_owned, validate_git_ref, validate_rel_path,
 };
 use crate::{
-    GitCommitInfo, GitCompareResult, GitStatusEntry, GIT_EMPTY_TREE_SHA, REF_INDEX,
-    REF_WORKING_TREE,
+    GitCommitInfo, GitCommitResult, GitCompareResult, GitStatusEntry, GIT_EMPTY_TREE_SHA,
+    REF_INDEX, REF_WORKING_TREE,
 };
 
 /// Treat every user-supplied path literally (no `:(glob)` magic, no `*` expansion).
@@ -396,6 +396,277 @@ pub fn unstage_git_file(repo_root: &Path, rel_path: &str) -> CoreResult<()> {
     if !output.status.success() {
         return Err(CoreError::Internal(format!(
             "取消暂存失败 / git unstage failed ({norm}): {}",
+            stderr_text(&output)
+        )));
+    }
+    Ok(())
+}
+
+const MAX_COMMIT_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_HUNK_PATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STASH_MESSAGE_CHARS: usize = 512;
+
+/// Commits staged index changes using safe stdin message passing (`git commit --file=-`),
+/// optionally amending `HEAD` when `amend == true`.
+pub fn git_commit_staged(
+    repo_root: &Path,
+    message: &str,
+    amend: bool,
+) -> CoreResult<GitCommitResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    if message.contains('\0') {
+        return Err(CoreError::InvalidInput(
+            "提交说明包含非法空字符 / Commit message contains NUL byte".to_string(),
+        ));
+    }
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "提交说明不能为空 / Commit message cannot be empty".to_string(),
+        ));
+    }
+    if message.len() > MAX_COMMIT_MESSAGE_BYTES {
+        return Err(CoreError::InvalidInput(
+            "提交说明超过 256 KB 上限 / Commit message exceeds 256 KB limit".to_string(),
+        ));
+    }
+
+    let mut args = vec!["commit", "--file=-"];
+    if amend {
+        args.push("--amend");
+    }
+    let mut stdin_payload = message.as_bytes().to_vec();
+    if !stdin_payload.ends_with(b"\n") {
+        stdin_payload.push(b'\n');
+    }
+    let output = run_git_with_stdin_owned(
+        Some(&root),
+        &[],
+        &args,
+        stdin_payload,
+        1024 * 1024,
+        "git commit",
+    )?;
+    if !output.status.success() {
+        let err_msg = stderr_text(&output);
+        let detail = if err_msg.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        } else {
+            err_msg
+        };
+        return Err(CoreError::InvalidInput(format!(
+            "提交失败 / git commit failed: {detail}"
+        )));
+    }
+
+    let hash = run_git_optional(&root, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let short_hash = run_git_optional(&root, &["rev-parse", "--short", "HEAD"])
+        .unwrap_or_else(|| hash.chars().take(7).collect());
+    let branch = run_git_optional(&root, &["symbolic-ref", "--short", "HEAD"])
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if short_hash.is_empty() {
+                "HEAD".to_string()
+            } else {
+                format!("HEAD ({short_hash})")
+            }
+        });
+    let summary = trimmed
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r')
+        .to_string();
+
+    Ok(GitCommitResult {
+        hash,
+        short_hash,
+        branch,
+        summary,
+        amended: amend,
+    })
+}
+
+fn validate_patch_target_paths(patch_text: &str) -> CoreResult<()> {
+    let mut saw_header = false;
+    for line in patch_text.lines() {
+        let raw_path = if let Some(rest) = line.strip_prefix("--- ") {
+            Some((rest, "a/"))
+        } else {
+            line.strip_prefix("+++ ").map(|rest| (rest, "b/"))
+        };
+        let Some((rest, strip_prefix)) = raw_path else {
+            continue;
+        };
+        saw_header = true;
+        let path_part = rest.split('\t').next().unwrap_or(rest).trim();
+        let unquoted = path_part.trim_matches('"');
+        if unquoted == "/dev/null" {
+            continue;
+        }
+        let rel = unquoted.strip_prefix(strip_prefix).unwrap_or(unquoted);
+        validate_rel_path(rel)?;
+    }
+    if !saw_header {
+        return Err(CoreError::InvalidInput(
+            "补丁缺少有效的文件头（--- / +++）/ Patch is missing unified diff headers".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Stages (or unstages when `reverse == true`) a single unified-diff hunk directly into the Git
+/// index via `git apply --cached --unidiff-zero` over stdin.
+pub fn git_stage_hunk(repo_root: &Path, patch_text: &str, reverse: bool) -> CoreResult<()> {
+    let root = ensure_git_repo_root(repo_root)?;
+    if patch_text.contains('\0') {
+        return Err(CoreError::InvalidInput(
+            "补丁包含非法空字符 / Patch contains NUL byte".to_string(),
+        ));
+    }
+    if patch_text.trim().is_empty() {
+        return Err(CoreError::InvalidInput(
+            "补丁内容不能为空 / Patch text cannot be empty".to_string(),
+        ));
+    }
+    if patch_text.len() > MAX_HUNK_PATCH_BYTES {
+        return Err(CoreError::FileTooLarge(
+            "补丁内容超过 32 MB 上限 / Patch exceeds 32 MB limit".to_string(),
+        ));
+    }
+    validate_patch_target_paths(patch_text)?;
+
+    let mut args = vec![
+        "apply",
+        "--cached",
+        "--unidiff-zero",
+        "--whitespace=nowarn",
+    ];
+    if reverse {
+        args.push("--reverse");
+    }
+    let mut stdin_bytes = patch_text.as_bytes().to_vec();
+    if !stdin_bytes.ends_with(b"\n") {
+        stdin_bytes.push(b'\n');
+    }
+    let output = run_git_with_stdin_owned(
+        Some(&root),
+        &[],
+        &args,
+        stdin_bytes,
+        1024 * 1024,
+        "git apply --cached",
+    )?;
+    if !output.status.success() {
+        return Err(CoreError::InvalidInput(format!(
+            "应用区块补丁失败 / git apply --cached failed: {}",
+            stderr_text(&output)
+        )));
+    }
+    Ok(())
+}
+
+/// Strictly validates a stash reference against `^stash@\{\d+\}$`.
+pub(crate) fn validate_stash_ref(stash_ref: &str) -> CoreResult<&str> {
+    let Some(inner) = stash_ref
+        .strip_prefix("stash@{")
+        .and_then(|s| s.strip_suffix('}'))
+    else {
+        return Err(CoreError::InvalidInput(format!(
+            "非法的 stash 引用（必须为 stash@{{N}} 格式）/ Invalid stash ref: {stash_ref}"
+        )));
+    };
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::InvalidInput(format!(
+            "非法的 stash 引用（必须为 stash@{{N}} 格式）/ Invalid stash ref: {stash_ref}"
+        )));
+    }
+    Ok(stash_ref)
+}
+
+/// Pushes current working-tree / index changes onto the stash stack.
+pub fn git_stash_push(
+    repo_root: &Path,
+    message: Option<&str>,
+    include_untracked: bool,
+) -> CoreResult<String> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let msg_flag = match message {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.chars().any(char::is_control) {
+                return Err(CoreError::InvalidInput(
+                    "储藏说明包含非法控制字符 / Stash message contains control characters"
+                        .to_string(),
+                ));
+            }
+            if trimmed.chars().count() > MAX_STASH_MESSAGE_CHARS {
+                return Err(CoreError::InvalidInput(format!(
+                    "储藏说明过长（最多 {MAX_STASH_MESSAGE_CHARS} 字符）/ Stash message too long"
+                )));
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!("--message={trimmed}"))
+            }
+        }
+        None => None,
+    };
+
+    let mut args: Vec<&str> = vec!["stash", "push"];
+    if include_untracked {
+        args.push("--include-untracked");
+    }
+    if let Some(ref flag) = msg_flag {
+        args.push(flag.as_str());
+    }
+    let output = run_git_raw(Some(&root), &args)?;
+    if !output.status.success() {
+        return Err(CoreError::Internal(format!(
+            "创建储藏失败 / git stash push failed: {}",
+            stderr_text(&output)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Applies the specified `stash@{N}` onto the working tree without dropping it.
+pub fn git_stash_apply(repo_root: &Path, stash_ref: &str) -> CoreResult<()> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let valid_ref = validate_stash_ref(stash_ref)?;
+    let output = run_git_raw(Some(&root), &["stash", "apply", valid_ref])?;
+    if !output.status.success() {
+        return Err(CoreError::Internal(format!(
+            "应用储藏失败 / git stash apply failed ({valid_ref}): {}",
+            stderr_text(&output)
+        )));
+    }
+    Ok(())
+}
+
+/// Applies and removes the specified `stash@{N}` from the stash stack.
+pub fn git_stash_pop(repo_root: &Path, stash_ref: &str) -> CoreResult<()> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let valid_ref = validate_stash_ref(stash_ref)?;
+    let output = run_git_raw(Some(&root), &["stash", "pop", valid_ref])?;
+    if !output.status.success() {
+        return Err(CoreError::Internal(format!(
+            "弹出储藏失败 / git stash pop failed ({valid_ref}): {}",
+            stderr_text(&output)
+        )));
+    }
+    Ok(())
+}
+
+/// Permanently drops the specified `stash@{N}` from the stash stack.
+pub fn git_stash_drop(repo_root: &Path, stash_ref: &str) -> CoreResult<()> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let valid_ref = validate_stash_ref(stash_ref)?;
+    let output = run_git_raw(Some(&root), &["stash", "drop", valid_ref])?;
+    if !output.status.success() {
+        return Err(CoreError::Internal(format!(
+            "删除储藏失败 / git stash drop failed ({valid_ref}): {}",
             stderr_text(&output)
         )));
     }

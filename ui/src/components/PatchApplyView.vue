@@ -4,21 +4,32 @@ import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { t, tr } from '../i18n';
-import { isHarmonyRuntime, pickFile, readClipboardText, readTextFile, saveFileDialog, saveTextFile } from '../api/ipc';
-import type { SessionKind } from '../api/types';
+import {
+  applyPatchText,
+  applyPatchToDirectory,
+  isHarmonyRuntime,
+  parseUnifiedPatch,
+  pickFile,
+  pickFolder,
+  readClipboardText,
+  readTextFile,
+  saveFileDialog,
+  saveTextFile,
+} from '../api/ipc';
+import type {
+  AppliedHunk,
+  DirectoryPatchAction,
+  DirectoryPatchResult,
+  PatchApplyOptions,
+  PatchApplyResult,
+  RejectedHunk,
+  RejectedHunkReason,
+  SessionKind,
+  UnifiedPatch,
+} from '../api/types';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import { basename, countLines, detectLanguage } from '../utils/format';
 import { isDocumentPath, plainExportName } from '../utils/documentKinds';
-import {
-  invokeApplyPatchText,
-  invokeParseUnifiedPatch,
-  type AppliedHunk,
-  type PatchApplyOptions,
-  type PatchApplyResult,
-  type PatchRejectReason,
-  type RejectedHunk,
-  type UnifiedPatch,
-} from '../utils/patchApply';
 
 
 
@@ -54,13 +65,18 @@ const LARGE_RAW_PREVIEW_THRESHOLD = 512 * 1024;
 
 const targetPathInput = ref(props.leftPath ?? '');
 const patchPathInput = ref(props.rightPath ?? '');
+const applyMode = ref<'singleFile' | 'directory'>('singleFile');
+const targetDirInput = ref('');
+const batchRunning = ref(false);
+const batchResult = shallowRef<DirectoryPatchResult | null>(null);
+const batchError = ref<string | null>(null);
 const targetText = ref(props.initialTargetText ?? '');
 const patchText = ref(props.initialPatchText ?? '');
 const targetEncoding = ref('UTF-8');
 const targetEol = ref('LF');
 const targetBom = ref(false);
 
-const options = ref<PatchApplyOptions>({
+const options = ref<Required<Pick<PatchApplyOptions, 'fuzz' | 'ignoreWhitespace' | 'reverse'>> & { maxOffset: number | null }>({
   fuzz: 2,
   maxOffset: null,
   ignoreWhitespace: false,
@@ -157,7 +173,7 @@ const hunkEntries = computed<HunkRowItem[]>(() => {
   return items;
 });
 
-function rejectReasonLabel(reason: PatchRejectReason): string {
+function rejectReasonLabel(reason: RejectedHunkReason): string {
   switch (reason) {
     case 'alreadyApplied':
       return tr('已应用', 'Already Applied');
@@ -165,6 +181,72 @@ function rejectReasonLabel(reason: PatchRejectReason): string {
       return tr('超出范围', 'Out of Range');
     default:
       return tr('上下文不匹配', 'Context Mismatch');
+  }
+}
+
+function batchActionLabel(action: DirectoryPatchAction): string {
+  switch (action) {
+    case 'create':
+      return t('gitFilterAdded');
+    case 'delete':
+      return t('gitFilterDeleted');
+    case 'rename':
+      return t('gitFilterRenamed');
+    default:
+      return t('gitFilterModified');
+  }
+}
+
+async function browseTargetDir() {
+  const picked = await pickFolder(t('patch.adv.pickTargetDir'));
+  if (!picked) return;
+  targetDirInput.value = picked;
+  batchResult.value = null;
+  batchError.value = null;
+}
+
+async function runDirectoryPatch(dryRun: boolean) {
+  const rootDir = targetDirInput.value.trim();
+  const rawPatch = patchText.value;
+  if (!rootDir) {
+    emit('notify', t('patch.adv.pickTargetDir'), 'info');
+    return;
+  }
+  if (!rawPatch.trim()) {
+    emit('notify', t('patchApply'), 'info');
+    return;
+  }
+  if (!dryRun) {
+    const ok = await appConfirm(
+      `${t('patch.adv.batchApplyRun')}\n${rootDir}\n\n${t('patch.adv.batchRollbackNotice')}`,
+      {
+        title: t('patch.adv.batchApplyRun'),
+        confirmText: t('confirm'),
+        cancelText: t('cancel'),
+      },
+    );
+    if (!ok) return;
+  }
+
+  batchRunning.value = true;
+  batchError.value = null;
+  try {
+    const res = await applyPatchToDirectory(rootDir, rawPatch, dryRun, options.value.reverse);
+    batchResult.value = res;
+    const summaryText = `${dryRun ? t('patch.adv.batchApplyDryRun') : t('patch.adv.batchApplyRun')}: ${res.filesSucceeded}/${res.filesTotal}`;
+    emit('status', summaryText);
+    if (res.clean) {
+      emit('notify', summaryText, 'success');
+    } else if (res.rolledBack) {
+      emit('notify', `${summaryText} · ${t('patch.adv.batchRollbackNotice')}`, 'error');
+    } else {
+      emit('notify', `${summaryText} (${res.filesFailed})`, 'error');
+    }
+  } catch (err) {
+    batchError.value = String(err);
+    emit('notify', String(err), 'error');
+  } finally {
+    batchRunning.value = false;
   }
 }
 
@@ -184,10 +266,13 @@ function updateStatusBar() {
   const fuzzText = r.maxFuzz > 0 ? ` · Fuzz ${r.maxFuzz}` : '';
   emit(
     'status',
-    tr(
-      `应用补丁 · 已应用 ${applied}/${r.totalHunks} 块 · 拒绝 ${rejected} 块${offsetText}${fuzzText}`,
-      `Apply Patch · Applied ${applied}/${r.totalHunks} · Rejected ${rejected}${offsetText}${fuzzText}`,
-    ),
+    t('msg.patch.statusSummary', {
+      applied,
+      total: r.totalHunks,
+      rejected,
+      offsetText,
+      fuzzText,
+    }),
   );
 }
 
@@ -208,14 +293,17 @@ async function runPatchPreview() {
   computing.value = true;
   parseError.value = null;
   try {
-    const parsed = await invokeParseUnifiedPatch(rawPatch);
+    const parsed = await parseUnifiedPatch(rawPatch);
     if (seq !== applySeq) return;
     parsedPatch.value = parsed;
     if (selectedFileIndex.value >= parsed.files.length) {
       selectedFileIndex.value = 0;
     }
+    if (applyMode.value === 'directory') {
+      return;
+    }
 
-    const res = await invokeApplyPatchText(
+    const res = await applyPatchText(
       targetText.value,
       rawPatch,
       selectedFileIndex.value,
@@ -261,7 +349,7 @@ function schedulePatchPreview() {
   }, 160);
 }
 
-let lastAppliedOptions: PatchApplyOptions = { ...options.value };
+let lastAppliedOptions = { ...options.value };
 
 async function onOptionsChange() {
   if (!(await confirmDiscardManualEdits())) {
@@ -477,10 +565,7 @@ async function savePatchedOutput(saveAs: boolean) {
   }
   if (applyResult.value && applyResult.value.rejectedHunks.length > 0) {
     const ok = await appConfirm(
-      tr(
-        `仍有 ${applyResult.value.rejectedHunks.length} 处补丁块被拒绝，确定仍要保存当前部分应用的结果吗？`,
-        `${applyResult.value.rejectedHunks.length} hunk(s) were rejected. Save the partially patched output anyway?`,
-      ),
+      t('msg.patch.savePartialConfirm', { count: applyResult.value.rejectedHunks.length }),
       { title: tr('部分补丁被拒绝', 'Rejected Patch Hunks'), danger: true },
     );
     if (!ok) return;
@@ -534,10 +619,11 @@ async function savePatchedOutput(saveAs: boolean) {
     }
     emit(
       'notify',
-      tr(
-        `补丁结果已保存至 ${basename(finalPath)} (${targetEncoding.value} / ${targetEol.value})`,
-        `Saved patched output to ${basename(finalPath)} (${targetEncoding.value} / ${targetEol.value})`,
-      ),
+      t('msg.patch.savedOutput', {
+        name: basename(finalPath),
+        encoding: targetEncoding.value,
+        eol: targetEol.value,
+      }),
       'success',
     );
   } catch (err) {
@@ -678,26 +764,74 @@ onBeforeUnmount(() => {
   <div ref="rootRef" class="session-view" @contextmenu="onPatchContextMenu">
     <!-- Top Patch Apply Toolbar -->
     <div class="session-toolbar">
-      <button class="btn primary sm" :disabled="computing" @click="onManualPreviewClick">
-        <Icon name="refresh" :size="13" /> {{ tr('预览补丁', 'Preview Patch') }}
-      </button>
+      <div class="pa-mode-switch" role="group">
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-patch-mode-single"
+          :class="{ active: applyMode === 'singleFile' }"
+          @click="applyMode = 'singleFile'"
+        >
+          <Icon name="file" :size="12" />
+          {{ t('patch.adv.modeSingleFile') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-patch-mode-dir"
+          :class="{ active: applyMode === 'directory' }"
+          @click="applyMode = 'directory'"
+        >
+          <Icon name="folder" :size="12" />
+          {{ t('patch.adv.modeDirectory') }}
+        </button>
+      </div>
 
       <div class="toolbar-sep" />
 
-      <label class="pa-rule" :title="tr('允许在补丁块首尾忽略的上下文行数 (0=严格匹配)', 'Max leading/trailing context lines ignored (0=strict)')">
-        Fuzz:
-        <select v-model.number="options.fuzz" class="select pa-select" @change="onOptionsChange">
-          <option :value="0">0 ({{ tr('严格', 'Strict') }})</option>
-          <option :value="1">1</option>
-          <option :value="2">2 ({{ tr('默认', 'Default') }})</option>
-          <option :value="3">3</option>
-        </select>
-      </label>
+      <template v-if="applyMode === 'singleFile'">
+        <button class="btn primary sm" :disabled="computing" @click="onManualPreviewClick">
+          <Icon name="refresh" :size="13" /> {{ tr('预览补丁', 'Preview Patch') }}
+        </button>
 
-      <label class="pa-rule" :title="tr('匹配上下文时忽略空白字符差异', 'Ignore whitespace differences while matching context')">
-        <input v-model="options.ignoreWhitespace" type="checkbox" @change="onOptionsChange" />
-        {{ tr('忽略空白', 'Ignore WS') }}
-      </label>
+        <div class="toolbar-sep" />
+
+        <label class="pa-rule" :title="tr('允许在补丁块首尾忽略的上下文行数 (0=严格匹配)', 'Max leading/trailing context lines ignored (0=strict)')">
+          Fuzz:
+          <select v-model.number="options.fuzz" class="select pa-select" @change="onOptionsChange">
+            <option :value="0">0 ({{ tr('严格', 'Strict') }})</option>
+            <option :value="1">1</option>
+            <option :value="2">2 ({{ tr('默认', 'Default') }})</option>
+            <option :value="3">3</option>
+          </select>
+        </label>
+
+        <label class="pa-rule" :title="tr('匹配上下文时忽略空白字符差异', 'Ignore whitespace differences while matching context')">
+          <input v-model="options.ignoreWhitespace" type="checkbox" @change="onOptionsChange" />
+          {{ tr('忽略空白', 'Ignore WS') }}
+        </label>
+      </template>
+
+      <template v-else>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-patch-batch-dry-run"
+          :disabled="batchRunning || !targetDirInput.trim() || !patchText.trim()"
+          @click="runDirectoryPatch(true)"
+        >
+          <Icon name="search" :size="13" /> {{ t('patch.adv.batchApplyDryRun') }}
+        </button>
+        <button
+          type="button"
+          class="btn primary sm"
+          data-testid="btn-patch-batch-apply"
+          :disabled="batchRunning || !targetDirInput.trim() || !patchText.trim()"
+          @click="runDirectoryPatch(false)"
+        >
+          <Icon name="play" :size="12" /> {{ t('patch.adv.batchApplyRun') }}
+        </button>
+      </template>
 
       <label class="pa-rule" :title="tr('反向应用补丁（将 + 与 - 对调以回滚补丁）', 'Reverse apply patch (swap + and -)')">
         <input v-model="options.reverse" type="checkbox" @change="onOptionsChange" />
@@ -711,37 +845,39 @@ onBeforeUnmount(() => {
         {{ showRawInputs ? tr('收起粘贴区', 'Hide Input Editors') : tr('粘贴/编辑原文与补丁', 'Paste / Edit Inputs') }}
       </button>
 
-      <button class="btn sm ghost" @click="loadSampleDemo" :title="tr('载入内置补丁示例', 'Load built-in patch sample')">
+      <button v-if="applyMode === 'singleFile'" class="btn sm ghost" @click="loadSampleDemo" :title="tr('载入内置补丁示例', 'Load built-in patch sample')">
         <Icon name="sparkle" :size="13" /> {{ tr('示例', 'Sample') }}
       </button>
 
       <div style="flex: 1" />
 
-      <button
-        class="btn sm"
-        :class="{ primary: outputDirty }"
-        :disabled="!applyResult && !outputEditedManually"
-        :title="tr('保存结果覆盖目标文件 (Ctrl+S)', 'Save patched result to target file (Ctrl+S)')"
-        @click="savePatchedOutput(false)"
-      >
-        <Icon name="save" :size="13" /> {{ tr('保存', 'Save') }}<span v-if="outputDirty">*</span>
-      </button>
-      <button
-        class="btn sm"
-        :disabled="!applyResult && !outputEditedManually"
-        :title="tr('将补丁结果另存为新文件 (Ctrl+Shift+S)', 'Save patched result as a new file (Ctrl+Shift+S)')"
-        @click="savePatchedOutput(true)"
-      >
-        {{ tr('另存为...', 'Save As...') }}
-      </button>
-      <button class="btn sm" @click="emit('save-session', targetPathInput, patchPathInput)">
+      <template v-if="applyMode === 'singleFile'">
+        <button
+          class="btn sm"
+          :class="{ primary: outputDirty }"
+          :disabled="!applyResult && !outputEditedManually"
+          :title="tr('保存结果覆盖目标文件 (Ctrl+S)', 'Save patched result to target file (Ctrl+S)')"
+          @click="savePatchedOutput(false)"
+        >
+          <Icon name="save" :size="13" /> {{ tr('保存', 'Save') }}<span v-if="outputDirty">*</span>
+        </button>
+        <button
+          class="btn sm"
+          :disabled="!applyResult && !outputEditedManually"
+          :title="tr('将补丁结果另存为新文件 (Ctrl+Shift+S)', 'Save patched result as a new file (Ctrl+Shift+S)')"
+          @click="savePatchedOutput(true)"
+        >
+          {{ tr('另存为...', 'Save As...') }}
+        </button>
+      </template>
+      <button class="btn sm" @click="emit('save-session', applyMode === 'directory' ? targetDirInput : targetPathInput, patchPathInput)">
         <Icon name="pin" :size="13" /> {{ t('saveSession') }}
       </button>
     </div>
 
-    <!-- Dual Path Bar (Target File + Patch File) -->
+    <!-- Dual Path Bar (Single Target File OR Directory Root + Patch File) -->
     <div class="path-bar-grid pa-paths">
-      <div class="path-box">
+      <div v-if="applyMode === 'singleFile'" class="path-box">
         <span class="side-pill left">{{ tr('目标', 'TARGET') }}</span>
         <input
           v-model="targetPathInput"
@@ -751,6 +887,23 @@ onBeforeUnmount(() => {
         />
         <button class="btn sm" @click="pasteInto('target')">{{ tr('粘贴', 'Paste') }}</button>
         <button class="btn sm" @click="browseTarget">{{ t('browse') }}</button>
+      </div>
+      <div v-else class="path-box">
+        <span class="side-pill left">{{ t('tr.patch.target') }}</span>
+        <input
+          v-model="targetDirInput"
+          class="input mono"
+          data-testid="patch-target-dir-input"
+          :placeholder="t('patch.adv.pickTargetDir')"
+        />
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-patch-pick-dir"
+          @click="browseTargetDir"
+        >
+          {{ t('browse') }}
+        </button>
       </div>
       <div class="path-box">
         <span class="side-pill right">{{ tr('补丁', 'PATCH') }}</span>
@@ -765,10 +918,16 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Atomic Directory Patch Rollback Notice -->
+    <div v-if="applyMode === 'directory'" class="pa-dir-notice" data-testid="patch-rollback-notice">
+      <Icon name="check" :size="13" />
+      <span>{{ t('patch.adv.batchRollbackNotice') }}</span>
+    </div>
+
     <!-- Multi-file Patch File Selector Strip -->
-    <div v-if="parsedPatch && parsedPatch.files.length > 1" class="pa-multifile-bar">
+    <div v-if="applyMode === 'singleFile' && parsedPatch && parsedPatch.files.length > 1" class="pa-multifile-bar">
       <span class="pa-mf-label">
-        {{ tr(`多文件补丁 (${parsedPatch.files.length} 个文件):`, `Multi-file patch (${parsedPatch.files.length} files):`) }}
+        {{ t('msg.patch.multiFileHeader', { count: parsedPatch.files.length }) }}
       </span>
       <div class="pa-mf-tabs">
         <button
@@ -787,8 +946,8 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Collapsible Raw Target & Patch Text Editors -->
-    <div v-if="showRawInputs" class="pa-raw-drawer">
-      <div class="pa-raw-col">
+    <div v-if="showRawInputs" class="pa-raw-drawer" :class="{ 'single-col': applyMode === 'directory' }">
+      <div v-if="applyMode === 'singleFile'" class="pa-raw-col">
         <div class="pa-raw-hdr">
           <span>{{ tr('目标原文', 'Target Original Text') }}</span>
           <span class="pa-raw-meta">{{ targetLineCount }} {{ tr('行', 'lines') }}</span>
@@ -816,8 +975,100 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Directory / Project Atomic Batch Patch Panel -->
+    <div v-if="applyMode === 'directory'" class="pa-dir-workspace" data-testid="patch-batch-results">
+      <div v-if="batchError" class="pa-error-box">
+        <div class="pa-err-title">{{ t('tr.patch.patch_parse_error') }}</div>
+        <div class="pa-err-msg mono selectable">{{ batchError }}</div>
+      </div>
+
+      <div v-if="batchResult" class="pa-dir-summary">
+        <span class="stat-pill" :class="batchResult.clean ? 'green' : 'red'">
+          {{ batchResult.dryRun ? t('patch.adv.batchApplyDryRun') : t('patch.adv.batchApplyRun') }}
+        </span>
+        <span class="stat-pill green">✓ {{ batchResult.filesSucceeded }} / {{ batchResult.filesTotal }}</span>
+        <span v-if="batchResult.filesFailed > 0" class="stat-pill red">✕ {{ batchResult.filesFailed }}</span>
+        <span v-if="batchResult.rolledBack" class="stat-pill amber" data-testid="patch-batch-rolled-back">
+          {{ t('patch.adv.batchRollbackNotice') }}
+        </span>
+        <span class="mono pa-dir-root">{{ batchResult.rootDir }}</span>
+      </div>
+
+      <div v-if="batchResult && batchResult.files.length > 0" class="pa-dir-table-wrap">
+        <table class="pa-dir-table">
+          <thead>
+            <tr>
+              <th style="width: 110px">{{ t('reportColStatus') }}</th>
+              <th>{{ t('trRelativePath') }}</th>
+              <th style="width: 140px; text-align: center">{{ t('tr.patch.patch_hunks') }}</th>
+              <th>{{ t('trReason') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(item, idx) in batchResult.files" :key="`${item.path}-${idx}`" :class="{ 'pa-dir-row-fail': !item.clean }">
+              <td>
+                <span class="pa-dir-act" :class="`act-${item.action}`">{{ batchActionLabel(item.action) }}</span>
+              </td>
+              <td class="mono">
+                <template v-if="item.oldPath && item.oldPath !== item.path">
+                  {{ item.oldPath }} → {{ item.path }}
+                </template>
+                <template v-else>{{ item.path }}</template>
+              </td>
+              <td class="mono" style="text-align: center">
+                <span class="stat-pill green">✓ {{ item.appliedHunks }}</span>
+                <span v-if="item.rejectedHunks > 0" class="stat-pill red" style="margin-left: 4px">✕ {{ item.rejectedHunks }}</span>
+              </td>
+              <td class="pa-dir-msg">
+                <span class="pa-hc-badge" :class="item.clean ? 'applied' : 'rejected'">
+                  {{ item.clean ? t('tr.patch.already_applied') : t('tr.patch.partial_rejected') }}
+                </span>
+                <span v-if="item.message" class="mono" style="margin-left: 6px">{{ item.message }}</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-else-if="parsedPatch && parsedPatch.files.length > 0" class="pa-dir-table-wrap">
+        <table class="pa-dir-table">
+          <thead>
+            <tr>
+              <th style="width: 110px">{{ t('reportColStatus') }}</th>
+              <th>{{ t('trRelativePath') }}</th>
+              <th style="width: 120px; text-align: center">{{ t('tr.patch.patch_hunks') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(fp, idx) in parsedPatch.files" :key="idx">
+              <td>
+                <span
+                  class="pa-dir-act"
+                  :class="fp.isNewFile ? 'act-create' : fp.isDeletedFile ? 'act-delete' : 'act-modify'"
+                >
+                  {{ fp.isNewFile ? t('gitFilterAdded') : fp.isDeletedFile ? t('gitFilterDeleted') : t('gitFilterModified') }}
+                </span>
+              </td>
+              <td class="mono">{{ fp.newPath !== '/dev/null' && fp.newPath ? fp.newPath : fp.oldPath }}</td>
+              <td class="mono" style="text-align: center">{{ fp.hunks.length }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-else class="empty-state">
+        <Icon name="folder" :size="40" />
+        <div style="font-size: 14px; font-weight: 600">{{ t('patch.adv.modeDirectory') }}</div>
+        <div style="font-size: 12px; color: var(--text-secondary)">{{ t('patch.adv.pickTargetDir') }}</div>
+        <div style="display: flex; gap: 8px; margin-top: 6px">
+          <button type="button" class="btn sm primary" @click="browseTargetDir">{{ t('browse') }}</button>
+          <button type="button" class="btn sm" @click="showRawInputs = true">{{ t('tr.patch.paste_edit_inputs') }}</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Main Split Workspace: Hunk Report Sidebar + IdeaDiffPane Preview -->
-    <div class="pa-workspace">
+    <div v-else class="pa-workspace">
       <!-- Left Hunk Summary & Applied / Rejected List -->
       <aside class="pa-sidebar">
         <div class="pa-side-hdr">
@@ -892,7 +1143,7 @@ onBeforeUnmount(() => {
 
             <template v-if="entry.status === 'applied'">
               <div class="pa-hc-meta">
-                <span>→ {{ tr(`输出第 ${entry.data.outputStart} 行 (${entry.data.outputCount} 行)`, `Output L${entry.data.outputStart} (${entry.data.outputCount} lines)`) }}</span>
+                <span>→ {{ t('msg.patch.outputLineSpan', { start: entry.data.outputStart, count: entry.data.outputCount }) }}</span>
               </div>
               <div v-if="entry.data.offset !== 0 || entry.data.fuzz > 0" class="pa-hc-tags">
                 <span v-if="entry.data.offset !== 0" class="pa-tag offset">
@@ -966,6 +1217,102 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.pa-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pa-dir-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.pa-raw-drawer.single-col {
+  grid-template-columns: 1fr;
+}
+.pa-dir-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-panel);
+}
+.pa-dir-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.pa-dir-root {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.pa-dir-table-wrap {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+.pa-dir-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.pa-dir-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-toolbar);
+  color: var(--text-secondary);
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+.pa-dir-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.pa-dir-row-fail {
+  background: var(--diff-red-bg);
+}
+.pa-dir-act {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.pa-dir-act.act-create {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+.pa-dir-act.act-modify {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+}
+.pa-dir-act.act-delete {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+}
+.pa-dir-act.act-rename {
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+}
+.pa-dir-msg {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
 .pa-rule {
   display: inline-flex;
   align-items: center;

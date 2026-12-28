@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watch } from 'vue';
-import { tr } from '../i18n';
+import { t, tr } from '../i18n';
 import { writeClipboardText } from '../api/ipc';
 import type { SessionKind } from '../api/types';
 
@@ -45,7 +45,7 @@ async function copyPath(path: string, label: string) {
   if (!trimmed) return;
   try {
     await writeClipboardText(trimmed);
-    emit('notify', tr(`已复制${label}路径`, `Copied ${label} path`), 'info');
+    emit('notify', t('msg.session.copiedSidePath', { label }), 'info');
   } catch {
     emit('notify', tr('复制到剪贴板失败', 'Failed to copy to clipboard'), 'error');
   }

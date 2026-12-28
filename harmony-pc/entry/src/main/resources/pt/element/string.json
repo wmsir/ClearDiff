@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Módulo principal do ClearDiff"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff – Ferramenta local offline para comparação e mesclagem de arquivos e pastas"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "Comparar com o ClearDiff"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "Definir como lado esquerdo no ClearDiff"
+    }
+  ]
+}

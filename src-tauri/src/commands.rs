@@ -5,62 +5,75 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cleardiff_core::{
-    append_audit_event, apply_document_extraction_with_options,
+    append_audit_event, apply_document_extraction_with_options, apply_large_text_window_edits,
     apply_signed_revocation_attestation, clean_display_path, clear_seat_lease,
     compare_pdf_pages_visual, decode_bytes, detect_language_from_path, detect_local_ocr_engine,
     detect_session_kind, effective_text_limit_bytes, enforce_policy_on_preferences,
-    find_next_large_text_diff_window, import_external_config, inspect_pdf_pages, install_license,
-    is_probably_binary, load_enterprise_policy, load_license_status, load_seat_lease, now_epoch_ms,
-    read_active_license_token, read_large_text_window_pair, read_recent_audit_entries,
-    read_text_file_with_options, remove_workspace_license, resolve_user_path,
-    run_local_ocr_on_image, run_local_ocr_on_pdf, save_cached_crl, save_seat_lease,
-    split_archive_virtual_path, verify_audit_log, verify_seat_lease_token, verify_signed_crl,
-    write_text_file, AppPreferences, AuditLogEntry, AuditVerifyReport, DocumentExtractOptions,
-    EffectivePolicyDto, FolderFilterPreset, LargeTextWindowPair, LicenseStatusDto, LineEnding,
-    OcrEngineInfo, OcrEngineKind, OcrOptions, OcrResult, PdfDocumentInfo, PdfPageVisualDiff,
-    SavedSession, SavedWorkspace, SeatLeaseState, SessionKind, SessionStoreData, SignedCrlPayload,
-    TextFileDocument, TextFileStats, TextReadOptions, DEFAULT_CHUNK_LINES,
+    export_large_text_patch, find_next_large_text_diff_window, import_external_config,
+    inspect_pdf_pages, install_license, is_probably_binary, load_enterprise_policy,
+    load_license_status, load_seat_lease, now_epoch_ms, read_active_license_token,
+    read_large_text_window_pair, read_recent_audit_entries, read_text_file_with_options,
+    remove_workspace_license, resolve_user_path, run_local_ocr_on_image, run_local_ocr_on_pdf,
+    save_cached_crl, save_seat_lease, search_large_text_file, split_archive_virtual_path,
+    split_nested_archive_virtual_path, verify_audit_log, verify_seat_lease_token,
+    verify_signed_crl, write_text_file, AppPreferences, AuditLogEntry, AuditVerifyReport,
+    DocumentExtractOptions, EffectivePolicyDto, FolderFilterPreset, LargeTextEditSummary,
+    LargeTextLineEdit, LargeTextPatchSummary, LargeTextSearchResult, LargeTextWindowPair,
+    LicenseStatusDto, LineEnding, OcrEngineInfo, OcrEngineKind, OcrOptions, OcrResult,
+    PdfDocumentInfo, PdfPageVisualDiff, SavedSession, SavedWorkspace, SeatLeaseState, SessionKind,
+    SessionStoreData, SignedCrlPayload, TextFileDocument, TextFileStats, TextReadOptions,
+    DEFAULT_CHUNK_LINES,
 };
 use cleardiff_remote::{
-    compare_sides_with_remote, connect_remote, is_remote_uri, list_remote_dir,
-    read_remote_text_document, sync_remote_to_remote, write_remote_text_document,
-    RemoteConnectionConfig, RemoteEntry, RemoteProfile, RemoteSecret, RemoteSyncDirection,
-    RemoteTestResult, RemoteToRemoteSyncRequest, RemoteToRemoteSyncResult, SideSource,
+    build_remote_uri, compare_remote_folders_three_way, compare_sides_with_remote_cancellable,
+    connect_remote, copy_remote_recursive, execute_remote_folder_sync, import_system_known_hosts,
+    is_remote_uri, join_remote_paths, list_remote_dir, load_aws_credentials_profile,
+    normalize_remote_rel_path, parse_ssh_config_for_host, plan_remote_folder_sync,
+    read_remote_file, read_remote_text_document, rename_remote_entry, save_remote_snapshot,
+    set_remote_mtime, sync_remote_to_remote, write_remote_text_document, AwsProfileCredentials,
+    KnownHostEntry, RemoteConnectionConfig, RemoteEntry, RemoteFolderSyncOptions, RemoteProfile,
+    RemoteRecursiveCopyReport, RemoteSecret, RemoteSyncDirection, RemoteTestResult,
+    RemoteToRemoteSyncRequest, RemoteToRemoteSyncResult, SideSource, SshConfigHint,
     DEFAULT_CHECKPOINT_FILENAME,
 };
 use cleardiff_diff::{
-    apply_patch_text, compare_semantic, diff_texts, export_text_diff_html_localized,
-    export_three_way_merge_html_localized, export_unified_patch, format_structured_text,
-    merge_three_way, merge_three_way_with_options, parse_unified_patch, MergeOptions,
-    PatchApplyOptions, PatchApplyResult, SemanticDiffResult, TextDiffOptions, TextDiffResult,
-    ThreeWayMergeResult, UnifiedPatch,
+    apply_patch_text, apply_patch_to_directory, compare_semantic, diff_texts,
+    export_text_diff_html_localized, export_three_way_merge_html_localized, export_unified_patch,
+    format_structured_text, merge_three_way, merge_three_way_with_options, parse_unified_patch,
+    DirectoryPatchResult, MergeOptions, PatchApplyOptions, PatchApplyResult, SemanticDiffResult,
+    TextDiffOptions, TextDiffResult, ThreeWayMergeResult, UnifiedPatch,
 };
 use cleardiff_fs::{
     batch_rename_entries, compare_folders, compare_folders_three_way,
     compare_folders_with_control, compute_file_checksum, copy_entries_to_folder,
     copy_file_into_zip, copy_path, create_dir_path, delete_path_with_mode, delete_zip_entry,
-    execute_folder_merge_with_options, execute_folder_sync_with_options, export_folder_diff_csv,
+    execute_folder_merge_with_options, execute_folder_sync_with_config, export_folder_diff_csv,
     export_folder_diff_html_localized, export_folder_diff_patch, find_duplicate_files_cancellable,
-    list_portable_devices, plan_folder_sync, read_archive_entry_bytes, rename_path,
-    save_folder_snapshot, touch_path, write_zip_entry, ArchiveWriteSummary, BatchRenameOptions,
-    BatchRenameReport, CopyToFolderReport, DuplicateGroup, FileChecksumDto, FolderCompareOptions,
+    list_nested_archive_entries, list_portable_devices, plan_folder_sync,
+    read_nested_archive_entry_bytes, rename_path, rename_zip_entry, save_folder_snapshot,
+    touch_path, write_zip_entry, ArchiveWriteSummary, BatchRenameOptions, BatchRenameReport,
+    CopyToFolderReport, DuplicateGroup, FileChecksumDto, FolderCompareOptions,
     FolderCompareProgress, FolderCompareResult, FolderMergePlan, FolderMergeReport,
-    PortableDeviceInfo, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
-    MAX_ARCHIVE_ENTRY_BYTES,
+    NestedArchiveEntry, PortableDeviceInfo, SyncActionItem, SyncActionKind, SyncExecutionReport,
+    SyncOptions, SyncPlan, SyncPreset, MAX_ARCHIVE_ENTRY_BYTES,
 };
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
     configure_git_external_tool, export_git_diff_html_localized, export_git_diff_patch,
     find_git_merge_base, get_git_file_blame, get_git_file_history, get_git_status_entries,
-    inspect_git_repo, parse_git_virtual_path, read_git_conflict_stages, read_git_file_content,
-    search_git_commits, stage_git_file, unstage_git_file, GitBlameLine, GitCommitInfo,
-    GitCompareResult, GitConflictStages, GitRepoInfo, GitStatusEntry, GIT_EMPTY_TREE_SHA,
+    git_commit_staged, git_list_submodules, git_stage_hunk, git_stash_apply, git_stash_drop,
+    git_stash_pop, git_stash_push, inspect_git_repo, parse_git_virtual_path,
+    read_git_conflict_stages, read_git_file_content, search_git_commits, stage_git_file,
+    unstage_git_file, GitBlameLine, GitCommitInfo, GitCommitResult, GitCompareResult,
+    GitConflictStages, GitRepoInfo, GitStatusEntry, GitSubmoduleStatus, GIT_EMPTY_TREE_SHA,
     REF_INDEX, REF_WORKING_TREE,
 };
 use cleardiff_hex::{
-    export_hex_diff_html_localized, find_hex_pattern, find_next_hex_diff, patch_hex_file,
-    read_hex_dual_slice, read_hex_page, scan_hex_aligned, scan_hex_diff, HexAlignedScan,
-    HexBytePatch, HexDiffRange, HexDualSlice, HexPageResult, HexResyncOptions, HexScanSummary,
+    apply_hex_edits, export_hex_diff_html_localized, find_hex_pattern, find_next_hex_diff,
+    inspect_binary_structure, patch_hex_file, read_hex_dual_slice, read_hex_page,
+    scan_hex_aligned, scan_hex_diff, BinaryStructureReport, HexAlignedScan, HexBytePatch,
+    HexDiffRange, HexDualSlice, HexEditOp, HexEditResult, HexPageResult, HexResyncOptions,
+    HexScanSummary,
 };
 use cleardiff_media::{
     auto_align_images, compare_file_info, compare_image_metadata, compare_images,
@@ -68,8 +81,10 @@ use cleardiff_media::{
     ImageCompareResult, ImageMetadataCompare,
 };
 use cleardiff_table::{
-    compare_table_files, compare_tables, export_table_diff_html_localized, load_table_from_text,
-    save_table_cell_edits, TableCellEdit, TableCompareOptions, TableCompareResult,
+    apply_table_structural_edits, compare_table_files, compare_tables, compare_workbook_sheets,
+    export_table_diff_html_localized, load_table_from_text, save_table_cell_edits_for_sheet,
+    SheetDiffSummary, TableCellEdit, TableCompareOptions, TableCompareResult, TableEditResult,
+    TableStructuralEdit,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -78,7 +93,8 @@ use tauri_plugin_dialog::DialogExt;
 use crate::demo::{ensure_demo_workspace, DemoPathsDto};
 use crate::ide_vcs_integration::{IdeVcsIntegrationReport, IdeVcsToolStatus};
 use crate::shell_integration::{
-    get_context_menu_status, register_context_menu, unregister_context_menu, ShellMenuStatus,
+    get_context_menu_status, register_context_menu, unregister_context_menu, LicenseImportIntent,
+    ShellMenuStatus,
 };
 use crate::storekit_macos::{StoreKitEntitlementStatus, StoreKitProduct, StoreKitPurchaseResult};
 use crate::watcher::WatcherManager;
@@ -112,6 +128,7 @@ pub struct AppState {
     pub store_save_lock: Arc<Mutex<()>>,
     pub cli_launch: RwLock<Option<CliLaunchArgs>>,
     pub pending_open_compares: Mutex<Vec<CliLaunchArgs>>,
+    pub pending_license_imports: Mutex<Vec<LicenseImportIntent>>,
     pub open_compare_listener_ready: AtomicBool,
     pub watcher: WatcherManager,
     pub clipboard: Arc<Mutex<Option<arboard::Clipboard>>>,
@@ -131,10 +148,20 @@ impl AppState {
             store_save_lock: Arc::new(Mutex::new(())),
             cli_launch: RwLock::new(cli_launch),
             pending_open_compares: Mutex::new(Vec::new()),
+            pending_license_imports: Mutex::new(Vec::new()),
             open_compare_listener_ready: AtomicBool::new(false),
             watcher: WatcherManager::new(),
             clipboard: Arc::new(Mutex::new(None)),
             cancel_jobs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn enqueue_initial_license_import(&self, path: String) {
+        let intent = crate::shell_integration::inspect_license_file_intent(&path);
+        if let Ok(mut pending) = self.pending_license_imports.lock() {
+            if pending.len() < 16 {
+                pending.push(intent);
+            }
         }
     }
 
@@ -697,9 +724,74 @@ fn is_virtual_archive_path(raw: &str) -> Option<(&str, &str)> {
     Some(pair)
 }
 
+fn is_nested_virtual_archive_path(raw: &str) -> Option<Vec<&str>> {
+    let parts = split_nested_archive_virtual_path(raw)?;
+    if Path::new(raw).exists() {
+        return None;
+    }
+    Some(parts)
+}
+
 fn is_readonly_virtual_path(raw: &str) -> bool {
     let trimmed = raw.trim().trim_matches('"');
-    parse_git_virtual_path(trimmed).is_some() || is_virtual_archive_path(trimmed).is_some()
+    parse_git_virtual_path(trimmed).is_some()
+        || is_virtual_archive_path(trimmed).is_some()
+        || is_nested_virtual_archive_path(trimmed).is_some()
+}
+
+fn is_virtual_or_remote_path(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"');
+    is_remote_uri(trimmed) || is_readonly_virtual_path(trimmed)
+}
+
+fn normalize_archive_virtual_input(raw: &str) -> Result<String, cleardiff_core::CoreError> {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(parts) = split_nested_archive_virtual_path(trimmed) {
+        let outer = resolve_user_path(parts[0])?;
+        let mut rebuilt = clean_display_path(&outer);
+        for seg in &parts[1..] {
+            let clean_seg = validate_virtual_rel_path(seg)?;
+            rebuilt.push_str("!/");
+            rebuilt.push_str(&clean_seg);
+        }
+        return Ok(rebuilt);
+    }
+    let resolved = resolve_user_path(trimmed)?;
+    Ok(clean_display_path(&resolved))
+}
+
+fn validate_single_entry_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(format!("无效的名称 / Invalid name: {raw}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_side_source(
+    raw: &str,
+    workspace_dir: &Path,
+    portable: bool,
+    policy: &EffectivePolicyDto,
+) -> Result<SideSource, String> {
+    if is_remote_uri(raw) {
+        let (profile, secret, sub_path) =
+            crate::remote_store::resolve_remote_uri(workspace_dir, portable, raw)?;
+        ensure_remote_protocol_allowed(&profile, policy)?;
+        Ok(SideSource::Remote {
+            profile,
+            secret,
+            sub_path,
+        })
+    } else {
+        Ok(SideSource::Local(resolve_user_path(raw).map_err(map_err)?))
+    }
 }
 
 fn validate_report_output_path(path: &str) -> cleardiff_core::CoreResult<PathBuf> {
@@ -813,6 +905,50 @@ impl MaterializedPath {
     }
 }
 
+/// RAII handle for any materialized comparison side (local file, `git::` blob,
+/// single/nested `!/` archive entry, or `remote://` file). Any newly created temp file
+/// is automatically deleted when dropped, while preserving its original file extension.
+struct MaterializedPathGuard {
+    path: PathBuf,
+    _owned_temp: Option<TempBlobGuard>,
+    _cached_blob: Option<Arc<TempBlobGuard>>,
+}
+
+impl MaterializedPathGuard {
+    fn as_path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn write_owned_temp_file(ext: &str, bytes: &[u8]) -> Result<TempBlobGuard, String> {
+    let dir = virtual_blob_cache_dir();
+    let _ = std::fs::create_dir_all(dir);
+    let tmp_path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(map_err)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(map_err)?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    drop(file);
+    Ok(TempBlobGuard { path: tmp_path })
+}
+
 fn safe_temp_ext(rel_norm: &str) -> &str {
     Path::new(rel_norm)
         .extension()
@@ -888,18 +1024,19 @@ fn materialize_maybe_git_path(
         });
     }
 
-    if let Some((arch, inner)) = is_virtual_archive_path(raw) {
-        let arch_path = resolve_user_path(arch)?;
-        let inner_norm = validate_virtual_rel_path(inner)?;
-        let tok = file_mtime_token(&arch_path);
-        let cache_key = format!("arch:{raw}:{allow_missing_as_empty}:t={tok}");
+    if let Some(parts) = is_nested_virtual_archive_path(raw) {
+        let normalized = normalize_archive_virtual_input(raw)?;
+        let final_seg = parts.last().copied().unwrap_or("");
+        let outer_path = resolve_user_path(parts[0])?;
+        let tok = file_mtime_token(&outer_path);
+        let cache_key = format!("arch:{normalized}:{allow_missing_as_empty}:t={tok}");
         if let Some(blob) = cache_lookup_blob(&cache_key) {
             return Ok(MaterializedPath {
                 path: blob.path.clone(),
                 _blob_guard: Some(blob),
             });
         }
-        let bytes = match read_archive_entry_bytes(&arch_path, &inner_norm) {
+        let bytes = match read_nested_archive_entry_bytes(&normalized, None) {
             Ok(b) => {
                 if b.len() > MAX_VIRTUAL_BLOB_BYTES {
                     return Err(cleardiff_core::CoreError::FileTooLarge(
@@ -911,7 +1048,7 @@ fn materialize_maybe_git_path(
             Err(_) if allow_missing_as_empty => Vec::new(),
             Err(e) => return Err(e),
         };
-        let blob = cache_store_blob(cache_key, safe_temp_ext(&inner_norm), &bytes)?;
+        let blob = cache_store_blob(cache_key, safe_temp_ext(final_seg), &bytes)?;
         return Ok(MaterializedPath {
             path: blob.path.clone(),
             _blob_guard: Some(blob),
@@ -924,8 +1061,73 @@ fn materialize_maybe_git_path(
     })
 }
 
+fn materialize_side_path_to_temp(
+    raw_path: &str,
+    workspace_dir: &Path,
+    portable: bool,
+    policy: &EffectivePolicyDto,
+    archive_password: Option<&str>,
+    allow_missing_as_empty: bool,
+) -> Result<MaterializedPathGuard, String> {
+    if is_remote_uri(raw_path) {
+        let (profile, secret, sub_path) =
+            crate::remote_store::resolve_remote_uri(workspace_dir, portable, raw_path)?;
+        ensure_remote_protocol_allowed(&profile, policy)?;
+        let bytes = match read_remote_file(&profile, &secret, &sub_path) {
+            Ok(b) => {
+                if b.len() > MAX_VIRTUAL_BLOB_BYTES {
+                    return Err(
+                        "远程文件体积超过 64 MB 限制 / Remote file exceeds 64 MB limit".into(),
+                    );
+                }
+                b
+            }
+            Err(_) if allow_missing_as_empty => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let guard = write_owned_temp_file(safe_temp_ext(&sub_path), &bytes)?;
+        let path = guard.path.clone();
+        return Ok(MaterializedPathGuard {
+            path,
+            _owned_temp: Some(guard),
+            _cached_blob: None,
+        });
+    }
+
+    if let Some(parts) = is_nested_virtual_archive_path(raw_path) {
+        let normalized = normalize_archive_virtual_input(raw_path).map_err(map_err)?;
+        let final_seg = parts.last().copied().unwrap_or("");
+        let bytes = match read_nested_archive_entry_bytes(&normalized, archive_password) {
+            Ok(b) => {
+                if b.len() > MAX_VIRTUAL_BLOB_BYTES {
+                    return Err(
+                        "压缩包条目体积超过 64 MB 限制 / Archive entry exceeds 64 MB limit".into(),
+                    );
+                }
+                b
+            }
+            Err(_) if allow_missing_as_empty => Vec::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+        let guard = write_owned_temp_file(safe_temp_ext(final_seg), &bytes)?;
+        let path = guard.path.clone();
+        return Ok(MaterializedPathGuard {
+            path,
+            _owned_temp: Some(guard),
+            _cached_blob: None,
+        });
+    }
+
+    let m = materialize_maybe_git_path(raw_path, allow_missing_as_empty).map_err(map_err)?;
+    Ok(MaterializedPathGuard {
+        path: m.path,
+        _owned_temp: None,
+        _cached_blob: m._blob_guard,
+    })
+}
+
 #[tauri::command]
-pub fn get_app_info_cmd(state: State<'_, AppState>) -> AppInfoDto {
+pub async fn get_app_info_cmd(state: State<'_, AppState>) -> AppInfoDto {
     AppInfoDto {
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
@@ -977,12 +1179,12 @@ pub async fn export_diagnostics_cmd(
 }
 
 #[tauri::command]
-pub fn get_cli_launch_args_cmd(state: State<'_, AppState>) -> Option<CliLaunchArgs> {
+pub async fn get_cli_launch_args_cmd(state: State<'_, AppState>) -> Option<CliLaunchArgs> {
     state.cli_launch.write().ok().and_then(|mut g| g.take())
 }
 
 #[tauri::command]
-pub fn drain_pending_open_compares_cmd(state: State<'_, AppState>) -> Vec<CliLaunchArgs> {
+pub async fn drain_pending_open_compares_cmd(state: State<'_, AppState>) -> Vec<CliLaunchArgs> {
     let Ok(mut pending) = state.pending_open_compares.lock() else {
         state
             .open_compare_listener_ready
@@ -992,6 +1194,16 @@ pub fn drain_pending_open_compares_cmd(state: State<'_, AppState>) -> Vec<CliLau
     state
         .open_compare_listener_ready
         .store(true, Ordering::Release);
+    std::mem::take(&mut *pending)
+}
+
+#[tauri::command]
+pub async fn drain_pending_license_imports_cmd(
+    state: State<'_, AppState>,
+) -> Vec<LicenseImportIntent> {
+    let Ok(mut pending) = state.pending_license_imports.lock() else {
+        return Vec::new();
+    };
     std::mem::take(&mut *pending)
 }
 
@@ -1164,7 +1376,7 @@ pub async fn detect_session_kind_cmd(
 }
 
 #[tauri::command]
-pub fn load_session_store_cmd(state: State<'_, AppState>) -> Result<SessionStoreData, String> {
+pub async fn load_session_store_cmd(state: State<'_, AppState>) -> Result<SessionStoreData, String> {
     let guard = state.store.read().map_err(map_err)?;
     Ok(guard.clone())
 }
@@ -1444,6 +1656,7 @@ pub async fn read_text_file_cmd(
     encoding_override: Option<String>,
     pdf_password: Option<String>,
     extract_options: Option<TextReadDocumentOptionsDto>,
+    archive_password: Option<String>,
 ) -> Result<TextFileDocument, String> {
     let (doc_opts, has_rich_or_ocr) =
         build_document_extract_options(pdf_password.clone(), extract_options.as_ref(), &state.policy)?;
@@ -1507,6 +1720,7 @@ pub async fn read_text_file_cmd(
         doc_opts,
         has_rich_or_ocr,
         max_bytes,
+        archive_password,
     )
     .await
 }
@@ -1518,6 +1732,7 @@ async fn read_text_file_inner(
     doc_opts: DocumentExtractOptions,
     has_rich_or_ocr: bool,
     max_bytes: u64,
+    archive_password: Option<String>,
 ) -> Result<TextFileDocument, String> {
     tokio::task::spawn_blocking(move || {
         // Support virtual Git blob paths formatted as `git::<repo>::<ref>::<rel_path>`
@@ -1587,11 +1802,12 @@ async fn read_text_file_inner(
             }
             return read_git_file_content(Path::new(repo), git_ref, rel);
         }
-        // Support virtual archive paths formatted as `archive.(zip|tar|tar.gz|tgz|gz|7z)!/inner/path.txt`
-        if let Some((arch, inner)) = is_virtual_archive_path(&path) {
-            let arch_path = resolve_user_path(arch)?;
-            let inner_norm = validate_virtual_rel_path(inner)?;
-            let raw = read_archive_entry_bytes(&arch_path, &inner_norm)?;
+        // Support single and nested virtual archive paths (`archive.zip!/inner.tar.gz!/file.txt`)
+        if let Some(parts) = is_nested_virtual_archive_path(&path) {
+            let normalized_virt = normalize_archive_virtual_input(&path)?;
+            let inner_norm = validate_virtual_rel_path(parts.last().copied().unwrap_or(""))?;
+            let raw =
+                read_nested_archive_entry_bytes(&normalized_virt, archive_password.as_deref())?;
             if raw.len() > MAX_VIRTUAL_BLOB_BYTES {
                 return Err(cleardiff_core::CoreError::FileTooLarge(
                     "压缩包条目体积超过 64 MB 限制 / Archive entry exceeds 64 MB limit".into(),
@@ -1765,23 +1981,93 @@ pub async fn find_next_large_text_diff_window_cmd(
 }
 
 #[tauri::command]
-pub async fn read_archive_text_entry_cmd(
-    state: State<'_, AppState>,
-    archive_path: String,
-    entry_rel: String,
+pub async fn search_large_text_file_cmd(
+    path: String,
+    query: String,
+    case_sensitive: Option<bool>,
+    is_regex: Option<bool>,
+    start_line: Option<usize>,
+    max_matches: Option<usize>,
     encoding_override: Option<String>,
-    pdf_password: Option<String>,
-    extract_options: Option<TextReadDocumentOptionsDto>,
-) -> Result<TextFileDocument, String> {
-    let combined = format!("{archive_path}!/{entry_rel}");
-    read_text_file_cmd(
-        state,
-        combined,
-        encoding_override,
-        pdf_password,
-        extract_options,
-    )
+) -> Result<LargeTextSearchResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = resolve_user_path(&path)?;
+        search_large_text_file(
+            &p,
+            &query,
+            case_sensitive.unwrap_or(false),
+            is_regex.unwrap_or(false),
+            start_line.unwrap_or(1),
+            max_matches.unwrap_or(200),
+            encoding_override.as_deref(),
+        )
+    })
     .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn apply_large_text_window_edits_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    edits: Vec<LargeTextLineEdit>,
+    encoding_override: Option<String>,
+) -> Result<LargeTextEditSummary, String> {
+    if is_readonly_virtual_path(&path) || is_remote_uri(&path) {
+        return Err(
+            "无法直接流式编辑只读虚拟路径或远程大文件 / Cannot stream-edit read-only virtual or remote file"
+                .into(),
+        );
+    }
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let summary = tokio::task::spawn_blocking(move || {
+        let p = resolve_user_path(&path)?;
+        apply_large_text_window_edits(&p, &edits, encoding_override.as_deref())
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&summary.path));
+    state.record_audit(
+        "large_text_edit",
+        "ok",
+        vec![summary.path.clone()],
+        format!(
+            "edits={}, removed={}, inserted={}, bytes={}",
+            summary.edits_applied,
+            summary.lines_removed,
+            summary.lines_inserted,
+            summary.new_byte_size
+        ),
+    );
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn export_large_text_patch_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+    output_path: String,
+    encoding_override: Option<String>,
+) -> Result<LargeTextPatchSummary, String> {
+    if let Ok(out) = validate_report_output_path(&output_path) {
+        state.watcher.mark_self_write(&out);
+    }
+    let summary = tokio::task::spawn_blocking(move || {
+        let lp = resolve_user_path(&left_path)?;
+        let rp = resolve_user_path(&right_path)?;
+        let out = validate_report_output_path(&output_path)?;
+        export_large_text_patch(&lp, &rp, &out, encoding_override.as_deref())
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&summary.output_path));
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -1904,6 +2190,49 @@ pub async fn apply_unified_patch_cmd(
 }
 
 #[tauri::command]
+pub async fn apply_patch_to_directory_cmd(
+    state: State<'_, AppState>,
+    root_dir: String,
+    patch_text: String,
+    dry_run: bool,
+    reverse: bool,
+) -> Result<DirectoryPatchResult, String> {
+    if !dry_run {
+        if let Ok(r) = resolve_user_path(&root_dir) {
+            state.watcher.mark_self_write_dir(&r);
+        }
+    }
+    let root_audit = root_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let root = resolve_user_path(&root_dir)?;
+        apply_patch_to_directory(&root, &patch_text, dry_run, reverse)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if !dry_run {
+        if let Ok(r) = resolve_user_path(&root_audit) {
+            state.watcher.mark_self_write_dir(&r);
+        }
+        state.record_audit(
+            "apply_patch_directory",
+            if res.clean { "ok" } else { "failed" },
+            vec![root_audit],
+            format!(
+                "total={}, succeeded={}, failed={}, reverse={}, applied={}, rolled_back={}",
+                res.files_total,
+                res.files_succeeded,
+                res.files_failed,
+                res.reverse,
+                res.applied,
+                res.rolled_back
+            ),
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
 pub async fn export_unified_patch_cmd(
     left_label: String,
     right_label: String,
@@ -2000,7 +2329,7 @@ struct FolderCompareProgressEvent {
 }
 
 #[tauri::command]
-pub fn cancel_scan_job_cmd(state: State<'_, AppState>, job_id: String) -> bool {
+pub async fn cancel_scan_job_cmd(state: State<'_, AppState>, job_id: String) -> bool {
     let id = job_id.trim();
     if id.is_empty() {
         return false;
@@ -2026,6 +2355,7 @@ pub async fn compare_folders_cmd(
     use tauri::Emitter as _;
     let (cancel_flag, _cancel_guard) =
         register_cancel_job(&state.cancel_jobs, job_id.as_deref()).unzip();
+    let progress_job_id = job_id.unwrap_or_default();
     if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
@@ -2037,30 +2367,8 @@ pub async fn compare_folders_cmd(
             {
                 return Err(cleardiff_core::CoreError::Cancelled.to_string());
             }
-            let left_src = if is_remote_uri(&left_root) {
-                let (profile, secret, sub_path) =
-                    crate::remote_store::resolve_remote_uri(&dir, portable, &left_root)?;
-                ensure_remote_protocol_allowed(&profile, &policy)?;
-                SideSource::Remote {
-                    profile,
-                    secret,
-                    sub_path,
-                }
-            } else {
-                SideSource::Local(resolve_user_path(&left_root).map_err(map_err)?)
-            };
-            let right_src = if is_remote_uri(&right_root) {
-                let (profile, secret, sub_path) =
-                    crate::remote_store::resolve_remote_uri(&dir, portable, &right_root)?;
-                ensure_remote_protocol_allowed(&profile, &policy)?;
-                SideSource::Remote {
-                    profile,
-                    secret,
-                    sub_path,
-                }
-            } else {
-                SideSource::Local(resolve_user_path(&right_root).map_err(map_err)?)
-            };
+            let left_src = resolve_side_source(&left_root, &dir, portable, &policy)?;
+            let right_src = resolve_side_source(&right_root, &dir, portable, &policy)?;
             if cancel_flag
                 .as_ref()
                 .is_some_and(|f| f.load(Ordering::Relaxed))
@@ -2068,12 +2376,37 @@ pub async fn compare_folders_cmd(
                 return Err(cleardiff_core::CoreError::Cancelled.to_string());
             }
             let opts = options.unwrap_or_default();
-            compare_sides_with_remote(left_src, right_src, &opts)
+            if progress_job_id.trim().is_empty() {
+                compare_sides_with_remote_cancellable(left_src, right_src, &opts, cancel_flag, None)
+            } else {
+                let emit_app = app;
+                let emit_job_id = progress_job_id;
+                let cb = move |processed: u64, rel: &str| {
+                    if processed == 1 || (processed & 15) == 0 {
+                        let payload = FolderCompareProgressEvent {
+                            job_id: emit_job_id.clone(),
+                            phase: "compare".to_string(),
+                            scanned: processed as usize,
+                            done: processed as usize,
+                            total: 0,
+                            current: rel.to_string(),
+                        };
+                        let _ = emit_app.emit("folder-compare-progress", &payload);
+                        let _ = emit_app.emit("scan-progress", &payload);
+                    }
+                };
+                compare_sides_with_remote_cancellable(
+                    left_src,
+                    right_src,
+                    &opts,
+                    cancel_flag,
+                    Some(&cb),
+                )
+            }
         })
         .await
         .map_err(map_err)?;
     }
-    let progress_job_id = job_id.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
         let r = resolve_user_path(&right_root)?;
@@ -2095,17 +2428,16 @@ pub async fn compare_folders_cmd(
                 &opts,
                 cancel_flag.as_deref(),
                 Some(move |p: FolderCompareProgress| {
-                    let _ = emit_app.emit(
-                        "folder-compare-progress",
-                        FolderCompareProgressEvent {
-                            job_id: emit_job_id.clone(),
-                            phase: p.phase,
-                            scanned: p.scanned,
-                            done: p.done,
-                            total: p.total,
-                            current: p.current,
-                        },
-                    );
+                    let payload = FolderCompareProgressEvent {
+                        job_id: emit_job_id.clone(),
+                        phase: p.phase,
+                        scanned: p.scanned,
+                        done: p.done,
+                        total: p.total,
+                        current: p.current,
+                    };
+                    let _ = emit_app.emit("folder-compare-progress", &payload);
+                    let _ = emit_app.emit("scan-progress", &payload);
                 }),
             )
         }
@@ -2117,11 +2449,26 @@ pub async fn compare_folders_cmd(
 
 #[tauri::command]
 pub async fn plan_folder_sync_cmd(
+    state: State<'_, AppState>,
     left_root: String,
     right_root: String,
     preset: SyncPreset,
     options: Option<FolderCompareOptions>,
 ) -> Result<SyncPlan, String> {
+    if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let policy = state.policy.clone();
+        return tokio::task::spawn_blocking(move || {
+            let left_src = resolve_side_source(&left_root, &dir, portable, &policy)?;
+            let right_src = resolve_side_source(&right_root, &dir, portable, &policy)?;
+            let opts = options.unwrap_or_default();
+            let cmp = compare_sides_with_remote_cancellable(left_src, right_src, &opts, None, None)?;
+            Ok(plan_remote_folder_sync(&cmp, preset))
+        })
+        .await
+        .map_err(map_err)?;
+    }
     tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
         let r = resolve_user_path(&right_root)?;
@@ -2141,13 +2488,96 @@ pub async fn execute_folder_sync_cmd(
     right_root: String,
     items: Vec<SyncActionItem>,
     permanent_delete: Option<bool>,
+    backup_dir: Option<String>,
+    sync_permissions: Option<bool>,
 ) -> Result<SyncExecutionReport, String> {
     let pref_perm = state
         .store
         .read()
         .map(|g| g.preferences.permanent_delete)
         .unwrap_or(false);
-    let perm = permanent_delete.unwrap_or(pref_perm) && pref_perm;
+    let perm = !state.policy.disable_permanent_delete
+        && permanent_delete.unwrap_or(pref_perm)
+        && pref_perm;
+    let clean_backup_dir = backup_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sync_perms = sync_permissions.unwrap_or(false);
+
+    if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
+        let left_is_remote = is_remote_uri(&left_root);
+        let right_is_remote = is_remote_uri(&right_root);
+        if state.policy.disable_permanent_delete {
+            let has_remote_delete = items.iter().any(|item| {
+                item.enabled
+                    && ((left_is_remote && item.action == SyncActionKind::DeleteLeft)
+                        || (right_is_remote && item.action == SyncActionKind::DeleteRight))
+            });
+            if has_remote_delete {
+                return Err(
+                    "企业 IT 策略已禁止永久删除操作，远程删除已被阻止 / Permanent deletion is disabled by enterprise policy; remote deletion is blocked"
+                        .into(),
+                );
+            }
+        }
+        if !left_is_remote {
+            if let Ok(l) = resolve_user_path(&left_root) {
+                state.watcher.mark_self_write_dir(&l);
+            }
+        }
+        if !right_is_remote {
+            if let Ok(r) = resolve_user_path(&right_root) {
+                state.watcher.mark_self_write_dir(&r);
+            }
+        }
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let policy = state.policy.clone();
+        let l_after = left_root.clone();
+        let r_after = right_root.clone();
+        let res = tokio::task::spawn_blocking(move || -> Result<SyncExecutionReport, String> {
+            let left_src = resolve_side_source(&left_root, &dir, portable, &policy)?;
+            let right_src = resolve_side_source(&right_root, &dir, portable, &policy)?;
+            let remote_opts = RemoteFolderSyncOptions {
+                preset: SyncPreset::UpdateLeftToRight,
+                dry_run: false,
+                backup_dir: clean_backup_dir,
+                permanent_delete: perm,
+                preserve_mtime: true,
+            };
+            execute_remote_folder_sync(&left_src, &right_src, &items, &remote_opts, None, None)
+        })
+        .await
+        .map_err(map_err)??;
+        if !left_is_remote {
+            if let Ok(l) = resolve_user_path(&l_after) {
+                state.watcher.mark_self_write_dir(&l);
+            }
+        }
+        if !right_is_remote {
+            if let Ok(r) = resolve_user_path(&r_after) {
+                state.watcher.mark_self_write_dir(&r);
+            }
+        }
+        state.record_audit(
+            "folder_sync",
+            if res.errors.is_empty() { "ok" } else { "partial" },
+            vec![l_after, r_after],
+            format!(
+                "remote=true, copied={}, deleted={}, backed_up={}, skipped={}, bytes={}, permanent={}",
+                res.copied_files,
+                res.deleted_items,
+                res.backed_up_count,
+                res.skipped_items,
+                res.bytes_transferred,
+                perm
+            ),
+        );
+        return Ok(res);
+    }
+
     if let Ok(l) = resolve_user_path(&left_root) {
         state.watcher.mark_self_write_dir(&l);
     }
@@ -2156,10 +2586,15 @@ pub async fn execute_folder_sync_cmd(
     }
     let l_after = left_root.clone();
     let r_after = right_root.clone();
+    let sync_opts = SyncOptions {
+        permanent_delete: perm,
+        backup_dir: clean_backup_dir,
+        sync_permissions: sync_perms,
+    };
     let res = tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
         let r = resolve_user_path(&right_root)?;
-        execute_folder_sync_with_options(&l, &r, &items, perm)
+        execute_folder_sync_with_config(&l, &r, &items, &sync_opts)
     })
     .await
     .map_err(map_err)?
@@ -2179,8 +2614,14 @@ pub async fn execute_folder_sync_cmd(
         },
         vec![l_after, r_after],
         format!(
-            "copied={}, deleted={}, skipped={}, bytes={}, permanent={}",
-            res.copied_files, res.deleted_items, res.skipped_items, res.bytes_transferred, perm
+            "copied={}, deleted={}, backed_up={}, skipped={}, bytes={}, permanent={}, sync_perms={}",
+            res.copied_files,
+            res.deleted_items,
+            res.backed_up_count,
+            res.skipped_items,
+            res.bytes_transferred,
+            perm,
+            sync_perms
         ),
     );
     Ok(res)
@@ -2199,6 +2640,23 @@ pub async fn compare_folders_three_way_cmd(
         .read()
         .map(|g| g.preferences.permanent_delete)
         .unwrap_or(false);
+    if is_remote_uri(&left_root) || is_remote_uri(&base_root) || is_remote_uri(&right_root) {
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let policy = state.policy.clone();
+        return tokio::task::spawn_blocking(move || {
+            let left_src = resolve_side_source(&left_root, &dir, portable, &policy)?;
+            let base_src = resolve_side_source(&base_root, &dir, portable, &policy)?;
+            let right_src = resolve_side_source(&right_root, &dir, portable, &policy)?;
+            let opts = options.unwrap_or_default();
+            let mut plan =
+                compare_remote_folders_three_way(left_src, base_src, right_src, &opts, None)?;
+            plan.permanent_delete = perm;
+            Ok(plan)
+        })
+        .await
+        .map_err(map_err)?;
+    }
     tokio::task::spawn_blocking(move || {
         let l = resolve_user_path(&left_root)?;
         let b = resolve_user_path(&base_root)?;
@@ -2265,53 +2723,49 @@ pub async fn copy_path_cmd(
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
         let policy = state.policy.clone();
-        let watcher = state.watcher.clone();
-        return tokio::task::spawn_blocking(move || -> Result<u64, String> {
-            let bytes = if is_remote_uri(&src) {
-                let (p, s, sub) = crate::remote_store::resolve_remote_uri(&dir, portable, &src)?;
-                ensure_remote_protocol_allowed(&p, &policy)?;
-                connect_remote(&p, &s)?.read_bytes(&sub)?
-            } else {
-                use std::io::Read as _;
-                let lp = resolve_user_path(&src).map_err(map_err)?;
-                let max_bytes = cleardiff_remote::MAX_REMOTE_FILE_BYTES;
-                let file = std::fs::File::open(&lp)
-                    .map_err(|e| format!("读取本地文件失败: {e}"))?;
-                if let Ok(meta) = file.metadata() {
-                    if meta.len() > max_bytes {
-                        return Err(format!(
-                            "本地文件超过远程传输 64 MB 安全上限 ({} MB)",
-                            meta.len() / (1024 * 1024)
-                        ));
-                    }
-                }
-                let mut buf = Vec::new();
-                file.take(max_bytes.saturating_add(1))
-                    .read_to_end(&mut buf)
-                    .map_err(|e| format!("读取本地文件失败: {e}"))?;
-                if buf.len() as u64 > max_bytes {
-                    return Err("本地文件超过远程传输 64 MB 安全上限".into());
-                }
-                buf
-            };
-            let len = bytes.len() as u64;
-            if is_remote_uri(&dst) {
-                let (p, s, sub) = crate::remote_store::resolve_remote_uri(&dir, portable, &dst)?;
-                ensure_remote_protocol_allowed(&p, &policy)?;
-                connect_remote(&p, &s)?.write_bytes(&sub, &bytes)?;
-            } else {
-                let dp = resolve_user_path(&dst).map_err(map_err)?;
-                watcher.mark_self_write(&dp);
-                if let Some(parent) = dp.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::fs::write(&dp, &bytes).map_err(|e| format!("写入本地文件失败: {e}"))?;
-                watcher.mark_self_write(&dp);
+        let dst_local = if !is_remote_uri(&dst) {
+            resolve_user_path(&dst).ok()
+        } else {
+            None
+        };
+        if let Some(ref dp) = dst_local {
+            state.watcher.mark_self_write(dp);
+            if dp.is_dir() {
+                state.watcher.mark_self_write_dir(dp);
             }
-            Ok(len)
+        }
+        let src_audit = src.clone();
+        let dst_audit = dst.clone();
+        let report = tokio::task::spawn_blocking(move || -> Result<RemoteRecursiveCopyReport, String> {
+            let src_side = resolve_side_source(&src, &dir, portable, &policy)?;
+            let dst_side = resolve_side_source(&dst, &dir, portable, &policy)?;
+            copy_remote_recursive(&src_side, &dst_side, None, None)
         })
         .await
-        .map_err(map_err)?;
+        .map_err(map_err)??;
+        if let Some(ref dp) = dst_local {
+            state.watcher.mark_self_write(dp);
+            if dp.is_dir() {
+                state.watcher.mark_self_write_dir(dp);
+            }
+        }
+        if !report.errors.is_empty() && report.files_copied == 0 && report.dirs_created == 0 {
+            return Err(report.errors.join("; "));
+        }
+        state.record_audit(
+            "copy_remote_path",
+            if report.errors.is_empty() {
+                "ok"
+            } else {
+                "partial"
+            },
+            vec![src_audit, dst_audit],
+            format!(
+                "files={}, dirs={}, bytes={}",
+                report.files_copied, report.dirs_created, report.bytes_copied
+            ),
+        );
+        return Ok(report.bytes_copied);
     }
     let watcher = state.watcher.clone();
     tokio::task::spawn_blocking(move || {
@@ -2394,6 +2848,20 @@ pub async fn touch_path_cmd(
     target: String,
     timestamp_ms: Option<i64>,
 ) -> Result<(), String> {
+    if is_remote_uri(&target) {
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let policy = state.policy.clone();
+        let unix_secs = timestamp_ms.unwrap_or_else(|| now_epoch_ms() as i64) / 1000;
+        return tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let (profile, secret, sub_path) =
+                crate::remote_store::resolve_remote_uri(&dir, portable, &target)?;
+            ensure_remote_protocol_allowed(&profile, &policy)?;
+            set_remote_mtime(&profile, &secret, &sub_path, unix_secs)
+        })
+        .await
+        .map_err(map_err)?;
+    }
     let watcher = state.watcher.clone();
     tokio::task::spawn_blocking(move || {
         let t = resolve_user_path(&target)?;
@@ -2409,11 +2877,36 @@ pub async fn touch_path_cmd(
 
 #[tauri::command]
 pub async fn save_folder_snapshot_cmd(
+    state: State<'_, AppState>,
     root_path: String,
     out_path: String,
     include_hashes: bool,
     options: Option<FolderCompareOptions>,
 ) -> Result<usize, String> {
+    if is_remote_uri(&root_path) {
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let policy = state.policy.clone();
+        return tokio::task::spawn_blocking(move || -> Result<usize, String> {
+            let (profile, secret, sub_path) =
+                crate::remote_store::resolve_remote_uri(&dir, portable, &root_path)?;
+            ensure_remote_protocol_allowed(&profile, &policy)?;
+            let out = resolve_user_path(&out_path).map_err(map_err)?;
+            let opts = options.unwrap_or_default();
+            let snap = save_remote_snapshot(
+                &profile,
+                &secret,
+                &sub_path,
+                &out,
+                include_hashes,
+                &opts,
+                None,
+            )?;
+            Ok(snap.entries.len())
+        })
+        .await
+        .map_err(map_err)?;
+    }
     tokio::task::spawn_blocking(move || {
         let root = resolve_user_path(&root_path)?;
         let out = resolve_user_path(&out_path)?;
@@ -2451,19 +2944,72 @@ pub async fn export_folder_diff_html_cmd(
 
 #[tauri::command]
 pub async fn compare_table_files_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
     options: Option<TableCompareOptions>,
+    archive_password: Option<String>,
 ) -> Result<TableCompareResult, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = materialize_maybe_git_path(&left_path, false)?;
-        let r = materialize_maybe_git_path(&right_path, false)?;
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<TableCompareResult, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
         let opts = options.unwrap_or_default();
-        compare_table_files(l.as_path(), r.as_path(), &opts)
+        compare_table_files(l.as_path(), r.as_path(), &opts).map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_workbook_sheets_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+    options: Option<TableCompareOptions>,
+    archive_password: Option<String>,
+) -> Result<Vec<SheetDiffSummary>, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<Vec<SheetDiffSummary>, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let opts = options.unwrap_or_default();
+        compare_workbook_sheets(l.as_path(), r.as_path(), &opts).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -2501,19 +3047,27 @@ pub async fn save_table_cell_edits_cmd(
     delimiter: Option<String>,
     has_header: bool,
     edits: Vec<TableCellEdit>,
+    sheet_name: Option<String>,
 ) -> Result<usize, String> {
+    if is_remote_uri(&path) || is_readonly_virtual_path(&path) {
+        return Err(
+            "无法直接修改只读虚拟路径或远程表格 / Cannot save edits to read-only virtual or remote path"
+                .into(),
+        );
+    }
     if let Ok(p) = resolve_user_path(&path) {
         state.watcher.mark_self_write(&p);
     }
     let p_after = path.clone();
     let res = tokio::task::spawn_blocking(move || {
-        if is_readonly_virtual_path(&path) {
-            return Err(cleardiff_core::CoreError::PermissionDenied(
-                "无法直接修改只读虚拟路径表格 / Cannot save edits to read-only virtual path".into(),
-            ));
-        }
         let p = resolve_user_path(&path)?;
-        save_table_cell_edits(&p, delimiter.as_deref(), has_header, &edits)
+        save_table_cell_edits_for_sheet(
+            &p,
+            sheet_name.as_deref(),
+            delimiter.as_deref(),
+            has_header,
+            &edits,
+        )
     })
     .await
     .map_err(map_err)?
@@ -2521,6 +3075,42 @@ pub async fn save_table_cell_edits_cmd(
     if let Ok(p) = resolve_user_path(&p_after) {
         state.watcher.mark_self_write(&p);
     }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn apply_table_structural_edits_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    sheet_name: Option<String>,
+    edits: Vec<TableStructuralEdit>,
+) -> Result<TableEditResult, String> {
+    if is_remote_uri(&path) || is_readonly_virtual_path(&path) {
+        return Err(
+            "无法直接结构化编辑只读虚拟路径或远程表格 / Cannot structurally edit read-only virtual or remote table"
+                .into(),
+        );
+    }
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        let p = resolve_user_path(&path)?;
+        apply_table_structural_edits(&p, sheet_name.as_deref(), &edits)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&res.path));
+    state.record_audit(
+        "table_structural_edit",
+        "ok",
+        vec![res.path.clone()],
+        format!(
+            "applied={}, rows={}, cols={}",
+            res.applied_edits, res.row_count, res.col_count
+        ),
+    );
     Ok(res)
 }
 
@@ -2534,15 +3124,36 @@ pub struct DualFileChecksumsDto {
 
 #[tauri::command]
 pub async fn compute_file_checksums_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
+    archive_password: Option<String>,
 ) -> Result<DualFileChecksumsDto, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
     tokio::task::spawn_blocking(move || -> Result<DualFileChecksumsDto, String> {
-        let lp = resolve_user_path(&left_path).map_err(map_err)?;
-        let rp = resolve_user_path(&right_path).map_err(map_err)?;
+        let l_guard = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let r_guard = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let lp = l_guard.as_path();
+        let rp = r_guard.as_path();
         let (left_res, right_res) = std::thread::scope(|s| {
-            let lh = s.spawn(|| compute_file_checksum(&lp).map_err(map_err));
-            let r = compute_file_checksum(&rp).map_err(map_err);
+            let lh = s.spawn(|| compute_file_checksum(lp).map_err(map_err));
+            let r = compute_file_checksum(rp).map_err(map_err);
             let l = lh
                 .join()
                 .unwrap_or_else(|_| Err("左侧校验计算线程异常".into()));
@@ -2595,49 +3206,96 @@ pub async fn export_table_diff_html_cmd(
 
 #[tauri::command]
 pub async fn scan_hex_diff_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
+    archive_password: Option<String>,
 ) -> Result<HexScanSummary, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = materialize_maybe_git_path(&left_path, true)?;
-        let r = materialize_maybe_git_path(&right_path, true)?;
-        scan_hex_diff(l.as_path(), r.as_path())
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<HexScanSummary, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        scan_hex_diff(l.as_path(), r.as_path()).map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
 pub async fn read_hex_page_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
     offset: u64,
     page_size: usize,
+    archive_password: Option<String>,
 ) -> Result<HexPageResult, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = materialize_maybe_git_path(&left_path, true)?;
-        let r = materialize_maybe_git_path(&right_path, true)?;
-        read_hex_page(l.as_path(), r.as_path(), offset, page_size)
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<HexPageResult, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        read_hex_page(l.as_path(), r.as_path(), offset, page_size).map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
 pub async fn find_hex_pattern_cmd(
+    state: State<'_, AppState>,
     path: String,
     pattern: Vec<u8>,
     start_offset: u64,
+    archive_password: Option<String>,
 ) -> Result<Option<u64>, String> {
-    tokio::task::spawn_blocking(move || {
-        let p = materialize_maybe_git_path(&path, true)?;
-        find_hex_pattern(p.as_path(), &pattern, start_offset)
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<Option<u64>, String> {
+        let p = materialize_side_path_to_temp(
+            &path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        find_hex_pattern(p.as_path(), &pattern, start_offset).map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -2646,17 +3304,17 @@ pub async fn patch_hex_file_cmd(
     path: String,
     patches: Vec<HexBytePatch>,
 ) -> Result<u64, String> {
+    if is_remote_uri(&path) || is_readonly_virtual_path(&path) {
+        return Err(
+            "无法直接修改只读虚拟路径或远程二进制文件 / Cannot patch read-only virtual or remote binary"
+                .into(),
+        );
+    }
     if let Ok(p) = resolve_user_path(&path) {
         state.watcher.mark_self_write(&p);
     }
     let p_after = path.clone();
     let res = tokio::task::spawn_blocking(move || {
-        if is_readonly_virtual_path(&path) {
-            return Err(cleardiff_core::CoreError::PermissionDenied(
-                "无法直接修改只读 Git 历史版本或压缩包二进制文件 / Cannot patch read-only Git or archive blob"
-                    .into(),
-            ));
-        }
         let p = resolve_user_path(&path)?;
         patch_hex_file(&p, &patches)
     })
@@ -2670,51 +3328,166 @@ pub async fn patch_hex_file_cmd(
 }
 
 #[tauri::command]
+pub async fn apply_hex_edits_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    ops: Vec<HexEditOp>,
+) -> Result<HexEditResult, String> {
+    if is_remote_uri(&path) || is_readonly_virtual_path(&path) {
+        return Err(
+            "无法直接编辑只读虚拟路径或远程二进制文件 / Cannot edit read-only virtual or remote binary"
+                .into(),
+        );
+    }
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        let p = resolve_user_path(&path)?;
+        apply_hex_edits(&p, &ops)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&res.path));
+    state.record_audit(
+        "hex_apply_edits",
+        "ok",
+        vec![res.path.clone()],
+        format!(
+            "ops={}, old_size={}, new_size={}",
+            res.applied_ops, res.old_size, res.new_size
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn inspect_binary_structure_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    archive_password: Option<String>,
+) -> Result<BinaryStructureReport, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<BinaryStructureReport, String> {
+        let m = materialize_side_path_to_temp(
+            &path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        inspect_binary_structure(m.as_path()).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
 pub async fn find_next_hex_diff_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
     from_offset: Option<u64>,
     backward: bool,
+    archive_password: Option<String>,
 ) -> Result<Option<HexDiffRange>, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = materialize_maybe_git_path(&left_path, true)?;
-        let r = materialize_maybe_git_path(&right_path, true)?;
-        find_next_hex_diff(l.as_path(), r.as_path(), from_offset, backward)
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<Option<HexDiffRange>, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        find_next_hex_diff(l.as_path(), r.as_path(), from_offset, backward).map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
 pub async fn scan_hex_aligned_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
     options: Option<HexResyncOptions>,
+    archive_password: Option<String>,
 ) -> Result<HexAlignedScan, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = materialize_maybe_git_path(&left_path, true)?;
-        let r = materialize_maybe_git_path(&right_path, true)?;
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<HexAlignedScan, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
         let opts = options.unwrap_or_default();
-        scan_hex_aligned(l.as_path(), r.as_path(), &opts)
+        scan_hex_aligned(l.as_path(), r.as_path(), &opts).map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn read_hex_dual_slice_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     left_offset: u64,
     left_len: usize,
     right_path: String,
     right_offset: u64,
     right_len: usize,
+    archive_password: Option<String>,
 ) -> Result<HexDualSlice, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = materialize_maybe_git_path(&left_path, true)?;
-        let r = materialize_maybe_git_path(&right_path, true)?;
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<HexDualSlice, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
         read_hex_dual_slice(
             l.as_path(),
             left_offset,
@@ -2723,64 +3496,93 @@ pub async fn read_hex_dual_slice_cmd(
             right_offset,
             right_len,
         )
+        .map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
 pub async fn compare_images_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
     tolerance: u8,
     ignore_alpha: bool,
+    archive_password: Option<String>,
 ) -> Result<ImageCompareResult, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = materialize_maybe_git_path(&left_path, false)?;
-        let r = materialize_maybe_git_path(&right_path, false)?;
-        let mut res = compare_images(l.as_path(), r.as_path(), tolerance, ignore_alpha)?;
-        if parse_git_virtual_path(&left_path).is_some()
-            || is_virtual_archive_path(&left_path).is_some()
-        {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<ImageCompareResult, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let mut res =
+            compare_images(l.as_path(), r.as_path(), tolerance, ignore_alpha).map_err(map_err)?;
+        if is_virtual_or_remote_path(&left_path) {
             res.left.path = left_path;
         }
-        if parse_git_virtual_path(&right_path).is_some()
-            || is_virtual_archive_path(&right_path).is_some()
-        {
+        if is_virtual_or_remote_path(&right_path) {
             res.right.path = right_path;
         }
-        Ok::<ImageCompareResult, cleardiff_core::CoreError>(res)
+        Ok(res)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
 pub async fn compare_image_metadata_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
+    archive_password: Option<String>,
 ) -> Result<ImageMetadataCompare, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = materialize_maybe_git_path(&left_path, false)?;
-        let r = materialize_maybe_git_path(&right_path, false)?;
-        let mut res = compare_image_metadata(l.as_path(), r.as_path())?;
-        if parse_git_virtual_path(&left_path).is_some()
-            || is_virtual_archive_path(&left_path).is_some()
-        {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<ImageMetadataCompare, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let mut res = compare_image_metadata(l.as_path(), r.as_path()).map_err(map_err)?;
+        if is_virtual_or_remote_path(&left_path) {
             res.left.path = left_path;
         }
-        if parse_git_virtual_path(&right_path).is_some()
-            || is_virtual_archive_path(&right_path).is_some()
-        {
+        if is_virtual_or_remote_path(&right_path) {
             res.right.path = right_path;
         }
-        Ok::<ImageMetadataCompare, cleardiff_core::CoreError>(res)
+        Ok(res)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -2851,6 +3653,39 @@ pub async fn rename_path_cmd(
     src: String,
     new_name: String,
 ) -> Result<String, String> {
+    if is_remote_uri(&src) {
+        let clean_name = validate_single_entry_name(&new_name)?;
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let policy = state.policy.clone();
+        let src_audit = src.clone();
+        let new_uri = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let (profile, secret, sub_path) =
+                crate::remote_store::resolve_remote_uri(&dir, portable, &src)?;
+            ensure_remote_protocol_allowed(&profile, &policy)?;
+            let old_clean = normalize_remote_rel_path(&sub_path);
+            if old_clean.is_empty() {
+                return Err(
+                    "无法重命名远程根目录 / Cannot rename remote root directory".into(),
+                );
+            }
+            let new_sub = match old_clean.rsplit_once('/') {
+                Some((parent_sub, _)) => join_remote_paths(parent_sub, &clean_name),
+                None => clean_name,
+            };
+            rename_remote_entry(&profile, &secret, &old_clean, &new_sub)?;
+            Ok(build_remote_uri(&profile.id, &new_sub))
+        })
+        .await
+        .map_err(map_err)??;
+        state.record_audit(
+            "rename_remote_path",
+            "ok",
+            vec![src_audit, new_uri.clone()],
+            "renamed remote entry",
+        );
+        return Ok(new_uri);
+    }
     if let Ok(s) = resolve_user_path(&src) {
         state.watcher.mark_self_write(&s);
         if let Some(parent) = s.parent() {
@@ -2874,6 +3709,30 @@ pub async fn create_dir_path_cmd(
     parent: String,
     dir_name: String,
 ) -> Result<String, String> {
+    if is_remote_uri(&parent) {
+        let clean_name = validate_single_entry_name(&dir_name)?;
+        let dir = state.workspace_dir.clone();
+        let portable = state.portable;
+        let policy = state.policy.clone();
+        let created_uri = tokio::task::spawn_blocking(move || -> Result<String, String> {
+            let (profile, secret, sub_path) =
+                crate::remote_store::resolve_remote_uri(&dir, portable, &parent)?;
+            ensure_remote_protocol_allowed(&profile, &policy)?;
+            let target_sub = join_remote_paths(&sub_path, &clean_name);
+            let client = connect_remote(&profile, &secret)?;
+            client.create_dir(&target_sub)?;
+            Ok(build_remote_uri(&profile.id, &target_sub))
+        })
+        .await
+        .map_err(map_err)??;
+        state.record_audit(
+            "create_remote_dir",
+            "ok",
+            vec![created_uri.clone()],
+            "created remote directory",
+        );
+        return Ok(created_uri);
+    }
     if let Ok(p) = resolve_user_path(&parent) {
         state.watcher.mark_self_write(&p.join(&dir_name));
     }
@@ -3299,6 +4158,161 @@ pub async fn unstage_git_file_cmd(repo_root: String, rel_path: String) -> Result
     .map_err(map_err)
 }
 
+#[tauri::command]
+pub async fn git_commit_staged_cmd(
+    state: State<'_, AppState>,
+    repo_root: String,
+    message: String,
+    amend: Option<bool>,
+) -> Result<GitCommitResult, String> {
+    ensure_git_allowed()?;
+    let do_amend = amend.unwrap_or(false);
+    let repo_audit = repo_root.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        git_commit_staged(&r, &message, do_amend)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "git_commit",
+        "ok",
+        vec![repo_audit],
+        format!(
+            "sha={}, branch={}, amend={}",
+            res.short_hash, res.branch, res.amended
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn git_stage_hunk_cmd(
+    repo_root: String,
+    patch_text: String,
+    reverse: Option<bool>,
+) -> Result<(), String> {
+    ensure_git_allowed()?;
+    let do_reverse = reverse.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        git_stage_hunk(&r, &patch_text, do_reverse)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn git_stash_push_cmd(
+    state: State<'_, AppState>,
+    repo_root: String,
+    message: Option<String>,
+    include_untracked: Option<bool>,
+) -> Result<String, String> {
+    ensure_git_allowed()?;
+    let untracked = include_untracked.unwrap_or(false);
+    if let Ok(r) = resolve_user_path(&repo_root) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    let repo_after = repo_root.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        git_stash_push(&r, message.as_deref(), untracked)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(r) = resolve_user_path(&repo_after) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    state.record_audit("git_stash_push", "ok", vec![repo_after], out.clone());
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn git_stash_apply_cmd(
+    state: State<'_, AppState>,
+    repo_root: String,
+    stash_ref: String,
+) -> Result<(), String> {
+    ensure_git_allowed()?;
+    if let Ok(r) = resolve_user_path(&repo_root) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    let repo_after = repo_root.clone();
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        git_stash_apply(&r, &stash_ref)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(r) = resolve_user_path(&repo_after) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn git_stash_pop_cmd(
+    state: State<'_, AppState>,
+    repo_root: String,
+    stash_ref: String,
+) -> Result<(), String> {
+    ensure_git_allowed()?;
+    if let Ok(r) = resolve_user_path(&repo_root) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    let repo_after = repo_root.clone();
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        git_stash_pop(&r, &stash_ref)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(r) = resolve_user_path(&repo_after) {
+        state.watcher.mark_self_write_dir(&r);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn git_stash_drop_cmd(
+    state: State<'_, AppState>,
+    repo_root: String,
+    stash_ref: String,
+) -> Result<(), String> {
+    ensure_git_allowed()?;
+    let repo_audit = repo_root.clone();
+    let ref_audit = stash_ref.clone();
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        git_stash_drop(&r, &stash_ref)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit("git_stash_drop", "ok", vec![repo_audit], ref_audit);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn git_list_submodules_cmd(
+    repo_root: String,
+) -> Result<Vec<GitSubmoduleStatus>, String> {
+    ensure_git_allowed()?;
+    tokio::task::spawn_blocking(move || {
+        let r = resolve_user_path(&repo_root)?;
+        git_list_submodules(&r)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalImportSummaryDto {
@@ -3453,7 +4467,7 @@ pub async fn verify_license_online_cmd(
 }
 
 #[tauri::command]
-pub fn get_enterprise_policy_cmd(state: State<'_, AppState>) -> EffectivePolicyDto {
+pub async fn get_enterprise_policy_cmd(state: State<'_, AppState>) -> EffectivePolicyDto {
     state.policy.clone()
 }
 
@@ -3533,7 +4547,7 @@ pub async fn import_external_config_cmd(
 }
 
 #[tauri::command]
-pub fn get_ide_integration_snippets_cmd() -> Result<Vec<IdeIntegrationSnippetDto>, String> {
+pub async fn get_ide_integration_snippets_cmd() -> Result<Vec<IdeIntegrationSnippetDto>, String> {
     let exe = crate::shell_integration::current_app_exe_path()
         .map(|p| clean_display_path(&p))
         .unwrap_or_else(|_| "ClearDiff".to_string());
@@ -3769,49 +4783,118 @@ pub async fn test_remote_profile_cmd(
 
 #[tauri::command]
 pub async fn compare_file_info_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
+    archive_password: Option<String>,
 ) -> Result<FileInfoCompare, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = resolve_user_path(&left_path)?;
-        let r = resolve_user_path(&right_path)?;
-        compare_file_info(&l, &r)
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<FileInfoCompare, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let mut res = compare_file_info(l.as_path(), r.as_path()).map_err(map_err)?;
+        if is_virtual_or_remote_path(&left_path) {
+            res.left.path = left_path;
+        }
+        if is_virtual_or_remote_path(&right_path) {
+            res.right.path = right_path;
+        }
+        Ok(res)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
 pub async fn compare_images_ex_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
     options: ImageCompareOptions,
+    archive_password: Option<String>,
 ) -> Result<ImageCompareResult, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = resolve_user_path(&left_path)?;
-        let r = resolve_user_path(&right_path)?;
-        compare_images_with_options(&l, &r, &options)
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<ImageCompareResult, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let mut res =
+            compare_images_with_options(l.as_path(), r.as_path(), &options).map_err(map_err)?;
+        if is_virtual_or_remote_path(&left_path) {
+            res.left.path = left_path;
+        }
+        if is_virtual_or_remote_path(&right_path) {
+            res.right.path = right_path;
+        }
+        Ok(res)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
 pub async fn auto_align_images_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
     max_shift: Option<i32>,
+    archive_password: Option<String>,
 ) -> Result<ImageAlignResult, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = resolve_user_path(&left_path)?;
-        let r = resolve_user_path(&right_path)?;
-        auto_align_images(&l, &r, max_shift.unwrap_or(24))
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<ImageAlignResult, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            false,
+        )?;
+        auto_align_images(l.as_path(), r.as_path(), max_shift.unwrap_or(24)).map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -3891,14 +4974,24 @@ pub async fn export_hex_diff_html_cmd(
         .read()
         .map(|s| s.preferences.locale.clone())
         .unwrap_or_else(|_| "auto".into());
-    tokio::task::spawn_blocking(move || {
-        let l = resolve_user_path(&left_path)?;
-        let r = resolve_user_path(&right_path)?;
-        export_hex_diff_html_localized(&l, &r, start_offset, max_bytes, bytes_per_row, &locale)
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let l = materialize_side_path_to_temp(&left_path, &dir, portable, &policy, None, true)?;
+        let r = materialize_side_path_to_temp(&right_path, &dir, portable, &policy, None, true)?;
+        export_hex_diff_html_localized(
+            l.as_path(),
+            r.as_path(),
+            start_offset,
+            max_bytes,
+            bytes_per_row,
+            &locale,
+        )
+        .map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -3981,8 +5074,12 @@ pub async fn run_ocr_on_file_cmd(
                 .into(),
         );
     }
-    tokio::task::spawn_blocking(move || {
-        let materialized = materialize_maybe_git_path(&path, false)?;
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<OcrResult, String> {
+        let materialized =
+            materialize_side_path_to_temp(&path, &dir, portable, &policy, None, false)?;
         let mut opts = OcrOptions {
             language: language
                 .as_deref()
@@ -4010,36 +5107,41 @@ pub async fn run_ocr_on_file_cmd(
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
         if is_pdf {
-            run_local_ocr_on_pdf(materialized.as_path(), &opts)
+            run_local_ocr_on_pdf(materialized.as_path(), &opts).map_err(map_err)
         } else {
-            run_local_ocr_on_image(materialized.as_path(), &opts)
+            run_local_ocr_on_image(materialized.as_path(), &opts).map_err(map_err)
         }
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
 pub async fn inspect_pdf_document_cmd(
+    state: State<'_, AppState>,
     path: String,
     password: Option<String>,
 ) -> Result<PdfDocumentInfo, String> {
-    tokio::task::spawn_blocking(move || {
-        let materialized = materialize_maybe_git_path(&path, false)?;
-        let mut info = inspect_pdf_pages(materialized.as_path(), password.as_deref())?;
-        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<PdfDocumentInfo, String> {
+        let materialized =
+            materialize_side_path_to_temp(&path, &dir, portable, &policy, None, false)?;
+        let mut info =
+            inspect_pdf_pages(materialized.as_path(), password.as_deref()).map_err(map_err)?;
+        if is_virtual_or_remote_path(&path) {
             info.path = path;
         }
-        Ok::<PdfDocumentInfo, cleardiff_core::CoreError>(info)
+        Ok(info)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 #[tauri::command]
 pub async fn compare_pdf_visual_page_cmd(
+    state: State<'_, AppState>,
     left_path: String,
     right_path: String,
     page_index: usize,
@@ -4047,9 +5149,12 @@ pub async fn compare_pdf_visual_page_cmd(
     left_password: Option<String>,
     right_password: Option<String>,
 ) -> Result<PdfPageVisualDiff, String> {
-    tokio::task::spawn_blocking(move || {
-        let l = materialize_maybe_git_path(&left_path, false)?;
-        let r = materialize_maybe_git_path(&right_path, false)?;
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<PdfPageVisualDiff, String> {
+        let l = materialize_side_path_to_temp(&left_path, &dir, portable, &policy, None, false)?;
+        let r = materialize_side_path_to_temp(&right_path, &dir, portable, &policy, None, false)?;
         compare_pdf_pages_visual(
             l.as_path(),
             r.as_path(),
@@ -4058,10 +5163,10 @@ pub async fn compare_pdf_visual_page_cmd(
             left_password.as_deref(),
             right_password.as_deref(),
         )
+        .map_err(map_err)
     })
     .await
     .map_err(map_err)?
-    .map_err(map_err)
 }
 
 // ============================================================================
@@ -4128,16 +5233,18 @@ pub async fn copy_file_into_archive_cmd(
     if let Ok(arch) = resolve_user_path(&archive_path) {
         state.watcher.mark_self_write(&arch);
     }
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
     let src_audit = src_path.clone();
     let inner_audit = inner_path.clone();
-    let summary = tokio::task::spawn_blocking(move || {
-        let src = materialize_maybe_git_path(&src_path, false)?;
-        let arch = resolve_user_path(&archive_path)?;
-        copy_file_into_zip(src.as_path(), &arch, &inner_path)
+    let summary = tokio::task::spawn_blocking(move || -> Result<ArchiveWriteSummary, String> {
+        let src = materialize_side_path_to_temp(&src_path, &dir, portable, &policy, None, false)?;
+        let arch = resolve_user_path(&archive_path).map_err(map_err)?;
+        copy_file_into_zip(src.as_path(), &arch, &inner_path).map_err(map_err)
     })
     .await
-    .map_err(map_err)?
-    .map_err(map_err)?;
+    .map_err(map_err)??;
     state.watcher.mark_self_write(Path::new(&summary.archive_path));
     state.record_audit(
         "archive_copy_entry",
@@ -4191,6 +5298,55 @@ pub async fn delete_archive_entry_cmd(
 }
 
 #[tauri::command]
+pub async fn rename_archive_entry_cmd(
+    state: State<'_, AppState>,
+    archive_path: String,
+    old_inner: String,
+    new_inner: String,
+) -> Result<ArchiveWriteSummary, String> {
+    if let Ok(arch) = resolve_user_path(&archive_path) {
+        state.watcher.mark_self_write(&arch);
+    }
+    let old_audit = old_inner.clone();
+    let new_audit = new_inner.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        let arch = resolve_user_path(&archive_path)?;
+        rename_zip_entry(&arch, &old_inner, &new_inner)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&summary.archive_path));
+    state.record_audit(
+        "archive_rename_entry",
+        "ok",
+        vec![
+            format!("{}!/{old_audit}", summary.archive_path),
+            format!("{}!/{new_audit}", summary.archive_path),
+        ],
+        format!(
+            "total={}, bytes={}",
+            summary.total_entries, summary.archive_size_bytes
+        ),
+    );
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn list_nested_archive_entries_cmd(
+    virtual_archive_path: String,
+    password: Option<String>,
+) -> Result<Vec<NestedArchiveEntry>, String> {
+    tokio::task::spawn_blocking(move || {
+        let normalized = normalize_archive_virtual_input(&virtual_archive_path)?;
+        list_nested_archive_entries(&normalized, password.as_deref())
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
 pub async fn list_portable_devices_cmd() -> Result<Vec<PortableDeviceInfo>, String> {
     tokio::task::spawn_blocking(list_portable_devices)
         .await
@@ -4198,7 +5354,7 @@ pub async fn list_portable_devices_cmd() -> Result<Vec<PortableDeviceInfo>, Stri
 }
 
 // ============================================================================
-// Cloud Storage Listing & Resumable Remote-to-Remote Sync
+// Cloud Storage Listing, Remote Rename, SSH/AWS Discovery & Remote Sync
 // ============================================================================
 
 #[tauri::command]
@@ -4219,6 +5375,58 @@ pub async fn list_remote_dir_cmd(
     })
     .await
     .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn rename_remote_entry_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    old_path: String,
+    new_path: String,
+) -> Result<(), String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    let old_audit = build_remote_uri(&profile_id, &old_path);
+    let new_audit = build_remote_uri(&profile_id, &new_path);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let (profile, secret) =
+            crate::remote_store::load_profile_with_secret(&dir, portable, &profile_id)?;
+        ensure_remote_protocol_allowed(&profile, &policy)?;
+        rename_remote_entry(&profile, &secret, &old_path, &new_path)
+    })
+    .await
+    .map_err(map_err)??;
+    state.record_audit(
+        "rename_remote_entry",
+        "ok",
+        vec![old_audit, new_audit],
+        "renamed remote entry",
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn import_ssh_known_hosts_cmd() -> Result<Vec<KnownHostEntry>, String> {
+    tokio::task::spawn_blocking(import_system_known_hosts)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn parse_ssh_config_cmd(host: String) -> Result<Option<SshConfigHint>, String> {
+    tokio::task::spawn_blocking(move || parse_ssh_config_for_host(&host))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn load_aws_profile_cmd(
+    profile_name: String,
+) -> Result<Option<AwsProfileCredentials>, String> {
+    tokio::task::spawn_blocking(move || load_aws_credentials_profile(&profile_name))
+        .await
+        .map_err(map_err)
 }
 
 fn parse_remote_sync_direction(raw: &str) -> Result<RemoteSyncDirection, String> {

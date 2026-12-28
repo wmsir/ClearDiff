@@ -505,6 +505,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bzip2-rs"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beeb59e7e4c811ab37cc73680c798c7a5da77fc9989c62b09138e31ee740f735"
+dependencies = [
+ "crc32fast",
+ "tinyvec",
+]
+
+[[package]]
 name = "cairo-rs"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -710,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-app"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -749,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-core"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "chardetng",
@@ -768,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-diff"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "cleardiff-core",
  "regex",
@@ -779,16 +789,19 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-fs"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
+ "bzip2-rs",
  "chrono",
  "cleardiff-core",
  "cleardiff-diff",
  "crc32fast",
  "flate2",
  "globset",
+ "lzma-rs",
  "rayon",
  "regex",
+ "ruzstd",
  "serde",
  "serde_json",
  "sevenz-rust",
@@ -801,17 +814,18 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-git"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "chrono",
  "cleardiff-core",
+ "flate2",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "cleardiff-hex"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "cleardiff-core",
  "serde",
@@ -819,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-media"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "base64 0.22.1",
  "cleardiff-core",
@@ -833,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-remote"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -860,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-table"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "calamine",
  "cleardiff-core",
@@ -926,6 +940,12 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c74b8349d32d297c9134b8c88677813a227df8f779daa29bfc29c183fe3dca6"
 
 [[package]]
 name = "constant_time_eq"
@@ -1415,7 +1435,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3275,6 +3295,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "297e814c836ae64db86b36cf2a557ba54368d03f6afcd7d947c266692f71115e"
+dependencies = [
+ "byteorder",
+ "crc",
+]
+
+[[package]]
 name = "lzma-rust"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5040,6 +5070,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ruzstd"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fad02996bfc73da3e301efe90b1837be9ed8f4a462b6ed410aa35d00381de89f"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5437,13 +5476,16 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26482cf1ecce4540dc782fc70019eba89ffc4d87b3717eb5ec524b5db6fdefef"
 dependencies = [
+ "aes",
  "bit-set 0.6.0",
  "byteorder",
+ "cbc",
  "crc",
  "filetime_creation",
  "js-sys",
  "lzma-rust",
  "nt-time",
+ "rand 0.8.8",
  "sha2 0.10.9",
  "wasm-bindgen",
 ]
@@ -6675,6 +6717,16 @@ name = "ttf-parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
+
+[[package]]
+name = "twox-hash"
+version = "1.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
+dependencies = [
+ "cfg-if",
+ "static_assertions",
+]
 
 [[package]]
 name = "type1-encoding-parser"
@@ -8020,14 +8072,21 @@ version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b280484c454e74e5fff658bbf7df8fdbe7a07c6b2de4a53def232c15ef138f3a"
 dependencies = [
+ "aes",
  "arbitrary",
+ "constant_time_eq 0.3.1",
  "crc32fast",
  "crossbeam-utils",
  "displaydoc",
  "flate2",
+ "hmac",
  "indexmap 2.14.2",
  "memchr",
+ "pbkdf2",
+ "rand 0.8.8",
+ "sha1",
  "thiserror 2.0.21",
+ "zeroize",
  "zopfli",
 ]
 
@@ -8037,7 +8096,7 @@ version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
- "constant_time_eq",
+ "constant_time_eq 0.6.2",
  "crc32fast",
  "getrandom 0.4.3",
  "indexmap 2.14.2",

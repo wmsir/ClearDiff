@@ -6,7 +6,7 @@ import { t, tr } from '../i18n';
 import { exportThreeWayMergeHtml, mergeThreeWayEx, pickFile, readTextFile, saveExportReport, saveFileDialog, saveTextFile } from '../api/ipc';
 import { isDocumentPath, plainExportName } from '../utils/documentKinds';
 import type { InlineSpan, MergeHunk, MergeResolution, SessionKind, ThreeWayMergeResult } from '../api/types';
-import { basename, countLines } from '../utils/format';
+import { basename, countLines, detectLanguage, highlightCodeLine } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
 import {
   clearDraftSnapshot,
@@ -100,6 +100,174 @@ const localWordWrap = ref(Boolean(props.wordWrap));
 const mergeIgnoreCase = ref(false);
 const mergeIgnoreWhitespace = ref(false);
 const showLineNums = computed(() => props.showLineNumbers !== false);
+
+// ---------- Syntax Highlighting (safe single-pass LRU cache) ----------
+const mergeLang = computed<string>(() => {
+  for (const p of [leftPathIn.value, basePathIn.value, rightPathIn.value, outputPathIn.value]) {
+    const detected = detectLanguage(p.trim());
+    if (detected !== 'plaintext') return detected;
+  }
+  return 'plaintext';
+});
+
+const mergeHighlightCache = new Map<string, string>();
+const MAX_MERGE_HIGHLIGHT_CACHE = 2500;
+
+watch(mergeLang, () => {
+  mergeHighlightCache.clear();
+});
+
+function renderMergeCode(text: string): string {
+  if (!text) return '&nbsp;';
+  const lang = mergeLang.value;
+  const key = `${lang}\0${text}`;
+  const cached = mergeHighlightCache.get(key);
+  if (cached !== undefined) {
+    mergeHighlightCache.delete(key);
+    mergeHighlightCache.set(key, cached);
+    return cached;
+  }
+  const rendered = highlightCodeLine(text, lang);
+  if (mergeHighlightCache.size >= MAX_MERGE_HIGHLIGHT_CACHE) {
+    let evict = Math.floor(MAX_MERGE_HIGHLIGHT_CACHE / 4);
+    for (const k of mergeHighlightCache.keys()) {
+      mergeHighlightCache.delete(k);
+      if (--evict <= 0) break;
+    }
+  }
+  mergeHighlightCache.set(key, rendered);
+  return rendered;
+}
+
+// ---------- Unchanged Context Code Folding ----------
+const MERGE_FOLD_CONTEXT = 3;
+const MERGE_FOLD_MIN_LINES = 8;
+const foldUnchangedHunks = ref(false);
+const expandedEqualHunks = shallowRef<Set<number>>(new Set());
+
+function toggleFoldUnchangedHunks() {
+  foldUnchangedHunks.value = !foldUnchangedHunks.value;
+  expandedEqualHunks.value = new Set();
+  void nextTick(updateTopViewportThumb);
+}
+
+function expandEqualHunk(hunkId: number) {
+  const next = new Set(expandedEqualHunks.value);
+  next.add(hunkId);
+  expandedEqualHunks.value = next;
+  void nextTick(updateTopViewportThumb);
+}
+
+function isEqualHunkFolded(hunk: MergeHunk): boolean {
+  if (!foldUnchangedHunks.value || hunk.kind !== 'equal') return false;
+  if (expandedEqualHunks.value.has(hunk.id)) return false;
+  const maxLen = Math.max(hunk.leftLines.length, hunk.baseLines.length, hunk.rightLines.length);
+  return maxLen > MERGE_FOLD_MIN_LINES;
+}
+
+function getEqualFoldInfo(hunk: MergeHunk): { headCount: number; hiddenCount: number; tailStart: number } {
+  const total = Math.max(hunk.leftLines.length, hunk.baseLines.length, hunk.rightLines.length);
+  const headCount = MERGE_FOLD_CONTEXT;
+  const tailStart = Math.max(headCount, total - MERGE_FOLD_CONTEXT);
+  return {
+    headCount,
+    hiddenCount: Math.max(0, tailStart - headCount),
+    tailStart,
+  };
+}
+
+// ---------- Interactive Conflict & Diff Minimap ----------
+interface MergeMinimapMarker {
+  id: number;
+  kind: MergeHunk['kind'];
+  resolved: boolean;
+  topPct: number;
+  heightPct: number;
+}
+
+const topScrollEl = ref<HTMLElement | null>(null);
+const topViewportThumb = ref({ topPct: 0, heightPct: 100 });
+let topScrollResizeObs: ResizeObserver | null = null;
+
+function updateTopViewportThumb() {
+  const el = topScrollEl.value;
+  if (!el || el.scrollHeight <= 0) {
+    topViewportThumb.value = { topPct: 0, heightPct: 100 };
+    return;
+  }
+  const sh = el.scrollHeight;
+  const ch = el.clientHeight;
+  const topPct = Math.max(0, Math.min(100, (el.scrollTop / sh) * 100));
+  const heightPct = Math.max(4, Math.min(100, (ch / sh) * 100));
+  topViewportThumb.value = { topPct, heightPct };
+}
+
+function hunkVisualLines(h: MergeHunk): number {
+  if (isEqualHunkFolded(h)) {
+    return MERGE_FOLD_CONTEXT * 2 + 1;
+  }
+  return Math.max(1, h.leftLines.length, h.baseLines.length, h.rightLines.length);
+}
+
+const minimapMarkers = computed<MergeMinimapMarker[]>(() => {
+  const hunks = result.value?.hunks ?? [];
+  if (hunks.length === 0) return [];
+  let totalWeight = 0;
+  const weights = hunks.map((h) => {
+    const w = hunkVisualLines(h);
+    totalWeight += w;
+    return w;
+  });
+  if (totalWeight <= 0) return [];
+  const out: MergeMinimapMarker[] = [];
+  let cursor = 0;
+  for (let i = 0; i < hunks.length; i++) {
+    const h = hunks[i];
+    const w = weights[i];
+    if (h.kind !== 'equal') {
+      out.push({
+        id: h.id,
+        kind: h.kind,
+        resolved: h.kind === 'conflict' && h.resolution !== 'unresolved',
+        topPct: (cursor / totalWeight) * 100,
+        heightPct: Math.max(1.2, (w / totalWeight) * 100),
+      });
+    }
+    cursor += w;
+  }
+  return out;
+});
+
+function jumpToMergeHunk(hunkId: number) {
+  const h = result.value?.hunks.find((item) => item.id === hunkId);
+  if (h?.kind === 'conflict') {
+    activeConflictHunkId.value = hunkId;
+  }
+  const el = rootRef.value?.querySelector(`[data-merge-hunk="${hunkId}"]`) as HTMLElement | null;
+  if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
+function onMinimapClick(ev: MouseEvent) {
+  const rail = ev.currentTarget as HTMLElement | null;
+  const scroller = topScrollEl.value;
+  if (!rail || !scroller) return;
+  const rect = rail.getBoundingClientRect();
+  if (rect.height <= 0) return;
+  const ratio = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
+  scroller.scrollTop = Math.max(0, ratio * scroller.scrollHeight - scroller.clientHeight / 2);
+  updateTopViewportThumb();
+}
+
+watch(topScrollEl, (el) => {
+  topScrollResizeObs?.disconnect();
+  topScrollResizeObs = null;
+  if (!el) return;
+  updateTopViewportThumb();
+  if (typeof ResizeObserver !== 'undefined') {
+    topScrollResizeObs = new ResizeObserver(updateTopViewportThumb);
+    topScrollResizeObs.observe(el);
+  }
+});
 
 /** Lightweight character/prefix-suffix inline diff highlighting for 3-way conflict panes vs Base. */
 function inlineSpansAgainst(line: string, refLine: string | undefined): InlineSpan[] {
@@ -552,11 +720,13 @@ async function recomputeMerge(existingSeq?: number) {
     customOutputDirty.value = false;
     hasManualResolutions.value = false;
     activeConflictHunkId.value = null;
+    expandedEqualHunks.value = new Set();
     undoStack.value = [];
     redoStack.value = [];
     customUndoCaptured = false;
     updateStatus();
     checkRecoverableMergeDraft();
+    void nextTick(updateTopViewportThumb);
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -681,10 +851,12 @@ function updateStatus() {
   const resolved = total - unresolved;
   emit(
     'status',
-    tr(
-      `三路合并 · 自动合并 ${result.value.autoMergedCount} 块 · 冲突已解决 ${resolved}/${total} · 未解决 ${unresolved} 处`,
-      `3-Way Merge · Auto-merged ${result.value.autoMergedCount} · Resolved ${resolved}/${total} · Unresolved ${unresolved}`,
-    ),
+    t('msg.tmerge.status', {
+      autoMerged: result.value.autoMergedCount,
+      resolved,
+      total,
+      unresolved,
+    }),
   );
 }
 
@@ -879,7 +1051,7 @@ async function resolveAllConflicts(choice: 'takeLeft' | 'takeRight' | 'takeBase'
         : tr('保留基准', 'Take Base');
   emit(
     'notify',
-    tr(`已将全部冲突设为「${choiceLabel}」`, `Resolved all conflicts with "${choiceLabel}"`),
+    t('msg.tmerge.resolvedAll', { choice: choiceLabel }),
     'success',
   );
 }
@@ -928,10 +1100,7 @@ async function browse(which: 'left' | 'base' | 'right') {
 async function saveMergedOutput() {
   if (unresolvedConflicts.value.length > 0 && !customOutputDirty.value) {
     const ok = await appConfirm(
-      tr(
-        `当前仍有 ${unresolvedConflicts.value.length} 处未解决冲突（含冲突标记），确定仍要保存吗？`,
-        `${unresolvedConflicts.value.length} unresolved conflict(s) remain (with conflict markers). Save anyway?`,
-      ),
+      t('msg.tmerge.saveWithConflictsConfirm', { count: unresolvedConflicts.value.length }),
       { title: tr('存在未解决冲突', 'Unresolved Conflicts'), danger: true },
     );
     if (!ok) return;
@@ -986,10 +1155,7 @@ async function saveMergedOutput() {
     if (draftKey) clearDraftSnapshot(draftKey);
     emit(
       'notify',
-      tr(
-        `合并结果已保存至 ${basename(resolvedTarget)} (${enc} / ${eol})`,
-        `Merged result saved to ${basename(resolvedTarget)} (${enc} / ${eol})`,
-      ),
+      t('msg.tmerge.savedResult', { name: basename(resolvedTarget), encoding: enc, eol }),
       'success',
     );
   } catch (err) {
@@ -1244,6 +1410,8 @@ onBeforeUnmount(() => {
   previewResizeObserver = null;
   customEditorResizeObserver?.disconnect();
   customEditorResizeObserver = null;
+  topScrollResizeObs?.disconnect();
+  topScrollResizeObs = null;
   window.removeEventListener('keydown', handleKeydown);
 });
 </script>
@@ -1333,6 +1501,17 @@ onBeforeUnmount(() => {
       >
         ↩ {{ tr('软换行', 'Wrap') }}
       </button>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: foldUnchangedHunks }"
+        :aria-pressed="foldUnchangedHunks"
+        data-testid="btn-merge-fold-toggle"
+        :title="t('collapseUnchanged')"
+        @click="toggleFoldUnchangedHunks"
+      >
+        ⋯ {{ t('collapseUnchanged') }}
+      </button>
       <label class="tm-rule-check">
         <input v-model="mergeIgnoreCase" type="checkbox" @change="recomputeMerge()" /> {{ t('ignoreCase') }}
       </label>
@@ -1412,12 +1591,7 @@ onBeforeUnmount(() => {
     <!-- Unsaved Merge Draft Recovery Banner -->
     <div v-if="pendingMergeDraft" class="draft-recovery-banner" role="status">
       <span class="draft-banner-text">
-        {{
-          tr(
-            `检测到上次未保存的三路合并草稿（保存于 ${formatDraftTime(pendingMergeDraft.savedAt)}），是否恢复？`,
-            `Unsaved 3-way merge draft found (saved at ${formatDraftTime(pendingMergeDraft.savedAt)}). Restore it?`,
-          )
-        }}
+        {{ t('msg.tmerge.draftFoundBanner', { time: formatDraftTime(pendingMergeDraft.savedAt) }) }}
       </span>
       <div class="draft-banner-actions">
         <button class="btn sm primary" @click="restorePendingMergeDraft">
@@ -1496,10 +1670,11 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Top 3-Pane Aligned Hunks + Bottom Merged Output -->
+    <!-- Top 3-Pane Aligned Hunks + Interactive Minimap + Bottom Merged Output -->
     <div v-if="result" class="merge-layout">
+      <div class="merge-top-stage">
       <!-- Top 3 synchronized columns -->
-      <div class="merge-top-scroll">
+      <div ref="topScrollEl" class="merge-top-scroll" @scroll.passive="updateTopViewportThumb">
         <div
           v-for="hunk in result.hunks"
           :key="hunk.id"
@@ -1519,7 +1694,7 @@ onBeforeUnmount(() => {
           <div v-if="hunk.kind !== 'equal'" class="mh-bar">
             <span class="mh-title">
               <template v-if="hunk.kind === 'conflict'">
-                ⚠ {{ tr(`冲突块 #${hunk.id + 1}`, `Conflict #${hunk.id + 1}`) }} ({{ hunk.resolution === 'unresolved' ? t('unresolved') : t('resolved') }})
+                ⚠ {{ t('msg.tmerge.conflictHunkNum', { num: hunk.id + 1 }) }} ({{ hunk.resolution === 'unresolved' ? t('unresolved') : t('resolved') }})
               </template>
               <template v-else-if="hunk.kind === 'leftChanged'">
                 ← {{ tr('左侧修改（已自动合并）', 'Left changed (auto-merged)') }}
@@ -1538,21 +1713,71 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="mh-cols">
+          <template v-if="isEqualHunkFolded(hunk)">
+            <div class="mh-cols">
+              <div class="mh-pane left selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
+                <div v-for="(line, li) in hunk.leftLines.slice(0, getEqualFoldInfo(hunk).headCount)" :key="`h-${li}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                  <span v-if="showLineNums" class="mh-ln">{{ hunk.leftStart + li }}</span>
+                  <span class="mh-code" v-html="renderMergeCode(line)" />
+                </div>
+              </div>
+              <div class="mh-pane base selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
+                <div v-for="(line, bi) in hunk.baseLines.slice(0, getEqualFoldInfo(hunk).headCount)" :key="`h-${bi}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                  <span v-if="showLineNums" class="mh-ln">{{ hunk.baseStart + bi }}</span>
+                  <span class="mh-code" v-html="renderMergeCode(line)" />
+                </div>
+              </div>
+              <div class="mh-pane right selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
+                <div v-for="(line, ri) in hunk.rightLines.slice(0, getEqualFoldInfo(hunk).headCount)" :key="`h-${ri}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                  <span v-if="showLineNums" class="mh-ln">{{ hunk.rightStart + ri }}</span>
+                  <span class="mh-code" v-html="renderMergeCode(line)" />
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="merge-fold-bar"
+              data-testid="merge-fold-bar"
+              @click="expandEqualHunk(hunk.id)"
+            >
+              ⋯ {{ getEqualFoldInfo(hunk).hiddenCount }} · {{ t('expandAll') }}
+            </button>
+            <div class="mh-cols">
+              <div class="mh-pane left selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
+                <div v-for="(line, li) in hunk.leftLines.slice(getEqualFoldInfo(hunk).tailStart)" :key="`t-${li}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                  <span v-if="showLineNums" class="mh-ln">{{ hunk.leftStart + getEqualFoldInfo(hunk).tailStart + li }}</span>
+                  <span class="mh-code" v-html="renderMergeCode(line)" />
+                </div>
+              </div>
+              <div class="mh-pane base selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
+                <div v-for="(line, bi) in hunk.baseLines.slice(getEqualFoldInfo(hunk).tailStart)" :key="`t-${bi}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                  <span v-if="showLineNums" class="mh-ln">{{ hunk.baseStart + getEqualFoldInfo(hunk).tailStart + bi }}</span>
+                  <span class="mh-code" v-html="renderMergeCode(line)" />
+                </div>
+              </div>
+              <div class="mh-pane right selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
+                <div v-for="(line, ri) in hunk.rightLines.slice(getEqualFoldInfo(hunk).tailStart)" :key="`t-${ri}`" class="mh-line" :class="{ 'no-ln': !showLineNums }">
+                  <span v-if="showLineNums" class="mh-ln">{{ hunk.rightStart + getEqualFoldInfo(hunk).tailStart + ri }}</span>
+                  <span class="mh-code" v-html="renderMergeCode(line)" />
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <div v-else class="mh-cols">
             <div class="mh-pane left selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
               <template v-if="hunk.leftLines.length > 0">
                 <div v-for="(line, li) in hunk.leftLines" :key="li" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.leftStart + li }}</span>
-                  <span class="mh-code">
-                    <template v-if="hunk.kind !== 'equal'">
-                      <span
-                        v-for="(sp, si) in getHunkInlineSpans(hunk, 'left', li, line)"
-                        :key="si"
-                        :class="{ 'mh-hl-l': sp.changed }"
-                      >{{ sp.text }}</span>
-                    </template>
-                    <template v-else>{{ line || ' ' }}</template>
+                  <span v-if="hunk.kind !== 'equal'" class="mh-code">
+                    <span
+                      v-for="(sp, si) in getHunkInlineSpans(hunk, 'left', li, line)"
+                      :key="si"
+                      :class="{ 'mh-hl-l': sp.changed }"
+                      v-html="renderMergeCode(sp.text)"
+                    />
                   </span>
+                  <span v-else class="mh-code" v-html="renderMergeCode(line)" />
                 </div>
               </template>
               <div v-else class="mh-line" :class="{ 'no-ln': !showLineNums }">
@@ -1564,7 +1789,7 @@ onBeforeUnmount(() => {
               <template v-if="hunk.baseLines.length > 0">
                 <div v-for="(line, bi) in hunk.baseLines" :key="bi" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.baseStart + bi }}</span>
-                  <span class="mh-code">{{ line || ' ' }}</span>
+                  <span class="mh-code" v-html="renderMergeCode(line)" />
                 </div>
               </template>
               <div v-else class="mh-line" :class="{ 'no-ln': !showLineNums }">
@@ -1576,16 +1801,15 @@ onBeforeUnmount(() => {
               <template v-if="hunk.rightLines.length > 0">
                 <div v-for="(line, ri) in hunk.rightLines" :key="ri" class="mh-line" :class="{ 'no-ln': !showLineNums }">
                   <span v-if="showLineNums" class="mh-ln">{{ hunk.rightStart + ri }}</span>
-                  <span class="mh-code">
-                    <template v-if="hunk.kind !== 'equal'">
-                      <span
-                        v-for="(sp, si) in getHunkInlineSpans(hunk, 'right', ri, line)"
-                        :key="si"
-                        :class="{ 'mh-hl-r': sp.changed }"
-                      >{{ sp.text }}</span>
-                    </template>
-                    <template v-else>{{ line || ' ' }}</template>
+                  <span v-if="hunk.kind !== 'equal'" class="mh-code">
+                    <span
+                      v-for="(sp, si) in getHunkInlineSpans(hunk, 'right', ri, line)"
+                      :key="si"
+                      :class="{ 'mh-hl-r': sp.changed }"
+                      v-html="renderMergeCode(sp.text)"
+                    />
                   </span>
+                  <span v-else class="mh-code" v-html="renderMergeCode(line)" />
                 </div>
               </template>
               <div v-else class="mh-line" :class="{ 'no-ln': !showLineNums }">
@@ -1595,6 +1819,34 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+      </div>
+
+      <!-- Interactive Conflict & Diff Minimap -->
+      <div
+        class="merge-minimap"
+        data-testid="merge-minimap"
+        role="navigation"
+        :aria-label="t('text.adv.minimap')"
+        :title="t('text.adv.minimap')"
+        @click="onMinimapClick"
+      >
+        <div
+          class="merge-minimap-thumb"
+          :style="{ top: `${topViewportThumb.topPct}%`, height: `${topViewportThumb.heightPct}%` }"
+        />
+        <button
+          v-for="m in minimapMarkers"
+          :key="m.id"
+          type="button"
+          class="merge-minimap-marker"
+          :class="[`mm-${m.kind}`, { resolved: m.resolved, active: activeConflictHunkId === m.id }]"
+          :data-testid="`merge-minimap-marker-${m.id}`"
+          :style="{ top: `${m.topPct}%`, height: `${m.heightPct}%` }"
+          :title="`${t('text.adv.minimap')} #${m.id + 1}`"
+          :aria-label="`${t('text.adv.minimap')} #${m.id + 1}`"
+          @click.stop="jumpToMergeHunk(m.id)"
+        />
+      </div>
       </div>
 
       <!-- Bottom Merged Output Pane -->
@@ -1630,7 +1882,7 @@ onBeforeUnmount(() => {
             </select>
           </div>
           <span style="color: var(--text-muted); font-size: 11.5px">
-            {{ tr(`共 ${mergedLineCount} 行`, `${mergedLineCount} lines`) }}
+            {{ t('msg.tmerge.totalLines', { count: mergedLineCount }) }}
           </span>
         </div>
         <div v-if="customOutputMode" class="mo-editor-wrap">
@@ -1674,16 +1926,29 @@ onBeforeUnmount(() => {
             :style="usePreviewVirtual ? { height: `${previewLineHeightPx}px` } : undefined"
           >
             <span class="mo-ln">{{ row.idx + 1 }}</span>
-            <span class="mo-code">{{ row.text || ' ' }}</span>
+            <span class="mo-code" v-html="renderMergeCode(row.text)" />
           </div>
           <div v-if="previewBottomPadPx > 0" :style="{ height: `${previewBottomPadPx}px` }" aria-hidden="true" />
         </div>
-        <pre
+        <div
           v-else
-          class="mo-preview selectable"
+          ref="previewScrollEl"
+          class="mo-preview mo-preview-lines selectable"
           :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }"
           :style="codePaneStyle"
-        >{{ mergedPreviewText }}</pre>
+          @scroll.passive="onPreviewScroll"
+        >
+          <div v-if="previewTopPadPx > 0" :style="{ height: `${previewTopPadPx}px` }" aria-hidden="true" />
+          <div
+            v-for="row in visiblePreviewLines"
+            :key="row.idx"
+            class="mo-line mo-line-noln"
+            :style="usePreviewVirtual ? { height: `${previewLineHeightPx}px` } : undefined"
+          >
+            <span class="mo-code" v-html="renderMergeCode(row.text)" />
+          </div>
+          <div v-if="previewBottomPadPx > 0" :style="{ height: `${previewBottomPadPx}px` }" aria-hidden="true" />
+        </div>
       </div>
     </div>
 
@@ -1731,11 +1996,84 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
 }
-.merge-top-scroll {
+.merge-top-stage {
   flex: 1.25;
   min-height: 160px;
-  overflow: auto;
+  display: flex;
+  overflow: hidden;
   border-bottom: 2px solid var(--border);
+}
+.merge-top-scroll {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+}
+.merge-minimap {
+  position: relative;
+  width: 18px;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  border-inline-start: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+}
+.merge-minimap-thumb {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background: var(--accent-soft);
+  border-top: 1px solid var(--accent);
+  border-bottom: 1px solid var(--accent);
+  pointer-events: none;
+  opacity: 0.6;
+}
+.merge-minimap-marker {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  min-height: 4px;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  cursor: pointer;
+  background: var(--diff-amber);
+}
+.merge-minimap-marker.mm-conflict {
+  background: var(--diff-red);
+}
+.merge-minimap-marker.mm-conflict.resolved {
+  background: var(--diff-green);
+}
+.merge-minimap-marker.mm-leftChanged {
+  background: var(--diff-purple);
+}
+.merge-minimap-marker.mm-rightChanged {
+  background: var(--diff-blue);
+}
+.merge-minimap-marker.active {
+  outline: 1.5px solid var(--text-primary);
+  z-index: 2;
+}
+.merge-fold-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 24px;
+  border: none;
+  border-top: 1px dashed var(--border);
+  border-bottom: 1px dashed var(--border);
+  background: var(--bg-surface);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.merge-fold-bar:hover {
+  background: var(--accent-soft);
+}
+.mo-line-noln {
+  grid-template-columns: 1fr;
 }
 .merge-hunk-block {
   border-bottom: 1px solid var(--border-subtle);

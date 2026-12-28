@@ -1,4 +1,8 @@
 import type {
+  BatchRenameItem,
+  BatchRenameOptions,
+  BatchRenameReport,
+  CopyToFolderReport,
   DuplicateGroup,
   FolderCompareOptions,
   FolderCompareResult,
@@ -19,8 +23,20 @@ import type {
 } from '../types';
 import { tr as trWeb } from '../../i18n';
 import { documentKindFromPath, extractDocumentFromBytes } from '../../utils/documentText';
-import { matchGlobLinear } from '../../utils/safeRegex';
-import { isZipArchivePath } from '../zipXlsxWeb';
+import { compileSafeRegex, matchGlobLinear } from '../../utils/safeRegex';
+import {
+  computeCrc32Web,
+  isSnapshotPathWeb,
+  isSupportedArchivePathWeb,
+  loadArchiveIndexWeb,
+  loadFolderSnapshotWeb,
+  readAnyBytesWeb,
+  readArchiveEntryBytesWeb,
+  SNAPSHOT_FORMAT_WEB,
+  SNAPSHOT_VERSION_WEB,
+  type FolderSnapshotEntryWeb,
+  type FolderSnapshotWeb,
+} from './archiveXlsx';
 import {
   canSliceReadWeb,
   createAbortError,
@@ -30,7 +46,11 @@ import {
   encUtf8,
   ensureDemoSeeded,
   getHarmonyBridge,
+  harmonyIsScanCancelled,
+  harmonyMoveToTrash,
+  isNativeFsPath,
   LARGE_FILE_THRESHOLD_BYTES,
+  registerScanJobWeb,
   SLICE_CHUNK_BYTES,
 } from './bridgeDemo';
 import {
@@ -41,16 +61,17 @@ import {
   FINGERPRINT_THRESHOLD_BYTES,
   hashFileStreamingWeb,
   isProbablyBinary,
-  loadZipIndexWeb,
   openByteSourceWeb,
   quickFingerprintFileWeb,
   readRawBytesWeb,
   readTextFileWeb,
+  renamePathWeb,
+  sha256BytesWeb,
   writeRawBytesWeb,
 } from './encodingBinary';
 import { diffTextsWeb, mergeThreeWayWeb } from './textDiffAlgo';
 
-// ---------- Folder Compare & Sync (Demo + HarmonyOS FS) ----------
+// ---------- Folder Compare & Sync (Demo + HarmonyOS FS + Archives + .cdsnap) ----------
 
 interface WebFsItem {
   relPath: string;
@@ -59,7 +80,17 @@ interface WebFsItem {
   modifiedMs: number;
   isDir: boolean;
   isArchiveEntry?: boolean;
+  isSnapshotEntry?: boolean;
   crc32?: number | null;
+  sha256?: string | null;
+}
+
+function isFolderVirtualSourceWeb(path: string): boolean {
+  return isSupportedArchivePathWeb(path) || isSnapshotPathWeb(path);
+}
+
+async function readFolderEntryBytesWeb(fullPath: string): Promise<Uint8Array> {
+  return readAnyBytesWeb(fullPath);
 }
 
 function raceAbortWeb<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -88,14 +119,54 @@ interface WebFolderScanResult {
 
 async function scanFolderWeb(root: string, signal?: AbortSignal): Promise<WebFolderScanResult> {
   ensureDemoSeeded();
-  if (signal?.aborted) throw createAbortError();
+  if (signal?.aborted || harmonyIsScanCancelled()) throw createAbortError();
   const map = new Map<string, WebFsItem>();
   let truncated = false;
-  if (isZipArchivePath(root)) {
-    const zip = await raceAbortWeb(loadZipIndexWeb(root), signal);
+  if (isSnapshotPathWeb(root)) {
+    const snap = await raceAbortWeb(loadFolderSnapshotWeb(root), signal);
     let n = 0;
-    for (const entry of zip.entries) {
-      if ((++n & 2047) === 0 && signal?.aborted) throw createAbortError();
+    for (const entry of snap.entries) {
+      if ((++n & 2047) === 0 && (signal?.aborted || harmonyIsScanCancelled())) {
+        throw createAbortError();
+      }
+      const parts = entry.relPath.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        const dirRel = parts.slice(0, i).join('/');
+        if (!map.has(dirRel)) {
+          map.set(dirRel, {
+            relPath: dirRel,
+            fullPath: `${root}!/${dirRel}`,
+            size: 0,
+            modifiedMs: entry.modifiedMs,
+            isDir: true,
+            isArchiveEntry: true,
+            isSnapshotEntry: true,
+            crc32: null,
+            sha256: null,
+          });
+        }
+      }
+      map.set(entry.relPath, {
+        relPath: entry.relPath,
+        fullPath: `${root}!/${entry.relPath}`,
+        size: entry.isDir ? 0 : entry.size,
+        modifiedMs: entry.modifiedMs,
+        isDir: entry.isDir,
+        isArchiveEntry: true,
+        isSnapshotEntry: true,
+        crc32: entry.isDir ? null : (entry.crc32 ?? null),
+        sha256: entry.isDir ? null : (entry.sha256 ?? null),
+      });
+    }
+    return { entries: map, truncated };
+  }
+  if (isSupportedArchivePathWeb(root)) {
+    const archive = await raceAbortWeb(loadArchiveIndexWeb(root), signal);
+    let n = 0;
+    for (const entry of archive.entries) {
+      if ((++n & 2047) === 0 && (signal?.aborted || harmonyIsScanCancelled())) {
+        throw createAbortError();
+      }
       const parts = entry.relPath.split('/');
       for (let i = 1; i < parts.length; i++) {
         const dirRel = parts.slice(0, i).join('/');
@@ -207,6 +278,7 @@ function matchesCompiledMasks(relPath: string, name: string, masks: CompiledMask
 
 export interface FolderCompareRunHooks {
   signal?: AbortSignal;
+  jobId?: string;
   onProgress?: (done: number, total: number, currentRel: string) => void;
   /** Optional: fired after each side's folder scan finishes (scanned = item count of that side, rootsDone = 1|2) */
   onScanProgress?: (scanned: number, root: string, rootsDone: number) => void;
@@ -220,8 +292,10 @@ export async function compareFoldersWeb(
   hooks?: FolderCompareRunHooks,
 ): Promise<FolderCompareResult> {
   const t0 = performance.now();
-  const signal = hooks?.signal;
-  if (signal?.aborted) throw createAbortError();
+  const job = registerScanJobWeb(hooks?.jobId, hooks?.signal);
+  const signal = job.signal;
+  try {
+  if (signal.aborted || harmonyIsScanCancelled()) throw createAbortError();
   let rootsDone = 0;
   const scanSide = async (root: string): Promise<WebFolderScanResult> => {
     const res = await scanFolderWeb(root, signal);
@@ -237,7 +311,7 @@ export async function compareFoldersWeb(
   const lm = lScan.entries;
   const rm = rScan.entries;
   const truncated = Boolean(lScan.truncated || rScan.truncated);
-  if (signal?.aborted) throw createAbortError();
+  if (signal.aborted || harmonyIsScanCancelled()) throw createAbortError();
 
   const keys = Array.from(new Set([...lm.keys(), ...rm.keys()])).sort();
   const tolMs = (opts.timestampToleranceSecs ?? 2) * 1000;
@@ -279,11 +353,16 @@ export async function compareFoldersWeb(
         item.sameContent = l.size === r.size && Math.abs(l.modifiedMs - r.modifiedMs) <= tolMs;
       } else if (opts.criteria === 'crc32' && l.crc32 != null && r.crc32 != null) {
         item.sameContent = l.size === r.size && l.crc32 === r.crc32;
+      } else if (l.sha256 && r.sha256) {
+        item.sameContent = l.size === r.size && l.sha256 === r.sha256;
       } else if (opts.criteria !== 'rulesBased' && l.size !== r.size) {
         // Fast-path size pruning: differing byte sizes cannot have identical binary/hash content
         item.sameContent = false;
       } else if (l.size === 0 && r.size === 0) {
         item.sameContent = true;
+      } else if (l.isSnapshotEntry && r.isSnapshotEntry) {
+        // Both are snapshots without hashes: compare size + timestamp tolerance
+        item.sameContent = l.size === r.size && Math.abs(l.modifiedMs - r.modifiedMs) <= tolMs;
       } else {
         asyncCandidates.push(item);
       }
@@ -298,8 +377,8 @@ export async function compareFoldersWeb(
     let completed = 0;
     let lastEmit = 0;
     const archiveMode =
-      isZipArchivePath(leftRoot) ||
-      isZipArchivePath(rightRoot) ||
+      isFolderVirtualSourceWeb(leftRoot) ||
+      isFolderVirtualSourceWeb(rightRoot) ||
       asyncCandidates.some((c) => Boolean(c.l?.isArchiveEntry || c.r?.isArchiveEntry || c.l?.fullPath.includes('!/') || c.r?.fullPath.includes('!/')));
     const workerCount = Math.min(archiveMode ? 2 : 6, total);
     const MAX_INFLIGHT_BYTES = 64 * 1024 * 1024;
@@ -308,7 +387,7 @@ export async function compareFoldersWeb(
     const acquire = async (cost: number) => {
       while (inflightBytes > 0 && inflightBytes + cost > MAX_INFLIGHT_BYTES) {
         await new Promise<void>((resolve) => waiters.push(resolve));
-        if (signal?.aborted) throw createAbortError();
+        if (signal.aborted || harmonyIsScanCancelled()) throw createAbortError();
       }
       inflightBytes += cost;
     };
@@ -320,6 +399,34 @@ export async function compareFoldersWeb(
     };
 
     const compareOne = async (item: FilteredItem, l: WebFsItem, r: WebFsItem): Promise<void> => {
+      // Snapshot entry vs live/archive file: compare via recorded SHA-256 / CRC32 / metadata
+      if (l.isSnapshotEntry || r.isSnapshotEntry) {
+        const snapSide = l.isSnapshotEntry ? l : r;
+        const liveSide = l.isSnapshotEntry ? r : l;
+        if (snapSide.sha256) {
+          let liveHash: string;
+          if (liveSide.fullPath.includes('!/')) {
+            const bytes = await readFolderEntryBytesWeb(liveSide.fullPath);
+            liveHash = await sha256BytesWeb(bytes);
+          } else {
+            liveHash = await hashFileStreamingWeb(liveSide.fullPath, liveSide.size, signal);
+          }
+          item.sameContent = snapSide.sha256 === liveHash;
+          return;
+        }
+        if (snapSide.crc32 != null) {
+          const liveCrc =
+            liveSide.crc32 != null
+              ? liveSide.crc32
+              : computeCrc32Web(await readFolderEntryBytesWeb(liveSide.fullPath));
+          item.sameContent = snapSide.crc32 === liveCrc;
+          return;
+        }
+        item.sameContent =
+          l.size === r.size && Math.abs(l.modifiedMs - r.modifiedMs) <= tolMs;
+        return;
+      }
+
       const big = Math.max(l.size, r.size) > LARGE_FILE_THRESHOLD_BYTES;
       const sliceable = canSliceReadWeb(l.fullPath) && canSliceReadWeb(r.fullPath);
       if (opts.criteria === 'rulesBased' && !big) {
@@ -327,8 +434,8 @@ export async function compareFoldersWeb(
           documentKindFromPath(l.fullPath) && documentKindFromPath(r.fullPath),
         );
         const [bl, br] = await Promise.all([
-          readRawBytesWeb(l.fullPath),
-          readRawBytesWeb(r.fullPath),
+          readFolderEntryBytesWeb(l.fullPath),
+          readFolderEntryBytesWeb(r.fullPath),
         ]);
         let bytesSame = bl.length === br.length;
         for (let i = 0; bytesSame && i < bl.length; i++) {
@@ -388,7 +495,10 @@ export async function compareFoldersWeb(
         return;
       }
       try {
-        const [bl, br] = await Promise.all([readRawBytesWeb(l.fullPath), readRawBytesWeb(r.fullPath)]);
+        const [bl, br] = await Promise.all([
+          readFolderEntryBytesWeb(l.fullPath),
+          readFolderEntryBytesWeb(r.fullPath),
+        ]);
         let same = bl.length === br.length;
         for (let i = 0; same && i < bl.length; i++) {
           if (bl[i] !== br[i]) same = false;
@@ -403,7 +513,7 @@ export async function compareFoldersWeb(
 
     const runWorker = async () => {
       while (true) {
-        if (signal?.aborted) throw createAbortError();
+        if (signal.aborted || harmonyIsScanCancelled()) throw createAbortError();
         const idx = cursor++;
         if (idx >= total) break;
         const item = asyncCandidates[idx];
@@ -432,7 +542,7 @@ export async function compareFoldersWeb(
     };
 
     await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-    if (signal?.aborted) throw createAbortError();
+    if (signal.aborted || harmonyIsScanCancelled()) throw createAbortError();
   }
 
   let entries: FolderEntryNode[] = [];
@@ -489,7 +599,7 @@ export async function compareFoldersWeb(
       parentRel,
       depth,
       isDir,
-      isArchive: !isDir && isZipArchivePath(name),
+      isArchive: !isDir && isFolderVirtualSourceWeb(name),
       status,
       left: l
         ? {
@@ -590,12 +700,15 @@ export async function compareFoldersWeb(
   return {
     leftRoot,
     rightRoot,
-    leftIsArchive: isZipArchivePath(leftRoot),
-    rightIsArchive: isZipArchivePath(rightRoot),
+    leftIsArchive: isFolderVirtualSourceWeb(leftRoot),
+    rightIsArchive: isFolderVirtualSourceWeb(rightRoot),
     entries,
     stats,
     ...(truncated ? { truncated: true } : {}),
   };
+  } finally {
+    job.cleanup();
+  }
 }
 
 export async function planFolderSyncWeb(
@@ -683,15 +796,48 @@ export async function planFolderSyncWeb(
   };
 }
 
+/**
+ * Deletes a file or directory using HarmonyOS recoverable trash (`moveToTrash`) when `useTrash`
+ * is true and the native bridge supports it, otherwise falling back to `deletePathWeb`.
+ */
+export async function deletePathWithTrashWeb(target: string, useTrash = true): Promise<void> {
+  const harmony = getHarmonyBridge();
+  if (harmony && isNativeFsPath(target)) {
+    if (useTrash && typeof harmony.moveToTrash === 'function') {
+      const moved = await harmonyMoveToTrash(target);
+      if (!moved) {
+        throw new Error(`移入回收站失败 / Failed to move to Trash: ${target}`);
+      }
+      return;
+    }
+    const ok = await harmony.deletePath(target);
+    if (!ok) {
+      throw new Error(`删除失败 / Delete failed: ${target}`);
+    }
+    return;
+  }
+  await deletePathWeb(target);
+}
+
 export async function executeFolderSyncWeb(
   leftRoot: string,
   rightRoot: string,
   items: SyncActionItem[],
+  optionsOrPermanent?: boolean | { useTrash?: boolean; permanentDelete?: boolean },
 ): Promise<SyncExecutionReport> {
   const report: SyncExecutionReport = { copiedFiles: 0, deletedItems: 0, skippedItems: 0, bytesTransferred: 0, errors: [] };
   const sepL = leftRoot.endsWith('/') ? '' : '/';
   const sepR = rightRoot.endsWith('/') ? '' : '/';
   const harmony = getHarmonyBridge();
+  const useTrash =
+    typeof optionsOrPermanent === 'boolean'
+      ? !optionsOrPermanent
+      : optionsOrPermanent?.useTrash !== undefined
+        ? Boolean(optionsOrPermanent.useTrash)
+        : optionsOrPermanent?.permanentDelete !== undefined
+          ? !optionsOrPermanent.permanentDelete
+          : true;
+
   for (const item of items) {
     if (!item.enabled || item.action === 'skip' || item.action === 'conflict') {
       report.skippedItems++;
@@ -712,40 +858,30 @@ export async function executeFolderSyncWeb(
     const rp = `${rightRoot}${sepR}${rel}`;
     try {
       if (item.action === 'copyLeftToRight') {
-        if (harmony && !lp.startsWith('demo://')) {
+        if (harmony && isNativeFsPath(lp) && isNativeFsPath(rp)) {
           const ok = await harmony.copyFile(lp, rp);
           if (!ok) throw new Error('复制失败 / Copy failed');
         } else {
-          const b = await readRawBytesWeb(lp);
+          const b = await readFolderEntryBytesWeb(lp);
           await writeRawBytesWeb(rp, b, false);
         }
         report.copiedFiles++;
         report.bytesTransferred += item.size;
       } else if (item.action === 'copyRightToLeft') {
-        if (harmony && !rp.startsWith('demo://')) {
+        if (harmony && isNativeFsPath(rp) && isNativeFsPath(lp)) {
           const ok = await harmony.copyFile(rp, lp);
           if (!ok) throw new Error('复制失败 / Copy failed');
         } else {
-          const b = await readRawBytesWeb(rp);
+          const b = await readFolderEntryBytesWeb(rp);
           await writeRawBytesWeb(lp, b, false);
         }
         report.copiedFiles++;
         report.bytesTransferred += item.size;
       } else if (item.action === 'deleteLeft') {
-        if (harmony && !lp.startsWith('demo://')) {
-          const ok = await harmony.deletePath(lp);
-          if (!ok) throw new Error('删除失败 / Delete failed');
-        } else {
-          await deletePathWeb(lp);
-        }
+        await deletePathWithTrashWeb(lp, useTrash);
         report.deletedItems++;
       } else if (item.action === 'deleteRight') {
-        if (harmony && !rp.startsWith('demo://')) {
-          const ok = await harmony.deletePath(rp);
-          if (!ok) throw new Error('删除失败 / Delete failed');
-        } else {
-          await deletePathWeb(rp);
-        }
+        await deletePathWithTrashWeb(rp, useTrash);
         report.deletedItems++;
       }
     } catch (err) {
@@ -1122,8 +1258,10 @@ export async function compareFoldersThreeWayWeb(
 export async function executeFolderMergeWeb(
   plan: FolderMergePlan,
   outputDir: string,
+  options?: { useTrash?: boolean },
 ): Promise<FolderMergeReport> {
   const cleanOut = outputDir.replace(/\/+$/, '');
+  const useTrash = options?.useTrash !== undefined ? Boolean(options.useTrash) : !plan.permanentDelete;
   const report: FolderMergeReport = {
     outputRoot: cleanOut,
     writtenFiles: 0,
@@ -1288,7 +1426,7 @@ export async function executeFolderMergeWeb(
     const targetPath = `${cleanOut}/${e.relPath}`;
     if (e.isDir) {
       try {
-        await deletePathWeb(targetPath);
+        await deletePathWithTrashWeb(targetPath, useTrash);
         deletedDirs.add(e.relPath);
         report.deletedItems++;
       } catch {
@@ -1296,7 +1434,7 @@ export async function executeFolderMergeWeb(
       }
     } else {
       try {
-        await deletePathWeb(targetPath);
+        await deletePathWithTrashWeb(targetPath, useTrash);
         report.deletedItems++;
       } catch (err) {
         report.errors.push(`${e.relPath}: ${err instanceof Error ? err.message : String(err)}`);
@@ -1710,5 +1848,462 @@ export async function findDuplicateFilesWeb(root: string, signal?: AbortSignal):
     return wb - wa || b.size - a.size;
   });
   return groups;
+}
+
+// ---------- HarmonyOS / Web Copy-To-Folder, Batch Rename & Snapshot Creation ----------
+
+async function ensureNestedDirsWeb(rootDir: string, relDir: string): Promise<void> {
+  const cleanRoot = rootDir.replace(/\/+$/, '');
+  const parts = relDir.split('/').filter(Boolean);
+  let cur = cleanRoot;
+  for (const seg of parts) {
+    try {
+      await createDirPathWeb(cur, seg);
+    } catch {
+      // ignore if directory already exists
+    }
+    cur = `${cur}/${seg}`;
+  }
+}
+
+/**
+ * Copies selected relative entries into `targetDir`, preserving relative subdirectory layout.
+ * Supports both 3-arg `(sourceRoot, targetRoot, relPaths)` and 4-arg
+ * `(leftRoot, rightRoot, relPaths, targetDir)` calling conventions.
+ */
+export async function copyEntriesToFolderWeb(
+  sourceRoot: string,
+  targetRoot: string,
+  relPaths: string[],
+): Promise<CopyToFolderReport>;
+export async function copyEntriesToFolderWeb(
+  leftRoot: string,
+  rightRoot: string | null | undefined,
+  relPaths: string[],
+  targetDir: string,
+): Promise<CopyToFolderReport>;
+export async function copyEntriesToFolderWeb(
+  firstRoot: string,
+  secondArg: string | null | undefined,
+  relPaths: string[],
+  fourthTargetDir?: string,
+): Promise<CopyToFolderReport> {
+  ensureDemoSeeded();
+  const isFourArg = fourthTargetDir !== undefined;
+  const rawTarget = isFourArg ? fourthTargetDir : String(secondArg ?? '');
+  const cleanTarget = rawTarget.trim().replace(/\/+$/, '');
+  const candidateRoots = isFourArg
+    ? [firstRoot, secondArg ?? ''].map((r) => r.trim().replace(/\/+$/, '')).filter(Boolean)
+    : [firstRoot.trim().replace(/\/+$/, '')].filter(Boolean);
+
+  if (!cleanTarget) {
+    throw new Error('目标文件夹不能为空 / Target folder cannot be empty');
+  }
+  if (candidateRoots.length === 0) {
+    throw new Error('源文件夹不能为空 / Source folder cannot be empty');
+  }
+  for (const srcRoot of candidateRoots) {
+    if (cleanTarget === srcRoot || cleanTarget.startsWith(`${srcRoot}/`)) {
+      throw new Error(
+        '目标文件夹不能位于源文件夹内部 / Target folder cannot be inside source folder',
+      );
+    }
+  }
+
+  const report: CopyToFolderReport = {
+    targetRoot: cleanTarget,
+    copiedFiles: 0,
+    bytesCopied: 0,
+    errors: [],
+  };
+
+  const harmony = getHarmonyBridge();
+  // Pre-scan native/demo roots so we know which root owns each relative path cleanly
+  const scannedRoots: Array<{ root: string; entries: Map<string, WebFsItem> }> = [];
+  for (const root of candidateRoots) {
+    try {
+      const scan = await scanFolderWeb(root);
+      scannedRoots.push({ root, entries: scan.entries });
+    } catch {
+      scannedRoots.push({ root, entries: new Map() });
+    }
+  }
+
+  for (const rawRel of relPaths || []) {
+    const rel = String(rawRel ?? '').trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!isSafeRelPath(rel)) {
+      report.errors.push(`非法相对路径 / Unsafe relative path: ${rawRel}`);
+      continue;
+    }
+
+    // Resolve the first source root containing `rel` (or fallback to first root directly)
+    let chosenRoot = candidateRoots[0];
+    let matchedItem: WebFsItem | undefined;
+    for (const s of scannedRoots) {
+      if (s.entries.has(rel)) {
+        chosenRoot = s.root;
+        matchedItem = s.entries.get(rel);
+        break;
+      }
+    }
+
+    const parentRel = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+    const dstPath = `${cleanTarget}/${rel}`;
+
+    try {
+      if (parentRel && harmony && isNativeFsPath(cleanTarget)) {
+        await ensureNestedDirsWeb(cleanTarget, parentRel);
+      }
+
+      if (matchedItem?.isDir) {
+        if (harmony && isNativeFsPath(cleanTarget)) {
+          await ensureNestedDirsWeb(cleanTarget, rel);
+        }
+        // Copy any direct/nested children under this directory
+        const dirPrefix = `${rel}/`;
+        const ownerScan = scannedRoots.find((s) => s.root === chosenRoot);
+        if (ownerScan) {
+          for (const child of ownerScan.entries.values()) {
+            if (child.isDir || !child.relPath.startsWith(dirPrefix)) continue;
+            const childDst = `${cleanTarget}/${child.relPath}`;
+            const childParent = child.relPath.includes('/')
+              ? child.relPath.slice(0, child.relPath.lastIndexOf('/'))
+              : '';
+            if (childParent && harmony && isNativeFsPath(cleanTarget)) {
+              await ensureNestedDirsWeb(cleanTarget, childParent);
+            }
+            if (harmony && isNativeFsPath(child.fullPath) && isNativeFsPath(childDst)) {
+              const ok = await harmony.copyFile(child.fullPath, childDst);
+              if (!ok) throw new Error(`复制失败 / Copy failed: ${child.relPath}`);
+              report.copiedFiles++;
+              report.bytesCopied += child.size;
+            } else {
+              const bytes = await readFolderEntryBytesWeb(child.fullPath);
+              await writeRawBytesWeb(childDst, bytes, false);
+              report.copiedFiles++;
+              report.bytesCopied += bytes.length;
+            }
+          }
+        }
+        continue;
+      }
+
+      if (isSupportedArchivePathWeb(chosenRoot)) {
+        const bytes = await readArchiveEntryBytesWeb(chosenRoot, rel);
+        await writeRawBytesWeb(dstPath, bytes, false);
+        report.copiedFiles++;
+        report.bytesCopied += bytes.length;
+        continue;
+      }
+
+      const srcPath = matchedItem?.fullPath ?? `${chosenRoot}/${rel}`;
+      if (harmony && isNativeFsPath(srcPath) && isNativeFsPath(dstPath)) {
+        const ok = await harmony.copyFile(srcPath, dstPath);
+        if (!ok) throw new Error('复制失败 / Copy failed');
+        report.copiedFiles++;
+        report.bytesCopied += matchedItem?.size ?? 0;
+      } else {
+        const bytes = await readFolderEntryBytesWeb(srcPath);
+        await writeRawBytesWeb(dstPath, bytes, false);
+        report.copiedFiles++;
+        report.bytesCopied += bytes.length;
+      }
+    } catch (err) {
+      report.errors.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  return report;
+}
+
+export interface BatchRenamePlanItem {
+  relPath: string;
+  newName: string;
+}
+
+export type BatchRenamePlanInput =
+  | BatchRenamePlanItem[]
+  | { items: BatchRenamePlanItem[]; dryRun?: boolean };
+
+function expandRenameSeqTokens(template: string, index: number): string {
+  return template
+    .split('{n:04}')
+    .join(String(index).padStart(4, '0'))
+    .split('{n:03}')
+    .join(String(index).padStart(3, '0'))
+    .split('{n:02}')
+    .join(String(index).padStart(2, '0'))
+    .split('{n}')
+    .join(String(index));
+}
+
+function validateRenameLeafName(rawName: string): string | null {
+  const clean = rawName.trim();
+  if (!clean) return '新名称不能为空 / New name cannot be empty';
+  if (clean === '.' || clean === '..') return '非法名称 / Invalid name';
+  if (/[\\/\0]/.test(clean)) return '名称不能包含路径分隔符 / Name cannot contain path separators';
+  return null;
+}
+
+function computeBatchNewNameWeb(
+  oldName: string,
+  opts: BatchRenameOptions,
+  compiledRe: RegExp | null,
+  seqIndex: number,
+): string {
+  const dot = oldName.lastIndexOf('.');
+  const stem = dot > 0 ? oldName.slice(0, dot) : oldName;
+  const ext = dot > 0 ? oldName.slice(dot) : '';
+  const replExpanded = expandRenameSeqTokens(opts.replace || '', seqIndex);
+
+  let base = stem;
+  if (opts.find) {
+    if (compiledRe) {
+      base = opts.useRegex
+        ? stem.replace(compiledRe, replExpanded)
+        : stem.replace(compiledRe, () => replExpanded);
+    } else if (opts.caseSensitive) {
+      base = stem.split(opts.find).join(replExpanded);
+    }
+  }
+  const pref = expandRenameSeqTokens(opts.prefix || '', seqIndex);
+  const suff = expandRenameSeqTokens(opts.suffix || '', seqIndex);
+  let full = `${pref}${base}${suff}${ext}`;
+  if (opts.caseMode === 'lower') full = full.toLowerCase();
+  else if (opts.caseMode === 'upper') full = full.toUpperCase();
+  return full;
+}
+
+/**
+ * Previews or executes a two-phase collision-safe batch rename under `rootDir` using
+ * `renamePathWeb` (which delegates to HarmonyOS `renamePath` natively).
+ * Supports both `(rootDir, relPaths, options: BatchRenameOptions)` and `(rootDir, plan)` signatures.
+ */
+export async function batchRenameEntriesWeb(
+  rootDir: string,
+  relPaths: string[],
+  options: BatchRenameOptions,
+): Promise<BatchRenameReport>;
+export async function batchRenameEntriesWeb(
+  rootDir: string,
+  plan: BatchRenamePlanInput,
+): Promise<BatchRenameReport>;
+export async function batchRenameEntriesWeb(
+  rootDir: string,
+  relPathsOrPlan: string[] | BatchRenamePlanInput,
+  maybeOptions?: BatchRenameOptions,
+): Promise<BatchRenameReport> {
+  ensureDemoSeeded();
+  const cleanRoot = rootDir.trim().replace(/\/+$/, '');
+  if (!cleanRoot) {
+    throw new Error('根目录不能为空 / Root folder cannot be empty');
+  }
+  if (isFolderVirtualSourceWeb(cleanRoot)) {
+    throw new Error('无法对只读压缩包或快照执行批量重命名 / Cannot batch rename inside read-only archive or snapshot');
+  }
+
+  let dryRun = false;
+  const pairsInput: Array<{ relPath: string; oldName: string; newName: string }> = [];
+
+  if (maybeOptions !== undefined && Array.isArray(relPathsOrPlan)) {
+    const opts = maybeOptions;
+    dryRun = Boolean(opts.dryRun);
+    let compiledRe: RegExp | null = null;
+    if (opts.find && (opts.useRegex || !opts.caseSensitive)) {
+      if (opts.useRegex) {
+        compiledRe = compileSafeRegex(opts.find, opts.caseSensitive ? 'g' : 'gi');
+        if (!compiledRe) {
+          throw new Error('无效或不安全的正则表达式 / Invalid or unsafe regular expression');
+        }
+      } else {
+        const escaped = opts.find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        compiledRe = new RegExp(escaped, 'gi');
+      }
+    }
+    const startIdx = Math.max(1, Math.floor(opts.startIndex || 1));
+    for (let i = 0; i < relPathsOrPlan.length; i++) {
+      const rel = String(relPathsOrPlan[i] ?? '').trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+      const oldName = rel.includes('/') ? rel.slice(rel.lastIndexOf('/') + 1) : rel;
+      const newName = computeBatchNewNameWeb(oldName, opts, compiledRe, startIdx + i);
+      pairsInput.push({ relPath: rel, oldName, newName });
+    }
+  } else {
+    const planItems: BatchRenamePlanItem[] = Array.isArray(relPathsOrPlan)
+      ? (relPathsOrPlan as BatchRenamePlanItem[])
+      : (relPathsOrPlan.items ?? []);
+    dryRun = !Array.isArray(relPathsOrPlan) && Boolean(relPathsOrPlan.dryRun);
+    for (const entry of planItems) {
+      const rel = String(entry.relPath ?? '').trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+      const oldName = rel.includes('/') ? rel.slice(rel.lastIndexOf('/') + 1) : rel;
+      pairsInput.push({ relPath: rel, oldName, newName: String(entry.newName ?? '').trim() });
+    }
+  }
+
+  // Scan existing entries under rootDir to detect missing sources & target collisions accurately
+  const scan = await scanFolderWeb(cleanRoot);
+  const existingKeysLower = new Set<string>();
+  for (const rel of scan.entries.keys()) {
+    existingKeysLower.add(rel.toLowerCase());
+  }
+
+  const items: BatchRenameItem[] = [];
+  const plannedSourcesLower = new Set<string>();
+  const plannedTargetsLower = new Set<string>();
+  const resolvedPairs: Array<{ idx: number; srcPath: string; parentPath: string; oldName: string; newName: string; dstRel: string }> = [];
+
+  for (let idx = 0; idx < pairsInput.length; idx++) {
+    const { relPath, oldName, newName } = pairsInput[idx];
+    const changed = newName !== oldName;
+    let conflict: string | null = null;
+    if (!isSafeRelPath(relPath)) {
+      conflict = `非法相对路径 / Unsafe relative path: ${relPath}`;
+    } else if (!scan.entries.has(relPath)) {
+      conflict = '源路径不存在 / Source path does not exist';
+    } else if (changed) {
+      const nameErr = validateRenameLeafName(newName);
+      if (nameErr) {
+        conflict = nameErr;
+      } else {
+        const parentRel = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : '';
+        const dstRel = parentRel ? `${parentRel}/${newName}` : newName;
+        const dstKey = dstRel.toLowerCase();
+        if (plannedTargetsLower.has(dstKey)) {
+          conflict = `目标名称冲突 / Duplicate target name: ${newName}`;
+        } else {
+          plannedTargetsLower.add(dstKey);
+          plannedSourcesLower.add(relPath.toLowerCase());
+          const srcPath = `${cleanRoot}/${relPath}`;
+          const parentPath = parentRel ? `${cleanRoot}/${parentRel}` : cleanRoot;
+          resolvedPairs.push({ idx, srcPath, parentPath, oldName, newName, dstRel });
+        }
+      }
+    }
+    items.push({ relPath, oldName, newName, changed, conflict });
+  }
+
+  // Check collisions with pre-existing files not participating in this rename batch
+  const executable: typeof resolvedPairs = [];
+  for (const pair of resolvedPairs) {
+    const dstKey = pair.dstRel.toLowerCase();
+    const srcKey = items[pair.idx].relPath.toLowerCase();
+    if (existingKeysLower.has(dstKey) && dstKey !== srcKey && !plannedSourcesLower.has(dstKey)) {
+      items[pair.idx].conflict = `目标已存在 / Target already exists: ${pair.newName}`;
+    } else {
+      executable.push(pair);
+    }
+  }
+
+  const conflictCount = items.filter((it) => it.conflict != null).length;
+  const report: BatchRenameReport = {
+    items,
+    renamedCount: 0,
+    conflictCount,
+    dryRun,
+    errors: [],
+  };
+
+  if (dryRun || conflictCount > 0 || executable.length === 0) {
+    return report;
+  }
+
+  // Phase 1: move each source to a unique sibling temp name so swaps & case-only renames succeed
+  const nonce = `${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
+  const staged: Array<{ idx: number; origName: string; tmpPath: string; newName: string }> = [];
+  for (let seq = 0; seq < executable.length; seq++) {
+    const pair = executable[seq];
+    const tmpName = `.cleardiff-rename-${nonce}-${seq}.tmp`;
+    try {
+      const tmpPath = await renamePathWeb(pair.srcPath, tmpName);
+      staged.push({ idx: pair.idx, origName: pair.oldName, tmpPath, newName: pair.newName });
+    } catch (err) {
+      // Roll back already-staged items in reverse order
+      for (let k = staged.length - 1; k >= 0; k--) {
+        try {
+          await renamePathWeb(staged[k].tmpPath, staged[k].origName);
+        } catch {
+          // best-effort rollback
+        }
+      }
+      report.errors.push(`${pair.oldName}: ${err instanceof Error ? err.message : String(err)}`);
+      return report;
+    }
+  }
+
+  // Phase 2: move staged temp paths to final target names
+  for (const st of staged) {
+    try {
+      await renamePathWeb(st.tmpPath, st.newName);
+      report.renamedCount++;
+    } catch (err) {
+      try {
+        await renamePathWeb(st.tmpPath, st.origName);
+      } catch {
+        // best-effort rollback
+      }
+      report.errors.push(
+        `${st.origName} -> ${st.newName}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return report;
+}
+
+/** Captures a folder (or archive) into a `.cdsnap` compatible `FolderSnapshotWeb` object. */
+export async function createFolderSnapshotWeb(
+  root: string,
+  includeHashes: boolean,
+  opts: FolderCompareOptions,
+  signal?: AbortSignal,
+): Promise<FolderSnapshotWeb> {
+  const { entries: scanned } = await scanFolderWeb(root, signal);
+  const includeMasks = compileMaskList(opts.includeMasks ?? []);
+  const excludeMasks = compileMaskList(opts.excludeMasks ?? []);
+  const out: FolderSnapshotEntryWeb[] = [];
+
+  for (const item of scanned.values()) {
+    if (signal?.aborted || harmonyIsScanCancelled()) throw createAbortError();
+    const parts = item.relPath.split('/');
+    const depth = parts.length - 1;
+    if (opts.maxDepth != null && depth >= opts.maxDepth) continue;
+    const name = parts[parts.length - 1];
+    if (excludeMasks.length > 0 && matchesCompiledMasks(item.relPath, name, excludeMasks)) continue;
+    if (!item.isDir && includeMasks.length > 0 && !matchesCompiledMasks(item.relPath, name, includeMasks)) {
+      continue;
+    }
+    let crc32: number | null = item.crc32 ?? null;
+    let sha256: string | null = item.sha256 ?? null;
+    if (includeHashes && !item.isDir && !item.isSnapshotEntry) {
+      try {
+        if (!sha256) {
+          sha256 = item.fullPath.includes('!/')
+            ? await sha256BytesWeb(await readFolderEntryBytesWeb(item.fullPath))
+            : await hashFileStreamingWeb(item.fullPath, item.size, signal);
+        }
+        if (crc32 == null && item.size <= 16 * 1024 * 1024) {
+          crc32 = computeCrc32Web(await readFolderEntryBytesWeb(item.fullPath));
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+      }
+    }
+    out.push({
+      relPath: item.relPath,
+      isDir: item.isDir,
+      size: item.isDir ? 0 : item.size,
+      modifiedMs: item.modifiedMs,
+      ...(crc32 != null ? { crc32 } : {}),
+      ...(sha256 ? { sha256 } : {}),
+    });
+  }
+  out.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
+  return {
+    format: SNAPSHOT_FORMAT_WEB,
+    version: SNAPSHOT_VERSION_WEB,
+    rootLabel: root,
+    createdAt: new Date().toISOString(),
+    includeHashes,
+    entries: out,
+  };
 }
 

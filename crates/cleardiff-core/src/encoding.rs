@@ -150,10 +150,64 @@ fn resolve_encoding(name: &str) -> (&'static Encoding, &'static str, bool) {
     }
 }
 
-/// Decodes raw bytes preserving the original line endings (`\r\n`, `\r`, `\n`),
-/// along with detected encoding, BOM flag, and line-ending classification.
-pub fn decode_bytes_raw(
+/// Trims at most 3 trailing incomplete UTF-8 lead/continuation bytes when a byte slice ends
+/// mid-character (such as at a fixed 64 KB probe boundary or window byte cap).
+///
+/// Complete valid UTF-8 characters at the end of `bytes` are never truncated, and invalid
+/// non-UTF-8 byte sequences (e.g. overlong prefixes, surrogates, or isolated continuation bytes)
+/// are returned unchanged so non-UTF-8 encodings are never misclassified as UTF-8.
+pub fn trim_incomplete_trailing_utf8(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 || bytes[len - 1] < 0x80 {
+        return bytes;
+    }
+
+    // Walk backwards past at most 3 trailing UTF-8 continuation bytes (`10xxxxxx`).
+    let mut i = len;
+    let min_idx = len.saturating_sub(3);
+    while i > min_idx && (bytes[i - 1] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    if i == 0 {
+        return bytes;
+    }
+
+    let lead_idx = i - 1;
+    let lead = bytes[lead_idx];
+    let expected_len = match lead {
+        0xC2..=0xDF => 2usize,
+        0xE0..=0xEF => 3usize,
+        0xF0..=0xF4 => 4usize,
+        _ => return bytes,
+    };
+
+    let actual_len = len - lead_idx;
+    if actual_len >= expected_len {
+        return bytes;
+    }
+
+    // Validate the second byte (if present) against RFC 3629 UTF-8 constraints so overlong,
+    // surrogate, or out-of-range prefixes are not treated as valid partial UTF-8.
+    if actual_len >= 2 {
+        let b1 = bytes[lead_idx + 1];
+        let valid_second = match lead {
+            0xE0 => (0xA0..=0xBF).contains(&b1),
+            0xED => (0x80..=0x9F).contains(&b1),
+            0xF0 => (0x90..=0xBF).contains(&b1),
+            0xF4 => (0x80..=0x8F).contains(&b1),
+            _ => (0x80..=0xBF).contains(&b1),
+        };
+        if !valid_second {
+            return bytes;
+        }
+    }
+
+    &bytes[..lead_idx]
+}
+
+fn decode_bytes_raw_probe(
     raw: &[u8],
+    is_eof: bool,
     encoding_override: Option<&str>,
 ) -> (String, String, bool, LineEnding) {
     let (enc, label, has_bom, slice) = if let Some(ov) = encoding_override {
@@ -167,32 +221,66 @@ pub fn decode_bytes_raw(
         } else {
             raw
         };
+        let safe_slice = if is_eof {
+            stripped
+        } else if e == UTF_8 {
+            trim_incomplete_trailing_utf8(stripped)
+        } else if e == UTF_16LE || e == UTF_16BE {
+            &stripped[..stripped.len() & !1]
+        } else {
+            stripped
+        };
         (
             e,
             lbl.to_string(),
             wants_bom || stripped.len() != raw.len(),
-            stripped,
+            safe_slice,
         )
     } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        (UTF_8, "UTF-8".to_string(), true, &raw[3..])
-    } else if raw.starts_with(&[0xFF, 0xFE]) {
-        (UTF_16LE, "UTF-16 LE".to_string(), true, &raw[2..])
-    } else if raw.starts_with(&[0xFE, 0xFF]) {
-        (UTF_16BE, "UTF-16 BE".to_string(), true, &raw[2..])
-    } else if std::str::from_utf8(raw).is_ok() {
-        (UTF_8, "UTF-8".to_string(), false, raw)
-    } else {
-        let mut detector = EncodingDetector::new();
-        detector.feed(raw, true);
-        let guessed = detector.guess(None, true);
-        let lbl = if guessed == GB18030 || guessed == GBK {
-            "GB18030"
-        } else if guessed == WINDOWS_1252 {
-            "Windows-1252"
+        let body = &raw[3..];
+        let safe_body = if is_eof {
+            body
         } else {
-            guessed.name()
+            trim_incomplete_trailing_utf8(body)
         };
-        (guessed, lbl.to_string(), false, raw)
+        (UTF_8, "UTF-8".to_string(), true, safe_body)
+    } else if raw.starts_with(&[0xFF, 0xFE]) {
+        let body = &raw[2..];
+        let safe_body = if is_eof {
+            body
+        } else {
+            &body[..body.len() & !1]
+        };
+        (UTF_16LE, "UTF-16 LE".to_string(), true, safe_body)
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        let body = &raw[2..];
+        let safe_body = if is_eof {
+            body
+        } else {
+            &body[..body.len() & !1]
+        };
+        (UTF_16BE, "UTF-16 BE".to_string(), true, safe_body)
+    } else {
+        let candidate = if is_eof {
+            raw
+        } else {
+            trim_incomplete_trailing_utf8(raw)
+        };
+        if std::str::from_utf8(candidate).is_ok() {
+            (UTF_8, "UTF-8".to_string(), false, candidate)
+        } else {
+            let mut detector = EncodingDetector::new();
+            detector.feed(candidate, is_eof);
+            let guessed = detector.guess(None, true);
+            let lbl = if guessed == GB18030 || guessed == GBK {
+                "GB18030"
+            } else if guessed == WINDOWS_1252 {
+                "Windows-1252"
+            } else {
+                guessed.name()
+            };
+            (guessed, lbl.to_string(), false, candidate)
+        }
     };
 
     let (decoded, _, _) = enc.decode(slice);
@@ -200,12 +288,24 @@ pub fn decode_bytes_raw(
     (decoded.into_owned(), label, has_bom, line_ending)
 }
 
-/// Decodes raw bytes into normalized LF text along with detected encoding & BOM metadata.
-pub fn decode_bytes(
+/// Decodes raw bytes preserving the original line endings (`\r\n`, `\r`, `\n`),
+/// along with detected encoding, BOM flag, and line-ending classification.
+pub fn decode_bytes_raw(
     raw: &[u8],
     encoding_override: Option<&str>,
 ) -> (String, String, bool, LineEnding) {
-    let (decoded, label, has_bom, line_ending) = decode_bytes_raw(raw, encoding_override);
+    decode_bytes_raw_probe(raw, true, encoding_override)
+}
+
+/// Decodes a prefix probe slice (which may end mid-character when `!is_eof`) into normalized LF
+/// text along with detected encoding, BOM flag, and line-ending metadata.
+pub fn decode_bytes_probe(
+    probe: &[u8],
+    is_eof: bool,
+    encoding_override: Option<&str>,
+) -> (String, String, bool, LineEnding) {
+    let (decoded, label, has_bom, line_ending) =
+        decode_bytes_raw_probe(probe, is_eof, encoding_override);
     // Avoid 2x full-file String clones when the file is already pure LF (most source files).
     let normalized = match line_ending {
         LineEnding::Lf => decoded,
@@ -214,6 +314,14 @@ pub fn decode_bytes(
         LineEnding::Mixed => decoded.replace("\r\n", "\n").replace('\r', "\n"),
     };
     (normalized, label, has_bom, line_ending)
+}
+
+/// Decodes raw bytes into normalized LF text along with detected encoding & BOM metadata.
+pub fn decode_bytes(
+    raw: &[u8],
+    encoding_override: Option<&str>,
+) -> (String, String, bool, LineEnding) {
+    decode_bytes_probe(raw, true, encoding_override)
 }
 
 /// Encodes text back to raw bytes with specified encoding, BOM, and line endings.
@@ -524,5 +632,79 @@ mod tests {
         assert!(is_probably_binary(&[
             0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00
         ]));
+    }
+
+    #[test]
+    fn trims_incomplete_trailing_utf8_without_cutting_complete_chars() {
+        // Complete sequences stay intact (1-, 2-, 3-, and 4-byte UTF-8).
+        assert_eq!(trim_incomplete_trailing_utf8(b""), b"");
+        assert_eq!(trim_incomplete_trailing_utf8(b"ascii"), b"ascii");
+        let two = "café".as_bytes();
+        assert_eq!(trim_incomplete_trailing_utf8(two), two);
+        let three = "中文".as_bytes();
+        assert_eq!(trim_incomplete_trailing_utf8(three), three);
+        let four = "a😀".as_bytes();
+        assert_eq!(trim_incomplete_trailing_utf8(four), four);
+
+        // Incomplete trailing 2-, 3-, and 4-byte sequences are stripped cleanly.
+        assert_eq!(
+            trim_incomplete_trailing_utf8(&two[..two.len() - 1]),
+            b"caf".as_slice()
+        );
+        assert_eq!(trim_incomplete_trailing_utf8(&three[..4]), "中".as_bytes());
+        assert_eq!(trim_incomplete_trailing_utf8(&three[..5]), "中".as_bytes());
+        assert_eq!(trim_incomplete_trailing_utf8(&four[..2]), b"a".as_slice());
+        assert_eq!(trim_incomplete_trailing_utf8(&four[..3]), b"a".as_slice());
+        assert_eq!(trim_incomplete_trailing_utf8(&four[..4]), b"a".as_slice());
+
+        // Invalid overlong / surrogate / stray continuation bytes are NOT falsely stripped.
+        assert_eq!(trim_incomplete_trailing_utf8(&[0x80]), [0x80u8].as_slice());
+        assert_eq!(
+            trim_incomplete_trailing_utf8(&[0xE0, 0x80]),
+            [0xE0u8, 0x80].as_slice()
+        );
+        assert_eq!(
+            trim_incomplete_trailing_utf8(&[0xED, 0xA0]),
+            [0xEDu8, 0xA0].as_slice()
+        );
+        assert_eq!(
+            trim_incomplete_trailing_utf8(&[0xF0, 0x80]),
+            [0xF0u8, 0x80].as_slice()
+        );
+        assert_eq!(
+            trim_incomplete_trailing_utf8(&[0xF4, 0x90]),
+            [0xF4u8, 0x90].as_slice()
+        );
+    }
+
+    #[test]
+    fn probe_at_65536_byte_cjk_utf8_boundary_detects_utf8_cleanly() {
+        // 65,536 % 3 == 1, so repeating a 3-byte CJK character slices right after byte 1 of a char.
+        let mut full = String::with_capacity(70_000);
+        for _ in 0..23_000 {
+            full.push('中');
+        }
+        let bytes = full.as_bytes();
+        assert!(bytes.len() > 65_536);
+
+        // Cut at 65,536 (1 trailing lead byte of 3-byte char) and 65,537 (2 trailing bytes).
+        let (decoded1, enc1, bom1, _) = decode_bytes_probe(&bytes[..65_536], false, None);
+        assert_eq!(enc1, "UTF-8");
+        assert!(!bom1);
+        assert!(!decoded1.contains('\u{FFFD}'));
+        assert_eq!(decoded1.len(), 65_535);
+
+        let (decoded2, enc2, bom2, _) = decode_bytes_probe(&bytes[..65_537], false, None);
+        assert_eq!(enc2, "UTF-8");
+        assert!(!bom2);
+        assert!(!decoded2.contains('\u{FFFD}'));
+        assert_eq!(decoded2.len(), 65_535);
+
+        // Non-EOF GB18030 probe still detects GB18030 accurately.
+        let gb_sample = "明镜比对大文件中文编码检测测试\n".repeat(2_200);
+        let gb_bytes = encode_text(&gb_sample, "GB18030", "LF", false);
+        assert!(gb_bytes.len() > 65_536);
+        let (_, gb_enc, _, _) = decode_bytes_probe(&gb_bytes[..65_536], false, None);
+        assert_eq!(gb_enc, "GB18030");
     }
 }

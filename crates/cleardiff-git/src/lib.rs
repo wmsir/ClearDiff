@@ -1,5 +1,6 @@
 pub mod diff;
 pub mod ops;
+pub mod pure_git_fallback;
 pub mod repo;
 
 use serde::{Deserialize, Serialize};
@@ -7,13 +8,21 @@ use serde::{Deserialize, Serialize};
 pub use diff::{
     checkout_git_file, compare_git_commit, compare_git_refs, export_git_diff_html,
     export_git_diff_html_localized, export_git_diff_patch, get_git_file_blame,
-    get_git_file_history, read_git_conflict_stages, read_git_file_content,
+    get_git_file_history, parse_git_lfs_pointer, read_git_conflict_stages, read_git_file_content,
 };
 pub use ops::{
-    compare_git_refs_merge_base, find_git_merge_base, get_git_status_entries, search_git_commits,
-    stage_git_file, unstage_git_file,
+    compare_git_refs_merge_base, find_git_merge_base, get_git_status_entries, git_commit_staged,
+    git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_pop, git_stash_push,
+    search_git_commits, stage_git_file, unstage_git_file,
 };
-pub use repo::{build_git_external_tool_entries, configure_git_external_tool, inspect_git_repo};
+pub use pure_git_fallback::{
+    inspect_repo_fallback, parse_git_index, read_blob_fallback, read_loose_object, resolve_git_dir,
+    GitIndexEntry,
+};
+pub use repo::{
+    build_git_external_tool_entries, configure_git_external_tool, git_list_submodules,
+    inspect_git_repo,
+};
 
 /// Special virtual Git ref representing the current working directory on disk.
 pub const REF_WORKING_TREE: &str = "WORKING_TREE";
@@ -93,6 +102,33 @@ pub enum GitFileStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitCommitResult {
+    pub hash: String,
+    pub short_hash: String,
+    pub branch: String,
+    pub summary: String,
+    pub amended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLfsPointer {
+    pub oid: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSubmoduleStatus {
+    pub path: String,
+    pub commit_hash: String,
+    pub describe: Option<String>,
+    /// `"clean" | "uninitialized" | "modified" | "conflict"`
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitChangedFile {
     pub path: String,
     pub old_path: Option<String>,
@@ -100,6 +136,12 @@ pub struct GitChangedFile {
     pub additions: usize,
     pub deletions: usize,
     pub is_binary: bool,
+    #[serde(default)]
+    pub is_lfs_pointer: bool,
+    #[serde(default)]
+    pub lfs_oid: Option<String>,
+    #[serde(default)]
+    pub lfs_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -986,5 +1028,157 @@ mod tests {
         };
         let html = export_git_diff_html(Path::new("/tmp/repo"), &fake_res);
         assert!(html.contains("Merge-Base:") && html.contains("测试中文哈希值A"));
+    }
+
+    #[test]
+    fn commits_staged_changes_stages_hunks_and_manages_stashes_safely() {
+        let repo = TempGitRepo::new();
+        repo.write(
+            "demo.txt",
+            "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n",
+        );
+        repo.git(&["add", "demo.txt"]);
+
+        // 1. git_commit_staged with multiline message containing quotes and dash flags
+        assert!(git_commit_staged(repo.path(), "   \n ", false).is_err());
+        let commit1 = git_commit_staged(
+            repo.path(),
+            "feat: initial --safe \"commit\"\n\nBody line with `ticks` and 中文",
+            false,
+        )
+        .expect("commit staged");
+        assert_eq!(commit1.hash.len(), 40);
+        assert_eq!(commit1.branch, "main");
+        assert_eq!(commit1.summary, "feat: initial --safe \"commit\"");
+        assert!(!commit1.amended);
+
+        // Amend the commit message
+        let amended = git_commit_staged(repo.path(), "feat: amended title", true)
+            .expect("amend commit");
+        assert!(amended.amended);
+        assert_eq!(amended.summary, "feat: amended title");
+        assert_ne!(amended.hash, commit1.hash);
+
+        // 2. git_stage_hunk: stage only the first hunk, then reverse-unstage it
+        repo.write(
+            "demo.txt",
+            "line 1 edited\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8 edited\n",
+        );
+        let single_hunk = "\
+diff --git a/demo.txt b/demo.txt
+--- a/demo.txt
++++ b/demo.txt
+@@ -1 +1 @@
+-line 1
++line 1 edited
+";
+        git_stage_hunk(repo.path(), single_hunk, false).expect("stage single hunk");
+        let staged_doc =
+            read_git_file_content(repo.path(), REF_INDEX, "demo.txt").expect("read index");
+        assert!(staged_doc.content.contains("line 1 edited"));
+        assert!(!staged_doc.content.contains("line 8 edited"));
+
+        // Reverse unstage that hunk
+        git_stage_hunk(repo.path(), single_hunk, true).expect("reverse unstage hunk");
+        let unstaged_doc =
+            read_git_file_content(repo.path(), REF_INDEX, "demo.txt").expect("read index after reverse");
+        assert!(!unstaged_doc.content.contains("line 1 edited"));
+
+        // Reject unsafe patch headers attempting traversal or .git modification
+        let bad_patch = "--- a/../escape.txt\n+++ b/../escape.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        assert!(git_stage_hunk(repo.path(), bad_patch, false).is_err());
+        let bad_git_patch = "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n";
+        assert!(git_stage_hunk(repo.path(), bad_git_patch, false).is_err());
+
+        // 3. Stash push (including untracked), apply, drop, push + pop, and strict stash_ref validation
+        repo.write("untracked_wip.txt", "wip untracked\n");
+        let push_msg = git_stash_push(repo.path(), Some("my wip stash"), true)
+            .expect("stash push with untracked");
+        assert!(!push_msg.is_empty());
+        assert!(!repo.path().join("untracked_wip.txt").exists());
+
+        for bad_ref in [
+            "",
+            "HEAD",
+            "stash@{-1}",
+            "stash@{0};rm -rf /",
+            "--all",
+            "stash@{abc}",
+            "stash@{0} extra",
+        ] {
+            assert!(git_stash_apply(repo.path(), bad_ref).is_err());
+            assert!(git_stash_pop(repo.path(), bad_ref).is_err());
+            assert!(git_stash_drop(repo.path(), bad_ref).is_err());
+        }
+
+        git_stash_apply(repo.path(), "stash@{0}").expect("stash apply");
+        assert!(repo.path().join("untracked_wip.txt").is_file());
+        git_stash_drop(repo.path(), "stash@{0}").expect("stash drop");
+
+        let info_after_drop = inspect_git_repo(repo.path()).expect("inspect after drop");
+        assert!(info_after_drop.stashes.is_empty());
+
+        // Push again and pop
+        git_stash_push(repo.path(), None, true).expect("second stash push");
+        git_stash_pop(repo.path(), "stash@{0}").expect("stash pop");
+        assert!(repo.path().join("untracked_wip.txt").is_file());
+        let info_after_pop = inspect_git_repo(repo.path()).expect("inspect after pop");
+        assert!(info_after_pop.stashes.is_empty());
+    }
+
+    #[test]
+    fn detects_lfs_pointers_in_compare_git_refs_and_parses_submodules() {
+        let repo = TempGitRepo::new();
+        let lfs_body = "\
+version https://git-lfs.github.com/spec/v1
+oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393
+size 123456
+";
+        let ptr = parse_git_lfs_pointer(lfs_body.as_bytes()).expect("parse lfs pointer");
+        assert_eq!(
+            ptr.oid,
+            "sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393"
+        );
+        assert_eq!(ptr.size, 123_456);
+        assert!(parse_git_lfs_pointer(b"normal text file\n").is_none());
+
+        repo.write("plain.txt", "hello\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Base"]);
+
+        repo.write("assets/weights.bin", lfs_body);
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Add LFS pointer"]);
+
+        let cmp = compare_git_refs(repo.path(), "HEAD~1", "HEAD").expect("compare LFS commit");
+        let lfs_file = cmp
+            .files
+            .iter()
+            .find(|f| f.path == "assets/weights.bin")
+            .expect("lfs file in diff");
+        assert!(lfs_file.is_lfs_pointer);
+        assert_eq!(lfs_file.lfs_oid.as_deref(), Some(ptr.oid.as_str()));
+        assert_eq!(lfs_file.lfs_size, Some(123_456));
+
+        // Submodule status parser covers all four status prefixes
+        let sample = "\
+ 0123456789abcdef0123456789abcdef01234567 libs/clean (v1.2.3)
+-fedcba9876543210fedcba9876543210fedcba98 libs/uninit
++1111111111111111111111111111111111111111 libs/dirty (heads/dev)
+U2222222222222222222222222222222222222222 libs/conflict
+";
+        let subs = repo::parse_submodule_status(sample);
+        assert_eq!(subs.len(), 4);
+        assert_eq!(subs[0].status, "clean");
+        assert_eq!(subs[0].path, "libs/clean");
+        assert_eq!(subs[0].describe.as_deref(), Some("v1.2.3"));
+        assert_eq!(subs[1].status, "uninitialized");
+        assert_eq!(subs[1].describe, None);
+        assert_eq!(subs[2].status, "modified");
+        assert_eq!(subs[2].describe.as_deref(), Some("heads/dev"));
+        assert_eq!(subs[3].status, "conflict");
+
+        // Repo without submodules returns empty list cleanly
+        assert!(git_list_submodules(repo.path()).unwrap().is_empty());
     }
 }

@@ -6,11 +6,14 @@ import type {
   ArchiveWriteSummary,
   AuditLogEntry,
   AuditVerifyReport,
+  AwsProfileCredentials,
   BatchRenameOptions,
   BatchRenameReport,
+  BinaryStructureReport,
   CliLaunchArgs,
   CopyToFolderReport,
   DemoPathsDto,
+  DirectoryPatchResult,
   DuplicateGroup,
   EffectivePolicyDto,
   ExternalImportSummaryDto,
@@ -22,16 +25,21 @@ import type {
   FolderMergeReport,
   GitBlameLine,
   GitCommitInfo,
+  GitCommitResult,
   GitCompareResult,
   GitConflictStages,
   GitRepoInfo,
   GitStatusEntry,
+  GitSubmoduleStatus,
   HexAlignedScan,
+  HexAlignedScanOptions,
   HexBytePatch,
   HexDiffRange,
   HexDualSlice,
+  HexEditOp,
+  HexEditResult,
   HexPageResult,
-  HexResyncOptions,
+  HexScanOptions,
   HexScanSummary,
   IdeIntegrationSnippetDto,
   IdeVcsIntegrationReport,
@@ -40,9 +48,16 @@ import type {
   ImageCompareOptions,
   ImageCompareResult,
   ImageMetadataCompare,
+  KnownHostEntry,
+  LargeTextEditSummary,
+  LargeTextLineEdit,
+  LargeTextPatchSummary,
+  LargeTextSearchResult,
   LargeTextWindowPair,
+  LicenseImportIntent,
   LicenseStatusDto,
   MergeOptions,
+  NestedArchiveEntry,
   OcrEngineInfo,
   OcrResult,
   PatchApplyOptions,
@@ -63,18 +78,23 @@ import type {
   SemanticDiffResult,
   SessionKind,
   SessionStoreData,
+  SheetDiffSummary,
   ShellMenuStatus,
   SignedCrlPayload,
+  SshConfigHint,
   StoreKitEntitlementStatus,
   StoreKitProduct,
   StoreKitPurchaseResult,
   SyncActionItem,
   SyncExecutionReport,
+  SyncOptions,
   SyncPlan,
   SyncPreset,
   TableCellEdit,
   TableCompareOptions,
   TableCompareResult,
+  TableEditResult,
+  TableStructuralEdit,
   TextDiffOptions,
   TextDiffResult,
   TextFileDocument,
@@ -350,6 +370,11 @@ export async function drainPendingOpenCompares(): Promise<CliLaunchArgs[]> {
   return invoke<CliLaunchArgs[]>('drain_pending_open_compares_cmd');
 }
 
+export async function drainPendingLicenseImports(): Promise<LicenseImportIntent[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LicenseImportIntent[]>('drain_pending_license_imports_cmd');
+}
+
 /**
  * Returns false when the current runtime intentionally withholds background OS clipboard read
  * (e.g. HarmonyOS PC zero-clipboard-permission mode), so views can show a manual Ctrl+V prompt.
@@ -363,8 +388,8 @@ export function canReadClipboard(): boolean {
 }
 
 /**
- * Reads plain text from the OS clipboard natively on desktop (Tauri `arboard`)
- * so Chromium/WebView2 never pops up a `http://tauri.localhost` permission prompt.
+ * Reads plain text from the OS clipboard natively on desktop and HarmonyOS,
+ * falling back cleanly to browser clipboard APIs on web previews.
  */
 export async function readClipboardText(): Promise<string> {
   if (isTauriRuntime()) {
@@ -372,12 +397,9 @@ export async function readClipboardText(): Promise<string> {
   }
   const harmony = getHarmonyBridge();
   if (harmony) {
-    if (typeof harmony.readClipboardText === 'function') {
-      const res = await harmony.readClipboardText();
-      return typeof res === 'string' ? res : '';
-    }
-    // 零后台剪贴板权限模式：直接返回空串，由用户在工作区主动按 Ctrl+V 粘贴，不触发权限拒绝日志
-    return '';
+    const web = await loadWebEngine();
+    const res = await web.harmonyReadClipboardText();
+    return res ?? '';
   }
   if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
     return navigator.clipboard.readText();
@@ -727,16 +749,18 @@ export async function readTextFile(
   path: string,
   encodingOverrideOrOptions?: string | TextReadOptions | null,
   pdfPassword?: string | null,
-  extractOptions?: Omit<TextReadOptions, 'encodingOverride' | 'pdfPassword'> | null,
+  extractOptions?: Omit<TextReadOptions, 'encodingOverride' | 'pdfPassword' | 'archivePassword'> | null,
 ): Promise<TextFileDocument> {
   let encodingOverride: string | null = null;
   let resolvedPdfPassword: string | null = pdfPassword ?? null;
-  let resolvedExtract: Omit<TextReadOptions, 'encodingOverride' | 'pdfPassword'> | null =
+  let resolvedArchivePassword: string | null = null;
+  let resolvedExtract: Omit<TextReadOptions, 'encodingOverride' | 'pdfPassword' | 'archivePassword'> | null =
     extractOptions ?? null;
 
   if (encodingOverrideOrOptions && typeof encodingOverrideOrOptions === 'object') {
     encodingOverride = encodingOverrideOrOptions.encodingOverride ?? null;
     resolvedPdfPassword = encodingOverrideOrOptions.pdfPassword ?? resolvedPdfPassword;
+    resolvedArchivePassword = encodingOverrideOrOptions.archivePassword ?? null;
     resolvedExtract = {
       includeCommentsAndHeaders: encodingOverrideOrOptions.includeCommentsAndHeaders,
       includeFormatting: encodingOverrideOrOptions.includeFormatting,
@@ -765,6 +789,7 @@ export async function readTextFile(
       encodingOverride,
       pdfPassword: resolvedPdfPassword,
       extractOptions: hasExtractOpts ? resolvedExtract : null,
+      archivePassword: resolvedArchivePassword,
     });
   }
   const web = await loadWebEngine();
@@ -876,6 +901,30 @@ export async function applyPatchText(
   return mod.applyPatchText(original, patchText, fileIndex, options);
 }
 
+export const applyUnifiedPatch = applyPatchText;
+
+export async function applyPatchToDirectory(
+  rootDir: string,
+  patchText: string,
+  dryRun = false,
+  reverse = false,
+): Promise<DirectoryPatchResult> {
+  if (isTauriRuntime()) {
+    return invoke<DirectoryPatchResult>('apply_patch_to_directory_cmd', {
+      rootDir,
+      patchText,
+      dryRun,
+      reverse,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '目录级原子批量补丁应用仅在桌面客户端中提供',
+      'Atomic multi-file directory patching requires the desktop client',
+    ),
+  );
+}
+
 export async function exportUnifiedPatch(
   leftLabel: string,
   rightLabel: string,
@@ -922,6 +971,7 @@ export async function exportTextDiffHtml(
 
 export interface FolderCompareRunHooks {
   signal?: AbortSignal;
+  jobId?: string;
   onProgress?: (done: number, total: number, currentRel: string) => void;
   /** Optional (web/Harmony engine only): fired after each side's folder scan finishes */
   onScanProgress?: (scanned: number, root: string, rootsDone: number) => void;
@@ -943,9 +993,17 @@ function makeAbortError(): Error {
 }
 
 export async function cancelScanJob(jobId: string): Promise<boolean> {
-  if (!isTauriRuntime() || !jobId.trim()) return false;
+  if (!jobId.trim()) return false;
+  if (isTauriRuntime()) {
+    try {
+      return await invoke<boolean>('cancel_scan_job_cmd', { jobId });
+    } catch {
+      return false;
+    }
+  }
   try {
-    return await invoke<boolean>('cancel_scan_job_cmd', { jobId });
+    const web = await loadWebEngine();
+    return web.cancelScanJobWeb(jobId);
   } catch {
     return false;
   }
@@ -1030,18 +1088,28 @@ export async function executeFolderSync(
   leftRoot: string,
   rightRoot: string,
   items: SyncActionItem[],
-  permanentDelete?: boolean,
+  permanentDeleteOrOptions?: boolean | SyncOptions,
 ): Promise<SyncExecutionReport> {
+  const opts: SyncOptions =
+    typeof permanentDeleteOrOptions === 'boolean'
+      ? { permanentDelete: permanentDeleteOrOptions }
+      : (permanentDeleteOrOptions ?? {});
   if (isTauriRuntime()) {
     return invoke<SyncExecutionReport>('execute_folder_sync_cmd', {
       leftRoot,
       rightRoot,
       items,
-      permanentDelete: permanentDelete ?? null,
+      permanentDelete: opts.permanentDelete ?? null,
+      backupDir: opts.backupDir ?? null,
+      syncPermissions: opts.syncPermissions ?? null,
     });
   }
   const web = await loadWebEngine();
-  return web.executeFolderSyncWeb(leftRoot, rightRoot, items);
+  const permanent = Boolean(opts.permanentDelete);
+  return web.executeFolderSyncWeb(leftRoot, rightRoot, items, {
+    permanentDelete: permanent,
+    useTrash: !permanent,
+  });
 }
 
 export async function compareFoldersThreeWay(
@@ -1065,12 +1133,15 @@ export async function compareFoldersThreeWay(
 export async function executeFolderMerge(
   plan: FolderMergePlan,
   outputDir: string,
+  options?: { useTrash?: boolean },
 ): Promise<FolderMergeReport> {
   if (isTauriRuntime()) {
     return invoke<FolderMergeReport>('execute_folder_merge_cmd', { plan, outputDir });
   }
   const web = await loadWebEngine();
-  return web.executeFolderMergeWeb(plan, outputDir);
+  return web.executeFolderMergeWeb(plan, outputDir, {
+    useTrash: options?.useTrash !== undefined ? options.useTrash : !plan.permanentDelete,
+  });
 }
 
 export async function copyPath(src: string, dst: string): Promise<number> {
@@ -1087,7 +1158,7 @@ export async function deletePath(target: string, permanent?: boolean): Promise<v
     return;
   }
   const web = await loadWebEngine();
-  await web.deletePathWeb(target);
+  await web.deletePathWithTrashWeb(target, !permanent);
 }
 
 export async function touchPath(target: string, timestampMs?: number | null): Promise<void> {
@@ -1265,25 +1336,107 @@ export async function compareTableFiles(
   leftPath: string,
   rightPath: string,
   options: TableCompareOptions,
+  archivePassword?: string | null,
 ): Promise<TableCompareResult> {
   if (isTauriRuntime()) {
     return invoke<TableCompareResult>('compare_table_files_cmd', {
       leftPath,
       rightPath,
       options,
+      archivePassword: archivePassword ?? null,
     });
   }
-  const isLegacyBinarySheet = (p: string) => /\.(xls|xlsb|ods)$/i.test(p.trim());
+  const isLegacyBinarySheet = (p: string) => /\.(xls|xlsb)$/i.test(p.trim());
   if (isLegacyBinarySheet(leftPath) || isLegacyBinarySheet(rightPath)) {
     throw new Error(
       trIpc(
-        '当前离线工作台直接支持 .xlsx / CSV / TSV / JSON 表格对比；旧版二进制 .xls/.ods 请先另存为 .xlsx 或 CSV 后载入',
-        '.xlsx, CSV, TSV, and JSON files are supported directly here; please save legacy .xls/.ods files as .xlsx or CSV first.',
+        '当前离线工作台直接支持 .xlsx / .ods / CSV / TSV / JSON 表格对比；旧版二进制 .xls/.xlsb 请先另存为 .xlsx 或 CSV 后载入',
+        '.xlsx, .ods, CSV, TSV, and JSON files are supported directly here; please save legacy .xls/.xlsb files as .xlsx or CSV first.',
       ),
     );
   }
   const web = await loadWebEngine();
   return web.compareTableFilesWeb(leftPath, rightPath, options);
+}
+
+export async function compareWorkbookSheets(
+  leftPath: string,
+  rightPath: string,
+  options?: TableCompareOptions | null,
+  archivePassword?: string | null,
+): Promise<SheetDiffSummary[]> {
+  if (isTauriRuntime()) {
+    return invoke<SheetDiffSummary[]>('compare_workbook_sheets_cmd', {
+      leftPath,
+      rightPath,
+      options: options ?? null,
+      archivePassword: archivePassword ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const baseOpts: TableCompareOptions = options ?? {
+    hasHeader: true,
+    keyColumns: [],
+    ignoreCase: false,
+    ignoreWhitespace: false,
+  };
+  const first = await web.compareTableFilesWeb(leftPath, rightPath, baseOpts);
+  const leftSheets = first.leftSheets ?? [];
+  const rightSheets = first.rightSheets ?? [];
+  if (leftSheets.length === 0 && rightSheets.length === 0) {
+    const diffs =
+      first.stats.diffRows + first.stats.leftOnlyRows + first.stats.rightOnlyRows;
+    return [
+      {
+        sheetName: 'Sheet1',
+        status: diffs === 0 ? 'equal' : 'modified',
+        diffRows: diffs,
+        leftRows: first.stats.sameRows + first.stats.diffRows + first.stats.leftOnlyRows,
+        rightRows: first.stats.sameRows + first.stats.diffRows + first.stats.rightOnlyRows,
+      },
+    ];
+  }
+  const rightSet = new Set(rightSheets);
+  const leftSet = new Set(leftSheets);
+  const ordered = [...leftSheets, ...rightSheets.filter((s) => !leftSet.has(s))];
+  const out: SheetDiffSummary[] = [];
+  for (const sheetName of ordered) {
+    const hasL = leftSet.has(sheetName);
+    const hasR = rightSet.has(sheetName);
+    if (hasL && !hasR) {
+      const res = await web.compareTableFilesWeb(leftPath, rightPath, {
+        ...baseOpts,
+        leftSheet: sheetName,
+        rightSheet: rightSheets[0] ?? null,
+      });
+      const leftRows = res.stats.sameRows + res.stats.diffRows + res.stats.leftOnlyRows;
+      out.push({ sheetName, status: 'leftOnly', diffRows: leftRows, leftRows, rightRows: 0 });
+    } else if (!hasL && hasR) {
+      const res = await web.compareTableFilesWeb(leftPath, rightPath, {
+        ...baseOpts,
+        leftSheet: leftSheets[0] ?? null,
+        rightSheet: sheetName,
+      });
+      const rightRows = res.stats.sameRows + res.stats.diffRows + res.stats.rightOnlyRows;
+      out.push({ sheetName, status: 'rightOnly', diffRows: rightRows, leftRows: 0, rightRows });
+    } else {
+      const res = await web.compareTableFilesWeb(leftPath, rightPath, {
+        ...baseOpts,
+        leftSheet: sheetName,
+        rightSheet: sheetName,
+      });
+      const diffRows =
+        res.stats.diffRows + res.stats.leftOnlyRows + res.stats.rightOnlyRows;
+      out.push({
+        sheetName,
+        status: diffRows === 0 ? 'equal' : 'modified',
+        diffRows,
+        leftRows: res.stats.sameRows + res.stats.diffRows + res.stats.leftOnlyRows,
+        rightRows: res.stats.sameRows + res.stats.diffRows + res.stats.rightOnlyRows,
+      });
+    }
+  }
+  return out;
 }
 
 export async function compareTableTexts(
@@ -1309,6 +1462,7 @@ export async function saveTableCellEdits(
   delimiter: string | null,
   hasHeader: boolean,
   edits: TableCellEdit[],
+  sheetName?: string | null,
 ): Promise<number> {
   if (isTauriRuntime()) {
     return invoke<number>('save_table_cell_edits_cmd', {
@@ -1316,10 +1470,31 @@ export async function saveTableCellEdits(
       delimiter,
       hasHeader,
       edits,
+      sheetName: sheetName ?? null,
     });
   }
   const web = await loadWebEngine();
   return web.saveTableCellEditsWeb(path, delimiter, hasHeader, edits);
+}
+
+export async function applyTableStructuralEdits(
+  path: string,
+  sheetName: string | null | undefined,
+  edits: TableStructuralEdit[],
+): Promise<TableEditResult> {
+  if (isTauriRuntime()) {
+    return invoke<TableEditResult>('apply_table_structural_edits_cmd', {
+      path,
+      sheetName: sheetName ?? null,
+      edits,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '表格行列增删与电子表格回写仅在桌面客户端中提供',
+      'Structural table row/column editing requires the desktop client',
+    ),
+  );
 }
 
 export async function exportTableDiffHtml(
@@ -1343,12 +1518,16 @@ export async function exportTableDiffHtml(
 
 let cachedWebHexScan: { key: string; ts: number; summary: HexScanSummary } | null = null;
 
-export async function scanHexDiff(leftPath: string, rightPath: string): Promise<HexScanSummary> {
+export async function scanHexDiff(
+  leftPath: string,
+  rightPath: string,
+  options?: HexScanOptions,
+): Promise<HexScanSummary> {
   if (isTauriRuntime()) {
     return invoke<HexScanSummary>('scan_hex_diff_cmd', { leftPath, rightPath });
   }
   const web = await loadWebEngine();
-  const summary = await web.scanHexDiffWeb(leftPath, rightPath);
+  const summary = await web.scanHexDiffWeb(leftPath, rightPath, options);
   cachedWebHexScan = { key: `${leftPath}\0${rightPath}`, ts: Date.now(), summary };
   return summary;
 }
@@ -1392,6 +1571,32 @@ export async function patchHexFile(path: string, patches: HexBytePatch[]): Promi
   return web.patchHexFileWeb(path, patches);
 }
 
+export async function applyHexEdits(path: string, ops: HexEditOp[]): Promise<HexEditResult> {
+  if (isTauriRuntime()) {
+    return invoke<HexEditResult>('apply_hex_edits_cmd', { path, ops });
+  }
+  throw new Error(
+    trIpc(
+      '二进制字节插入与删除编辑仅在桌面客户端中提供',
+      'Binary byte insert/delete editing requires the desktop client',
+    ),
+  );
+}
+
+export async function inspectBinaryStructure(
+  path: string,
+  archivePassword?: string | null,
+): Promise<BinaryStructureReport> {
+  if (isTauriRuntime()) {
+    return invoke<BinaryStructureReport>('inspect_binary_structure_cmd', {
+      path,
+      archivePassword: archivePassword ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.inspectBinaryStructureWeb(path);
+}
+
 export async function findNextHexDiff(
   leftPath: string,
   rightPath: string,
@@ -1431,34 +1636,19 @@ export async function findNextHexDiff(
 export async function scanHexAligned(
   leftPath: string,
   rightPath: string,
-  options?: HexResyncOptions,
+  options?: HexAlignedScanOptions,
 ): Promise<HexAlignedScan> {
   if (isTauriRuntime()) {
     return invoke<HexAlignedScan>('scan_hex_aligned_cmd', {
       leftPath,
       rightPath,
-      options: options ?? null,
+      options: options
+        ? { window: options.window, minMatch: options.minMatch }
+        : null,
     });
   }
   const web = await loadWebEngine();
-  const summary = await web.scanHexDiffWeb(leftPath, rightPath);
-  const segments = summary.diffRanges.map((r) => ({
-    kind: 'replace' as const,
-    leftOffset: r.startOffset,
-    leftLen: r.length,
-    rightOffset: r.startOffset,
-    rightLen: r.length,
-  }));
-  return {
-    leftSize: summary.leftSize,
-    rightSize: summary.rightSize,
-    segments,
-    diffSegments: segments.length,
-    leftDiffBytes: summary.diffBytes,
-    rightDiffBytes: summary.diffBytes,
-    resyncPoints: 0,
-    truncated: summary.truncatedRanges,
-  };
+  return web.scanHexAlignedWeb(leftPath, rightPath, options);
 }
 
 export async function readHexDualSlice(
@@ -1515,11 +1705,13 @@ export async function compareImages(
 export async function compareImageMetadata(
   leftPath: string,
   rightPath: string,
+  archivePassword?: string | null,
 ): Promise<ImageMetadataCompare> {
   if (isTauriRuntime()) {
     return invoke<ImageMetadataCompare>('compare_image_metadata_cmd', {
       leftPath,
       rightPath,
+      archivePassword: archivePassword ?? null,
     });
   }
   const web = await loadWebEngine();
@@ -1895,6 +2087,105 @@ export async function unstageGitFile(repoRoot: string, relPath: string): Promise
   web.unstageGitFileWeb(repoRoot, relPath);
 }
 
+export async function gitCommitStaged(
+  repoRoot: string,
+  message: string,
+  amend = false,
+): Promise<GitCommitResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitCommitResult>('git_commit_staged_cmd', { repoRoot, message, amend });
+  }
+  throw new Error(
+    trIpc(
+      '提交暂存变更需要桌面客户端运行环境',
+      'Committing staged Git changes requires the desktop client',
+    ),
+  );
+}
+
+export async function gitStageHunk(
+  repoRoot: string,
+  patchText: string,
+  reverse = false,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('git_stage_hunk_cmd', { repoRoot, patchText, reverse });
+    return;
+  }
+  throw new Error(
+    trIpc(
+      '按差异块暂存或取消暂存需要桌面客户端运行环境',
+      'Staging or unstaging individual hunks requires the desktop client',
+    ),
+  );
+}
+
+export async function gitStashPush(
+  repoRoot: string,
+  message?: string | null,
+  includeUntracked = false,
+): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('git_stash_push_cmd', {
+      repoRoot,
+      message: message ?? null,
+      includeUntracked,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '创建代码储藏需要桌面客户端运行环境',
+      'Creating a Git stash requires the desktop client',
+    ),
+  );
+}
+
+export async function gitStashApply(repoRoot: string, stashRef: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('git_stash_apply_cmd', { repoRoot, stashRef });
+    return;
+  }
+  throw new Error(
+    trIpc(
+      '应用代码储藏需要桌面客户端运行环境',
+      'Applying a Git stash requires the desktop client',
+    ),
+  );
+}
+
+export async function gitStashPop(repoRoot: string, stashRef: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('git_stash_pop_cmd', { repoRoot, stashRef });
+    return;
+  }
+  throw new Error(
+    trIpc(
+      '弹出代码储藏需要桌面客户端运行环境',
+      'Popping a Git stash requires the desktop client',
+    ),
+  );
+}
+
+export async function gitStashDrop(repoRoot: string, stashRef: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('git_stash_drop_cmd', { repoRoot, stashRef });
+    return;
+  }
+  throw new Error(
+    trIpc(
+      '删除代码储藏需要桌面客户端运行环境',
+      'Dropping a Git stash requires the desktop client',
+    ),
+  );
+}
+
+export async function gitListSubmodules(repoRoot: string): Promise<GitSubmoduleStatus[]> {
+  if (isTauriRuntime()) {
+    return invoke<GitSubmoduleStatus[]>('git_list_submodules_cmd', { repoRoot });
+  }
+  return [];
+}
+
 export async function getLicenseStatus(): Promise<LicenseStatusDto> {
   if (isTauriRuntime()) {
     return invoke<LicenseStatusDto>('get_license_status_cmd');
@@ -2163,17 +2454,25 @@ export async function readLargeTextWindow(
   leftEncoding?: string | null,
   rightEncoding?: string | null,
 ): Promise<LargeTextWindowPair> {
-  if (!isTauriRuntime()) {
-    throw new Error('大文件流式分段对比需要桌面端运行环境 / Streaming large-file chunk compare requires Desktop');
+  if (isTauriRuntime()) {
+    return invoke<LargeTextWindowPair>('read_large_text_window_cmd', {
+      leftPath,
+      rightPath,
+      windowIndex,
+      linesPerWindow,
+      leftEncoding: leftEncoding || null,
+      rightEncoding: rightEncoding || null,
+    });
   }
-  return invoke<LargeTextWindowPair>('read_large_text_window_cmd', {
+  const web = await loadWebEngine();
+  return web.readLargeTextWindowWeb(
     leftPath,
     rightPath,
     windowIndex,
     linesPerWindow,
-    leftEncoding: leftEncoding || null,
-    rightEncoding: rightEncoding || null,
-  });
+    leftEncoding ?? null,
+    rightEncoding ?? null,
+  );
 }
 
 export async function findNextLargeTextDiffWindow(
@@ -2182,13 +2481,88 @@ export async function findNextLargeTextDiffWindow(
   fromWindow: number,
   linesPerWindow = 2000,
 ): Promise<number | null> {
-  if (!isTauriRuntime()) return null;
-  return invoke<number | null>('find_next_large_text_diff_window_cmd', {
-    leftPath,
-    rightPath,
-    fromWindow,
-    linesPerWindow,
-  });
+  if (isTauriRuntime()) {
+    return invoke<number | null>('find_next_large_text_diff_window_cmd', {
+      leftPath,
+      rightPath,
+      fromWindow,
+      linesPerWindow,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.findNextLargeTextDiffWindowWeb(leftPath, rightPath, fromWindow, linesPerWindow);
+}
+
+export async function searchLargeTextFile(
+  path: string,
+  query: string,
+  options?: {
+    caseSensitive?: boolean;
+    isRegex?: boolean;
+    startLine?: number;
+    maxMatches?: number;
+    encodingOverride?: string | null;
+  },
+): Promise<LargeTextSearchResult> {
+  if (isTauriRuntime()) {
+    return invoke<LargeTextSearchResult>('search_large_text_file_cmd', {
+      path,
+      query,
+      caseSensitive: options?.caseSensitive ?? false,
+      isRegex: options?.isRegex ?? false,
+      startLine: options?.startLine ?? 1,
+      maxMatches: options?.maxMatches ?? 200,
+      encodingOverride: options?.encodingOverride ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '大文件流式全文检索仅在桌面客户端中提供',
+      'Streaming full-file search for huge files requires the desktop client',
+    ),
+  );
+}
+
+export async function applyLargeTextWindowEdits(
+  path: string,
+  edits: LargeTextLineEdit[],
+  encodingOverride?: string | null,
+): Promise<LargeTextEditSummary> {
+  if (isTauriRuntime()) {
+    return invoke<LargeTextEditSummary>('apply_large_text_window_edits_cmd', {
+      path,
+      edits,
+      encodingOverride: encodingOverride ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '大文件流式分段写回仅在桌面客户端中提供',
+      'Streaming large-file line edits require the desktop client',
+    ),
+  );
+}
+
+export async function exportLargeTextPatch(
+  leftPath: string,
+  rightPath: string,
+  outputPath: string,
+  encodingOverride?: string | null,
+): Promise<LargeTextPatchSummary> {
+  if (isTauriRuntime()) {
+    return invoke<LargeTextPatchSummary>('export_large_text_patch_cmd', {
+      leftPath,
+      rightPath,
+      outputPath,
+      encodingOverride: encodingOverride ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '大文件流式补丁导出仅在桌面客户端中提供',
+      'Streaming large-file patch export requires the desktop client',
+    ),
+  );
 }
 
 export async function listRemoteProfiles(): Promise<RemoteProfile[]> {
@@ -2286,28 +2660,31 @@ export function loadWebWorkspaces(): SavedWorkspace[] {
 export async function compareFileInfo(
   leftPath: string,
   rightPath: string,
+  archivePassword?: string | null,
 ): Promise<FileInfoCompare> {
   if (isTauriRuntime()) {
-    return invoke<FileInfoCompare>('compare_file_info_cmd', { leftPath, rightPath });
+    return invoke<FileInfoCompare>('compare_file_info_cmd', {
+      leftPath,
+      rightPath,
+      archivePassword: archivePassword ?? null,
+    });
   }
-  throw new Error(
-    trIpc(
-      '可执行文件版本与音频标签元数据比对需要桌面端运行环境',
-      'Executable version & audio tag metadata compare requires the Desktop runtime',
-    ),
-  );
+  const web = await loadWebEngine();
+  return web.compareFileInfoWeb(leftPath, rightPath);
 }
 
 export async function compareImagesEx(
   leftPath: string,
   rightPath: string,
   options: ImageCompareOptions,
+  archivePassword?: string | null,
 ): Promise<ImageCompareResult> {
   if (isTauriRuntime()) {
     return invoke<ImageCompareResult>('compare_images_ex_cmd', {
       leftPath,
       rightPath,
       options,
+      archivePassword: archivePassword ?? null,
     });
   }
   const web = await loadWebEngine();
@@ -2318,12 +2695,14 @@ export async function autoAlignImages(
   leftPath: string,
   rightPath: string,
   maxShift = 24,
+  archivePassword?: string | null,
 ): Promise<ImageAlignResult> {
   if (isTauriRuntime()) {
     return invoke<ImageAlignResult>('auto_align_images_cmd', {
       leftPath,
       rightPath,
       maxShift,
+      archivePassword: archivePassword ?? null,
     });
   }
   return { offsetX: 0, offsetY: 0, mismatchScore: 0 };
@@ -2341,12 +2720,8 @@ export async function copyEntriesToFolder(
       relPaths,
     });
   }
-  throw new Error(
-    trIpc(
-      '导出所选条目到指定文件夹需要桌面端运行环境',
-      'Copy selected entries to folder requires the Desktop runtime',
-    ),
-  );
+  const web = await loadWebEngine();
+  return web.copyEntriesToFolderWeb(sourceRoot, targetRoot, relPaths);
 }
 
 export async function batchRenameEntries(
@@ -2361,12 +2736,8 @@ export async function batchRenameEntries(
       options,
     });
   }
-  throw new Error(
-    trIpc(
-      '批量重命名文件需要桌面端运行环境',
-      'Batch rename requires the Desktop runtime',
-    ),
-  );
+  const web = await loadWebEngine();
+  return web.batchRenameEntriesWeb(root, relPaths, options);
 }
 
 export async function exportFolderDiffPatch(
@@ -2700,13 +3071,57 @@ export async function deleteArchiveEntry(
   );
 }
 
+export async function renameArchiveEntry(
+  archivePath: string,
+  oldInner: string,
+  newInner: string,
+): Promise<ArchiveWriteSummary> {
+  if (isTauriRuntime()) {
+    return invoke<ArchiveWriteSummary>('rename_archive_entry_cmd', {
+      archivePath,
+      oldInner,
+      newInner,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '重命名压缩包条目仅在桌面客户端中提供',
+      'Renaming archive entries requires the desktop client',
+    ),
+  );
+}
+
+export async function listNestedArchiveEntries(
+  virtualArchivePath: string,
+  password?: string | null,
+): Promise<NestedArchiveEntry[]> {
+  if (isTauriRuntime()) {
+    return invoke<NestedArchiveEntry[]>('list_nested_archive_entries_cmd', {
+      virtualArchivePath,
+      password: password ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  const idx = await web.loadArchiveIndexWeb(virtualArchivePath);
+  const cleanRoot = virtualArchivePath.replace(/!\/$/, '');
+  return idx.entries.map((e) => ({
+    relPath: e.relPath,
+    fullVirtualPath: `${cleanRoot}!/${e.relPath}`,
+    isDir: e.isDir,
+    isNestedArchive: !e.isDir && web.isSupportedArchivePathWeb(e.relPath),
+    size: e.size,
+    modifiedMs: e.modifiedMs,
+    crc32: e.crc32 ?? null,
+  }));
+}
+
 export async function listPortableDevices(): Promise<PortableDeviceInfo[]> {
   if (!isTauriRuntime()) return [];
   return invoke<PortableDeviceInfo[]>('list_portable_devices_cmd');
 }
 
 // ============================================================================
-// Cloud Storage Listing & Resumable Remote-to-Remote Sync
+// Cloud Storage Listing, Remote Rename, SSH/AWS Discovery & Remote Sync
 // ============================================================================
 
 export async function listRemoteDir(
@@ -2727,6 +3142,37 @@ export async function listRemoteDir(
     subPath,
     maxDepth: maxDepth ?? null,
   });
+}
+
+export async function renameRemoteEntry(
+  profileId: string,
+  oldPath: string,
+  newPath: string,
+): Promise<void> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) {
+    throw new Error(
+      trIpc(
+        '远程条目重命名仅在桌面端提供',
+        'Renaming remote entries is available on desktop only',
+      ),
+    );
+  }
+  await invoke('rename_remote_entry_cmd', { profileId, oldPath, newPath });
+}
+
+export async function importSshKnownHosts(): Promise<KnownHostEntry[]> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) return [];
+  return invoke<KnownHostEntry[]>('import_ssh_known_hosts_cmd');
+}
+
+export async function parseSshConfig(host: string): Promise<SshConfigHint | null> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) return null;
+  return invoke<SshConfigHint | null>('parse_ssh_config_cmd', { host });
+}
+
+export async function loadAwsProfile(profileName: string): Promise<AwsProfileCredentials | null> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) return null;
+  return invoke<AwsProfileCredentials | null>('load_aws_profile_cmd', { profileName });
 }
 
 export async function syncRemoteToRemote(

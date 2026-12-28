@@ -6,10 +6,10 @@ use std::net::ToSocketAddrs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use suppaftp::rustls::{ClientConfig, RootCertStore};
 use suppaftp::types::FileType;
-use suppaftp::{FtpStream, RustlsConnector, RustlsFtpStream};
+use suppaftp::{FtpStream, RustlsConnector, RustlsFtpStream, Status};
 
 use crate::types::{
     is_safe_remote_child_name, join_remote_paths, normalize_remote_rel_path, reject_control_chars,
@@ -188,6 +188,33 @@ impl AnyFtp {
             (Self::Tls(s), false) => s.rm(&remote).map_err(|e| format!("FTPS DELE 失败: {e}")),
             (Self::Tls(s), true) => s.rmdir(&remote).map_err(|e| format!("FTPS RMD 失败: {e}")),
         }
+    }
+
+    fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), String> {
+        let old_remote = format!("/{old_path}");
+        let new_remote = format!("/{new_path}");
+        match self {
+            Self::Plain(s) => s
+                .rename(&old_remote, &new_remote)
+                .map_err(|e| format!("FTP 重命名失败 ({old_remote} -> {new_remote}): {e}")),
+            Self::Tls(s) => s
+                .rename(&old_remote, &new_remote)
+                .map_err(|e| format!("FTPS 重命名失败 ({old_remote} -> {new_remote}): {e}")),
+        }
+    }
+
+    fn set_mtime(&mut self, path: &str, unix_secs: i64) -> Result<(), String> {
+        let Some(ts) = format_ftp_mfmt_timestamp(unix_secs) else {
+            return Ok(());
+        };
+        let cmd = format!("MFMT {ts} /{path}");
+        let ok_codes = [Status::File, Status::CommandOk, Status::RequestedFileActionOk];
+        // MFMT (draft-somers-ftp-mfxx) is an optional FTP extension; fall back gracefully if unsupported.
+        let _ = match self {
+            Self::Plain(s) => s.custom_command(cmd, &ok_codes),
+            Self::Tls(s) => s.custom_command(cmd, &ok_codes),
+        };
+        Ok(())
     }
 
     fn quit(self) {
@@ -455,6 +482,50 @@ impl RemoteBackend for FtpClient {
     fn supports_byte_resume(&self) -> bool {
         true
     }
+
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        reject_control_chars(old_path, "FTP old_path")?;
+        reject_control_chars(new_path, "FTP new_path")?;
+        let old_full = join_remote_paths(&self.base_path, old_path);
+        let new_full = join_remote_paths(&self.base_path, new_path);
+        if old_full.is_empty() || new_full.is_empty() {
+            return Err("FTP 重命名路径不能为空 / FTP rename paths cannot be empty".into());
+        }
+        if old_full == new_full {
+            return Ok(());
+        }
+        let mut conn = self.connect()?;
+        if let Some((parent, _)) = new_full.rsplit_once('/') {
+            let mut acc = String::new();
+            for seg in parent.split('/') {
+                acc = if acc.is_empty() {
+                    seg.to_string()
+                } else {
+                    format!("{acc}/{seg}")
+                };
+                let _ = conn.mkdir(&acc);
+            }
+        }
+        let res = conn.rename(&old_full, &new_full);
+        conn.quit();
+        res
+    }
+
+    fn set_mtime(&self, path: &str, unix_secs: i64) -> Result<(), String> {
+        reject_control_chars(path, "FTP path")?;
+        let full = join_remote_paths(&self.base_path, path);
+        if full.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connect()?;
+        let res = conn.set_mtime(&full, unix_secs);
+        conn.quit();
+        res
+    }
+}
+
+fn format_ftp_mfmt_timestamp(unix_secs: i64) -> Option<String> {
+    DateTime::from_timestamp(unix_secs, 0).map(|dt| dt.format("%Y%m%d%H%M%S").to_string())
 }
 
 struct FtpBatchReader<'a> {
@@ -640,5 +711,9 @@ mod tests {
         assert!(parsed_d[0].1);
         assert_eq!(parsed_d[1].0, "report final.csv");
         assert_eq!(parsed_d[1].2, 5120);
+        assert_eq!(
+            format_ftp_mfmt_timestamp(1_700_000_000).as_deref(),
+            Some("20231114221320")
+        );
     }
 }

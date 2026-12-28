@@ -22,6 +22,9 @@ const INLINE_BUDGET_TIMEOUT: Duration = Duration::from_millis(800);
 /// Caps for moved-block detection to keep O(N) latency on huge/repetitive files.
 const MOVED_MAX_BUCKET: usize = 32;
 const MOVED_TIMEOUT: Duration = Duration::from_millis(600);
+/// Caps for Git-style Histogram diff anchor selection before falling back to Myers.
+const HISTOGRAM_MAX_CHAIN: usize = 64;
+const HISTOGRAM_MAX_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +43,18 @@ pub enum DiffAlgorithmKind {
     #[default]
     Myers,
     Patience,
+    Histogram,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacementRule {
+    pub left_pattern: String,
+    pub right_pattern: String,
+    #[serde(default)]
+    pub is_regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +72,8 @@ pub struct TextDiffOptions {
     pub ignore_comments: bool,
     #[serde(default)]
     pub unimportant_regexes: Vec<String>,
+    #[serde(default)]
+    pub replacements: Vec<ReplacementRule>,
     #[serde(default)]
     pub algorithm: DiffAlgorithmKind,
     #[serde(default = "default_true")]
@@ -88,6 +105,7 @@ impl Default for TextDiffOptions {
             ignore_line_endings: true,
             ignore_comments: false,
             unimportant_regexes: Vec::new(),
+            replacements: Vec::new(),
             algorithm: DiffAlgorithmKind::Myers,
             compute_inline: true,
             word_level_inline: false,
@@ -791,6 +809,474 @@ fn detect_moved_blocks(
     blocks
 }
 
+struct CompiledReplacement {
+    regex: Regex,
+    replacement: String,
+    is_regex: bool,
+}
+
+impl CompiledReplacement {
+    fn apply<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        if self.is_regex {
+            self.regex.replace_all(input, self.replacement.as_str())
+        } else {
+            self.regex
+                .replace_all(input, regex::NoExpand(self.replacement.as_str()))
+        }
+    }
+}
+
+fn compile_replacement_rules(rules: &[ReplacementRule]) -> Vec<CompiledReplacement> {
+    rules
+        .iter()
+        .filter(|r| {
+            !r.left_pattern.is_empty()
+                && r.left_pattern.len() <= MAX_USER_REGEX_LEN
+                && r.right_pattern.len() <= MAX_USER_REGEX_LEN
+        })
+        .take(MAX_USER_REGEXES)
+        .filter_map(|r| {
+            let pat = if r.is_regex {
+                Cow::Borrowed(r.left_pattern.as_str())
+            } else {
+                Cow::Owned(regex::escape(&r.left_pattern))
+            };
+            let regex = RegexBuilder::new(&pat)
+                .case_insensitive(!r.case_sensitive)
+                .size_limit(USER_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(USER_REGEX_SIZE_LIMIT)
+                .nest_limit(64)
+                .build()
+                .ok()?;
+            Some(CompiledReplacement {
+                regex,
+                replacement: r.right_pattern.clone(),
+                is_regex: r.is_regex,
+            })
+        })
+        .collect()
+}
+
+fn apply_replacements(line: &str, rules: &[CompiledReplacement]) -> String {
+    let mut current = line.to_string();
+    for rule in rules {
+        if let Cow::Owned(next) = rule.apply(&current) {
+            current = next;
+        }
+    }
+    current
+}
+
+#[derive(Default)]
+struct HistogramBucket {
+    positions: Vec<usize>,
+    saturated: bool,
+}
+
+struct HistogramCtx<'a> {
+    old: &'a [&'a str],
+    new: &'a [&'a str],
+    deadline: Instant,
+    ops: Vec<similar::DiffOp>,
+    approximate: bool,
+}
+
+impl<'a> HistogramCtx<'a> {
+    fn myers_fallback(&mut self, old_start: usize, old_end: usize, new_start: usize, new_end: usize) {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(20));
+        let started = Instant::now();
+        let sub = TextDiff::configure()
+            .algorithm(Algorithm::Myers)
+            .timeout(remaining)
+            .diff_slices(&self.old[old_start..old_end], &self.new[new_start..new_end]);
+        if started.elapsed() >= remaining {
+            self.approximate = true;
+        }
+        for op in sub.ops() {
+            let shifted = match *op {
+                similar::DiffOp::Equal {
+                    old_index,
+                    new_index,
+                    len,
+                } => similar::DiffOp::Equal {
+                    old_index: old_start + old_index,
+                    new_index: new_start + new_index,
+                    len,
+                },
+                similar::DiffOp::Delete {
+                    old_index,
+                    old_len,
+                    new_index,
+                } => similar::DiffOp::Delete {
+                    old_index: old_start + old_index,
+                    old_len,
+                    new_index: new_start + new_index,
+                },
+                similar::DiffOp::Insert {
+                    old_index,
+                    new_index,
+                    new_len,
+                } => similar::DiffOp::Insert {
+                    old_index: old_start + old_index,
+                    new_index: new_start + new_index,
+                    new_len,
+                },
+                similar::DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index,
+                    new_len,
+                } => similar::DiffOp::Replace {
+                    old_index: old_start + old_index,
+                    old_len,
+                    new_index: new_start + new_index,
+                    new_len,
+                },
+            };
+            self.ops.push(shifted);
+        }
+    }
+
+    fn diff_range(
+        &mut self,
+        mut old_start: usize,
+        mut old_end: usize,
+        mut new_start: usize,
+        mut new_end: usize,
+        depth: usize,
+    ) {
+        let orig_old_start = old_start;
+        let orig_new_start = new_start;
+        while old_start < old_end
+            && new_start < new_end
+            && self.old[old_start] == self.new[new_start]
+        {
+            old_start += 1;
+            new_start += 1;
+        }
+        let prefix_len = old_start - orig_old_start;
+        if prefix_len > 0 {
+            self.ops.push(similar::DiffOp::Equal {
+                old_index: orig_old_start,
+                new_index: orig_new_start,
+                len: prefix_len,
+            });
+        }
+
+        let mut suffix_len = 0usize;
+        while old_end > old_start
+            && new_end > new_start
+            && self.old[old_end - 1] == self.new[new_end - 1]
+        {
+            old_end -= 1;
+            new_end -= 1;
+            suffix_len += 1;
+        }
+
+        if old_start == old_end && new_start < new_end {
+            self.ops.push(similar::DiffOp::Insert {
+                old_index: old_start,
+                new_index: new_start,
+                new_len: new_end - new_start,
+            });
+        } else if new_start == new_end && old_start < old_end {
+            self.ops.push(similar::DiffOp::Delete {
+                old_index: old_start,
+                old_len: old_end - old_start,
+                new_index: new_start,
+            });
+        } else if old_start < old_end && new_start < new_end {
+            let timed_out = Instant::now() >= self.deadline;
+            if depth >= HISTOGRAM_MAX_DEPTH || timed_out {
+                if timed_out {
+                    self.approximate = true;
+                }
+                self.myers_fallback(old_start, old_end, new_start, new_end);
+            } else {
+                let mut table: HashMap<&'a str, HistogramBucket> =
+                    HashMap::with_capacity((old_end - old_start).min(4096));
+                for (rel, &line) in self.old[old_start..old_end].iter().enumerate() {
+                    let bucket = table.entry(line).or_default();
+                    if bucket.saturated {
+                        continue;
+                    }
+                    if bucket.positions.len() >= HISTOGRAM_MAX_CHAIN {
+                        bucket.positions.clear();
+                        bucket.saturated = true;
+                    } else {
+                        bucket.positions.push(old_start + rel);
+                    }
+                }
+
+                let mut has_common = false;
+                let mut best_count = HISTOGRAM_MAX_CHAIN + 1;
+                let mut best_region: Option<(usize, usize, usize)> = None;
+
+                let mut b = new_start;
+                while b < new_end {
+                    let Some(bucket) = table.get(self.new[b]) else {
+                        b += 1;
+                        continue;
+                    };
+                    has_common = true;
+                    if bucket.saturated || bucket.positions.len() > best_count {
+                        b += 1;
+                        continue;
+                    }
+
+                    let seed_count = bucket.positions.len();
+                    let mut next_b = b + 1;
+                    for &a_pos in &bucket.positions {
+                        let mut a_s = a_pos;
+                        let mut b_s = b;
+                        let mut region_min = seed_count;
+
+                        while a_s > old_start
+                            && b_s > new_start
+                            && self.old[a_s - 1] == self.new[b_s - 1]
+                        {
+                            a_s -= 1;
+                            b_s -= 1;
+                            if region_min > 1 {
+                                if let Some(prev_b) = table.get(self.old[a_s]) {
+                                    if !prev_b.saturated {
+                                        region_min = region_min.min(prev_b.positions.len());
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut a_e = a_pos + 1;
+                        let mut b_e = b + 1;
+                        while a_e < old_end
+                            && b_e < new_end
+                            && self.old[a_e] == self.new[b_e]
+                        {
+                            if region_min > 1 {
+                                if let Some(next_bkt) = table.get(self.old[a_e]) {
+                                    if !next_bkt.saturated {
+                                        region_min = region_min.min(next_bkt.positions.len());
+                                    }
+                                }
+                            }
+                            a_e += 1;
+                            b_e += 1;
+                        }
+
+                        let region_len = a_e - a_s;
+                        let better = match best_region {
+                            None => true,
+                            Some((_, _, best_len)) => {
+                                region_min < best_count
+                                    || (region_min == best_count && region_len > best_len)
+                            }
+                        };
+                        if better {
+                            best_count = region_min;
+                            best_region = Some((a_s, b_s, region_len));
+                        }
+                        next_b = next_b.max(b_e);
+                    }
+                    b = next_b;
+                }
+
+                if !has_common {
+                    self.ops.push(similar::DiffOp::Replace {
+                        old_index: old_start,
+                        old_len: old_end - old_start,
+                        new_index: new_start,
+                        new_len: new_end - new_start,
+                    });
+                } else if let Some((a_s, b_s, len)) = best_region {
+                    self.diff_range(old_start, a_s, new_start, b_s, depth + 1);
+                    self.ops.push(similar::DiffOp::Equal {
+                        old_index: a_s,
+                        new_index: b_s,
+                        len,
+                    });
+                    self.diff_range(a_s + len, old_end, b_s + len, new_end, depth + 1);
+                } else {
+                    self.myers_fallback(old_start, old_end, new_start, new_end);
+                }
+            }
+        }
+
+        if suffix_len > 0 {
+            self.ops.push(similar::DiffOp::Equal {
+                old_index: old_end,
+                new_index: new_end,
+                len: suffix_len,
+            });
+        }
+    }
+}
+
+fn coalesce_diff_ops(raw: Vec<similar::DiffOp>) -> Vec<similar::DiffOp> {
+    let mut out: Vec<similar::DiffOp> = Vec::with_capacity(raw.len());
+    for op in raw {
+        if let Some(last) = out.last_mut() {
+            match (*last, op) {
+                (
+                    similar::DiffOp::Equal {
+                        old_index: lo,
+                        new_index: ln,
+                        len: ll,
+                    },
+                    similar::DiffOp::Equal { len: rl, .. },
+                ) => {
+                    *last = similar::DiffOp::Equal {
+                        old_index: lo,
+                        new_index: ln,
+                        len: ll + rl,
+                    };
+                    continue;
+                }
+                (
+                    similar::DiffOp::Delete {
+                        old_index: lo,
+                        old_len: lol,
+                        new_index: ln,
+                    },
+                    similar::DiffOp::Delete { old_len: rol, .. },
+                ) => {
+                    *last = similar::DiffOp::Delete {
+                        old_index: lo,
+                        old_len: lol + rol,
+                        new_index: ln,
+                    };
+                    continue;
+                }
+                (
+                    similar::DiffOp::Insert {
+                        old_index: lo,
+                        new_index: ln,
+                        new_len: lnl,
+                    },
+                    similar::DiffOp::Insert { new_len: rnl, .. },
+                ) => {
+                    *last = similar::DiffOp::Insert {
+                        old_index: lo,
+                        new_index: ln,
+                        new_len: lnl + rnl,
+                    };
+                    continue;
+                }
+                (
+                    similar::DiffOp::Delete {
+                        old_index: lo,
+                        old_len: lol,
+                        new_index: ln,
+                    },
+                    similar::DiffOp::Insert { new_len: rnl, .. },
+                ) => {
+                    *last = similar::DiffOp::Replace {
+                        old_index: lo,
+                        old_len: lol,
+                        new_index: ln,
+                        new_len: rnl,
+                    };
+                    continue;
+                }
+                (
+                    similar::DiffOp::Insert {
+                        old_index: lo,
+                        new_index: ln,
+                        new_len: lnl,
+                    },
+                    similar::DiffOp::Delete { old_len: rol, .. },
+                ) => {
+                    *last = similar::DiffOp::Replace {
+                        old_index: lo,
+                        old_len: rol,
+                        new_index: ln,
+                        new_len: lnl,
+                    };
+                    continue;
+                }
+                (
+                    similar::DiffOp::Replace {
+                        old_index: lo,
+                        old_len: lol,
+                        new_index: ln,
+                        new_len: lnl,
+                    },
+                    similar::DiffOp::Delete { old_len: rol, .. },
+                ) => {
+                    *last = similar::DiffOp::Replace {
+                        old_index: lo,
+                        old_len: lol + rol,
+                        new_index: ln,
+                        new_len: lnl,
+                    };
+                    continue;
+                }
+                (
+                    similar::DiffOp::Replace {
+                        old_index: lo,
+                        old_len: lol,
+                        new_index: ln,
+                        new_len: lnl,
+                    },
+                    similar::DiffOp::Insert { new_len: rnl, .. },
+                ) => {
+                    *last = similar::DiffOp::Replace {
+                        old_index: lo,
+                        old_len: lol,
+                        new_index: ln,
+                        new_len: lnl + rnl,
+                    };
+                    continue;
+                }
+                (
+                    similar::DiffOp::Replace {
+                        old_index: lo,
+                        old_len: lol,
+                        new_index: ln,
+                        new_len: lnl,
+                    },
+                    similar::DiffOp::Replace {
+                        old_len: rol,
+                        new_len: rnl,
+                        ..
+                    },
+                ) => {
+                    *last = similar::DiffOp::Replace {
+                        old_index: lo,
+                        old_len: lol + rol,
+                        new_index: ln,
+                        new_len: lnl + rnl,
+                    };
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(op);
+    }
+    out
+}
+
+/// Pure-Rust Git-style Histogram diff choosing lowest-occurrence common anchor lines recursively,
+/// falling back to Myers on saturated high-frequency blocks or when the deadline is reached.
+fn diff_slices_histogram(
+    old: &[&str],
+    new: &[&str],
+    deadline: Instant,
+) -> (Vec<similar::DiffOp>, bool) {
+    let mut ctx = HistogramCtx {
+        old,
+        new,
+        deadline,
+        ops: Vec::with_capacity(old.len().min(new.len()).min(256) + 16),
+        approximate: false,
+    };
+    ctx.diff_range(0, old.len(), 0, new.len(), 0);
+    (coalesce_diff_ops(ctx.ops), ctx.approximate)
+}
+
 pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDiffResult {
     let left_raw = split_lines_preserving_empty(left);
     let right_raw = split_lines_preserving_empty(right);
@@ -809,6 +1295,7 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                 .ok()
         })
         .collect();
+    let compiled_replacements = compile_replacement_rules(&options.replacements);
 
     let mut left_in_block_comment = false;
     let left_keys: Vec<Cow<'_, str>> = left_raw
@@ -828,17 +1315,121 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
     let left_key_refs: Vec<&str> = left_keys.iter().map(Cow::as_ref).collect();
     let right_key_refs: Vec<&str> = right_keys.iter().map(Cow::as_ref).collect();
 
-    let algo = match options.algorithm {
-        DiffAlgorithmKind::Myers => Algorithm::Myers,
-        DiffAlgorithmKind::Patience => Algorithm::Patience,
+    let diff_started = Instant::now();
+    let (raw_ops, mut approximate) = match options.algorithm {
+        DiffAlgorithmKind::Histogram => {
+            diff_slices_histogram(&left_key_refs, &right_key_refs, diff_started + LINE_DIFF_TIMEOUT)
+        }
+        DiffAlgorithmKind::Myers | DiffAlgorithmKind::Patience => {
+            let algo = if options.algorithm == DiffAlgorithmKind::Patience {
+                Algorithm::Patience
+            } else {
+                Algorithm::Myers
+            };
+            let diff = TextDiff::configure()
+                .algorithm(algo)
+                .timeout(LINE_DIFF_TIMEOUT)
+                .diff_slices(&left_key_refs, &right_key_refs);
+            (
+                diff.ops().to_vec(),
+                diff_started.elapsed() >= LINE_DIFF_TIMEOUT,
+            )
+        }
     };
 
-    let diff_started = Instant::now();
-    let diff = TextDiff::configure()
-        .algorithm(algo)
-        .timeout(LINE_DIFF_TIMEOUT)
-        .diff_slices(&left_key_refs, &right_key_refs);
-    let mut approximate = diff_started.elapsed() >= LINE_DIFF_TIMEOUT;
+    // Stage 2: refine `Replace` hunks using directional left -> right replacement equivalence rules.
+    // Lines that become equal after applying replacement rules are promoted to `Equal` (and emitted
+    // as `DiffRowKind::Unimportant` since raw lines differ), while keeping exact-equal lines untouched.
+    let effective_ops: Vec<similar::DiffOp> = if compiled_replacements.is_empty() {
+        raw_ops
+    } else {
+        let mut refined = Vec::with_capacity(raw_ops.len());
+        for op in raw_ops {
+            match op {
+                similar::DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index,
+                    new_len,
+                } => {
+                    let left_rep_owned: Vec<String> = (old_index..old_index + old_len)
+                        .map(|li| {
+                            let base = if options.ignore_line_endings {
+                                left_raw[li].trim_end_matches('\r')
+                            } else {
+                                left_raw[li]
+                            };
+                            let replaced_raw = apply_replacements(base, &compiled_replacements);
+                            if replaced_raw != base {
+                                let mut dummy_bc = false;
+                                normalize_line_for_compare(
+                                    &replaced_raw,
+                                    options,
+                                    &compiled_regexes,
+                                    &mut dummy_bc,
+                                )
+                                .into_owned()
+                            } else {
+                                apply_replacements(left_key_refs[li], &compiled_replacements)
+                            }
+                        })
+                        .collect();
+                    let left_rep_refs: Vec<&str> =
+                        left_rep_owned.iter().map(String::as_str).collect();
+                    let right_sub = &right_key_refs[new_index..new_index + new_len];
+                    let sub_diff = TextDiff::configure()
+                        .algorithm(Algorithm::Myers)
+                        .timeout(Duration::from_millis(500))
+                        .diff_slices(&left_rep_refs, right_sub);
+                    for sub_op in sub_diff.ops() {
+                        let shifted = match *sub_op {
+                            similar::DiffOp::Equal {
+                                old_index: so,
+                                new_index: sn,
+                                len,
+                            } => similar::DiffOp::Equal {
+                                old_index: old_index + so,
+                                new_index: new_index + sn,
+                                len,
+                            },
+                            similar::DiffOp::Delete {
+                                old_index: so,
+                                old_len: sol,
+                                new_index: sn,
+                            } => similar::DiffOp::Delete {
+                                old_index: old_index + so,
+                                old_len: sol,
+                                new_index: new_index + sn,
+                            },
+                            similar::DiffOp::Insert {
+                                old_index: so,
+                                new_index: sn,
+                                new_len: snl,
+                            } => similar::DiffOp::Insert {
+                                old_index: old_index + so,
+                                new_index: new_index + sn,
+                                new_len: snl,
+                            },
+                            similar::DiffOp::Replace {
+                                old_index: so,
+                                old_len: sol,
+                                new_index: sn,
+                                new_len: snl,
+                            } => similar::DiffOp::Replace {
+                                old_index: old_index + so,
+                                old_len: sol,
+                                new_index: new_index + sn,
+                                new_len: snl,
+                            },
+                        };
+                        refined.push(shifted);
+                    }
+                }
+                other => refined.push(other),
+            }
+        }
+        refined
+    };
 
     let mut rows: Vec<AlignedDiffRow> =
         Vec::with_capacity(left_raw.len().max(right_raw.len()) + 16);
@@ -849,7 +1440,7 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
     let mut inline_lines_used: usize = 0;
     let mut inline_bytes_used: usize = 0;
 
-    for op in diff.ops() {
+    for op in &effective_ops {
         match *op {
             similar::DiffOp::Equal {
                 old_index,
@@ -1486,5 +2077,145 @@ fn short_one() {}
             },
         );
         assert_eq!(comments.stats.total_hunks, 0);
+    }
+
+    #[test]
+    fn histogram_diff_anchors_low_frequency_blocks_and_handles_high_freq_fallback() {
+        // Differing first & last lines defeat pure prefix/suffix trimming so Histogram must
+        // genuinely rank line frequencies and anchor the low-frequency function signatures.
+        let left = "\
+// header v1
+fn alpha() {
+    init();
+    run_alpha();
+}
+fn beta() {
+    init();
+    run_beta();
+}
+// footer v1
+";
+        let right = "\
+// header v2
+fn alpha() {
+    init();
+    run_alpha();
+}
+fn inserted_middle() {
+    init();
+    run_middle();
+}
+fn beta() {
+    init();
+    run_beta();
+}
+// footer v2
+";
+        let res = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                algorithm: DiffAlgorithmKind::Histogram,
+                ..Default::default()
+            },
+        );
+        // Header changed (1), 4-line inserted function (4 RightOnly), footer changed (1).
+        assert_eq!(res.stats.total_hunks, 3);
+        assert_eq!(res.stats.changed_lines, 2);
+        assert_eq!(res.stats.right_only_lines, 4);
+        assert_eq!(res.stats.left_only_lines, 0);
+
+        // Verify exact reconstruction when ALL common lines exceed HISTOGRAM_MAX_CHAIN (64)
+        // with differing head & tail so the Myers fallback branch is genuinely executed.
+        let mut hf_left = String::from("old_head\n");
+        let mut hf_right = String::from("new_head\n");
+        for _ in 0..80 {
+            hf_left.push_str("repeat_line\n");
+            hf_right.push_str("repeat_line\n");
+        }
+        hf_left.push_str("old_tail\n");
+        hf_right.push_str("new_tail\n");
+
+        let hf_res = diff_texts(
+            &hf_left,
+            &hf_right,
+            &TextDiffOptions {
+                algorithm: DiffAlgorithmKind::Histogram,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hf_res.stats.changed_lines, 2);
+        assert_eq!(hf_res.stats.total_hunks, 2);
+        let reconstructed_right: Vec<&str> = hf_res
+            .rows
+            .iter()
+            .filter_map(|r| r.right_text.as_deref())
+            .collect();
+        let expected_right: Vec<&str> = hf_right.split('\n').collect();
+        assert_eq!(reconstructed_right, expected_right);
+    }
+
+    #[test]
+    fn replacement_equivalence_rules_mark_matched_pairs_unimportant_without_breaking_equal() {
+        let left = "\
+host = dev-db-01.internal
+image = service:v1.old
+keep = dev-db-01.internal
+real_diff = alpha
+";
+        let right = "\
+host = prod-db-02.internal
+image = service:v1.new
+keep = dev-db-01.internal
+real_diff = beta
+";
+        let res = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                replacements: vec![
+                    ReplacementRule {
+                        left_pattern: "dev-db-01".into(),
+                        right_pattern: "prod-db-02".into(),
+                        is_regex: false,
+                        case_sensitive: true,
+                    },
+                    ReplacementRule {
+                        left_pattern: r"v(\d+)\.old".into(),
+                        right_pattern: r"v${1}.new".into(),
+                        is_regex: true,
+                        case_sensitive: false,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+
+        // Line 1 & 2 become Unimportant; Line 3 stays Equal (never broken by replacement rule!);
+        // Line 4 stays Changed (the only real hunk).
+        assert_eq!(res.stats.unimportant_lines, 2);
+        assert_eq!(res.stats.changed_lines, 1);
+        assert_eq!(res.stats.total_hunks, 1);
+        assert_eq!(res.rows[0].kind, DiffRowKind::Unimportant);
+        assert_eq!(res.rows[1].kind, DiffRowKind::Unimportant);
+        assert_eq!(res.rows[2].kind, DiffRowKind::Equal);
+        assert_eq!(res.rows[3].kind, DiffRowKind::Changed);
+
+        // Directional check: reversing left & right does NOT falsely match left->right rule.
+        let rev = diff_texts(
+            "host = prod-db-02.internal",
+            "host = dev-db-01.internal",
+            &TextDiffOptions {
+                replacements: vec![ReplacementRule {
+                    left_pattern: "dev-db-01".into(),
+                    right_pattern: "prod-db-02".into(),
+                    is_regex: false,
+                    case_sensitive: true,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(rev.stats.changed_lines, 1);
+        assert_eq!(rev.stats.unimportant_lines, 0);
     }
 }

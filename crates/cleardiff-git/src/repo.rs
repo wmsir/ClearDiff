@@ -5,7 +5,12 @@ use std::process::{Command, Output, Stdio};
 
 use cleardiff_core::{clean_display_path, validate_path, CoreError, CoreResult};
 
-use crate::{GitCommitInfo, GitRepoInfo, GitStashInfo, REF_INDEX, REF_WORKING_TREE};
+use crate::{
+    GitCommitInfo, GitRepoInfo, GitStashInfo, GitSubmoduleStatus, REF_INDEX, REF_WORKING_TREE,
+};
+
+pub(crate) const GIT_BIN_NOT_FOUND_MSG: &str =
+    "未找到 git 可执行文件，请确认已安装 Git 并加入系统 PATH / git executable not found in PATH";
 
 /// Creates a hardened `git` command pre-configured to avoid interactive prompts,
 /// octal path quoting, ANSI colors, Windows console flashes, and untrusted repo
@@ -49,10 +54,7 @@ pub fn git_command(repo_root: Option<&Path>) -> Command {
 
 fn map_spawn_err(err: std::io::Error) -> CoreError {
     if err.kind() == std::io::ErrorKind::NotFound {
-        CoreError::NotFound(
-            "未找到 git 可执行文件，请确认已安装 Git 并加入系统 PATH / git executable not found in PATH"
-                .to_string(),
-        )
+        CoreError::NotFound(GIT_BIN_NOT_FOUND_MSG.to_string())
     } else {
         CoreError::Io(err)
     }
@@ -581,8 +583,15 @@ fn collect_branches(repo_root: &Path) -> (Vec<String>, Vec<String>) {
 
 /// Inspects a Git repository at or above `path`, returning its root, current branch,
 /// HEAD short SHA, dirty state, branches, tags, latest 40 commits, stashes, and conflict files.
+/// Automatically falls back to the pure-Rust `.git/` reader when external `git` is unavailable.
 pub fn inspect_git_repo(path: &Path) -> CoreResult<GitRepoInfo> {
-    let root = ensure_git_repo_root(path)?;
+    let root = match ensure_git_repo_root(path) {
+        Ok(r) => r,
+        Err(err) if crate::pure_git_fallback::is_git_unavailable_err(&err) => {
+            return crate::pure_git_fallback::inspect_repo_fallback(path);
+        }
+        Err(err) => return Err(err),
+    };
     let repo_root = clean_display_path(&root);
 
     let (
@@ -698,4 +707,105 @@ pub fn configure_git_external_tool(exe_path: &str) -> CoreResult<String> {
         let _ = writeln!(summary, "git config --global {key} '{value}'");
     }
     Ok(summary.trim_end().to_string())
+}
+
+pub(crate) fn parse_submodule_status(raw: &str) -> Vec<GitSubmoduleStatus> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed_end = line.trim_end_matches('\r');
+        if trimmed_end.len() < 42 {
+            continue;
+        }
+        let prefix = trimmed_end.as_bytes()[0];
+        let status = match prefix {
+            b' ' => "clean",
+            b'-' => "uninitialized",
+            b'+' => "modified",
+            b'U' => "conflict",
+            _ => continue,
+        };
+        let rest = &trimmed_end[1..];
+        let Some((sha_part, after_sha)) = rest.split_once(' ') else {
+            continue;
+        };
+        if sha_part.len() < 7 || !sha_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let tail = after_sha.trim();
+        if tail.is_empty() {
+            continue;
+        }
+        let (path, describe) = if let Some(paren_start) = tail.rfind(" (") {
+            if let Some(desc) = tail[paren_start + 2..].strip_suffix(')') {
+                (
+                    tail[..paren_start].trim().to_string(),
+                    Some(desc.to_string()),
+                )
+            } else {
+                (tail.to_string(), None)
+            }
+        } else {
+            (tail.to_string(), None)
+        };
+        if !path.is_empty() {
+            out.push(GitSubmoduleStatus {
+                path,
+                commit_hash: sha_part.to_string(),
+                describe,
+                status: status.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn parse_gitmodules_fallback(worktree_root: &Path) -> Vec<GitSubmoduleStatus> {
+    let gitmodules = worktree_root.join(".gitmodules");
+    let Ok(text) = std::fs::read_to_string(&gitmodules) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("path") {
+            if let Some((_, val)) = rest.split_once('=') {
+                let sub_path = val.trim().to_string();
+                if !sub_path.is_empty() {
+                    let initialized = worktree_root.join(&sub_path).join(".git").exists();
+                    out.push(GitSubmoduleStatus {
+                        path: sub_path,
+                        commit_hash: String::new(),
+                        describe: None,
+                        status: if initialized { "clean" } else { "uninitialized" }.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lists Git submodules and their checked-out commit/status via `git submodule status`
+/// (with a pure-Rust `.gitmodules` fallback when external `git` is unavailable).
+pub fn git_list_submodules(repo_root: &Path) -> CoreResult<Vec<GitSubmoduleStatus>> {
+    let root = match ensure_git_repo_root(repo_root) {
+        Ok(r) => r,
+        Err(err) if crate::pure_git_fallback::is_git_unavailable_err(&err) => {
+            let (wt_root, _, _) = crate::pure_git_fallback::resolve_git_dir(repo_root)?;
+            return Ok(parse_gitmodules_fallback(&wt_root));
+        }
+        Err(err) => return Err(err),
+    };
+    let output = run_git_bounded(
+        Some(&root),
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        &["submodule", "status"],
+        4 * 1024 * 1024,
+        "git submodule status",
+    )?;
+    if !output.status.success() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_submodule_status(&text))
 }

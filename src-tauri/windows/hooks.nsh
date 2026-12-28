@@ -1,18 +1,76 @@
 ﻿; ClearDiff NSIS Installer Hooks
 ; FWPT Standard NSIS UI & Overwrite-Upgrade Hooks
-; - Right-aligned crisp 3x header banner + HALFTONE HiDPI smoothing (Welcome / Finish / Header)
+; - Right-aligned crisp 3x header banner + HiDPI smoothing (Welcome / Finish / Header)
 ; - Default-selected overwrite upgrade on PageReinstall (keeps settings & data; uninstall optional)
+; - Localized 17-language installer selector dialog title & prompt based on OS UI language
 ; - App-branded uninstaller icon
 !define FWPT_WINDOWS_DIR "${__FILEDIR__}"
 !define /ifndef FWPT_LICENSE_LANGSTRING
-!define /ifndef MUI_LANGDLL_WINDOWTITLE "Installer Language / 选择安装语言"
-!define /ifndef MUI_LANGDLL_INFO "Please select a language / 请选择安装语言："
+!define /ifndef MUI_LANGDLL_WINDOWTITLE "$FWPT_LangDlgTitle"
+!define /ifndef MUI_LANGDLL_INFO "$FWPT_LangDlgInfo"
 !define /ifndef MUI_UNICON "${__FILEDIR__}\..\icons\icon.ico"
 !define /ifndef MUI_HEADERIMAGE_RIGHT
 !define /ifndef MUI_CUSTOMFUNCTION_GUIINIT FWPT_GuiInit
 !define /ifndef MUI_CUSTOMFUNCTION_UNGUIINIT un.FWPT_UnGuiInit
 !define /ifndef MUI_PAGE_CUSTOMFUNCTION_SHOW FWPT_WelcomeShow
 !define /ifndef MUI_PAGE_CUSTOMFUNCTION_LEAVE FWPT_WelcomeLeave
+
+!macro FWPT_SET_LANGDLL_TEXT
+  ${If} $LANGUAGE == "2052"
+    StrCpy $FWPT_LangDlgTitle "明镜比对 ClearDiff — 安装语言"
+    StrCpy $FWPT_LangDlgInfo "请选择安装语言："
+  ${ElseIf} $LANGUAGE == "1028"
+    StrCpy $FWPT_LangDlgTitle "明鏡比對 ClearDiff — 安裝語言"
+    StrCpy $FWPT_LangDlgInfo "請選擇安裝語言："
+  ${ElseIf} $LANGUAGE == "1031"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Installationssprache"
+    StrCpy $FWPT_LangDlgInfo "Bitte wählen Sie eine Sprache:"
+  ${ElseIf} $LANGUAGE == "1041"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — インストール言語"
+    StrCpy $FWPT_LangDlgInfo "言語を選択してください："
+  ${ElseIf} $LANGUAGE == "1081"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — इंस्टॉलर भाषा"
+    StrCpy $FWPT_LangDlgInfo "कृपया इंस्टॉलेशन के लिए भाषा चुनें:"
+  ${ElseIf} $LANGUAGE == "1036"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Langue d'installation"
+    StrCpy $FWPT_LangDlgInfo "Veuillez sélectionner une langue :"
+  ${ElseIf} $LANGUAGE == "1049"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Язык установки"
+    StrCpy $FWPT_LangDlgInfo "Выберите язык установки:"
+  ${ElseIf} $LANGUAGE == "1040"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Lingua di installazione"
+    StrCpy $FWPT_LangDlgInfo "Seleziona una lingua:"
+  ${ElseIf} $LANGUAGE == "1046"
+  ${OrIf} $LANGUAGE == "2070"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Idioma do instalador"
+    StrCpy $FWPT_LangDlgInfo "Selecione um idioma:"
+  ${ElseIf} $LANGUAGE == "1042"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — 설치 언어"
+    StrCpy $FWPT_LangDlgInfo "설치 언어를 선택하세요:"
+  ${ElseIf} $LANGUAGE == "1034"
+  ${OrIf} $LANGUAGE == "3082"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Idioma del instalador"
+    StrCpy $FWPT_LangDlgInfo "Seleccione un idioma:"
+  ${ElseIf} $LANGUAGE == "1055"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Kurulum Dili"
+    StrCpy $FWPT_LangDlgInfo "Lütfen bir dil seçin:"
+  ${ElseIf} $LANGUAGE == "1057"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Bahasa Penginstal"
+    StrCpy $FWPT_LangDlgInfo "Silakan pilih bahasa:"
+  ${ElseIf} $LANGUAGE == "1043"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Installatietaal"
+    StrCpy $FWPT_LangDlgInfo "Selecteer een taal:"
+  ${ElseIf} $LANGUAGE == "1025"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — لغة التثبيت"
+    StrCpy $FWPT_LangDlgInfo "يرجى اختيار لغة التثبيت:"
+  ${ElseIf} $LANGUAGE == "1066"
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Ngôn ngữ cài đặt"
+    StrCpy $FWPT_LangDlgInfo "Vui lòng chọn ngôn ngữ:"
+  ${Else}
+    StrCpy $FWPT_LangDlgTitle "ClearDiff — Installer Language"
+    StrCpy $FWPT_LangDlgInfo "Please select a language:"
+  ${EndIf}
+!macroend
 
 !macro NSIS_HOOK_PREFINISHPAGE
   !define /ifndef FWPT_HAS_PREFINISHPAGE

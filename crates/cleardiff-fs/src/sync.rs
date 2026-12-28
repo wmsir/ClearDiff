@@ -1,12 +1,12 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use cleardiff_core::{is_archive_path, validate_path, CoreError, CoreResult};
+use cleardiff_core::{is_archive_path, resolve_user_path, validate_path, CoreError, CoreResult};
 use serde::{Deserialize, Serialize};
 
 use crate::compare::{FolderCompareResult, FolderDiffStatus};
 use crate::ops::{
     batch_delete_files_with_mode, copy_path_bulk, delete_empty_dir_with_mode,
-    resolve_confined_child_with_canon, validate_rel_path,
+    is_symlink_or_reparse, resolve_confined_child_with_canon, validate_rel_path,
 };
 use rayon::prelude::*;
 
@@ -59,14 +59,32 @@ pub struct SyncPlan {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
+pub struct SyncOptions {
+    pub permanent_delete: bool,
+    /// Optional backup root directory; before overwriting or deleting any existing destination
+    /// file, ClearDiff copies the old file to `<backup_dir>/<YYYYMMDD-HHMMSS>/<rel_path>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_dir: Option<String>,
+    /// On Unix platforms, mirror POSIX file permission / executable bits after syncing.
+    #[serde(default)]
+    pub sync_permissions: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SyncExecutionReport {
     pub copied_files: usize,
     pub deleted_items: usize,
     pub skipped_items: usize,
     pub bytes_transferred: u64,
+    #[serde(default)]
+    pub backed_up_count: usize,
     pub errors: Vec<String>,
 }
+
+/// Alias matching callers referencing `SyncExecutionResult`.
+pub type SyncExecutionResult = SyncExecutionReport;
 
 pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> SyncPlan {
     let mut items = Vec::new();
@@ -278,6 +296,75 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
     }
 }
 
+#[cfg(unix)]
+fn mirror_posix_permissions(src: &Path, dst: &Path) -> CoreResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let src_meta = std::fs::symlink_metadata(src)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Ok(());
+    }
+    let src_mode = src_meta.permissions().mode() & 0o7777;
+    let mut dst_perms = std::fs::metadata(dst)?.permissions();
+    if (dst_perms.mode() & 0o7777) != src_mode {
+        dst_perms.set_mode(src_mode);
+        std::fs::set_permissions(dst, dst_perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn mirror_posix_permissions(_src: &Path, _dst: &Path) -> CoreResult<()> {
+    Ok(())
+}
+
+fn prepare_backup_session_root(raw_backup_dir: Option<&str>) -> CoreResult<Option<PathBuf>> {
+    let Some(raw) = raw_backup_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if cleardiff_core::split_archive_virtual_path(raw).is_some() {
+        return Err(CoreError::PermissionDenied(format!(
+            "备份目录不能是虚拟压缩包路径 / Backup directory cannot be an archive virtual path: {raw}"
+        )));
+    }
+    let root = resolve_user_path(raw)?;
+    if is_archive_path(&root) || cleardiff_core::is_snapshot_path(&root) {
+        return Err(CoreError::PermissionDenied(format!(
+            "备份目录不能指向压缩包或快照文件 / Backup directory cannot be an archive file: {}",
+            root.display()
+        )));
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    Ok(Some(root.join(stamp)))
+}
+
+fn backup_existing_file(
+    target: &Path,
+    safe_rel: &Path,
+    session_backup_root: &Path,
+) -> CoreResult<bool> {
+    let meta = match std::fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(CoreError::Io(e)),
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(session_backup_root)?;
+    let canon_backup = std::fs::canonicalize(session_backup_root)
+        .unwrap_or_else(|_| session_backup_root.to_path_buf());
+    let backup_dst =
+        resolve_confined_child_with_canon(session_backup_root, &canon_backup, safe_rel)?;
+    validate_path(&backup_dst)?;
+    if let Some(parent) = backup_dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    copy_path_bulk(target, &backup_dst)?;
+    Ok(true)
+}
+
 /// Executes a folder sync plan with safe deletion (OS Recycle Bin / Trash) by default.
 pub fn execute_folder_sync(
     left_root: &Path,
@@ -300,8 +387,28 @@ pub fn execute_folder_sync_with_options(
     items: &[SyncActionItem],
     permanent_delete: bool,
 ) -> CoreResult<SyncExecutionReport> {
+    execute_folder_sync_with_config(
+        left_root,
+        right_root,
+        items,
+        &SyncOptions {
+            permanent_delete,
+            ..Default::default()
+        },
+    )
+}
+
+/// Executes a folder sync plan with full [`SyncOptions`] including backup-on-overwrite/delete
+/// (`backup_dir`) and Unix POSIX permission mirroring (`sync_permissions`).
+pub fn execute_folder_sync_with_config(
+    left_root: &Path,
+    right_root: &Path,
+    items: &[SyncActionItem],
+    options: &SyncOptions,
+) -> CoreResult<SyncExecutionReport> {
     validate_path(left_root)?;
     validate_path(right_root)?;
+    let backup_session_root = prepare_backup_session_root(options.backup_dir.as_deref())?;
 
     let left_is_arch = is_archive_path(left_root) || cleardiff_core::is_snapshot_path(left_root);
     let right_is_arch = is_archive_path(right_root) || cleardiff_core::is_snapshot_path(right_root);
@@ -318,12 +425,20 @@ pub fn execute_folder_sync_with_options(
 
     let mut report = SyncExecutionReport::default();
 
+    struct CopyJob {
+        dir_lbl: &'static str,
+        rel: String,
+        safe_rel: PathBuf,
+        src: PathBuf,
+        dst: PathBuf,
+        can_sync_perm: bool,
+    }
+
     // Perform copies first (batched & parallelized for non-archive targets without per-file fsync),
     // then file deletions, then empty-directory removals (deepest first).
-    let mut copy_jobs: Vec<(&'static str, String, std::path::PathBuf, std::path::PathBuf)> =
-        Vec::new();
-    let mut file_deletes: Vec<(&SyncActionItem, std::path::PathBuf)> = Vec::new();
-    let mut dir_deletes: Vec<(&SyncActionItem, std::path::PathBuf)> = Vec::new();
+    let mut copy_jobs: Vec<CopyJob> = Vec::new();
+    let mut file_deletes: Vec<(&SyncActionItem, PathBuf, PathBuf)> = Vec::new();
+    let mut dir_deletes: Vec<(&SyncActionItem, PathBuf)> = Vec::new();
 
     for item in items {
         if !item.enabled || matches!(item.action, SyncActionKind::Skip | SyncActionKind::Conflict) {
@@ -380,11 +495,18 @@ pub fn execute_folder_sync_with_options(
                     continue;
                 }
                 let src_path = if left_is_arch {
-                    std::path::PathBuf::from(format!("{}!/{}", left_root.display(), item.rel_path))
+                    PathBuf::from(format!("{}!/{}", left_root.display(), item.rel_path))
                 } else {
                     l_path
                 };
-                copy_jobs.push(("L→R", item.rel_path.clone(), src_path, r_path));
+                copy_jobs.push(CopyJob {
+                    dir_lbl: "L→R",
+                    rel: item.rel_path.clone(),
+                    safe_rel,
+                    src: src_path,
+                    dst: r_path,
+                    can_sync_perm: !left_is_arch,
+                });
             }
             SyncActionKind::CopyRightToLeft => {
                 if left_is_arch {
@@ -398,11 +520,18 @@ pub fn execute_folder_sync_with_options(
                     continue;
                 }
                 let src_path = if right_is_arch {
-                    std::path::PathBuf::from(format!("{}!/{}", right_root.display(), item.rel_path))
+                    PathBuf::from(format!("{}!/{}", right_root.display(), item.rel_path))
                 } else {
                     r_path
                 };
-                copy_jobs.push(("R→L", item.rel_path.clone(), src_path, l_path));
+                copy_jobs.push(CopyJob {
+                    dir_lbl: "R→L",
+                    rel: item.rel_path.clone(),
+                    safe_rel,
+                    src: src_path,
+                    dst: l_path,
+                    can_sync_perm: !right_is_arch,
+                });
             }
             SyncActionKind::DeleteLeft => {
                 if left_is_arch {
@@ -415,7 +544,7 @@ pub fn execute_folder_sync_with_options(
                 if item.is_dir {
                     dir_deletes.push((item, l_path));
                 } else {
-                    file_deletes.push((item, l_path));
+                    file_deletes.push((item, safe_rel, l_path));
                 }
             }
             SyncActionKind::DeleteRight => {
@@ -429,26 +558,49 @@ pub fn execute_folder_sync_with_options(
                 if item.is_dir {
                     dir_deletes.push((item, r_path));
                 } else {
-                    file_deletes.push((item, r_path));
+                    file_deletes.push((item, safe_rel, r_path));
                 }
             }
             SyncActionKind::Conflict | SyncActionKind::Skip => {}
         }
     }
 
-    // 0. Execute planned file copies (parallelized for multi-file local copies without per-file fsync)
+    // 0. Back up existing destination files before overwriting when `backup_dir` is configured.
+    if let Some(ref backup_root) = backup_session_root {
+        let mut surviving_jobs = Vec::with_capacity(copy_jobs.len());
+        for job in copy_jobs {
+            match backup_existing_file(&job.dst, &job.safe_rel, backup_root) {
+                Ok(true) => {
+                    report.backed_up_count += 1;
+                    surviving_jobs.push(job);
+                }
+                Ok(false) => surviving_jobs.push(job),
+                Err(e) => report
+                    .errors
+                    .push(format!("备份覆盖前文件 {}: {e}", job.rel)),
+            }
+        }
+        copy_jobs = surviving_jobs;
+    }
+
+    // 1. Execute planned file copies (parallelized for multi-file local copies without per-file fsync)
     let any_arch = left_is_arch || right_is_arch;
+    let sync_perms = options.sync_permissions;
+    let run_copy = |job: &CopyJob| {
+        let res = copy_path_bulk(&job.src, &job.dst).and_then(|bytes| {
+            if sync_perms && job.can_sync_perm {
+                mirror_posix_permissions(&job.src, &job.dst)?;
+            }
+            Ok(bytes)
+        });
+        (job.dir_lbl, job.rel.clone(), res)
+    };
+
     let copy_results: Vec<(&'static str, String, CoreResult<u64>)> =
         if !any_arch && copy_jobs.len() >= 8 {
-            copy_jobs
-                .par_iter()
-                .map(|(dir_lbl, rel, src, dst)| (*dir_lbl, rel.clone(), copy_path_bulk(src, dst)))
-                .collect()
+            copy_jobs.par_iter().map(run_copy).collect()
         } else {
-            copy_jobs
-                .iter()
-                .map(|(dir_lbl, rel, src, dst)| (*dir_lbl, rel.clone(), copy_path_bulk(src, dst)))
-                .collect()
+            copy_jobs.iter().map(run_copy).collect()
         };
     for (dir_lbl, rel, res) in copy_results {
         match res {
@@ -460,21 +612,35 @@ pub fn execute_folder_sync_with_options(
         }
     }
 
-    // 1. Delete files first (batched Recycle Bin delete when !permanent_delete)
-    let file_delete_pairs: Vec<(String, std::path::PathBuf)> = file_deletes
-        .into_iter()
-        .map(|(item, target)| (item.rel_path.clone(), target))
-        .collect();
+    // 2. Back up files slated for deletion before removing them when `backup_dir` is configured.
+    let mut file_delete_pairs: Vec<(String, PathBuf)> = Vec::with_capacity(file_deletes.len());
+    for (item, safe_rel, target) in file_deletes {
+        if let Some(ref backup_root) = backup_session_root {
+            match backup_existing_file(&target, &safe_rel, backup_root) {
+                Ok(true) => report.backed_up_count += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("备份待删除文件 {}: {e}", item.rel_path));
+                    continue;
+                }
+            }
+        }
+        file_delete_pairs.push((item.rel_path.clone(), target));
+    }
+
+    // 3. Delete files (batched Recycle Bin delete when !permanent_delete)
     let (del_cnt, skip_cnt, del_errs) =
-        batch_delete_files_with_mode(&file_delete_pairs, permanent_delete);
+        batch_delete_files_with_mode(&file_delete_pairs, options.permanent_delete);
     report.deleted_items += del_cnt;
     report.skipped_items += skip_cnt;
     report.errors.extend(del_errs);
 
-    // 2. Delete directories deepest-first, ONLY when empty so excluded/unchecked children stay safe!
+    // 4. Delete directories deepest-first, ONLY when empty so excluded/unchecked children stay safe!
     dir_deletes.sort_by_key(|(item, _)| std::cmp::Reverse(item.rel_path.len()));
     for (item, target) in dir_deletes {
-        match delete_empty_dir_with_mode(&target, permanent_delete) {
+        match delete_empty_dir_with_mode(&target, options.permanent_delete) {
             Ok(true) => report.deleted_items += 1,
             Ok(false) => report.skipped_items += 1,
             Err(e) => report.errors.push(format!("删除 {}: {e}", item.rel_path)),
@@ -614,6 +780,131 @@ mod tests {
         assert_eq!(clash.action, SyncActionKind::Conflict);
         assert!(!clash.enabled);
         assert_eq!(plan.conflict_count, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_backup_dir_preserves_overwritten_and_deleted_files_and_rejects_traversal() {
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_sync_backup_{}", std::process::id()));
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        let backup = tmp.join("backups");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(left.join("cfg")).unwrap();
+        std::fs::create_dir_all(right.join("cfg")).unwrap();
+
+        std::fs::write(left.join("cfg/app.toml"), b"version = 2\n").unwrap();
+        std::fs::write(right.join("cfg/app.toml"), b"version = 1\n").unwrap();
+        std::fs::write(left.join("brand_new.txt"), b"new file").unwrap();
+        std::fs::write(right.join("obsolete.txt"), b"deleted payload").unwrap();
+
+        let cmp = compare_folders(&left, &right, &FolderCompareOptions::default()).unwrap();
+        let plan = plan_folder_sync(&cmp, SyncPreset::MirrorLeftToRight);
+
+        // Traversal backup_dir must be rejected
+        assert!(execute_folder_sync_with_config(
+            &left,
+            &right,
+            &plan.items,
+            &SyncOptions {
+                permanent_delete: true,
+                backup_dir: Some("../escape_backup".into()),
+                sync_permissions: false,
+            },
+        )
+        .is_err());
+
+        let report = execute_folder_sync_with_config(
+            &left,
+            &right,
+            &plan.items,
+            &SyncOptions {
+                permanent_delete: true,
+                backup_dir: Some(backup.to_string_lossy().into_owned()),
+                sync_permissions: true,
+            },
+        )
+        .unwrap();
+
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.copied_files, 2);
+        assert_eq!(report.deleted_items, 1);
+        // Only the overwritten file (cfg/app.toml) and deleted file (obsolete.txt) should be backed up
+        assert_eq!(report.backed_up_count, 2);
+
+        let stamp_dirs: Vec<PathBuf> = std::fs::read_dir(&backup)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        assert_eq!(stamp_dirs.len(), 1);
+        let snap = &stamp_dirs[0];
+        assert_eq!(
+            std::fs::read(snap.join("cfg/app.toml")).unwrap(),
+            b"version = 1\n"
+        );
+        assert_eq!(
+            std::fs::read(snap.join("obsolete.txt")).unwrap(),
+            b"deleted payload"
+        );
+        assert!(!snap.join("brand_new.txt").exists());
+        assert_eq!(
+            std::fs::read(right.join("cfg/app.toml")).unwrap(),
+            b"version = 2\n"
+        );
+        assert!(!right.join("obsolete.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_permissions_mirrors_unix_executable_mode_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_sync_perm_{}", std::process::id()));
+        let left = tmp.join("left");
+        let right = tmp.join("right");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+
+        std::fs::write(left.join("deploy.sh"), b"#!/bin/sh\necho v2\n").unwrap();
+        std::fs::write(right.join("deploy.sh"), b"#!/bin/sh\necho v1\n").unwrap();
+        std::fs::set_permissions(
+            left.join("deploy.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            right.join("deploy.sh"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        let cmp = compare_folders(&left, &right, &FolderCompareOptions::default()).unwrap();
+        let plan = plan_folder_sync(&cmp, SyncPreset::MirrorLeftToRight);
+        let report = execute_folder_sync_with_config(
+            &left,
+            &right,
+            &plan.items,
+            &SyncOptions {
+                permanent_delete: true,
+                backup_dir: None,
+                sync_permissions: true,
+            },
+        )
+        .unwrap();
+        assert!(report.errors.is_empty());
+        let mode = std::fs::metadata(right.join("deploy.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

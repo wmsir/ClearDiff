@@ -222,6 +222,22 @@ async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
     await batchDialog.locator('.fc-modal-foot button.btn', { hasText: /取消|Cancel/i }).click();
     await batchDialog.waitFor({ state: 'hidden' });
     await session.assertHealthy('Folder Compare after closing modals');
+
+    // v1.8.0: Folder Sync backup-on-overwrite directory input & permissions toggle
+    await launchHomeDemo(page, 'folderSync');
+    const syncBackupInput = page.locator('.session-view:visible [data-testid="sync-backup-dir-input"]');
+    await syncBackupInput.waitFor({ state: 'visible' });
+    await syncBackupInput.fill('/tmp/cleardiff-sync-backup');
+    assert(
+      (await syncBackupInput.inputValue()) === '/tmp/cleardiff-sync-backup',
+      'Folder Sync backupDir input should retain entered path',
+    );
+    const syncPermChk = page.locator('.session-view:visible [data-testid="chk-sync-permissions"]');
+    await syncPermChk.waitFor({ state: 'visible' });
+    await syncPermChk.check();
+    assert(await syncPermChk.isChecked(), 'Folder Sync permissions checkbox should check');
+    await syncPermChk.uncheck();
+    await session.assertHealthy('Folder Sync v1.8.0 backupDir & permissions bar');
   } finally {
     await session.dispose();
   }
@@ -282,11 +298,39 @@ async function scenarioTextCompare({ browser, baseUrl, viewport }) {
     await wsSelect.selectOption('ignoreAll');
     assert((await wsSelect.inputValue()) === 'ignoreAll', 'Whitespace selector should switch to ignoreAll');
     await page.waitForTimeout(120);
+
+    // v1.8.0: Diff algorithm selector includes Histogram
+    const algoSelect = rulesBar.locator('[data-testid="select-diff-algorithm"]');
+    await algoSelect.waitFor({ state: 'visible' });
+    const algoOpts = await algoSelect.locator('option').evaluateAll((els) => els.map((o) => o.value));
+    assert(algoOpts.includes('histogram'), `Expected histogram algorithm option, got ${algoOpts.join(', ')}`);
+    await algoSelect.selectOption('histogram');
+    assert((await algoSelect.inputValue()) === 'histogram', 'Algorithm selector should switch to histogram');
+    await page.waitForTimeout(120);
+    await algoSelect.selectOption('myers');
+
     await wsSelect.selectOption('exact');
     await ignoreCaseCheckbox.uncheck();
-    await session.assertHealthy('Text Compare rules drawer');
+    await session.assertHealthy('Text Compare rules drawer + Histogram algorithm');
     await rulesBtn.click();
     await rulesBar.waitFor({ state: 'hidden' });
+
+    // v1.8.0: Replacement Equivalence Rules popover (add & remove rule)
+    const replBtn = page.locator('.session-view:visible [data-testid="btn-replacements-menu"]');
+    await replBtn.waitFor({ state: 'visible' });
+    await replBtn.click();
+    const replPopover = page.locator('.session-view:visible [data-testid="replacements-popover"]');
+    await replPopover.waitFor({ state: 'visible' });
+    await replPopover.locator('[data-testid="replacement-left-input"]').fill('oldToken');
+    await replPopover.locator('[data-testid="replacement-right-input"]').fill('newToken');
+    await replPopover.locator('[data-testid="btn-add-replacement"]').click();
+    const removeReplBtn = replPopover.locator('[data-testid="btn-remove-replacement-0"]');
+    await removeReplBtn.waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare Replacements popover');
+    await removeReplBtn.click();
+    await page.waitForTimeout(60);
+    await replBtn.click();
+    await replPopover.waitFor({ state: 'hidden' });
 
     // Format / Sort dropdown
     const formatBtn = page.locator('.format-dropdown > button').first();
@@ -451,6 +495,19 @@ async function scenarioTextMerge({ browser, baseUrl, viewport }) {
       'Conflict hunk should be marked resolved after Take Left',
     );
 
+    // v1.8.0: Interactive conflict/diff minimap & code folding toggle
+    const mergeMinimap = page.locator('.session-view:visible [data-testid="merge-minimap"]');
+    await mergeMinimap.waitFor({ state: 'visible' });
+    const minimapMarkers = mergeMinimap.locator('[data-testid^="merge-minimap-marker-"]');
+    assert((await minimapMarkers.count()) >= 1, 'Merge minimap should render at least 1 change/conflict marker');
+    await minimapMarkers.first().click();
+    await page.waitForTimeout(60);
+    const foldToggleBtn = page.locator('.session-view:visible [data-testid="btn-merge-fold-toggle"]');
+    await foldToggleBtn.waitFor({ state: 'visible' });
+    await foldToggleBtn.click();
+    await page.waitForTimeout(60);
+    await foldToggleBtn.click();
+
     await session.assertHealthy('3-Way Text Merge');
   } finally {
     await session.dispose();
@@ -476,6 +533,17 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     assert((await tblStats.innerText()).includes('CD-101') === false, 'Stats bar should render numeric summaries');
     const tblCanvasText = await page.locator('.session-view:visible .tbl-canvas').innerText();
     assert(tblCanvasText.includes('CD-101') && tblCanvasText.includes('CD-102'), 'Table demo should render SKU rows');
+
+    // v1.8.0: Formula Comparison Mode toggle
+    const formulaToggle = page.locator('.session-view:visible [data-testid="btn-table-compare-formulas"]');
+    await formulaToggle.waitFor({ state: 'visible' });
+    await formulaToggle.click();
+    await page.waitForTimeout(100);
+    assert((await formulaToggle.getAttribute('aria-pressed')) === 'true', 'Formula comparison toggle should activate');
+    await session.assertHealthy('Table Compare formula mode active');
+    await formulaToggle.click();
+    await page.waitForTimeout(100);
+    assert((await formulaToggle.getAttribute('aria-pressed')) === 'false', 'Formula comparison toggle should deactivate');
     await session.assertHealthy('Table Compare demo');
 
     // 5B. Picture Compare: open via More Modes menu + load built-in demo
@@ -506,6 +574,17 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     const diffBytes = await page.locator('.session-view:visible .hx-b.diff').count();
     assert(diffBytes > 0, `Expected differing hex bytes highlighted, got ${diffBytes}`);
     await page.locator('.session-view:visible .hex-subbar').waitFor({ state: 'visible' });
+
+    // v1.8.0: Binary Structure Template drawer toggle
+    const structBtn = page.locator('.session-view:visible [data-testid="btn-hex-struct-template"]');
+    await structBtn.waitFor({ state: 'visible' });
+    await structBtn.click();
+    const structDrawer = page.locator('.session-view:visible [data-testid="hex-struct-drawer"]');
+    await structDrawer.waitFor({ state: 'visible' });
+    await page.waitForTimeout(100);
+    await session.assertHealthy('Hex Compare binary structure drawer open');
+    await structBtn.click();
+    await structDrawer.waitFor({ state: 'hidden' });
     await session.assertHealthy('Hex Compare demo');
 
     // 5D. Patch Apply: open via More Modes menu + click built-in Sample button
@@ -518,6 +597,20 @@ async function scenarioMultiModes({ browser, baseUrl, viewport }) {
     await paMetrics.waitFor({ state: 'visible' });
     const paPills = await page.locator('.session-view:visible .pa-side-pills').innerText();
     assert(paPills.includes('✓'), `Patch Apply should report applied hunks (got "${paPills}")`);
+
+    // v1.8.0: Directory Batch Patch mode switch & rollback notice
+    const dirModeBtn = page.locator('.session-view:visible [data-testid="btn-patch-mode-dir"]');
+    await dirModeBtn.waitFor({ state: 'visible' });
+    await dirModeBtn.click();
+    const targetDirInput = page.locator('.session-view:visible [data-testid="patch-target-dir-input"]');
+    await targetDirInput.waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible [data-testid="patch-rollback-notice"]').waitFor({ state: 'visible' });
+    await page.locator('.session-view:visible [data-testid="patch-batch-results"]').waitFor({ state: 'visible' });
+    await targetDirInput.fill('/tmp/cleardiff-patch-root');
+    const dryRunBtn = page.locator('.session-view:visible [data-testid="btn-patch-batch-dry-run"]');
+    assert((await dryRunBtn.isDisabled()) === false, 'Batch dry-run button should enable once target dir & patch text are set');
+    await session.assertHealthy('Patch Apply v1.8.0 directory batch mode');
+    await page.locator('.session-view:visible [data-testid="btn-patch-mode-single"]').click();
     await session.assertHealthy('Patch Apply demo');
   } finally {
     await session.dispose();
@@ -552,6 +645,20 @@ async function scenarioGitAndRemote({ browser, baseUrl, viewport }) {
     assert(await gitRoot.locator('.git-search-input').isVisible(), 'Git Commits search box should be visible');
     await gitRoot.locator('.git-stab').nth(0).click();
     await fileRows.first().waitFor({ state: 'visible' });
+
+    // v1.8.0: Git Commit Panel visibility & form interaction
+    const commitPanel = gitRoot.locator('[data-testid="git-commit-panel"]');
+    await commitPanel.waitFor({ state: 'visible' });
+    const commitMsgInput = commitPanel.locator('[data-testid="git-commit-message"]');
+    const commitSubmitBtn = commitPanel.locator('[data-testid="btn-git-commit"]');
+    assert((await commitSubmitBtn.isDisabled()) === true, 'Git commit button should be disabled when message is empty');
+    await commitMsgInput.fill('chore: verify v1.8.0 commit panel');
+    assert((await commitSubmitBtn.isDisabled()) === false, 'Git commit button should enable when message is entered');
+    const amendChk = commitPanel.locator('[data-testid="git-commit-amend"]');
+    await amendChk.check();
+    assert(await amendChk.isChecked(), 'Git commit amend checkbox should toggle on');
+    await amendChk.uncheck();
+    await commitMsgInput.fill('');
 
     await gitSession.assertHealthy('Git Workbench demo');
   } finally {

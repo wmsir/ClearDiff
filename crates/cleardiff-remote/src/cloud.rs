@@ -737,6 +737,43 @@ impl RemoteBackend for OneDriveClient {
     fn supports_byte_resume(&self) -> bool {
         true
     }
+
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        reject_control_chars(old_path, "OneDrive old_path")?;
+        reject_control_chars(new_path, "OneDrive new_path")?;
+        let old_full = join_remote_paths(&self.base_path, old_path);
+        let new_full = join_remote_paths(&self.base_path, new_path);
+        if old_full.is_empty() || new_full.is_empty() {
+            return Err("OneDrive 重命名路径不能为空 / OneDrive rename paths cannot be empty".into());
+        }
+        if old_full == new_full {
+            return Ok(());
+        }
+        let url = self.item_url(&old_full)?;
+        let (old_parent, _) = old_full.rsplit_once('/').unwrap_or(("", old_full.as_str()));
+        let (new_parent, new_name) = new_full.rsplit_once('/').unwrap_or(("", new_full.as_str()));
+        let mut body = json!({ "name": new_name });
+        if old_parent != new_parent {
+            let parent_ref = if new_parent.is_empty() {
+                "/drive/root:".to_string()
+            } else {
+                format!("/drive/root:/{new_parent}")
+            };
+            body["parentReference"] = json!({ "path": parent_ref });
+        }
+        let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+        self.agent
+            .request("PATCH", &url)
+            .set("Authorization", &self.auth_header)
+            .set("Content-Type", "application/json")
+            .send_string(&payload)
+            .map_err(|e| format!("OneDrive 重命名失败 ({old_full} -> {new_full}): {e}"))?;
+        Ok(())
+    }
+
+    fn set_mtime(&self, _path: &str, _unix_secs: i64) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1011,6 +1048,34 @@ impl RemoteBackend for DropboxClient {
 
     fn supports_byte_resume(&self) -> bool {
         true
+    }
+
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        reject_control_chars(old_path, "Dropbox old_path")?;
+        reject_control_chars(new_path, "Dropbox new_path")?;
+        let from_path = self.dropbox_path(old_path);
+        let to_path = self.dropbox_path(new_path);
+        if from_path.is_empty() || to_path.is_empty() {
+            return Err("Dropbox 重命名路径不能为空 / Dropbox rename paths cannot be empty".into());
+        }
+        if from_path == to_path {
+            return Ok(());
+        }
+        let _ = self.rpc_post(
+            "files/move_v2",
+            &json!({
+                "from_path": from_path,
+                "to_path": to_path,
+                "autorename": false,
+                "allow_ownership_transfer": false
+            }),
+            "move_v2",
+        )?;
+        Ok(())
+    }
+
+    fn set_mtime(&self, _path: &str, _unix_secs: i64) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -1392,6 +1457,55 @@ impl RemoteBackend for GoogleDriveClient {
 
     fn supports_byte_resume(&self) -> bool {
         true
+    }
+
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        reject_control_chars(old_path, "Google Drive old_path")?;
+        reject_control_chars(new_path, "Google Drive new_path")?;
+        let old_full = join_remote_paths(&self.base_path, old_path);
+        let new_full = join_remote_paths(&self.base_path, new_path);
+        if old_full.is_empty() || new_full.is_empty() {
+            return Err(
+                "Google Drive 重命名路径不能为空 / Google Drive rename paths cannot be empty".into(),
+            );
+        }
+        if old_full == new_full {
+            return Ok(());
+        }
+        let (item_id, _) = self
+            .resolve_path(&old_full)?
+            .ok_or_else(|| format!("Google Drive 源文件不存在: {old_full}"))?;
+        let (old_parent, _) = old_full.rsplit_once('/').unwrap_or(("", old_full.as_str()));
+        let (new_parent, new_name) = new_full.rsplit_once('/').unwrap_or(("", new_full.as_str()));
+
+        let url = format!(
+            "{}/drive/v3/files/{}",
+            self.api_base,
+            percent_encode_segment(&item_id)
+        );
+        validate_cloud_url(&url, self.allow_loopback)?;
+        let mut req = self
+            .agent
+            .request("PATCH", &url)
+            .set("Authorization", &self.auth_header)
+            .set("Content-Type", "application/json")
+            .query("supportsAllDrives", "true");
+        if old_parent != new_parent {
+            let add_parent_id = self.ensure_folder_path(new_parent)?;
+            req = req.query("addParents", &add_parent_id);
+            if let Some((old_pid, _)) = self.resolve_path(old_parent)? {
+                req = req.query("removeParents", &old_pid);
+            }
+        }
+        let payload = serde_json::to_string(&json!({ "name": new_name }))
+            .map_err(|e| e.to_string())?;
+        req.send_string(&payload)
+            .map_err(|e| format!("Google Drive 重命名失败 ({old_full} -> {new_full}): {e}"))?;
+        Ok(())
+    }
+
+    fn set_mtime(&self, _path: &str, _unix_secs: i64) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -1883,6 +1997,61 @@ impl RemoteBackend for AliyunDriveClient {
     fn supports_byte_resume(&self) -> bool {
         true
     }
+
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        match &self.mode {
+            AliyunMode::WebDavBridge(dav) => dav.rename_entry(old_path, new_path),
+            AliyunMode::OpenApi(api) => {
+                reject_control_chars(old_path, "Aliyun Drive old_path")?;
+                reject_control_chars(new_path, "Aliyun Drive new_path")?;
+                let did = api.resolve_drive_id()?;
+                let old_full = join_remote_paths(&api.base_path, old_path);
+                let new_full = join_remote_paths(&api.base_path, new_path);
+                if old_full.is_empty() || new_full.is_empty() {
+                    return Err("阿里云盘重命名路径不能为空".into());
+                }
+                if old_full == new_full {
+                    return Ok(());
+                }
+                let (fid, _) = api
+                    .resolve_file_id(&did, &old_full)?
+                    .ok_or_else(|| format!("阿里云盘源文件不存在: {old_full}"))?;
+                let (old_parent, _) = old_full.rsplit_once('/').unwrap_or(("", old_full.as_str()));
+                let (new_parent, new_name) =
+                    new_full.rsplit_once('/').unwrap_or(("", new_full.as_str()));
+                if old_parent == new_parent {
+                    let _ = api.post(
+                        "/adrive/v1.0/openFile/update",
+                        &json!({
+                            "drive_id": did,
+                            "file_id": fid,
+                            "name": new_name,
+                            "check_name_mode": "refuse"
+                        }),
+                        "openFile/update",
+                    )?;
+                } else {
+                    let to_parent_id = api.ensure_folder_id(&did, new_parent)?;
+                    let _ = api.post(
+                        "/adrive/v1.0/openFile/move",
+                        &json!({
+                            "drive_id": did,
+                            "file_id": fid,
+                            "to_parent_file_id": to_parent_id,
+                            "new_name": new_name,
+                            "check_name_mode": "refuse"
+                        }),
+                        "openFile/move",
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn set_mtime(&self, _path: &str, _unix_secs: i64) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2317,6 +2486,60 @@ impl RemoteBackend for BaiduNetdiskClient {
     fn supports_byte_resume(&self) -> bool {
         true
     }
+
+    fn rename_entry(&self, old_path: &str, new_path: &str) -> Result<(), String> {
+        match &self.mode {
+            BaiduMode::WebDavBridge(dav) => dav.rename_entry(old_path, new_path),
+            BaiduMode::OpenApi(api) => {
+                reject_control_chars(old_path, "Baidu Netdisk old_path")?;
+                reject_control_chars(new_path, "Baidu Netdisk new_path")?;
+                let old_abs = api.abs_path(old_path);
+                let new_abs = api.abs_path(new_path);
+                if old_abs == "/" || new_abs == "/" {
+                    return Err("百度网盘重命名路径不能为空".into());
+                }
+                if old_abs == new_abs {
+                    return Ok(());
+                }
+                let url = format!("{}/rest/2.0/xpan/file", api.api_base);
+                validate_cloud_url(&url, api.allow_loopback)?;
+                let (old_parent, _) = old_abs.rsplit_once('/').unwrap_or(("", old_abs.as_str()));
+                let (new_parent, new_name) =
+                    new_abs.rsplit_once('/').unwrap_or(("", new_abs.as_str()));
+                let (opera, filelist_val) = if old_parent == new_parent {
+                    (
+                        "rename",
+                        json!([{ "path": old_abs, "newname": new_name }]),
+                    )
+                } else {
+                    let dest_dir = if new_parent.is_empty() {
+                        "/"
+                    } else {
+                        new_parent
+                    };
+                    (
+                        "move",
+                        json!([{ "path": old_abs, "dest": dest_dir, "newname": new_name, "ondup": "overwrite" }]),
+                    )
+                };
+                let filelist = serde_json::to_string(&filelist_val).map_err(|e| e.to_string())?;
+                let resp = api
+                    .agent
+                    .post(&url)
+                    .query("method", "filemanager")
+                    .query("opera", opera)
+                    .query("access_token", &api.access_token)
+                    .send_form(&[("async", "0"), ("filelist", filelist.as_str())])
+                    .map_err(|e| format!("百度网盘重命名/移动失败: {e}"))?;
+                let val = read_bounded_json(resp, "Baidu Netdisk rename")?;
+                BaiduOpenApi::check_errno(&val, opera)
+            }
+        }
+    }
+
+    fn set_mtime(&self, _path: &str, _unix_secs: i64) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2384,7 +2607,7 @@ mod tests {
         let srv_base = base_url.clone();
 
         std::thread::spawn(move || {
-            for stream in listener.incoming().take(6).flatten() {
+            for stream in listener.incoming().take(7).flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
                 if reader.read_line(&mut first).is_err() {
@@ -2448,7 +2671,7 @@ mod tests {
                         let _ = sock.write_all(hdr.as_bytes());
                         let _ = sock.write_all(payload);
                     }
-                } else if method == "PUT" {
+                } else if method == "PUT" || method == "PATCH" {
                     let _ = sock.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                     );
@@ -2481,7 +2704,8 @@ mod tests {
 
         assert_eq!(client.read_bytes_from("hello.txt", 6).unwrap(), b"World");
         client.write_bytes("new.txt", b"data").unwrap();
-        client.delete_path("new.txt", false).unwrap();
+        client.rename_entry("new.txt", "renamed.txt").unwrap();
+        client.delete_path("renamed.txt", false).unwrap();
     }
 
     #[test]
@@ -2491,7 +2715,7 @@ mod tests {
         let base_url = format!("http://{addr}");
 
         std::thread::spawn(move || {
-            for stream in listener.incoming().take(4).flatten() {
+            for stream in listener.incoming().take(5).flatten() {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
                 if reader.read_line(&mut first).is_err() {
@@ -2559,7 +2783,8 @@ mod tests {
         assert_eq!(entries[0].rel_path, "a.txt");
         assert_eq!(client.read_bytes("a.txt").unwrap(), b"abcd");
         client.write_bytes("b.txt", b"xyz").unwrap();
-        client.delete_path("b.txt", false).unwrap();
+        client.rename_entry("b.txt", "c.txt").unwrap();
+        client.delete_path("c.txt", false).unwrap();
     }
 
     #[test]

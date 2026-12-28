@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
-import { invoke } from '@tauri-apps/api/core';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { t, tr } from '../i18n';
 import {
   detectSessionKind,
   executeFolderSync,
+  isHarmonyRuntime,
   isTauriRuntime,
   loadSessionStore,
   pickFolder,
@@ -18,6 +18,7 @@ import type {
   SessionKind,
   SyncActionItem,
   SyncExecutionReport,
+  SyncOptions,
   SyncPlan,
   SyncPreset,
 } from '../api/types';
@@ -88,6 +89,19 @@ const maskInput = ref(
     ? (props.defaultOptions['folderSync.masks'] as string)
     : '',
 );
+const backupDirInput = ref(
+  typeof props.defaultOptions?.['folderSync.backupDir'] === 'string'
+    ? (props.defaultOptions['folderSync.backupDir'] as string)
+    : '',
+);
+const syncPermissions = ref(
+  typeof props.defaultOptions?.['folderSync.syncPermissions'] === 'boolean'
+    ? (props.defaultOptions['folderSync.syncPermissions'] as boolean)
+    : false,
+);
+const hasRemoteRoot = computed(
+  () => leftInput.value.trim().startsWith('remote://') || rightInput.value.trim().startsWith('remote://'),
+);
 const loading = ref(false);
 const executing = ref(false);
 const plan = shallowRef<SyncPlan | null>(null);
@@ -99,7 +113,7 @@ const storeConfirmDelete = ref(true);
 const storeTimestampTolerance = ref(2);
 const localPermanentOverride = ref<boolean | null>(null);
 
-const forcePermanentDelete = computed(() => !isTauriRuntime());
+const forcePermanentDelete = computed(() => !isTauriRuntime() && !isHarmonyRuntime());
 const effectivePermanentDelete = computed(
   () => forcePermanentDelete.value || (localPermanentOverride.value ?? props.permanentDelete ?? storePermanentDelete.value),
 );
@@ -119,7 +133,16 @@ function persistOptions() {
     'folderSync.preset': preset.value,
     'folderSync.criteria': criteria.value,
     'folderSync.masks': maskInput.value,
+    'folderSync.backupDir': backupDirInput.value.trim(),
+    'folderSync.syncPermissions': syncPermissions.value,
   });
+}
+
+async function browseBackupDir() {
+  const dir = await pickFolder(t('folder.adv.backupDir'));
+  if (!dir) return;
+  backupDirInput.value = dir;
+  persistOptions();
 }
 
 function normPath(p: string): string {
@@ -254,10 +277,7 @@ async function previewSync(opts: { silent?: boolean; preserveReport?: boolean } 
     if (!opts.silent) {
       emit(
         'status',
-        tr(
-          `同步预览已生成：待执行动作 ${nextPlan.items.length} 项`,
-          `Sync preview ready: ${nextPlan.items.length} planned action(s)`,
-        ),
+        t('msg.sync.previewReady', { count: nextPlan.items.length }),
       );
     }
     return true;
@@ -293,16 +313,10 @@ async function runSyncNow() {
       ? tr('永久删除（不可恢复）', 'PERMANENT DELETE (cannot be undone)')
       : tr('移至系统回收站', 'Move to OS Recycle Bin / Trash');
     const summaryLines = [
-      tr(
-        `确定执行以下同步操作吗？`,
-        `Execute the following folder sync actions?`,
-      ),
+      t('msg.sync.confirmHeader'),
       `• L → R: ${copyLR}   |   R → L: ${copyRL}`,
       hasDeletes
-        ? tr(
-            `• 删除左侧: ${delL}   |   删除右侧: ${delR}（${delMode}）`,
-            `• Delete Left: ${delL}   |   Delete Right: ${delR} (${delMode})`,
-          )
+        ? t('msg.sync.confirmDeletesLine', { delLeft: delL, delRight: delR, mode: delMode })
         : '',
     ].filter(Boolean);
     if (!(await appConfirm(summaryLines.join('\n'), {
@@ -313,28 +327,32 @@ async function runSyncNow() {
 
   executing.value = true;
   try {
-    let report: SyncExecutionReport;
-    if (isTauriRuntime()) {
-      report = await invoke<SyncExecutionReport>('execute_folder_sync_cmd', {
-        leftRoot: plan.value.leftRoot,
-        rightRoot: plan.value.rightRoot,
-        items: plan.value.items,
-        permanentDelete: permanent,
-      });
-    } else {
-      report = await executeFolderSync(
-        plan.value.leftRoot,
-        plan.value.rightRoot,
-        plan.value.items,
-      );
-    }
+    const syncOpts: SyncOptions = {
+      permanentDelete: permanent,
+      backupDir: backupDirInput.value.trim() || null,
+      syncPermissions: syncPermissions.value,
+    };
+    const report = await executeFolderSync(
+      plan.value.leftRoot,
+      plan.value.rightRoot,
+      plan.value.items,
+      syncOpts,
+    );
     lastReport.value = report;
     emit(
       'notify',
-      tr(
-        `同步完成：复制 ${report.copiedFiles} 文件 (${formatBytes(report.bytesTransferred)})，删除 ${report.deletedItems} 项${report.errors.length ? `，错误 ${report.errors.length}` : ''}`,
-        `Sync done: copied ${report.copiedFiles} file(s) (${formatBytes(report.bytesTransferred)}), deleted ${report.deletedItems}${report.errors.length ? `, ${report.errors.length} error(s)` : ''}`,
-      ),
+      report.errors.length
+        ? t('msg.sync.doneWithErrors', {
+            copied: report.copiedFiles,
+            bytes: formatBytes(report.bytesTransferred),
+            deleted: report.deletedItems,
+            errors: report.errors.length,
+          })
+        : t('msg.sync.done', {
+            copied: report.copiedFiles,
+            bytes: formatBytes(report.bytesTransferred),
+            deleted: report.deletedItems,
+          }),
       report.errors.length ? 'error' : 'success',
     );
     // Preserve lastReport (and any errors) while refreshing the preview list!
@@ -394,7 +412,7 @@ const activeItemsCount = computed(
 function joinRootAndRel(root: string, rel: string): string {
   const cleanRel = rel.replace(/^[/\\]+/, '');
   if (!root) return cleanRel;
-  if (root.includes('\\') && !root.startsWith('demo://')) {
+  if (root.includes('\\') && !root.startsWith('demo://') && !root.startsWith('remote://')) {
     return `${root.replace(/[\\/]+$/, '')}\\${cleanRel.replace(/\//g, '\\')}`;
   }
   return `${root.replace(/\/+$/, '')}/${cleanRel.replace(/\\/g, '/')}`;
@@ -615,6 +633,49 @@ onMounted(() => {
       </div>
     </div>
 
+    <div class="sync-adv-bar">
+      <div class="sync-backup-box">
+        <span class="sync-adv-label">{{ t('folder.adv.backupDir') }}</span>
+        <input
+          v-model="backupDirInput"
+          class="input mono sync-backup-input"
+          data-testid="sync-backup-dir-input"
+          :placeholder="t('folder.adv.backupDirPlaceholder')"
+          @change="persistOptions"
+        />
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-sync-pick-backup-dir"
+          @click="browseBackupDir"
+        >
+          {{ t('browse') }}
+        </button>
+        <button
+          v-if="backupDirInput.trim()"
+          type="button"
+          class="btn sm ghost"
+          :aria-label="t('close')"
+          @click="backupDirInput = ''; persistOptions()"
+        >
+          <Icon name="close" :size="11" />
+        </button>
+      </div>
+      <label class="sync-del-mode">
+        <input
+          v-model="syncPermissions"
+          type="checkbox"
+          data-testid="chk-sync-permissions"
+          @change="persistOptions"
+        />
+        {{ t('folder.adv.comparePermissions') }}
+      </label>
+      <span v-if="hasRemoteRoot" class="stat-pill blue" data-testid="sync-remote-badge">
+        <Icon name="globe" :size="11" />
+        {{ t('folder.adv.remoteSync') }}
+      </span>
+    </div>
+
     <div v-if="plan" class="sync-summary">
       <span class="stat-pill green">L → R {{ tr('复制', 'Copy') }}: {{ plan.copyToRightCount }}</span>
       <span class="stat-pill blue">R → L {{ tr('复制', 'Copy') }}: {{ plan.copyToLeftCount }}</span>
@@ -647,6 +708,9 @@ onMounted(() => {
         {{ tr('上次执行', 'Last run') }}:
         {{ tr('复制', 'Copied') }} {{ lastReport.copiedFiles }}
         / {{ tr('删除', 'Deleted') }} {{ lastReport.deletedItems }}
+        <template v-if="lastReport.backedUpCount">
+          / {{ t('folder.adv.backupDir') }} {{ lastReport.backedUpCount }}
+        </template>
         / {{ tr('错误', 'Errors') }} {{ lastReport.errors.length }}
       </span>
     </div>
@@ -655,7 +719,7 @@ onMounted(() => {
     <div v-if="lastReport && lastReport.errors.length > 0" class="sync-errors-box">
       <div class="sync-errors-head">
         <span>
-          {{ tr(`上次同步出现 ${lastReport.errors.length} 个错误：`, `${lastReport.errors.length} error(s) in last sync:`) }}
+          {{ t('msg.sync.lastErrorsHeader', { count: lastReport.errors.length }) }}
         </span>
         <button class="btn sm ghost" :title="tr('关闭错误面板', 'Dismiss errors')" :aria-label="tr('关闭错误面板', 'Dismiss errors')" @click="lastReport = null">
           <Icon name="close" :size="11" />
@@ -723,7 +787,7 @@ onMounted(() => {
       <Icon name="folderSync" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('folderSync') }}</div>
       <div>
-        {{ tr(`选择左侧与右侧目录后，点击「${t('syncPreview')}」查看安全预演清单`, `Select Left and Right folders, then click "${t('syncPreview')}" to review planned actions`) }}
+        {{ t('msg.sync.emptyHint', { action: t('syncPreview') }) }}
       </div>
     </div>
     <SessionContextMenu
@@ -743,6 +807,32 @@ onMounted(() => {
 <style scoped>
 .sync-mask-input {
   width: 145px;
+}
+.sync-adv-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.sync-backup-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 260px;
+}
+.sync-adv-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.sync-backup-input {
+  flex: 1;
+  min-width: 180px;
 }
 .sync-del-mode {
   display: inline-flex;

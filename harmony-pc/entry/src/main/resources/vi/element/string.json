@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Mô-đun chính ClearDiff"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "ClearDiff – Công cụ ngoại tuyến cục bộ để so sánh và hợp nhất tệp cùng thư mục"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "ClearDiff"
+    },
+    {
+      "name": "context_menu_compare",
+      "value": "So sánh bằng ClearDiff"
+    },
+    {
+      "name": "context_menu_set_left",
+      "value": "Đặt làm bên trái trong ClearDiff"
+    }
+  ]
+}
