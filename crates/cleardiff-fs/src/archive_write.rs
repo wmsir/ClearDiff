@@ -707,7 +707,7 @@ pub fn rename_zip_entry(
     // Pre-scan central directory to verify source presence and reject destination collisions.
     let existing_norms: Vec<String> = {
         let src_file = File::open(archive_path)?;
-        let mut src_zip = ZipArchive::new(src_file).map_err(|e| {
+        let src_zip = ZipArchive::new(src_file).map_err(|e| {
             CoreError::ParseError(format!(
                 "无法打开现有 ZIP 压缩包 {}: {e}",
                 clean_display_path(archive_path)

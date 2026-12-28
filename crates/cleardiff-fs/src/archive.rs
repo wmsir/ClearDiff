@@ -1441,23 +1441,26 @@ fn read_from_zip_handle_with_password<R: Read + Seek>(
     let label = format!("{archive_display}!/{target_rel}");
     let had_password = password.is_some();
 
-    // Fast path: direct lookup by canonical relative path
-    let direct_res = match password {
-        Some(pw) => zip.by_name_decrypt(target_rel, pw.as_bytes()),
-        None => zip.by_name(target_rel),
-    };
-    match direct_res {
-        Ok(entry) => {
-            if entry.is_dir() {
-                return Err(CoreError::InvalidInput(format!(
-                    "条目是目录而非文件: {label}"
-                )));
+    // Fast path: direct lookup by canonical relative path (scoped so the
+    // mutable borrow of `zip` ends before the fallback index scan).
+    {
+        let direct_res = match password {
+            Some(pw) => zip.by_name_decrypt(target_rel, pw.as_bytes()),
+            None => zip.by_name(target_rel),
+        };
+        match direct_res {
+            Ok(entry) => {
+                if entry.is_dir() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "条目是目录而非文件: {label}"
+                    )));
+                }
+                let is_encrypted = entry.encrypted();
+                return read_zip_entry_bounded(entry, max_bytes, &label, is_encrypted, had_password);
             }
-            let is_encrypted = entry.encrypted();
-            return read_zip_entry_bounded(entry, max_bytes, &label, is_encrypted, had_password);
+            Err(zip::result::ZipError::FileNotFound) => {}
+            Err(e) => return Err(map_zip_open_error(e, &label, had_password)),
         }
-        Err(zip::result::ZipError::FileNotFound) => {}
-        Err(e) => return Err(map_zip_open_error(e, &label, had_password)),
     }
 
     // Fallback: check entry name from central directory before seeking to local header

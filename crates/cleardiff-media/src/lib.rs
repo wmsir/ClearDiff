@@ -16,7 +16,7 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPDecoder;
 use image::{
-    AnimationDecoder as _, DynamicImage, GenericImageView, ImageDecoder, ImageEncoder, ImageFormat,
+    AnimationDecoder, DynamicImage, GenericImageView, ImageDecoder, ImageEncoder, ImageFormat,
     RgbaImage,
 };
 use rayon::prelude::*;
@@ -2495,8 +2495,8 @@ mod tests {
         let svg_a = tmp.join("a.svg");
         let svg_b = tmp.join("b.svg");
 
-        let a_xml = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120"><rect x="0" y="0" width="240" height="120" fill="#111"/><circle cx="60" cy="60" r="24" fill="#0f0"/></svg>"#;
-        let b_xml = r#"<svg xmlns="http://www.w3.org/2000/svg" width="240px" height="120px" viewBox="0 0 240 120"><rect x="0" y="0" width="240" height="120" fill="#111"/><circle cx="60" cy="60" r="24" fill="#f00"/><line x1="0" y1="0" x2="240" y2="120"/></svg>"#;
+        let a_xml = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120"><rect x="0" y="0" width="240" height="120" fill="#111"/><circle cx="60" cy="60" r="24" fill="#0f0"/></svg>"##;
+        let b_xml = r##"<svg xmlns="http://www.w3.org/2000/svg" width="240px" height="120px" viewBox="0 0 240 120"><rect x="0" y="0" width="240" height="120" fill="#111"/><circle cx="60" cy="60" r="24" fill="#f00"/><line x1="0" y1="0" x2="240" y2="120"/></svg>"##;
         std::fs::write(&svg_a, a_xml).unwrap();
         std::fs::write(&svg_b, b_xml).unwrap();
 
