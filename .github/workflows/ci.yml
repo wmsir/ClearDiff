@@ -27,7 +27,7 @@ jobs:
             os: windows-latest
             run_clippy: true
           - label: macOS ARM64
-            os: macos-15
+            os: macos-latest
             run_clippy: true
     steps:
       - uses: actions/checkout@v4
