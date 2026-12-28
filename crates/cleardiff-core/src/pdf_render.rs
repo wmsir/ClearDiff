@@ -1271,29 +1271,24 @@ pub fn render_pdf_page_png(
             path.to_path_buf()
         };
 
-        let rendered_external: Option<(PdfRenderBackend, PathBuf)> =
+        #[allow(unused_mut)]
+        let mut rendered_external: Option<(PdfRenderBackend, PathBuf)> =
             render_via_pdftoppm(&input_pdf, page_number, effective_dpi, temp_dir.path())
                 .map(|p| (PdfRenderBackend::Pdftoppm, p))
                 .or_else(|| {
                     render_via_mutool(&input_pdf, page_number, effective_dpi, temp_dir.path())
                         .map(|p| (PdfRenderBackend::Mutool, p))
-                })
-                .or_else(|| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        render_via_macos_qlmanage(
-                            &loaded.doc,
-                            page_number,
-                            default_w_px.max(default_h_px),
-                            temp_dir.path(),
-                        )
-                        .map(|p| (PdfRenderBackend::MacOsQuickLook, p))
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        None
-                    }
                 });
+        #[cfg(target_os = "macos")]
+        if rendered_external.is_none() {
+            rendered_external = render_via_macos_qlmanage(
+                &loaded.doc,
+                page_number,
+                default_w_px.max(default_h_px),
+                temp_dir.path(),
+            )
+            .map(|p| (PdfRenderBackend::MacOsQuickLook, p));
+        }
 
         if let Some((backend, png_path)) = rendered_external {
             if let Ok(png_bytes) = std::fs::read(png_path) {

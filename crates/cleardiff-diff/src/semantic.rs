@@ -138,6 +138,7 @@ pub struct SemanticDiffResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 enum CommentStyle {
     CStyle,
     RustStyle,
@@ -626,10 +627,12 @@ fn lex_canonical_tokens(stripped: &str, lang: &str) -> Vec<String> {
                 let c = chars[i];
                 lit.push(c);
                 i += 1;
-                if style == CommentStyle::SqlStyle && c == '\'' && i < len && chars[i] == '\'' {
-                    lit.push(chars[i]);
-                    i += 1;
-                } else if style != CommentStyle::SqlStyle && c == '\\' && i < len {
+                let is_escaped_next = (style == CommentStyle::SqlStyle
+                    && c == '\''
+                    && i < len
+                    && chars[i] == '\'')
+                    || (style != CommentStyle::SqlStyle && c == '\\' && i < len);
+                if is_escaped_next {
                     lit.push(chars[i]);
                     i += 1;
                 } else if c == '\'' || c == '\n' {
