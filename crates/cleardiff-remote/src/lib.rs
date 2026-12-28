@@ -2070,11 +2070,13 @@ mod tests {
     use std::net::{Shutdown, TcpListener};
     use std::sync::Mutex;
 
+    type MockWebDavStore = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
     fn spawn_stateful_mock_webdav(
         initial: Vec<(&str, Vec<u8>)>,
         max_reqs: usize,
-    ) -> (RemoteProfile, Arc<Mutex<HashMap<String, Vec<u8>>>>) {
-        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(
+    ) -> (RemoteProfile, MockWebDavStore) {
+        let store: MockWebDavStore = Arc::new(Mutex::new(
             initial
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v))

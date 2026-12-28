@@ -1622,7 +1622,8 @@ mod tests {
         let l = clean_display_path(&lic);
 
         // Single .cdsnap -> FolderCompare with snapshot preloaded on left
-        let one_snap = build_launch_args_from_paths(&[s1.clone()]).expect("single .cdsnap");
+        let one_snap =
+            build_launch_args_from_paths(std::slice::from_ref(&s1)).expect("single .cdsnap");
         assert_eq!(one_snap.kind, SessionKind::FolderCompare);
         assert_eq!(one_snap.left_path, s1);
         assert!(one_snap.right_path.is_empty());
@@ -1640,7 +1641,7 @@ mod tests {
 
         // Single .cdlic -> NOT opened as TextCompare; inspected as license import intent
         assert!(is_license_file_path(&l));
-        assert!(build_launch_args_from_paths(&[l.clone()]).is_none());
+        assert!(build_launch_args_from_paths(std::slice::from_ref(&l)).is_none());
         let intent = inspect_license_file_intent(&l);
         assert_eq!(intent.path, l);
         assert!(!intent.valid);
