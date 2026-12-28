@@ -1127,8 +1127,8 @@ fn materialize_side_path_to_temp(
 }
 
 #[tauri::command]
-pub async fn get_app_info_cmd(state: State<'_, AppState>) -> AppInfoDto {
-    AppInfoDto {
+pub async fn get_app_info_cmd(state: State<'_, AppState>) -> Result<AppInfoDto, String> {
+    Ok(AppInfoDto {
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -1139,7 +1139,7 @@ pub async fn get_app_info_cmd(state: State<'_, AppState>) -> AppInfoDto {
         } else {
             "direct".to_string()
         },
-    }
+    })
 }
 
 #[tauri::command]
@@ -1179,32 +1179,36 @@ pub async fn export_diagnostics_cmd(
 }
 
 #[tauri::command]
-pub async fn get_cli_launch_args_cmd(state: State<'_, AppState>) -> Option<CliLaunchArgs> {
-    state.cli_launch.write().ok().and_then(|mut g| g.take())
+pub async fn get_cli_launch_args_cmd(
+    state: State<'_, AppState>,
+) -> Result<Option<CliLaunchArgs>, String> {
+    Ok(state.cli_launch.write().ok().and_then(|mut g| g.take()))
 }
 
 #[tauri::command]
-pub async fn drain_pending_open_compares_cmd(state: State<'_, AppState>) -> Vec<CliLaunchArgs> {
+pub async fn drain_pending_open_compares_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<CliLaunchArgs>, String> {
     let Ok(mut pending) = state.pending_open_compares.lock() else {
         state
             .open_compare_listener_ready
             .store(true, Ordering::Release);
-        return Vec::new();
+        return Ok(Vec::new());
     };
     state
         .open_compare_listener_ready
         .store(true, Ordering::Release);
-    std::mem::take(&mut *pending)
+    Ok(std::mem::take(&mut *pending))
 }
 
 #[tauri::command]
 pub async fn drain_pending_license_imports_cmd(
     state: State<'_, AppState>,
-) -> Vec<LicenseImportIntent> {
+) -> Result<Vec<LicenseImportIntent>, String> {
     let Ok(mut pending) = state.pending_license_imports.lock() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    std::mem::take(&mut *pending)
+    Ok(std::mem::take(&mut *pending))
 }
 
 #[tauri::command]
@@ -2329,18 +2333,21 @@ struct FolderCompareProgressEvent {
 }
 
 #[tauri::command]
-pub async fn cancel_scan_job_cmd(state: State<'_, AppState>, job_id: String) -> bool {
+pub async fn cancel_scan_job_cmd(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<bool, String> {
     let id = job_id.trim();
     if id.is_empty() {
-        return false;
+        return Ok(false);
     }
     if let Ok(map) = state.cancel_jobs.lock() {
         if let Some(flag) = map.get(id) {
             flag.store(true, Ordering::Relaxed);
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 #[tauri::command]
@@ -4467,8 +4474,10 @@ pub async fn verify_license_online_cmd(
 }
 
 #[tauri::command]
-pub async fn get_enterprise_policy_cmd(state: State<'_, AppState>) -> EffectivePolicyDto {
-    state.policy.clone()
+pub async fn get_enterprise_policy_cmd(
+    state: State<'_, AppState>,
+) -> Result<EffectivePolicyDto, String> {
+    Ok(state.policy.clone())
 }
 
 #[tauri::command]
