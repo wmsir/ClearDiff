@@ -35,7 +35,7 @@ async function startTempServer() {
   const kp = generateEd25519Keypair();
   const adminToken = 'test-admin-secret-123';
   const webhookSecret = 'test-webhook-secret-456';
-  const { server } = createLicenseServer({
+  const { server, flushLedger } = createLicenseServer({
     dataDir: dir,
     privateKeyPem: kp.privateKeyPem,
     adminToken,
@@ -52,7 +52,14 @@ async function startTempServer() {
     pubObj,
     close: async () => {
       await new Promise((r) => server.close(r));
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (typeof flushLedger === 'function') {
+        try {
+          await flushLedger();
+        } catch {
+          // ignore cleanup flush errors
+        }
+      }
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
     },
   };
 }
