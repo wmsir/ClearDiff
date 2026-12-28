@@ -20,7 +20,7 @@ const MAX_TOTAL_XML_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_EXTRACTED_CHARS: usize = 8_000_000;
 const MAX_PDF_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_PDF_TIMEOUT_SECS: u64 = 15;
-const MAX_CONCURRENT_PDF_WORKERS: usize = 4;
+const MAX_CONCURRENT_PDF_WORKERS: usize = 8;
 
 static ACTIVE_PDF_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1661,9 +1661,20 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
 
     // Guard concurrent parser workers so malformed hanging PDFs (including `/Encrypt` decryption)
     // cannot exhaust thread/RAM budgets or run outside the 8 MB stack & timeout boundary.
-    let prev_workers = ACTIVE_PDF_WORKERS.fetch_add(1, Ordering::SeqCst);
-    if prev_workers >= MAX_CONCURRENT_PDF_WORKERS {
+    // Wait briefly if parallel callers burst past the slot cap before rejecting.
+    let mut acquired = false;
+    for attempt in 0..100 {
+        let prev_workers = ACTIVE_PDF_WORKERS.fetch_add(1, Ordering::SeqCst);
+        if prev_workers < MAX_CONCURRENT_PDF_WORKERS {
+            acquired = true;
+            break;
+        }
         ACTIVE_PDF_WORKERS.fetch_sub(1, Ordering::SeqCst);
+        if attempt < 99 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if !acquired {
         return Err(CoreError::ParseError(
             "当前有过多 PDF 正在后台解析，请稍后重试 / Too many PDF extractions in progress; please retry shortly".into(),
         ));

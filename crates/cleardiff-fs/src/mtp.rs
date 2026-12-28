@@ -84,13 +84,10 @@ pub fn parse_gvfs_entry(dir_name: &str) -> Option<(String, String)> {
         return None;
     }
 
-    let (protocol, rest) = if let Some(r) = trimmed.strip_prefix("mtp:") {
-        ("mtp", r)
-    } else if let Some(r) = trimmed.strip_prefix("gphoto2:") {
-        ("ptp", r)
-    } else {
-        return None;
-    };
+    let (protocol, rest) = trimmed
+        .strip_prefix("mtp:")
+        .map(|r| ("mtp", r))
+        .or_else(|| trimmed.strip_prefix("gphoto2:").map(|r| ("ptp", r)))?;
 
     let host_raw = rest
         .split(',')
@@ -126,7 +123,7 @@ pub fn should_include_macos_volume(name: &str, path: &Path, is_symlink_to_root: 
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains(".timemachine")
+    !(lower.contains(".timemachine")
         || lower.contains("timemachine.localsnapshots")
         || matches!(
             lower.as_str(),
@@ -137,11 +134,7 @@ pub fn should_include_macos_volume(name: &str, path: &Path, is_symlink_to_root: 
                 | "vm"
                 | "update"
                 | "com.apple.timemachine.localsnapshots"
-        )
-    {
-        return false;
-    }
-    true
+        ))
 }
 
 /// Parses POSIX `df -k -P` output into `(free_bytes, total_bytes)`.

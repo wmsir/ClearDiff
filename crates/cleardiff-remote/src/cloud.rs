@@ -1416,13 +1416,9 @@ fn should_use_webdav_bridge(
     if lower.contains("/dav") || lower.contains("webdav") {
         return true;
     }
-    if secret.access_token.trim().is_empty()
+    secret.access_token.trim().is_empty()
         && (!profile.username.trim().is_empty() || !secret.password.is_empty())
         && !official_hosts.iter().any(|h| lower.contains(h))
-    {
-        return true;
-    }
-    false
 }
 
 fn make_webdav_bridge_client(
