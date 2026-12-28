@@ -21,8 +21,9 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::archive::{
-    invalidate_zip_handle_cache, normalize_archive_rel, MAX_ARCHIVE_ENTRIES,
-    MAX_ARCHIVE_ENTRY_BYTES, MAX_ARCHIVE_SCAN_BYTES,
+    invalidate_zip_handle_cache, normalize_archive_rel, read_archive_entry_bytes_with_password,
+    read_nested_archive_entry_bytes, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_ENTRY_BYTES,
+    MAX_ARCHIVE_SCAN_BYTES,
 };
 use crate::ops::is_symlink_or_reparse;
 
@@ -57,6 +58,51 @@ pub enum ArchiveMutation {
     Delete { inner_path: String },
     #[serde(rename_all = "camelCase")]
     CreateDir { inner_path: String },
+}
+
+/// Bulk batch operation supported by [`apply_zip_batch_ops`], including direct archive-to-archive
+/// copying (`CopyFromArchive`) and single-pass renames (`Rename`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ZipBatchOp {
+    #[serde(rename_all = "camelCase")]
+    WriteBytes { entry_rel: String, bytes: Vec<u8> },
+    #[serde(rename_all = "camelCase")]
+    CopyFromLocal {
+        src_path: PathBuf,
+        entry_rel: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    CopyFromArchive {
+        src_archive_path: PathBuf,
+        src_entry_rel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_password: Option<String>,
+        dst_entry_rel: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Delete { entry_rel: String },
+    #[serde(rename_all = "camelCase")]
+    Rename { old_rel: String, new_rel: String },
+    #[serde(rename_all = "camelCase")]
+    CreateDir { entry_rel: String },
+}
+
+/// Detailed report returned by [`apply_zip_batch_ops`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ZipMutationReport {
+    pub archive_path: String,
+    pub entries_written: usize,
+    pub entries_updated: usize,
+    pub entries_added: usize,
+    pub entries_deleted: usize,
+    pub entries_renamed: usize,
+    pub entries_preserved: usize,
+    pub total_entries: usize,
+    pub archive_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
 }
 
 enum PlannedUpsert {
@@ -925,6 +971,543 @@ pub fn rename_zip_entry(
     })
 }
 
+enum LogicalZipEntry {
+    ExistingRaw {
+        src_index: usize,
+        orig_norm: String,
+        is_dir: bool,
+        size: u64,
+        preferred_method: CompressionMethod,
+        unix_mode: Option<u32>,
+    },
+    Upsert {
+        payload: PlannedUpsert,
+        preferred_method: Option<CompressionMethod>,
+        existing_unix_mode: Option<u32>,
+        origin_src_index: Option<usize>,
+    },
+}
+
+impl LogicalZipEntry {
+    fn origin_index(&self) -> Option<usize> {
+        match self {
+            Self::ExistingRaw { src_index, .. } => Some(*src_index),
+            Self::Upsert {
+                origin_src_index, ..
+            } => *origin_src_index,
+        }
+    }
+
+    fn metadata_hints(&self) -> (Option<CompressionMethod>, Option<u32>, Option<usize>) {
+        match self {
+            Self::ExistingRaw {
+                src_index,
+                preferred_method,
+                unix_mode,
+                ..
+            } => (Some(*preferred_method), *unix_mode, Some(*src_index)),
+            Self::Upsert {
+                preferred_method,
+                existing_unix_mode,
+                origin_src_index,
+                ..
+            } => (*preferred_method, *existing_unix_mode, *origin_src_index),
+        }
+    }
+}
+
+struct ZipBatchBuildCounts {
+    updated: usize,
+    added: usize,
+    deleted: usize,
+    renamed: usize,
+    preserved: usize,
+    total: usize,
+}
+
+fn read_batch_source_archive_bytes(
+    src_archive_path: &Path,
+    src_entry_rel: &str,
+    src_password: Option<&str>,
+) -> CoreResult<Vec<u8>> {
+    let src_norm = validate_zip_inner_path(src_entry_rel)?;
+    let raw_arch = src_archive_path.to_string_lossy();
+    if cleardiff_core::split_nested_archive_virtual_path(&raw_arch).is_some() {
+        let trimmed = raw_arch.trim_end_matches("!/");
+        let vpath = format!("{trimmed}!/{src_norm}");
+        read_nested_archive_entry_bytes(&vpath, src_password)
+    } else {
+        read_archive_entry_bytes_with_password(src_archive_path, &src_norm, src_password)
+    }
+}
+
+/// Applies an arbitrary batch of writes, local file copies, archive-to-archive copies
+/// (ZIP/TAR/7z/RAR -> ZIP), deletions, directory creations, and renames in ONE SINGLE
+/// O(N) atomic ZIP rebuild pass.
+///
+/// Untouched entries are streamed verbatim via `raw_copy_file` / `raw_copy_file_rename`
+/// without re-compressing. When `create_bak` is `true` and `target_archive` already exists,
+/// a `<filename>.bak` backup is written before the atomic rename replaces the target.
+pub fn apply_zip_batch_ops(
+    target_archive: &Path,
+    ops: &[ZipBatchOp],
+    create_bak: bool,
+) -> CoreResult<ZipMutationReport> {
+    let exists = validate_zip_archive_target(target_archive)?;
+    if ops.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "压缩包批量变更操作列表不能为空 / ZIP batch mutation list cannot be empty".into(),
+        ));
+    }
+
+    let now_zip = system_time_to_zip_datetime(SystemTime::now());
+    let mut logical_entries: BTreeMap<String, LogicalZipEntry> = BTreeMap::new();
+    let mut original_valid_count = 0usize;
+
+    if exists {
+        let src_file = File::open(target_archive)?;
+        let mut src_zip = ZipArchive::new(src_file).map_err(|e| {
+            CoreError::ParseError(format!(
+                "无法打开现有 ZIP 压缩包 {}: {e}",
+                clean_display_path(target_archive)
+            ))
+        })?;
+        if src_zip.len() > MAX_ARCHIVE_ENTRIES {
+            return Err(CoreError::InvalidInput(format!(
+                "ZIP 压缩包条目数 ({}) 超过安全上限 ({MAX_ARCHIVE_ENTRIES})",
+                src_zip.len()
+            )));
+        }
+        for i in 0..src_zip.len() {
+            let entry = src_zip
+                .by_index_raw(i)
+                .map_err(|e| CoreError::ParseError(format!("读取 ZIP 条目 #{i} 失败: {e}")))?;
+            let Some(norm) = normalize_archive_rel(entry.name()) else {
+                continue;
+            };
+            let is_dir = entry.is_dir();
+            let size = entry.size();
+            let preferred_method = entry.compression();
+            let unix_mode = entry.unix_mode();
+            if logical_entries
+                .insert(
+                    norm.clone(),
+                    LogicalZipEntry::ExistingRaw {
+                        src_index: i,
+                        orig_norm: norm,
+                        is_dir,
+                        size,
+                        preferred_method,
+                        unix_mode,
+                    },
+                )
+                .is_none()
+            {
+                original_valid_count += 1;
+            }
+        }
+    }
+
+    let mut staged_mem_bytes = 0u64;
+    for op in ops {
+        match op {
+            ZipBatchOp::WriteBytes { entry_rel, bytes } => {
+                let norm = validate_zip_inner_path(entry_rel)?;
+                let len = bytes.len() as u64;
+                if len > MAX_ARCHIVE_ENTRY_BYTES {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "压缩包条目体积超出安全上限 ({} MB): {norm}",
+                        MAX_ARCHIVE_ENTRY_BYTES / (1024 * 1024)
+                    )));
+                }
+                staged_mem_bytes = staged_mem_bytes.saturating_add(len);
+                if staged_mem_bytes > MAX_ARCHIVE_SCAN_BYTES {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "批量写入累计内存字节数超出安全上限 ({} MB)",
+                        MAX_ARCHIVE_SCAN_BYTES / (1024 * 1024)
+                    )));
+                }
+                let (preferred_method, existing_unix_mode, origin_src_index) = logical_entries
+                    .get(&norm)
+                    .map(LogicalZipEntry::metadata_hints)
+                    .unwrap_or((None, None, None));
+                logical_entries.insert(
+                    norm,
+                    LogicalZipEntry::Upsert {
+                        payload: PlannedUpsert::Bytes {
+                            data: bytes.clone(),
+                            mtime: now_zip,
+                        },
+                        preferred_method,
+                        existing_unix_mode,
+                        origin_src_index,
+                    },
+                );
+            }
+            ZipBatchOp::CopyFromLocal {
+                src_path,
+                entry_rel,
+            } => {
+                let norm = validate_zip_inner_path(entry_rel)?;
+                let (expected_size, mtime, unix_mode) =
+                    validate_copy_source(src_path, target_archive)?;
+                let (preferred_method, existing_unix_mode, origin_src_index) = logical_entries
+                    .get(&norm)
+                    .map(LogicalZipEntry::metadata_hints)
+                    .unwrap_or((None, None, None));
+                logical_entries.insert(
+                    norm,
+                    LogicalZipEntry::Upsert {
+                        payload: PlannedUpsert::File {
+                            src_path: src_path.clone(),
+                            expected_size,
+                            mtime: system_time_to_zip_datetime(mtime),
+                            unix_mode,
+                        },
+                        preferred_method,
+                        existing_unix_mode,
+                        origin_src_index,
+                    },
+                );
+            }
+            ZipBatchOp::CopyFromArchive {
+                src_archive_path,
+                src_entry_rel,
+                src_password,
+                dst_entry_rel,
+            } => {
+                let dst_norm = validate_zip_inner_path(dst_entry_rel)?;
+                let bytes = read_batch_source_archive_bytes(
+                    src_archive_path,
+                    src_entry_rel,
+                    src_password.as_deref(),
+                )?;
+                let len = bytes.len() as u64;
+                if len > MAX_ARCHIVE_ENTRY_BYTES {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "跨压缩包复制条目超出单条目安全上限 ({} MB): {dst_norm}",
+                        MAX_ARCHIVE_ENTRY_BYTES / (1024 * 1024)
+                    )));
+                }
+                staged_mem_bytes = staged_mem_bytes.saturating_add(len);
+                if staged_mem_bytes > MAX_ARCHIVE_SCAN_BYTES {
+                    return Err(CoreError::FileTooLarge(format!(
+                        "批量写入累计内存字节数超出安全上限 ({} MB)",
+                        MAX_ARCHIVE_SCAN_BYTES / (1024 * 1024)
+                    )));
+                }
+                let (preferred_method, existing_unix_mode, origin_src_index) = logical_entries
+                    .get(&dst_norm)
+                    .map(LogicalZipEntry::metadata_hints)
+                    .unwrap_or((None, None, None));
+                logical_entries.insert(
+                    dst_norm,
+                    LogicalZipEntry::Upsert {
+                        payload: PlannedUpsert::Bytes {
+                            data: bytes,
+                            mtime: now_zip,
+                        },
+                        preferred_method,
+                        existing_unix_mode,
+                        origin_src_index,
+                    },
+                );
+            }
+            ZipBatchOp::CreateDir { entry_rel } => {
+                let norm = validate_zip_inner_path(entry_rel)?;
+                let (preferred_method, existing_unix_mode, origin_src_index) = logical_entries
+                    .get(&norm)
+                    .map(LogicalZipEntry::metadata_hints)
+                    .unwrap_or((None, None, None));
+                logical_entries.insert(
+                    norm,
+                    LogicalZipEntry::Upsert {
+                        payload: PlannedUpsert::Dir { mtime: now_zip },
+                        preferred_method,
+                        existing_unix_mode,
+                        origin_src_index,
+                    },
+                );
+            }
+            ZipBatchOp::Delete { entry_rel } => {
+                let norm = validate_zip_inner_path(entry_rel)?;
+                let prefix = format!("{norm}/");
+                logical_entries.retain(|k, _| k != &norm && !k.starts_with(&prefix));
+            }
+            ZipBatchOp::Rename { old_rel, new_rel } => {
+                let old_norm = validate_zip_inner_path(old_rel)?;
+                let new_norm = validate_zip_inner_path(new_rel)?;
+                let old_prefix = format!("{old_norm}/");
+                if new_norm.starts_with(&old_prefix) {
+                    return Err(CoreError::InvalidInput(format!(
+                        "不能将压缩包目录重命名到自身子目录内 / Cannot rename archive folder into itself: {old_norm} -> {new_norm}"
+                    )));
+                }
+                let matching_keys: Vec<(String, String)> = logical_entries
+                    .keys()
+                    .filter_map(|k| {
+                        if k == &old_norm {
+                            Some((k.clone(), new_norm.clone()))
+                        } else {
+                            k.strip_prefix(&old_prefix)
+                                .map(|rest| (k.clone(), format!("{new_norm}/{rest}")))
+                        }
+                    })
+                    .collect();
+                if matching_keys.is_empty() {
+                    return Err(CoreError::NotFound(format!(
+                        "{}!/{old_norm}",
+                        clean_display_path(target_archive)
+                    )));
+                }
+                if old_norm == new_norm {
+                    continue;
+                }
+                let moving_from: HashSet<&str> =
+                    matching_keys.iter().map(|(old_k, _)| old_k.as_str()).collect();
+                for (_, dst_k) in &matching_keys {
+                    if logical_entries.contains_key(dst_k) && !moving_from.contains(dst_k.as_str()) {
+                        return Err(CoreError::InvalidInput(format!(
+                            "压缩包目标路径已存在 / Target archive entry already exists: {dst_k}"
+                        )));
+                    }
+                }
+                let mut moved: Vec<(String, LogicalZipEntry)> =
+                    Vec::with_capacity(matching_keys.len());
+                for (old_k, new_k) in matching_keys {
+                    if let Some(val) = logical_entries.remove(&old_k) {
+                        moved.push((new_k, val));
+                    }
+                }
+                for (new_k, val) in moved {
+                    logical_entries.insert(new_k, val);
+                }
+            }
+        }
+    }
+
+    if !exists && logical_entries.is_empty() {
+        return Err(CoreError::NotFound(clean_display_path(target_archive)));
+    }
+    if logical_entries.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(CoreError::InvalidInput(format!(
+            "ZIP 压缩包条目数 ({}) 超过安全上限 ({MAX_ARCHIVE_ENTRIES})",
+            logical_entries.len()
+        )));
+    }
+
+    let parent = match target_archive.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            std::fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    #[cfg(any(unix, windows))]
+    let existing_perms = if exists {
+        std::fs::metadata(target_archive)
+            .ok()
+            .map(|m| m.permissions())
+    } else {
+        None
+    };
+
+    let (tmp_path, tmp_file) = allocate_sibling_temp(parent)?;
+
+    let build_result: CoreResult<ZipBatchBuildCounts> = (|| {
+        let mut dst_zip = ZipWriter::new(BufWriter::with_capacity(64 * 1024, tmp_file));
+        let mut src_zip_opt = if exists {
+            let src_file = File::open(target_archive)?;
+            Some(ZipArchive::new(src_file).map_err(|e| {
+                CoreError::ParseError(format!(
+                    "无法打开现有 ZIP 压缩包 {}: {e}",
+                    clean_display_path(target_archive)
+                ))
+            })?)
+        } else {
+            None
+        };
+
+        let mut surviving_origins: HashSet<usize> = HashSet::new();
+        let mut entries_updated = 0usize;
+        let mut entries_added = 0usize;
+        let mut entries_renamed = 0usize;
+        let mut entries_preserved = 0usize;
+        let mut total_entries = 0usize;
+        let mut cumulative_uncompressed = 0u64;
+
+        for (target_key, logical) in &logical_entries {
+            if let Some(orig_idx) = logical.origin_index() {
+                surviving_origins.insert(orig_idx);
+            }
+            total_entries += 1;
+            if total_entries > MAX_ARCHIVE_ENTRIES {
+                return Err(CoreError::InvalidInput(format!(
+                    "ZIP 压缩包条目数超过安全上限 ({MAX_ARCHIVE_ENTRIES})"
+                )));
+            }
+
+            match logical {
+                LogicalZipEntry::ExistingRaw {
+                    src_index,
+                    orig_norm,
+                    is_dir,
+                    size,
+                    ..
+                } => {
+                    let next_total = cumulative_uncompressed.saturating_add(*size);
+                    if next_total > MAX_ARCHIVE_SCAN_BYTES {
+                        return Err(CoreError::FileTooLarge(format!(
+                            "压缩包累计未压缩体积超出安全上限 ({} MB)",
+                            MAX_ARCHIVE_SCAN_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    cumulative_uncompressed = next_total;
+
+                    let src_zip = src_zip_opt.as_mut().ok_or_else(|| {
+                        CoreError::Internal("missing source archive during batch rebuild".into())
+                    })?;
+                    let entry = src_zip.by_index_raw(*src_index).map_err(|e| {
+                        CoreError::ParseError(format!("读取 ZIP 条目 #{src_index} 失败: {e}"))
+                    })?;
+                    if target_key == orig_norm {
+                        dst_zip.raw_copy_file(entry).map_err(|e| {
+                            CoreError::Internal(format!(
+                                "原样复制 ZIP 条目失败 ({orig_norm}): {e}"
+                            ))
+                        })?;
+                        entries_preserved += 1;
+                    } else {
+                        let target_name = if *is_dir {
+                            format!("{target_key}/")
+                        } else {
+                            target_key.clone()
+                        };
+                        dst_zip
+                            .raw_copy_file_rename(entry, target_name)
+                            .map_err(|e| {
+                                CoreError::Internal(format!(
+                                    "重命名 ZIP 条目失败 ({orig_norm} -> {target_key}): {e}"
+                                ))
+                            })?;
+                        entries_renamed += 1;
+                    }
+                }
+                LogicalZipEntry::Upsert {
+                    payload,
+                    preferred_method,
+                    existing_unix_mode,
+                    origin_src_index,
+                } => {
+                    write_planned_entry(
+                        &mut dst_zip,
+                        target_key,
+                        payload,
+                        *preferred_method,
+                        *existing_unix_mode,
+                        &mut cumulative_uncompressed,
+                    )?;
+                    if origin_src_index.is_some() {
+                        entries_updated += 1;
+                    } else {
+                        entries_added += 1;
+                    }
+                }
+            }
+        }
+        drop(src_zip_opt);
+
+        let mut buf_writer = dst_zip
+            .finish()
+            .map_err(|e| CoreError::Internal(format!("完成 ZIP 归档写入失败: {e}")))?;
+        buf_writer.flush()?;
+        let out_file = buf_writer
+            .into_inner()
+            .map_err(|e| CoreError::Io(e.into_error()))?;
+        out_file.sync_all()?;
+        drop(out_file);
+
+        let entries_deleted = original_valid_count.saturating_sub(surviving_origins.len());
+        Ok(ZipBatchBuildCounts {
+            updated: entries_updated,
+            added: entries_added,
+            deleted: entries_deleted,
+            renamed: entries_renamed,
+            preserved: entries_preserved,
+            total: total_entries,
+        })
+    })();
+
+    let counts = match build_result {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    invalidate_zip_handle_cache(target_archive);
+
+    let backup_path = if create_bak && exists {
+        match cleardiff_core::create_bak_backup_if_enabled(target_archive, true) {
+            Ok(opt) => opt.map(|p| clean_display_path(&p)),
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(unix)]
+    if let Some(perms) = existing_perms.as_ref() {
+        if !perms.readonly() {
+            let _ = std::fs::set_permissions(&tmp_path, perms.clone());
+        }
+    }
+
+    #[cfg(windows)]
+    let cleared_readonly = if let Some(ref perms) = existing_perms {
+        if perms.readonly() {
+            let mut writable = perms.clone();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            std::fs::set_permissions(target_archive, writable).is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if let Err(err) = std::fs::rename(&tmp_path, target_archive) {
+        let _ = std::fs::remove_file(&tmp_path);
+        #[cfg(windows)]
+        if cleared_readonly {
+            if let Some(perms) = existing_perms {
+                let _ = std::fs::set_permissions(target_archive, perms);
+            }
+        }
+        return Err(CoreError::Io(err));
+    }
+
+    let archive_size_bytes = std::fs::metadata(target_archive).map_or(0, |m| m.len());
+    Ok(ZipMutationReport {
+        archive_path: clean_display_path(target_archive),
+        entries_written: counts.updated + counts.added,
+        entries_updated: counts.updated,
+        entries_added: counts.added,
+        entries_deleted: counts.deleted,
+        entries_renamed: counts.renamed,
+        entries_preserved: counts.preserved,
+        total_entries: counts.total,
+        archive_size_bytes,
+        backup_path,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1193,6 +1776,113 @@ mod tests {
             Err(CoreError::NotFound(_))
         ));
         assert!(rename_zip_entry(&zip_path, "manual", "manual/sub").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn apply_zip_batch_ops_combines_archive_to_archive_copy_rename_delete_and_bak() {
+        let tmp = make_temp_dir("batch_v19");
+        let left_zip = tmp.join("left.zip");
+        let right_zip = tmp.join("right.zip");
+        create_sample_zip(&right_zip);
+
+        // Build source ZIP with an encrypted entry and a normal entry
+        {
+            let file = File::create(&left_zip).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            writer.start_file("from_left/hello.txt", opts).unwrap();
+            writer.write_all(b"LEFT_ZIP_CONTENT").unwrap();
+            let enc_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .with_aes_encryption(zip::AesMode::Aes256, "pass123");
+            writer.start_file("secret/key.txt", enc_opts).unwrap();
+            writer.write_all(b"SECRET_FROM_LEFT").unwrap();
+            writer.finish().unwrap();
+        }
+
+        // Build a local file to copy in as well
+        let local_file = tmp.join("local.json");
+        std::fs::write(&local_file, br#"{"v":19}"#).unwrap();
+
+        let original_right_bytes = std::fs::read(&right_zip).unwrap();
+
+        let report = apply_zip_batch_ops(
+            &right_zip,
+            &[
+                ZipBatchOp::Rename {
+                    old_rel: "docs".into(),
+                    new_rel: "manual".into(),
+                },
+                ZipBatchOp::WriteBytes {
+                    entry_rel: "inline/new.txt".into(),
+                    bytes: b"written bytes".to_vec(),
+                },
+                ZipBatchOp::CopyFromLocal {
+                    src_path: local_file,
+                    entry_rel: "cfg/local.json".into(),
+                },
+                ZipBatchOp::CopyFromArchive {
+                    src_archive_path: left_zip.clone(),
+                    src_entry_rel: "from_left/hello.txt".into(),
+                    src_password: None,
+                    dst_entry_rel: "imported/hello.txt".into(),
+                },
+                ZipBatchOp::CopyFromArchive {
+                    src_archive_path: left_zip,
+                    src_entry_rel: "secret/key.txt".into(),
+                    src_password: Some("pass123".into()),
+                    dst_entry_rel: "imported/key.txt".into(),
+                },
+                ZipBatchOp::Delete {
+                    entry_rel: "obsolete.log".into(),
+                },
+            ],
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(report.entries_preserved, 1); // keep_stored.bin
+        assert_eq!(report.entries_renamed, 1); // docs/readme.txt -> manual/readme.txt
+        assert_eq!(report.entries_deleted, 1); // obsolete.log
+        assert_eq!(report.entries_added, 4); // inline/new.txt, cfg/local.json, imported/hello.txt, imported/key.txt
+        assert_eq!(report.entries_updated, 0);
+        assert_eq!(report.total_entries, 6);
+        assert!(report.backup_path.is_some());
+
+        // Verify .bak preserves exact original archive bytes
+        let bak_path = PathBuf::from(report.backup_path.as_ref().unwrap());
+        assert_eq!(std::fs::read(&bak_path).unwrap(), original_right_bytes);
+
+        // Verify contents and untouched Stored compression preserved
+        assert_eq!(
+            read_archive_entry_bytes(&right_zip, "manual/readme.txt").unwrap(),
+            b"Original README content\n"
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&right_zip, "imported/hello.txt").unwrap(),
+            b"LEFT_ZIP_CONTENT"
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&right_zip, "imported/key.txt").unwrap(),
+            b"SECRET_FROM_LEFT"
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&right_zip, "cfg/local.json").unwrap(),
+            br#"{"v":19}"#
+        );
+        assert_eq!(
+            read_archive_entry_bytes(&right_zip, "inline/new.txt").unwrap(),
+            b"written bytes"
+        );
+        assert!(read_archive_entry_bytes(&right_zip, "obsolete.log").is_err());
+        {
+            let f = File::open(&right_zip).unwrap();
+            let mut arch = ZipArchive::new(f).unwrap();
+            let kept = arch.by_name("keep_stored.bin").unwrap();
+            assert_eq!(kept.compression(), CompressionMethod::Stored);
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

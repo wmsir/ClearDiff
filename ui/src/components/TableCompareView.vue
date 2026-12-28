@@ -7,6 +7,7 @@ import {
   applyTableStructuralEdits,
   compareTableFiles,
   compareWorkbookSheets,
+  exportTableAsXlsx,
   exportTableDiffHtml as exportTableDiffHtmlIpc,
   pickFile,
   saveExportReport,
@@ -114,6 +115,7 @@ const ignoreWhitespace = ref(pick('ignoreWhitespace', true));
 const numericTol = ref<string>(pick('numericTol', ''));
 const onlyDiffCols = ref(pick('onlyDiffCols', false));
 const compareFormulas = ref(pick('compareFormulas', false));
+const sortBeforeCompare = ref(pick('sortBeforeCompare', false));
 const leftSheet = ref<string>('');
 const rightSheet = ref<string>('');
 const addKeySelect = ref<string>('');
@@ -123,11 +125,13 @@ const sheetOverviewLoading = ref(false);
 let sheetOverviewSeq = 0;
 
 const selectedRowIdx = ref<number>(-1);
+const selectedRowIndices = shallowRef<Set<number>>(new Set());
 const selectedColIdx = ref<number>(-1);
 const structSide = ref<'left' | 'right'>('left');
 const structBusy = ref(false);
+const exportingXlsx = ref(false);
 
-watch([delimiter, hasHeader, alignByHeader, ignoreCase, ignoreWhitespace, numericTol, onlyDiffCols, compareFormulas], () => {
+watch([delimiter, hasHeader, alignByHeader, ignoreCase, ignoreWhitespace, numericTol, onlyDiffCols, compareFormulas, sortBeforeCompare], () => {
   emit('update-default-options', {
     delimiter: delimiter.value,
     hasHeader: hasHeader.value,
@@ -137,6 +141,7 @@ watch([delimiter, hasHeader, alignByHeader, ignoreCase, ignoreWhitespace, numeri
     numericTol: numericTol.value,
     onlyDiffCols: onlyDiffCols.value,
     compareFormulas: compareFormulas.value,
+    sortBeforeCompare: sortBeforeCompare.value,
   });
 });
 
@@ -243,6 +248,7 @@ async function runCompare(skipConfirm = false) {
       columnRules: activeRules,
       columnOrder: columnOrder.value,
       compareFormulas: compareFormulas.value,
+      sortBeforeCompare: sortBeforeCompare.value,
     };
     const res = (await compareTableFiles(l, r, opts)) as TableCompareResultV3;
     if (seq !== compareSeq) return;
@@ -269,6 +275,7 @@ async function runCompare(skipConfirm = false) {
     if (sortCol.value !== null && sortCol.value >= colCount) sortCol.value = null;
     if (selectedColIdx.value >= colCount) selectedColIdx.value = -1;
     if (selectedRowIdx.value >= res.rows.length) selectedRowIdx.value = -1;
+    selectedRowIndices.value = new Set();
     autoSizeColumns();
     const s = res.stats;
     checkRecoverableTableDraft();
@@ -339,6 +346,26 @@ async function selectOverviewSheet(sh: SheetDiffSummary) {
   void runCompare(true);
 }
 
+const diffSheets = computed<SheetDiffSummary[]>(() =>
+  sheetSummaries.value.filter((sh) => sh.status !== 'equal'),
+);
+
+async function jumpToNextDiffSheet() {
+  const list = sheetSummaries.value;
+  if (list.length === 0 || diffSheets.value.length === 0) {
+    emit('notify', tr('没有含差异的工作表或表格', 'No sheets or HTML tables with differences'), 'info');
+    return;
+  }
+  const curIdx = list.findIndex((sh) => isOverviewSheetActive(sh));
+  for (let step = 1; step <= list.length; step++) {
+    const candidate = list[(curIdx + step + list.length) % list.length];
+    if (candidate && candidate.status !== 'equal') {
+      await selectOverviewSheet(candidate);
+      return;
+    }
+  }
+}
+
 function toggleCompareFormulas() {
   compareFormulas.value = !compareFormulas.value;
   void runCompare();
@@ -350,7 +377,7 @@ async function browseSide(side: 'left' | 'right') {
     const picked = await pickFile(
       side === 'left' ? tr('选择左侧表格文件', 'Choose left table file') : tr('选择右侧表格文件', 'Choose right table file'),
       'Table Files',
-      ['csv', 'tsv', 'txt', 'xlsx', 'xls', 'xlsm', 'ods', 'json'],
+      ['csv', 'tsv', 'txt', 'xlsx', 'xls', 'xlsm', 'xlsb', 'ods', 'json', 'html', 'htm'],
     );
     if (!picked) return;
     if (side === 'left') {
@@ -864,14 +891,61 @@ function isXlsxPath(p: string): boolean {
   const ext = extOf(p.trim());
   return ext === 'xlsx' || ext === 'xlsm';
 }
+function isLegacyExcelPath(p: string): boolean {
+  const ext = extOf(p.trim());
+  return ext === 'xls' || ext === 'xlsb';
+}
 function isEditablePath(p: string): boolean {
   const trimmed = p.trim();
   if (!trimmed) return false;
   if (trimmed.includes('!/') || trimmed.startsWith('git::')) return false;
-  return !['xls', 'xlsb', 'ods', 'json'].includes(extOf(trimmed));
+  return ['csv', 'tsv', 'txt', 'xlsx', 'xlsm', 'ods', 'json'].includes(extOf(trimmed));
 }
 const leftEditable = computed(() => isEditablePath(loadedLeftPath.value));
 const rightEditable = computed(() => isEditablePath(loadedRightPath.value));
+const leftIsLegacyExcel = computed(() => isLegacyExcelPath(loadedLeftPath.value));
+const rightIsLegacyExcel = computed(() => isLegacyExcelPath(loadedRightPath.value));
+
+function buildPendingStructuralEdits(side: 'left' | 'right'): TableStructuralEdit[] {
+  const map = side === 'left' ? leftEdits.value : rightEdits.value;
+  const headerOffset = loadedHasHeader.value ? 1 : 0;
+  const out: TableStructuralEdit[] = [];
+  for (const [k, value] of map.entries()) {
+    const [rowNo, col] = k.split(':').map(Number);
+    if (!Number.isFinite(rowNo) || !Number.isFinite(col) || rowNo < 1 || col < 0) continue;
+    out.push({
+      kind: 'updateCell',
+      row: rowNo - 1 + headerOffset,
+      col,
+      value,
+    });
+  }
+  return out;
+}
+
+async function saveLegacySideAsXlsx(side: 'left' | 'right') {
+  if (exportingXlsx.value) return;
+  const path = side === 'left' ? loadedLeftPath.value : loadedRightPath.value;
+  if (!path) return;
+  const activeSheet =
+    side === 'left'
+      ? (leftSheet.value || result.value?.activeLeftSheet || null)
+      : (rightSheet.value || result.value?.activeRightSheet || null);
+  const pendingStructuralEdits = buildPendingStructuralEdits(side);
+  exportingXlsx.value = true;
+  try {
+    const saved = await exportTableAsXlsx(path, activeSheet, pendingStructuralEdits);
+    if (saved) {
+      if (side === 'left') leftEdits.value = new Map();
+      else rightEdits.value = new Map();
+      emit('notify', tr('已另存为 .xlsx：', 'Saved as .xlsx: ') + saved, 'success');
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    exportingXlsx.value = false;
+  }
+}
 
 watch([leftEditable, rightEditable], ([le, re]) => {
   if (structSide.value === 'left' && !le && re) structSide.value = 'right';
@@ -1041,10 +1115,14 @@ function openEditor(rowIdx: number, ci: number) {
   const row = visibleRows.value[rowIdx];
   const col = columns.value[ci];
   if (!row || !col) return;
-  const hasLeft = row.leftRowNo != null && col.leftIndex != null && leftEditable.value;
-  const hasRight = row.rightRowNo != null && col.rightIndex != null && rightEditable.value;
+  const hasLeft = row.leftRowNo != null && col.leftIndex != null && (leftEditable.value || leftIsLegacyExcel.value);
+  const hasRight = row.rightRowNo != null && col.rightIndex != null && (rightEditable.value || rightIsLegacyExcel.value);
   if (!hasLeft && !hasRight) {
-    emit('notify', tr('仅 CSV / TSV 文件支持单元格编辑并保存', 'Only CSV / TSV cells can be edited and saved'), 'info');
+    emit(
+      'notify',
+      tr('当前格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Current format is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      'info',
+    );
     return;
   }
   const v = cellView(row, ci);
@@ -1104,11 +1182,19 @@ function copyCellAcross(row: TableAlignedRow, ci: number, direction: 'lr' | 'rl'
 function copyRowAcross(row: TableAlignedRow, direction: 'lr' | 'rl') {
   if (row.status !== 'diff') return;
   if (direction === 'lr' && (!rightEditable.value || row.rightRowNo == null)) {
-    emit('notify', tr('仅 CSV / TSV 文件支持单元格编辑并保存', 'Only CSV / TSV cells can be edited and saved'), 'info');
+    emit(
+      'notify',
+      tr('右侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Right side is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      'info',
+    );
     return;
   }
   if (direction === 'rl' && (!leftEditable.value || row.leftRowNo == null)) {
-    emit('notify', tr('仅 CSV / TSV 文件支持单元格编辑并保存', 'Only CSV / TSV cells can be edited and saved'), 'info');
+    emit(
+      'notify',
+      tr('左侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Left side is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      'info',
+    );
     return;
   }
   const map = new Map(direction === 'lr' ? rightEdits.value : leftEdits.value);
@@ -1139,10 +1225,103 @@ function copyRowAcross(row: TableAlignedRow, direction: 'lr' | 'rl') {
   }
 }
 
+function onRowClick(idx: number, row: TableAlignedRow, ev: MouseEvent) {
+  const next = new Set(selectedRowIndices.value);
+  if (ev.ctrlKey || ev.metaKey) {
+    if (next.has(idx)) next.delete(idx);
+    else next.add(idx);
+    selectedRowIndices.value = next;
+    selectedRowIdx.value = idx;
+    if (row.status !== 'same') activeDiffRowIdx.value = idx;
+    return;
+  }
+  if (ev.shiftKey && selectedRowIdx.value >= 0) {
+    const start = Math.min(selectedRowIdx.value, idx);
+    const end = Math.max(selectedRowIdx.value, idx);
+    next.clear();
+    for (let i = start; i <= end; i++) next.add(i);
+    selectedRowIndices.value = next;
+    selectedRowIdx.value = idx;
+    if (row.status !== 'same') activeDiffRowIdx.value = idx;
+    return;
+  }
+  selectedRowIndices.value = new Set([idx]);
+  selectedRowIdx.value = idx;
+  if (row.status !== 'same') activeDiffRowIdx.value = idx;
+}
+
+const selectedDiffRows = computed<TableAlignedRow[]>(() => {
+  const out: TableAlignedRow[] = [];
+  for (const idx of selectedRowIndices.value) {
+    const row = visibleRows.value[idx];
+    if (row && row.status === 'diff') out.push(row);
+  }
+  return out;
+});
+
+function copySelectedRowsAcross(direction: 'lr' | 'rl') {
+  const targets =
+    selectedDiffRows.value.length > 0
+      ? selectedDiffRows.value
+      : activeDiffRowIdx.value >= 0 && visibleRows.value[activeDiffRowIdx.value]?.status === 'diff'
+        ? [visibleRows.value[activeDiffRowIdx.value]]
+        : [];
+  if (targets.length === 0) return;
+  if (direction === 'lr' && !rightEditable.value) {
+    emit(
+      'notify',
+      tr('右侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Right side is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      'info',
+    );
+    return;
+  }
+  if (direction === 'rl' && !leftEditable.value) {
+    emit(
+      'notify',
+      tr('左侧格式为只读，支持 CSV / TSV / XLSX / ODS / JSON 原地编辑保存', 'Left side is read-only; CSV / TSV / XLSX / ODS / JSON support in-place editing'),
+      'info',
+    );
+    return;
+  }
+  const map = new Map(direction === 'lr' ? rightEdits.value : leftEdits.value);
+  let totalCells = 0;
+  let touchedRows = 0;
+  for (const row of targets) {
+    let rowChanged = 0;
+    const rowNo = direction === 'lr' ? row.rightRowNo : row.leftRowNo;
+    if (rowNo == null) continue;
+    for (let ci = 0; ci < columns.value.length; ci++) {
+      const col = columns.value[ci];
+      if (!col || col.ignored) continue;
+      const v = cellView(row, ci);
+      if (v.equal) continue;
+      const srcCol = direction === 'lr' ? col.rightIndex : col.leftIndex;
+      const key = editKey(rowNo, srcCol);
+      if (!key) continue;
+      const val = direction === 'lr' ? v.l : v.r;
+      const orig = (direction === 'lr' ? row.cells[ci]?.right : row.cells[ci]?.left) ?? '';
+      if (val === orig) map.delete(key);
+      else map.set(key, val);
+      rowChanged++;
+      totalCells++;
+    }
+    if (rowChanged > 0) touchedRows++;
+  }
+  if (totalCells > 0) {
+    if (direction === 'lr') rightEdits.value = map;
+    else leftEdits.value = map;
+    emit(
+      'notify',
+      touchedRows > 1
+        ? tr('已暂存多行复制：', 'Staged multi-row copy: ') + `${touchedRows} / ${totalCells}`
+        : t('msg.table.stagedRowCopy', { count: totalCells }),
+      'info',
+    );
+  }
+}
+
 function copyActiveDiffRow(direction: 'lr' | 'rl') {
-  const idx = activeDiffRowIdx.value;
-  if (idx == null || idx < 0 || idx >= visibleRows.value.length) return;
-  copyRowAcross(visibleRows.value[idx], direction);
+  copySelectedRowsAcross(direction);
 }
 
 const editorBox = computed(() => {
@@ -1164,9 +1343,19 @@ function buildEdits(map: Map<string, string>): TableCellEdit[] {
 
 async function saveEdits() {
   if (pendingCount.value === 0) return;
+  const legacySides: Array<'left' | 'right'> = [];
   const jobs: Array<{ side: 'left' | 'right'; path: string; edits: TableCellEdit[] }> = [];
-  if (leftEdits.value.size && loadedLeftPath.value) jobs.push({ side: 'left', path: loadedLeftPath.value, edits: buildEdits(leftEdits.value) });
-  if (rightEdits.value.size && loadedRightPath.value) jobs.push({ side: 'right', path: loadedRightPath.value, edits: buildEdits(rightEdits.value) });
+  if (leftEdits.value.size && loadedLeftPath.value) {
+    if (leftIsLegacyExcel.value) legacySides.push('left');
+    else jobs.push({ side: 'left', path: loadedLeftPath.value, edits: buildEdits(leftEdits.value) });
+  }
+  if (rightEdits.value.size && loadedRightPath.value) {
+    if (rightIsLegacyExcel.value) legacySides.push('right');
+    else jobs.push({ side: 'right', path: loadedRightPath.value, edits: buildEdits(rightEdits.value) });
+  }
+  for (const ls of legacySides) {
+    await saveLegacySideAsXlsx(ls);
+  }
   if (jobs.length === 0) return;
   const summary = jobs.map((j) => `• ${j.path} (${j.edits.length})`).join('\n');
   if (!(await appConfirm(t('msg.table.writeEditsConfirm', { summary }), { title: tr('保存表格修改', 'Save Table Edits') }))) return;
@@ -1366,6 +1555,7 @@ const diffRowIndices = computed<number[]>(() => {
 
 watch([result, filterMode], () => {
   activeDiffRowIdx.value = -1;
+  selectedRowIndices.value = new Set();
 });
 
 function jumpDiffRow(step: 1 | -1) {
@@ -1435,6 +1625,13 @@ function onWindowKeydown(e: KeyboardEvent) {
     if (pendingCount.value > 0) {
       e.preventDefault();
       void saveEdits();
+    }
+    return;
+  }
+  if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowDown') {
+    if (sheetSummaries.value.length > 0) {
+      e.preventDefault();
+      void jumpToNextDiffSheet();
     }
     return;
   }
@@ -1633,20 +1830,22 @@ onUnmounted(() => {
         <button
           v-if="rightEditable"
           class="btn sm"
-          :disabled="activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff'"
-          :title="tr('将当前差异行左侧全部差异单元格复制到右侧', 'Copy all differing cells in the active row from Left to Right')"
+          data-testid="btn-table-copy-rows-lr"
+          :disabled="selectedDiffRows.length === 0 && (activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff')"
+          :title="tr('将选中差异行（支持 Ctrl/Cmd 多选）左侧差异单元格复制到右侧', 'Copy differing cells of selected diff rows (Ctrl/Cmd multi-select supported) from Left to Right')"
           @click="copyActiveDiffRow('lr')"
         >
-          {{ tr('行 L→R', 'Row L→R') }}
+          {{ selectedDiffRows.length > 1 ? tr('批量行 L→R', 'Copy Selected L→R') + ` (${selectedDiffRows.length})` : tr('行 L→R', 'Row L→R') }}
         </button>
         <button
           v-if="leftEditable"
           class="btn sm"
-          :disabled="activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff'"
-          :title="tr('将当前差异行右侧全部差异单元格复制到左侧', 'Copy all differing cells in the active row from Right to Left')"
+          data-testid="btn-table-copy-rows-rl"
+          :disabled="selectedDiffRows.length === 0 && (activeDiffRowIdx == null || visibleRows[activeDiffRowIdx]?.status !== 'diff')"
+          :title="tr('将选中差异行（支持 Ctrl/Cmd 多选）右侧差异单元格复制到左侧', 'Copy differing cells of selected diff rows (Ctrl/Cmd multi-select supported) from Right to Left')"
           @click="copyActiveDiffRow('rl')"
         >
-          {{ tr('行 R→L', 'Row R→L') }}
+          {{ selectedDiffRows.length > 1 ? tr('批量行 R→L', 'Copy Selected R→L') + ` (${selectedDiffRows.length})` : tr('行 R→L', 'Row R→L') }}
         </button>
       </template>
       <div class="toolbar-sep" />
@@ -1684,6 +1883,10 @@ onUnmounted(() => {
         <input v-model="numericTol" class="input mono" style="width: 66px" placeholder="0.001" @change="runCompare()" />
       </label>
       <label class="tbl-opt"><input v-model="onlyDiffCols" type="checkbox" /> {{ tr('仅差异列', 'Diff columns only') }}</label>
+      <label class="tbl-opt" data-testid="chk-table-sort-before-compare" :title="tr('在执行对比前自动按键列/行内容排序', 'Automatically sort rows before comparing')">
+        <input v-model="sortBeforeCompare" type="checkbox" @change="runCompare()" />
+        {{ tr('比对前排序', 'Sort Before Compare') }}
+      </label>
       <button
         type="button"
         class="btn sm"
@@ -1694,6 +1897,30 @@ onUnmounted(() => {
       >
         ƒx {{ t('table.adv.compareFormulas') }}
       </button>
+      <template v-if="result && (leftIsLegacyExcel || rightIsLegacyExcel)">
+        <button
+          v-if="leftIsLegacyExcel"
+          type="button"
+          class="btn sm"
+          data-testid="btn-table-save-as-xlsx-left"
+          :disabled="exportingXlsx"
+          :title="tr('将左侧旧版工作簿另存为 .xlsx', 'Save left legacy workbook as .xlsx')"
+          @click="saveLegacySideAsXlsx('left')"
+        >
+          <Icon name="save" :size="12" /> {{ tr('另存为 .xlsx', 'Save As .xlsx') }}<template v-if="rightIsLegacyExcel"> (L)</template>
+        </button>
+        <button
+          v-if="rightIsLegacyExcel"
+          type="button"
+          class="btn sm"
+          data-testid="btn-table-save-as-xlsx-right"
+          :disabled="exportingXlsx"
+          :title="tr('将右侧旧版工作簿另存为 .xlsx', 'Save right legacy workbook as .xlsx')"
+          @click="saveLegacySideAsXlsx('right')"
+        >
+          <Icon name="save" :size="12" /> {{ tr('另存为 .xlsx', 'Save As .xlsx') }}<template v-if="leftIsLegacyExcel"> (R)</template>
+        </button>
+      </template>
 
       <template v-if="result && (leftEditable || rightEditable)">
         <div class="toolbar-sep" />
@@ -1747,7 +1974,7 @@ onUnmounted(() => {
 
       <div style="flex: 1" />
       <template v-if="pendingCount > 0">
-        <button class="btn sm primary" :title="tr('保存到 CSV/TSV (Ctrl+S)', 'Save to CSV/TSV (Ctrl+S)')" @click="saveEdits">
+        <button class="btn sm primary" :title="tr('保存表格编辑 (Ctrl+S)', 'Save table edits (Ctrl+S)')" @click="saveEdits">
           <Icon name="save" :size="13" /> {{ tr('保存编辑', 'Save edits') }} ({{ pendingCount }})
         </button>
         <button class="btn sm" @click="discardEdits">{{ tr('放弃', 'Discard') }}</button>
@@ -1796,7 +2023,7 @@ onUnmounted(() => {
     <div class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / JSON...', 'Left CSV / TSV / XLSX / JSON...')" @keydown.enter="runCompare()" />
+        <input v-model="leftPathIn" class="input mono" :placeholder="tr('左侧 CSV / TSV / XLSX / ODS / JSON / HTML...', 'Left CSV / TSV / XLSX / ODS / JSON / HTML...')" @keydown.enter="runCompare()" />
         <select v-if="result && result.leftSheets.length > 0" v-model="leftSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.leftSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -1813,7 +2040,7 @@ onUnmounted(() => {
       </button>
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / JSON...', 'Right CSV / TSV / XLSX / JSON...')" @keydown.enter="runCompare()" />
+        <input v-model="rightPathIn" class="input mono" :placeholder="tr('右侧 CSV / TSV / XLSX / ODS / JSON / HTML...', 'Right CSV / TSV / XLSX / ODS / JSON / HTML...')" @keydown.enter="runCompare()" />
         <select v-if="result && result.rightSheets.length > 0" v-model="rightSheet" class="select" style="width: 110px" @change="runCompare()">
           <option v-for="sh in result.rightSheets" :key="sh" :value="sh">{{ sh }}</option>
         </select>
@@ -1845,6 +2072,17 @@ onUnmounted(() => {
         <span class="tbl-sheet-badge" :class="`sh-${sh.status}`">
           {{ sheetStatusLabel(sh.status) }}<template v-if="sh.status === 'modified' && sh.diffRows > 0"> ({{ sh.diffRows }})</template>
         </span>
+      </button>
+      <button
+        type="button"
+        class="btn xs"
+        data-testid="btn-table-next-diff-sheet"
+        style="margin-left: auto"
+        :disabled="diffSheets.length === 0"
+        :title="tr('跳转到下一个含差异的工作表或 HTML 表格 (Alt+Shift+Down)', 'Jump to next differing sheet / HTML table (Alt+Shift+Down)')"
+        @click="jumpToNextDiffSheet"
+      >
+        <Icon name="arrowDown" :size="11" /> {{ tr('下个差异表', 'Next Diff Sheet') }}
       </button>
     </div>
 
@@ -1917,7 +2155,11 @@ onUnmounted(() => {
           <button class="chip-btn" :title="tr('清除排序', 'Clear sort')" :aria-label="tr('清除排序', 'Clear sort')" @click="clearSort">×</button>
         </span>
       </template>
-      <span v-if="leftEditable || rightEditable" class="kb-hint">{{ tr('点击列头排序 · 双击单元格编辑 · Ctrl+S 保存', 'Click header to sort · Double-click cell to edit · Ctrl+S to save') }}</span>
+      <span v-if="selectedRowIndices.size > 1" class="stat-pill blue" data-testid="table-multi-select-pill">
+        {{ tr('已多选行', 'Selected Rows') }}: {{ selectedRowIndices.size }}
+        <button type="button" class="chip-btn" :aria-label="tr('清除行多选', 'Clear row selection')" @click="selectedRowIndices = new Set()">×</button>
+      </span>
+      <span v-if="leftEditable || rightEditable" class="kb-hint">{{ tr('点击列头排序 · Ctrl+单击多选行 · 双击单元格编辑 · Ctrl+S 保存', 'Click header to sort · Ctrl+Click multi-select rows · Double-click cell to edit · Ctrl+S to save') }}</span>
     </div>
 
     <!-- Collapsible Per-Column Rules & Reorder Manager -->
@@ -2027,9 +2269,15 @@ onUnmounted(() => {
           v-for="item in renderRows"
           :key="item.row.rowIndex"
           class="t-row"
-          :class="[`tr-${item.row.status}`, { 'tr-active-diff': item.idx === activeDiffRowIdx || item.idx === selectedRowIdx }]"
+          :class="[
+            `tr-${item.row.status}`,
+            {
+              'tr-active-diff': item.idx === activeDiffRowIdx || item.idx === selectedRowIdx,
+              'tr-multi-selected': selectedRowIndices.has(item.idx),
+            },
+          ]"
           :style="{ top: `${item.top}px`, height: `${item.h}px`, width: `${totalWidth}px` }"
-          @click="selectedRowIdx = item.idx; if (item.row.status !== 'same') activeDiffRowIdx = item.idx"
+          @click="onRowClick(item.idx, item.row, $event)"
         >
           <div class="fx">
             <div class="c-st">
@@ -2130,7 +2378,7 @@ onUnmounted(() => {
     <div v-else class="empty-state">
       <Icon name="tableCompare" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('tableCompare') }}</div>
-      <div>{{ tr('支持 CSV / TSV / JSON 数组 / Excel (.xlsx / .xls)，可按表头对齐列、组合主键对齐无序行、忽略列并直接编辑保存 CSV', 'CSV / TSV / JSON arrays / Excel (.xlsx / .xls): align columns by header, match unordered rows by composite keys, ignore columns, and edit & save CSV cells') }}</div>
+      <div>{{ tr('支持 CSV / TSV / JSON / HTML 表格 / Excel (.xlsx / .xls) / ODS，可按表头对齐列、组合主键对齐无序行、忽略列并直接编辑保存', 'Supports CSV / TSV / JSON / HTML tables / Excel (.xlsx / .xls) / ODS: align columns by header, match unordered rows by composite keys, ignore columns, and edit & save') }}</div>
     </div>
     <SessionContextMenu
       :menu="sessionCtxMenu"
@@ -2623,6 +2871,10 @@ onUnmounted(() => {
 .t-row.tr-active-diff {
   box-shadow: inset 0 0 0 2px var(--accent);
   z-index: 2;
+}
+.t-row.tr-multi-selected {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 .st-dot {
   display: inline-block;

@@ -1,9 +1,11 @@
 pub mod file_info;
+mod psd_heif;
 
 pub use file_info::{
     build_file_info_compare, compare_file_info, inspect_file_info, inspect_file_info_bytes,
     is_version_or_audio_path, FileInfoCompare, FileInfoSummary,
 };
+pub use psd_heif::{decode_psd_bytes, detect_heif_avif_format, is_psd_bytes};
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{Cursor, Read as _};
@@ -81,6 +83,20 @@ pub struct ImageDiffStats {
     /// Structural SVG markup comparison stats when comparing `.svg` vector files.
     #[serde(default)]
     pub svg_diff_stats: Option<SvgDiffStats>,
+    /// Number of pixels matched & ignored via `ImageCompareOptions::replaced_colors`.
+    #[serde(default)]
+    pub ignored_replaced_pixels: u64,
+}
+
+/// One expected color replacement pair (`left_hex` -> `right_hex` within `tolerance`)
+/// treated as matching/ignored during pixel comparison (e.g. theme/brand color swaps).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorReplacementPair {
+    pub left_hex: String,
+    pub right_hex: String,
+    #[serde(default)]
+    pub tolerance: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -92,7 +108,7 @@ pub enum ImageDiffMode {
     Grayscale,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ImageCompareOptions {
     pub tolerance: u8,
@@ -113,6 +129,9 @@ pub struct ImageCompareOptions {
     /// Optional 0-based frame / page index for animated GIF/WebP or multi-page TIFF files.
     #[serde(default)]
     pub frame_index: Option<usize>,
+    /// Expected color swap pairs ignored during pixel comparison.
+    #[serde(default)]
+    pub replaced_colors: Vec<ColorReplacementPair>,
 }
 
 fn default_include_sources() -> bool {
@@ -134,7 +153,76 @@ impl Default for ImageCompareOptions {
             diff_mode: ImageDiffMode::Highlight,
             include_sources: true,
             frame_index: None,
+            replaced_colors: Vec::new(),
         }
+    }
+}
+
+/// Parses a hex color (`#RGB`, `#RRGGBB`, `#RRGGBBAA`, with or without leading `#`) into
+/// `([r, g, b, a], has_explicit_alpha)`.
+pub fn parse_hex_color(hex: &str) -> Option<([u8; 4], bool)> {
+    let trimmed = hex.trim();
+    let s = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    let bytes = s.as_bytes();
+    let hex_nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
+        Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
+    };
+    match bytes.len() {
+        3 => {
+            let r = hex_nibble(bytes[0])? * 17;
+            let g = hex_nibble(bytes[1])? * 17;
+            let b = hex_nibble(bytes[2])? * 17;
+            Some(([r, g, b, 255], false))
+        }
+        6 => {
+            let r = hex_byte(bytes[0], bytes[1])?;
+            let g = hex_byte(bytes[2], bytes[3])?;
+            let b = hex_byte(bytes[4], bytes[5])?;
+            Some(([r, g, b, 255], false))
+        }
+        8 => {
+            let r = hex_byte(bytes[0], bytes[1])?;
+            let g = hex_byte(bytes[2], bytes[3])?;
+            let b = hex_byte(bytes[4], bytes[5])?;
+            let a = hex_byte(bytes[6], bytes[7])?;
+            Some(([r, g, b, a], true))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParsedColorPair {
+    left: [u8; 4],
+    left_has_alpha: bool,
+    right: [u8; 4],
+    right_has_alpha: bool,
+    tolerance: u8,
+}
+
+impl ParsedColorPair {
+    #[inline]
+    fn matches(&self, l_px: [u8; 4], r_px: [u8; 4], ignore_alpha: bool) -> bool {
+        let tol = self.tolerance;
+        let left_ok = l_px[0].abs_diff(self.left[0]) <= tol
+            && l_px[1].abs_diff(self.left[1]) <= tol
+            && l_px[2].abs_diff(self.left[2]) <= tol
+            && (ignore_alpha || !self.left_has_alpha || l_px[3].abs_diff(self.left[3]) <= tol);
+        if !left_ok {
+            return false;
+        }
+        r_px[0].abs_diff(self.right[0]) <= tol
+            && r_px[1].abs_diff(self.right[1]) <= tol
+            && r_px[2].abs_diff(self.right[2]) <= tol
+            && (ignore_alpha || !self.right_has_alpha || r_px[3].abs_diff(self.right[3]) <= tol)
     }
 }
 
@@ -557,9 +645,43 @@ struct DecodedRaster {
 }
 
 fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> CoreResult<DecodedRaster> {
-    let mut reader = image::ImageReader::new(Cursor::new(raw))
+    // Native Photoshop PSD / PSB (8BPS v1/v2) composite image decoder
+    if psd_heif::is_psd_bytes(raw) {
+        let hdr = psd_heif::parse_psd_header(raw, display)?;
+        let rgba = psd_heif::decode_psd_bytes(raw, display)?;
+        let (color_type, _, _) = psd_heif::psd_color_type_info(&hdr);
+        return Ok(DecodedRaster {
+            rgba,
+            format: psd_heif::psd_format_label(hdr.version).to_string(),
+            color_type,
+            exif_orientation: None,
+            frame_count: 1,
+            transformed_pixels: true,
+        });
+    }
+
+    let heif_avif_hint = psd_heif::detect_heif_avif_format(display, raw);
+
+    let reader_res = image::ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
-        .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display}): {e}")))?;
+        .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display}): {e}")));
+    let mut reader = match reader_res {
+        Ok(r) => r,
+        Err(err) => {
+            if let Some(fmt) = heif_avif_hint {
+                let rgba = psd_heif::decode_heif_avif_fallback(raw, fmt, display)?;
+                return Ok(DecodedRaster {
+                    rgba,
+                    format: fmt.to_string(),
+                    color_type: "Rgba8".to_string(),
+                    exif_orientation: read_exif_orientation(raw),
+                    frame_count: 1,
+                    transformed_pixels: true,
+                });
+            }
+            return Err(err);
+        }
+    };
     let detected_fmt = reader.format();
     let format = detected_fmt
         .map(format_name)
@@ -692,16 +814,36 @@ fn decode_raster_frame(raw: &[u8], display: &str, requested_frame: usize) -> Cor
 
     // Standard single-frame raster (JPEG / PNG / BMP / ICO / static WebP / fallback)
     reader.limits(image_limits());
-    let decoder = reader
-        .into_decoder()
-        .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display}): {e}")))?;
-    let (hdr_w, hdr_h) = decoder.dimensions();
-    check_image_dimensions(hdr_w, hdr_h, display)?;
+    let native_res: CoreResult<(DynamicImage, String)> = (|| {
+        let decoder = reader
+            .into_decoder()
+            .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display}): {e}")))?;
+        let (hdr_w, hdr_h) = decoder.dimensions();
+        check_image_dimensions(hdr_w, hdr_h, display)?;
+        let dyn_img = DynamicImage::from_decoder(decoder)
+            .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
+        let color_type = format!("{:?}", dyn_img.color());
+        Ok((dyn_img, color_type))
+    })();
 
-    let dyn_img = DynamicImage::from_decoder(decoder)
-        .map_err(|e| CoreError::ParseError(format!("解码图片失败 ({display}): {e}")))?;
+    let (dyn_img, color_type) = match native_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            if let Some(fmt) = heif_avif_hint {
+                let rgba = psd_heif::decode_heif_avif_fallback(raw, fmt, display)?;
+                return Ok(DecodedRaster {
+                    rgba,
+                    format: fmt.to_string(),
+                    color_type: "Rgba8".to_string(),
+                    exif_orientation: read_exif_orientation(raw),
+                    frame_count: 1,
+                    transformed_pixels: true,
+                });
+            }
+            return Err(err);
+        }
+    };
     let orientation = read_exif_orientation(raw);
-    let color_type = format!("{:?}", dyn_img.color());
     let rotated = orientation.is_some_and(|o| (2..=8).contains(&o));
     let oriented = apply_exif_orientation(dyn_img, orientation);
     let (width, height) = oriented.dimensions();
@@ -1261,6 +1403,7 @@ pub fn diff_rgba_images(
             same_dimensions,
             diff_bbox: bbox.finish(),
             svg_diff_stats: None,
+            ignored_replaced_pixels: 0,
         },
     )
 }
@@ -1331,7 +1474,28 @@ pub fn diff_rgba_images_with_options(
 ) -> (RgbaImage, ImageDiffStats) {
     let ox = opts.offset_x.clamp(-2048, 2048);
     let oy = opts.offset_y.clamp(-2048, 2048);
-    if ox == 0 && oy == 0 && !opts.perceptual && opts.diff_mode == ImageDiffMode::Highlight {
+    let parsed_pairs: Vec<ParsedColorPair> = opts
+        .replaced_colors
+        .iter()
+        .filter_map(|p| {
+            let (left_c, left_has_alpha) = parse_hex_color(&p.left_hex)?;
+            let (right_c, right_has_alpha) = parse_hex_color(&p.right_hex)?;
+            Some(ParsedColorPair {
+                left: left_c,
+                left_has_alpha,
+                right: right_c,
+                right_has_alpha,
+                tolerance: p.tolerance,
+            })
+        })
+        .collect();
+
+    if ox == 0
+        && oy == 0
+        && !opts.perceptual
+        && opts.diff_mode == ImageDiffMode::Highlight
+        && parsed_pairs.is_empty()
+    {
         return diff_rgba_images(left, right, opts.tolerance, opts.ignore_alpha);
     }
 
@@ -1352,7 +1516,7 @@ pub fn diff_rgba_images_with_options(
     let mut diff_buf = vec![0u8; out_w_u * (out_h as usize) * 4];
     let row_bytes = out_w_u * 4;
 
-    let (bbox, max_channel_delta) = diff_buf
+    let (bbox, max_channel_delta, ignored_replaced_pixels) = diff_buf
         .par_chunks_mut(row_bytes)
         .enumerate()
         .map(|(y_usize, dst_row)| {
@@ -1363,6 +1527,7 @@ pub fn diff_rgba_images_with_options(
             let in_r_y = r_y >= 0 && r_y < rh_i;
             let mut row_bbox = BboxAcc::default();
             let mut row_max_delta = 0u8;
+            let mut row_ignored_replaced = 0u64;
 
             for x in 0..out_w_u {
                 let xi = x as i32;
@@ -1373,10 +1538,34 @@ pub fn diff_rgba_images_with_options(
                 if in_l && in_r {
                     let lo = (y_usize * lw_u + x) * 4;
                     let ro = ((r_y as usize) * rw_u + (r_x as usize)) * 4;
-                    let (lr, lg, lb, la) = (l_raw[lo], l_raw[lo + 1], l_raw[lo + 2], l_raw[lo + 3]);
-                    let (rr, rg, rb, ra) = (r_raw[ro], r_raw[ro + 1], r_raw[ro + 2], r_raw[ro + 3]);
+                    let l_px = [l_raw[lo], l_raw[lo + 1], l_raw[lo + 2], l_raw[lo + 3]];
+                    let r_px = [r_raw[ro], r_raw[ro + 1], r_raw[ro + 2], r_raw[ro + 3]];
+                    let (lr, lg, lb, la) = (l_px[0], l_px[1], l_px[2], l_px[3]);
+                    let (rr, rg, rb, ra) = (r_px[0], r_px[1], r_px[2], r_px[3]);
+
+                    let matched_replacement = !parsed_pairs.is_empty()
+                        && parsed_pairs
+                            .iter()
+                            .any(|pair| pair.matches(l_px, r_px, opts.ignore_alpha));
+
+                    if matched_replacement {
+                        row_ignored_replaced += 1;
+                        let lum = ((u16::from(lr) * 77 + u16::from(lg) * 150 + u16::from(lb) * 29)
+                            >> 8) as u8;
+                        let muted = match opts.diff_mode {
+                            ImageDiffMode::Grayscale => lum,
+                            ImageDiffMode::Heatmap => (u16::from(lum) / 3 + 12).min(255) as u8,
+                            ImageDiffMode::Highlight => (u16::from(lum) / 2 + 24).min(255) as u8,
+                        };
+                        dst_row[off] = muted;
+                        dst_row[off + 1] = muted;
+                        dst_row[off + 2] = muted;
+                        dst_row[off + 3] = 255;
+                        continue;
+                    }
+
                     let delta = if opts.perceptual {
-                        perceptual_delta([lr, lg, lb, la], [rr, rg, rb, ra], opts.ignore_alpha)
+                        perceptual_delta(l_px, r_px, opts.ignore_alpha)
                     } else {
                         let dr = lr.abs_diff(rr);
                         let dg = lg.abs_diff(rg);
@@ -1429,13 +1618,13 @@ pub fn diff_rgba_images_with_options(
                     dst_row[off + 3] = 255;
                 }
             }
-            (row_bbox, row_max_delta)
+            (row_bbox, row_max_delta, row_ignored_replaced)
         })
         .reduce(
-            || (BboxAcc::default(), 0u8),
-            |(mut b1, d1), (b2, d2)| {
+            || (BboxAcc::default(), 0u8, 0u64),
+            |(mut b1, d1, ir1), (b2, d2, ir2)| {
                 b1.merge(b2);
-                (b1, d1.max(d2))
+                (b1, d1.max(d2), ir1.saturating_add(ir2))
             },
         );
 
@@ -1462,6 +1651,7 @@ pub fn diff_rgba_images_with_options(
             same_dimensions,
             diff_bbox: bbox.finish(),
             svg_diff_stats: None,
+            ignored_replaced_pixels,
         },
     )
 }
@@ -1549,6 +1739,7 @@ pub fn compare_images_with_options(
                     same_dimensions,
                     diff_bbox: None,
                     svg_diff_stats: Some(svg_stats),
+                    ignored_replaced_pixels: 0,
                 },
                 left_frame_count: 1,
                 right_frame_count: 1,
@@ -1602,6 +1793,7 @@ pub fn compare_images_with_options(
                     same_dimensions,
                     diff_bbox: None,
                     svg_diff_stats: None,
+                    ignored_replaced_pixels: 0,
                 },
                 left_frame_count: left_frames,
                 right_frame_count: right_frames,
@@ -1846,30 +2038,73 @@ pub fn read_image_metadata_from_bytes(
         });
     }
 
-    let mut reader = image::ImageReader::new(Cursor::new(raw))
-        .with_guessed_format()
-        .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display_path}): {e}")))?;
-    reader.limits(image_limits());
-    let format = reader
-        .format()
-        .map(format_name)
-        .unwrap_or_else(|| "UNKNOWN".into());
-    let decoder = reader
-        .into_decoder()
-        .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display_path}): {e}")))?;
-    let (width, height) = decoder.dimensions();
-    check_image_dimensions(width, height, display_path)?;
-    let color = decoder.color_type();
-    drop(decoder);
+    if psd_heif::is_psd_bytes(raw) {
+        let hdr = psd_heif::parse_psd_header(raw, display_path)?;
+        let (color_type, bits_per_pixel, has_alpha) = psd_heif::psd_color_type_info(&hdr);
+        return Ok(ImageMetadataDto {
+            path: display_path.to_string(),
+            format: psd_heif::psd_format_label(hdr.version).to_string(),
+            width: hdr.width,
+            height: hdr.height,
+            color_type,
+            bits_per_pixel,
+            has_alpha,
+            file_size: raw.len() as u64,
+            sha256: sha256_hex(raw),
+            exif: extract_exif_tags(raw),
+            exif_orientation: read_exif_orientation(raw),
+        });
+    }
+
+    let heif_avif_hint = psd_heif::detect_heif_avif_format(display_path, raw);
+    let native_meta: CoreResult<(String, u32, u32, String, u16, bool)> = (|| {
+        let mut reader = image::ImageReader::new(Cursor::new(raw))
+            .with_guessed_format()
+            .map_err(|e| CoreError::ParseError(format!("识别图片格式失败 ({display_path}): {e}")))?;
+        reader.limits(image_limits());
+        let format = reader
+            .format()
+            .map(format_name)
+            .unwrap_or_else(|| "UNKNOWN".into());
+        let decoder = reader
+            .into_decoder()
+            .map_err(|e| CoreError::ParseError(format!("读取图片头失败 ({display_path}): {e}")))?;
+        let (width, height) = decoder.dimensions();
+        check_image_dimensions(width, height, display_path)?;
+        let color = decoder.color_type();
+        Ok((
+            format,
+            width,
+            height,
+            format!("{color:?}"),
+            color.bits_per_pixel(),
+            color.has_alpha(),
+        ))
+    })();
+
+    let (format, width, height, color_type, bits_per_pixel, has_alpha) = match native_meta {
+        Ok(ok) => ok,
+        Err(err) => {
+            if let Some(fmt) = heif_avif_hint {
+                let (w, h) = psd_heif::parse_isobmff_ispe_dimensions(raw).unwrap_or((0, 0));
+                if w > 0 && h > 0 {
+                    check_image_dimensions(w, h, display_path)?;
+                }
+                (fmt.to_string(), w, h, "Rgb8".to_string(), 24, false)
+            } else {
+                return Err(err);
+            }
+        }
+    };
 
     Ok(ImageMetadataDto {
         path: display_path.to_string(),
         format,
         width,
         height,
-        color_type: format!("{color:?}"),
-        bits_per_pixel: color.bits_per_pixel(),
-        has_alpha: color.has_alpha(),
+        color_type,
+        bits_per_pixel,
+        has_alpha,
         file_size: raw.len() as u64,
         sha256: sha256_hex(raw),
         exif: extract_exif_tags(raw),
@@ -2610,5 +2845,306 @@ mod tests {
         assert_eq!(page1.stats.mismatched_pixels, 4);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn replaced_color_pairs_ignore_expected_swaps_and_count_ignored_pixels() {
+        assert_eq!(parse_hex_color("#f0a"), Some(([255, 0, 170, 255], false)));
+        assert_eq!(parse_hex_color("102030"), Some(([16, 32, 48, 255], false)));
+        assert_eq!(
+            parse_hex_color("#10203080"),
+            Some(([16, 32, 48, 128], true))
+        );
+        assert_eq!(parse_hex_color("not-a-color"), None);
+
+        let mut left = RgbaImage::from_pixel(4, 2, Rgba([100, 100, 100, 255]));
+        let mut right = RgbaImage::from_pixel(4, 2, Rgba([100, 100, 100, 255]));
+
+        // Two brand-color swapped pixels: #FF0000 -> #0080FF (one exact, one within tol=4)
+        left.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        right.put_pixel(0, 0, Rgba([0, 128, 255, 255]));
+        left.put_pixel(1, 0, Rgba([252, 2, 1, 255]));
+        right.put_pixel(1, 0, Rgba([3, 126, 253, 255]));
+
+        // One real unexpected diff at (2, 1)
+        left.put_pixel(2, 1, Rgba([10, 20, 30, 255]));
+        right.put_pixel(2, 1, Rgba([200, 200, 200, 255]));
+
+        let opts = ImageCompareOptions {
+            tolerance: 0,
+            replaced_colors: vec![ColorReplacementPair {
+                left_hex: "#FF0000".into(),
+                right_hex: "#0080FF".into(),
+                tolerance: 4,
+            }],
+            ..Default::default()
+        };
+        let (diff, stats) = diff_rgba_images_with_options(&left, &right, &opts);
+        assert_eq!(stats.ignored_replaced_pixels, 2);
+        assert_eq!(stats.mismatched_pixels, 1);
+        assert!(!stats.identical);
+        assert_eq!(
+            stats.diff_bbox,
+            Some(DiffBoundingBox {
+                x: 2,
+                y: 1,
+                width: 1,
+                height: 1,
+                pixel_count: 1,
+            })
+        );
+        // Replaced pixels at (0,0) and (1,0) must NOT be highlighted in red; they are muted gray (r == g == b)
+        let p00 = diff.get_pixel(0, 0).0;
+        assert_eq!(p00[0], p00[1]);
+        assert_eq!(p00[1], p00[2]);
+
+        // Removing the unlisted diff makes the entire comparison identical with ignored_replaced_pixels == 2
+        right.put_pixel(2, 1, Rgba([10, 20, 30, 255]));
+        let (_, all_ignored) = diff_rgba_images_with_options(&left, &right, &opts);
+        assert!(all_ignored.identical);
+        assert_eq!(all_ignored.mismatched_pixels, 0);
+        assert_eq!(all_ignored.ignored_replaced_pixels, 2);
+        assert_eq!(all_ignored.diff_bbox, None);
+    }
+
+    fn build_test_psd(
+        version: u16,
+        width: u32,
+        height: u32,
+        depth: u16,
+        color_mode: u16,
+        planes: &[Vec<u8>],
+        use_rle: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"8BPS");
+        out.extend_from_slice(&version.to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+        out.extend_from_slice(&(planes.len() as u16).to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&depth.to_be_bytes());
+        out.extend_from_slice(&color_mode.to_be_bytes());
+        // Section 2: Color Mode Data (empty)
+        out.extend_from_slice(&0u32.to_be_bytes());
+        // Section 3: Image Resources (empty)
+        out.extend_from_slice(&0u32.to_be_bytes());
+        // Section 4: Layer & Mask (u32 for v1, u64 for v2)
+        if version == 2 {
+            out.extend_from_slice(&0u64.to_be_bytes());
+        } else {
+            out.extend_from_slice(&0u32.to_be_bytes());
+        }
+        // Section 5: Merged Composite Image Data
+        let row_bytes = (width as usize) * usize::from(depth / 8);
+        if !use_rle {
+            out.extend_from_slice(&0u16.to_be_bytes());
+            for p in planes {
+                out.extend_from_slice(p);
+            }
+        } else {
+            out.extend_from_slice(&1u16.to_be_bytes());
+            let mut rle_lines: Vec<Vec<u8>> = Vec::new();
+            for p in planes {
+                for y in 0..(height as usize) {
+                    let row = &p[y * row_bytes..(y + 1) * row_bytes];
+                    let mut enc = Vec::new();
+                    // Emit a PackBits NOP (-128 / 0x80) plus repeat or literal encoding
+                    enc.push(0x80u8);
+                    if row.len() >= 2 && row.iter().all(|&b| b == row[0]) && row.len() <= 128 {
+                        let ctrl = (1i32 - row.len() as i32) as i8 as u8;
+                        enc.push(ctrl);
+                        enc.push(row[0]);
+                    } else {
+                        assert!(row.len() <= 128);
+                        enc.push((row.len() - 1) as u8);
+                        enc.extend_from_slice(row);
+                    }
+                    rle_lines.push(enc);
+                }
+            }
+            for line in &rle_lines {
+                if version == 2 {
+                    out.extend_from_slice(&(line.len() as u32).to_be_bytes());
+                } else {
+                    out.extend_from_slice(&(line.len() as u16).to_be_bytes());
+                }
+            }
+            for line in &rle_lines {
+                out.extend_from_slice(line);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_psd_v1_v2_8bit_16bit_gray_rgb_rgba_cmyk_raw_and_rle() {
+        let tmp = tmp_dir("psd");
+
+        // 1. PSD v1, 8-bit RGB, Raw (2x1: red, green)
+        let rgb_raw = build_test_psd(
+            1,
+            2,
+            1,
+            8,
+            3,
+            &[vec![255, 0], vec![0, 255], vec![0, 0]],
+            false,
+        );
+        assert!(is_psd_bytes(&rgb_raw));
+        let img_rgb = decode_psd_bytes(&rgb_raw, "rgb.psd").unwrap();
+        assert_eq!(img_rgb.dimensions(), (2, 1));
+        assert_eq!(img_rgb.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(img_rgb.get_pixel(1, 0).0, [0, 255, 0, 255]);
+
+        // 2. PSD v1, 8-bit RGBA, PackBits RLE (4x2 solid semi-transparent blue)
+        let rgba_rle = build_test_psd(
+            1,
+            4,
+            2,
+            8,
+            3,
+            &[
+                vec![10; 8],
+                vec![20; 8],
+                vec![240; 8],
+                vec![128; 8],
+            ],
+            true,
+        );
+        let img_rgba = decode_psd_bytes(&rgba_rle, "rgba_rle.psd").unwrap();
+        assert_eq!(img_rgba.dimensions(), (4, 2));
+        assert_eq!(img_rgba.get_pixel(3, 1).0, [10, 20, 240, 128]);
+
+        // 3. PSD v1, 8-bit Grayscale + Alpha, Raw
+        let gray_a = build_test_psd(
+            1,
+            2,
+            1,
+            8,
+            1,
+            &[vec![64, 200], vec![255, 90]],
+            false,
+        );
+        let img_gray = decode_psd_bytes(&gray_a, "gray.psd").unwrap();
+        assert_eq!(img_gray.get_pixel(0, 0).0, [64, 64, 64, 255]);
+        assert_eq!(img_gray.get_pixel(1, 0).0, [200, 200, 200, 90]);
+
+        // 4. PSD v1, 8-bit CMYK, Raw (4x1: White, Black, Pure Cyan, Pure Red)
+        // Photoshop stores inverted ink values: 255 = 0% ink, 0 = 100% ink
+        let cmyk_raw = build_test_psd(
+            1,
+            4,
+            1,
+            8,
+            4,
+            &[
+                vec![255, 255, 0, 255],   // C
+                vec![255, 255, 255, 0],   // M
+                vec![255, 255, 255, 0],   // Y
+                vec![255, 0, 255, 255],   // K
+            ],
+            false,
+        );
+        let img_cmyk = decode_psd_bytes(&cmyk_raw, "cmyk.psd").unwrap();
+        assert_eq!(img_cmyk.get_pixel(0, 0).0, [255, 255, 255, 255]); // White
+        assert_eq!(img_cmyk.get_pixel(1, 0).0, [0, 0, 0, 255]);       // Black
+        assert_eq!(img_cmyk.get_pixel(2, 0).0, [0, 255, 255, 255]);   // Cyan
+        assert_eq!(img_cmyk.get_pixel(3, 0).0, [255, 0, 0, 255]);     // Red
+
+        // 5. PSB v2, 16-bit RGB, PackBits RLE (2x1)
+        let psb_16 = build_test_psd(
+            2,
+            2,
+            1,
+            16,
+            3,
+            &[
+                vec![0xFF, 0x00, 0x10, 0x00],
+                vec![0x80, 0x00, 0x20, 0x00],
+                vec![0x00, 0x00, 0xF0, 0x00],
+            ],
+            true,
+        );
+        let img_psb = decode_psd_bytes(&psb_16, "large.psb").unwrap();
+        assert_eq!(img_psb.get_pixel(0, 0).0, [0xFF, 0x80, 0x00, 255]);
+        assert_eq!(img_psb.get_pixel(1, 0).0, [0x10, 0x20, 0xF0, 255]);
+
+        // 6. End-to-end compare_images & read_image_metadata on .psd files
+        let p_left = tmp.join("a.psd");
+        let p_right = tmp.join("b.psd");
+        let rgb_mod = build_test_psd(
+            1,
+            2,
+            1,
+            8,
+            3,
+            &[vec![255, 255], vec![0, 255], vec![0, 0]],
+            false,
+        );
+        std::fs::write(&p_left, &rgb_raw).unwrap();
+        std::fs::write(&p_right, &rgb_mod).unwrap();
+
+        let cmp = compare_images(&p_left, &p_right, 0, false).unwrap();
+        assert_eq!(cmp.left.format, "PSD");
+        assert!(cmp.left.data_url.starts_with("data:image/png;base64,"));
+        assert_eq!(cmp.stats.mismatched_pixels, 1);
+
+        let meta = read_image_metadata(&p_left).unwrap();
+        assert_eq!(meta.format, "PSD");
+        assert_eq!((meta.width, meta.height), (2, 1));
+        assert_eq!(meta.color_type, "Rgb8");
+
+        // Truncated PSD is cleanly rejected
+        assert!(decode_psd_bytes(&rgb_raw[..20], "short.psd").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn heif_avif_magic_detection_ispe_metadata_and_clean_error_on_invalid_payload() {
+        let make_isobmff = |major: &[u8; 4], compat: &[&[u8; 4]], dims: Option<(u32, u32)>| -> Vec<u8> {
+            let ftyp_size = (16 + compat.len() * 4) as u32;
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&ftyp_size.to_be_bytes());
+            buf.extend_from_slice(b"ftyp");
+            buf.extend_from_slice(major);
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            for c in compat {
+                buf.extend_from_slice(*c);
+            }
+            if let Some((w, h)) = dims {
+                buf.extend_from_slice(&20u32.to_be_bytes());
+                buf.extend_from_slice(b"ispe");
+                buf.extend_from_slice(&0u32.to_be_bytes());
+                buf.extend_from_slice(&w.to_be_bytes());
+                buf.extend_from_slice(&h.to_be_bytes());
+            }
+            buf
+        };
+
+        let heic = make_isobmff(b"heic", &[b"mif1"], Some((1920, 1080)));
+        let heif = make_isobmff(b"mif1", &[b"hevc"], Some((640, 480)));
+        let avif_compat = make_isobmff(b"mif1", &[b"avif"], Some((800, 600)));
+        let plain_mif1 = make_isobmff(b"mif1", &[], None);
+
+        assert_eq!(detect_heif_avif_format("x.bin", &heic), Some("HEIC"));
+        assert_eq!(detect_heif_avif_format("x.bin", &heif), Some("HEIC"));
+        assert_eq!(detect_heif_avif_format("x.bin", &avif_compat), Some("AVIF"));
+        assert_eq!(detect_heif_avif_format("x.bin", &plain_mif1), Some("HEIF"));
+        assert_eq!(detect_heif_avif_format("x.png", b"\x89PNG\r\n\x1A\n"), None);
+
+        let heic_meta = read_image_metadata_from_bytes(&heic, "photo.heic").unwrap();
+        assert_eq!(heic_meta.format, "HEIC");
+        assert_eq!((heic_meta.width, heic_meta.height), (1920, 1080));
+
+        let avif_meta = read_image_metadata_from_bytes(&avif_compat, "pic.avif").unwrap();
+        assert_eq!(avif_meta.format, "AVIF");
+        assert_eq!((avif_meta.width, avif_meta.height), (800, 600));
+
+        // Decoding a stub HEIC payload without valid compressed image data must fail gracefully
+        // with a localized error (never panic, and never leak temp files).
+        let err = decode_raster_frame(&heic, "stub.heic", 0);
+        assert!(err.is_err());
     }
 }

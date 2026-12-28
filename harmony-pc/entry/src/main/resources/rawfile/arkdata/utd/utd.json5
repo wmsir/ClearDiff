@@ -27,6 +27,20 @@
       ],
       "Description": "ClearDiff License Certificate",
       "ReferenceURL": "https://fwpt.cn/cleardiff.html"
+    },
+    {
+      "TypeId": "cn.fwpt.cleardiff.registry",
+      "BelongingToTypes": [
+        "general.plain-text"
+      ],
+      "FilenameExtensions": [
+        ".reg"
+      ],
+      "MIMETypes": [
+        "text/x-registry"
+      ],
+      "Description": "Windows Registry Export File",
+      "ReferenceURL": "https://fwpt.cn/cleardiff.html"
     }
   ]
 }

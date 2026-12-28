@@ -93,9 +93,11 @@ impl CliKind {
             SessionKind::FolderCompare | SessionKind::FolderSync | SessionKind::FolderMerge => {
                 Self::Folder
             }
-            SessionKind::TextCompare | SessionKind::TextMerge | SessionKind::PatchApply => {
-                Self::Text
-            }
+            SessionKind::TextCompare
+            | SessionKind::TextMerge
+            | SessionKind::PatchApply
+            | SessionKind::RegistryCompare
+            | SessionKind::TextEdit => Self::Text,
             SessionKind::TableCompare => Self::Table,
             SessionKind::HexCompare => Self::Hex,
             SessionKind::PictureCompare => Self::Picture,

@@ -4,8 +4,15 @@ import { fileURLToPath } from 'node:url';
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
+  AppInfoDto,
+  AppPreferences,
+  AuditLogEntry,
+  AwsProfileCredentials,
   BinaryStructureReport,
+  CloudOAuthTokenSet,
+  ConvertedFileResult,
   DirectoryPatchResult,
+  FolderCompareResult,
   FolderMergeExecutionResult,
   FolderMergePlan,
   GitCommitResult,
@@ -17,11 +24,26 @@ import type {
   HexEditResult,
   HexPageResult,
   HexScanSummary,
+  HuaweiIapQueryResult,
+  HuaweiIapStatusDto,
   ImageCompareResult,
   ImageMetadataCompare,
+  KnownHostEntry,
+  LargeTextEditSummary,
+  LargeTextWindowPair,
+  LicenseStatusDto,
+  LineDetailAlignment,
   PatchApplyResult,
+  PatchVisualPreview,
+  RegCompareResult,
+  RemoteEntry,
+  RemoteProfile,
+  SeatLeaseState,
   SessionStoreData,
   SheetDiffSummary,
+  SshConfigHint,
+  StoreKitEntitlementStatus,
+  StoreKitProduct,
   SyncExecutionReport,
   SyncPlan,
   TableCompareResult,
@@ -29,7 +51,9 @@ import type {
   TextDiffResult,
   TextFileDocument,
   ThreeWayMergeResult,
+  TwoWayMergeResult,
   UnifiedPatch,
+  ZipMutationReport,
 } from '../src/api/types';
 
 type AugmentedWindow = Window & {
@@ -84,7 +108,51 @@ const ipcMocks = vi.hoisted(() => ({
   activateLicense: vi.fn(),
   openExternalUrl: vi.fn(),
   isAppStoreBuild: vi.fn(() => false),
+  // v1.9.0 IPC mocks
+  listLiveRegistryHives: vi.fn(),
+  compareRegistrySources: vi.fn(),
+  applyRegEdits: vi.fn(),
+  computeLineDetailAlignment: vi.fn(),
+  mergeTwoWayLines: vi.fn(),
+  readTextFile: vi.fn(),
+  readLargeTextWindow: vi.fn(),
+  applyLargeTextWindowEdits: vi.fn(),
+  buildPatchSideBySidePreview: vi.fn(),
+  compareFolders: vi.fn(),
+  cancelScanJob: vi.fn(),
+  applyArchiveBatchOps: vi.fn(),
+  listRemoteProfiles: vi.fn(),
+  parseSshConfig: vi.fn(),
+  importSshKnownHosts: vi.fn(),
+  loadAwsProfile: vi.fn(),
+  listRemoteDir: vi.fn(),
+  startCloudOAuthLogin: vi.fn(),
+  storekitQueryProducts: vi.fn(),
+  storekitEntitlementStatus: vi.fn(),
+  storekitPurchaseProduct: vi.fn(),
+  storekitRestorePurchases: vi.fn(),
+  getHuaweiIapStatus: vi.fn(),
+  listHuaweiIapProducts: vi.fn(),
+  purchaseHuaweiIapProduct: vi.fn(),
+  restoreHuaweiIapPurchases: vi.fn(),
+  getAuditLog: vi.fn(),
+  previewExternalConversion: vi.fn(),
+  pickFile: vi.fn(),
+  detectIdeVcsIntegrations: vi.fn(),
+  getIdeIntegrationSnippets: vi.fn(),
+  getAppInfo: vi.fn(),
+  getLicenseStatus: vi.fn(),
+  getInitialLocale: vi.fn(),
+  getShellIntegrationStatus: vi.fn(),
+  getCliLaunchArgs: vi.fn(),
+  drainPendingOpenCompares: vi.fn(),
+  drainPendingLicenseImports: vi.fn(),
+  getSeatLeaseStatus: vi.fn(),
+  heartbeatFloatingSeat: vi.fn(),
+  releaseFloatingSeat: vi.fn(),
 }));
+
+vi.mock('/favicon.png', () => ({ default: '' }));
 
 vi.mock('../src/api/ipc', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/api/ipc')>();
@@ -94,16 +162,39 @@ vi.mock('../src/api/ipc', async (importOriginal) => {
   };
 });
 
+vi.mock('../src/api/account', () => ({
+  getFwptAccount: vi.fn().mockResolvedValue({ loggedIn: false }),
+  listMyFeedbacks: vi.fn().mockResolvedValue({ unread_count: 0, items: [] }),
+}));
+
+vi.mock('../src/api/telemetry', () => ({
+  setTelemetryOptOut: vi.fn(),
+  startPlatformTelemetry: vi.fn(() => () => {}),
+}));
+
+vi.mock('../src/api/updater', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/api/updater')>();
+  return {
+    ...actual,
+    checkForUpdates: vi.fn().mockResolvedValue(null),
+  };
+});
+
+import App from '../src/App.vue';
 import PictureCompareView from '../src/components/PictureCompareView.vue';
 import HexCompareView from '../src/components/HexCompareView.vue';
 import TableCompareView from '../src/components/TableCompareView.vue';
 import TextCompareView from '../src/components/TextCompareView.vue';
 import TextMergeView from '../src/components/TextMergeView.vue';
 import PatchApplyView from '../src/components/PatchApplyView.vue';
+import FolderCompareView from '../src/components/FolderCompareView.vue';
 import FolderSyncView from '../src/components/FolderSyncView.vue';
 import FolderMergeView from '../src/components/FolderMergeView.vue';
 import GitCompareView from '../src/components/GitCompareView.vue';
+import RegistryCompareView from '../src/components/RegistryCompareView.vue';
+import RemoteConnectModal from '../src/components/RemoteConnectModal.vue';
 import LicenseCheckoutModal from '../src/components/LicenseCheckoutModal.vue';
+import Modals from '../src/components/Modals.vue';
 import { activeLocale, ensureLocaleLoaded } from '../src/i18n';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -160,9 +251,50 @@ beforeEach(() => {
     lockedFields: [],
   });
   ipcMocks.listPathCompletions.mockResolvedValue([]);
+  ipcMocks.listLiveRegistryHives.mockResolvedValue([]);
+  ipcMocks.computeLineDetailAlignment.mockResolvedValue({
+    leftChars: [],
+    rightChars: [],
+    leftHexBytes: [],
+    rightHexBytes: [],
+    invisibleWarnings: [],
+  });
+  ipcMocks.buildPatchSideBySidePreview.mockResolvedValue({
+    totalFiles: 0,
+    totalAddedLines: 0,
+    totalRemovedLines: 0,
+    files: [],
+  });
+  ipcMocks.detectIdeVcsIntegrations.mockResolvedValue({
+    platform: 'windows',
+    executablePath: null,
+    tools: [],
+  });
+  ipcMocks.getIdeIntegrationSnippets.mockResolvedValue([]);
+  ipcMocks.getAuditLog.mockResolvedValue([]);
+  ipcMocks.getAppInfo.mockResolvedValue({
+    version: '1.9.0',
+    platform: 'web',
+    arch: 'browser',
+    workspaceDir: 'browser-storage',
+    distributionChannel: 'direct',
+  });
+  ipcMocks.getInitialLocale.mockResolvedValue('en');
+  ipcMocks.getShellIntegrationStatus.mockResolvedValue({
+    supported: false,
+    registered: false,
+    platform: 'windows',
+    detail: '',
+  });
+  ipcMocks.getCliLaunchArgs.mockResolvedValue(null);
+  ipcMocks.drainPendingOpenCompares.mockResolvedValue([]);
+  ipcMocks.drainPendingLicenseImports.mockResolvedValue([]);
+  ipcMocks.getSeatLeaseStatus.mockResolvedValue(null);
+  ipcMocks.releaseFloatingSeat.mockResolvedValue(true);
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   while (mountedWrappers.length > 0) {
     mountedWrappers.pop()?.unmount();
   }
@@ -1252,5 +1384,1345 @@ describe('LicenseCheckoutModal.vue (#25, #26)', () => {
     expect(ssPanel.find('[data-testid="btn-self-service-send-code"]').exists()).toBe(true);
     expect(ssPanel.find('[data-testid="self-service-code-input"]').exists()).toBe(true);
     expect(ssPanel.find('[data-testid="btn-self-service-recover"]').exists()).toBe(true);
+  });
+
+  it('auto-switches to Mac App Store (StoreKit 2) and hides external URLs, QR & .cdlic checkout', async () => {
+    const masProducts: StoreKitProduct[] = [
+      {
+        productId: 'cn.fwpt.cleardiff.pro.lifetime',
+        displayName: 'ClearDiff Pro Lifetime',
+        description: 'Unlock all Pro features permanently',
+        displayPrice: '$12.99',
+        currencyCode: 'USD',
+        productType: 'nonConsumable',
+        isAvailable: true,
+      },
+    ];
+    const masEntitlement: StoreKitEntitlementStatus = {
+      isMasBuild: true,
+      storeAvailable: true,
+      receiptPresent: false,
+      receiptValidFormat: false,
+      entitled: false,
+      isLifetime: false,
+      status: 'not_purchased',
+      products: masProducts,
+    };
+    ipcMocks.storekitEntitlementStatus.mockResolvedValue(masEntitlement);
+    ipcMocks.storekitQueryProducts.mockResolvedValue(masProducts);
+
+    const wrapper = trackMount(
+      mount(LicenseCheckoutModal, {
+        props: { open: true, distributionChannel: 'macAppStore' },
+      }),
+    );
+    await flushPromises();
+
+    expect(ipcMocks.storekitEntitlementStatus).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.storekitQueryProducts).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-testid="mas-iap-checkout"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="btn-mas-iap-buy-cn.fwpt.cleardiff.pro.lifetime"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="btn-mas-iap-restore"]').exists()).toBe(true);
+
+    // Strictly zero direct-payment / external portal / QR / .cdlic UI exposed in MAS mode
+    expect(wrapper.find('[data-testid="checkout-currency-cny"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="pay-method-wechat"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="btn-self-service-tab"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('.cdlic');
+    expect(wrapper.text()).not.toContain('fwpt.cn');
+  });
+
+  it('auto-switches to HarmonyOS Huawei IAP (products + disabled free/offline fallback)', async () => {
+    const win = window as AugmentedWindow;
+    delete win.__TAURI_INTERNALS__;
+    win.__CLEARDIFF_HARMONY__ = {
+      getPlatform: () => 'harmonyos-pc',
+      getAppVersion: () => '1.9.0',
+    };
+
+    const iapStatus: HuaweiIapStatusDto = {
+      enabled: true,
+      status: 'ready',
+      proYearlyId: 'cn.fwpt.cleardiff.pro.yearly',
+      proLifetimeId: 'cn.fwpt.cleardiff.pro.lifetime',
+      message: '',
+    };
+    const iapProducts: HuaweiIapQueryResult = {
+      ok: true,
+      enabled: true,
+      status: 'ready',
+      products: [
+        {
+          productId: 'cn.fwpt.cleardiff.pro.lifetime',
+          productType: 1,
+          name: 'ClearDiff Pro Lifetime',
+          description: 'AppGallery permanent unlock',
+          localPrice: '¥79.00',
+          currency: 'CNY',
+          isAvailable: true,
+        },
+      ],
+      message: '',
+    };
+    ipcMocks.getHuaweiIapStatus.mockResolvedValue(iapStatus);
+    ipcMocks.listHuaweiIapProducts.mockResolvedValue(iapProducts);
+
+    const wrapper = trackMount(
+      mount(LicenseCheckoutModal, {
+        props: { open: true },
+      }),
+    );
+    await flushPromises();
+
+    expect(ipcMocks.getHuaweiIapStatus).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.listHuaweiIapProducts).toHaveBeenCalledTimes(1);
+    expect(wrapper.find('[data-testid="harmony-iap-checkout"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="btn-huawei-iap-buy-cn.fwpt.cleardiff.pro.lifetime"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="btn-huawei-iap-restore"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="checkout-currency-cny"]').exists()).toBe(false);
+
+    // Fallback check when Huawei IAP is disabled -> renders 100% free offline edition notice
+    ipcMocks.getHuaweiIapStatus.mockResolvedValue({
+      enabled: false,
+      status: 'disabled',
+      proYearlyId: '',
+      proLifetimeId: '',
+      message: '',
+    });
+    const fallbackWrapper = trackMount(
+      mount(LicenseCheckoutModal, {
+        props: { open: true },
+      }),
+    );
+    await flushPromises();
+    expect(fallbackWrapper.find('[data-testid="harmony-free-offline-notice"]').exists()).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 10. RegistryCompareView.vue (v1.9.0)
+// ---------------------------------------------------------------------------
+describe('RegistryCompareView.vue (v1.9.0)', () => {
+  it('renders .reg inputs & live hives dropdown, compares sources, filters diff rows, and applies edits via applyRegEdits', async () => {
+    const regResult: RegCompareResult = {
+      leftSource: 'C:\\reg\\baseline.reg',
+      rightSource: 'C:\\reg\\current.reg',
+      leftIsLive: false,
+      rightIsLive: false,
+      totalKeys: 2,
+      diffKeys: 2,
+      equalValues: 1,
+      modifiedValues: 1,
+      leftOnlyValues: 1,
+      rightOnlyValues: 0,
+      keyPaths: [
+        'HKEY_CURRENT_USER\\Software\\ClearDiff\\Prefs',
+        'HKEY_CURRENT_USER\\Software\\ClearDiff\\Legacy',
+      ],
+      rows: [
+        {
+          keyPath: 'HKEY_CURRENT_USER\\Software\\ClearDiff\\Prefs',
+          valueName: 'Theme',
+          status: 'modified',
+          left: { name: 'Theme', valueType: 'string', dataDisplay: 'light', rawHex: '' },
+          right: { name: 'Theme', valueType: 'string', dataDisplay: 'dark', rawHex: '' },
+        },
+        {
+          keyPath: 'HKEY_CURRENT_USER\\Software\\ClearDiff\\Prefs',
+          valueName: 'FontSize',
+          status: 'equal',
+          left: { name: 'FontSize', valueType: 'dword', dataDisplay: '0x0000000d (13)', rawHex: '0d,00,00,00' },
+          right: { name: 'FontSize', valueType: 'dword', dataDisplay: '0x0000000d (13)', rawHex: '0d,00,00,00' },
+        },
+        {
+          keyPath: 'HKEY_CURRENT_USER\\Software\\ClearDiff\\Legacy',
+          valueName: 'OldFlag',
+          status: 'leftOnly',
+          left: { name: 'OldFlag', valueType: 'dword', dataDisplay: '0x00000001 (1)', rawHex: '01,00,00,00' },
+          right: null,
+        },
+      ],
+    };
+
+    ipcMocks.listLiveRegistryHives.mockResolvedValue(['HKEY_CURRENT_USER', 'HKEY_LOCAL_MACHINE']);
+    ipcMocks.compareRegistrySources.mockResolvedValue(regResult);
+    ipcMocks.applyRegEdits.mockResolvedValue(1);
+
+    const wrapper = trackMount(
+      mount(RegistryCompareView, {
+        props: {
+          leftPath: '',
+          rightPath: '',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Dual .reg inputs and live Windows registry hive dropdowns render
+    const leftInput = wrapper.find('[data-testid="reg-left-input"]');
+    const rightInput = wrapper.find('[data-testid="reg-right-input"]');
+    const leftHiveSelect = wrapper.find('[data-testid="reg-left-hive-select"]');
+    const rightHiveSelect = wrapper.find('[data-testid="reg-right-hive-select"]');
+    expect(leftInput.exists()).toBe(true);
+    expect(rightInput.exists()).toBe(true);
+    expect(leftHiveSelect.exists()).toBe(true);
+    expect(rightHiveSelect.exists()).toBe(true);
+    expect(leftHiveSelect.text()).toContain('HKCU\\Software');
+
+    // Enter two .reg paths and trigger compareRegistrySources
+    await leftInput.setValue('C:\\reg\\baseline.reg');
+    await rightInput.setValue('C:\\reg\\current.reg');
+    await wrapper.find('[data-testid="btn-reg-compare"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.compareRegistrySources).toHaveBeenCalledWith(
+      'C:\\reg\\baseline.reg',
+      'C:\\reg\\current.reg',
+      4,
+    );
+    expect(wrapper.find('[data-testid="reg-stats-bar"]').exists()).toBe(true);
+    expect(wrapper.findAll('[data-testid="reg-value-table"] tbody tr.reg-row').length).toBe(3);
+
+    // Filter rows to Diff Only -> excludes equal FontSize row
+    const diffOnlyBtn = wrapper
+      .findAll('.reg-filter-group button')
+      .find((b) => /Diff Only|仅差异/i.test(b.text()));
+    expect(diffOnlyBtn).toBeDefined();
+    await diffOnlyBtn!.trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('[data-testid="reg-value-table"] tbody tr.reg-row').length).toBe(2);
+
+    // Filter rows to Modified -> isolates Theme row
+    const modifiedBtn = wrapper
+      .findAll('.reg-filter-group button')
+      .find((b) => /Modified|已修改/i.test(b.text()));
+    expect(modifiedBtn).toBeDefined();
+    await modifiedBtn!.trigger('click');
+    await flushPromises();
+    const modRows = wrapper.findAll('[data-testid="reg-value-table"] tbody tr.reg-row');
+    expect(modRows.length).toBe(1);
+    expect(modRows[0].text()).toContain('Theme');
+
+    // Copy Left -> Right calls applyRegEdits on right target
+    const copyLrBtn = modRows[0].findAll('.reg-sync-btns button')[0];
+    await copyLrBtn.trigger('click');
+    await flushPromises();
+    expect(ipcMocks.applyRegEdits).toHaveBeenCalledWith('C:\\reg\\current.reg', [
+      {
+        keyPath: 'HKEY_CURRENT_USER\\Software\\ClearDiff\\Prefs',
+        valueName: 'Theme',
+        valueType: 'string',
+        dataDisplay: 'light',
+        deleteValue: false,
+      },
+    ]);
+
+    // Open Add Value modal and save a new DWORD value via applyRegEdits
+    await wrapper.find('[data-testid="btn-reg-add-value"]').trigger('click');
+    await flushPromises();
+    const editForm = wrapper.find('form.reg-edit-form');
+    expect(editForm.exists()).toBe(true);
+    await editForm.find('input[placeholder="@"]').setValue('MaxWorkers');
+    await editForm.find('select.mono').setValue('dword');
+    await editForm.find('textarea.reg-edit-textarea').setValue('0x00000008');
+    await editForm.trigger('submit.prevent');
+    await flushPromises();
+
+    expect(ipcMocks.applyRegEdits).toHaveBeenLastCalledWith('C:\\reg\\current.reg', [
+      expect.objectContaining({
+        keyPath: 'HKEY_CURRENT_USER\\Software\\ClearDiff\\Prefs',
+        valueName: 'MaxWorkers',
+        valueType: 'dword',
+        dataDisplay: '0x00000008',
+        deleteValue: false,
+        deleteKey: false,
+      }),
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11. TextCompareView.vue (v1.9.0: Line Details, 2-Way Merge, Text Edit, Large Text Write-Back)
+// ---------------------------------------------------------------------------
+describe('TextCompareView.vue (v1.9.0)', () => {
+  it('renders Line Details ruler (computeLineDetailAlignment) and 2-Way Merge drawer (mergeTwoWayLines)', async () => {
+    const diffRes: TextDiffResult = {
+      rows: [
+        {
+          rowIndex: 0,
+          kind: 'changed',
+          hunkId: 0,
+          leftLineNo: 1,
+          rightLineNo: 1,
+          leftText: 'hello\u200Bworld',
+          rightText: 'hello world',
+        },
+      ],
+      hunks: [
+        {
+          id: 0,
+          startRow: 0,
+          endRow: 0,
+          leftStartLine: 1,
+          leftLineCount: 1,
+          rightStartLine: 1,
+          rightLineCount: 1,
+          kind: 'changed',
+        },
+      ],
+      stats: {
+        totalRows: 1,
+        sameLines: 0,
+        unimportantLines: 0,
+        changedLines: 1,
+        leftOnlyLines: 0,
+        rightOnlyLines: 0,
+        totalHunks: 1,
+      },
+    };
+    const alignment: LineDetailAlignment = {
+      leftChars: [
+        { ch: 'h', codepoint: 0x68, utf8Hex: '68', changed: false, invisibleTag: null },
+        { ch: '\u200B', codepoint: 0x200b, utf8Hex: 'E2 80 8B', changed: true, invisibleTag: 'ZWSP' },
+      ],
+      rightChars: [
+        { ch: 'h', codepoint: 0x68, utf8Hex: '68', changed: false, invisibleTag: null },
+        { ch: ' ', codepoint: 0x20, utf8Hex: '20', changed: true, invisibleTag: null },
+      ],
+      leftHexBytes: [
+        { byte: 0x68, hex: '68', ascii: 'h', changed: false },
+        { byte: 0xe2, hex: 'E2', ascii: '.', changed: true },
+      ],
+      rightHexBytes: [
+        { byte: 0x68, hex: '68', ascii: 'h', changed: false },
+        { byte: 0x20, hex: '20', ascii: ' ', changed: true },
+      ],
+      invisibleWarnings: ['Left contains Zero-Width Space (U+200B)'],
+    };
+    const twoWayRes: TwoWayMergeResult = {
+      hunks: [
+        {
+          id: 0,
+          kind: 'modified',
+          choice: 'unresolved',
+          leftStart: 1,
+          rightStart: 1,
+          leftLines: ['hello\u200Bworld'],
+          rightLines: ['hello world'],
+          mergedLines: ['hello\u200Bworld'],
+        },
+      ],
+      mergedText: 'hello\u200Bworld',
+      equalHunkCount: 0,
+      diffHunkCount: 1,
+      unresolvedCount: 1,
+    };
+
+    ipcMocks.diffTexts.mockResolvedValue(diffRes);
+    ipcMocks.computeLineDetailAlignment.mockResolvedValue(alignment);
+    ipcMocks.mergeTwoWayLines.mockResolvedValue(twoWayRes);
+
+    const wrapper = trackMount(
+      mount(TextCompareView, {
+        props: {
+          leftPath: '',
+          rightPath: '',
+          initialLeftText: 'hello\u200Bworld',
+          initialRightText: 'hello world',
+        },
+      }),
+    );
+    await flushPromises();
+    // Wait past the 40ms debounce inside scheduleLineDetailAlignment
+    await new Promise((r) => setTimeout(r, 70));
+    await flushPromises();
+
+    expect(ipcMocks.computeLineDetailAlignment).toHaveBeenCalledWith('hello\u200Bworld', 'hello world');
+    expect(wrapper.find('[data-testid="line-detail-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="ld-invisible-warnings"]').text()).toContain('Zero-Width Space');
+    expect(wrapper.find('[data-testid="ld-char-ruler"]').text()).toContain('ZWSP');
+
+    // Switch Line Details ruler to Hex byte inspector mode
+    await wrapper.find('[data-testid="btn-ld-mode-hex"]').trigger('click');
+    await flushPromises();
+    const hexRuler = wrapper.find('[data-testid="ld-hex-ruler"]');
+    expect(hexRuler.exists()).toBe(true);
+    expect(hexRuler.text()).toContain('E2');
+
+    // Open 2-Way Merge Output drawer and pick Right on hunk #0
+    await wrapper.find('[data-testid="btn-two-way-merge"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.mergeTwoWayLines).toHaveBeenCalledWith(
+      'hello\u200Bworld',
+      'hello world',
+      expect.any(Object),
+    );
+    const drawer = wrapper.find('[data-testid="two-way-merge-drawer"]');
+    expect(drawer.exists()).toBe(true);
+    await drawer.find('[data-testid="twm-hunk-0-right"]').trigger('click');
+    await flushPromises();
+    expect((drawer.find('textarea').element as HTMLTextAreaElement).value).toBe('hello world');
+  });
+
+  it('supports singleFileEdit single-pane mode cleanly without dual diff panes', async () => {
+    ipcMocks.diffTexts.mockResolvedValue({
+      rows: [],
+      hunks: [],
+      stats: {
+        totalRows: 0,
+        sameLines: 0,
+        unimportantLines: 0,
+        changedLines: 0,
+        leftOnlyLines: 0,
+        rightOnlyLines: 0,
+        totalHunks: 0,
+      },
+    });
+
+    const wrapper = trackMount(
+      mount(TextCompareView, {
+        props: {
+          leftPath: '',
+          rightPath: '',
+          initialLeftText: 'export const mode = "single";\n',
+          singleFileEdit: true,
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="single-file-editor-workspace"]').exists()).toBe(true);
+    const ta = wrapper.find('[data-testid="single-file-textarea"]');
+    expect(ta.exists()).toBe(true);
+    expect((ta.element as HTMLTextAreaElement).value).toContain('export const mode = "single";');
+    expect(wrapper.find('.td-workspace').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="line-detail-panel"]').exists()).toBe(false);
+
+    await ta.setValue('export const mode = "edited";\n');
+    await flushPromises();
+    expect((ta.element as HTMLTextAreaElement).value).toContain('edited');
+  });
+
+  it('writes back Large Text window edits via applyLargeTextWindowEdits', async () => {
+    const win = window as AugmentedWindow;
+    win.__TAURI_INTERNALS__ = {};
+
+    const largeWindow: LargeTextWindowPair = {
+      leftMeta: {
+        path: '/huge/left.log',
+        fileName: 'left.log',
+        byteSize: 80 * 1024 * 1024,
+        totalLines: 120000,
+        totalWindows: 3,
+        linesPerWindow: 2000,
+        encoding: 'UTF-8',
+        hasBom: false,
+        lineEnding: 'LF',
+        language: 'plaintext',
+        isBinary: false,
+        modifiedMs: 1700000000000,
+      },
+      rightMeta: {
+        path: '/huge/right.log',
+        fileName: 'right.log',
+        byteSize: 80 * 1024 * 1024,
+        totalLines: 120000,
+        totalWindows: 3,
+        linesPerWindow: 2000,
+        encoding: 'UTF-8',
+        hasBom: false,
+        lineEnding: 'LF',
+        language: 'plaintext',
+        isBinary: false,
+        modifiedMs: 1700000000000,
+      },
+      windowIndex: 0,
+      totalWindows: 3,
+      linesPerWindow: 2000,
+      leftStartLine: 1,
+      rightStartLine: 1,
+      resyncDeltaLines: 0,
+      leftContent: 'line-one\nline-two',
+      rightContent: 'line-one\nline-two-updated',
+      hasMoreLeft: true,
+      hasMoreRight: true,
+    };
+    const diffRes: TextDiffResult = {
+      rows: [
+        {
+          rowIndex: 0,
+          kind: 'equal',
+          hunkId: null,
+          leftLineNo: 1,
+          rightLineNo: 1,
+          leftText: 'line-one',
+          rightText: 'line-one',
+        },
+        {
+          rowIndex: 1,
+          kind: 'changed',
+          hunkId: 0,
+          leftLineNo: 2,
+          rightLineNo: 2,
+          leftText: 'line-two',
+          rightText: 'line-two-updated',
+        },
+      ],
+      hunks: [
+        {
+          id: 0,
+          startRow: 1,
+          endRow: 1,
+          leftStartLine: 2,
+          leftLineCount: 1,
+          rightStartLine: 2,
+          rightLineCount: 1,
+          kind: 'changed',
+        },
+      ],
+      stats: {
+        totalRows: 2,
+        sameLines: 1,
+        unimportantLines: 0,
+        changedLines: 1,
+        leftOnlyLines: 0,
+        rightOnlyLines: 0,
+        totalHunks: 1,
+      },
+    };
+    const editSummary: LargeTextEditSummary = {
+      path: '/huge/left.log',
+      editsApplied: 1,
+      linesRemoved: 1,
+      linesInserted: 1,
+      newByteSize: 80 * 1024 * 1024 + 8,
+      newTotalLines: 120000,
+    };
+
+    ipcMocks.readTextFile.mockRejectedValue(new Error('FileTooLarge: exceeds 64MB limit'));
+    ipcMocks.readLargeTextWindow.mockResolvedValue(largeWindow);
+    ipcMocks.diffTexts.mockResolvedValue(diffRes);
+    ipcMocks.applyLargeTextWindowEdits.mockResolvedValue(editSummary);
+
+    const wrapper = trackMount(
+      mount(TextCompareView, {
+        props: {
+          leftPath: '/huge/left.log',
+          rightPath: '/huge/right.log',
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(ipcMocks.readLargeTextWindow).toHaveBeenCalledWith('/huge/left.log', '/huge/right.log', 0, 2000);
+    expect(wrapper.find('.td-chunk-bar').exists()).toBe(true);
+
+    // Copy hunk R->L to dirty the left window line #2, then save via streaming write-back
+    const copyRlBtn = wrapper.find('.hunk-btn.rl');
+    expect(copyRlBtn.exists()).toBe(true);
+    await copyRlBtn.trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="large-dirty-indicator"]').exists()).toBe(true);
+    const saveLargeBtn = wrapper.find('[data-testid="btn-large-save-edits"]');
+    expect(saveLargeBtn.exists()).toBe(true);
+    await saveLargeBtn.trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.applyLargeTextWindowEdits).toHaveBeenCalledWith(
+      '/huge/left.log',
+      [{ startLine: 2, endLine: 3, newLines: ['line-two-updated'] }],
+      'UTF-8',
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 12. PatchApplyView.vue (v1.9.0 Standalone Side-by-Side Reader)
+// ---------------------------------------------------------------------------
+describe('PatchApplyView.vue (v1.9.0 Standalone Reader)', () => {
+  it('defaults to Side-by-Side Reader via buildPatchSideBySidePreview without any target file', async () => {
+    const standalonePatch = [
+      'diff --git a/src/alpha.ts b/src/alpha.ts',
+      '--- a/src/alpha.ts',
+      '+++ b/src/alpha.ts',
+      '@@ -1,2 +1,2 @@',
+      ' export const a = 1;',
+      '-export const b = 2;',
+      '+export const b = 20;',
+      'diff --git a/src/beta.ts b/src/beta.ts',
+      '--- /dev/null',
+      '+++ b/src/beta.ts',
+      '@@ -0,0 +1,1 @@',
+      '+export const beta = true;',
+    ].join('\n');
+
+    const parsedPatch: UnifiedPatch = {
+      files: [
+        {
+          oldPath: 'src/alpha.ts',
+          newPath: 'src/alpha.ts',
+          isNewFile: false,
+          isDeletedFile: false,
+          header: [],
+          hunks: [],
+        },
+        {
+          oldPath: '/dev/null',
+          newPath: 'src/beta.ts',
+          isNewFile: true,
+          isDeletedFile: false,
+          header: [],
+          hunks: [],
+        },
+      ],
+    };
+    const visualPreview: PatchVisualPreview = {
+      totalFiles: 2,
+      totalAddedLines: 2,
+      totalRemovedLines: 1,
+      files: [
+        {
+          oldPath: 'src/alpha.ts',
+          newPath: 'src/alpha.ts',
+          status: 'modified',
+          isBinary: false,
+          addedLines: 1,
+          removedLines: 1,
+          header: ['diff --git a/src/alpha.ts b/src/alpha.ts'],
+          hunks: [
+            {
+              index: 0,
+              header: '@@ -1,2 +1,2 @@',
+              section: 'alpha',
+              oldStart: 1,
+              oldCount: 2,
+              newStart: 1,
+              newCount: 2,
+              addedLines: 1,
+              removedLines: 1,
+              rows: [
+                {
+                  kind: 'equal',
+                  oldLineNo: 1,
+                  newLineNo: 1,
+                  oldText: 'export const a = 1;',
+                  newText: 'export const a = 1;',
+                },
+                {
+                  kind: 'changed',
+                  oldLineNo: 2,
+                  newLineNo: 2,
+                  oldText: 'export const b = 2;',
+                  newText: 'export const b = 20;',
+                  oldSpans: [
+                    { text: 'export const b = ', changed: false },
+                    { text: '2', changed: true },
+                    { text: ';', changed: false },
+                  ],
+                  newSpans: [
+                    { text: 'export const b = ', changed: false },
+                    { text: '20', changed: true },
+                    { text: ';', changed: false },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+        {
+          oldPath: '/dev/null',
+          newPath: 'src/beta.ts',
+          status: 'added',
+          isBinary: false,
+          addedLines: 1,
+          removedLines: 0,
+          header: ['diff --git a/src/beta.ts b/src/beta.ts'],
+          hunks: [
+            {
+              index: 0,
+              header: '@@ -0,0 +1,1 @@',
+              section: '',
+              oldStart: 0,
+              oldCount: 0,
+              newStart: 1,
+              newCount: 1,
+              addedLines: 1,
+              removedLines: 0,
+              rows: [
+                {
+                  kind: 'rightOnly',
+                  oldLineNo: null,
+                  newLineNo: 1,
+                  oldText: null,
+                  newText: 'export const beta = true;',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    ipcMocks.parseUnifiedPatch.mockResolvedValue(parsedPatch);
+    ipcMocks.buildPatchSideBySidePreview.mockResolvedValue(visualPreview);
+
+    const wrapper = trackMount(
+      mount(PatchApplyView, {
+        props: {
+          leftPath: '',
+          rightPath: '',
+          initialPatchText: standalonePatch,
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(ipcMocks.buildPatchSideBySidePreview).toHaveBeenCalledWith(standalonePatch);
+    expect(wrapper.find('[data-testid="btn-patch-mode-reader"]').classes()).toContain('active');
+    expect(wrapper.find('[data-testid="patch-visual-reader"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="patch-reader-file-list"]').text()).toContain('src/alpha.ts');
+    expect(wrapper.find('[data-testid="patch-reader-file-list"]').text()).toContain('src/beta.ts');
+    expect(wrapper.find('[data-testid="patch-reader-diff-table"]').text()).toContain('@@ -1,2 +1,2 @@');
+    expect(wrapper.find('.pvr-inline-add').text()).toBe('20');
+
+    // Switch to second file in sidebar
+    await wrapper.find('[data-testid="patch-reader-file-1"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="patch-reader-diff-table"]').text()).toContain('export const beta = true;');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 13. FolderCompareView.vue (v1.9.0: Cancel Scan, Archive Batch Copy, Compare Options)
+// ---------------------------------------------------------------------------
+describe('FolderCompareView.vue (v1.9.0)', () => {
+  const defaultStore: SessionStoreData = {
+    sessions: [],
+    recents: [],
+    folderFilterPresets: [],
+    preferences: {
+      locale: 'en',
+      theme: 'light',
+      fontSize: 13,
+      tabSize: 4,
+      showLineNumbers: true,
+      showWhitespace: false,
+      wordWrap: false,
+      confirmBeforeDelete: false,
+      timestampToleranceSecs: 2,
+      permanentDelete: false,
+    },
+  };
+
+  it('invokes cancelScanJob with active jobId when Cancel Scan is clicked during scanning', async () => {
+    let capturedJobId = '';
+    let resolveCompare!: (val: FolderCompareResult) => void;
+    const pendingCompare = new Promise<FolderCompareResult>((resolve) => {
+      resolveCompare = resolve;
+    });
+
+    ipcMocks.loadSessionStore.mockResolvedValue(defaultStore);
+    ipcMocks.cancelScanJob.mockResolvedValue(true);
+    ipcMocks.compareFolders.mockImplementation(
+      (_l: string, _r: string, _opts: unknown, hooks?: { jobId?: string }) => {
+        capturedJobId = hooks?.jobId ?? '';
+        return pendingCompare;
+      },
+    );
+
+    const wrapper = trackMount(
+      mount(FolderCompareView, {
+        props: {
+          leftPath: '/workspace/left-big',
+          rightPath: '/workspace/right-big',
+        },
+      }),
+    );
+    await flushPromises();
+
+    expect(capturedJobId).not.toBe('');
+    expect(wrapper.find('[data-testid="fc-scan-banner"]').exists()).toBe(true);
+    const cancelBtn = wrapper.find('[data-testid="btn-cancel-scan"]');
+    expect(cancelBtn.exists()).toBe(true);
+    await cancelBtn.trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.cancelScanJob).toHaveBeenCalledWith(capturedJobId);
+    expect(wrapper.find('[data-testid="fc-scan-banner"]').exists()).toBe(false);
+
+    // Resolve dangling promise cleanly so nothing leaks
+    resolveCompare({
+      leftRoot: '/workspace/left-big',
+      rightRoot: '/workspace/right-big',
+      leftIsArchive: false,
+      rightIsArchive: false,
+      entries: [],
+      stats: {
+        totalItems: 0,
+        sameFiles: 0,
+        diffFiles: 0,
+        leftNewerFiles: 0,
+        rightNewerFiles: 0,
+        leftOrphanFiles: 0,
+        rightOrphanFiles: 0,
+        totalLeftBytes: 0,
+        totalRightBytes: 0,
+        elapsedMs: 1,
+      },
+    });
+  });
+
+  it('executes bulk applyArchiveBatchOps with copyFromArchive (Left ZIP -> Right ZIP) and forwards v1.9.0 compareFolders options', async () => {
+    const win = window as AugmentedWindow;
+    win.__TAURI_INTERNALS__ = {};
+
+    const zipCmpResult: FolderCompareResult = {
+      leftRoot: '/archives/left.zip',
+      rightRoot: '/archives/right.zip',
+      leftIsArchive: true,
+      rightIsArchive: true,
+      entries: [
+        {
+          relPath: 'src/a.txt',
+          name: 'a.txt',
+          parentRel: 'src',
+          depth: 0,
+          isDir: false,
+          isArchive: false,
+          status: 'leftOrphan',
+          left: {
+            fullPath: '/archives/left.zip!/src/a.txt',
+            size: 120,
+            modifiedMs: 1700000000000,
+            isDir: false,
+            isArchiveEntry: true,
+          },
+          right: null,
+        },
+        {
+          relPath: 'src/b.txt',
+          name: 'b.txt',
+          parentRel: 'src',
+          depth: 0,
+          isDir: false,
+          isArchive: false,
+          status: 'diff',
+          left: {
+            fullPath: '/archives/left.zip!/src/b.txt',
+            size: 240,
+            modifiedMs: 1700000000000,
+            isDir: false,
+            isArchiveEntry: true,
+          },
+          right: {
+            fullPath: '/archives/right.zip!/src/b.txt',
+            size: 200,
+            modifiedMs: 1699999000000,
+            isDir: false,
+            isArchiveEntry: true,
+          },
+        },
+      ],
+      stats: {
+        totalItems: 2,
+        sameFiles: 0,
+        diffFiles: 1,
+        leftNewerFiles: 0,
+        rightNewerFiles: 0,
+        leftOrphanFiles: 1,
+        rightOrphanFiles: 0,
+        totalLeftBytes: 360,
+        totalRightBytes: 200,
+        elapsedMs: 3,
+      },
+    };
+    const zipReport: ZipMutationReport = {
+      archivePath: '/archives/right.zip',
+      entriesWritten: 2,
+      entriesUpdated: 1,
+      entriesAdded: 1,
+      entriesDeleted: 0,
+      entriesRenamed: 0,
+      entriesPreserved: 5,
+      totalEntries: 7,
+      archiveSizeBytes: 2048,
+    };
+
+    ipcMocks.loadSessionStore.mockResolvedValue(defaultStore);
+    ipcMocks.compareFolders.mockResolvedValue(zipCmpResult);
+    ipcMocks.applyArchiveBatchOps.mockResolvedValue(zipReport);
+
+    const wrapper = trackMount(
+      mount(FolderCompareView, {
+        props: {
+          leftPath: '/archives/left.zip',
+          rightPath: '/archives/right.zip',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Select both ZIP entries and click Archive Write Left -> Right
+    const rows = wrapper.findAll('tr.fc-row');
+    expect(rows.length).toBe(2);
+    await rows[0].trigger('click');
+    await rows[1].trigger('click', { ctrlKey: true });
+    await flushPromises();
+
+    const writeLrBtn = wrapper.find('[data-testid="btn-archive-write-lr"]');
+    expect(writeLrBtn.exists()).toBe(true);
+    expect(writeLrBtn.attributes('disabled')).toBeUndefined();
+    await writeLrBtn.trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.applyArchiveBatchOps).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.applyArchiveBatchOps).toHaveBeenCalledWith('/archives/right.zip', [
+      {
+        kind: 'copyFromArchive',
+        srcArchivePath: '/archives/left.zip',
+        srcEntryRel: 'src/a.txt',
+        srcPassword: null,
+        dstEntryRel: 'src/a.txt',
+      },
+      {
+        kind: 'copyFromArchive',
+        srcArchivePath: '/archives/left.zip',
+        srcEntryRel: 'src/b.txt',
+        srcPassword: null,
+        dstEntryRel: 'src/b.txt',
+      },
+    ]);
+
+    // Configure v1.9.0 Rules & Alignment popover options and assert forwarding to compareFolders
+    await wrapper.find('[data-testid="btn-fc-rules-panel"]').trigger('click');
+    await flushPromises();
+    const rulesPopover = wrapper.find('[data-testid="fc-rules-popover"]');
+    expect(rulesPopover.exists()).toBe(true);
+
+    await rulesPopover.find('[data-testid="chk-fc-normalize-unicode"]').setValue(false);
+    await rulesPopover.find('[data-testid="chk-fc-ignore-structure"]').setValue(true);
+    await rulesPopover.find('[data-testid="select-fc-archive-mode"]').setValue('documentText');
+    await rulesPopover.find('[data-testid="input-fc-align-left"]').setValue('*.ts');
+    await rulesPopover.find('[data-testid="input-fc-align-right"]').setValue('*.js');
+    await rulesPopover.find('[data-testid="btn-fc-add-align-override"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.compareFolders).toHaveBeenLastCalledWith(
+      '/archives/left.zip',
+      '/archives/right.zip',
+      expect.objectContaining({
+        alignmentOverrides: [{ leftPattern: '*.ts', rightPattern: '*.js', enabled: true }],
+        normalizeUnicodeFilenames: false,
+        ignoreFolderStructure: true,
+        archiveCompareMode: 'documentText',
+      }),
+      expect.objectContaining({ jobId: expect.any(String) }),
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 14. RemoteConnectModal.vue (v1.9.0: SMB, SVN, SSH/AWS Import, Dir Browser, Cloud OAuth)
+// ---------------------------------------------------------------------------
+describe('RemoteConnectModal.vue (v1.9.0)', () => {
+  it('supports SMB & SVN selection, SSH/AWS imports, remote directory browsing, and cloud OAuth login', async () => {
+    const savedProfile: RemoteProfile = {
+      id: 'prof-sftp-1',
+      name: 'Staging SFTP',
+      protocol: 'sftp',
+      host: 'staging.internal',
+      port: 22,
+      username: 'deploy',
+      basePath: '/srv',
+      bucket: '',
+      region: '',
+      useTls: true,
+      pathStyle: true,
+      privateKeyPath: '',
+      hostFingerprint: '',
+      hasSecret: true,
+    };
+    const sshHint: SshConfigHint = {
+      hostAlias: 'prod-web',
+      hostname: '10.0.0.42',
+      user: 'ops',
+      port: 2222,
+      identityFile: '~/.ssh/id_prod',
+      proxyJump: 'bastion.internal',
+    };
+    const knownHosts: KnownHostEntry[] = [
+      {
+        hostPattern: '10.0.0.42',
+        port: 2222,
+        keyType: 'ssh-ed25519',
+        fingerprintSha256: 'SHA256:abcdef1234567890abcdef1234567890',
+        isHashed: false,
+      },
+    ];
+    const awsCreds: AwsProfileCredentials = {
+      profile: 'prod-s3',
+      accessKeyId: 'AKIAEXAMPLE123',
+      secretAccessKey: 'SECRETKEY456',
+      sessionToken: 'TOKEN789',
+      region: 'ap-northeast-1',
+      endpointUrl: 'https://s3.ap-northeast-1.amazonaws.com',
+    };
+    const remoteEntries: RemoteEntry[] = [
+      { relPath: 'releases', isDir: true, size: 0, modifiedMs: 1700000000000 },
+      { relPath: 'README.md', isDir: false, size: 1024, modifiedMs: 1700000000000 },
+    ];
+    const oauthTokens: CloudOAuthTokenSet = {
+      accessToken: 'oauth-access-token-xyz',
+      refreshToken: 'oauth-refresh-token-abc',
+      expiresAtMs: Date.now() + 3600_000,
+      tokenType: 'Bearer',
+      scope: 'files.readwrite',
+    };
+
+    ipcMocks.listRemoteProfiles.mockResolvedValue([savedProfile]);
+    ipcMocks.parseSshConfig.mockResolvedValue(sshHint);
+    ipcMocks.importSshKnownHosts.mockResolvedValue(knownHosts);
+    ipcMocks.loadAwsProfile.mockResolvedValue(awsCreds);
+    ipcMocks.listRemoteDir.mockResolvedValue(remoteEntries);
+    ipcMocks.startCloudOAuthLogin.mockResolvedValue(oauthTokens);
+
+    const wrapper = trackMount(
+      mount(RemoteConnectModal, {
+        props: { open: true },
+      }),
+    );
+    await flushPromises();
+
+    // 1. SFTP parseSshConfig & importSshKnownHosts
+    const sshBar = wrapper.find('[data-testid="sftp-import-bar"]');
+    expect(sshBar.exists()).toBe(true);
+    await sshBar.find('input').setValue('prod-web');
+    await sshBar.find('[data-testid="btn-import-ssh-config"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.parseSshConfig).toHaveBeenCalledWith('prod-web');
+    expect(sshBar.text()).toContain('ProxyJump: bastion.internal');
+
+    await sshBar.find('[data-testid="btn-import-known-hosts"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.importSshKnownHosts).toHaveBeenCalledTimes(1);
+    expect(sshBar.find('select').exists()).toBe(true);
+
+    // 2. Remote directory browser drawer via listRemoteDir
+    await wrapper.find('[data-testid="btn-browse-remote-prof-sftp-1"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.listRemoteDir).toHaveBeenCalledWith('prof-sftp-1', '', 1);
+    const dirBrowser = wrapper.find('[data-testid="remote-dir-browser"]');
+    expect(dirBrowser.exists()).toBe(true);
+    expect(dirBrowser.text()).toContain('releases');
+    expect(dirBrowser.text()).toContain('README.md');
+
+    // 3. SMB & SVN protocol selection
+    const protoSelect = wrapper.find('[data-testid="remote-protocol-select"]');
+    const portInput = wrapper.find('.cd-rem-form input[type="number"]');
+    await protoSelect.setValue('smb');
+    await flushPromises();
+    expect((portInput.element as HTMLInputElement).value).toBe('445');
+    expect(wrapper.find('.cd-rem-form input[placeholder="shared"]').exists()).toBe(true);
+
+    await protoSelect.setValue('svn');
+    await flushPromises();
+    expect((portInput.element as HTMLInputElement).value).toBe('3690');
+    expect(wrapper.find('.cd-rem-hint').text()).toContain('SVN');
+
+    // 4. S3 AWS Profile import
+    await protoSelect.setValue('s3');
+    await flushPromises();
+    const awsBar = wrapper.find('[data-testid="aws-import-bar"]');
+    expect(awsBar.exists()).toBe(true);
+    await awsBar.find('input').setValue('prod-s3');
+    await awsBar.find('[data-testid="btn-load-aws-profile"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.loadAwsProfile).toHaveBeenCalledWith('prod-s3');
+
+    // 5. Cloud drive OAuth 2.0 login (OneDrive)
+    await protoSelect.setValue('oneDrive');
+    await flushPromises();
+    await wrapper.find('[data-testid="remote-oauth-client-id"]').setValue('onedrive-client-99');
+    await wrapper.find('[data-testid="btn-cloud-oauth-login"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.startCloudOAuthLogin).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: 'oneDrive',
+        clientId: 'onedrive-client-99',
+      }),
+    );
+    expect(
+      (wrapper.find('[data-testid="remote-cloud-access-token"]').element as HTMLInputElement).value,
+    ).toBe('oauth-access-token-xyz');
+    expect(
+      (wrapper.find('[data-testid="remote-cloud-refresh-token"]').element as HTMLInputElement).value,
+    ).toBe('oauth-refresh-token-abc');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 15. Modals.vue (v1.9.0: Audit Log Table, Converters, .bak Toggle, Keybindings & Diff Palette)
+// ---------------------------------------------------------------------------
+describe('Modals.vue Preferences (v1.9.0)', () => {
+  it('verifies .bak toggle, Diff Palette, Custom Keybindings, File Format Converters preview, and Audit Log table', async () => {
+    const win = window as AugmentedWindow;
+    win.__TAURI_INTERNALS__ = {};
+
+    const basePrefs: AppPreferences = {
+      locale: 'en',
+      theme: 'light',
+      fontSize: 13,
+      tabSize: 4,
+      showLineNumbers: true,
+      showWhitespace: false,
+      wordWrap: false,
+      confirmBeforeDelete: true,
+      timestampToleranceSecs: 2,
+      createBakOnSave: false,
+      customKeybindings: {},
+      diffPalette: {},
+    };
+    const appInfo: AppInfoDto = {
+      version: '1.9.0',
+      platform: 'windows',
+      arch: 'x86_64',
+      workspaceDir: 'C:\\workspace',
+      distributionChannel: 'direct',
+    };
+    const convResult: ConvertedFileResult = {
+      ruleId: 'builtin-ipynb',
+      ruleName: 'Jupyter Notebook (.ipynb)',
+      content: '# %% [markdown]\n# Report\nprint("hello")',
+      suggestedLanguage: 'python',
+      truncated: false,
+      elapsedMs: 12,
+    };
+    const auditEntries: AuditLogEntry[] = [
+      {
+        seq: 1,
+        timestamp: '2026-12-28T10:00:00Z',
+        osUser: 'dev',
+        action: 'folder_sync',
+        outcome: 'ok',
+        targets: ['C:\\src', 'C:\\dst'],
+        detail: 'synced 3 files',
+        prevHash: '0000',
+        entryHash: 'a1b2c3d4e5f67890abcd',
+      },
+      {
+        seq: 2,
+        timestamp: '2026-12-28T10:05:00Z',
+        osUser: 'dev',
+        action: 'reg_edit',
+        outcome: 'denied',
+        targets: ['HKEY_LOCAL_MACHINE\\Software'],
+        detail: 'blocked non-HKCU write',
+        prevHash: 'a1b2c3d4e5f67890abcd',
+        entryHash: '99887766554433221100',
+      },
+    ];
+
+    ipcMocks.pickFile.mockResolvedValue('C:\\notebooks\\analysis.ipynb');
+    ipcMocks.previewExternalConversion.mockResolvedValue(convResult);
+    ipcMocks.getAuditLog.mockResolvedValue(auditEntries);
+
+    const wrapper = trackMount(
+      mount(Modals, {
+        props: {
+          modal: 'preferences',
+          preferences: basePrefs,
+          appInfo,
+          saveDraft: { kind: 'textCompare', leftPath: '', rightPath: '' },
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Tab 1 (General): .bak toggle & Diff Color Palette
+    const bakCheckbox = wrapper.find('[data-testid="pref-create-bak-on-save"]');
+    expect(bakCheckbox.exists()).toBe(true);
+    await bakCheckbox.setValue(true);
+
+    const palettePanel = wrapper.find('[data-testid="diff-palette-panel"]');
+    expect(palettePanel.exists()).toBe(true);
+    const addedColorInput = palettePanel.find('[data-testid="palette-color-addedBg"]');
+    await addedColorInput.setValue('#d1fae5');
+    expect(palettePanel.text()).toContain('#d1fae5');
+
+    // Tab 2 (Advanced): Custom Keybindings Remapper & File Format Converters preview
+    await wrapper.find('[data-testid="pref-tab-advanced"]').trigger('click');
+    await flushPromises();
+
+    const kbPanel = wrapper.find('[data-testid="keybindings-remapper"]');
+    expect(kbPanel.exists()).toBe(true);
+    const nextDiffBtn = kbPanel.find('[data-testid="kb-record-nextDiff"]');
+    expect(nextDiffBtn.text()).toBe('F7');
+    await nextDiffBtn.trigger('click');
+    await nextDiffBtn.trigger('keydown', { key: 'n', altKey: true });
+    await flushPromises();
+    expect(nextDiffBtn.text()).toBe('Alt+N');
+
+    const convPanel = wrapper.find('[data-testid="file-converters-panel"]');
+    expect(convPanel.exists()).toBe(true);
+    await convPanel.find('[data-testid="btn-converter-test-any"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.previewExternalConversion).toHaveBeenCalledWith('C:\\notebooks\\analysis.ipynb', null);
+    const previewBox = wrapper.find('[data-testid="converter-preview-result"]');
+    expect(previewBox.exists()).toBe(true);
+    expect(previewBox.text()).toContain('Jupyter Notebook (.ipynb)');
+    expect(previewBox.text()).toContain('print("hello")');
+
+    // Tab 3 (Updates & Security): Audit Log viewer table
+    await wrapper.find('[data-testid="pref-tab-updates"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.getAuditLog).toHaveBeenCalledWith(100);
+    const auditTable = wrapper.find('[data-testid="audit-log-table"]');
+    expect(auditTable.exists()).toBe(true);
+    expect(auditTable.findAll('tbody tr').length).toBe(2);
+    expect(auditTable.text()).toContain('folder_sync');
+    expect(auditTable.text()).toContain('a1b2c3d4e5f6');
+
+    // Search filter narrows Audit Log rows
+    await wrapper.find('[data-testid="audit-log-search"]').setValue('reg_edit');
+    await flushPromises();
+    expect(auditTable.findAll('tbody tr').length).toBe(1);
+    expect(auditTable.text()).toContain('reg_edit');
+
+    // Changing limit selector re-fetches getAuditLog(50)
+    await wrapper.find('[data-testid="audit-log-limit"]').setValue('50');
+    await flushPromises();
+    expect(ipcMocks.getAuditLog).toHaveBeenLastCalledWith(50);
+
+    // Save preferences emits createBakOnSave, customKeybindings, and diffPalette
+    const saveBtn = wrapper.find('.modal-prefs .modal-footer button.btn.primary');
+    await saveBtn.trigger('click');
+    await flushPromises();
+    const emitted = wrapper.emitted('save-preferences');
+    expect(emitted).toBeTruthy();
+    const savedPrefs = emitted![0][0] as AppPreferences;
+    expect(savedPrefs.createBakOnSave).toBe(true);
+    expect(savedPrefs.customKeybindings?.nextDiff).toBe('Alt+N');
+    expect(savedPrefs.diffPalette?.addedBg).toBe('#d1fae5');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 16. App.vue (v1.9.0 Floating Seat Periodic Heartbeat Timer)
+// ---------------------------------------------------------------------------
+describe('App.vue Floating Seat Heartbeat (v1.9.0)', () => {
+  it('fires heartbeatFloatingSeat periodically every 180s while a floating seat lease is active', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const win = window as AugmentedWindow;
+    win.__TAURI_INTERNALS__ = {};
+
+    const now = Date.now();
+    const initialLease: SeatLeaseState = {
+      leaseId: 'lease-v19-001',
+      licenseId: 'CD-ENT-2026',
+      deviceId: 'dev-01',
+      deviceName: 'Workstation-01',
+      mode: 'floating',
+      issuedAt: now,
+      lastHeartbeatAt: now,
+      expiresAt: now + 30 * 60 * 1000,
+      heartbeatIntervalSec: 180,
+      seatsTotal: 25,
+      seatsUsed: 4,
+    };
+    const renewedLease: SeatLeaseState = {
+      ...initialLease,
+      lastHeartbeatAt: now + 180_000,
+      expiresAt: now + 33 * 60 * 1000,
+    };
+    const licenseStub: LicenseStatusDto = {
+      state: 'active',
+      edition: 'enterprise',
+      commercial: true,
+      verifiedBySignature: true,
+      licenseId: 'CD-ENT-2026',
+      licensee: 'Enterprise QA',
+      email: 'qa@example.com',
+      seats: 25,
+      issuedAt: now,
+      expiresAt: 0,
+      maintenanceUntil: 0,
+      features: ['floating'],
+      orderId: null,
+      notes: null,
+      source: 'file',
+      sourcePath: null,
+      error: null,
+    };
+    const storeStub: SessionStoreData = {
+      sessions: [],
+      recents: [],
+      workspaces: [],
+      folderFilterPresets: [],
+      preferences: {
+        locale: 'en',
+        theme: 'light',
+        fontSize: 13,
+        tabSize: 4,
+        showLineNumbers: true,
+        showWhitespace: false,
+        wordWrap: false,
+        confirmBeforeDelete: true,
+        timestampToleranceSecs: 2,
+        checkUpdates: false,
+        restoreLastTabs: false,
+        allowAnonymousTelemetry: false,
+      },
+    };
+
+    ipcMocks.getAppInfo.mockResolvedValue({
+      version: '1.9.0',
+      platform: 'windows',
+      arch: 'x86_64',
+      workspaceDir: 'C:\\workspace',
+      distributionChannel: 'direct',
+    });
+    ipcMocks.loadSessionStore.mockResolvedValue(storeStub);
+    ipcMocks.getLicenseStatus.mockResolvedValue(licenseStub);
+    ipcMocks.getEnterprisePolicy.mockResolvedValue({
+      active: true,
+      sourcePath: 'C:\\policy.json',
+      organizationName: 'QA Corp',
+      disableUpdateChecks: false,
+      disablePermanentDelete: false,
+      requireCommercialLicense: false,
+      enableAuditLog: false,
+      auditLogPath: null,
+      maxTextFileMb: null,
+      updateEndpointUrl: null,
+      floatingLicenseUrl: 'https://license.internal.example',
+      lockedFields: [],
+    });
+    ipcMocks.getSeatLeaseStatus.mockResolvedValue(initialLease);
+    ipcMocks.heartbeatFloatingSeat.mockResolvedValue(renewedLease);
+
+    const wrapper = trackMount(mount(App));
+    // Wait for async onMounted initialization (dynamic Tauri imports + rAF reveal + getSeatLeaseStatus)
+    for (let i = 0; i < 15 && ipcMocks.getSeatLeaseStatus.mock.calls.length === 0; i++) {
+      await flushPromises();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await flushPromises();
+
+    expect(ipcMocks.getSeatLeaseStatus).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.heartbeatFloatingSeat).not.toHaveBeenCalled();
+
+    // Advance 180s -> first floating seat heartbeat fires
+    await vi.advanceTimersByTimeAsync(180_000);
+    await flushPromises();
+    expect(ipcMocks.heartbeatFloatingSeat).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.heartbeatFloatingSeat).toHaveBeenCalledWith('https://license.internal.example');
+
+    // Advance another 180s -> second periodic heartbeat fires
+    await vi.advanceTimersByTimeAsync(180_000);
+    await flushPromises();
+    expect(ipcMocks.heartbeatFloatingSeat).toHaveBeenCalledTimes(2);
+
+    wrapper.unmount();
   });
 });

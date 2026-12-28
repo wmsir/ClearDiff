@@ -96,6 +96,9 @@ pub fn plan_folder_sync(compare: &FolderCompareResult, preset: SyncPreset) -> Sy
     let mut total_transfer_bytes = 0u64;
 
     for entry in &compare.entries {
+        if entry.manually_ignored {
+            continue;
+        }
         // Detect file-vs-directory type collisions and flag them as Conflict instead of
         // attempting invalid file-into-dir overwrites or destructive dir deletions.
         if let (Some(l), Some(r)) = (&entry.left, &entry.right) {

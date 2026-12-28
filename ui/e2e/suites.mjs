@@ -25,21 +25,24 @@ async function goHome(page) {
 
 /**
  * Launches a built-in demo directly from HomeView's session card grid by card index.
- * Card order in HomeView.vue SESSION_CARDS:
- * 0: folderCompare, 1: folderSync, 2: folderMerge, 3: textCompare, 4: textMerge,
- * 5: patchApply, 6: tableCompare, 7: hexCompare, 8: pictureCompare, 9: gitCompare
+ * Card order in HomeView.vue SESSION_CARDS (v1.9.0 — 12 cards):
+ * 0: folderCompare, 1: folderSync, 2: folderMerge, 3: textCompare, 4: textEdit,
+ * 5: textMerge, 6: patchApply, 7: tableCompare, 8: hexCompare, 9: pictureCompare,
+ * 10: registryCompare, 11: gitCompare
  */
 const HOME_CARD_INDEX = {
   folderCompare: 0,
   folderSync: 1,
   folderMerge: 2,
   textCompare: 3,
-  textMerge: 4,
-  patchApply: 5,
-  tableCompare: 6,
-  hexCompare: 7,
-  pictureCompare: 8,
-  gitCompare: 9,
+  textEdit: 4,
+  textMerge: 5,
+  patchApply: 6,
+  tableCompare: 7,
+  hexCompare: 8,
+  pictureCompare: 9,
+  registryCompare: 10,
+  gitCompare: 11,
 };
 
 async function launchHomeDemo(page, kind) {
@@ -101,7 +104,7 @@ async function scenarioHomeWorkbench({ browser, baseUrl, viewport }) {
     const sectionCount = await sidebar.locator('.hs-section').count();
     assert(sectionCount >= 3, `Expected >= 3 sidebar sections, got ${sectionCount}`);
     const cardCount = await page.locator('.session-grid .session-card').count();
-    assert(cardCount === 10, `Expected 10 session cards on Home, got ${cardCount}`);
+    assert(cardCount === 12, `Expected 12 session cards on Home, got ${cardCount}`);
     await session.assertHealthy('Home Workbench initial');
 
     // Launch Folder Compare Demo from Home
@@ -120,10 +123,29 @@ async function scenarioHomeWorkbench({ browser, baseUrl, viewport }) {
     assert(tdCount >= 10, `Expected >= 10 text demo rows, got ${tdCount}`);
     await session.assertHealthy('Home -> Text Compare Demo');
 
-    // Return Home and verify Recent Comparisons sidebar recorded the launched demos
+    // v1.9.0: Launch Registry Compare Demo from HomeView -> verify clean render & zero header clipping
+    await launchHomeDemo(page, 'registryCompare');
+    const regView = page.locator('.session-view:visible[data-testid="registry-compare-view"]');
+    await regView.waitFor({ state: 'visible' });
+    await regView.locator('[data-testid="reg-stats-bar"]').waitFor({ state: 'visible' });
+    const regRows = regView.locator('[data-testid="reg-value-table"] tbody tr.reg-row');
+    await regRows.first().waitFor({ state: 'visible' });
+    assert((await regRows.count()) >= 5, `Expected >= 5 registry demo rows, got ${await regRows.count()}`);
+    await session.assertHealthy('Home -> Registry Compare Demo');
+
+    // v1.9.0: Launch Text Edit Demo from HomeView -> verify single-pane editor renders cleanly
+    await launchHomeDemo(page, 'textEdit');
+    const singleWorkspace = page.locator('.session-view:visible [data-testid="single-file-editor-workspace"]');
+    await singleWorkspace.waitFor({ state: 'visible' });
+    const singleTa = singleWorkspace.locator('[data-testid="single-file-textarea"]');
+    await singleTa.waitFor({ state: 'visible' });
+    assert((await singleTa.inputValue()).length > 20, 'Text Edit demo should load editable text content');
+    await session.assertHealthy('Home -> Text Edit Demo');
+
+    // Return Home and verify Recent Comparisons sidebar recorded all 4 launched demos (incl. textEdit!)
     await goHome(page);
     const recentItems = await page.locator('.home-sidebar .hs-section').nth(2).locator('.hs-item').count();
-    assert(recentItems >= 2, `Expected >= 2 recent comparison items recorded, got ${recentItems}`);
+    assert(recentItems >= 4, `Expected >= 4 recent comparison items recorded, got ${recentItems}`);
     await session.assertHealthy('Home Workbench after demos');
   } finally {
     await session.dispose();
@@ -290,7 +312,10 @@ async function scenarioTextCompare({ browser, baseUrl, viewport }) {
     const rulesBar = page.locator('.rules-bar').first();
     await rulesBar.waitFor({ state: 'visible' });
 
-    const ignoreCaseCheckbox = rulesBar.locator('label.rule-check', { hasText: /忽略大小写|Ignore Case/i }).locator('input[type="checkbox"]');
+    const ignoreCaseCheckbox = rulesBar
+      .locator('label.rule-check', { hasText: /忽略大小写|Ignore Case/i })
+      .first()
+      .locator('input[type="checkbox"]');
     await ignoreCaseCheckbox.check();
     assert(await ignoreCaseCheckbox.isChecked(), 'Ignore Case checkbox should toggle on');
 
@@ -342,6 +367,36 @@ async function scenarioTextCompare({ browser, baseUrl, viewport }) {
     await session.assertHealthy('Text Compare format dropdown');
     await formatBtn.click();
     await formatPopover.waitFor({ state: 'hidden' });
+
+    // v1.9.0: Toggle Line Details ruler (Char + Hex modes) & 2-Way Merge Output drawer
+    const ldToggleBtn = page.locator('.session-view:visible [data-testid="btn-line-details-toggle"]');
+    await ldToggleBtn.waitFor({ state: 'visible' });
+    const ldPanel = page.locator('.session-view:visible [data-testid="line-detail-panel"]');
+    if (!(await ldPanel.isVisible())) {
+      await ldToggleBtn.click();
+    }
+    await ldPanel.waitFor({ state: 'visible' });
+    await page.waitForTimeout(100);
+    await ldPanel.locator('[data-testid="ld-char-ruler"]').waitFor({ state: 'visible' });
+    await ldPanel.locator('[data-testid="btn-ld-mode-hex"]').click();
+    await ldPanel.locator('[data-testid="ld-hex-ruler"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare Line Details ruler (Hex)');
+    await ldPanel.locator('[data-testid="btn-ld-mode-char"]').click();
+    await ldToggleBtn.click();
+    await ldPanel.waitFor({ state: 'hidden' });
+    await ldToggleBtn.click();
+    await ldPanel.waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare Line Details ruler toggled');
+
+    const twmToggleBtn = page.locator('.session-view:visible [data-testid="btn-two-way-merge"]');
+    await twmToggleBtn.waitFor({ state: 'visible' });
+    await twmToggleBtn.click();
+    const twmDrawer = page.locator('.session-view:visible [data-testid="two-way-merge-drawer"]');
+    await twmDrawer.waitFor({ state: 'visible' });
+    await twmDrawer.locator('[data-testid="btn-save-two-way-merge"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare 2-Way Merge drawer open');
+    await twmToggleBtn.click();
+    await twmDrawer.waitFor({ state: 'hidden' });
 
     // v1.7.0 Pro Tools — Semantic Outline Drawer
     const semanticBtn = page.locator('.session-view:visible [data-testid="btn-semantic-outline"]');
@@ -684,6 +739,8 @@ async function scenarioGitAndRemote({ browser, baseUrl, viewport }) {
       'sftp',
       'webdav',
       's3',
+      'smb',
+      'svn',
       'oneDrive',
       'dropbox',
       'googleDrive',
@@ -693,13 +750,20 @@ async function scenarioGitAndRemote({ browser, baseUrl, viewport }) {
     for (const expected of expectedProtocols) {
       assert(options.includes(expected), `Remote protocol selector missing "${expected}" (got ${options.join(', ')})`);
     }
-    assert(options.length === 10, `Expected 10 remote protocols, got ${options.length}`);
+    assert(options.length === 12, `Expected 12 remote protocols, got ${options.length}`);
 
     const portInput = modal.locator('.cd-rem-form input[type="number"]');
     assert((await portInput.inputValue()) === '22', 'Default SFTP port should be 22');
 
-    // v1.7.0 Cloud Drives: select oneDrive -> access token, API endpoint & drive ID appear
+    // v1.9.0: SMB & SVN protocols
+    await protoSelect.selectOption('smb');
+    assert((await portInput.inputValue()) === '445', 'SMB port should switch to 445');
+    await protoSelect.selectOption('svn');
+    assert((await portInput.inputValue()) === '3690', 'SVN port should switch to 3690');
+
+    // v1.7.0 + v1.9.0 Cloud Drives: select oneDrive -> OAuth 2.0 panel + token fields appear
     await protoSelect.selectOption('oneDrive');
+    await modal.locator('[data-testid="cloud-oauth-panel"]').waitFor({ state: 'visible' });
     await modal.locator('[data-testid="remote-cloud-access-token"]').waitFor({ state: 'visible' });
     await modal.locator('[data-testid="remote-cloud-api-endpoint"]').waitFor({ state: 'visible' });
     await modal.locator('[data-testid="remote-cloud-drive-id"]').waitFor({ state: 'visible' });
@@ -823,31 +887,47 @@ async function scenarioThemeI18nPreferences({ browser, baseUrl, viewport }) {
     }));
     assert(docAttrs.lang === 'zh-CN' && docAttrs.dir === 'ltr', `Expected zh-CN/ltr restored, got ${JSON.stringify(docAttrs)}`);
 
-    // 7C. Preferences Modal: check all 3 tabs + Legal/Terms sub-tabs
+    // 7C. Preferences Modal: check all 4 tabs (General + .bak + Diff Palette, Keybindings & Converters, Updates & Integration, Privacy & Terms)
     const prefsBtn = page.locator('.wb-topbar-utils button[aria-label*="偏好"], .wb-topbar-utils button[aria-label*="Preferences"]').first();
     await prefsBtn.click();
     const prefsModal = page.locator('.modal-prefs[role="dialog"]');
     await prefsModal.waitFor({ state: 'visible' });
 
     const prefTabs = prefsModal.locator('.pref-tabs-bar .pref-tab-btn');
-    assert((await prefTabs.count()) === 3, `Expected 3 Preferences tabs, got ${await prefTabs.count()}`);
+    assert((await prefTabs.count()) === 4, `Expected 4 Preferences tabs, got ${await prefTabs.count()}`);
 
-    // Tab 1: General & Display
+    // Tab 1: General & Display (including v1.9.0 .bak backup toggle & Diff Highlight Palette)
     assert(await prefsModal.locator('.pref-grid-2 select').first().isVisible(), 'General tab locale/theme selects should be visible');
-    await session.assertHealthy('Preferences Tab 1 (General)');
+    const bakToggle = prefsModal.locator('[data-testid="pref-create-bak-on-save"]');
+    await bakToggle.waitFor({ state: 'visible' });
+    await bakToggle.check();
+    assert(await bakToggle.isChecked(), '.bak backup toggle should check cleanly');
+    await bakToggle.uncheck();
+    await prefsModal.locator('[data-testid="diff-palette-panel"]').waitFor({ state: 'visible' });
+    await prefsModal.locator('[data-testid="palette-color-addedBg"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Preferences Tab 1 (General + .bak + Diff Palette)');
 
-    // Tab 2: Updates & Integration (including v1.7.0 One-Click IDE & VCS Integration Wizard)
-    await prefTabs.nth(1).click();
+    // Tab 2: Keybindings & File Format Converters (v1.9.0)
+    await prefsModal.locator('[data-testid="pref-tab-advanced"]').click();
+    await page.waitForTimeout(80);
+    await prefsModal.locator('[data-testid="keybindings-remapper"]').waitFor({ state: 'visible' });
+    await prefsModal.locator('[data-testid="kb-record-nextDiff"]').waitFor({ state: 'visible' });
+    await prefsModal.locator('[data-testid="file-converters-panel"]').waitFor({ state: 'visible' });
+    await prefsModal.locator('[data-testid="btn-converter-add"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Preferences Tab 2 (Keybindings & File Format Converters)');
+
+    // Tab 3: Updates & Security (including v1.7.0 One-Click IDE & VCS Integration Wizard)
+    await prefsModal.locator('[data-testid="pref-tab-updates"]').click();
     await page.waitForTimeout(80);
     assert(
-      (await prefTabs.nth(1).getAttribute('aria-selected')) === 'true',
+      (await prefsModal.locator('[data-testid="pref-tab-updates"]').getAttribute('aria-selected')) === 'true',
       'Updates & Integration tab should become active',
     );
     await prefsModal.locator('[data-testid="ide-vcs-wizard"]').waitFor({ state: 'visible' });
-    await session.assertHealthy('Preferences Tab 2 (Updates & Integration + IDE/VCS Wizard)');
+    await session.assertHealthy('Preferences Tab 3 (Updates & Integration + IDE/VCS Wizard)');
 
-    // Tab 3: Privacy & Terms (Legal) + sub-tabs
-    await prefTabs.nth(2).click();
+    // Tab 4: Privacy & Terms (Legal) + sub-tabs
+    await prefTabs.nth(3).click();
     await page.waitForTimeout(80);
     const legalBox = prefsModal.locator('.harmony-legal-box');
     await legalBox.waitFor({ state: 'visible' });
@@ -861,7 +941,7 @@ async function scenarioThemeI18nPreferences({ browser, baseUrl, viewport }) {
       const legalText = (await legalBox.locator('.harmony-legal-scroll').innerText()).trim();
       assert(legalText.length > 40, `Legal sub-tab #${i} rendered unexpectedly short text (${legalText.length} chars)`);
     }
-    await session.assertHealthy('Preferences Tab 3 (Legal & Terms)');
+    await session.assertHealthy('Preferences Tab 4 (Legal & Terms)');
 
     // Close Preferences cleanly
     await prefsModal.locator('.modal-header button.btn.ghost').click();
@@ -880,6 +960,34 @@ async function scenarioThemeI18nPreferences({ browser, baseUrl, viewport }) {
     await session.assertHealthy('After closing About Modal');
   } finally {
     await session.dispose();
+  }
+
+  // 7E. Desktop-runtime Preferences Audit Log Viewer Table verification (v1.9.0)
+  const desktopPrefsSession = await createCleanPage(browser, baseUrl, viewport, {
+    desktopTauriMock: true,
+  });
+  try {
+    const { page } = desktopPrefsSession;
+    const prefsBtn = page.locator('.wb-topbar-utils button[aria-label*="偏好"], .wb-topbar-utils button[aria-label*="Preferences"]').first();
+    await prefsBtn.click();
+    const prefsModal = page.locator('.modal-prefs[role="dialog"]');
+    await prefsModal.waitFor({ state: 'visible' });
+
+    await prefsModal.locator('[data-testid="pref-tab-updates"]').click();
+    const auditViewer = prefsModal.locator('[data-testid="audit-log-viewer"]');
+    await auditViewer.waitFor({ state: 'visible' });
+    const auditTable = auditViewer.locator('[data-testid="audit-log-table"]');
+    await auditTable.waitFor({ state: 'visible' });
+    await page.waitForTimeout(120);
+    const auditRows = auditTable.locator('tbody tr');
+    assert((await auditRows.count()) >= 2, `Expected >= 2 audit log rows, got ${await auditRows.count()}`);
+    assert((await auditTable.innerText()).includes('folder_sync'), 'Audit log table should render folder_sync entry');
+    await desktopPrefsSession.assertHealthy('Preferences Desktop Audit Log Table');
+
+    await prefsModal.locator('.modal-header button.btn.ghost').click();
+    await prefsModal.waitFor({ state: 'hidden' });
+  } finally {
+    await desktopPrefsSession.dispose();
   }
 }
 

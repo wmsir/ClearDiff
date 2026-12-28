@@ -55,6 +55,7 @@ import {
 } from './bridgeDemo';
 import {
   compareFilesChunkedWeb,
+  copyPathWeb,
   createDirPathWeb,
   decodeTextWithEncoding,
   deletePathWeb,
@@ -276,6 +277,141 @@ function matchesCompiledMasks(relPath: string, name: string, masks: CompiledMask
   return false;
 }
 
+export interface AlignmentOverrideRuleWeb {
+  leftPattern: string;
+  rightPattern: string;
+  enabled: boolean;
+}
+
+export interface ManualAlignmentPairWeb {
+  leftRel: string;
+  rightRel: string;
+}
+
+export type ArchiveCompareModeWeb = 'expand' | 'binary' | 'documentText';
+
+export interface FolderCompareOptionsWeb extends FolderCompareOptions {
+  alignmentOverrides?: AlignmentOverrideRuleWeb[];
+  manualAlignments?: ManualAlignmentPairWeb[];
+  normalizeUnicodeFilenames?: boolean;
+  ignoreFolderStructure?: boolean;
+  contentIncludeKeyword?: string | null;
+  contentExcludeKeyword?: string | null;
+  contentKeywordCaseSensitive?: boolean;
+  archiveCompareMode?: ArchiveCompareModeWeb;
+  ignoredRelPaths?: string[];
+}
+
+export interface FolderEntryNodeWeb extends FolderEntryNode {
+  alignedRightRelPath?: string | null;
+  manuallyAligned?: boolean;
+  manuallyIgnored?: boolean;
+  duplicateNameGroup?: string | null;
+}
+
+const MAX_CONTENT_KEYWORD_BYTES = 4 * 1024 * 1024;
+
+function cleanRelKey(raw: string, normalizeUnicode: boolean): string {
+  const cleaned = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  return normalizeUnicode ? cleaned.normalize('NFC') : cleaned;
+}
+
+/**
+ * Linear-time glob matcher returning wildcard captures (`*` and `?`) and rewriting
+ * them into `rightPattern` without regex catastrophic backtracking.
+ */
+function matchGlobCaptures(pattern: string, text: string): string[] | null {
+  const tokens: Array<{ kind: 'lit'; text: string } | { kind: 'star' } | { kind: 'qmark' }> = [];
+  let lit = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === '*' || ch === '?') {
+      if (lit) {
+        tokens.push({ kind: 'lit', text: lit });
+        lit = '';
+      }
+      if (ch === '*') {
+        if (tokens.length === 0 || tokens[tokens.length - 1].kind !== 'star') {
+          tokens.push({ kind: 'star' });
+        }
+      } else {
+        tokens.push({ kind: 'qmark' });
+      }
+    } else {
+      lit += ch;
+    }
+  }
+  if (lit) tokens.push({ kind: 'lit', text: lit });
+
+  const memo = new Set<number>();
+  const captures: string[] = [];
+
+  const dfs = (ti: number, si: number): boolean => {
+    if (ti === tokens.length) return si === text.length;
+    const state = ti * (text.length + 1) + si;
+    if (memo.has(state)) return false;
+    const tok = tokens[ti];
+    if (tok.kind === 'lit') {
+      if (text.startsWith(tok.text, si)) {
+        if (dfs(ti + 1, si + tok.text.length)) return true;
+      }
+      memo.add(state);
+      return false;
+    }
+    if (tok.kind === 'qmark') {
+      if (si < text.length) {
+        captures.push(text[si]);
+        if (dfs(ti + 1, si + 1)) return true;
+        captures.pop();
+      }
+      memo.add(state);
+      return false;
+    }
+    // Star wildcard: try shortest-to-longest captures cleanly
+    for (let end = si; end <= text.length; end++) {
+      captures.push(text.slice(si, end));
+      if (dfs(ti + 1, end)) return true;
+      captures.pop();
+    }
+    memo.add(state);
+    return false;
+  };
+
+  return dfs(0, 0) ? captures : null;
+}
+
+function applyAlignmentOverrideRule(
+  relPath: string,
+  rule: AlignmentOverrideRuleWeb,
+  normalizeUnicode: boolean,
+): string | null {
+  if (!rule || rule.enabled === false) return null;
+  const leftPat = cleanRelKey(rule.leftPattern || '', normalizeUnicode);
+  const rightPat = cleanRelKey(rule.rightPattern || '', normalizeUnicode);
+  if (!leftPat || !rightPat) return null;
+
+  const hasSlash = leftPat.includes('/') || rightPat.includes('/');
+  const slashIdx = relPath.lastIndexOf('/');
+  const parent = slashIdx >= 0 ? relPath.slice(0, slashIdx) : '';
+  const target = hasSlash ? relPath : slashIdx >= 0 ? relPath.slice(slashIdx + 1) : relPath;
+
+  const caps = matchGlobCaptures(leftPat, target);
+  if (!caps) return null;
+
+  let capIdx = 0;
+  let rewritten = '';
+  for (let i = 0; i < rightPat.length; i++) {
+    const ch = rightPat[i];
+    if ((ch === '*' || ch === '?') && capIdx < caps.length) {
+      rewritten += caps[capIdx++];
+    } else {
+      rewritten += ch;
+    }
+  }
+  const full = hasSlash ? rewritten : parent ? `${parent}/${rewritten}` : rewritten;
+  return cleanRelKey(full, normalizeUnicode);
+}
+
 export interface FolderCompareRunHooks {
   signal?: AbortSignal;
   jobId?: string;
@@ -288,7 +424,7 @@ export interface FolderCompareRunHooks {
 export async function compareFoldersWeb(
   leftRoot: string,
   rightRoot: string,
-  opts: FolderCompareOptions,
+  opts: FolderCompareOptionsWeb,
   hooks?: FolderCompareRunHooks,
 ): Promise<FolderCompareResult> {
   const t0 = performance.now();
@@ -308,15 +444,32 @@ export async function compareFoldersWeb(
     return res;
   };
   const [lScan, rScan] = await Promise.all([scanSide(leftRoot), scanSide(rightRoot)]);
-  const lm = lScan.entries;
-  const rm = rScan.entries;
+  const lmRaw = lScan.entries;
+  const rmRaw = rScan.entries;
   const truncated = Boolean(lScan.truncated || rScan.truncated);
   if (signal.aborted || harmonyIsScanCancelled()) throw createAbortError();
 
-  const keys = Array.from(new Set([...lm.keys(), ...rm.keys()])).sort();
+  const normalizeUnicode = opts.normalizeUnicodeFilenames !== false;
+  const ignoreFolderStructure = Boolean(opts.ignoreFolderStructure);
+  const archiveCompareMode: ArchiveCompareModeWeb = opts.archiveCompareMode ?? 'expand';
+  const enabledOverrides = (opts.alignmentOverrides ?? []).filter((r) => r && r.enabled !== false);
+  const ignoredRelSet = new Set<string>(
+    (opts.ignoredRelPaths ?? []).map((p) => cleanRelKey(p, normalizeUnicode)).filter(Boolean),
+  );
+
   const tolMs = (opts.timestampToleranceSecs ?? 2) * 1000;
   const includeMasks = compileMaskList(opts.includeMasks ?? []);
   const excludeMasks = compileMaskList(opts.excludeMasks ?? []);
+
+  const passesFilters = (rel: string, isDir: boolean): boolean => {
+    const parts = rel.split('/');
+    const depth = parts.length - 1;
+    if (opts.maxDepth != null && depth >= opts.maxDepth) return false;
+    const name = parts[parts.length - 1];
+    if (excludeMasks.length > 0 && matchesCompiledMasks(rel, name, excludeMasks)) return false;
+    if (!isDir && includeMasks.length > 0 && !matchesCompiledMasks(rel, name, includeMasks)) return false;
+    return true;
+  };
 
   interface FilteredItem {
     rel: string;
@@ -326,30 +479,352 @@ export async function compareFoldersWeb(
     isDir: boolean;
     l?: WebFsItem;
     r?: WebFsItem;
+    alignedRightRelPath?: string | null;
+    manuallyAligned?: boolean;
+    duplicateNameGroup?: string | null;
     sameContent?: boolean;
     unreadable?: boolean;
     detail?: string | null;
   }
 
-  const filtered: FilteredItem[] = [];
+  // Build NFC-aware lookup maps preserving true filesystem paths on WebFsItem
+  const lm = new Map<string, WebFsItem>();
+  for (const [rawRel, item] of lmRaw.entries()) {
+    const norm = cleanRelKey(rawRel, normalizeUnicode);
+    if (!lm.has(norm)) lm.set(norm, item);
+  }
+  const rm = new Map<string, WebFsItem>();
+  for (const [rawRel, item] of rmRaw.entries()) {
+    const norm = cleanRelKey(rawRel, normalizeUnicode);
+    if (!rm.has(norm)) rm.set(norm, item);
+  }
+
+  const pairedItems: FilteredItem[] = [];
+
+  // Phase 1: Explicit user "Align With..." manual alignments (highest priority)
+  for (const pair of opts.manualAlignments ?? []) {
+    if (!pair || !pair.leftRel || !pair.rightRel) continue;
+    const lk = cleanRelKey(pair.leftRel, normalizeUnicode);
+    const rk = cleanRelKey(pair.rightRel, normalizeUnicode);
+    const lItem = lm.get(lk);
+    const rItem = rm.get(rk);
+    if (!lItem || !rItem) continue;
+    const isDir = Boolean(lItem.isDir || rItem.isDir);
+    if (ignoreFolderStructure && isDir) continue;
+    lm.delete(lk);
+    rm.delete(rk);
+    const parts = lk.split('/');
+    pairedItems.push({
+      rel: ignoreFolderStructure ? parts[parts.length - 1] : lk,
+      name: parts[parts.length - 1],
+      parentRel: ignoreFolderStructure ? '' : parts.slice(0, -1).join('/'),
+      depth: ignoreFolderStructure ? 0 : parts.length - 1,
+      isDir,
+      l: lItem,
+      r: rItem,
+      alignedRightRelPath: rItem.relPath,
+      manuallyAligned: true,
+    });
+  }
+
+  if (ignoreFolderStructure) {
+    // Phase 2A: Flattened basename alignment with duplicate-name disambiguation (B2)
+    const leftGroups = new Map<string, Array<{ key: string; item: WebFsItem }>>();
+    const rightGroups = new Map<string, Array<{ key: string; item: WebFsItem }>>();
+
+    for (const [k, item] of lm.entries()) {
+      if (item.isDir || !passesFilters(k, false)) continue;
+      const base = k.includes('/') ? k.slice(k.lastIndexOf('/') + 1) : k;
+      const arr = leftGroups.get(base);
+      if (arr) arr.push({ key: k, item });
+      else leftGroups.set(base, [{ key: k, item }]);
+    }
+    for (const [k, item] of rm.entries()) {
+      if (item.isDir || !passesFilters(k, false)) continue;
+      const base = k.includes('/') ? k.slice(k.lastIndexOf('/') + 1) : k;
+      const arr = rightGroups.get(base);
+      if (arr) arr.push({ key: k, item });
+      else rightGroups.set(base, [{ key: k, item }]);
+    }
+
+    // Apply alignment overrides across basenames for left groups without direct right match
+    if (enabledOverrides.length > 0) {
+      for (const [lBase, lArr] of Array.from(leftGroups.entries())) {
+        if (rightGroups.has(lBase)) continue;
+        for (const rule of enabledOverrides) {
+          const rewritten = applyAlignmentOverrideRule(lBase, rule, normalizeUnicode);
+          if (rewritten && rightGroups.has(rewritten)) {
+            const rArr = rightGroups.get(rewritten)!;
+            const pairCnt = Math.min(lArr.length, rArr.length);
+            for (let idx = 0; idx < pairCnt; idx++) {
+              const li = lArr[idx];
+              const ri = rArr[idx];
+              pairedItems.push({
+                rel: li.key,
+                name: lBase,
+                parentRel: '',
+                depth: 0,
+                isDir: false,
+                l: li.item,
+                r: ri.item,
+                alignedRightRelPath: ri.item.relPath,
+              });
+            }
+            lArr.splice(0, pairCnt);
+            rArr.splice(0, pairCnt);
+            if (lArr.length === 0) leftGroups.delete(lBase);
+            if (rArr.length === 0) rightGroups.delete(rewritten);
+            break;
+          }
+        }
+      }
+    }
+
+    const allBases = Array.from(new Set([...leftGroups.keys(), ...rightGroups.keys()])).sort();
+    const parentOf = (rel: string) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+
+    for (const base of allBases) {
+      const lArr = (leftGroups.get(base) ?? []).sort((a, b) => a.key.localeCompare(b.key));
+      const rArr = (rightGroups.get(base) ?? []).sort((a, b) => a.key.localeCompare(b.key));
+      const isDupGroup = lArr.length > 1 || rArr.length > 1;
+      const dupTag = isDupGroup ? base : null;
+
+      if (!isDupGroup) {
+        const li = lArr[0];
+        const ri = rArr[0];
+        pairedItems.push({
+          rel: li ? li.key : ri.key,
+          name: base,
+          parentRel: '',
+          depth: 0,
+          isDir: false,
+          l: li?.item,
+          r: ri?.item,
+          alignedRightRelPath: li && ri && li.item.relPath !== ri.item.relPath ? ri.item.relPath : null,
+          duplicateNameGroup: null,
+        });
+      } else {
+        const rUsed = new Uint8Array(rArr.length);
+        const lUnmatched: Array<{ key: string; item: WebFsItem }> = [];
+        // Prefer matching identical parent directory first inside duplicate basename group
+        for (const li of lArr) {
+          const lp = parentOf(li.key);
+          const matchIdx = rArr.findIndex((ri, idx) => !rUsed[idx] && parentOf(ri.key) === lp);
+          if (matchIdx >= 0) {
+            rUsed[matchIdx] = 1;
+            const ri = rArr[matchIdx];
+            pairedItems.push({
+              rel: li.key,
+              name: `${base} [${lp || '.'}]`,
+              parentRel: '',
+              depth: 0,
+              isDir: false,
+              l: li.item,
+              r: ri.item,
+              alignedRightRelPath: li.item.relPath !== ri.item.relPath ? ri.item.relPath : null,
+              duplicateNameGroup: dupTag,
+            });
+          } else {
+            lUnmatched.push(li);
+          }
+        }
+        const rRem = rArr.filter((_, idx) => !rUsed[idx]);
+        const pairCount = Math.min(lUnmatched.length, rRem.length);
+        for (let idx = 0; idx < pairCount; idx++) {
+          const li = lUnmatched[idx];
+          const ri = rRem[idx];
+          const lp = parentOf(li.key);
+          pairedItems.push({
+            rel: li.key,
+            name: `${base} [${lp || '.'}]`,
+            parentRel: '',
+            depth: 0,
+            isDir: false,
+            l: li.item,
+            r: ri.item,
+            alignedRightRelPath: ri.item.relPath,
+            duplicateNameGroup: dupTag,
+          });
+        }
+        for (let idx = pairCount; idx < lUnmatched.length; idx++) {
+          const li = lUnmatched[idx];
+          const lp = parentOf(li.key);
+          pairedItems.push({
+            rel: li.key,
+            name: `${base} [${lp || '.'}]`,
+            parentRel: '',
+            depth: 0,
+            isDir: false,
+            l: li.item,
+            duplicateNameGroup: dupTag,
+          });
+        }
+        for (let idx = pairCount; idx < rRem.length; idx++) {
+          const ri = rRem[idx];
+          const rp = parentOf(ri.key);
+          pairedItems.push({
+            rel: ri.key,
+            name: `${base} [${rp || '.'}]`,
+            parentRel: '',
+            depth: 0,
+            isDir: false,
+            r: ri.item,
+            duplicateNameGroup: dupTag,
+          });
+        }
+      }
+    }
+  } else {
+    // Phase 2B: Hierarchical path alignment (NFC normalized + Alignment Overrides)
+    const exactBoth: string[] = [];
+    for (const k of lm.keys()) {
+      if (rm.has(k)) exactBoth.push(k);
+    }
+    for (const k of exactBoth) {
+      const l = lm.get(k)!;
+      const r = rm.get(k)!;
+      lm.delete(k);
+      rm.delete(k);
+      const isDir = Boolean(l.isDir || r.isDir);
+      if (!passesFilters(k, isDir)) continue;
+      const parts = k.split('/');
+      pairedItems.push({
+        rel: k,
+        name: parts[parts.length - 1],
+        parentRel: parts.slice(0, -1).join('/'),
+        depth: parts.length - 1,
+        isDir,
+        l,
+        r,
+        alignedRightRelPath: l.relPath !== r.relPath ? r.relPath : null,
+      });
+    }
+
+    if (enabledOverrides.length > 0) {
+      for (const [lk, l] of Array.from(lm.entries())) {
+        if (!passesFilters(lk, l.isDir)) continue;
+        for (const rule of enabledOverrides) {
+          const targetKey = applyAlignmentOverrideRule(lk, rule, normalizeUnicode);
+          if (!targetKey || !rm.has(targetKey)) continue;
+          const r = rm.get(targetKey)!;
+          if (Boolean(l.isDir) !== Boolean(r.isDir)) continue;
+          lm.delete(lk);
+          rm.delete(targetKey);
+          const parts = lk.split('/');
+          pairedItems.push({
+            rel: lk,
+            name: parts[parts.length - 1],
+            parentRel: parts.slice(0, -1).join('/'),
+            depth: parts.length - 1,
+            isDir: Boolean(l.isDir),
+            l,
+            r,
+            alignedRightRelPath: r.relPath,
+          });
+          break;
+        }
+      }
+    }
+
+    for (const [lk, l] of lm.entries()) {
+      if (!passesFilters(lk, l.isDir)) continue;
+      const parts = lk.split('/');
+      pairedItems.push({
+        rel: lk,
+        name: parts[parts.length - 1],
+        parentRel: parts.slice(0, -1).join('/'),
+        depth: parts.length - 1,
+        isDir: Boolean(l.isDir),
+        l,
+      });
+    }
+    for (const [rk, r] of rm.entries()) {
+      if (!passesFilters(rk, r.isDir)) continue;
+      const parts = rk.split('/');
+      pairedItems.push({
+        rel: rk,
+        name: parts[parts.length - 1],
+        parentRel: parts.slice(0, -1).join('/'),
+        depth: parts.length - 1,
+        isDir: Boolean(r.isDir),
+        r,
+      });
+    }
+  }
+
+  pairedItems.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : a.name.localeCompare(b.name)));
+
+  // Phase 3: Optional Content Keyword Filter (B3 — bounded <= 4 MiB, skips binary)
+  const incKwRaw = (opts.contentIncludeKeyword ?? '').trim();
+  const excKwRaw = (opts.contentExcludeKeyword ?? '').trim();
+  const hasContentFilter = incKwRaw.length > 0 || excKwRaw.length > 0;
+  let filtered: FilteredItem[] = pairedItems;
+
+  if (hasContentFilter) {
+    const kwCaseSensitive = Boolean(opts.contentKeywordCaseSensitive);
+    const incNeedle = kwCaseSensitive ? incKwRaw : incKwRaw.toLowerCase();
+    const excNeedle = kwCaseSensitive ? excKwRaw : excKwRaw.toLowerCase();
+    const readTextForKeyword = async (side?: WebFsItem): Promise<string | null> => {
+      if (!side || side.isDir || side.isSnapshotEntry || side.size > MAX_CONTENT_KEYWORD_BYTES) {
+        return null;
+      }
+      try {
+        const bytes = await readFolderEntryBytesWeb(side.fullPath);
+        if (bytes.byteLength > MAX_CONTENT_KEYWORD_BYTES || isProbablyBinary(bytes)) return null;
+        const txt = decodeTextWithEncoding(bytes).text;
+        return kwCaseSensitive ? txt : txt.toLowerCase();
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') throw err;
+        return null;
+      }
+    };
+
+    const keepFlags = new Uint8Array(pairedItems.length);
+    let kwCursor = 0;
+    const kwWorkers = Math.min(6, Math.max(1, pairedItems.length));
+    await Promise.all(
+      Array.from({ length: kwWorkers }, async () => {
+        while (true) {
+          if (signal.aborted || harmonyIsScanCancelled()) throw createAbortError();
+          const idx = kwCursor++;
+          if (idx >= pairedItems.length) break;
+          const item = pairedItems[idx];
+          if (item.isDir) {
+            keepFlags[idx] = 1;
+            continue;
+          }
+          const [lt, rt] = await Promise.all([
+            readTextForKeyword(item.l),
+            readTextForKeyword(item.r),
+          ]);
+          let keep = true;
+          if (incNeedle) {
+            const matchedL = lt !== null && lt.includes(incNeedle);
+            const matchedR = rt !== null && rt.includes(incNeedle);
+            if (!matchedL && !matchedR) keep = false;
+          }
+          if (keep && excNeedle) {
+            const hitL = lt !== null && lt.includes(excNeedle);
+            const hitR = rt !== null && rt.includes(excNeedle);
+            if (hitL || hitR) keep = false;
+          }
+          keepFlags[idx] = keep ? 1 : 0;
+        }
+      }),
+    );
+    filtered = pairedItems.filter((_, idx) => keepFlags[idx] === 1);
+  }
+
   const asyncCandidates: FilteredItem[] = [];
-
-  for (const rel of keys) {
-    const l = lm.get(rel);
-    const r = rm.get(rel);
-    const isDir = Boolean(l?.isDir || r?.isDir);
-    const parts = rel.split('/');
-    const depth = parts.length - 1;
-    if (opts.maxDepth != null && depth >= opts.maxDepth) continue;
-    const name = parts[parts.length - 1];
-    if (excludeMasks.length > 0 && matchesCompiledMasks(rel, name, excludeMasks)) continue;
-    if (!isDir && includeMasks.length > 0 && !matchesCompiledMasks(rel, name, includeMasks)) continue;
-    const parentRel = parts.slice(0, -1).join('/');
-    const item: FilteredItem = { rel, name, parentRel, depth, isDir, l, r };
-    filtered.push(item);
-
+  for (const item of filtered) {
+    const { l, r, isDir } = item;
     if (l && r && !isDir) {
-      if (opts.criteria === 'timestampSize') {
+      const forceDocText =
+        archiveCompareMode === 'documentText' &&
+        Boolean(documentKindFromPath(l.fullPath) && documentKindFromPath(r.fullPath));
+      if (forceDocText) {
+        asyncCandidates.push(item);
+      } else if (opts.criteria === 'timestampSize') {
         item.sameContent = l.size === r.size && Math.abs(l.modifiedMs - r.modifiedMs) <= tolMs;
       } else if (opts.criteria === 'crc32' && l.crc32 != null && r.crc32 != null) {
         item.sameContent = l.size === r.size && l.crc32 === r.crc32;
@@ -429,10 +904,13 @@ export async function compareFoldersWeb(
 
       const big = Math.max(l.size, r.size) > LARGE_FILE_THRESHOLD_BYTES;
       const sliceable = canSliceReadWeb(l.fullPath) && canSliceReadWeb(r.fullPath);
-      if (opts.criteria === 'rulesBased' && !big) {
-        const bothDocs = Boolean(
-          documentKindFromPath(l.fullPath) && documentKindFromPath(r.fullPath),
-        );
+      const bothDocs = Boolean(
+        documentKindFromPath(l.fullPath) && documentKindFromPath(r.fullPath),
+      );
+      const allowDocExtract =
+        archiveCompareMode === 'documentText' ||
+        (archiveCompareMode === 'expand' && opts.criteria === 'rulesBased');
+      if ((opts.criteria === 'rulesBased' || (archiveCompareMode === 'documentText' && bothDocs)) && !big) {
         const [bl, br] = await Promise.all([
           readFolderEntryBytesWeb(l.fullPath),
           readFolderEntryBytesWeb(r.fullPath),
@@ -446,7 +924,7 @@ export async function compareFoldersWeb(
           return;
         }
         const rulesOpts: TextDiffOptions = { ...opts.textRules, computeInline: false };
-        if (bothDocs) {
+        if (bothDocs && allowDocExtract) {
           try {
             const [el, er] = await Promise.all([
               extractDocumentFromBytes(l.fullPath, bl),
@@ -467,6 +945,11 @@ export async function compareFoldersWeb(
           } catch {
             // Fall back to binary comparison when extraction fails (e.g. encrypted/scanned PDF or .doc)
           }
+          item.sameContent = false;
+          item.detail = trWeb('二进制内容不同', 'Binary content differs');
+          return;
+        }
+        if (archiveCompareMode === 'binary' && (bothDocs || isFolderVirtualSourceWeb(l.fullPath))) {
           item.sameContent = false;
           item.detail = trWeb('二进制内容不同', 'Binary content differs');
           return;
@@ -545,7 +1028,7 @@ export async function compareFoldersWeb(
     if (signal.aborted || harmonyIsScanCancelled()) throw createAbortError();
   }
 
-  let entries: FolderEntryNode[] = [];
+  let entries: FolderEntryNodeWeb[] = [];
   for (const item of filtered) {
     const { rel, name, parentRel, depth, isDir, l, r } = item;
     let status: FolderDiffStatus = 'same';
@@ -593,13 +1076,30 @@ export async function compareFoldersWeb(
       status = 'rightOrphan';
     }
 
-    entries.push({
+    const isManuallyIgnored =
+      ignoredRelSet.size > 0 &&
+      (ignoredRelSet.has(cleanRelKey(rel, normalizeUnicode)) ||
+        (item.l != null && ignoredRelSet.has(cleanRelKey(item.l.relPath, normalizeUnicode))) ||
+        (item.r != null && ignoredRelSet.has(cleanRelKey(item.r.relPath, normalizeUnicode))));
+    if (isManuallyIgnored && !isDir) {
+      status = 'same';
+      contentDiff = false;
+      detail = trWeb('已手动忽略', 'Manually ignored');
+    }
+
+    const fileNameForArchive = l?.relPath ?? r?.relPath ?? name;
+    const isArchiveEntryFlag =
+      !isDir &&
+      archiveCompareMode === 'expand' &&
+      isFolderVirtualSourceWeb(fileNameForArchive);
+
+    const node: FolderEntryNodeWeb = {
       relPath: rel,
       name,
       parentRel,
       depth,
       isDir,
-      isArchive: !isDir && isFolderVirtualSourceWeb(name),
+      isArchive: isArchiveEntryFlag,
       status,
       left: l
         ? {
@@ -625,10 +1125,15 @@ export async function compareFoldersWeb(
       pairedRelPath: null,
       contentDiff,
       diffChildCount: 0,
-    });
+      ...(item.alignedRightRelPath ? { alignedRightRelPath: item.alignedRightRelPath } : {}),
+      ...(item.manuallyAligned ? { manuallyAligned: true } : {}),
+      ...(isManuallyIgnored ? { manuallyIgnored: true } : {}),
+      ...(item.duplicateNameGroup ? { duplicateNameGroup: item.duplicateNameGroup } : {}),
+    };
+    entries.push(node);
   }
 
-  if (opts.ignoreEmptyDirs || includeMasks.length > 0) {
+  if (opts.ignoreEmptyDirs || includeMasks.length > 0 || hasContentFilter) {
     const nonEmptyDirs = new Set<string>();
     for (const e of entries) {
       if (e.isDir) continue;
@@ -2306,4 +2811,93 @@ export async function createFolderSnapshotWeb(
     entries: out,
   };
 }
+
+function validateMoveTargetPath(raw: string, label: string): string {
+  const trimmed = (raw ?? '').trim().replace(/\\/g, '/');
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new Error(`${label}无效 / Invalid ${label}`);
+  }
+  if (trimmed.startsWith('git::') || trimmed.includes('!/')) {
+    throw new Error('无法移动只读虚拟路径 / Cannot move read-only virtual path');
+  }
+  const withoutScheme = trimmed.startsWith('demo://') ? trimmed.slice('demo://'.length) : trimmed;
+  const segs = withoutScheme.split('/');
+  for (const seg of segs) {
+    if (seg === '..' || seg === '.') {
+      throw new Error(`${label}包含非法路径遍历 / ${label} contains unsafe path traversal`);
+    }
+  }
+  const clean = trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
+  if (clean === '/' || clean === 'demo://') {
+    throw new Error('出于安全原因，禁止移动根目录 / Refusing to move root directory');
+  }
+  return clean;
+}
+
+/**
+ * Moves a file or directory across directories (B5) with strict root/self-descendant/traversal
+ * safety guards. Uses direct native rename when moving within the same directory, and verified
+ * copy + delete across directories or virtual/HarmonyOS mounts.
+ */
+export async function movePathWeb(src: string, dst: string): Promise<string> {
+  ensureDemoSeeded();
+  const cleanSrc = validateMoveTargetPath(src, '源路径');
+  const cleanDst = validateMoveTargetPath(dst, '目标路径');
+  if (cleanDst === cleanSrc || cleanDst.startsWith(`${cleanSrc}/`)) {
+    throw new Error(
+      '目标路径不能是源路径本身或其子目录 / Destination cannot be the source itself or inside it',
+    );
+  }
+
+  const srcSlash = cleanSrc.lastIndexOf('/');
+  const dstSlash = cleanDst.lastIndexOf('/');
+  const srcParent = srcSlash > 0 ? cleanSrc.slice(0, srcSlash) : '';
+  const dstParent = dstSlash > 0 ? cleanDst.slice(0, dstSlash) : '';
+  const dstName = dstSlash >= 0 ? cleanDst.slice(dstSlash + 1) : cleanDst;
+  if (!dstName) {
+    throw new Error('目标名称不能为空 / Destination name cannot be empty');
+  }
+
+  // Fast path: same parent directory -> atomic rename
+  if (srcParent === dstParent && !cleanSrc.startsWith('demo://') && !cleanDst.startsWith('demo://')) {
+    return renamePathWeb(cleanSrc, dstName);
+  }
+
+  // Virtual demo:// filesystem move (file or whole directory subtree)
+  if (cleanSrc.startsWith('demo://') && cleanDst.startsWith('demo://')) {
+    if (DEMO_FILES.has(cleanSrc)) {
+      const bytes = DEMO_FILES.get(cleanSrc)!;
+      const mtime = DEMO_MTIMES.get(cleanSrc) ?? Date.now();
+      DEMO_FILES.set(cleanDst, bytes);
+      DEMO_MTIMES.set(cleanDst, mtime);
+      DEMO_FILES.delete(cleanSrc);
+      DEMO_MTIMES.delete(cleanSrc);
+      return cleanDst;
+    }
+    const prefix = `${cleanSrc}/`;
+    const matchedEntries: Array<[string, Uint8Array, number]> = [];
+    for (const [k, v] of DEMO_FILES.entries()) {
+      if (k.startsWith(prefix)) {
+        matchedEntries.push([k, v, DEMO_MTIMES.get(k) ?? Date.now()]);
+      }
+    }
+    if (matchedEntries.length === 0) {
+      throw new Error(`未找到源路径 / Source path not found: ${cleanSrc}`);
+    }
+    for (const [oldKey, bytes, mtime] of matchedEntries) {
+      const rel = oldKey.slice(prefix.length);
+      DEMO_FILES.set(`${cleanDst}/${rel}`, bytes);
+      DEMO_MTIMES.set(`${cleanDst}/${rel}`, mtime);
+      DEMO_FILES.delete(oldKey);
+      DEMO_MTIMES.delete(oldKey);
+    }
+    return cleanDst;
+  }
+
+  // Cross-directory move on HarmonyOS / web storage: copy -> verify -> remove source
+  await copyPathWeb(cleanSrc, cleanDst);
+  await deletePathWeb(cleanSrc);
+  return cleanDst;
+}
+
 

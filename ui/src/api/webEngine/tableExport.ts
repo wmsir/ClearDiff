@@ -8,10 +8,21 @@ import type {
 } from '../types';
 import { htmlLangTag, t, tr as trWeb } from '../../i18n';
 import { isXlsxPath, parseXlsxSheet } from '../zipXlsxWeb';
-import { isOdsPath, parseOdsSheet } from './archiveXlsx';
+import {
+  isHtmlTablePathWeb,
+  isOdsPath,
+  parseHtmlTablesWeb,
+  parseOdsSheet,
+  patchOdsSheetBytesWeb,
+  serializeJsonTableWeb,
+} from './archiveXlsx';
 import { assertFullReadableWeb } from './bridgeDemo';
-import { readRawBytesWeb, readTextFileWeb, saveTextFileWeb } from './encodingBinary';
+import { readRawBytesWeb, readTextFileWeb, saveTextFileWeb, writeRawBytesWeb } from './encodingBinary';
 import { lcsDiffOps } from './textDiffAlgo';
+
+export interface TableCompareOptionsWeb extends TableCompareOptions {
+  sortBeforeCompare?: boolean;
+}
 
 // ---------- Table Compare Engine ----------
 
@@ -74,13 +85,32 @@ function matrixFromGrid(all: string[][], hasHeader: boolean): { headers: string[
 
 function parseTableTextToMatrix(
   txt: string,
-  isJson: boolean,
-  opts: TableCompareOptions,
+  format: boolean | 'csv' | 'tsv' | 'json' | 'html',
+  opts: TableCompareOptionsWeb,
+  requestedSheet?: string | null,
 ): ParsedTableMatrix {
-  if (isJson) {
+  const mode = format === true ? 'json' : format === false ? 'csv' : format;
+  if (mode === 'html') {
+    const parsed = parseHtmlTablesWeb(txt, requestedSheet);
+    const { headers, rows } = matrixFromGrid(parsed.rows, opts.hasHeader);
+    return {
+      headers,
+      rows,
+      sheets: parsed.sheetNames,
+      activeSheet: parsed.activeSheet || null,
+    };
+  }
+  if (mode === 'json') {
     const parsed: unknown = JSON.parse(txt.trim() || '[]');
+    if (Array.isArray(parsed) && parsed.length > 0 && Array.isArray(parsed[0])) {
+      const grid = (parsed as unknown[]).map((r) =>
+        Array.isArray(r) ? r.map((v) => (v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v))) : [],
+      );
+      const { headers, rows } = matrixFromGrid(grid, opts.hasHeader);
+      return { headers, rows, sheets: [], activeSheet: null };
+    }
     const arr: Array<Record<string, unknown>> = Array.isArray(parsed)
-      ? parsed.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object')
+      ? parsed.filter((x): x is Record<string, unknown> => x !== null && typeof x === 'object' && !Array.isArray(x))
       : parsed !== null && typeof parsed === 'object'
         ? [parsed as Record<string, unknown>]
         : [];
@@ -103,7 +133,8 @@ function parseTableTextToMatrix(
     );
     return { headers, rows, sheets: [], activeSheet: null };
   }
-  const all = parseCsvText(txt, opts.delimiter);
+  const delim = mode === 'tsv' ? '\t' : opts.delimiter;
+  const all = parseCsvText(txt, delim);
   const { headers, rows } = matrixFromGrid(all, opts.hasHeader);
   return { headers, rows, sheets: [], activeSheet: null };
 }
@@ -111,7 +142,7 @@ function parseTableTextToMatrix(
 function compareTableMatricesWeb(
   l: ParsedTableMatrix,
   r: ParsedTableMatrix,
-  opts: TableCompareOptions,
+  opts: TableCompareOptionsWeb,
 ): TableCompareResult {
 
   const ignoredSet = new Set<number>(opts.ignoredColumns ?? []);
@@ -201,6 +232,36 @@ function compareTableMatricesWeb(
     return srcIdx == null ? '' : (row[srcIdx] ?? '');
   };
 
+  // Preserve original 1-based row numbers even when sortBeforeCompare reorders rows (B12)
+  let lIndexed: Array<[number, string[]]> = l.rows.map((row, idx) => [idx + 1, row]);
+  let rIndexed: Array<[number, string[]]> = r.rows.map((row, idx) => [idx + 1, row]);
+
+  if (opts.sortBeforeCompare) {
+    const sortCols: number[] =
+      opts.keyColumns && opts.keyColumns.length > 0
+        ? opts.keyColumns.filter((c) => c >= 0 && c < cols)
+        : Array.from({ length: cols }, (_, i) => i).filter((c) => !ignoredSet.has(c));
+
+    const normCell = (row: string[], map: Array<number | null>, c: number): string => {
+      const raw = getCell(row, map, c);
+      const ws = opts.ignoreWhitespace ? raw.trim() : raw;
+      return opts.ignoreCase ? ws.toLowerCase() : ws;
+    };
+
+    const makeComparator = (map: Array<number | null>) => (a: [number, string[]], b: [number, string[]]) => {
+      for (let i = 0; i < sortCols.length; i++) {
+        const c = sortCols[i];
+        const va = normCell(a[1], map, c);
+        const vb = normCell(b[1], map, c);
+        if (va !== vb) return va < vb ? -1 : 1;
+      }
+      return a[0] - b[0];
+    };
+
+    lIndexed = lIndexed.slice().sort(makeComparator(leftColMap));
+    rIndexed = rIndexed.slice().sort(makeComparator(rightColMap));
+  }
+
   const aligned: TableAlignedRow[] = [];
   const stats = { totalRows: 0, sameRows: 0, diffRows: 0, leftOnlyRows: 0, rightOnlyRows: 0, diffCells: 0 };
 
@@ -241,16 +302,16 @@ function compareTableMatricesWeb(
     const lb = new Map<string, Array<[number, string[]]>>();
     const rb = new Map<string, Array<[number, string[]]>>();
     const order: string[] = [];
-    l.rows.forEach((row, idx) => {
+    lIndexed.forEach(([rowNo, row]) => {
       const k = makeKey(row, leftColMap);
       if (!lb.has(k)) { lb.set(k, []); order.push(k); }
-      lb.get(k)!.push([idx + 1, row]);
+      lb.get(k)!.push([rowNo, row]);
     });
-    r.rows.forEach((row, idx) => {
+    rIndexed.forEach(([rowNo, row]) => {
       const k = makeKey(row, rightColMap);
       if (!lb.has(k) && !rb.has(k)) order.push(k);
       if (!rb.has(k)) rb.set(k, []);
-      rb.get(k)!.push([idx + 1, row]);
+      rb.get(k)!.push([rowNo, row]);
     });
     for (const k of order) {
       const la = lb.get(k) ?? [];
@@ -258,7 +319,7 @@ function compareTableMatricesWeb(
       const maxP = Math.max(la.length, ra.length);
       for (let i = 0; i < maxP; i++) pushPair(la[i] ?? null, ra[i] ?? null, k);
     }
-  } else if (l.rows.length + r.rows.length <= 20_000) {
+  } else if (lIndexed.length + rIndexed.length <= 20_000) {
     // Keyless Myers row alignment so inserting/deleting rows in the middle keeps subsequent rows aligned
     const makeRowSig = (row: string[], map: Array<number | null>) => {
       const parts: string[] = [];
@@ -270,43 +331,43 @@ function compareTableMatricesWeb(
       }
       return parts.join('\u001F');
     };
-    const lSigs = l.rows.map((row) => makeRowSig(row, leftColMap));
-    const rSigs = r.rows.map((row) => makeRowSig(row, rightColMap));
+    const lSigs = lIndexed.map(([, row]) => makeRowSig(row, leftColMap));
+    const rSigs = rIndexed.map(([, row]) => makeRowSig(row, rightColMap));
     const { ops } = lcsDiffOps(lSigs, rSigs, 'myers');
     for (const op of ops) {
       if (op.type === 'equal') {
         for (let k = 0; k < op.a1 - op.a0; k++) {
           const li = op.a0 + k;
           const ri = op.b0 + k;
-          pushPair([li + 1, l.rows[li]], [ri + 1, r.rows[ri]], null);
+          pushPair(lIndexed[li], rIndexed[ri], null);
         }
       } else if (op.type === 'delete') {
         for (let li = op.a0; li < op.a1; li++) {
-          pushPair([li + 1, l.rows[li]], null, null);
+          pushPair(lIndexed[li], null, null);
         }
       } else if (op.type === 'insert') {
         for (let ri = op.b0; ri < op.b1; ri++) {
-          pushPair(null, [ri + 1, r.rows[ri]], null);
+          pushPair(null, rIndexed[ri], null);
         }
       } else {
         const lenA = op.a1 - op.a0;
         const lenB = op.b1 - op.b0;
         const paired = Math.min(lenA, lenB);
         for (let k = 0; k < paired; k++) {
-          pushPair([op.a0 + k + 1, l.rows[op.a0 + k]], [op.b0 + k + 1, r.rows[op.b0 + k]], null);
+          pushPair(lIndexed[op.a0 + k], rIndexed[op.b0 + k], null);
         }
         for (let k = paired; k < lenA; k++) {
-          pushPair([op.a0 + k + 1, l.rows[op.a0 + k]], null, null);
+          pushPair(lIndexed[op.a0 + k], null, null);
         }
         for (let k = paired; k < lenB; k++) {
-          pushPair(null, [op.b0 + k + 1, r.rows[op.b0 + k]], null);
+          pushPair(null, rIndexed[op.b0 + k], null);
         }
       }
     }
   } else {
-    const maxR = Math.max(l.rows.length, r.rows.length);
+    const maxR = Math.max(lIndexed.length, rIndexed.length);
     for (let i = 0; i < maxR; i++) {
-      pushPair(l.rows[i] ? [i + 1, l.rows[i]] : null, r.rows[i] ? [i + 1, r.rows[i]] : null, null);
+      pushPair(lIndexed[i] ?? null, rIndexed[i] ?? null, null);
     }
   }
   stats.totalRows = aligned.length;
@@ -326,18 +387,47 @@ function compareTableMatricesWeb(
 export function compareTableTextsWeb(
   leftText: string,
   rightText: string,
-  isJson: boolean,
-  opts: TableCompareOptions,
+  isJsonOrFormat: boolean | 'csv' | 'tsv' | 'json' | 'html',
+  opts: TableCompareOptionsWeb,
 ): TableCompareResult {
-  const l = parseTableTextToMatrix(leftText, isJson, opts);
-  const r = parseTableTextToMatrix(rightText, isJson, opts);
+  const l = parseTableTextToMatrix(leftText, isJsonOrFormat, opts, opts.leftSheet);
+  const r = parseTableTextToMatrix(rightText, isJsonOrFormat, opts, opts.rightSheet);
   return compareTableMatricesWeb(l, r, opts);
+}
+
+/**
+ * Convenience entry point supporting CSV/TSV/JSON/HTML table text comparison with
+ * `sortBeforeCompare` and optional sheet selection (B12).
+ */
+export function compareTablesWeb(
+  leftText: string,
+  rightText: string,
+  opts?: Partial<TableCompareOptionsWeb> & { format?: 'csv' | 'tsv' | 'json' | 'html'; isJson?: boolean },
+): TableCompareResult {
+  const format = opts?.format ?? (opts?.isJson ? 'json' : 'csv');
+  const fullOpts: TableCompareOptionsWeb = {
+    delimiter: opts?.delimiter ?? null,
+    hasHeader: opts?.hasHeader ?? true,
+    keyColumns: opts?.keyColumns ?? [],
+    ignoreCase: opts?.ignoreCase ?? false,
+    ignoreWhitespace: opts?.ignoreWhitespace ?? false,
+    numericTolerance: opts?.numericTolerance ?? null,
+    leftSheet: opts?.leftSheet ?? null,
+    rightSheet: opts?.rightSheet ?? null,
+    alignByHeader: opts?.alignByHeader,
+    ignoredColumns: opts?.ignoredColumns,
+    columnRules: opts?.columnRules,
+    columnOrder: opts?.columnOrder,
+    compareFormulas: opts?.compareFormulas,
+    sortBeforeCompare: opts?.sortBeforeCompare,
+  };
+  return compareTableTextsWeb(leftText, rightText, format, fullOpts);
 }
 
 export async function compareTableFilesWeb(
   leftPath: string,
   rightPath: string,
-  opts: TableCompareOptions,
+  opts: TableCompareOptionsWeb,
 ): Promise<TableCompareResult> {
   const loadSide = async (path: string, requestedSheet?: string | null): Promise<ParsedTableMatrix> => {
     if (isXlsxPath(path)) {
@@ -365,7 +455,15 @@ export async function compareTableFilesWeb(
       };
     }
     const doc = await readTextFileWeb(path);
-    return parseTableTextToMatrix(doc.content, path.toLowerCase().endsWith('.json'), opts);
+    const lower = path.toLowerCase();
+    const fmt: 'csv' | 'tsv' | 'json' | 'html' = isHtmlTablePathWeb(lower)
+      ? 'html'
+      : lower.endsWith('.json')
+        ? 'json'
+        : lower.endsWith('.tsv')
+          ? 'tsv'
+          : 'csv';
+    return parseTableTextToMatrix(doc.content, fmt, opts, requestedSheet);
   };
   const [l, r] = await Promise.all([
     loadSide(leftPath, opts.leftSheet),
@@ -419,11 +517,59 @@ export async function saveTableCellEditsWeb(
   delimiter: string | null,
   hasHeader: boolean,
   edits: TableCellEdit[],
+  sheetName?: string | null,
 ): Promise<number> {
   if (!edits || edits.length === 0) return 0;
   const lower = path.toLowerCase();
-  if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.ods') || lower.endsWith('.json')) {
-    throw new Error('仅支持直接写回 CSV / TSV 表格文件 / Direct cell save is supported for CSV / TSV files');
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
+    throw new Error(
+      '离线预览环境暂不支持直接写回 Excel 二进制工作簿，请使用 CSV / TSV / JSON / ODS 或导出新文件 / Direct Excel workbook write-back requires the desktop edition; CSV / TSV / JSON / ODS save is supported',
+    );
+  }
+  if (lower.endsWith('.ods')) {
+    const rawBytes = await readRawBytesWeb(path);
+    const parsed = await parseOdsSheet(rawBytes, sheetName);
+    const rows = parsed.rows.map((r) => r.slice());
+    const headerOffset = hasHeader ? 1 : 0;
+    let applied = 0;
+    for (const edit of edits) {
+      const rawIdx = headerOffset + Math.max(0, edit.rowNo - 1);
+      if (rawIdx < 0 || rawIdx >= rows.length || edit.column < 0) continue;
+      while (rows[rawIdx].length <= edit.column) rows[rawIdx].push('');
+      rows[rawIdx][edit.column] = edit.value;
+      applied++;
+    }
+    const nextBytes = await patchOdsSheetBytesWeb(rawBytes, parsed.activeSheet, rows);
+    await writeRawBytesWeb(path, nextBytes);
+    return applied;
+  }
+  if (lower.endsWith('.json')) {
+    const doc = await readTextFileWeb(path);
+    const rawParsed: unknown = JSON.parse(doc.content.trim() || '[]');
+    const isArrayOfArrays = Array.isArray(rawParsed) && rawParsed.length > 0 && Array.isArray(rawParsed[0]);
+    const mat = parseTableTextToMatrix(doc.content, 'json', {
+      delimiter: null,
+      hasHeader,
+      keyColumns: [],
+      ignoreCase: false,
+      ignoreWhitespace: false,
+    });
+    const rows = mat.rows.map((r) => r.slice());
+    let applied = 0;
+    for (const edit of edits) {
+      const idx = Math.max(0, edit.rowNo - 1);
+      if (idx < 0 || idx >= rows.length || edit.column < 0) continue;
+      while (rows[idx].length <= edit.column) rows[idx].push('');
+      rows[idx][edit.column] = edit.value;
+      applied++;
+    }
+    const serialized = serializeJsonTableWeb(
+      mat.headers,
+      rows,
+      isArrayOfArrays ? 'arrays' : 'objects',
+    );
+    await saveTextFileWeb(path, serialized, doc.encoding || 'UTF-8', doc.lineEnding || 'LF', doc.hasBom);
+    return applied;
   }
   const doc = await readTextFileWeb(path);
   const delim = delimiter === '\\t' || delimiter === 'tab'

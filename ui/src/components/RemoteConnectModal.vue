@@ -1,22 +1,30 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue';
-import { t, tr } from '../i18n';
-import { appConfirm } from '../composables/useAppDialog';
+import { formatLocaleDateTime, localizeDisplayText, t, tr } from '../i18n';
+import { appConfirm, appPrompt } from '../composables/useAppDialog';
 import { formatUserError } from '../utils/errors';
 import { formatBytes } from '../utils/format';
 import {
   deleteRemoteProfile,
   getEnterprisePolicy,
+  importSshKnownHosts,
+  listRemoteDir,
   listRemoteProfiles,
+  loadAwsProfile,
+  parseSshConfig,
   pickFile,
   pickFolder,
+  refreshCloudOAuthToken,
   saveRemoteProfile,
+  startCloudOAuthLogin,
   syncRemoteToRemote,
   testRemoteProfile,
   writeClipboardText,
 } from '../api/ipc';
 import type {
   EffectivePolicyDto,
+  KnownHostEntry,
+  RemoteEntry,
   RemoteProfile,
   RemoteProtocol,
   RemoteSecret,
@@ -59,6 +67,10 @@ function protocolDisplayLabel(proto: RemoteProtocol): string {
       return t('remote.cloud.aliyunDrive');
     case 'baiduNetdisk':
       return t('remote.cloud.baiduNetdisk');
+    case 'smb':
+      return 'SMB';
+    case 'svn':
+      return 'SVN';
     default:
       return proto.toUpperCase();
   }
@@ -112,6 +124,10 @@ function makeBlankSecret(): RemoteSecret {
     sessionToken: '',
     accessToken: '',
     refreshToken: '',
+    tokenExpiresAtMs: null,
+    oauthClientId: '',
+    oauthClientSecret: '',
+    oauthTokenEndpoint: '',
   };
 }
 
@@ -123,6 +139,308 @@ const r2rEligibleProfiles = computed(() =>
     ? profiles.value.filter((p) => !isCloudProtocol(p.protocol))
     : profiles.value,
 );
+
+// SSH Config / Known Hosts import state
+const sshConfigAlias = ref('');
+const sshProxyJumpHint = ref('');
+const sshImportBusy = ref(false);
+const knownHosts = shallowRef<KnownHostEntry[]>([]);
+
+// AWS Profile import state
+const awsProfileInput = ref('default');
+const awsImportBusy = ref(false);
+
+// Cloud OAuth 2.0 PKCE state
+const oauthScopesInput = ref('');
+const oauthBusy = ref(false);
+const oauthRefreshBusy = ref(false);
+
+// Remote Directory Browser Drawer state
+const dirBrowserOpen = ref(false);
+const dirBrowserProfileId = ref('');
+const dirBrowserProfileName = ref('');
+const dirBrowserPath = ref('');
+const dirBrowserLoading = ref(false);
+const dirBrowserError = ref('');
+const dirBrowserEntries = shallowRef<RemoteEntry[]>([]);
+
+const dirBrowserBreadcrumbs = computed(() => {
+  const raw = dirBrowserPath.value.replace(/^\/+|\/+$/g, '');
+  if (!raw) return [];
+  const segs = raw.split('/').filter(Boolean);
+  return segs.map((name, idx) => ({
+    name,
+    path: segs.slice(0, idx + 1).join('/'),
+  }));
+});
+
+const sortedDirEntries = computed(() => {
+  const list = [...dirBrowserEntries.value];
+  return list.sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return a.relPath.localeCompare(b.relPath);
+  });
+});
+
+function entryDisplayName(relPath: string): string {
+  const cleaned = relPath.replace(/\/+$/, '');
+  const parts = cleaned.split('/');
+  return parts[parts.length - 1] || cleaned;
+}
+
+function joinBrowserPath(base: string, rel: string): string {
+  const cleanRel = rel.replace(/^\/+/, '');
+  const cleanBase = base.replace(/^\/+|\/+$/g, '');
+  if (!cleanBase) return cleanRel;
+  if (cleanRel === cleanBase || cleanRel.startsWith(`${cleanBase}/`)) return cleanRel;
+  return `${cleanBase}/${cleanRel}`;
+}
+
+async function openRemoteDirBrowser(profileId?: string, profileName?: string) {
+  const pid = (profileId || form.value.id || '').trim();
+  if (!pid) {
+    emit('notify', tr('请先保存当前连接配置后再浏览远程目录', 'Save the profile first before browsing remote directories'), 'info');
+    return;
+  }
+  const matched = profiles.value.find((p) => p.id === pid);
+  if (matched && form.value.id !== pid) {
+    selectProfile(matched);
+  }
+  dirBrowserProfileId.value = pid;
+  dirBrowserProfileName.value = profileName || matched?.name || pid;
+  dirBrowserPath.value = '';
+  dirBrowserOpen.value = true;
+  await loadRemoteDirLevel('');
+}
+
+async function loadRemoteDirLevel(subPath: string) {
+  if (!dirBrowserProfileId.value) return;
+  dirBrowserLoading.value = true;
+  dirBrowserError.value = '';
+  const cleanSub = subPath.replace(/^\/+|\/+$/g, '');
+  dirBrowserPath.value = cleanSub;
+  try {
+    const items = await listRemoteDir(dirBrowserProfileId.value, cleanSub, 1);
+    dirBrowserEntries.value = Array.isArray(items) ? items : [];
+  } catch (err) {
+    dirBrowserEntries.value = [];
+    dirBrowserError.value = localizeDisplayText(formatUserError(err));
+  } finally {
+    dirBrowserLoading.value = false;
+  }
+}
+
+function navigateDirBrowserUp() {
+  const crumbs = dirBrowserBreadcrumbs.value;
+  if (crumbs.length <= 1) {
+    void loadRemoteDirLevel('');
+  } else {
+    void loadRemoteDirLevel(crumbs[crumbs.length - 2].path);
+  }
+}
+
+function applyPickedRemoteDir(subPath: string) {
+  const normalized = subPath.replace(/^\/+|\/+$/g, '');
+  form.value.basePath = normalized ? `/${normalized}` : '/';
+  emit(
+    'notify',
+    `${tr('已选用远程路径', 'Selected remote path')}: ${form.value.basePath}`,
+    'success',
+  );
+  dirBrowserOpen.value = false;
+}
+
+async function handleImportSshConfig() {
+  if (sshImportBusy.value) return;
+  let hostQuery = sshConfigAlias.value.trim() || form.value.host.trim();
+  if (!hostQuery) {
+    const entered = await appPrompt(
+      tr('请输入 ~/.ssh/config 中的 Host 别名', 'Enter the Host alias from ~/.ssh/config'),
+      {
+        title: tr('导入 ~/.ssh/config', 'Import ~/.ssh/config'),
+        placeholder: 'prod-server',
+      },
+    );
+    if (!entered || !entered.trim()) return;
+    hostQuery = entered.trim();
+    sshConfigAlias.value = hostQuery;
+  }
+  sshImportBusy.value = true;
+  try {
+    const hint = await parseSshConfig(hostQuery);
+    if (!hint) {
+      emit('notify', tr('未在 ~/.ssh/config 中找到匹配的主机配置', 'No matching host found in ~/.ssh/config'), 'info');
+      return;
+    }
+    if (hint.hostname) form.value.host = hint.hostname;
+    if (hint.port && hint.port > 0) form.value.port = hint.port;
+    if (hint.user) form.value.username = hint.user;
+    if (hint.identityFile) form.value.privateKeyPath = hint.identityFile;
+    if (!form.value.name.trim()) form.value.name = hint.hostAlias || hostQuery;
+    sshProxyJumpHint.value = hint.proxyJump || '';
+    const extra = hint.proxyJump ? ` (ProxyJump: ${hint.proxyJump})` : '';
+    emit(
+      'notify',
+      `${tr('已从 ~/.ssh/config 自动填入连接信息', 'Auto-filled connection details from ~/.ssh/config')}${extra}`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', localizeDisplayText(formatUserError(err)), 'error');
+  } finally {
+    sshImportBusy.value = false;
+  }
+}
+
+async function handleImportKnownHosts() {
+  if (sshImportBusy.value) return;
+  sshImportBusy.value = true;
+  try {
+    const entries = await importSshKnownHosts();
+    knownHosts.value = Array.isArray(entries) ? entries : [];
+    const curHost = form.value.host.trim().toLowerCase();
+    if (curHost && knownHosts.value.length > 0 && !form.value.hostFingerprint) {
+      const matched = knownHosts.value.find(
+        (k) =>
+          k.hostPattern.toLowerCase() === curHost ||
+          k.hostPattern.toLowerCase().split(',').some((p) => p.trim() === curHost),
+      );
+      if (matched?.fingerprintSha256) {
+        form.value.hostFingerprint = matched.fingerprintSha256;
+      }
+    }
+    emit(
+      'notify',
+      `${tr('已导入 known_hosts 条目', 'Imported known_hosts entries')}: ${knownHosts.value.length}`,
+      knownHosts.value.length > 0 ? 'success' : 'info',
+    );
+  } catch (err) {
+    emit('notify', localizeDisplayText(formatUserError(err)), 'error');
+  } finally {
+    sshImportBusy.value = false;
+  }
+}
+
+function applyKnownHostEntry(ev: Event) {
+  const idxStr = (ev.target as HTMLSelectElement).value;
+  const idx = Number(idxStr);
+  if (!Number.isFinite(idx) || idx < 0 || idx >= knownHosts.value.length) return;
+  const entry = knownHosts.value[idx];
+  if (!entry) return;
+  if (!entry.isHashed && entry.hostPattern) {
+    form.value.host = entry.hostPattern.split(',')[0].replace(/^\[|\](:\d+)?$/g, '');
+  }
+  if (entry.port && entry.port > 0) form.value.port = entry.port;
+  form.value.hostFingerprint = entry.fingerprintSha256;
+}
+
+async function handleLoadAwsProfile() {
+  if (awsImportBusy.value) return;
+  const profileName = awsProfileInput.value.trim() || 'default';
+  awsImportBusy.value = true;
+  try {
+    const creds = await loadAwsProfile(profileName);
+    if (!creds) {
+      emit('notify', tr('未找到对应的 AWS 配置档案', 'AWS profile not found'), 'info');
+      return;
+    }
+    if (creds.region) form.value.region = creds.region;
+    if (creds.accessKeyId) form.value.username = creds.accessKeyId;
+    if (creds.secretAccessKey) secretForm.value.password = creds.secretAccessKey;
+    secretForm.value.sessionToken = creds.sessionToken || '';
+    if (creds.endpointUrl) form.value.host = creds.endpointUrl;
+    if (!form.value.name.trim()) form.value.name = `AWS ${creds.profile}`;
+    emit(
+      'notify',
+      `${tr('已载入 AWS 配置档案', 'Loaded AWS profile')}: ${creds.profile}`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', localizeDisplayText(formatUserError(err)), 'error');
+  } finally {
+    awsImportBusy.value = false;
+  }
+}
+
+async function handleCloudOAuthLogin() {
+  if (oauthBusy.value || !isCloud.value) return;
+  const clientId = (form.value.oauthClientId || secretForm.value.oauthClientId || '').trim();
+  if (!clientId) {
+    emit(
+      'notify',
+      tr('请先填写对应云盘应用的 OAuth Client ID', 'Please enter your OAuth Client ID first'),
+      'error',
+    );
+    return;
+  }
+  oauthBusy.value = true;
+  try {
+    const scopes = oauthScopesInput.value
+      .split(/[\s,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const tokens = await startCloudOAuthLogin({
+      provider: form.value.protocol,
+      clientId,
+      clientSecret: secretForm.value.oauthClientSecret?.trim() || null,
+      scopes: scopes.length > 0 ? scopes : undefined,
+      tokenEndpointOverride: secretForm.value.oauthTokenEndpoint?.trim() || null,
+    });
+    form.value.oauthClientId = clientId;
+    secretForm.value.oauthClientId = clientId;
+    secretForm.value.accessToken = tokens.accessToken;
+    if (tokens.refreshToken) {
+      secretForm.value.refreshToken = tokens.refreshToken;
+    }
+    secretForm.value.tokenExpiresAtMs = tokens.expiresAtMs ?? null;
+    emit(
+      'notify',
+      tr('浏览器 OAuth 授权登录成功，已自动填入访问令牌与刷新令牌', 'Browser OAuth sign-in succeeded; access and refresh tokens filled automatically'),
+      'success',
+    );
+  } catch (err) {
+    emit('notify', localizeDisplayText(formatUserError(err)), 'error');
+  } finally {
+    oauthBusy.value = false;
+  }
+}
+
+async function handleCloudOAuthRefresh() {
+  if (oauthRefreshBusy.value || !isCloud.value) return;
+  const clientId = (form.value.oauthClientId || secretForm.value.oauthClientId || '').trim();
+  const refreshToken = (secretForm.value.refreshToken || '').trim();
+  if (!clientId || !refreshToken) {
+    emit(
+      'notify',
+      tr('刷新令牌需要 OAuth Client ID 与 Refresh Token', 'OAuth Client ID and Refresh Token are required to refresh'),
+      'error',
+    );
+    return;
+  }
+  oauthRefreshBusy.value = true;
+  try {
+    const tokens = await refreshCloudOAuthToken(
+      form.value.protocol,
+      clientId,
+      refreshToken,
+      secretForm.value.oauthClientSecret?.trim() || null,
+      secretForm.value.oauthTokenEndpoint?.trim() || null,
+    );
+    secretForm.value.accessToken = tokens.accessToken;
+    if (tokens.refreshToken) {
+      secretForm.value.refreshToken = tokens.refreshToken;
+    }
+    secretForm.value.tokenExpiresAtMs = tokens.expiresAtMs ?? null;
+    emit(
+      'notify',
+      tr('OAuth 访问令牌已刷新', 'OAuth access token refreshed'),
+      'success',
+    );
+  } catch (err) {
+    emit('notify', localizeDisplayText(formatUserError(err)), 'error');
+  } finally {
+    oauthRefreshBusy.value = false;
+  }
+}
 
 async function refreshProfiles() {
   loading.value = true;
@@ -174,12 +492,21 @@ function selectProfile(p: RemoteProfile) {
     apiEndpoint: p.apiEndpoint ?? '',
     oauthClientId: p.oauthClientId ?? '',
   };
-  secretForm.value = makeBlankSecret();
+  secretForm.value = {
+    ...makeBlankSecret(),
+    oauthClientId: p.oauthClientId ?? '',
+  };
+  sshProxyJumpHint.value = '';
+  if (dirBrowserOpen.value && dirBrowserProfileId.value !== p.id) {
+    dirBrowserOpen.value = false;
+  }
 }
 
 function resetNew() {
   form.value = makeBlankProfile();
   secretForm.value = makeBlankSecret();
+  sshProxyJumpHint.value = '';
+  dirBrowserOpen.value = false;
 }
 
 function onProtocolChange(proto: RemoteProtocol) {
@@ -190,12 +517,19 @@ function onProtocolChange(proto: RemoteProtocol) {
     return;
   }
   form.value.protocol = proto;
+  sshProxyJumpHint.value = '';
   if (proto === 'ftp' || proto === 'ftps') {
     form.value.port = 21;
     form.value.useTls = proto === 'ftps';
   } else if (proto === 'sftp') {
     form.value.port = 22;
     form.value.useTls = true;
+  } else if (proto === 'smb') {
+    form.value.port = 445;
+    form.value.useTls = false;
+  } else if (proto === 'svn') {
+    form.value.port = 3690;
+    form.value.useTls = false;
   } else {
     form.value.port = 443;
     form.value.useTls = true;
@@ -417,7 +751,9 @@ async function handleCopyUri(profile: RemoteProfile) {
                   ? p.driveId || p.apiEndpoint || p.basePath || '/'
                   : p.protocol === 's3'
                     ? p.bucket
-                    : p.host
+                    : p.protocol === 'smb'
+                      ? `${p.host}${p.bucket ? '/' + p.bucket : ''}`
+                      : p.host
               }}
             </div>
             <div class="cd-rem-item-actions" @click.stop>
@@ -436,6 +772,15 @@ async function handleCopyUri(profile: RemoteProfile) {
                 @click="handleCompareWithLocal(p, false)"
               >
                 {{ t('remoteCompareLocalRight') }}
+              </button>
+              <button
+                type="button"
+                class="btn sm"
+                :data-testid="`btn-browse-remote-${p.id}`"
+                :disabled="cloudDrivesDisabled && isCloudProtocol(p.protocol)"
+                @click="openRemoteDirBrowser(p.id, p.name)"
+              >
+                {{ tr('浏览远程目录', 'Browse Remote Dir') }}
               </button>
               <button type="button" class="btn sm ghost" @click="handleCopyUri(p)">
                 {{ t('remoteCopyUri') }}
@@ -464,6 +809,8 @@ async function handleCopyUri(profile: RemoteProfile) {
                 <option value="sftp">SFTP (SSH)</option>
                 <option value="webdav">WebDAV (HTTP/HTTPS)</option>
                 <option value="s3">S3 / OSS / COS / MinIO</option>
+                <option value="smb">{{ tr('SMB / 局域网共享', 'SMB / Network Share') }}</option>
+                <option value="svn">{{ tr('SVN 仓库 (只读)', 'Subversion / SVN (Read-Only)') }}</option>
                 <option value="ftps">FTPS (Explicit TLS)</option>
                 <option value="ftp">FTP</option>
                 <template v-if="!cloudDrivesDisabled">
@@ -478,16 +825,88 @@ async function handleCopyUri(profile: RemoteProfile) {
           </div>
 
           <template v-if="isCloud">
-            <label class="cd-rem-field">
-              <span>{{ t('remote.cloud.accessToken') }}</span>
-              <input
-                v-model="secretForm.accessToken"
-                data-testid="remote-cloud-access-token"
-                type="password"
-                class="input mono"
-                :placeholder="form.hasSecret ? '••••••••' : ''"
-              />
-            </label>
+            <!-- Cloud OAuth 2.0 PKCE Sign-In & Refresh Box -->
+            <div class="cd-rem-helper-card" data-testid="cloud-oauth-panel">
+              <div class="cd-rem-helper-head">
+                <strong>{{ tr('浏览器 OAuth 2.0 授权登录', 'Browser OAuth 2.0 Sign-In') }}</strong>
+                <span v-if="secretForm.tokenExpiresAtMs" class="stat-pill green">
+                  {{ tr('有效期至', 'Expires') }}: {{ formatLocaleDateTime(secretForm.tokenExpiresAtMs) }}
+                </span>
+              </div>
+              <div class="cd-rem-grid-2">
+                <label class="cd-rem-field">
+                  <span>{{ tr('OAuth Client ID', 'OAuth Client ID') }}</span>
+                  <input
+                    v-model="form.oauthClientId"
+                    data-testid="remote-oauth-client-id"
+                    class="input mono"
+                    placeholder="app-client-id"
+                  />
+                </label>
+                <label class="cd-rem-field">
+                  <span>{{ tr('OAuth Client Secret（可选）', 'OAuth Client Secret (Optional)') }}</span>
+                  <input
+                    v-model="secretForm.oauthClientSecret"
+                    data-testid="remote-oauth-client-secret"
+                    type="password"
+                    class="input mono"
+                    placeholder="optional"
+                  />
+                </label>
+              </div>
+              <label class="cd-rem-field">
+                <span>{{ tr('自定义 Scopes（留空使用云盘默认权限）', 'Custom Scopes (leave blank for defaults)') }}</span>
+                <input
+                  v-model="oauthScopesInput"
+                  class="input mono"
+                  placeholder="files.readwrite offline_access"
+                />
+              </label>
+              <div class="cd-rem-helper-actions">
+                <button
+                  type="button"
+                  class="btn sm primary"
+                  data-testid="btn-cloud-oauth-login"
+                  :disabled="oauthBusy"
+                  @click="handleCloudOAuthLogin"
+                >
+                  {{ oauthBusy ? t('fbBusy') : tr('浏览器一键授权登录 (OAuth)', 'Sign in via Browser (OAuth)') }}
+                </button>
+                <button
+                  v-if="secretForm.refreshToken"
+                  type="button"
+                  class="btn sm"
+                  data-testid="btn-cloud-oauth-refresh"
+                  :disabled="oauthRefreshBusy"
+                  @click="handleCloudOAuthRefresh"
+                >
+                  {{ oauthRefreshBusy ? t('fbBusy') : tr('刷新令牌', 'Refresh Token') }}
+                </button>
+              </div>
+            </div>
+
+            <div class="cd-rem-grid-2">
+              <label class="cd-rem-field">
+                <span>{{ t('remote.cloud.accessToken') }}</span>
+                <input
+                  v-model="secretForm.accessToken"
+                  data-testid="remote-cloud-access-token"
+                  type="password"
+                  class="input mono"
+                  :placeholder="form.hasSecret ? '••••••••' : ''"
+                />
+              </label>
+              <label class="cd-rem-field">
+                <span>{{ tr('刷新令牌 (Refresh Token)', 'Refresh Token') }}</span>
+                <input
+                  v-model="secretForm.refreshToken"
+                  data-testid="remote-cloud-refresh-token"
+                  type="password"
+                  class="input mono"
+                  :placeholder="form.hasSecret ? '••••••••' : ''"
+                />
+              </label>
+            </div>
 
             <div class="cd-rem-grid-2">
               <label class="cd-rem-field">
@@ -511,9 +930,88 @@ async function handleCopyUri(profile: RemoteProfile) {
           </template>
 
           <template v-else>
+            <!-- SFTP Quick Import Bar (~/.ssh/config & known_hosts) -->
+            <div v-if="form.protocol === 'sftp'" class="cd-rem-helper-card" data-testid="sftp-import-bar">
+              <div class="cd-rem-helper-row">
+                <input
+                  v-model="sshConfigAlias"
+                  class="input mono"
+                  style="flex: 1"
+                  :placeholder="tr('输入 ~/.ssh/config 主机别名（如 prod-web）', 'Host alias in ~/.ssh/config (e.g. prod-web)')"
+                  @keydown.enter.prevent="handleImportSshConfig"
+                />
+                <button
+                  type="button"
+                  class="btn sm"
+                  data-testid="btn-import-ssh-config"
+                  :disabled="sshImportBusy"
+                  @click="handleImportSshConfig"
+                >
+                  {{ tr('导入 ~/.ssh/config', 'Import ~/.ssh/config') }}
+                </button>
+                <button
+                  type="button"
+                  class="btn sm"
+                  data-testid="btn-import-known-hosts"
+                  :disabled="sshImportBusy"
+                  @click="handleImportKnownHosts"
+                >
+                  {{ tr('导入 known_hosts', 'Import known_hosts') }}
+                </button>
+              </div>
+              <div v-if="sshProxyJumpHint" class="cd-rem-hint mono">
+                ProxyJump: {{ sshProxyJumpHint }}
+              </div>
+              <div v-if="knownHosts.length > 0" class="cd-rem-helper-row">
+                <select class="select mono" style="flex: 1" @change="applyKnownHostEntry">
+                  <option value="-1">
+                    {{ tr('从已导入的 known_hosts 选择主机指纹...', 'Select host fingerprint from known_hosts...') }} ({{ knownHosts.length }})
+                  </option>
+                  <option v-for="(kh, idx) in knownHosts.slice(0, 100)" :key="`${kh.hostPattern}-${idx}`" :value="idx">
+                    {{ kh.hostPattern }}{{ kh.port ? `:${kh.port}` : '' }} · {{ kh.keyType }} · {{ kh.fingerprintSha256.slice(0, 22) }}
+                  </option>
+                </select>
+              </div>
+            </div>
+
+            <!-- S3 Quick Import Bar (AWS Profile) -->
+            <div v-if="form.protocol === 's3'" class="cd-rem-helper-card" data-testid="aws-import-bar">
+              <div class="cd-rem-helper-row">
+                <input
+                  v-model="awsProfileInput"
+                  class="input mono"
+                  style="flex: 1"
+                  placeholder="default"
+                  @keydown.enter.prevent="handleLoadAwsProfile"
+                />
+                <button
+                  type="button"
+                  class="btn sm"
+                  data-testid="btn-load-aws-profile"
+                  :disabled="awsImportBusy"
+                  @click="handleLoadAwsProfile"
+                >
+                  {{ tr('读取 AWS 配置', 'Load AWS Profile') }}
+                </button>
+              </div>
+            </div>
+
+            <!-- SVN Read-Only Banner -->
+            <div v-if="form.protocol === 'svn'" class="cd-rem-hint">
+              {{ tr('SVN 连接以只读模式浏览与对比仓库内容，支持 svn://、svn+ssh://、http:// 与 https:// 地址。', 'SVN connects in read-only browse & compare mode (supports svn://, svn+ssh://, http://, and https://).') }}
+            </div>
+
             <div class="cd-rem-grid-2">
               <label class="cd-rem-field">
-                <span>{{ t('remoteHostLabel') }}</span>
+                <span>
+                  {{
+                    form.protocol === 'svn'
+                      ? tr('SVN 仓库地址', 'SVN Repository URL')
+                      : form.protocol === 'smb'
+                        ? tr('SMB 主机或共享地址', 'SMB Host or Share URI')
+                        : t('remoteHostLabel')
+                  }}
+                </span>
                 <input
                   v-model="form.host"
                   required
@@ -523,7 +1021,11 @@ async function handleCopyUri(profile: RemoteProfile) {
                       ? 'https://oss-cn-beijing.aliyuncs.com'
                       : form.protocol === 'webdav'
                         ? 'https://dav.example.com'
-                        : '192.168.1.10'
+                        : form.protocol === 'smb'
+                          ? 'smb://192.168.1.10/shared'
+                          : form.protocol === 'svn'
+                            ? 'https://svn.example.com/repos/app/trunk'
+                            : '192.168.1.10'
                   "
                 />
               </label>
@@ -531,6 +1033,11 @@ async function handleCopyUri(profile: RemoteProfile) {
                 <span>{{ t('remotePortLabel') }}</span>
                 <input v-model.number="form.port" type="number" min="1" max="65535" class="input" />
               </label>
+            </div>
+
+            <div v-if="form.protocol === 'smb'" class="cd-rem-field">
+              <span>{{ tr('共享名 (若主机未写 smb://host/share 时必填)', 'Share Name (required when host is not smb://host/share)') }}</span>
+              <input v-model="form.bucket" class="input mono" placeholder="shared" />
             </div>
 
             <div v-if="form.protocol === 's3'" class="cd-rem-grid-2">
@@ -563,8 +1070,96 @@ async function handleCopyUri(profile: RemoteProfile) {
 
           <label class="cd-rem-field">
             <span>{{ t('remoteBasePathLabel') }}</span>
-            <input v-model="form.basePath" class="input" :placeholder="t('trRemotePathExample')" />
+            <div style="display: flex; gap: 6px">
+              <input
+                v-model="form.basePath"
+                class="input"
+                style="flex: 1"
+                :placeholder="t('trRemotePathExample')"
+              />
+              <button
+                type="button"
+                class="btn sm"
+                data-testid="btn-browse-remote-dir"
+                :disabled="!form.id"
+                :title="form.id ? tr('浏览远程目录树', 'Browse Remote Directory Tree') : tr('请先保存连接后再浏览远程目录', 'Save profile first to browse remote directories')"
+                @click="openRemoteDirBrowser(form.id, form.name)"
+              >
+                {{ tr('浏览远程目录', 'Browse Remote Dir') }}
+              </button>
+            </div>
           </label>
+
+          <!-- Collapsible Remote Directory Browser Drawer -->
+          <div v-if="dirBrowserOpen" class="cd-rem-browser" data-testid="remote-dir-browser">
+            <div class="cd-rem-browser-head">
+              <div class="cd-rem-browser-crumbs">
+                <strong>{{ dirBrowserProfileName }}</strong>
+                <button type="button" class="btn ghost sm" @click="loadRemoteDirLevel('')">/</button>
+                <template v-for="crumb in dirBrowserBreadcrumbs" :key="crumb.path">
+                  <span>/</span>
+                  <button type="button" class="btn ghost sm mono" @click="loadRemoteDirLevel(crumb.path)">
+                    {{ crumb.name }}
+                  </button>
+                </template>
+              </div>
+              <div class="cd-rem-helper-actions">
+                <button
+                  type="button"
+                  class="btn sm"
+                  :disabled="!dirBrowserPath || dirBrowserLoading"
+                  @click="navigateDirBrowserUp"
+                >
+                  ..
+                </button>
+                <button
+                  type="button"
+                  class="btn sm primary"
+                  data-testid="btn-remote-dir-use-current"
+                  @click="applyPickedRemoteDir(dirBrowserPath)"
+                >
+                  {{ tr('选用当前路径', 'Use Current Path') }}
+                </button>
+                <button type="button" class="btn ghost sm" @click="dirBrowserOpen = false">✕</button>
+              </div>
+            </div>
+            <div v-if="dirBrowserLoading" class="cd-rem-hint">
+              {{ tr('正在读取远程目录...', 'Loading remote directory...') }}
+            </div>
+            <div v-else-if="dirBrowserError" class="cd-rem-r2r-errors">
+              {{ dirBrowserError }}
+            </div>
+            <div v-else-if="sortedDirEntries.length === 0" class="cd-rem-hint">
+              {{ tr('此目录为空', 'Directory is empty') }}
+            </div>
+            <div v-else class="cd-rem-browser-list">
+              <div
+                v-for="entry in sortedDirEntries"
+                :key="entry.relPath"
+                class="cd-rem-browser-row"
+              >
+                <button
+                  type="button"
+                  class="cd-rem-browser-name mono"
+                  :disabled="!entry.isDir"
+                  @click="entry.isDir && loadRemoteDirLevel(joinBrowserPath(dirBrowserPath, entry.relPath))"
+                >
+                  <span>{{ entry.isDir ? '▸ ' : '  ' }}{{ entryDisplayName(entry.relPath) }}</span>
+                </button>
+                <span class="cd-rem-browser-size mono">
+                  {{ entry.isDir ? tr('目录', 'DIR') : formatBytes(entry.size) }}
+                </span>
+                <button
+                  v-if="entry.isDir"
+                  type="button"
+                  class="btn sm"
+                  @click="applyPickedRemoteDir(joinBrowserPath(dirBrowserPath, entry.relPath))"
+                >
+                  {{ tr('选用', 'Select') }}
+                </button>
+              </div>
+            </div>
+          </div>
 
           <div v-if="form.protocol === 'sftp'" class="cd-rem-grid-2">
             <label class="cd-rem-field">
@@ -601,7 +1196,7 @@ async function handleCopyUri(profile: RemoteProfile) {
           </label>
 
           <div v-if="!isCloud" class="cd-rem-checks">
-            <label v-if="form.protocol !== 'sftp' && form.protocol !== 'ftp'" class="form-check">
+            <label v-if="form.protocol !== 'sftp' && form.protocol !== 'ftp' && form.protocol !== 'smb'" class="form-check">
               <input v-model="form.useTls" type="checkbox" />
               {{ t('remoteUseTls') }}
             </label>
@@ -933,6 +1528,105 @@ async function handleCopyUri(profile: RemoteProfile) {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 6px;
+}
+.cd-rem-helper-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.cd-rem-helper-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.cd-rem-helper-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cd-rem-helper-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cd-rem-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.cd-rem-browser {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.cd-rem-browser-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.cd-rem-browser-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.cd-rem-browser-list {
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.cd-rem-browser-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 5px;
+}
+.cd-rem-browser-row:hover {
+  background: var(--bg-hover);
+}
+.cd-rem-browser-name {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  font-size: 11.8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+}
+.cd-rem-browser-name:disabled {
+  cursor: default;
+  color: var(--text-secondary);
+}
+.cd-rem-browser-size {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
 }
 @media (max-width: 780px) {
   .cd-rem-body {

@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { t, tr } from '../i18n';
+import { localeTag, t, tr } from '../i18n';
 import { usePathAutocomplete } from '../composables/usePathAutocomplete';
 import {
+  applyArchiveBatchOps,
   batchRenameEntries,
+  cancelScanJob,
   compareFileInfo,
   compareFolders,
   copyEntriesToFolder,
-  copyFileIntoArchive,
   copyPath,
   createDirPath,
-  deleteArchiveEntry,
   deleteFilterPreset,
   deletePath,
   detectSessionKind,
@@ -19,14 +19,19 @@ import {
   exportFolderDiffCsv,
   exportFolderDiffHtml,
   exportFolderDiffPatch,
+  exportLinkedFolderHtmlReport,
   isHarmonyRuntime,
   isTauriRuntime,
+  listNestedArchiveEntries,
   listPortableDevices,
   loadSessionStore,
+  movePath,
   pickFile,
   pickFolder,
   readTextFile,
+  renameArchiveEntry,
   renamePath,
+  renameRemoteEntry,
   revealInExplorer,
   saveExportReport,
   saveFolderSnapshot,
@@ -36,6 +41,8 @@ import {
 } from '../api/ipc';
 import type {
   AlignedDiffRow,
+  AlignmentOverrideRule,
+  ArchiveCompareMode,
   BatchRenameCase,
   BatchRenameReport,
   CompareCriteria,
@@ -45,9 +52,12 @@ import type {
   FolderDiffStatus,
   FolderEntryNode,
   FolderFilterPreset,
+  ManualAlignmentPair,
+  NestedArchiveEntry,
   PortableDeviceInfo,
   SessionKind,
   SideFileMeta,
+  ZipBatchOp,
 } from '../api/types';
 import {
   buildMatchedFileEntries,
@@ -270,7 +280,9 @@ type SortDir = FolderSortDir;
 
 const ARCHIVE_EXTENSIONS = ['zip', 'jar', 'war', 'ear', 'apk', 'aar', 'nupkg', 'vsix', 'whl', 'tar', 'gz', 'tgz', '7z', 'cdsnap'];
 const WRITABLE_ZIP_ARCHIVE_RE = /\.(zip|jar|war|ear|apk|aar|nupkg|vsix|whl)$/i;
+const NESTED_ARCHIVE_NAME_RE = /\.(zip|jar|war|ear|apk|aar|nupkg|vsix|whl|tar|tgz|tar\.gz|7z)$/i;
 const CRITERIA_VALUES: readonly CompareCriteria[] = ['timestampSize', 'binary', 'crc32', 'sha256', 'rulesBased'];
+const ARCHIVE_COMPARE_MODES: readonly ArchiveCompareMode[] = ['expand', 'binary', 'documentText'];
 const ROW_HEIGHT = 28;
 const VIRTUAL_THRESHOLD = 250;
 const VIRTUAL_OVERSCAN = 14;
@@ -336,12 +348,21 @@ function readCriteriaOpt(): CompareCriteria {
   return CRITERIA_VALUES.includes(v as CompareCriteria) ? (v as CompareCriteria) : 'binary';
 }
 
+function readArchiveCompareModeOpt(): ArchiveCompareMode {
+  const v = props.defaultOptions?.['folderCompare.archiveCompareMode'];
+  return ARCHIVE_COMPARE_MODES.includes(v as ArchiveCompareMode)
+    ? (v as ArchiveCompareMode)
+    : 'expand';
+}
+
 const rootRef = ref<HTMLElement | null>(null);
 const leftInput = ref(props.leftPath);
 const rightInput = ref(props.rightPath);
 const leftPathAuto = usePathAutocomplete(leftInput);
 const rightPathAuto = usePathAutocomplete(rightInput);
 const loading = ref(false);
+const activeScanJobId = ref<string | null>(null);
+const scanScannedCount = ref(0);
 const result = shallowRef<ExtFolderCompareResult | null>(null);
 const filterMode = ref<FilterMode>('all');
 const criteria = ref<CompareCriteria>(readCriteriaOpt());
@@ -353,6 +374,302 @@ const flattenView = ref(readBoolOpt('folderCompare.flattenView', false));
 const comparePermissions = ref(readBoolOpt('folderCompare.comparePermissions', false));
 const compareSymlinks = ref(readBoolOpt('folderCompare.compareSymlinks', false));
 const archivePassword = ref<string | null>(null);
+
+// v1.9 Compare Rules, Alignment, Ignore & Archive Compare Mode (B1/B2/B3/B5/B7/B17)
+const rulesPanelOpen = ref(false);
+const normalizeUnicodeFilenames = ref(readBoolOpt('folderCompare.normalizeUnicodeFilenames', true));
+const ignoreFolderStructure = ref(readBoolOpt('folderCompare.ignoreFolderStructure', false));
+const archiveCompareMode = ref<ArchiveCompareMode>(readArchiveCompareModeOpt());
+const contentIncludeKeyword = ref('');
+const contentExcludeKeyword = ref('');
+const contentKeywordCaseSensitive = ref(false);
+const alignmentOverrides = ref<AlignmentOverrideRule[]>([]);
+const newAlignLeftPattern = ref('');
+const newAlignRightPattern = ref('');
+const manualAlignments = ref<ManualAlignmentPair[]>([]);
+const alignPickLeftRel = ref<string | null>(null);
+const ignoredRelPaths = ref<string[]>([]);
+
+const activeRuleBadgeCount = computed(() => {
+  let count = 0;
+  if (!normalizeUnicodeFilenames.value) count++;
+  if (ignoreFolderStructure.value) count++;
+  if (archiveCompareMode.value !== 'expand') count++;
+  if (contentIncludeKeyword.value.trim()) count++;
+  if (contentExcludeKeyword.value.trim()) count++;
+  count += alignmentOverrides.value.filter((r) => r.enabled && r.leftPattern.trim() && r.rightPattern.trim()).length;
+  count += manualAlignments.value.length;
+  count += ignoredRelPaths.value.length;
+  return count;
+});
+
+function addAlignmentOverride() {
+  const lp = newAlignLeftPattern.value.trim();
+  const rp = newAlignRightPattern.value.trim();
+  if (!lp || !rp) {
+    emit('notify', tr('请输入左侧和右侧文件名匹配规则', 'Please enter both left and right filename patterns'), 'info');
+    return;
+  }
+  alignmentOverrides.value = [
+    ...alignmentOverrides.value,
+    { leftPattern: lp, rightPattern: rp, enabled: true },
+  ];
+  newAlignLeftPattern.value = '';
+  newAlignRightPattern.value = '';
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+function toggleAlignmentOverride(idx: number) {
+  alignmentOverrides.value = alignmentOverrides.value.map((r, i) =>
+    i === idx ? { ...r, enabled: !r.enabled } : r,
+  );
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+function removeAlignmentOverride(idx: number) {
+  alignmentOverrides.value = alignmentOverrides.value.filter((_, i) => i !== idx);
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+function startAlignWith(entry: ExtFolderEntryNode) {
+  if (!entry.left || entry.right || isPureDir(entry)) return;
+  alignPickLeftRel.value = entry.relPath;
+  emit(
+    'status',
+    tr('对齐选择模式：点击右侧独有文件完成配对 — ', 'Align Pick Mode: click any right-only file to pair with — ') + entry.relPath,
+  );
+}
+
+function clearManualAlignments() {
+  if (manualAlignments.value.length === 0) return;
+  manualAlignments.value = [];
+  alignPickLeftRel.value = null;
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+function removeManualAlignment(idx: number) {
+  manualAlignments.value = manualAlignments.value.filter((_, i) => i !== idx);
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+function ignoreSelectedForSession(singleEntry?: ExtFolderEntryNode) {
+  const targets = singleEntry ? [singleEntry] : selectedEntries.value;
+  if (targets.length === 0) return;
+  const set = new Set(ignoredRelPaths.value);
+  let added = 0;
+  for (const e of targets) {
+    if (!set.has(e.relPath)) {
+      set.add(e.relPath);
+      added++;
+    }
+  }
+  if (added === 0) return;
+  ignoredRelPaths.value = Array.from(set);
+  emit('notify', tr('本次会话已忽略选中项：', 'Ignored selected items for this session: ') + String(added), 'info');
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+function clearIgnoredRelPaths() {
+  if (ignoredRelPaths.value.length === 0) return;
+  ignoredRelPaths.value = [];
+  if (leftInput.value.trim() && rightInput.value.trim()) void runCompare();
+}
+
+// Nested Archive Inspector modal state (A4)
+const nestedArchiveModal = ref<{
+  stack: Array<{ label: string; virtualPath: string }>;
+  entries: NestedArchiveEntry[];
+  loading: boolean;
+  error: string | null;
+} | null>(null);
+
+function isInspectableNestedArchive(entry: ExtFolderEntryNode): boolean {
+  if (isPureDir(entry)) return false;
+  const hasArchFlag = Boolean(entry.isArchive || NESTED_ARCHIVE_NAME_RE.test(entry.name));
+  if (!hasArchFlag) return false;
+  return Boolean(entry.left || entry.right);
+}
+
+async function openNestedArchiveInspector(virtualPath: string, label: string, pushToStack = false) {
+  const prevStack = pushToStack && nestedArchiveModal.value ? nestedArchiveModal.value.stack : [];
+  const nextStack = [...prevStack, { label, virtualPath }];
+  nestedArchiveModal.value = {
+    stack: nextStack,
+    entries: [],
+    loading: true,
+    error: null,
+  };
+  try {
+    const list = await listNestedArchiveEntries(virtualPath, archivePassword.value);
+    if (!nestedArchiveModal.value) return;
+    nestedArchiveModal.value = {
+      stack: nextStack,
+      entries: list,
+      loading: false,
+      error: null,
+    };
+  } catch (err) {
+    if (!nestedArchiveModal.value) return;
+    nestedArchiveModal.value = {
+      stack: nextStack,
+      entries: [],
+      loading: false,
+      error: String(err),
+    };
+  }
+}
+
+async function navigateNestedArchiveBreadcrumb(index: number) {
+  const modal = nestedArchiveModal.value;
+  if (!modal || index < 0 || index >= modal.stack.length) return;
+  const target = modal.stack[index];
+  const truncated = modal.stack.slice(0, index);
+  nestedArchiveModal.value = {
+    stack: [...truncated, target],
+    entries: [],
+    loading: true,
+    error: null,
+  };
+  try {
+    const list = await listNestedArchiveEntries(target.virtualPath, archivePassword.value);
+    if (!nestedArchiveModal.value) return;
+    nestedArchiveModal.value = {
+      stack: [...truncated, target],
+      entries: list,
+      loading: false,
+      error: null,
+    };
+  } catch (err) {
+    if (!nestedArchiveModal.value) return;
+    nestedArchiveModal.value = {
+      stack: [...truncated, target],
+      entries: [],
+      loading: false,
+      error: String(err),
+    };
+  }
+}
+
+async function openNestedEntryItem(item: NestedArchiveEntry) {
+  if (item.isDir) return;
+  if (item.isNestedArchive || NESTED_ARCHIVE_NAME_RE.test(item.relPath)) {
+    await openNestedArchiveInspector(item.fullVirtualPath, basename(item.relPath) || item.relPath, true);
+    return;
+  }
+  const kind = await detectSessionKind(item.fullVirtualPath, item.fullVirtualPath);
+  const finalKind: SessionKind = kind === 'folderCompare' ? 'textCompare' : kind;
+  emit('open-tab', finalKind, item.fullVirtualPath, '', basename(item.relPath) || item.relPath);
+  nestedArchiveModal.value = null;
+}
+
+// Background File Operations Queue with Pause / Resume / Cancel (B5)
+interface FileOpQueueTask {
+  label: string;
+  run: () => Promise<void>;
+}
+const opQueue = ref({
+  active: false,
+  paused: false,
+  cancelled: false,
+  title: '',
+  currentLabel: '',
+  completed: 0,
+  total: 0,
+  succeeded: 0,
+  errors: 0,
+});
+let opQueueResumeResolver: (() => void) | null = null;
+
+function pauseOpQueue() {
+  if (!opQueue.value.active || opQueue.value.paused) return;
+  opQueue.value = { ...opQueue.value, paused: true };
+}
+
+function resumeOpQueue() {
+  if (!opQueue.value.active || !opQueue.value.paused) return;
+  opQueue.value = { ...opQueue.value, paused: false };
+  const resolve = opQueueResumeResolver;
+  opQueueResumeResolver = null;
+  resolve?.();
+}
+
+function cancelOpQueue() {
+  if (!opQueue.value.active) return;
+  opQueue.value = { ...opQueue.value, paused: false, cancelled: true };
+  const resolve = opQueueResumeResolver;
+  opQueueResumeResolver = null;
+  resolve?.();
+}
+
+async function waitIfOpQueuePaused(): Promise<boolean> {
+  while (opQueue.value.paused && !opQueue.value.cancelled) {
+    await new Promise<void>((resolve) => {
+      opQueueResumeResolver = resolve;
+    });
+  }
+  return !opQueue.value.cancelled;
+}
+
+async function runQueuedFileOps(
+  title: string,
+  tasks: FileOpQueueTask[],
+): Promise<{ succeeded: number; errors: number; cancelled: boolean }> {
+  if (tasks.length === 0) return { succeeded: 0, errors: 0, cancelled: false };
+  if (opQueue.value.active) {
+    emit('notify', tr('已有文件操作任务正在进行，请稍候或先取消当前队列', 'Another file operation queue is already running'), 'info');
+    return { succeeded: 0, errors: 0, cancelled: true };
+  }
+  opQueue.value = {
+    active: true,
+    paused: false,
+    cancelled: false,
+    title,
+    currentLabel: tasks[0].label,
+    completed: 0,
+    total: tasks.length,
+    succeeded: 0,
+    errors: 0,
+  };
+  let succeeded = 0;
+  let errors = 0;
+  try {
+    for (let i = 0; i < tasks.length; i++) {
+      const okToContinue = await waitIfOpQueuePaused();
+      if (!okToContinue) break;
+      const task = tasks[i];
+      opQueue.value = { ...opQueue.value, currentLabel: task.label };
+      try {
+        await task.run();
+        succeeded++;
+      } catch (err) {
+        errors++;
+        emit('notify', `${task.label}: ${String(err)}`, 'error');
+      }
+      opQueue.value = {
+        ...opQueue.value,
+        completed: i + 1,
+        succeeded,
+        errors,
+      };
+    }
+    return { succeeded, errors, cancelled: opQueue.value.cancelled };
+  } finally {
+    const resolve = opQueueResumeResolver;
+    opQueueResumeResolver = null;
+    resolve?.();
+    opQueue.value = {
+      active: false,
+      paused: false,
+      cancelled: false,
+      title: '',
+      currentLabel: '',
+      completed: 0,
+      total: 0,
+      succeeded: 0,
+      errors: 0,
+    };
+  }
+}
 const isLeftRemote = computed(() => leftInput.value.trim().startsWith('remote://'));
 const isRightRemote = computed(() => rightInput.value.trim().startsWith('remote://'));
 const hasRemoteRoot = computed(() => isLeftRemote.value || isRightRemote.value);
@@ -425,7 +742,7 @@ const quickPreview = shallowRef<QuickPreviewState | null>(null);
 const quickPreviewHeight = ref(215);
 let previewSeq = 0;
 
-// Manual cross-name Compare To... pin (Beyond Compare "Compare To")
+// Manual cross-name Compare To... pin
 const pinnedCompareSource = ref<{
   side: 'left' | 'right';
   path: string;
@@ -480,6 +797,9 @@ function persistOptions() {
     'folderCompare.flattenView': flattenView.value,
     'folderCompare.comparePermissions': comparePermissions.value,
     'folderCompare.compareSymlinks': compareSymlinks.value,
+    'folderCompare.normalizeUnicodeFilenames': normalizeUnicodeFilenames.value,
+    'folderCompare.ignoreFolderStructure': ignoreFolderStructure.value,
+    'folderCompare.archiveCompareMode': archiveCompareMode.value,
   });
 }
 
@@ -558,17 +878,34 @@ const leftIsWritableArchive = computed(() => isWritableZipRoot(result.value?.lef
 const rightIsWritableArchive = computed(() => isWritableZipRoot(result.value?.rightRoot));
 const archiveWriteBusy = ref(false);
 
+function splitArchiveVirtualPath(
+  fullPath: string,
+  fallbackArchiveRoot?: string | null,
+  fallbackEntryRel?: string | null,
+): { archivePath: string; entryRel: string } | null {
+  const idx = fullPath.lastIndexOf('!/');
+  if (idx > 0) {
+    const archivePath = fullPath.slice(0, idx);
+    const entryRel = fullPath.slice(idx + 2).replace(/^\/+/, '');
+    if (archivePath && entryRel) return { archivePath, entryRel };
+  }
+  if (fallbackArchiveRoot && fallbackEntryRel) {
+    return { archivePath: fallbackArchiveRoot, entryRel: fallbackEntryRel.replace(/^\/+/, '') };
+  }
+  return null;
+}
+
 const selectedWritableToRight = computed(() =>
   rightIsWritableArchive.value
     ? selectedEntries.value.filter(
-        (e) => !isPureDirEntry(e) && Boolean(e.left && !e.left.isDir && !e.left.isArchiveEntry),
+        (e) => !isPureDirEntry(e) && Boolean(e.left && !e.left.isDir),
       )
     : [],
 );
 const selectedWritableToLeft = computed(() =>
   leftIsWritableArchive.value
     ? selectedEntries.value.filter(
-        (e) => !isPureDirEntry(e) && Boolean(e.right && !e.right.isDir && !e.right.isArchiveEntry),
+        (e) => !isPureDirEntry(e) && Boolean(e.right && !e.right.isDir),
       )
     : [],
 );
@@ -586,6 +923,7 @@ const selectedArchiveDeletableRight = computed(() =>
 async function writeSelectedToArchive(targetSide: 'left' | 'right', singleEntry?: ExtFolderEntryNode) {
   if (!result.value || archiveWriteBusy.value) return;
   const archivePath = targetSide === 'right' ? result.value.rightRoot : result.value.leftRoot;
+  const sourceRoot = targetSide === 'right' ? result.value.leftRoot : result.value.rightRoot;
   if (!isWritableZipRoot(archivePath)) return;
   const candidates = singleEntry
     ? [singleEntry]
@@ -595,25 +933,39 @@ async function writeSelectedToArchive(targetSide: 'left' | 'right', singleEntry?
   const eligible = candidates.filter((e) => {
     if (isPureDirEntry(e)) return false;
     const srcMeta = targetSide === 'right' ? e.left : e.right;
-    return Boolean(srcMeta && !srcMeta.isDir && !srcMeta.isArchiveEntry);
+    return Boolean(srcMeta && !srcMeta.isDir);
   });
   if (eligible.length === 0) return;
 
+  const ops: ZipBatchOp[] = [];
+  for (const e of eligible) {
+    const srcMeta = targetSide === 'right' ? e.left : e.right;
+    if (!srcMeta) continue;
+    if (srcMeta.isArchiveEntry) {
+      const parsed = splitArchiveVirtualPath(srcMeta.fullPath, sourceRoot, e.relPath);
+      if (!parsed) continue;
+      ops.push({
+        kind: 'copyFromArchive',
+        srcArchivePath: parsed.archivePath,
+        srcEntryRel: parsed.entryRel,
+        srcPassword: archivePassword.value ?? null,
+        dstEntryRel: e.relPath,
+      });
+    } else {
+      ops.push({
+        kind: 'copyFromLocal',
+        srcPath: srcMeta.fullPath,
+        entryRel: e.relPath,
+      });
+    }
+  }
+  if (ops.length === 0) return;
+
   archiveWriteBusy.value = true;
   try {
-    let lastPreserved = 0;
-    let writtenCount = 0;
-    for (const e of eligible) {
-      const srcMeta = targetSide === 'right' ? e.left : e.right;
-      if (!srcMeta) continue;
-      const summary = await copyFileIntoArchive(srcMeta.fullPath, archivePath, e.relPath);
-      lastPreserved = summary.entriesPreserved;
-      writtenCount++;
-    }
-    if (writtenCount > 0) {
-      emit('notify', t('folder.adv.archiveWriteDone', { preserved: lastPreserved }), 'success');
-      await runCompare();
-    }
+    const summary = await applyArchiveBatchOps(archivePath, ops);
+    emit('notify', t('folder.adv.archiveWriteDone', { preserved: summary.entriesPreserved }), 'success');
+    await runCompare();
   } catch (err) {
     emit('notify', String(err), 'error');
   } finally {
@@ -649,19 +1001,16 @@ async function deleteSelectedFromArchive(targetSide: 'left' | 'right', singleEnt
   });
   if (!ok) return;
 
+  const ops: ZipBatchOp[] = eligible.map((e) => ({
+    kind: 'delete',
+    entryRel: e.relPath,
+  }));
+
   archiveWriteBusy.value = true;
   try {
-    let lastPreserved = 0;
-    let deletedCount = 0;
-    for (const e of eligible) {
-      const summary = await deleteArchiveEntry(archivePath, e.relPath);
-      lastPreserved = summary.entriesPreserved;
-      deletedCount++;
-    }
-    if (deletedCount > 0) {
-      emit('notify', t('folder.adv.archiveWriteDone', { preserved: lastPreserved }), 'success');
-      await runCompare();
-    }
+    const summary = await applyArchiveBatchOps(archivePath, ops);
+    emit('notify', t('folder.adv.archiveWriteDone', { preserved: summary.entriesPreserved }), 'success');
+    await runCompare();
   } catch (err) {
     emit('notify', String(err), 'error');
   } finally {
@@ -717,6 +1066,13 @@ async function hydrateStoreMetadata() {
     }
     if (typeof prefs.timestampToleranceSecs === 'number') {
       storeTimestampTolerance.value = prefs.timestampToleranceSecs;
+    }
+    if (Array.isArray(prefs.alignmentOverrides) && alignmentOverrides.value.length === 0) {
+      alignmentOverrides.value = (prefs.alignmentOverrides as AlignmentOverrideRule[]).map((r) => ({
+        leftPattern: String(r.leftPattern ?? ''),
+        rightPattern: String(r.rightPattern ?? ''),
+        enabled: r.enabled !== false,
+      }));
     }
     savedPresets.value = Array.isArray(store.folderFilterPresets) ? store.folderFilterPresets : [];
   } catch {
@@ -776,7 +1132,19 @@ let compareAbortCtrl: AbortController | null = null;
 const searchInputEl = ref<HTMLInputElement | null>(null);
 const compareProgress = ref<{ done: number; total: number; current: string } | null>(null);
 
+function makeScanJobId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `fc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
 function cancelCompare() {
+  const jobId = activeScanJobId.value;
+  activeScanJobId.value = null;
+  if (jobId) {
+    void cancelScanJob(jobId);
+  }
   if (compareAbortCtrl) {
     compareAbortCtrl.abort();
     compareAbortCtrl = null;
@@ -784,6 +1152,7 @@ function cancelCompare() {
   compareSeq++;
   loading.value = false;
   compareProgress.value = null;
+  scanScannedCount.value = 0;
   emit('status', tr('已取消文件夹扫描', 'Folder scan cancelled'));
   emit('notify', tr('已取消当前文件夹扫描', 'Cancelled folder scan'), 'info');
 }
@@ -794,12 +1163,17 @@ async function runCompare(runOpts: { silent?: boolean; fromPasswordRetry?: boole
   const l = runOpts.silent && result.value ? result.value.leftRoot : leftInput.value.trim();
   const r = runOpts.silent && result.value ? result.value.rightRoot : rightInput.value.trim();
   if (!l || !r) return false;
+  if (activeScanJobId.value) {
+    void cancelScanJob(activeScanJobId.value);
+    activeScanJobId.value = null;
+  }
   if (compareAbortCtrl) {
     compareAbortCtrl.abort();
     compareAbortCtrl = null;
   }
   const abortCtrl = new AbortController();
   compareAbortCtrl = abortCtrl;
+  const jobId = makeScanJobId();
   const rootsChanged =
     !result.value ||
     normPath(result.value.leftRoot) !== normPath(l) ||
@@ -809,14 +1183,19 @@ async function runCompare(runOpts: { silent?: boolean; fromPasswordRetry?: boole
   }
   if (!runOpts.silent) {
     emit('update-paths', l, r);
+    activeScanJobId.value = jobId;
     loading.value = true;
     compareProgress.value = null;
+    scanScannedCount.value = 0;
     emit('status', tr('正在对比文件夹...', 'Comparing folders...'));
   }
   const seq = ++compareSeq;
   try {
     const { include, exclude } = parseMasks(maskInput.value);
     const attrBounds = normalizeAttrFilterBounds(attrFilter.value);
+    const activeOverrides = alignmentOverrides.value.filter(
+      (rule) => rule.leftPattern.trim() && rule.rightPattern.trim(),
+    );
     const opts: ExtFolderCompareOptions = {
       criteria: criteria.value,
       timestampToleranceSecs: effectiveToleranceSecs.value,
@@ -833,6 +1212,15 @@ async function runCompare(runOpts: { silent?: boolean; fromPasswordRetry?: boole
       maxSizeBytes: attrBounds.maxSizeBytes,
       modifiedAfterMs: attrBounds.modifiedAfterMs,
       modifiedBeforeMs: attrBounds.modifiedBeforeMs,
+      alignmentOverrides: activeOverrides,
+      manualAlignments: manualAlignments.value,
+      normalizeUnicodeFilenames: normalizeUnicodeFilenames.value,
+      ignoreFolderStructure: ignoreFolderStructure.value,
+      contentIncludeKeyword: contentIncludeKeyword.value.trim() || null,
+      contentExcludeKeyword: contentExcludeKeyword.value.trim() || null,
+      contentKeywordCaseSensitive: contentKeywordCaseSensitive.value,
+      archiveCompareMode: archiveCompareMode.value,
+      ignoredRelPaths: ignoredRelPaths.value,
       textRules: {
         ignoreCase: false,
         whitespace: 'exact',
@@ -846,8 +1234,10 @@ async function runCompare(runOpts: { silent?: boolean; fromPasswordRetry?: boole
     };
     const nextRes = (await compareFolders(l, r, opts, {
       signal: abortCtrl.signal,
+      jobId,
       onScanProgress: (scanned: number) => {
         if (seq !== compareSeq || runOpts.silent) return;
+        scanScannedCount.value = scanned;
         emit('status', t('msg.folder.scanningProgress', { count: scanned }));
       },
       onProgress: (done, total, currentRel) => {
@@ -946,7 +1336,9 @@ async function runCompare(runOpts: { silent?: boolean; fromPasswordRetry?: boole
     }
     if (seq === compareSeq && !runOpts.silent) {
       loading.value = false;
+      activeScanJobId.value = null;
       compareProgress.value = null;
+      scanScannedCount.value = 0;
     }
   }
 }
@@ -1429,6 +1821,22 @@ async function jumpToRel(targetRel: string) {
 
 function selectRow(entry: ExtFolderEntryNode, ev: MouseEvent) {
   ctxMenu.value = null;
+  if (alignPickLeftRel.value) {
+    if (!isPureDir(entry) && entry.right && !entry.left) {
+      const leftRel = alignPickLeftRel.value;
+      const rightRel = entry.relPath;
+      manualAlignments.value = [
+        ...manualAlignments.value.filter((p) => p.leftRel !== leftRel && p.rightRel !== rightRel),
+        { leftRel, rightRel },
+      ];
+      alignPickLeftRel.value = null;
+      emit('notify', tr('已添加手动对齐配对：', 'Added manual alignment pair: ') + `${leftRel} ↔ ${rightRel}`, 'success');
+      void runCompare();
+    } else {
+      emit('notify', tr('请点击一个仅存在于右侧的文件以完成对齐', 'Click a right-only file to complete manual alignment'), 'info');
+    }
+    return;
+  }
   const next = new Set(selectedRels.value);
 
   if (ev.shiftKey && activeRel.value) {
@@ -1977,41 +2385,105 @@ async function copySelected(direction: 'lr' | 'rl') {
     return;
   }
 
+  const res = result.value;
   const topLevel = dedupeTopLevelEntries(selectedEntries.value);
-  let copied = 0;
+  const tasks: FileOpQueueTask[] = [];
   for (const e of topLevel) {
-    try {
-      if (direction === 'lr' && e.left) {
-        if (e.left.isArchiveEntry && e.left.isDir) {
-          emit(
-            'notify',
-            t('msg.folder.extractArchiveDirUnsupported', { name: e.name }),
-            'info',
-          );
-          continue;
-        }
-        const dst = e.right?.fullPath || joinChild(result.value.rightRoot, e.relPath);
-        await copyPath(e.left.fullPath, dst);
-        copied++;
-      } else if (direction === 'rl' && e.right) {
-        if (e.right.isArchiveEntry && e.right.isDir) {
-          emit(
-            'notify',
-            t('msg.folder.extractArchiveDirUnsupported', { name: e.name }),
-            'info',
-          );
-          continue;
-        }
-        const dst = e.left?.fullPath || joinChild(result.value.leftRoot, e.relPath);
-        await copyPath(e.right.fullPath, dst);
-        copied++;
+    if (direction === 'lr' && e.left) {
+      if (e.left.isArchiveEntry && e.left.isDir) {
+        emit('notify', t('msg.folder.extractArchiveDirUnsupported', { name: e.name }), 'info');
+        continue;
       }
-    } catch (err) {
-      emit('notify', t('msg.folder.copyFailed', { name: e.name, error: String(err) }), 'error');
+      const src = e.left.fullPath;
+      const dst = e.right?.fullPath || joinChild(res.rightRoot, e.relPath);
+      tasks.push({
+        label: e.relPath,
+        run: async () => {
+          await copyPath(src, dst);
+        },
+      });
+    } else if (direction === 'rl' && e.right) {
+      if (e.right.isArchiveEntry && e.right.isDir) {
+        emit('notify', t('msg.folder.extractArchiveDirUnsupported', { name: e.name }), 'info');
+        continue;
+      }
+      const src = e.right.fullPath;
+      const dst = e.left?.fullPath || joinChild(res.leftRoot, e.relPath);
+      tasks.push({
+        label: e.relPath,
+        run: async () => {
+          await copyPath(src, dst);
+        },
+      });
     }
   }
-  if (copied > 0) {
-    emit('notify', t('msg.folder.copiedItems', { count: copied }), 'success');
+  if (tasks.length === 0) return;
+  const title = direction === 'lr' ? tr('复制文件 (左 → 右)', 'Copy Files (L → R)') : tr('复制文件 (右 → 左)', 'Copy Files (R → L)');
+  const { succeeded, cancelled } = await runQueuedFileOps(title, tasks);
+  if (succeeded > 0) {
+    emit(
+      'notify',
+      cancelled
+        ? tr('操作已取消，已完成复制项数：', 'Queue cancelled; copied items: ') + String(succeeded)
+        : t('msg.folder.copiedItems', { count: succeeded }),
+      cancelled ? 'info' : 'success',
+    );
+    await runCompare();
+  }
+}
+
+async function moveSelected(direction: 'lr' | 'rl') {
+  if (!result.value || selectedEntries.value.length === 0) return;
+  if (result.value.leftIsArchive || result.value.rightIsArchive) {
+    emit('notify', tr('压缩包不支持直接移动文件，请使用复制或写入压缩包', 'Move is not supported across archives; use Copy or Write to Archive instead'), 'error');
+    return;
+  }
+
+  const res = result.value;
+  const topLevel = dedupeTopLevelEntries(selectedEntries.value);
+  const tasks: FileOpQueueTask[] = [];
+  for (const e of topLevel) {
+    if (direction === 'lr' && e.left && !e.left.isArchiveEntry) {
+      const src = e.left.fullPath;
+      const dst = e.right?.fullPath || joinChild(res.rightRoot, e.relPath);
+      tasks.push({
+        label: e.relPath,
+        run: async () => {
+          await movePath(src, dst);
+        },
+      });
+    } else if (direction === 'rl' && e.right && !e.right.isArchiveEntry) {
+      const src = e.right.fullPath;
+      const dst = e.left?.fullPath || joinChild(res.leftRoot, e.relPath);
+      tasks.push({
+        label: e.relPath,
+        run: async () => {
+          await movePath(src, dst);
+        },
+      });
+    }
+  }
+  if (tasks.length === 0) return;
+  const ok = await appConfirm(
+    (direction === 'lr'
+      ? tr('确定将选中项从左侧移动到右侧？（源侧将被移除）', 'Move selected items from Left to Right? (Source items will be removed)')
+      : tr('确定将选中项从右侧移动到左侧？（源侧将被移除）', 'Move selected items from Right to Left? (Source items will be removed)'))
+      + `\n${tasks.slice(0, 5).map((item) => item.label).join('\n')}`,
+    {
+      title: tr('移动到对侧', 'Move to Other Side'),
+      danger: true,
+    },
+  );
+  if (!ok) return;
+
+  const title = direction === 'lr' ? tr('移动文件 (左 → 右)', 'Move Files (L → R)') : tr('移动文件 (右 → 左)', 'Move Files (R → L)');
+  const { succeeded, cancelled } = await runQueuedFileOps(title, tasks);
+  if (succeeded > 0) {
+    emit(
+      'notify',
+      (cancelled ? tr('移动已取消，已完成项数：', 'Move cancelled; moved items: ') : tr('已移动项数：', 'Moved items: ')) + String(succeeded),
+      cancelled ? 'info' : 'success',
+    );
     await runCompare();
   }
 }
@@ -2025,9 +2497,8 @@ async function deleteSelected(side: 'left' | 'right') {
 
   const topLevel = dedupeTopLevelEntries(selectedEntries.value);
   const targets = topLevel
-    .map((e) => (side === 'left' ? e.left : e.right))
-    .filter((m): m is SideFileMeta => Boolean(m && !m.isArchiveEntry))
-    .map((m) => m.fullPath);
+    .map((e) => ({ rel: e.relPath, meta: side === 'left' ? e.left : e.right }))
+    .filter((item): item is { rel: string; meta: SideFileMeta } => Boolean(item.meta && !item.meta.isArchiveEntry));
 
   if (targets.length === 0) {
     emit('notify', tr('选中项在该侧没有可删除的本地文件', 'No deletable local items on that side'), 'info');
@@ -2037,7 +2508,7 @@ async function deleteSelected(side: 'left' | 'right') {
   const permanent = effectivePermanentDelete.value;
   if (effectiveConfirmDelete.value) {
     const sideName = side === 'left' ? tr('左侧', 'left') : tr('右侧', 'right');
-    const preview = targets.slice(0, 5).join('\n');
+    const preview = targets.slice(0, 5).map((item) => item.meta.fullPath).join('\n');
     const promptMsg = permanent
       ? t('msg.folder.deletePermanentConfirm', { side: sideName, count: targets.length, preview })
       : t('msg.folder.deleteTrashConfirm', { side: sideName, count: targets.length, preview });
@@ -2047,21 +2518,20 @@ async function deleteSelected(side: 'left' | 'right') {
     }))) return;
   }
 
-  let count = 0;
-  for (const p of targets) {
-    try {
-      await deletePath(p, permanent);
-      count++;
-    } catch (err) {
-      emit('notify', String(err), 'error');
-    }
-  }
-  if (count > 0) {
+  const tasks: FileOpQueueTask[] = targets.map((item) => ({
+    label: item.rel,
+    run: async () => {
+      await deletePath(item.meta.fullPath, permanent);
+    },
+  }));
+  const title = side === 'left' ? tr('删除左侧文件', 'Delete Left Files') : tr('删除右侧文件', 'Delete Right Files');
+  const { succeeded } = await runQueuedFileOps(title, tasks);
+  if (succeeded > 0) {
     emit(
       'notify',
       permanent
-        ? t('msg.folder.deletedPermanent', { count })
-        : t('msg.folder.movedToTrash', { count }),
+        ? t('msg.folder.deletedPermanent', { count: succeeded })
+        : t('msg.folder.movedToTrash', { count: succeeded }),
       'success',
     );
     await runCompare();
@@ -2114,11 +2584,27 @@ async function copyFullPathToClipboard(path: string, sideLabel: string) {
   }
 }
 
+function parseRemoteUri(raw: string): { profileId: string; subPath: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('remote://')) return null;
+  const rest = trimmed.slice('remote://'.length);
+  const slashIdx = rest.indexOf('/');
+  if (slashIdx < 0) {
+    return rest.trim() ? { profileId: rest.trim(), subPath: '' } : null;
+  }
+  const profileId = rest.slice(0, slashIdx).trim();
+  const subPath = rest.slice(slashIdx + 1).replace(/^\/+|\/+$/g, '');
+  if (!profileId) return null;
+  return { profileId, subPath };
+}
+
 async function renameSideEntry(entry: ExtFolderEntryNode, side: 'left' | 'right') {
   const meta = side === 'left' ? entry.left : entry.right;
   if (!meta) return;
-  if (meta.isArchiveEntry) {
-    emit('notify', tr('暂不支持直接重命名压缩包内条目', 'Cannot rename entries inside archives'), 'error');
+  const sideRoot = side === 'left' ? result.value?.leftRoot : result.value?.rightRoot;
+  const isZipEntry = Boolean(meta.isArchiveEntry);
+  if (isZipEntry && !isWritableZipRoot(sideRoot)) {
+    emit('notify', tr('该压缩包格式不支持原地重命名，仅支持标准 ZIP/JAR 等格式', 'In-place rename is only supported for writable ZIP archives'), 'error');
     return;
   }
   const sideLabel = side === 'left' ? t('leftSide') : t('rightSide');
@@ -2135,11 +2621,56 @@ async function renameSideEntry(entry: ExtFolderEntryNode, side: 'left' | 'right'
     return;
   }
   try {
+    if (isZipEntry && sideRoot) {
+      const parsed = splitArchiveVirtualPath(meta.fullPath, sideRoot, entry.relPath);
+      const oldInner = parsed?.entryRel ?? entry.relPath;
+      const parentPrefix = oldInner.includes('/') ? oldInner.slice(0, oldInner.lastIndexOf('/')) : '';
+      const newInner = parentPrefix ? `${parentPrefix}/${newName}` : newName;
+      await renameArchiveEntry(sideRoot, oldInner, newInner);
+      emit('notify', t('msg.folder.renamedTo', { name: newName }), 'success');
+      await runCompare();
+      return;
+    }
+    const remoteParsed = parseRemoteUri(meta.fullPath);
+    if (remoteParsed && remoteParsed.subPath) {
+      const parentPrefix = remoteParsed.subPath.includes('/')
+        ? remoteParsed.subPath.slice(0, remoteParsed.subPath.lastIndexOf('/'))
+        : '';
+      const newSubPath = parentPrefix ? `${parentPrefix}/${newName}` : newName;
+      await renameRemoteEntry(remoteParsed.profileId, remoteParsed.subPath, newSubPath);
+      emit('notify', t('msg.folder.renamedTo', { name: newName }), 'success');
+      await runCompare();
+      return;
+    }
     const renamed = await renamePath(meta.fullPath, newName);
     emit('notify', t('msg.folder.renamedTo', { name: basename(renamed) }), 'success');
     await runCompare();
   } catch (err) {
     emit('notify', t('msg.folder.renameFailed', { error: String(err) }), 'error');
+  }
+}
+
+const linkedHtmlBusy = ref(false);
+async function exportLinkedHtmlBundle() {
+  if (!result.value || linkedHtmlBusy.value) return;
+  linkedHtmlBusy.value = true;
+  try {
+    const rep = await exportLinkedFolderHtmlReport(
+      result.value as unknown as FolderCompareResult,
+      localeTag(),
+    );
+    if (rep) {
+      emit(
+        'notify',
+        tr('已导出关联 HTML 报告包：', 'Exported linked HTML report bundle: ')
+          + `${rep.indexHtmlPath} (${rep.generatedFileReports}/${rep.totalEntries})`,
+        'success',
+      );
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    linkedHtmlBusy.value = false;
   }
 }
 
@@ -2176,10 +2707,20 @@ function openContextMenu(entry: ExtFolderEntryNode, ev: MouseEvent) {
     activeRel.value = entry.relPath;
   }
   const menuW = 240;
-  const menuH = 420;
-  const x = Math.max(6, Math.min(ev.clientX, window.innerWidth - menuW));
-  const y = Math.max(6, Math.min(ev.clientY, window.innerHeight - menuH));
+  const estH = Math.min(560, window.innerHeight - 16);
+  const x = Math.max(8, Math.min(ev.clientX, window.innerWidth - menuW - 8));
+  const y = Math.max(8, Math.min(ev.clientY, window.innerHeight - estH - 8));
   ctxMenu.value = { x, y, entry };
+  void nextTick(() => {
+    const el = document.querySelector<HTMLElement>('.fc-ctx-menu');
+    if (!el || !ctxMenu.value) return;
+    const rect = el.getBoundingClientRect();
+    const clampedX = Math.max(8, Math.min(ctxMenu.value.x, window.innerWidth - rect.width - 8));
+    const clampedY = Math.max(8, Math.min(ctxMenu.value.y, window.innerHeight - rect.height - 8));
+    if (clampedX !== ctxMenu.value.x || clampedY !== ctxMenu.value.y) {
+      ctxMenu.value = { ...ctxMenu.value, x: clampedX, y: clampedY };
+    }
+  });
 }
 
 function statusLabel(st: ExtFolderDiffStatus): string {
@@ -2204,7 +2745,10 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
     ctxMenu.value = null;
     presetsOpen.value = false;
+    rulesPanelOpen.value = false;
     mtpOpen.value = false;
+    alignPickLeftRel.value = null;
+    if (nestedArchiveModal.value) nestedArchiveModal.value = null;
   } else if (ev.key === 'F7' && result.value) {
     ev.preventDefault();
     void jumpDiffFile(ev.shiftKey ? -1 : 1);
@@ -2224,6 +2768,11 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (activeScanJobId.value) {
+    void cancelScanJob(activeScanJobId.value);
+    activeScanJobId.value = null;
+  }
+  cancelOpQueue();
   compareAbortCtrl?.abort();
   compareAbortCtrl = null;
   window.removeEventListener('keydown', onGlobalKeyDown);
@@ -2246,7 +2795,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="session-view" @click="ctxMenu = null; presetsOpen = false; mtpOpen = false">
+  <div ref="rootRef" class="session-view" @click="ctxMenu = null; presetsOpen = false; rulesPanelOpen = false; mtpOpen = false">
     <!-- Action Toolbar -->
     <div class="session-toolbar">
       <button class="btn primary" :disabled="loading || !leftInput || !rightInput" @click="runCompare()">
@@ -2254,7 +2803,7 @@ onBeforeUnmount(() => {
         {{ loading && compareProgress ? `${Math.round((compareProgress.done / Math.max(1, compareProgress.total)) * 100)}%` : t('compare') }}
       </button>
       <button v-if="loading" class="btn sm danger" :title="tr('中止正在进行的文件夹扫描', 'Cancel folder scan')" @click="cancelCompare">
-        <Icon name="close" :size="12" /> {{ tr('取消扫描', 'Cancel') }}
+        <Icon name="close" :size="12" /> {{ tr('取消扫描', 'Cancel Scan') }}
       </button>
       <button class="btn" @click="swapSides" :title="t('swap')" :aria-label="t('swap')">
         <Icon name="swap" :size="14" />
@@ -2420,6 +2969,145 @@ onBeforeUnmount(() => {
           <div class="fc-preset-row">
             <button class="fc-preset-apply" @click="maskInput = ''; presetsOpen = false; runCompare()">
               <span class="fc-preset-name">{{ tr('清除掩码（全部文件）', 'Clear Masks (All Files)') }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Compare Rules & Alignment Popover (B1/B2/B3/B5/B7/B17) -->
+      <div class="fc-mask-group" @click.stop>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-fc-rules-panel"
+          :class="{ active: rulesPanelOpen || activeRuleBadgeCount > 0 }"
+          :title="tr('比较规则、对齐覆盖、编码规范化、忽略目录结构与内容关键词过滤', 'Compare rules, alignment overrides, Unicode normalization, ignore structure & content keyword filters')"
+          @click="rulesPanelOpen = !rulesPanelOpen; presetsOpen = false; mtpOpen = false"
+        >
+          <Icon name="sliders" :size="12" />
+          {{ tr('规则与对齐', 'Rules & Alignment') }}
+          <span v-if="activeRuleBadgeCount > 0" class="fc-pill-count">{{ activeRuleBadgeCount }}</span>
+        </button>
+
+        <div v-if="rulesPanelOpen" class="fc-rules-popover" data-testid="fc-rules-popover" @click.stop>
+          <div class="fc-preset-section-title">{{ tr('目录与归档比对规则', 'Folder & Archive Rules') }}</div>
+          <label class="fc-preset-check">
+            <input
+              v-model="normalizeUnicodeFilenames"
+              type="checkbox"
+              data-testid="chk-fc-normalize-unicode"
+              @change="persistOptions(); if (leftInput && rightInput) runCompare()"
+            />
+            {{ tr('Unicode 文件名规范化 (NFC/NFD)', 'Normalize Unicode Filenames (NFC/NFD)') }}
+          </label>
+          <label class="fc-preset-check">
+            <input
+              v-model="ignoreFolderStructure"
+              type="checkbox"
+              data-testid="chk-fc-ignore-structure"
+              @change="persistOptions(); if (leftInput && rightInput) runCompare()"
+            />
+            {{ tr('忽略文件夹结构（跨目录按文件名匹配）', 'Ignore Folder Structure (Match by Filename)') }}
+          </label>
+          <div class="fc-rules-row">
+            <span class="fc-rules-label">{{ tr('压缩包比对模式', 'Archive Compare Mode') }}</span>
+            <select
+              v-model="archiveCompareMode"
+              class="select"
+              data-testid="select-fc-archive-mode"
+              @change="persistOptions(); if (leftInput && rightInput) runCompare()"
+            >
+              <option value="expand">{{ tr('展开压缩包', 'Expand') }}</option>
+              <option value="binary">{{ tr('按二进制比对', 'Binary') }}</option>
+              <option value="documentText">{{ tr('提取文档文本', 'Document Text') }}</option>
+            </select>
+          </div>
+
+          <div class="fc-preset-section-title">{{ tr('文件内容关键词过滤', 'Content Keyword Filter') }}</div>
+          <div class="fc-rules-grid">
+            <input
+              v-model="contentIncludeKeyword"
+              class="input mono"
+              data-testid="input-fc-content-include"
+              :placeholder="tr('包含关键词...', 'Include keyword...')"
+              @keydown.enter="runCompare()"
+            />
+            <input
+              v-model="contentExcludeKeyword"
+              class="input mono"
+              data-testid="input-fc-content-exclude"
+              :placeholder="tr('排除关键词...', 'Exclude keyword...')"
+              @keydown.enter="runCompare()"
+            />
+          </div>
+          <label class="fc-preset-check">
+            <input v-model="contentKeywordCaseSensitive" type="checkbox" />
+            {{ tr('关键词区分大小写', 'Case-sensitive keyword match') }}
+          </label>
+
+          <div class="fc-preset-section-title">{{ tr('文件名对齐覆盖规则', 'Alignment Override Rules') }}</div>
+          <div class="fc-rules-add-row">
+            <input
+              v-model="newAlignLeftPattern"
+              class="input mono"
+              data-testid="input-fc-align-left"
+              placeholder="*.ts"
+              @keydown.enter="addAlignmentOverride"
+            />
+            <span>→</span>
+            <input
+              v-model="newAlignRightPattern"
+              class="input mono"
+              data-testid="input-fc-align-right"
+              placeholder="*.js"
+              @keydown.enter="addAlignmentOverride"
+            />
+            <button type="button" class="btn sm primary" data-testid="btn-fc-add-align-override" @click="addAlignmentOverride">+</button>
+          </div>
+          <div v-if="alignmentOverrides.length > 0" class="fc-rules-list">
+            <div v-for="(rule, idx) in alignmentOverrides" :key="`ov-${idx}`" class="fc-rule-item">
+              <input type="checkbox" :checked="rule.enabled" @change="toggleAlignmentOverride(idx)" />
+              <span class="mono fc-rule-pat">{{ rule.leftPattern }} → {{ rule.rightPattern }}</span>
+              <button type="button" class="fc-preset-del" :aria-label="tr('删除规则', 'Remove rule')" @click="removeAlignmentOverride(idx)">
+                <Icon name="close" :size="11" />
+              </button>
+            </div>
+          </div>
+
+          <template v-if="manualAlignments.length > 0">
+            <div class="fc-preset-section-title">
+              {{ tr('手动对齐配对', 'Manual Alignments') }} ({{ manualAlignments.length }})
+            </div>
+            <div class="fc-rules-list">
+              <div v-for="(pair, idx) in manualAlignments" :key="`ma-${idx}`" class="fc-rule-item">
+                <span class="mono fc-rule-pat">{{ pair.leftRel }} ↔ {{ pair.rightRel }}</span>
+                <button type="button" class="fc-preset-del" :aria-label="tr('移除对齐', 'Remove alignment')" @click="removeManualAlignment(idx)">
+                  <Icon name="close" :size="11" />
+                </button>
+              </div>
+            </div>
+            <button type="button" class="btn xs ghost" @click="clearManualAlignments">
+              {{ tr('清除全部手动对齐', 'Clear Manual Alignments') }}
+            </button>
+          </template>
+
+          <template v-if="ignoredRelPaths.length > 0">
+            <div class="fc-preset-section-title">
+              {{ tr('本次会话已忽略项', 'Session Ignored Items') }} ({{ ignoredRelPaths.length }})
+            </div>
+            <button type="button" class="btn xs ghost" @click="clearIgnoredRelPaths">
+              {{ tr('清除会话忽略', 'Clear Session Ignored') }}
+            </button>
+          </template>
+
+          <div class="fc-rules-foot">
+            <button
+              type="button"
+              class="btn sm primary"
+              :disabled="!leftInput || !rightInput"
+              @click="rulesPanelOpen = false; runCompare()"
+            >
+              {{ tr('应用并重新比对', 'Apply & Compare') }}
             </button>
           </div>
         </div>
@@ -2653,6 +3341,16 @@ onBeforeUnmount(() => {
         <Icon name="download" :size="13" />
         {{ t('exportHtml') }}
       </button>
+      <button
+        class="btn sm"
+        data-testid="btn-fc-export-linked-html"
+        :disabled="!result || linkedHtmlBusy"
+        :title="tr('导出包含逐文件差异钻取页的完整 HTML 报告包', 'Export linked HTML folder report bundle with per-file diff pages')"
+        @click="exportLinkedHtmlBundle"
+      >
+        <Icon name="download" :size="13" />
+        {{ tr('导出关联 HTML 报告包', 'Export Linked HTML Bundle') }}
+      </button>
       <button class="btn sm" :disabled="!result" @click="exportCsvReport">
         <Icon name="download" :size="13" />
         {{ t('exportCsv') }}
@@ -2704,6 +3402,88 @@ onBeforeUnmount(() => {
           <Icon name="archive" :size="13" />
         </button>
       </div>
+    </div>
+
+    <!-- Scanning Progress Banner (A6) -->
+    <div v-if="loading" class="fc-scan-banner" data-testid="fc-scan-banner" role="status">
+      <span class="fc-scan-spinner" aria-hidden="true" />
+      <span class="fc-scan-text">
+        <template v-if="compareProgress && compareProgress.total > 0">
+          {{ tr('正在对比文件：', 'Comparing files: ') }}
+          {{ compareProgress.done }} / {{ compareProgress.total }}
+          ({{ Math.round((compareProgress.done / Math.max(1, compareProgress.total)) * 100) }}%)
+          <span v-if="compareProgress.current" class="mono fc-scan-cur"> · {{ compareProgress.current }}</span>
+        </template>
+        <template v-else-if="scanScannedCount > 0">
+          {{ tr('正在扫描目录条目：', 'Scanning entries: ') }}{{ scanScannedCount }}
+        </template>
+        <template v-else>
+          {{ tr('正在扫描文件夹...', 'Scanning folders...') }}
+        </template>
+      </span>
+      <button
+        type="button"
+        class="btn sm danger"
+        data-testid="btn-cancel-scan"
+        @click="cancelCompare"
+      >
+        <Icon name="close" :size="12" /> {{ tr('取消扫描', 'Cancel Scan') }}
+      </button>
+    </div>
+
+    <!-- Background File Operations Queue Bar (B5) -->
+    <div v-if="opQueue.active" class="fc-op-queue-bar" data-testid="folder-op-queue-bar" role="status">
+      <div class="fc-oq-info">
+        <strong>{{ opQueue.title }}</strong>
+        <span class="mono">{{ opQueue.completed }} / {{ opQueue.total }}</span>
+        <span v-if="opQueue.currentLabel" class="mono fc-oq-cur">{{ opQueue.currentLabel }}</span>
+        <span v-if="opQueue.paused" class="stat-pill amber">{{ tr('已暂停', 'Paused') }}</span>
+      </div>
+      <div class="fc-oq-track">
+        <div
+          class="fc-oq-fill"
+          :style="{ width: `${Math.round((opQueue.completed / Math.max(1, opQueue.total)) * 100)}%` }"
+        />
+      </div>
+      <div class="fc-oq-actions">
+        <button
+          v-if="!opQueue.paused"
+          type="button"
+          class="btn xs"
+          data-testid="btn-oq-pause"
+          @click="pauseOpQueue"
+        >
+          {{ tr('暂停', 'Pause') }}
+        </button>
+        <button
+          v-else
+          type="button"
+          class="btn xs primary"
+          data-testid="btn-oq-resume"
+          @click="resumeOpQueue"
+        >
+          {{ tr('继续', 'Resume') }}
+        </button>
+        <button
+          type="button"
+          class="btn xs danger"
+          data-testid="btn-oq-cancel"
+          @click="cancelOpQueue"
+        >
+          {{ tr('取消', 'Cancel') }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Alignment Pick Mode Banner (B1) -->
+    <div v-if="alignPickLeftRel" class="fc-align-pick-banner" data-testid="fc-align-pick-banner" role="status">
+      <span>
+        {{ tr('对齐选择模式：请点击右侧独有文件以配对左侧文件', 'Align Pick Mode — click any right-only file to align with') }}:
+        <strong class="mono">{{ alignPickLeftRel }}</strong>
+      </span>
+      <button type="button" class="btn sm" @click="alignPickLeftRel = null">
+        {{ tr('取消', 'Cancel') }}
+      </button>
     </div>
 
     <!-- Stats & Batch Quick-Select Strip (Clickable Filter Pills) -->
@@ -2842,6 +3622,24 @@ onBeforeUnmount(() => {
           {{ t('msg.folder.pinnedBadge', { name: pinnedCompareSource.name }) }}
           <button type="button" class="fc-pin-clear" @click="pinnedCompareSource = null">×</button>
         </span>
+        <span v-if="manualAlignments.length > 0" class="fc-pin-banner-chip" data-testid="fc-manual-align-pill">
+          {{ tr('手动对齐', 'Aligned') }}: {{ manualAlignments.length }}
+          <button
+            type="button"
+            class="fc-pin-clear"
+            :title="tr('清除全部手动对齐', 'Clear manual alignments')"
+            @click="clearManualAlignments"
+          >×</button>
+        </span>
+        <span v-if="ignoredRelPaths.length > 0" class="fc-pin-banner-chip" data-testid="fc-ignored-paths-pill">
+          {{ tr('已忽略', 'Ignored') }}: {{ ignoredRelPaths.length }}
+          <button
+            type="button"
+            class="fc-pin-clear"
+            :title="tr('清除会话忽略', 'Clear session ignored items')"
+            @click="clearIgnoredRelPaths"
+          >×</button>
+        </span>
         <template v-if="totalDiffCount > 0">
           <button
             class="btn sm"
@@ -2970,6 +3768,7 @@ onBeforeUnmount(() => {
                 selected: selectedRels.has(entry.relPath),
                 'linked-pair': isLinkedHighlight(entry),
                 'is-content-diff': isEntryContentDiff(entry),
+                'is-manually-ignored': Boolean(entry.manuallyIgnored),
               },
             ]"
             tabindex="0"
@@ -3057,6 +3856,29 @@ onBeforeUnmount(() => {
                   {{ formatEntryBadge(entry) }}
                 </span>
                 <span
+                  v-if="entry.manuallyAligned"
+                  class="fc-meta-chip aligned"
+                  data-testid="folder-aligned-badge"
+                  :title="entry.alignedRightRelPath ? `${entry.relPath} ↔ ${entry.alignedRightRelPath}` : tr('手动对齐', 'Manually Aligned')"
+                >
+                  {{ tr('已对齐', 'Aligned') }}
+                </span>
+                <span
+                  v-if="entry.duplicateNameGroup"
+                  class="fc-meta-chip dupgroup"
+                  data-testid="folder-dupgroup-badge"
+                  :title="entry.duplicateNameGroup"
+                >
+                  {{ tr('同名组', 'Dup Group') }}
+                </span>
+                <span
+                  v-if="entry.manuallyIgnored"
+                  class="fc-meta-chip ignored"
+                  data-testid="folder-ignored-badge"
+                >
+                  {{ tr('已忽略', 'Ignored') }}
+                </span>
+                <span
                   v-if="entry.metadataDiffNote"
                   class="fc-meta-diff-badge"
                   data-testid="folder-metadata-diff-badge"
@@ -3064,6 +3886,16 @@ onBeforeUnmount(() => {
                 >
                   {{ entry.metadataDiffNote }}
                 </span>
+                <button
+                  v-if="isInspectableNestedArchive(entry) && (entry.left?.isArchiveEntry || entry.right?.isArchiveEntry)"
+                  type="button"
+                  class="fc-inline-compare-btn"
+                  data-testid="btn-inline-nested-inspect"
+                  :title="tr('展开嵌套压缩包内容', 'Inspect nested archive entries')"
+                  @click.stop="openNestedArchiveInspector((entry.left ?? entry.right)!.fullPath, entry.name)"
+                >
+                  {{ tr('展开', 'Inspect') }}
+                </button>
                 <button
                   v-if="!isPureDir(entry) && entry.left && entry.right && entry.status !== 'same'"
                   type="button"
@@ -3282,6 +4114,37 @@ onBeforeUnmount(() => {
         <Icon name="pin" :size="13" /> {{ tr('设为手动对比起点', 'Pin for Compare To...') }} ({{ t('rightSide') }})
       </button>
       <button
+        v-if="ctxMenu.entry.left && !ctxMenu.entry.right && !isPureDir(ctxMenu.entry)"
+        class="fc-ctx-item"
+        data-testid="ctx-align-with"
+        @click="startAlignWith(ctxMenu.entry); ctxMenu = null"
+      >
+        <Icon name="swap" :size="13" /> {{ tr('对齐到右侧…', 'Align With...') }}
+      </button>
+      <button
+        class="fc-ctx-item"
+        data-testid="ctx-ignore-session"
+        @click="ignoreSelectedForSession(); ctxMenu = null"
+      >
+        <Icon name="close" :size="13" /> {{ tr('本次会话忽略选中项', 'Ignore Selected (Session)') }}
+      </button>
+      <button
+        v-if="isInspectableNestedArchive(ctxMenu.entry) && ctxMenu.entry.left"
+        class="fc-ctx-item"
+        data-testid="ctx-inspect-nested-left"
+        @click="openNestedArchiveInspector(ctxMenu.entry.left.fullPath, ctxMenu.entry.name); ctxMenu = null"
+      >
+        <Icon name="archive" :size="13" /> {{ tr('展开嵌套压缩包', 'Inspect Nested Archive') }} ({{ t('leftSide') }})
+      </button>
+      <button
+        v-if="isInspectableNestedArchive(ctxMenu.entry) && ctxMenu.entry.right"
+        class="fc-ctx-item"
+        data-testid="ctx-inspect-nested-right"
+        @click="openNestedArchiveInspector(ctxMenu.entry.right.fullPath, ctxMenu.entry.name); ctxMenu = null"
+      >
+        <Icon name="archive" :size="13" /> {{ tr('展开嵌套压缩包', 'Inspect Nested Archive') }} ({{ t('rightSide') }})
+      </button>
+      <button
         v-if="ctxMenu.entry.status === 'renamed' && ctxMenu.entry.pairedRelPath"
         class="fc-ctx-item"
         @click="jumpToRel(ctxMenu.entry.pairedRelPath); ctxMenu = null"
@@ -3303,7 +4166,23 @@ onBeforeUnmount(() => {
         <Icon name="arrowLeft" :size="13" /> {{ t('copyRightToLeft') }}
       </button>
       <button
-        v-if="rightIsWritableArchive && !isPureDir(ctxMenu.entry) && ctxMenu.entry.left && !ctxMenu.entry.left.isDir && !ctxMenu.entry.left.isArchiveEntry"
+        v-if="!result?.leftIsArchive && !result?.rightIsArchive && ctxMenu.entry.left && !ctxMenu.entry.left.isArchiveEntry"
+        class="fc-ctx-item"
+        data-testid="ctx-move-lr"
+        @click="moveSelected('lr'); ctxMenu = null"
+      >
+        <Icon name="arrowRight" :size="13" /> {{ tr('移动到对侧', 'Move to Other Side') }} (L → R)
+      </button>
+      <button
+        v-if="!result?.leftIsArchive && !result?.rightIsArchive && ctxMenu.entry.right && !ctxMenu.entry.right.isArchiveEntry"
+        class="fc-ctx-item"
+        data-testid="ctx-move-rl"
+        @click="moveSelected('rl'); ctxMenu = null"
+      >
+        <Icon name="arrowLeft" :size="13" /> {{ tr('移动到对侧', 'Move to Other Side') }} (R → L)
+      </button>
+      <button
+        v-if="rightIsWritableArchive && !isPureDir(ctxMenu.entry) && ctxMenu.entry.left && !ctxMenu.entry.left.isDir"
         class="fc-ctx-item"
         data-testid="ctx-archive-write-lr"
         :title="t('folder.adv.archiveWriteTip')"
@@ -3313,7 +4192,7 @@ onBeforeUnmount(() => {
         <Icon name="archive" :size="13" /> {{ t('folder.adv.archiveWrite') }} ({{ t('rightSide') }})
       </button>
       <button
-        v-if="leftIsWritableArchive && !isPureDir(ctxMenu.entry) && ctxMenu.entry.right && !ctxMenu.entry.right.isDir && !ctxMenu.entry.right.isArchiveEntry"
+        v-if="leftIsWritableArchive && !isPureDir(ctxMenu.entry) && ctxMenu.entry.right && !ctxMenu.entry.right.isDir"
         class="fc-ctx-item"
         data-testid="ctx-archive-write-rl"
         :title="t('folder.adv.archiveWriteTip')"
@@ -3405,15 +4284,17 @@ onBeforeUnmount(() => {
         <Icon name="edit" :size="13" /> {{ t('fcBatchRename') }} ({{ t('rightSide') }})
       </button>
       <button
-        v-if="ctxMenu.entry.left && !ctxMenu.entry.left.isArchiveEntry"
+        v-if="ctxMenu.entry.left && (!ctxMenu.entry.left.isArchiveEntry || leftIsWritableArchive)"
         class="fc-ctx-item"
+        data-testid="ctx-rename-left"
         @click="renameSideEntry(ctxMenu.entry, 'left'); ctxMenu = null"
       >
         <Icon name="edit" :size="13" /> {{ tr('重命名', 'Rename') }} ({{ t('leftSide') }})
       </button>
       <button
-        v-if="ctxMenu.entry.right && !ctxMenu.entry.right.isArchiveEntry"
+        v-if="ctxMenu.entry.right && (!ctxMenu.entry.right.isArchiveEntry || rightIsWritableArchive)"
         class="fc-ctx-item"
+        data-testid="ctx-rename-right"
         @click="renameSideEntry(ctxMenu.entry, 'right'); ctxMenu = null"
       >
         <Icon name="edit" :size="13" /> {{ tr('重命名', 'Rename') }} ({{ t('rightSide') }})
@@ -3462,6 +4343,77 @@ onBeforeUnmount(() => {
       >
         <Icon name="trash" :size="13" /> {{ t('deleteRight') }}{{ effectivePermanentDelete ? '' : tr('（回收站）', ' (Trash)') }}
       </button>
+    </div>
+
+    <!-- Nested Archive Inspector Modal (A4) -->
+    <div
+      v-if="nestedArchiveModal"
+      class="fc-modal-overlay"
+      role="dialog"
+      aria-modal="true"
+      data-testid="nested-archive-modal"
+      @click.self="nestedArchiveModal = null"
+    >
+      <div class="fc-modal-card">
+        <div class="fc-modal-head">
+          <Icon name="archive" :size="15" />
+          <strong>{{ tr('嵌套压缩包浏览', 'Nested Archive Inspector') }}</strong>
+          <div class="fc-nested-crumbs">
+            <button
+              v-for="(crumb, idx) in nestedArchiveModal.stack"
+              :key="crumb.virtualPath + idx"
+              type="button"
+              class="btn xs ghost"
+              @click="navigateNestedArchiveBreadcrumb(idx)"
+            >
+              {{ idx > 0 ? '› ' : '' }}{{ crumb.label }}
+            </button>
+          </div>
+          <div style="flex: 1" />
+          <button class="btn xs ghost" :aria-label="t('close')" @click="nestedArchiveModal = null">×</button>
+        </div>
+        <div class="fc-modal-body">
+          <div v-if="nestedArchiveModal.loading" class="fc-qp-empty">
+            {{ tr('正在读取压缩包内容...', 'Reading nested archive entries...') }}
+          </div>
+          <div v-else-if="nestedArchiveModal.error" class="fc-qp-empty" style="color: var(--diff-red)">
+            {{ nestedArchiveModal.error }}
+          </div>
+          <div v-else-if="nestedArchiveModal.entries.length === 0" class="fc-qp-empty">
+            {{ tr('压缩包为空', 'Archive is empty') }}
+          </div>
+          <table v-else class="fc-info-table">
+            <thead>
+              <tr>
+                <th>{{ tr('条目路径', 'Entry Path') }}</th>
+                <th style="width: 90px; text-align: right">{{ tr('大小', 'Size') }}</th>
+                <th style="width: 140px">{{ tr('修改时间', 'Modified') }}</th>
+                <th style="width: 100px; text-align: center">{{ tr('操作', 'Action') }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in nestedArchiveModal.entries" :key="item.fullVirtualPath">
+                <td class="mono">
+                  <Icon :name="item.isDir ? 'folder' : item.isNestedArchive ? 'archive' : 'file'" :size="13" />
+                  {{ item.relPath }}
+                </td>
+                <td class="mono" style="text-align: right">{{ item.isDir ? 'DIR' : formatBytes(item.size) }}</td>
+                <td class="mono">{{ item.modifiedMs ? formatTime(item.modifiedMs) : '—' }}</td>
+                <td style="text-align: center">
+                  <button
+                    v-if="!item.isDir"
+                    type="button"
+                    class="btn xs"
+                    @click="openNestedEntryItem(item)"
+                  >
+                    {{ item.isNestedArchive ? tr('展开', 'Inspect') : tr('打开', 'Open') }}
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </div>
 
     <!-- Version / Audio Tag Metadata Compare Modal -->
@@ -4079,6 +5031,8 @@ onBeforeUnmount(() => {
   border-radius: 7px;
   padding: 4px;
   min-width: 220px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;
@@ -4417,5 +5371,195 @@ onBeforeUnmount(() => {
 }
 .fc-qp-row.qp-rightOnly .fc-qp-side:last-child {
   background: var(--diff-green-bg);
+}
+.fc-rules-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  z-index: 900;
+  width: min(370px, calc(100vw - 24px));
+  max-height: 440px;
+  overflow: auto;
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fc-rules-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.fc-rules-label {
+  white-space: nowrap;
+}
+.fc-rules-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.fc-rules-add-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.fc-rules-add-row .input {
+  flex: 1;
+  min-width: 0;
+}
+.fc-rules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 120px;
+  overflow: auto;
+}
+.fc-rule-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+.fc-rule-pat {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-rules-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+.fc-scan-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.fc-scan-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-scan-cur {
+  opacity: 0.85;
+  font-size: 11px;
+}
+.fc-scan-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  animation: fc-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes fc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.fc-op-queue-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.fc-oq-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.fc-oq-cur {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.fc-oq-track {
+  flex: 1;
+  min-width: 120px;
+  height: 7px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.fc-oq-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.15s ease;
+}
+.fc-oq-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.fc-align-pick-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+  border-bottom: 1px solid var(--diff-amber);
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.fc-row.is-manually-ignored {
+  opacity: 0.55;
+}
+.fc-meta-chip.aligned {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.fc-meta-chip.dupgroup {
+  background: var(--diff-purple-bg);
+  color: var(--diff-purple);
+  font-weight: 600;
+}
+.fc-meta-chip.ignored {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+.fc-nested-crumbs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 </style>

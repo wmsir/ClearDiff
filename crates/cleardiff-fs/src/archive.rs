@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek, Write};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cleardiff_core::{
     archive_kind, archive_kind_from_name, clean_display_path, is_probably_binary,
@@ -491,6 +492,18 @@ pub(crate) fn scan_archive_with_password(
                 MAX_ARCHIVE_SCAN_BYTES,
             )
         }
+        ArchiveKind::Rar => {
+            let file = File::open(archive_path)?;
+            scan_rar_from_reader(
+                file,
+                archive_path,
+                &archive_display,
+                include_set,
+                exclude_set,
+                max_depth,
+                password.is_some(),
+            )
+        }
     }
 }
 
@@ -599,6 +612,15 @@ fn scan_archive_from_bytes(
                 scan_limit,
             )
         }
+        ArchiveKind::Rar => scan_rar_from_reader(
+            Cursor::new(bytes),
+            &synthetic_path,
+            archive_display,
+            None,
+            None,
+            None,
+            password.is_some(),
+        ),
     }
 }
 
@@ -1143,6 +1165,13 @@ pub fn read_archive_entry_bytes_with_password(
                 MAX_ARCHIVE_SCAN_BYTES,
             )
         }
+        ArchiveKind::Rar => read_rar_entry_from_path(
+            archive_path,
+            &archive_display,
+            &target_rel,
+            password,
+            MAX_ARCHIVE_ENTRY_BYTES,
+        ),
     }
 }
 
@@ -1242,6 +1271,13 @@ fn read_archive_entry_from_bytes(
                 scan_cap,
             )
         }
+        ArchiveKind::Rar => read_rar_entry_from_bytes(
+            archive_display,
+            bytes,
+            &target_rel,
+            password,
+            max_bytes,
+        ),
     }
 }
 
@@ -1666,6 +1702,1118 @@ fn read_sevenz_from_reader<R: Read + Seek>(
         .map_err(|e| map_sevenz_error(e, &label, had_password))?;
 
     found.unwrap_or(Err(CoreError::NotFound(label)))
+}
+
+// ---------------------------------------------------------------------------
+// Read-only RAR4 / RAR5 Archive Support (Pure-Rust header lister & stored
+// reader + bounded system unrar / 7z / bsdtar extractor for compressed entries)
+// ---------------------------------------------------------------------------
+
+const RAR4_MAGIC: &[u8; 7] = b"Rar!\x1a\x07\x00";
+const RAR5_MAGIC: &[u8; 8] = b"Rar!\x1a\x07\x01\x00";
+const RAR_MAX_HEADER_BYTES: u64 = 4 * 1024 * 1024;
+const RAR_UNPACK_TIMEOUT: Duration = Duration::from_secs(30);
+const RAR_STDERR_CAP: u64 = 64 * 1024;
+
+#[derive(Debug, Clone)]
+struct RarEntryMeta {
+    raw_name: String,
+    norm_rel: String,
+    is_dir: bool,
+    unpacked_size: u64,
+    packed_size: u64,
+    data_offset: u64,
+    modified_ms: i64,
+    crc32: Option<u32>,
+    is_stored: bool,
+    is_encrypted: bool,
+    is_split: bool,
+}
+
+fn dos_datetime_to_millis(ftime: u32) -> i64 {
+    if ftime == 0 {
+        return 0;
+    }
+    let second = (ftime & 0x1F) * 2;
+    let minute = (ftime >> 5) & 0x3F;
+    let hour = (ftime >> 11) & 0x1F;
+    let day = (ftime >> 16) & 0x1F;
+    let month = (ftime >> 21) & 0x0F;
+    let year = 1980 + ((ftime >> 25) & 0x7F) as i32;
+    chrono::NaiveDate::from_ymd_opt(year, month, day)
+        .and_then(|d| d.and_hms_opt(hour, minute, second.min(59)))
+        .map(|ndt| {
+            use chrono::TimeZone;
+            chrono::Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .map(|local_dt| local_dt.timestamp_millis())
+                .unwrap_or_else(|| ndt.and_utc().timestamp_millis())
+        })
+        .unwrap_or(0)
+}
+
+fn decode_rar4_unicode_name(raw: &[u8]) -> String {
+    let Some(nul_pos) = raw.iter().position(|&b| b == 0) else {
+        return String::from_utf8_lossy(raw).into_owned();
+    };
+    let std_name = &raw[..nul_pos];
+    let enc = &raw[nul_pos + 1..];
+    if enc.is_empty() {
+        return String::from_utf8_lossy(std_name).into_owned();
+    }
+
+    let high_byte = u16::from(enc[0]);
+    let mut enc_pos = 1usize;
+    let mut name_pos = 0usize;
+    let mut flags: u8 = 0;
+    let mut flag_bits: u8 = 0;
+    let mut out: Vec<u16> = Vec::with_capacity(std_name.len().min(512));
+
+    while enc_pos < enc.len() && out.len() < 4096 {
+        if flag_bits == 0 {
+            flags = enc[enc_pos];
+            enc_pos += 1;
+            flag_bits = 8;
+        }
+        let op = flags >> 6;
+        flags <<= 2;
+        flag_bits -= 2;
+
+        match op {
+            0 => {
+                let Some(&lo) = enc.get(enc_pos) else { break };
+                enc_pos += 1;
+                out.push(u16::from(lo));
+            }
+            1 => {
+                let Some(&lo) = enc.get(enc_pos) else { break };
+                enc_pos += 1;
+                out.push((high_byte << 8) | u16::from(lo));
+            }
+            2 => {
+                let Some(&lo) = enc.get(enc_pos) else { break };
+                let Some(&hi) = enc.get(enc_pos + 1) else {
+                    break;
+                };
+                enc_pos += 2;
+                out.push(u16::from_le_bytes([lo, hi]));
+            }
+            _ => {
+                let Some(&len_byte) = enc.get(enc_pos) else {
+                    break;
+                };
+                enc_pos += 1;
+                let count = usize::from(len_byte & 0x7F) + 2;
+                if (len_byte & 0x80) != 0 {
+                    let Some(&correction) = enc.get(enc_pos) else {
+                        break;
+                    };
+                    enc_pos += 1;
+                    for _ in 0..count {
+                        let Some(&base) = std_name.get(name_pos) else {
+                            break;
+                        };
+                        name_pos += 1;
+                        let lo = base.wrapping_add(correction);
+                        out.push((high_byte << 8) | u16::from(lo));
+                    }
+                } else {
+                    for _ in 0..count {
+                        let Some(&base) = std_name.get(name_pos) else {
+                            break;
+                        };
+                        name_pos += 1;
+                        out.push(u16::from(base));
+                    }
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        String::from_utf8_lossy(std_name).into_owned()
+    } else {
+        String::from_utf16_lossy(&out)
+    }
+}
+
+fn read_rar5_vint(slice: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    for shift in (0..70u32).step_by(7) {
+        let b = *slice.get(*pos)?;
+        *pos += 1;
+        let low = u64::from(b & 0x7F);
+        if shift == 63 && low > 1 {
+            return None;
+        }
+        val |= low << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn read_u32_le_slice(slice: &[u8], pos: &mut usize) -> Option<u32> {
+    let end = pos.checked_add(4)?;
+    let bytes: [u8; 4] = slice.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(u32::from_le_bytes(bytes))
+}
+
+fn read_u64_le_slice(slice: &[u8], pos: &mut usize) -> Option<u64> {
+    let end = pos.checked_add(8)?;
+    let bytes: [u8; 8] = slice.get(*pos..end)?.try_into().ok()?;
+    *pos = end;
+    Some(u64::from_le_bytes(bytes))
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+fn parse_rar4_entries<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    archive_display: &str,
+    had_password: bool,
+) -> CoreResult<Vec<RarEntryMeta>> {
+    let mut entries = Vec::new();
+    let mut offset: u64 = 7;
+
+    while offset.saturating_add(7) <= file_len {
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut common = [0u8; 7];
+        if read_exact_or_eof(reader, &mut common)? < 7 {
+            break;
+        }
+        let head_type = common[2];
+        let flags = u16::from_le_bytes([common[3], common[4]]);
+        let head_size = u64::from(u16::from_le_bytes([common[5], common[6]]));
+        if head_size < 7 {
+            return Err(CoreError::ParseError(format!(
+                "RAR4 文件头长度无效 ({head_size}): {archive_display}"
+            )));
+        }
+        let Some(header_end) = offset.checked_add(head_size) else {
+            break;
+        };
+        if header_end > file_len {
+            break;
+        }
+
+        match head_type {
+            0x73 => {
+                // MAIN_HEAD
+                if (flags & 0x0080) != 0 {
+                    return Err(encrypted_archive_err(archive_display, had_password));
+                }
+                let mut add_size = 0u64;
+                if (flags & 0x8000) != 0 && head_size >= 11 {
+                    let mut extra = [0u8; 4];
+                    if read_exact_or_eof(reader, &mut extra)? == 4 {
+                        add_size = u64::from(u32::from_le_bytes(extra));
+                    }
+                }
+                let Some(next) = header_end.checked_add(add_size) else {
+                    break;
+                };
+                offset = next;
+            }
+            0x7B => {
+                // ENDARC_HEAD
+                break;
+            }
+            0x74 => {
+                // FILE_HEAD
+                if head_size < 32 {
+                    return Err(CoreError::ParseError(format!(
+                        "RAR4 文件条目头长度不足 ({head_size}): {archive_display}"
+                    )));
+                }
+                let body_len = (head_size - 7) as usize;
+                let mut body = vec![0u8; body_len];
+                reader.read_exact(&mut body)?;
+
+                let pack_lo = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                let unp_lo = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                let host_os = body[8];
+                let file_crc = u32::from_le_bytes([body[9], body[10], body[11], body[12]]);
+                let ftime = u32::from_le_bytes([body[13], body[14], body[15], body[16]]);
+                let method = body[18];
+                let name_size = usize::from(u16::from_le_bytes([body[19], body[20]]));
+                let attr = u32::from_le_bytes([body[21], body[22], body[23], body[24]]);
+
+                let mut pos = 25usize;
+                let (packed_size, unpacked_size) = if (flags & 0x0100) != 0 {
+                    let Some(pack_hi) = read_u32_le_slice(&body, &mut pos) else {
+                        break;
+                    };
+                    let Some(unp_hi) = read_u32_le_slice(&body, &mut pos) else {
+                        break;
+                    };
+                    (
+                        (u64::from(pack_hi) << 32) | u64::from(pack_lo),
+                        (u64::from(unp_hi) << 32) | u64::from(unp_lo),
+                    )
+                } else {
+                    (u64::from(pack_lo), u64::from(unp_lo))
+                };
+
+                let Some(name_end) = pos.checked_add(name_size) else {
+                    break;
+                };
+                if name_end > body.len() {
+                    break;
+                }
+                let name_bytes = &body[pos..name_end];
+                let raw_name = if (flags & 0x0200) != 0 {
+                    decode_rar4_unicode_name(name_bytes)
+                } else {
+                    String::from_utf8_lossy(name_bytes).into_owned()
+                };
+
+                let is_dir = (flags & 0x00E0) == 0x00E0
+                    || ((host_os == 0 || host_os == 2) && (attr & 0x10) != 0)
+                    || (host_os == 3 && (attr & 0xF000) == 0x4000);
+                let is_encrypted = (flags & 0x0004) != 0;
+                let is_split = (flags & 0x0003) != 0;
+                let is_stored = method == 0x30;
+                let modified_ms = dos_datetime_to_millis(ftime);
+
+                if let Some(norm_rel) = normalize_archive_rel(&raw_name) {
+                    if entries.len() >= MAX_ARCHIVE_ENTRIES {
+                        return Err(CoreError::InvalidInput(format!(
+                            "RAR 压缩包条目数超出安全上限 ({MAX_ARCHIVE_ENTRIES})"
+                        )));
+                    }
+                    entries.push(RarEntryMeta {
+                        raw_name,
+                        norm_rel,
+                        is_dir,
+                        unpacked_size: if is_dir { 0 } else { unpacked_size },
+                        packed_size,
+                        data_offset: header_end,
+                        modified_ms,
+                        crc32: if is_dir { None } else { Some(file_crc) },
+                        is_stored,
+                        is_encrypted,
+                        is_split,
+                    });
+                }
+
+                let Some(next) = header_end.checked_add(packed_size) else {
+                    break;
+                };
+                offset = next;
+            }
+            0x7A => {
+                // NEWSUB_HEAD: packed size at bytes 7..11 (+ high 32 bits if LHD_LARGE)
+                let mut add_size = 0u64;
+                if head_size >= 11 {
+                    let body_len = (head_size - 7) as usize;
+                    let mut body = vec![0u8; body_len];
+                    reader.read_exact(&mut body)?;
+                    let pack_lo = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    add_size = if (flags & 0x0100) != 0 && body.len() >= 29 {
+                        let pack_hi =
+                            u32::from_le_bytes([body[25], body[26], body[27], body[28]]);
+                        (u64::from(pack_hi) << 32) | u64::from(pack_lo)
+                    } else {
+                        u64::from(pack_lo)
+                    };
+                }
+                let Some(next) = header_end.checked_add(add_size) else {
+                    break;
+                };
+                offset = next;
+            }
+            _ => {
+                let mut add_size = 0u64;
+                if (flags & 0x8000) != 0 && head_size >= 11 {
+                    let mut extra = [0u8; 4];
+                    if read_exact_or_eof(reader, &mut extra)? == 4 {
+                        add_size = u64::from(u32::from_le_bytes(extra));
+                    }
+                }
+                let Some(next) = header_end.checked_add(add_size) else {
+                    break;
+                };
+                offset = next;
+            }
+        }
+    }
+
+    Ok(entries)
+}
+
+fn parse_rar5_extra_area(extra: &[u8], modified_ms: &mut i64, is_encrypted: &mut bool) {
+    let mut pos = 0usize;
+    while pos < extra.len() {
+        let Some(rec_size) = read_rar5_vint(extra, &mut pos) else {
+            break;
+        };
+        let Ok(rec_len) = usize::try_from(rec_size) else {
+            break;
+        };
+        let Some(rec_end) = pos.checked_add(rec_len) else {
+            break;
+        };
+        if rec_end > extra.len() {
+            break;
+        }
+        let rec = &extra[pos..rec_end];
+        pos = rec_end;
+
+        let mut rpos = 0usize;
+        let Some(rec_type) = read_rar5_vint(rec, &mut rpos) else {
+            continue;
+        };
+        match rec_type {
+            0x01 => {
+                // FHEXTRA_CRYPT
+                *is_encrypted = true;
+            }
+            0x03 if *modified_ms == 0 => {
+                // FHEXTRA_HTIME
+                if let Some(hflags) = read_rar5_vint(rec, &mut rpos) {
+                    let is_unix = (hflags & 0x01) != 0;
+                    let has_mtime = (hflags & 0x02) != 0;
+                    if has_mtime {
+                        if is_unix {
+                            if let Some(secs) = read_u32_le_slice(rec, &mut rpos) {
+                                *modified_ms = i64::from(secs).saturating_mul(1000);
+                            }
+                        } else if let Some(ft) = read_u64_le_slice(rec, &mut rpos) {
+                            const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+                            if ft >= WINDOWS_EPOCH_DIFF_100NS {
+                                *modified_ms = ((ft - WINDOWS_EPOCH_DIFF_100NS) / 10_000) as i64;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_rar5_entries<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    archive_display: &str,
+    had_password: bool,
+) -> CoreResult<Vec<RarEntryMeta>> {
+    let mut entries = Vec::new();
+    let mut offset: u64 = 8;
+
+    while offset.saturating_add(6) <= file_len {
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut lead = [0u8; 14];
+        let got = read_exact_or_eof(reader, &mut lead)?;
+        if got < 6 {
+            break;
+        }
+        let mut lead_pos = 4usize; // skip 4-byte HEAD_CRC32
+        let Some(head_size) = read_rar5_vint(&lead[..got], &mut lead_pos) else {
+            return Err(CoreError::ParseError(format!(
+                "RAR5 文件头长度编码无效: {archive_display}"
+            )));
+        };
+        if head_size == 0 || head_size > RAR_MAX_HEADER_BYTES {
+            return Err(CoreError::ParseError(format!(
+                "RAR5 文件头长度超出有效范围 ({head_size}): {archive_display}"
+            )));
+        }
+        let body_start = offset.saturating_add(lead_pos as u64);
+        let Some(header_end) = body_start.checked_add(head_size) else {
+            break;
+        };
+        if header_end > file_len {
+            break;
+        }
+
+        reader.seek(SeekFrom::Start(body_start))?;
+        let mut body = vec![0u8; head_size as usize];
+        reader.read_exact(&mut body)?;
+
+        let mut pos = 0usize;
+        let Some(head_type) = read_rar5_vint(&body, &mut pos) else {
+            break;
+        };
+        let Some(head_flags) = read_rar5_vint(&body, &mut pos) else {
+            break;
+        };
+        let extra_size = if (head_flags & 0x0001) != 0 {
+            let Some(es) = read_rar5_vint(&body, &mut pos) else {
+                break;
+            };
+            es
+        } else {
+            0
+        };
+        let data_size = if (head_flags & 0x0002) != 0 {
+            let Some(ds) = read_rar5_vint(&body, &mut pos) else {
+                break;
+            };
+            ds
+        } else {
+            0
+        };
+
+        match head_type {
+            4 => {
+                // HEAD_CRYPT (archive header encryption)
+                return Err(encrypted_archive_err(archive_display, had_password));
+            }
+            5 => {
+                // HEAD_ENDARC
+                break;
+            }
+            2 => {
+                // HEAD_FILE
+                let Some(file_flags) = read_rar5_vint(&body, &mut pos) else {
+                    break;
+                };
+                let Some(unpacked_size) = read_rar5_vint(&body, &mut pos) else {
+                    break;
+                };
+                let Some(_attributes) = read_rar5_vint(&body, &mut pos) else {
+                    break;
+                };
+                let mut modified_ms = if (file_flags & 0x0002) != 0 {
+                    let Some(utime) = read_u32_le_slice(&body, &mut pos) else {
+                        break;
+                    };
+                    i64::from(utime).saturating_mul(1000)
+                } else {
+                    0
+                };
+                let crc32 = if (file_flags & 0x0004) != 0 {
+                    let Some(c) = read_u32_le_slice(&body, &mut pos) else {
+                        break;
+                    };
+                    Some(c)
+                } else {
+                    None
+                };
+                let Some(comp_info) = read_rar5_vint(&body, &mut pos) else {
+                    break;
+                };
+                let method = (comp_info >> 7) & 0x07;
+                let is_stored = method == 0;
+                let Some(_host_os) = read_rar5_vint(&body, &mut pos) else {
+                    break;
+                };
+                let Some(name_len_u64) = read_rar5_vint(&body, &mut pos) else {
+                    break;
+                };
+                let Ok(name_len) = usize::try_from(name_len_u64) else {
+                    break;
+                };
+                let Some(name_end) = pos.checked_add(name_len) else {
+                    break;
+                };
+                if name_end > body.len() {
+                    break;
+                }
+                let raw_name = String::from_utf8_lossy(&body[pos..name_end]).into_owned();
+                pos = name_end;
+
+                let mut is_encrypted = false;
+                if extra_size > 0 {
+                    if let Ok(es) = usize::try_from(extra_size) {
+                        if es <= body.len().saturating_sub(pos) {
+                            let extra_start = body.len() - es;
+                            parse_rar5_extra_area(
+                                &body[extra_start..],
+                                &mut modified_ms,
+                                &mut is_encrypted,
+                            );
+                        }
+                    }
+                }
+
+                let is_dir = (file_flags & 0x0001) != 0;
+                let is_split = (head_flags & 0x0018) != 0;
+
+                if let Some(norm_rel) = normalize_archive_rel(&raw_name) {
+                    if entries.len() >= MAX_ARCHIVE_ENTRIES {
+                        return Err(CoreError::InvalidInput(format!(
+                            "RAR 压缩包条目数超出安全上限 ({MAX_ARCHIVE_ENTRIES})"
+                        )));
+                    }
+                    entries.push(RarEntryMeta {
+                        raw_name,
+                        norm_rel,
+                        is_dir,
+                        unpacked_size: if is_dir { 0 } else { unpacked_size },
+                        packed_size: data_size,
+                        data_offset: header_end,
+                        modified_ms,
+                        crc32: if is_dir { None } else { crc32 },
+                        is_stored,
+                        is_encrypted,
+                        is_split,
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        let Some(next) = header_end.checked_add(data_size) else {
+            break;
+        };
+        offset = next;
+    }
+
+    Ok(entries)
+}
+
+fn parse_rar_entries<R: Read + Seek>(
+    reader: &mut R,
+    archive_display: &str,
+    had_password: bool,
+) -> CoreResult<Vec<RarEntryMeta>> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut magic = [0u8; 8];
+    let got = read_exact_or_eof(reader, &mut magic)?;
+    if got >= 8 && &magic == RAR5_MAGIC {
+        parse_rar5_entries(reader, file_len, archive_display, had_password)
+    } else if got >= 7 && &magic[..7] == RAR4_MAGIC {
+        parse_rar4_entries(reader, file_len, archive_display, had_password)
+    } else {
+        Err(CoreError::ParseError(format!(
+            "无法识别的 RAR 压缩包格式头 / Invalid RAR archive signature: {archive_display}"
+        )))
+    }
+}
+
+fn scan_rar_from_reader<R: Read + Seek>(
+    mut reader: R,
+    archive_path: &Path,
+    archive_display: &str,
+    include_set: Option<&GlobSet>,
+    exclude_set: Option<&GlobSet>,
+    max_depth: Option<usize>,
+    had_password: bool,
+) -> CoreResult<BTreeMap<String, ScannedItem>> {
+    let parsed = parse_rar_entries(&mut reader, archive_display, had_password)?;
+    let mut map = BTreeMap::new();
+    for entry in parsed {
+        if exceeds_depth(&entry.norm_rel, max_depth)
+            || is_excluded(&entry.norm_rel, exclude_set)
+            || !is_included(&entry.norm_rel, entry.is_dir, include_set)
+        {
+            continue;
+        }
+        ensure_parent_dirs(&mut map, &entry.norm_rel, archive_path, archive_display);
+        map.insert(
+            entry.norm_rel.clone(),
+            ScannedItem {
+                rel_path: entry.norm_rel.clone(),
+                meta: SideFileMeta {
+                    full_path: format!("{archive_display}!/{}", entry.norm_rel),
+                    size: entry.unpacked_size,
+                    modified_ms: entry.modified_ms,
+                    is_dir: entry.is_dir,
+                    is_archive_entry: true,
+                    crc32: entry.crc32,
+                    is_executable: None,
+                    posix_mode: None,
+                    symlink_target: None,
+                },
+                source_root: archive_path.to_path_buf(),
+                sha256: None,
+                is_binary: None,
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn read_stored_rar_entry<R: Read + Seek>(
+    reader: &mut R,
+    entry: &RarEntryMeta,
+    label: &str,
+    max_bytes: u64,
+) -> CoreResult<Vec<u8>> {
+    if entry.packed_size > max_bytes || entry.unpacked_size > max_bytes {
+        return Err(CoreError::FileTooLarge(format!(
+            "RAR 压缩包条目超出安全读取上限 ({} MB): {label}",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    reader.seek(SeekFrom::Start(entry.data_offset))?;
+    let mut limited = reader.take(entry.packed_size);
+    let mut buf = Vec::with_capacity((entry.packed_size as usize).min(1024 * 1024));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 != entry.packed_size {
+        return Err(CoreError::ParseError(format!(
+            "RAR 存储条目数据截断（期望 {} 字节，实际 {} 字节）: {label}",
+            entry.packed_size,
+            buf.len()
+        )));
+    }
+    if let Some(expected_crc) = entry.crc32 {
+        let actual_crc = crc32fast::hash(&buf);
+        if actual_crc != expected_crc {
+            return Err(CoreError::ParseError(format!(
+                "RAR 条目 CRC32 校验失败 ({actual_crc:08X} ≠ {expected_crc:08X}): {label}"
+            )));
+        }
+    }
+    Ok(buf)
+}
+
+enum ExternalExtractAttempt {
+    Success(Vec<u8>),
+    NotInstalled,
+    WrongPassword,
+    Failed(String),
+}
+
+fn run_bounded_unpacker(
+    program: &str,
+    args: &[String],
+    max_bytes: u64,
+    expected_crc: Option<u32>,
+    expected_size: Option<u64>,
+    had_password: bool,
+    label: &str,
+) -> CoreResult<ExternalExtractAttempt> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExternalExtractAttempt::NotInstalled);
+        }
+        Err(e) => {
+            return Ok(ExternalExtractAttempt::Failed(format!(
+                "{program} 启动失败: {e}"
+            )));
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_cap = max_bytes.saturating_add(1);
+
+    let out_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            pipe.take(stdout_cap).read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(RAR_STDERR_CAP).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if started.elapsed() >= RAR_UNPACK_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(CoreError::InvalidInput(format!(
+                        "提取 RAR 条目超时（>{} 秒） / Timed out extracting RAR entry: {label}",
+                        RAR_UNPACK_TIMEOUT.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Ok(ExternalExtractAttempt::Failed(format!(
+                    "{program} 执行异常: {e}"
+                )));
+            }
+        }
+    };
+
+    let stdout = out_handle
+        .join()
+        .map_err(|_| CoreError::Internal("RAR stdout reader thread panicked".into()))??;
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+    let stderr_lower = stderr_text.to_ascii_lowercase();
+
+    if stdout.len() as u64 > max_bytes {
+        return Err(CoreError::FileTooLarge(format!(
+            "RAR 压缩包条目解压体积超出安全上限 ({} MB): {label}",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+
+    if status.success() {
+        if let Some(exp_sz) = expected_size {
+            if stdout.len() as u64 != exp_sz {
+                return Ok(ExternalExtractAttempt::Failed(format!(
+                    "{program} 提取大小不匹配（期望 {exp_sz}，实际 {}）",
+                    stdout.len()
+                )));
+            }
+        }
+        if let Some(exp_crc) = expected_crc {
+            if crc32fast::hash(&stdout) != exp_crc {
+                if had_password {
+                    return Ok(ExternalExtractAttempt::WrongPassword);
+                }
+                return Ok(ExternalExtractAttempt::Failed(format!(
+                    "{program} 提取内容 CRC32 校验失败"
+                )));
+            }
+        }
+        return Ok(ExternalExtractAttempt::Success(stdout));
+    }
+
+    if stderr_lower.contains("password")
+        || stderr_lower.contains("encrypted")
+        || stderr_lower.contains("wrong password")
+        || (had_password && stderr_lower.contains("crc"))
+    {
+        return Ok(ExternalExtractAttempt::WrongPassword);
+    }
+
+    Ok(ExternalExtractAttempt::Failed(format!(
+        "{program} 退出码 {:?}: {}",
+        status.code(),
+        stderr_text.trim()
+    )))
+}
+
+struct RarExternalExtractRequest<'a> {
+    archive_path: &'a Path,
+    entry_names: &'a [&'a str],
+    password: Option<&'a str>,
+    is_encrypted: bool,
+    max_bytes: u64,
+    expected_crc: Option<u32>,
+    expected_size: Option<u64>,
+    label: &'a str,
+}
+
+fn extract_rar_entry_via_external_tool(req: &RarExternalExtractRequest<'_>) -> CoreResult<Vec<u8>> {
+    let RarExternalExtractRequest {
+        archive_path,
+        entry_names,
+        password,
+        is_encrypted,
+        max_bytes,
+        expected_crc,
+        expected_size,
+        label,
+    } = *req;
+    if let Some(pw) = password {
+        if pw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+            return Err(CoreError::InvalidInput(
+                "压缩包密码包含非法控制字符 / Archive password contains invalid control characters"
+                    .into(),
+            ));
+        }
+    }
+    let archive_arg = archive_path.to_string_lossy().into_owned();
+    let had_password = password.is_some();
+
+    let mut installed_any = false;
+    let mut last_err: Option<String> = None;
+
+    for &entry_name in entry_names {
+        if normalize_archive_rel(entry_name).is_none()
+            || entry_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(CoreError::PermissionDenied(format!(
+                "非法的 RAR 条目路径 / Unsafe RAR entry path rejected: {entry_name}"
+            )));
+        }
+
+        // 1. unrar / UnRAR
+        let unrar_pw = match password {
+            Some(pw) => format!("-p{pw}"),
+            None => "-p-".to_string(),
+        };
+        #[cfg(windows)]
+        let unrar_bins: &[&str] = &["unrar", "UnRAR"];
+        #[cfg(not(windows))]
+        let unrar_bins: &[&str] = &["unrar"];
+
+        for &bin in unrar_bins {
+            let args = vec![
+                "p".to_string(),
+                "-inul".to_string(),
+                "-idq".to_string(),
+                "-o+".to_string(),
+                unrar_pw.clone(),
+                "--".to_string(),
+                archive_arg.clone(),
+                entry_name.to_string(),
+            ];
+            match run_bounded_unpacker(
+                bin,
+                &args,
+                max_bytes,
+                expected_crc,
+                expected_size,
+                had_password,
+                label,
+            )? {
+                ExternalExtractAttempt::Success(bytes) => return Ok(bytes),
+                ExternalExtractAttempt::NotInstalled => {}
+                ExternalExtractAttempt::WrongPassword => {
+                    return Err(encrypted_archive_err(label, had_password));
+                }
+                ExternalExtractAttempt::Failed(msg) => {
+                    installed_any = true;
+                    last_err = Some(msg);
+                }
+            }
+        }
+
+        // 2. 7z / 7zz / 7za
+        let sevenz_pw = match password {
+            Some(pw) => format!("-p{pw}"),
+            None => "-p".to_string(),
+        };
+        for &bin in &["7z", "7zz", "7za"] {
+            let args = vec![
+                "e".to_string(),
+                "-so".to_string(),
+                "-y".to_string(),
+                "-bd".to_string(),
+                sevenz_pw.clone(),
+                "--".to_string(),
+                archive_arg.clone(),
+                entry_name.to_string(),
+            ];
+            match run_bounded_unpacker(
+                bin,
+                &args,
+                max_bytes,
+                expected_crc,
+                expected_size,
+                had_password,
+                label,
+            )? {
+                ExternalExtractAttempt::Success(bytes) => return Ok(bytes),
+                ExternalExtractAttempt::NotInstalled => {}
+                ExternalExtractAttempt::WrongPassword => {
+                    return Err(encrypted_archive_err(label, had_password));
+                }
+                ExternalExtractAttempt::Failed(msg) => {
+                    installed_any = true;
+                    last_err = Some(msg);
+                }
+            }
+        }
+
+        // 3. bsdtar (unencrypted entries only)
+        if !is_encrypted && password.is_none() {
+            let args = vec![
+                "-xOf".to_string(),
+                archive_arg.clone(),
+                "--".to_string(),
+                entry_name.to_string(),
+            ];
+            match run_bounded_unpacker(
+                "bsdtar",
+                &args,
+                max_bytes,
+                expected_crc,
+                expected_size,
+                false,
+                label,
+            )? {
+                ExternalExtractAttempt::Success(bytes) => return Ok(bytes),
+                ExternalExtractAttempt::NotInstalled => {}
+                ExternalExtractAttempt::WrongPassword => {
+                    return Err(encrypted_archive_err(label, false));
+                }
+                ExternalExtractAttempt::Failed(msg) => {
+                    installed_any = true;
+                    last_err = Some(msg);
+                }
+            }
+        }
+    }
+
+    if !installed_any {
+        return Err(CoreError::Unsupported(format!(
+            "该 RAR 条目使用了压缩算法，当前系统未安装 unrar / 7z / bsdtar 解压工具，无法提取文件内容（目录树已正常解析）。请安装 7-Zip 或 UnRAR 后重试。 / Compressed RAR entry requires system unrar, 7z, or bsdtar (directory listing works natively): {label}"
+        )));
+    }
+
+    Err(CoreError::ParseError(format!(
+        "提取 RAR 条目失败 ({label}): {}",
+        last_err.unwrap_or_else(|| "unknown unpacker error".into())
+    )))
+}
+
+fn read_rar_entry_from_path(
+    archive_path: &Path,
+    archive_display: &str,
+    target_rel: &str,
+    password: Option<&str>,
+    max_bytes: u64,
+) -> CoreResult<Vec<u8>> {
+    let label = format!("{archive_display}!/{target_rel}");
+    let mut file = File::open(archive_path)?;
+    let parsed = match parse_rar_entries(&mut file, archive_display, password.is_some()) {
+        Ok(list) => list,
+        Err(CoreError::PermissionDenied(msg))
+            if msg.contains(ARCHIVE_ENCRYPTED_ERROR_TAG) && password.is_some() =>
+        {
+            // Headers themselves are encrypted and caller supplied a password -> delegate to
+            // bounded external unpacker with strict Zip-Slip guard.
+            return extract_rar_entry_via_external_tool(&RarExternalExtractRequest {
+                archive_path,
+                entry_names: &[target_rel],
+                password,
+                is_encrypted: true,
+                max_bytes,
+                expected_crc: None,
+                expected_size: None,
+                label: &label,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+
+    let entry = parsed
+        .into_iter()
+        .find(|e| e.norm_rel == target_rel)
+        .ok_or_else(|| CoreError::NotFound(label.clone()))?;
+
+    if entry.is_dir {
+        return Err(CoreError::InvalidInput(format!(
+            "条目是目录而非文件: {label}"
+        )));
+    }
+    if entry.unpacked_size > max_bytes {
+        return Err(CoreError::FileTooLarge(format!(
+            "RAR 压缩包条目超出安全读取上限 ({} MB): {label}",
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    if entry.is_encrypted && password.is_none() {
+        return Err(encrypted_archive_err(&label, false));
+    }
+    if entry.is_stored && !entry.is_encrypted && !entry.is_split {
+        return read_stored_rar_entry(&mut file, &entry, &label, max_bytes);
+    }
+
+    drop(file);
+    let mut name_candidates: Vec<&str> = Vec::with_capacity(2);
+    name_candidates.push(entry.raw_name.as_str());
+    if entry.raw_name != entry.norm_rel {
+        name_candidates.push(entry.norm_rel.as_str());
+    }
+    extract_rar_entry_via_external_tool(&RarExternalExtractRequest {
+        archive_path,
+        entry_names: &name_candidates,
+        password,
+        is_encrypted: entry.is_encrypted,
+        max_bytes,
+        expected_crc: entry.crc32,
+        expected_size: Some(entry.unpacked_size),
+        label: &label,
+    })
+}
+
+fn read_rar_entry_from_bytes(
+    archive_display: &str,
+    bytes: &[u8],
+    target_rel: &str,
+    password: Option<&str>,
+    max_bytes: u64,
+) -> CoreResult<Vec<u8>> {
+    let label = format!("{archive_display}!/{target_rel}");
+    let mut cursor = Cursor::new(bytes);
+    let parsed_res = parse_rar_entries(&mut cursor, archive_display, password.is_some());
+
+    if let Ok(parsed) = parsed_res {
+        let entry = parsed
+            .into_iter()
+            .find(|e| e.norm_rel == target_rel)
+            .ok_or_else(|| CoreError::NotFound(label.clone()))?;
+        if entry.is_dir {
+            return Err(CoreError::InvalidInput(format!(
+                "条目是目录而非文件: {label}"
+            )));
+        }
+        if entry.unpacked_size > max_bytes {
+            return Err(CoreError::FileTooLarge(format!(
+                "RAR 压缩包条目超出安全读取上限 ({} MB): {label}",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        if entry.is_encrypted && password.is_none() {
+            return Err(encrypted_archive_err(&label, false));
+        }
+        if entry.is_stored && !entry.is_encrypted && !entry.is_split {
+            return read_stored_rar_entry(&mut cursor, &entry, &label, max_bytes);
+        }
+    } else if let Err(e) = parsed_res {
+        if !(matches!(&e, CoreError::PermissionDenied(m) if m.contains(ARCHIVE_ENCRYPTED_ERROR_TAG))
+            && password.is_some())
+        {
+            return Err(e);
+        }
+    }
+
+    // Spill nested RAR bytes to a unique temporary file for bounded external extraction and
+    // guarantee cleanup on drop.
+    let tmp_path = std::env::temp_dir().join(format!(
+        ".cleardiff-nested-rar-{}-{}.rar",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    cleardiff_core::atomic_write_bytes(&tmp_path, bytes)?;
+    let _guard = TempFileGuard(tmp_path.clone());
+    read_rar_entry_from_path(&tmp_path, archive_display, target_rel, password, max_bytes)
 }
 
 #[cfg(test)]
@@ -2172,5 +3320,254 @@ mod tests {
             normalize_archive_rel("./src/v1..v2.rs"),
             Some("src/v1..v2.rs".to_string())
         );
+    }
+
+    fn encode_rar5_vint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn build_rar4_stored_archive(
+        files: &[(&str, &[u8], bool, u8, bool)],
+        encrypt_main_header: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(RAR4_MAGIC);
+
+        // MAIN_HEAD (0x73), head_size = 13
+        let main_flags: u16 = if encrypt_main_header { 0x0080 } else { 0x0000 };
+        let mut main_block = Vec::new();
+        main_block.extend_from_slice(&0u16.to_le_bytes()); // CRC placeholder
+        main_block.push(0x73);
+        main_block.extend_from_slice(&main_flags.to_le_bytes());
+        main_block.extend_from_slice(&13u16.to_le_bytes());
+        main_block.extend_from_slice(&[0u8; 6]);
+        let crc = (crc32fast::hash(&main_block[2..]) & 0xFFFF) as u16;
+        main_block[0..2].copy_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&main_block);
+
+        for &(name, data, is_dir, method, encrypted) in files {
+            let name_bytes = name.as_bytes();
+            let head_size = (32 + name_bytes.len()) as u16;
+            let mut flags: u16 = 0x8000;
+            if is_dir {
+                flags |= 0x00E0;
+            }
+            if encrypted {
+                flags |= 0x0004;
+            }
+            let pack_len = if is_dir { 0 } else { data.len() as u32 };
+            let unp_len = if is_dir { 0 } else { data.len() as u32 };
+            let file_crc = if is_dir { 0 } else { crc32fast::hash(data) };
+            // 2025-05-10 12:30:00 DOS datetime
+            let dos_time: u32 = ((2025 - 1980) << 25) | (5 << 21) | (10 << 16) | (12 << 11) | (30 << 5);
+
+            let mut hdr = Vec::with_capacity(usize::from(head_size));
+            hdr.extend_from_slice(&0u16.to_le_bytes()); // CRC placeholder
+            hdr.push(0x74);
+            hdr.extend_from_slice(&flags.to_le_bytes());
+            hdr.extend_from_slice(&head_size.to_le_bytes());
+            hdr.extend_from_slice(&pack_len.to_le_bytes());
+            hdr.extend_from_slice(&unp_len.to_le_bytes());
+            hdr.push(3); // Unix host OS
+            hdr.extend_from_slice(&file_crc.to_le_bytes());
+            hdr.extend_from_slice(&dos_time.to_le_bytes());
+            hdr.push(29); // UNP_VER
+            hdr.push(method); // 0x30 = stored, 0x33 = normal compressed
+            hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            hdr.extend_from_slice(&0u32.to_le_bytes()); // attr
+            hdr.extend_from_slice(name_bytes);
+            let hcrc = (crc32fast::hash(&hdr[2..]) & 0xFFFF) as u16;
+            hdr[0..2].copy_from_slice(&hcrc.to_le_bytes());
+            out.extend_from_slice(&hdr);
+            if !is_dir {
+                out.extend_from_slice(data);
+            }
+        }
+
+        // ENDARC_HEAD (0x7B)
+        let end_block = [0x3D, 0x7B, 0x7B, 0x00, 0x40, 0x07, 0x00];
+        out.extend_from_slice(&end_block);
+        out
+    }
+
+    fn push_rar5_block(out: &mut Vec<u8>, body: &[u8], data: &[u8]) {
+        let size_vint = encode_rar5_vint(body.len() as u64);
+        let mut crc_input = Vec::with_capacity(size_vint.len() + body.len());
+        crc_input.extend_from_slice(&size_vint);
+        crc_input.extend_from_slice(body);
+        let crc = crc32fast::hash(&crc_input);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&crc_input);
+        out.extend_from_slice(data);
+    }
+
+    fn build_rar5_archive(
+        files: &[(&str, &[u8], bool, u64, bool)],
+        encrypt_archive_header: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(RAR5_MAGIC);
+
+        if encrypt_archive_header {
+            let mut crypt_body = Vec::new();
+            crypt_body.extend_from_slice(&encode_rar5_vint(4)); // HEAD_CRYPT
+            crypt_body.extend_from_slice(&encode_rar5_vint(0)); // flags
+            push_rar5_block(&mut out, &crypt_body, &[]);
+            return out;
+        }
+
+        // Main header (type 1)
+        let mut main_body = Vec::new();
+        main_body.extend_from_slice(&encode_rar5_vint(1));
+        main_body.extend_from_slice(&encode_rar5_vint(0));
+        main_body.extend_from_slice(&encode_rar5_vint(0)); // archive flags
+        push_rar5_block(&mut out, &main_body, &[]);
+
+        for &(name, data, is_dir, method, encrypted) in files {
+            let mut extra_area = Vec::new();
+            if encrypted {
+                let mut rec = Vec::new();
+                rec.extend_from_slice(&encode_rar5_vint(0x01)); // FHEXTRA_CRYPT
+                rec.extend_from_slice(&encode_rar5_vint(0)); // version
+                extra_area.extend_from_slice(&encode_rar5_vint(rec.len() as u64));
+                extra_area.extend_from_slice(&rec);
+            }
+
+            let mut head_flags = 0u64;
+            if !extra_area.is_empty() {
+                head_flags |= 0x0001;
+            }
+            if !is_dir {
+                head_flags |= 0x0002;
+            }
+
+            let mut body = Vec::new();
+            body.extend_from_slice(&encode_rar5_vint(2)); // HEAD_FILE
+            body.extend_from_slice(&encode_rar5_vint(head_flags));
+            if !extra_area.is_empty() {
+                body.extend_from_slice(&encode_rar5_vint(extra_area.len() as u64));
+            }
+            if !is_dir {
+                body.extend_from_slice(&encode_rar5_vint(data.len() as u64));
+            }
+            let file_flags: u64 = if is_dir {
+                0x0001 | 0x0002
+            } else {
+                0x0002 | 0x0004
+            };
+            body.extend_from_slice(&encode_rar5_vint(file_flags));
+            body.extend_from_slice(&encode_rar5_vint(if is_dir { 0 } else { data.len() as u64 }));
+            body.extend_from_slice(&encode_rar5_vint(0)); // attrs
+            body.extend_from_slice(&1_700_000_000u32.to_le_bytes()); // utime
+            if !is_dir {
+                body.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+            }
+            let comp_info = (method & 0x07) << 7;
+            body.extend_from_slice(&encode_rar5_vint(comp_info));
+            body.extend_from_slice(&encode_rar5_vint(1)); // Unix host OS
+            body.extend_from_slice(&encode_rar5_vint(name.len() as u64));
+            body.extend_from_slice(name.as_bytes());
+            body.extend_from_slice(&extra_area);
+
+            push_rar5_block(&mut out, &body, if is_dir { &[] } else { data });
+        }
+
+        // End of archive (type 5)
+        let mut end_body = Vec::new();
+        end_body.extend_from_slice(&encode_rar5_vint(5));
+        end_body.extend_from_slice(&encode_rar5_vint(0));
+        end_body.extend_from_slice(&encode_rar5_vint(0));
+        push_rar5_block(&mut out, &end_body, &[]);
+        out
+    }
+
+    #[test]
+    fn rar4_and_rar5_pure_rust_scan_read_stored_detect_encrypted_and_block_zip_slip() {
+        let tmp = make_temp_dir("rar_v19");
+
+        // 1. RAR4 archive with stored files, subdir, and Zip-Slip traversal entry
+        let rar4_bytes = build_rar4_stored_archive(
+            &[
+                ("docs/readme.txt", b"Hello from RAR4!\n", false, 0x30, false),
+                ("../evil.txt", b"must be ignored", false, 0x30, false),
+                ("secret.txt", b"cipher", false, 0x30, true),
+            ],
+            false,
+        );
+        let rar4_path = tmp.join("legacy.rar");
+        std::fs::write(&rar4_path, &rar4_bytes).unwrap();
+
+        let rar4_entries = list_nested_archive_entries(&clean_display_path(&rar4_path), None).unwrap();
+        assert!(rar4_entries.iter().any(|e| e.rel_path == "docs" && e.is_dir));
+        assert!(rar4_entries.iter().any(|e| e.rel_path == "docs/readme.txt" && e.size == 17));
+        assert!(rar4_entries.iter().all(|e| !e.rel_path.contains("evil.txt")));
+
+        assert_eq!(
+            read_archive_entry_bytes(&rar4_path, "docs/readme.txt").unwrap(),
+            b"Hello from RAR4!\n"
+        );
+        // Encrypted file entry without password -> ARCHIVE_ENCRYPTED_ERROR_TAG
+        let enc_file_err = read_archive_entry_bytes(&rar4_path, "secret.txt").unwrap_err();
+        assert!(
+            enc_file_err.to_string().contains(ARCHIVE_ENCRYPTED_ERROR_TAG),
+            "expected encrypted error tag, got: {enc_file_err}"
+        );
+
+        // 2. RAR4 encrypted main header -> ARCHIVE_ENCRYPTED_ERROR_TAG on scan
+        let rar4_enc_hdr = tmp.join("enc_hdr4.rar");
+        std::fs::write(&rar4_enc_hdr, build_rar4_stored_archive(&[], true)).unwrap();
+        let err_hdr4 = list_nested_archive_entries(&clean_display_path(&rar4_enc_hdr), None).unwrap_err();
+        assert!(err_hdr4.to_string().contains(ARCHIVE_ENCRYPTED_ERROR_TAG));
+
+        // 3. RAR5 archive with stored files, explicit directory, encrypted entry, and compare_folders!
+        let rar5_bytes = build_rar5_archive(
+            &[
+                ("src", &[], true, 0, false),
+                ("src/app.rs", b"fn main() {}\n", false, 0, false),
+                ("docs/readme.txt", b"Hello from RAR5!\n", false, 0, false),
+                ("vault/token.txt", b"enc", false, 0, true),
+            ],
+            false,
+        );
+        let rar5_path = tmp.join("modern.rar");
+        std::fs::write(&rar5_path, &rar5_bytes).unwrap();
+
+        assert_eq!(
+            read_archive_entry_bytes(&rar5_path, "src/app.rs").unwrap(),
+            b"fn main() {}\n"
+        );
+        let err_enc5_entry = read_archive_entry_bytes(&rar5_path, "vault/token.txt").unwrap_err();
+        assert!(err_enc5_entry.to_string().contains(ARCHIVE_ENCRYPTED_ERROR_TAG));
+
+        // 4. RAR5 encrypted archive header -> ARCHIVE_ENCRYPTED_ERROR_TAG
+        let rar5_enc_hdr = tmp.join("enc_hdr5.rar");
+        std::fs::write(&rar5_enc_hdr, build_rar5_archive(&[], true)).unwrap();
+        let err_hdr5 = list_nested_archive_entries(&clean_display_path(&rar5_enc_hdr), None).unwrap_err();
+        assert!(err_hdr5.to_string().contains(ARCHIVE_ENCRYPTED_ERROR_TAG));
+
+        // 5. Compare RAR4 vs RAR5 directly via compare_folders!
+        let cmp = compare_folders(&rar4_path, &rar5_path, &FolderCompareOptions::default()).unwrap();
+        assert!(cmp.left_is_archive && cmp.right_is_archive);
+        let readme = cmp
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "docs/readme.txt")
+            .unwrap();
+        assert_ne!(readme.status, FolderDiffStatus::Same);
+        assert!(cmp.entries.iter().any(|e| e.rel_path == "src/app.rs" && e.status == FolderDiffStatus::RightOrphan));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -6,56 +6,64 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cleardiff_core::{
     append_audit_event, apply_document_extraction_with_options, apply_large_text_window_edits,
-    apply_signed_revocation_attestation, clean_display_path, clear_seat_lease,
-    compare_pdf_pages_visual, decode_bytes, detect_language_from_path, detect_local_ocr_engine,
-    detect_session_kind, effective_text_limit_bytes, enforce_policy_on_preferences,
-    export_large_text_patch, find_next_large_text_diff_window, import_external_config,
-    inspect_pdf_pages, install_license, is_probably_binary, load_enterprise_policy,
-    load_license_status, load_seat_lease, now_epoch_ms, read_active_license_token,
-    read_large_text_window_pair, read_recent_audit_entries, read_text_file_with_options,
-    remove_workspace_license, resolve_user_path, run_local_ocr_on_image, run_local_ocr_on_pdf,
-    save_cached_crl, save_seat_lease, search_large_text_file, split_archive_virtual_path,
+    apply_reg_edits_to_file, apply_reg_edits_to_live_key, apply_signed_revocation_attestation,
+    archive_kind_from_name, clean_display_path, clear_seat_lease, compare_pdf_pages_visual,
+    compare_registry_sources, convert_file_for_compare, create_bak_backup_if_enabled, decode_bytes,
+    detect_language_from_path, detect_local_ocr_engine, detect_session_kind,
+    effective_text_limit_bytes, encode_text, enforce_policy_on_preferences,
+    export_large_text_patch, find_matching_conversion_rule, find_next_large_text_diff_window,
+    import_external_config, inspect_pdf_pages, install_license, is_live_registry_path,
+    is_probably_binary, list_live_registry_hives, load_enterprise_policy, load_license_status,
+    load_seat_lease, now_epoch_ms, read_active_license_token, read_large_text_window_pair,
+    read_recent_audit_entries, read_text_file_with_options, remove_workspace_license,
+    resolve_user_path, run_local_ocr_on_image, run_local_ocr_on_pdf, save_cached_crl,
+    save_seat_lease, search_large_text_file, split_archive_virtual_path,
     split_nested_archive_virtual_path, verify_audit_log, verify_seat_lease_token,
-    verify_signed_crl, write_text_file, AppPreferences, AuditLogEntry, AuditVerifyReport,
-    DocumentExtractOptions, EffectivePolicyDto, FolderFilterPreset, LargeTextEditSummary,
-    LargeTextLineEdit, LargeTextPatchSummary, LargeTextSearchResult, LargeTextWindowPair,
-    LicenseStatusDto, LineEnding, OcrEngineInfo, OcrEngineKind, OcrOptions, OcrResult,
-    PdfDocumentInfo, PdfPageVisualDiff, SavedSession, SavedWorkspace, SeatLeaseState, SessionKind,
-    SessionStoreData, SignedCrlPayload, TextFileDocument, TextFileStats, TextReadOptions,
-    DEFAULT_CHUNK_LINES,
+    verify_signed_crl, write_text_file, AppPreferences, ArchiveKind, AuditLogEntry,
+    AuditVerifyReport, ConvertedFileResult, DocumentExtractOptions, EffectivePolicyDto,
+    FileFormatConversionRule, FolderFilterPreset, LargeTextEditSummary, LargeTextLineEdit,
+    LargeTextPatchSummary, LargeTextSearchResult, LargeTextWindowPair, LicenseStatusDto,
+    LineEnding, OcrEngineInfo, OcrEngineKind, OcrOptions, OcrResult, PdfDocumentInfo,
+    PdfPageVisualDiff, RegCompareResult, RegEditOp, SavedSession, SavedWorkspace, SeatLeaseState,
+    SessionKind, SessionStoreData, SignedCrlPayload, TextFileDocument, TextFileStats,
+    TextReadOptions, DEFAULT_CHUNK_LINES,
 };
 use cleardiff_remote::{
     build_remote_uri, compare_remote_folders_three_way, compare_sides_with_remote_cancellable,
     connect_remote, copy_remote_recursive, execute_remote_folder_sync, import_system_known_hosts,
     is_remote_uri, join_remote_paths, list_remote_dir, load_aws_credentials_profile,
     normalize_remote_rel_path, parse_ssh_config_for_host, plan_remote_folder_sync,
-    read_remote_file, read_remote_text_document, rename_remote_entry, save_remote_snapshot,
-    set_remote_mtime, sync_remote_to_remote, write_remote_text_document, AwsProfileCredentials,
+    read_remote_file, read_remote_text_document, refresh_cloud_oauth_token, rename_remote_entry,
+    save_remote_snapshot, set_remote_mtime, start_cloud_oauth_loopback_flow, sync_remote_to_remote,
+    write_remote_text_document, AwsProfileCredentials, CloudOAuthStartRequest, CloudOAuthTokenSet,
     KnownHostEntry, RemoteConnectionConfig, RemoteEntry, RemoteFolderSyncOptions, RemoteProfile,
-    RemoteRecursiveCopyReport, RemoteSecret, RemoteSyncDirection, RemoteTestResult,
+    RemoteProtocol, RemoteRecursiveCopyReport, RemoteSecret, RemoteSyncDirection, RemoteTestResult,
     RemoteToRemoteSyncRequest, RemoteToRemoteSyncResult, SideSource, SshConfigHint,
     DEFAULT_CHECKPOINT_FILENAME,
 };
 use cleardiff_diff::{
-    apply_patch_text, apply_patch_to_directory, compare_semantic, diff_texts,
-    export_text_diff_html_localized, export_three_way_merge_html_localized, export_unified_patch,
-    format_structured_text, merge_three_way, merge_three_way_with_options, parse_unified_patch,
-    DirectoryPatchResult, MergeOptions, PatchApplyOptions, PatchApplyResult, SemanticDiffResult,
-    TextDiffOptions, TextDiffResult, ThreeWayMergeResult, UnifiedPatch,
+    apply_patch_text, apply_patch_to_directory, build_patch_side_by_side_preview, compare_semantic,
+    compute_line_detail_alignment, diff_texts, export_text_diff_html_localized,
+    export_three_way_merge_html_localized, export_unified_patch, format_structured_text,
+    merge_three_way_with_anchors, merge_three_way_with_options, merge_two_way_lines,
+    parse_unified_patch, DirectoryPatchResult, LineDetailAlignment, MergeOptions,
+    PatchApplyOptions, PatchApplyResult, PatchVisualPreview, SemanticDiffResult, TextDiffOptions,
+    TextDiffResult, ThreeWayMergeResult, TwoWayMergeResult, UnifiedPatch,
 };
 use cleardiff_fs::{
-    batch_rename_entries, compare_folders, compare_folders_three_way,
+    apply_zip_batch_ops, batch_rename_entries, compare_folders, compare_folders_three_way,
     compare_folders_with_control, compute_file_checksum, copy_entries_to_folder,
     copy_file_into_zip, copy_path, create_dir_path, delete_path_with_mode, delete_zip_entry,
     execute_folder_merge_with_options, execute_folder_sync_with_config, export_folder_diff_csv,
-    export_folder_diff_html_localized, export_folder_diff_patch, find_duplicate_files_cancellable,
-    list_nested_archive_entries, list_portable_devices, plan_folder_sync,
-    read_nested_archive_entry_bytes, rename_path, rename_zip_entry, save_folder_snapshot,
-    touch_path, write_zip_entry, ArchiveWriteSummary, BatchRenameOptions, BatchRenameReport,
-    CopyToFolderReport, DuplicateGroup, FileChecksumDto, FolderCompareOptions,
-    FolderCompareProgress, FolderCompareResult, FolderMergePlan, FolderMergeReport,
-    NestedArchiveEntry, PortableDeviceInfo, SyncActionItem, SyncActionKind, SyncExecutionReport,
-    SyncOptions, SyncPlan, SyncPreset, MAX_ARCHIVE_ENTRY_BYTES,
+    export_folder_diff_html_localized, export_folder_diff_patch, export_linked_folder_html_report,
+    find_duplicate_files_cancellable, list_nested_archive_entries, list_portable_devices,
+    move_path, plan_folder_sync, read_nested_archive_entry_bytes, rename_path, rename_zip_entry,
+    save_folder_snapshot, touch_path, validate_zip_inner_path, write_zip_entry,
+    ArchiveWriteSummary, BatchRenameOptions, BatchRenameReport, CopyToFolderReport, DuplicateGroup,
+    FileChecksumDto, FolderCompareOptions, FolderCompareProgress, FolderCompareResult,
+    FolderMergePlan, FolderMergeReport, LinkedHtmlReportResult, NestedArchiveEntry,
+    PortableDeviceInfo, SyncActionItem, SyncActionKind, SyncExecutionReport, SyncOptions, SyncPlan,
+    SyncPreset, ZipBatchOp, ZipMutationReport, MAX_ARCHIVE_ENTRY_BYTES,
 };
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
@@ -69,11 +77,12 @@ use cleardiff_git::{
     REF_INDEX, REF_WORKING_TREE,
 };
 use cleardiff_hex::{
-    apply_hex_edits, export_hex_diff_html_localized, find_hex_pattern, find_next_hex_diff,
-    inspect_binary_structure, patch_hex_file, read_hex_dual_slice, read_hex_page,
-    scan_hex_aligned, scan_hex_diff, BinaryStructureReport, HexAlignedScan, HexBytePatch,
-    HexDiffRange, HexDualSlice, HexEditOp, HexEditResult, HexPageResult, HexResyncOptions,
-    HexScanSummary,
+    apply_hex_edits, export_hex_diff_html_localized, find_and_replace_hex, find_hex_pattern,
+    find_next_hex_diff, inspect_binary_structure, patch_hex_file, read_hex_diff_only_page,
+    read_hex_dual_slice, read_hex_page, scan_hex_aligned, scan_hex_diff, BinaryStructureReport,
+    HexAlignedScan, HexBytePatch, HexDiffOnlyPage, HexDiffRange, HexDualSlice, HexEditOp,
+    HexEditResult, HexPageResult, HexReplaceReport, HexResyncOptions, HexScanSummary,
+    HexSearchMode,
 };
 use cleardiff_media::{
     auto_align_images, compare_file_info, compare_image_metadata, compare_images,
@@ -82,9 +91,9 @@ use cleardiff_media::{
 };
 use cleardiff_table::{
     apply_table_structural_edits, compare_table_files, compare_tables, compare_workbook_sheets,
-    export_table_diff_html_localized, load_table_from_text, save_table_cell_edits_for_sheet,
-    SheetDiffSummary, TableCellEdit, TableCompareOptions, TableCompareResult, TableEditResult,
-    TableStructuralEdit,
+    export_table_as_xlsx, export_table_diff_html_localized, is_table_editable, load_table_from_text,
+    save_table_cell_edits_for_sheet, SheetDiffSummary, TableCellEdit, TableCompareOptions,
+    TableCompareResult, TableEditResult, TableStructuralEdit,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -502,41 +511,89 @@ pub fn validate_https_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Validates that `raw` is a clean `https://` or local loopback `http://127.0.0.1` URL
+/// before opening it in the OS browser for OAuth 2.0 PKCE authorization.
+pub fn validate_oauth_authorize_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return Err("无效的授权链接长度 / Invalid OAuth authorize URL length".into());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '`' | '<' | '>' | '\\' | '|' | ';' | '^')
+    }) {
+        return Err("授权链接包含非法字符 / OAuth authorize URL contains disallowed characters".into());
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') || !authority.contains('.') {
+            return Err("无效的授权链接主机名 / Invalid OAuth URL host".into());
+        }
+        if !authority
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        {
+            return Err("授权链接主机名包含非法字符 / Disallowed characters in OAuth URL host".into());
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err("授权链接不允许携带用户信息 / Userinfo is not allowed in OAuth URL".into());
+        }
+        let valid_loopback = authority == "127.0.0.1"
+            || authority
+                .strip_prefix("127.0.0.1:")
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+        if valid_loopback {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(
+        "OAuth 授权链接仅允许 https:// 或 http://127.0.0.1 / Only https:// or http://127.0.0.1 authorize URLs are permitted"
+            .into(),
+    )
+}
+
+fn open_url_in_system_browser(validated: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", validated])
+            .spawn()
+            .map_err(map_err)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::{NSString, NSURL};
+        let ns_str = NSString::from_str(validated);
+        let url = NSURL::URLWithString(&ns_str)
+            .ok_or_else(|| "无效的 URL / Invalid URL".to_string())?;
+        if !NSWorkspace::sharedWorkspace().openURL(&url) {
+            return Err(
+                "无法使用系统默认浏览器打开链接 / Failed to open URL via NSWorkspace".into(),
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(validated)
+            .spawn()
+            .map_err(map_err)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn open_external_url_cmd(url: String) -> Result<(), String> {
     let validated = validate_https_url(&url)?;
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        #[cfg(target_os = "windows")]
-        {
-            std::process::Command::new("rundll32")
-                .args(["url.dll,FileProtocolHandler", &validated])
-                .spawn()
-                .map_err(map_err)?;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use objc2_app_kit::NSWorkspace;
-            use objc2_foundation::{NSString, NSURL};
-            let ns_str = NSString::from_str(&validated);
-            let url = NSURL::URLWithString(&ns_str)
-                .ok_or_else(|| "无效的 URL / Invalid URL".to_string())?;
-            if !NSWorkspace::sharedWorkspace().openURL(&url) {
-                return Err(
-                    "无法使用系统默认浏览器打开链接 / Failed to open URL via NSWorkspace".into(),
-                );
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            std::process::Command::new("xdg-open")
-                .arg(&validated)
-                .spawn()
-                .map_err(map_err)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(map_err)?
+    tokio::task::spawn_blocking(move || open_url_in_system_browser(&validated))
+        .await
+        .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -722,6 +779,28 @@ fn is_virtual_archive_path(raw: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some(pair)
+}
+
+/// Detects a non-nested writable ZIP family virtual entry path (`outer.zip!/inner/file.txt`,
+/// `.jar`, `.war`, etc.), returning `(outer_zip_path, inner_rel_path)`.
+fn split_writable_zip_virtual_path(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim().trim_matches('"');
+    let (outer, inner) = is_virtual_archive_path(trimmed)?;
+    if inner.contains("!/") {
+        return None;
+    }
+    if archive_kind_from_name(outer) != Some(ArchiveKind::Zip) {
+        return None;
+    }
+    Some((outer, inner))
+}
+
+fn should_create_bak_on_save(state: &AppState) -> bool {
+    state
+        .store
+        .read()
+        .map(|g| g.preferences.create_bak_on_save)
+        .unwrap_or(false)
 }
 
 fn is_nested_virtual_archive_path(raw: &str) -> Option<Vec<&str>> {
@@ -1369,6 +1448,17 @@ pub async fn detect_session_kind_cmd(
     base_path: Option<String>,
 ) -> Result<SessionKind, String> {
     tokio::task::spawn_blocking(move || {
+        let is_reg = |p: &str| {
+            crate::shell_integration::is_reg_file_path(p) || is_live_registry_path(p)
+        };
+        let l_trim = left_path.trim();
+        let r_trim = right_path.trim();
+        if base_path.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && ((is_reg(l_trim) && (r_trim.is_empty() || is_reg(r_trim)))
+                || (l_trim.is_empty() && is_reg(r_trim)))
+        {
+            return SessionKind::RegistryCompare;
+        }
         detect_session_kind(
             Path::new(&left_path),
             Path::new(&right_path),
@@ -1653,6 +1743,42 @@ fn ensure_remote_protocol_allowed(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextFileDto {
+    #[serde(flatten)]
+    pub document: TextFileDocument,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted_by_rule: Option<String>,
+}
+
+impl From<TextFileDocument> for TextFileDto {
+    fn from(document: TextFileDocument) -> Self {
+        Self {
+            document,
+            converted_by_rule: None,
+        }
+    }
+}
+
+fn filter_conversion_rules_for_runtime(
+    rules: Vec<FileFormatConversionRule>,
+) -> Vec<FileFormatConversionRule> {
+    if cfg!(feature = "mac-app-store") {
+        rules
+            .into_iter()
+            .filter(|r| {
+                r.builtin
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|b| !b.is_empty())
+            })
+            .collect()
+    } else {
+        rules
+    }
+}
+
 #[tauri::command]
 pub async fn read_text_file_cmd(
     state: State<'_, AppState>,
@@ -1661,9 +1787,12 @@ pub async fn read_text_file_cmd(
     pdf_password: Option<String>,
     extract_options: Option<TextReadDocumentOptionsDto>,
     archive_password: Option<String>,
-) -> Result<TextFileDocument, String> {
-    let (doc_opts, has_rich_or_ocr) =
-        build_document_extract_options(pdf_password.clone(), extract_options.as_ref(), &state.policy)?;
+) -> Result<TextFileDto, String> {
+    let (doc_opts, has_rich_or_ocr) = build_document_extract_options(
+        pdf_password.clone(),
+        extract_options.as_ref(),
+        &state.policy,
+    )?;
     if is_remote_uri(&path) {
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
@@ -1699,7 +1828,7 @@ pub async fn read_text_file_cmd(
                 };
                 apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)
                     .map_err(map_err)?;
-                return Ok(doc);
+                return Ok(TextFileDto::from(doc));
             }
             read_remote_text_document(
                 &profile,
@@ -1708,15 +1837,21 @@ pub async fn read_text_file_cmd(
                 encoding_override.as_deref(),
                 pdf_password,
             )
+            .map(TextFileDto::from)
         })
         .await
         .map_err(map_err)?;
     }
-    let max_bytes = state
+    let (max_bytes, conversion_rules) = state
         .store
         .read()
-        .map(|g| effective_text_limit_bytes(&g.preferences, &state.policy))
-        .unwrap_or(cleardiff_core::encoding::MAX_TEXT_FILE_BYTES);
+        .map(|g| {
+            (
+                effective_text_limit_bytes(&g.preferences, &state.policy),
+                filter_conversion_rules_for_runtime(g.preferences.file_format_converters.clone()),
+            )
+        })
+        .unwrap_or_else(|_| (cleardiff_core::encoding::MAX_TEXT_FILE_BYTES, Vec::new()));
     read_text_file_inner(
         path,
         encoding_override,
@@ -1725,10 +1860,12 @@ pub async fn read_text_file_cmd(
         has_rich_or_ocr,
         max_bytes,
         archive_password,
+        conversion_rules,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_text_file_inner(
     path: String,
     encoding_override: Option<String>,
@@ -1737,7 +1874,8 @@ async fn read_text_file_inner(
     has_rich_or_ocr: bool,
     max_bytes: u64,
     archive_password: Option<String>,
-) -> Result<TextFileDocument, String> {
+    conversion_rules: Vec<FileFormatConversionRule>,
+) -> Result<TextFileDto, String> {
     tokio::task::spawn_blocking(move || {
         // Support virtual Git blob paths formatted as `git::<repo>::<ref>::<rel_path>`
         if let Some((repo, git_ref, rel)) = parse_git_virtual_path(&path) {
@@ -1778,7 +1916,7 @@ async fn read_text_file_inner(
                         extraction_note: String::new(),
                     };
                     apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)?;
-                    return Ok(doc);
+                    return Ok(TextFileDto::from(doc));
                 }
                 let is_binary = is_probably_binary(&raw);
                 let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, enc_ovr);
@@ -1787,7 +1925,7 @@ async fn read_text_file_inner(
                 } else {
                     content.split('\n').count()
                 };
-                return Ok(TextFileDocument {
+                return Ok(TextFileDto::from(TextFileDocument {
                     language: detect_language_from_path(&rel_norm),
                     path,
                     file_name,
@@ -1802,9 +1940,9 @@ async fn read_text_file_inner(
                     modified_ms: None,
                     source_format: String::new(),
                     extraction_note: String::new(),
-                });
+                }));
             }
-            return read_git_file_content(Path::new(repo), git_ref, rel);
+            return read_git_file_content(Path::new(repo), git_ref, rel).map(TextFileDto::from);
         }
         // Support single and nested virtual archive paths (`archive.zip!/inner.tar.gz!/file.txt`)
         if let Some(parts) = is_nested_virtual_archive_path(&path) {
@@ -1840,7 +1978,7 @@ async fn read_text_file_inner(
                     extraction_note: String::new(),
                 };
                 apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)?;
-                return Ok(doc);
+                return Ok(TextFileDto::from(doc));
             }
             let is_binary = is_probably_binary(&raw);
             let (content, encoding, has_bom, line_ending) =
@@ -1850,7 +1988,20 @@ async fn read_text_file_inner(
             } else {
                 content.split('\n').count()
             };
-            return Ok(TextFileDocument {
+            // Allow direct in-place editing & save-back for non-nested unencrypted ZIP text entries
+            let zip_writable = !is_binary
+                && archive_password
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                && split_writable_zip_virtual_path(&path).is_some_and(|(outer, _)| {
+                    resolve_user_path(outer)
+                        .ok()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .is_some_and(|m| !m.permissions().readonly())
+                });
+            return Ok(TextFileDto::from(TextFileDocument {
                 language: detect_language_from_path(&inner_norm),
                 path,
                 file_name,
@@ -1861,15 +2012,16 @@ async fn read_text_file_inner(
                 byte_size: raw.len() as u64,
                 line_count,
                 is_binary,
-                read_only: true,
+                read_only: !zip_writable,
                 modified_ms: None,
                 source_format: String::new(),
                 extraction_note: String::new(),
-            });
+            }));
         }
         let resolved = resolve_user_path(&path)?;
-        if has_rich_or_ocr && cleardiff_core::document::document_format_of_path(&resolved).is_some()
-        {
+        let is_office_or_pdf =
+            cleardiff_core::document::document_format_of_path(&resolved).is_some();
+        if has_rich_or_ocr && is_office_or_pdf {
             if !resolved.is_file() {
                 return Err(cleardiff_core::CoreError::NotFound(
                     resolved.display().to_string(),
@@ -1922,14 +2074,125 @@ async fn read_text_file_inner(
                 extraction_note: String::new(),
             };
             apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)?;
-            return Ok(doc);
+            return Ok(TextFileDto::from(doc));
+        }
+        // B10: Apply enabled built-in or external file format converter for matching local files
+        if !is_office_or_pdf
+            && resolved.is_file()
+            && find_matching_conversion_rule(&resolved, &conversion_rules).is_some()
+        {
+            if let Some(converted) = convert_file_for_compare(&resolved, &conversion_rules)? {
+                let display = clean_display_path(&resolved);
+                let file_name = resolved
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let meta = std::fs::metadata(&resolved).ok();
+                let byte_size = meta
+                    .as_ref()
+                    .map(|m| m.len())
+                    .unwrap_or(converted.content.len() as u64);
+                let modified_ms = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64);
+                let line_count = if converted.content.is_empty() {
+                    0
+                } else {
+                    converted.content.split('\n').count()
+                };
+                let language = if converted.suggested_language.trim().is_empty() {
+                    "plaintext".to_string()
+                } else {
+                    converted.suggested_language
+                };
+                let extraction_note = if converted.truncated {
+                    format!(
+                        "已通过转换规则「{}」提取可比对文本（内容已截断至 16 MiB 上限，只读保护原文件） / Converted via '{}' (truncated to 16 MiB cap; read-only to protect original file)",
+                        converted.rule_name, converted.rule_name
+                    )
+                } else {
+                    format!(
+                        "已通过转换规则「{}」提取可比对文本（只读保护原文件） / Converted via '{}' (read-only to protect original file)",
+                        converted.rule_name, converted.rule_name
+                    )
+                };
+                let doc = TextFileDocument {
+                    path: display,
+                    file_name,
+                    content: converted.content,
+                    encoding: "UTF-8".to_string(),
+                    has_bom: false,
+                    line_ending: LineEnding::Lf.as_str().to_string(),
+                    byte_size,
+                    line_count,
+                    language,
+                    is_binary: false,
+                    read_only: true,
+                    modified_ms,
+                    source_format: converted.rule_id,
+                    extraction_note,
+                };
+                return Ok(TextFileDto {
+                    document: doc,
+                    converted_by_rule: Some(converted.rule_name),
+                });
+            }
         }
         let read_opts = TextReadOptions {
             encoding_override,
             max_bytes: Some(max_bytes),
             pdf_password,
         };
-        read_text_file_with_options(&resolved, &read_opts)
+        read_text_file_with_options(&resolved, &read_opts).map(TextFileDto::from)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn preview_external_conversion_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    rule: Option<FileFormatConversionRule>,
+) -> Result<Option<ConvertedFileResult>, String> {
+    let rules = match rule {
+        Some(mut custom_rule) => {
+            let is_builtin = custom_rule
+                .builtin
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|b| !b.is_empty());
+            if cfg!(feature = "mac-app-store") && !is_builtin {
+                return Err(
+                    "Mac App Store 沙盒版不支持调用外部命令行格式转换器 / External CLI format converters are unavailable in the sandboxed Mac App Store edition"
+                        .into(),
+                );
+            }
+            custom_rule.enabled = true;
+            vec![custom_rule]
+        }
+        None => {
+            let saved = state
+                .store
+                .read()
+                .map(|g| g.preferences.file_format_converters.clone())
+                .unwrap_or_default();
+            filter_conversion_rules_for_runtime(saved)
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        let resolved = resolve_user_path(&path)?;
+        let mut effective_rules = rules;
+        if effective_rules.len() == 1 && effective_rules[0].extensions.is_empty() {
+            if let Some(ext) = resolved.extension().and_then(|e| e.to_str()) {
+                effective_rules[0].extensions.push(ext.to_ascii_lowercase());
+            }
+        }
+        convert_file_for_compare(&resolved, &effective_rules)
     })
     .await
     .map_err(map_err)?
@@ -2024,11 +2287,15 @@ pub async fn apply_large_text_window_edits_cmd(
                 .into(),
         );
     }
+    let create_bak = should_create_bak_on_save(&state);
     if let Ok(p) = resolve_user_path(&path) {
         state.watcher.mark_self_write(&p);
     }
     let summary = tokio::task::spawn_blocking(move || {
         let p = resolve_user_path(&path)?;
+        if !edits.is_empty() {
+            create_bak_backup_if_enabled(&p, create_bak)?;
+        }
         apply_large_text_window_edits(&p, &edits, encoding_override.as_deref())
     })
     .await
@@ -2083,6 +2350,7 @@ pub async fn save_text_file_cmd(
     line_ending: String,
     with_bom: bool,
 ) -> Result<TextFileStats, String> {
+    let create_bak = should_create_bak_on_save(&state);
     if is_remote_uri(&path) {
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
@@ -2119,16 +2387,77 @@ pub async fn save_text_file_cmd(
             line_ending: le_str,
         });
     }
+    // A4: Direct save-back for non-nested writable ZIP family virtual entries (`outer.zip!/inner/file.txt`)
+    if let Some((outer_raw, inner_raw)) = split_writable_zip_virtual_path(&path) {
+        let outer_owned = outer_raw.to_string();
+        let inner_owned = inner_raw.to_string();
+        if let Ok(outer_p) = resolve_user_path(&outer_owned) {
+            state.watcher.mark_self_write(&outer_p);
+        }
+        let path_for_res = path.clone();
+        let enc_for_res = encoding.clone();
+        let le_str = LineEnding::from_label(&line_ending).as_str().to_string();
+        let line_count = if content.is_empty() {
+            0
+        } else {
+            content.split('\n').count()
+        };
+        let (outer_clean, byte_size, report) = tokio::task::spawn_blocking(move || {
+            let outer_zip = resolve_user_path(&outer_owned)?;
+            let entry_rel = validate_zip_inner_path(&inner_owned)?;
+            let bytes = encode_text(&content, &encoding, &line_ending, with_bom);
+            if bytes.len() as u64 > MAX_ARCHIVE_ENTRY_BYTES {
+                return Err(cleardiff_core::CoreError::FileTooLarge(
+                    "写入压缩包的文本体积超出上限 / Archive text entry exceeds size limit".into(),
+                ));
+            }
+            let byte_len = bytes.len() as u64;
+            let report = apply_zip_batch_ops(
+                &outer_zip,
+                &[ZipBatchOp::WriteBytes { entry_rel, bytes }],
+                create_bak,
+            )?;
+            Ok::<(String, u64, ZipMutationReport), cleardiff_core::CoreError>((
+                clean_display_path(&outer_zip),
+                byte_len,
+                report,
+            ))
+        })
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)?;
+        state.watcher.mark_self_write(Path::new(&outer_clean));
+        state.record_audit(
+            "save_archive_text",
+            "ok",
+            vec![path_for_res.clone()],
+            format!(
+                "bytes={}, lines={}, archive_bytes={}",
+                byte_size, line_count, report.archive_size_bytes
+            ),
+        );
+        return Ok(TextFileStats {
+            path: path_for_res,
+            byte_size,
+            line_count,
+            encoding: enc_for_res,
+            has_bom: with_bom,
+            line_ending: le_str,
+        });
+    }
     if let Ok(p) = resolve_user_path(&path) {
         state.watcher.mark_self_write(&p);
     }
     let res = tokio::task::spawn_blocking(move || {
         if is_readonly_virtual_path(&path) {
             return Err(cleardiff_core::CoreError::PermissionDenied(
-                "无法直接覆盖只读虚拟路径（Git 历史版本或压缩包条目），请使用另存为 / Cannot overwrite read-only virtual path".into(),
+                "无法直接覆盖只读虚拟路径（Git 历史版本或只读压缩包条目），请使用另存为 / Cannot overwrite read-only virtual path".into(),
             ));
         }
         let resolved = resolve_user_path(&path)?;
+        if cleardiff_core::document::document_format_of_path(&resolved).is_none() {
+            create_bak_backup_if_enabled(&resolved, create_bak)?;
+        }
         write_text_file(&resolved, &content, &encoding, &line_ending, with_bom)
     })
     .await
@@ -2163,9 +2492,51 @@ pub async fn merge_three_way_cmd(
     left: String,
     base: String,
     right: String,
+    options: Option<MergeOptions>,
 ) -> Result<ThreeWayMergeResult, String> {
-    tokio::task::spawn_blocking(move || merge_three_way(&left, &base, &right))
+    tokio::task::spawn_blocking(move || {
+        let opts = options.unwrap_or_default();
+        if !opts.manual_anchors.is_empty() {
+            merge_three_way_with_anchors(&left, &base, &right, &opts, &opts.manual_anchors)
+        } else {
+            merge_three_way_with_options(&left, &base, &right, &opts)
+        }
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compute_line_detail_alignment_cmd(
+    left_line: String,
+    right_line: String,
+) -> Result<LineDetailAlignment, String> {
+    tokio::task::spawn_blocking(move || compute_line_detail_alignment(&left_line, &right_line))
         .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn merge_two_way_lines_cmd(
+    left_text: String,
+    right_text: String,
+    options: Option<TextDiffOptions>,
+) -> Result<TwoWayMergeResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let opts = options.unwrap_or_default();
+        merge_two_way_lines(&left_text, &right_text, &opts)
+    })
+    .await
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn build_patch_side_by_side_preview_cmd(
+    patch_text: String,
+) -> Result<PatchVisualPreview, String> {
+    tokio::task::spawn_blocking(move || build_patch_side_by_side_preview(&patch_text))
+        .await
+        .map_err(map_err)?
         .map_err(map_err)
 }
 
@@ -3062,12 +3433,16 @@ pub async fn save_table_cell_edits_cmd(
                 .into(),
         );
     }
+    let create_bak = should_create_bak_on_save(&state);
     if let Ok(p) = resolve_user_path(&path) {
         state.watcher.mark_self_write(&p);
     }
     let p_after = path.clone();
     let res = tokio::task::spawn_blocking(move || {
         let p = resolve_user_path(&path)?;
+        if !edits.is_empty() && is_table_editable(&p) {
+            create_bak_backup_if_enabled(&p, create_bak)?;
+        }
         save_table_cell_edits_for_sheet(
             &p,
             sheet_name.as_deref(),
@@ -3098,11 +3473,15 @@ pub async fn apply_table_structural_edits_cmd(
                 .into(),
         );
     }
+    let create_bak = should_create_bak_on_save(&state);
     if let Ok(p) = resolve_user_path(&path) {
         state.watcher.mark_self_write(&p);
     }
     let res = tokio::task::spawn_blocking(move || {
         let p = resolve_user_path(&path)?;
+        if !edits.is_empty() && is_table_editable(&p) {
+            create_bak_backup_if_enabled(&p, create_bak)?;
+        }
         apply_table_structural_edits(&p, sheet_name.as_deref(), &edits)
     })
     .await
@@ -3317,12 +3696,16 @@ pub async fn patch_hex_file_cmd(
                 .into(),
         );
     }
+    let create_bak = should_create_bak_on_save(&state);
     if let Ok(p) = resolve_user_path(&path) {
         state.watcher.mark_self_write(&p);
     }
     let p_after = path.clone();
     let res = tokio::task::spawn_blocking(move || {
         let p = resolve_user_path(&path)?;
+        if !patches.is_empty() {
+            create_bak_backup_if_enabled(&p, create_bak)?;
+        }
         patch_hex_file(&p, &patches)
     })
     .await
@@ -3346,11 +3729,15 @@ pub async fn apply_hex_edits_cmd(
                 .into(),
         );
     }
+    let create_bak = should_create_bak_on_save(&state);
     if let Ok(p) = resolve_user_path(&path) {
         state.watcher.mark_self_write(&p);
     }
     let res = tokio::task::spawn_blocking(move || {
         let p = resolve_user_path(&path)?;
+        if !ops.is_empty() {
+            create_bak_backup_if_enabled(&p, create_bak)?;
+        }
         apply_hex_edits(&p, &ops)
     })
     .await
@@ -5010,9 +5397,15 @@ pub async fn merge_three_way_ex_cmd(
     right: String,
     options: MergeOptions,
 ) -> Result<ThreeWayMergeResult, String> {
-    tokio::task::spawn_blocking(move || merge_three_way_with_options(&left, &base, &right, &options))
-        .await
-        .map_err(map_err)
+    tokio::task::spawn_blocking(move || {
+        if !options.manual_anchors.is_empty() {
+            merge_three_way_with_anchors(&left, &base, &right, &options, &options.manual_anchors)
+        } else {
+            merge_three_way_with_options(&left, &base, &right, &options)
+        }
+    })
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -6173,14 +6566,537 @@ pub async fn configure_ide_vcs_tool_cmd(
     Ok(status)
 }
 
+// ============================================================================
+// ClearDiff v1.9.0 Commands: Bulk Archive Ops, Registry Compare, Cross-Dir Move,
+// Linked Folder HTML Report, Table XLSX Export, Hex Find/Replace & Diff-Only Fold,
+// and Cloud OAuth 2.0 PKCE Browser Login / Refresh
+// ============================================================================
+
+#[tauri::command]
+pub async fn apply_archive_batch_ops_cmd(
+    state: State<'_, AppState>,
+    target_archive: String,
+    ops: Vec<ZipBatchOp>,
+) -> Result<ZipMutationReport, String> {
+    if state.policy.disable_permanent_delete
+        && ops.iter().any(|op| matches!(op, ZipBatchOp::Delete { .. }))
+    {
+        return Err(
+            "企业 IT 策略已禁止永久删除操作，无法从压缩包内移除条目 / Permanent deletion is disabled by enterprise policy; cannot delete entries inside an archive"
+                .into(),
+        );
+    }
+    let create_bak = should_create_bak_on_save(&state);
+    if let Ok(arch) = resolve_user_path(&target_archive) {
+        state.watcher.mark_self_write(&arch);
+    }
+    let op_count = ops.len();
+    let report = tokio::task::spawn_blocking(move || -> cleardiff_core::CoreResult<ZipMutationReport> {
+        let arch = resolve_user_path(&target_archive)?;
+        let mut sanitized: Vec<ZipBatchOp> = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                ZipBatchOp::WriteBytes { entry_rel, bytes } => {
+                    let clean_rel = validate_zip_inner_path(&entry_rel)?;
+                    if bytes.len() as u64 > MAX_ARCHIVE_ENTRY_BYTES {
+                        return Err(cleardiff_core::CoreError::FileTooLarge(
+                            "写入压缩包的条目体积超出上限 / Archive entry payload exceeds size limit"
+                                .into(),
+                        ));
+                    }
+                    sanitized.push(ZipBatchOp::WriteBytes {
+                        entry_rel: clean_rel,
+                        bytes,
+                    });
+                }
+                ZipBatchOp::CopyFromLocal {
+                    src_path,
+                    entry_rel,
+                } => {
+                    let raw_src = src_path.to_string_lossy();
+                    if is_remote_uri(&raw_src) || is_readonly_virtual_path(&raw_src) {
+                        return Err(cleardiff_core::CoreError::InvalidInput(
+                            "CopyFromLocal 仅接受本地文件路径 / CopyFromLocal accepts local file paths only"
+                                .into(),
+                        ));
+                    }
+                    let clean_src = resolve_user_path(&raw_src)?;
+                    let clean_rel = validate_zip_inner_path(&entry_rel)?;
+                    sanitized.push(ZipBatchOp::CopyFromLocal {
+                        src_path: clean_src,
+                        entry_rel: clean_rel,
+                    });
+                }
+                ZipBatchOp::CopyFromArchive {
+                    src_archive_path,
+                    src_entry_rel,
+                    src_password,
+                    dst_entry_rel,
+                } => {
+                    let raw_src_arch = src_archive_path.to_string_lossy();
+                    let clean_src_arch =
+                        PathBuf::from(normalize_archive_virtual_input(&raw_src_arch)?);
+                    let clean_src_rel = validate_zip_inner_path(&src_entry_rel)?;
+                    let clean_dst_rel = validate_zip_inner_path(&dst_entry_rel)?;
+                    sanitized.push(ZipBatchOp::CopyFromArchive {
+                        src_archive_path: clean_src_arch,
+                        src_entry_rel: clean_src_rel,
+                        src_password,
+                        dst_entry_rel: clean_dst_rel,
+                    });
+                }
+                ZipBatchOp::Delete { entry_rel } => {
+                    let clean_rel = validate_zip_inner_path(&entry_rel)?;
+                    sanitized.push(ZipBatchOp::Delete {
+                        entry_rel: clean_rel,
+                    });
+                }
+                ZipBatchOp::Rename { old_rel, new_rel } => {
+                    let clean_old = validate_zip_inner_path(&old_rel)?;
+                    let clean_new = validate_zip_inner_path(&new_rel)?;
+                    sanitized.push(ZipBatchOp::Rename {
+                        old_rel: clean_old,
+                        new_rel: clean_new,
+                    });
+                }
+                ZipBatchOp::CreateDir { entry_rel } => {
+                    let clean_rel = validate_zip_inner_path(&entry_rel)?;
+                    sanitized.push(ZipBatchOp::CreateDir {
+                        entry_rel: clean_rel,
+                    });
+                }
+            }
+        }
+        apply_zip_batch_ops(&arch, &sanitized, create_bak)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&report.archive_path));
+    state.record_audit(
+        "archive_batch_ops",
+        "ok",
+        vec![report.archive_path.clone()],
+        format!(
+            "ops={}, written={}, updated={}, added={}, deleted={}, renamed={}, bytes={}",
+            op_count,
+            report.entries_written,
+            report.entries_updated,
+            report.entries_added,
+            report.entries_deleted,
+            report.entries_renamed,
+            report.archive_size_bytes
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn compare_registry_sources_cmd(
+    left_source: String,
+    right_source: String,
+    max_depth: Option<usize>,
+) -> Result<RegCompareResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let depth = max_depth.unwrap_or(4);
+        compare_registry_sources(&left_source, &right_source, depth)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn apply_reg_edits_cmd(
+    state: State<'_, AppState>,
+    target: String,
+    ops: Vec<RegEditOp>,
+) -> Result<usize, String> {
+    let create_bak = should_create_bak_on_save(&state);
+    let is_live = is_live_registry_path(&target);
+    let target_audit = target.clone();
+    if !is_live {
+        if is_remote_uri(&target) || is_readonly_virtual_path(&target) {
+            return Err(
+                "无法直接写入只读虚拟路径或远程 .reg 文件 / Cannot write edits to read-only virtual or remote .reg path"
+                    .into(),
+            );
+        }
+        if let Ok(p) = resolve_user_path(&target) {
+            state.watcher.mark_self_write(&p);
+        }
+    }
+    let applied = tokio::task::spawn_blocking(move || {
+        if is_live {
+            apply_reg_edits_to_live_key(&ops)
+        } else {
+            let resolved = resolve_user_path(&target)?;
+            apply_reg_edits_to_file(&resolved, &ops, create_bak)
+        }
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if !is_live {
+        if let Ok(p) = resolve_user_path(&target_audit) {
+            state.watcher.mark_self_write(&p);
+        }
+    }
+    state.record_audit(
+        if is_live {
+            "registry_edit_live"
+        } else {
+            "registry_edit_file"
+        },
+        "ok",
+        vec![target_audit],
+        format!("applied={applied}"),
+    );
+    Ok(applied)
+}
+
+#[tauri::command]
+pub async fn list_live_registry_hives_cmd() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(list_live_registry_hives)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn move_path_cmd(
+    state: State<'_, AppState>,
+    src: String,
+    dst: String,
+) -> Result<(), String> {
+    if is_remote_uri(&src)
+        || is_remote_uri(&dst)
+        || is_readonly_virtual_path(&src)
+        || is_readonly_virtual_path(&dst)
+    {
+        return Err(
+            "跨目录移动仅支持本地磁盘路径 / Cross-directory move supports local filesystem paths only"
+                .into(),
+        );
+    }
+    let watcher = state.watcher.clone();
+    let src_audit = src.clone();
+    let dst_audit = dst.clone();
+    tokio::task::spawn_blocking(move || {
+        let s = resolve_user_path(&src)?;
+        let d = resolve_user_path(&dst)?;
+        watcher.mark_self_write(&s);
+        if s.is_dir() {
+            watcher.mark_self_write_dir(&s);
+        }
+        watcher.mark_self_write(&d);
+        if d.is_dir() {
+            watcher.mark_self_write_dir(&d);
+        }
+        let res = move_path(&s, &d);
+        watcher.mark_self_write(&s);
+        watcher.mark_self_write(&d);
+        if d.is_dir() {
+            watcher.mark_self_write_dir(&d);
+        }
+        res
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.record_audit(
+        "move_path",
+        "ok",
+        vec![src_audit, dst_audit],
+        "moved local path",
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn export_linked_folder_html_report_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    result: FolderCompareResult,
+    locale: Option<String>,
+    max_file_reports: Option<usize>,
+) -> Result<Option<LinkedHtmlReportResult>, String> {
+    let active_locale = locale
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            state
+                .store
+                .read()
+                .map(|g| g.preferences.locale.clone())
+                .unwrap_or_else(|_| "auto".to_string())
+        });
+    let default_name = format!(
+        "cleardiff-folder-report-{}.html",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let builder = app
+        .dialog()
+        .file()
+        .set_title(brand_dialog_title(Some(
+            "导出联动文件夹 HTML 报告 / Export Linked Folder HTML Report".into(),
+        )))
+        .set_file_name(default_name)
+        .add_filter("HTML Report", &["html", "htm"]);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.save_file(move |p| {
+        let _ = tx.send(p.and_then(|fp| fp.into_path().ok()));
+    });
+    let Some(picked) = rx.await.map_err(map_err)? else {
+        return Ok(None);
+    };
+    let picked_display = clean_display_path(&picked);
+    let validated = validate_report_output_path(&picked_display).map_err(map_err)?;
+    state.watcher.mark_self_write(&validated);
+    let ws = state.workspace_dir.clone();
+    let max_files = max_file_reports.unwrap_or(200);
+    let report = tokio::task::spawn_blocking(move || {
+        crate::macos_bookmarks::remember_path(&ws, &picked_display);
+        export_linked_folder_html_report(&result, &validated, &active_locale, max_files)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&report.index_html_path));
+    state.record_audit(
+        "export_linked_folder_html",
+        "ok",
+        vec![report.index_html_path.clone()],
+        format!(
+            "generated={}, skipped_binary_or_large={}, skipped_over_cap={}",
+            report.generated_file_reports,
+            report.skipped_binary_or_large,
+            report.skipped_over_cap
+        ),
+    );
+    Ok(Some(report))
+}
+
+#[tauri::command]
+pub async fn export_table_as_xlsx_cmd(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    source_path: String,
+    sheet_name: Option<String>,
+    edits: Vec<TableStructuralEdit>,
+) -> Result<Option<String>, String> {
+    let stem = Path::new(&source_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("table");
+    let default_name = format!("{stem}.xlsx");
+    let builder = app
+        .dialog()
+        .file()
+        .set_title(brand_dialog_title(Some(
+            "另存为 Excel 工作簿 (.xlsx) / Save As Excel Workbook (.xlsx)".into(),
+        )))
+        .set_file_name(default_name)
+        .add_filter("Excel Workbook", &["xlsx"]);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder.save_file(move |p| {
+        let _ = tx.send(p.and_then(|fp| fp.into_path().ok()));
+    });
+    let Some(picked) = rx.await.map_err(map_err)? else {
+        return Ok(None);
+    };
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    let out_display = clean_display_path(&picked);
+    let bookmark_display = out_display.clone();
+    let picked_after = picked.clone();
+    state.watcher.mark_self_write(&picked);
+    let src_audit = source_path.clone();
+    let rows_written = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        crate::macos_bookmarks::remember_path(&dir, &bookmark_display);
+        let materialized =
+            materialize_side_path_to_temp(&source_path, &dir, portable, &policy, None, false)?;
+        export_table_as_xlsx(materialized.as_path(), sheet_name.as_deref(), &edits, &picked)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+    state.watcher.mark_self_write(&picked_after);
+    state.record_audit(
+        "export_table_as_xlsx",
+        "ok",
+        vec![src_audit, out_display.clone()],
+        format!("rows={rows_written}"),
+    );
+    Ok(Some(out_display))
+}
+
+#[tauri::command]
+pub async fn find_and_replace_hex_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    find_pattern: String,
+    replace_pattern: String,
+    mode: HexSearchMode,
+    replace_all: bool,
+    max_replacements: Option<usize>,
+) -> Result<HexReplaceReport, String> {
+    if is_remote_uri(&path) || is_readonly_virtual_path(&path) {
+        return Err(
+            "无法直接查找替换只读虚拟路径或远程二进制文件 / Cannot find-and-replace in read-only virtual or remote binary"
+                .into(),
+        );
+    }
+    let create_bak = should_create_bak_on_save(&state);
+    if let Ok(p) = resolve_user_path(&path) {
+        state.watcher.mark_self_write(&p);
+    }
+    let p_after = path.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let p = resolve_user_path(&path)?;
+        find_and_replace_hex(
+            &p,
+            &find_pattern,
+            &replace_pattern,
+            mode,
+            replace_all,
+            max_replacements.unwrap_or(10_000),
+            create_bak,
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    if let Ok(p) = resolve_user_path(&p_after) {
+        state.watcher.mark_self_write(&p);
+    }
+    state.record_audit(
+        "hex_find_replace",
+        "ok",
+        vec![p_after],
+        format!(
+            "replaced={}, old_size={}, new_size={}",
+            report.replaced_count, report.old_size, report.new_size
+        ),
+    );
+    Ok(report)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn read_hex_diff_only_page_cmd(
+    state: State<'_, AppState>,
+    left_path: String,
+    right_path: String,
+    bytes_per_row: Option<usize>,
+    context_rows: Option<usize>,
+    page_index: usize,
+    max_rows_per_page: Option<usize>,
+    archive_password: Option<String>,
+) -> Result<HexDiffOnlyPage, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || -> Result<HexDiffOnlyPage, String> {
+        let l = materialize_side_path_to_temp(
+            &left_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        let r = materialize_side_path_to_temp(
+            &right_path,
+            &dir,
+            portable,
+            &policy,
+            archive_password.as_deref(),
+            true,
+        )?;
+        read_hex_diff_only_page(
+            l.as_path(),
+            r.as_path(),
+            bytes_per_row.unwrap_or(16),
+            context_rows.unwrap_or(2),
+            page_index,
+            max_rows_per_page.unwrap_or(256),
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn start_cloud_oauth_login_cmd(
+    state: State<'_, AppState>,
+    req: CloudOAuthStartRequest,
+) -> Result<CloudOAuthTokenSet, String> {
+    if state.policy.disable_cloud_drives {
+        return Err(format!(
+            "企业 IT 策略已禁用云盘连接 ({}) / Cloud storage connectors ({}) are disabled by enterprise policy",
+            req.provider.label(),
+            req.provider.label(),
+        ));
+    }
+    let provider_label = req.provider.label().to_string();
+    let tokens = tokio::task::spawn_blocking(move || {
+        start_cloud_oauth_loopback_flow(req, |authorize_url| {
+            let validated = validate_oauth_authorize_url(authorize_url)?;
+            open_url_in_system_browser(&validated)
+        })
+    })
+    .await
+    .map_err(map_err)??;
+    state.record_audit(
+        "cloud_oauth_login",
+        "ok",
+        vec![provider_label],
+        "completed OAuth PKCE loopback login",
+    );
+    Ok(tokens)
+}
+
+#[tauri::command]
+pub async fn refresh_cloud_oauth_token_cmd(
+    state: State<'_, AppState>,
+    provider: RemoteProtocol,
+    client_id: String,
+    client_secret: Option<String>,
+    refresh_token: String,
+    token_endpoint_override: Option<String>,
+) -> Result<CloudOAuthTokenSet, String> {
+    if state.policy.disable_cloud_drives {
+        return Err(format!(
+            "企业 IT 策略已禁用云盘连接 ({}) / Cloud storage connectors ({}) are disabled by enterprise policy",
+            provider.label(),
+            provider.label(),
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        refresh_cloud_oauth_token(
+            provider,
+            &client_id,
+            client_secret.as_deref(),
+            &refresh_token,
+            token_endpoint_override.as_deref(),
+        )
+    })
+    .await
+    .map_err(map_err)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         build_document_extract_options, ensure_remote_protocol_allowed, is_virtual_archive_path,
-        parse_remote_sync_direction, validate_https_url, validate_license_server_url,
-        validate_report_output_path, validate_virtual_rel_path, TextReadDocumentOptionsDto,
+        parse_remote_sync_direction, split_writable_zip_virtual_path, validate_https_url,
+        validate_license_server_url, validate_oauth_authorize_url, validate_report_output_path,
+        validate_virtual_rel_path, TextFileDto, TextReadDocumentOptionsDto,
     };
-    use cleardiff_core::EffectivePolicyDto;
+    use cleardiff_core::{EffectivePolicyDto, TextFileDocument};
     use cleardiff_remote::{RemoteProfile, RemoteProtocol, RemoteSyncDirection};
 
     #[test]
@@ -6307,5 +7223,65 @@ mod tests {
         assert!(validate_report_output_path("report.html").is_ok());
         assert!(validate_report_output_path("diff.patch").is_ok());
         assert!(validate_report_output_path("summary.csv").is_ok());
+    }
+
+    #[test]
+    fn validates_oauth_authorize_urls_and_writable_zip_paths() {
+        assert!(validate_oauth_authorize_url(
+            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=abc&state=xyz"
+        )
+        .is_ok());
+        assert!(validate_oauth_authorize_url("http://127.0.0.1:43210/authorize?state=1").is_ok());
+        assert!(validate_oauth_authorize_url("http://127.0.0.1/authorize").is_ok());
+        assert!(validate_oauth_authorize_url("http://127.0.0.1.evil.com/auth").is_err());
+        assert!(validate_oauth_authorize_url("http://evil.example.com/auth").is_err());
+        assert!(validate_oauth_authorize_url("javascript:alert(1)").is_err());
+        assert!(validate_oauth_authorize_url("https://good@evil.com/auth").is_err());
+        assert!(validate_oauth_authorize_url("https://accounts.google.com/auth;calc").is_err());
+
+        assert_eq!(
+            split_writable_zip_virtual_path("C:/tmp/app.zip!/src/main.ts"),
+            Some(("C:/tmp/app.zip", "src/main.ts"))
+        );
+        assert_eq!(
+            split_writable_zip_virtual_path("/opt/service.jar!/META-INF/MANIFEST.MF"),
+            Some(("/opt/service.jar", "META-INF/MANIFEST.MF"))
+        );
+        assert_eq!(
+            split_writable_zip_virtual_path("/opt/web.war!/WEB-INF/web.xml"),
+            Some(("/opt/web.war", "WEB-INF/web.xml"))
+        );
+        // Nested archives and non-ZIP archives are not directly writable via save_text_file_cmd
+        assert!(split_writable_zip_virtual_path("outer.zip!/inner.zip!/a.txt").is_none());
+        assert!(split_writable_zip_virtual_path("pkg.tar.gz!/a.txt").is_none());
+        assert!(split_writable_zip_virtual_path("pkg.rar!/a.txt").is_none());
+
+        // TextFileDto flattens TextFileDocument cleanly with optional camelCase convertedByRule
+        let dto = TextFileDto {
+            document: TextFileDocument {
+                path: "/tmp/nb.ipynb".into(),
+                file_name: "nb.ipynb".into(),
+                content: "# %% [code]\nprint(1)\n".into(),
+                encoding: "UTF-8".into(),
+                has_bom: false,
+                line_ending: "LF".into(),
+                byte_size: 42,
+                line_count: 2,
+                language: "python".into(),
+                is_binary: false,
+                read_only: true,
+                modified_ms: None,
+                source_format: "builtin-ipynb".into(),
+                extraction_note: String::new(),
+            },
+            converted_by_rule: Some("Jupyter Notebook (.ipynb)".into()),
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["fileName"], "nb.ipynb");
+        assert_eq!(json["readOnly"], true);
+        assert_eq!(json["convertedByRule"], "Jupyter Notebook (.ipynb)");
+        let plain: TextFileDto = TextFileDto::from(dto.document);
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("convertedByRule").is_none());
     }
 }

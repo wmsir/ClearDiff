@@ -6,14 +6,18 @@ pub mod text;
 pub mod transform;
 
 pub use merge::{
-    merge_three_way, merge_three_way_with_options, MergeHunk, MergeHunkKind, MergeOptions,
-    MergeResolution, ThreeWayMergeResult,
+    apply_two_way_merge_choice, merge_three_way, merge_three_way_with_anchors,
+    merge_three_way_with_options, merge_two_way_lines, render_two_way_merged_text, MergeHunk,
+    MergeHunkKind, MergeOptions, MergeResolution, ThreeWayAlignmentAnchor, ThreeWayMergeOptions,
+    ThreeWayMergeResult, TwoWayMergeChoice, TwoWayMergeHunk, TwoWayMergeHunkKind,
+    TwoWayMergeResult,
 };
 pub use patch::{
     apply_patch_text, apply_patch_to_directory, apply_unified_patch, apply_unified_patch_with,
-    parse_unified_patch, AppliedHunk, DirectoryPatchAction, DirectoryPatchFileStatus,
-    DirectoryPatchResult, FilePatch, PatchApplyOptions, PatchApplyResult, PatchHunk, PatchLine,
-    PatchLineKind, PatchParseError, PatchRejectReason, RejectedHunk, UnifiedPatch,
+    build_patch_side_by_side_preview, parse_unified_patch, AppliedHunk, DirectoryPatchAction,
+    DirectoryPatchFileStatus, DirectoryPatchResult, FilePatch, PatchApplyOptions, PatchApplyResult,
+    PatchHunk, PatchLine, PatchLineKind, PatchParseError, PatchRejectReason, PatchVisualFile,
+    PatchVisualHunk, PatchVisualPreview, PatchVisualRow, RejectedHunk, UnifiedPatch,
 };
 pub use report::{
     export_text_diff_html, export_text_diff_html_localized,
@@ -25,9 +29,10 @@ pub use semantic::{
     SemanticSymbolKind,
 };
 pub use text::{
-    compute_inline_spans, compute_word_inline_spans, diff_texts, AlignedDiffRow, DiffAlgorithmKind,
-    DiffHunkSummary, DiffRowKind, InlineSpan, MovedBlock, ReplacementRule, TextDiffOptions,
-    TextDiffResult, TextDiffStats, WhitespaceRule,
+    compute_inline_spans, compute_line_detail_alignment, compute_word_inline_spans, diff_texts,
+    AlignedDiffRow, DelimitedIgnoreRule, DiffAlgorithmKind, DiffHunkSummary, DiffRowKind,
+    InlineSpan, LineDetailAlignment, LineDetailByte, LineDetailChar, MovedBlock, ReplacementRule,
+    TextDiffOptions, TextDiffResult, TextDiffStats, WhitespaceRule,
 };
 pub use transform::{
     format_ini, format_json, format_structured_text, format_toml, format_xml,

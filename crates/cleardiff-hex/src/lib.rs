@@ -10,9 +10,15 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_HEX_PAGE_BYTES: usize = 4096; // 256 rows x 16 bytes
 pub const MAX_HEX_PAGE_BYTES: usize = 64 * 1024;
 pub const MAX_HEX_EDIT_FILE_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_HEX_DIFF_ONLY_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_HEX_DIFF_ONLY_CONTEXT_ROWS: usize = 8;
+pub const MAX_HEX_DIFF_ONLY_PAGE_ROWS: usize = 1024;
 const MAX_DIFF_RANGES_RECORDED: usize = 20_000;
 const MAX_STRUCTURE_HEAD_BYTES: usize = 4 * 1024 * 1024;
 const MAX_STRUCTURE_TAIL_BYTES: usize = 64 * 1024;
+const MAX_HEX_SEARCH_PATTERN_BYTES: usize = 1024 * 1024;
+const DEFAULT_MAX_HEX_REPLACEMENTS: usize = 100_000;
+const HARD_MAX_HEX_REPLACEMENTS: usize = 1_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +86,61 @@ pub struct HexEditResult {
     pub new_size: u64,
     pub applied_ops: usize,
     pub sha256: String,
+}
+
+/// Interpretation mode for find/replace patterns in [`find_and_replace_hex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HexSearchMode {
+    #[default]
+    Hex,
+    Ascii,
+    Utf8,
+}
+
+/// Summary returned by [`find_and_replace_hex`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexReplaceReport {
+    pub replaced_count: usize,
+    pub first_offset: Option<u64>,
+    pub old_size: u64,
+    pub new_size: u64,
+    pub sha256: String,
+}
+
+/// One visible hex row in the "Only Show Diff Rows" fold view returned by [`read_hex_diff_only_page`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexDiffOnlyRow {
+    pub offset: u64,
+    pub left_bytes: Vec<u8>,
+    pub right_bytes: Vec<u8>,
+    pub has_diff: bool,
+    /// Number of equal rows collapsed immediately before this row (`0` when adjacent to previous visible row).
+    pub skipped_equal_rows: u64,
+    /// Start byte offset of the collapsed equal gap immediately before this row (`0` when `skipped_equal_rows == 0`).
+    pub gap_start_offset: u64,
+}
+
+/// Paginated "Only Show Diff Rows" fold view returned by [`read_hex_diff_only_page`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HexDiffOnlyPage {
+    pub bytes_per_row: usize,
+    pub context_rows: usize,
+    pub page_index: usize,
+    pub max_rows_per_page: usize,
+    pub left_size: u64,
+    pub right_size: u64,
+    pub scanned_bytes: u64,
+    pub truncated_scan: bool,
+    pub total_diff_rows: u64,
+    pub total_visible_rows: u64,
+    pub total_pages: usize,
+    pub trailing_skipped_equal_rows: u64,
+    pub trailing_gap_start_offset: u64,
+    pub rows: Vec<HexDiffOnlyRow>,
 }
 
 /// One parsed structural field inside a binary file header/container template.
@@ -573,6 +634,476 @@ pub fn apply_hex_edits(path: &Path, ops: &[HexEditOp]) -> CoreResult<HexEditResu
         new_size: data.len() as u64,
         applied_ops: ops.len(),
         sha256,
+    })
+}
+
+/// Parses a find/replace pattern string into raw bytes according to [`HexSearchMode`].
+///
+/// In [`HexSearchMode::Hex`], accepts whitespace/comma/colon/hyphen-separated byte tokens,
+/// optional `0x` / `\x` prefixes, or even-length concatenated hex strings (e.g. `"4D 5A 90"` or
+/// `"4d5a90"`). Empty input returns `Ok(Vec::new())`.
+pub fn parse_hex_pattern_bytes(pattern: &str, mode: HexSearchMode) -> CoreResult<Vec<u8>> {
+    let bytes = match mode {
+        HexSearchMode::Utf8 => pattern.as_bytes().to_vec(),
+        HexSearchMode::Ascii => {
+            if !pattern.is_ascii() {
+                return Err(CoreError::InvalidInput(
+                    "ASCII 模式仅支持 ASCII 字符，非 ASCII 文本请使用 UTF-8 模式 / ASCII mode requires ASCII characters"
+                        .into(),
+                ));
+            }
+            pattern.as_bytes().to_vec()
+        }
+        HexSearchMode::Hex => {
+            let trimmed = pattern.trim();
+            if trimmed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let normalized = trimmed
+                .replace("\\x", " ")
+                .replace("\\X", " ");
+            let mut out = Vec::new();
+            for raw_tok in normalized.split([' ', '\t', '\r', '\n', ',', ';', ':', '-']) {
+                if raw_tok.is_empty() {
+                    continue;
+                }
+                let tok = raw_tok
+                    .strip_prefix("0x")
+                    .or_else(|| raw_tok.strip_prefix("0X"))
+                    .unwrap_or(raw_tok);
+                if tok.is_empty() || tok.len() % 2 != 0 {
+                    return Err(CoreError::InvalidInput(format!(
+                        "十六进制字节序列长度必须为偶数 (Invalid hex token: {raw_tok:?})"
+                    )));
+                }
+                let tb = tok.as_bytes();
+                let mut i = 0usize;
+                while i < tb.len() {
+                    let hi = hex_nibble(tb[i]).ok_or_else(|| {
+                        CoreError::InvalidInput(format!(
+                            "无效的十六进制字符 (Invalid hex token: {raw_tok:?})"
+                        ))
+                    })?;
+                    let lo = hex_nibble(tb[i + 1]).ok_or_else(|| {
+                        CoreError::InvalidInput(format!(
+                            "无效的十六进制字符 (Invalid hex token: {raw_tok:?})"
+                        ))
+                    })?;
+                    out.push((hi << 4) | lo);
+                    i += 2;
+                }
+            }
+            out
+        }
+    };
+    if bytes.len() > MAX_HEX_SEARCH_PATTERN_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "搜索/替换模式不能超过 {MAX_HEX_SEARCH_PATTERN_BYTES} 字节"
+        )));
+    }
+    Ok(bytes)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn find_non_overlapping_kmp(haystack: &[u8], needle: &[u8], limit: usize) -> Vec<usize> {
+    let mut hits = Vec::new();
+    if needle.is_empty() || limit == 0 || needle.len() > haystack.len() {
+        return hits;
+    }
+    let m = needle.len();
+    if m == 1 {
+        let target = needle[0];
+        for (i, &b) in haystack.iter().enumerate() {
+            if b == target {
+                hits.push(i);
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+        return hits;
+    }
+
+    let mut lps = vec![0usize; m];
+    let mut len = 0usize;
+    let mut idx = 1usize;
+    while idx < m {
+        if needle[idx] == needle[len] {
+            len += 1;
+            lps[idx] = len;
+            idx += 1;
+        } else if len > 0 {
+            len = lps[len - 1];
+        } else {
+            lps[idx] = 0;
+            idx += 1;
+        }
+    }
+
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < haystack.len() {
+        if haystack[i] == needle[j] {
+            i += 1;
+            j += 1;
+            if j == m {
+                hits.push(i - m);
+                if hits.len() >= limit {
+                    break;
+                }
+                j = 0; // non-overlapping match
+            }
+        } else if j > 0 {
+            j = lps[j - 1];
+        } else {
+            i += 1;
+        }
+    }
+    hits
+}
+
+/// Finds and replaces a hex byte sequence or ASCII/UTF-8 pattern inside a binary file.
+///
+/// Supports both same-length fast in-place replacement and unequal-length expansion/shrinking,
+/// optional `.bak` backup creation before overwriting, and atomic write-back.
+pub fn find_and_replace_hex(
+    path: &Path,
+    find_pattern: &str,
+    replace_pattern: &str,
+    mode: HexSearchMode,
+    replace_all: bool,
+    max_replacements: usize,
+    create_bak: bool,
+) -> CoreResult<HexReplaceReport> {
+    validate_path(path)?;
+    if !path.is_file() {
+        return Err(CoreError::NotFound(path.display().to_string()));
+    }
+
+    let find_bytes = parse_hex_pattern_bytes(find_pattern, mode)?;
+    if find_bytes.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "查找模式不能为空 / Find pattern cannot be empty".into(),
+        ));
+    }
+    let replace_bytes = parse_hex_pattern_bytes(replace_pattern, mode)?;
+
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_HEX_EDIT_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过二进制查找替换大小上限 128 MB / Exceeds 128 MB hex edit limit",
+            clean_display_path(path)
+        )));
+    }
+    let file = File::open(path)?;
+    let mut data = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
+    file.take(MAX_HEX_EDIT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_HEX_EDIT_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "{} 超过二进制查找替换大小上限 128 MB / Exceeds 128 MB hex edit limit",
+            clean_display_path(path)
+        )));
+    }
+    let old_size = data.len() as u64;
+
+    let effective_limit = if !replace_all {
+        1
+    } else if max_replacements == 0 {
+        DEFAULT_MAX_HEX_REPLACEMENTS
+    } else {
+        max_replacements.min(HARD_MAX_HEX_REPLACEMENTS)
+    };
+
+    let matches = find_non_overlapping_kmp(&data, &find_bytes, effective_limit);
+    if matches.is_empty() {
+        return Ok(HexReplaceReport {
+            replaced_count: 0,
+            first_offset: None,
+            old_size,
+            new_size: old_size,
+            sha256: sha256_hex(&data),
+        });
+    }
+
+    let first_offset = Some(matches[0] as u64);
+    let find_len = find_bytes.len();
+    let rep_len = replace_bytes.len();
+    let count = matches.len();
+
+    let removed_total = (count as u64)
+        .checked_mul(find_len as u64)
+        .ok_or_else(|| CoreError::FileTooLarge("替换大小计算溢出".into()))?;
+    let added_total = (count as u64)
+        .checked_mul(rep_len as u64)
+        .ok_or_else(|| CoreError::FileTooLarge("替换大小计算溢出".into()))?;
+    let expected_new_size = old_size
+        .checked_sub(removed_total)
+        .and_then(|v| v.checked_add(added_total))
+        .ok_or_else(|| CoreError::FileTooLarge("替换后文件大小溢出".into()))?;
+    if expected_new_size > MAX_HEX_EDIT_FILE_BYTES {
+        return Err(CoreError::FileTooLarge(
+            "替换后文件体积超过 128 MB 上限 / Resulting file exceeds 128 MB limit".into(),
+        ));
+    }
+
+    if create_bak {
+        cleardiff_core::create_bak_backup_if_enabled(path, true)?;
+    }
+
+    let final_data = if find_len == rep_len {
+        for &off in &matches {
+            data[off..off + find_len].copy_from_slice(&replace_bytes);
+        }
+        data
+    } else {
+        let mut rebuilt = Vec::with_capacity(expected_new_size as usize);
+        let mut cursor = 0usize;
+        for &off in &matches {
+            rebuilt.extend_from_slice(&data[cursor..off]);
+            rebuilt.extend_from_slice(&replace_bytes);
+            cursor = off + find_len;
+        }
+        rebuilt.extend_from_slice(&data[cursor..]);
+        rebuilt
+    };
+
+    atomic_write_bytes(path, &final_data)?;
+    let sha256 = sha256_hex(&final_data);
+    Ok(HexReplaceReport {
+        replaced_count: count,
+        first_offset,
+        old_size,
+        new_size: final_data.len() as u64,
+        sha256,
+    })
+}
+
+fn push_merged_row_interval(intervals: &mut Vec<(u64, u64)>, start: u64, end_incl: u64) {
+    if let Some(last) = intervals.last_mut() {
+        if start <= last.1.saturating_add(1) {
+            if end_incl > last.1 {
+                last.1 = end_incl;
+            }
+            return;
+        }
+    }
+    intervals.push((start, end_incl));
+}
+
+fn interval_contains_row(sorted_intervals: &[(u64, u64)], row: u64) -> bool {
+    let idx = sorted_intervals.partition_point(|&(s, _)| s <= row);
+    idx > 0 && row <= sorted_intervals[idx - 1].1
+}
+
+/// Streams both binary files (up to [`MAX_HEX_DIFF_ONLY_SCAN_BYTES`], 64 MiB), collects only rows
+/// containing byte differences plus `context_rows` (`0..=8`) before/after each hunk, records
+/// collapsed equal-row gaps (`skipped_equal_rows`, `gap_start_offset`) between non-adjacent hunks,
+/// and returns the requested page.
+pub fn read_hex_diff_only_page(
+    left_path: &Path,
+    right_path: &Path,
+    bytes_per_row: usize,
+    context_rows: usize,
+    page_index: usize,
+    max_rows_per_page: usize,
+) -> CoreResult<HexDiffOnlyPage> {
+    validate_path(left_path)?;
+    validate_path(right_path)?;
+
+    let bpr = if bytes_per_row == 0 {
+        16
+    } else {
+        bytes_per_row.min(64)
+    };
+    let ctx = context_rows.min(MAX_HEX_DIFF_ONLY_CONTEXT_ROWS) as u64;
+    let page_cap = max_rows_per_page.clamp(1, MAX_HEX_DIFF_ONLY_PAGE_ROWS);
+
+    let (mut fl, left_size) = open_opt(left_path)?;
+    let (mut fr, right_size) = open_opt(right_path)?;
+    let max_size = left_size.max(right_size);
+    let scan_limit = max_size.min(MAX_HEX_DIFF_ONLY_SCAN_BYTES);
+    let truncated_scan = max_size > MAX_HEX_DIFF_ONLY_SCAN_BYTES;
+
+    let bpr_u64 = bpr as u64;
+    let total_scanned_rows = scan_limit.div_ceil(bpr_u64);
+
+    if total_scanned_rows == 0 {
+        return Ok(HexDiffOnlyPage {
+            bytes_per_row: bpr,
+            context_rows: ctx as usize,
+            page_index,
+            max_rows_per_page: page_cap,
+            left_size,
+            right_size,
+            scanned_bytes: 0,
+            truncated_scan,
+            total_diff_rows: 0,
+            total_visible_rows: 0,
+            total_pages: 0,
+            trailing_skipped_equal_rows: 0,
+            trailing_gap_start_offset: 0,
+            rows: Vec::new(),
+        });
+    }
+
+    // Pass 1: streaming 256 KB chunk scan (chunk size aligned to `bpr`) collecting compact row intervals.
+    let chunk_bytes = (256 * 1024 / bpr).max(1) * bpr;
+    let mut bl = vec![0u8; chunk_bytes];
+    let mut br = vec![0u8; chunk_bytes];
+
+    let mut diff_intervals: Vec<(u64, u64)> = Vec::new();
+    let mut vis_intervals: Vec<(u64, u64)> = Vec::new();
+    let mut total_diff_rows = 0u64;
+    let mut offset = 0u64;
+
+    while offset < scan_limit {
+        let want = chunk_bytes.min((scan_limit - offset) as usize);
+        let nl = match fl.as_mut() {
+            Some(f) => read_up_to(f, &mut bl[..want])?,
+            None => 0,
+        };
+        let nr = match fr.as_mut() {
+            Some(f) => read_up_to(f, &mut br[..want])?,
+            None => 0,
+        };
+        let chunk_max = nl.max(nr);
+        if chunk_max == 0 {
+            break;
+        }
+        // SIMD fast-path when full aligned blocks are identical.
+        if nl == nr && bl[..nl] == br[..nr] {
+            offset += nl as u64;
+            continue;
+        }
+        let rows_in_chunk = chunk_max.div_ceil(bpr);
+        let base_row = offset / bpr_u64;
+        for r_rel in 0..rows_in_chunk {
+            let s = r_rel * bpr;
+            let l_end = (s + bpr).min(nl);
+            let r_end = (s + bpr).min(nr);
+            let l_slice = if s < nl { &bl[s..l_end] } else { &[] };
+            let r_slice = if s < nr { &br[s..r_end] } else { &[] };
+            if l_slice != r_slice {
+                let row_idx = base_row + r_rel as u64;
+                total_diff_rows += 1;
+                push_merged_row_interval(&mut diff_intervals, row_idx, row_idx);
+                let vis_s = row_idx.saturating_sub(ctx);
+                let vis_e = row_idx.saturating_add(ctx).min(total_scanned_rows - 1);
+                push_merged_row_interval(&mut vis_intervals, vis_s, vis_e);
+            }
+        }
+        offset += chunk_max as u64;
+    }
+
+    let total_visible_rows: u64 = vis_intervals.iter().map(|&(s, e)| e - s + 1).sum();
+    let total_pages = if total_visible_rows == 0 {
+        0
+    } else {
+        (total_visible_rows as usize).div_ceil(page_cap)
+    };
+
+    let (trailing_skipped_equal_rows, trailing_gap_start_offset) = match vis_intervals.last() {
+        Some(&(_, last_e)) if last_e + 1 < total_scanned_rows => {
+            (total_scanned_rows - (last_e + 1), (last_e + 1) * bpr_u64)
+        }
+        Some(_) => (0, 0),
+        None => (total_scanned_rows, 0),
+    };
+
+    // Pass 2: materialize ONLY the rows belonging to `page_index` using coalesced interval reads.
+    let page_start_vis = (page_index as u64).saturating_mul(page_cap as u64);
+    let page_end_vis = page_start_vis.saturating_add(page_cap as u64);
+    let mut rows = Vec::new();
+
+    if page_start_vis < total_visible_rows {
+        rows.reserve(page_cap.min((total_visible_rows - page_start_vis) as usize));
+        let mut vis_cursor = 0u64;
+        let mut prev_end_excl = 0u64;
+        let mut l_win = Vec::new();
+        let mut r_win = Vec::new();
+
+        for &(s, e) in &vis_intervals {
+            let iv_len = e - s + 1;
+            let iv_vis_start = vis_cursor;
+            let iv_vis_end = vis_cursor + iv_len;
+            vis_cursor = iv_vis_end;
+
+            if iv_vis_end <= page_start_vis {
+                prev_end_excl = e + 1;
+                continue;
+            }
+            if iv_vis_start >= page_end_vis {
+                break;
+            }
+
+            let take_from_offset = page_start_vis.saturating_sub(iv_vis_start);
+            let take_to_offset = page_end_vis.min(iv_vis_end) - iv_vis_start;
+            let first_row = s + take_from_offset;
+            let last_row_excl = s + take_to_offset;
+            let row_span = (last_row_excl - first_row) as usize;
+
+            let byte_start = first_row * bpr_u64;
+            let byte_len = row_span.saturating_mul(bpr);
+            let _ = read_block_into(&mut fl, left_size.min(scan_limit), byte_start, byte_len, &mut l_win)?;
+            let _ = read_block_into(&mut fr, right_size.min(scan_limit), byte_start, byte_len, &mut r_win)?;
+
+            for k in 0..row_span {
+                let row_idx = first_row + k as u64;
+                let rel = k * bpr;
+                let left_bytes = if rel < l_win.len() {
+                    l_win[rel..(rel + bpr).min(l_win.len())].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let right_bytes = if rel < r_win.len() {
+                    r_win[rel..(rel + bpr).min(r_win.len())].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let (skipped_equal_rows, gap_start_offset) =
+                    if row_idx == s && s > prev_end_excl {
+                        (s - prev_end_excl, prev_end_excl * bpr_u64)
+                    } else {
+                        (0, 0)
+                    };
+                rows.push(HexDiffOnlyRow {
+                    offset: row_idx * bpr_u64,
+                    left_bytes,
+                    right_bytes,
+                    has_diff: interval_contains_row(&diff_intervals, row_idx),
+                    skipped_equal_rows,
+                    gap_start_offset,
+                });
+            }
+            prev_end_excl = e + 1;
+        }
+    }
+
+    Ok(HexDiffOnlyPage {
+        bytes_per_row: bpr,
+        context_rows: ctx as usize,
+        page_index,
+        max_rows_per_page: page_cap,
+        left_size,
+        right_size,
+        scanned_bytes: scan_limit,
+        truncated_scan,
+        total_diff_rows,
+        total_visible_rows,
+        total_pages,
+        trailing_skipped_equal_rows,
+        trailing_gap_start_offset,
+        rows,
     })
 }
 
@@ -3267,6 +3798,187 @@ mod tests {
         assert!(proto_rep.nodes[0].value_display.contains("150"));
         assert_eq!(proto_rep.nodes[1].name, "Field #2");
         assert!(proto_rep.nodes[1].value_display.contains("testing"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_and_replace_hex_supports_hex_ascii_utf8_unequal_len_and_bak() {
+        let tmp = tmp_dir("find_replace");
+        let p = tmp.join("sample.bin");
+
+        // 1. Same-length hex replacement with .bak backup
+        let orig = vec![0x4D, 0x5A, 0x90, 0x00, 0x4D, 0x5A, 0x90, 0xFF];
+        std::fs::write(&p, &orig).unwrap();
+        let rep1 = find_and_replace_hex(
+            &p,
+            "4D 5A 90",
+            "0xAA, 0xBB, 0xCC",
+            HexSearchMode::Hex,
+            false,
+            0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep1.replaced_count, 1);
+        assert_eq!(rep1.first_offset, Some(0));
+        assert_eq!(rep1.old_size, 8);
+        assert_eq!(rep1.new_size, 8);
+        let after1 = std::fs::read(&p).unwrap();
+        assert_eq!(after1, vec![0xAA, 0xBB, 0xCC, 0x00, 0x4D, 0x5A, 0x90, 0xFF]);
+        assert_eq!(rep1.sha256, sha256_hex(&after1));
+        let bak_path = tmp.join("sample.bin.bak");
+        assert_eq!(std::fs::read(&bak_path).unwrap(), orig);
+
+        // 2. Unequal-length ASCII expansion with max_replacements cap (2 of 3)
+        let p2 = tmp.join("text.bin");
+        std::fs::write(&p2, b"foo-foo-foo").unwrap();
+        let rep2 = find_and_replace_hex(
+            &p2,
+            "foo",
+            "foobar",
+            HexSearchMode::Ascii,
+            true,
+            2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep2.replaced_count, 2);
+        assert_eq!(rep2.first_offset, Some(0));
+        assert_eq!(rep2.old_size, 11);
+        assert_eq!(rep2.new_size, 17);
+        assert_eq!(std::fs::read(&p2).unwrap(), b"foobar-foobar-foo");
+        assert!(!tmp.join("text.bin.bak").exists());
+
+        // 3. UTF-8 shrink / delete with empty replacement + non-overlapping check
+        let p3 = tmp.join("utf8.bin");
+        std::fs::write(&p3, "测试AAAA测试".as_bytes()).unwrap();
+        let rep3 = find_and_replace_hex(
+            &p3,
+            "测试",
+            "",
+            HexSearchMode::Utf8,
+            true,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep3.replaced_count, 2);
+        assert_eq!(std::fs::read(&p3).unwrap(), b"AAAA");
+        let rep_non_overlap = find_and_replace_hex(
+            &p3,
+            "AA",
+            "B",
+            HexSearchMode::Ascii,
+            true,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep_non_overlap.replaced_count, 2);
+        assert_eq!(std::fs::read(&p3).unwrap(), b"BB");
+
+        // 4. No match leaves file untouched and skips creating .bak
+        let p4 = tmp.join("nomatch.bin");
+        std::fs::write(&p4, b"HELLO").unwrap();
+        let rep4 = find_and_replace_hex(
+            &p4,
+            "DE AD BE EF",
+            "00 00 00 00",
+            HexSearchMode::Hex,
+            true,
+            0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep4.replaced_count, 0);
+        assert_eq!(rep4.first_offset, None);
+        assert!(!tmp.join("nomatch.bin.bak").exists());
+
+        // 5. Validation errors
+        assert!(find_and_replace_hex(&p4, "", "AA", HexSearchMode::Hex, true, 0, false).is_err());
+        assert!(find_and_replace_hex(&p4, "4D 5", "00 00", HexSearchMode::Hex, true, 0, false).is_err());
+        assert!(find_and_replace_hex(&p4, "中文", "x", HexSearchMode::Ascii, true, 0, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_hex_diff_only_page_folds_equal_rows_with_context_and_pagination() {
+        let tmp = tmp_dir("diff_only_page");
+        let l = tmp.join("left.bin");
+        let r = tmp.join("right.bin");
+
+        // 20 rows x 16 bytes = 320 bytes; diffs at row 5 (offset 80) and row 15 (offset 240)
+        let left_data: Vec<u8> = (0u32..320).map(|i| (i % 251) as u8).collect();
+        let mut right_data = left_data.clone();
+        right_data[80] ^= 0xFF;
+        right_data[245] ^= 0xFF;
+        std::fs::write(&l, &left_data).unwrap();
+        std::fs::write(&r, &right_data).unwrap();
+
+        // Context = 1 -> visible rows [4,5,6] and [14,15,16]
+        let p0 = read_hex_diff_only_page(&l, &r, 16, 1, 0, 10).unwrap();
+        assert_eq!(p0.total_diff_rows, 2);
+        assert_eq!(p0.total_visible_rows, 6);
+        assert_eq!(p0.total_pages, 1);
+        assert!(!p0.truncated_scan);
+        assert_eq!(p0.rows.len(), 6);
+        assert_eq!(p0.rows[0].offset, 64);
+        assert!(!p0.rows[0].has_diff);
+        assert_eq!(p0.rows[0].skipped_equal_rows, 4);
+        assert_eq!(p0.rows[0].gap_start_offset, 0);
+        assert_eq!(p0.rows[1].offset, 80);
+        assert!(p0.rows[1].has_diff);
+        assert_eq!(p0.rows[1].skipped_equal_rows, 0);
+        assert_eq!(p0.rows[3].offset, 224);
+        assert!(!p0.rows[3].has_diff);
+        assert_eq!(p0.rows[3].skipped_equal_rows, 7);
+        assert_eq!(p0.rows[3].gap_start_offset, 112);
+        assert_eq!(p0.rows[4].offset, 240);
+        assert!(p0.rows[4].has_diff);
+        assert_eq!(p0.trailing_skipped_equal_rows, 3);
+        assert_eq!(p0.trailing_gap_start_offset, 272);
+
+        // Pagination with max_rows_per_page = 4 -> 2 pages ([4,5,6,14] and [15,16])
+        let pg0 = read_hex_diff_only_page(&l, &r, 16, 1, 0, 4).unwrap();
+        let pg1 = read_hex_diff_only_page(&l, &r, 16, 1, 1, 4).unwrap();
+        let pg2 = read_hex_diff_only_page(&l, &r, 16, 1, 2, 4).unwrap();
+        assert_eq!(pg0.total_pages, 2);
+        assert_eq!(pg0.rows.len(), 4);
+        assert_eq!(pg0.rows[3].offset, 224);
+        assert_eq!(pg0.rows[3].skipped_equal_rows, 7);
+        assert_eq!(pg1.rows.len(), 2);
+        assert_eq!(pg1.rows[0].offset, 240);
+        assert_eq!(pg1.rows[0].skipped_equal_rows, 0);
+        assert!(pg2.rows.is_empty());
+
+        // Larger context merges both hunks into one contiguous region (0 middle gap)
+        let merged = read_hex_diff_only_page(&l, &r, 16, 6, 0, 64).unwrap();
+        assert_eq!(merged.rows[0].offset, 0);
+        assert_eq!(merged.rows[0].skipped_equal_rows, 0);
+        assert!(merged.rows.iter().all(|row| row.skipped_equal_rows == 0));
+        assert_eq!(merged.rows.len(), 20);
+        assert_eq!(merged.trailing_skipped_equal_rows, 0);
+
+        // Identical files return 0 visible rows and full trailing skipped rows
+        let same = read_hex_diff_only_page(&l, &l, 16, 2, 0, 16).unwrap();
+        assert_eq!(same.total_diff_rows, 0);
+        assert_eq!(same.total_visible_rows, 0);
+        assert_eq!(same.total_pages, 0);
+        assert!(same.rows.is_empty());
+        assert_eq!(same.trailing_skipped_equal_rows, 20);
+
+        // Unequal lengths: tail rows flagged as diff with partial/empty right_bytes
+        let short_r = tmp.join("short.bin");
+        std::fs::write(&short_r, &left_data[..20]).unwrap();
+        let tail_page = read_hex_diff_only_page(&l, &short_r, 16, 0, 0, 64).unwrap();
+        assert_eq!(tail_page.rows[0].offset, 16);
+        assert_eq!(tail_page.rows[0].skipped_equal_rows, 1);
+        assert_eq!(tail_page.rows[0].left_bytes.len(), 16);
+        assert_eq!(tail_page.rows[0].right_bytes.len(), 4);
+        assert_eq!(tail_page.rows[1].offset, 32);
+        assert!(tail_page.rows[1].right_bytes.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
-import { activeLocale, t } from '../i18n';
+import { activeLocale, t, tr } from '../i18n';
 import {
   autoAlignImages,
   compareImageMetadata,
@@ -11,6 +11,7 @@ import {
   saveBinaryDataUrl,
 } from '../api/ipc';
 import type {
+  ColorReplacementPair,
   DiffBoundingBox,
   ExifTagDto,
   ImageCompareResult,
@@ -90,10 +91,6 @@ const emit = defineEmits<{
   (e: 'open-tab', kind: 'hexCompare' | 'textCompare', leftPath: string, rightPath: string): void;
 }>();
 
-function tr(key: string): string {
-  return t(key);
-}
-
 // ---------- View state (initialized from defaultOptions) ----------
 
 const VALID_MODES: ViewMode[] = ['diff', 'sideBySide', 'swipe', 'blend', 'blink'];
@@ -138,7 +135,7 @@ async function exportDiffImage() {
   try {
     const saved = await saveBinaryDataUrl('cleardiff-image-diff.png', diffUrl);
     if (saved) {
-      emit('notify', `${tr('exportDiffPngOk')}${saved}`, 'success');
+      emit('notify', `${t('exportDiffPngOk')}${saved}`, 'success');
     }
   } catch (err) {
     emit('notify', String(err), 'error');
@@ -181,6 +178,156 @@ const offsetX = ref(0);
 const offsetY = ref(0);
 const aligning = ref(false);
 const showPixelGrid = ref(false);
+const showReplacedColors = ref(false);
+const replacedColors = ref<ColorReplacementPair[]>([]);
+const newReplaceLeftHex = ref('#ffffff');
+const newReplaceRightHex = ref('#f5f5f5');
+const newReplaceTol = ref(12);
+
+const loupeEnabled = ref(false);
+const loupeZoom = ref<8 | 16>(8);
+const loupeCursor = ref<{ clientX: number; clientY: number } | null>(null);
+const loupeLeftCanvasRef = ref<HTMLCanvasElement | null>(null);
+const loupeRightCanvasRef = ref<HTMLCanvasElement | null>(null);
+
+function normalizeHexColor(raw: string): string {
+  const cleaned = raw.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return `#${cleaned.toUpperCase()}`;
+  }
+  if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+    const exp = cleaned
+      .split('')
+      .map((c) => c + c)
+      .join('');
+    return `#${exp.toUpperCase()}`;
+  }
+  return '#FFFFFF';
+}
+
+function addReplacedColorPair() {
+  const leftHex = normalizeHexColor(newReplaceLeftHex.value);
+  const rightHex = normalizeHexColor(newReplaceRightHex.value);
+  const tol = Math.max(0, Math.min(128, Math.round(Number(newReplaceTol.value) || 0)));
+  replacedColors.value = [
+    ...replacedColors.value,
+    { leftHex, rightHex, tolerance: tol },
+  ];
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+    void runCompare();
+  }
+}
+
+function removeReplacedColorPair(idx: number) {
+  replacedColors.value = replacedColors.value.filter((_, i) => i !== idx);
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+    void runCompare();
+  }
+}
+
+function clearReplacedColors() {
+  if (replacedColors.value.length === 0) return;
+  replacedColors.value = [];
+  if (leftPathIn.value.trim() && rightPathIn.value.trim()) {
+    void runCompare();
+  }
+}
+
+function pickReplacedPairFromActivePixel() {
+  const px = activePixel.value;
+  if (!px?.left || !px?.right) return;
+  newReplaceLeftHex.value = px.left.hex;
+  newReplaceRightHex.value = px.right.hex;
+}
+
+function toggleLoupe() {
+  loupeEnabled.value = !loupeEnabled.value;
+  if (loupeEnabled.value) {
+    ensureBuffersDecoded();
+  } else {
+    loupeCursor.value = null;
+  }
+}
+
+function toggleLoupeZoom() {
+  loupeZoom.value = loupeZoom.value === 8 ? 16 : 8;
+}
+
+const loupeStyle = computed(() => {
+  const cur = loupeCursor.value;
+  if (!cur) return { display: 'none' };
+  const boxW = 328;
+  const boxH = 248;
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const left = cur.clientX + 20 + boxW > vw ? Math.max(8, cur.clientX - boxW - 20) : cur.clientX + 20;
+  const top = cur.clientY + 20 + boxH > vh ? Math.max(8, cur.clientY - boxH - 20) : cur.clientY + 20;
+  return { left: `${left}px`, top: `${top}px` };
+});
+
+function renderLoupeCanvas(
+  canvas: HTMLCanvasElement | null,
+  buf: PixelBuffer | null,
+  cx: number,
+  cy: number,
+  zoom: 8 | 16,
+  isDiffCenter: boolean,
+) {
+  if (!canvas) return;
+  const cells = zoom === 16 ? 9 : 17;
+  const size = cells * zoom;
+  if (canvas.width !== size) canvas.width = size;
+  if (canvas.height !== size) canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const half = Math.floor(cells / 2);
+  ctx.clearRect(0, 0, size, size);
+
+  for (let gy = 0; gy < cells; gy++) {
+    const sy = cy + (gy - half);
+    for (let gx = 0; gx < cells; gx++) {
+      const sx = cx + (gx - half);
+      const pxX = gx * zoom;
+      const pxY = gy * zoom;
+      // Subtle checkerboard background for transparency / out-of-bounds
+      ctx.fillStyle = (gx + gy) % 2 === 0 ? '#d4d4d8' : '#a1a1aa';
+      ctx.fillRect(pxX, pxY, zoom, zoom);
+
+      if (buf && sx >= 0 && sy >= 0 && sx < buf.width && sy < buf.height) {
+        const idx = (sy * buf.width + sx) * 4;
+        const r = buf.data[idx];
+        const g = buf.data[idx + 1];
+        const b = buf.data[idx + 2];
+        const a = buf.data[idx + 3] / 255;
+        ctx.fillStyle = `rgba(${r},${g},${b},${a.toFixed(3)})`;
+        ctx.fillRect(pxX, pxY, zoom, zoom);
+      }
+    }
+  }
+
+  // Pixel grid lines
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.22)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 1; i < cells; i++) {
+    const p = i * zoom + 0.5;
+    ctx.moveTo(p, 0);
+    ctx.lineTo(p, size);
+    ctx.moveTo(0, p);
+    ctx.lineTo(size, p);
+  }
+  ctx.stroke();
+
+  // Center pixel reticle
+  const centerPos = half * zoom;
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(centerPos + 0.5, centerPos + 0.5, zoom - 1, zoom - 1);
+  ctx.strokeStyle = isDiffCenter ? '#ef4444' : '#3b82f6';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(centerPos + 1.5, centerPos + 1.5, zoom - 3, zoom - 3);
+}
 const blinkIntervalMs = ref(500);
 const blinkPlaying = ref(true);
 const blinkSide = ref<'left' | 'right'>('left');
@@ -266,7 +413,7 @@ async function runAutoAlign() {
     await runCompare();
     emit(
       'notify',
-      `${tr('picAutoAligned')}: X=${res.offsetX}px, Y=${res.offsetY}px`,
+      `${t('picAutoAligned')}: X=${res.offsetX}px, Y=${res.offsetY}px`,
       'success',
     );
   } catch (err) {
@@ -547,6 +694,9 @@ function flushPendingPointerMove() {
     viewCenterY.value = clampCenterY(panStartCenterY - dy / scale.value);
   }
   ensureBuffersDecoded();
+  if (loupeEnabled.value) {
+    loupeCursor.value = { clientX: mv.clientX, clientY: mv.clientY };
+  }
   updateHoverAtClient(mv.el, mv.clientX, mv.clientY, mv.pane);
 }
 
@@ -592,6 +742,7 @@ function onViewportPointerCancel() {
 function onViewportPointerLeave() {
   if (!isPanning.value) {
     hoverPixel.value = null;
+    loupeCursor.value = null;
   }
 }
 
@@ -756,6 +907,18 @@ const rightHistogramSvg = computed(() => {
 const hoverPixel = ref<InspectedPixel | null>(null);
 const pinnedPixel = ref<InspectedPixel | null>(null);
 const activePixel = computed<InspectedPixel | null>(() => pinnedPixel.value ?? hoverPixel.value);
+
+watch(
+  [loupeEnabled, loupeZoom, hoverPixel, leftBuffer, rightBuffer],
+  () => {
+    if (!loupeEnabled.value || !hoverPixel.value) return;
+    const { x, y, status } = hoverPixel.value;
+    const isDiffCenter = status === 'diff' || status === 'overhang';
+    renderLoupeCanvas(loupeLeftCanvasRef.value, leftBuffer.value, x, y, loupeZoom.value, isDiffCenter);
+    renderLoupeCanvas(loupeRightCanvasRef.value, rightBuffer.value, x, y, loupeZoom.value, isDiffCenter);
+  },
+  { flush: 'post' },
+);
 
 const effectiveBbox = computed<DiffBoundingBox | null>(() => {
   if (!result.value) return null;
@@ -1069,7 +1232,7 @@ const BASIC_LABEL_MAP: Record<string, string> = {
 
 function formatMetaRowLabel(row: MetadataRow): string {
   if (row.group === 'basic' && BASIC_LABEL_MAP[row.key]) {
-    return tr(BASIC_LABEL_MAP[row.key]);
+    return t(BASIC_LABEL_MAP[row.key]);
   }
   return row.label;
 }
@@ -1082,7 +1245,7 @@ function formatMetaCellValue(row: MetadataRow, val: string | null): string {
       return Number.isFinite(n) ? formatBytes(n) : val;
     }
     if (row.key === 'hasAlpha') {
-      return val === 'true' ? tr('yes') : tr('no');
+      return val === 'true' ? t('yes') : t('no');
     }
     if (row.key === 'sha256' && val.length > 20) {
       return `${val.slice(0, 16)}…`;
@@ -1122,7 +1285,7 @@ function emitStatusSummary(res: ImageCompareResultExt) {
   const s = res.stats;
   emit(
     'status',
-    `${tr('statusPrefix')} · ${tr('diffPixels')} ${s.mismatchedPixels.toLocaleString()} (${s.mismatchPercent.toFixed(2)}%) · ${tr('maxDelta')} ${s.maxChannelDelta}`,
+    `${t('statusPrefix')} · ${t('diffPixels')} ${s.mismatchedPixels.toLocaleString()} (${s.mismatchPercent.toFixed(2)}%) · ${t('maxDelta')} ${s.maxChannelDelta}`,
   );
 }
 
@@ -1164,6 +1327,14 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
         diffMode: diffMode.value,
         includeSources: !canReuseSources,
         frameIndex: requestedFrame,
+        replacedColors:
+          replacedColors.value.length > 0
+            ? replacedColors.value.map((p) => ({
+                leftHex: p.leftHex,
+                rightHex: p.rightHex,
+                tolerance: p.tolerance ?? 0,
+              }))
+            : undefined,
       }) as Promise<ImageCompareResultExt>,
       isNewPair || opts?.silentReloadNotify || !metaCompare.value
         ? tryBackendMetadataCompare(l, r)
@@ -1196,6 +1367,7 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
     // pinned inspector, or fallback bbox calculation.
     if (
       showHistogram.value ||
+      loupeEnabled.value ||
       channelMode.value !== 'rgb' ||
       pinnedPixel.value !== null ||
       cmpRes.stats.diffBbox === undefined
@@ -1214,7 +1386,7 @@ async function runCompare(opts?: { silentReloadNotify?: boolean }) {
     }
 
     if (opts?.silentReloadNotify) {
-      emit('notify', tr('externalReloaded'), 'info');
+      emit('notify', t('externalReloaded'), 'info');
     }
   } catch (err) {
     if (seq !== compareSeq) return;
@@ -1236,9 +1408,9 @@ function onToleranceOrAlphaChange() {
 async function browseSide(side: 'left' | 'right') {
   try {
     const picked = await pickFile(
-      side === 'left' ? tr('pickLeftImage') : tr('pickRightImage'),
+      side === 'left' ? t('pickLeftImage') : t('pickRightImage'),
       'Images',
-      ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'tif', 'tiff'],
+      ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'tif', 'tiff', 'svg', 'psd', 'heic', 'heif', 'avif'],
     );
     if (!picked) return;
     if (side === 'left') leftPathIn.value = picked;
@@ -1319,7 +1491,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="session-view" @contextmenu="onPicContextMenu">
+  <div class="session-view" @click="showReplacedColors = false" @contextmenu="onPicContextMenu">
     <div class="session-toolbar">
       <button class="btn primary sm" :disabled="loading || !leftPathIn || !rightPathIn" @click="runCompare()">
         <Icon name="refresh" :size="13" /> {{ t('compare') }}
@@ -1377,14 +1549,132 @@ onUnmounted(() => {
         {{ t('picPixelGrid') }}
       </button>
 
+      <!-- Ignore Replaced Colors Popover (B14) -->
+      <div class="pic-replace-group" @click.stop>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-pic-replaced-colors"
+          :class="{ active: showReplacedColors || replacedColors.length > 0 }"
+          :disabled="!result"
+          :title="tr('将指定的左图→右图颜色替换对视为无差异', 'Ignore specified Left → Right color replacement pairs during diff')"
+          @click="showReplacedColors = !showReplacedColors"
+        >
+          {{ tr('忽略替换颜色', 'Ignore Replaced Colors') }}
+          <span v-if="replacedColors.length > 0" class="meta-count-badge">{{ replacedColors.length }}</span>
+        </button>
+        <div
+          v-if="showReplacedColors"
+          class="pic-replace-popover"
+          data-testid="pic-replaced-colors-popover"
+          @click.stop
+        >
+          <div class="pic-rp-head">
+            <strong>{{ tr('忽略替换颜色', 'Ignore Replaced Colors') }}</strong>
+            <button
+              v-if="activePixel?.left && activePixel?.right"
+              type="button"
+              class="btn xs ghost"
+              @click="pickReplacedPairFromActivePixel"
+            >
+              {{ tr('从当前像素吸取', 'Pick Active Pixel') }}
+            </button>
+          </div>
+          <div class="pic-rp-form">
+            <label class="pic-rp-color">
+              <span>L</span>
+              <input v-model="newReplaceLeftHex" type="color" data-testid="input-pic-replace-left-color" />
+              <input v-model="newReplaceLeftHex" type="text" class="input mono pic-rp-hex" />
+            </label>
+            <span>→</span>
+            <label class="pic-rp-color">
+              <span>R</span>
+              <input v-model="newReplaceRightHex" type="color" data-testid="input-pic-replace-right-color" />
+              <input v-model="newReplaceRightHex" type="text" class="input mono pic-rp-hex" />
+            </label>
+            <label class="pic-rp-tol" :title="tr('颜色容差 (0-128)', 'Color tolerance (0-128)')">
+              ±
+              <input
+                v-model.number="newReplaceTol"
+                type="number"
+                min="0"
+                max="128"
+                class="input mono pic-rp-tol-in"
+                data-testid="input-pic-replace-tol"
+              />
+            </label>
+            <button
+              type="button"
+              class="btn xs primary"
+              data-testid="btn-pic-add-replaced-color"
+              @click="addReplacedColorPair"
+            >
+              +
+            </button>
+          </div>
+          <div v-if="replacedColors.length === 0" class="pic-rp-empty">
+            {{ tr('尚未添加颜色替换规则（适合主题换肤或品牌色迁移对比）', 'No replaced color pairs yet (great for theme or brand color migrations)') }}
+          </div>
+          <div v-else class="pic-rp-list">
+            <div v-for="(pair, idx) in replacedColors" :key="`rc-${idx}`" class="pic-rp-item">
+              <span class="insp-swatch"><span :style="{ background: pair.leftHex }" /></span>
+              <span class="mono">{{ pair.leftHex }}</span>
+              <span>→</span>
+              <span class="insp-swatch"><span :style="{ background: pair.rightHex }" /></span>
+              <span class="mono">{{ pair.rightHex }}</span>
+              <span class="mono pic-rp-item-tol">±{{ pair.tolerance ?? 0 }}</span>
+              <button
+                type="button"
+                class="btn xs ghost"
+                style="margin-left: auto"
+                :aria-label="tr('移除规则', 'Remove pair')"
+                @click="removeReplacedColorPair(idx)"
+              >
+                ×
+              </button>
+            </div>
+            <div class="pic-rp-foot">
+              <button type="button" class="btn xs ghost" @click="clearReplacedColors">
+                {{ tr('清空规则', 'Clear All') }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Real-Time 8x / 16x Cursor Pixel Loupe Toggle (B14) -->
+      <div class="pic-zoom-group">
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-pic-loupe"
+          :class="{ active: loupeEnabled }"
+          :disabled="!result"
+          :title="tr('鼠标悬停画布时弹出实时双侧同步像素放大镜', 'Show floating synchronized dual-side pixel loupe near cursor')"
+          @click="toggleLoupe"
+        >
+          <Icon name="search" :size="12" /> {{ tr('像素放大镜', 'Pixel Loupe') }}
+        </button>
+        <button
+          v-if="loupeEnabled"
+          type="button"
+          class="btn sm active"
+          data-testid="btn-pic-loupe-zoom"
+          :title="tr('切换放大镜倍率 (8x / 16x)', 'Switch pixel loupe magnification (8x / 16x)')"
+          @click="toggleLoupeZoom"
+        >
+          {{ loupeZoom }}x
+        </button>
+      </div>
+
       <div class="toolbar-sep" />
 
       <div class="pic-zoom-group">
         <button
           class="btn sm"
           :disabled="!result"
-          :title="tr('zoomOut')"
-          :aria-label="tr('zoomOut')"
+          :title="t('zoomOut')"
+          :aria-label="t('zoomOut')"
           @click="stepZoom(0.8)"
         >
           −
@@ -1393,16 +1683,16 @@ onUnmounted(() => {
         <button
           class="btn sm"
           :disabled="!result"
-          :title="tr('zoomIn')"
-          :aria-label="tr('zoomIn')"
+          :title="t('zoomIn')"
+          :aria-label="t('zoomIn')"
           @click="stepZoom(1.25)"
         >
           +
         </button>
-        <button class="btn sm" :disabled="!result" :title="tr('zoomFitTitle')" @click="fitToView()">
-          {{ tr('zoomFit') }}
+        <button class="btn sm" :disabled="!result" :title="t('zoomFitTitle')" @click="fitToView()">
+          {{ t('zoomFit') }}
         </button>
-        <button class="btn sm" :disabled="!result" :title="tr('zoomOneToOneTitle')" @click="resetZoomOneToOne()">
+        <button class="btn sm" :disabled="!result" :title="t('zoomOneToOneTitle')" @click="resetZoomOneToOne()">
           1:1
         </button>
       </div>
@@ -1413,19 +1703,19 @@ onUnmounted(() => {
         class="btn sm"
         :class="{ active: showBbox && !!effectiveBbox }"
         :disabled="!result || !effectiveBbox"
-        :title="tr('diffBboxTitle')"
+        :title="t('diffBboxTitle')"
         @click="toggleBbox"
       >
-        {{ tr('diffBbox') }}
+        {{ t('diffBbox') }}
       </button>
       <button
         class="btn sm"
         :class="{ active: showMetadata }"
         :disabled="!result"
-        :title="tr('metadataTitle')"
+        :title="t('metadataTitle')"
         @click="toggleMetadata"
       >
-        {{ tr('metadataBtn') }}
+        {{ t('metadataBtn') }}
         <span
           v-if="metaCompare && metaCompare.differingRows > 0"
           class="meta-count-badge"
@@ -1440,15 +1730,15 @@ onUnmounted(() => {
         v-model="channelMode"
         class="select pic-channel-select"
         :disabled="!result"
-        :title="tr('channelLabel')"
-        :aria-label="tr('channelLabel')"
+        :title="t('channelLabel')"
+        :aria-label="t('channelLabel')"
       >
-        <option value="rgb">{{ tr('channelRgb') }}</option>
-        <option value="r">{{ tr('channelR') }}</option>
-        <option value="g">{{ tr('channelG') }}</option>
-        <option value="b">{{ tr('channelB') }}</option>
-        <option value="a">{{ tr('channelA') }}</option>
-        <option value="luma">{{ tr('channelLuma') }}</option>
+        <option value="rgb">{{ t('channelRgb') }}</option>
+        <option value="r">{{ t('channelR') }}</option>
+        <option value="g">{{ t('channelG') }}</option>
+        <option value="b">{{ t('channelB') }}</option>
+        <option value="a">{{ t('channelA') }}</option>
+        <option value="luma">{{ t('channelLuma') }}</option>
       </select>
 
       <div class="pic-zoom-group">
@@ -1456,7 +1746,7 @@ onUnmounted(() => {
           class="btn sm"
           :class="{ active: rotationDeg !== 0 }"
           :disabled="!result"
-          :title="tr('rotateTitle')"
+          :title="t('rotateTitle')"
           @click="rotate90Cw"
         >
           ↻{{ rotationDeg > 0 ? ` ${rotationDeg}°` : '' }}
@@ -1465,7 +1755,7 @@ onUnmounted(() => {
           class="btn sm"
           :class="{ active: flipH }"
           :disabled="!result"
-          :title="tr('flipHTitle')"
+          :title="t('flipHTitle')"
           @click="flipH = !flipH"
         >
           ⇆
@@ -1474,7 +1764,7 @@ onUnmounted(() => {
           class="btn sm"
           :class="{ active: flipV }"
           :disabled="!result"
-          :title="tr('flipVTitle')"
+          :title="t('flipVTitle')"
           @click="flipV = !flipV"
         >
           ⇅
@@ -1482,7 +1772,7 @@ onUnmounted(() => {
         <button
           v-if="hasTransform"
           class="btn sm ghost"
-          :title="tr('resetTransformTitle')"
+          :title="t('resetTransformTitle')"
           @click="resetTransform"
         >
           ×
@@ -1493,20 +1783,20 @@ onUnmounted(() => {
         class="btn sm"
         :class="{ active: showHistogram }"
         :disabled="!result"
-        :title="tr('histogramTitle')"
+        :title="t('histogramTitle')"
         @click="toggleHistogram"
       >
-        {{ tr('histogramBtn') }}
+        {{ t('histogramBtn') }}
       </button>
 
       <div style="flex: 1" />
       <button
         class="btn sm"
         :disabled="!result?.diffDataUrl"
-        :title="tr('exportDiffPngTitle')"
+        :title="t('exportDiffPngTitle')"
         @click="exportDiffImage"
       >
-        <Icon name="export" :size="13" /> {{ tr('exportDiffPng') }}
+        <Icon name="export" :size="13" /> {{ t('exportDiffPng') }}
       </button>
       <button class="btn sm" :disabled="!leftPathIn || !rightPathIn" @click="emit('save-session', leftPathIn, rightPathIn)">
         <Icon name="save" :size="13" /> {{ t('saveSession') }}
@@ -1516,22 +1806,22 @@ onUnmounted(() => {
     <div class="path-bar-grid">
       <div class="path-box">
         <span class="side-pill left">{{ t('leftSide') }}</span>
-        <input v-model="leftPathIn" class="input mono" :placeholder="tr('leftPlaceholder')" @keydown.enter="runCompare()" />
+        <input v-model="leftPathIn" class="input mono" :placeholder="t('leftPlaceholder')" @keydown.enter="runCompare()" />
         <button class="btn sm" @click="browseSide('left')">{{ t('browse') }}</button>
       </div>
       <button
         type="button"
         class="btn ghost sm"
         :disabled="!leftPathIn && !rightPathIn"
-        :title="tr('swapSidesTitle')"
-        :aria-label="tr('swapSidesTitle')"
+        :title="t('swapSidesTitle')"
+        :aria-label="t('swapSidesTitle')"
         @click="swapSides"
       >
         ⇄
       </button>
       <div class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
-        <input v-model="rightPathIn" class="input mono" :placeholder="tr('rightPlaceholder')" @keydown.enter="runCompare()" />
+        <input v-model="rightPathIn" class="input mono" :placeholder="t('rightPlaceholder')" @keydown.enter="runCompare()" />
         <button class="btn sm" @click="browseSide('right')">{{ t('browse') }}</button>
       </div>
     </div>
@@ -1541,17 +1831,24 @@ onUnmounted(() => {
       <span class="stat-pill" :class="result.stats.identical ? 'green' : 'red'">
         {{
           result.stats.identical
-            ? tr('identicalPixels')
-            : `${tr('diffPixels')}: ${result.stats.mismatchedPixels.toLocaleString()} (${result.stats.mismatchPercent.toFixed(2)}%)`
+            ? t('identicalPixels')
+            : `${t('diffPixels')}: ${result.stats.mismatchedPixels.toLocaleString()} (${result.stats.mismatchPercent.toFixed(2)}%)`
         }}
       </span>
       <span class="stat-pill">
-        {{ tr('leftShort') }}: {{ result.left.width }}×{{ result.left.height }} {{ result.left.format }} ({{ formatBytes(result.left.fileSize) }})
+        {{ t('leftShort') }}: {{ result.left.width }}×{{ result.left.height }} {{ result.left.format }} ({{ formatBytes(result.left.fileSize) }})
       </span>
       <span class="stat-pill">
-        {{ tr('rightShort') }}: {{ result.right.width }}×{{ result.right.height }} {{ result.right.format }} ({{ formatBytes(result.right.fileSize) }})
+        {{ t('rightShort') }}: {{ result.right.width }}×{{ result.right.height }} {{ result.right.format }} ({{ formatBytes(result.right.fileSize) }})
       </span>
-      <span class="stat-pill amber">{{ tr('maxDelta') }}: {{ result.stats.maxChannelDelta }}</span>
+      <span class="stat-pill amber">{{ t('maxDelta') }}: {{ result.stats.maxChannelDelta }}</span>
+      <span
+        v-if="(result.stats.ignoredReplacedPixels ?? 0) > 0"
+        class="stat-pill purple"
+        data-testid="pic-ignored-replaced-pixels"
+      >
+        {{ tr('已忽略替换像素', 'Ignored Replaced Pixels') }}: {{ result.stats.ignoredReplacedPixels!.toLocaleString() }}
+      </span>
 
       <span
         v-if="hasExifRotation"
@@ -1606,18 +1903,18 @@ onUnmounted(() => {
       <button
         v-if="effectiveBbox"
         class="stat-pill blue pic-bbox-pill"
-        :title="tr('jumpToBboxTitle')"
+        :title="t('jumpToBboxTitle')"
         @click="zoomToBbox"
       >
-        {{ tr('bboxLabel') }}: ({{ effectiveBbox.x }}, {{ effectiveBbox.y }}) {{ effectiveBbox.width }}×{{ effectiveBbox.height }}
+        {{ t('bboxLabel') }}: ({{ effectiveBbox.x }}, {{ effectiveBbox.y }}) {{ effectiveBbox.width }}×{{ effectiveBbox.height }}
       </button>
 
       <label v-if="viewMode === 'swipe'" class="pic-ctrl" style="margin-left: auto">
-        {{ tr('swipePos') }}: <strong>{{ swipePercent }}%</strong>
+        {{ t('swipePos') }}: <strong>{{ swipePercent }}%</strong>
         <input v-model.number="swipePercent" type="range" min="0" max="100" />
       </label>
       <label v-if="viewMode === 'blend'" class="pic-ctrl" style="margin-left: auto">
-        {{ tr('blendOpacity') }}: <strong>{{ blendOpacity }}%</strong>
+        {{ t('blendOpacity') }}: <strong>{{ blendOpacity }}%</strong>
         <input v-model.number="blendOpacity" type="range" min="0" max="100" />
       </label>
       <div v-if="viewMode === 'blink'" class="pic-ctrl" style="margin-left: auto">
@@ -1649,11 +1946,11 @@ onUnmounted(() => {
     <div v-if="result" class="pic-inspector">
       <template v-if="activePixel">
         <span class="insp-coord mono">
-          {{ tr('inspectorCoord') }} ({{ activePixel.x }}, {{ activePixel.y }})
+          {{ t('inspectorCoord') }} ({{ activePixel.x }}, {{ activePixel.y }})
         </span>
 
         <span class="insp-side">
-          <span class="insp-tag left">{{ tr('inspectorLeft') }}</span>
+          <span class="insp-tag left">{{ t('inspectorLeft') }}</span>
           <template v-if="activePixel.left">
             <span class="insp-swatch"><span :style="{ background: activePixel.left.css }" /></span>
             <span class="mono">{{ activePixel.left.a < 255 ? activePixel.left.hexAlpha : activePixel.left.hex }}</span>
@@ -1661,11 +1958,11 @@ onUnmounted(() => {
               rgba({{ activePixel.left.r }}, {{ activePixel.left.g }}, {{ activePixel.left.b }}, {{ activePixel.left.a }})
             </span>
           </template>
-          <span v-else class="insp-muted">{{ tr('inspectorOutOfBounds') }}</span>
+          <span v-else class="insp-muted">{{ t('inspectorOutOfBounds') }}</span>
         </span>
 
         <span class="insp-side">
-          <span class="insp-tag right">{{ tr('inspectorRight') }}</span>
+          <span class="insp-tag right">{{ t('inspectorRight') }}</span>
           <template v-if="activePixel.right">
             <span class="insp-swatch"><span :style="{ background: activePixel.right.css }" /></span>
             <span class="mono">{{ activePixel.right.a < 255 ? activePixel.right.hexAlpha : activePixel.right.hex }}</span>
@@ -1673,7 +1970,7 @@ onUnmounted(() => {
               rgba({{ activePixel.right.r }}, {{ activePixel.right.g }}, {{ activePixel.right.b }}, {{ activePixel.right.a }})
             </span>
           </template>
-          <span v-else class="insp-muted">{{ tr('inspectorOutOfBounds') }}</span>
+          <span v-else class="insp-muted">{{ t('inspectorOutOfBounds') }}</span>
         </span>
 
         <span
@@ -1681,7 +1978,7 @@ onUnmounted(() => {
           class="insp-side"
           :title="`rgba(${activePixel.diff.r}, ${activePixel.diff.g}, ${activePixel.diff.b}, ${activePixel.diff.a})`"
         >
-          <span class="insp-tag diff">{{ tr('inspectorDiff') }}</span>
+          <span class="insp-tag diff">{{ t('inspectorDiff') }}</span>
           <span class="insp-swatch"><span :style="{ background: activePixel.diff.css }" /></span>
           <span class="mono">{{ activePixel.diff.a < 255 ? activePixel.diff.hexAlpha : activePixel.diff.hex }}</span>
           <span v-if="activePixel.pane === 'diff'" class="insp-rgba mono">
@@ -1702,37 +1999,37 @@ onUnmounted(() => {
           "
         >
           <template v-if="activePixel.status === 'equal' || activePixel.status === 'diff'">
-            {{ activePixel.status === 'diff' ? tr('inspectorDiffTag') : tr('inspectorEqual') }} · Δ{{ activePixel.maxDelta }}
+            {{ activePixel.status === 'diff' ? t('inspectorDiffTag') : t('inspectorEqual') }} · Δ{{ activePixel.maxDelta }}
             <span class="mono" style="opacity: 0.85">({{ activePixel.dr }},{{ activePixel.dg }},{{ activePixel.db }},{{ activePixel.da }})</span>
           </template>
           <template v-else-if="activePixel.status === 'overhang'">
-            {{ tr('inspectorOverhang') }}
+            {{ t('inspectorOverhang') }}
           </template>
           <template v-else>
-            {{ tr('inspectorEmpty') }}
+            {{ t('inspectorEmpty') }}
           </template>
         </span>
 
         <button
           v-if="pinnedPixel"
           class="btn sm ghost insp-pin-btn"
-          :title="tr('inspectorUnpin')"
-          :aria-label="tr('inspectorUnpin')"
+          :title="t('inspectorUnpin')"
+          :aria-label="t('inspectorUnpin')"
           @click="pinnedPixel = null"
         >
-          <Icon name="pin" :size="12" /> {{ tr('inspectorPinned') }} ×
+          <Icon name="pin" :size="12" /> {{ t('inspectorPinned') }} ×
         </button>
       </template>
-      <span v-else class="insp-hint">{{ tr('inspectorHint') }}</span>
+      <span v-else class="insp-hint">{{ t('inspectorHint') }}</span>
     </div>
 
     <!-- Collapsible Dual RGB / Luminance Histogram Overlay -->
     <div v-if="result && showHistogram" class="pic-hist-panel">
       <div class="pic-hist-card">
         <div class="pic-hist-head">
-          <span class="side-pill left">{{ tr('inspectorLeft') }}</span>
+          <span class="side-pill left">{{ t('inspectorLeft') }}</span>
           <span v-if="leftHistogram" class="mono pic-hist-meta">
-            {{ tr('histogramMean') }} {{ leftHistogram.meanLuma.toFixed(1) }} · {{ tr('histogramStd') }} {{ leftHistogram.stdLuma.toFixed(1) }}
+            {{ t('histogramMean') }} {{ leftHistogram.meanLuma.toFixed(1) }} · {{ t('histogramStd') }} {{ leftHistogram.stdLuma.toFixed(1) }}
           </span>
         </div>
         <svg v-if="leftHistogramSvg" class="pic-hist-svg" viewBox="0 0 256 64" preserveAspectRatio="none">
@@ -1744,9 +2041,9 @@ onUnmounted(() => {
       </div>
       <div class="pic-hist-card">
         <div class="pic-hist-head">
-          <span class="side-pill right">{{ tr('inspectorRight') }}</span>
+          <span class="side-pill right">{{ t('inspectorRight') }}</span>
           <span v-if="rightHistogram" class="mono pic-hist-meta">
-            {{ tr('histogramMean') }} {{ rightHistogram.meanLuma.toFixed(1) }} · {{ tr('histogramStd') }} {{ rightHistogram.stdLuma.toFixed(1) }}
+            {{ t('histogramMean') }} {{ rightHistogram.meanLuma.toFixed(1) }} · {{ t('histogramStd') }} {{ rightHistogram.stdLuma.toFixed(1) }}
           </span>
         </div>
         <svg v-if="rightHistogramSvg" class="pic-hist-svg" viewBox="0 0 256 64" preserveAspectRatio="none">
@@ -1763,7 +2060,7 @@ onUnmounted(() => {
       <!-- Mode 1: Tolerance Pixel Diff + Side Previews -->
       <div v-if="viewMode === 'diff'" class="pic-triple">
         <div class="pic-card">
-          <div class="pic-card-title">{{ tr('leftOriginal') }} ({{ result.left.width }}×{{ result.left.height }})</div>
+          <div class="pic-card-title">{{ t('leftOriginal') }} ({{ result.left.width }}×{{ result.left.height }})</div>
           <div
             ref="vpLeftRef"
             class="pic-viewport"
@@ -1805,7 +2102,7 @@ onUnmounted(() => {
         </div>
 
         <div class="pic-card focus">
-          <div class="pic-card-title">{{ tr('diffMapTitle') }}</div>
+          <div class="pic-card-title">{{ t('diffMapTitle') }}</div>
           <div
             ref="vpDiffRef"
             class="pic-viewport"
@@ -1847,7 +2144,7 @@ onUnmounted(() => {
         </div>
 
         <div class="pic-card">
-          <div class="pic-card-title">{{ tr('rightOriginal') }} ({{ result.right.width }}×{{ result.right.height }})</div>
+          <div class="pic-card-title">{{ t('rightOriginal') }} ({{ result.right.width }}×{{ result.right.height }})</div>
           <div
             ref="vpRightRef"
             class="pic-viewport"
@@ -1979,7 +2276,7 @@ onUnmounted(() => {
       <!-- Mode 3: Swipe Curtain (strict top-left 1:1 natural pixel alignment) -->
       <div v-else-if="viewMode === 'swipe'" class="pic-single">
         <div class="pic-card">
-          <div class="pic-card-title">{{ tr('swipeTitle') }}</div>
+          <div class="pic-card-title">{{ t('swipeTitle') }}</div>
           <div
             ref="vpOverlayRef"
             class="pic-viewport"
@@ -2052,7 +2349,7 @@ onUnmounted(() => {
       <!-- Mode 4: Onion Skin Blend (strict top-left 1:1 natural pixel alignment) -->
       <div v-else-if="viewMode === 'blend'" class="pic-single">
         <div class="pic-card">
-          <div class="pic-card-title">{{ tr('blendTitle') }}</div>
+          <div class="pic-card-title">{{ t('blendTitle') }}</div>
           <div
             ref="vpOverlayRef"
             class="pic-viewport"
@@ -2202,26 +2499,26 @@ onUnmounted(() => {
     <!-- Collapsible Metadata & EXIF Summary Compare Panel -->
     <div v-if="result && showMetadata" class="pic-meta-drawer">
       <div class="pic-meta-header">
-        <strong>{{ tr('metadataTitle') }}</strong>
+        <strong>{{ t('metadataTitle') }}</strong>
         <span
           v-if="metaCompare"
           class="stat-pill"
           :class="metaCompare.differingRows > 0 ? 'amber' : 'green'"
         >
-          {{ metaCompare.differingRows }} {{ tr('metadataDiffSummary') }} / {{ tr('metadataTotal') }} {{ metaCompare.rows.length }} {{ tr('metadataRowsUnit') }}
+          {{ metaCompare.differingRows }} {{ t('metadataDiffSummary') }} / {{ t('metadataTotal') }} {{ metaCompare.rows.length }} {{ t('metadataRowsUnit') }}
         </span>
         <span v-if="metaSource === 'fallback'" class="pic-meta-note">
-          {{ tr('metadataFallbackNote') }}
+          {{ t('metadataFallbackNote') }}
         </span>
         <div style="flex: 1" />
         <label class="pic-ctrl">
           <input :checked="onlyDiffMeta" type="checkbox" @change="toggleOnlyDiffMeta" />
-          {{ tr('metadataOnlyDiff') }}
+          {{ t('metadataOnlyDiff') }}
         </label>
         <button
           class="btn sm ghost"
-          :title="tr('closePanel')"
-          :aria-label="tr('closePanel')"
+          :title="t('closePanel')"
+          :aria-label="t('closePanel')"
           @click="toggleMetadata"
         >
           <Icon name="close" :size="13" />
@@ -2232,8 +2529,8 @@ onUnmounted(() => {
         <table v-if="metaCompare && displayedMetaRows.length > 0" class="pic-meta-table">
           <thead>
             <tr>
-              <th style="width: 24%">{{ tr('metadataProp') }}</th>
-              <th style="width: 10%">{{ tr('metadataGroup') }}</th>
+              <th style="width: 24%">{{ t('metadataProp') }}</th>
+              <th style="width: 10%">{{ t('metadataGroup') }}</th>
               <th style="width: 33%">{{ t('leftSide') }}</th>
               <th style="width: 33%">{{ t('rightSide') }}</th>
             </tr>
@@ -2247,7 +2544,7 @@ onUnmounted(() => {
               <td class="meta-key" :title="row.key">{{ formatMetaRowLabel(row) }}</td>
               <td>
                 <span class="meta-group-pill" :class="row.group === 'exif' ? 'exif' : 'basic'">
-                  {{ row.group === 'exif' ? tr('metadataExif') : tr('metadataBasic') }}
+                  {{ row.group === 'exif' ? t('metadataExif') : t('metadataBasic') }}
                 </span>
               </td>
               <td class="mono meta-val" :class="{ missing: row.left === null }" :title="row.left ?? ''">
@@ -2260,7 +2557,7 @@ onUnmounted(() => {
           </tbody>
         </table>
         <div v-else class="pic-meta-empty">
-          {{ metaCompare ? tr('metadataAllEqual') : tr('metadataNone') }}
+          {{ metaCompare ? t('metadataAllEqual') : t('metadataNone') }}
         </div>
       </div>
     </div>
@@ -2268,8 +2565,58 @@ onUnmounted(() => {
     <div v-else-if="!result" class="empty-state">
       <Icon name="pictureCompare" :size="44" />
       <div style="font-size: 14px; font-weight: 600">{{ t('pictureCompare') }}</div>
-      <div>{{ tr('emptyHint') }}</div>
+      <div>{{ t('emptyHint') }}</div>
     </div>
+    <!-- Floating Synchronized Dual-Side 8x/16x Cursor Pixel Loupe (B14) -->
+    <div
+      v-if="result && loupeEnabled && hoverPixel && loupeCursor"
+      class="pic-loupe-floating"
+      data-testid="pic-pixel-loupe"
+      :style="loupeStyle"
+    >
+      <div class="pic-loupe-head">
+        <span class="mono">({{ hoverPixel.x }}, {{ hoverPixel.y }})</span>
+        <span class="stat-pill blue">{{ loupeZoom }}x</span>
+        <span
+          v-if="hoverPixel.maxDelta != null"
+          class="stat-pill"
+          :class="hoverPixel.status === 'diff' ? 'red' : 'green'"
+          style="margin-left: auto"
+        >
+          Δ{{ hoverPixel.maxDelta }}
+          <template v-if="hoverPixel.dr != null">
+            ({{ hoverPixel.dr }},{{ hoverPixel.dg }},{{ hoverPixel.db }},{{ hoverPixel.da }})
+          </template>
+        </span>
+      </div>
+      <div class="pic-loupe-canvases">
+        <div class="pic-loupe-pane">
+          <div class="pic-loupe-pane-title">{{ t('leftSide') }}</div>
+          <canvas ref="loupeLeftCanvasRef" class="pic-loupe-canvas" />
+          <div class="pic-loupe-meta mono">
+            <template v-if="hoverPixel.left">
+              <span class="insp-swatch"><span :style="{ background: hoverPixel.left.css }" /></span>
+              <span>{{ hoverPixel.left.hex }}</span>
+              <span class="pic-loupe-rgba">{{ hoverPixel.left.r }},{{ hoverPixel.left.g }},{{ hoverPixel.left.b }},{{ hoverPixel.left.a }}</span>
+            </template>
+            <span v-else>—</span>
+          </div>
+        </div>
+        <div class="pic-loupe-pane">
+          <div class="pic-loupe-pane-title">{{ t('rightSide') }}</div>
+          <canvas ref="loupeRightCanvasRef" class="pic-loupe-canvas" />
+          <div class="pic-loupe-meta mono">
+            <template v-if="hoverPixel.right">
+              <span class="insp-swatch"><span :style="{ background: hoverPixel.right.css }" /></span>
+              <span>{{ hoverPixel.right.hex }}</span>
+              <span class="pic-loupe-rgba">{{ hoverPixel.right.r }},{{ hoverPixel.right.g }},{{ hoverPixel.right.b }},{{ hoverPixel.right.a }}</span>
+            </template>
+            <span v-else>—</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <SessionContextMenu
       :menu="sessionCtxMenu"
       :left-path="leftPathIn"
@@ -2795,5 +3142,183 @@ onUnmounted(() => {
 
 .hist-b {
   fill: rgba(59, 130, 246, 0.38);
+}
+
+.pic-replace-group {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.pic-replace-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  z-index: 900;
+  width: min(360px, calc(100vw - 24px));
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pic-rp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.pic-rp-form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.pic-rp-color {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pic-rp-color input[type='color'] {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.pic-rp-hex {
+  width: 68px;
+  height: 22px;
+  font-size: 11px;
+  padding: 0 4px;
+}
+
+.pic-rp-tol {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 11px;
+}
+
+.pic-rp-tol-in {
+  width: 44px;
+  height: 22px;
+  font-size: 11px;
+  padding: 0 4px;
+}
+
+.pic-rp-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 6px 2px;
+}
+
+.pic-rp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.pic-rp-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+
+.pic-rp-item-tol {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.pic-rp-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+.pic-loupe-floating {
+  position: fixed;
+  z-index: 980;
+  pointer-events: none;
+  width: 328px;
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: var(--shadow-modal);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pic-loupe-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.pic-loupe-canvases {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.pic-loupe-pane {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pic-loupe-pane-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.pic-loupe-canvas {
+  width: 144px;
+  height: 144px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  image-rendering: pixelated;
+  display: block;
+}
+
+.pic-loupe-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-primary);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.pic-loupe-rgba {
+  color: var(--text-secondary);
 }
 </style>

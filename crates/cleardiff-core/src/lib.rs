@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod converter;
 pub mod document;
 pub mod encoding;
 pub mod error;
@@ -8,6 +9,7 @@ pub mod license;
 pub mod ocr;
 pub mod pdf_render;
 pub mod policy;
+pub mod registry;
 pub mod report_i18n;
 pub mod session;
 
@@ -47,6 +49,12 @@ pub fn with_suppressed_panic_hook<T, F: FnOnce() -> T>(f: F) -> T {
 pub use audit::{
     append_audit_event, read_recent_audit_entries, resolve_audit_log_path, verify_audit_log,
     AuditLogEntry, AuditVerifyReport,
+};
+pub use converter::{
+    convert_file_for_compare, convert_ipynb_bytes, default_file_format_conversion_rules,
+    find_matching_conversion_rule, validate_conversion_command, ConvertedFileResult,
+    FileFormatConversionRule, BUILTIN_IPYNB_CODE, DEFAULT_CONVERTER_TIMEOUT_SECS,
+    MAX_CONVERTER_STDOUT_BYTES, MAX_CONVERTER_TIMEOUT_SECS, MIN_CONVERTER_TIMEOUT_SECS,
 };
 pub use document::{
     document_format_of_path, extract_document_bytes_with_options, DocumentExtractOptions,
@@ -93,10 +101,19 @@ pub use policy::{
     DEFAULT_MAX_TEXT_FILE_MB, MAX_CONFIGURABLE_TEXT_FILE_MB, MAX_CRL_CHECK_INTERVAL_HOURS,
     MIN_CONFIGURABLE_TEXT_FILE_MB, MIN_CRL_CHECK_INTERVAL_HOURS,
 };
+pub use registry::{
+    apply_reg_edits_to_file, apply_reg_edits_to_live_key, compare_reg_documents,
+    compare_registry_sources, is_live_registry_path, list_live_registry_hives, load_reg_source,
+    parse_reg_bytes, serialize_reg_text, serialize_reg_utf16le, validate_live_reg_write_path,
+    RegCompareResult, RegDiffStatus, RegDocument, RegEditOp, RegKeyNode, RegValueDiffRow,
+    RegValueEntry, RegValueType, DEFAULT_REG_HEADER, DEFAULT_VALUE_NAME, MAX_LIVE_REGISTRY_KEYS,
+    MAX_LIVE_REGISTRY_VALUES, MAX_REGISTRY_MAX_DEPTH, MIN_REGISTRY_MAX_DEPTH,
+};
 pub use report_i18n::{resolve_report_locale, ReportLabels};
 pub use session::{
-    AppPreferences, FolderFilterPreset, RecentComparison, SavedSession, SavedWorkspace,
-    SessionKind, SessionStoreData, WorkspaceTabSpec,
+    AlignmentOverridePref, AppPreferences, DiffColorPalette, FolderFilterPreset, RecentComparison,
+    SavedSession, SavedWorkspace, SessionKind, SessionPreferences, SessionStoreData,
+    WorkspaceTabSpec,
 };
 
 /// Archive container formats that Folder Compare can browse like folders.
@@ -117,8 +134,10 @@ pub enum ArchiveKind {
     TarZst,
     /// Single-file gzip stream `.gz` (exposes exactly one inner entry)
     Gzip,
-    /// 7-Zip `.7z` container (pure-Rust LZMA/LZMA2)
+    /// 7-Zip `.7z` container
     SevenZ,
+    /// RAR `.rar` container (read-only RAR4/RAR5 browsing)
+    Rar,
 }
 
 /// Detects the archive format purely from the file name (no filesystem access).
@@ -144,6 +163,7 @@ pub fn archive_kind_from_name(name: &str) -> Option<ArchiveKind> {
         "tar" => Some(ArchiveKind::Tar),
         "gz" => Some(ArchiveKind::Gzip),
         "7z" => Some(ArchiveKind::SevenZ),
+        "rar" => Some(ArchiveKind::Rar),
         _ => None,
     }
 }
@@ -350,6 +370,167 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Maximum file size eligible for automatic `<filename>.bak` backup on save (512 MiB).
+pub const MAX_BAK_BACKUP_BYTES: u64 = 512 * 1024 * 1024;
+
+/// When `enabled && path.is_file()`, atomically copies `path` to `<filename>.bak` in the same
+/// directory and returns `Ok(Some(bak_path))`.
+///
+/// Rejects path traversal (`..`), symlinks escaping the parent directory, symlinked `.bak`
+/// targets, and files larger than 512 MiB. Returns `Ok(None)` when disabled or when `path`
+/// does not exist as a regular file.
+pub fn create_bak_backup_if_enabled(path: &Path, enabled: bool) -> CoreResult<Option<PathBuf>> {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Read as _;
+
+    if !enabled {
+        return Ok(None);
+    }
+    validate_path(path)?;
+
+    let link_meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CoreError::Io(e)),
+    };
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_canon = fs::canonicalize(parent)?;
+
+    if link_meta.file_type().is_symlink() {
+        let target_canon = fs::canonicalize(path).map_err(|_| {
+            CoreError::PermissionDenied(format!(
+                "拒绝为指向无效目标的符号链接创建备份 / Refusing to back up broken symlink: {}",
+                clean_display_path(path)
+            ))
+        })?;
+        if !target_canon.starts_with(&parent_canon) {
+            return Err(CoreError::PermissionDenied(format!(
+                "拒绝为越界符号链接创建 .bak 备份 / Refusing to back up symlink escaping parent directory: {}",
+                clean_display_path(path)
+            )));
+        }
+    }
+
+    let real_meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CoreError::Io(e)),
+    };
+    if !real_meta.is_file() {
+        return Ok(None);
+    }
+    if real_meta.len() > MAX_BAK_BACKUP_BYTES {
+        return Err(CoreError::FileTooLarge(format!(
+            "文件超过 .bak 自动备份大小上限 (512 MiB): {} / File exceeds 512 MiB .bak backup limit",
+            clean_display_path(path)
+        )));
+    }
+
+    let file_name = path.file_name().ok_or_else(|| {
+        CoreError::InvalidInput(
+            "无法解析文件名以创建 .bak 备份 / Missing file name for .bak backup".into(),
+        )
+    })?;
+    let mut bak_name = file_name.to_os_string();
+    bak_name.push(".bak");
+    let bak_path = parent.join(&bak_name);
+
+    if let Ok(bak_meta) = fs::symlink_metadata(&bak_path) {
+        if bak_meta.file_type().is_symlink() || bak_meta.is_dir() {
+            return Err(CoreError::PermissionDenied(format!(
+                "拒绝覆盖符号链接或目录类型的 .bak 目标 / Refusing to overwrite symlink or directory .bak target: {}",
+                clean_display_path(&bak_path)
+            )));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    let existing_bak_perms = fs::metadata(&bak_path).ok().map(|m| m.permissions());
+    let pid = std::process::id();
+    let mut tmp_path = PathBuf::new();
+    let mut tmp_file = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".cleardiff-bak-{pid}-{seq}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = candidate;
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CoreError::Io(e)),
+        }
+    }
+    let mut dst_file = tmp_file.ok_or_else(|| {
+        CoreError::Internal(
+            "无法创建临时 .bak 备份文件 / Failed to allocate temporary .bak file".into(),
+        )
+    })?;
+
+    let copy_result: CoreResult<()> = (|| {
+        let src_file = File::open(path)?;
+        let mut limited = src_file.take(MAX_BAK_BACKUP_BYTES.saturating_add(1));
+        let copied = io::copy(&mut limited, &mut dst_file)?;
+        if copied > MAX_BAK_BACKUP_BYTES {
+            return Err(CoreError::FileTooLarge(format!(
+                "文件超过 .bak 自动备份大小上限 (512 MiB): {} / File exceeds 512 MiB .bak backup limit",
+                clean_display_path(path)
+            )));
+        }
+        dst_file.sync_all()?;
+        Ok(())
+    })();
+
+    drop(dst_file);
+    if let Err(err) = copy_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    if let Some(perms) = existing_bak_perms.as_ref() {
+        if !perms.readonly() {
+            let _ = fs::set_permissions(&tmp_path, perms.clone());
+        }
+    }
+
+    #[cfg(windows)]
+    let cleared_readonly = if let Some(ref perms) = existing_bak_perms {
+        if perms.readonly() {
+            let mut writable = perms.clone();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            fs::set_permissions(&bak_path, writable).is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if let Err(err) = fs::rename(&tmp_path, &bak_path) {
+        let _ = fs::remove_file(&tmp_path);
+        #[cfg(windows)]
+        if cleared_readonly {
+            if let Some(perms) = existing_bak_perms {
+                let _ = fs::set_permissions(&bak_path, perms);
+            }
+        }
+        return Err(CoreError::Io(err));
+    }
+
+    Ok(Some(bak_path))
+}
+
 /// Detects the most appropriate ClearDiff comparison/merge session kind from 1–3 paths.
 pub fn detect_session_kind(left: &Path, right: &Path, base: Option<&Path>) -> SessionKind {
     let l_dir = left.is_dir() || is_archive_path(left) || is_snapshot_path(left);
@@ -528,6 +709,8 @@ mod tests {
             Some(ArchiveKind::Gzip)
         );
         assert_eq!(archive_kind_from_name("pkg.7z"), Some(ArchiveKind::SevenZ));
+        assert_eq!(archive_kind_from_name("pkg.rar"), Some(ArchiveKind::Rar));
+        assert_eq!(archive_kind_from_name("ARCHIVE.RAR"), Some(ArchiveKind::Rar));
         assert_eq!(archive_kind_from_name("notes.txt"), None);
         assert_eq!(archive_kind_from_name("gz"), None);
         assert_eq!(
@@ -537,6 +720,10 @@ mod tests {
         assert_eq!(
             split_archive_virtual_path("outer.zip!/inner.tar.xz!/dir/file.txt"),
             Some(("outer.zip", "inner.tar.xz!/dir/file.txt"))
+        );
+        assert_eq!(
+            split_nested_archive_virtual_path("outer.zip!/inner.rar!/dir/file.txt"),
+            Some(vec!["outer.zip", "inner.rar", "dir/file.txt"])
         );
         assert_eq!(
             split_nested_archive_virtual_path("outer.zip!/inner.tar.gz!/dir/file.txt"),
@@ -562,12 +749,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("dir.zip")).unwrap();
         std::fs::write(tmp.join("f.tar.gz"), b"x").unwrap();
+        std::fs::write(tmp.join("f.rar"), b"Rar!").unwrap();
         assert!(
             !is_archive_path(&tmp.join("dir.zip")),
             "directories are never archives"
         );
         assert!(is_archive_path(&tmp.join("f.tar.gz")));
+        assert!(is_archive_path(&tmp.join("f.rar")));
+        assert_eq!(archive_kind(&tmp.join("f.rar")), Some(ArchiveKind::Rar));
         assert!(!is_archive_path(&tmp.join("missing.zip")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bak_backup_creates_atomically_and_guards_traversal_and_missing() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_bak_helper_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let target = tmp.join("settings.json");
+        // Missing file -> Ok(None) even when enabled.
+        assert_eq!(create_bak_backup_if_enabled(&target, true).unwrap(), None);
+
+        std::fs::write(&target, b"v1-content").unwrap();
+        // Disabled -> Ok(None) and no .bak created.
+        assert_eq!(create_bak_backup_if_enabled(&target, false).unwrap(), None);
+        assert!(!tmp.join("settings.json.bak").exists());
+
+        // Enabled -> creates sibling settings.json.bak with exact bytes.
+        let bak = create_bak_backup_if_enabled(&target, true)
+            .unwrap()
+            .expect("expected .bak path");
+        assert_eq!(bak, tmp.join("settings.json.bak"));
+        assert_eq!(std::fs::read(&bak).unwrap(), b"v1-content");
+
+        // Overwrites existing .bak cleanly even when existing .bak is read-only.
+        let mut perms = std::fs::metadata(&bak).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&bak, perms).unwrap();
+
+        std::fs::write(&target, b"v2-content").unwrap();
+        let bak2 = create_bak_backup_if_enabled(&target, true)
+            .unwrap()
+            .expect("expected updated .bak path");
+        assert_eq!(bak2, bak);
+        assert_eq!(std::fs::read(&bak2).unwrap(), b"v2-content");
+
+        // Ensure no leftover .cleardiff-bak-*.tmp files remain.
+        let leftovers: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".cleardiff-bak-")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+
+        // Rejects directory standing at <filename>.bak.
+        let dir_conflict_target = tmp.join("other.txt");
+        std::fs::write(&dir_conflict_target, b"hello").unwrap();
+        std::fs::create_dir_all(tmp.join("other.txt.bak")).unwrap();
+        assert!(matches!(
+            create_bak_backup_if_enabled(&dir_conflict_target, true),
+            Err(CoreError::PermissionDenied(_))
+        ));
+
+        // Traversal path is rejected.
+        assert!(create_bak_backup_if_enabled(Path::new("../escape.txt"), true).is_err());
+
+        // Directory target -> Ok(None).
+        assert_eq!(create_bak_backup_if_enabled(&tmp, true).unwrap(), None);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

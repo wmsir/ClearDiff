@@ -8,11 +8,13 @@ import {
   compareFileInfo,
   computeFileChecksums,
   exportHexDiffHtml,
+  findAndReplaceHex,
   findHexPattern,
   findNextHexDiff,
   inspectBinaryStructure,
   patchHexFile,
   pickFile,
+  readHexDiffOnlyPage,
   readHexDualSlice,
   readHexPage,
   saveExportReport,
@@ -28,10 +30,12 @@ import type {
   HexAlignedScan,
   HexAlignSegment,
   HexBytePatch,
+  HexDiffOnlyPage,
   HexDualSlice,
   HexEditOp,
   HexPageResult,
   HexScanSummary,
+  HexSearchMode,
   HexSegmentKind,
   SessionKind,
 } from '../api/types';
@@ -223,9 +227,118 @@ function onHexContextMenu(ev: MouseEvent) {
   ev.preventDefault();
   sessionCtxMenu.value = { x: ev.clientX, y: ev.clientY };
 }
-const findMode = ref<'hex' | 'ascii'>('hex');
+const findMode = ref<HexSearchMode>('hex');
 const findSide = ref<'left' | 'right'>('left');
 const copyFormat = ref<'hex' | 'c' | 'base64'>('hex');
+
+// v1.9 Hex/ASCII/UTF-8 Replace + Diff-Only Fold View (B13)
+const showReplaceBar = ref(false);
+const replaceInput = ref('');
+const hexReplaceBusy = ref(false);
+
+const diffRowsOnly = ref(false);
+const diffContextRows = ref<0 | 2 | 4>(2);
+const diffOnlyPage = shallowRef<HexDiffOnlyPage | null>(null);
+const diffOnlyPageIndex = ref(0);
+const diffOnlyLoading = ref(false);
+let diffOnlySeq = 0;
+
+async function loadDiffOnlyPage(pageIdx = 0) {
+  const l = loadedLeftPath.value;
+  const r = loadedRightPath.value;
+  if (!l || !r) return;
+  const seq = ++diffOnlySeq;
+  diffOnlyLoading.value = true;
+  try {
+    const res = await readHexDiffOnlyPage(
+      l,
+      r,
+      bytesPerRow.value,
+      diffContextRows.value,
+      Math.max(0, pageIdx),
+      ROWS_PER_PAGE,
+    );
+    if (seq !== diffOnlySeq) return;
+    diffOnlyPage.value = res;
+    diffOnlyPageIndex.value = res.pageIndex;
+  } catch (err) {
+    if (seq !== diffOnlySeq) return;
+    emit('notify', String(err), 'error');
+  } finally {
+    if (seq === diffOnlySeq) diffOnlyLoading.value = false;
+  }
+}
+
+async function toggleDiffRowsOnly() {
+  diffRowsOnly.value = !diffRowsOnly.value;
+  if (diffRowsOnly.value) {
+    await loadDiffOnlyPage(0);
+  }
+}
+
+async function onChangeDiffContextRows() {
+  if (diffRowsOnly.value) {
+    await loadDiffOnlyPage(0);
+  }
+}
+
+async function jumpOutOfDiffOnlyToOffset(offset: number) {
+  diffRowsOnly.value = false;
+  const vis = resyncEnabled.value ? fileOffsetToVisual('left', offset) : offset;
+  await navigateToVisualRange(vis, 1);
+}
+
+async function doReplaceHex(replaceAll: boolean) {
+  const targetPath = findSide.value === 'left' ? loadedLeftPath.value : loadedRightPath.value;
+  if (!targetPath || hexReplaceBusy.value) return;
+  const findPattern = findInput.value.trim();
+  if (!findPattern) {
+    emit('notify', tr('请输入要查找的字节或文本模式', 'Please enter a find pattern first'), 'info');
+    return;
+  }
+  const targetPatches = findSide.value === 'left' ? pendingLeftPatches.value : pendingRightPatches.value;
+  if (targetPatches.size > 0) {
+    const ok = await appConfirm(
+      tr('查找并替换将直接写入文件并丢弃当前侧未保存的手动字节修改，是否继续？', 'Find & Replace writes directly to disk and discards unsaved manual byte patches on this side. Continue?'),
+      { title: tr('查找并替换确认', 'Confirm Find & Replace'), danger: true },
+    );
+    if (!ok) return;
+  }
+  hexReplaceBusy.value = true;
+  try {
+    const report = await findAndReplaceHex(
+      targetPath,
+      findPattern,
+      replaceInput.value,
+      findMode.value,
+      replaceAll,
+    );
+    if (report.replacedCount === 0) {
+      emit('notify', tr('未找到可替换的匹配项', 'No matching occurrences found to replace'), 'info');
+      return;
+    }
+    emit(
+      'notify',
+      tr('已完成替换，共替换处数：', 'Replacement complete, replaced occurrences: ')
+        + `${report.replacedCount} (${formatBytes(report.oldSize)} → ${formatBytes(report.newSize)})`,
+      'success',
+    );
+    await loadAll({
+      forceDiscard: true,
+      keepOffset: true,
+      preserveSide: findSide.value === 'left' ? 'right' : 'left',
+    });
+    if (report.firstOffset != null && !diffRowsOnly.value) {
+      const vis = fileOffsetToVisual(findSide.value, report.firstOffset);
+      selSide.value = findSide.value;
+      await navigateToVisualRange(vis, 1);
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    hexReplaceBusy.value = false;
+  }
+}
 
 interface HexBookmark {
   id: number;
@@ -464,6 +577,9 @@ async function loadAll(
     }
     await loadPage(targetVis);
     if (seq !== loadSeq) return;
+    if (diffRowsOnly.value) {
+      await loadDiffOnlyPage(0);
+    }
     emitStatus();
     if (showStructDrawer.value) {
       void loadBinaryStructure();
@@ -622,6 +738,10 @@ async function onToggleResync() {
 
 async function onChangeBytesPerRow() {
   if (!loadedLeftPath.value || !loadedRightPath.value) return;
+  if (diffRowsOnly.value) {
+    await loadDiffOnlyPage(0);
+    return;
+  }
   const keepVis = selFocus.value;
   const pageStart = Math.floor(keepVis / pageSize.value) * pageSize.value;
   await loadPage(pageStart, keepVis);
@@ -1084,7 +1204,7 @@ async function doGotoOffset() {
 function parseSearchPattern(): number[] | null {
   const raw = findInput.value.trim();
   if (!raw) return null;
-  if (findMode.value === 'ascii') {
+  if (findMode.value === 'ascii' || findMode.value === 'utf8') {
     return Array.from(new TextEncoder().encode(raw));
   }
   const compact = raw.replace(/0x/gi, '').replace(/[\s,_-]+/g, '');
@@ -1762,12 +1882,40 @@ async function openFileInfoCompare() {
   }
 }
 
-const totalPages = computed(() => Math.max(1, Math.ceil(totalVisualSize.value / pageSize.value)));
-const currentPageNum = computed(() => Math.floor(currentVisualOffset.value / pageSize.value) + 1);
+const totalPages = computed(() =>
+  diffRowsOnly.value && diffOnlyPage.value
+    ? Math.max(1, diffOnlyPage.value.totalPages)
+    : Math.max(1, Math.ceil(totalVisualSize.value / pageSize.value)),
+);
+const currentPageNum = computed(() =>
+  diffRowsOnly.value && diffOnlyPage.value
+    ? diffOnlyPage.value.pageIndex + 1
+    : Math.floor(currentVisualOffset.value / pageSize.value) + 1,
+);
+
+function goPrevPage() {
+  if (diffRowsOnly.value && diffOnlyPage.value) {
+    if (diffOnlyPage.value.pageIndex > 0) {
+      void loadDiffOnlyPage(diffOnlyPage.value.pageIndex - 1);
+    }
+    return;
+  }
+  void loadPage(currentVisualOffset.value - pageSize.value);
+}
+
+function goNextPage() {
+  if (diffRowsOnly.value && diffOnlyPage.value) {
+    if (diffOnlyPage.value.pageIndex + 1 < diffOnlyPage.value.totalPages) {
+      void loadDiffOnlyPage(diffOnlyPage.value.pageIndex + 1);
+    }
+    return;
+  }
+  void loadPage(currentVisualOffset.value + pageSize.value);
+}
 
 const gridStyle = computed(() => {
   const asciiW = `${bytesPerRow.value * 8 + 20}px`;
-  if (resyncEnabled.value) {
+  if (!diffRowsOnly.value && resyncEnabled.value) {
     return { gridTemplateColumns: `82px auto ${asciiW} 8px 82px auto ${asciiW}` };
   }
   return { gridTemplateColumns: `82px auto ${asciiW} 8px auto ${asciiW}` };
@@ -1896,6 +2044,29 @@ onUnmounted(() => {
         <option :value="4096">±4 KB</option>
         <option :value="16384">±16 KB</option>
       </select>
+      <button
+        type="button"
+        class="btn sm"
+        data-testid="btn-hex-diff-only"
+        :class="{ active: diffRowsOnly }"
+        :disabled="!hasLoadedData || diffOnlyLoading"
+        :title="tr('折叠相同字节行，仅展示存在差异的行及上下文', 'Fold identical byte rows and show only differing rows with context')"
+        @click="toggleDiffRowsOnly"
+      >
+        {{ tr('仅显示差异行', 'Diff Rows Only') }}
+      </button>
+      <select
+        v-if="diffRowsOnly"
+        v-model.number="diffContextRows"
+        class="select sm-select"
+        data-testid="select-hex-diff-context"
+        :title="tr('差异行前后保留的上下文行数', 'Context rows kept around each diff row')"
+        @change="onChangeDiffContextRows"
+      >
+        <option :value="0">{{ tr('上下文 0 行', '0 ctx') }}</option>
+        <option :value="2">{{ tr('上下文 2 行', '2 ctx') }}</option>
+        <option :value="4">{{ tr('上下文 4 行', '4 ctx') }}</option>
+      </select>
       <div class="toolbar-sep" />
       <input
         ref="hexGotoInputEl"
@@ -1908,11 +2079,12 @@ onUnmounted(() => {
         @keydown.enter="doGotoOffset"
       />
       <button class="btn sm" :disabled="!hasLoadedData" @click="doGotoOffset">{{ tr('跳转', 'Go') }}</button>
-      <select v-model="findMode" class="select sm-select" :title="tr('查找格式', 'Search mode')">
+      <select v-model="findMode" class="select sm-select" data-testid="select-hex-find-mode" :title="tr('查找与替换格式', 'Search & replace mode')">
         <option value="hex">Hex</option>
         <option value="ascii">ASCII</option>
+        <option value="utf8">UTF-8</option>
       </select>
-      <select v-model="findSide" class="select sm-select" :title="tr('查找目标侧', 'Search side')">
+      <select v-model="findSide" class="select sm-select" :title="tr('查找与替换目标侧', 'Search & replace target side')">
         <option value="left">{{ tr('左', 'L') }}</option>
         <option value="right">{{ tr('右', 'R') }}</option>
       </select>
@@ -1920,16 +2092,31 @@ onUnmounted(() => {
         ref="hexFindInputEl"
         v-model="findInput"
         class="input mono"
-        style="width: 132px"
-        :placeholder="findMode === 'hex' ? 'DE AD BE EF' : 'ASCII...'"
+        style="width: 124px"
+        :placeholder="findMode === 'hex' ? 'DE AD BE EF' : findMode === 'utf8' ? 'UTF-8...' : 'ASCII...'"
         :aria-label="tr('查找字节序列 (Ctrl+F，F3 查找下一个)', 'Find byte sequence (Ctrl+F, F3 for next)')"
         :title="tr('查找字节序列 (Ctrl+F，F3 查找下一个)', 'Find byte sequence (Ctrl+F, F3 for next)')"
         @keydown.enter="doFindHex"
       />
       <button class="btn sm" :disabled="!hasLoadedData" @click="doFindHex">{{ t('find') }}</button>
+      <button
+        type="button"
+        class="btn sm"
+        data-testid="btn-hex-toggle-replace"
+        :class="{ active: showReplaceBar }"
+        :disabled="!hasLoadedData"
+        :title="tr('展开或收起十六进制/文本替换栏', 'Toggle Hex / ASCII / UTF-8 replace bar')"
+        @click="showReplaceBar = !showReplaceBar"
+      >
+        {{ tr('替换', 'Replace') }}
+      </button>
 
       <div style="flex: 1" />
-      <button class="btn sm" :disabled="currentVisualOffset === 0" @click="loadPage(currentVisualOffset - pageSize)">
+      <button
+        class="btn sm"
+        :disabled="diffRowsOnly ? !diffOnlyPage || diffOnlyPage.pageIndex <= 0 : currentVisualOffset === 0"
+        @click="goPrevPage"
+      >
         {{ tr('上一页', 'Prev') }}
       </button>
       <span style="font-size: 11.5px; color: var(--text-secondary)">
@@ -1937,8 +2124,8 @@ onUnmounted(() => {
       </span>
       <button
         class="btn sm"
-        :disabled="!hasLoadedData || currentVisualOffset + pageSize >= totalVisualSize"
-        @click="loadPage(currentVisualOffset + pageSize)"
+        :disabled="diffRowsOnly ? !diffOnlyPage || diffOnlyPage.pageIndex + 1 >= diffOnlyPage.totalPages : !hasLoadedData || currentVisualOffset + pageSize >= totalVisualSize"
+        @click="goNextPage"
       >
         {{ tr('下一页', 'Next') }}
       </button>
@@ -1983,6 +2170,54 @@ onUnmounted(() => {
         @click="emit('save-session', leftPathIn, rightPathIn)"
       >
         <Icon name="save" :size="13" /> {{ t('saveSession') }}
+      </button>
+    </div>
+
+    <!-- Hex / ASCII / UTF-8 Find & Replace Bar (B13) -->
+    <div v-if="hasLoadedData && showReplaceBar" class="hex-replace-bar" data-testid="hex-replace-bar">
+      <span class="hx-replace-label">{{ tr('替换为', 'Replace with') }}:</span>
+      <select v-model="findMode" class="select sm-select" :title="tr('编码模式', 'Encoding mode')">
+        <option value="hex">Hex</option>
+        <option value="ascii">ASCII</option>
+        <option value="utf8">UTF-8</option>
+      </select>
+      <select v-model="findSide" class="select sm-select" :title="tr('目标文件侧', 'Target side')">
+        <option value="left">{{ t('leftSide') }}</option>
+        <option value="right">{{ t('rightSide') }}</option>
+      </select>
+      <input
+        v-model="replaceInput"
+        class="input mono hx-replace-input"
+        data-testid="hex-replace-input"
+        :placeholder="findMode === 'hex' ? 'CA FE BA BE' : findMode === 'utf8' ? 'UTF-8...' : 'ASCII...'"
+        @keydown.enter="doReplaceHex(false)"
+      />
+      <button
+        type="button"
+        class="btn xs primary"
+        data-testid="btn-hex-replace-first"
+        :disabled="hexReplaceBusy || !findInput.trim()"
+        @click="doReplaceHex(false)"
+      >
+        {{ tr('替换首处', 'Replace First') }}
+      </button>
+      <button
+        type="button"
+        class="btn xs"
+        data-testid="btn-hex-replace-all"
+        :disabled="hexReplaceBusy || !findInput.trim()"
+        @click="doReplaceHex(true)"
+      >
+        {{ tr('全部替换', 'Replace All') }}
+      </button>
+      <button
+        type="button"
+        class="btn xs ghost"
+        style="margin-left: auto"
+        :aria-label="t('close')"
+        @click="showReplaceBar = false"
+      >
+        ×
       </button>
     </div>
 
@@ -2135,19 +2370,95 @@ onUnmounted(() => {
     <div v-if="hasLoadedData" class="hex-main-body">
       <div ref="scrollEl" class="hex-scroll" :class="{ 'no-select': isDragging }">
       <div class="hex-row header" :style="gridStyle">
-        <div class="hx-off">{{ resyncEnabled ? tr('左偏移', 'L Offset') : tr('偏移', 'Offset') }}</div>
+        <div class="hx-off">{{ !diffRowsOnly && resyncEnabled ? tr('左偏移', 'L Offset') : tr('偏移', 'Offset') }}</div>
         <div class="hx-bytes">
           <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: byteGroupSize > 1 && i > 0 && i % byteGroupSize === 0 }">{{ h }}</span>
         </div>
         <div class="hx-ascii">{{ tr('ASCII (左)', 'ASCII (L)') }}</div>
         <div class="hx-div" />
-        <div v-if="resyncEnabled" class="hx-off">{{ tr('右偏移', 'R Offset') }}</div>
+        <div v-if="!diffRowsOnly && resyncEnabled" class="hx-off">{{ tr('右偏移', 'R Offset') }}</div>
         <div class="hx-bytes">
           <span v-for="(h, i) in headerCols" :key="i" class="hx-b hdr" :class="{ gap: byteGroupSize > 1 && i > 0 && i % byteGroupSize === 0 }">{{ h }}</span>
         </div>
         <div class="hx-ascii">{{ tr('ASCII (右)', 'ASCII (R)') }}</div>
       </div>
 
+      <!-- Diff Rows Only Fold View (B13) -->
+      <template v-if="diffRowsOnly">
+        <div v-if="diffOnlyLoading" class="hex-fold-empty">
+          {{ tr('正在提取差异行...', 'Loading diff-only rows...') }}
+        </div>
+        <div v-else-if="diffOnlyPage && diffOnlyPage.rows.length === 0" class="hex-fold-empty">
+          {{ tr('两侧文件字节完全一致，无差异行', 'Files are byte-identical — no differing rows') }}
+        </div>
+        <template v-else-if="diffOnlyPage">
+          <template v-for="drow in diffOnlyPage.rows" :key="`do-${drow.offset}`">
+            <button
+              v-if="drow.skippedEqualRows > 0"
+              type="button"
+              class="hex-fold-divider"
+              data-testid="hex-fold-divider"
+              :title="tr('点击跳转到该偏移处并退出折叠视图', 'Click to jump to this offset in full view')"
+              @click="jumpOutOfDiffOnlyToOffset(drow.gapStartOffset)"
+            >
+              ⋯ {{ drow.skippedEqualRows }} {{ tr('行相同数据已折叠', 'identical rows skipped') }} (0x{{ toOffsetHex(drow.gapStartOffset) }}) ⋯
+            </button>
+            <div class="hex-row" :class="{ 'hex-row-diff-only': drow.hasDiff }" :style="gridStyle">
+              <div class="hx-off">{{ toOffsetHex(drow.offset) }}</div>
+              <div class="hx-bytes">
+                <span
+                  v-for="idx in bytesPerRow"
+                  :key="`dl-${idx}`"
+                  class="hx-b"
+                  :class="{
+                    diff: (drow.leftBytes[idx - 1] ?? null) !== (drow.rightBytes[idx - 1] ?? null),
+                    gap: byteGroupSize > 1 && (idx - 1) > 0 && (idx - 1) % byteGroupSize === 0,
+                  }"
+                  @dblclick="editByte('left', idx - 1 < drow.leftBytes.length ? drow.offset + idx - 1 : null)"
+                >{{ toHex(idx - 1 < drow.leftBytes.length ? drow.leftBytes[idx - 1] : null) }}</span>
+              </div>
+              <div class="hx-ascii">
+                <span
+                  v-for="idx in bytesPerRow"
+                  :key="`dla-${idx}`"
+                  :class="{ diff: (drow.leftBytes[idx - 1] ?? null) !== (drow.rightBytes[idx - 1] ?? null) }"
+                >{{ toAscii(idx - 1 < drow.leftBytes.length ? drow.leftBytes[idx - 1] : null) }}</span>
+              </div>
+              <div class="hx-div" />
+              <div class="hx-bytes">
+                <span
+                  v-for="idx in bytesPerRow"
+                  :key="`dr-${idx}`"
+                  class="hx-b"
+                  :class="{
+                    diff: (drow.leftBytes[idx - 1] ?? null) !== (drow.rightBytes[idx - 1] ?? null),
+                    gap: byteGroupSize > 1 && (idx - 1) > 0 && (idx - 1) % byteGroupSize === 0,
+                  }"
+                  @dblclick="editByte('right', idx - 1 < drow.rightBytes.length ? drow.offset + idx - 1 : null)"
+                >{{ toHex(idx - 1 < drow.rightBytes.length ? drow.rightBytes[idx - 1] : null) }}</span>
+              </div>
+              <div class="hx-ascii">
+                <span
+                  v-for="idx in bytesPerRow"
+                  :key="`dra-${idx}`"
+                  :class="{ diff: (drow.leftBytes[idx - 1] ?? null) !== (drow.rightBytes[idx - 1] ?? null) }"
+                >{{ toAscii(idx - 1 < drow.rightBytes.length ? drow.rightBytes[idx - 1] : null) }}</span>
+              </div>
+            </div>
+          </template>
+          <button
+            v-if="diffOnlyPage.trailingSkippedEqualRows > 0"
+            type="button"
+            class="hex-fold-divider"
+            data-testid="hex-fold-divider-trailing"
+            @click="jumpOutOfDiffOnlyToOffset(diffOnlyPage.trailingGapStartOffset)"
+          >
+            ⋯ {{ diffOnlyPage.trailingSkippedEqualRows }} {{ tr('行相同数据已折叠', 'identical rows skipped') }} (0x{{ toOffsetHex(diffOnlyPage.trailingGapStartOffset) }}) ⋯
+          </button>
+        </template>
+      </template>
+
+      <template v-else>
       <div v-for="row in rows" :key="row.visStart" :data-row-vis="row.visStart" class="hex-row" :style="gridStyle">
         <div
           class="hx-off clickable"
@@ -2238,6 +2549,7 @@ onUnmounted(() => {
           >{{ toAscii(c.rb) }}</span>
         </div>
       </div>
+      </template>
       </div>
 
       <aside
@@ -2754,5 +3066,48 @@ onUnmounted(() => {
 .chk-chip:hover {
   border-color: var(--accent);
   color: var(--accent);
+}
+.hex-replace-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  flex-wrap: wrap;
+}
+.hx-replace-label {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.hx-replace-input {
+  width: 170px;
+  height: 24px;
+  font-size: 11.5px;
+}
+.hex-fold-divider {
+  display: block;
+  width: 100%;
+  border: none;
+  border-bottom: 1px dashed var(--border);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 4px 12px;
+  text-align: center;
+  cursor: pointer;
+}
+.hex-fold-divider:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+.hex-fold-empty {
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
 }
 </style>

@@ -1,5 +1,5 @@
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom};
@@ -17,6 +17,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
 use crate::archive::{
@@ -34,6 +35,38 @@ pub enum CompareCriteria {
     Crc32,
     Sha256,
     RulesBased,
+}
+
+/// Wildcard glob rewrite rule aligning left paths/names to right paths/names
+/// (for example `*.gif` -> `*.png` or `v1_*` -> `v2_*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlignmentOverrideRule {
+    pub left_pattern: String,
+    pub right_pattern: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Explicit user-pinned file pairing created via "Align With...".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualAlignmentPair {
+    pub left_rel: String,
+    pub right_rel: String,
+}
+
+/// Controls how archive containers and structured office documents are treated during folder compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ArchiveCompareMode {
+    /// Treat archive files (`.zip`, `.jar`, `.apk`, `.rar`, etc.) as expandable virtual folders.
+    #[default]
+    Expand,
+    /// Treat archive containers and office documents strictly as single opaque binary files.
+    Binary,
+    /// Treat supported office/PDF documents by their extracted body text even under binary criteria.
+    DocumentText,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,13 +110,44 @@ pub struct FolderCompareOptions {
     /// Compare symbolic links by their raw link targets without dereferencing unsafe loops.
     #[serde(default)]
     pub compare_symlinks: bool,
-    /// Optional password for decrypting password-protected ZIP / 7z archives during comparison.
+    /// Optional password for decrypting password-protected ZIP / 7z / RAR archives during comparison.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_password: Option<String>,
+    /// Wildcard glob rewrite rules normalizing left match keys to align with right keys.
+    #[serde(default)]
+    pub alignment_overrides: Vec<AlignmentOverrideRule>,
+    /// Explicit user-pinned "Align With..." forced file pairings.
+    #[serde(default)]
+    pub manual_alignments: Vec<ManualAlignmentPair>,
+    /// Normalize comparison keys using Unicode NFC so macOS NFD and Windows/Linux NFC filenames align cleanly.
+    #[serde(default = "default_true")]
+    pub normalize_unicode_filenames: bool,
+    /// Flatten all subdirectories and align strictly by normalized basename (disambiguating duplicates).
+    #[serde(default)]
+    pub ignore_folder_structure: bool,
+    /// Optional content keyword that text files (<= 4 MiB) must contain to be included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_include_keyword: Option<String>,
+    /// Optional content keyword that excludes matching text files (<= 4 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_exclude_keyword: Option<String>,
+    /// Whether content keyword filtering is case-sensitive (default `false`).
+    #[serde(default)]
+    pub content_keyword_case_sensitive: bool,
+    /// Controls whether archives/documents are expanded, compared as binary blobs, or compared as extracted text.
+    #[serde(default)]
+    pub archive_compare_mode: ArchiveCompareMode,
+    /// Relative paths manually ignored in the current folder session (downgraded so Next Diff skips them).
+    #[serde(default)]
+    pub ignored_rel_paths: Vec<String>,
 }
 
 fn default_ts_tol() -> i64 {
     2
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for FolderCompareOptions {
@@ -105,13 +169,23 @@ impl Default for FolderCompareOptions {
             compare_permissions: false,
             compare_symlinks: false,
             archive_password: None,
+            alignment_overrides: Vec::new(),
+            manual_alignments: Vec::new(),
+            normalize_unicode_filenames: true,
+            ignore_folder_structure: false,
+            content_include_keyword: None,
+            content_exclude_keyword: None,
+            content_keyword_case_sensitive: false,
+            archive_compare_mode: ArchiveCompareMode::Expand,
+            ignored_rel_paths: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FolderDiffStatus {
+    #[default]
     Same,
     Diff,
     LeftNewer,
@@ -139,7 +213,7 @@ pub struct SideFileMeta {
     pub symlink_target: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderEntryNode {
     pub rel_path: String,
@@ -166,7 +240,24 @@ pub struct FolderEntryNode {
     /// Optional human-readable note when POSIX permissions or symlink targets differ.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_diff_note: Option<String>,
+    /// When the right side was aligned from a different relative path (via manual alignment,
+    /// alignment override, NFC/NFD normalization, or flattened structure), records its actual path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aligned_right_rel_path: Option<String>,
+    /// True when this row was explicitly paired via user "Align With..." manual alignment.
+    #[serde(default)]
+    pub manually_aligned: bool,
+    /// True when this row was manually ignored in the current folder session.
+    #[serde(default)]
+    pub manually_ignored: bool,
+    /// When `ignore_folder_structure` encounters multiple files sharing the same basename,
+    /// records the shared normalized basename group while `name` carries the `[parent_dir]` suffix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_name_group: Option<String>,
 }
+
+/// Convenient alias for callers referencing `FolderEntry`.
+pub type FolderEntry = FolderEntryNode;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -738,6 +829,77 @@ pub(crate) fn compare_file_pair(
         .unwrap_or((FolderDiffStatus::Error, None))
 }
 
+fn doc_name_of_item(item: &ScannedItem) -> &str {
+    if !item.rel_path.is_empty() {
+        item.rel_path.as_str()
+    } else {
+        cleardiff_core::split_archive_virtual_path(&item.meta.full_path)
+            .map(|(_, inner)| inner)
+            .unwrap_or(item.meta.full_path.as_str())
+    }
+}
+
+fn compare_documents_extracted_cancellable(
+    left: &ScannedItem,
+    right: &ScannedItem,
+    opts: &FolderCompareOptions,
+    newer_status: FolderDiffStatus,
+    cancel: Option<&AtomicBool>,
+) -> CoreResult<Option<(FolderDiffStatus, Option<String>)>> {
+    const MAX_DOC_EXTRACT_BYTES: u64 = 16 * 1024 * 1024;
+    let left_doc_name = doc_name_of_item(left);
+    let right_doc_name = doc_name_of_item(right);
+    let both_documents = cleardiff_core::document::document_format_of_name(left_doc_name).is_some()
+        && cleardiff_core::document::document_format_of_name(right_doc_name).is_some();
+    if !both_documents
+        || left.meta.size > MAX_DOC_EXTRACT_BYTES
+        || right.meta.size > MAX_DOC_EXTRACT_BYTES
+    {
+        return Ok(None);
+    }
+
+    if left.meta.size == right.meta.size {
+        if let (Some(hl), Some(hr)) = (left.sha256, right.sha256) {
+            if hl == hr {
+                return Ok(Some((FolderDiffStatus::Same, None)));
+            }
+        }
+    }
+    let res = match (
+        read_item_bytes_with_password(left, opts.archive_password.as_deref()),
+        read_item_bytes_with_password(right, opts.archive_password.as_deref()),
+    ) {
+        (Ok(bl), Ok(br)) => {
+            if is_cancelled(cancel) {
+                return Err(CoreError::Cancelled);
+            }
+            if bl == br {
+                return Ok(Some((FolderDiffStatus::Same, None)));
+            }
+            let ext_l = cleardiff_core::document::extract_document_bytes(left_doc_name, &bl);
+            let ext_r = cleardiff_core::document::extract_document_bytes(right_doc_name, &br);
+            match (ext_l, ext_r) {
+                (Ok(Some(dl)), Ok(Some(dr))) => {
+                    let mut fast_opts = opts.text_rules.clone();
+                    fast_opts.compute_inline = false;
+                    let diff = diff_texts(&dl.text, &dr.text, &fast_opts);
+                    if diff.stats.total_hunks == 0 {
+                        (FolderDiffStatus::Same, Some("文档正文按规则一致".into()))
+                    } else {
+                        (
+                            newer_status,
+                            Some(format!("{} 处文档正文差异", diff.stats.total_hunks)),
+                        )
+                    }
+                }
+                _ => (newer_status, Some("二进制不同".into())),
+            }
+        }
+        (Err(e), _) | (_, Err(e)) => (FolderDiffStatus::Error, Some(e.to_string())),
+    };
+    Ok(Some(res))
+}
+
 fn compare_file_pair_cancellable(
     left: &ScannedItem,
     right: &ScannedItem,
@@ -756,6 +918,16 @@ fn compare_file_pair_cancellable(
     } else {
         FolderDiffStatus::Diff
     };
+
+    // In `ArchiveCompareMode::DocumentText`, always compare office/PDF documents via extracted body text
+    // regardless of the active folder comparison criteria.
+    if opts.archive_compare_mode == ArchiveCompareMode::DocumentText {
+        if let Some(doc_res) =
+            compare_documents_extracted_cancellable(left, right, opts, newer_status, cancel)?
+        {
+            return Ok(doc_res);
+        }
+    }
 
     match opts.criteria {
         CompareCriteria::TimestampSize => {
@@ -828,67 +1000,17 @@ fn compare_file_pair_cancellable(
         }
         CompareCriteria::RulesBased => {
             const MAX_RULES_BYTES: u64 = 16 * 1024 * 1024;
-            fn doc_name_of(item: &ScannedItem) -> &str {
-                if !item.rel_path.is_empty() {
-                    item.rel_path.as_str()
-                } else {
-                    cleardiff_core::split_archive_virtual_path(&item.meta.full_path)
-                        .map(|(_, inner)| inner)
-                        .unwrap_or(item.meta.full_path.as_str())
-                }
-            }
-            let left_doc_name = doc_name_of(left);
-            let right_doc_name = doc_name_of(right);
-            let both_documents = cleardiff_core::document::document_format_of_name(left_doc_name)
-                .is_some()
-                && cleardiff_core::document::document_format_of_name(right_doc_name).is_some();
 
-            if both_documents
-                && left.meta.size <= MAX_RULES_BYTES
-                && right.meta.size <= MAX_RULES_BYTES
-            {
-                // Fast-path byte-identical documents using precomputed digests before extraction.
-                if left.meta.size == right.meta.size {
-                    if let (Some(hl), Some(hr)) = (left.sha256, right.sha256) {
-                        if hl == hr {
-                            return Ok((FolderDiffStatus::Same, None));
-                        }
-                    }
+            if opts.archive_compare_mode != ArchiveCompareMode::Binary {
+                if let Some(doc_res) = compare_documents_extracted_cancellable(
+                    left,
+                    right,
+                    opts,
+                    newer_status,
+                    cancel,
+                )? {
+                    return Ok(doc_res);
                 }
-                return match (
-                    read_item_bytes_with_password(left, opts.archive_password.as_deref()),
-                    read_item_bytes_with_password(right, opts.archive_password.as_deref()),
-                ) {
-                    (Ok(bl), Ok(br)) => {
-                        if is_cancelled(cancel) {
-                            return Err(CoreError::Cancelled);
-                        }
-                        if bl == br {
-                            return Ok((FolderDiffStatus::Same, None));
-                        }
-                        let ext_l =
-                            cleardiff_core::document::extract_document_bytes(left_doc_name, &bl);
-                        let ext_r =
-                            cleardiff_core::document::extract_document_bytes(right_doc_name, &br);
-                        match (ext_l, ext_r) {
-                            (Ok(Some(dl)), Ok(Some(dr))) => {
-                                let mut fast_opts = opts.text_rules.clone();
-                                fast_opts.compute_inline = false;
-                                let diff = diff_texts(&dl.text, &dr.text, &fast_opts);
-                                if diff.stats.total_hunks == 0 {
-                                    Ok((FolderDiffStatus::Same, Some("文档正文按规则一致".into())))
-                                } else {
-                                    Ok((
-                                        newer_status,
-                                        Some(format!("{} 处文档正文差异", diff.stats.total_hunks)),
-                                    ))
-                                }
-                            }
-                            _ => Ok((newer_status, Some("二进制不同".into()))),
-                        }
-                    }
-                    (Err(e), _) | (_, Err(e)) => Ok((FolderDiffStatus::Error, Some(e.to_string()))),
-                };
             }
 
             // Fall back to binary comparison for files > 16MB or binary files (sniffing 8KB first!)
@@ -1277,6 +1399,560 @@ fn detect_renamed_files(
     Ok(pairs.len())
 }
 
+const MAX_CONTENT_KEYWORD_BYTES: u64 = 4 * 1024 * 1024;
+
+fn normalize_match_str(raw: &str, normalize_unicode: bool) -> String {
+    if normalize_unicode {
+        raw.nfc().collect()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn normalize_rel_input(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+struct CompiledOverrideRule {
+    regex: regex::Regex,
+    right_pattern: String,
+    match_full_path: bool,
+}
+
+impl CompiledOverrideRule {
+    fn compile(rule: &AlignmentOverrideRule, normalize_unicode: bool) -> Option<Self> {
+        if !rule.enabled {
+            return None;
+        }
+        let left_raw = normalize_match_str(&normalize_rel_input(&rule.left_pattern), normalize_unicode);
+        let right_raw =
+            normalize_match_str(&normalize_rel_input(&rule.right_pattern), normalize_unicode);
+        if left_raw.is_empty() || right_raw.is_empty() {
+            return None;
+        }
+        let match_full_path = left_raw.contains('/') || right_raw.contains('/');
+        let mut re_src = String::with_capacity(left_raw.len() * 2 + 4);
+        re_src.push('^');
+        let chars: Vec<char> = left_raw.chars().collect();
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            match chars[idx] {
+                '*' => {
+                    if idx + 1 < chars.len() && chars[idx + 1] == '*' {
+                        re_src.push_str("(.*)");
+                        idx += 2;
+                    } else if match_full_path {
+                        re_src.push_str("([^/]*)");
+                        idx += 1;
+                    } else {
+                        re_src.push_str("(.*)");
+                        idx += 1;
+                    }
+                }
+                '?' => {
+                    if match_full_path {
+                        re_src.push_str("([^/])");
+                    } else {
+                        re_src.push_str("(.)");
+                    }
+                    idx += 1;
+                }
+                ch => {
+                    let mut tmp = [0u8; 4];
+                    re_src.push_str(&regex::escape(ch.encode_utf8(&mut tmp)));
+                    idx += 1;
+                }
+            }
+        }
+        re_src.push('$');
+
+        let regex = regex::RegexBuilder::new(&re_src)
+            .size_limit(256 * 1024)
+            .build()
+            .ok()?;
+        Some(Self {
+            regex,
+            right_pattern: right_raw,
+            match_full_path,
+        })
+    }
+
+    fn apply(&self, norm_path: &str, is_dir: bool) -> Option<String> {
+        if is_dir && !self.match_full_path {
+            return None;
+        }
+        let (prefix, target) = if self.match_full_path {
+            ("", norm_path)
+        } else if let Some((dir, base)) = norm_path.rsplit_once('/') {
+            (dir, base)
+        } else {
+            ("", norm_path)
+        };
+        let caps = self.regex.captures(target)?;
+        let rchars: Vec<char> = self.right_pattern.chars().collect();
+        let mut rewritten = String::with_capacity(target.len() + self.right_pattern.len());
+        let mut cap_idx = 1usize;
+        let mut i = 0usize;
+        while i < rchars.len() {
+            match rchars[i] {
+                '*' => {
+                    if let Some(m) = caps.get(cap_idx) {
+                        rewritten.push_str(m.as_str());
+                    }
+                    cap_idx += 1;
+                    if i + 1 < rchars.len() && rchars[i + 1] == '*' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                '?' => {
+                    if let Some(m) = caps.get(cap_idx) {
+                        rewritten.push_str(m.as_str());
+                    }
+                    cap_idx += 1;
+                    i += 1;
+                }
+                ch => {
+                    rewritten.push(ch);
+                    i += 1;
+                }
+            }
+        }
+        if prefix.is_empty() {
+            Some(rewritten)
+        } else {
+            Some(format!("{prefix}/{rewritten}"))
+        }
+    }
+}
+
+fn apply_alignment_overrides(
+    rules: &[CompiledOverrideRule],
+    norm_path: &str,
+    is_dir: bool,
+    normalize_unicode: bool,
+) -> Option<String> {
+    for rule in rules {
+        if let Some(rewritten) = rule.apply(norm_path, is_dir) {
+            return Some(normalize_match_str(&rewritten, normalize_unicode));
+        }
+    }
+    None
+}
+
+struct PlannedPair {
+    display_rel: String,
+    display_name: String,
+    parent_rel: String,
+    depth: usize,
+    left_key: Option<String>,
+    right_key: Option<String>,
+    manually_aligned: bool,
+    duplicate_name_group: Option<String>,
+}
+
+fn resolve_manual_key(
+    raw: &str,
+    map: &BTreeMap<String, ScannedItem>,
+    nfc_index: &HashMap<String, Vec<String>>,
+    used: &HashSet<String>,
+    normalize_unicode: bool,
+) -> Option<String> {
+    let clean = normalize_rel_input(raw);
+    if clean.is_empty() {
+        return None;
+    }
+    if map.contains_key(&clean) && !used.contains(&clean) {
+        return Some(clean);
+    }
+    if normalize_unicode {
+        let nfc = normalize_match_str(&clean, true);
+        if let Some(candidates) = nfc_index.get(&nfc) {
+            if let Some(found) = candidates.iter().find(|k| !used.contains(*k)) {
+                return Some(found.clone());
+            }
+        }
+    }
+    None
+}
+
+fn plan_folder_alignments(
+    left_map: &BTreeMap<String, ScannedItem>,
+    right_map: &BTreeMap<String, ScannedItem>,
+    opts: &FolderCompareOptions,
+) -> Vec<PlannedPair> {
+    let norm_uni = opts.normalize_unicode_filenames;
+    let compiled_overrides: Vec<CompiledOverrideRule> = opts
+        .alignment_overrides
+        .iter()
+        .filter_map(|r| CompiledOverrideRule::compile(r, norm_uni))
+        .collect();
+
+    let mut pairs: Vec<PlannedPair> = Vec::with_capacity(left_map.len().max(right_map.len()));
+    let mut used_left: HashSet<String> = HashSet::new();
+    let mut used_right: HashSet<String> = HashSet::new();
+
+    // Stage 1: Explicit manual "Align With..." forced file pairings (highest precedence).
+    if !opts.manual_alignments.is_empty() {
+        let mut left_nfc_idx: HashMap<String, Vec<String>> = HashMap::new();
+        let mut right_nfc_idx: HashMap<String, Vec<String>> = HashMap::new();
+        if norm_uni {
+            for k in left_map.keys() {
+                left_nfc_idx
+                    .entry(normalize_match_str(k, true))
+                    .or_default()
+                    .push(k.clone());
+            }
+            for k in right_map.keys() {
+                right_nfc_idx
+                    .entry(normalize_match_str(k, true))
+                    .or_default()
+                    .push(k.clone());
+            }
+        }
+        for manual in &opts.manual_alignments {
+            let Some(l_key) = resolve_manual_key(
+                &manual.left_rel,
+                left_map,
+                &left_nfc_idx,
+                &used_left,
+                norm_uni,
+            ) else {
+                continue;
+            };
+            let Some(r_key) = resolve_manual_key(
+                &manual.right_rel,
+                right_map,
+                &right_nfc_idx,
+                &used_right,
+                norm_uni,
+            ) else {
+                continue;
+            };
+            used_left.insert(l_key.clone());
+            used_right.insert(r_key.clone());
+            let display_name = l_key.rsplit('/').next().unwrap_or(&l_key).to_string();
+            let (parent_rel, depth) = if opts.ignore_folder_structure {
+                (String::new(), 0)
+            } else {
+                (
+                    l_key
+                        .rsplit_once('/')
+                        .map(|(p, _)| p.to_string())
+                        .unwrap_or_default(),
+                    l_key.matches('/').count(),
+                )
+            };
+            pairs.push(PlannedPair {
+                display_rel: l_key.clone(),
+                display_name,
+                parent_rel,
+                depth,
+                left_key: Some(l_key),
+                right_key: Some(r_key),
+                manually_aligned: true,
+                duplicate_name_group: None,
+            });
+        }
+    }
+
+    // Stage 2A: Flatten subdirectories and align strictly by normalized basename.
+    if opts.ignore_folder_structure {
+        let mut left_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut right_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        for (rel, item) in left_map {
+            if item.meta.is_dir || used_left.contains(rel) {
+                continue;
+            }
+            let base = rel.rsplit('/').next().unwrap_or(rel);
+            let norm_base = normalize_match_str(base, norm_uni);
+            let group_key =
+                apply_alignment_overrides(&compiled_overrides, &norm_base, false, norm_uni)
+                    .unwrap_or(norm_base);
+            left_groups.entry(group_key).or_default().push(rel.clone());
+        }
+        for (rel, item) in right_map {
+            if item.meta.is_dir || used_right.contains(rel) {
+                continue;
+            }
+            let base = rel.rsplit('/').next().unwrap_or(rel);
+            let norm_base = normalize_match_str(base, norm_uni);
+            right_groups.entry(norm_base).or_default().push(rel.clone());
+        }
+
+        let mut all_groups: BTreeSet<String> = BTreeSet::new();
+        for k in left_groups.keys() {
+            all_groups.insert(k.clone());
+        }
+        for k in right_groups.keys() {
+            all_groups.insert(k.clone());
+        }
+
+        let parent_tag_of = |rel: &str| -> String {
+            match rel.rsplit_once('/') {
+                Some((dir, _)) if !dir.is_empty() => normalize_match_str(dir, norm_uni),
+                _ => ".".to_string(),
+            }
+        };
+
+        for group_key in all_groups {
+            let l_list = left_groups.remove(&group_key).unwrap_or_default();
+            let r_list = right_groups.remove(&group_key).unwrap_or_default();
+
+            if l_list.len() <= 1 && r_list.len() <= 1 {
+                let l_key = l_list.into_iter().next();
+                let r_key = r_list.into_iter().next();
+                let display_rel = l_key
+                    .as_ref()
+                    .or(r_key.as_ref())
+                    .cloned()
+                    .unwrap_or_default();
+                let display_name = display_rel
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&display_rel)
+                    .to_string();
+                pairs.push(PlannedPair {
+                    display_rel,
+                    display_name,
+                    parent_rel: String::new(),
+                    depth: 0,
+                    left_key: l_key,
+                    right_key: r_key,
+                    manually_aligned: false,
+                    duplicate_name_group: None,
+                });
+            } else {
+                // Disambiguate duplicate basenames using `[parent_dir]` suffix and flag group.
+                let mut right_by_parent: BTreeMap<String, VecDeque<String>> = BTreeMap::new();
+                for r_rel in r_list {
+                    let ptag = parent_tag_of(&r_rel);
+                    right_by_parent.entry(ptag).or_default().push_back(r_rel);
+                }
+                for l_rel in l_list {
+                    let ptag = parent_tag_of(&l_rel);
+                    let r_match = right_by_parent
+                        .get_mut(&ptag)
+                        .and_then(VecDeque::pop_front);
+                    let orig_base = l_rel.rsplit('/').next().unwrap_or(&l_rel);
+                    let display_name = format!("{orig_base} [{ptag}]");
+                    pairs.push(PlannedPair {
+                        display_rel: l_rel.clone(),
+                        display_name,
+                        parent_rel: String::new(),
+                        depth: 0,
+                        left_key: Some(l_rel),
+                        right_key: r_match,
+                        manually_aligned: false,
+                        duplicate_name_group: Some(group_key.clone()),
+                    });
+                }
+                for (ptag, queue) in right_by_parent {
+                    for r_rel in queue {
+                        let orig_base = r_rel.rsplit('/').next().unwrap_or(&r_rel);
+                        let display_name = format!("{orig_base} [{ptag}]");
+                        pairs.push(PlannedPair {
+                            display_rel: r_rel.clone(),
+                            display_name,
+                            parent_rel: String::new(),
+                            depth: 0,
+                            left_key: None,
+                            right_key: Some(r_rel),
+                            manually_aligned: false,
+                            duplicate_name_group: Some(group_key.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        return pairs;
+    }
+
+    // Stage 2B: Standard hierarchical tree alignment with NFC normalization + glob overrides.
+    let mut right_by_norm: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for r_rel in right_map.keys() {
+        if used_right.contains(r_rel) {
+            continue;
+        }
+        let r_norm = normalize_match_str(r_rel, norm_uni);
+        right_by_norm.entry(r_norm).or_default().push(r_rel.clone());
+    }
+
+    let pop_right = |bucket: &mut BTreeMap<String, Vec<String>>,
+                     key: &str,
+                     prefer_exact: Option<&str>|
+     -> Option<String> {
+        let list = bucket.get_mut(key)?;
+        if let Some(exact) = prefer_exact {
+            if let Some(pos) = list.iter().position(|x| x == exact) {
+                let picked = list.remove(pos);
+                if list.is_empty() {
+                    bucket.remove(key);
+                }
+                return Some(picked);
+            }
+        }
+        if list.is_empty() {
+            bucket.remove(key);
+            return None;
+        }
+        let picked = list.remove(0);
+        if list.is_empty() {
+            bucket.remove(key);
+        }
+        Some(picked)
+    };
+
+    for (l_rel, l_item) in left_map {
+        if used_left.contains(l_rel) {
+            continue;
+        }
+        let l_norm = normalize_match_str(l_rel, norm_uni);
+        let override_key =
+            apply_alignment_overrides(&compiled_overrides, &l_norm, l_item.meta.is_dir, norm_uni);
+
+        let r_match = override_key
+            .as_deref()
+            .and_then(|ok| pop_right(&mut right_by_norm, ok, None))
+            .or_else(|| pop_right(&mut right_by_norm, &l_norm, Some(l_rel)));
+
+        let display_name = l_rel.rsplit('/').next().unwrap_or(l_rel).to_string();
+        let parent_rel = l_rel
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default();
+        let depth = l_rel.matches('/').count();
+        pairs.push(PlannedPair {
+            display_rel: l_rel.clone(),
+            display_name,
+            parent_rel,
+            depth,
+            left_key: Some(l_rel.clone()),
+            right_key: r_match,
+            manually_aligned: false,
+            duplicate_name_group: None,
+        });
+    }
+
+    for remaining in right_by_norm.into_values() {
+        for r_rel in remaining {
+            let display_name = r_rel.rsplit('/').next().unwrap_or(&r_rel).to_string();
+            let parent_rel = r_rel
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
+            let depth = r_rel.matches('/').count();
+            pairs.push(PlannedPair {
+                display_rel: r_rel.clone(),
+                display_name,
+                parent_rel,
+                depth,
+                left_key: None,
+                right_key: Some(r_rel),
+                manually_aligned: false,
+                duplicate_name_group: None,
+            });
+        }
+    }
+
+    pairs
+}
+
+fn is_path_manually_ignored(
+    rel: &str,
+    ignored_set: &HashSet<String>,
+    normalize_unicode: bool,
+) -> bool {
+    if ignored_set.is_empty() {
+        return false;
+    }
+    let norm = normalize_match_str(&normalize_rel_input(rel), normalize_unicode);
+    let mut cur = norm.as_str();
+    loop {
+        if ignored_set.contains(cur) {
+            return true;
+        }
+        match cur.rsplit_once('/') {
+            Some((parent, _)) => cur = parent,
+            None => break,
+        }
+    }
+    false
+}
+
+fn read_side_text_for_keyword(
+    meta: &SideFileMeta,
+    archive_password: Option<&str>,
+    mode: ArchiveCompareMode,
+) -> Option<String> {
+    if meta.is_dir || meta.size > MAX_CONTENT_KEYWORD_BYTES {
+        return None;
+    }
+    let bytes = if meta.is_archive_entry {
+        let (arch, inner) = cleardiff_core::split_archive_virtual_path(&meta.full_path)?;
+        let arch_path = Path::new(arch);
+        validate_path(arch_path).ok()?;
+        let raw = read_archive_entry_bytes_with_password(arch_path, inner, archive_password).ok()?;
+        if raw.len() as u64 > MAX_CONTENT_KEYWORD_BYTES {
+            return None;
+        }
+        raw
+    } else {
+        let p = Path::new(&meta.full_path);
+        validate_path(p).ok()?;
+        let sym = std::fs::symlink_metadata(p).ok()?;
+        if crate::ops::is_symlink_or_reparse(&sym)
+            || !sym.is_file()
+            || sym.len() > MAX_CONTENT_KEYWORD_BYTES
+        {
+            return None;
+        }
+        let file = File::open(p).ok()?;
+        let mut raw = Vec::with_capacity((sym.len() as usize).min(256 * 1024));
+        file.take(MAX_CONTENT_KEYWORD_BYTES.saturating_add(1))
+            .read_to_end(&mut raw)
+            .ok()?;
+        if raw.len() as u64 > MAX_CONTENT_KEYWORD_BYTES {
+            return None;
+        }
+        raw
+    };
+
+    if mode == ArchiveCompareMode::DocumentText {
+        let doc_name = cleardiff_core::split_archive_virtual_path(&meta.full_path)
+            .map(|(_, inner)| inner)
+            .unwrap_or(meta.full_path.as_str());
+        if cleardiff_core::document::document_format_of_name(doc_name).is_some() {
+            if let Ok(Some(doc)) = cleardiff_core::document::extract_document_bytes(doc_name, &bytes)
+            {
+                return Some(doc.text);
+            }
+        }
+    }
+
+    if is_probably_binary(&bytes) {
+        return None;
+    }
+    let (txt, _, _, _) = decode_bytes(&bytes, None);
+    Some(txt)
+}
+
+fn text_contains_keyword(text: &str, keyword: &str, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        text.contains(keyword)
+    } else {
+        text.to_lowercase().contains(keyword)
+    }
+}
+
 pub fn compare_folders(
     left_root: &Path,
     right_root: &Path,
@@ -1337,7 +2013,8 @@ where
             }
         }
     };
-    let scan_cb: Option<&(dyn Fn() + Sync)> = on_progress.as_ref().map(|_| &on_scan_item as &(dyn Fn() + Sync));
+    let scan_cb: Option<&(dyn Fn() + Sync)> =
+        on_progress.as_ref().map(|_| &on_scan_item as &(dyn Fn() + Sync));
 
     let (left_res, right_res) = rayon::join(
         || {
@@ -1367,16 +2044,8 @@ where
         return Err(CoreError::Cancelled);
     }
 
-    let mut all_keys: BTreeSet<String> = BTreeSet::new();
-    for k in left_map.keys() {
-        all_keys.insert(k.clone());
-    }
-    for k in right_map.keys() {
-        all_keys.insert(k.clone());
-    }
-
-    let key_vec: Vec<String> = all_keys.into_iter().collect();
-    let total_keys = key_vec.len();
+    let planned_pairs = plan_folder_alignments(&left_map, &right_map, opts);
+    let total_keys = planned_pairs.len();
     if let Some(ref cb) = on_progress {
         cb(FolderCompareProgress {
             phase: "scan".to_string(),
@@ -1387,27 +2056,62 @@ where
         });
     }
 
+    let ignored_set: HashSet<String> = opts
+        .ignored_rel_paths
+        .iter()
+        .map(|raw| normalize_match_str(&normalize_rel_input(raw), opts.normalize_unicode_filenames))
+        .filter(|s| !s.is_empty())
+        .collect();
+
     let done_counter = AtomicUsize::new(0);
     // Evaluate every node in parallel via rayon
-    let mut nodes: Vec<FolderEntryNode> = key_vec
+    let mut nodes: Vec<FolderEntryNode> = planned_pairs
         .par_iter()
-        .map(|rel| -> CoreResult<FolderEntryNode> {
+        .map(|pair| -> CoreResult<FolderEntryNode> {
             if is_cancelled(cancel) {
                 return Err(CoreError::Cancelled);
             }
-            let l_opt = left_map.get(rel);
-            let r_opt = right_map.get(rel);
+            let l_opt = pair.left_key.as_ref().and_then(|k| left_map.get(k));
+            let r_opt = pair.right_key.as_ref().and_then(|k| right_map.get(k));
             let is_dir = l_opt.map(|x| x.meta.is_dir).unwrap_or(false)
                 || r_opt.map(|x| x.meta.is_dir).unwrap_or(false);
-            let name = rel.rsplit('/').next().unwrap_or(rel).to_string();
-            let parent_rel = rel
-                .rsplit_once('/')
-                .map(|(p, _)| p.to_string())
-                .unwrap_or_default();
-            let depth = rel.matches('/').count();
-            let is_archive = !is_dir && archive_kind_from_name(&name).is_some();
+            let base_name = pair
+                .display_rel
+                .rsplit('/')
+                .next()
+                .unwrap_or(&pair.display_rel);
+            let is_archive = match opts.archive_compare_mode {
+                ArchiveCompareMode::Expand => !is_dir && archive_kind_from_name(base_name).is_some(),
+                ArchiveCompareMode::Binary | ArchiveCompareMode::DocumentText => false,
+            };
 
-            let (status, detail, content_diff, metadata_diff_note) = match (l_opt, r_opt) {
+            let aligned_right_rel_path = match (l_opt, r_opt) {
+                (Some(l), Some(r)) if pair.manually_aligned || l.rel_path != r.rel_path => {
+                    Some(r.rel_path.clone())
+                }
+                _ => None,
+            };
+
+            let manually_ignored = is_path_manually_ignored(
+                &pair.display_rel,
+                &ignored_set,
+                opts.normalize_unicode_filenames,
+            ) || l_opt.is_some_and(|l| {
+                is_path_manually_ignored(
+                    &l.rel_path,
+                    &ignored_set,
+                    opts.normalize_unicode_filenames,
+                )
+            }) || r_opt.is_some_and(|r| {
+                is_path_manually_ignored(
+                    &r.rel_path,
+                    &ignored_set,
+                    opts.normalize_unicode_filenames,
+                )
+            });
+
+            let (mut status, mut detail, mut content_diff, metadata_diff_note) = match (l_opt, r_opt)
+            {
                 (Some(l), Some(r)) => {
                     if opts.compare_symlinks
                         && (l.meta.symlink_target.is_some() || r.meta.symlink_target.is_some())
@@ -1464,13 +2168,12 @@ where
                     } else {
                         let (mut st, mut det) = compare_file_pair_cancellable(l, r, opts, cancel)?;
                         let is_content_diff = match opts.criteria {
-                            CompareCriteria::TimestampSize => l.meta.size != r.meta.size,
-                            CompareCriteria::Binary
-                            | CompareCriteria::Crc32
-                            | CompareCriteria::Sha256
-                            | CompareCriteria::RulesBased => {
-                                !matches!(st, FolderDiffStatus::Same | FolderDiffStatus::Error)
+                            CompareCriteria::TimestampSize
+                                if opts.archive_compare_mode != ArchiveCompareMode::DocumentText =>
+                            {
+                                l.meta.size != r.meta.size
                             }
+                            _ => !matches!(st, FolderDiffStatus::Same | FolderDiffStatus::Error),
                         };
                         let meta_note = if opts.compare_permissions {
                             compare_posix_permissions(&l.meta, &r.meta)
@@ -1494,6 +2197,12 @@ where
                 (None, None) => unreachable!(),
             };
 
+            if manually_ignored {
+                status = FolderDiffStatus::Same;
+                content_diff = false;
+                detail = Some("已手动忽略 / Manually ignored".into());
+            }
+
             let done = done_counter.fetch_add(1, AtomicOrdering::Relaxed) + 1;
             if let Some(ref cb) = on_progress {
                 let emit_now = if done == total_keys {
@@ -1514,16 +2223,16 @@ where
                         scanned: total_keys,
                         done,
                         total: total_keys,
-                        current: rel.clone(),
+                        current: pair.display_rel.clone(),
                     });
                 }
             }
 
             Ok(FolderEntryNode {
-                rel_path: rel.clone(),
-                name,
-                parent_rel,
-                depth,
+                rel_path: pair.display_rel.clone(),
+                name: pair.display_name.clone(),
+                parent_rel: pair.parent_rel.clone(),
+                depth: pair.depth,
                 is_dir,
                 is_archive,
                 status,
@@ -1534,6 +2243,10 @@ where
                 content_diff,
                 diff_child_count: 0,
                 metadata_diff_note,
+                aligned_right_rel_path,
+                manually_aligned: pair.manually_aligned,
+                manually_ignored,
+                duplicate_name_group: pair.duplicate_name_group.clone(),
             })
         })
         .collect::<CoreResult<Vec<FolderEntryNode>>>()?;
@@ -1542,8 +2255,17 @@ where
         return Err(CoreError::Cancelled);
     }
 
-    // Sort directories before files within each parent directory (strictly transitive)
-    nodes.sort_by(|a, b| compare_tree_paths(&a.rel_path, a.is_dir, &b.rel_path, b.is_dir));
+    // Sort directories before files within each parent directory (strictly transitive),
+    // or by display name when folder structure is flattened.
+    if opts.ignore_folder_structure {
+        nodes.sort_by(|a, b| {
+            cmp_case_insensitive_zero_alloc(&a.name, &b.name)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
+    } else {
+        nodes.sort_by(|a, b| compare_tree_paths(&a.rel_path, a.is_dir, &b.rel_path, b.is_dir));
+    }
 
     // Optional size & modified-date range filtering on leaf files (a paired entry passes when
     // either side's file metadata matches the configured bounds).
@@ -1588,6 +2310,81 @@ where
         });
     }
 
+    // Optional content keyword filtering on leaf text files (bounded read <= 4 MiB, skip binary).
+    let inc_kw_owned = opts
+        .content_include_keyword
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if opts.content_keyword_case_sensitive {
+                s.to_string()
+            } else {
+                s.to_lowercase()
+            }
+        });
+    let exc_kw_owned = opts
+        .content_exclude_keyword
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if opts.content_keyword_case_sensitive {
+                s.to_string()
+            } else {
+                s.to_lowercase()
+            }
+        });
+    let has_content_filter = inc_kw_owned.is_some() || exc_kw_owned.is_some();
+    if has_content_filter {
+        let case_sensitive = opts.content_keyword_case_sensitive;
+        let archive_pw = opts.archive_password.as_deref();
+        let archive_mode = opts.archive_compare_mode;
+        let keep_flags: Vec<bool> = nodes
+            .par_iter()
+            .map(|n| {
+                let is_pure_dir = n.is_dir
+                    && n.left.as_ref().map(|m| m.is_dir).unwrap_or(true)
+                    && n.right.as_ref().map(|m| m.is_dir).unwrap_or(true);
+                if is_pure_dir {
+                    return true;
+                }
+                let l_txt = n
+                    .left
+                    .as_ref()
+                    .and_then(|m| read_side_text_for_keyword(m, archive_pw, archive_mode));
+                let r_txt = n
+                    .right
+                    .as_ref()
+                    .and_then(|m| read_side_text_for_keyword(m, archive_pw, archive_mode));
+
+                if let Some(ref inc) = inc_kw_owned {
+                    let matched_inc = l_txt
+                        .as_deref()
+                        .is_some_and(|t| text_contains_keyword(t, inc, case_sensitive))
+                        || r_txt
+                            .as_deref()
+                            .is_some_and(|t| text_contains_keyword(t, inc, case_sensitive));
+                    if !matched_inc {
+                        return false;
+                    }
+                }
+                if let Some(ref exc) = exc_kw_owned {
+                    let matched_exc = l_txt
+                        .as_deref()
+                        .is_some_and(|t| text_contains_keyword(t, exc, case_sensitive))
+                        || r_txt
+                            .as_deref()
+                            .is_some_and(|t| text_contains_keyword(t, exc, case_sensitive));
+                    if matched_exc {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        let mut flag_iter = keep_flags.into_iter();
+        nodes.retain(|_| flag_iter.next().unwrap_or(false));
+    }
+
     // Optional renamed/moved detection before parent folder status bubbling
     let renamed_pairs = if opts.detect_renames {
         detect_renamed_files(&mut nodes, &left_map, &right_map, cancel)?
@@ -1627,7 +2424,7 @@ where
     for node in &mut nodes {
         let both_dirs = node.left.as_ref().is_some_and(|m| m.is_dir)
             && node.right.as_ref().is_some_and(|m| m.is_dir);
-        if both_dirs {
+        if both_dirs && !node.manually_ignored {
             if let Some(&agg) = folder_status.get(&node.rel_path) {
                 node.status = agg;
             }
@@ -1640,7 +2437,7 @@ where
         }
     }
 
-    if opts.ignore_empty_dirs || has_attr_filter {
+    if opts.ignore_empty_dirs || has_attr_filter || has_content_filter {
         nodes.retain(|n| {
             let is_pure_dir = n.is_dir
                 && n.left.as_ref().map(|m| m.is_dir).unwrap_or(true)
@@ -1715,9 +2512,18 @@ pub fn export_folder_diff_html_localized(
     result: &FolderCompareResult,
     locale: &str,
 ) -> String {
+    export_folder_diff_html_localized_with_links(title, result, locale, &HashMap::new())
+}
+
+pub(crate) fn export_folder_diff_html_localized_with_links(
+    title: &str,
+    result: &FolderCompareResult,
+    locale: &str,
+    row_links: &HashMap<usize, String>,
+) -> String {
     let lbls = cleardiff_core::ReportLabels::for_locale(locale);
-    let mut rows = String::with_capacity(result.entries.len() * 120);
-    for e in &result.entries {
+    let mut rows = String::with_capacity(result.entries.len() * 140);
+    for (idx, e) in result.entries.iter().enumerate() {
         let indent = e.depth * 18;
         let icon = if e.is_dir { "📁" } else { "📄" };
         let status_label = match e.status {
@@ -1755,15 +2561,25 @@ pub fn export_folder_diff_html_localized(
         let display_name = if let Some(partner) = &e.paired_rel_path {
             let arrow = if e.left.is_some() { "→" } else { "←" };
             format!("{} ({arrow} {})", e.name, partner)
+        } else if let Some(aligned_r) = &e.aligned_right_rel_path {
+            format!("{} (⇄ {aligned_r})", e.name)
         } else {
             e.name.clone()
         };
+        let escaped_name = html_esc(&display_name);
+        let name_cell = if let Some(href) = row_links.get(&idx) {
+            format!(
+                "<a class=\"drill-link\" href=\"{}\">{escaped_name}</a>",
+                html_esc(href)
+            )
+        } else {
+            escaped_name
+        };
         rows.push_str(&format!(
-            "<tr class=\"{cls}\"><td style=\"padding-left:{indent}px\">{icon} {name}</td><td>{ls}</td><td class=\"st\">{lbl}</td><td>{rs}</td></tr>\n",
+            "<tr class=\"{cls}\"><td style=\"padding-left:{indent}px\">{icon} {name_cell}</td><td>{ls}</td><td class=\"st\">{lbl}</td><td>{rs}</td></tr>\n",
             cls = status_label.0,
             indent = indent + 10,
             icon = icon,
-            name = html_esc(&display_name),
             ls = l_size,
             lbl = status_label.1,
             rs = r_size,
@@ -1784,6 +2600,8 @@ pub fn export_folder_diff_html_localized(
   table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
   th {{ background: #25272b; text-align: left; padding: 8px 10px; border-bottom: 1px solid #393b40; }}
   td {{ padding: 5px 10px; border-bottom: 1px solid #2b2d32; }}
+  a.drill-link {{ color: #60a5fa; text-decoration: none; }}
+  a.drill-link:hover {{ text-decoration: underline; }}
   tr.diff td.st {{ color: #f87171; font-weight: 600; }}
   tr.lnew td.st {{ color: #fb923c; font-weight: 600; }}
   tr.rnew td.st {{ color: #34d399; font-weight: 600; }}
@@ -1956,8 +2774,8 @@ pub fn export_folder_diff_csv(result: &FolderCompareResult) -> String {
 
 const MAX_PATCH_SINGLE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-fn read_node_text_for_patch(meta: &SideFileMeta) -> Option<String> {
-    if meta.is_dir || meta.size > MAX_PATCH_SINGLE_FILE_BYTES {
+pub(crate) fn read_node_text_bounded(meta: &SideFileMeta, max_bytes: u64) -> Option<String> {
+    if meta.is_dir || meta.size > max_bytes {
         return None;
     }
     let bytes = if meta.is_archive_entry {
@@ -1965,7 +2783,7 @@ fn read_node_text_for_patch(meta: &SideFileMeta) -> Option<String> {
         let arch_path = Path::new(arch);
         validate_path(arch_path).ok()?;
         let raw = read_archive_entry_bytes(arch_path, inner).ok()?;
-        if raw.len() as u64 > MAX_PATCH_SINGLE_FILE_BYTES {
+        if raw.len() as u64 > max_bytes {
             return None;
         }
         raw
@@ -1976,18 +2794,15 @@ fn read_node_text_for_patch(meta: &SideFileMeta) -> Option<String> {
             return None;
         }
         let sym = std::fs::symlink_metadata(p).ok()?;
-        if crate::ops::is_symlink_or_reparse(&sym)
-            || !sym.is_file()
-            || sym.len() > MAX_PATCH_SINGLE_FILE_BYTES
-        {
+        if crate::ops::is_symlink_or_reparse(&sym) || !sym.is_file() || sym.len() > max_bytes {
             return None;
         }
         let file = File::open(p).ok()?;
         let mut raw = Vec::with_capacity((sym.len() as usize).min(256 * 1024));
-        file.take(MAX_PATCH_SINGLE_FILE_BYTES + 1)
+        file.take(max_bytes.saturating_add(1))
             .read_to_end(&mut raw)
             .ok()?;
-        if raw.len() as u64 > MAX_PATCH_SINGLE_FILE_BYTES {
+        if raw.len() as u64 > max_bytes {
             return None;
         }
         raw
@@ -1997,6 +2812,10 @@ fn read_node_text_for_patch(meta: &SideFileMeta) -> Option<String> {
     }
     let (txt, _, _, _) = decode_bytes(&bytes, None);
     Some(txt)
+}
+
+fn read_node_text_for_patch(meta: &SideFileMeta) -> Option<String> {
+    read_node_text_bounded(meta, MAX_PATCH_SINGLE_FILE_BYTES)
 }
 
 /// Exports a combined multi-file unified diff (`.patch`) across differing text files
@@ -2314,6 +3133,7 @@ mod tests {
                     content_diff: true,
                     diff_child_count: 1,
                     metadata_diff_note: None,
+                    ..Default::default()
                 },
                 FolderEntryNode {
                     rel_path: "docs/report, \"v1\".txt".into(),
@@ -2346,6 +3166,7 @@ mod tests {
                     content_diff: true,
                     diff_child_count: 0,
                     metadata_diff_note: None,
+                    ..Default::default()
                 },
                 FolderEntryNode {
                     rel_path: "=CMD()|evil.txt".into(),
@@ -2370,6 +3191,7 @@ mod tests {
                     content_diff: false,
                     diff_child_count: 0,
                     metadata_diff_note: None,
+                    ..Default::default()
                 },
             ],
             stats: FolderCompareStats::default(),
@@ -2945,6 +3767,421 @@ mod tests {
             .find(|e| e.rel_path == "self_loop")
             .unwrap();
         assert_eq!(loop_node.status, FolderDiffStatus::Same);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn alignment_overrides_and_manual_alignments_pair_files_across_names() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_align_override_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let l = tmp.join("l");
+        let r = tmp.join("r");
+        std::fs::create_dir_all(l.join("assets")).unwrap();
+        std::fs::create_dir_all(r.join("assets")).unwrap();
+        std::fs::create_dir_all(l.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("dist")).unwrap();
+
+        // *.gif -> *.png inside assets/
+        std::fs::write(l.join("assets/logo.gif"), b"same-image-bytes").unwrap();
+        std::fs::write(r.join("assets/logo.png"), b"same-image-bytes").unwrap();
+        // v1_* -> v2_* at root
+        std::fs::write(l.join("v1_config.toml"), b"port = 8080\n").unwrap();
+        std::fs::write(r.join("v2_config.toml"), b"port = 9090\n").unwrap();
+        // Path-level src/*.ts -> dist/*.js
+        std::fs::write(l.join("src/app.ts"), b"const x = 1;\n").unwrap();
+        std::fs::write(r.join("dist/app.js"), b"const x = 1;\n").unwrap();
+        // Manual "Align With..." forced pairing
+        std::fs::write(l.join("draft_a.txt"), b"hello draft\n").unwrap();
+        std::fs::write(r.join("final_b.txt"), b"hello final\n").unwrap();
+        // Disabled rule must NOT align
+        std::fs::write(l.join("old_skip.txt"), b"skip").unwrap();
+        std::fs::write(r.join("new_skip.txt"), b"skip").unwrap();
+
+        let opts = FolderCompareOptions {
+            criteria: CompareCriteria::Binary,
+            alignment_overrides: vec![
+                AlignmentOverrideRule {
+                    left_pattern: "*.gif".into(),
+                    right_pattern: "*.png".into(),
+                    enabled: true,
+                },
+                AlignmentOverrideRule {
+                    left_pattern: "v1_*".into(),
+                    right_pattern: "v2_*".into(),
+                    enabled: true,
+                },
+                AlignmentOverrideRule {
+                    left_pattern: "src/*.ts".into(),
+                    right_pattern: "dist/*.js".into(),
+                    enabled: true,
+                },
+                AlignmentOverrideRule {
+                    left_pattern: "old_*".into(),
+                    right_pattern: "new_*".into(),
+                    enabled: false,
+                },
+            ],
+            manual_alignments: vec![ManualAlignmentPair {
+                left_rel: "draft_a.txt".into(),
+                right_rel: "final_b.txt".into(),
+            }],
+            ..Default::default()
+        };
+
+        let res = compare_folders(&l, &r, &opts).unwrap();
+
+        let logo = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "assets/logo.gif")
+            .unwrap();
+        assert_eq!(logo.status, FolderDiffStatus::Same);
+        assert_eq!(
+            logo.aligned_right_rel_path.as_deref(),
+            Some("assets/logo.png")
+        );
+        assert!(!logo.manually_aligned);
+
+        let cfg = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "v1_config.toml")
+            .unwrap();
+        assert!(cfg.content_diff);
+        assert_eq!(
+            cfg.aligned_right_rel_path.as_deref(),
+            Some("v2_config.toml")
+        );
+
+        let app = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "src/app.ts")
+            .unwrap();
+        assert_eq!(app.status, FolderDiffStatus::Same);
+        assert_eq!(app.aligned_right_rel_path.as_deref(), Some("dist/app.js"));
+
+        let manual = res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "draft_a.txt")
+            .unwrap();
+        assert!(manual.manually_aligned);
+        assert!(manual.content_diff);
+        assert_eq!(
+            manual.aligned_right_rel_path.as_deref(),
+            Some("final_b.txt")
+        );
+        assert!(
+            res.entries.iter().all(|e| e.rel_path != "final_b.txt"),
+            "manually aligned right file must not duplicate as an orphan"
+        );
+
+        // Disabled rule leaves old_skip.txt and new_skip.txt as orphans
+        assert_eq!(
+            res.entries
+                .iter()
+                .find(|e| e.rel_path == "old_skip.txt")
+                .unwrap()
+                .status,
+            FolderDiffStatus::LeftOrphan
+        );
+        assert_eq!(
+            res.entries
+                .iter()
+                .find(|e| e.rel_path == "new_skip.txt")
+                .unwrap()
+                .status,
+            FolderDiffStatus::RightOrphan
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unicode_nfc_normalization_aligns_nfd_and_nfc_filenames_and_preserves_real_paths() {
+        // Test directly through `plan_folder_alignments` so the test is 100% deterministic
+        // even on macOS APFS/HFS+ which normalizes filenames at the OS layer.
+        let nfd_rel = "cafe\u{0301}_한\u{1100}\u{1161}.txt".to_string(); // NFD e+acute + Jamo
+        let nfc_rel: String = nfd_rel.nfc().collect();
+        assert_ne!(nfd_rel, nfc_rel);
+
+        let mut left_map = BTreeMap::new();
+        left_map.insert(
+            nfd_rel.clone(),
+            ScannedItem {
+                rel_path: nfd_rel.clone(),
+                meta: SideFileMeta {
+                    full_path: format!("/left/{nfd_rel}"),
+                    size: 10,
+                    ..Default::default()
+                },
+                source_root: PathBuf::from("/left"),
+                sha256: None,
+                is_binary: None,
+            },
+        );
+        let mut right_map = BTreeMap::new();
+        right_map.insert(
+            nfc_rel.clone(),
+            ScannedItem {
+                rel_path: nfc_rel.clone(),
+                meta: SideFileMeta {
+                    full_path: format!("/right/{nfc_rel}"),
+                    size: 10,
+                    ..Default::default()
+                },
+                source_root: PathBuf::from("/right"),
+                sha256: None,
+                is_binary: None,
+            },
+        );
+
+        // Default options: normalize_unicode_filenames == true
+        let default_opts = FolderCompareOptions::default();
+        assert!(default_opts.normalize_unicode_filenames);
+        let aligned = plan_folder_alignments(&left_map, &right_map, &default_opts);
+        assert_eq!(aligned.len(), 1);
+        assert_eq!(aligned[0].left_key.as_deref(), Some(nfd_rel.as_str()));
+        assert_eq!(aligned[0].right_key.as_deref(), Some(nfc_rel.as_str()));
+
+        // Disabled: raw filenames stay separate
+        let raw_opts = FolderCompareOptions {
+            normalize_unicode_filenames: false,
+            ..Default::default()
+        };
+        let separate = plan_folder_alignments(&left_map, &right_map, &raw_opts);
+        assert_eq!(separate.len(), 2);
+    }
+
+    #[test]
+    fn ignore_folder_structure_flattens_and_disambiguates_duplicate_basenames() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_flat_struct_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let l = tmp.join("l");
+        let r = tmp.join("r");
+        std::fs::create_dir_all(l.join("a/sub")).unwrap();
+        std::fs::create_dir_all(l.join("b")).unwrap();
+        std::fs::create_dir_all(r.join("x/deep")).unwrap();
+        std::fs::create_dir_all(r.join("b")).unwrap();
+
+        // Unique basename in different folders -> aligns cleanly
+        std::fs::write(l.join("a/sub/unique.txt"), b"same body").unwrap();
+        std::fs::write(r.join("x/deep/unique.txt"), b"same body").unwrap();
+
+        // Duplicate basename `config.json` on left (`a/sub/config.json`, `b/config.json`)
+        // and one on right (`b/config.json`) -> disambiguated with `[parent_dir]` & group tag!
+        std::fs::write(l.join("a/sub/config.json"), b"{\"a\":1}").unwrap();
+        std::fs::write(l.join("b/config.json"), b"{\"b\":2}").unwrap();
+        std::fs::write(r.join("b/config.json"), b"{\"b\":2}").unwrap();
+
+        let opts = FolderCompareOptions {
+            ignore_folder_structure: true,
+            ..Default::default()
+        };
+        let res = compare_folders(&l, &r, &opts).unwrap();
+        assert!(res.entries.iter().all(|e| !e.is_dir && e.depth == 0));
+
+        let unique = res.entries.iter().find(|e| e.name == "unique.txt").unwrap();
+        assert_eq!(unique.status, FolderDiffStatus::Same);
+        assert_eq!(
+            unique.aligned_right_rel_path.as_deref(),
+            Some("x/deep/unique.txt")
+        );
+        assert!(unique.duplicate_name_group.is_none());
+
+        let dup_a = res
+            .entries
+            .iter()
+            .find(|e| e.name == "config.json [a/sub]")
+            .unwrap();
+        assert_eq!(dup_a.status, FolderDiffStatus::LeftOrphan);
+        assert_eq!(dup_a.duplicate_name_group.as_deref(), Some("config.json"));
+
+        let dup_b = res
+            .entries
+            .iter()
+            .find(|e| e.name == "config.json [b]")
+            .unwrap();
+        assert_eq!(dup_b.status, FolderDiffStatus::Same);
+        assert_eq!(dup_b.duplicate_name_group.as_deref(), Some("config.json"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn content_keyword_filter_and_manual_ignore_and_archive_compare_modes_work() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cleardiff_kw_ign_mode_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let l = tmp.join("l");
+        let r = tmp.join("r");
+        std::fs::create_dir_all(l.join("docs")).unwrap();
+        std::fs::create_dir_all(r.join("docs")).unwrap();
+
+        // 1. Content keyword filter (case-insensitive, case-sensitive, exclude, skip binary)
+        std::fs::write(l.join("docs/alpha.txt"), b"Hello ClearDiff engine\n").unwrap();
+        std::fs::write(r.join("docs/alpha.txt"), b"Hello ClearDiff v2\n").unwrap();
+        std::fs::write(l.join("docs/beta.txt"), b"Hello DEPRECATED note\n").unwrap();
+        std::fs::write(r.join("docs/beta.txt"), b"Hello DEPRECATED note\n").unwrap();
+        std::fs::write(l.join("docs/blob.bin"), b"\x00\x01\x02ClearDiff\x00\xff").unwrap();
+        std::fs::write(r.join("docs/blob.bin"), b"\x00\x01\x02ClearDiff\x00\xfe").unwrap();
+
+        let kw_res = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                content_include_keyword: Some("cleardiff".into()),
+                content_exclude_keyword: Some("deprecated".into()),
+                content_keyword_case_sensitive: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let file_rels: Vec<&str> = kw_res
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.rel_path.as_str())
+            .collect();
+        assert_eq!(file_rels, vec!["docs/alpha.txt"]);
+
+        // Case-sensitive miss on lowercase "cleardiff"
+        let kw_cs = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                content_include_keyword: Some("cleardiff".into()),
+                content_keyword_case_sensitive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(kw_cs.entries.is_empty());
+
+        // 2. Manual ignored_rel_paths downgrades status to Same and clears content_diff
+        let ign_res = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                ignored_rel_paths: vec!["docs/alpha.txt".into(), "docs/blob.bin".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let alpha = ign_res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "docs/alpha.txt")
+            .unwrap();
+        assert!(alpha.manually_ignored);
+        assert_eq!(alpha.status, FolderDiffStatus::Same);
+        assert!(!alpha.content_diff);
+        let docs_dir = ign_res
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "docs")
+            .unwrap();
+        assert_eq!(docs_dir.diff_child_count, 0);
+        assert_eq!(docs_dir.status, FolderDiffStatus::Same);
+
+        // 3. ArchiveCompareMode: Expand vs Binary vs DocumentText
+        std::fs::write(l.join("pkg.zip"), b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        std::fs::write(r.join("pkg.zip"), b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        std::fs::write(
+            l.join("memo.rtf"),
+            br#"{\rtf1\ansi{\info{\author Alice}} Same body text}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            r.join("memo.rtf"),
+            br#"{\rtf1\ansi{\info{\author Bob}} Same body text}"#,
+        )
+        .unwrap();
+
+        let expand_cmp = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                criteria: CompareCriteria::Binary,
+                archive_compare_mode: ArchiveCompareMode::Expand,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            expand_cmp
+                .entries
+                .iter()
+                .find(|e| e.rel_path == "pkg.zip")
+                .unwrap()
+                .is_archive
+        );
+
+        // Binary mode: pkg.zip is NOT expandable AND memo.rtf stays Diff even under RulesBased!
+        let bin_cmp = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                criteria: CompareCriteria::RulesBased,
+                archive_compare_mode: ArchiveCompareMode::Binary,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !bin_cmp
+                .entries
+                .iter()
+                .find(|e| e.rel_path == "pkg.zip")
+                .unwrap()
+                .is_archive
+        );
+        assert!(
+            bin_cmp
+                .entries
+                .iter()
+                .find(|e| e.rel_path == "memo.rtf")
+                .unwrap()
+                .content_diff
+        );
+
+        // DocumentText mode: memo.rtf matches extracted body text EVEN under Binary criteria!
+        let doc_cmp = compare_folders(
+            &l,
+            &r,
+            &FolderCompareOptions {
+                criteria: CompareCriteria::Binary,
+                archive_compare_mode: ArchiveCompareMode::DocumentText,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let memo_doc = doc_cmp
+            .entries
+            .iter()
+            .find(|e| e.rel_path == "memo.rtf")
+            .unwrap();
+        assert_eq!(memo_doc.status, FolderDiffStatus::Same);
+        assert!(!memo_doc.content_diff);
+
+        // Legacy JSON deserialization compatibility check
+        let legacy: FolderCompareOptions = serde_json::from_str("{}").unwrap();
+        assert!(legacy.normalize_unicode_filenames);
+        assert_eq!(legacy.archive_compare_mode, ArchiveCompareMode::Expand);
+        assert!(!legacy.ignore_folder_structure);
+        assert!(legacy.alignment_overrides.is_empty());
+        assert!(legacy.manual_alignments.is_empty());
+        assert!(legacy.ignored_rel_paths.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -10,6 +10,14 @@ use cleardiff_core::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::text::{compute_inline_spans, DiffRowKind, InlineSpan};
+
+const MAX_PATCH_VISUAL_INLINE_LINES: usize = 4_000;
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchParseError {
     pub line: usize,
@@ -499,8 +507,11 @@ pub fn parse_unified_patch(patch_text: &str) -> Result<UnifiedPatch, PatchParseE
         }
 
         // Capture git metadata header lines between `diff --git` and `---`/`+++`
-        if let Some(fp) = current.as_mut() {
-            if fp.hunks.is_empty() && is_git_metadata_line(line) {
+        let is_attached_git_header = current.as_ref().is_some_and(|fp| {
+            fp.hunks.is_empty() && is_git_metadata_line(line)
+        });
+        if is_attached_git_header {
+            if let Some(fp) = current.as_mut() {
                 if line.starts_with("new file mode") {
                     fp.is_new_file = true;
                 } else if line.starts_with("deleted file mode") {
@@ -514,7 +525,32 @@ pub fn parse_unified_patch(patch_text: &str) -> Result<UnifiedPatch, PatchParseE
                 i += 1;
                 continue;
             }
-        } else if line.starts_with("Index: ") || line.starts_with("====") {
+        }
+
+        if let Some(rest) = line
+            .strip_prefix("Binary files ")
+            .and_then(|s| s.strip_suffix(" differ"))
+        {
+            if let Some((old_raw, new_raw)) = rest.split_once(" and ") {
+                if let Some(file) = current.take() {
+                    files.push(file);
+                }
+                let (old_path, is_new_file) = parse_header_path(old_raw, "a/");
+                let (new_path, is_deleted_file) = parse_header_path(new_raw, "b/");
+                let mut fp = FilePatch {
+                    old_path,
+                    new_path,
+                    is_new_file,
+                    is_deleted_file,
+                    header: std::mem::take(&mut pending_header),
+                    hunks: Vec::new(),
+                };
+                fp.header.push(line.to_string());
+                files.push(fp);
+                i += 1;
+                continue;
+            }
+        } else if current.is_none() && (line.starts_with("Index: ") || line.starts_with("====")) {
             pending_header.push(line.to_string());
         }
 
@@ -1770,6 +1806,267 @@ pub fn apply_patch_to_directory(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchVisualRow {
+    pub kind: DiffRowKind,
+    pub old_line_no: Option<usize>,
+    pub new_line_no: Option<usize>,
+    pub old_text: Option<String>,
+    pub new_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_spans: Option<Vec<InlineSpan>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_spans: Option<Vec<InlineSpan>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub old_no_newline: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub new_no_newline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchVisualHunk {
+    pub index: usize,
+    pub header: String,
+    pub section: String,
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub rows: Vec<PatchVisualRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchVisualFile {
+    pub old_path: String,
+    pub new_path: String,
+    /// One of `"added"`, `"deleted"`, `"modified"`, or `"renamed"`.
+    pub status: String,
+    pub is_binary: bool,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub header: Vec<String>,
+    pub hunks: Vec<PatchVisualHunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchVisualPreview {
+    pub total_files: usize,
+    pub total_added_lines: usize,
+    pub total_removed_lines: usize,
+    pub files: Vec<PatchVisualFile>,
+}
+
+fn flush_patch_change_block(
+    rows: &mut Vec<PatchVisualRow>,
+    rem_buf: &mut Vec<(usize, &PatchLine)>,
+    add_buf: &mut Vec<(usize, &PatchLine)>,
+    inline_budget_used: &mut usize,
+) {
+    let pair_len = rem_buf.len().max(add_buf.len());
+    for k in 0..pair_len {
+        match (rem_buf.get(k), add_buf.get(k)) {
+            (Some(&(old_ln, rl)), Some(&(new_ln, al))) => {
+                let (old_spans, new_spans) = if *inline_budget_used < MAX_PATCH_VISUAL_INLINE_LINES
+                    && rl.text.len() <= 4096
+                    && al.text.len() <= 4096
+                {
+                    *inline_budget_used += 1;
+                    let (ls, rs) = compute_inline_spans(&rl.text, &al.text);
+                    (Some(ls), Some(rs))
+                } else {
+                    (None, None)
+                };
+                rows.push(PatchVisualRow {
+                    kind: DiffRowKind::Changed,
+                    old_line_no: Some(old_ln),
+                    new_line_no: Some(new_ln),
+                    old_text: Some(rl.text.clone()),
+                    new_text: Some(al.text.clone()),
+                    old_spans,
+                    new_spans,
+                    old_no_newline: rl.no_newline,
+                    new_no_newline: al.no_newline,
+                });
+            }
+            (Some(&(old_ln, rl)), None) => {
+                rows.push(PatchVisualRow {
+                    kind: DiffRowKind::LeftOnly,
+                    old_line_no: Some(old_ln),
+                    new_line_no: None,
+                    old_text: Some(rl.text.clone()),
+                    new_text: None,
+                    old_spans: None,
+                    new_spans: None,
+                    old_no_newline: rl.no_newline,
+                    new_no_newline: false,
+                });
+            }
+            (None, Some(&(new_ln, al))) => {
+                rows.push(PatchVisualRow {
+                    kind: DiffRowKind::RightOnly,
+                    old_line_no: None,
+                    new_line_no: Some(new_ln),
+                    old_text: None,
+                    new_text: Some(al.text.clone()),
+                    old_spans: None,
+                    new_spans: None,
+                    old_no_newline: false,
+                    new_no_newline: al.no_newline,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+    rem_buf.clear();
+    add_buf.clear();
+}
+
+/// Converts any parsed unified / Git `.patch` or `.diff` text directly into a per-file
+/// side-by-side visual diff preview (with aligned rows and intra-line character highlights)
+/// without needing any original target files on disk.
+pub fn build_patch_side_by_side_preview(patch_text: &str) -> CoreResult<PatchVisualPreview> {
+    let parsed = parse_unified_patch(patch_text)
+        .map_err(|e| CoreError::ParseError(e.to_string()))?;
+
+    let mut files: Vec<PatchVisualFile> = Vec::with_capacity(parsed.files.len());
+    let mut total_added_lines = 0usize;
+    let mut total_removed_lines = 0usize;
+    let mut inline_budget_used = 0usize;
+
+    for fp in &parsed.files {
+        let status = if fp.is_new_file || fp.old_path == "/dev/null" {
+            "added"
+        } else if fp.is_deleted_file || fp.new_path == "/dev/null" {
+            "deleted"
+        } else if is_rename_patch(fp) {
+            "renamed"
+        } else {
+            "modified"
+        }
+        .to_string();
+
+        let is_binary = is_binary_patch(fp);
+        let mut file_added = 0usize;
+        let mut file_removed = 0usize;
+        let mut visual_hunks: Vec<PatchVisualHunk> = Vec::with_capacity(fp.hunks.len());
+
+        for (hunk_idx, hunk) in fp.hunks.iter().enumerate() {
+            let mut header = format!(
+                "@@ -{},{} +{},{} @@",
+                hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+            );
+            if !hunk.section.is_empty() {
+                header.push(' ');
+                header.push_str(&hunk.section);
+            }
+
+            let mut old_ln = hunk.old_start.max(1);
+            let mut new_ln = hunk.new_start.max(1);
+            let mut hunk_added = 0usize;
+            let mut hunk_removed = 0usize;
+            let mut rows: Vec<PatchVisualRow> = Vec::with_capacity(hunk.lines.len());
+            let mut rem_buf: Vec<(usize, &PatchLine)> = Vec::new();
+            let mut add_buf: Vec<(usize, &PatchLine)> = Vec::new();
+
+            for line in &hunk.lines {
+                match line.kind {
+                    PatchLineKind::Context => {
+                        if !rem_buf.is_empty() || !add_buf.is_empty() {
+                            flush_patch_change_block(
+                                &mut rows,
+                                &mut rem_buf,
+                                &mut add_buf,
+                                &mut inline_budget_used,
+                            );
+                        }
+                        rows.push(PatchVisualRow {
+                            kind: DiffRowKind::Equal,
+                            old_line_no: Some(old_ln),
+                            new_line_no: Some(new_ln),
+                            old_text: Some(line.text.clone()),
+                            new_text: Some(line.text.clone()),
+                            old_spans: None,
+                            new_spans: None,
+                            old_no_newline: line.no_newline,
+                            new_no_newline: line.no_newline,
+                        });
+                        old_ln += 1;
+                        new_ln += 1;
+                    }
+                    PatchLineKind::Remove => {
+                        if !add_buf.is_empty() {
+                            flush_patch_change_block(
+                                &mut rows,
+                                &mut rem_buf,
+                                &mut add_buf,
+                                &mut inline_budget_used,
+                            );
+                        }
+                        rem_buf.push((old_ln, line));
+                        old_ln += 1;
+                        hunk_removed += 1;
+                    }
+                    PatchLineKind::Add => {
+                        add_buf.push((new_ln, line));
+                        new_ln += 1;
+                        hunk_added += 1;
+                    }
+                }
+            }
+
+            if !rem_buf.is_empty() || !add_buf.is_empty() {
+                flush_patch_change_block(
+                    &mut rows,
+                    &mut rem_buf,
+                    &mut add_buf,
+                    &mut inline_budget_used,
+                );
+            }
+
+            file_added += hunk_added;
+            file_removed += hunk_removed;
+            visual_hunks.push(PatchVisualHunk {
+                index: hunk_idx,
+                header,
+                section: hunk.section.clone(),
+                old_start: hunk.old_start,
+                old_count: hunk.old_count,
+                new_start: hunk.new_start,
+                new_count: hunk.new_count,
+                added_lines: hunk_added,
+                removed_lines: hunk_removed,
+                rows,
+            });
+        }
+
+        total_added_lines += file_added;
+        total_removed_lines += file_removed;
+        files.push(PatchVisualFile {
+            old_path: fp.old_path.clone(),
+            new_path: fp.new_path.clone(),
+            status,
+            is_binary,
+            added_lines: file_added,
+            removed_lines: file_removed,
+            header: fp.header.clone(),
+            hunks: visual_hunks,
+        });
+    }
+
+    Ok(PatchVisualPreview {
+        total_files: files.len(),
+        total_added_lines,
+        total_removed_lines,
+        files,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2221,5 +2518,133 @@ rename to src/modern.rs
         assert_eq!(fs::read_to_string(outside.join("secret.txt")).unwrap(), "safe\n");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn builds_standalone_side_by_side_visual_preview_for_multi_file_git_patch() {
+        let patch = "\
+diff --git a/src/lib.rs b/src/lib.rs
+index 1111111..2222222 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,4 +10,5 @@ pub fn compute()
+ let a = 1;
+-let b = old_value;
+-let dropped = true;
++let b = new_value;
++let added1 = 10;
++let added2 = 20;
+ return a + b;
+\\ No newline at end of file
+diff --git a/src/new_mod.rs b/src/new_mod.rs
+new file mode 100644
+--- /dev/null
++++ b/src/new_mod.rs
+@@ -0,0 +1,2 @@
++pub fn hi() {}
++pub fn bye() {}
+diff --git a/src/gone.txt b/src/gone.txt
+deleted file mode 100644
+--- a/src/gone.txt
++++ /dev/null
+@@ -1,1 +0,0 @@
+-obsolete
+diff --git a/src/old_name.rs b/src/new_name.rs
+similarity index 100%
+rename from src/old_name.rs
+rename to src/new_name.rs
+diff --git a/assets/logo.png b/assets/logo.png
+index 3333333..4444444 100644
+Binary files a/assets/logo.png and b/assets/logo.png differ
+";
+
+        let preview = build_patch_side_by_side_preview(patch).expect("valid visual preview");
+        assert_eq!(preview.total_files, 5);
+        assert_eq!(preview.total_added_lines, 5);
+        assert_eq!(preview.total_removed_lines, 3);
+
+        // File 0: modified with paired Changed rows + intra-line spans + trailing RightOnly
+        let f0 = &preview.files[0];
+        assert_eq!(f0.status, "modified");
+        assert!(!f0.is_binary);
+        assert_eq!(f0.added_lines, 3);
+        assert_eq!(f0.removed_lines, 2);
+        assert_eq!(f0.hunks.len(), 1);
+        let h0 = &f0.hunks[0];
+        assert_eq!(h0.header, "@@ -10,4 +10,5 @@ pub fn compute()");
+        assert_eq!(h0.rows.len(), 5);
+        assert_eq!(h0.rows[0].kind, DiffRowKind::Equal);
+        assert_eq!(h0.rows[0].old_line_no, Some(10));
+        assert_eq!(h0.rows[0].new_line_no, Some(10));
+
+        // Row 1 pairs `-let b = old_value;` with `+let b = new_value;` and computes inline spans
+        assert_eq!(h0.rows[1].kind, DiffRowKind::Changed);
+        assert_eq!(h0.rows[1].old_line_no, Some(11));
+        assert_eq!(h0.rows[1].new_line_no, Some(11));
+        let old_spans = h0.rows[1].old_spans.as_ref().expect("inline old spans");
+        let new_spans = h0.rows[1].new_spans.as_ref().expect("inline new spans");
+        assert!(old_spans.iter().any(|s| s.changed && s.text.contains("old")));
+        assert!(new_spans.iter().any(|s| s.changed && s.text.contains("new")));
+
+        // Row 2 pairs `-let dropped = true;` with `+let added1 = 10;`
+        assert_eq!(h0.rows[2].kind, DiffRowKind::Changed);
+        // Row 3 is unmatched `+let added2 = 20;` -> RightOnly
+        assert_eq!(h0.rows[3].kind, DiffRowKind::RightOnly);
+        assert_eq!(h0.rows[3].old_line_no, None);
+        assert_eq!(h0.rows[3].new_line_no, Some(13));
+        // Row 4 is context with `\ No newline at end of file`
+        assert_eq!(h0.rows[4].kind, DiffRowKind::Equal);
+        assert!(h0.rows[4].old_no_newline);
+        assert!(h0.rows[4].new_no_newline);
+
+        // File 1: added
+        assert_eq!(preview.files[1].status, "added");
+        assert_eq!(preview.files[1].added_lines, 2);
+        assert_eq!(preview.files[1].hunks[0].rows[0].kind, DiffRowKind::RightOnly);
+
+        // File 2: deleted
+        assert_eq!(preview.files[2].status, "deleted");
+        assert_eq!(preview.files[2].removed_lines, 1);
+        assert_eq!(preview.files[2].hunks[0].rows[0].kind, DiffRowKind::LeftOnly);
+
+        // File 3: pure rename
+        assert_eq!(preview.files[3].status, "renamed");
+        assert_eq!(preview.files[3].old_path, "src/old_name.rs");
+        assert_eq!(preview.files[3].new_path, "src/new_name.rs");
+        assert!(preview.files[3].hunks.is_empty());
+
+        // File 4: binary
+        assert_eq!(preview.files[4].status, "modified");
+        assert!(preview.files[4].is_binary);
+        assert!(preview.files[4].hunks.is_empty());
+
+        // Invalid patch returns CoreError::ParseError
+        let err = build_patch_side_by_side_preview("not a patch at all")
+            .expect_err("invalid patch must error");
+        assert!(matches!(err, CoreError::ParseError(_)));
+
+        // Standalone diff -u without `diff --git` + delete-heavy block + standalone binary line
+        let plain_diff = "\
+--- a/notes.txt
++++ b/notes.txt
+@@ -1,4 +1,2 @@
+ keep
+-del_1
+-del_2
+-del_3
++rep_1
+Binary files a/raw.bin and b/raw.bin differ
+";
+        let plain_preview =
+            build_patch_side_by_side_preview(plain_diff).expect("plain unified diff preview");
+        assert_eq!(plain_preview.total_files, 2);
+        let rows = &plain_preview.files[0].hunks[0].rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].kind, DiffRowKind::Equal);
+        assert_eq!(rows[1].kind, DiffRowKind::Changed);
+        assert_eq!(rows[2].kind, DiffRowKind::LeftOnly);
+        assert_eq!(rows[3].kind, DiffRowKind::LeftOnly);
+        assert!(plain_preview.files[1].is_binary);
+        assert_eq!(plain_preview.files[1].old_path, "raw.bin");
     }
 }

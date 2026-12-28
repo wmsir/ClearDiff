@@ -239,6 +239,11 @@ function installDesktopTauriShimScript() {
       onlineLicenseRevocationCheck: false,
       restoreLastTabs: false,
       reduceMotion: false,
+      createBakOnSave: false,
+      customKeybindings: {},
+      diffPalette: {},
+      fileFormatConverters: [],
+      alignmentOverrides: [],
     },
   };
 
@@ -268,7 +273,7 @@ function installDesktopTauriShimScript() {
       switch (cmd) {
         case 'get_app_info_cmd':
           return {
-            version: '1.6.3',
+            version: '1.9.0',
             platform: 'windows',
             arch: 'x86_64',
             workspaceDir: 'C:\\cleardiff-e2e',
@@ -324,6 +329,8 @@ function installDesktopTauriShimScript() {
         case 'get_cli_launch_args_cmd':
           return null;
         case 'drain_pending_open_compares_cmd':
+        case 'drain_pending_license_imports_cmd':
+        case 'get_ide_integration_snippets_cmd':
           return [];
         case 'list_remote_profiles_cmd':
           return [
@@ -399,6 +406,65 @@ function installDesktopTauriShimScript() {
           };
         case 'get_seat_lease_status_cmd':
           return null;
+        case 'heartbeat_floating_seat_cmd':
+          return null;
+        case 'release_floating_seat_cmd':
+          return true;
+        case 'get_audit_log_cmd':
+          return [
+            {
+              seq: 1,
+              timestamp: '2026-12-28T10:00:00Z',
+              osUser: 'e2e-user',
+              action: 'folder_sync',
+              outcome: 'ok',
+              targets: ['C:\\workspace\\left', 'C:\\workspace\\right'],
+              detail: 'synced 3 files',
+              prevHash: '000000000000',
+              entryHash: 'a1b2c3d4e5f67890abcd',
+            },
+            {
+              seq: 2,
+              timestamp: '2026-12-28T10:05:00Z',
+              osUser: 'e2e-user',
+              action: 'reg_edit',
+              outcome: 'ok',
+              targets: ['HKEY_CURRENT_USER\\Software\\ClearDiffDemo'],
+              detail: 'updated Theme=dark',
+              prevHash: 'a1b2c3d4e5f67890abcd',
+              entryHash: '99887766554433221100',
+            },
+          ];
+        case 'verify_audit_log_cmd':
+          return {
+            path: 'C:\\cleardiff-e2e\\audit.jsonl',
+            totalEntries: 2,
+            intact: true,
+            brokenAtSeq: null,
+          };
+        case 'list_live_registry_hives_cmd':
+          return ['HKEY_CURRENT_USER', 'HKEY_LOCAL_MACHINE'];
+        case 'list_remote_dir_cmd':
+          return [
+            { relPath: 'releases', isDir: true, size: 0, modifiedMs: 1700000000000 },
+            { relPath: 'README.md', isDir: false, size: 1024, modifiedMs: 1700000000000 },
+          ];
+        case 'parse_ssh_config_cmd':
+        case 'load_aws_profile_cmd':
+          return null;
+        case 'import_ssh_known_hosts_cmd':
+          return [];
+        case 'preview_external_conversion_cmd':
+          return {
+            ruleId: 'builtin-ipynb',
+            ruleName: 'Jupyter Notebook (.ipynb)',
+            content: '# %% [markdown]\n# Demo Notebook\nprint("ok")',
+            suggestedLanguage: 'python',
+            truncated: false,
+            elapsedMs: 6,
+          };
+        case 'cancel_scan_job_cmd':
+          return true;
         case 'list_portable_devices_cmd':
           return [];
         case 'watch_active_paths_cmd':
@@ -436,6 +502,46 @@ export async function assertNoHorizontalOverflow(page, label) {
 }
 
 /**
+ * Asserts zero visible topbar header button clipping at the active viewport width.
+ */
+export async function assertNoHeaderButtonClipping(page, label) {
+  const clipped = await page.evaluate(() => {
+    const header = document.querySelector('.wb-topbar');
+    if (!header) return [];
+    const headerRect = header.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const issues = [];
+    for (const btn of header.querySelectorAll('button')) {
+      const style = window.getComputedStyle(btn);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+      if (btn.closest('.wb-tools-popover, .wb-locale-menu')) continue;
+      const r = btn.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      if (
+        r.left < -1 ||
+        r.right > vw + 1 ||
+        r.left < headerRect.left - 1 ||
+        r.right > headerRect.right + 1
+      ) {
+        issues.push({
+          text: (btn.textContent || btn.getAttribute('aria-label') || btn.getAttribute('title') || '')
+            .trim()
+            .slice(0, 40),
+          left: Math.round(r.left),
+          right: Math.round(r.right),
+          vw,
+          headerRight: Math.round(headerRect.right),
+        });
+      }
+    }
+    return issues;
+  });
+  if (clipped.length > 0) {
+    throw new Error(`Header button clipping detected at "${label}": ${JSON.stringify(clipped)}`);
+  }
+}
+
+/**
  * Opens an isolated Playwright context & page with strict console/pageerror collection
  * and deterministic stubbing of external update endpoints.
  */
@@ -455,9 +561,9 @@ export async function createCleanPage(browser, baseUrl, viewport, options = {}) 
         contentType: 'application/json',
         headers: { 'access-control-allow-origin': '*' },
         body: JSON.stringify({
-          version: '1.6.3',
+          version: '1.9.0',
           notes: '',
-          pub_date: '2026-12-01T00:00:00Z',
+          pub_date: '2026-12-28T00:00:00Z',
           platforms: {},
         }),
       });
@@ -501,6 +607,7 @@ export async function createCleanPage(browser, baseUrl, viewport, options = {}) 
     pageErrors,
     async assertHealthy(label) {
       await assertNoHorizontalOverflow(page, label);
+      await assertNoHeaderButtonClipping(page, label);
       if (pageErrors.length > 0) {
         throw new Error(`Uncaught pageerror(s) at "${label}":\n  - ${pageErrors.join('\n  - ')}`);
       }

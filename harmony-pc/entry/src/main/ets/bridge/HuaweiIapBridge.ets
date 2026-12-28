@@ -197,6 +197,30 @@ export class HuaweiIapBridge {
     return ENABLE_HUAWEI_IAP;
   }
 
+  isEnabled(): boolean {
+    return HuaweiIapBridge.isEnabled();
+  }
+
+  async queryProProducts(context: common.UIAbilityContext | null): Promise<HuaweiIapQueryResult> {
+    return HuaweiIapBridge.queryProProducts(context);
+  }
+
+  async purchaseProProduct(
+    context: common.UIAbilityContext | null,
+    productId: string,
+    developerPayload: string = ''
+  ): Promise<HuaweiIapPurchaseResult> {
+    return HuaweiIapBridge.purchaseProProduct(context, productId, developerPayload);
+  }
+
+  async restorePurchases(context: common.UIAbilityContext | null): Promise<HuaweiIapRestoreResult> {
+    return HuaweiIapBridge.restorePurchases(context);
+  }
+
+  verifyJwsReceiptHandoff(jwsCompact: string): HuaweiIapJwsVerificationResult {
+    return HuaweiIapBridge.verifyJwsReceiptHandoff(jwsCompact);
+  }
+
   static registerKitAdapter(adapter: HuaweiIapKitAdapter | null): void {
     HuaweiIapBridge.kitAdapter = adapter;
   }

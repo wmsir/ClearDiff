@@ -4,6 +4,7 @@ import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { t, tr } from '../i18n';
 import {
+  cancelScanJob,
   detectSessionKind,
   executeFolderSync,
   isHarmonyRuntime,
@@ -103,9 +104,29 @@ const hasRemoteRoot = computed(
   () => leftInput.value.trim().startsWith('remote://') || rightInput.value.trim().startsWith('remote://'),
 );
 const loading = ref(false);
+const activeScanJobId = ref<string | null>(null);
 const executing = ref(false);
 const plan = shallowRef<SyncPlan | null>(null);
 const lastReport = shallowRef<SyncExecutionReport | null>(null);
+
+function makeScanJobId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `fs-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function cancelSyncScan() {
+  const jobId = activeScanJobId.value;
+  activeScanJobId.value = null;
+  previewSeq++;
+  loading.value = false;
+  if (jobId) {
+    void cancelScanJob(jobId);
+  }
+  emit('status', tr('已取消同步目录扫描', 'Folder sync scan cancelled'));
+  emit('notify', tr('已取消当前同步预览扫描', 'Cancelled sync preview scan'), 'info');
+}
 
 // Store-backed preferences fallback when parent doesn't pass explicit props
 const storePermanentDelete = ref(false);
@@ -264,6 +285,10 @@ async function previewSync(opts: { silent?: boolean; preserveReport?: boolean } 
   if (!opts.silent) {
     emit('update-paths', l, r);
     persistOptions();
+    if (activeScanJobId.value) {
+      void cancelScanJob(activeScanJobId.value);
+    }
+    activeScanJobId.value = makeScanJobId();
     loading.value = true;
   }
   if (!opts.preserveReport) {
@@ -290,6 +315,7 @@ async function previewSync(opts: { silent?: boolean; preserveReport?: boolean } 
   } finally {
     if (seq === previewSeq && !opts.silent) {
       loading.value = false;
+      activeScanJobId.value = null;
     }
   }
 }
@@ -505,6 +531,10 @@ function onTableScroll() {
 }
 
 onBeforeUnmount(() => {
+  if (activeScanJobId.value) {
+    void cancelScanJob(activeScanJobId.value);
+    activeScanJobId.value = null;
+  }
   if (syncScrollRafId !== null) {
     window.cancelAnimationFrame(syncScrollRafId);
     syncScrollRafId = null;
@@ -674,6 +704,20 @@ onMounted(() => {
         <Icon name="globe" :size="11" />
         {{ t('folder.adv.remoteSync') }}
       </span>
+    </div>
+
+    <!-- Scanning Progress Banner -->
+    <div v-if="loading" class="sync-scan-banner" data-testid="sync-scan-banner" role="status">
+      <span class="sync-scan-spinner" aria-hidden="true" />
+      <span>{{ tr('正在扫描两侧目录并生成同步计划...', 'Scanning folders and building sync plan...') }}</span>
+      <button
+        type="button"
+        class="btn sm danger"
+        data-testid="btn-cancel-sync-scan"
+        @click="cancelSyncScan"
+      >
+        <Icon name="close" :size="12" /> {{ tr('取消扫描', 'Cancel Scan') }}
+      </button>
     </div>
 
     <div v-if="plan" class="sync-summary">
@@ -851,6 +895,35 @@ onMounted(() => {
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
+}
+.sync-scan-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.sync-scan-banner .btn {
+  margin-left: auto;
+}
+.sync-scan-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  animation: sync-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes sync-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 .sync-errors-box {
   background: var(--diff-red-bg);

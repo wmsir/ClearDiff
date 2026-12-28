@@ -24,6 +24,10 @@ pub enum RemoteProtocol {
     AliyunDrive,
     #[serde(alias = "baidu_netdisk", alias = "baidunetdisk")]
     BaiduNetdisk,
+    #[serde(alias = "cifs", alias = "smb2", alias = "smb3")]
+    Smb,
+    #[serde(alias = "subversion")]
+    Svn,
 }
 
 impl RemoteProtocol {
@@ -31,6 +35,8 @@ impl RemoteProtocol {
         match self {
             Self::Ftp | Self::Ftps => 21,
             Self::Sftp => 22,
+            Self::Smb => 445,
+            Self::Svn => 3690,
             Self::Webdav
             | Self::S3
             | Self::OneDrive
@@ -53,6 +59,8 @@ impl RemoteProtocol {
             Self::GoogleDrive => "Google Drive",
             Self::AliyunDrive => "Aliyun Drive",
             Self::BaiduNetdisk => "Baidu Netdisk",
+            Self::Smb => "SMB",
+            Self::Svn => "SVN",
         }
     }
 
@@ -168,7 +176,22 @@ pub struct RemoteSecret {
     /// Optional OAuth2 refresh token for cloud providers.
     #[serde(default)]
     pub refresh_token: String,
+    /// Optional OAuth2 access token expiration timestamp (Unix epoch milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_expires_at_ms: Option<i64>,
+    /// Optional OAuth2 client ID (overrides or supplements `RemoteProfile::oauth_client_id`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oauth_client_id: String,
+    /// Optional OAuth2 client secret (confidential apps / refresh token exchange).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oauth_client_secret: String,
+    /// Optional custom OAuth2 token endpoint URL (e.g. enterprise gateway or local mock tests).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oauth_token_endpoint: String,
 }
+
+/// Alias for cloud credential payloads stored alongside [`RemoteSecret`].
+pub type CloudSecret = RemoteSecret;
 
 impl RemoteSecret {
     pub fn has_any_secret(&self) -> bool {
@@ -177,6 +200,7 @@ impl RemoteSecret {
             || !self.session_token.is_empty()
             || !self.access_token.is_empty()
             || !self.refresh_token.is_empty()
+            || !self.oauth_client_secret.is_empty()
     }
 
     /// Returns the effective bearer token (`access_token`, falling back to `password` for
@@ -210,6 +234,13 @@ impl fmt::Debug for RemoteSecret {
             .field("session_token", &redacted_marker(&self.session_token))
             .field("access_token", &redacted_marker(&self.access_token))
             .field("refresh_token", &redacted_marker(&self.refresh_token))
+            .field("token_expires_at_ms", &self.token_expires_at_ms)
+            .field("oauth_client_id", &self.oauth_client_id)
+            .field(
+                "oauth_client_secret",
+                &redacted_marker(&self.oauth_client_secret),
+            )
+            .field("oauth_token_endpoint", &self.oauth_token_endpoint)
             .finish()
     }
 }

@@ -1165,7 +1165,11 @@ struct Index {
               'saveFile',
               'openExternalUrl',
               'readClipboardText',
-              'writeClipboardText'
+              'writeClipboardText',
+              'getHuaweiIapStatus',
+              'listHuaweiIapProducts',
+              'purchaseHuaweiIapProduct',
+              'restoreHuaweiIapPurchases'
             ],
             asyncMethodList: [
               'setHasUnsavedChanges',

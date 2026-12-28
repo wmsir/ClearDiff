@@ -1,17 +1,22 @@
 //! Unified remote storage & comparison engine for ClearDiff.
 //!
 //! Supports FTP, Explicit FTPS, SFTP, WebDAV, S3 / S3-compatible object storage,
-//! and Cloud drives (OneDrive, Dropbox, Google Drive, Aliyun Drive, Baidu Netdisk)
-//! via virtual `remote://<profile_id>/<subpath>` URIs that plug cleanly into ClearDiff's
-//! native `FolderCompareResult` and `TextFileDocument` models, plus resumable
-//! cross-protocol Remote-to-Remote synchronization, Remote 3-way merge, Remote
-//! `.cdsnap` snapshots, recursive remote copy, and SSH/AWS config discovery.
+//! Cloud drives (OneDrive, Dropbox, Google Drive, Aliyun Drive, Baidu Netdisk) with
+//! local loopback OAuth 2.0 PKCE + silent token auto-refresh, LAN SMB (`smb://`), and
+//! read-only SVN (`svn://` / `svn+ssh://` / `http://` / `https://`) via virtual
+//! `remote://<profile_id>/<subpath>` URIs that plug cleanly into ClearDiff's native
+//! `FolderCompareResult` and `TextFileDocument` models, plus resumable cross-protocol
+//! Remote-to-Remote synchronization, Remote 3-way merge, Remote `.cdsnap` snapshots,
+//! recursive remote copy, and SSH/AWS config discovery.
 
 pub mod cloud;
+pub mod cloud_oauth;
 pub mod ftp;
 pub mod resume;
 pub mod s3;
 pub mod sftp;
+pub mod smb;
+pub mod svn;
 pub mod types;
 pub mod webdav;
 
@@ -46,6 +51,13 @@ pub use cloud::{
     connect_cloud, encode_dropbox_api_arg, is_loopback_url, validate_cloud_url, AliyunDriveClient,
     BaiduNetdiskClient, DropboxClient, GoogleDriveClient, OneDriveClient,
 };
+pub use cloud_oauth::{
+    build_cloud_oauth_authorize_url, compute_pkce_s256_challenge, constant_time_eq,
+    default_cloud_oauth_endpoints, exchange_cloud_oauth_code, generate_pkce_pair,
+    refresh_cloud_oauth_token, start_cloud_oauth_loopback_flow, CloudOAuthEndpoints,
+    CloudOAuthStartRequest, CloudOAuthTokenSet, PkcePair, DEFAULT_OAUTH_TIMEOUT_SECS,
+    OAUTH_REFRESH_LEAD_MS,
+};
 pub use resume::{
     resumable_transfer_file, sync_remote_to_remote, CheckpointFileEntry, CheckpointFileStatus,
     RemoteSyncDirection, RemoteSyncOpKind, RemoteSyncPlanItem, RemoteToRemoteSyncRequest,
@@ -58,11 +70,19 @@ pub use sftp::{
     detect_ssh_agent_socket, import_system_known_hosts, parse_known_hosts_str,
     parse_ssh_config_for_host, parse_ssh_config_str_for_host, KnownHostEntry, SshConfigHint,
 };
+pub use smb::{
+    build_windows_unc_path, is_mounted_smb_path, parse_smb_uri, parse_smbclient_dir_output,
+    resolve_smb_uri_to_unc, validate_smb_rel_path, SmbBackend, SmbTarget,
+};
+pub use svn::{
+    build_svn_target_url, parse_svn_info_xml, parse_svn_list_xml, validate_svn_url, SvnBackend,
+    SvnListEntry, SvnRepoInfo,
+};
 pub use types::{
     build_remote_uri, is_remote_uri, join_remote_paths, normalize_remote_rel_path,
-    parse_remote_uri, RemoteBackend, RemoteConnectionConfig, RemoteEntry, RemoteProfile,
-    RemoteProtocol, RemoteReader, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES,
-    MAX_REMOTE_FILE_BYTES, REMOTE_URI_SCHEME,
+    parse_remote_uri, CloudSecret, RemoteBackend, RemoteConnectionConfig, RemoteEntry,
+    RemoteProfile, RemoteProtocol, RemoteReader, RemoteSecret, RemoteTestResult,
+    MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES, REMOTE_URI_SCHEME,
 };
 
 const CANCELLED_ERR: &str = "[CLEARDIFF_CANCELLED] 远程操作已取消 / Remote operation cancelled";
@@ -90,6 +110,8 @@ pub fn connect_remote(
         | RemoteProtocol::GoogleDrive
         | RemoteProtocol::AliyunDrive
         | RemoteProtocol::BaiduNetdisk => cloud::connect_cloud(profile, secret),
+        RemoteProtocol::Smb => Ok(Box::new(smb::SmbBackend::new(profile, secret)?)),
+        RemoteProtocol::Svn => Ok(Box::new(svn::SvnBackend::new(profile, secret)?)),
     }
 }
 
@@ -805,6 +827,7 @@ pub fn compare_sides_with_remote_cancellable(
             content_diff,
             diff_child_count: 0,
             metadata_diff_note: None,
+            ..Default::default()
         });
     }
 
@@ -2412,5 +2435,57 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn smb_and_svn_protocol_serde_roundtrip_and_connect_remote_wiring_work() {
+        assert_eq!(
+            serde_json::to_string(&RemoteProtocol::Smb).unwrap(),
+            "\"smb\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RemoteProtocol::Svn).unwrap(),
+            "\"svn\""
+        );
+        for alias in ["\"smb\"", "\"cifs\"", "\"smb2\"", "\"smb3\""] {
+            assert_eq!(
+                serde_json::from_str::<RemoteProtocol>(alias).unwrap(),
+                RemoteProtocol::Smb
+            );
+        }
+        for alias in ["\"svn\"", "\"subversion\""] {
+            assert_eq!(
+                serde_json::from_str::<RemoteProtocol>(alias).unwrap(),
+                RemoteProtocol::Svn
+            );
+        }
+        assert_eq!(RemoteProtocol::Smb.default_port(), 445);
+        assert_eq!(RemoteProtocol::Svn.default_port(), 3690);
+        assert_eq!(RemoteProtocol::Smb.label(), "SMB");
+        assert_eq!(RemoteProtocol::Svn.label(), "SVN");
+        assert!(!RemoteProtocol::Smb.is_cloud());
+        assert!(!RemoteProtocol::Svn.is_cloud());
+
+        let smb_profile = RemoteProfile {
+            id: "lan-smb".into(),
+            name: "LAN NAS".into(),
+            protocol: RemoteProtocol::Smb,
+            host: "smb://192.168.1.10/shared/docs".into(),
+            ..Default::default()
+        };
+        assert!(connect_remote(&smb_profile, &RemoteSecret::default()).is_ok());
+
+        let svn_profile = RemoteProfile {
+            id: "corp-svn".into(),
+            name: "Corp SVN".into(),
+            protocol: RemoteProtocol::Svn,
+            host: "https://svn.example.com/repos/trunk".into(),
+            ..Default::default()
+        };
+        let svn_backend = connect_remote(&svn_profile, &RemoteSecret::default()).unwrap();
+        assert!(svn_backend
+            .write_bytes("file.txt", b"x")
+            .unwrap_err()
+            .contains("read-only"));
     }
 }

@@ -7,7 +7,7 @@
  */
 
 import { isZipArchivePath, type ZipArchiveIndex, type ZipEntryMeta } from '../zipXlsxWeb';
-import { decUtf8, statFileWeb } from './bridgeDemo';
+import { decUtf8, encUtf8, statFileWeb } from './bridgeDemo';
 import { readRawBytesWeb } from './encodingBinary';
 
 const MAX_ARCHIVE_ENTRIES = 10_000;
@@ -28,6 +28,10 @@ export const SNAPSHOT_VERSION_WEB = 1;
 
 export function isOdsPath(path: string): boolean {
   return /\.ods$/i.test(path.trim());
+}
+
+export function isHtmlTablePathWeb(path: string): boolean {
+  return /\.(?:html|htm|xhtml)$/i.test(path.trim());
 }
 
 export function isTarArchivePath(path: string): boolean {
@@ -1318,4 +1322,448 @@ export async function loadFolderSnapshotWeb(path: string): Promise<FolderSnapsho
     throw new Error('快照文件超过 64 MB 上限 / Snapshot file exceeds 64 MB safety limit');
   }
   return parseFolderSnapshotJson(decUtf8(bytes));
+}
+
+// ---------- HTML <table> Multi-Table Parser (B12) ----------
+
+export interface ParsedHtmlTable {
+  name: string;
+  rows: string[][];
+  hasHeaderRow: boolean;
+}
+
+export interface ParsedHtmlTablesResult {
+  tables: ParsedHtmlTable[];
+  sheetNames: string[];
+  activeSheet: string;
+  rows: string[][];
+}
+
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ndash: '–',
+  mdash: '—',
+  copy: '©',
+  reg: '®',
+  trade: '™',
+  hellip: '…',
+  bull: '•',
+};
+
+function decodeHtmlEntities(input: string): string {
+  if (!input.includes('&')) return input;
+  return input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (all, ent: string) => {
+    const low = ent.toLowerCase();
+    if (low in HTML_NAMED_ENTITIES) return HTML_NAMED_ENTITIES[low];
+    if (low.startsWith('#x')) {
+      const cp = Number.parseInt(low.slice(2), 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : all;
+    }
+    if (low.startsWith('#')) {
+      const cp = Number.parseInt(low.slice(1), 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : all;
+    }
+    return all;
+  });
+}
+
+function getHtmlAttrValue(rawTag: string, attrName: string): string | null {
+  const target = attrName.toLowerCase();
+  let pos = 0;
+  while (pos < rawTag.length && !/\s/.test(rawTag[pos])) pos++;
+  while (pos < rawTag.length) {
+    while (pos < rawTag.length && /\s/.test(rawTag[pos])) pos++;
+    if (pos >= rawTag.length || rawTag[pos] === '/') break;
+    const nameStart = pos;
+    while (pos < rawTag.length && rawTag[pos] !== '=' && !/\s/.test(rawTag[pos]) && rawTag[pos] !== '/') {
+      pos++;
+    }
+    const name = rawTag.slice(nameStart, pos).toLowerCase();
+    while (pos < rawTag.length && /\s/.test(rawTag[pos])) pos++;
+    if (pos >= rawTag.length || rawTag[pos] !== '=') continue;
+    pos++;
+    while (pos < rawTag.length && /\s/.test(rawTag[pos])) pos++;
+    if (pos >= rawTag.length) break;
+    const q = rawTag[pos];
+    let val = '';
+    if (q === '"' || q === "'") {
+      pos++;
+      const valStart = pos;
+      const close = rawTag.indexOf(q, pos);
+      if (close < 0) break;
+      val = rawTag.slice(valStart, close);
+      pos = close + 1;
+    } else {
+      const valStart = pos;
+      while (pos < rawTag.length && !/\s/.test(rawTag[pos]) && rawTag[pos] !== '/') pos++;
+      val = rawTag.slice(valStart, pos);
+    }
+    if (name === target) return decodeHtmlEntities(val).trim();
+  }
+  return null;
+}
+
+function stripScriptAndStyleBlocks(html: string): string {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+}
+
+function htmlFragmentToText(fragment: string): string {
+  const withBreaks = fragment
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li)>/gi, '\n');
+  const stripped = withBreaks.replace(/<[^>]+>/g, '');
+  const decoded = decodeHtmlEntities(stripped);
+  return decoded
+    .split('\n')
+    .map((line) => line.replace(/[ \t\r]+/g, ' ').trim())
+    .join('\n')
+    .trim();
+}
+
+/**
+ * Pure-TS multi-table HTML `<table>` parser (B12) extracting every table as a named sheet
+ * (`<caption>` > `aria-label` > `id` > `Table N`) with `colspan`/`rowspan` expansion and entity decoding.
+ */
+export function parseHtmlTablesWeb(
+  html: string,
+  requestedSheet?: string | null,
+): ParsedHtmlTablesResult {
+  const MAX_HTML_TABLES = 200;
+  const MAX_HTML_ROWS = 50_000;
+  const MAX_HTML_COLS = 512;
+  const MAX_SPAN = 64;
+
+  const cleaned = stripScriptAndStyleBlocks(html);
+  const rawTables: Array<{ attrTag: string; body: string }> = [];
+
+  // Extract top-level <table>...</table> spans safely
+  let pos = 0;
+  while (pos < cleaned.length && rawTables.length < MAX_HTML_TABLES) {
+    const openMatch = /<table\b[^>]*>/i.exec(cleaned.slice(pos));
+    if (!openMatch) break;
+    const startTagPos = pos + openMatch.index;
+    const bodyStart = startTagPos + openMatch[0].length;
+    const attrTag = openMatch[0].slice(1, -1);
+    let depth = 1;
+    let scan = bodyStart;
+    let bodyEnd = cleaned.length;
+    const tagRe = /<\/?table\b[^>]*>/gi;
+    tagRe.lastIndex = bodyStart;
+    let m: RegExpExecArray | null;
+    while ((m = tagRe.exec(cleaned)) !== null) {
+      if (m[0].startsWith('</')) {
+        depth--;
+        if (depth === 0) {
+          bodyEnd = m.index;
+          scan = m.index + m[0].length;
+          break;
+        }
+      } else if (!m[0].endsWith('/>')) {
+        depth++;
+      }
+    }
+    if (depth > 0) {
+      scan = cleaned.length;
+    }
+    rawTables.push({ attrTag, body: cleaned.slice(bodyStart, bodyEnd) });
+    pos = scan;
+  }
+
+  const usedNames = new Map<string, number>();
+  const uniqueSheetName = (candidate: string): string => {
+    const base = candidate.trim() || 'Table';
+    const seen = usedNames.get(base) ?? 0;
+    usedNames.set(base, seen + 1);
+    return seen === 0 ? base : `${base} (${seen + 1})`;
+  };
+
+  const tables: ParsedHtmlTable[] = [];
+
+  for (let tIdx = 0; tIdx < rawTables.length; tIdx++) {
+    const { attrTag, body } = rawTables[tIdx];
+    // Strip nested sub-tables from cell extraction so outer rows stay clean
+    const flatBody = body.replace(/<table\b[^>]*>[\s\S]*?<\/table>/gi, '');
+    const captionMatch = /<caption\b[^>]*>([\s\S]*?)<\/caption>/i.exec(flatBody);
+    const captionText = captionMatch ? htmlFragmentToText(captionMatch[1]) : '';
+    const ariaLabel = getHtmlAttrValue(attrTag, 'aria-label') ?? '';
+    const idAttr = getHtmlAttrValue(attrTag, 'id') ?? '';
+    const name = uniqueSheetName(captionText || ariaLabel || idAttr || `Table ${tIdx + 1}`);
+
+    const grid: string[][] = [];
+    const pendingRowSpans = new Map<number, { remaining: number; value: string }>();
+    let hasHeaderRow = false;
+
+    const trRe = /<tr\b[^>]*>([\s\S]*?)(?=<\/tr>|<tr\b|$)/gi;
+    let trMatch: RegExpExecArray | null;
+    let rowIdx = 0;
+
+    while ((trMatch = trRe.exec(flatBody)) !== null && grid.length < MAX_HTML_ROWS) {
+      const trInner = trMatch[1];
+      const rowCells: string[] = [];
+      let col = 0;
+      let sawTh = false;
+      let sawTd = false;
+
+      const fillSpans = () => {
+        while (pendingRowSpans.has(col) && col < MAX_HTML_COLS) {
+          const span = pendingRowSpans.get(col)!;
+          rowCells.push(span.value);
+          if (span.remaining <= 1) pendingRowSpans.delete(col);
+          else span.remaining--;
+          col++;
+        }
+      };
+
+      const cellRe = /<(th|td)\b([^>]*)>([\s\S]*?)(?=<\/(?:th|td)>|<(?:th|td)\b|$)/gi;
+      let cellMatch: RegExpExecArray | null;
+      while ((cellMatch = cellRe.exec(trInner)) !== null && col < MAX_HTML_COLS) {
+        fillSpans();
+        const tagKind = cellMatch[1].toLowerCase();
+        if (tagKind === 'th') sawTh = true;
+        else sawTd = true;
+        const fakeTag = `${tagKind}${cellMatch[2]}`;
+        const rawColSpan = Number.parseInt(getHtmlAttrValue(fakeTag, 'colspan') ?? '1', 10);
+        const rawRowSpan = Number.parseInt(getHtmlAttrValue(fakeTag, 'rowspan') ?? '1', 10);
+        const colspan = Number.isFinite(rawColSpan) && rawColSpan >= 1 ? Math.min(MAX_SPAN, rawColSpan) : 1;
+        const rowspan = Number.isFinite(rawRowSpan) && rawRowSpan >= 1 ? Math.min(MAX_SPAN, rawRowSpan) : 1;
+        const val = htmlFragmentToText(cellMatch[3]);
+
+        for (let c = 0; c < colspan && col < MAX_HTML_COLS; c++) {
+          rowCells.push(c === 0 ? val : '');
+          if (rowspan > 1) {
+            pendingRowSpans.set(col, { remaining: rowspan - 1, value: c === 0 ? val : '' });
+          }
+          col++;
+        }
+      }
+      fillSpans();
+
+      if (rowCells.length > 0) {
+        if (rowIdx === 0 && sawTh && !sawTd) hasHeaderRow = true;
+        grid.push(rowCells);
+        rowIdx++;
+      }
+    }
+
+    let maxCols = 0;
+    for (const r of grid) if (r.length > maxCols) maxCols = r.length;
+    for (const r of grid) while (r.length < maxCols) r.push('');
+
+    tables.push({ name, rows: grid, hasHeaderRow });
+  }
+
+  const sheetNames = tables.map((t) => t.name);
+  const chosen =
+    (requestedSheet ? tables.find((t) => t.name === requestedSheet) : null) ?? tables[0] ?? null;
+
+  return {
+    tables,
+    sheetNames,
+    activeSheet: chosen ? chosen.name : '',
+    rows: chosen ? chosen.rows : [],
+  };
+}
+
+// ---------- JSON & ODS Serialization Helpers (B15) ----------
+
+function escapeXmlContent(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Serializes tabular headers & rows into pretty-printed JSON (`objects` array-of-objects
+ * or `arrays` 2D array format).
+ */
+export function serializeJsonTableWeb(
+  headers: string[],
+  rows: string[][],
+  style: 'objects' | 'arrays' = 'objects',
+): string {
+  if (style === 'arrays') {
+    const out = headers.length > 0 ? [headers, ...rows] : rows;
+    return `${JSON.stringify(out, null, 2)}\n`;
+  }
+  const safeHeaders = headers.map((h, idx) => h.trim() || `col_${idx + 1}`);
+  const objs = rows.map((row) => {
+    const rec: Record<string, string> = {};
+    for (let c = 0; c < safeHeaders.length; c++) {
+      rec[safeHeaders[c]] = row[c] ?? '';
+    }
+    return rec;
+  });
+  return `${JSON.stringify(objs, null, 2)}\n`;
+}
+
+/** Serializes one or more named worksheets into valid OpenDocument `content.xml`. */
+export function serializeOdsContentXmlWeb(
+  sheets: Array<{ name: string; rows: string[][] }>,
+): string {
+  const safeSheets = sheets.length > 0 ? sheets : [{ name: 'Sheet1', rows: [] }];
+  const tablesXml = safeSheets
+    .map((sheet) => {
+      const sheetName = escapeXmlContent(sheet.name || 'Sheet1');
+      const rowsXml = sheet.rows
+        .map((row) => {
+          const cellsXml = row
+            .map((cellVal) => {
+              const v = cellVal ?? '';
+              const trimmed = v.trim();
+              const isNum = trimmed !== '' && /^-?\d+(?:\.\d+)?$/.test(trimmed) && Number.isFinite(Number(trimmed));
+              const paras = v
+                .split('\n')
+                .map((line) => `<text:p>${escapeXmlContent(line)}</text:p>`)
+                .join('');
+              if (isNum) {
+                return `<table:table-cell office:value-type="float" office:value="${escapeXmlContent(trimmed)}">${paras}</table:table-cell>`;
+              }
+              return `<table:table-cell office:value-type="string">${paras}</table:table-cell>`;
+            })
+            .join('');
+          return `<table:table-row>${cellsXml}</table:table-row>`;
+        })
+        .join('');
+      return `<table:table table:name="${sheetName}">${rowsXml}</table:table>`;
+    })
+    .join('');
+
+  return (
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<office:document-content ' +
+    'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' +
+    'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" ' +
+    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" ' +
+    'office:version="1.2">' +
+    '<office:body><office:spreadsheet>' +
+    tablesXml +
+    '</office:spreadsheet></office:body></office:document-content>'
+  );
+}
+
+function buildStoredZipBytesWeb(entries: Array<{ name: string; data: Uint8Array }>): Uint8Array {
+  const localParts: Uint8Array[] = [];
+  const cdParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = encUtf8(entry.name);
+    const data = entry.data;
+    const crc = computeCrc32Web(data);
+
+    const lfh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lfh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true); // stored
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    lfh.set(nameBytes, 30);
+    localParts.push(lfh, data);
+
+    const cdh = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cdh.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, data.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint32(42, offset, true);
+    cdh.set(nameBytes, 46);
+    cdParts.push(cdh);
+
+    offset += lfh.length + data.length;
+  }
+
+  let cdSize = 0;
+  for (const p of cdParts) cdSize += p.length;
+
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+
+  const totalLen = offset + cdSize + eocd.length;
+  const out = new Uint8Array(totalLen);
+  let cur = 0;
+  for (const p of localParts) {
+    out.set(p, cur);
+    cur += p.length;
+  }
+  for (const p of cdParts) {
+    out.set(p, cur);
+    cur += p.length;
+  }
+  out.set(eocd, cur);
+  return out;
+}
+
+/** Builds a standards-compliant `.ods` OpenDocument Spreadsheet archive as `Uint8Array`. */
+export function serializeOdsBytesWeb(
+  sheets: Array<{ name: string; rows: string[][] }>,
+): Uint8Array {
+  const mime = 'application/vnd.oasis.opendocument.spreadsheet';
+  const manifestXml =
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">' +
+    `<manifest:file-entry manifest:full-path="/" manifest:media-type="${mime}"/>` +
+    '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>' +
+    '<manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>' +
+    '</manifest:manifest>';
+  const stylesXml =
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" office:version="1.2"/>';
+  const contentXml = serializeOdsContentXmlWeb(sheets);
+  return buildStoredZipBytesWeb([
+    { name: 'mimetype', data: encUtf8(mime) },
+    { name: 'META-INF/manifest.xml', data: encUtf8(manifestXml) },
+    { name: 'styles.xml', data: encUtf8(stylesXml) },
+    { name: 'content.xml', data: encUtf8(contentXml) },
+  ]);
+}
+
+/**
+ * Updates a single sheet inside an existing `.ods` workbook while preserving all other sheets,
+ * returning new `.ods` archive bytes.
+ */
+export async function patchOdsSheetBytesWeb(
+  originalOdsBytes: Uint8Array,
+  targetSheet: string | null,
+  updatedRows: string[][],
+): Promise<Uint8Array> {
+  const first = await parseOdsSheet(originalOdsBytes, targetSheet);
+  const sheets: Array<{ name: string; rows: string[][] }> = [];
+  for (const sheetName of first.sheetNames) {
+    if (sheetName === first.activeSheet) {
+      sheets.push({ name: sheetName, rows: updatedRows });
+    } else {
+      const other = await parseOdsSheet(originalOdsBytes, sheetName);
+      sheets.push({ name: sheetName, rows: other.rows });
+    }
+  }
+  return serializeOdsBytesWeb(sheets);
 }

@@ -4,6 +4,14 @@ import { fileIo as fs, fileShare, fileUri, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { util } from '@kit.ArkTS';
 import { window } from '@kit.ArkUI';
+import {
+  HUAWEI_IAP_PRO_LIFETIME_ID,
+  HUAWEI_IAP_PRO_YEARLY_ID,
+  HuaweiIapBridge,
+  HuaweiIapPurchaseResult,
+  HuaweiIapQueryResult,
+  HuaweiIapRestoreResult
+} from './HuaweiIapBridge';
 
 const DOMAIN = 0x0000;
 const TAG = 'ClearDiffBridge';
@@ -113,6 +121,14 @@ export interface WindowStateDto {
   width: number;
   height: number;
   maximized: boolean;
+}
+
+export interface HuaweiIapStatusDto {
+  enabled: boolean;
+  status: string;
+  proYearlyId: string;
+  proLifetimeId: string;
+  message: string;
 }
 
 export class HarmonyRuntimeHolder {
@@ -394,7 +410,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.8.0';
+  readonly appVersion: string = '1.9.0';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -404,6 +420,7 @@ export class HarmonyBridge {
   private activationPromise: Promise<void> | null = null;
   private pendingRevokePromise: Promise<void> | null = null;
   private scanCancelled: boolean = false;
+  private readonly iapBridge: HuaweiIapBridge = new HuaweiIapBridge();
 
   getPlatform(): string {
     return 'harmonyos-pc';
@@ -2251,6 +2268,40 @@ export class HarmonyBridge {
       hilog.warn(DOMAIN, TAG, 'writeClipboardText failed: %{private}s', String(err));
       return false;
     }
+  }
+
+  getHuaweiIapStatus(): string {
+    const enabled = this.iapBridge.isEnabled();
+    const dto: HuaweiIapStatusDto = {
+      enabled,
+      status: enabled ? 'iap_enabled' : 'iap_disabled',
+      proYearlyId: HUAWEI_IAP_PRO_YEARLY_ID,
+      proLifetimeId: HUAWEI_IAP_PRO_LIFETIME_ID,
+      message: enabled
+        ? '华为应用内支付服务已启用 / Huawei IAP Kit is enabled'
+        : '当前版本为免费离线无内购版，应用内购买尚未启用 / In-app purchases are disabled in this free offline build'
+    };
+    return JSON.stringify(dto);
+  }
+
+  async listHuaweiIapProducts(): Promise<string> {
+    const ctx = HarmonyRuntimeHolder.getContext();
+    const res: HuaweiIapQueryResult = await this.iapBridge.queryProProducts(ctx);
+    return JSON.stringify(res);
+  }
+
+  async purchaseHuaweiIapProduct(productId: string, developerPayload: string = ''): Promise<string> {
+    const ctx = HarmonyRuntimeHolder.getContext();
+    const safeId = typeof productId === 'string' ? productId : '';
+    const safePayload = typeof developerPayload === 'string' ? developerPayload : '';
+    const res: HuaweiIapPurchaseResult = await this.iapBridge.purchaseProProduct(ctx, safeId, safePayload);
+    return JSON.stringify(res);
+  }
+
+  async restoreHuaweiIapPurchases(): Promise<string> {
+    const ctx = HarmonyRuntimeHolder.getContext();
+    const res: HuaweiIapRestoreResult = await this.iapBridge.restorePurchases(ctx);
+    return JSON.stringify(res);
   }
 
   setWindowTitle(title: string): void {

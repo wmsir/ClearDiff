@@ -637,7 +637,7 @@ jobs:
               cleaned = re.sub(r",(\s*[}\]])", r"\1", "".join(out))
               return json.loads(cleaned)
 
-          # 1. Validate module.json5 (2in1 + tablet + .cdsnap/.cdlic associations)
+          # 1. Validate module.json5 (2in1 + tablet + .cdsnap/.cdlic/.reg associations)
           mod_path = root / "entry" / "src" / "main" / "module.json5"
           mod = load_json5(mod_path)
           dev_types = set(mod.get("module", {}).get("deviceTypes", []))
@@ -648,10 +648,10 @@ jobs:
           uris = [u for ab in abilities for sk in ab.get("skills", []) for u in sk.get("uris", [])]
           utd_vals = {u.get("utd") for u in uris if isinstance(u, dict) and u.get("utd")}
           mime_vals = {u.get("type") for u in uris if isinstance(u, dict) and u.get("type")}
-          for req_utd in ("cn.fwpt.cleardiff.snapshot", "cn.fwpt.cleardiff.license"):
+          for req_utd in ("cn.fwpt.cleardiff.snapshot", "cn.fwpt.cleardiff.license", "cn.fwpt.cleardiff.registry"):
               if req_utd not in utd_vals:
                   errors.append(f"module.json5 missing UTD '{req_utd}' in skills.uris")
-          for req_mime in ("application/x-cleardiff-snapshot", "application/x-cleardiff-license"):
+          for req_mime in ("application/x-cleardiff-snapshot", "application/x-cleardiff-license", "text/x-registry"):
               if req_mime not in mime_vals:
                   errors.append(f"module.json5 missing MIME '{req_mime}' in skills.uris")
 
@@ -663,7 +663,7 @@ jobs:
               utd_doc = load_json5(utd_path)
               decls = utd_doc.get("UniformDataTypeDeclarations", [])
               exts = {e for d in decls for e in d.get("FilenameExtensions", [])}
-              for ext in (".cdsnap", ".cdlic"):
+              for ext in (".cdsnap", ".cdlic", ".reg"):
                   if ext not in exts:
                       errors.append(f"utd.json5 missing FilenameExtension '{ext}'")
 
@@ -702,9 +702,14 @@ jobs:
                       elif loc not in cjk_allowed and cjk_re.search(v):
                           errors.append(f"{scope_name}/{loc} CJK leak in '{k}': {v}")
 
-          # 4. Validate JSProxy methodList / asyncMethodList parity between Index.ets and HarmonyBridge.ets
+          # 4. Validate JSProxy methodList / asyncMethodList parity between Index.ets and HarmonyBridge.ets (incl. HuaweiIapBridge)
           index_ets = (root / "entry" / "src" / "main" / "ets" / "pages" / "Index.ets").read_text(encoding="utf-8")
           bridge_ets = (root / "entry" / "src" / "main" / "ets" / "bridge" / "HarmonyBridge.ets").read_text(encoding="utf-8")
+          iap_bridge_path = root / "entry" / "src" / "main" / "ets" / "bridge" / "HuaweiIapBridge.ets"
+          if not iap_bridge_path.is_file():
+              errors.append(f"Missing HuaweiIapBridge file: {iap_bridge_path}")
+          if not re.search(r"import\s*\{[^}]*\bHuaweiIapBridge\b[^}]*\}\s*from\s*['\"]\./HuaweiIapBridge['\"]", bridge_ets, re.S):
+              errors.append("HarmonyBridge.ets must import HuaweiIapBridge from './HuaweiIapBridge'")
 
           m_ml = re.search(r"methodList\s*:\s*\[([^\]]*)\]", index_ets, re.S)
           m_aml = re.search(r"asyncMethodList\s*:\s*\[([^\]]*)\]", index_ets, re.S)
@@ -713,6 +718,15 @@ jobs:
           else:
               ml = re.findall(r"'([A-Za-z0-9_]+)'", m_ml.group(1))
               aml = re.findall(r"'([A-Za-z0-9_]+)'", m_aml.group(1))
+              req_iap_methods = (
+                  "getHuaweiIapStatus",
+                  "listHuaweiIapProducts",
+                  "purchaseHuaweiIapProduct",
+                  "restoreHuaweiIapPurchases",
+              )
+              for iap_fn in req_iap_methods:
+                  if iap_fn not in ml:
+                      errors.append(f"Index.ets javaScriptProxy.methodList missing required Huawei IAP method '{iap_fn}'")
               overlap = set(ml) & set(aml)
               if overlap:
                   errors.append(f"Index.ets duplicate methods in methodList & asyncMethodList: {sorted(overlap)}")
@@ -732,7 +746,7 @@ jobs:
                   for fn in exposed:
                       if fn in priv_methods or fn not in pub_methods:
                           errors.append(f"Index.ets JSProxy exposes '{fn}', but no matching public method exists on HarmonyBridge")
-                  print(f"[Harmony CI] Verified {len(exposed)} JSProxy methods ({len(ml)} sync/promise + {len(aml)} one-way) against HarmonyBridge.ets")
+                  print(f"[Harmony CI] Verified {len(exposed)} JSProxy methods ({len(ml)} sync/promise + {len(aml)} one-way, incl. 4 Huawei IAP methods) against HarmonyBridge.ets")
 
           if errors:
               print("HarmonyOS CI verification FAILED:", file=sys.stderr)

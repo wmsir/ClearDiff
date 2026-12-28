@@ -7,6 +7,7 @@ import { t, tr } from '../i18n';
 import {
   applyPatchText,
   applyPatchToDirectory,
+  buildPatchSideBySidePreview,
   isHarmonyRuntime,
   parseUnifiedPatch,
   pickFile,
@@ -22,13 +23,15 @@ import type {
   DirectoryPatchResult,
   PatchApplyOptions,
   PatchApplyResult,
+  PatchVisualFile,
+  PatchVisualPreview,
   RejectedHunk,
   RejectedHunkReason,
   SessionKind,
   UnifiedPatch,
 } from '../api/types';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
-import { basename, countLines, detectLanguage } from '../utils/format';
+import { basename, countLines, detectLanguage, highlightCodeLine } from '../utils/format';
 import { isDocumentPath, plainExportName } from '../utils/documentKinds';
 
 
@@ -65,7 +68,11 @@ const LARGE_RAW_PREVIEW_THRESHOLD = 512 * 1024;
 
 const targetPathInput = ref(props.leftPath ?? '');
 const patchPathInput = ref(props.rightPath ?? '');
-const applyMode = ref<'singleFile' | 'directory'>('singleFile');
+const hasInitialTarget = Boolean((props.leftPath ?? '').trim() || (props.initialTargetText ?? '').trim());
+const hasInitialPatch = Boolean((props.rightPath ?? '').trim() || (props.initialPatchText ?? '').trim());
+const applyMode = ref<'reader' | 'singleFile' | 'directory'>(
+  !hasInitialTarget && hasInitialPatch ? 'reader' : 'singleFile',
+);
 const targetDirInput = ref('');
 const batchRunning = ref(false);
 const batchResult = shallowRef<DirectoryPatchResult | null>(null);
@@ -75,6 +82,17 @@ const patchText = ref(props.initialPatchText ?? '');
 const targetEncoding = ref('UTF-8');
 const targetEol = ref('LF');
 const targetBom = ref(false);
+const visualPreview = shallowRef<PatchVisualPreview | null>(null);
+const selectedReaderFileIndex = ref(0);
+const readerFileFilter = ref('');
+const showReaderHeaders = ref(false);
+const readerWordWrap = ref(Boolean(props.wordWrap));
+watch(
+  () => props.wordWrap,
+  (v) => {
+    if (v != null) readerWordWrap.value = v;
+  },
+);
 
 const options = ref<Required<Pick<PatchApplyOptions, 'fuzz' | 'ignoreWhitespace' | 'reverse'>> & { maxOffset: number | null }>({
   fuzz: 2,
@@ -127,6 +145,81 @@ const activeFilePatch = computed(() => {
   const files = parsedPatch.value?.files ?? [];
   return files[selectedFileIndex.value] ?? null;
 });
+
+const filteredVisualFiles = computed<Array<{ file: PatchVisualFile; index: number }>>(() => {
+  const files = visualPreview.value?.files ?? [];
+  const q = readerFileFilter.value.trim().toLowerCase();
+  const out: Array<{ file: PatchVisualFile; index: number }> = [];
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (!q || f.newPath.toLowerCase().includes(q) || f.oldPath.toLowerCase().includes(q)) {
+      out.push({ file: f, index: i });
+    }
+  }
+  return out;
+});
+
+const activeVisualFile = computed<PatchVisualFile | null>(() => {
+  const files = visualPreview.value?.files ?? [];
+  return files[selectedReaderFileIndex.value] ?? files[0] ?? null;
+});
+
+const readerFileLang = computed(() => {
+  const f = activeVisualFile.value;
+  if (!f) return 'plaintext';
+  const hint = f.newPath && f.newPath !== '/dev/null' ? f.newPath : f.oldPath;
+  return hint ? detectLanguage(hint) : 'plaintext';
+});
+
+const readerCodeStyle = computed<Record<string, string>>(() => {
+  const s: Record<string, string> = {
+    fontSize: `${props.fontSize || 12.5}px`,
+    tabSize: String(props.tabSize || 4),
+  };
+  if (props.fontFamily && props.fontFamily.trim()) {
+    s.fontFamily = props.fontFamily.trim();
+  }
+  return s;
+});
+
+function visualFileDisplayPath(f: PatchVisualFile): string {
+  if (f.status === 'renamed' && f.oldPath && f.newPath && f.oldPath !== f.newPath) {
+    return `${f.oldPath} → ${f.newPath}`;
+  }
+  if (f.newPath && f.newPath !== '/dev/null') return f.newPath;
+  return f.oldPath || tr('未命名文件', 'Unnamed file');
+}
+
+function visualStatusLabel(status: string): string {
+  switch (status) {
+    case 'added':
+      return tr('新增', 'Added');
+    case 'deleted':
+      return tr('删除', 'Deleted');
+    case 'renamed':
+      return tr('重命名', 'Renamed');
+    default:
+      return tr('修改', 'Modified');
+  }
+}
+
+function visualStatusCode(status: string): string {
+  switch (status) {
+    case 'added':
+      return 'A';
+    case 'deleted':
+      return 'D';
+    case 'renamed':
+      return 'R';
+    default:
+      return 'M';
+  }
+}
+
+function renderReaderLineHtml(text: string): string {
+  if (!text) return '&nbsp;';
+  return highlightCodeLine(text, readerFileLang.value);
+}
 
 const previewLanguage = computed(() => {
   const hint =
@@ -255,6 +348,18 @@ function updateStatusBar() {
     emit('status', tr('应用补丁 · 补丁解析错误', 'Apply Patch · Parse Error'));
     return;
   }
+  if (applyMode.value === 'reader') {
+    const vp = visualPreview.value;
+    if (!vp) {
+      emit('status', tr('并排差异阅读 · 请打开或粘贴 .patch / .diff 文件', 'Side-by-Side Reader · Open or paste a .patch / .diff file'));
+      return;
+    }
+    emit(
+      'status',
+      `${tr('并排差异阅读', 'Side-by-Side Reader')} · ${vp.totalFiles} ${tr('个文件', 'files')} (+${vp.totalAddedLines} / -${vp.totalRemovedLines})`,
+    );
+    return;
+  }
   const r = applyResult.value;
   if (!r) {
     emit('status', tr('应用补丁 · 请选择或粘贴目标文本与补丁', 'Apply Patch · Choose or paste target & patch'));
@@ -281,6 +386,7 @@ async function runPatchPreview() {
   const rawPatch = patchText.value;
   if (!rawPatch.trim()) {
     parsedPatch.value = null;
+    visualPreview.value = null;
     parseError.value = null;
     applyResult.value = null;
     previewOutputText.value = targetText.value;
@@ -293,13 +399,21 @@ async function runPatchPreview() {
   computing.value = true;
   parseError.value = null;
   try {
-    const parsed = await parseUnifiedPatch(rawPatch);
+    const [parsed, preview] = await Promise.all([
+      parseUnifiedPatch(rawPatch),
+      buildPatchSideBySidePreview(rawPatch).catch(() => null),
+    ]);
     if (seq !== applySeq) return;
     parsedPatch.value = parsed;
+    visualPreview.value = preview;
     if (selectedFileIndex.value >= parsed.files.length) {
       selectedFileIndex.value = 0;
     }
-    if (applyMode.value === 'directory') {
+    if (preview && selectedReaderFileIndex.value >= preview.files.length) {
+      selectedReaderFileIndex.value = 0;
+    }
+    if (applyMode.value === 'directory' || applyMode.value === 'reader') {
+      updateStatusBar();
       return;
     }
 
@@ -319,6 +433,7 @@ async function runPatchPreview() {
     if (seq !== applySeq) return;
     parseError.value = String(err);
     parsedPatch.value = null;
+    visualPreview.value = null;
     applyResult.value = null;
     previewOutputText.value = targetText.value;
     outputDirty.value = false;
@@ -328,6 +443,18 @@ async function runPatchPreview() {
     if (seq === applySeq) computing.value = false;
   }
 }
+
+watch(applyMode, (nextMode) => {
+  if (nextMode === 'singleFile' && patchText.value.trim() && !applyResult.value) {
+    void runPatchPreview();
+    return;
+  }
+  if (nextMode === 'reader' && patchText.value.trim() && !visualPreview.value) {
+    void runPatchPreview();
+    return;
+  }
+  updateStatusBar();
+});
 
 async function confirmDiscardManualEdits(): Promise<boolean> {
   if (!outputEditedManually.value) return true;
@@ -384,6 +511,9 @@ async function loadTargetFile(skipPreview = false) {
     targetEol.value = doc.lineEnding === 'MIXED' ? 'LF' : doc.lineEnding;
     targetBom.value = doc.hasBom;
     if (!skipPreview) {
+      if (applyMode.value === 'reader') {
+        applyMode.value = 'singleFile';
+      }
       emit('update-paths', targetPathInput.value, patchPathInput.value);
       await runPatchPreview();
     }
@@ -399,8 +529,12 @@ async function loadPatchFile(skipPreview = false) {
     const doc = await readTextFile(p);
     patchText.value = doc.content;
     selectedFileIndex.value = 0;
+    selectedReaderFileIndex.value = 0;
     expandedRejected.value = new Set();
     if (!skipPreview) {
+      if (!targetPathInput.value.trim() && !targetText.value.trim() && applyMode.value === 'singleFile') {
+        applyMode.value = 'reader';
+      }
       emit('update-paths', targetPathInput.value, patchPathInput.value);
       await runPatchPreview();
     }
@@ -466,10 +600,15 @@ async function pasteInto(which: 'target' | 'patch') {
   }
   if (which === 'target') {
     targetText.value = clip;
+    if (applyMode.value === 'reader') applyMode.value = 'singleFile';
     emit('notify', tr('已粘贴目标文本', 'Pasted target text'), 'success');
   } else {
     patchText.value = clip;
     selectedFileIndex.value = 0;
+    selectedReaderFileIndex.value = 0;
+    if (!targetPathInput.value.trim() && !targetText.value.trim() && applyMode.value === 'singleFile') {
+      applyMode.value = 'reader';
+    }
     emit('notify', tr('已粘贴补丁内容', 'Pasted patch text'), 'success');
   }
   await runPatchPreview();
@@ -768,12 +907,22 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="btn sm"
+          data-testid="btn-patch-mode-reader"
+          :class="{ active: applyMode === 'reader' }"
+          @click="applyMode = 'reader'"
+        >
+          <Icon name="textCompare" :size="12" />
+          {{ tr('并排差异阅读', 'Side-by-Side Reader') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
           data-testid="btn-patch-mode-single"
           :class="{ active: applyMode === 'singleFile' }"
           @click="applyMode = 'singleFile'"
         >
           <Icon name="file" :size="12" />
-          {{ t('patch.adv.modeSingleFile') }}
+          {{ tr('应用补丁', 'Apply Patch') }}
         </button>
         <button
           type="button"
@@ -789,7 +938,32 @@ onBeforeUnmount(() => {
 
       <div class="toolbar-sep" />
 
-      <template v-if="applyMode === 'singleFile'">
+      <template v-if="applyMode === 'reader'">
+        <button class="btn sm" :disabled="computing" @click="onManualPreviewClick">
+          <Icon name="refresh" :size="13" /> {{ tr('刷新视图', 'Refresh') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: readerWordWrap }"
+          @click="readerWordWrap = !readerWordWrap"
+        >
+          ↩ {{ tr('软换行', 'Wrap') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showReaderHeaders }"
+          @click="showReaderHeaders = !showReaderHeaders"
+        >
+          {{ tr('补丁头信息', 'Headers') }}
+        </button>
+        <button class="btn sm ghost" @click="loadSampleDemo" :title="tr('载入内置补丁示例', 'Load built-in patch sample')">
+          <Icon name="sparkle" :size="13" /> {{ tr('示例', 'Sample') }}
+        </button>
+      </template>
+
+      <template v-else-if="applyMode === 'singleFile'">
         <button class="btn primary sm" :disabled="computing" @click="onManualPreviewClick">
           <Icon name="refresh" :size="13" /> {{ tr('预览补丁', 'Preview Patch') }}
         </button>
@@ -833,7 +1007,11 @@ onBeforeUnmount(() => {
         </button>
       </template>
 
-      <label class="pa-rule" :title="tr('反向应用补丁（将 + 与 - 对调以回滚补丁）', 'Reverse apply patch (swap + and -)')">
+      <label
+        v-if="applyMode !== 'reader'"
+        class="pa-rule"
+        :title="tr('反向应用补丁（将 + 与 - 对调以回滚补丁）', 'Reverse apply patch (swap + and -)')"
+      >
         <input v-model="options.reverse" type="checkbox" @change="onOptionsChange" />
         {{ tr('反向撤销', 'Reverse') }}
       </label>
@@ -842,7 +1020,7 @@ onBeforeUnmount(() => {
 
       <button class="btn sm" :class="{ active: showRawInputs }" @click="showRawInputs = !showRawInputs">
         <Icon name="edit" :size="13" />
-        {{ showRawInputs ? tr('收起粘贴区', 'Hide Input Editors') : tr('粘贴/编辑原文与补丁', 'Paste / Edit Inputs') }}
+        {{ showRawInputs ? tr('收起粘贴区', 'Hide Input Editors') : tr('粘贴/编辑补丁', 'Paste / Edit Inputs') }}
       </button>
 
       <button v-if="applyMode === 'singleFile'" class="btn sm ghost" @click="loadSampleDemo" :title="tr('载入内置补丁示例', 'Load built-in patch sample')">
@@ -875,8 +1053,8 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- Dual Path Bar (Single Target File OR Directory Root + Patch File) -->
-    <div class="path-bar-grid pa-paths">
+    <!-- Path Bar (Reader: Patch Only | SingleFile: Target + Patch | Directory: Dir + Patch) -->
+    <div class="path-bar-grid pa-paths" :class="{ 'reader-only': applyMode === 'reader' }">
       <div v-if="applyMode === 'singleFile'" class="path-box">
         <span class="side-pill left">{{ tr('目标', 'TARGET') }}</span>
         <input
@@ -888,7 +1066,7 @@ onBeforeUnmount(() => {
         <button class="btn sm" @click="pasteInto('target')">{{ tr('粘贴', 'Paste') }}</button>
         <button class="btn sm" @click="browseTarget">{{ t('browse') }}</button>
       </div>
-      <div v-else class="path-box">
+      <div v-else-if="applyMode === 'directory'" class="path-box">
         <span class="side-pill left">{{ t('tr.patch.target') }}</span>
         <input
           v-model="targetDirInput"
@@ -910,7 +1088,7 @@ onBeforeUnmount(() => {
         <input
           v-model="patchPathInput"
           class="input mono"
-          :placeholder="tr('Unified Patch (.patch / .diff) 路径或粘贴内容...', 'Unified patch (.patch / .diff) path or paste...')"
+          :placeholder="tr('补丁文件 (.patch / .diff) 路径或直接粘贴内容...', 'Patch file (.patch / .diff) path or paste content...')"
           @keydown.enter="loadPatchFile()"
         />
         <button class="btn sm" @click="pasteInto('patch')">{{ tr('粘贴', 'Paste') }}</button>
@@ -946,7 +1124,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Collapsible Raw Target & Patch Text Editors -->
-    <div v-if="showRawInputs" class="pa-raw-drawer" :class="{ 'single-col': applyMode === 'directory' }">
+    <div v-if="showRawInputs" class="pa-raw-drawer" :class="{ 'single-col': applyMode !== 'singleFile' }">
       <div v-if="applyMode === 'singleFile'" class="pa-raw-col">
         <div class="pa-raw-hdr">
           <span>{{ tr('目标原文', 'Target Original Text') }}</span>
@@ -969,14 +1147,179 @@ onBeforeUnmount(() => {
           v-model="patchText"
           class="pa-textarea"
           spellcheck="false"
-          :placeholder="tr('在此粘贴 Unified Diff / Git Patch 内容...', 'Paste unified diff / git patch content here...')"
+          :placeholder="tr('在此粘贴 Unified Diff / Patch 内容...', 'Paste unified diff / patch content here...')"
           @input="schedulePatchPreview"
         />
       </div>
     </div>
 
+    <!-- Standalone .patch / .diff Side-by-Side Visual Reader (B11) -->
+    <div v-if="applyMode === 'reader'" class="pvr-workspace" data-testid="patch-visual-reader">
+      <div v-if="parseError" class="pa-error-box">
+        <div class="pa-err-title">{{ tr('补丁解析失败', 'Patch Parse Error') }}</div>
+        <div class="pa-err-msg mono selectable">{{ parseError }}</div>
+      </div>
+
+      <template v-else-if="visualPreview && visualPreview.files.length > 0">
+        <!-- Reader Summary Bar -->
+        <div class="pvr-summary-bar">
+          <span class="stat-pill blue">
+            {{ visualPreview.totalFiles }} {{ tr('个变更文件', 'files changed') }}
+          </span>
+          <span class="stat-pill green mono">+{{ visualPreview.totalAddedLines }}</span>
+          <span class="stat-pill red mono">-{{ visualPreview.totalRemovedLines }}</span>
+          <input
+            v-if="visualPreview.files.length > 1"
+            v-model="readerFileFilter"
+            class="input pvr-filter-input"
+            :placeholder="tr('筛选文件路径...', 'Filter files...')"
+          />
+          <div style="flex: 1" />
+          <button
+            type="button"
+            class="btn sm"
+            @click="applyMode = 'singleFile'"
+          >
+            {{ tr('切换到应用补丁', 'Switch to Apply Patch') }}
+          </button>
+        </div>
+
+        <div class="pvr-body">
+          <!-- Multi-File List Sidebar -->
+          <aside class="pvr-sidebar" data-testid="patch-reader-file-list">
+            <div class="pvr-side-hdr">
+              <span>{{ tr('变更文件列表', 'Changed Files') }}</span>
+              <span class="mono pvr-side-cnt">{{ filteredVisualFiles.length }}/{{ visualPreview.files.length }}</span>
+            </div>
+            <div class="pvr-file-list">
+              <button
+                v-for="item in filteredVisualFiles"
+                :key="`${item.index}:${item.file.newPath || item.file.oldPath}`"
+                type="button"
+                class="pvr-file-item"
+                :class="{ active: item.index === selectedReaderFileIndex }"
+                :data-testid="`patch-reader-file-${item.index}`"
+                @click="selectedReaderFileIndex = item.index"
+              >
+                <span class="pvr-status-badge" :class="`st-${item.file.status}`" :title="visualStatusLabel(item.file.status)">
+                  {{ visualStatusCode(item.file.status) }}
+                </span>
+                <span class="pvr-file-name mono" :title="visualFileDisplayPath(item.file)">
+                  {{ visualFileDisplayPath(item.file) }}
+                </span>
+                <span v-if="item.file.isBinary" class="pvr-bin-tag">BIN</span>
+                <span v-else class="pvr-file-counts mono">
+                  <span v-if="item.file.addedLines > 0" class="pvr-cnt-add">+{{ item.file.addedLines }}</span>
+                  <span v-if="item.file.removedLines > 0" class="pvr-cnt-del">-{{ item.file.removedLines }}</span>
+                </span>
+              </button>
+            </div>
+          </aside>
+
+          <!-- Side-by-Side Red/Green Hunk Diff Viewer -->
+          <div v-if="activeVisualFile" class="pvr-diff-pane" data-testid="patch-reader-diff-table">
+            <div class="pvr-file-bar">
+              <span class="pvr-status-pill" :class="`st-${activeVisualFile.status}`">
+                {{ visualStatusLabel(activeVisualFile.status) }}
+              </span>
+              <span class="pvr-file-title mono selectable">{{ visualFileDisplayPath(activeVisualFile) }}</span>
+              <span class="pvr-file-bar-stats mono">
+                <span class="pvr-cnt-add">+{{ activeVisualFile.addedLines }}</span>
+                <span class="pvr-cnt-del">-{{ activeVisualFile.removedLines }}</span>
+                <span class="pvr-hunk-cnt">{{ activeVisualFile.hunks.length }} {{ tr('块', 'hunks') }}</span>
+              </span>
+            </div>
+
+            <pre
+              v-if="showReaderHeaders && activeVisualFile.header.length > 0"
+              class="pvr-headers-box mono selectable"
+            >{{ activeVisualFile.header.join('\n') }}</pre>
+
+            <div v-if="activeVisualFile.isBinary" class="empty-state">
+              <Icon name="hexCompare" :size="36" />
+              <div>{{ tr('此条目为二进制差异补丁，不包含文本行变更。', 'Binary patch entry — no textual line hunks to display.') }}</div>
+            </div>
+
+            <div v-else-if="activeVisualFile.hunks.length === 0" class="empty-state">
+              <Icon name="file" :size="32" />
+              <div>{{ tr('此文件仅包含元数据或重命名变更，无内容差异块。', 'Metadata or rename change only — no content hunks.') }}</div>
+            </div>
+
+            <div v-else class="pvr-hunks-scroll" :class="{ wrap: readerWordWrap }" :style="readerCodeStyle">
+              <div
+                v-for="hunk in activeVisualFile.hunks"
+                :key="hunk.index"
+                class="pvr-hunk-block"
+              >
+                <div class="pvr-hunk-hdr mono">
+                  <span class="pvr-hunk-range">{{ hunk.header }}</span>
+                  <span v-if="hunk.section" class="pvr-hunk-sec">{{ hunk.section }}</span>
+                  <span class="pvr-hunk-stat">
+                    <span class="pvr-cnt-add">+{{ hunk.addedLines }}</span>
+                    <span class="pvr-cnt-del">-{{ hunk.removedLines }}</span>
+                  </span>
+                </div>
+                <div class="pvr-table">
+                  <div
+                    v-for="(row, rIdx) in hunk.rows"
+                    :key="rIdx"
+                    class="pvr-row"
+                    :class="`rk-${row.kind}`"
+                  >
+                    <span class="pvr-ln old">{{ row.oldLineNo ?? '' }}</span>
+                    <div
+                      class="pvr-code old selectable"
+                      :class="{ empty: row.oldText == null }"
+                    >
+                      <template v-if="row.oldSpans && row.oldSpans.length > 0">
+                        <span
+                          v-for="(sp, si) in row.oldSpans"
+                          :key="si"
+                          :class="{ 'pvr-inline-del': sp.changed }"
+                        >{{ sp.text }}</span>
+                      </template>
+                      <span v-else-if="row.oldText != null" v-html="renderReaderLineHtml(row.oldText)" />
+                      <span v-if="row.oldNoNewline" class="pvr-noeol" :title="tr('文件末尾无换行符', 'No newline at end of file')">\ No newline</span>
+                    </div>
+                    <span class="pvr-ln new">{{ row.newLineNo ?? '' }}</span>
+                    <div
+                      class="pvr-code new selectable"
+                      :class="{ empty: row.newText == null }"
+                    >
+                      <template v-if="row.newSpans && row.newSpans.length > 0">
+                        <span
+                          v-for="(sp, si) in row.newSpans"
+                          :key="si"
+                          :class="{ 'pvr-inline-add': sp.changed }"
+                        >{{ sp.text }}</span>
+                      </template>
+                      <span v-else-if="row.newText != null" v-html="renderReaderLineHtml(row.newText)" />
+                      <span v-if="row.newNoNewline" class="pvr-noeol" :title="tr('文件末尾无换行符', 'No newline at end of file')">\ No newline</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div v-else class="empty-state">
+        <Icon name="textCompare" :size="40" />
+        <div style="font-size: 14px; font-weight: 600">{{ tr('独立补丁并排差异阅读器', 'Standalone Patch Side-by-Side Reader') }}</div>
+        <div style="font-size: 12px; color: var(--text-secondary)">
+          {{ tr('直接打开或粘贴 .patch / .diff 文件即可可视化审阅全部变更，无需提供目标文件。', 'Open or paste any .patch / .diff file to review all hunks side-by-side without a target file.') }}
+        </div>
+        <div style="display: flex; gap: 8px; margin-top: 8px">
+          <button type="button" class="btn sm primary" @click="browsePatch">{{ tr('打开补丁文件', 'Open Patch File') }}</button>
+          <button type="button" class="btn sm" @click="pasteInto('patch')">{{ tr('粘贴补丁内容', 'Paste Patch') }}</button>
+          <button type="button" class="btn sm" @click="loadSampleDemo">{{ tr('载入示例', 'Try Sample') }}</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Directory / Project Atomic Batch Patch Panel -->
-    <div v-if="applyMode === 'directory'" class="pa-dir-workspace" data-testid="patch-batch-results">
+    <div v-else-if="applyMode === 'directory'" class="pa-dir-workspace" data-testid="patch-batch-results">
       <div v-if="batchError" class="pa-error-box">
         <div class="pa-err-title">{{ t('tr.patch.patch_parse_error') }}</div>
         <div class="pa-err-msg mono selectable">{{ batchError }}</div>
@@ -1328,6 +1671,305 @@ onBeforeUnmount(() => {
 }
 .pa-paths {
   grid-template-columns: 1fr 1fr;
+}
+.pa-paths.reader-only {
+  grid-template-columns: 1fr;
+}
+
+/* Standalone Side-by-Side Visual Patch Reader (B11) */
+.pvr-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-panel);
+}
+.pvr-summary-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.pvr-filter-input {
+  width: 210px;
+  height: 24px;
+  font-size: 12px;
+}
+.pvr-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.pvr-sidebar {
+  width: 260px;
+  min-width: 190px;
+  max-width: 340px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border);
+  flex-shrink: 0;
+  overflow: hidden;
+}
+.pvr-side-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.pvr-side-cnt {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.pvr-file-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.pvr-file-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 7px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.pvr-file-item:hover {
+  background: var(--bg-hover);
+}
+.pvr-file-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.pvr-status-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.pvr-status-pill {
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.st-added {
+  background: var(--diff-green-bg);
+  color: var(--diff-green);
+}
+.st-deleted {
+  background: var(--diff-red-bg);
+  color: var(--diff-red);
+}
+.st-modified {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+}
+.st-renamed {
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+}
+.pvr-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pvr-file-counts {
+  display: inline-flex;
+  gap: 4px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.pvr-cnt-add {
+  color: var(--diff-green);
+  font-weight: 600;
+}
+.pvr-cnt-del {
+  color: var(--diff-red);
+  font-weight: 600;
+}
+.pvr-bin-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+}
+.pvr-diff-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.pvr-file-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.pvr-file-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.pvr-file-bar-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+.pvr-hunk-cnt {
+  color: var(--text-muted);
+}
+.pvr-headers-box {
+  margin: 0;
+  padding: 6px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.pvr-hunks-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  font-family: var(--font-mono);
+  line-height: 1.5;
+}
+.pvr-hunk-block {
+  border-bottom: 1px solid var(--border);
+}
+.pvr-hunk-hdr {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+}
+.pvr-hunk-range {
+  color: var(--diff-blue);
+  font-weight: 600;
+}
+.pvr-hunk-sec {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pvr-hunk-stat {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.pvr-table {
+  display: flex;
+  flex-direction: column;
+}
+.pvr-row {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) 48px minmax(0, 1fr);
+  border-bottom: 1px solid transparent;
+}
+.pvr-ln {
+  padding: 0 6px 0 4px;
+  text-align: right;
+  color: var(--text-muted);
+  background: var(--bg-gutter);
+  border-right: 1px solid var(--border-subtle);
+  user-select: none;
+  font-size: 11px;
+}
+.pvr-ln.new {
+  border-left: 1px solid var(--border);
+}
+.pvr-code {
+  padding: 0 8px;
+  white-space: pre;
+  overflow-x: auto;
+  min-width: 0;
+}
+.pvr-hunks-scroll.wrap .pvr-code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  overflow-x: visible;
+}
+.pvr-code.empty {
+  background: var(--hatch-bg);
+}
+.pvr-row.rk-leftOnly .pvr-code.old,
+.pvr-row.rk-changed .pvr-code.old {
+  background: var(--diff-red-bg);
+}
+.pvr-row.rk-rightOnly .pvr-code.new,
+.pvr-row.rk-changed .pvr-code.new {
+  background: var(--diff-green-bg);
+}
+.pvr-inline-del {
+  background: var(--diff-red-inline);
+  border-radius: 2px;
+}
+.pvr-inline-add {
+  background: var(--diff-green-inline);
+  border-radius: 2px;
+}
+.pvr-noeol {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
 }
 
 .pa-multifile-bar {

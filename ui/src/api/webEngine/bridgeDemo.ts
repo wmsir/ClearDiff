@@ -128,6 +128,10 @@ export interface HarmonyBridgeApi {
   isScanCancelled?(): boolean;
   resetScanCancel?(): void;
   statPaths?(pathsJson: string): string;
+  getHuaweiIapStatus?(): string;
+  listHuaweiIapProducts?(): Promise<string>;
+  purchaseHuaweiIapProduct?(productId: string, developerPayload?: string): Promise<string>;
+  restoreHuaweiIapPurchases?(): Promise<string>;
 }
 
 declare global {

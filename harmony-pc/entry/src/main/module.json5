@@ -209,6 +209,16 @@
                 "scheme": "file",
                 "type": "application/x-cleardiff-license",
                 "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "cn.fwpt.cleardiff.registry",
+                "maxFileSupported": 3
+              },
+              {
+                "scheme": "file",
+                "type": "text/x-registry",
+                "maxFileSupported": 3
               }
             ]
           }

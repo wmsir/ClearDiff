@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import Icon from './Icon.vue';
-import { t } from '../i18n';
+import { t, tr } from '../i18n';
 import type { RecentComparison, SavedSession, SavedWorkspace, SessionKind, ShellMenuStatus } from '../api/types';
 import { isTauriRuntime } from '../api/ipc';
 import { basename } from '../utils/format';
@@ -91,8 +91,8 @@ function dismissQuickStart() {
 
 interface SessionCardDef {
   kind: SessionKind;
-  titleKey: string;
-  descKey: string;
+  titleKey?: string;
+  descKey?: string;
   accent: string;
 }
 
@@ -101,13 +101,43 @@ const SESSION_CARDS: SessionCardDef[] = [
   { kind: 'folderSync', titleKey: 'folderSync', descKey: 'folderSyncDesc', accent: '#10b981' },
   { kind: 'folderMerge', titleKey: 'folderMerge', descKey: 'folderMergeDesc', accent: '#0d9488' },
   { kind: 'textCompare', titleKey: 'textCompare', descKey: 'textCompareDesc', accent: '#ef4444' },
+  { kind: 'textEdit', accent: '#0ea5e9' },
   { kind: 'textMerge', titleKey: 'textMerge', descKey: 'textMergeDesc', accent: '#f59e0b' },
   { kind: 'patchApply', titleKey: 'patchApply', descKey: 'patchApplyDesc', accent: '#6366f1' },
   { kind: 'tableCompare', titleKey: 'tableCompare', descKey: 'tableCompareDesc', accent: '#14b8a6' },
   { kind: 'hexCompare', titleKey: 'hexCompare', descKey: 'hexCompareDesc', accent: '#8b5cf6' },
   { kind: 'pictureCompare', titleKey: 'pictureCompare', descKey: 'pictureCompareDesc', accent: '#ec4899' },
+  { kind: 'registryCompare', accent: '#d97706' },
   { kind: 'gitCompare', titleKey: 'gitCompare', descKey: 'gitCompareDesc', accent: '#f97316' },
 ];
+
+function sessionIconName(kind: SessionKind): string {
+  if (kind === 'textEdit') return 'edit';
+  if (kind === 'registryCompare') return 'sliders';
+  return kind;
+}
+
+function sessionKindLabel(kind: SessionKind): string {
+  if (kind === 'textEdit') return tr('单文件编辑', 'Text Edit');
+  if (kind === 'registryCompare') return tr('注册表对比', 'Registry Compare');
+  return t(kind);
+}
+
+function sessionCardDesc(card: SessionCardDef): string {
+  if (card.kind === 'textEdit') {
+    return tr(
+      '独立单文件代码与文本编辑器，支持语法高亮、查找替换、书签、宏与编码/换行符转换',
+      'Standalone code & text editor with syntax highlighting, find & replace, bookmarks, macros, and encoding/EOL conversion',
+    );
+  }
+  if (card.kind === 'registryCompare') {
+    return tr(
+      '对比 .reg 注册表导出文件或 Windows 实时注册表分支，支持键值编辑与双向同步',
+      'Compare .reg export files or live Windows registry hives with typed value editing and sync',
+    );
+  }
+  return card.descKey ? t(card.descKey) : '';
+}
 
 const visibleSessionCards = computed(() =>
   props.isMacAppStore
@@ -144,13 +174,16 @@ const filteredRecents = computed(() => {
       r.leftPath.toLowerCase().includes(q) ||
       r.rightPath.toLowerCase().includes(q) ||
       (r.basePath ?? '').toLowerCase().includes(q) ||
-      t(r.kind).toLowerCase().includes(q),
+      sessionKindLabel(r.kind).toLowerCase().includes(q),
   );
 });
 
 function formatRecentSummary(r: RecentComparison): string {
   const l = basename(r.leftPath) || r.leftPath;
   const rr = basename(r.rightPath) || r.rightPath;
+  if (r.kind === 'textEdit') {
+    return l || sessionKindLabel(r.kind);
+  }
   if (r.kind === 'gitCompare') {
     return rr ? `${l} (${rr})` : l;
   }
@@ -162,16 +195,16 @@ function formatRecentSummary(r: RecentComparison): string {
 }
 
 function formatRecentTooltip(r: RecentComparison): string {
-  const lines = [`[${t(r.kind)}]`, `L: ${r.leftPath || '-'}`];
+  const lines = [`[${sessionKindLabel(r.kind)}]`, `L: ${r.leftPath || '-'}`];
   if (r.basePath) lines.push(`B: ${r.basePath}`);
-  lines.push(`R: ${r.rightPath || '-'}`);
+  if (r.kind !== 'textEdit') lines.push(`R: ${r.rightPath || '-'}`);
   return lines.join('\n');
 }
 
 function formatSessionTooltip(s: SavedSession): string {
-  const lines = [`${s.name} (${t(s.kind)})`, `L: ${s.leftPath || '-'}`];
+  const lines = [`${s.name} (${sessionKindLabel(s.kind)})`, `L: ${s.leftPath || '-'}`];
   if (s.basePath) lines.push(`B: ${s.basePath}`);
-  lines.push(`R: ${s.rightPath || '-'}`);
+  if (s.kind !== 'textEdit') lines.push(`R: ${s.rightPath || '-'}`);
   if (s.notes) lines.push(s.notes);
   return lines.join('\n');
 }
@@ -322,7 +355,7 @@ function formatRelativeTime(iso: string): string {
                 @keydown.enter="emit('open-saved', s)"
                 @keydown.space.prevent="emit('open-saved', s)"
               >
-                <Icon :name="s.kind" :size="14" />
+                <Icon :name="sessionIconName(s.kind)" :size="14" />
                 <div class="hs-item-body">
                   <div class="hs-item-name">
                     <span v-if="s.pinned" class="hs-pin-dot" :title="t('pinSession')">★</span>
@@ -370,7 +403,7 @@ function formatRelativeTime(iso: string): string {
           @keydown.enter="emit('open-saved', s)"
           @keydown.space.prevent="emit('open-saved', s)"
         >
-          <Icon :name="s.kind" :size="14" />
+          <Icon :name="sessionIconName(s.kind)" :size="14" />
           <div class="hs-item-body">
             <div class="hs-item-name">
               <span v-if="s.pinned" class="hs-pin-dot" :title="t('pinSession')">★</span>
@@ -432,11 +465,11 @@ function formatRelativeTime(iso: string): string {
           @keydown.enter="emit('open-recent', r)"
           @keydown.space.prevent="emit('open-recent', r)"
         >
-          <Icon :name="r.kind" :size="14" />
+          <Icon :name="sessionIconName(r.kind)" :size="14" />
           <div class="hs-item-body">
             <div class="hs-item-name">{{ formatRecentSummary(r) }}</div>
             <div class="hs-item-sub hs-recent-meta">
-              <span>{{ t(r.kind) }}</span>
+              <span>{{ sessionKindLabel(r.kind) }}</span>
               <span v-if="r.openedAt" class="hs-time">{{ formatRelativeTime(r.openedAt) }}</span>
             </div>
           </div>
@@ -529,7 +562,7 @@ function formatRelativeTime(iso: string): string {
         >
           <div class="sc-top">
             <div class="sc-icon-box" :style="{ color: card.accent, background: `${card.accent}1e` }">
-              <Icon :name="card.kind" :size="22" />
+              <Icon :name="sessionIconName(card.kind)" :size="22" />
             </div>
             <button
               class="btn sm ghost sc-demo-btn"
@@ -541,12 +574,12 @@ function formatRelativeTime(iso: string): string {
             </button>
           </div>
           <div class="sc-title">
-            {{ t(card.titleKey) }}
+            {{ sessionKindLabel(card.kind) }}
             <span v-if="card.kind === 'gitCompare' && !isDesktopNative" class="sc-sample-pill">
               {{ t('homeSamplePill') }}
             </span>
           </div>
-          <div class="sc-desc">{{ t(card.descKey) }}</div>
+          <div class="sc-desc">{{ sessionCardDesc(card) }}</div>
         </div>
       </div>
 

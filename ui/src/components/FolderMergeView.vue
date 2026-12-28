@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watc
 import Icon from './Icon.vue';
 import { t, tr } from '../i18n';
 import {
+  cancelScanJob,
   compareFoldersThreeWay,
   detectSessionKind,
   executeFolderMerge,
@@ -114,6 +115,7 @@ watch(searchQuery, (val) => {
   }, 120);
 });
 const loading = ref(false);
+const activeScanJobId = ref<string | null>(null);
 const executing = ref(false);
 const plan = shallowRef<FolderMergePlan | null>(null);
 const defaultActions = shallowRef<Map<string, FolderMergeAction>>(new Map());
@@ -124,6 +126,25 @@ const selectedRels = shallowRef<Set<string>>(new Set());
 const activeRel = ref<string | null>(null);
 const ctxMenu = ref<{ x: number; y: number; entry: FolderMergeEntry } | null>(null);
 let compareSeq = 0;
+
+function makeScanJobId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `fm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function cancelScan() {
+  const jobId = activeScanJobId.value;
+  activeScanJobId.value = null;
+  compareSeq++;
+  loading.value = false;
+  if (jobId) {
+    void cancelScanJob(jobId);
+  }
+  emit('status', tr('已取消三方文件夹扫描', '3-way folder scan cancelled'));
+  emit('notify', tr('已取消当前文件夹扫描', 'Cancelled folder scan'), 'info');
+}
 
 const allPathsSet = computed(
   () => Boolean(leftInput.value.trim() && baseInput.value.trim() && rightInput.value.trim()),
@@ -263,6 +284,10 @@ async function runCompare(opts: { silent?: boolean; forceDiscard?: boolean } = {
   const seq = ++compareSeq;
   const previous = plan.value;
   if (!opts.silent) {
+    if (activeScanJobId.value) {
+      void cancelScanJob(activeScanJobId.value);
+    }
+    activeScanJobId.value = makeScanJobId();
     loading.value = true;
     emit('status', tr('正在进行三方文件夹对比...', 'Comparing three folders...'));
   }
@@ -304,7 +329,10 @@ async function runCompare(opts: { silent?: boolean; forceDiscard?: boolean } = {
     if (seq === compareSeq) emit('notify', String(err), 'error');
     return false;
   } finally {
-    if (seq === compareSeq) loading.value = false;
+    if (seq === compareSeq) {
+      loading.value = false;
+      activeScanJobId.value = null;
+    }
   }
 }
 
@@ -949,6 +977,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  if (activeScanJobId.value) {
+    void cancelScanJob(activeScanJobId.value);
+    activeScanJobId.value = null;
+  }
   if (searchDebounceTimer !== null) {
     window.clearTimeout(searchDebounceTimer);
     searchDebounceTimer = null;
@@ -1106,6 +1138,20 @@ onBeforeUnmount(() => {
         </button>
         <button class="btn sm" @click="browseSide('output')">{{ t('browse') }}</button>
       </div>
+    </div>
+
+    <!-- Scanning Progress Banner -->
+    <div v-if="loading" class="fm-scan-banner" data-testid="fm-scan-banner" role="status">
+      <span class="fm-scan-spinner" aria-hidden="true" />
+      <span>{{ tr('正在扫描并对比三个文件夹...', 'Scanning and comparing three folders...') }}</span>
+      <button
+        type="button"
+        class="btn sm danger"
+        data-testid="btn-cancel-merge-scan"
+        @click="cancelScan"
+      >
+        <Icon name="close" :size="12" /> {{ tr('取消扫描', 'Cancel Scan') }}
+      </button>
     </div>
 
     <!-- Stats -->
@@ -1526,6 +1572,35 @@ onBeforeUnmount(() => {
 .fm-unresolved-note {
   color: var(--diff-red);
   font-weight: 600;
+}
+.fm-scan-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.fm-scan-banner .btn {
+  margin-left: auto;
+}
+.fm-scan-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  animation: fm-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes fm-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* Report */

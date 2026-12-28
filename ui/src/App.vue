@@ -4,8 +4,11 @@ import Icon from './components/Icon.vue';
 import HomeView from './components/HomeView.vue';
 import DropZoneOverlay, { type DropOverlayMode, type DropSide } from './components/DropZoneOverlay.vue';
 import AppDialogHost from './components/AppDialogHost.vue';
+import Modals, { type ActiveModal } from './components/Modals.vue';
+import AccountFeedbackModal from './components/AccountFeedbackModal.vue';
+import RemoteConnectModal from './components/RemoteConnectModal.vue';
+import LicenseCheckoutModal from './components/LicenseCheckoutModal.vue';
 import type { GitMergeConflictPayload } from './components/GitCompareView.vue';
-import type { ActiveModal } from './components/Modals.vue';
 
 const FolderCompareView = defineAsyncComponent(() => import('./components/FolderCompareView.vue'));
 const FolderSyncView = defineAsyncComponent(() => import('./components/FolderSyncView.vue'));
@@ -17,10 +20,7 @@ const TableCompareView = defineAsyncComponent(() => import('./components/TableCo
 const HexCompareView = defineAsyncComponent(() => import('./components/HexCompareView.vue'));
 const PictureCompareView = defineAsyncComponent(() => import('./components/PictureCompareView.vue'));
 const GitCompareView = defineAsyncComponent(() => import('./components/GitCompareView.vue'));
-const Modals = defineAsyncComponent(() => import('./components/Modals.vue'));
-const AccountFeedbackModal = defineAsyncComponent(() => import('./components/AccountFeedbackModal.vue'));
-const RemoteConnectModal = defineAsyncComponent(() => import('./components/RemoteConnectModal.vue'));
-const LicenseCheckoutModal = defineAsyncComponent(() => import('./components/LicenseCheckoutModal.vue'));
+const RegistryCompareView = defineAsyncComponent(() => import('./components/RegistryCompareView.vue'));
 import { getFwptAccount, listMyFeedbacks } from './api/account';
 import {
   activeLocale,
@@ -59,7 +59,9 @@ import {
   getHarmonySystemLanguage,
   getInitialLocale,
   getLicenseStatus,
+  getSeatLeaseStatus,
   getShellIntegrationStatus,
+  heartbeatFloatingSeat,
   inspectGitRepo,
   isAppStoreBuild,
   isHarmonyRuntime,
@@ -72,6 +74,7 @@ import {
   readTextFile,
   recordRecent,
   registerShellIntegration,
+  releaseFloatingSeat,
   saveExportReport,
   savePreferences,
   setDistributionChannel,
@@ -96,12 +99,14 @@ import type {
   AppInfoDto,
   AppPreferences,
   CliLaunchArgs,
+  DiffColorPalette,
   EffectivePolicyDto,
   LicenseImportIntent,
   LicenseStatusDto,
   RecentComparison,
   SavedSession,
   SavedWorkspace,
+  SeatLeaseState,
   SessionKind,
   SessionStoreData,
   ShellMenuStatus,
@@ -161,12 +166,184 @@ const store = ref<SessionStoreData>({
     onlineLicenseRevocationCheck: false,
     restoreLastTabs: true,
     reduceMotion: false,
+    createBakOnSave: false,
+    customKeybindings: {},
+    diffPalette: {},
+    fileFormatConverters: [],
   },
   folderFilterPresets: [],
 });
 
 const licenseStatus = ref<LicenseStatusDto | null>(null);
 const enterprisePolicy = ref<EffectivePolicyDto | null>(null);
+const floatingSeatLease = ref<SeatLeaseState | null>(null);
+const FLOATING_HEARTBEAT_INTERVAL_MS = 180_000;
+let floatingHeartbeatTimer: number | null = null;
+let floatingHeartbeatBusy = false;
+let floatingSeatReleasePromise: Promise<boolean> | null = null;
+let dispatchingSyntheticKey = false;
+
+function sessionIconName(kind: WorkbenchTab['kind']): string {
+  if (kind === 'textEdit') return 'edit';
+  if (kind === 'registryCompare') return 'sliders';
+  return kind;
+}
+
+function sessionKindLabel(kind: WorkbenchTab['kind']): string {
+  if (kind === 'home') return t('home');
+  if (kind === 'textEdit') return tr('单文件编辑', 'Text Edit');
+  if (kind === 'registryCompare') return tr('注册表对比', 'Registry Compare');
+  return t(kind);
+}
+
+const DEFAULT_KEYBINDINGS: Record<string, string> = {
+  nextDiff: 'F7',
+  prevDiff: 'Shift+F7',
+  save: 'Ctrl+S',
+  find: 'Ctrl+F',
+  swapSides: 'Ctrl+Shift+S',
+  newTab: 'Ctrl+T',
+  closeTab: 'Ctrl+W',
+  commandPalette: 'Ctrl+K',
+  lineDetails: 'Alt+D',
+  preferences: 'Ctrl+,',
+};
+
+function normalizeKeyComboFromEvent(ev: KeyboardEvent): string | null {
+  const rawKey = ev.key;
+  if (
+    rawKey === 'Control' ||
+    rawKey === 'Shift' ||
+    rawKey === 'Alt' ||
+    rawKey === 'Meta' ||
+    rawKey === 'Dead'
+  ) {
+    return null;
+  }
+  const parts: string[] = [];
+  if (ev.ctrlKey || ev.metaKey) parts.push('Ctrl');
+  if (ev.altKey) parts.push('Alt');
+  if (ev.shiftKey) parts.push('Shift');
+  let keyName = rawKey;
+  if (keyName === ' ') keyName = 'Space';
+  else if (keyName.length === 1) keyName = keyName.toUpperCase();
+  parts.push(keyName);
+  return parts.join('+');
+}
+
+function effectiveKeybinding(actionId: string): string {
+  const custom = store.value.preferences.customKeybindings?.[actionId];
+  if (custom && custom.trim()) return custom.trim();
+  return DEFAULT_KEYBINDINGS[actionId] || '';
+}
+
+function matchesKeybinding(ev: KeyboardEvent, actionId: string): boolean {
+  const target = effectiveKeybinding(actionId);
+  if (!target) return false;
+  const combo = normalizeKeyComboFromEvent(ev);
+  return Boolean(combo && combo.toLowerCase() === target.toLowerCase());
+}
+
+function hasCustomKeybinding(actionId: string): boolean {
+  const custom = store.value.preferences.customKeybindings?.[actionId]?.trim();
+  if (!custom) return false;
+  const def = DEFAULT_KEYBINDINGS[actionId] || '';
+  return custom.toLowerCase() !== def.toLowerCase();
+}
+
+function dispatchSyntheticDefaultShortcut(actionId: string) {
+  window.dispatchEvent(new CustomEvent('cleardiff-keybinding-action', { detail: { action: actionId } }));
+  const synthMap: Record<
+    string,
+    { key: string; ctrlKey?: boolean; shiftKey?: boolean; altKey?: boolean; bubbles?: boolean; cancelable?: boolean }
+  > = {
+    nextDiff: { key: 'F7', bubbles: true, cancelable: true },
+    prevDiff: { key: 'F7', shiftKey: true, bubbles: true, cancelable: true },
+    save: { key: 's', ctrlKey: true, bubbles: true, cancelable: true },
+    find: { key: 'f', ctrlKey: true, bubbles: true, cancelable: true },
+    lineDetails: { key: 'd', altKey: true, bubbles: true, cancelable: true },
+  };
+  const init = synthMap[actionId];
+  if (init) {
+    dispatchingSyntheticKey = true;
+    try {
+      window.dispatchEvent(new KeyboardEvent('keydown', init));
+    } finally {
+      dispatchingSyntheticKey = false;
+    }
+  } else if (actionId === 'swapSides') {
+    const cur = activeTab.value;
+    if (cur && cur.kind !== 'home' && cur.kind !== 'gitCompare' && cur.kind !== 'textEdit') {
+      updateTabPaths(cur, cur.rightPath, cur.leftPath, cur.basePath, cur.outputPath);
+    }
+  }
+}
+
+async function runFloatingSeatHeartbeat() {
+  if (
+    isUnmounted ||
+    floatingHeartbeatBusy ||
+    !isTauriRuntime() ||
+    isHarmony.value ||
+    isMacAppStore.value ||
+    Boolean(enterprisePolicy.value?.disableUpdateChecks)
+  ) {
+    return;
+  }
+  floatingHeartbeatBusy = true;
+  try {
+    let lease = floatingSeatLease.value;
+    if (!lease) {
+      lease = await getSeatLeaseStatus().catch(() => null);
+      if (!isUnmounted) floatingSeatLease.value = lease;
+    }
+    if (!lease || !lease.leaseId) return;
+    const renewed = await heartbeatFloatingSeat(enterprisePolicy.value?.floatingLicenseUrl || null);
+    if (!isUnmounted) {
+      floatingSeatLease.value = renewed;
+    }
+  } catch (err) {
+    if (isUnmounted) return;
+    const latest = await getSeatLeaseStatus().catch(() => null);
+    if (isUnmounted) return;
+    if (!latest || (latest.expiresAt > 0 && latest.expiresAt <= Date.now())) {
+      floatingSeatLease.value = null;
+      notify(
+        `${tr('企业浮动席位租约已过期，请重新签出租约', 'Floating seat lease expired; please check out a seat again')} (${formatUserError(err)})`,
+        'error',
+      );
+    } else {
+      floatingSeatLease.value = latest;
+    }
+  } finally {
+    floatingHeartbeatBusy = false;
+  }
+}
+
+function releaseFloatingSeatBounded(timeoutMs = 800): Promise<boolean> {
+  if (
+    !floatingSeatLease.value ||
+    !isTauriRuntime() ||
+    isHarmony.value ||
+    isMacAppStore.value ||
+    Boolean(enterprisePolicy.value?.disableUpdateChecks)
+  ) {
+    return Promise.resolve(false);
+  }
+  if (floatingSeatReleasePromise) return floatingSeatReleasePromise;
+  const serverUrl = enterprisePolicy.value?.floatingLicenseUrl || null;
+  const releaseTask = releaseFloatingSeat(serverUrl)
+    .then((ok) => {
+      floatingSeatLease.value = null;
+      return ok;
+    })
+    .catch(() => false);
+  const timeoutTask = new Promise<boolean>((resolve) => {
+    window.setTimeout(() => resolve(false), timeoutMs);
+  });
+  floatingSeatReleasePromise = Promise.race([releaseTask, timeoutTask]);
+  return floatingSeatReleasePromise;
+}
 const updatingSignedProgress = ref<string>('');
 const installingSignedUpdate = ref(false);
 const dismissedEnterpriseLicenseBanner = ref(false);
@@ -390,7 +567,7 @@ const activeTabDropLabel = computed(() => {
   if (!cur || cur.kind === 'home') {
     return t('tabHomeDropLabel');
   }
-  return t(cur.kind);
+  return sessionKindLabel(cur.kind);
 });
 
 const activeLeftDisplayName = computed(() => {
@@ -406,6 +583,27 @@ const activeRightDisplayName = computed(() => {
   if (cur.rightPath) return basename(cur.rightPath) || cur.rightPath;
   return cur.initialRightLabel || '';
 });
+
+function applyDiffPaletteToDom(root: HTMLElement, palette?: DiffColorPalette | null) {
+  const SAFE_COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
+  const entries: Array<[string | null | undefined, string, string]> = [
+    [palette?.addedBg, '--diff-added-bg', '--diff-green-bg'],
+    [palette?.removedBg, '--diff-removed-bg', '--diff-red-bg'],
+    [palette?.modifiedBg, '--diff-modified-bg', '--diff-blue-bg'],
+    [palette?.unimportantBg, '--diff-unimportant-bg', '--diff-unimp-bg'],
+    [palette?.conflictBg, '--diff-conflict-bg', '--diff-amber-bg'],
+  ];
+  for (const [raw, primaryVar, aliasVar] of entries) {
+    const val = typeof raw === 'string' ? raw.trim() : '';
+    if (val && SAFE_COLOR_RE.test(val)) {
+      root.style.setProperty(primaryVar, val);
+      root.style.setProperty(aliasVar, val);
+    } else {
+      root.style.removeProperty(primaryVar);
+      root.style.removeProperty(aliasVar);
+    }
+  }
+}
 
 function applyPreferencesToDom(prefs: AppPreferences) {
   const root = document.documentElement;
@@ -434,6 +632,7 @@ function applyPreferencesToDom(prefs: AppPreferences) {
   }
   root.style.setProperty('--editor-font-size', `${prefs.fontSize || 13}px`);
   root.style.setProperty('--editor-tab-size', String(prefs.tabSize || 4));
+  applyDiffPaletteToDom(root, prefs.diffPalette);
   if (storeLoaded.value) {
     try {
       localStorage.setItem(THEME_CACHE_KEY, prefs.theme || 'light');
@@ -657,10 +856,13 @@ function formatTabTitle(
 ): string {
   const leftName = leftPath ? basename(leftPath) : leftFallback;
   const rightName = rightPath ? basename(rightPath) : rightFallback;
+  if (kind === 'textEdit') {
+    return leftName || sessionKindLabel(kind);
+  }
   if (kind === 'gitCompare') {
     if (leftName && rightPath) return `${leftName} (${rightPath})`;
     if (leftName) return `Git: ${leftName}`;
-    return t(kind);
+    return sessionKindLabel(kind);
   }
   if (leftName && rightName) {
     return `${leftName} ⇄ ${rightName}`;
@@ -671,7 +873,7 @@ function formatTabTitle(
   if (rightName) {
     return `… ⇄ ${rightName}`;
   }
-  return t(kind);
+  return sessionKindLabel(kind);
 }
 
 function openTab(
@@ -720,7 +922,7 @@ function openTab(
     initialRightLabel: inlineOpts?.initialRightLabel,
   });
   activeTabId.value = id;
-  if (leftPath && rightPath && !inlineOpts?.skipRecent) {
+  if (((leftPath && rightPath) || (kind === 'textEdit' && leftPath)) && !inlineOpts?.skipRecent) {
     void recordRecent(kind, leftPath, rightPath, basePath).then((s) => {
       store.value = s;
     });
@@ -890,7 +1092,7 @@ function updateTabPaths(tab: WorkbenchTab, left: string, right: string, base?: s
       tab.initialRightLabel || '',
     );
     tab.title = nextTitle;
-    if (left && right) {
+    if ((left && right) || (tab.kind === 'textEdit' && left)) {
       void recordRecent(tab.kind, left, right, base ?? tab.basePath).then((s) => {
         store.value = s;
       });
@@ -951,6 +1153,15 @@ async function launchDemo(kind: SessionKind) {
       );
     } else if (kind === 'textCompare') {
       openTab('textCompare', demo.textLeft, demo.textRight, `${prefix}service.ts`);
+    } else if (kind === 'textEdit') {
+      openTab('textEdit', demo.textLeft, '', `${prefix}service.ts`);
+    } else if (kind === 'registryCompare') {
+      openTab(
+        'registryCompare',
+        'demo://registry-baseline.reg',
+        'demo://registry-current.reg',
+        `${prefix}${tr('注册表对比', 'Registry Compare')}`,
+      );
     } else if (kind === 'textMerge') {
       openTab('textMerge', demo.mergeLeft, demo.mergeRight, `${prefix}${t('textMerge')}`, demo.mergeBase, demo.mergeOutput);
     } else if (kind === 'patchApply') {
@@ -1110,11 +1321,13 @@ const VALID_IMPORT_SESSION_KINDS = new Set<SessionKind>([
   'folderSync',
   'folderMerge',
   'textCompare',
+  'textEdit',
   'textMerge',
   'patchApply',
   'tableCompare',
   'hexCompare',
   'pictureCompare',
+  'registryCompare',
   'gitCompare',
 ]);
 const MAX_IMPORT_JSON_BYTES = 2 * 1024 * 1024;
@@ -1561,9 +1774,11 @@ function isItemCompatibleWithTab(tabKind: WorkbenchTab['kind'], detectedKind: Se
   if (tabKind === 'pictureCompare') return detectedKind === 'pictureCompare';
   if (tabKind === 'tableCompare') return detectedKind === 'tableCompare' || detectedKind === 'textCompare';
   if (tabKind === 'hexCompare') return detectedKind !== 'folderCompare';
-  if (tabKind === 'textCompare' || tabKind === 'textMerge' || tabKind === 'patchApply') {
+  if (tabKind === 'registryCompare') return detectedKind === 'registryCompare';
+  if (tabKind === 'textCompare' || tabKind === 'textEdit' || tabKind === 'textMerge' || tabKind === 'patchApply') {
     return (
       detectedKind === 'textCompare' ||
+      detectedKind === 'textEdit' ||
       detectedKind === 'tableCompare' ||
       detectedKind === 'patchApply'
     );
@@ -1597,7 +1812,7 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
         activeTabId.value = existing.id;
         notify(
           t('msg.app.switched3WayTab', {
-            kind: t(targetKind),
+            kind: sessionKindLabel(targetKind),
             left: basename(leftP),
             base: basename(baseP),
             right: basename(rightP),
@@ -1613,7 +1828,7 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       }
       notify(
         t('msg.app.opened3WayTab', {
-          kind: t(targetKind),
+          kind: sessionKindLabel(targetKind),
           left: basename(leftP),
           base: basename(baseP),
           right: basename(rightP),
@@ -1655,7 +1870,7 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
       }
       notify(
         t('msg.app.autoDetectedCompare', {
-          kind: t(kind),
+          kind: sessionKindLabel(kind),
           left: basename(p0),
           right: basename(p1),
         }),
@@ -1741,7 +1956,7 @@ async function handleDroppedPaths(paths: string[], side: DropSide = 'left') {
     }
     notify(
       t('msg.app.autoDetectedSingleItem', {
-        kind: t(detectedKind),
+        kind: sessionKindLabel(detectedKind),
         side: sideLabel,
         name: basename(single),
         otherSide: otherSideLabel,
@@ -2128,6 +2343,7 @@ function handleWindowDrop(ev: DragEvent) {
 }
 
 function handleGlobalKeydown(ev: KeyboardEvent) {
+  if (dispatchingSyntheticKey) return;
   const hasAppDialog = Boolean(document.querySelector('.app-dialog-card'));
   const anyModalOpen = Boolean(
     hasAppDialog ||
@@ -2150,12 +2366,7 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
   }
 
   if (anyModalOpen) {
-    if (
-      !hasAppDialog &&
-      activeModal.value === 'palette' &&
-      (ev.ctrlKey || ev.metaKey) &&
-      ev.key.toLowerCase() === 'k'
-    ) {
+    if (!hasAppDialog && activeModal.value === 'palette' && matchesKeybinding(ev, 'commandPalette')) {
       ev.preventDefault();
       activeModal.value = null;
     }
@@ -2166,6 +2377,42 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
   const inEditable =
     target !== null &&
     (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+  // User-remapped or custom App-level actions
+  if (matchesKeybinding(ev, 'commandPalette')) {
+    ev.preventDefault();
+    activeModal.value = activeModal.value === 'palette' ? null : 'palette';
+    return;
+  }
+  if (matchesKeybinding(ev, 'preferences')) {
+    ev.preventDefault();
+    activeModal.value = 'preferences';
+    return;
+  }
+  if (matchesKeybinding(ev, 'newTab') && (!inEditable || hasCustomKeybinding('newTab'))) {
+    ev.preventDefault();
+    activeTabId.value = 'home';
+    return;
+  }
+  if (matchesKeybinding(ev, 'closeTab')) {
+    if (activeTabId.value !== 'home') {
+      ev.preventDefault();
+      void closeTab(activeTabId.value);
+    }
+    return;
+  }
+  // View-level custom keybinding remaps (forward to active view when customized, or swapSides directly)
+  for (const viewAction of ['nextDiff', 'prevDiff', 'save', 'find', 'lineDetails', 'swapSides'] as const) {
+    if (
+      (hasCustomKeybinding(viewAction) || viewAction === 'swapSides') &&
+      matchesKeybinding(ev, viewAction)
+    ) {
+      if (inEditable && !ev.ctrlKey && !ev.metaKey && !ev.altKey) continue;
+      ev.preventDefault();
+      dispatchSyntheticDefaultShortcut(viewAction);
+      return;
+    }
+  }
 
   if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && ev.key.toLowerCase() === 'v' && !inEditable) {
     ev.preventDefault();
@@ -2186,14 +2433,6 @@ function handleGlobalKeydown(ev: KeyboardEvent) {
     if (tabs.value[idx]) {
       ev.preventDefault();
       activeTabId.value = tabs.value[idx].id;
-    }
-  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
-    ev.preventDefault();
-    activeModal.value = activeModal.value === 'palette' ? null : 'palette';
-  } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'w') {
-    if (activeTabId.value !== 'home') {
-      ev.preventDefault();
-      void closeTab(activeTabId.value);
     }
   } else if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (ev.key === '=' || ev.key === '+' || ev.key === '-' || ev.key === '_' || ev.key === '0')) {
     ev.preventDefault();
@@ -2456,7 +2695,7 @@ async function handleHarmonyWindowCloseRequest() {
   }
   harmonyCloseConfirmBusy = true;
   try {
-    const names = dirtyTabs.slice(0, 5).map((tab) => `• ${tab.title || t(tab.kind)}`).join('\n');
+    const names = dirtyTabs.slice(0, 5).map((tab) => `• ${tab.title || sessionKindLabel(tab.kind)}`).join('\n');
     const ok = await appConfirm(
       t('msg.app.exitDirtyTabs', { count: dirtyTabs.length, names }),
       {
@@ -2479,6 +2718,9 @@ async function handleHarmonyWindowCloseRequest() {
 }
 
 function handleBeforeUnload(ev: BeforeUnloadEvent) {
+  if (floatingSeatLease.value) {
+    void releaseFloatingSeatBounded(800);
+  }
   if (allowWindowCloseOnce || isTauriRuntime() || !hasAnyDirtyTab.value) return;
   ev.preventDefault();
   ev.returnValue = '';
@@ -2678,7 +2920,7 @@ onMounted(async () => {
         unlistenMenuAction = unlistenMenu;
       }
 
-      // Guard desktop window close when any tab has unsaved edits
+      // Guard desktop window close when any tab has unsaved edits or floating seat needs graceful release
       const { getCurrentWindow } = await import('@tauri-apps/api/window');
       const win = getCurrentWindow();
       const unlistenClose = await win.onCloseRequested(async (event) => {
@@ -2689,6 +2931,20 @@ onMounted(async () => {
             persistOpenTabs();
           } catch {
             // Never block window close if tab persistence fails
+          }
+          if (floatingSeatLease.value) {
+            event.preventDefault();
+            try {
+              await releaseFloatingSeatBounded(800);
+            } catch {
+              // Bounded release must never block close
+            }
+            allowWindowCloseOnce = true;
+            try {
+              await win.destroy();
+            } catch {
+              await win.close();
+            }
           }
           return;
         }
@@ -2718,6 +2974,11 @@ onMounted(async () => {
               persistOpenTabs();
             } catch {
               // Non-fatal during shutdown
+            }
+            try {
+              await releaseFloatingSeatBounded(800);
+            } catch {
+              // Bounded release must never block close
             }
             allowWindowCloseOnce = true;
             try {
@@ -2857,6 +3118,14 @@ onMounted(async () => {
         })
         .catch(() => {});
     }
+    if (isTauriRuntime() && !isHarmony.value && !isMacAppStore.value && !isUnmounted) {
+      floatingSeatLease.value = await getSeatLeaseStatus().catch(() => null);
+      if (!isUnmounted && floatingHeartbeatTimer === null) {
+        floatingHeartbeatTimer = window.setInterval(() => {
+          void runFloatingSeatHeartbeat();
+        }, FLOATING_HEARTBEAT_INTERVAL_MS);
+      }
+    }
     if (!isHarmony.value && !isMacAppStore.value && !isUnmounted && !stopPlatformTelemetry) {
       setTelemetryOptOut(
         store.value.preferences.allowAnonymousTelemetry !== true ||
@@ -2963,6 +3232,10 @@ async function toggleShellMenuIntegration() {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  if (floatingHeartbeatTimer !== null) {
+    window.clearInterval(floatingHeartbeatTimer);
+    floatingHeartbeatTimer = null;
+  }
   if (stopPlatformTelemetry) {
     stopPlatformTelemetry();
     stopPlatformTelemetry = null;
@@ -3128,6 +3401,10 @@ onBeforeUnmount(() => {
                 <Icon name="textCompare" :size="14" />
                 <span>{{ t('textCompare') }}</span>
               </button>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('textEdit')">
+                <Icon name="edit" :size="14" />
+                <span>{{ tr('单文件编辑', 'Text Edit') }}</span>
+              </button>
               <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('textMerge')">
                 <Icon name="textMerge" :size="14" />
                 <span>{{ t('textMerge') }}</span>
@@ -3151,6 +3428,10 @@ onBeforeUnmount(() => {
               <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('pictureCompare')">
                 <Icon name="pictureCompare" :size="14" />
                 <span>{{ t('pictureCompare') }}</span>
+              </button>
+              <button type="button" role="menuitem" class="wb-tools-item" @click="launchFromToolsMenu('registryCompare')">
+                <Icon name="sliders" :size="14" />
+                <span>{{ tr('注册表对比', 'Registry Compare') }}</span>
               </button>
               <button
                 v-if="!isMacAppStore"
@@ -3364,7 +3645,7 @@ onBeforeUnmount(() => {
         @drop="onTabDrop(tab, $event)"
         @dragend="onTabDragEnd"
       >
-        <Icon :name="tab.kind" :size="13" />
+        <Icon :name="sessionIconName(tab.kind)" :size="13" />
         <span class="wb-tab-title">{{ tab.id === 'home' ? t('home') : tab.title }}</span>
         <span
           v-if="tab.dirty"
@@ -3545,9 +3826,10 @@ onBeforeUnmount(() => {
           />
 
           <TextCompareView
-            v-else-if="tab.kind === 'textCompare'"
+            v-else-if="tab.kind === 'textCompare' || tab.kind === 'textEdit'"
             :left-path="tab.leftPath"
             :right-path="tab.rightPath"
+            :single-file-edit="tab.kind === 'textEdit'"
             :font-size="store.preferences.fontSize"
             :font-family="store.preferences.editorFontFamily"
             :tab-size="store.preferences.tabSize"
@@ -3560,12 +3842,24 @@ onBeforeUnmount(() => {
             :initial-right-label="tab.initialRightLabel"
             :refresh-nonce="tab.refreshNonce"
             :refresh-paths="tab.refreshPaths"
-            :default-options="getViewDefaults('textCompare')"
+            :default-options="getViewDefaults(tab.kind)"
             @update-paths="(l, r) => updateTabPaths(tab, l, r)"
             @open-tab="(k, l, r, title) => openTab(k as SessionKind, l, r, title)"
-            @save-session="(l, r) => openSaveSessionModal('textCompare', l, r)"
-            @update-default-options="(opts) => handleUpdateViewDefaults('textCompare', opts)"
+            @save-session="(l, r) => openSaveSessionModal(tab.kind as SessionKind, l, r)"
+            @update-default-options="(opts) => handleUpdateViewDefaults(tab.kind as SessionKind, opts)"
             @dirty-change="(d) => (tab.dirty = d)"
+            @notify="notify"
+            @status="(s) => (tab.statusText = s)"
+          />
+
+          <RegistryCompareView
+            v-else-if="tab.kind === 'registryCompare'"
+            :left-path="tab.leftPath"
+            :right-path="tab.rightPath"
+            :refresh-nonce="tab.refreshNonce"
+            :refresh-paths="tab.refreshPaths"
+            @update-paths="(l, r) => updateTabPaths(tab, l, r)"
+            @save-session="(l, r) => openSaveSessionModal('registryCompare', l, r)"
             @notify="notify"
             @status="(s) => (tab.statusText = s)"
           />
@@ -3741,7 +4035,7 @@ onBeforeUnmount(() => {
         >
           {{ isHarmony ? t('privacyAndTerms') : t('helpAndCompliance') }}
         </button>
-        <span style="padding: 0 4px">{{ activeTab.kind === 'home' ? t('home') : t(activeTab.kind) }}</span>
+        <span style="padding: 0 4px">{{ sessionKindLabel(activeTab.kind) }}</span>
         <span style="padding: 0 2px">v{{ appInfo?.version || FALLBACK_VERSION }}</span>
         <span style="padding: 0 2px">{{ platformLabel }}</span>
       </div>
@@ -3761,6 +4055,7 @@ onBeforeUnmount(() => {
       :shell-menu-busy="shellMenuBusy"
       :license-status="licenseStatus"
       :enterprise-policy="enterprisePolicy"
+      :floating-seat-lease="floatingSeatLease"
       @close="activeModal = null"
       @open-about="activeModal = 'about'"
       @run-command="handleCommand"
@@ -3774,7 +4069,8 @@ onBeforeUnmount(() => {
       @toggle-shell-menu="toggleShellMenuIntegration"
       @open-compare="handleOpenDuplicateCompare"
       @license-updated="(st) => (licenseStatus = st)"
-      @open-checkout="activeModal = null; if (!enterprisePolicy?.disableUpdateChecks) checkoutModalOpen = true"
+      @seat-lease-updated="(st) => (floatingSeatLease = st)"
+      @open-checkout="activeModal = null; if (isMacAppStore || isHarmony || !enterprisePolicy?.disableUpdateChecks) checkoutModalOpen = true"
       @store-updated="(next) => (store = next)"
       @notify="notify"
     />
@@ -3802,8 +4098,9 @@ onBeforeUnmount(() => {
     />
 
     <LicenseCheckoutModal
-      v-if="!isHarmony && !isMacAppStore && !enterprisePolicy?.disableUpdateChecks && checkoutModalOpen"
+      v-if="checkoutModalOpen && (isMacAppStore || isHarmony || !enterprisePolicy?.disableUpdateChecks)"
       :open="checkoutModalOpen"
+      :distribution-channel="appInfo?.distributionChannel"
       @close="checkoutModalOpen = false"
       @activated="(st) => (licenseStatus = st)"
       @notify="(msg, lvl) => notify(msg, lvl || 'info')"

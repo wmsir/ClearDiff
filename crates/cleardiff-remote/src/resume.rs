@@ -1563,12 +1563,15 @@ mod tests {
             session_token: "STS_TOKEN_999".into(),
             access_token: "OAUTH_ACCESS_SECRET".into(),
             refresh_token: "OAUTH_REFRESH_SECRET".into(),
+            oauth_client_secret: "OAUTH_CLIENT_SECRET_XYZ".into(),
+            ..Default::default()
         };
         let cfg = RemoteConnectionConfig::new(parsed, secret);
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("SUPER_SECRET_PASSWORD"));
         assert!(!dbg.contains("OAUTH_ACCESS_SECRET"));
         assert!(!dbg.contains("OAUTH_REFRESH_SECRET"));
+        assert!(!dbg.contains("OAUTH_CLIENT_SECRET_XYZ"));
         assert!(dbg.contains("[REDACTED]"));
     }
 

@@ -22,6 +22,7 @@ import {
   bytesToBase64,
   createAbortError,
   decUtf8,
+  encUtf8,
   friendlyReadError,
   getHarmonyBridge,
   harmonyIsScanCancelled,
@@ -664,7 +665,542 @@ export async function patchHexFileWeb(path: string, patches: HexBytePatch[]): Pr
   return next.length;
 }
 
-// ---------- Picture Compare Engine (Canvas 2D Pixel Diff) ----------
+// ---------- Hex Find & Replace + Diff-Only Fold View (B13) ----------
+
+export type HexSearchModeWeb = 'hex' | 'ascii' | 'utf8';
+
+export interface HexReplaceReportWeb {
+  replacedCount: number;
+  firstOffset: number | null;
+  oldSize: number;
+  newSize: number;
+  sha256: string;
+}
+
+export interface HexDiffOnlyRowWeb {
+  offset: number;
+  leftBytes: number[];
+  rightBytes: number[];
+  hasDiff: boolean;
+  skippedEqualRows: number;
+  gapStartOffset: number;
+}
+
+export interface HexDiffOnlyPageWeb {
+  bytesPerRow: number;
+  contextRows: number;
+  pageIndex: number;
+  maxRowsPerPage: number;
+  leftSize: number;
+  rightSize: number;
+  scannedBytes: number;
+  truncatedScan: boolean;
+  totalDiffRows: number;
+  totalVisibleRows: number;
+  totalPages: number;
+  trailingSkippedEqualRows: number;
+  trailingGapStartOffset: number;
+  rows: HexDiffOnlyRowWeb[];
+}
+
+/**
+ * Parses a hex string (e.g. `"4D 5A 90"`, `"4d5a90"`, `"0x4D, 0x5A"`), ASCII/UTF-8 text,
+ * `number[]`, or `Uint8Array` into raw bytes.
+ */
+export function parseHexPatternWeb(
+  pattern: string | number[] | Uint8Array,
+  mode: HexSearchModeWeb = 'hex',
+): Uint8Array {
+  if (pattern instanceof Uint8Array) return new Uint8Array(pattern);
+  if (Array.isArray(pattern)) return Uint8Array.from(pattern, (b) => Number(b) & 0xff);
+  const raw = typeof pattern === 'string' ? pattern : '';
+  if (mode === 'ascii' || mode === 'utf8') {
+    return encUtf8(raw);
+  }
+  const stripped = raw.replace(/0x/gi, '').replace(/[\s,:-]+/g, '');
+  if (stripped.length === 0) return new Uint8Array();
+  if (stripped.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(stripped)) {
+    throw new Error('无效的十六进制字节序列 / Invalid hex byte sequence');
+  }
+  const out = new Uint8Array(stripped.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(stripped.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+/** Pure in-memory byte search-and-replace supporting both equal and unequal replacement lengths. */
+export function findAndReplaceHexBytesWeb(
+  orig: Uint8Array,
+  findBytes: Uint8Array,
+  replaceBytes: Uint8Array,
+  replaceAll = true,
+  maxReplacements = 10_000,
+): { bytes: Uint8Array; replacedCount: number; firstOffset: number | null } {
+  if (findBytes.length === 0) {
+    throw new Error('查找模式不能为空 / Find pattern cannot be empty');
+  }
+  const cap = replaceAll ? Math.max(1, Math.min(1_000_000, Math.floor(maxReplacements) || 10_000)) : 1;
+  const matchOffsets: number[] = [];
+  const first = findBytes[0];
+  let pos = 0;
+
+  while (pos + findBytes.length <= orig.length && matchOffsets.length < cap) {
+    const idx = orig.indexOf(first, pos);
+    if (idx < 0 || idx + findBytes.length > orig.length) break;
+    let matched = true;
+    for (let j = 1; j < findBytes.length; j++) {
+      if (orig[idx + j] !== findBytes[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      matchOffsets.push(idx);
+      pos = idx + findBytes.length;
+    } else {
+      pos = idx + 1;
+    }
+  }
+
+  if (matchOffsets.length === 0) {
+    return { bytes: new Uint8Array(orig), replacedCount: 0, firstOffset: null };
+  }
+
+  const newSize = orig.length + matchOffsets.length * (replaceBytes.length - findBytes.length);
+  const out = new Uint8Array(newSize);
+  let srcCursor = 0;
+  let dstCursor = 0;
+
+  for (let i = 0; i < matchOffsets.length; i++) {
+    const mOff = matchOffsets[i];
+    if (mOff > srcCursor) {
+      out.set(orig.subarray(srcCursor, mOff), dstCursor);
+      dstCursor += mOff - srcCursor;
+    }
+    if (replaceBytes.length > 0) {
+      out.set(replaceBytes, dstCursor);
+      dstCursor += replaceBytes.length;
+    }
+    srcCursor = mOff + findBytes.length;
+  }
+  if (srcCursor < orig.length) {
+    out.set(orig.subarray(srcCursor), dstCursor);
+  }
+
+  return {
+    bytes: out,
+    replacedCount: matchOffsets.length,
+    firstOffset: matchOffsets[0],
+  };
+}
+
+/**
+ * Finds and replaces hex or UTF-8/ASCII byte patterns in a file (B13).
+ * Uses fast in-place patching when pattern lengths match on HarmonyOS, and full atomic rewrite
+ * when lengths differ.
+ */
+export async function findAndReplaceHexWeb(
+  path: string,
+  findPattern: string | number[] | Uint8Array,
+  replacePattern: string | number[] | Uint8Array,
+  options?: {
+    mode?: HexSearchModeWeb;
+    replaceAll?: boolean;
+    maxReplacements?: number;
+  },
+): Promise<HexReplaceReportWeb> {
+  if (path.startsWith('git::') || path.includes('!/')) {
+    throw new Error(
+      '无法直接修改只读虚拟路径（Git 历史版本或压缩包条目） / Cannot modify a read-only virtual path',
+    );
+  }
+  const mode: HexSearchModeWeb = options?.mode ?? 'hex';
+  const replaceAll = options?.replaceAll !== undefined ? Boolean(options.replaceAll) : true;
+  const maxReplacements = options?.maxReplacements ?? 10_000;
+
+  const findBytes = parseHexPatternWeb(findPattern, mode);
+  if (findBytes.length === 0) {
+    throw new Error('查找模式不能为空 / Find pattern cannot be empty');
+  }
+  const replaceBytes = parseHexPatternWeb(replacePattern, mode);
+
+  const orig = await readRawBytesWeb(path);
+  const res = findAndReplaceHexBytesWeb(orig, findBytes, replaceBytes, replaceAll, maxReplacements);
+
+  if (res.replacedCount > 0) {
+    if (findBytes.length === replaceBytes.length) {
+      const patches: HexBytePatch[] = [];
+      for (let i = 0; i < res.bytes.length; i++) {
+        if (res.bytes[i] !== orig[i]) {
+          patches.push({ offset: i, value: res.bytes[i] });
+        }
+      }
+      if (patches.length > 0) {
+        await patchHexFileWeb(path, patches);
+      }
+    } else {
+      await writeRawBytesWeb(path, res.bytes);
+    }
+  }
+
+  const sha256 = await sha256BytesWeb(res.bytes);
+  return {
+    replacedCount: res.replacedCount,
+    firstOffset: res.firstOffset,
+    oldSize: orig.length,
+    newSize: res.bytes.length,
+    sha256,
+  };
+}
+
+/**
+ * Streams both binary files and returns only rows containing differences plus `contextRows`
+ * (0..=8) before/after, inserting collapsed-gap metadata between non-adjacent diff regions (B13).
+ */
+export async function readHexDiffOnlyPageWeb(
+  leftPath: string,
+  rightPath: string,
+  bytesPerRow = 16,
+  contextRows = 2,
+  pageIndex = 0,
+  maxRowsPerPage = 256,
+  maxScanBytes = HEX_SCAN_DEFAULT_MAX_BYTES,
+): Promise<HexDiffOnlyPageWeb> {
+  const bpr = Math.max(1, Math.min(64, Math.floor(Number(bytesPerRow) || 16)));
+  const ctx = Math.max(0, Math.min(8, Math.floor(Number(contextRows) || 0)));
+  const perPage = Math.max(1, Math.min(2048, Math.floor(Number(maxRowsPerPage) || 256)));
+  const scanCap = Math.max(bpr, Math.min(64 * 1024 * 1024, Math.floor(Number(maxScanBytes) || HEX_SCAN_DEFAULT_MAX_BYTES)));
+
+  const [ls, rs] = await Promise.all([
+    leftPath ? openByteSourceWeb(leftPath, true) : Promise.resolve({ size: 0, read: async () => new Uint8Array() }),
+    rightPath ? openByteSourceWeb(rightPath, true) : Promise.resolve({ size: 0, read: async () => new Uint8Array() }),
+  ]);
+
+  const maxSize = Math.max(ls.size, rs.size);
+  const scanLimit = Math.min(maxSize, scanCap);
+  const truncated = scanLimit < maxSize;
+  const totalScannedRows = Math.ceil(scanLimit / bpr);
+  const diffRowSet = new Set<number>();
+
+  // Chunk size aligned cleanly to multiples of `bpr`
+  const rowsPerChunk = Math.max(1, Math.floor(HEX_SCAN_DEFAULT_PAGE_BYTES / bpr));
+  const chunkBytes = rowsPerChunk * bpr;
+
+  for (let base = 0; base < scanLimit; base += chunkBytes) {
+    const len = Math.min(chunkBytes, scanLimit - base);
+    const [lb, rb] = await Promise.all([
+      base < ls.size ? ls.read(base, len) : Promise.resolve(new Uint8Array()),
+      base < rs.size ? rs.read(base, len) : Promise.resolve(new Uint8Array()),
+    ]);
+    const rowsInChunk = Math.ceil(len / bpr);
+    for (let r = 0; r < rowsInChunk; r++) {
+      const rowOffInChunk = r * bpr;
+      const rowAbsOff = base + rowOffInChunk;
+      const rowLen = Math.min(bpr, scanLimit - rowAbsOff);
+      let rowDiffers = false;
+      for (let k = 0; k < rowLen; k++) {
+        const lVal = rowOffInChunk + k < lb.length ? lb[rowOffInChunk + k] : -1;
+        const rVal = rowOffInChunk + k < rb.length ? rb[rowOffInChunk + k] : -1;
+        if (lVal !== rVal) {
+          rowDiffers = true;
+          break;
+        }
+      }
+      if (rowDiffers) {
+        diffRowSet.add(Math.floor(rowAbsOff / bpr));
+      }
+    }
+  }
+
+  // Merge ±contextRows windows cleanly
+  const sortedDiffRows = Array.from(diffRowSet).sort((a, b) => a - b);
+  const windows: Array<[number, number]> = [];
+  for (const rIdx of sortedDiffRows) {
+    const startR = Math.max(0, rIdx - ctx);
+    const endR = Math.min(totalScannedRows - 1, rIdx + ctx);
+    if (windows.length > 0 && startR <= windows[windows.length - 1][1] + 1) {
+      windows[windows.length - 1][1] = Math.max(windows[windows.length - 1][1], endR);
+    } else {
+      windows.push([startR, endR]);
+    }
+  }
+
+  // Flatten included row descriptors with collapsed-gap metadata
+  interface PlannedRow {
+    rowIdx: number;
+    hasDiff: boolean;
+    skippedEqualRows: number;
+    gapStartOffset: number;
+  }
+  const planned: PlannedRow[] = [];
+  let prevIncludedRow = -1;
+  for (const [wStart, wEnd] of windows) {
+    for (let rIdx = wStart; rIdx <= wEnd; rIdx++) {
+      const skipped = prevIncludedRow < 0 ? rIdx : rIdx - prevIncludedRow - 1;
+      planned.push({
+        rowIdx: rIdx,
+        hasDiff: diffRowSet.has(rIdx),
+        skippedEqualRows: skipped > 0 ? skipped : 0,
+        gapStartOffset: skipped > 0 ? (prevIncludedRow + 1) * bpr : 0,
+      });
+      prevIncludedRow = rIdx;
+    }
+  }
+
+  const totalVisibleRows = planned.length;
+  const totalPages = Math.max(1, Math.ceil(totalVisibleRows / perPage));
+  const clampedPage = Math.max(0, Math.min(Math.floor(Number(pageIndex) || 0), totalPages - 1));
+  const slice = planned.slice(clampedPage * perPage, (clampedPage + 1) * perPage);
+
+  const lastVisibleRow = planned.length > 0 ? planned[planned.length - 1].rowIdx : -1;
+  const trailingSkippedEqualRows =
+    totalScannedRows > lastVisibleRow + 1 ? totalScannedRows - (lastVisibleRow + 1) : 0;
+  const trailingGapStartOffset =
+    trailingSkippedEqualRows > 0 ? (lastVisibleRow + 1) * bpr : 0;
+
+  const rows: HexDiffOnlyRowWeb[] = [];
+  for (const item of slice) {
+    const offset = item.rowIdx * bpr;
+    const [lb, rb] = await Promise.all([
+      offset < ls.size ? ls.read(offset, bpr) : Promise.resolve(new Uint8Array()),
+      offset < rs.size ? rs.read(offset, bpr) : Promise.resolve(new Uint8Array()),
+    ]);
+    rows.push({
+      offset,
+      leftBytes: Array.from(lb),
+      rightBytes: Array.from(rb),
+      hasDiff: item.hasDiff,
+      skippedEqualRows: item.skippedEqualRows,
+      gapStartOffset: item.gapStartOffset,
+    });
+  }
+
+  return {
+    bytesPerRow: bpr,
+    contextRows: ctx,
+    pageIndex: clampedPage,
+    maxRowsPerPage: perPage,
+    leftSize: ls.size,
+    rightSize: rs.size,
+    scannedBytes: scanLimit,
+    truncatedScan: truncated,
+    totalDiffRows: diffRowSet.size,
+    totalVisibleRows,
+    totalPages,
+    trailingSkippedEqualRows,
+    trailingGapStartOffset,
+    rows,
+  };
+}
+
+// ---------- Picture Compare Engine (Canvas 2D Pixel Diff + Replaced Color Pairs, B14) ----------
+
+export interface ColorReplacementPairWeb {
+  leftHex: string;
+  rightHex: string;
+  tolerance: number;
+}
+
+export interface ImageCompareExtraOptionsWeb {
+  replacedColors?: ColorReplacementPairWeb[];
+}
+
+export interface RgbaDiffBufferResultWeb {
+  width: number;
+  height: number;
+  diffRgba: Uint8ClampedArray;
+  totalPixels: number;
+  mismatchedPixels: number;
+  ignoredReplacedPixels: number;
+  mismatchPercent: number;
+  maxChannelDelta: number;
+  identical: boolean;
+  sameDimensions: boolean;
+  diffBbox: DiffBoundingBox | null;
+}
+
+/** Parses `#RGB`, `#RRGGBB`, or `#RRGGBBAA` (with or without leading `#`) into `[r, g, b]`. */
+export function parseHexColorWeb(hex: string): [number, number, number] | null {
+  const clean = (hex ?? '').trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    const r = Number.parseInt(clean[0] + clean[0], 16);
+    const g = Number.parseInt(clean[1] + clean[1], 16);
+    const b = Number.parseInt(clean[2] + clean[2], 16);
+    return [r, g, b];
+  }
+  if (/^[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$/.test(clean)) {
+    const r = Number.parseInt(clean.slice(0, 2), 16);
+    const g = Number.parseInt(clean.slice(2, 4), 16);
+    const b = Number.parseInt(clean.slice(4, 6), 16);
+    return [r, g, b];
+  }
+  return null;
+}
+
+/**
+ * Pure pixel-buffer comparator supporting per-channel tolerance, alpha ignoring, and
+ * `replacedColors` pairs (B14) — works headlessly in Node.js tests as well as Canvas 2D.
+ */
+export function compareRgbaBuffersWeb(
+  leftRgba: Uint8ClampedArray | Uint8Array,
+  leftW: number,
+  leftH: number,
+  rightRgba: Uint8ClampedArray | Uint8Array,
+  rightW: number,
+  rightH: number,
+  options: {
+    tolerance: number;
+    ignoreAlpha: boolean;
+    replacedColors?: ColorReplacementPairWeb[];
+  },
+): RgbaDiffBufferResultWeb {
+  const outW = Math.max(leftW, rightW, 1);
+  const outH = Math.max(leftH, rightH, 1);
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  const tolerance = Math.max(0, Math.min(255, Number(options.tolerance) || 0));
+  const ignoreAlpha = Boolean(options.ignoreAlpha);
+
+  interface ParsedColorPair {
+    lr: number;
+    lg: number;
+    lb: number;
+    rr: number;
+    rg: number;
+    rb: number;
+    tol: number;
+  }
+  const colorPairs: ParsedColorPair[] = [];
+  for (const pair of options.replacedColors ?? []) {
+    if (!pair) continue;
+    const lc = parseHexColorWeb(pair.leftHex);
+    const rc = parseHexColorWeb(pair.rightHex);
+    if (!lc || !rc) continue;
+    colorPairs.push({
+      lr: lc[0],
+      lg: lc[1],
+      lb: lc[2],
+      rr: rc[0],
+      rg: rc[1],
+      rb: rc[2],
+      tol: Math.max(0, Math.min(255, Math.floor(Number(pair.tolerance) || 0))),
+    });
+  }
+
+  let mismatched = 0;
+  let ignoredReplacedPixels = 0;
+  let maxDelta = 0;
+  let minX = outW;
+  let minY = outH;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      const di = (y * outW + x) * 4;
+      const inL = x < leftW && y < leftH;
+      const inR = x < rightW && y < rightH;
+      if (inL && inR) {
+        const li = (y * leftW + x) * 4;
+        const ri = (y * rightW + x) * 4;
+        const lr = leftRgba[li];
+        const lg = leftRgba[li + 1];
+        const lb = leftRgba[li + 2];
+        const la = leftRgba[li + 3];
+        const rr = rightRgba[ri];
+        const rg = rightRgba[ri + 1];
+        const rb = rightRgba[ri + 2];
+        const ra = rightRgba[ri + 3];
+
+        const dr = Math.abs(lr - rr);
+        const dg = Math.abs(lg - rg);
+        const db = Math.abs(lb - rb);
+        const da = ignoreAlpha ? 0 : Math.abs(la - ra);
+        const delta = Math.max(dr, dg, db, da);
+
+        let ignoredByColorPair = false;
+        if (delta > tolerance && colorPairs.length > 0) {
+          for (let p = 0; p < colorPairs.length; p++) {
+            const cp = colorPairs[p];
+            const lDist = Math.max(Math.abs(lr - cp.lr), Math.abs(lg - cp.lg), Math.abs(lb - cp.lb));
+            if (lDist > cp.tol) continue;
+            const rDist = Math.max(Math.abs(rr - cp.rr), Math.abs(rg - cp.rg), Math.abs(rb - cp.rb));
+            if (rDist <= cp.tol && (ignoreAlpha || da <= cp.tol)) {
+              ignoredByColorPair = true;
+              break;
+            }
+          }
+        }
+
+        if (ignoredByColorPair) {
+          ignoredReplacedPixels++;
+          const lum = (lr * 77 + lg * 150 + lb * 29) >> 8;
+          const m = Math.min(255, Math.floor(lum / 2) + 24);
+          out[di] = m;
+          out[di + 1] = m;
+          out[di + 2] = m;
+          out[di + 3] = 255;
+        } else if (delta > tolerance) {
+          if (delta > maxDelta) maxDelta = delta;
+          mismatched++;
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+          out[di] = Math.min(255, 160 + Math.round((delta * 95) / 255));
+          out[di + 1] = 36;
+          out[di + 2] = 56;
+          out[di + 3] = 255;
+        } else {
+          if (delta > maxDelta) maxDelta = delta;
+          const lum = (lr * 77 + lg * 150 + lb * 29) >> 8;
+          const m = Math.min(255, Math.floor(lum / 2) + 24);
+          out[di] = m;
+          out[di + 1] = m;
+          out[di + 2] = m;
+          out[di + 3] = 255;
+        }
+      } else if (!inL && !inR) {
+        out[di] = 0;
+        out[di + 1] = 0;
+        out[di + 2] = 0;
+        out[di + 3] = 0;
+      } else {
+        mismatched++;
+        maxDelta = 255;
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        out[di] = 56;
+        out[di + 1] = 189;
+        out[di + 2] = 248;
+        out[di + 3] = 255;
+      }
+    }
+  }
+
+  const totalPixels = outW * outH;
+  const sameDimensions = leftW === rightW && leftH === rightH;
+  const diffBbox: DiffBoundingBox | null =
+    mismatched > 0 && maxX >= minX && maxY >= minY
+      ? { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1, pixelCount: mismatched }
+      : null;
+
+  return {
+    width: outW,
+    height: outH,
+    diffRgba: out,
+    totalPixels,
+    mismatchedPixels: mismatched,
+    ignoredReplacedPixels,
+    mismatchPercent: totalPixels === 0 ? 0 : (mismatched / totalPixels) * 100,
+    maxChannelDelta: maxDelta,
+    identical: sameDimensions && mismatched === 0,
+    sameDimensions,
+    diffBbox,
+  };
+}
 
 function loadImg(url: string, label = ''): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -891,7 +1427,8 @@ export async function compareImagesWeb(
   rightPath: string,
   tolerance: number,
   ignoreAlpha: boolean,
-): Promise<ImageCompareResult> {
+  extraOptions?: ColorReplacementPairWeb[] | ImageCompareExtraOptionsWeb,
+): Promise<ImageCompareResult & { stats: ImageCompareResult['stats'] & { ignoredReplacedPixels?: number } }> {
   const [lInfo, rInfo] = await Promise.all([
     loadImageForCompareWeb(leftPath, 'left'),
     loadImageForCompareWeb(rightPath, 'right'),
@@ -924,74 +1461,24 @@ export async function compareImagesWeb(
       ),
     );
   }
+
+  const replacedColors = Array.isArray(extraOptions)
+    ? extraOptions
+    : extraOptions?.replacedColors;
+  const diffRes = compareRgbaBuffersWeb(
+    lData.data,
+    lImg.naturalWidth,
+    lImg.naturalHeight,
+    rData.data,
+    rImg.naturalWidth,
+    rImg.naturalHeight,
+    { tolerance, ignoreAlpha, replacedColors },
+  );
+
   const out = dCtx.createImageData(outW, outH);
-
-  let mismatched = 0;
-  let maxDelta = 0;
-  let minX = outW;
-  let minY = outH;
-  let maxX = -1;
-  let maxY = -1;
-
-  for (let y = 0; y < outH; y++) {
-    for (let x = 0; x < outW; x++) {
-      const di = (y * outW + x) * 4;
-      const inL = x < lImg.naturalWidth && y < lImg.naturalHeight;
-      const inR = x < rImg.naturalWidth && y < rImg.naturalHeight;
-      if (inL && inR) {
-        const li = (y * lImg.naturalWidth + x) * 4;
-        const ri = (y * rImg.naturalWidth + x) * 4;
-        const dr = Math.abs(lData.data[li] - rData.data[ri]);
-        const dg = Math.abs(lData.data[li + 1] - rData.data[ri + 1]);
-        const db = Math.abs(lData.data[li + 2] - rData.data[ri + 2]);
-        const da = ignoreAlpha ? 0 : Math.abs(lData.data[li + 3] - rData.data[ri + 3]);
-        const delta = Math.max(dr, dg, db, da);
-        if (delta > maxDelta) maxDelta = delta;
-        if (delta > tolerance) {
-          mismatched++;
-          if (x < minX) minX = x;
-          if (y < minY) minY = y;
-          if (x > maxX) maxX = x;
-          if (y > maxY) maxY = y;
-          out.data[di] = Math.min(255, 160 + Math.round((delta * 95) / 255));
-          out.data[di + 1] = 36;
-          out.data[di + 2] = 56;
-          out.data[di + 3] = 255;
-        } else {
-          const lum = (lData.data[li] * 77 + lData.data[li + 1] * 150 + lData.data[li + 2] * 29) >> 8;
-          const m = Math.min(255, Math.floor(lum / 2) + 24);
-          out.data[di] = m;
-          out.data[di + 1] = m;
-          out.data[di + 2] = m;
-          out.data[di + 3] = 255;
-        }
-      } else if (!inL && !inR) {
-        out.data[di] = 0;
-        out.data[di + 1] = 0;
-        out.data[di + 2] = 0;
-        out.data[di + 3] = 0;
-      } else {
-        mismatched++;
-        maxDelta = 255;
-        if (x < minX) minX = x;
-        if (y < minY) minY = y;
-        if (x > maxX) maxX = x;
-        if (y > maxY) maxY = y;
-        out.data[di] = 56;
-        out.data[di + 1] = 189;
-        out.data[di + 2] = 248;
-        out.data[di + 3] = 255;
-      }
-    }
-  }
+  out.data.set(diffRes.diffRgba);
   dCtx.putImageData(out, 0, 0);
 
-  const totalPixels = outW * outH;
-  const sameDimensions = lImg.naturalWidth === rImg.naturalWidth && lImg.naturalHeight === rImg.naturalHeight;
-  const diffBbox: DiffBoundingBox | null =
-    mismatched > 0 && maxX >= minX && maxY >= minY
-      ? { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1, pixelCount: mismatched }
-      : null;
   return {
     left: {
       path: leftPath,
@@ -1015,13 +1502,14 @@ export async function compareImagesWeb(
     },
     diffDataUrl: diffCanvas.toDataURL('image/png'),
     stats: {
-      totalPixels,
-      mismatchedPixels: mismatched,
-      mismatchPercent: totalPixels === 0 ? 0 : (mismatched / totalPixels) * 100,
-      maxChannelDelta: maxDelta,
-      identical: sameDimensions && mismatched === 0,
-      sameDimensions,
-      diffBbox,
+      totalPixels: diffRes.totalPixels,
+      mismatchedPixels: diffRes.mismatchedPixels,
+      mismatchPercent: diffRes.mismatchPercent,
+      maxChannelDelta: diffRes.maxChannelDelta,
+      identical: diffRes.identical,
+      sameDimensions: diffRes.sameDimensions,
+      diffBbox: diffRes.diffBbox,
+      ignoredReplacedPixels: diffRes.ignoredReplacedPixels,
     },
   };
 }

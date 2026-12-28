@@ -1,8 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { htmlLangTag, isRtlLocale, localeTag, matchLocaleTag, t, tr as trIpc, type Locale } from '../i18n';
 import type {
+  AlignmentOverridePref,
+  AlignmentOverrideRule,
   AppInfoDto,
   AppPreferences,
+  ArchiveCompareMode,
   ArchiveWriteSummary,
   AuditLogEntry,
   AuditVerifyReport,
@@ -11,15 +14,23 @@ import type {
   BatchRenameReport,
   BinaryStructureReport,
   CliLaunchArgs,
+  CloudOAuthStartRequest,
+  CloudOAuthTokenSet,
+  ColorReplacementPair,
+  ConvertedFileResult,
   CopyToFolderReport,
+  DelimitedIgnoreRule,
   DemoPathsDto,
+  DiffColorPalette,
   DirectoryPatchResult,
   DuplicateGroup,
   EffectivePolicyDto,
   ExternalImportSummaryDto,
+  FileFormatConversionRule,
   FileInfoCompare,
   FolderCompareOptions,
   FolderCompareResult,
+  FolderEntryNode,
   FolderFilterPreset,
   FolderMergePlan,
   FolderMergeReport,
@@ -34,19 +45,29 @@ import type {
   HexAlignedScan,
   HexAlignedScanOptions,
   HexBytePatch,
+  HexDiffOnlyPage,
+  HexDiffOnlyRow,
   HexDiffRange,
   HexDualSlice,
   HexEditOp,
   HexEditResult,
   HexPageResult,
+  HexReplaceReport,
   HexScanOptions,
   HexScanSummary,
+  HexSearchMode,
+  HuaweiIapProduct,
+  HuaweiIapPurchaseResult,
+  HuaweiIapQueryResult,
+  HuaweiIapRestoreResult,
+  HuaweiIapStatusDto,
   IdeIntegrationSnippetDto,
   IdeVcsIntegrationReport,
   IdeVcsToolStatus,
   ImageAlignResult,
   ImageCompareOptions,
   ImageCompareResult,
+  ImageDiffStats,
   ImageMetadataCompare,
   KnownHostEntry,
   LargeTextEditSummary,
@@ -56,17 +77,36 @@ import type {
   LargeTextWindowPair,
   LicenseImportIntent,
   LicenseStatusDto,
+  LineDetailAlignment,
+  LineDetailByte,
+  LineDetailChar,
+  LinkedHtmlReportResult,
+  ManualAlignmentPair,
   MergeOptions,
   NestedArchiveEntry,
   OcrEngineInfo,
   OcrResult,
   PatchApplyOptions,
   PatchApplyResult,
+  PatchVisualFile,
+  PatchVisualFileStatus,
+  PatchVisualHunk,
+  PatchVisualPreview,
+  PatchVisualRow,
   PdfDocumentInfo,
   PdfPageVisualDiff,
   PortableDeviceInfo,
+  RegCompareResult,
+  RegDiffStatus,
+  RegDocument,
+  RegEditOp,
+  RegKeyNode,
+  RegValueDiffRow,
+  RegValueEntry,
+  RegValueType,
   RemoteEntry,
   RemoteProfile,
+  RemoteProtocol,
   RemoteSecret,
   RemoteSyncDirection,
   RemoteTestResult,
@@ -98,11 +138,81 @@ import type {
   TextDiffOptions,
   TextDiffResult,
   TextFileDocument,
+  TextFileDto,
   TextFileStats,
   TextReadOptions,
+  ThreeWayAlignmentAnchor,
+  ThreeWayMergeOptions,
   ThreeWayMergeResult,
+  TwoWayMergeChoice,
+  TwoWayMergeHunk,
+  TwoWayMergeHunkKind,
+  TwoWayMergeResult,
   UnifiedPatch,
+  ZipBatchOp,
+  ZipMutationReport,
 } from './types';
+
+export type {
+  AlignmentOverridePref,
+  AlignmentOverrideRule,
+  AppPreferences,
+  ArchiveCompareMode,
+  CloudOAuthStartRequest,
+  CloudOAuthTokenSet,
+  ColorReplacementPair,
+  ConvertedFileResult,
+  DelimitedIgnoreRule,
+  DiffColorPalette,
+  FileFormatConversionRule,
+  FolderCompareOptions,
+  FolderEntryNode,
+  HexDiffOnlyPage,
+  HexDiffOnlyRow,
+  HexReplaceReport,
+  HexSearchMode,
+  HuaweiIapProduct,
+  HuaweiIapPurchaseResult,
+  HuaweiIapQueryResult,
+  HuaweiIapRestoreResult,
+  HuaweiIapStatusDto,
+  ImageCompareOptions,
+  ImageDiffStats,
+  LineDetailAlignment,
+  LineDetailByte,
+  LineDetailChar,
+  LinkedHtmlReportResult,
+  ManualAlignmentPair,
+  MergeOptions,
+  PatchVisualFile,
+  PatchVisualFileStatus,
+  PatchVisualHunk,
+  PatchVisualPreview,
+  PatchVisualRow,
+  RegCompareResult,
+  RegDiffStatus,
+  RegDocument,
+  RegEditOp,
+  RegKeyNode,
+  RegValueDiffRow,
+  RegValueEntry,
+  RegValueType,
+  RemoteProtocol,
+  RemoteSecret,
+  SessionKind,
+  TableCompareOptions,
+  TextDiffOptions,
+  TextFileDocument,
+  TextFileDto,
+  ThreeWayAlignmentAnchor,
+  ThreeWayMergeOptions,
+  TwoWayMergeChoice,
+  TwoWayMergeHunk,
+  TwoWayMergeHunkKind,
+  TwoWayMergeResult,
+  ZipBatchOp,
+  ZipMutationReport,
+};
 import {
   HARMONY_LICENSE_STORAGE_KEY,
   noncommercialLicenseStatus,
@@ -592,6 +702,14 @@ export async function detectSessionKind(
     });
   }
   const web = await loadWebEngine();
+  if (!basePath) {
+    const isReg = (p: string) => web.isRegFilePathWeb(p) || web.isLiveRegistryPathWeb(p);
+    const lt = leftPath.trim();
+    const rt = rightPath.trim();
+    if ((isReg(lt) && (!rt || isReg(rt))) || (!lt && isReg(rt))) {
+      return 'registryCompare';
+    }
+  }
   return web.detectSessionKindWeb(leftPath, rightPath, basePath ?? undefined);
 }
 
@@ -828,6 +946,40 @@ export async function readTextFile(
       }
     }
   }
+  if (/\.ipynb$/i.test(path.trim())) {
+    const store = web.loadStoreWeb();
+    const convs = store.preferences.fileFormatConverters;
+    const ipynbRule =
+      convs === undefined
+        ? { id: 'builtin-ipynb', name: 'Jupyter Notebook (.ipynb)', enabled: true, builtin: 'ipynb_code' }
+        : convs.find((r) => r.enabled && r.builtin === 'ipynb_code');
+    if (ipynbRule) {
+      try {
+        const rawDoc = await web.readTextFileWeb(path, 'UTF-8');
+        const converted = convertIpynbTextWeb(rawDoc.content);
+        const content = converted.content;
+        return {
+          ...rawDoc,
+          content,
+          encoding: 'UTF-8',
+          hasBom: false,
+          lineEnding: 'LF',
+          lineCount: content === '' ? 0 : content.split('\n').length,
+          language: converted.suggestedLanguage,
+          isBinary: false,
+          readOnly: true,
+          sourceFormat: ipynbRule.id,
+          extractionNote: trIpc(
+            `已通过转换规则「${ipynbRule.name}」提取可比对文本（只读保护原文件）`,
+            `Converted via '${ipynbRule.name}' (read-only to protect original file)`,
+          ),
+          convertedByRule: ipynbRule.name,
+        };
+      } catch {
+        // Fall through to raw text read if notebook JSON is malformed
+      }
+    }
+  }
   return web.readTextFileWeb(path, encodingOverride);
 }
 
@@ -867,12 +1019,56 @@ export async function mergeThreeWay(
   left: string,
   base: string,
   right: string,
+  options?: MergeOptions | null,
 ): Promise<ThreeWayMergeResult> {
   if (isTauriRuntime()) {
-    return invoke<ThreeWayMergeResult>('merge_three_way_cmd', { left, base, right });
+    return invoke<ThreeWayMergeResult>('merge_three_way_cmd', {
+      left,
+      base,
+      right,
+      options: options ?? null,
+    });
   }
   const web = await loadWebEngine();
-  return web.mergeThreeWayWeb(left, base, right);
+  return web.mergeThreeWayWeb(left, base, right, options ?? undefined);
+}
+
+export async function computeLineDetailAlignment(
+  leftLine: string,
+  rightLine: string,
+): Promise<LineDetailAlignment> {
+  if (isTauriRuntime()) {
+    return invoke<LineDetailAlignment>('compute_line_detail_alignment_cmd', {
+      leftLine,
+      rightLine,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.computeLineDetailAlignmentWeb(leftLine, rightLine);
+}
+
+export async function mergeTwoWayLines(
+  leftText: string,
+  rightText: string,
+  options?: Partial<TextDiffOptions> | null,
+): Promise<TwoWayMergeResult> {
+  if (isTauriRuntime()) {
+    return invoke<TwoWayMergeResult>('merge_two_way_lines_cmd', {
+      leftText,
+      rightText,
+      options: options ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.mergeTwoWayLinesWeb(leftText, rightText, options ?? undefined);
+}
+
+export async function buildPatchSideBySidePreview(patchText: string): Promise<PatchVisualPreview> {
+  if (isTauriRuntime()) {
+    return invoke<PatchVisualPreview>('build_patch_side_by_side_preview_cmd', { patchText });
+  }
+  const web = await loadWebEngine();
+  return web.buildPatchSideBySidePreviewWeb(patchText);
 }
 
 export async function parseUnifiedPatch(patchText: string): Promise<UnifiedPatch> {
@@ -2688,7 +2884,13 @@ export async function compareImagesEx(
     });
   }
   const web = await loadWebEngine();
-  return web.compareImagesWeb(leftPath, rightPath, options.tolerance, options.ignoreAlpha);
+  return web.compareImagesWeb(leftPath, rightPath, options.tolerance, options.ignoreAlpha, {
+    replacedColors: options.replacedColors?.map((c) => ({
+      leftHex: c.leftHex,
+      rightHex: c.rightHex,
+      tolerance: c.tolerance ?? 0,
+    })),
+  });
 }
 
 export async function autoAlignImages(
@@ -2813,7 +3015,7 @@ export async function mergeThreeWayEx(
     });
   }
   const web = await loadWebEngine();
-  return web.mergeThreeWayWeb(left, base, right);
+  return web.mergeThreeWayWeb(left, base, right, options);
 }
 
 export async function exportThreeWayMergeHtml(
@@ -3370,4 +3572,494 @@ export async function configureIdeVcsTool(
     );
   }
   return invoke<IdeVcsToolStatus>('configure_ide_vcs_tool_cmd', { toolId, enable });
+}
+
+// ============================================================================
+// ClearDiff v1.9.0 APIs: Bulk Archive Ops, File Converters, Registry Compare,
+// Cross-Dir Move, Linked Folder HTML Report, Table XLSX Export,
+// Hex Find/Replace & Diff-Only Fold View, Cloud OAuth PKCE & Huawei IAP
+// ============================================================================
+
+export async function applyArchiveBatchOps(
+  targetArchive: string,
+  ops: ZipBatchOp[],
+): Promise<ZipMutationReport> {
+  if (isTauriRuntime()) {
+    return invoke<ZipMutationReport>('apply_archive_batch_ops_cmd', {
+      targetArchive,
+      ops,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '压缩包批量原子写入仅在桌面客户端中提供',
+      'Bulk atomic archive write-back requires the desktop client',
+    ),
+  );
+}
+
+function convertIpynbTextWeb(rawText: string): { content: string; suggestedLanguage: string } {
+  const clean = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+  const root = JSON.parse(clean) as {
+    cells?: Array<{ cell_type?: string; source?: string | string[] }>;
+    metadata?: { kernelspec?: { language?: string }; language_info?: { name?: string } };
+  };
+  if (!Array.isArray(root?.cells)) {
+    throw new Error(
+      trIpc('无效的 .ipynb 文件：缺少 cells 数组', 'Invalid .ipynb file: missing cells array'),
+    );
+  }
+  const rawLang = String(
+    root.metadata?.kernelspec?.language || root.metadata?.language_info?.name || 'python',
+  )
+    .trim()
+    .toLowerCase();
+  const langMap: Record<string, string> = {
+    python: 'python',
+    python3: 'python',
+    py: 'python',
+    typescript: 'typescript',
+    ts: 'typescript',
+    javascript: 'javascript',
+    js: 'javascript',
+    sql: 'sql',
+    bash: 'shell',
+    sh: 'shell',
+    shell: 'shell',
+  };
+  const suggestedLanguage = langMap[rawLang] || 'python';
+  const parts: string[] = [];
+  for (const cell of root.cells) {
+    const kind = String(cell?.cell_type || 'code').toLowerCase();
+    const hdr =
+      kind === 'markdown'
+        ? '# %% [markdown]'
+        : kind === 'raw'
+          ? '# %% [raw]'
+          : '# %% [code]';
+    const srcRaw = Array.isArray(cell?.source)
+      ? cell.source.join('')
+      : typeof cell?.source === 'string'
+        ? cell.source
+        : '';
+    const src = srcRaw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    parts.push(src ? `${hdr}\n${src.endsWith('\n') ? src : `${src}\n`}` : `${hdr}\n`);
+  }
+  return { content: parts.join('\n'), suggestedLanguage };
+}
+
+export async function previewExternalConversion(
+  path: string,
+  rule?: FileFormatConversionRule | null,
+): Promise<ConvertedFileResult | null> {
+  if (isTauriRuntime()) {
+    return invoke<ConvertedFileResult | null>('preview_external_conversion_cmd', {
+      path,
+      rule: rule ?? null,
+    });
+  }
+  const isIpynb =
+    rule?.builtin === 'ipynb_code' || (!rule && /\.ipynb$/i.test(path.trim()));
+  if (isIpynb) {
+    const started = Date.now();
+    const web = await loadWebEngine();
+    const doc = await web.readTextFileWeb(path, 'UTF-8');
+    const converted = convertIpynbTextWeb(doc.content);
+    return {
+      ruleId: rule?.id || 'builtin-ipynb',
+      ruleName: rule?.name || 'Jupyter Notebook (.ipynb)',
+      content: converted.content,
+      suggestedLanguage: converted.suggestedLanguage,
+      truncated: false,
+      elapsedMs: Math.max(0, Date.now() - started),
+    };
+  }
+  if (rule && !rule.builtin) {
+    throw new Error(
+      trIpc(
+        '外部命令行格式转换器仅在桌面客户端中提供',
+        'External CLI file format converters require the desktop client',
+      ),
+    );
+  }
+  return null;
+}
+
+export async function compareRegistrySources(
+  leftSource: string,
+  rightSource: string,
+  maxDepth?: number | null,
+): Promise<RegCompareResult> {
+  if (isTauriRuntime()) {
+    return invoke<RegCompareResult>('compare_registry_sources_cmd', {
+      leftSource,
+      rightSource,
+      maxDepth: maxDepth ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.compareRegistryFilesWeb(leftSource, rightSource);
+}
+
+export async function applyRegEdits(target: string, ops: RegEditOp[]): Promise<number> {
+  if (isTauriRuntime()) {
+    const normalizedOps = ops.map((op) => ({
+      keyPath: op.keyPath,
+      valueName: op.valueName ?? '',
+      valueType: op.valueType ?? 'string',
+      dataDisplay: op.dataDisplay ?? '',
+      deleteValue: Boolean(op.deleteValue),
+      deleteKey: Boolean(op.deleteKey),
+    }));
+    return invoke<number>('apply_reg_edits_cmd', {
+      target,
+      ops: normalizedOps,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.applyRegEditsToFileWeb(target, ops);
+}
+
+export async function listLiveRegistryHives(): Promise<string[]> {
+  if (isTauriRuntime()) {
+    return invoke<string[]>('list_live_registry_hives_cmd');
+  }
+  return [];
+}
+
+export async function movePath(src: string, dst: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke('move_path_cmd', { src, dst });
+    return;
+  }
+  const web = await loadWebEngine();
+  await web.movePathWeb(src, dst);
+}
+
+export async function exportLinkedFolderHtmlReport(
+  result: FolderCompareResult,
+  locale?: string | null,
+  maxFileReports?: number | null,
+): Promise<LinkedHtmlReportResult | null> {
+  if (isTauriRuntime()) {
+    return invoke<LinkedHtmlReportResult | null>('export_linked_folder_html_report_cmd', {
+      result,
+      locale: locale ?? localeTag(),
+      maxFileReports: maxFileReports ?? null,
+    });
+  }
+  const title = `${result.leftRoot} vs ${result.rightRoot}`;
+  const html = await exportFolderDiffHtml(title, result);
+  const defaultName = `cleardiff-folder-report-${new Date().toISOString().slice(0, 10)}.html`;
+  const saved = await saveExportReport(defaultName, html, 'HTML Report', ['html']);
+  if (!saved) return null;
+  return {
+    indexHtmlPath: saved,
+    filesDirPath: '',
+    generatedFileReports: 0,
+    skippedBinaryOrLarge: 0,
+    skippedOverCap: 0,
+    totalEntries: result.entries.length,
+  };
+}
+
+export async function exportTableAsXlsx(
+  sourcePath: string,
+  sheetName?: string | null,
+  edits: TableStructuralEdit[] = [],
+): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('export_table_as_xlsx_cmd', {
+      sourcePath,
+      sheetName: sheetName ?? null,
+      edits,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '将表格导出另存为 .xlsx 工作簿仅在桌面客户端中提供',
+      'Exporting tables to .xlsx workbooks requires the desktop client',
+    ),
+  );
+}
+
+export async function findAndReplaceHex(
+  path: string,
+  findPattern: string,
+  replacePattern: string,
+  mode: HexSearchMode = 'hex',
+  replaceAll = false,
+  maxReplacements?: number | null,
+): Promise<HexReplaceReport> {
+  if (isTauriRuntime()) {
+    return invoke<HexReplaceReport>('find_and_replace_hex_cmd', {
+      path,
+      findPattern,
+      replacePattern,
+      mode,
+      replaceAll,
+      maxReplacements: maxReplacements ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.findAndReplaceHexWeb(path, findPattern, replacePattern, {
+    mode,
+    replaceAll,
+    maxReplacements: maxReplacements ?? undefined,
+  });
+}
+
+export async function readHexDiffOnlyPage(
+  leftPath: string,
+  rightPath: string,
+  bytesPerRow = 16,
+  contextRows = 2,
+  pageIndex = 0,
+  maxRowsPerPage = 256,
+  archivePassword?: string | null,
+): Promise<HexDiffOnlyPage> {
+  if (isTauriRuntime()) {
+    return invoke<HexDiffOnlyPage>('read_hex_diff_only_page_cmd', {
+      leftPath,
+      rightPath,
+      bytesPerRow,
+      contextRows,
+      pageIndex,
+      maxRowsPerPage,
+      archivePassword: archivePassword ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.readHexDiffOnlyPageWeb(
+    leftPath,
+    rightPath,
+    bytesPerRow,
+    contextRows,
+    pageIndex,
+    maxRowsPerPage,
+  );
+}
+
+export async function startCloudOAuthLogin(
+  req: CloudOAuthStartRequest,
+): Promise<CloudOAuthTokenSet> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) {
+    throw new Error(
+      trIpc(
+        '云盘浏览器 OAuth 授权登录仅在桌面客户端中提供',
+        'Cloud browser OAuth login is available in the desktop client only',
+      ),
+    );
+  }
+  return invoke<CloudOAuthTokenSet>('start_cloud_oauth_login_cmd', { req });
+}
+
+export async function refreshCloudOAuthToken(
+  provider: RemoteProtocol,
+  clientId: string,
+  refreshToken: string,
+  clientSecret?: string | null,
+  tokenEndpointOverride?: string | null,
+): Promise<CloudOAuthTokenSet> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) {
+    throw new Error(
+      trIpc(
+        '云盘 OAuth 令牌刷新仅在桌面客户端中提供',
+        'Cloud OAuth token refresh is available in the desktop client only',
+      ),
+    );
+  }
+  return invoke<CloudOAuthTokenSet>('refresh_cloud_oauth_token_cmd', {
+    provider,
+    clientId,
+    clientSecret: clientSecret ?? null,
+    refreshToken,
+    tokenEndpointOverride: tokenEndpointOverride ?? null,
+  });
+}
+
+// ============================================================================
+// HarmonyOS PC Huawei IAP JSProxy Wrappers (A7)
+// ============================================================================
+
+const HUAWEI_IAP_PRO_YEARLY_ID = 'cn.fwpt.cleardiff.pro.yearly';
+const HUAWEI_IAP_PRO_LIFETIME_ID = 'cn.fwpt.cleardiff.pro.lifetime';
+
+function getHarmonyIapBridge(): HarmonyBridgeApi | null {
+  const primary = getHarmonyBridge();
+  if (primary) return primary;
+  if (typeof window !== 'undefined') {
+    const alias = (window as Window & { ClearDiffHarmonyBridge?: HarmonyBridgeApi })
+      .ClearDiffHarmonyBridge;
+    if (alias && typeof alias === 'object') return alias;
+  }
+  return null;
+}
+
+export async function getHuaweiIapStatus(): Promise<HuaweiIapStatusDto> {
+  const bridge = getHarmonyIapBridge();
+  if (bridge && typeof bridge.getHuaweiIapStatus === 'function') {
+    try {
+      const raw = bridge.getHuaweiIapStatus();
+      const parsed = JSON.parse(raw) as Partial<HuaweiIapStatusDto>;
+      return {
+        enabled: Boolean(parsed.enabled),
+        status: typeof parsed.status === 'string' ? parsed.status : 'iap_disabled',
+        proYearlyId:
+          typeof parsed.proYearlyId === 'string' && parsed.proYearlyId
+            ? parsed.proYearlyId
+            : HUAWEI_IAP_PRO_YEARLY_ID,
+        proLifetimeId:
+          typeof parsed.proLifetimeId === 'string' && parsed.proLifetimeId
+            ? parsed.proLifetimeId
+            : HUAWEI_IAP_PRO_LIFETIME_ID,
+        message: typeof parsed.message === 'string' ? parsed.message : '',
+      };
+    } catch (err) {
+      return {
+        enabled: false,
+        status: 'error',
+        proYearlyId: HUAWEI_IAP_PRO_YEARLY_ID,
+        proLifetimeId: HUAWEI_IAP_PRO_LIFETIME_ID,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  return {
+    enabled: false,
+    status: 'unavailable',
+    proYearlyId: HUAWEI_IAP_PRO_YEARLY_ID,
+    proLifetimeId: HUAWEI_IAP_PRO_LIFETIME_ID,
+    message: trIpc(
+      '华为应用内购买仅在鸿蒙电脑端可用',
+      'Huawei In-App Purchases are available on HarmonyOS PC only',
+    ),
+  };
+}
+
+export async function listHuaweiIapProducts(): Promise<HuaweiIapQueryResult> {
+  const bridge = getHarmonyIapBridge();
+  if (bridge && typeof bridge.listHuaweiIapProducts === 'function') {
+    try {
+      const raw = await bridge.listHuaweiIapProducts();
+      const parsed = JSON.parse(raw) as Partial<HuaweiIapQueryResult>;
+      return {
+        ok: Boolean(parsed.ok),
+        enabled: Boolean(parsed.enabled),
+        status: typeof parsed.status === 'string' ? parsed.status : 'iap_disabled',
+        products: Array.isArray(parsed.products) ? parsed.products : [],
+        message: typeof parsed.message === 'string' ? parsed.message : '',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        enabled: false,
+        status: 'error',
+        products: [],
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  return {
+    ok: false,
+    enabled: false,
+    status: 'unavailable',
+    products: [],
+    message: trIpc(
+      '华为应用内购买仅在鸿蒙电脑端可用',
+      'Huawei In-App Purchases are available on HarmonyOS PC only',
+    ),
+  };
+}
+
+export async function purchaseHuaweiIapProduct(
+  productId: string,
+  developerPayload = '',
+): Promise<HuaweiIapPurchaseResult> {
+  const bridge = getHarmonyIapBridge();
+  if (bridge && typeof bridge.purchaseHuaweiIapProduct === 'function') {
+    try {
+      const raw = await bridge.purchaseHuaweiIapProduct(productId, developerPayload);
+      const parsed = JSON.parse(raw) as Partial<HuaweiIapPurchaseResult>;
+      return {
+        ok: Boolean(parsed.ok),
+        enabled: Boolean(parsed.enabled),
+        status: typeof parsed.status === 'string' ? parsed.status : 'iap_disabled',
+        productId: typeof parsed.productId === 'string' ? parsed.productId : productId,
+        purchaseToken: typeof parsed.purchaseToken === 'string' ? parsed.purchaseToken : '',
+        purchaseOrderId: typeof parsed.purchaseOrderId === 'string' ? parsed.purchaseOrderId : '',
+        jwsPurchaseOrder:
+          typeof parsed.jwsPurchaseOrder === 'string' ? parsed.jwsPurchaseOrder : '',
+        jwsSubscriptionStatus:
+          typeof parsed.jwsSubscriptionStatus === 'string' ? parsed.jwsSubscriptionStatus : '',
+        message: typeof parsed.message === 'string' ? parsed.message : '',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        enabled: false,
+        status: 'error',
+        productId,
+        purchaseToken: '',
+        purchaseOrderId: '',
+        jwsPurchaseOrder: '',
+        jwsSubscriptionStatus: '',
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  return {
+    ok: false,
+    enabled: false,
+    status: 'unavailable',
+    productId,
+    purchaseToken: '',
+    purchaseOrderId: '',
+    jwsPurchaseOrder: '',
+    jwsSubscriptionStatus: '',
+    message: trIpc(
+      '华为应用内购买仅在鸿蒙电脑端可用',
+      'Huawei In-App Purchases are available on HarmonyOS PC only',
+    ),
+  };
+}
+
+export async function restoreHuaweiIapPurchases(): Promise<HuaweiIapRestoreResult> {
+  const bridge = getHarmonyIapBridge();
+  if (bridge && typeof bridge.restoreHuaweiIapPurchases === 'function') {
+    try {
+      const raw = await bridge.restoreHuaweiIapPurchases();
+      const parsed = JSON.parse(raw) as Partial<HuaweiIapRestoreResult>;
+      return {
+        ok: Boolean(parsed.ok),
+        enabled: Boolean(parsed.enabled),
+        status: typeof parsed.status === 'string' ? parsed.status : 'iap_disabled',
+        restoredProductIds: Array.isArray(parsed.restoredProductIds)
+          ? parsed.restoredProductIds
+          : [],
+        jwsReceipts: Array.isArray(parsed.jwsReceipts) ? parsed.jwsReceipts : [],
+        message: typeof parsed.message === 'string' ? parsed.message : '',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        enabled: false,
+        status: 'error',
+        restoredProductIds: [],
+        jwsReceipts: [],
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  return {
+    ok: false,
+    enabled: false,
+    status: 'unavailable',
+    restoredProductIds: [],
+    jwsReceipts: [],
+    message: trIpc(
+      '华为应用内购买仅在鸿蒙电脑端可用',
+      'Huawei In-App Purchases are available on HarmonyOS PC only',
+    ),
+  };
 }

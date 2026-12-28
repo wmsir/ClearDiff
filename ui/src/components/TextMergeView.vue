@@ -5,7 +5,15 @@ import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMe
 import { t, tr } from '../i18n';
 import { exportThreeWayMergeHtml, mergeThreeWayEx, pickFile, readTextFile, saveExportReport, saveFileDialog, saveTextFile } from '../api/ipc';
 import { isDocumentPath, plainExportName } from '../utils/documentKinds';
-import type { InlineSpan, MergeHunk, MergeResolution, SessionKind, ThreeWayMergeResult } from '../api/types';
+import type {
+  InlineSpan,
+  MergeHunk,
+  MergeOptions,
+  MergeResolution,
+  SessionKind,
+  ThreeWayAlignmentAnchor,
+  ThreeWayMergeResult,
+} from '../api/types';
 import { basename, countLines, detectLanguage, highlightCodeLine } from '../utils/format';
 import { appConfirm } from '../composables/useAppDialog';
 import {
@@ -100,6 +108,96 @@ const localWordWrap = ref(Boolean(props.wordWrap));
 const mergeIgnoreCase = ref(false);
 const mergeIgnoreWhitespace = ref(false);
 const showLineNums = computed(() => props.showLineNumbers !== false);
+
+// ---------- 3-Way Manual Block Alignment Anchors (B9) ----------
+const manualAnchors = ref<ThreeWayAlignmentAnchor[]>([]);
+const showAnchorBar = ref(false);
+const anchorLeftInput = ref('');
+const anchorBaseInput = ref('');
+const anchorRightInput = ref('');
+
+function parsePositiveLineOpt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(n) || n < 1) return null;
+  return n;
+}
+
+function addManualAnchorFromInputs() {
+  const leftLine = parsePositiveLineOpt(anchorLeftInput.value);
+  const baseLine = parsePositiveLineOpt(anchorBaseInput.value);
+  const rightLine = parsePositiveLineOpt(anchorRightInput.value);
+  const filledCount = (leftLine != null ? 1 : 0) + (baseLine != null ? 1 : 0) + (rightLine != null ? 1 : 0);
+  if (filledCount < 2) {
+    emit(
+      'notify',
+      tr('请至少在两栏输入有效的正整数行号（1 起始）', 'Enter at least two valid 1-based line numbers'),
+      'info',
+    );
+    return;
+  }
+  upsertThreeWayAnchor({ baseLine, leftLine, rightLine });
+  anchorLeftInput.value = '';
+  anchorBaseInput.value = '';
+  anchorRightInput.value = '';
+}
+
+function upsertThreeWayAnchor(anchor: ThreeWayAlignmentAnchor) {
+  const next = manualAnchors.value.filter(
+    (a) =>
+      !(
+        (a.baseLine ?? null) === (anchor.baseLine ?? null) &&
+        (a.leftLine ?? null) === (anchor.leftLine ?? null) &&
+        (a.rightLine ?? null) === (anchor.rightLine ?? null)
+      ),
+  );
+  next.push({
+    baseLine: anchor.baseLine ?? null,
+    leftLine: anchor.leftLine ?? null,
+    rightLine: anchor.rightLine ?? null,
+  });
+  next.sort(
+    (a, b) =>
+      (a.baseLine ?? a.leftLine ?? a.rightLine ?? 0) -
+      (b.baseLine ?? b.leftLine ?? b.rightLine ?? 0),
+  );
+  manualAnchors.value = next;
+  void recomputeMerge();
+  emit(
+    'notify',
+    `${tr('已添加手动对齐锚点', 'Added alignment anchor')}: L${anchor.leftLine ?? '-'} · B${anchor.baseLine ?? '-'} · R${anchor.rightLine ?? '-'}`,
+    'success',
+  );
+}
+
+function pinHunkStartAnchor(hunk: MergeHunk) {
+  showAnchorBar.value = true;
+  upsertThreeWayAnchor({
+    leftLine: hunk.leftStart >= 1 ? hunk.leftStart : null,
+    baseLine: hunk.baseStart >= 1 ? hunk.baseStart : null,
+    rightLine: hunk.rightStart >= 1 ? hunk.rightStart : null,
+  });
+}
+
+function pickLineForAnchor(side: 'left' | 'base' | 'right', lineNo: number) {
+  if (!showAnchorBar.value) return;
+  if (side === 'left') anchorLeftInput.value = String(lineNo);
+  else if (side === 'base') anchorBaseInput.value = String(lineNo);
+  else anchorRightInput.value = String(lineNo);
+}
+
+function removeManualAnchor(idx: number) {
+  manualAnchors.value = manualAnchors.value.filter((_, i) => i !== idx);
+  void recomputeMerge();
+}
+
+function clearManualAnchors() {
+  if (manualAnchors.value.length === 0) return;
+  manualAnchors.value = [];
+  void recomputeMerge();
+  emit('notify', tr('已清除全部手动对齐锚点', 'Cleared all alignment anchors'), 'info');
+}
 
 // ---------- Syntax Highlighting (safe single-pass LRU cache) ----------
 const mergeLang = computed<string>(() => {
@@ -710,10 +808,14 @@ async function loadAllAndMerge(promptIfDirty = false) {
 async function recomputeMerge(existingSeq?: number) {
   const seq = existingSeq ?? ++mergeSeq;
   try {
-    const merged = await mergeThreeWayEx(leftText.value, baseText.value, rightText.value, {
+    const mergeOpts: MergeOptions = {
       ignoreCase: mergeIgnoreCase.value,
       ignoreWhitespace: mergeIgnoreWhitespace.value,
-    });
+      ...(manualAnchors.value.length > 0
+        ? { manualAnchors: manualAnchors.value.map((a) => ({ ...a })) }
+        : {}),
+    };
+    const merged = await mergeThreeWayEx(leftText.value, baseText.value, rightText.value, mergeOpts);
     if (seq !== mergeSeq) return;
     result.value = merged;
     customOutputText.value = merged.mergedText;
@@ -1328,6 +1430,13 @@ async function swapLeftRight() {
   [leftText.value, rightText.value] = [rightText.value, leftText.value];
   [leftSourceFormat.value, rightSourceFormat.value] = [rightSourceFormat.value, leftSourceFormat.value];
   [leftExtractionNote.value, rightExtractionNote.value] = [rightExtractionNote.value, leftExtractionNote.value];
+  if (manualAnchors.value.length > 0) {
+    manualAnchors.value = manualAnchors.value.map((a) => ({
+      baseLine: a.baseLine ?? null,
+      leftLine: a.rightLine ?? null,
+      rightLine: a.leftLine ?? null,
+    }));
+  }
   emit('update-paths', leftPathIn.value, rightPathIn.value, basePathIn.value, outputPathIn.value);
   void recomputeMerge();
 }
@@ -1373,6 +1482,9 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if (ev.key === 'Escape' && mergeSearchOpen.value) {
     ev.preventDefault();
     closeMergeSearch(true);
+  } else if (ev.key === 'Escape' && showAnchorBar.value) {
+    ev.preventDefault();
+    showAnchorBar.value = false;
   }
 }
 
@@ -1518,6 +1630,17 @@ onBeforeUnmount(() => {
       <label class="tm-rule-check">
         <input v-model="mergeIgnoreWhitespace" type="checkbox" @change="recomputeMerge()" /> {{ t('wsAll') }}
       </label>
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: showAnchorBar || manualAnchors.length > 0 }"
+        data-testid="btn-merge-align-anchor"
+        :title="tr('通过手动对齐锚点固定左侧、基准、右侧对应行号以隔离区块', 'Pin (Left, Base, Right) line anchors to isolate merge segments')"
+        @click="showAnchorBar = !showAnchorBar"
+      >
+        📌 {{ tr('手动对齐锚点', 'Align Anchor') }}
+        <span v-if="manualAnchors.length > 0" class="anchor-count-pill">{{ manualAnchors.length }}</span>
+      </button>
       <button class="btn sm" :class="{ active: customOutputMode }" @click="customOutputMode = !customOutputMode">
         <Icon name="edit" :size="13" />
         {{ customOutputMode ? tr('返回块视图', 'Block Preview') : tr('自由编辑输出', 'Free Edit Output') }}
@@ -1586,6 +1709,84 @@ onBeforeUnmount(() => {
       <button class="btn xs" :disabled="mergeSearchMatches.length === 0" :aria-label="tr('上一个匹配', 'Previous match')" @click="jumpMergeSearch(-1, true)">↑</button>
       <button class="btn xs" :disabled="mergeSearchMatches.length === 0" :aria-label="tr('下一个匹配', 'Next match')" @click="jumpMergeSearch(1, true)">↓</button>
       <button class="btn xs" :aria-label="tr('关闭查找', 'Close search')" @click="closeMergeSearch(false)">×</button>
+    </div>
+
+    <!-- Manual Block Alignment Anchors Bar (B9) -->
+    <div v-if="showAnchorBar || manualAnchors.length > 0" class="merge-anchor-bar" data-testid="merge-anchor-bar">
+      <div v-if="showAnchorBar" class="merge-anchor-form">
+        <span class="anchor-bar-lbl">📌 {{ tr('手动对齐锚点', 'Align Anchor') }}:</span>
+        <label class="anchor-field">
+          <span>L</span>
+          <input
+            v-model="anchorLeftInput"
+            type="number"
+            min="1"
+            class="input mono anchor-num-in"
+            data-testid="input-anchor-left"
+            :placeholder="tr('左行', 'Left')"
+            @keydown.enter.prevent="addManualAnchorFromInputs"
+          />
+        </label>
+        <label class="anchor-field">
+          <span>B</span>
+          <input
+            v-model="anchorBaseInput"
+            type="number"
+            min="1"
+            class="input mono anchor-num-in"
+            data-testid="input-anchor-base"
+            :placeholder="tr('基准行', 'Base')"
+            @keydown.enter.prevent="addManualAnchorFromInputs"
+          />
+        </label>
+        <label class="anchor-field">
+          <span>R</span>
+          <input
+            v-model="anchorRightInput"
+            type="number"
+            min="1"
+            class="input mono anchor-num-in"
+            data-testid="input-anchor-right"
+            :placeholder="tr('右行', 'Right')"
+            @keydown.enter.prevent="addManualAnchorFromInputs"
+          />
+        </label>
+        <button
+          type="button"
+          class="btn sm primary"
+          data-testid="btn-add-merge-anchor"
+          @click="addManualAnchorFromInputs"
+        >
+          {{ tr('固定锚点', 'Pin Anchor') }}
+        </button>
+        <span class="anchor-hint">{{ tr('点击任意行号可自动填入', 'Click any line number to fill') }}</span>
+      </div>
+      <div v-if="manualAnchors.length > 0" class="merge-anchor-badges" data-testid="merge-anchor-badges">
+        <span
+          v-for="(anchor, idx) in manualAnchors"
+          :key="`${anchor.leftLine}-${anchor.baseLine}-${anchor.rightLine}-${idx}`"
+          class="anchor-badge mono"
+        >
+          L{{ anchor.leftLine ?? '-' }} · B{{ anchor.baseLine ?? '-' }} · R{{ anchor.rightLine ?? '-' }}
+          <button
+            type="button"
+            class="anchor-badge-rm"
+            :data-testid="`btn-remove-merge-anchor-${idx}`"
+            :aria-label="t('trRemove')"
+            @click="removeManualAnchor(idx)"
+          >
+            ×
+          </button>
+        </span>
+        <button
+          type="button"
+          class="btn xs ghost"
+          data-testid="btn-clear-merge-anchors"
+          @click="clearManualAnchors"
+        >
+          {{ tr('清除全部', 'Clear All') }}
+        </button>
+      </div>
     </div>
 
     <!-- Unsaved Merge Draft Recovery Banner -->
@@ -1705,6 +1906,15 @@ onBeforeUnmount(() => {
               <template v-else>{{ tr('双方一致修改', 'Both modified identically') }}</template>
             </span>
             <div class="mh-actions">
+              <button
+                type="button"
+                class="btn sm ghost"
+                data-testid="btn-pin-hunk-anchor"
+                :title="tr('将此块起始行固定为对齐锚点', 'Pin block start lines as alignment anchor')"
+                @click="pinHunkStartAnchor(hunk)"
+              >
+                📌
+              </button>
               <button class="btn sm" :class="{ active: hunk.resolution === 'takeLeft' }" @click="resolveHunk(hunk, 'takeLeft')">{{ t('takeLeft') }}</button>
               <button class="btn sm" :class="{ active: hunk.resolution === 'takeBase' }" @click="resolveHunk(hunk, 'takeBase')">{{ t('takeBase') }}</button>
               <button class="btn sm" :class="{ active: hunk.resolution === 'takeRight' }" @click="resolveHunk(hunk, 'takeRight')">{{ t('takeRight') }}</button>
@@ -1768,7 +1978,13 @@ onBeforeUnmount(() => {
             <div class="mh-pane left selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
               <template v-if="hunk.leftLines.length > 0">
                 <div v-for="(line, li) in hunk.leftLines" :key="li" class="mh-line" :class="{ 'no-ln': !showLineNums }">
-                  <span v-if="showLineNums" class="mh-ln">{{ hunk.leftStart + li }}</span>
+                  <span
+                    v-if="showLineNums"
+                    class="mh-ln"
+                    :class="{ pickable: showAnchorBar }"
+                    :title="showAnchorBar ? tr('点击填入左侧锚点行号', 'Click to fill Left anchor line') : undefined"
+                    @click="pickLineForAnchor('left', hunk.leftStart + li)"
+                  >{{ hunk.leftStart + li }}</span>
                   <span v-if="hunk.kind !== 'equal'" class="mh-code">
                     <span
                       v-for="(sp, si) in getHunkInlineSpans(hunk, 'left', li, line)"
@@ -1788,7 +2004,13 @@ onBeforeUnmount(() => {
             <div class="mh-pane base selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
               <template v-if="hunk.baseLines.length > 0">
                 <div v-for="(line, bi) in hunk.baseLines" :key="bi" class="mh-line" :class="{ 'no-ln': !showLineNums }">
-                  <span v-if="showLineNums" class="mh-ln">{{ hunk.baseStart + bi }}</span>
+                  <span
+                    v-if="showLineNums"
+                    class="mh-ln"
+                    :class="{ pickable: showAnchorBar }"
+                    :title="showAnchorBar ? tr('点击填入基准锚点行号', 'Click to fill Base anchor line') : undefined"
+                    @click="pickLineForAnchor('base', hunk.baseStart + bi)"
+                  >{{ hunk.baseStart + bi }}</span>
                   <span class="mh-code" v-html="renderMergeCode(line)" />
                 </div>
               </template>
@@ -1800,7 +2022,13 @@ onBeforeUnmount(() => {
             <div class="mh-pane right selectable" :class="{ wrap: localWordWrap, 'no-wrap': !localWordWrap }" :style="codePaneStyle">
               <template v-if="hunk.rightLines.length > 0">
                 <div v-for="(line, ri) in hunk.rightLines" :key="ri" class="mh-line" :class="{ 'no-ln': !showLineNums }">
-                  <span v-if="showLineNums" class="mh-ln">{{ hunk.rightStart + ri }}</span>
+                  <span
+                    v-if="showLineNums"
+                    class="mh-ln"
+                    :class="{ pickable: showAnchorBar }"
+                    :title="showAnchorBar ? tr('点击填入右侧锚点行号', 'Click to fill Right anchor line') : undefined"
+                    @click="pickLineForAnchor('right', hunk.rightStart + ri)"
+                  >{{ hunk.rightStart + ri }}</span>
                   <span v-if="hunk.kind !== 'equal'" class="mh-code">
                     <span
                       v-for="(sp, si) in getHunkInlineSpans(hunk, 'right', ri, line)"
@@ -2330,5 +2558,88 @@ onBeforeUnmount(() => {
 .merge-hunk-match-active {
   box-shadow: inset 0 0 0 2px var(--find-active-border);
   background: var(--find-active-bg);
+}
+.anchor-count-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+.merge-anchor-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.merge-anchor-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.anchor-bar-lbl {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.anchor-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.anchor-num-in {
+  width: 74px;
+  height: 24px;
+  font-size: 11.5px;
+}
+.anchor-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.merge-anchor-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.anchor-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+.anchor-badge-rm {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+.anchor-badge-rm:hover {
+  color: var(--diff-red);
+}
+.mh-ln.pickable {
+  cursor: pointer;
+}
+.mh-ln.pickable:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 </style>

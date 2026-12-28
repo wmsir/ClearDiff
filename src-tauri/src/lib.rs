@@ -1059,6 +1059,21 @@ pub fn run() {
             commands::storekit_entitlement_status_cmd,
             commands::detect_ide_vcs_integrations_cmd,
             commands::configure_ide_vcs_tool_cmd,
+            commands::apply_archive_batch_ops_cmd,
+            commands::preview_external_conversion_cmd,
+            commands::compare_registry_sources_cmd,
+            commands::apply_reg_edits_cmd,
+            commands::list_live_registry_hives_cmd,
+            commands::compute_line_detail_alignment_cmd,
+            commands::merge_two_way_lines_cmd,
+            commands::build_patch_side_by_side_preview_cmd,
+            commands::move_path_cmd,
+            commands::export_linked_folder_html_report_cmd,
+            commands::export_table_as_xlsx_cmd,
+            commands::find_and_replace_hex_cmd,
+            commands::read_hex_diff_only_page_cmd,
+            commands::start_cloud_oauth_login_cmd,
+            commands::refresh_cloud_oauth_token_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ClearDiff application");

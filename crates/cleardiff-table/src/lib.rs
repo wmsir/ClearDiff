@@ -1,3 +1,11 @@
+mod html_table;
+mod ods_json_edit;
+
+pub use html_table::{
+    decode_html_entities, load_html_table_from_text, parse_html_tables, ParsedHtmlTable,
+};
+pub use ods_json_edit::export_table_as_xlsx;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read as _, Write as _};
 use std::path::Path;
@@ -71,6 +79,11 @@ pub struct TableCompareOptions {
     /// instead of cached evaluated values, falling back to the cell value when no formula is present.
     #[serde(default)]
     pub compare_formulas: bool,
+    /// When `true`, deterministically sorts rows on both sides before diffing (by key columns if
+    /// specified, else lexicographically across all non-ignored columns; case-insensitive when
+    /// `ignore_case`) so reordered exports align cleanly.
+    #[serde(default)]
+    pub sort_before_compare: bool,
 }
 
 fn default_true() -> bool {
@@ -93,6 +106,7 @@ impl Default for TableCompareOptions {
             column_rules: Vec::new(),
             column_order: Vec::new(),
             compare_formulas: false,
+            sort_before_compare: false,
         }
     }
 }
@@ -280,7 +294,7 @@ fn detect_delimiter(sample: &str, explicit: Option<&str>) -> CoreResult<u8> {
     }
 }
 
-fn cell_data_to_string(cell: &Data) -> String {
+pub(crate) fn cell_data_to_string(cell: &Data) -> String {
     match cell {
         Data::Empty => String::new(),
         Data::String(s) => s.clone(),
@@ -467,7 +481,7 @@ fn load_json_table(text: &str) -> CoreResult<LoadedTable> {
     })
 }
 
-fn read_table_file_bounded(path: &Path, label: &str) -> CoreResult<Vec<u8>> {
+pub(crate) fn read_table_file_bounded(path: &Path, label: &str) -> CoreResult<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let mut raw = Vec::new();
     file.take(MAX_TABLE_FILE_BYTES.saturating_add(1))
@@ -568,7 +582,7 @@ fn check_xlsx_sheet_bounds(xml_head: &str) -> CoreResult<()> {
 /// Guards ZIP-based spreadsheet containers (`.xlsx`, `.xlsm`, `.xlsb`, `.ods`) against forged
 /// central-directory ZIP bombs and sparse-coordinate OOM sheets by streaming actual decompressed
 /// bytes and inspecting worksheet bounds before `calamine` allocates.
-fn verify_zip_spreadsheet_budget(path: &Path) -> CoreResult<()> {
+pub(crate) fn verify_zip_spreadsheet_budget(path: &Path) -> CoreResult<()> {
     let file = std::fs::File::open(path)?;
     let Ok(mut archive) = zip::ZipArchive::new(file) else {
         return Ok(());
@@ -761,7 +775,7 @@ fn load_sheet_from_workbook<RS: std::io::Read + std::io::Seek>(
     })
 }
 
-fn is_spreadsheet_ext(ext: &str) -> bool {
+pub(crate) fn is_spreadsheet_ext(ext: &str) -> bool {
     matches!(ext, "xlsx" | "xls" | "xlsm" | "xlsb" | "ods")
 }
 
@@ -831,6 +845,9 @@ pub fn load_table_file_with_options(
 
     let raw = read_table_file_bounded(path, "对比")?;
     let (text, _, _, _) = decode_bytes(&raw, None);
+    if html_table::is_html_ext(&ext) {
+        return html_table::load_html_table_from_text(&text, sheet_opt, has_header);
+    }
     load_table_from_text(&text, ext == "json", delimiter, has_header)
 }
 
@@ -1193,27 +1210,108 @@ fn make_row_signature(
 
 const KEYLESS_ALIGN_ROW_BUDGET: usize = 20_000;
 
+type IndexedRow<'a> = (usize, &'a Vec<String>);
+
+fn build_row_sort_key(
+    row: &[String],
+    columns: &[TableColumnInfo],
+    rule_lut: &[Option<&TableColumnRule>],
+    key_col_positions: &[usize],
+    is_left: bool,
+    opts: &TableCompareOptions,
+) -> Vec<String> {
+    let normalize = |ci: usize| -> String {
+        let col = &columns[ci];
+        let idx = if is_left {
+            col.left_index
+        } else {
+            col.right_index
+        };
+        let raw = idx
+            .and_then(|i| row.get(i))
+            .map(String::as_str)
+            .unwrap_or("");
+        let trimmed = if opts.ignore_whitespace {
+            raw.trim()
+        } else {
+            raw
+        };
+        let ic = rule_lut
+            .get(ci)
+            .copied()
+            .flatten()
+            .and_then(|r| r.ignore_case)
+            .unwrap_or(opts.ignore_case);
+        if ic {
+            if trimmed.is_ascii() {
+                trimmed.to_ascii_lowercase()
+            } else {
+                trimmed.to_lowercase()
+            }
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let mut key = Vec::with_capacity(columns.len() + key_col_positions.len());
+    for &ci in key_col_positions {
+        key.push(normalize(ci));
+    }
+    let mut added_non_ignored = false;
+    for (ci, col) in columns.iter().enumerate() {
+        if !col.ignored {
+            key.push(normalize(ci));
+            added_non_ignored = true;
+        }
+    }
+    if !added_non_ignored {
+        for ci in 0..columns.len() {
+            key.push(normalize(ci));
+        }
+    }
+    key
+}
+
+fn sort_indexed_rows<'a>(
+    rows: &mut Vec<IndexedRow<'a>>,
+    columns: &[TableColumnInfo],
+    rule_lut: &[Option<&TableColumnRule>],
+    key_col_positions: &[usize],
+    is_left: bool,
+    opts: &TableCompareOptions,
+) {
+    let mut keyed: Vec<(Vec<String>, IndexedRow<'a>)> = rows
+        .drain(..)
+        .map(|item| {
+            let k = build_row_sort_key(item.1, columns, rule_lut, key_col_positions, is_left, opts);
+            (k, item)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    rows.extend(keyed.into_iter().map(|(_, item)| item));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compare_tables_keyless_aligned(
-    left: &LoadedTable,
-    right: &LoadedTable,
+    left_rows: &[IndexedRow<'_>],
+    right_rows: &[IndexedRow<'_>],
     columns: &[TableColumnInfo],
     rule_lut: &[Option<&TableColumnRule>],
     opts: &TableCompareOptions,
     aligned: &mut Vec<TableAlignedRow>,
     stats: &mut TableCompareStats,
 ) {
-    let total_rows = left.rows.len().saturating_add(right.rows.len());
+    let total_rows = left_rows.len().saturating_add(right_rows.len());
     if total_rows > KEYLESS_ALIGN_ROW_BUDGET {
-        let max_rows = left.rows.len().max(right.rows.len());
+        let max_rows = left_rows.len().max(right_rows.len());
         for i in 0..max_rows {
             push_aligned_row(
                 aligned,
                 stats,
                 columns,
                 rule_lut,
-                left.rows.get(i).map(|r| (i + 1, r)),
-                right.rows.get(i).map(|r| (i + 1, r)),
+                left_rows.get(i).copied(),
+                right_rows.get(i).copied(),
                 None,
                 opts,
             );
@@ -1223,8 +1321,8 @@ fn compare_tables_keyless_aligned(
 
     let mut intern: HashMap<String, u32> = HashMap::with_capacity(total_rows.min(4096));
     let mut next_id = 0u32;
-    let mut l_ids = Vec::with_capacity(left.rows.len());
-    for row in &left.rows {
+    let mut l_ids = Vec::with_capacity(left_rows.len());
+    for &(_, row) in left_rows {
         let sig = make_row_signature(row, columns, true, opts);
         let id = *intern.entry(sig).or_insert_with(|| {
             let cur = next_id;
@@ -1233,8 +1331,8 @@ fn compare_tables_keyless_aligned(
         });
         l_ids.push(id);
     }
-    let mut r_ids = Vec::with_capacity(right.rows.len());
-    for row in &right.rows {
+    let mut r_ids = Vec::with_capacity(right_rows.len());
+    for &(_, row) in right_rows {
         let sig = make_row_signature(row, columns, false, opts);
         let id = *intern.entry(sig).or_insert_with(|| {
             let cur = next_id;
@@ -1266,8 +1364,8 @@ fn compare_tables_keyless_aligned(
                         stats,
                         columns,
                         rule_lut,
-                        Some((li + 1, &left.rows[li])),
-                        Some((ri + 1, &right.rows[ri])),
+                        Some(left_rows[li]),
+                        Some(right_rows[ri]),
                         None,
                         opts,
                     );
@@ -1285,7 +1383,7 @@ fn compare_tables_keyless_aligned(
                         stats,
                         columns,
                         rule_lut,
-                        Some((li + 1, &left.rows[li])),
+                        Some(left_rows[li]),
                         None,
                         None,
                         opts,
@@ -1305,7 +1403,7 @@ fn compare_tables_keyless_aligned(
                         columns,
                         rule_lut,
                         None,
-                        Some((ri + 1, &right.rows[ri])),
+                        Some(right_rows[ri]),
                         None,
                         opts,
                     );
@@ -1326,8 +1424,8 @@ fn compare_tables_keyless_aligned(
                         stats,
                         columns,
                         rule_lut,
-                        Some((li + 1, &left.rows[li])),
-                        Some((ri + 1, &right.rows[ri])),
+                        Some(left_rows[li]),
+                        Some(right_rows[ri]),
                         None,
                         opts,
                     );
@@ -1339,7 +1437,7 @@ fn compare_tables_keyless_aligned(
                         stats,
                         columns,
                         rule_lut,
-                        Some((li + 1, &left.rows[li])),
+                        Some(left_rows[li]),
                         None,
                         None,
                         opts,
@@ -1353,7 +1451,7 @@ fn compare_tables_keyless_aligned(
                         columns,
                         rule_lut,
                         None,
-                        Some((ri + 1, &right.rows[ri])),
+                        Some(right_rows[ri]),
                         None,
                         opts,
                     );
@@ -1372,9 +1470,47 @@ pub fn compare_tables(
     let headers: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let rule_lut = build_column_rule_lut(columns.len(), opts);
 
-    let key_infos: Vec<&TableColumnInfo> = columns.iter().filter(|c| c.is_key).collect();
+    let key_col_positions: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(ci, c)| c.is_key.then_some(ci))
+        .collect();
+    let key_infos: Vec<&TableColumnInfo> =
+        key_col_positions.iter().map(|&ci| &columns[ci]).collect();
     let left_keys: Vec<Option<usize>> = key_infos.iter().map(|c| c.left_index).collect();
     let right_keys: Vec<Option<usize>> = key_infos.iter().map(|c| c.right_index).collect();
+
+    let mut left_indexed: Vec<IndexedRow<'_>> = left
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| (idx + 1, row))
+        .collect();
+    let mut right_indexed: Vec<IndexedRow<'_>> = right
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(idx, row)| (idx + 1, row))
+        .collect();
+
+    if opts.sort_before_compare {
+        sort_indexed_rows(
+            &mut left_indexed,
+            &columns,
+            &rule_lut,
+            &key_col_positions,
+            true,
+            opts,
+        );
+        sort_indexed_rows(
+            &mut right_indexed,
+            &columns,
+            &rule_lut,
+            &key_col_positions,
+            false,
+            opts,
+        );
+    }
 
     let mut aligned: Vec<TableAlignedRow> = Vec::new();
     let mut stats = TableCompareStats::default();
@@ -1382,23 +1518,27 @@ pub fn compare_tables(
 
     if !key_infos.is_empty() {
         // Key-column aligned comparison (supports unsorted row matching by key columns)
-        let mut left_buckets: HashMap<String, Vec<(usize, &Vec<String>)>> = HashMap::new();
-        let mut right_buckets: HashMap<String, Vec<(usize, &Vec<String>)>> = HashMap::new();
+        let mut left_buckets: HashMap<String, Vec<IndexedRow<'_>>> = HashMap::new();
+        let mut right_buckets: HashMap<String, Vec<IndexedRow<'_>>> = HashMap::new();
         let mut key_order: Vec<String> = Vec::new();
 
-        for (idx, row) in left.rows.iter().enumerate() {
+        for &(orig_no, row) in &left_indexed {
             let k = make_row_key(row, &left_keys, opts);
             if !left_buckets.contains_key(&k) {
                 key_order.push(k.clone());
             }
-            left_buckets.entry(k).or_default().push((idx + 1, row));
+            left_buckets.entry(k).or_default().push((orig_no, row));
         }
-        for (idx, row) in right.rows.iter().enumerate() {
+        for &(orig_no, row) in &right_indexed {
             let k = make_row_key(row, &right_keys, opts);
             if !left_buckets.contains_key(&k) && !right_buckets.contains_key(&k) {
                 key_order.push(k.clone());
             }
-            right_buckets.entry(k).or_default().push((idx + 1, row));
+            right_buckets.entry(k).or_default().push((orig_no, row));
+        }
+
+        if opts.sort_before_compare {
+            key_order.sort_by(|a, b| a.split('\u{1F}').cmp(b.split('\u{1F}')));
         }
 
         for k in key_order {
@@ -1423,8 +1563,8 @@ pub fn compare_tables(
         // Keyless row-sequence alignment (Myers LCS over row signatures so inserting/deleting rows
         // in the middle does not cause all subsequent rows to cascade as diffs).
         compare_tables_keyless_aligned(
-            left,
-            right,
+            &left_indexed,
+            &right_indexed,
             &columns,
             &rule_lut,
             opts,
@@ -1572,6 +1712,10 @@ enum WorkbookHandle {
         wb: Box<calamine::Sheets<std::io::BufReader<std::fs::File>>>,
         sheets: Vec<String>,
     },
+    HtmlTables {
+        sheets: Vec<String>,
+        tables: Vec<ParsedHtmlTable>,
+    },
     Single {
         sheet_name: String,
         table: LoadedTable,
@@ -1607,6 +1751,12 @@ impl WorkbookHandle {
                 wb: Box::new(wb),
                 sheets,
             })
+        } else if html_table::is_html_ext(&ext) {
+            let raw = read_table_file_bounded(path, "对比")?;
+            let (text, _, _, _) = decode_bytes(&raw, None);
+            let tables = html_table::parse_html_tables(&text)?;
+            let sheets = tables.iter().map(|t| t.name.clone()).collect();
+            Ok(Self::HtmlTables { sheets, tables })
         } else {
             let table = load_table_file_with_options(
                 path,
@@ -1624,14 +1774,16 @@ impl WorkbookHandle {
 
     fn sheet_names(&self) -> Vec<String> {
         match self {
-            Self::Spreadsheet { sheets, .. } => sheets.clone(),
+            Self::Spreadsheet { sheets, .. } | Self::HtmlTables { sheets, .. } => sheets.clone(),
             Self::Single { sheet_name, .. } => vec![sheet_name.clone()],
         }
     }
 
     fn has_sheet(&self, name: &str) -> bool {
         match self {
-            Self::Spreadsheet { sheets, .. } => sheets.iter().any(|s| s == name),
+            Self::Spreadsheet { sheets, .. } | Self::HtmlTables { sheets, .. } => {
+                sheets.iter().any(|s| s == name)
+            }
             Self::Single { sheet_name, .. } => sheet_name == name,
         }
     }
@@ -1645,6 +1797,11 @@ impl WorkbookHandle {
                 opts.has_header,
                 opts.compare_formulas,
             ),
+            Self::HtmlTables { tables, .. } => Ok(html_table::table_from_parsed_html(
+                tables,
+                Some(name),
+                opts.has_header,
+            )),
             Self::Single { table, .. } => Ok(table.clone()),
         }
     }
@@ -1736,18 +1893,21 @@ fn is_xlsx_path(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("xlsx") || e.eq_ignore_ascii_case("xlsm"))
 }
 
-/// Returns true when `path` is a delimited text table or an `.xlsx`/`.xlsm` workbook that can be
-/// edited and saved in place.
+/// Returns true when `path` is an editable table file (`csv`, `tsv`, `txt`, `xlsx`, `xlsm`, `ods`,
+/// or `json`) that can be edited and saved in place.
 pub fn is_table_editable(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    !matches!(ext.as_str(), "xls" | "xlsb" | "ods" | "json")
+    matches!(
+        ext.as_str(),
+        "csv" | "tsv" | "txt" | "xlsx" | "xlsm" | "ods" | "json"
+    )
 }
 
-fn col_index_to_a1(mut col: usize) -> String {
+pub(crate) fn col_index_to_a1(mut col: usize) -> String {
     let mut chars = Vec::new();
     loop {
         chars.push((b'A' + (col % 26) as u8) as char);
@@ -1759,7 +1919,7 @@ fn col_index_to_a1(mut col: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -1774,7 +1934,7 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn xml_unescape_attr(s: &str) -> String {
+pub(crate) fn xml_unescape_attr(s: &str) -> String {
     s.replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
@@ -1782,7 +1942,7 @@ fn xml_unescape_attr(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn is_xlsx_plain_number(s: &str) -> bool {
+pub(crate) fn is_xlsx_plain_number(s: &str) -> bool {
     if s.is_empty() || s != s.trim() {
         return false;
     }
@@ -1796,7 +1956,7 @@ fn is_xlsx_plain_number(s: &str) -> bool {
     s.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
-fn extract_xml_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+pub(crate) fn extract_xml_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
     let name_bytes = attr_name.as_bytes();
     let mut i = 0usize;
@@ -1848,7 +2008,7 @@ fn extract_xml_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
     None
 }
 
-fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
+pub(crate) fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
     let bytes = xml.as_bytes();
     let mut i = start;
     let mut quote: Option<u8> = None;
@@ -1866,7 +2026,7 @@ fn find_xml_tag_end(xml: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn find_zip_entry_name_ci<R: std::io::Read + std::io::Seek>(
+pub(crate) fn find_zip_entry_name_ci<R: std::io::Read + std::io::Seek>(
     archive: &zip::ZipArchive<R>,
     wanted: &str,
 ) -> Option<String> {
@@ -1876,7 +2036,7 @@ fn find_zip_entry_name_ci<R: std::io::Read + std::io::Seek>(
         .map(String::from)
 }
 
-fn read_zip_entry_utf8<R: std::io::Read + std::io::Seek>(
+pub(crate) fn read_zip_entry_utf8<R: std::io::Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     name: &str,
 ) -> CoreResult<String> {
@@ -2049,7 +2209,7 @@ fn strip_row_r_and_spans_attrs(opening_tag: &str) -> String {
         .trim_end_matches('>')
         .trim_end_matches('/')
         .trim();
-    let Some(first_ws) = inner.find(|c: char| c.is_ascii_whitespace()) else {
+    let Some(first_ws) = inner.as_bytes().iter().position(u8::is_ascii_whitespace) else {
         return String::new();
     };
     let rest = &inner[first_ws..];
@@ -2166,7 +2326,7 @@ fn rewrite_raw_cell_ref(raw_xml: &str, new_ref: &str) -> String {
     )
 }
 
-fn render_updated_xlsx_cell(
+pub(crate) fn render_updated_xlsx_cell(
     tag_prefix: &str,
     row_1based: usize,
     col_0based: usize,
@@ -2220,7 +2380,7 @@ fn render_updated_xlsx_cell(
     )
 }
 
-fn find_matching_close_tag(xml: &str, from: usize, full_tag_name: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_matching_close_tag(xml: &str, from: usize, full_tag_name: &str) -> Option<(usize, usize)> {
     let close_pat = format!("</{full_tag_name}>");
     let rel = xml[from..].find(&close_pat)?;
     let start = from + rel;
@@ -2877,7 +3037,7 @@ pub fn save_table_cell_edits_for_sheet(
     }
     if !is_table_editable(path) {
         return Err(CoreError::InvalidInput(
-            "仅支持将编辑保存回 CSV / TSV / XLSX 表格 (Only CSV/TSV/XLSX files can be saved)"
+            "仅支持将编辑保存回 CSV / TSV / TXT / XLSX / XLSM / ODS / JSON 表格 (Only CSV/TSV/TXT/XLSX/XLSM/ODS/JSON files can be saved in place)"
                 .into(),
         ));
     }
@@ -2893,6 +3053,12 @@ pub fn save_table_cell_edits_for_sheet(
     }
     if is_xlsx_path(path) {
         return save_xlsx_cell_edits(path, sheet_name, has_header, edits);
+    }
+    if ods_json_edit::is_ods_path(path) {
+        return ods_json_edit::save_ods_cell_edits(path, sheet_name, has_header, edits);
+    }
+    if ods_json_edit::is_json_path(path) {
+        return ods_json_edit::save_json_cell_edits(path, edits);
     }
 
     let raw = read_table_file_bounded(path, "编辑")?;
@@ -2987,7 +3153,7 @@ pub fn apply_table_structural_edits(
     }
     if !is_table_editable(path) {
         return Err(CoreError::InvalidInput(
-            "仅支持对 CSV / TSV / XLSX 表格执行结构化编辑 (Only CSV/TSV/XLSX files support structural edits)"
+            "仅支持对 CSV / TSV / TXT / XLSX / XLSM / ODS / JSON 表格执行结构化编辑 (Only CSV/TSV/TXT/XLSX/XLSM/ODS/JSON files support structural edits)"
                 .into(),
         ));
     }
@@ -3000,6 +3166,12 @@ pub fn apply_table_structural_edits(
     }
     if is_xlsx_path(path) {
         return apply_structural_edits_to_xlsx(path, sheet_name, edits);
+    }
+    if ods_json_edit::is_ods_path(path) {
+        return ods_json_edit::apply_structural_edits_to_ods(path, sheet_name, edits);
+    }
+    if ods_json_edit::is_json_path(path) {
+        return ods_json_edit::apply_structural_edits_to_json(path, edits);
     }
 
     let raw = read_table_file_bounded(path, "编辑")?;
@@ -3874,6 +4046,471 @@ mod tests {
         assert_eq!(summaries[3].sheet_name, "RightOnly");
         assert_eq!(summaries[3].status, "rightOnly");
         assert_eq!(summaries[3].right_rows, 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn html_multi_table_parsing_entities_colspan_and_sheet_overview() {
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_html_tables_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let left_html = r#"<!DOCTYPE html>
+<html>
+<head><style>table { border: 1px solid #ccc; }</style>
+<script>const fake = "<table><tr><td>IGNORE</td></tr></table>";</script>
+</head>
+<body>
+<!-- <table><tr><td>COMMENTED</td></tr></table> -->
+<table>
+  <caption>Q1 &amp; Q2 <b>Sales</b></caption>
+  <thead><tr><th colspan="2">Item &amp; Tag</th><th>Price</th></tr></thead>
+  <tbody>
+    <tr><td><span>Apple</span>&nbsp;&lt;Red&gt;</td><td>&quot;Fresh&quot; &#39;A&#39;</td><td>&#65;&#x42;</td></tr>
+    <tr><td>Banana<br/>Organic</td><td>Yellow</td><td>12.50</td></tr>
+  </tbody>
+</table>
+<table id="metrics-table">
+  <tr><th>Metric</th><th>Val</th></tr>
+  <tr><td>Users</td><td>100</td></tr>
+</table>
+<table aria-label="Footer Summary">
+  <tr><th>Region</th><th>Status</th></tr>
+  <tr><td>APAC</td><td>OK</td></tr>
+</table>
+<table>
+  <tr><th>OnlyLeft</th></tr>
+  <tr><td>42</td></tr>
+</table>
+</body></html>"#;
+
+        let right_html = r#"<!DOCTYPE html>
+<html><body>
+<table>
+  <caption>Q1 &amp; Q2 Sales</caption>
+  <thead><tr><th colspan="2">Item &amp; Tag</th><th>Price</th></tr></thead>
+  <tbody>
+    <tr><td>Apple &lt;Red&gt;</td><td>&quot;Fresh&quot; &#39;A&#39;</td><td>AB</td></tr>
+    <tr><td>Banana Organic</td><td>Yellow</td><td>12.50</td></tr>
+  </tbody>
+</table>
+<table id="metrics-table">
+  <tr><th>Metric</th><th>Val</th></tr>
+  <tr><td>Users</td><td>125</td></tr>
+</table>
+<table aria-label="Extra Right">
+  <tr><th>Col</th></tr>
+  <tr><td>99</td></tr>
+</table>
+</body></html>"#;
+
+        let l_path = tmp.join("report_left.html");
+        let r_path = tmp.join("report_right.htm");
+        std::fs::write(&l_path, left_html).unwrap();
+        std::fs::write(&r_path, right_html).unwrap();
+
+        assert_eq!(
+            decode_html_entities("A&amp;B &lt;C&gt; &quot;D&quot; &#39;E&#39; F&nbsp;G &#65;&#x42;"),
+            "A&B <C> \"D\" 'E' F G AB"
+        );
+
+        let loaded = load_table_file(&l_path, None, None, true).unwrap();
+        assert_eq!(
+            loaded.sheets,
+            vec!["Q1 & Q2 Sales", "metrics-table", "Footer Summary", "Table 4"]
+        );
+        assert_eq!(loaded.active_sheet.as_deref(), Some("Q1 & Q2 Sales"));
+        assert_eq!(loaded.headers, vec!["Item & Tag", "", "Price"]);
+        assert_eq!(
+            loaded.rows[0],
+            vec!["Apple <Red>", "\"Fresh\" 'A'", "AB"]
+        );
+        assert_eq!(loaded.rows[1], vec!["Banana Organic", "Yellow", "12.50"]);
+
+        let loaded_second = load_table_file(&l_path, Some("metrics-table"), None, true).unwrap();
+        assert_eq!(loaded_second.headers, vec!["Metric", "Val"]);
+        assert_eq!(loaded_second.rows, vec![vec!["Users", "100"]]);
+
+        let summaries =
+            compare_workbook_sheets(&l_path, &r_path, &TableCompareOptions::default()).unwrap();
+        assert_eq!(summaries.len(), 5);
+        assert_eq!(summaries[0].sheet_name, "Q1 & Q2 Sales");
+        assert_eq!(summaries[0].status, "equal");
+        assert_eq!(summaries[1].sheet_name, "metrics-table");
+        assert_eq!(summaries[1].status, "modified");
+        assert_eq!(summaries[1].diff_rows, 1);
+        assert_eq!(summaries[2].sheet_name, "Footer Summary");
+        assert_eq!(summaries[2].status, "leftOnly");
+        assert_eq!(summaries[3].sheet_name, "Table 4");
+        assert_eq!(summaries[3].status, "leftOnly");
+        assert_eq!(summaries[4].sheet_name, "Extra Right");
+        assert_eq!(summaries[4].status, "rightOnly");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sort_before_compare_aligns_reordered_rows_and_preserves_source_row_numbers() {
+        let l = load("name,qty\nCherry,30\nApple,10\nBanana,20\n");
+        let r = load("name,qty\nbanana,20\nCHERRY,30\napple,10\n");
+
+        // Without sort_before_compare, scrambled order produces inserts/deletes.
+        let unsorted = compare_tables(
+            &l,
+            &r,
+            &TableCompareOptions {
+                ignore_case: true,
+                sort_before_compare: false,
+                ..Default::default()
+            },
+        );
+        assert_ne!(unsorted.stats.same_rows, 3);
+
+        // With sort_before_compare + ignore_case, all 3 rows align cleanly with original row numbers!
+        let sorted = compare_tables(
+            &l,
+            &r,
+            &TableCompareOptions {
+                ignore_case: true,
+                sort_before_compare: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(sorted.stats.same_rows, 3);
+        assert_eq!(sorted.stats.diff_rows, 0);
+        assert_eq!(sorted.stats.left_only_rows, 0);
+        assert_eq!(sorted.stats.right_only_rows, 0);
+        assert_eq!(sorted.rows[0].cells[0].left.as_deref(), Some("Apple"));
+        assert_eq!(sorted.rows[0].left_row_no, Some(2));
+        assert_eq!(sorted.rows[0].right_row_no, Some(3));
+        assert_eq!(sorted.rows[1].cells[0].left.as_deref(), Some("Banana"));
+        assert_eq!(sorted.rows[2].cells[0].left.as_deref(), Some("Cherry"));
+
+        // Keyed + sort_before_compare orders keys deterministically (including leftOnly / rightOnly)
+        // and pairs duplicate keys cleanly.
+        let kl = load("id,val\n3,C\n1,Z\n1,A\n");
+        let kr = load("id,val\n4,D\n1,A\n1,Z\n2,B\n");
+        let keyed_sorted = compare_tables(
+            &kl,
+            &kr,
+            &TableCompareOptions {
+                key_columns: vec![0],
+                sort_before_compare: true,
+                ..Default::default()
+            },
+        );
+        let keys: Vec<&str> = keyed_sorted
+            .rows
+            .iter()
+            .map(|row| row.key_label.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(keys, vec!["1", "1", "2", "3", "4"]);
+        assert_eq!(keyed_sorted.stats.same_rows, 2);
+        assert_eq!(keyed_sorted.stats.left_only_rows, 1);
+        assert_eq!(keyed_sorted.stats.right_only_rows, 2);
+    }
+
+    fn write_test_ods(path: &Path, content_xml: &str, extra_entries: &[(&str, &[u8])]) {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let deflated = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+
+            w.start_file("mimetype", stored).unwrap();
+            w.write_all(b"application/vnd.oasis.opendocument.spreadsheet")
+                .unwrap();
+
+            w.start_file("content.xml", deflated).unwrap();
+            w.write_all(content_xml.as_bytes()).unwrap();
+
+            let manifest = r#"<?xml version="1.0" encoding="UTF-8"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>"#;
+            w.start_file("META-INF/manifest.xml", deflated).unwrap();
+            w.write_all(manifest.as_bytes()).unwrap();
+
+            for (name, data) in extra_entries {
+                w.start_file(*name, deflated).unwrap();
+                w.write_all(data).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        std::fs::write(path, buf.into_inner()).unwrap();
+    }
+
+    #[test]
+    fn editable_formats_and_ods_surgical_writeback_with_repeats_and_xlsx_export() {
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_ods_edit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        for ext in ["csv", "tsv", "txt", "xlsx", "xlsm", "ods", "json"] {
+            assert!(is_table_editable(Path::new(&format!("sample.{ext}"))));
+        }
+        for ext in ["xls", "xlsb", "html", "htm", "xhtml"] {
+            assert!(!is_table_editable(Path::new(&format!("sample.{ext}"))));
+        }
+
+        let content_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.2">"#,
+            r#"<office:body><office:spreadsheet>"#,
+            r#"<table:table table:name="Inventory">"#,
+            r#"<table:table-column table:number-columns-repeated="4"/>"#,
+            r#"<table:table-row><table:table-cell office:value-type="string"><text:p>Item</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Qty</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Tag</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>Note</text:p></table:table-cell><table:table-cell table:number-columns-repeated="1020"/></table:table-row>"#,
+            r#"<table:table-row table:number-rows-repeated="2"><table:table-cell table:style-name="ce1" office:value-type="string"><text:p>Apple</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="10"><text:p>10</text:p></table:table-cell><table:table-cell office:value-type="string" table:number-columns-repeated="2"><text:p>Fresh</text:p></table:table-cell></table:table-row>"#,
+            r#"<table:table-row table:number-rows-repeated="1048570"><table:table-cell table:number-columns-repeated="1024"/></table:table-row>"#,
+            r#"</table:table>"#,
+            r#"<table:table table:name="Untouched">"#,
+            r#"<table:table-row><table:table-cell office:value-type="string"><text:p>Keep</text:p></table:table-cell></table:table-row>"#,
+            r#"<table:table-row><table:table-cell office:value-type="float" office:value="777"><text:p>777</text:p></table:table-cell></table:table-row>"#,
+            r#"</table:table>"#,
+            r#"</office:spreadsheet></office:body></office:document-content>"#,
+        );
+
+        let styles_marker = b"<office:document-styles>CUSTOM_ODS_STYLES</office:document-styles>";
+        let ods_path = tmp.join("book.ods");
+        write_test_ods(&ods_path, content_xml, &[("styles.xml", styles_marker)]);
+
+        // 1. Surgical cell edit on expanded repeated row #2 (data row_no 2) and repeated col #3
+        let changed = save_table_cell_edits_for_sheet(
+            &ods_path,
+            Some("Inventory"),
+            None,
+            true,
+            &[
+                TableCellEdit {
+                    row_no: 2,
+                    column: 0,
+                    value: "Banana".into(),
+                },
+                TableCellEdit {
+                    row_no: 2,
+                    column: 1,
+                    value: "25".into(),
+                },
+                TableCellEdit {
+                    row_no: 1,
+                    column: 3,
+                    value: "A & B <sweet>".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(changed, 3);
+
+        let reloaded = load_table_file(&ods_path, Some("Inventory"), None, true).unwrap();
+        assert_eq!(reloaded.headers, vec!["Item", "Qty", "Tag", "Note"]);
+        assert_eq!(reloaded.rows.len(), 2);
+        assert_eq!(reloaded.rows[0], vec!["Apple", "10", "Fresh", "A & B <sweet>"]);
+        assert_eq!(reloaded.rows[1], vec!["Banana", "25", "Fresh", "Fresh"]);
+
+        // Verify untouched sheet, styles.xml raw preservation, mimetype Stored, and style ce1 preserved
+        let keep = load_table_file(&ods_path, Some("Untouched"), None, true).unwrap();
+        assert_eq!(keep.headers, vec!["Keep"]);
+        assert_eq!(keep.rows, vec![vec!["777"]]);
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&ods_path).unwrap()).unwrap();
+        assert_eq!(
+            z.by_name("mimetype").unwrap().compression(),
+            zip::CompressionMethod::Stored
+        );
+        let mut st_out = Vec::new();
+        z.by_name("styles.xml")
+            .unwrap()
+            .read_to_end(&mut st_out)
+            .unwrap();
+        assert_eq!(st_out, styles_marker);
+        let cxml = read_zip_entry_utf8(&mut z, "content.xml").unwrap();
+        assert!(cxml.contains(r#"table:style-name="ce1""#));
+        drop(z);
+
+        // 2. Structural edits on ODS: InsertRow, InsertCol, DeleteCol, DeleteRow
+        let res = apply_table_structural_edits(
+            &ods_path,
+            Some("Inventory"),
+            &[
+                TableStructuralEdit::InsertRow {
+                    at_row: 1,
+                    values: vec!["Cherry".into(), "5".into(), "Red".into(), "Tart".into()],
+                },
+                TableStructuralEdit::InsertCol {
+                    at_col: 1,
+                    header: "SKU".into(),
+                    values: vec!["C1".into(), "A1".into(), "B1".into()],
+                },
+                TableStructuralEdit::DeleteCol { col: 4 },
+                TableStructuralEdit::DeleteRow { row: 3 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(res.applied_edits, 4);
+        assert_eq!(res.sheet_name.as_deref(), Some("Inventory"));
+        let after = load_table_file(&ods_path, Some("Inventory"), None, true).unwrap();
+        assert_eq!(after.headers, vec!["Item", "SKU", "Qty", "Tag"]);
+        assert_eq!(after.rows.len(), 2);
+        assert_eq!(after.rows[0], vec!["Cherry", "C1", "5", "Red"]);
+        assert_eq!(after.rows[1], vec!["Apple", "A1", "10", "Fresh"]);
+
+        // 3. Export multi-sheet ODS to clean XLSX with extra edits applied
+        let xlsx_out = tmp.join("exported.xlsx");
+        let written_rows = export_table_as_xlsx(
+            &ods_path,
+            Some("Inventory"),
+            &[
+                TableStructuralEdit::UpdateCell {
+                    row: 1,
+                    col: 2,
+                    value: "99".into(),
+                },
+                TableStructuralEdit::InsertRow {
+                    at_row: 3,
+                    values: vec!["Date".into(), "D1".into(), "12".into(), "Dry".into()],
+                },
+            ],
+            &xlsx_out,
+        )
+        .unwrap();
+        assert_eq!(written_rows, 4);
+        let xlsx_inv = load_table_file(&xlsx_out, Some("Inventory"), None, true).unwrap();
+        assert_eq!(xlsx_inv.sheets, vec!["Inventory", "Untouched"]);
+        assert_eq!(xlsx_inv.headers, vec!["Item", "SKU", "Qty", "Tag"]);
+        assert_eq!(xlsx_inv.rows[0], vec!["Cherry", "C1", "99", "Red"]);
+        assert_eq!(xlsx_inv.rows[2], vec!["Date", "D1", "12", "Dry"]);
+        let xlsx_keep = load_table_file(&xlsx_out, Some("Untouched"), None, true).unwrap();
+        assert_eq!(xlsx_keep.rows, vec![vec!["777"]]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn json_object_array_and_2d_array_writeback_and_xlsx_export() {
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_json_edit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Array of objects (note serde_json BTreeMap orders keys: active, id, name)
+        let obj_path = tmp.join("items.json");
+        std::fs::write(
+            &obj_path,
+            "[{\"active\":true,\"id\":1,\"name\":\"Apple\"},{\"active\":false,\"id\":2,\"name\":\"Banana\"}]\n",
+        )
+        .unwrap();
+
+        let changed = save_table_cell_edits(
+            &obj_path,
+            None,
+            true,
+            &[
+                TableCellEdit {
+                    row_no: 1,
+                    column: 2,
+                    value: "Apricot".into(),
+                },
+                TableCellEdit {
+                    row_no: 2,
+                    column: 0,
+                    value: "true".into(),
+                },
+                TableCellEdit {
+                    row_no: 2,
+                    column: 1,
+                    value: "20".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(changed, 3);
+
+        let parsed_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&obj_path).unwrap()).unwrap();
+        assert_eq!(parsed_val[0]["name"], serde_json::json!("Apricot"));
+        assert_eq!(parsed_val[0]["id"], serde_json::json!(1));
+        assert_eq!(parsed_val[1]["active"], serde_json::json!(true));
+        assert_eq!(parsed_val[1]["id"], serde_json::json!(20));
+
+        // Structural edits on JSON array of objects
+        let sres = apply_table_structural_edits(
+            &obj_path,
+            None,
+            &[
+                TableStructuralEdit::InsertCol {
+                    at_col: 3,
+                    header: "score".into(),
+                    values: vec!["9.5".into(), "8.0".into()],
+                },
+                TableStructuralEdit::InsertRow {
+                    at_row: 2,
+                    values: vec!["false".into(), "15".into(), "Cherry".into(), "7.2".into()],
+                },
+                TableStructuralEdit::DeleteRow { row: 3 },
+                TableStructuralEdit::DeleteCol { col: 0 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(sres.applied_edits, 4);
+        assert_eq!(sres.row_count, 3); // header + 2 objects
+        assert_eq!(sres.col_count, 3); // id, name, score
+        let reloaded = load_table_file(&obj_path, None, None, true).unwrap();
+        assert_eq!(reloaded.headers, vec!["id", "name", "score"]);
+        assert_eq!(reloaded.rows[0], vec!["1", "Apricot", "9.5"]);
+        assert_eq!(reloaded.rows[1], vec!["15", "Cherry", "7.2"]);
+
+        // 2. Array of arrays (2D JSON array)
+        let arr_path = tmp.join("grid.json");
+        std::fs::write(&arr_path, "[[\"Item\",\"Qty\"],[\"Pen\",5],[\"Book\",12]]\n").unwrap();
+        let c2 = save_table_cell_edits(
+            &arr_path,
+            None,
+            true,
+            &[TableCellEdit {
+                row_no: 2,
+                column: 1,
+                value: "8".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(c2, 1);
+        let ares = apply_table_structural_edits(
+            &arr_path,
+            None,
+            &[
+                TableStructuralEdit::InsertRow {
+                    at_row: 3,
+                    values: vec!["Eraser".into(), "3".into()],
+                },
+                TableStructuralEdit::InsertCol {
+                    at_col: 2,
+                    header: "Unit".into(),
+                    values: vec!["pcs".into(), "pcs".into(), "pcs".into()],
+                },
+                TableStructuralEdit::DeleteRow { row: 2 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(ares.applied_edits, 3);
+        let grid_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&arr_path).unwrap()).unwrap();
+        assert_eq!(
+            grid_val,
+            serde_json::json!([
+                ["Item", "Qty", "Unit"],
+                ["Pen", 8, "pcs"],
+                ["Eraser", 3, "pcs"]
+            ])
+        );
+
+        // 3. Export JSON to XLSX
+        let xlsx_from_json = tmp.join("from_json.xlsx");
+        let n_rows = export_table_as_xlsx(&obj_path, Some("Items"), &[], &xlsx_from_json).unwrap();
+        assert_eq!(n_rows, 3);
+        let from_xlsx = load_table_file(&xlsx_from_json, Some("Items"), None, true).unwrap();
+        assert_eq!(from_xlsx.headers, vec!["id", "name", "score"]);
+        assert_eq!(from_xlsx.rows[1], vec!["15", "Cherry", "7.2"]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

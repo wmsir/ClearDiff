@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import SemanticOutlineDrawer from './SemanticOutlineDrawer.vue';
 import PdfVisualComparePane from './PdfVisualComparePane.vue';
 import { localizeDisplayText, t, tr } from '../i18n';
 import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentKinds';
 import {
+  applyLargeTextWindowEdits,
   compareSemanticCode,
+  computeLineDetailAlignment,
   detectOcrEngine,
   diffTexts,
   exportLargeTextPatch,
@@ -18,6 +20,7 @@ import {
   getHarmonyFileSize,
   isHarmonyRuntime,
   isTauriRuntime,
+  mergeTwoWayLines,
   pickFile,
   readClipboardText,
   readLargeTextWindow,
@@ -40,13 +43,20 @@ import {
   type TextCompareDraftSnapshot,
 } from '../composables/useDraftRecovery';
 import type {
+  DelimitedIgnoreRule,
   DiffRowKind,
   EffectivePolicyDto,
   InlineSpan,
+  LargeTextLineEdit,
   LargeTextSearchMatch,
+  LineDetailAlignment,
+  LineDetailChar,
   ReplacementRule,
   SemanticDiffEntry,
   SemanticDiffResult,
+  TwoWayMergeChoice,
+  TwoWayMergeHunk,
+  TwoWayMergeResult,
 } from '../api/types';
 import { basename, countLines, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
 import { isPotentiallyUnsafeRegex } from '../utils/safeRegex';
@@ -158,6 +168,10 @@ interface UndoSnapshot {
   rightLang: string;
   leftSourceFormat: string;
   rightSourceFormat: string;
+  leftConvertedByRule: string;
+  rightConvertedByRule: string;
+  leftReadOnlyDoc: boolean;
+  rightReadOnlyDoc: boolean;
   bookmarksSerialized: string;
 }
 
@@ -204,6 +218,7 @@ const props = defineProps<{
   refreshPaths?: string[];
   defaultOptions?: Record<string, unknown>;
   enterprisePolicy?: EffectivePolicyDto | null;
+  singleFileEdit?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -237,6 +252,58 @@ const leftSourceFormat = ref('');
 const rightSourceFormat = ref('');
 const leftExtractionNote = ref('');
 const rightExtractionNote = ref('');
+const leftReadOnlyDoc = ref(false);
+const rightReadOnlyDoc = ref(false);
+const leftConvertedByRule = ref('');
+const rightConvertedByRule = ref('');
+
+// Standalone Single-File Text Edit Mode (B11)
+const localSingleFileEdit = ref(Boolean(props.singleFileEdit));
+watch(
+  () => props.singleFileEdit,
+  (val) => {
+    if (val !== undefined) localSingleFileEdit.value = Boolean(val);
+  },
+);
+const isSingleFileMode = computed(() => localSingleFileEdit.value);
+const singleEditorTaRef = ref<HTMLTextAreaElement | null>(null);
+const singleEditorPreRef = ref<HTMLElement | null>(null);
+const singleEditorGutterRef = ref<HTMLElement | null>(null);
+const SINGLE_HIGHLIGHT_MAX_LINES = 5000;
+
+function toggleSingleFileMode() {
+  localSingleFileEdit.value = !localSingleFileEdit.value;
+}
+
+function onSingleEditorScroll() {
+  const ta = singleEditorTaRef.value;
+  if (!ta) return;
+  if (singleEditorPreRef.value) {
+    singleEditorPreRef.value.scrollTop = ta.scrollTop;
+    singleEditorPreRef.value.scrollLeft = ta.scrollLeft;
+  }
+  if (singleEditorGutterRef.value) {
+    singleEditorGutterRef.value.scrollTop = ta.scrollTop;
+  }
+}
+
+function scrollSingleEditorToLine(lineNo: number, selStartInLine?: number, selEndInLine?: number) {
+  const ta = singleEditorTaRef.value;
+  if (!ta) return;
+  const clamped = Math.max(1, Math.min(leftLineTotal.value || 1, lineNo));
+  const targetTop = Math.max(0, (clamped - 1) * baseRowHeight.value - Math.floor(ta.clientHeight / 3));
+  ta.scrollTop = targetTop;
+  onSingleEditorScroll();
+  if (selStartInLine !== undefined && selEndInLine !== undefined) {
+    const lines = leftText.value.split('\n');
+    let absOffset = 0;
+    for (let i = 0; i < clamped - 1 && i < lines.length; i++) {
+      absOffset += lines[i].length + 1;
+    }
+    ta.focus();
+    ta.setSelectionRange(absOffset + selStartInLine, absOffset + selEndInLine);
+  }
+}
 
 function formatDisplay(id: string): string {
   switch (id) {
@@ -384,7 +451,7 @@ const diffError = ref<string | null>(null);
 const computing = ref(false);
 const flashMovedId = ref<number | null>(null);
 
-// Large-file (>64 MB) streaming chunked compare state
+// Large-file (>64 MB) streaming chunked compare & edit state (A3)
 const chunkModeActive = ref(false);
 const chunkWindowIndex = ref(0);
 const chunkTotalWindows = ref(1);
@@ -394,6 +461,91 @@ const chunkRightStartLine = ref(1);
 const chunkResyncDeltaLines = ref(0);
 const chunkScanningNext = ref(false);
 const chunkJumpInput = ref('1');
+const chunkOrigLeftLines = shallowRef<string[]>([]);
+const chunkOrigRightLines = shallowRef<string[]>([]);
+const chunkEditedLeftMap = shallowRef<Map<number, string>>(new Map());
+const chunkEditedRightMap = shallowRef<Map<number, string>>(new Map());
+const chunkSaving = ref(false);
+
+// Bottom Line Details Dual-Row Char Alignment + Hex Byte Inspector Ruler (B6)
+const showLineDetails = ref(true);
+const lineDetailMode = ref<'char' | 'hex'>('char');
+const lineDetailAlign = shallowRef<LineDetailAlignment | null>(null);
+const lineDetailShowFull = ref(false);
+const LINE_DETAIL_RENDER_CAP = 512;
+let lineDetailTimer: number | null = null;
+let lineDetailSeq = 0;
+
+// Session Manual Line Ignore (B7)
+const ignoredLeftLines = ref<number[]>([]);
+const ignoredRightLines = ref<number[]>([]);
+const selectedRowAnchor = ref<number | null>(null);
+const selectedRowRange = ref<[number, number] | null>(null);
+const manualIgnoreCount = computed(() => ignoredLeftLines.value.length + ignoredRightLines.value.length);
+
+// Ignore Column Ranges & Ignore Delimited Blocks (B8)
+const ignoreColumnsInput = ref('');
+const ignoreDelimitedRules = ref<DelimitedIgnoreRule[]>([]);
+const newDelimStart = ref('');
+const newDelimEnd = ref('');
+const newDelimCaseInsensitive = ref(false);
+const newDelimMultiline = ref(true);
+
+function parseIgnoreColumnsInput(raw: string): [number, number][] {
+  const out: [number, number][] = [];
+  for (const part of raw.split(/[,;]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const m = /^(\d+)\s*(?:-\s*(\d+))?$/.exec(trimmed);
+    if (!m) continue;
+    const a = Number.parseInt(m[1], 10);
+    const b = m[2] ? Number.parseInt(m[2], 10) : a;
+    if (Number.isFinite(a) && Number.isFinite(b) && a >= 1 && b >= 1) {
+      out.push(a <= b ? [a, b] : [b, a]);
+    }
+  }
+  return out;
+}
+
+const parsedIgnoreColumns = computed<[number, number][]>(() => parseIgnoreColumnsInput(ignoreColumnsInput.value));
+
+function addDelimitedIgnoreRule() {
+  const start = newDelimStart.value;
+  const end = newDelimEnd.value;
+  if (!start || !end) {
+    emit('notify', tr('请输入定界块的起始与结束标记', 'Enter both start and end delimiters'), 'info');
+    return;
+  }
+  ignoreDelimitedRules.value = [
+    ...ignoreDelimitedRules.value,
+    {
+      start,
+      end,
+      caseInsensitive: newDelimCaseInsensitive.value,
+      multiline: newDelimMultiline.value,
+    },
+  ];
+  newDelimStart.value = '';
+  newDelimEnd.value = '';
+  onRuleChange();
+}
+
+function removeDelimitedIgnoreRule(idx: number) {
+  ignoreDelimitedRules.value = ignoreDelimitedRules.value.filter((_, i) => i !== idx);
+  onRuleChange();
+}
+
+// 2-Way Merge with Bottom Output Panel (B9)
+const showTwoWayMerge = ref(false);
+const twoWayMergeResult = shallowRef<TwoWayMergeResult | null>(null);
+const twoWayMergedText = ref('');
+const twoWayCustomEdited = ref(false);
+const twoWayLoading = ref(false);
+let twoWaySeq = 0;
+
+const twoWayDiffHunks = computed<TwoWayMergeHunk[]>(() =>
+  (twoWayMergeResult.value?.hunks ?? []).filter((h) => h.kind !== 'equal'),
+);
 
 const showLargeSearch = ref(false);
 const largeSearchSide = ref<'left' | 'right'>('left');
@@ -945,6 +1097,36 @@ function applyInitialDefaultOptions(raw: Record<string, unknown> | undefined) {
         isRegex: Boolean(r.isRegex),
       }));
   }
+  if (Array.isArray(raw.ignoreColumns)) {
+    const validRanges = raw.ignoreColumns
+      .filter(
+        (pair): pair is [number, number] =>
+          Array.isArray(pair) &&
+          pair.length === 2 &&
+          typeof pair[0] === 'number' &&
+          typeof pair[1] === 'number' &&
+          pair[0] >= 1 &&
+          pair[1] >= 1,
+      )
+      .map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`));
+    ignoreColumnsInput.value = validRanges.join(', ');
+  }
+  if (Array.isArray(raw.ignoreDelimited)) {
+    ignoreDelimitedRules.value = raw.ignoreDelimited
+      .filter(
+        (d): d is DelimitedIgnoreRule =>
+          Boolean(d) &&
+          typeof d === 'object' &&
+          typeof (d as DelimitedIgnoreRule).start === 'string' &&
+          typeof (d as DelimitedIgnoreRule).end === 'string',
+      )
+      .map((d) => ({
+        start: d.start,
+        end: d.end,
+        caseInsensitive: Boolean(d.caseInsensitive),
+        multiline: Boolean(d.multiline),
+      }));
+  }
 }
 
 applyInitialDefaultOptions(props.defaultOptions);
@@ -962,6 +1144,8 @@ function emitDefaultOptions() {
     detectMoved: diffOptions.value.detectMoved,
     movedMinLines: diffOptions.value.movedMinLines,
     replacements: replacementRules.value.map((r) => ({ ...r })),
+    ignoreColumns: parsedIgnoreColumns.value.map(([a, b]) => [a, b]),
+    ignoreDelimited: ignoreDelimitedRules.value.map((d) => ({ ...d })),
   });
 }
 
@@ -1182,8 +1366,39 @@ function onRawInput(side: 'left' | 'right') {
     }
     rightDirty.value = true;
   }
+  if (isSingleFileMode.value) {
+    emitSingleFileStatus();
+    return;
+  }
   scheduleRecompute();
 }
+
+function emitSingleFileStatus() {
+  if (!isSingleFileMode.value) return;
+  emit(
+    'status',
+    `${tr('单文件编辑', 'Text Edit')} · ${leftLineTotal.value} ${tr('行', 'lines')} · ${leftEncoding.value} · ${leftEol.value} · ${leftLang.value}`,
+  );
+}
+
+watch(
+  isSingleFileMode,
+  (single) => {
+    if (single) {
+      replaceTargetSide.value = 'left';
+      multiCursorSide.value = 'left';
+      gotoSide.value = 'left';
+      showPdfVisual.value = false;
+      emitSingleFileStatus();
+    } else {
+      void computeDiff();
+    }
+  },
+);
+
+watch([leftEncoding, leftEol, leftLang], () => {
+  if (isSingleFileMode.value) emitSingleFileStatus();
+});
 
 watch(
   () => [props.leftPath, props.rightPath],
@@ -1713,7 +1928,7 @@ function printDiffView() {
 async function applyTransform(kind: TransformKind) {
   showFormatMenu.value = false;
   const hasLeft = leftText.value.trim().length > 0;
-  const hasRight = rightText.value.trim().length > 0;
+  const hasRight = !isSingleFileMode.value && rightText.value.trim().length > 0;
   if (!hasLeft && !hasRight) {
     emit('notify', tr('请先加载或粘贴需要处理的文本', 'Load or paste text first'), 'info');
     return;
@@ -1772,14 +1987,40 @@ async function applyTransform(kind: TransformKind) {
   } else if (kind === 'lines-sort' || kind === 'lines-sort-unique') {
     recordMacroStepIfActive({ type: 'sortLines', unique: kind === 'lines-sort-unique' });
   }
-  void computeDiff();
+  if (isSingleFileMode.value) {
+    emitSingleFileStatus();
+  } else {
+    void computeDiff();
+  }
   emit('notify', t('msg.text.transformApplied', { label }), 'success');
+}
+
+function buildEffectiveDiffOptions(): ExtendedDiffOptions {
+  const cols = parsedIgnoreColumns.value;
+  return {
+    ...diffOptions.value,
+    unimportantRegexes: unimportantRegexInput.value
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    replacements: replacementRules.value.length > 0 ? replacementRules.value : undefined,
+    ...(cols.length > 0 ? { ignoreColumns: cols } : {}),
+    ...(ignoreDelimitedRules.value.length > 0
+      ? { ignoreDelimited: ignoreDelimitedRules.value.map((d) => ({ ...d })) }
+      : {}),
+    ...(ignoredLeftLines.value.length > 0 ? { ignoredLeftLines: [...ignoredLeftLines.value] } : {}),
+    ...(ignoredRightLines.value.length > 0 ? { ignoredRightLines: [...ignoredRightLines.value] } : {}),
+  };
 }
 
 // ---------- Diff Computation & File I/O ----------
 
 let recomputeTimer: number | null = null;
 function scheduleRecompute() {
+  if (isSingleFileMode.value) {
+    emitSingleFileStatus();
+    return;
+  }
   if (recomputeTimer != null) window.clearTimeout(recomputeTimer);
   const totalLines = leftLineTotal.value + rightLineTotal.value;
   const delay = totalLines > 10_000 ? 360 : 140;
@@ -1794,17 +2035,14 @@ function onRuleChange() {
 }
 
 async function computeDiff() {
+  if (isSingleFileMode.value) {
+    emitSingleFileStatus();
+    return;
+  }
   const seq = ++diffSeq;
   computing.value = true;
   diffError.value = null;
-  const opts: ExtendedDiffOptions = {
-    ...diffOptions.value,
-    unimportantRegexes: unimportantRegexInput.value
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean),
-    replacements: replacementRules.value.length > 0 ? replacementRules.value : undefined,
-  };
+  const opts = buildEffectiveDiffOptions();
   try {
     const rawRes =
       !chunkModeActive.value && manualAlignAnchors.value.length > 0
@@ -1812,11 +2050,41 @@ async function computeDiff() {
             leftText.value,
             rightText.value,
             manualAlignAnchors.value,
-            opts,
+            { ...opts, ignoredLeftLines: undefined, ignoredRightLines: undefined },
             diffTexts,
           )
         : await diffTexts(leftText.value, rightText.value, opts);
     if (seq !== diffSeq) return;
+    if (
+      !chunkModeActive.value &&
+      manualAlignAnchors.value.length > 0 &&
+      manualIgnoreCount.value > 0
+    ) {
+      const lSet = new Set(ignoredLeftLines.value);
+      const rSet = new Set(ignoredRightLines.value);
+      for (const row of rawRes.rows) {
+        if (
+          row.kind !== 'equal' &&
+          ((row.leftLineNo != null && lSet.has(row.leftLineNo)) ||
+            (row.rightLineNo != null && rSet.has(row.rightLineNo)))
+        ) {
+          row.kind = 'unimportant';
+          row.manuallyIgnored = true;
+          row.hunkId = null;
+          row.leftSpans = null;
+          row.rightSpans = null;
+        }
+      }
+      rawRes.hunks = rawRes.hunks.filter((h) => {
+        for (let ri = h.startRow; ri <= h.endRow && ri < rawRes.rows.length; ri++) {
+          if (rawRes.rows[ri].kind !== 'equal' && rawRes.rows[ri].kind !== 'unimportant') {
+            return true;
+          }
+        }
+        return false;
+      });
+      rawRes.stats.totalHunks = rawRes.hunks.length;
+    }
     const res = annotateMovedBlocks(rawRes, opts);
     if (chunkModeActive.value && (chunkLeftStartLine.value > 1 || chunkRightStartLine.value > 1)) {
       const lOff = chunkLeftStartLine.value - 1;
@@ -1854,6 +2122,9 @@ async function computeDiff() {
     if (showSemanticOutline.value) {
       void refreshSemanticOutline();
     }
+    if (showTwoWayMerge.value && !twoWayCustomEdited.value) {
+      void refreshTwoWayMerge(false);
+    }
 
     if (activeRowIndex.value >= res.rows.length && res.rows.length > 0) {
       activeRowIndex.value = res.rows.length - 1;
@@ -1890,10 +2161,82 @@ async function computeDiff() {
   }
 }
 
-async function loadLargeChunkWindow(targetWindow: number) {
+function buildLargeTextWindowEdits(
+  origLines: string[],
+  currentText: string,
+  windowStartLine: number,
+): LargeTextLineEdit[] {
+  const curLines = currentText === '' ? [] : currentText.split('\n');
+  if (origLines.length === curLines.length) {
+    const edits: LargeTextLineEdit[] = [];
+    let i = 0;
+    while (i < origLines.length) {
+      if (origLines[i] === curLines[i]) {
+        i++;
+        continue;
+      }
+      const start = i;
+      while (i < origLines.length && origLines[i] !== curLines[i]) i++;
+      edits.push({
+        startLine: windowStartLine + start,
+        endLine: windowStartLine + i,
+        newLines: curLines.slice(start, i),
+      });
+    }
+    return edits;
+  }
+  let p = 0;
+  const minLen = Math.min(origLines.length, curLines.length);
+  while (p < minLen && origLines[p] === curLines[p]) p++;
+  let s = 0;
+  while (
+    s < origLines.length - p &&
+    s < curLines.length - p &&
+    origLines[origLines.length - 1 - s] === curLines[curLines.length - 1 - s]
+  ) {
+    s++;
+  }
+  const origEnd = origLines.length - s;
+  const newSlice = curLines.slice(p, curLines.length - s);
+  if (p === origEnd && newSlice.length === 0) return [];
+  return [
+    {
+      startLine: windowStartLine + p,
+      endLine: windowStartLine + origEnd,
+      newLines: newSlice,
+    },
+  ];
+}
+
+const chunkPendingEditCount = computed<number>(() => {
+  if (!chunkModeActive.value) return 0;
+  let total = 0;
+  if (leftDirty.value) {
+    const edits = buildLargeTextWindowEdits(
+      chunkOrigLeftLines.value,
+      leftText.value,
+      chunkLeftStartLine.value,
+    );
+    total += Math.max(edits.length, chunkEditedLeftMap.value.size);
+  }
+  if (rightDirty.value) {
+    const edits = buildLargeTextWindowEdits(
+      chunkOrigRightLines.value,
+      rightText.value,
+      chunkRightStartLine.value,
+    );
+    total += Math.max(edits.length, chunkEditedRightMap.value.size);
+  }
+  return total;
+});
+
+async function loadLargeChunkWindow(targetWindow: number, skipDirtyConfirm = false) {
   const lp = leftPathInput.value.trim();
   const rp = rightPathInput.value.trim();
   if (!lp || !rp || !isTauriRuntime()) return;
+  if (!skipDirtyConfirm && chunkModeActive.value && (leftDirty.value || rightDirty.value)) {
+    if (!(await confirmDiscardSideDirty('both'))) return;
+  }
   try {
     const win = await readLargeTextWindow(lp, rp, Math.max(0, targetWindow), chunkLinesPerWindow.value);
     chunkModeActive.value = true;
@@ -1907,12 +2250,20 @@ async function loadLargeChunkWindow(targetWindow: number) {
 
     leftText.value = win.leftContent;
     rightText.value = win.rightContent;
+    chunkOrigLeftLines.value = win.leftContent === '' ? [] : win.leftContent.split('\n');
+    chunkOrigRightLines.value = win.rightContent === '' ? [] : win.rightContent.split('\n');
+    chunkEditedLeftMap.value = new Map();
+    chunkEditedRightMap.value = new Map();
     leftSourceFormat.value = '';
     rightSourceFormat.value = '';
     leftExtractionNote.value = '';
     rightExtractionNote.value = '';
-    leftLocked.value = true;
-    rightLocked.value = true;
+    leftConvertedByRule.value = '';
+    rightConvertedByRule.value = '';
+    leftReadOnlyDoc.value = isVirtualReadOnlyPath(lp) || lp.startsWith('remote://');
+    rightReadOnlyDoc.value = isVirtualReadOnlyPath(rp) || rp.startsWith('remote://');
+    leftLocked.value = leftReadOnlyDoc.value;
+    rightLocked.value = rightReadOnlyDoc.value;
     leftEncoding.value = win.leftMeta.hasBom && win.leftMeta.encoding === 'UTF-8' ? 'UTF-8 BOM' : win.leftMeta.encoding;
     rightEncoding.value = win.rightMeta.hasBom && win.rightMeta.encoding === 'UTF-8' ? 'UTF-8 BOM' : win.rightMeta.encoding;
     leftEol.value = win.leftMeta.lineEnding === 'MIXED' ? 'LF' : win.leftMeta.lineEnding;
@@ -1926,6 +2277,82 @@ async function loadLargeChunkWindow(targetWindow: number) {
     if (scrollContainer.value) scrollContainer.value.scrollTop = 0;
   } catch (err) {
     emit('notify', String(err), 'error');
+  }
+}
+
+async function saveLargeWindowSide(side: 'left' | 'right' | 'both') {
+  if (!chunkModeActive.value || chunkSaving.value) return;
+  const saveLeft = (side === 'left' || side === 'both') && leftDirty.value;
+  const saveRight = (side === 'right' || side === 'both') && rightDirty.value;
+  if (!saveLeft && !saveRight) return;
+
+  chunkSaving.value = true;
+  try {
+    let totalApplied = 0;
+    let savedNames: string[] = [];
+    if (saveLeft) {
+      const lp = leftPathInput.value.trim();
+      const edits = buildLargeTextWindowEdits(
+        chunkOrigLeftLines.value,
+        leftText.value,
+        chunkLeftStartLine.value,
+      );
+      if (edits.length > 0) {
+        const enc = leftEncoding.value === 'UTF-8 BOM' ? 'UTF-8' : leftEncoding.value;
+        const summary = await applyLargeTextWindowEdits(lp, edits, enc || null);
+        totalApplied += summary.editsApplied;
+        savedNames.push(basename(summary.path || lp));
+      }
+      leftDirty.value = false;
+      chunkEditedLeftMap.value = new Map();
+    }
+    if (saveRight) {
+      const rp = rightPathInput.value.trim();
+      const edits = buildLargeTextWindowEdits(
+        chunkOrigRightLines.value,
+        rightText.value,
+        chunkRightStartLine.value,
+      );
+      if (edits.length > 0) {
+        const enc = rightEncoding.value === 'UTF-8 BOM' ? 'UTF-8' : rightEncoding.value;
+        const summary = await applyLargeTextWindowEdits(rp, edits, enc || null);
+        totalApplied += summary.editsApplied;
+        savedNames.push(basename(summary.path || rp));
+      }
+      rightDirty.value = false;
+      chunkEditedRightMap.value = new Map();
+    }
+
+    if (!leftDirty.value && !rightDirty.value) {
+      await loadLargeChunkWindow(chunkWindowIndex.value, true);
+    } else {
+      const lp = leftPathInput.value.trim();
+      const rp = rightPathInput.value.trim();
+      const win = await readLargeTextWindow(lp, rp, chunkWindowIndex.value, chunkLinesPerWindow.value);
+      chunkTotalWindows.value = win.totalWindows;
+      chunkResyncDeltaLines.value = win.resyncDeltaLines ?? 0;
+      if (saveLeft) {
+        chunkLeftStartLine.value = win.leftStartLine;
+        leftText.value = win.leftContent;
+        chunkOrigLeftLines.value = win.leftContent === '' ? [] : win.leftContent.split('\n');
+      }
+      if (saveRight) {
+        chunkRightStartLine.value = win.rightStartLine;
+        rightText.value = win.rightContent;
+        chunkOrigRightLines.value = win.rightContent === '' ? [] : win.rightContent.split('\n');
+      }
+      await computeDiff();
+    }
+
+    emit(
+      'notify',
+      `${tr('已流式写回大文件修改', 'Saved large-file window edits')}: ${savedNames.join(', ')} (${totalApplied})`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    chunkSaving.value = false;
   }
 }
 
@@ -2109,6 +2536,8 @@ async function loadSide(
       leftText.value = doc.content;
       leftSourceFormat.value = doc.sourceFormat || '';
       leftExtractionNote.value = doc.extractionNote || '';
+      leftConvertedByRule.value = doc.convertedByRule || '';
+      leftReadOnlyDoc.value = Boolean(doc.readOnly);
       leftPdfPassword.value = isPdfSide(path, leftSourceFormat.value) ? (pdfPwd ?? '') : '';
       leftLocked.value = Boolean(doc.readOnly || doc.sourceFormat);
       leftEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
@@ -2122,6 +2551,8 @@ async function loadSide(
       rightText.value = doc.content;
       rightSourceFormat.value = doc.sourceFormat || '';
       rightExtractionNote.value = doc.extractionNote || '';
+      rightConvertedByRule.value = doc.convertedByRule || '';
+      rightReadOnlyDoc.value = Boolean(doc.readOnly);
       rightPdfPassword.value = isPdfSide(path, rightSourceFormat.value) ? (pdfPwd ?? '') : '';
       rightLocked.value = Boolean(doc.readOnly || doc.sourceFormat);
       rightEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
@@ -2426,6 +2857,13 @@ function clearBoth() {
   rightSourceFormat.value = '';
   leftExtractionNote.value = '';
   rightExtractionNote.value = '';
+  leftConvertedByRule.value = '';
+  rightConvertedByRule.value = '';
+  leftReadOnlyDoc.value = false;
+  rightReadOnlyDoc.value = false;
+  ignoredLeftLines.value = [];
+  ignoredRightLines.value = [];
+  selectedRowRange.value = null;
   leftPdfPassword.value = '';
   rightPdfPassword.value = '';
   showPdfVisual.value = false;
@@ -2463,6 +2901,10 @@ function captureSnapshot(): UndoSnapshot {
     rightLang: rightLang.value,
     leftSourceFormat: leftSourceFormat.value,
     rightSourceFormat: rightSourceFormat.value,
+    leftConvertedByRule: leftConvertedByRule.value,
+    rightConvertedByRule: rightConvertedByRule.value,
+    leftReadOnlyDoc: leftReadOnlyDoc.value,
+    rightReadOnlyDoc: rightReadOnlyDoc.value,
     bookmarksSerialized: textBookmarks.serializeBookmarks(),
   };
 }
@@ -2487,6 +2929,10 @@ function restoreSnapshot(snap: UndoSnapshot) {
   rightLang.value = snap.rightLang;
   leftSourceFormat.value = snap.leftSourceFormat;
   rightSourceFormat.value = snap.rightSourceFormat;
+  leftConvertedByRule.value = snap.leftConvertedByRule;
+  rightConvertedByRule.value = snap.rightConvertedByRule;
+  leftReadOnlyDoc.value = snap.leftReadOnlyDoc;
+  rightReadOnlyDoc.value = snap.rightReadOnlyDoc;
   textBookmarks.restoreBookmarks(snap.bookmarksSerialized);
   if (pathsChanged) {
     emit('update-paths', leftPathInput.value, rightPathInput.value);
@@ -2544,6 +2990,9 @@ function swapSides() {
   [leftLang.value, rightLang.value] = [rightLang.value, leftLang.value];
   [leftSourceFormat.value, rightSourceFormat.value] = [rightSourceFormat.value, leftSourceFormat.value];
   [leftExtractionNote.value, rightExtractionNote.value] = [rightExtractionNote.value, leftExtractionNote.value];
+  [leftConvertedByRule.value, rightConvertedByRule.value] = [rightConvertedByRule.value, leftConvertedByRule.value];
+  [leftReadOnlyDoc.value, rightReadOnlyDoc.value] = [rightReadOnlyDoc.value, leftReadOnlyDoc.value];
+  [ignoredLeftLines.value, ignoredRightLines.value] = [ignoredRightLines.value, ignoredLeftLines.value];
   [leftPdfPassword.value, rightPdfPassword.value] = [rightPdfPassword.value, leftPdfPassword.value];
   [leftDirty.value, rightDirty.value] = [rightDirty.value, leftDirty.value];
   const curLeftBms = [...textBookmarks.leftBookmarks.value];
@@ -2577,8 +3026,10 @@ function copyHunk(hunk: ExtendedDiffHunk, direction: 'lr' | 'rl') {
   const lLines = leftText.value === '' ? [] : leftText.value.split('\n');
   const rLines = rightText.value === '' ? [] : rightText.value.split('\n');
 
-  const lStart = Math.max(0, hunk.leftStartLine - 1);
-  const rStart = Math.max(0, hunk.rightStartLine - 1);
+  const lOff = chunkModeActive.value ? chunkLeftStartLine.value - 1 : 0;
+  const rOff = chunkModeActive.value ? chunkRightStartLine.value - 1 : 0;
+  const lStart = Math.max(0, hunk.leftStartLine - 1 - lOff);
+  const rStart = Math.max(0, hunk.rightStartLine - 1 - rOff);
 
   if (direction === 'lr') {
     const srcSlice = lLines.slice(lStart, lStart + hunk.leftLineCount);
@@ -2599,9 +3050,14 @@ function copyHunk(hunk: ExtendedDiffHunk, direction: 'lr' | 'rl') {
 
 function findInsertIndex(rowIndex: number, side: 'left' | 'right'): number {
   const rows = diffResult.value?.rows ?? [];
+  const off = chunkModeActive.value
+    ? side === 'left'
+      ? chunkLeftStartLine.value - 1
+      : chunkRightStartLine.value - 1
+    : 0;
   for (let i = rowIndex - 1; i >= 0; i--) {
     const ln = side === 'left' ? rows[i].leftLineNo : rows[i].rightLineNo;
-    if (ln != null) return ln;
+    if (ln != null) return Math.max(0, ln - off);
   }
   return 0;
 }
@@ -2614,30 +3070,34 @@ function copySingleLine(row: ExtendedDiffRow, direction: 'lr' | 'rl') {
 
   const lLines = leftText.value === '' ? [] : leftText.value.split('\n');
   const rLines = rightText.value === '' ? [] : rightText.value.split('\n');
+  const lOff = chunkModeActive.value ? chunkLeftStartLine.value - 1 : 0;
+  const rOff = chunkModeActive.value ? chunkRightStartLine.value - 1 : 0;
+  const lIdx = row.leftLineNo != null ? row.leftLineNo - 1 - lOff : -1;
+  const rIdx = row.rightLineNo != null ? row.rightLineNo - 1 - rOff : -1;
 
   if (direction === 'lr') {
-    if (row.leftLineNo != null && row.rightLineNo != null) {
-      rLines[row.rightLineNo - 1] = lLines[row.leftLineNo - 1] ?? '';
-    } else if (row.leftLineNo != null && row.rightLineNo == null) {
+    if (lIdx >= 0 && rIdx >= 0) {
+      rLines[rIdx] = lLines[lIdx] ?? '';
+    } else if (lIdx >= 0 && row.rightLineNo == null) {
       const insertAt = findInsertIndex(row.rowIndex, 'right');
-      rLines.splice(insertAt, 0, lLines[row.leftLineNo - 1] ?? '');
+      rLines.splice(insertAt, 0, lLines[lIdx] ?? '');
       adjustBookmarksForSplice('right', insertAt + 1, 0, 1);
-    } else if (row.leftLineNo == null && row.rightLineNo != null) {
-      rLines.splice(row.rightLineNo - 1, 1);
-      adjustBookmarksForSplice('right', row.rightLineNo, 1, 0);
+    } else if (row.leftLineNo == null && rIdx >= 0) {
+      rLines.splice(rIdx, 1);
+      adjustBookmarksForSplice('right', rIdx + 1, 1, 0);
     }
     rightText.value = rLines.join('\n');
     rightDirty.value = true;
   } else {
-    if (row.leftLineNo != null && row.rightLineNo != null) {
-      lLines[row.leftLineNo - 1] = rLines[row.rightLineNo - 1] ?? '';
-    } else if (row.rightLineNo != null && row.leftLineNo == null) {
+    if (lIdx >= 0 && rIdx >= 0) {
+      lLines[lIdx] = rLines[rIdx] ?? '';
+    } else if (rIdx >= 0 && row.leftLineNo == null) {
       const insertAt = findInsertIndex(row.rowIndex, 'left');
-      lLines.splice(insertAt, 0, rLines[row.rightLineNo - 1] ?? '');
+      lLines.splice(insertAt, 0, rLines[rIdx] ?? '');
       adjustBookmarksForSplice('left', insertAt + 1, 0, 1);
-    } else if (row.rightLineNo == null && row.leftLineNo != null) {
-      lLines.splice(row.leftLineNo - 1, 1);
-      adjustBookmarksForSplice('left', row.leftLineNo, 1, 0);
+    } else if (row.rightLineNo == null && lIdx >= 0) {
+      lLines.splice(lIdx, 1);
+      adjustBookmarksForSplice('left', lIdx + 1, 1, 0);
     }
     leftText.value = lLines.join('\n');
     leftDirty.value = true;
@@ -2703,9 +3163,25 @@ function commitInlineEdit() {
   pushUndo();
   const source = state.side === 'left' ? leftText.value : rightText.value;
   const lines = source === '' ? [] : source.split('\n');
+  const off = chunkModeActive.value
+    ? state.side === 'left'
+      ? chunkLeftStartLine.value - 1
+      : chunkRightStartLine.value - 1
+    : 0;
 
   if (state.lineNo !== null) {
-    lines[state.lineNo - 1] = nextVal;
+    const localIdx = state.lineNo - 1 - off;
+    if (localIdx >= 0 && localIdx < lines.length) {
+      lines[localIdx] = nextVal;
+      if (chunkModeActive.value) {
+        const origArr = state.side === 'left' ? chunkOrigLeftLines.value : chunkOrigRightLines.value;
+        const nextMap = new Map(state.side === 'left' ? chunkEditedLeftMap.value : chunkEditedRightMap.value);
+        if (origArr[localIdx] === nextVal) nextMap.delete(state.lineNo);
+        else nextMap.set(state.lineNo, nextVal);
+        if (state.side === 'left') chunkEditedLeftMap.value = nextMap;
+        else chunkEditedRightMap.value = nextMap;
+      }
+    }
   } else {
     const insertAt = findInsertIndex(state.rowIndex, state.side);
     lines.splice(insertAt, 0, nextVal);
@@ -2722,7 +3198,20 @@ function commitInlineEdit() {
   void computeDiff();
 }
 
-// ---------- Save Side ----------
+// ---------- Save Side (with A3 Large Window Write-Back & A4 Direct ZIP Write-Back) ----------
+
+const WRITABLE_ZIP_EXT_RE = /\.(zip|jar|war|ear|apk|xpi|nupkg|whl|vsix|crx|cbz)$/i;
+
+function splitWritableZipPath(raw: string): { archivePath: string; innerPath: string } | null {
+  const trimmed = raw.trim();
+  const idx = trimmed.indexOf('!/');
+  if (idx <= 0) return null;
+  const archivePath = trimmed.slice(0, idx);
+  const innerPath = trimmed.slice(idx + 2);
+  if (!innerPath || innerPath.includes('!/')) return null;
+  if (!WRITABLE_ZIP_EXT_RE.test(archivePath)) return null;
+  return { archivePath, innerPath };
+}
 
 function isVirtualReadOnlyPath(path: string): boolean {
   return path.startsWith('git::') || path.includes('!/');
@@ -2741,10 +3230,17 @@ function extractVirtualFileName(path: string): string {
 }
 
 async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
+  if (chunkModeActive.value && !forceSaveAs) {
+    await saveLargeWindowSide(side);
+    return;
+  }
   const extracted = side === 'left' ? leftSourceFormat.value : rightSourceFormat.value;
   if (extracted) forceSaveAs = true;
   let path = forceSaveAs ? '' : (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
-  const isVirtual = !forceSaveAs && isVirtualReadOnlyPath(path);
+  const docReadOnly = side === 'left' ? leftReadOnlyDoc.value : rightReadOnlyDoc.value;
+  const zipTarget = !forceSaveAs ? splitWritableZipPath(path) : null;
+  const isDirectZipWrite = Boolean(zipTarget && !docReadOnly && !extracted);
+  const isVirtual = !forceSaveAs && isVirtualReadOnlyPath(path) && !isDirectZipWrite;
   const needDialog = !path || isVirtual || forceSaveAs || isDocumentPath(path);
   if (needDialog) {
     const labelHint = side === 'left' ? leftLabel.value : rightLabel.value;
@@ -2811,6 +3307,7 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
       leftSourceFormat.value = documentKindFromPath(finalPath) || '';
       if (!leftSourceFormat.value) {
         leftExtractionNote.value = '';
+        leftConvertedByRule.value = '';
         if (extracted) leftLocked.value = false;
       }
       lastLoadedLeftEncoding.value = enc;
@@ -2819,6 +3316,7 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
       rightSourceFormat.value = documentKindFromPath(finalPath) || '';
       if (!rightSourceFormat.value) {
         rightExtractionNote.value = '';
+        rightConvertedByRule.value = '';
         if (extracted) rightLocked.value = false;
       }
       lastLoadedRightEncoding.value = enc;
@@ -2830,7 +3328,15 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
     } else {
       flushDraftNow();
     }
-    emit('notify', t('msg.text.savedFile', { name: basename(finalPath), encoding: enc, eol }), 'success');
+    if (isDirectZipWrite && zipTarget) {
+      emit(
+        'notify',
+        `${tr('已原子更新压缩包内文件', 'Updated archive entry')}: ${basename(zipTarget.archivePath)}!/${zipTarget.innerPath}`,
+        'success',
+      );
+    } else {
+      emit('notify', t('msg.text.savedFile', { name: basename(finalPath), encoding: enc, eol }), 'success');
+    }
   } catch (err) {
     emit('notify', String(err), 'error');
   }
@@ -3345,6 +3851,11 @@ const bookmarkListItems = computed<BookmarkListItem[]>(() => {
 });
 
 function jumpToLineForSide(side: 'left' | 'right', lineNo: number) {
+  if (isSingleFileMode.value) {
+    activePopover.value = null;
+    scrollSingleEditorToLine(lineNo);
+    return;
+  }
   const rows = diffResult.value?.rows ?? [];
   const row = rows.find((r) => (side === 'left' ? r.leftLineNo === lineNo : r.rightLineNo === lineNo));
   if (row) {
@@ -3569,6 +4080,297 @@ const activeRow = computed<ExtendedDiffRow | null>(() => {
   return diffResult.value.rows[activeRowIndex.value] ?? null;
 });
 
+// ---------- B6: Debounced Line Details Char Alignment & Hex Byte Inspector ----------
+function scheduleLineDetailAlignment() {
+  if (lineDetailTimer != null) {
+    window.clearTimeout(lineDetailTimer);
+    lineDetailTimer = null;
+  }
+  if (!showLineDetails.value || isSingleFileMode.value || !activeRow.value) {
+    lineDetailAlign.value = null;
+    return;
+  }
+  const leftStr = activeRow.value.leftText ?? '';
+  const rightStr = activeRow.value.rightText ?? '';
+  const seq = ++lineDetailSeq;
+  lineDetailTimer = window.setTimeout(() => {
+    lineDetailTimer = null;
+    void computeLineDetailAlignment(leftStr, rightStr)
+      .then((res) => {
+        if (seq !== lineDetailSeq) return;
+        lineDetailAlign.value = res;
+      })
+      .catch(() => {
+        if (seq !== lineDetailSeq) return;
+        lineDetailAlign.value = null;
+      });
+  }, 40);
+}
+
+watch(
+  [activeRow, showLineDetails, isSingleFileMode],
+  () => {
+    lineDetailShowFull.value = false;
+    scheduleLineDetailAlignment();
+  },
+  { immediate: true },
+);
+
+const lineDetailCharTotal = computed(() => {
+  const al = lineDetailAlign.value;
+  if (!al) return 0;
+  return Math.max(al.leftChars.length, al.rightChars.length);
+});
+
+const lineDetailCharPairs = computed(() => {
+  const al = lineDetailAlign.value;
+  if (!al) return [];
+  const total = Math.max(al.leftChars.length, al.rightChars.length);
+  const limit = lineDetailShowFull.value ? total : Math.min(total, LINE_DETAIL_RENDER_CAP);
+  const out: Array<{ idx: number; left: LineDetailChar | null; right: LineDetailChar | null }> = [];
+  for (let i = 0; i < limit; i++) {
+    out.push({
+      idx: i,
+      left: al.leftChars[i] ?? null,
+      right: al.rightChars[i] ?? null,
+    });
+  }
+  return out;
+});
+
+const lineDetailByteTotal = computed(() => {
+  const al = lineDetailAlign.value;
+  if (!al) return 0;
+  return Math.max(al.leftHexBytes.length, al.rightHexBytes.length);
+});
+
+const lineDetailBytePairs = computed(() => {
+  const al = lineDetailAlign.value;
+  if (!al) return [];
+  const total = Math.max(al.leftHexBytes.length, al.rightHexBytes.length);
+  const limit = lineDetailShowFull.value ? total : Math.min(total, LINE_DETAIL_RENDER_CAP);
+  const out: Array<{
+    idx: number;
+    left: LineDetailAlignment['leftHexBytes'][number] | null;
+    right: LineDetailAlignment['rightHexBytes'][number] | null;
+  }> = [];
+  for (let i = 0; i < limit; i++) {
+    out.push({
+      idx: i,
+      left: al.leftHexBytes[i] ?? null,
+      right: al.rightHexBytes[i] ?? null,
+    });
+  }
+  return out;
+});
+
+function formatDetailCharTitle(cell: LineDetailChar | null): string {
+  if (!cell || cell.ch === null) return tr('对齐占位空位', 'Aligned gap');
+  const cp = cell.codepoint != null ? `U+${cell.codepoint.toString(16).toUpperCase().padStart(4, '0')}` : '';
+  const tag = cell.invisibleTag ? ` [${cell.invisibleTag}]` : '';
+  return `${cp}${tag} · ${cell.utf8Hex}`.trim();
+}
+
+function displayDetailChar(cell: LineDetailChar | null): string {
+  if (!cell || cell.ch === null) return '';
+  if (cell.invisibleTag) return cell.invisibleTag;
+  if (cell.ch === ' ') return showWhitespaceLocal.value ? '·' : ' ';
+  return cell.ch;
+}
+
+// ---------- B7: Row Range Selection & Session Manual Line Ignore ----------
+function onDiffRowClick(rowIndex: number, ev: MouseEvent) {
+  if (ev.shiftKey && selectedRowAnchor.value !== null) {
+    selectedRowRange.value = [
+      Math.min(selectedRowAnchor.value, rowIndex),
+      Math.max(selectedRowAnchor.value, rowIndex),
+    ];
+    activeRowIndex.value = rowIndex;
+  } else {
+    activeRowIndex.value = rowIndex;
+    selectedRowAnchor.value = rowIndex;
+    selectedRowRange.value = null;
+  }
+}
+
+function isRowInSelectedRange(rowIndex: number): boolean {
+  const range = selectedRowRange.value;
+  if (!range) return false;
+  return rowIndex >= range[0] && rowIndex <= range[1];
+}
+
+function ignoreSelectedLines(fallbackRow?: ExtendedDiffRow | null) {
+  const rows = diffResult.value?.rows ?? [];
+  if (rows.length === 0) return;
+  const targetRows: ExtendedDiffRow[] = [];
+  const range = selectedRowRange.value;
+  if (
+    range &&
+    (!fallbackRow || (fallbackRow.rowIndex >= range[0] && fallbackRow.rowIndex <= range[1]))
+  ) {
+    for (let i = range[0]; i <= range[1] && i < rows.length; i++) {
+      targetRows.push(rows[i]);
+    }
+  } else {
+    const single = fallbackRow ?? activeRow.value;
+    if (single) targetRows.push(single);
+  }
+  if (targetRows.length === 0) return;
+
+  const lOff = chunkModeActive.value ? chunkLeftStartLine.value - 1 : 0;
+  const rOff = chunkModeActive.value ? chunkRightStartLine.value - 1 : 0;
+  const nextLeft = new Set(ignoredLeftLines.value);
+  const nextRight = new Set(ignoredRightLines.value);
+  let added = 0;
+
+  for (const r of targetRows) {
+    if (r.leftLineNo != null) {
+      const localL = r.leftLineNo - lOff;
+      if (localL >= 1 && !nextLeft.has(localL)) {
+        nextLeft.add(localL);
+        added++;
+      }
+    }
+    if (r.rightLineNo != null) {
+      const localR = r.rightLineNo - rOff;
+      if (localR >= 1 && !nextRight.has(localR)) {
+        nextRight.add(localR);
+        added++;
+      }
+    }
+  }
+
+  if (added === 0) {
+    emit('notify', tr('选中行已在忽略列表中', 'Selected lines are already ignored'), 'info');
+    return;
+  }
+  ignoredLeftLines.value = Array.from(nextLeft).sort((a, b) => a - b);
+  ignoredRightLines.value = Array.from(nextRight).sort((a, b) => a - b);
+  selectedRowRange.value = null;
+  void computeDiff();
+  emit(
+    'notify',
+    `${tr('本次会话已忽略选中行', 'Ignored selected lines for this session')} (+${added})`,
+    'success',
+  );
+}
+
+function clearManualIgnores() {
+  if (manualIgnoreCount.value === 0) return;
+  ignoredLeftLines.value = [];
+  ignoredRightLines.value = [];
+  selectedRowRange.value = null;
+  void computeDiff();
+  emit('notify', tr('已清除全部手动忽略行', 'Cleared all manual line ignores'), 'info');
+}
+
+// ---------- B9: 2-Way Merge with Bottom Output Panel ----------
+async function refreshTwoWayMerge(force = false) {
+  if (!force && twoWayCustomEdited.value) return;
+  const seq = ++twoWaySeq;
+  twoWayLoading.value = true;
+  try {
+    const res = await mergeTwoWayLines(leftText.value, rightText.value, buildEffectiveDiffOptions());
+    if (seq !== twoWaySeq) return;
+    twoWayMergeResult.value = res;
+    twoWayMergedText.value = res.mergedText;
+    twoWayCustomEdited.value = false;
+  } catch (err) {
+    if (seq !== twoWaySeq) return;
+    emit('notify', String(err), 'error');
+  } finally {
+    if (seq === twoWaySeq) twoWayLoading.value = false;
+  }
+}
+
+function toggleTwoWayMerge() {
+  showTwoWayMerge.value = !showTwoWayMerge.value;
+  if (showTwoWayMerge.value) {
+    void refreshTwoWayMerge(true);
+  }
+}
+
+function rebuildTwoWayMergedOutput() {
+  const res = twoWayMergeResult.value;
+  if (!res) return;
+  let unresolved = 0;
+  for (const h of res.hunks) {
+    if (h.kind !== 'equal' && h.choice === 'unresolved') unresolved++;
+  }
+  res.unresolvedCount = unresolved;
+  res.mergedText = res.hunks.flatMap((h) => h.mergedLines).join('\n');
+  twoWayMergedText.value = res.mergedText;
+  twoWayCustomEdited.value = false;
+  triggerRef(twoWayMergeResult);
+}
+
+function applyTwoWayHunkChoice(hunk: TwoWayMergeHunk, choice: TwoWayMergeChoice) {
+  hunk.choice = choice;
+  if (choice === 'left') hunk.mergedLines = [...hunk.leftLines];
+  else if (choice === 'right') hunk.mergedLines = [...hunk.rightLines];
+  else if (choice === 'bothLeftFirst') hunk.mergedLines = [...hunk.leftLines, ...hunk.rightLines];
+  else if (choice === 'bothRightFirst') hunk.mergedLines = [...hunk.rightLines, ...hunk.leftLines];
+  else if (choice === 'neither') hunk.mergedLines = [];
+  rebuildTwoWayMergedOutput();
+}
+
+function applyAllTwoWayChoices(choice: 'left' | 'right' | 'bothLeftFirst' | 'neither') {
+  const res = twoWayMergeResult.value;
+  if (!res) return;
+  for (const h of res.hunks) {
+    if (h.kind === 'equal') continue;
+    h.choice = choice;
+    if (choice === 'left') h.mergedLines = [...h.leftLines];
+    else if (choice === 'right') h.mergedLines = [...h.rightLines];
+    else if (choice === 'bothLeftFirst') h.mergedLines = [...h.leftLines, ...h.rightLines];
+    else if (choice === 'neither') h.mergedLines = [];
+  }
+  rebuildTwoWayMergedOutput();
+}
+
+function jumpToTwoWayHunk(hunk: TwoWayMergeHunk) {
+  const rows = diffResult.value?.rows ?? [];
+  const target = rows.find(
+    (r) =>
+      (hunk.leftLines.length > 0 && r.leftLineNo === hunk.leftStart) ||
+      (hunk.rightLines.length > 0 && r.rightLineNo === hunk.rightStart),
+  );
+  if (target) jumpToRow(target.rowIndex);
+}
+
+async function saveTwoWayMergedOutput() {
+  const candidate = leftPathInput.value.trim() || rightPathInput.value.trim();
+  const baseName = candidate ? basename(candidate) : 'merged.txt';
+  const suggested = isDocumentPath(candidate) ? plainExportName(candidate) : `merged-${baseName}`;
+  const picked = await saveFileDialog(tr('保存合并输出', 'Save Merged Output'), suggested);
+  if (!picked) return;
+  if (isDocumentPath(picked)) {
+    emit('notify', t('docOverwriteBlocked'), 'error');
+    return;
+  }
+  try {
+    const enc = leftEncoding.value || 'UTF-8';
+    const eol = leftEol.value || 'LF';
+    const bom = enc === 'UTF-8 BOM' || leftBom.value;
+    const saved = await saveTextFile(picked, twoWayMergedText.value, enc, eol, bom);
+    emit(
+      'notify',
+      `${tr('已保存双路合并输出', 'Saved 2-way merged output')}: ${basename(saved.path || picked)}`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  }
+}
+
+// ---------- B11: Single-File Editor Line Array ----------
+const singleEditorLines = computed<string[]>(() =>
+  leftText.value === '' ? [''] : leftText.value.split('\n'),
+);
+const singleEditorHighlightEnabled = computed<boolean>(
+  () => singleEditorLines.value.length <= SINGLE_HIGHLIGHT_MAX_LINES,
+);
+
 interface TextFindMatch {
   rowIndex: number;
   side: 'left' | 'right';
@@ -3615,9 +4417,33 @@ const findRegexError = computed<string | null>(() => rawFindRegexState.value.err
 
 const allFindMatches = computed<TextFindMatch[]>(() => {
   const reSrc = rawFindRegexState.value.re;
-  if (!reSrc || !diffResult.value) return [];
+  if (!reSrc) return [];
   const re = new RegExp(reSrc.source, reSrc.flags);
   const out: TextFindMatch[] = [];
+  if (isSingleFileMode.value) {
+    const lines = leftText.value === '' ? [] : leftText.value.split('\n');
+    for (let i = 0; i < lines.length && out.length < MAX_FIND_MATCHES; i++) {
+      const line = lines[i];
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(line)) !== null) {
+        out.push({
+          rowIndex: i,
+          side: 'left',
+          lineNo: i + 1,
+          start: m.index,
+          end: m.index + m[0].length,
+        });
+        if (out.length >= MAX_FIND_MATCHES) break;
+        if (m[0].length === 0) {
+          re.lastIndex += 1;
+          if (re.lastIndex > line.length) break;
+        }
+      }
+    }
+    return out;
+  }
+  if (!diffResult.value) return [];
   const rows = diffResult.value.rows;
   for (let i = 0; i < rows.length && out.length < MAX_FIND_MATCHES; i++) {
     const r = rows[i];
@@ -3851,7 +4677,15 @@ function jumpActiveRowMovedPartner() {
 }
 
 function jumpHunk(step: 1 | -1) {
-  const hunks = diffResult.value?.hunks ?? [];
+  const rows = diffResult.value?.rows ?? [];
+  const rawHunks = diffResult.value?.hunks ?? [];
+  const hunks = rawHunks.filter((h) => {
+    for (let ri = h.startRow; ri <= h.endRow && ri < rows.length; ri++) {
+      const r = rows[ri];
+      if (!r.manuallyIgnored && r.kind !== 'equal' && r.kind !== 'unimportant') return true;
+    }
+    return false;
+  });
   if (hunks.length === 0) return;
   let next = activeHunkIdx.value + step;
   if (next >= hunks.length) next = 0;
@@ -3881,11 +4715,34 @@ function toggleBookmarkForRow(row: ExtendedDiffRow, preferSide: 'left' | 'right'
 }
 
 function toggleBookmarkAtActiveRow() {
+  if (isSingleFileMode.value) {
+    const ta = singleEditorTaRef.value;
+    const cursorPos = ta ? ta.selectionStart : 0;
+    const lineNo = leftText.value.slice(0, cursorPos).split('\n').length;
+    textBookmarks.toggleBookmark('left', Math.max(1, lineNo));
+    recordMacroStepIfActive({ type: 'toggleBookmark', side: 'left', line: Math.max(1, lineNo) });
+    return;
+  }
   const row = activeRow.value;
   if (row) toggleBookmarkForRow(row, 'left');
 }
 
 function jumpBookmark(step: 1 | -1) {
+  if (isSingleFileMode.value) {
+    const bms = [...textBookmarks.leftBookmarks.value].sort((a, b) => a - b);
+    if (bms.length === 0) {
+      emit('notify', t('text.proEditor.noBookmarks'), 'info');
+      return;
+    }
+    const ta = singleEditorTaRef.value;
+    const curLine = ta ? leftText.value.slice(0, ta.selectionStart).split('\n').length : 1;
+    const target =
+      step === 1
+        ? bms.find((ln) => ln > curLine) ?? bms[0]
+        : [...bms].reverse().find((ln) => ln < curLine) ?? bms[bms.length - 1];
+    scrollSingleEditorToLine(target);
+    return;
+  }
   const list = sortedBookmarks.value;
   if (list.length === 0) {
     emit('notify', t('text.proEditor.noBookmarks'), 'info');
@@ -3914,6 +4771,11 @@ function jumpToLineNumber() {
   const parsed = Number.parseInt(gotoLineInput.value.trim(), 10);
   if (!Number.isFinite(parsed) || parsed < 1) {
     emit('notify', tr('请输入有效的正整数行号', 'Please enter a valid positive line number'), 'info');
+    return;
+  }
+  if (isSingleFileMode.value) {
+    scrollSingleEditorToLine(parsed);
+    showGoto.value = false;
     return;
   }
   const rows = diffResult.value?.rows ?? [];
@@ -3967,7 +4829,8 @@ function openFindBar(focusReplace = false) {
 
 function findStep(step: 1 | -1) {
   const q = findQuery.value;
-  if (!q || !diffResult.value || diffResult.value.rows.length === 0) return;
+  if (!q) return;
+  if (!isSingleFileMode.value && (!diffResult.value || diffResult.value.rows.length === 0)) return;
   if (debouncedFindQuery.value !== q) {
     debouncedFindQuery.value = q;
   }
@@ -3998,7 +4861,12 @@ function findStep(step: 1 | -1) {
     if (nextIdx < 0) nextIdx = list.length - 1;
   }
   activeMatchIndex.value = nextIdx;
-  jumpToRow(list[nextIdx].rowIndex);
+  const hit = list[nextIdx];
+  if (isSingleFileMode.value) {
+    scrollSingleEditorToLine(hit.lineNo, hit.start, hit.end);
+  } else {
+    jumpToRow(hit.rowIndex);
+  }
 }
 
 async function replaceCurrentMatch(advanceAfter: boolean) {
@@ -4092,7 +4960,12 @@ async function replaceCurrentMatch(advanceAfter: boolean) {
   }
   activeMatchIndex.value = nextIdx;
   if (advanceAfter && nextIdx >= 0) {
-    jumpToRow(updatedList[nextIdx].rowIndex);
+    const nextHit = updatedList[nextIdx];
+    if (isSingleFileMode.value) {
+      scrollSingleEditorToLine(nextHit.lineNo, nextHit.start, nextHit.end);
+    } else {
+      jumpToRow(nextHit.rowIndex);
+    }
   }
 }
 
@@ -4196,7 +5069,7 @@ async function doExportHtml() {
       rightDisplay,
       leftText.value,
       rightText.value,
-      diffOptions.value,
+      buildEffectiveDiffOptions(),
     );
     const saved = await saveExportReport(`text-diff-${Date.now()}.html`, html, 'HTML Report', ['html']);
     if (saved) emit('notify', t('msg.text.exportedHtml', { path: saved }), 'success');
@@ -4366,6 +5239,9 @@ function handleKeydown(ev: KeyboardEvent) {
     } else {
       jumpBookmark(ev.shiftKey ? -1 : 1);
     }
+  } else if (ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && ev.key.toLowerCase() === 'd') {
+    ev.preventDefault();
+    if (!isSingleFileMode.value) showLineDetails.value = !showLineDetails.value;
   } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'd') {
     ev.preventDefault();
     openMultiCursorPopover(true);
@@ -4384,8 +5260,14 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && ev.key.toLowerCase() === 's') {
     ev.preventDefault();
     void (async () => {
-      if (leftDirty.value) await saveSide('left');
-      if (rightDirty.value) await saveSide('right');
+      if (isSingleFileMode.value) {
+        if (leftDirty.value || !leftPathInput.value.trim()) await saveSide('left');
+      } else if (chunkModeActive.value) {
+        if (leftDirty.value || rightDirty.value) await saveLargeWindowSide('both');
+      } else {
+        if (leftDirty.value) await saveSide('left');
+        if (rightDirty.value) await saveSide('right');
+      }
     })();
   } else if ((ev.ctrlKey || ev.metaKey) && !inInput && ev.key.toLowerCase() === 'z') {
     ev.preventDefault();
@@ -4478,6 +5360,7 @@ onBeforeUnmount(() => {
   if (recomputeTimer != null) window.clearTimeout(recomputeTimer);
   if (flashMovedTimer != null) window.clearTimeout(flashMovedTimer);
   if (findDebounceTimer != null) window.clearTimeout(findDebounceTimer);
+  if (lineDetailTimer != null) window.clearTimeout(lineDetailTimer);
   resizeObserver?.disconnect();
 });
 </script>
@@ -4486,12 +5369,14 @@ onBeforeUnmount(() => {
   <div ref="rootRef" class="session-view">
     <!-- Main Text Diff Toolbar -->
     <div class="session-toolbar">
-      <button class="btn sm" @click="jumpHunk(-1)" :title="`${t('prevDiff')} (Shift+F7)`">
-        <Icon name="arrowUp" :size="13" /> {{ t('prevDiff') }}
-      </button>
-      <button class="btn sm" @click="jumpHunk(1)" :title="`${t('nextDiff')} (F7)`">
-        <Icon name="arrowDown" :size="13" /> {{ t('nextDiff') }}
-      </button>
+      <template v-if="!isSingleFileMode">
+        <button class="btn sm" @click="jumpHunk(-1)" :title="`${t('prevDiff')} (Shift+F7)`">
+          <Icon name="arrowUp" :size="13" /> {{ t('prevDiff') }}
+        </button>
+        <button class="btn sm" @click="jumpHunk(1)" :title="`${t('nextDiff')} (F7)`">
+          <Icon name="arrowDown" :size="13" /> {{ t('nextDiff') }}
+        </button>
+      </template>
 
       <!-- Bookmarks Popover (Ctrl+F2 / F2 / Shift+F2) -->
       <div ref="bookmarksMenuRef" class="pro-dropdown">
@@ -4596,165 +5481,177 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="toolbar-sep" />
+      <template v-if="!isSingleFileMode">
+        <div class="toolbar-sep" />
 
-      <button class="btn sm" :class="{ active: filterMode === 'all' && !collapseUnchanged }" @click="setFilterMode('all')">{{ t('filterAll') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'diffs' }" @click="setFilterMode('diffs')">{{ t('filterDiffs') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'context' }" @click="setFilterMode('context')">{{ t('filterContext') }}</button>
-      <button class="btn sm" :class="{ active: filterMode === 'same' }" @click="setFilterMode('same')">{{ t('filterSame') }}</button>
+        <button class="btn sm" :class="{ active: filterMode === 'all' && !collapseUnchanged }" @click="setFilterMode('all')">{{ t('filterAll') }}</button>
+        <button class="btn sm" :class="{ active: filterMode === 'diffs' }" @click="setFilterMode('diffs')">{{ t('filterDiffs') }}</button>
+        <button class="btn sm" :class="{ active: filterMode === 'context' }" @click="setFilterMode('context')">{{ t('filterContext') }}</button>
+        <button class="btn sm" :class="{ active: filterMode === 'same' }" @click="setFilterMode('same')">{{ t('filterSame') }}</button>
 
-      <div class="toolbar-sep" />
+        <div class="toolbar-sep" />
 
-      <!-- Side-by-Side vs Unified Inline Switcher -->
-      <div class="view-segmented" role="group" :aria-label="tr('对比视图模式', 'Diff view mode')">
-        <button
-          class="seg-btn"
-          :class="{ active: viewMode === 'sideBySide' && !editRawMode }"
-          :title="tr('左右并排对比（含贝塞尔差异连线）', 'Side-by-side comparison with Bezier ribbons')"
-          @click="setViewMode('sideBySide')"
-        >
-          {{ tr('并排', 'Split') }}
-        </button>
-        <button
-          class="seg-btn"
-          :class="{ active: viewMode === 'unified' && !editRawMode }"
-          :title="tr('统一内联差异视图 (Unified Inline)', 'Unified inline diff view')"
-          @click="setViewMode('unified')"
-        >
-          {{ tr('统一', 'Unified') }}
-        </button>
-      </div>
-      <button
-        class="btn sm"
-        :class="{ active: collapseUnchanged }"
-        :title="tr('折叠未变更代码片段（保留差异块上下 ±3 行上下文，可单独点击展开）', 'Collapse unchanged regions (±3 lines context)')"
-        @click="toggleCollapseUnchanged"
-      >
-        ⋯ {{ tr('折叠未变更', 'Collapse') }}
-        <span v-if="collapseUnchanged && collapsedLineTotal > 0" class="fold-count-pill">{{ collapsedLineTotal }}</span>
-      </button>
-
-      <!-- Semantic Structure Outline Toggle -->
-      <button
-        type="button"
-        class="btn sm"
-        :class="{ active: showSemanticOutline }"
-        :aria-pressed="showSemanticOutline"
-        data-testid="btn-semantic-outline"
-        :title="t('text.semantic.title')"
-        @click="toggleSemanticOutline"
-      >
-        {{ t('text.semantic.toggle') }}
-      </button>
-
-      <!-- Sync Code Fold Toggle + Fold All / Unfold All Popover -->
-      <div ref="foldMenuRef" class="pro-dropdown fold-split-group">
-        <button
-          type="button"
-          class="btn sm fold-main-btn"
-          :class="{ active: codeFold.syncFold.value }"
-          :aria-pressed="codeFold.syncFold.value"
-          data-testid="btn-sync-fold"
-          :title="t('text.proEditor.syncFold')"
-          @click="toggleSyncFoldMode"
-        >
-          {{ t('text.proEditor.syncFold') }}
-        </button>
-        <button
-          type="button"
-          class="btn sm fold-caret-btn"
-          :class="{ active: activePopover === 'fold' }"
-          :aria-expanded="activePopover === 'fold'"
-          :aria-label="t('text.proEditor.syncFold')"
-          data-testid="btn-fold-menu"
-          @click.stop="togglePopover('fold')"
-        >
-          ▾
-        </button>
-        <div
-          v-if="activePopover === 'fold'"
-          class="pro-popover pro-popover-compact"
-          data-testid="fold-popover"
-          role="region"
-          :aria-label="t('text.proEditor.syncFold')"
-          @click.stop
-        >
+        <!-- Side-by-Side vs Unified Inline Switcher -->
+        <div class="view-segmented" role="group" :aria-label="tr('对比视图模式', 'Diff view mode')">
           <button
-            type="button"
-            class="pro-popover-item"
-            data-testid="btn-fold-all"
-            @click="handleFoldAll"
+            class="seg-btn"
+            :class="{ active: viewMode === 'sideBySide' && !editRawMode }"
+            :title="tr('左右并排对比（含贝塞尔差异连线）', 'Side-by-side comparison with Bezier ribbons')"
+            @click="setViewMode('sideBySide')"
           >
-            {{ t('text.proEditor.foldAll') }}
+            {{ tr('并排', 'Split') }}
           </button>
           <button
-            type="button"
-            class="pro-popover-item"
-            data-testid="btn-unfold-all"
-            @click="handleUnfoldAll"
+            class="seg-btn"
+            :class="{ active: viewMode === 'unified' && !editRawMode }"
+            :title="tr('统一内联差异视图 (Unified Inline)', 'Unified inline diff view')"
+            @click="setViewMode('unified')"
           >
-            {{ t('text.proEditor.unfoldAll') }}
+            {{ tr('统一', 'Unified') }}
           </button>
         </div>
-      </div>
+        <button
+          class="btn sm"
+          :class="{ active: collapseUnchanged }"
+          :title="tr('折叠未变更代码片段（保留差异块上下 ±3 行上下文，可单独点击展开）', 'Collapse unchanged regions (±3 lines context)')"
+          @click="toggleCollapseUnchanged"
+        >
+          ⋯ {{ tr('折叠未变更', 'Collapse') }}
+          <span v-if="collapseUnchanged && collapsedLineTotal > 0" class="fold-count-pill">{{ collapsedLineTotal }}</span>
+        </button>
 
-      <!-- Contextual Rich Office Format & Media Toggle -->
-      <button
-        v-if="hasOfficeDoc"
-        type="button"
-        class="btn sm"
-        :class="{ active: includeRichDocFormat }"
-        :aria-pressed="includeRichDocFormat"
-        data-testid="btn-rich-doc-format"
-        :title="t('text.docAdv.richFormatTip')"
-        @click="toggleRichDocFormat"
-      >
-        {{ t('text.docAdv.richFormat') }}
-      </button>
+        <!-- Semantic Structure Outline Toggle -->
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showSemanticOutline }"
+          :aria-pressed="showSemanticOutline"
+          data-testid="btn-semantic-outline"
+          :title="t('text.semantic.title')"
+          @click="toggleSemanticOutline"
+        >
+          {{ t('text.semantic.toggle') }}
+        </button>
 
-      <!-- Contextual Visual PDF Page Diff Toggle -->
-      <button
-        v-if="hasPdfDoc"
-        type="button"
-        class="btn sm"
-        :class="{ active: showPdfVisual }"
-        :aria-pressed="showPdfVisual"
-        data-testid="btn-pdf-visual"
-        :title="t('text.docAdv.pdfVisual')"
-        @click="togglePdfVisual"
-      >
-        {{ t('text.docAdv.pdfVisual') }}
-      </button>
+        <!-- Sync Code Fold Toggle + Fold All / Unfold All Popover -->
+        <div ref="foldMenuRef" class="pro-dropdown fold-split-group">
+          <button
+            type="button"
+            class="btn sm fold-main-btn"
+            :class="{ active: codeFold.syncFold.value }"
+            :aria-pressed="codeFold.syncFold.value"
+            data-testid="btn-sync-fold"
+            :title="t('text.proEditor.syncFold')"
+            @click="toggleSyncFoldMode"
+          >
+            {{ t('text.proEditor.syncFold') }}
+          </button>
+          <button
+            type="button"
+            class="btn sm fold-caret-btn"
+            :class="{ active: activePopover === 'fold' }"
+            :aria-expanded="activePopover === 'fold'"
+            :aria-label="t('text.proEditor.syncFold')"
+            data-testid="btn-fold-menu"
+            @click.stop="togglePopover('fold')"
+          >
+            ▾
+          </button>
+          <div
+            v-if="activePopover === 'fold'"
+            class="pro-popover pro-popover-compact"
+            data-testid="fold-popover"
+            role="region"
+            :aria-label="t('text.proEditor.syncFold')"
+            @click.stop
+          >
+            <button
+              type="button"
+              class="pro-popover-item"
+              data-testid="btn-fold-all"
+              @click="handleFoldAll"
+            >
+              {{ t('text.proEditor.foldAll') }}
+            </button>
+            <button
+              type="button"
+              class="pro-popover-item"
+              data-testid="btn-unfold-all"
+              @click="handleUnfoldAll"
+            >
+              {{ t('text.proEditor.unfoldAll') }}
+            </button>
+          </div>
+        </div>
 
-      <!-- Contextual Local Offline OCR Action (respects enterprisePolicy.disableOcr) -->
-      <button
-        v-if="hasOcrEligibleDoc && !ocrDisabledByPolicy"
-        type="button"
-        class="btn sm"
-        :disabled="ocrRunning"
-        data-testid="btn-local-ocr"
-        :title="t('text.docAdv.ocrRun')"
-        @click="runLocalOcr"
-      >
-        {{ ocrRunning ? t('text.docAdv.ocrRunning') : t('text.docAdv.ocrRun') }}
-      </button>
+        <!-- Contextual Rich Office Format & Media Toggle -->
+        <button
+          v-if="hasOfficeDoc"
+          type="button"
+          class="btn sm"
+          :class="{ active: includeRichDocFormat }"
+          :aria-pressed="includeRichDocFormat"
+          data-testid="btn-rich-doc-format"
+          :title="t('text.docAdv.richFormatTip')"
+          @click="toggleRichDocFormat"
+        >
+          {{ t('text.docAdv.richFormat') }}
+        </button>
 
-      <button
-        v-if="manualAlignAnchors.length > 0 || pendingAlignLeftLine != null"
-        class="btn sm active"
-        :title="tr('清除全部手动行对齐锚点并恢复自动差异对齐', 'Clear all manual line alignment anchors')"
-        @click="clearManualAlignAnchors"
-      >
-        📌 {{
-          pendingAlignLeftLine != null
-            ? t('msg.text.pendingAlignClear', { line: pendingAlignLeftLine })
-            : t('msg.text.alignedCountClear', { count: manualAlignAnchors.length })
-        }}
-      </button>
+        <!-- Contextual Visual PDF Page Diff Toggle -->
+        <button
+          v-if="hasPdfDoc"
+          type="button"
+          class="btn sm"
+          :class="{ active: showPdfVisual }"
+          :aria-pressed="showPdfVisual"
+          data-testid="btn-pdf-visual"
+          :title="t('text.docAdv.pdfVisual')"
+          @click="togglePdfVisual"
+        >
+          {{ t('text.docAdv.pdfVisual') }}
+        </button>
+
+        <!-- Contextual Local Offline OCR Action (respects enterprisePolicy.disableOcr) -->
+        <button
+          v-if="hasOcrEligibleDoc && !ocrDisabledByPolicy"
+          type="button"
+          class="btn sm"
+          :disabled="ocrRunning"
+          data-testid="btn-local-ocr"
+          :title="t('text.docAdv.ocrRun')"
+          @click="runLocalOcr"
+        >
+          {{ ocrRunning ? t('text.docAdv.ocrRunning') : t('text.docAdv.ocrRun') }}
+        </button>
+
+        <button
+          v-if="manualAlignAnchors.length > 0 || pendingAlignLeftLine != null"
+          class="btn sm active"
+          :title="tr('清除全部手动行对齐锚点并恢复自动差异对齐', 'Clear all manual line alignment anchors')"
+          @click="clearManualAlignAnchors"
+        >
+          📌 {{
+            pendingAlignLeftLine != null
+              ? t('msg.text.pendingAlignClear', { line: pendingAlignLeftLine })
+              : t('msg.text.alignedCountClear', { count: manualAlignAnchors.length })
+          }}
+        </button>
+      </template>
 
       <div class="toolbar-sep" />
 
-      <button class="btn sm" :class="{ active: editRawMode }" @click="editRawMode = !editRawMode">
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: isSingleFileMode }"
+        data-testid="btn-single-file-edit"
+        :title="tr('切换独立单文件文本编辑模式（全宽编辑器）', 'Toggle standalone single-file text edit mode')"
+        @click="toggleSingleFileMode"
+      >
+        <Icon name="file" :size="13" /> {{ tr('单文件编辑', 'Text Edit') }}
+      </button>
+      <button v-if="!isSingleFileMode" class="btn sm" :class="{ active: editRawMode }" @click="editRawMode = !editRawMode">
         <Icon name="edit" :size="13" /> {{ editRawMode ? tr('退出双栏源码编辑', 'Exit Raw Edit') : tr('直接编辑文本', 'Raw Edit') }}
       </button>
       <button
@@ -4775,12 +5672,14 @@ onBeforeUnmount(() => {
       >
         ↷
       </button>
-      <button class="btn sm" :disabled="computing" @click="copyAll('lr')" :title="tr('全量覆盖右侧', 'Copy all Left to Right')">
-        {{ tr('全部 →', 'All →') }}
-      </button>
-      <button class="btn sm" :disabled="computing" @click="copyAll('rl')" :title="tr('全量覆盖左侧', 'Copy all Right to Left')">
-        {{ tr('← 全部', '← All') }}
-      </button>
+      <template v-if="!isSingleFileMode">
+        <button class="btn sm" :disabled="computing" @click="copyAll('lr')" :title="tr('全量覆盖右侧', 'Copy all Left to Right')">
+          {{ tr('全部 →', 'All →') }}
+        </button>
+        <button class="btn sm" :disabled="computing" @click="copyAll('rl')" :title="tr('全量覆盖左侧', 'Copy all Right to Left')">
+          {{ tr('← 全部', '← All') }}
+        </button>
+      </template>
 
       <!-- Structured Format & Semantic Sort Dropdown -->
       <div ref="formatMenuRef" class="format-dropdown">
@@ -5012,104 +5911,155 @@ onBeforeUnmount(() => {
 
       <div class="toolbar-sep" />
 
-      <button class="btn sm" :class="{ active: showRules }" @click="showRules = !showRules">
-        <Icon name="sliders" :size="13" /> {{ t('rules') }}
-      </button>
+      <template v-if="!isSingleFileMode">
+        <button class="btn sm" :class="{ active: showRules }" @click="showRules = !showRules">
+          <Icon name="sliders" :size="13" /> {{ t('rules') }}
+        </button>
 
-      <!-- Replacement Equivalence Rules Popover -->
-      <div ref="replacementsMenuRef" class="pro-dropdown">
+        <!-- Replacement Equivalence Rules Popover -->
+        <div ref="replacementsMenuRef" class="pro-dropdown">
+          <button
+            type="button"
+            class="btn sm"
+            :class="{ active: activePopover === 'replacements' || replacementRules.length > 0 }"
+            :aria-expanded="activePopover === 'replacements'"
+            data-testid="btn-replacements-menu"
+            :title="t('text.adv.replacements')"
+            @click.stop="togglePopover('replacements')"
+          >
+            <span>{{ t('text.adv.replacements') }}</span>
+            <span v-if="replacementRules.length > 0" class="fold-count-pill">{{ replacementRules.length }}</span>
+          </button>
+          <div
+            v-if="activePopover === 'replacements'"
+            class="pro-popover align-right"
+            data-testid="replacements-popover"
+            role="region"
+            :aria-label="t('text.adv.replacements')"
+            @click.stop
+          >
+            <div class="pro-popover-head">
+              <span class="pro-popover-title">{{ t('text.adv.replacements') }}</span>
+              <button
+                type="button"
+                class="btn ghost sm pro-icon-close"
+                :aria-label="t('close')"
+                @click="activePopover = null"
+              >
+                <Icon name="close" :size="12" />
+              </button>
+            </div>
+            <div class="pro-popover-form">
+              <input
+                v-model="newReplLeft"
+                class="input mono"
+                data-testid="replacement-left-input"
+                :placeholder="t('text.adv.leftPattern')"
+                :aria-label="t('text.adv.leftPattern')"
+                @keydown.enter.prevent="addReplacementRule"
+              />
+              <input
+                v-model="newReplRight"
+                class="input mono"
+                data-testid="replacement-right-input"
+                :placeholder="t('text.adv.rightPattern')"
+                :aria-label="t('text.adv.rightPattern')"
+                @keydown.enter.prevent="addReplacementRule"
+              />
+              <div class="pro-mc-footer">
+                <label class="rule-check">
+                  <input
+                    v-model="newReplRegex"
+                    type="checkbox"
+                    data-testid="replacement-regex-checkbox"
+                  />
+                  {{ t('text.adv.isRegex') }}
+                </label>
+                <button
+                  type="button"
+                  class="btn sm primary"
+                  data-testid="btn-add-replacement"
+                  :disabled="!newReplLeft"
+                  @click="addReplacementRule"
+                >
+                  {{ t('text.adv.addReplacement') }}
+                </button>
+              </div>
+            </div>
+            <ul v-if="replacementRules.length > 0" class="pro-popover-list" role="list">
+              <li
+                v-for="(rule, idx) in replacementRules"
+                :key="`${idx}:${rule.leftPattern}:${rule.rightPattern}`"
+                class="pro-popover-list-row"
+              >
+                <span class="pro-item-preview mono" :title="`${rule.leftPattern} → ${rule.rightPattern}`">
+                  {{ rule.leftPattern }} → {{ rule.rightPattern }}
+                </span>
+                <span v-if="rule.isRegex" class="stat-pill blue mono">.*</span>
+                <button
+                  type="button"
+                  class="btn ghost sm pro-item-remove"
+                  :data-testid="`btn-remove-replacement-${idx}`"
+                  :title="t('trRemove')"
+                  :aria-label="t('trRemove')"
+                  @click="removeReplacementRule(idx)"
+                >
+                  <Icon name="close" :size="11" />
+                </button>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- B6 Line Details Ruler Toggle (Alt+D) -->
         <button
           type="button"
           class="btn sm"
-          :class="{ active: activePopover === 'replacements' || replacementRules.length > 0 }"
-          :aria-expanded="activePopover === 'replacements'"
-          data-testid="btn-replacements-menu"
-          :title="t('text.adv.replacements')"
-          @click.stop="togglePopover('replacements')"
+          :class="{ active: showLineDetails }"
+          :aria-pressed="showLineDetails"
+          data-testid="btn-line-details-toggle"
+          :title="`${tr('行详情标尺', 'Line Details')} (Alt+D)`"
+          @click="showLineDetails = !showLineDetails"
         >
-          <span>{{ t('text.adv.replacements') }}</span>
-          <span v-if="replacementRules.length > 0" class="fold-count-pill">{{ replacementRules.length }}</span>
+          {{ tr('行详情标尺', 'Line Details') }}
         </button>
-        <div
-          v-if="activePopover === 'replacements'"
-          class="pro-popover align-right"
-          data-testid="replacements-popover"
-          role="region"
-          :aria-label="t('text.adv.replacements')"
-          @click.stop
+
+        <!-- B9 2-Way Merge Bottom Output Toggle -->
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showTwoWayMerge }"
+          :aria-pressed="showTwoWayMerge"
+          data-testid="btn-two-way-merge"
+          :title="tr('打开底部双路合并输出面板，按差异块选择保留方案并保存', 'Open bottom 2-way merge output panel with per-hunk picker')"
+          @click="toggleTwoWayMerge"
         >
-          <div class="pro-popover-head">
-            <span class="pro-popover-title">{{ t('text.adv.replacements') }}</span>
-            <button
-              type="button"
-              class="btn ghost sm pro-icon-close"
-              :aria-label="t('close')"
-              @click="activePopover = null"
-            >
-              <Icon name="close" :size="12" />
-            </button>
-          </div>
-          <div class="pro-popover-form">
-            <input
-              v-model="newReplLeft"
-              class="input mono"
-              data-testid="replacement-left-input"
-              :placeholder="t('text.adv.leftPattern')"
-              :aria-label="t('text.adv.leftPattern')"
-              @keydown.enter.prevent="addReplacementRule"
-            />
-            <input
-              v-model="newReplRight"
-              class="input mono"
-              data-testid="replacement-right-input"
-              :placeholder="t('text.adv.rightPattern')"
-              :aria-label="t('text.adv.rightPattern')"
-              @keydown.enter.prevent="addReplacementRule"
-            />
-            <div class="pro-mc-footer">
-              <label class="rule-check">
-                <input
-                  v-model="newReplRegex"
-                  type="checkbox"
-                  data-testid="replacement-regex-checkbox"
-                />
-                {{ t('text.adv.isRegex') }}
-              </label>
-              <button
-                type="button"
-                class="btn sm primary"
-                data-testid="btn-add-replacement"
-                :disabled="!newReplLeft"
-                @click="addReplacementRule"
-              >
-                {{ t('text.adv.addReplacement') }}
-              </button>
-            </div>
-          </div>
-          <ul v-if="replacementRules.length > 0" class="pro-popover-list" role="list">
-            <li
-              v-for="(rule, idx) in replacementRules"
-              :key="`${idx}:${rule.leftPattern}:${rule.rightPattern}`"
-              class="pro-popover-list-row"
-            >
-              <span class="pro-item-preview mono" :title="`${rule.leftPattern} → ${rule.rightPattern}`">
-                {{ rule.leftPattern }} → {{ rule.rightPattern }}
-              </span>
-              <span v-if="rule.isRegex" class="stat-pill blue mono">.*</span>
-              <button
-                type="button"
-                class="btn ghost sm pro-item-remove"
-                :data-testid="`btn-remove-replacement-${idx}`"
-                :title="t('trRemove')"
-                :aria-label="t('trRemove')"
-                @click="removeReplacementRule(idx)"
-              >
-                <Icon name="close" :size="11" />
-              </button>
-            </li>
-          </ul>
-        </div>
-      </div>
+          <Icon name="textMerge" :size="13" /> {{ tr('双路合并输出', '2-Way Merge Output') }}
+        </button>
+
+        <!-- B7 Session Manual Ignore Selected Lines + Clear Badge -->
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-ignore-selected-lines"
+          :disabled="!activeRow"
+          :title="tr('本次会话忽略当前选中行（Shift+点击可多选行）', 'Ignore selected lines for this session (Shift+click for range)')"
+          @click="ignoreSelectedLines()"
+        >
+          {{ tr('本次会话忽略选中行', 'Ignore Selected Lines (Session)') }}
+        </button>
+        <button
+          v-if="manualIgnoreCount > 0"
+          type="button"
+          class="btn sm active"
+          data-testid="btn-clear-manual-ignores"
+          :title="tr('清除本次会话全部手动忽略行', 'Clear all session manual line ignores')"
+          @click="clearManualIgnores"
+        >
+          {{ tr('清除手动忽略', 'Clear Manual Ignores') }}
+          <span class="fold-count-pill">{{ manualIgnoreCount }}</span>
+        </button>
+      </template>
       <button
         class="btn sm"
         :class="{ active: showFind }"
@@ -5140,29 +6090,34 @@ onBeforeUnmount(() => {
       <div style="flex: 1" />
 
       <span
-        v-if="diffResult && (diffResult.movedBlocks?.length ?? 0) > 0"
+        v-if="!isSingleFileMode && diffResult && (diffResult.movedBlocks?.length ?? 0) > 0"
         class="moved-stat-pill"
         :title="tr('已检测到移动代码块，点击行尾徽标跳转', 'Moved code blocks detected; click badge to jump')"
       >
         ⇄ {{ diffResult.movedBlocks?.length }} {{ tr('移动', 'moved') }}
       </span>
       <span
-        v-if="diffResult?.approximate"
+        v-if="!isSingleFileMode && diffResult?.approximate"
         class="approx-pill"
         :title="tr('大文件已启用快速模式以保持流畅', 'Fast large-file mode active')"
       >
         {{ tr('快速模式', 'Fast Mode') }}
       </span>
 
-      <button class="btn sm" :disabled="!leftDirty" @click="saveSide('left')">
-        <Icon name="save" :size="13" /> {{ t('saveLeft') }}<span v-if="leftDirty">*</span>
+      <button
+        class="btn sm"
+        :class="{ primary: isSingleFileMode && leftDirty }"
+        :disabled="!leftDirty && !isSingleFileMode"
+        @click="saveSide('left')"
+      >
+        <Icon name="save" :size="13" /> {{ isSingleFileMode ? tr('保存', 'Save') : t('saveLeft') }}<span v-if="leftDirty">*</span>
       </button>
-      <button class="btn sm" :disabled="!rightDirty" @click="saveSide('right')">
+      <button v-if="!isSingleFileMode" class="btn sm" :disabled="!rightDirty" @click="saveSide('right')">
         <Icon name="save" :size="13" /> {{ t('saveRight') }}<span v-if="rightDirty">*</span>
       </button>
 
       <!-- Consolidated Export / Patch / Print Popover -->
-      <div ref="exportMenuRef" class="pro-dropdown">
+      <div v-if="!isSingleFileMode" ref="exportMenuRef" class="pro-dropdown">
         <button
           type="button"
           class="btn sm"
@@ -5237,7 +6192,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Rules Drawer -->
-    <div v-if="showRules" class="rules-bar">
+    <div v-if="showRules && !isSingleFileMode" class="rules-bar">
       <label class="rule-check"><input v-model="diffOptions.ignoreCase" type="checkbox" @change="onRuleChange" /> {{ t('ignoreCase') }}</label>
       <label class="rule-check"><input v-model="diffOptions.ignoreBlankLines" type="checkbox" @change="onRuleChange" /> {{ t('ignoreBlankLines') }}</label>
       <label class="rule-check"><input v-model="diffOptions.ignoreComments" type="checkbox" @change="onRuleChange" /> {{ t('ignoreComments') }}</label>
@@ -5288,6 +6243,26 @@ onBeforeUnmount(() => {
         :placeholder="tr('忽略正则如 timestamp=\\d+', 'Ignore regex e.g. timestamp=\\d+')"
         @change="onRuleChange"
       />
+      <!-- B8: Ignore Column Ranges -->
+      <label
+        class="rule-select"
+        :title="tr('输入逗号分隔的 1 起始列区间（如 1-23, 80-100）', 'Comma-separated 1-based column ranges (e.g. 1-23, 80-100)')"
+      >
+        {{ tr('按列号忽略', 'Ignore Columns') }}:
+        <input
+          v-model="ignoreColumnsInput"
+          class="input mono"
+          style="width: 146px"
+          data-testid="input-ignore-columns"
+          placeholder="1-23, 80-100"
+          @change="onRuleChange"
+          @keydown.enter.prevent="onRuleChange"
+        />
+        <span v-if="parsedIgnoreColumns.length > 0" class="fold-count-pill">
+          {{ parsedIgnoreColumns.length }}
+        </span>
+      </label>
+
       <div class="grammar-presets-row">
         <span class="grammar-presets-label">{{ t('grammarPresetsLabel') }}:</span>
         <button
@@ -5301,6 +6276,65 @@ onBeforeUnmount(() => {
         >
           {{ t(gp.labelKey) }}
         </button>
+      </div>
+
+      <!-- B8: Ignore Delimited Blocks / Headers -->
+      <div class="rules-delim-row" data-testid="delimited-ignore-controls">
+        <span class="grammar-presets-label">{{ tr('忽略定界块/页眉', 'Ignore Delimited Blocks') }}:</span>
+        <input
+          v-model="newDelimStart"
+          class="input mono"
+          style="width: 108px"
+          data-testid="input-delim-start"
+          :placeholder="tr('起始如 Page ', 'Start e.g. Page ')"
+          @keydown.enter.prevent="addDelimitedIgnoreRule"
+        />
+        <span class="delim-arrow">..</span>
+        <input
+          v-model="newDelimEnd"
+          class="input mono"
+          style="width: 108px"
+          data-testid="input-delim-end"
+          :placeholder="tr('结束如 ---', 'End e.g. ---')"
+          @keydown.enter.prevent="addDelimitedIgnoreRule"
+        />
+        <label class="rule-check">
+          <input v-model="newDelimCaseInsensitive" type="checkbox" />
+          {{ tr('忽略大小写', 'Ignore Case') }}
+        </label>
+        <label class="rule-check">
+          <input v-model="newDelimMultiline" type="checkbox" />
+          {{ tr('跨行', 'Multiline') }}
+        </label>
+        <button
+          type="button"
+          class="btn xs primary"
+          data-testid="btn-add-delim-rule"
+          :disabled="!newDelimStart || !newDelimEnd"
+          @click="addDelimitedIgnoreRule"
+        >
+          {{ tr('添加规则', 'Add') }}
+        </button>
+        <div v-if="ignoreDelimitedRules.length > 0" class="delim-chips">
+          <span
+            v-for="(dr, dIdx) in ignoreDelimitedRules"
+            :key="`${dIdx}:${dr.start}:${dr.end}`"
+            class="delim-chip mono"
+          >
+            {{ dr.start }} .. {{ dr.end }}
+            <span v-if="dr.multiline" class="delim-flag">M</span>
+            <span v-if="dr.caseInsensitive" class="delim-flag">i</span>
+            <button
+              type="button"
+              class="delim-chip-rm"
+              :data-testid="`btn-remove-delim-rule-${dIdx}`"
+              :aria-label="t('trRemove')"
+              @click="removeDelimitedIgnoreRule(dIdx)"
+            >
+              ×
+            </button>
+          </span>
+        </div>
       </div>
     </div>
 
@@ -5361,6 +6395,7 @@ onBeforeUnmount(() => {
         @keydown.enter.prevent="replaceCurrentMatch(true)"
       />
       <select
+        v-if="!isSingleFileMode"
         v-model="replaceTargetSide"
         class="select"
         style="width: 72px"
@@ -5376,8 +6411,10 @@ onBeforeUnmount(() => {
       <button class="btn sm" :disabled="computing || !!findRegexError || totalMatchCount === 0" @click="replaceCurrentMatch(true)">
         {{ t('replaceAndNext') }}
       </button>
-      <button class="btn sm" :disabled="computing || !!findRegexError" @click="replaceAll('left')">{{ tr('全部替换(左)', 'Replace All (L)') }}</button>
-      <button class="btn sm" :disabled="computing || !!findRegexError" @click="replaceAll('right')">{{ tr('全部替换(右)', 'Replace All (R)') }}</button>
+      <button class="btn sm" :disabled="computing || !!findRegexError" @click="replaceAll('left')">
+        {{ isSingleFileMode ? tr('全部替换', 'Replace All') : tr('全部替换(左)', 'Replace All (L)') }}
+      </button>
+      <button v-if="!isSingleFileMode" class="btn sm" :disabled="computing || !!findRegexError" @click="replaceAll('right')">{{ tr('全部替换(右)', 'Replace All (R)') }}</button>
       <button
         class="btn ghost sm"
         style="margin-left: auto"
@@ -5393,7 +6430,7 @@ onBeforeUnmount(() => {
     <div v-if="showGoto" class="rules-bar">
       <span class="rule-select">
         {{ tr('跳转行号 (Ctrl+G):', 'Go to Line (Ctrl+G):') }}
-        <select v-model="gotoSide" class="select" style="width: 82px">
+        <select v-if="!isSingleFileMode" v-model="gotoSide" class="select" style="width: 82px">
           <option value="left">{{ tr('左侧行', 'Left') }}</option>
           <option value="right">{{ tr('右侧行', 'Right') }}</option>
         </select>
@@ -5438,11 +6475,19 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Dual Path & Encoding Bar -->
-    <div class="path-bar-grid">
+    <!-- Dual Path & Encoding Bar (or Full-Width Single File Path Bar in B11 Text Edit Mode) -->
+    <div class="path-bar-grid" :class="{ 'single-file': isSingleFileMode }">
       <div class="path-box">
-        <span class="side-pill left">{{ t('leftSide') }}</span>
+        <span class="side-pill left">{{ isSingleFileMode ? tr('文件', 'FILE') : t('leftSide') }}</span>
         <span v-if="leftLabel && !leftPathInput" class="virtual-label" :title="leftLabel">{{ leftLabel }}</span>
+        <span
+          v-if="leftConvertedByRule"
+          class="converted-rule-badge"
+          data-testid="badge-converted-left"
+          :title="leftExtractionNote || leftConvertedByRule"
+        >
+          {{ tr('已转换预览', 'Converted preview') }}: {{ leftConvertedByRule }}
+        </span>
         <input
           v-model="leftPathInput"
           class="input mono"
@@ -5451,7 +6496,9 @@ onBeforeUnmount(() => {
           :placeholder="
             leftLabel
               ? tr('输入本地路径以另存或加载...', 'Enter local path to load or save...')
-              : tr('左侧文件路径 (支持拖拽)...', 'Left file path (drag & drop supported)...')
+              : isSingleFileMode
+                ? tr('文件路径（支持拖拽打开、编码/换行符转换与直接编辑）...', 'File path (drag & drop, encoding/EOL convert & direct edit)...')
+                : tr('左侧文件路径 (支持拖拽)...', 'Left file path (drag & drop supported)...')
           "
           @keydown.enter="loadSide('left')"
         />
@@ -5492,6 +6539,7 @@ onBeforeUnmount(() => {
         </select>
       </div>
       <button
+        v-if="!isSingleFileMode"
         class="btn ghost sm"
         @click="swapSides"
         :title="t('swap')"
@@ -5499,9 +6547,17 @@ onBeforeUnmount(() => {
       >
         <Icon name="swap" :size="14" />
       </button>
-      <div class="path-box">
+      <div v-if="!isSingleFileMode" class="path-box">
         <span class="side-pill right">{{ t('rightSide') }}</span>
         <span v-if="rightLabel && !rightPathInput" class="virtual-label" :title="rightLabel">{{ rightLabel }}</span>
+        <span
+          v-if="rightConvertedByRule"
+          class="converted-rule-badge"
+          data-testid="badge-converted-right"
+          :title="rightExtractionNote || rightConvertedByRule"
+        >
+          {{ tr('已转换预览', 'Converted preview') }}: {{ rightConvertedByRule }}
+        </span>
         <input
           v-model="rightPathInput"
           class="input mono"
@@ -5552,8 +6608,8 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Large-File (>64 MB) Streaming Chunk Navigation Bar -->
-    <div v-if="chunkModeActive" class="td-chunk-bar">
+    <!-- Large-File (>64 MB) Streaming Chunk Navigation & Write-Back Bar (A3) -->
+    <div v-if="chunkModeActive && !isSingleFileMode" class="td-chunk-bar">
       <div class="td-chunk-meta">
         <span class="td-chunk-info">
           {{
@@ -5572,8 +6628,27 @@ onBeforeUnmount(() => {
         >
           Δ {{ chunkResyncDeltaLines > 0 ? `+${chunkResyncDeltaLines}` : chunkResyncDeltaLines }} L
         </span>
+        <span
+          v-if="leftDirty || rightDirty"
+          class="stat-pill amber"
+          data-testid="large-dirty-indicator"
+        >
+          {{ tr('窗口待写回修改', 'Pending window edits') }}: {{ Math.max(1, chunkPendingEditCount) }}
+        </span>
       </div>
       <div class="td-chunk-actions">
+        <button
+          v-if="leftDirty || rightDirty"
+          type="button"
+          class="btn sm primary"
+          data-testid="btn-large-save-edits"
+          :disabled="chunkSaving"
+          :title="tr('将当前窗口内编辑流式写回磁盘大文件 (Ctrl+S)', 'Stream-save current window edits back to disk (Ctrl+S)')"
+          @click="saveLargeWindowSide('both')"
+        >
+          <Icon name="save" :size="12" />
+          {{ chunkSaving ? tr('写回中...', 'Saving...') : tr('写回大文件修改', 'Save Window Edits') }}
+        </button>
         <button
           type="button"
           class="btn sm"
@@ -5687,8 +6762,58 @@ onBeforeUnmount(() => {
       </ul>
     </div>
 
+    <!-- Standalone Single-File Text Editor Workspace (B11) -->
+    <div v-if="isSingleFileMode" class="sf-editor-workspace" data-testid="single-file-editor-workspace">
+      <div
+        v-if="showLineNums && !wordWrap"
+        ref="singleEditorGutterRef"
+        class="sf-gutter"
+        :style="scrollPaneStyle"
+      >
+        <button
+          v-for="(_, idx) in singleEditorLines"
+          :key="idx"
+          type="button"
+          class="sf-ln-btn"
+          :class="{ bookmarked: textBookmarks.hasBookmark('left', idx + 1) }"
+          :title="t('text.proEditor.toggleBookmark')"
+          @click="textBookmarks.toggleBookmark('left', idx + 1)"
+        >
+          <span v-if="textBookmarks.hasBookmark('left', idx + 1)" class="bm-dot" aria-hidden="true" />
+          <span>{{ idx + 1 }}</span>
+        </button>
+      </div>
+      <div class="sf-editor-stage" :style="scrollPaneStyle">
+        <pre
+          v-if="singleEditorHighlightEnabled"
+          ref="singleEditorPreRef"
+          class="sf-highlight-backdrop"
+          :class="{ wrap: wordWrap }"
+          aria-hidden="true"
+        ><div
+          v-for="(line, idx) in singleEditorLines"
+          :key="idx"
+          class="sf-hl-line"
+          v-html="line ? renderHighlightedLine(line, leftLang) : '&nbsp;'"
+        /></pre>
+        <textarea
+          ref="singleEditorTaRef"
+          v-model="leftText"
+          class="sf-textarea"
+          :class="{ wrap: wordWrap, 'has-overlay': singleEditorHighlightEnabled }"
+          :readonly="leftLocked"
+          spellcheck="false"
+          data-testid="single-file-textarea"
+          :placeholder="tr('在此直接编辑文本，支持语法高亮、查找替换、书签、宏与 Ctrl+S 保存...', 'Type or edit text here with syntax highlighting, find & replace, bookmarks, macros & Ctrl+S save...')"
+          @blur="rawLeftUndoCaptured = false"
+          @input="onRawInput('left')"
+          @scroll.passive="onSingleEditorScroll"
+        />
+      </div>
+    </div>
+
     <!-- Raw Direct Dual Editor Mode -->
-    <div v-if="editRawMode" class="raw-edit-grid">
+    <div v-else-if="editRawMode" class="raw-edit-grid">
       <textarea
         v-model="leftText"
         class="raw-textarea"
@@ -5863,6 +6988,8 @@ onBeforeUnmount(() => {
                     {
                       'no-ln': !showLineNums,
                       active: activeRowIndex === (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex,
+                      'selected-range': isRowInSelectedRange((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex),
+                      'manually-ignored': Boolean((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.manuallyIgnored),
                       'find-match': matchedRowSet.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex),
                       bookmarked: bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex),
                       'manual-aligned': anchoredRowSet.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex),
@@ -5875,7 +7002,7 @@ onBeforeUnmount(() => {
                           (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightMovedId === flashMovedId),
                     },
                   ]"
-                  @click="activeRowIndex = (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex"
+                  @click="onDiffRowClick((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, $event)"
                   @contextmenu="openRowContextMenu((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, $event)"
                   @mouseenter="onRowHover((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.hunkId)"
                   @mouseleave="onRowHover(null)"
@@ -6320,11 +7447,13 @@ onBeforeUnmount(() => {
                         flashMovedId !== null &&
                         (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.movedId === flashMovedId,
                       active: activeRowIndex === (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex,
+                      'selected-range': isRowInSelectedRange((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex),
+                      'manually-ignored': Boolean((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.manuallyIgnored),
                       'find-match': matchedRowSet.has((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex),
                       bookmarked: bookmarkedRows.has((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex),
                     },
                   ]"
-                  @click="activeRowIndex = (unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex"
+                  @click="onDiffRowClick((unifiedItems[vi] as Extract<UnifiedItem, { type: 'line' }>).line.row.rowIndex, $event)"
                 >
                   <div
                     v-if="showLineNums"
@@ -6458,7 +7587,7 @@ onBeforeUnmount(() => {
 
     <!-- Synchronized Horizontal Scroll Track (when soft-wrap is off & lines are long) -->
     <div
-      v-if="showHScrollBar"
+      v-if="showHScrollBar && !isSingleFileMode"
       ref="hScrollBarRef"
       class="td-hscroll-bar"
       :title="tr('横向滚动长行（也支持 Shift+滚轮）', 'Horizontal scroll for long lines (Shift+Wheel)')"
@@ -6467,11 +7596,35 @@ onBeforeUnmount(() => {
       <div :style="{ width: `${hScrollContentWidth}px`, height: '1px' }" />
     </div>
 
-    <!-- Bottom Line-by-Line Detail Inspector + Single-Line Copy + Moved Jump -->
-    <div v-if="activeRow && !(showPdfVisual && hasPdfDoc)" class="line-detail-panel">
+    <!-- Bottom Line Details Dual-Row Char Alignment + Hex Byte Inspector Ruler (B6) -->
+    <div
+      v-if="showLineDetails && activeRow && !isSingleFileMode && !(showPdfVisual && hasPdfDoc)"
+      class="line-detail-panel"
+      data-testid="line-detail-panel"
+    >
       <div class="ld-header">
         <div class="ld-header-left">
-          <span>{{ t('lineDetail') }}</span>
+          <span>{{ tr('行详情标尺', 'Line Details') }}</span>
+          <div class="view-segmented ld-mode-seg" role="group">
+            <button
+              type="button"
+              class="seg-btn"
+              data-testid="btn-ld-mode-char"
+              :class="{ active: lineDetailMode === 'char' }"
+              @click="lineDetailMode = 'char'"
+            >
+              {{ tr('字符对齐', 'Char') }}
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              data-testid="btn-ld-mode-hex"
+              :class="{ active: lineDetailMode === 'hex' }"
+              @click="lineDetailMode = 'hex'"
+            >
+              {{ tr('十六进制字节', 'Hex') }}
+            </button>
+          </div>
           <span class="ld-hint">{{ tr('（双击正文行可实时编辑）', '(Double-click any code line to edit)') }}</span>
           <button
             v-if="activeRow.leftMovedId != null || activeRow.rightMovedId != null"
@@ -6501,25 +7654,242 @@ onBeforeUnmount(() => {
           <span style="color: var(--text-muted)">
             {{ tr('左行', 'L') }} {{ activeRow.leftLineNo ?? '-' }} · {{ tr('右行', 'R') }} {{ activeRow.rightLineNo ?? '-' }}
           </span>
+          <button
+            type="button"
+            class="btn xs ghost"
+            :title="`${tr('收起行详情标尺', 'Hide Line Details')} (Alt+D)`"
+            :aria-label="tr('收起行详情标尺', 'Hide Line Details')"
+            @click="showLineDetails = false"
+          >
+            <Icon name="close" :size="12" />
+          </button>
         </div>
       </div>
-      <div class="ld-line left">
-        <span class="ld-tag left">L</span>
-        <code class="ld-code selectable">
-          <template v-if="activeRow.leftSpans">
-            <span v-for="(sp, i) in activeRow.leftSpans" :key="i" :class="{ 'inline-chg-l': sp.changed }">{{ sp.text }}</span>
-          </template>
-          <template v-else>{{ activeRow.leftText ?? '' }}</template>
-        </code>
+
+      <!-- Invisible / Homoglyph / Full-width Warning Strip -->
+      <div
+        v-if="lineDetailAlign && lineDetailAlign.invisibleWarnings.length > 0"
+        class="ld-warn-strip"
+        data-testid="ld-invisible-warnings"
+      >
+        <span
+          v-for="(w, wi) in lineDetailAlign.invisibleWarnings"
+          :key="wi"
+          class="ld-warn-pill"
+        >
+          ⚠ {{ w }}
+        </span>
       </div>
-      <div class="ld-line right">
-        <span class="ld-tag right">R</span>
-        <code class="ld-code selectable">
-          <template v-if="activeRow.rightSpans">
-            <span v-for="(sp, i) in activeRow.rightSpans" :key="i" :class="{ 'inline-chg-r': sp.changed }">{{ sp.text }}</span>
-          </template>
-          <template v-else>{{ activeRow.rightText ?? '' }}</template>
-        </code>
+
+      <!-- Char Alignment Ruler Mode -->
+      <div v-if="lineDetailMode === 'char'" class="ld-ruler-wrap" data-testid="ld-char-ruler">
+        <div class="ld-gutter-stack">
+          <span class="ld-tag left">L</span>
+          <span class="ld-tag right">R</span>
+        </div>
+        <div class="ld-ruler-scroll selectable">
+          <div
+            v-for="pair in lineDetailCharPairs"
+            :key="pair.idx"
+            class="ld-col-pair"
+          >
+            <span
+              class="ld-cell left"
+              :class="{
+                changed: pair.left?.changed,
+                gap: !pair.left || pair.left.ch === null,
+                inv: Boolean(pair.left?.invisibleTag),
+              }"
+              :title="formatDetailCharTitle(pair.left)"
+            >
+              <span v-if="pair.left?.invisibleTag" class="ld-inv-tag">{{ pair.left.invisibleTag }}</span>
+              <template v-else>{{ displayDetailChar(pair.left) || '\u00A0' }}</template>
+            </span>
+            <span
+              class="ld-cell right"
+              :class="{
+                changed: pair.right?.changed,
+                gap: !pair.right || pair.right.ch === null,
+                inv: Boolean(pair.right?.invisibleTag),
+              }"
+              :title="formatDetailCharTitle(pair.right)"
+            >
+              <span v-if="pair.right?.invisibleTag" class="ld-inv-tag">{{ pair.right.invisibleTag }}</span>
+              <template v-else>{{ displayDetailChar(pair.right) || '\u00A0' }}</template>
+            </span>
+          </div>
+          <button
+            v-if="!lineDetailShowFull && lineDetailCharTotal > LINE_DETAIL_RENDER_CAP"
+            type="button"
+            class="btn xs ld-more-btn"
+            @click="lineDetailShowFull = true"
+          >
+            +{{ lineDetailCharTotal - LINE_DETAIL_RENDER_CAP }} {{ tr('展开全部', 'Show all') }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Hex Byte Inspector Ruler Mode -->
+      <div v-else class="ld-ruler-wrap" data-testid="ld-hex-ruler">
+        <div class="ld-gutter-stack hex">
+          <span class="ld-tag left">L</span>
+          <span class="ld-tag right">R</span>
+        </div>
+        <div class="ld-ruler-scroll selectable">
+          <div
+            v-for="bp in lineDetailBytePairs"
+            :key="bp.idx"
+            class="ld-hex-pair"
+            :class="{ 'hex-group-sep': bp.idx > 0 && bp.idx % 8 === 0 }"
+          >
+            <span
+              class="ld-hex-cell left"
+              :class="{ changed: bp.left?.changed, gap: !bp.left || bp.left.byte === null }"
+              :title="bp.left && bp.left.byte !== null ? `0x${bp.left.hex} (${bp.left.ascii})` : ''"
+            >
+              <span class="ld-hex-byte">{{ bp.left?.hex || '--' }}</span>
+              <span class="ld-hex-asc">{{ bp.left?.ascii || ' ' }}</span>
+            </span>
+            <span
+              class="ld-hex-cell right"
+              :class="{ changed: bp.right?.changed, gap: !bp.right || bp.right.byte === null }"
+              :title="bp.right && bp.right.byte !== null ? `0x${bp.right.hex} (${bp.right.ascii})` : ''"
+            >
+              <span class="ld-hex-byte">{{ bp.right?.hex || '--' }}</span>
+              <span class="ld-hex-asc">{{ bp.right?.ascii || ' ' }}</span>
+            </span>
+          </div>
+          <button
+            v-if="!lineDetailShowFull && lineDetailByteTotal > LINE_DETAIL_RENDER_CAP"
+            type="button"
+            class="btn xs ld-more-btn"
+            @click="lineDetailShowFull = true"
+          >
+            +{{ lineDetailByteTotal - LINE_DETAIL_RENDER_CAP }} {{ tr('展开全部', 'Show all') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom 2-Way Merge Output Drawer (B9) -->
+    <div
+      v-if="showTwoWayMerge && !isSingleFileMode && !(showPdfVisual && hasPdfDoc)"
+      class="twm-drawer"
+      data-testid="two-way-merge-drawer"
+    >
+      <div class="twm-header">
+        <div class="twm-hdr-left">
+          <Icon name="textMerge" :size="13" />
+          <span class="twm-title">{{ tr('双路合并输出', '2-Way Merge Output') }}</span>
+          <span v-if="twoWayMergeResult" class="stat-pill blue">
+            {{ twoWayDiffHunks.length }} {{ tr('差异块', 'hunks') }}
+          </span>
+          <span
+            v-if="twoWayMergeResult && twoWayMergeResult.unresolvedCount > 0"
+            class="stat-pill amber"
+          >
+            {{ twoWayMergeResult.unresolvedCount }} {{ tr('待决', 'unresolved') }}
+          </span>
+          <span v-if="twoWayCustomEdited" class="stat-pill amber">
+            {{ tr('已手动编辑', 'Edited') }}
+          </span>
+        </div>
+        <div class="twm-hdr-actions">
+          <button type="button" class="btn xs" :disabled="twoWayDiffHunks.length === 0" @click="applyAllTwoWayChoices('left')">
+            {{ tr('全部左侧', 'All Left') }}
+          </button>
+          <button type="button" class="btn xs" :disabled="twoWayDiffHunks.length === 0" @click="applyAllTwoWayChoices('right')">
+            {{ tr('全部右侧', 'All Right') }}
+          </button>
+          <button type="button" class="btn xs" :disabled="twoWayLoading" @click="refreshTwoWayMerge(true)">
+            <Icon name="refresh" :size="11" /> {{ tr('重置', 'Reset') }}
+          </button>
+          <button
+            type="button"
+            class="btn sm primary"
+            data-testid="btn-save-two-way-merge"
+            @click="saveTwoWayMergedOutput"
+          >
+            <Icon name="save" :size="12" /> {{ tr('保存合并输出', 'Save Merged Output') }}
+          </button>
+          <button
+            type="button"
+            class="btn xs ghost"
+            :aria-label="t('close')"
+            @click="showTwoWayMerge = false"
+          >
+            <Icon name="close" :size="12" />
+          </button>
+        </div>
+      </div>
+
+      <div class="twm-body">
+        <div class="twm-hunks-col">
+          <div v-if="twoWayDiffHunks.length === 0" class="twm-empty">
+            {{ tr('当前两侧无差异块，合并输出与原文完全一致。', 'No differing hunks — merged output matches both sides.') }}
+          </div>
+          <div
+            v-for="hunk in twoWayDiffHunks"
+            :key="hunk.id"
+            class="twm-hunk-card"
+            :class="`choice-${hunk.choice}`"
+            @click="jumpToTwoWayHunk(hunk)"
+          >
+            <div class="twm-hc-top">
+              <span class="mono twm-hc-id">#{{ hunk.id + 1 }}</span>
+              <span class="mono twm-hc-range">L{{ hunk.leftStart }} ({{ hunk.leftLines.length }}) · R{{ hunk.rightStart }} ({{ hunk.rightLines.length }})</span>
+            </div>
+            <div class="twm-pills" @click.stop>
+              <button
+                type="button"
+                class="twm-pill"
+                :class="{ active: hunk.choice === 'left' }"
+                :data-testid="`twm-hunk-${hunk.id}-left`"
+                @click="applyTwoWayHunkChoice(hunk, 'left')"
+              >
+                {{ tr('左侧', 'Left') }}
+              </button>
+              <button
+                type="button"
+                class="twm-pill"
+                :class="{ active: hunk.choice === 'right' }"
+                :data-testid="`twm-hunk-${hunk.id}-right`"
+                @click="applyTwoWayHunkChoice(hunk, 'right')"
+              >
+                {{ tr('右侧', 'Right') }}
+              </button>
+              <button
+                type="button"
+                class="twm-pill"
+                :class="{ active: hunk.choice === 'bothLeftFirst' }"
+                :data-testid="`twm-hunk-${hunk.id}-both`"
+                @click="applyTwoWayHunkChoice(hunk, 'bothLeftFirst')"
+              >
+                {{ tr('双方', 'Both') }}
+              </button>
+              <button
+                type="button"
+                class="twm-pill"
+                :class="{ active: hunk.choice === 'neither' }"
+                :data-testid="`twm-hunk-${hunk.id}-neither`"
+                @click="applyTwoWayHunkChoice(hunk, 'neither')"
+              >
+                {{ tr('丢弃', 'Neither') }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="twm-output-col">
+          <textarea
+            v-model="twoWayMergedText"
+            class="twm-textarea"
+            :style="scrollPaneStyle"
+            spellcheck="false"
+            data-testid="two-way-merge-textarea"
+            :placeholder="tr('在此审阅或微调最终双路合并输出...', 'Review or edit the final 2-way merged output here...')"
+            @input="twoWayCustomEdited = true"
+          />
+        </div>
       </div>
     </div>
 
@@ -6579,6 +7949,22 @@ onBeforeUnmount(() => {
         @click="toggleBookmarkForRow(rowCtxMenu.row, 'left'); rowCtxMenu = null"
       >
         {{ bookmarkedRows.has(rowCtxMenu.row.rowIndex) ? tr('取消行书签', 'Remove Bookmark') : tr('添加行书签 (F2)', 'Toggle Bookmark (F2)') }}
+      </button>
+      <div class="td-ctx-sep" />
+      <button
+        class="td-ctx-item"
+        data-testid="ctx-ignore-selected-lines"
+        @click="ignoreSelectedLines(rowCtxMenu.row); rowCtxMenu = null"
+      >
+        {{ tr('本次会话忽略选中行', 'Ignore Selected Lines (Session)') }}
+      </button>
+      <button
+        v-if="manualIgnoreCount > 0"
+        class="td-ctx-item"
+        data-testid="ctx-clear-manual-ignores"
+        @click="clearManualIgnores(); rowCtxMenu = null"
+      >
+        {{ tr('清除手动忽略', 'Clear Manual Ignores') }} ({{ manualIgnoreCount }})
       </button>
       <template v-if="!chunkModeActive">
         <div class="td-ctx-sep" />
@@ -7774,5 +9160,457 @@ mark.find-hl {
 .td-folded-pill:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+/* A4 / B10: Converted preview badge */
+.converted-rule-badge {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 7px;
+  border-radius: 9px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+  flex-shrink: 0;
+}
+
+/* B11: Single-File Path Bar & Full-Width Editor */
+.path-bar-grid.single-file {
+  grid-template-columns: 1fr;
+}
+.sf-editor-workspace {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--bg-panel);
+}
+.sf-gutter {
+  width: 56px;
+  flex-shrink: 0;
+  overflow: hidden;
+  background: var(--bg-gutter);
+  border-right: 1px solid var(--border);
+  padding: 10px 0;
+  font-family: var(--font-mono);
+  line-height: 1.52;
+  user-select: none;
+}
+.sf-ln-btn {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  width: 100%;
+  height: var(--td-row-h, 21px);
+  padding: 0 6px 0 3px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11.2px;
+  cursor: pointer;
+}
+.sf-ln-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.sf-ln-btn.bookmarked {
+  background: var(--diff-blue-bg);
+  color: var(--diff-blue);
+  font-weight: 600;
+}
+.sf-editor-stage {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  line-height: 1.52;
+}
+.sf-highlight-backdrop {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: hidden;
+  pointer-events: none;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  tab-size: inherit;
+  white-space: pre;
+  color: var(--text-primary);
+}
+.sf-highlight-backdrop.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.sf-hl-line {
+  min-height: 1.52em;
+}
+.sf-textarea {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  border: none;
+  outline: none;
+  resize: none;
+  overflow: auto;
+  background: transparent;
+  color: var(--text-primary);
+  caret-color: var(--text-primary);
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  tab-size: inherit;
+  white-space: pre;
+}
+.sf-textarea.wrap {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.sf-textarea.has-overlay {
+  color: transparent;
+}
+.sf-textarea.has-overlay::selection {
+  background: rgba(59, 130, 246, 0.28);
+  color: transparent;
+}
+
+/* B7: Selected row range & manually ignored row styling */
+.td-row.selected-range,
+.td-urow.selected-range {
+  box-shadow: inset 3px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 50%, transparent);
+}
+.td-row.manually-ignored .td-code,
+.td-urow.manually-ignored .td-ucode {
+  opacity: 0.68;
+  font-style: italic;
+}
+
+/* B8: Delimited Block Ignore Rules */
+.rules-delim-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-basis: 100%;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border-subtle);
+}
+.delim-arrow {
+  color: var(--text-muted);
+  font-weight: 700;
+}
+.delim-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.delim-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-size: 11px;
+}
+.delim-flag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--bg-panel);
+}
+.delim-chip-rm {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+.delim-chip-rm:hover {
+  color: var(--diff-red);
+}
+
+/* B6: Line Details Dual-Row Char Alignment + Hex Byte Inspector Ruler */
+.ld-mode-seg {
+  margin-left: 4px;
+}
+.ld-warn-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 3px 10px;
+  background: var(--diff-amber-bg);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ld-warn-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--diff-amber);
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--bg-panel);
+  border: 1px solid color-mix(in srgb, var(--diff-amber) 50%, var(--border));
+}
+.ld-ruler-wrap {
+  display: flex;
+  align-items: stretch;
+  min-height: 44px;
+  background: var(--bg-panel);
+}
+.ld-gutter-stack {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-around;
+  align-items: center;
+  width: 28px;
+  padding: 2px 4px;
+  background: var(--bg-gutter);
+  border-right: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.ld-ruler-scroll {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.ld-col-pair {
+  display: inline-flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+.ld-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1ch;
+  min-height: 19px;
+  padding: 0 1px;
+  white-space: pre;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ld-cell.right {
+  border-bottom: none;
+}
+.ld-cell.left.changed {
+  background: var(--diff-red-inline);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.ld-cell.right.changed {
+  background: var(--diff-green-inline);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.ld-cell.gap {
+  background: var(--hatch-bg);
+  opacity: 0.55;
+}
+.ld-inv-tag {
+  display: inline-block;
+  padding: 0 4px;
+  margin: 0 1px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  background: var(--diff-amber-bg);
+  color: var(--diff-amber);
+  border: 1px solid color-mix(in srgb, var(--diff-amber) 55%, var(--border));
+}
+.ld-hex-pair {
+  display: inline-flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  margin-right: 3px;
+}
+.ld-hex-pair.hex-group-sep {
+  padding-left: 6px;
+  border-left: 1px dashed var(--border);
+}
+.ld-hex-cell {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  padding: 1px 3px;
+  border-radius: 2px;
+  font-size: 11px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ld-hex-cell.right {
+  border-bottom: none;
+}
+.ld-hex-cell.left.changed {
+  background: var(--diff-red-inline);
+  font-weight: 700;
+}
+.ld-hex-cell.right.changed {
+  background: var(--diff-green-inline);
+  font-weight: 700;
+}
+.ld-hex-cell.gap {
+  opacity: 0.45;
+}
+.ld-hex-asc {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.ld-more-btn {
+  align-self: center;
+  margin-left: 8px;
+  flex-shrink: 0;
+}
+
+/* B9: Bottom 2-Way Merge Output Drawer */
+.twm-drawer {
+  display: flex;
+  flex-direction: column;
+  height: 220px;
+  min-height: 150px;
+  border-top: 2px solid var(--accent);
+  background: var(--bg-panel);
+  flex-shrink: 0;
+}
+.twm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  background: var(--bg-toolbar);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.twm-hdr-left,
+.twm-hdr-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.twm-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.twm-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(250px, 42%) minmax(0, 58%);
+  gap: 1px;
+  background: var(--border);
+}
+.twm-hunks-col {
+  overflow-y: auto;
+  padding: 6px;
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.twm-empty {
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 12px 8px;
+  text-align: center;
+}
+.twm-hunk-card {
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.twm-hunk-card:hover {
+  border-color: var(--accent);
+}
+.twm-hc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+}
+.twm-hc-id {
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.twm-hc-range {
+  color: var(--text-muted);
+}
+.twm-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.twm-pill {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.twm-pill:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.twm-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.twm-output-col {
+  display: flex;
+  min-height: 0;
+  background: var(--bg-panel);
+}
+.twm-textarea {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border: none;
+  outline: none;
+  resize: none;
+  padding: 8px 10px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  line-height: 1.5;
+  white-space: pre;
 }
 </style>

@@ -1,10 +1,10 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use similar::{Algorithm, ChangeTag, TextDiff};
+use similar::{capture_diff_slices_deadline, Algorithm, ChangeTag, DiffOp, TextDiff};
 
 const MAX_USER_REGEXES: usize = 32;
 const MAX_USER_REGEX_LEN: usize = 1_024;
@@ -25,6 +25,9 @@ const MOVED_TIMEOUT: Duration = Duration::from_millis(600);
 /// Caps for Git-style Histogram diff anchor selection before falling back to Myers.
 const HISTOGRAM_MAX_CHAIN: usize = 64;
 const HISTOGRAM_MAX_DEPTH: usize = 64;
+/// Caps for Line Details char/byte Myers alignment to guarantee sub-millisecond responsiveness.
+const MAX_LINE_DETAIL_CHARS: usize = 4_096;
+const MAX_LINE_DETAIL_BYTES: usize = 8_192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -57,6 +60,17 @@ pub struct ReplacementRule {
     pub case_sensitive: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DelimitedIgnoreRule {
+    pub start: String,
+    pub end: String,
+    #[serde(default)]
+    pub case_insensitive: bool,
+    #[serde(default)]
+    pub multiline: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextDiffOptions {
@@ -86,6 +100,14 @@ pub struct TextDiffOptions {
     pub detect_moved: bool,
     #[serde(default = "default_moved_min_lines")]
     pub moved_min_lines: usize,
+    #[serde(default)]
+    pub ignore_columns: Vec<(usize, usize)>,
+    #[serde(default)]
+    pub ignore_delimited: Vec<DelimitedIgnoreRule>,
+    #[serde(default)]
+    pub ignored_left_lines: Vec<usize>,
+    #[serde(default)]
+    pub ignored_right_lines: Vec<usize>,
 }
 
 fn default_true() -> bool {
@@ -94,6 +116,10 @@ fn default_true() -> bool {
 
 fn default_moved_min_lines() -> usize {
     3
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Default for TextDiffOptions {
@@ -112,6 +138,10 @@ impl Default for TextDiffOptions {
             ignore_numbers: false,
             detect_moved: false,
             moved_min_lines: default_moved_min_lines(),
+            ignore_columns: Vec::new(),
+            ignore_delimited: Vec::new(),
+            ignored_left_lines: Vec::new(),
+            ignored_right_lines: Vec::new(),
         }
     }
 }
@@ -126,7 +156,7 @@ pub enum DiffRowKind {
     RightOnly,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InlineSpan {
     pub text: String,
@@ -149,6 +179,38 @@ pub struct AlignedDiffRow {
     pub left_moved_id: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_moved_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manually_ignored: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineDetailChar {
+    pub ch: Option<String>,
+    pub codepoint: Option<u32>,
+    pub utf8_hex: String,
+    pub changed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invisible_tag: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineDetailByte {
+    pub byte: Option<u8>,
+    pub hex: String,
+    pub ascii: String,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineDetailAlignment {
+    pub left_chars: Vec<LineDetailChar>,
+    pub right_chars: Vec<LineDetailChar>,
+    pub left_hex_bytes: Vec<LineDetailByte>,
+    pub right_hex_bytes: Vec<LineDetailByte>,
+    pub invisible_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,12 +419,237 @@ fn normalize_numbers(line: &str) -> String {
     out
 }
 
+/// Normalizes and merges 1-based inclusive character column ranges `(start, end)` into
+/// sorted, non-overlapping ranges.
+fn merge_column_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut cleaned: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter_map(|&(a, b)| {
+            if b == 0 && a == 0 {
+                return None;
+            }
+            let (lo, hi) = if a == 0 {
+                (1, b)
+            } else if b == 0 {
+                return None;
+            } else if a <= b {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            Some((lo, hi))
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return cleaned;
+    }
+    cleaned.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(cleaned.len());
+    for (lo, hi) in cleaned {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1.saturating_add(1) {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    merged
+}
+
+/// Strips 1-based inclusive character column ranges from a line.
+fn strip_column_ranges(line: &str, ranges: &[(usize, usize)]) -> String {
+    if ranges.is_empty() || line.is_empty() {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut range_idx = 0usize;
+    for (idx, ch) in line.chars().enumerate() {
+        let col = idx + 1;
+        while range_idx < ranges.len() && col > ranges[range_idx].1 {
+            range_idx += 1;
+        }
+        if range_idx < ranges.len() && col >= ranges[range_idx].0 && col <= ranges[range_idx].1 {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+enum DelimiterMatcher {
+    Literal(String),
+    Regex(Regex),
+}
+
+impl DelimiterMatcher {
+    fn compile(pattern: &str, case_insensitive: bool) -> Option<Self> {
+        if pattern.is_empty() || pattern.len() > MAX_USER_REGEX_LEN {
+            return None;
+        }
+        if !case_insensitive {
+            return Some(Self::Literal(pattern.to_string()));
+        }
+        let re = RegexBuilder::new(&regex::escape(pattern))
+            .case_insensitive(true)
+            .size_limit(USER_REGEX_SIZE_LIMIT)
+            .dfa_size_limit(USER_REGEX_SIZE_LIMIT)
+            .nest_limit(64)
+            .build()
+            .ok()?;
+        Some(Self::Regex(re))
+    }
+
+    fn find(&self, haystack: &str) -> Option<(usize, usize)> {
+        match self {
+            Self::Literal(lit) => haystack.find(lit.as_str()).map(|s| (s, s + lit.len())),
+            Self::Regex(re) => re.find(haystack).map(|m| (m.start(), m.end())),
+        }
+    }
+}
+
+struct CompiledDelimitedRule {
+    start: DelimiterMatcher,
+    end: Option<DelimiterMatcher>,
+    multiline: bool,
+}
+
+fn compile_delimited_rules(rules: &[DelimitedIgnoreRule]) -> Vec<CompiledDelimitedRule> {
+    rules
+        .iter()
+        .filter(|r| !r.start.is_empty() && r.start.len() <= MAX_USER_REGEX_LEN)
+        .take(MAX_USER_REGEXES)
+        .filter_map(|r| {
+            let start = DelimiterMatcher::compile(&r.start, r.case_insensitive)?;
+            let end = if r.end.is_empty() {
+                None
+            } else {
+                Some(DelimiterMatcher::compile(&r.end, r.case_insensitive)?)
+            };
+            Some(CompiledDelimitedRule {
+                start,
+                end,
+                multiline: r.multiline,
+            })
+        })
+        .collect()
+}
+
+/// Strips delimited spans from a single line, maintaining active multiline delimiter state.
+/// Returns `(stripped_line, delimited_only)` where `delimited_only` is true when at least
+/// one delimited rule matched on this line and no non-whitespace content remained outside it.
+fn strip_delimited_stateful(
+    line: &str,
+    rules: &[CompiledDelimitedRule],
+    active_rule: &mut Option<usize>,
+) -> (String, bool) {
+    if rules.is_empty() {
+        return (line.to_string(), false);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut pos = 0usize;
+    let mut had_delimited = false;
+
+    while pos <= line.len() {
+        if let Some(rule_idx) = *active_rule {
+            had_delimited = true;
+            let rule = &rules[rule_idx];
+            if let Some(ref end_matcher) = rule.end {
+                if let Some((_, rel_end)) = end_matcher.find(&line[pos..]) {
+                    pos += rel_end;
+                    *active_rule = None;
+                    if pos >= line.len() {
+                        break;
+                    }
+                    continue;
+                }
+            } else {
+                *active_rule = None;
+            }
+            // Rest of line belongs to the active multiline delimited block.
+            break;
+        }
+
+        if pos >= line.len() {
+            break;
+        }
+
+        let tail = &line[pos..];
+        let mut earliest: Option<(usize, usize, usize)> = None;
+        for (idx, rule) in rules.iter().enumerate() {
+            if let Some((rel_start, rel_end)) = rule.start.find(tail) {
+                let better = match earliest {
+                    None => true,
+                    Some((_, best_start, _)) => rel_start < best_start,
+                };
+                if better {
+                    earliest = Some((idx, rel_start, rel_end));
+                    if rel_start == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some((rule_idx, rel_start, rel_end)) = earliest else {
+            out.push_str(tail);
+            break;
+        };
+
+        let rule = &rules[rule_idx];
+        let after_start = pos + rel_end;
+
+        match rule.end {
+            None => {
+                // Empty end delimiter strips to end of current line.
+                out.push_str(&line[pos..pos + rel_start]);
+                had_delimited = true;
+                break;
+            }
+            Some(ref end_matcher) => {
+                if let Some((_, end_rel_end)) = end_matcher.find(&line[after_start..]) {
+                    out.push_str(&line[pos..pos + rel_start]);
+                    had_delimited = true;
+                    pos = after_start + end_rel_end;
+                } else if rule.multiline {
+                    out.push_str(&line[pos..pos + rel_start]);
+                    had_delimited = true;
+                    *active_rule = Some(rule_idx);
+                    break;
+                } else {
+                    // Single-line rule with no closing delimiter on this line: keep unstripped.
+                    out.push_str(&line[pos..]);
+                    break;
+                }
+            }
+        }
+    }
+
+    let delimited_only = had_delimited && out.trim().is_empty();
+    (out, delimited_only)
+}
+
+struct NormalizeContext<'a> {
+    opts: &'a TextDiffOptions,
+    regexes: &'a [Regex],
+    column_ranges: &'a [(usize, usize)],
+    delimited_rules: &'a [CompiledDelimitedRule],
+}
+
+#[derive(Default)]
+struct NormalizeState {
+    in_block_comment: bool,
+    active_delimited: Option<usize>,
+}
+
 fn normalize_line_for_compare<'a>(
     line: &'a str,
-    opts: &TextDiffOptions,
-    regexes: &[Regex],
-    in_block_comment: &mut bool,
-) -> Cow<'a, str> {
+    ctx: &NormalizeContext<'_>,
+    state: &mut NormalizeState,
+) -> (Cow<'a, str>, bool) {
+    let opts = ctx.opts;
     let base: &'a str = if opts.ignore_line_endings {
         line.trim_end_matches('\r')
     } else {
@@ -372,30 +659,45 @@ fn normalize_line_for_compare<'a>(
     // Zero-allocation fast path when no text normalization rules are active (the default).
     if !opts.ignore_comments
         && !opts.ignore_numbers
-        && regexes.is_empty()
+        && ctx.regexes.is_empty()
+        && ctx.column_ranges.is_empty()
+        && ctx.delimited_rules.is_empty()
         && !opts.ignore_blank_lines
         && opts.whitespace == WhitespaceRule::Exact
         && !opts.ignore_case
     {
-        return Cow::Borrowed(base);
+        return (Cow::Borrowed(base), false);
     }
 
-    let mut s = base.to_string();
+    let mut s = if !ctx.column_ranges.is_empty() {
+        strip_column_ranges(base, ctx.column_ranges)
+    } else {
+        base.to_string()
+    };
+
+    let delimited_only = if !ctx.delimited_rules.is_empty() {
+        let (stripped, only) =
+            strip_delimited_stateful(&s, ctx.delimited_rules, &mut state.active_delimited);
+        s = stripped;
+        only
+    } else {
+        false
+    };
 
     if opts.ignore_comments {
-        s = strip_simple_comments_stateful(&s, in_block_comment);
+        s = strip_simple_comments_stateful(&s, &mut state.in_block_comment);
     }
 
     if opts.ignore_numbers {
         s = normalize_numbers(&s);
     }
 
-    for re in regexes {
+    for re in ctx.regexes {
         s = re.replace_all(&s, "").into_owned();
     }
 
     if opts.ignore_blank_lines && s.trim().is_empty() {
-        return Cow::Borrowed("");
+        return (Cow::Borrowed(""), delimited_only);
     }
 
     s = match opts.whitespace {
@@ -425,7 +727,438 @@ fn normalize_line_for_compare<'a>(
         s = s.to_lowercase();
     }
 
-    Cow::Owned(s)
+    (Cow::Owned(s), delimited_only)
+}
+
+fn classify_invisible_or_homoglyph(ch: char) -> Option<&'static str> {
+    match ch {
+        // Zero-width, BOM, soft hyphen, bidi controls
+        '\u{200B}' => Some("ZWSP"),
+        '\u{200C}' => Some("ZWNJ"),
+        '\u{200D}' => Some("ZWJ"),
+        '\u{FEFF}' => Some("BOM"),
+        '\u{00AD}' => Some("SHY"),
+        '\u{2060}' => Some("WJ"),
+        '\u{200E}' => Some("LRM"),
+        '\u{200F}' => Some("RLM"),
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => Some("BIDI"),
+        // Whitespace & EOL & control characters
+        '\u{00A0}' => Some("NBSP"),
+        '\t' => Some("TAB"),
+        '\r' => Some("CR"),
+        '\n' => Some("LF"),
+        '\u{000B}' => Some("VT"),
+        '\u{000C}' => Some("FF"),
+        '\u{0000}' => Some("NUL"),
+        '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' => Some("UNICODE-SPACE"),
+        // Full-width spaces, quotes, and full-width ASCII lookalikes
+        '\u{3000}' => Some("FW-SPACE"),
+        '\u{FF02}' | '\u{201C}' | '\u{201D}' => Some("FW-DQUOTE"),
+        '\u{FF07}' | '\u{2018}' | '\u{2019}' => Some("FW-SQUOTE"),
+        '\u{FF01}'..='\u{FF5E}' => Some("FULLWIDTH"),
+        // Cyrillic Latin-lookalike homoglyphs (lowercase & uppercase)
+        '\u{0430}' => Some("HOMOGLYPH:CYRILLIC-a"),
+        '\u{0435}' => Some("HOMOGLYPH:CYRILLIC-e"),
+        '\u{043E}' => Some("HOMOGLYPH:CYRILLIC-o"),
+        '\u{0440}' => Some("HOMOGLYPH:CYRILLIC-p"),
+        '\u{0441}' => Some("HOMOGLYPH:CYRILLIC-c"),
+        '\u{0443}' => Some("HOMOGLYPH:CYRILLIC-y"),
+        '\u{0445}' => Some("HOMOGLYPH:CYRILLIC-x"),
+        '\u{0456}' => Some("HOMOGLYPH:CYRILLIC-i"),
+        '\u{0458}' => Some("HOMOGLYPH:CYRILLIC-j"),
+        '\u{0455}' => Some("HOMOGLYPH:CYRILLIC-s"),
+        '\u{04BB}' => Some("HOMOGLYPH:CYRILLIC-h"),
+        '\u{0410}' => Some("HOMOGLYPH:CYRILLIC-A"),
+        '\u{0412}' => Some("HOMOGLYPH:CYRILLIC-B"),
+        '\u{0415}' => Some("HOMOGLYPH:CYRILLIC-E"),
+        '\u{041A}' => Some("HOMOGLYPH:CYRILLIC-K"),
+        '\u{041C}' => Some("HOMOGLYPH:CYRILLIC-M"),
+        '\u{041D}' => Some("HOMOGLYPH:CYRILLIC-H"),
+        '\u{041E}' => Some("HOMOGLYPH:CYRILLIC-O"),
+        '\u{0420}' => Some("HOMOGLYPH:CYRILLIC-P"),
+        '\u{0421}' => Some("HOMOGLYPH:CYRILLIC-C"),
+        '\u{0422}' => Some("HOMOGLYPH:CYRILLIC-T"),
+        '\u{0425}' => Some("HOMOGLYPH:CYRILLIC-X"),
+        '\u{0406}' => Some("HOMOGLYPH:CYRILLIC-I"),
+        '\u{0408}' => Some("HOMOGLYPH:CYRILLIC-J"),
+        '\u{0405}' => Some("HOMOGLYPH:CYRILLIC-S"),
+        // Greek Latin-lookalike homoglyphs (uppercase & lowercase)
+        '\u{0391}' => Some("HOMOGLYPH:GREEK-A"),
+        '\u{0392}' => Some("HOMOGLYPH:GREEK-B"),
+        '\u{0395}' => Some("HOMOGLYPH:GREEK-E"),
+        '\u{0396}' => Some("HOMOGLYPH:GREEK-Z"),
+        '\u{0397}' => Some("HOMOGLYPH:GREEK-H"),
+        '\u{0399}' => Some("HOMOGLYPH:GREEK-I"),
+        '\u{039A}' => Some("HOMOGLYPH:GREEK-K"),
+        '\u{039C}' => Some("HOMOGLYPH:GREEK-M"),
+        '\u{039D}' => Some("HOMOGLYPH:GREEK-N"),
+        '\u{039F}' => Some("HOMOGLYPH:GREEK-O"),
+        '\u{03A1}' => Some("HOMOGLYPH:GREEK-P"),
+        '\u{03A4}' => Some("HOMOGLYPH:GREEK-T"),
+        '\u{03A5}' => Some("HOMOGLYPH:GREEK-Y"),
+        '\u{03A7}' => Some("HOMOGLYPH:GREEK-X"),
+        '\u{03BF}' => Some("HOMOGLYPH:GREEK-o"),
+        '\u{03B1}' => Some("HOMOGLYPH:GREEK-a"),
+        '\u{03BD}' => Some("HOMOGLYPH:GREEK-v"),
+        '\u{03C1}' => Some("HOMOGLYPH:GREEK-p"),
+        '\u{03C7}' => Some("HOMOGLYPH:GREEK-x"),
+        '\u{03B9}' => Some("HOMOGLYPH:GREEK-i"),
+        '\u{03BA}' => Some("HOMOGLYPH:GREEK-k"),
+        _ if ch.is_control() => Some("CTRL"),
+        _ => None,
+    }
+}
+
+fn format_char_utf8_hex(ch: char) -> String {
+    let mut buf = [0u8; 4];
+    let bytes = ch.encode_utf8(&mut buf).as_bytes();
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02X}");
+    }
+    out
+}
+
+fn make_detail_char(ch: Option<char>, changed: bool) -> LineDetailChar {
+    match ch {
+        Some(c) => LineDetailChar {
+            ch: Some(c.to_string()),
+            codepoint: Some(u32::from(c)),
+            utf8_hex: format_char_utf8_hex(c),
+            changed,
+            invisible_tag: classify_invisible_or_homoglyph(c).map(str::to_string),
+        },
+        None => LineDetailChar {
+            ch: None,
+            codepoint: None,
+            utf8_hex: String::new(),
+            changed,
+            invisible_tag: None,
+        },
+    }
+}
+
+fn make_detail_byte(byte: Option<u8>, changed: bool) -> LineDetailByte {
+    match byte {
+        Some(b) => {
+            let ascii = if b.is_ascii_graphic() || b == b' ' {
+                (b as char).to_string()
+            } else {
+                ".".to_string()
+            };
+            LineDetailByte {
+                byte: Some(b),
+                hex: format!("{b:02X}"),
+                ascii,
+                changed,
+            }
+        }
+        None => LineDetailByte {
+            byte: None,
+            hex: String::new(),
+            ascii: String::new(),
+            changed,
+        },
+    }
+}
+
+fn detect_trailing_eol_label(line: &str) -> &'static str {
+    if line.ends_with("\r\n") {
+        "CRLF"
+    } else if line.ends_with('\n') {
+        "LF"
+    } else if line.ends_with('\r') {
+        "CR"
+    } else {
+        "NONE"
+    }
+}
+
+fn collect_invisible_warnings(left: &str, right: &str) -> Vec<String> {
+    let mut warnings: Vec<String> = Vec::new();
+
+    let left_eol = detect_trailing_eol_label(left);
+    let right_eol = detect_trailing_eol_label(right);
+    if left_eol != right_eol {
+        warnings.push(format!(
+            "Line ending differs: left={left_eol}, right={right_eol}"
+        ));
+    }
+
+    let mut left_zw = Vec::new();
+    let mut right_zw = Vec::new();
+    let mut left_nbsp = Vec::new();
+    let mut right_nbsp = Vec::new();
+    let mut left_fw = Vec::new();
+    let mut right_fw = Vec::new();
+    let mut left_homo = Vec::new();
+    let mut right_homo = Vec::new();
+    let mut left_tabs = 0usize;
+    let mut right_tabs = 0usize;
+
+    let scan = |s: &str,
+                zw: &mut Vec<String>,
+                nbsp: &mut Vec<String>,
+                fw: &mut Vec<String>,
+                homo: &mut Vec<String>,
+                tabs: &mut usize| {
+        for ch in s.chars() {
+            if ch == '\t' {
+                *tabs += 1;
+                continue;
+            }
+            if let Some(tag) = classify_invisible_or_homoglyph(ch) {
+                let desc = format!("{tag} U+{:04X}", u32::from(ch));
+                if matches!(
+                    tag,
+                    "ZWSP" | "ZWNJ" | "ZWJ" | "BOM" | "SHY" | "WJ" | "LRM" | "RLM" | "BIDI"
+                ) {
+                    if !zw.contains(&desc) {
+                        zw.push(desc);
+                    }
+                } else if matches!(tag, "NBSP" | "UNICODE-SPACE" | "FW-SPACE") {
+                    if !nbsp.contains(&desc) {
+                        nbsp.push(desc);
+                    }
+                } else if matches!(tag, "FW-DQUOTE" | "FW-SQUOTE" | "FULLWIDTH") {
+                    if !fw.contains(&desc) {
+                        fw.push(desc);
+                    }
+                } else if tag.starts_with("HOMOGLYPH:") && !homo.contains(&desc) {
+                    homo.push(desc);
+                }
+            }
+        }
+    };
+
+    scan(
+        left,
+        &mut left_zw,
+        &mut left_nbsp,
+        &mut left_fw,
+        &mut left_homo,
+        &mut left_tabs,
+    );
+    scan(
+        right,
+        &mut right_zw,
+        &mut right_nbsp,
+        &mut right_fw,
+        &mut right_homo,
+        &mut right_tabs,
+    );
+
+    if left_tabs != right_tabs {
+        warnings.push(format!(
+            "Tab count differs: left={left_tabs}, right={right_tabs}"
+        ));
+    }
+    if !left_zw.is_empty() || !right_zw.is_empty() {
+        warnings.push(format!(
+            "Zero-width/invisible characters detected: left=[{}], right=[{}]",
+            left_zw.join(", "),
+            right_zw.join(", ")
+        ));
+    }
+    if !left_nbsp.is_empty() || !right_nbsp.is_empty() {
+        warnings.push(format!(
+            "Special/non-breaking spaces detected: left=[{}], right=[{}]",
+            left_nbsp.join(", "),
+            right_nbsp.join(", ")
+        ));
+    }
+    if !left_fw.is_empty() || !right_fw.is_empty() {
+        warnings.push(format!(
+            "Full-width characters/quotes detected: left=[{}], right=[{}]",
+            left_fw.join(", "),
+            right_fw.join(", ")
+        ));
+    }
+    if !left_homo.is_empty() || !right_homo.is_empty() {
+        warnings.push(format!(
+            "Latin-lookalike homoglyphs detected: left=[{}], right=[{}]",
+            left_homo.join(", "),
+            right_homo.join(", ")
+        ));
+    }
+
+    warnings
+}
+
+/// Computes dual-row character alignment and UTF-8 hex byte alignment for the
+/// bottom "Line Details" inspector, flagging invisible, full-width, EOL, and
+/// Cyrillic/Greek homoglyph characters.
+pub fn compute_line_detail_alignment(left: &str, right: &str) -> LineDetailAlignment {
+    let left_vec: Vec<char> = left.chars().collect();
+    let right_vec: Vec<char> = right.chars().collect();
+
+    let mut left_chars: Vec<LineDetailChar> =
+        Vec::with_capacity(left_vec.len().max(right_vec.len()));
+    let mut right_chars: Vec<LineDetailChar> =
+        Vec::with_capacity(left_vec.len().max(right_vec.len()));
+
+    if left_vec.len() <= MAX_LINE_DETAIL_CHARS && right_vec.len() <= MAX_LINE_DETAIL_CHARS {
+        let ops = capture_diff_slices_deadline(
+            Algorithm::Myers,
+            &left_vec,
+            &right_vec,
+            Some(Instant::now() + SINGLE_INLINE_TIMEOUT),
+        );
+        for op in ops {
+            match op {
+                DiffOp::Equal {
+                    old_index,
+                    new_index,
+                    len,
+                } => {
+                    for k in 0..len {
+                        left_chars.push(make_detail_char(Some(left_vec[old_index + k]), false));
+                        right_chars.push(make_detail_char(Some(right_vec[new_index + k]), false));
+                    }
+                }
+                DiffOp::Delete {
+                    old_index,
+                    old_len,
+                    ..
+                } => {
+                    for k in 0..old_len {
+                        left_chars.push(make_detail_char(Some(left_vec[old_index + k]), true));
+                        right_chars.push(make_detail_char(None, true));
+                    }
+                }
+                DiffOp::Insert {
+                    new_index,
+                    new_len,
+                    ..
+                } => {
+                    for k in 0..new_len {
+                        left_chars.push(make_detail_char(None, true));
+                        right_chars.push(make_detail_char(Some(right_vec[new_index + k]), true));
+                    }
+                }
+                DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index,
+                    new_len,
+                } => {
+                    let span = old_len.max(new_len);
+                    for k in 0..span {
+                        let lc = (k < old_len).then(|| left_vec[old_index + k]);
+                        let rc = (k < new_len).then(|| right_vec[new_index + k]);
+                        left_chars.push(make_detail_char(lc, true));
+                        right_chars.push(make_detail_char(rc, true));
+                    }
+                }
+            }
+        }
+    } else {
+        let limit = left_vec
+            .len()
+            .max(right_vec.len())
+            .min(MAX_LINE_DETAIL_CHARS * 4);
+        for k in 0..limit {
+            let lc = left_vec.get(k).copied();
+            let rc = right_vec.get(k).copied();
+            let changed = lc != rc;
+            left_chars.push(make_detail_char(lc, changed));
+            right_chars.push(make_detail_char(rc, changed));
+        }
+    }
+
+    let left_bytes = left.as_bytes();
+    let right_bytes = right.as_bytes();
+    let mut left_hex_bytes: Vec<LineDetailByte> =
+        Vec::with_capacity(left_bytes.len().max(right_bytes.len()));
+    let mut right_hex_bytes: Vec<LineDetailByte> =
+        Vec::with_capacity(left_bytes.len().max(right_bytes.len()));
+
+    if left_bytes.len() <= MAX_LINE_DETAIL_BYTES && right_bytes.len() <= MAX_LINE_DETAIL_BYTES {
+        let bops = capture_diff_slices_deadline(
+            Algorithm::Myers,
+            left_bytes,
+            right_bytes,
+            Some(Instant::now() + SINGLE_INLINE_TIMEOUT),
+        );
+        for op in bops {
+            match op {
+                DiffOp::Equal {
+                    old_index,
+                    new_index,
+                    len,
+                } => {
+                    for k in 0..len {
+                        left_hex_bytes
+                            .push(make_detail_byte(Some(left_bytes[old_index + k]), false));
+                        right_hex_bytes
+                            .push(make_detail_byte(Some(right_bytes[new_index + k]), false));
+                    }
+                }
+                DiffOp::Delete {
+                    old_index,
+                    old_len,
+                    ..
+                } => {
+                    for k in 0..old_len {
+                        left_hex_bytes
+                            .push(make_detail_byte(Some(left_bytes[old_index + k]), true));
+                        right_hex_bytes.push(make_detail_byte(None, true));
+                    }
+                }
+                DiffOp::Insert {
+                    new_index,
+                    new_len,
+                    ..
+                } => {
+                    for k in 0..new_len {
+                        left_hex_bytes.push(make_detail_byte(None, true));
+                        right_hex_bytes
+                            .push(make_detail_byte(Some(right_bytes[new_index + k]), true));
+                    }
+                }
+                DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index,
+                    new_len,
+                } => {
+                    let span = old_len.max(new_len);
+                    for k in 0..span {
+                        let lb = (k < old_len).then(|| left_bytes[old_index + k]);
+                        let rb = (k < new_len).then(|| right_bytes[new_index + k]);
+                        left_hex_bytes.push(make_detail_byte(lb, true));
+                        right_hex_bytes.push(make_detail_byte(rb, true));
+                    }
+                }
+            }
+        }
+    } else {
+        let limit = left_bytes
+            .len()
+            .max(right_bytes.len())
+            .min(MAX_LINE_DETAIL_BYTES * 2);
+        for k in 0..limit {
+            let lb = left_bytes.get(k).copied();
+            let rb = right_bytes.get(k).copied();
+            let changed = lb != rb;
+            left_hex_bytes.push(make_detail_byte(lb, changed));
+            right_hex_bytes.push(make_detail_byte(rb, changed));
+        }
+    }
+
+    let invisible_warnings = collect_invisible_warnings(left, right);
+
+    LineDetailAlignment {
+        left_chars,
+        right_chars,
+        left_hex_bytes,
+        right_hex_bytes,
+        invisible_warnings,
+    }
 }
 
 /// Computes intra-line character-level highlight spans for a modified pair of lines.
@@ -1277,6 +2010,144 @@ fn diff_slices_histogram(
     (coalesce_diff_ops(ctx.ops), ctx.approximate)
 }
 
+fn apply_manual_line_ignores(
+    rows: &mut [AlignedDiffRow],
+    hunks: &mut Vec<DiffHunkSummary>,
+    stats: &mut TextDiffStats,
+    ignored_left_lines: &[usize],
+    ignored_right_lines: &[usize],
+) {
+    if ignored_left_lines.is_empty() && ignored_right_lines.is_empty() {
+        return;
+    }
+    let ignored_left: HashSet<usize> = ignored_left_lines.iter().copied().collect();
+    let ignored_right: HashSet<usize> = ignored_right_lines.iter().copied().collect();
+
+    let mut any_downgraded = false;
+    for row in rows.iter_mut() {
+        let should_ignore = match row.kind {
+            DiffRowKind::Changed => {
+                let l_ok = row.left_line_no.is_none_or(|n| ignored_left.contains(&n));
+                let r_ok = row.right_line_no.is_none_or(|n| ignored_right.contains(&n));
+                (row.left_line_no.is_some() || row.right_line_no.is_some()) && l_ok && r_ok
+            }
+            DiffRowKind::LeftOnly => row.left_line_no.is_some_and(|n| ignored_left.contains(&n)),
+            DiffRowKind::RightOnly => row
+                .right_line_no
+                .is_some_and(|n| ignored_right.contains(&n)),
+            DiffRowKind::Equal | DiffRowKind::Unimportant => false,
+        };
+        if should_ignore {
+            row.kind = DiffRowKind::Unimportant;
+            row.hunk_id = None;
+            row.left_spans = None;
+            row.right_spans = None;
+            row.manually_ignored = true;
+            any_downgraded = true;
+        }
+    }
+
+    if !any_downgraded {
+        return;
+    }
+
+    let mut new_hunks: Vec<DiffHunkSummary> = Vec::new();
+    let mut i = 0usize;
+    let mut last_left_line = 0usize;
+    let mut last_right_line = 0usize;
+
+    while i < rows.len() {
+        let row_hunk = rows[i].hunk_id;
+        let is_diff = matches!(
+            rows[i].kind,
+            DiffRowKind::Changed | DiffRowKind::LeftOnly | DiffRowKind::RightOnly
+        );
+        if !is_diff {
+            if let Some(l) = rows[i].left_line_no {
+                last_left_line = l;
+            }
+            if let Some(r) = rows[i].right_line_no {
+                last_right_line = r;
+            }
+            rows[i].hunk_id = None;
+            i += 1;
+            continue;
+        }
+
+        let start = i;
+        let mut left_start: Option<usize> = None;
+        let mut left_count = 0usize;
+        let mut right_start: Option<usize> = None;
+        let mut right_count = 0usize;
+
+        while i < rows.len()
+            && rows[i].hunk_id == row_hunk
+            && matches!(
+                rows[i].kind,
+                DiffRowKind::Changed | DiffRowKind::LeftOnly | DiffRowKind::RightOnly
+            )
+        {
+            if let Some(l) = rows[i].left_line_no {
+                if left_start.is_none() {
+                    left_start = Some(l);
+                }
+                left_count += 1;
+                last_left_line = l;
+            }
+            if let Some(r) = rows[i].right_line_no {
+                if right_start.is_none() {
+                    right_start = Some(r);
+                }
+                right_count += 1;
+                last_right_line = r;
+            }
+            i += 1;
+        }
+
+        let end = i - 1;
+        let new_id = new_hunks.len();
+        for r in &mut rows[start..=end] {
+            r.hunk_id = Some(new_id);
+        }
+        let kind = match (left_count > 0, right_count > 0) {
+            (true, true) => DiffRowKind::Changed,
+            (true, false) => DiffRowKind::LeftOnly,
+            (false, true) => DiffRowKind::RightOnly,
+            (false, false) => DiffRowKind::Changed,
+        };
+        new_hunks.push(DiffHunkSummary {
+            id: new_id,
+            start_row: start,
+            end_row: end,
+            left_start_line: left_start.unwrap_or(last_left_line + 1),
+            left_line_count: left_count,
+            right_start_line: right_start.unwrap_or(last_right_line + 1),
+            right_line_count: right_count,
+            kind,
+            moved_id: None,
+        });
+    }
+
+    *hunks = new_hunks;
+
+    stats.same_lines = 0;
+    stats.unimportant_lines = 0;
+    stats.changed_lines = 0;
+    stats.left_only_lines = 0;
+    stats.right_only_lines = 0;
+    for row in rows.iter() {
+        match row.kind {
+            DiffRowKind::Equal => stats.same_lines += 1,
+            DiffRowKind::Unimportant => stats.unimportant_lines += 1,
+            DiffRowKind::Changed => stats.changed_lines += 1,
+            DiffRowKind::LeftOnly => stats.left_only_lines += 1,
+            DiffRowKind::RightOnly => stats.right_only_lines += 1,
+        }
+    }
+    stats.total_rows = rows.len();
+    stats.total_hunks = hunks.len();
+}
+
 pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDiffResult {
     let left_raw = split_lines_preserving_empty(left);
     let right_raw = split_lines_preserving_empty(right);
@@ -1296,21 +2167,32 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
         })
         .collect();
     let compiled_replacements = compile_replacement_rules(&options.replacements);
+    let merged_columns = merge_column_ranges(&options.ignore_columns);
+    let compiled_delimited = compile_delimited_rules(&options.ignore_delimited);
+    let norm_ctx = NormalizeContext {
+        opts: options,
+        regexes: &compiled_regexes,
+        column_ranges: &merged_columns,
+        delimited_rules: &compiled_delimited,
+    };
 
-    let mut left_in_block_comment = false;
-    let left_keys: Vec<Cow<'_, str>> = left_raw
-        .iter()
-        .map(|l| {
-            normalize_line_for_compare(l, options, &compiled_regexes, &mut left_in_block_comment)
-        })
-        .collect();
-    let mut right_in_block_comment = false;
-    let right_keys: Vec<Cow<'_, str>> = right_raw
-        .iter()
-        .map(|r| {
-            normalize_line_for_compare(r, options, &compiled_regexes, &mut right_in_block_comment)
-        })
-        .collect();
+    let mut left_state = NormalizeState::default();
+    let mut left_keys: Vec<Cow<'_, str>> = Vec::with_capacity(left_raw.len());
+    let mut left_delimited_only: Vec<bool> = Vec::with_capacity(left_raw.len());
+    for l in &left_raw {
+        let (key, delim_only) = normalize_line_for_compare(l, &norm_ctx, &mut left_state);
+        left_keys.push(key);
+        left_delimited_only.push(delim_only);
+    }
+
+    let mut right_state = NormalizeState::default();
+    let mut right_keys: Vec<Cow<'_, str>> = Vec::with_capacity(right_raw.len());
+    let mut right_delimited_only: Vec<bool> = Vec::with_capacity(right_raw.len());
+    for r in &right_raw {
+        let (key, delim_only) = normalize_line_for_compare(r, &norm_ctx, &mut right_state);
+        right_keys.push(key);
+        right_delimited_only.push(delim_only);
+    }
 
     let left_key_refs: Vec<&str> = left_keys.iter().map(Cow::as_ref).collect();
     let right_key_refs: Vec<&str> = right_keys.iter().map(Cow::as_ref).collect();
@@ -1361,13 +2243,13 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                             };
                             let replaced_raw = apply_replacements(base, &compiled_replacements);
                             if replaced_raw != base {
-                                let mut dummy_bc = false;
+                                let mut dummy_state = NormalizeState::default();
                                 normalize_line_for_compare(
                                     &replaced_raw,
-                                    options,
-                                    &compiled_regexes,
-                                    &mut dummy_bc,
+                                    &norm_ctx,
+                                    &mut dummy_state,
                                 )
+                                .0
                                 .into_owned()
                             } else {
                                 apply_replacements(left_key_refs[li], &compiled_replacements)
@@ -1440,6 +2322,14 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
     let mut inline_lines_used: usize = 0;
     let mut inline_bytes_used: usize = 0;
 
+    let has_peelable_rules = options.ignore_blank_lines || !compiled_delimited.is_empty();
+    let is_ignorable_left = |i: usize| -> bool {
+        left_delimited_only[i] || (options.ignore_blank_lines && left_raw[i].trim().is_empty())
+    };
+    let is_ignorable_right = |i: usize| -> bool {
+        right_delimited_only[i] || (options.ignore_blank_lines && right_raw[i].trim().is_empty())
+    };
+
     for op in &effective_ops {
         match *op {
             similar::DiffOp::Equal {
@@ -1476,6 +2366,7 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                         right_spans: None,
                         left_moved_id: None,
                         right_moved_id: None,
+                        manually_ignored: false,
                     });
                 }
             }
@@ -1484,118 +2375,33 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                 old_len,
                 new_index,
             } => {
-                let all_blank = options.ignore_blank_lines
-                    && (old_index..old_index + old_len).all(|i| left_raw[i].trim().is_empty());
-                let row_kind = if all_blank {
-                    DiffRowKind::Unimportant
-                } else {
-                    DiffRowKind::LeftOnly
-                };
-                let hunk_id = if all_blank {
-                    None
-                } else {
-                    let id = hunks.len();
-                    hunks.push(DiffHunkSummary {
-                        id,
-                        start_row: rows.len(),
-                        end_row: rows.len() + old_len - 1,
-                        left_start_line: old_index + 1,
-                        left_line_count: old_len,
-                        right_start_line: new_index + 1,
-                        right_line_count: 0,
-                        kind: DiffRowKind::LeftOnly,
-                        moved_id: None,
-                    });
-                    Some(id)
-                };
-                for offset in 0..old_len {
-                    let li = old_index + offset;
-                    if all_blank {
+                let all_ignorable = (old_index..old_index + old_len).all(&is_ignorable_left);
+                if all_ignorable {
+                    for offset in 0..old_len {
+                        let li = old_index + offset;
                         stats.unimportant_lines += 1;
-                    } else {
-                        stats.left_only_lines += 1;
+                        rows.push(AlignedDiffRow {
+                            row_index: rows.len(),
+                            kind: DiffRowKind::Unimportant,
+                            hunk_id: None,
+                            left_line_no: Some(li + 1),
+                            right_line_no: None,
+                            left_text: Some(clean_cr(left_raw[li])),
+                            right_text: None,
+                            left_spans: None,
+                            right_spans: None,
+                            left_moved_id: None,
+                            right_moved_id: None,
+                            manually_ignored: false,
+                        });
                     }
-                    rows.push(AlignedDiffRow {
-                        row_index: rows.len(),
-                        kind: row_kind,
-                        hunk_id,
-                        left_line_no: Some(li + 1),
-                        right_line_no: None,
-                        left_text: Some(clean_cr(left_raw[li])),
-                        right_text: None,
-                        left_spans: None,
-                        right_spans: None,
-                        left_moved_id: None,
-                        right_moved_id: None,
-                    });
+                    continue;
                 }
-            }
-            similar::DiffOp::Insert {
-                old_index,
-                new_index,
-                new_len,
-            } => {
-                let all_blank = options.ignore_blank_lines
-                    && (new_index..new_index + new_len).all(|i| right_raw[i].trim().is_empty());
-                let row_kind = if all_blank {
-                    DiffRowKind::Unimportant
-                } else {
-                    DiffRowKind::RightOnly
-                };
-                let hunk_id = if all_blank {
-                    None
-                } else {
-                    let id = hunks.len();
-                    hunks.push(DiffHunkSummary {
-                        id,
-                        start_row: rows.len(),
-                        end_row: rows.len() + new_len - 1,
-                        left_start_line: old_index + 1,
-                        left_line_count: 0,
-                        right_start_line: new_index + 1,
-                        right_line_count: new_len,
-                        kind: DiffRowKind::RightOnly,
-                        moved_id: None,
-                    });
-                    Some(id)
-                };
-                for offset in 0..new_len {
-                    let ri = new_index + offset;
-                    if all_blank {
-                        stats.unimportant_lines += 1;
-                    } else {
-                        stats.right_only_lines += 1;
-                    }
-                    rows.push(AlignedDiffRow {
-                        row_index: rows.len(),
-                        kind: row_kind,
-                        hunk_id,
-                        left_line_no: None,
-                        right_line_no: Some(ri + 1),
-                        left_text: None,
-                        right_text: Some(clean_cr(right_raw[ri])),
-                        left_spans: None,
-                        right_spans: None,
-                        left_moved_id: None,
-                        right_moved_id: None,
-                    });
-                }
-            }
-            similar::DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => {
-                // When `ignore_blank_lines` is enabled, peel leading/trailing blank lines on each
-                // side out of the Replace hunk as `Unimportant` so blank-only changes don't pollute hunks.
+
                 let mut l_start = old_index;
                 let mut l_end = old_index + old_len;
-                let mut r_start = new_index;
-                let mut r_end = new_index + new_len;
-
-                if options.ignore_blank_lines {
-                    while l_start < l_end && left_raw[l_start].trim().is_empty() {
+                if !compiled_delimited.is_empty() {
+                    while l_start < l_end && left_delimited_only[l_start] {
                         stats.unimportant_lines += 1;
                         rows.push(AlignedDiffRow {
                             row_index: rows.len(),
@@ -1609,10 +2415,102 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                             right_spans: None,
                             left_moved_id: None,
                             right_moved_id: None,
+                            manually_ignored: false,
                         });
                         l_start += 1;
                     }
-                    while r_start < r_end && right_raw[r_start].trim().is_empty() {
+                    while l_end > l_start && left_delimited_only[l_end - 1] {
+                        l_end -= 1;
+                    }
+                }
+
+                let core_len = l_end - l_start;
+                if core_len > 0 {
+                    let id = hunks.len();
+                    hunks.push(DiffHunkSummary {
+                        id,
+                        start_row: rows.len(),
+                        end_row: rows.len() + core_len - 1,
+                        left_start_line: l_start + 1,
+                        left_line_count: core_len,
+                        right_start_line: new_index + 1,
+                        right_line_count: 0,
+                        kind: DiffRowKind::LeftOnly,
+                        moved_id: None,
+                    });
+                    for (li, line) in left_raw.iter().enumerate().take(l_end).skip(l_start) {
+                        stats.left_only_lines += 1;
+                        rows.push(AlignedDiffRow {
+                            row_index: rows.len(),
+                            kind: DiffRowKind::LeftOnly,
+                            hunk_id: Some(id),
+                            left_line_no: Some(li + 1),
+                            right_line_no: None,
+                            left_text: Some(clean_cr(line)),
+                            right_text: None,
+                            left_spans: None,
+                            right_spans: None,
+                            left_moved_id: None,
+                            right_moved_id: None,
+                            manually_ignored: false,
+                        });
+                    }
+                }
+                for (li, line) in left_raw
+                    .iter()
+                    .enumerate()
+                    .take(old_index + old_len)
+                    .skip(l_end)
+                {
+                    stats.unimportant_lines += 1;
+                    rows.push(AlignedDiffRow {
+                        row_index: rows.len(),
+                        kind: DiffRowKind::Unimportant,
+                        hunk_id: None,
+                        left_line_no: Some(li + 1),
+                        right_line_no: None,
+                        left_text: Some(clean_cr(line)),
+                        right_text: None,
+                        left_spans: None,
+                        right_spans: None,
+                        left_moved_id: None,
+                        right_moved_id: None,
+                        manually_ignored: false,
+                    });
+                }
+            }
+            similar::DiffOp::Insert {
+                old_index,
+                new_index,
+                new_len,
+            } => {
+                let all_ignorable = (new_index..new_index + new_len).all(&is_ignorable_right);
+                if all_ignorable {
+                    for offset in 0..new_len {
+                        let ri = new_index + offset;
+                        stats.unimportant_lines += 1;
+                        rows.push(AlignedDiffRow {
+                            row_index: rows.len(),
+                            kind: DiffRowKind::Unimportant,
+                            hunk_id: None,
+                            left_line_no: None,
+                            right_line_no: Some(ri + 1),
+                            left_text: None,
+                            right_text: Some(clean_cr(right_raw[ri])),
+                            left_spans: None,
+                            right_spans: None,
+                            left_moved_id: None,
+                            right_moved_id: None,
+                            manually_ignored: false,
+                        });
+                    }
+                    continue;
+                }
+
+                let mut r_start = new_index;
+                let mut r_end = new_index + new_len;
+                if !compiled_delimited.is_empty() {
+                    while r_start < r_end && right_delimited_only[r_start] {
                         stats.unimportant_lines += 1;
                         rows.push(AlignedDiffRow {
                             row_index: rows.len(),
@@ -1626,13 +2524,124 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                             right_spans: None,
                             left_moved_id: None,
                             right_moved_id: None,
+                            manually_ignored: false,
                         });
                         r_start += 1;
                     }
-                    while l_end > l_start && left_raw[l_end - 1].trim().is_empty() {
+                    while r_end > r_start && right_delimited_only[r_end - 1] {
+                        r_end -= 1;
+                    }
+                }
+
+                let core_len = r_end - r_start;
+                if core_len > 0 {
+                    let id = hunks.len();
+                    hunks.push(DiffHunkSummary {
+                        id,
+                        start_row: rows.len(),
+                        end_row: rows.len() + core_len - 1,
+                        left_start_line: old_index + 1,
+                        left_line_count: 0,
+                        right_start_line: r_start + 1,
+                        right_line_count: core_len,
+                        kind: DiffRowKind::RightOnly,
+                        moved_id: None,
+                    });
+                    for (ri, line) in right_raw.iter().enumerate().take(r_end).skip(r_start) {
+                        stats.right_only_lines += 1;
+                        rows.push(AlignedDiffRow {
+                            row_index: rows.len(),
+                            kind: DiffRowKind::RightOnly,
+                            hunk_id: Some(id),
+                            left_line_no: None,
+                            right_line_no: Some(ri + 1),
+                            left_text: None,
+                            right_text: Some(clean_cr(line)),
+                            left_spans: None,
+                            right_spans: None,
+                            left_moved_id: None,
+                            right_moved_id: None,
+                            manually_ignored: false,
+                        });
+                    }
+                }
+                for (ri, line) in right_raw
+                    .iter()
+                    .enumerate()
+                    .take(new_index + new_len)
+                    .skip(r_end)
+                {
+                    stats.unimportant_lines += 1;
+                    rows.push(AlignedDiffRow {
+                        row_index: rows.len(),
+                        kind: DiffRowKind::Unimportant,
+                        hunk_id: None,
+                        left_line_no: None,
+                        right_line_no: Some(ri + 1),
+                        left_text: None,
+                        right_text: Some(clean_cr(line)),
+                        left_spans: None,
+                        right_spans: None,
+                        left_moved_id: None,
+                        right_moved_id: None,
+                        manually_ignored: false,
+                    });
+                }
+            }
+            similar::DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                // When `ignore_blank_lines` or `ignore_delimited` is enabled, peel leading/trailing
+                // ignorable lines on each side out of the Replace hunk as `Unimportant`.
+                let mut l_start = old_index;
+                let mut l_end = old_index + old_len;
+                let mut r_start = new_index;
+                let mut r_end = new_index + new_len;
+
+                if has_peelable_rules {
+                    while l_start < l_end && is_ignorable_left(l_start) {
+                        stats.unimportant_lines += 1;
+                        rows.push(AlignedDiffRow {
+                            row_index: rows.len(),
+                            kind: DiffRowKind::Unimportant,
+                            hunk_id: None,
+                            left_line_no: Some(l_start + 1),
+                            right_line_no: None,
+                            left_text: Some(clean_cr(left_raw[l_start])),
+                            right_text: None,
+                            left_spans: None,
+                            right_spans: None,
+                            left_moved_id: None,
+                            right_moved_id: None,
+                            manually_ignored: false,
+                        });
+                        l_start += 1;
+                    }
+                    while r_start < r_end && is_ignorable_right(r_start) {
+                        stats.unimportant_lines += 1;
+                        rows.push(AlignedDiffRow {
+                            row_index: rows.len(),
+                            kind: DiffRowKind::Unimportant,
+                            hunk_id: None,
+                            left_line_no: None,
+                            right_line_no: Some(r_start + 1),
+                            left_text: None,
+                            right_text: Some(clean_cr(right_raw[r_start])),
+                            left_spans: None,
+                            right_spans: None,
+                            left_moved_id: None,
+                            right_moved_id: None,
+                            manually_ignored: false,
+                        });
+                        r_start += 1;
+                    }
+                    while l_end > l_start && is_ignorable_left(l_end - 1) {
                         l_end -= 1;
                     }
-                    while r_end > r_start && right_raw[r_end - 1].trim().is_empty() {
+                    while r_end > r_start && is_ignorable_right(r_end - 1) {
                         r_end -= 1;
                     }
                 }
@@ -1711,6 +2720,7 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                                     right_spans: rs,
                                     left_moved_id: None,
                                     right_moved_id: None,
+                                    manually_ignored: false,
                                 });
                             }
                             (true, false) => {
@@ -1728,6 +2738,7 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                                     right_spans: None,
                                     left_moved_id: None,
                                     right_moved_id: None,
+                                    manually_ignored: false,
                                 });
                             }
                             (false, true) => {
@@ -1745,6 +2756,7 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                                     right_spans: None,
                                     left_moved_id: None,
                                     right_moved_id: None,
+                                    manually_ignored: false,
                                 });
                             }
                             (false, false) => unreachable!(),
@@ -1752,8 +2764,8 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                     }
                 }
 
-                // Emit any trailing peeled blank lines as Unimportant after the core hunk.
-                if options.ignore_blank_lines {
+                // Emit any trailing peeled blank/delimited lines as Unimportant after the core hunk.
+                if has_peelable_rules {
                     for (li, line) in left_raw
                         .iter()
                         .enumerate()
@@ -1773,6 +2785,7 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                             right_spans: None,
                             left_moved_id: None,
                             right_moved_id: None,
+                            manually_ignored: false,
                         });
                     }
                     for (ri, line) in right_raw
@@ -1794,12 +2807,21 @@ pub fn diff_texts(left: &str, right: &str, options: &TextDiffOptions) -> TextDif
                             right_spans: None,
                             left_moved_id: None,
                             right_moved_id: None,
+                            manually_ignored: false,
                         });
                     }
                 }
             }
         }
     }
+
+    apply_manual_line_ignores(
+        &mut rows,
+        &mut hunks,
+        &mut stats,
+        &options.ignored_left_lines,
+        &options.ignored_right_lines,
+    );
 
     let moved_blocks = if options.detect_moved {
         detect_moved_blocks(
@@ -2217,5 +3239,318 @@ real_diff = beta
         );
         assert_eq!(rev.stats.changed_lines, 1);
         assert_eq!(rev.stats.unimportant_lines, 0);
+    }
+
+    #[test]
+    fn ignore_columns_strips_fixed_width_timestamps_and_preserves_raw_display() {
+        let left = "\
+2026-12-28 08:00:01.100 INFO server started
+2026-12-28 08:00:02.250 WARN disk 80%
+2026-12-28 08:00:03.500 INFO identical raw
+2026-12-28 08:00:04.900 ERR  timeout A";
+        let right = "\
+2026-12-29 19:45:12.999 INFO server started
+2026-12-29 19:45:13.001 WARN disk 80%
+2026-12-28 08:00:03.500 INFO identical raw
+2026-12-29 19:45:15.400 ERR  timeout B";
+
+        let res = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                // Intentionally unsorted & overlapping ranges covering cols 1..=23
+                ignore_columns: vec![(10, 23), (1, 12)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.stats.unimportant_lines, 2);
+        assert_eq!(res.stats.same_lines, 1);
+        assert_eq!(res.stats.changed_lines, 1);
+        assert_eq!(res.stats.total_hunks, 1);
+        assert_eq!(res.rows[0].kind, DiffRowKind::Unimportant);
+        // Raw line text stays completely intact for UI display!
+        assert_eq!(
+            res.rows[0].left_text.as_deref(),
+            Some("2026-12-28 08:00:01.100 INFO server started")
+        );
+        assert_eq!(
+            res.rows[0].right_text.as_deref(),
+            Some("2026-12-29 19:45:12.999 INFO server started")
+        );
+        assert_eq!(res.rows[2].kind, DiffRowKind::Equal);
+        assert_eq!(res.rows[3].kind, DiffRowKind::Changed);
+
+        // Unicode character-column safety (CJK chars are 1 column each, multi-byte UTF-8)
+        let u_res = diff_texts(
+            "序号一：hello",
+            "序号二：hello",
+            &TextDiffOptions {
+                ignore_columns: vec![(1, 4)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(u_res.stats.unimportant_lines, 1);
+        assert_eq!(u_res.stats.changed_lines, 0);
+    }
+
+    #[test]
+    fn ignore_delimited_handles_single_line_multiline_case_insensitive_and_banners() {
+        let left = "\
+title = Report
+=== PAGE HEADER ===
+Printed: 2026-01-01
+Page 1 of 3
+=== END HEADER ===
+row1 = 100
+row2 = 200 [meta: old-tag]
+row3 = keep";
+        let right = "\
+title = Report
+=== page header ===
+Printed: 2026-12-28
+=== end header ===
+row1 = 100
+row2 = 200 [META: new-tag]
+row3 = keep";
+
+        let res = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignore_delimited: vec![
+                    DelimitedIgnoreRule {
+                        start: "=== PAGE HEADER ===".into(),
+                        end: "=== END HEADER ===".into(),
+                        case_insensitive: true,
+                        multiline: true,
+                    },
+                    DelimitedIgnoreRule {
+                        start: "[meta:".into(),
+                        end: "]".into(),
+                        case_insensitive: true,
+                        multiline: false,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.stats.total_hunks, 0);
+        assert_eq!(res.stats.changed_lines, 0);
+        assert_eq!(res.stats.left_only_lines, 0);
+        assert_eq!(res.stats.right_only_lines, 0);
+        assert!(res.stats.unimportant_lines >= 4);
+
+        // Single-line rule (`multiline: false`) must NOT swallow across lines
+        let single_only = diff_texts(
+            "a /* start\nmiddle_left\nend */ b",
+            "a /* start\nmiddle_right\nend */ b",
+            &TextDiffOptions {
+                ignore_delimited: vec![DelimitedIgnoreRule {
+                    start: "/*".into(),
+                    end: "*/".into(),
+                    case_insensitive: false,
+                    multiline: false,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(single_only.stats.changed_lines, 1);
+
+        // Banner present only on Left side adjacent to a real change is peeled cleanly as Unimportant
+        let one_sided = diff_texts(
+            "keep\n<<BANNER\npage 1\nBANNER>>\nval = 1",
+            "keep\nval = 2",
+            &TextDiffOptions {
+                ignore_delimited: vec![DelimitedIgnoreRule {
+                    start: "<<BANNER".into(),
+                    end: "BANNER>>".into(),
+                    case_insensitive: false,
+                    multiline: true,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(one_sided.stats.total_hunks, 1);
+        assert_eq!(one_sided.stats.changed_lines, 1);
+        assert_eq!(one_sided.stats.unimportant_lines, 3);
+        assert_eq!(one_sided.stats.left_only_lines, 0);
+    }
+
+    #[test]
+    fn manual_session_line_ignore_downgrades_rows_and_rebuilds_hunks_cleanly() {
+        let left = "eq1\nchg1_a\nchg2_a\nchg3_a\neq2\nleft_only_line\neq3";
+        let right = "eq1\nchg1_b\nchg2_b\nchg3_b\neq2\neq3\nright_only_line";
+
+        // Ignore middle row of the 3-line Changed hunk (line 3 on both sides) + LeftOnly (left 6) + RightOnly (right 7)
+        let res = diff_texts(
+            left,
+            right,
+            &TextDiffOptions {
+                ignored_left_lines: vec![3, 6],
+                ignored_right_lines: vec![3, 7],
+                ..Default::default()
+            },
+        );
+
+        // Original 3-line changed hunk split into two 1-line hunks (row 1 and row 3); LeftOnly & RightOnly gone!
+        assert_eq!(res.stats.total_hunks, 2);
+        assert_eq!(res.hunks.len(), 2);
+        assert_eq!(res.stats.changed_lines, 2);
+        assert_eq!(res.stats.left_only_lines, 0);
+        assert_eq!(res.stats.right_only_lines, 0);
+        assert_eq!(res.stats.unimportant_lines, 3);
+
+        // Verify manually_ignored flags & hunk_id clearing
+        assert_eq!(res.rows[2].kind, DiffRowKind::Unimportant);
+        assert!(res.rows[2].manually_ignored);
+        assert!(res.rows[2].hunk_id.is_none());
+        assert!(res.rows[2].left_spans.is_none());
+
+        assert_eq!(res.rows[1].hunk_id, Some(0));
+        assert_eq!(res.rows[3].hunk_id, Some(1));
+        assert!(!res.rows[1].manually_ignored);
+
+        // Partial ignore on a Changed row (only left ignored, right NOT ignored) must NOT downgrade it
+        let partial = diff_texts(
+            "a\nb",
+            "a\nc",
+            &TextDiffOptions {
+                ignored_left_lines: vec![2],
+                ignored_right_lines: vec![],
+                ..Default::default()
+            },
+        );
+        assert_eq!(partial.stats.changed_lines, 1);
+        assert_eq!(partial.stats.total_hunks, 1);
+        assert!(!partial.rows[1].manually_ignored);
+
+        // Full serde backwards compatibility: legacy JSON without new fields deserializes cleanly
+        let legacy: TextDiffOptions =
+            serde_json::from_str(r#"{"ignoreCase":true}"#).expect("legacy JSON must parse");
+        assert!(legacy.ignore_case);
+        assert!(legacy.ignore_columns.is_empty());
+        assert!(legacy.ignore_delimited.is_empty());
+        assert!(legacy.ignored_left_lines.is_empty());
+        assert!(legacy.ignored_right_lines.is_empty());
+    }
+
+    #[test]
+    fn line_detail_alignment_detects_invisible_fullwidth_eol_and_homoglyphs() {
+        // 1. Zero-width space, NBSP, full-width quote/space, Cyrillic 'а' (U+0430) & Greek 'Α' (U+0391)
+        let left = "Admin \"a\" \r\n";
+        let right = "\u{0391}dmin\u{00A0}\u{201C}\u{0430}\u{201D}\u{200B}\u{3000}\n";
+
+        let detail = compute_line_detail_alignment(left, right);
+        assert_eq!(detail.left_chars.len(), detail.right_chars.len());
+        assert_eq!(detail.left_hex_bytes.len(), detail.right_hex_bytes.len());
+
+        // Check Greek Alpha homoglyph tag & UTF-8 hex (`CE 91`)
+        let greek_slot = detail
+            .right_chars
+            .iter()
+            .find(|c| c.codepoint == Some(0x0391))
+            .expect("Greek Alpha slot");
+        assert_eq!(
+            greek_slot.invisible_tag.as_deref(),
+            Some("HOMOGLYPH:GREEK-A")
+        );
+        assert_eq!(greek_slot.utf8_hex, "CE 91");
+        assert!(greek_slot.changed);
+
+        // Check Cyrillic 'а' homoglyph tag & UTF-8 hex (`D0 B0`)
+        let cyr_slot = detail
+            .right_chars
+            .iter()
+            .find(|c| c.codepoint == Some(0x0430))
+            .expect("Cyrillic a slot");
+        assert_eq!(
+            cyr_slot.invisible_tag.as_deref(),
+            Some("HOMOGLYPH:CYRILLIC-a")
+        );
+        assert_eq!(cyr_slot.utf8_hex, "D0 B0");
+
+        // Check ZWSP, NBSP, FW-SPACE, FW-DQUOTE, CR, LF tags
+        assert!(detail
+            .right_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("ZWSP") && c.utf8_hex == "E2 80 8B"));
+        assert!(detail
+            .right_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("NBSP") && c.utf8_hex == "C2 A0"));
+        assert!(detail
+            .right_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("FW-SPACE") && c.utf8_hex == "E3 80 80"));
+        assert!(detail
+            .right_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("FW-DQUOTE")));
+        assert!(detail
+            .left_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("CR")));
+        assert!(detail
+            .left_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("LF")));
+
+        // Check hex bytes contain expected ASCII & hex encodings
+        assert!(detail
+            .left_hex_bytes
+            .iter()
+            .any(|b| b.byte == Some(b'A') && b.hex == "41" && b.ascii == "A" && b.changed));
+        assert!(detail
+            .right_hex_bytes
+            .iter()
+            .any(|b| b.byte == Some(0xCE) && b.hex == "CE" && b.ascii == "." && b.changed));
+
+        // Warnings cover EOL mismatch, zero-width, NBSP/FW-space, full-width quotes, and homoglyphs
+        assert!(detail.invisible_warnings.iter().any(|w| w.contains("CRLF")));
+        assert!(detail
+            .invisible_warnings
+            .iter()
+            .any(|w| w.contains("ZWSP")));
+        assert!(detail
+            .invisible_warnings
+            .iter()
+            .any(|w| w.contains("NBSP")));
+        assert!(detail
+            .invisible_warnings
+            .iter()
+            .any(|w| w.contains("FW-DQUOTE")));
+        assert!(detail
+            .invisible_warnings
+            .iter()
+            .any(|w| w.contains("HOMOGLYPH:CYRILLIC-a")));
+
+        // Clean identical ASCII lines produce zero warnings and all changed == false
+        let clean = compute_line_detail_alignment("hello world", "hello world");
+        assert!(clean.invisible_warnings.is_empty());
+        assert!(clean.left_chars.iter().all(|c| !c.changed));
+        assert!(clean.left_hex_bytes.iter().all(|b| !b.changed));
+
+        // BOM, ZWNJ, ZWJ, TAB detection
+        let special = compute_line_detail_alignment("\u{FEFF}\tfoo", "foo\u{200C}\u{200D}");
+        assert!(special
+            .left_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("BOM")));
+        assert!(special
+            .left_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("TAB")));
+        assert!(special
+            .right_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("ZWNJ")));
+        assert!(special
+            .right_chars
+            .iter()
+            .any(|c| c.invisible_tag.as_deref() == Some("ZWJ")));
+        assert!(special
+            .invisible_warnings
+            .iter()
+            .any(|w| w.contains("Tab count differs")));
     }
 }

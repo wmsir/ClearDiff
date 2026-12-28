@@ -419,6 +419,17 @@ pub fn is_license_file_path(path: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cdlic"))
 }
 
+pub fn is_reg_file_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("reg"))
+}
+
+fn is_registry_launch_target(path: &str) -> bool {
+    is_reg_file_path(path) || cleardiff_core::is_live_registry_path(path)
+}
+
 fn license_state_label(state: LicenseState) -> &'static str {
     match state {
         LicenseState::Noncommercial => "noncommercial",
@@ -566,6 +577,15 @@ pub fn build_launch_args_from_paths(paths: &[String]) -> Option<CliLaunchArgs> {
                 output_path: None,
             });
         }
+        if is_registry_launch_target(single) {
+            return Some(CliLaunchArgs {
+                kind: SessionKind::RegistryCompare,
+                left_path: single.clone(),
+                right_path: String::new(),
+                base_path: None,
+                output_path: None,
+            });
+        }
         let left_path = single.clone();
         let lp = Path::new(&left_path);
         let kind = if lp.is_dir() || is_archive_path(lp) {
@@ -594,6 +614,11 @@ pub fn build_launch_args_from_paths(paths: &[String]) -> Option<CliLaunchArgs> {
     let kind = if bp.is_none() && is_patch_file_path(&right_path) && !is_patch_file_path(&left_path)
     {
         SessionKind::PatchApply
+    } else if bp.is_none()
+        && is_registry_launch_target(&left_path)
+        && is_registry_launch_target(&right_path)
+    {
+        SessionKind::RegistryCompare
     } else if bp.is_none()
         && (is_snapshot_file_path(&left_path) || is_snapshot_file_path(&right_path))
     {
@@ -1511,6 +1536,31 @@ mod tests {
         assert!(one_dir.right_path.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_launch_args_routes_reg_files_to_registry_compare() {
+        let single = build_launch_args_from_paths(&["C:\\exports\\before.reg".into()])
+            .expect("single .reg should launch RegistryCompare");
+        assert_eq!(single.kind, SessionKind::RegistryCompare);
+        assert_eq!(single.left_path, "C:\\exports\\before.reg");
+        assert!(single.right_path.is_empty());
+
+        let pair = build_launch_args_from_paths(&[
+            "C:\\exports\\before.REG".into(),
+            "C:\\exports\\after.reg".into(),
+        ])
+        .expect("pair of .reg files should launch RegistryCompare");
+        assert_eq!(pair.kind, SessionKind::RegistryCompare);
+        assert_eq!(pair.left_path, "C:\\exports\\before.REG");
+        assert_eq!(pair.right_path, "C:\\exports\\after.reg");
+
+        let reg_and_live = build_launch_args_from_paths(&[
+            "C:\\exports\\before.reg".into(),
+            "reg://HKCU\\Software\\ClearDiff".into(),
+        ])
+        .expect(".reg + live reg:// should launch RegistryCompare");
+        assert_eq!(reg_and_live.kind, SessionKind::RegistryCompare);
     }
 
     #[test]

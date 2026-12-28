@@ -3,6 +3,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use similar::{DiffOp, TextDiff};
 
+use crate::text::{diff_texts, DiffRowKind, TextDiffOptions};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MergeHunkKind {
@@ -49,12 +51,72 @@ pub struct ThreeWayMergeResult {
     pub auto_merged_count: usize,
 }
 
-/// Comparison options controlling how 3-way merge matches lines against the base ancestor.
+/// A user-pinned 1-based line alignment anchor across Base, Left, and Right panes.
+/// Supply at least two panes; any omitted (`None`) pane is resolved automatically from
+/// the base-to-side diff so all segments before and after the anchor merge independently.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ThreeWayAlignmentAnchor {
+    pub base_line: Option<usize>,
+    pub left_line: Option<usize>,
+    pub right_line: Option<usize>,
+}
+
+/// Comparison options controlling how 3-way merge matches lines against the base ancestor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MergeOptions {
     pub ignore_case: bool,
     pub ignore_whitespace: bool,
+    pub manual_anchors: Vec<ThreeWayAlignmentAnchor>,
+}
+
+/// Alias for `MergeOptions` matching 3-way merge configuration naming.
+pub type ThreeWayMergeOptions = MergeOptions;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TwoWayMergeHunkKind {
+    Equal,
+    LeftOnly,
+    RightOnly,
+    Modified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TwoWayMergeChoice {
+    AutoEqual,
+    Unresolved,
+    Left,
+    Right,
+    BothLeftFirst,
+    BothRightFirst,
+    Neither,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoWayMergeHunk {
+    pub id: usize,
+    pub kind: TwoWayMergeHunkKind,
+    pub choice: TwoWayMergeChoice,
+    pub left_start: usize,
+    pub right_start: usize,
+    pub left_lines: Vec<String>,
+    pub right_lines: Vec<String>,
+    pub merged_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TwoWayMergeResult {
+    pub hunks: Vec<TwoWayMergeHunk>,
+    pub merged_text: String,
+    pub equal_hunk_count: usize,
+    pub diff_hunk_count: usize,
+    pub unresolved_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -76,14 +138,19 @@ fn normalize_merge_line(line: &str, opts: &MergeOptions) -> String {
     s
 }
 
-fn collect_edits(base: &[String], side: &[String]) -> Vec<EditRange> {
+fn collect_diff_ops(base: &[String], side: &[String]) -> Vec<DiffOp> {
     let base_refs: Vec<&str> = base.iter().map(String::as_str).collect();
     let side_refs: Vec<&str> = side.iter().map(String::as_str).collect();
-    let diff = TextDiff::configure()
+    TextDiff::configure()
         .timeout(Duration::from_secs(3))
-        .diff_slices(&base_refs, &side_refs);
+        .diff_slices(&base_refs, &side_refs)
+        .ops()
+        .to_vec()
+}
+
+fn ops_to_edit_ranges(ops: &[DiffOp]) -> Vec<EditRange> {
     let mut edits = Vec::new();
-    for op in diff.ops() {
+    for op in ops {
         match *op {
             DiffOp::Equal { .. } => {}
             DiffOp::Delete {
@@ -119,32 +186,122 @@ fn collect_edits(base: &[String], side: &[String]) -> Vec<EditRange> {
     edits
 }
 
-fn to_lines(text: &str) -> Vec<String> {
-    if text.is_empty() {
+fn collect_edits(base: &[String], side: &[String]) -> Vec<EditRange> {
+    let ops = collect_diff_ops(base, side);
+    ops_to_edit_ranges(&ops)
+}
+
+fn map_base_to_side(ops: &[DiffOp], b0: usize, side_len: usize) -> (usize, usize) {
+    for op in ops {
+        match *op {
+            DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } if b0 >= old_index && b0 < old_index + len => {
+                let pos = new_index + (b0 - old_index);
+                return (pos, (pos + 1).min(side_len));
+            }
+            DiffOp::Delete {
+                old_index,
+                old_len,
+                new_index,
+            } if b0 >= old_index && b0 < old_index + old_len => {
+                return (new_index, new_index);
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } if b0 >= old_index && b0 < old_index + old_len => {
+                if new_len == 0 {
+                    return (new_index, new_index);
+                }
+                let rel = ((b0 - old_index) * new_len) / old_len.max(1);
+                let pos = (new_index + rel).min(side_len.saturating_sub(1));
+                return (pos, (pos + 1).min(side_len));
+            }
+            _ => {}
+        }
+    }
+    (side_len, side_len)
+}
+
+fn map_side_to_base(ops: &[DiffOp], s0: usize, base_len: usize) -> (usize, usize) {
+    for op in ops {
+        match *op {
+            DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } if s0 >= new_index && s0 < new_index + len => {
+                let pos = old_index + (s0 - new_index);
+                return (pos, (pos + 1).min(base_len));
+            }
+            DiffOp::Insert {
+                old_index,
+                new_index,
+                new_len,
+            } if s0 >= new_index && s0 < new_index + new_len => {
+                return (old_index, old_index);
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } if s0 >= new_index && s0 < new_index + new_len => {
+                if old_len == 0 {
+                    return (old_index, old_index);
+                }
+                let rel = ((s0 - new_index) * old_len) / new_len.max(1);
+                let pos = (old_index + rel).min(base_len.saturating_sub(1));
+                return (pos, (pos + 1).min(base_len));
+            }
+            _ => {}
+        }
+    }
+    (base_len, base_len)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedAnchor {
+    base_start: usize,
+    base_end: usize,
+    left_start: usize,
+    left_end: usize,
+    right_start: usize,
+    right_end: usize,
+}
+
+fn format_conflict_markers(l_seg: &[String], r_seg: &[String]) -> Vec<String> {
+    let mut markers = Vec::with_capacity(l_seg.len() + r_seg.len() + 3);
+    markers.push("<<<<<<< LEFT".to_string());
+    markers.extend(l_seg.iter().cloned());
+    markers.push("=======".to_string());
+    markers.extend(r_seg.iter().cloned());
+    markers.push(">>>>>>> RIGHT".to_string());
+    markers
+}
+
+struct SegmentSlices<'a> {
+    base: &'a [String],
+    left: &'a [String],
+    right: &'a [String],
+    base_offset: usize,
+    left_offset: usize,
+    right_offset: usize,
+}
+
+fn merge_three_way_segment(seg: &SegmentSlices<'_>, opts: &MergeOptions) -> Vec<MergeHunk> {
+    let base_lines = seg.base;
+    let left_lines = seg.left;
+    let right_lines = seg.right;
+
+    if base_lines.is_empty() && left_lines.is_empty() && right_lines.is_empty() {
         return Vec::new();
     }
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .split('\n')
-        .map(String::from)
-        .collect()
-}
-
-/// Performs classic 3-way merge (diff3) aligning Left (ours), Base (ancestor), and Right (theirs).
-pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResult {
-    merge_three_way_with_options(left, base, right, &MergeOptions::default())
-}
-
-/// Performs 3-way merge (diff3) with optional case-insensitive and whitespace-insensitive matching.
-pub fn merge_three_way_with_options(
-    left: &str,
-    base: &str,
-    right: &str,
-    opts: &MergeOptions,
-) -> ThreeWayMergeResult {
-    let left_lines = to_lines(left);
-    let base_lines = to_lines(base);
-    let right_lines = to_lines(right);
 
     let use_norm = opts.ignore_case || opts.ignore_whitespace;
     let (norm_vecs, (left_edits, right_edits)) = if use_norm {
@@ -164,7 +321,9 @@ pub fn merge_three_way_with_options(
             std::thread::scope(|s| {
                 let lh = s.spawn(|| collect_edits(&base_norm, &left_norm));
                 let r = collect_edits(&base_norm, &right_norm);
-                let l = lh.join().unwrap_or_else(|_| collect_edits(&base_norm, &left_norm));
+                let l = lh
+                    .join()
+                    .unwrap_or_else(|_| collect_edits(&base_norm, &left_norm));
                 (l, r)
             })
         } else {
@@ -177,23 +336,23 @@ pub fn merge_three_way_with_options(
     } else {
         let edits = if base_lines.len() >= 1000 {
             std::thread::scope(|s| {
-                let lh = s.spawn(|| collect_edits(&base_lines, &left_lines));
-                let r = collect_edits(&base_lines, &right_lines);
-                let l = lh.join().unwrap_or_else(|_| collect_edits(&base_lines, &left_lines));
+                let lh = s.spawn(|| collect_edits(base_lines, left_lines));
+                let r = collect_edits(base_lines, right_lines);
+                let l = lh
+                    .join()
+                    .unwrap_or_else(|_| collect_edits(base_lines, left_lines));
                 (l, r)
             })
         } else {
             (
-                collect_edits(&base_lines, &left_lines),
-                collect_edits(&base_lines, &right_lines),
+                collect_edits(base_lines, left_lines),
+                collect_edits(base_lines, right_lines),
             )
         };
         (None, edits)
     };
 
     let mut hunks: Vec<MergeHunk> = Vec::new();
-    let mut conflict_count = 0usize;
-    let mut auto_merged_count = 0usize;
 
     let mut li = 0usize;
     let mut ri = 0usize;
@@ -222,9 +381,9 @@ pub fn merge_three_way_with_options(
                 id: hunks.len(),
                 kind: MergeHunkKind::Equal,
                 resolution: MergeResolution::AutoMerged,
-                base_start: base_pos + 1,
-                left_start: left_pos + 1,
-                right_start: right_pos + 1,
+                base_start: seg.base_offset + base_pos + 1,
+                left_start: seg.left_offset + left_pos + 1,
+                right_start: seg.right_offset + right_pos + 1,
                 base_lines: b_slice.clone(),
                 left_lines: left_lines[left_pos..l_end].to_vec(),
                 right_lines: right_lines[right_pos..r_end].to_vec(),
@@ -322,38 +481,28 @@ pub fn merge_three_way_with_options(
         };
 
         let (kind, resolution, merged_seg) = if has_left && !has_right {
-            auto_merged_count += 1;
             (
                 MergeHunkKind::LeftChanged,
                 MergeResolution::AutoMerged,
                 l_seg.clone(),
             )
         } else if !has_left && has_right {
-            auto_merged_count += 1;
             (
                 MergeHunkKind::RightChanged,
                 MergeResolution::AutoMerged,
                 r_seg.clone(),
             )
         } else if sides_equivalent {
-            auto_merged_count += 1;
             (
                 MergeHunkKind::BothSame,
                 MergeResolution::AutoMerged,
                 l_seg.clone(),
             )
         } else {
-            conflict_count += 1;
-            let mut markers = Vec::with_capacity(l_seg.len() + r_seg.len() + 3);
-            markers.push("<<<<<<< LEFT".to_string());
-            markers.extend(l_seg.iter().cloned());
-            markers.push("=======".to_string());
-            markers.extend(r_seg.iter().cloned());
-            markers.push(">>>>>>> RIGHT".to_string());
             (
                 MergeHunkKind::Conflict,
                 MergeResolution::Unresolved,
-                markers,
+                format_conflict_markers(&l_seg, &r_seg),
             )
         };
 
@@ -361,9 +510,9 @@ pub fn merge_three_way_with_options(
             id: hunks.len(),
             kind,
             resolution,
-            base_start: base_pos + 1,
-            left_start: left_pos + 1,
-            right_start: right_pos + 1,
+            base_start: seg.base_offset + base_pos + 1,
+            left_start: seg.left_offset + left_pos + 1,
+            right_start: seg.right_offset + right_pos + 1,
             base_lines: b_seg,
             left_lines: l_seg,
             right_lines: r_seg,
@@ -392,14 +541,291 @@ pub fn merge_three_way_with_options(
             id: hunks.len(),
             kind: MergeHunkKind::Equal,
             resolution: MergeResolution::AutoMerged,
-            base_start: base_pos + 1,
-            left_start: left_pos + 1,
-            right_start: right_pos + 1,
+            base_start: seg.base_offset + base_pos + 1,
+            left_start: seg.left_offset + left_pos + 1,
+            right_start: seg.right_offset + right_pos + 1,
             base_lines: b_slice.clone(),
             left_lines: l_slice,
             right_lines: r_slice,
             merged_lines: b_slice,
         });
+    }
+
+    hunks
+}
+
+fn build_anchored_line_hunk(
+    base_lines: &[String],
+    left_lines: &[String],
+    right_lines: &[String],
+    anchor: ResolvedAnchor,
+    opts: &MergeOptions,
+) -> Option<MergeHunk> {
+    let b_seg = base_lines[anchor.base_start..anchor.base_end].to_vec();
+    let l_seg = left_lines[anchor.left_start..anchor.left_end].to_vec();
+    let r_seg = right_lines[anchor.right_start..anchor.right_end].to_vec();
+    if b_seg.is_empty() && l_seg.is_empty() && r_seg.is_empty() {
+        return None;
+    }
+
+    let norm = |slice: &[String]| -> Vec<String> {
+        if opts.ignore_case || opts.ignore_whitespace {
+            slice
+                .iter()
+                .map(|line| normalize_merge_line(line, opts))
+                .collect()
+        } else {
+            slice.to_vec()
+        }
+    };
+    let b_norm = norm(&b_seg);
+    let l_norm = norm(&l_seg);
+    let r_norm = norm(&r_seg);
+
+    let l_eq_b = l_norm == b_norm;
+    let r_eq_b = r_norm == b_norm;
+    let l_eq_r = l_norm == r_norm;
+
+    let (kind, resolution, merged_lines) = if l_eq_b && r_eq_b {
+        (
+            MergeHunkKind::Equal,
+            MergeResolution::AutoMerged,
+            b_seg.clone(),
+        )
+    } else if !l_eq_b && r_eq_b {
+        (
+            MergeHunkKind::LeftChanged,
+            MergeResolution::AutoMerged,
+            l_seg.clone(),
+        )
+    } else if l_eq_b && !r_eq_b {
+        (
+            MergeHunkKind::RightChanged,
+            MergeResolution::AutoMerged,
+            r_seg.clone(),
+        )
+    } else if l_eq_r {
+        (
+            MergeHunkKind::BothSame,
+            MergeResolution::AutoMerged,
+            l_seg.clone(),
+        )
+    } else {
+        (
+            MergeHunkKind::Conflict,
+            MergeResolution::Unresolved,
+            format_conflict_markers(&l_seg, &r_seg),
+        )
+    };
+
+    Some(MergeHunk {
+        id: 0,
+        kind,
+        resolution,
+        base_start: anchor.base_start + 1,
+        left_start: anchor.left_start + 1,
+        right_start: anchor.right_start + 1,
+        base_lines: b_seg,
+        left_lines: l_seg,
+        right_lines: r_seg,
+        merged_lines,
+    })
+}
+
+fn resolve_anchors(
+    base_lines: &[String],
+    left_lines: &[String],
+    right_lines: &[String],
+    opts: &MergeOptions,
+) -> Vec<ResolvedAnchor> {
+    let mut needs_global_diff = false;
+    for a in &opts.manual_anchors {
+        let count = usize::from(a.base_line.is_some())
+            + usize::from(a.left_line.is_some())
+            + usize::from(a.right_line.is_some());
+        if count == 2 {
+            needs_global_diff = true;
+            break;
+        }
+    }
+
+    let global_ops = if needs_global_diff {
+        let use_norm = opts.ignore_case || opts.ignore_whitespace;
+        if use_norm {
+            let bn: Vec<String> = base_lines
+                .iter()
+                .map(|l| normalize_merge_line(l, opts))
+                .collect();
+            let ln: Vec<String> = left_lines
+                .iter()
+                .map(|l| normalize_merge_line(l, opts))
+                .collect();
+            let rn: Vec<String> = right_lines
+                .iter()
+                .map(|l| normalize_merge_line(l, opts))
+                .collect();
+            Some((collect_diff_ops(&bn, &ln), collect_diff_ops(&bn, &rn)))
+        } else {
+            Some((
+                collect_diff_ops(base_lines, left_lines),
+                collect_diff_ops(base_lines, right_lines),
+            ))
+        }
+    } else {
+        None
+    };
+
+    let valid_1based = |opt: Option<usize>, len: usize| -> Result<Option<usize>, ()> {
+        match opt {
+            None => Ok(None),
+            Some(0) => Err(()),
+            Some(n) if n > len => Err(()),
+            Some(n) => Ok(Some(n - 1)),
+        }
+    };
+
+    let mut resolved: Vec<ResolvedAnchor> = Vec::with_capacity(opts.manual_anchors.len());
+    for a in &opts.manual_anchors {
+        let Ok(b_opt) = valid_1based(a.base_line, base_lines.len()) else {
+            continue;
+        };
+        let Ok(l_opt) = valid_1based(a.left_line, left_lines.len()) else {
+            continue;
+        };
+        let Ok(r_opt) = valid_1based(a.right_line, right_lines.len()) else {
+            continue;
+        };
+
+        let anchor = match (b_opt, l_opt, r_opt) {
+            (Some(b), Some(l), Some(r)) => ResolvedAnchor {
+                base_start: b,
+                base_end: b + 1,
+                left_start: l,
+                left_end: l + 1,
+                right_start: r,
+                right_end: r + 1,
+            },
+            (Some(b), Some(l), None) => {
+                let (_, r_ops) = global_ops
+                    .as_ref()
+                    .expect("global ops computed for 2-pane anchor");
+                let (rs, re) = map_base_to_side(r_ops, b, right_lines.len());
+                ResolvedAnchor {
+                    base_start: b,
+                    base_end: b + 1,
+                    left_start: l,
+                    left_end: l + 1,
+                    right_start: rs,
+                    right_end: re,
+                }
+            }
+            (Some(b), None, Some(r)) => {
+                let (l_ops, _) = global_ops
+                    .as_ref()
+                    .expect("global ops computed for 2-pane anchor");
+                let (ls, le) = map_base_to_side(l_ops, b, left_lines.len());
+                ResolvedAnchor {
+                    base_start: b,
+                    base_end: b + 1,
+                    left_start: ls,
+                    left_end: le,
+                    right_start: r,
+                    right_end: r + 1,
+                }
+            }
+            (None, Some(l), Some(r)) => {
+                let (l_ops, r_ops) = global_ops
+                    .as_ref()
+                    .expect("global ops computed for 2-pane anchor");
+                let (lb_s, lb_e) = map_side_to_base(l_ops, l, base_lines.len());
+                let (rb_s, rb_e) = map_side_to_base(r_ops, r, base_lines.len());
+                let (bs, be) = if lb_e > lb_s {
+                    (lb_s, lb_e)
+                } else if rb_e > rb_s {
+                    (rb_s, rb_e)
+                } else {
+                    (lb_s.min(rb_s), lb_s.min(rb_s))
+                };
+                ResolvedAnchor {
+                    base_start: bs,
+                    base_end: be,
+                    left_start: l,
+                    left_end: l + 1,
+                    right_start: r,
+                    right_end: r + 1,
+                }
+            }
+            _ => continue,
+        };
+        resolved.push(anchor);
+    }
+
+    resolved.sort_by_key(|a| (a.base_start, a.left_start, a.right_start));
+
+    let mut accepted: Vec<ResolvedAnchor> = Vec::with_capacity(resolved.len());
+    let mut min_b = 0usize;
+    let mut min_l = 0usize;
+    let mut min_r = 0usize;
+    for a in resolved {
+        if a.base_start < min_b || a.left_start < min_l || a.right_start < min_r {
+            continue;
+        }
+        // Skip exact duplicate anchor
+        if let Some(prev) = accepted.last() {
+            if prev.base_start == a.base_start
+                && prev.base_end == a.base_end
+                && prev.left_start == a.left_start
+                && prev.left_end == a.left_end
+                && prev.right_start == a.right_start
+                && prev.right_end == a.right_end
+            {
+                continue;
+            }
+        }
+        min_b = a.base_end;
+        min_l = a.left_end;
+        min_r = a.right_end;
+        accepted.push(a);
+    }
+    accepted
+}
+
+fn finalize_three_way_result(raw_hunks: Vec<MergeHunk>) -> ThreeWayMergeResult {
+    // Coalesce contiguous `Equal` hunks (e.g. across an equal manual anchor line)
+    let mut hunks: Vec<MergeHunk> = Vec::with_capacity(raw_hunks.len());
+    for h in raw_hunks {
+        if let Some(last) = hunks.last_mut() {
+            if last.kind == MergeHunkKind::Equal
+                && h.kind == MergeHunkKind::Equal
+                && last.base_start + last.base_lines.len() == h.base_start
+                && last.left_start + last.left_lines.len() == h.left_start
+                && last.right_start + last.right_lines.len() == h.right_start
+            {
+                last.base_lines.extend(h.base_lines);
+                last.left_lines.extend(h.left_lines);
+                last.right_lines.extend(h.right_lines);
+                last.merged_lines.extend(h.merged_lines);
+                continue;
+            }
+        }
+        hunks.push(h);
+    }
+
+    let mut conflict_count = 0usize;
+    let mut auto_merged_count = 0usize;
+    for (idx, h) in hunks.iter_mut().enumerate() {
+        h.id = idx;
+        match h.kind {
+            MergeHunkKind::Equal => {}
+            MergeHunkKind::LeftChanged
+            | MergeHunkKind::RightChanged
+            | MergeHunkKind::BothSame => {
+                auto_merged_count += 1;
+            }
+            MergeHunkKind::Conflict => {
+                conflict_count += 1;
+            }
+        }
     }
 
     let merged_text = hunks
@@ -413,6 +839,299 @@ pub fn merge_three_way_with_options(
         merged_text,
         conflict_count,
         auto_merged_count,
+    }
+}
+
+fn to_lines(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(String::from)
+        .collect()
+}
+
+/// Performs classic 3-way merge (diff3) aligning Left (ours), Base (ancestor), and Right (theirs).
+pub fn merge_three_way(left: &str, base: &str, right: &str) -> ThreeWayMergeResult {
+    merge_three_way_with_options(left, base, right, &MergeOptions::default())
+}
+
+/// Performs 3-way merge (diff3) with optional case-insensitive, whitespace-insensitive matching,
+/// and optional user-pinned manual alignment anchors (`opts.manual_anchors`).
+pub fn merge_three_way_with_options(
+    left: &str,
+    base: &str,
+    right: &str,
+    opts: &MergeOptions,
+) -> ThreeWayMergeResult {
+    let left_lines = to_lines(left);
+    let base_lines = to_lines(base);
+    let right_lines = to_lines(right);
+
+    if opts.manual_anchors.is_empty() {
+        let hunks = merge_three_way_segment(
+            &SegmentSlices {
+                base: &base_lines,
+                left: &left_lines,
+                right: &right_lines,
+                base_offset: 0,
+                left_offset: 0,
+                right_offset: 0,
+            },
+            opts,
+        );
+        return finalize_three_way_result(hunks);
+    }
+
+    let anchors = resolve_anchors(&base_lines, &left_lines, &right_lines, opts);
+    if anchors.is_empty() {
+        let hunks = merge_three_way_segment(
+            &SegmentSlices {
+                base: &base_lines,
+                left: &left_lines,
+                right: &right_lines,
+                base_offset: 0,
+                left_offset: 0,
+                right_offset: 0,
+            },
+            opts,
+        );
+        return finalize_three_way_result(hunks);
+    }
+
+    let mut all_hunks: Vec<MergeHunk> = Vec::new();
+    let mut prev_b = 0usize;
+    let mut prev_l = 0usize;
+    let mut prev_r = 0usize;
+
+    for anchor in anchors {
+        // 1. Independently 3-way merge the segment strictly before this anchor.
+        let before = merge_three_way_segment(
+            &SegmentSlices {
+                base: &base_lines[prev_b..anchor.base_start],
+                left: &left_lines[prev_l..anchor.left_start],
+                right: &right_lines[prev_r..anchor.right_start],
+                base_offset: prev_b,
+                left_offset: prev_l,
+                right_offset: prev_r,
+            },
+            opts,
+        );
+        all_hunks.extend(before);
+
+        // 2. Emit the user-pinned anchor line itself as a forced-aligned hunk.
+        if let Some(ah) =
+            build_anchored_line_hunk(&base_lines, &left_lines, &right_lines, anchor, opts)
+        {
+            all_hunks.push(ah);
+        }
+
+        prev_b = anchor.base_end;
+        prev_l = anchor.left_end;
+        prev_r = anchor.right_end;
+    }
+
+    // 3. Independently 3-way merge the trailing segment after the last anchor.
+    let tail = merge_three_way_segment(
+        &SegmentSlices {
+            base: &base_lines[prev_b..],
+            left: &left_lines[prev_l..],
+            right: &right_lines[prev_r..],
+            base_offset: prev_b,
+            left_offset: prev_l,
+            right_offset: prev_r,
+        },
+        opts,
+    );
+    all_hunks.extend(tail);
+
+    finalize_three_way_result(all_hunks)
+}
+
+/// Performs 3-way merge splitting on explicit user-pinned alignment anchors while keeping
+/// `opts` (`ignore_case`, `ignore_whitespace`, plus any anchors already in `opts.manual_anchors`).
+pub fn merge_three_way_with_anchors(
+    left: &str,
+    base: &str,
+    right: &str,
+    opts: &MergeOptions,
+    anchors: &[ThreeWayAlignmentAnchor],
+) -> ThreeWayMergeResult {
+    let mut combined = opts.clone();
+    combined.manual_anchors.extend_from_slice(anchors);
+    merge_three_way_with_options(left, base, right, &combined)
+}
+
+/// Applies a user merge resolution (`Left`, `Right`, `BothLeftFirst`, `BothRightFirst`,
+/// `Neither`, `Custom`, or `AutoEqual`) to a single 2-way merge hunk.
+pub fn apply_two_way_merge_choice(
+    hunk: &mut TwoWayMergeHunk,
+    choice: TwoWayMergeChoice,
+    custom_lines: Option<Vec<String>>,
+) {
+    hunk.choice = choice;
+    hunk.merged_lines = match choice {
+        TwoWayMergeChoice::AutoEqual | TwoWayMergeChoice::Left => hunk.left_lines.clone(),
+        TwoWayMergeChoice::Right => hunk.right_lines.clone(),
+        TwoWayMergeChoice::BothLeftFirst => {
+            let mut out = Vec::with_capacity(hunk.left_lines.len() + hunk.right_lines.len());
+            out.extend(hunk.left_lines.iter().cloned());
+            out.extend(hunk.right_lines.iter().cloned());
+            out
+        }
+        TwoWayMergeChoice::BothRightFirst => {
+            let mut out = Vec::with_capacity(hunk.left_lines.len() + hunk.right_lines.len());
+            out.extend(hunk.right_lines.iter().cloned());
+            out.extend(hunk.left_lines.iter().cloned());
+            out
+        }
+        TwoWayMergeChoice::Neither | TwoWayMergeChoice::Unresolved => Vec::new(),
+        TwoWayMergeChoice::Custom => custom_lines.unwrap_or_default(),
+    };
+}
+
+/// Joins all `merged_lines` across a 2-way merge hunk list into the final bottom-pane output text.
+pub fn render_two_way_merged_text(hunks: &[TwoWayMergeHunk]) -> String {
+    hunks
+        .iter()
+        .flat_map(|h| h.merged_lines.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Builds 2-way aligned merge hunks (`Equal`, `LeftOnly`, `RightOnly`, `Modified`) for the
+/// 2-Way Merge editor with bottom output panel. Equal/unimportant sections are auto-included
+/// into `merged_lines`, while difference hunks start `Unresolved` so users can choose
+/// Left, Right, Both, Neither, or Custom output lines.
+pub fn merge_two_way_lines(
+    left: &str,
+    right: &str,
+    options: &TextDiffOptions,
+) -> TwoWayMergeResult {
+    let diff_res = diff_texts(left, right, options);
+    let mut hunks: Vec<TwoWayMergeHunk> = Vec::new();
+    let mut equal_hunk_count = 0usize;
+    let mut diff_hunk_count = 0usize;
+    let mut unresolved_count = 0usize;
+
+    let mut left_cursor = 1usize;
+    let mut right_cursor = 1usize;
+    let mut i = 0usize;
+    let rows = &diff_res.rows;
+
+    while i < rows.len() {
+        let is_equal_like = matches!(rows[i].kind, DiffRowKind::Equal | DiffRowKind::Unimportant);
+        if is_equal_like {
+            let mut left_start: Option<usize> = None;
+            let mut right_start: Option<usize> = None;
+            let mut left_lines: Vec<String> = Vec::new();
+            let mut right_lines: Vec<String> = Vec::new();
+            let mut merged_lines: Vec<String> = Vec::new();
+
+            while i < rows.len()
+                && matches!(rows[i].kind, DiffRowKind::Equal | DiffRowKind::Unimportant)
+            {
+                let row = &rows[i];
+                if let Some(ln) = row.left_line_no {
+                    if left_start.is_none() {
+                        left_start = Some(ln);
+                    }
+                }
+                if let Some(rn) = row.right_line_no {
+                    if right_start.is_none() {
+                        right_start = Some(rn);
+                    }
+                }
+                if let Some(ref lt) = row.left_text {
+                    left_lines.push(lt.clone());
+                    merged_lines.push(lt.clone());
+                }
+                if let Some(ref rt) = row.right_text {
+                    right_lines.push(rt.clone());
+                }
+                i += 1;
+            }
+
+            let ls = left_start.unwrap_or(left_cursor);
+            let rs = right_start.unwrap_or(right_cursor);
+            left_cursor = ls + left_lines.len();
+            right_cursor = rs + right_lines.len();
+            equal_hunk_count += 1;
+            hunks.push(TwoWayMergeHunk {
+                id: hunks.len(),
+                kind: TwoWayMergeHunkKind::Equal,
+                choice: TwoWayMergeChoice::AutoEqual,
+                left_start: ls,
+                right_start: rs,
+                left_lines,
+                right_lines,
+                merged_lines,
+            });
+        } else {
+            let hunk_id = rows[i].hunk_id;
+            let mut left_start: Option<usize> = None;
+            let mut right_start: Option<usize> = None;
+            let mut left_lines: Vec<String> = Vec::new();
+            let mut right_lines: Vec<String> = Vec::new();
+
+            while i < rows.len()
+                && !matches!(rows[i].kind, DiffRowKind::Equal | DiffRowKind::Unimportant)
+                && rows[i].hunk_id == hunk_id
+            {
+                let row = &rows[i];
+                if let Some(ln) = row.left_line_no {
+                    if left_start.is_none() {
+                        left_start = Some(ln);
+                    }
+                }
+                if let Some(rn) = row.right_line_no {
+                    if right_start.is_none() {
+                        right_start = Some(rn);
+                    }
+                }
+                if let Some(ref lt) = row.left_text {
+                    left_lines.push(lt.clone());
+                }
+                if let Some(ref rt) = row.right_text {
+                    right_lines.push(rt.clone());
+                }
+                i += 1;
+            }
+
+            let kind = match (!left_lines.is_empty(), !right_lines.is_empty()) {
+                (true, true) => TwoWayMergeHunkKind::Modified,
+                (true, false) => TwoWayMergeHunkKind::LeftOnly,
+                (false, true) => TwoWayMergeHunkKind::RightOnly,
+                (false, false) => TwoWayMergeHunkKind::Equal,
+            };
+            let ls = left_start.unwrap_or(left_cursor);
+            let rs = right_start.unwrap_or(right_cursor);
+            left_cursor = ls + left_lines.len();
+            right_cursor = rs + right_lines.len();
+            diff_hunk_count += 1;
+            unresolved_count += 1;
+            hunks.push(TwoWayMergeHunk {
+                id: hunks.len(),
+                kind,
+                choice: TwoWayMergeChoice::Unresolved,
+                left_start: ls,
+                right_start: rs,
+                left_lines,
+                right_lines,
+                merged_lines: Vec::new(),
+            });
+        }
+    }
+
+    let merged_text = render_two_way_merged_text(&hunks);
+    TwoWayMergeResult {
+        hunks,
+        merged_text,
+        equal_hunk_count,
+        diff_hunk_count,
+        unresolved_count,
     }
 }
 
@@ -459,9 +1178,172 @@ mod tests {
             &MergeOptions {
                 ignore_case: true,
                 ignore_whitespace: true,
+                ..Default::default()
             },
         );
         assert_eq!(relaxed.conflict_count, 0);
         assert!(relaxed.merged_text.contains("let y = 20;"));
+    }
+
+    #[test]
+    fn two_way_merge_builds_hunks_and_applies_left_right_both_custom_choices() {
+        let left = "header\nleft_only_a\nshared1\nold_val\nshared2\nfooter";
+        let right = "header\nshared1\nnew_val\nshared2\nright_only_b\nfooter";
+
+        let mut res = merge_two_way_lines(left, right, &TextDiffOptions::default());
+        assert_eq!(res.equal_hunk_count, 4);
+        assert_eq!(res.diff_hunk_count, 3);
+        assert_eq!(res.unresolved_count, 3);
+        // Equal lines are auto-included by default
+        assert_eq!(res.merged_text, "header\nshared1\nshared2\nfooter");
+
+        let kinds: Vec<TwoWayMergeHunkKind> = res.hunks.iter().map(|h| h.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TwoWayMergeHunkKind::Equal,
+                TwoWayMergeHunkKind::LeftOnly,
+                TwoWayMergeHunkKind::Equal,
+                TwoWayMergeHunkKind::Modified,
+                TwoWayMergeHunkKind::Equal,
+                TwoWayMergeHunkKind::RightOnly,
+                TwoWayMergeHunkKind::Equal,
+            ]
+        );
+        assert_eq!(res.hunks[1].left_lines, vec!["left_only_a"]);
+        assert_eq!(res.hunks[3].left_lines, vec!["old_val"]);
+        assert_eq!(res.hunks[3].right_lines, vec!["new_val"]);
+        assert_eq!(res.hunks[5].right_lines, vec!["right_only_b"]);
+
+        // Select Left, BothLeftFirst, and Custom across the 3 diff hunks
+        apply_two_way_merge_choice(&mut res.hunks[1], TwoWayMergeChoice::Left, None);
+        apply_two_way_merge_choice(&mut res.hunks[3], TwoWayMergeChoice::BothLeftFirst, None);
+        apply_two_way_merge_choice(
+            &mut res.hunks[5],
+            TwoWayMergeChoice::Custom,
+            Some(vec!["custom_b".into()]),
+        );
+        assert_eq!(
+            render_two_way_merged_text(&res.hunks),
+            "header\nleft_only_a\nshared1\nold_val\nnew_val\nshared2\ncustom_b\nfooter"
+        );
+
+        // Verify Right, BothRightFirst, and Neither choices
+        apply_two_way_merge_choice(&mut res.hunks[1], TwoWayMergeChoice::Neither, None);
+        apply_two_way_merge_choice(&mut res.hunks[3], TwoWayMergeChoice::BothRightFirst, None);
+        apply_two_way_merge_choice(&mut res.hunks[5], TwoWayMergeChoice::Right, None);
+        assert_eq!(
+            render_two_way_merged_text(&res.hunks),
+            "header\nshared1\nnew_val\nold_val\nshared2\nright_only_b\nfooter"
+        );
+
+        // Respects TextDiffOptions (e.g., ignore_columns treats timestamp-only diffs as Equal)
+        let log_merge = merge_two_way_lines(
+            "00:01 ok",
+            "99:59 ok",
+            &TextDiffOptions {
+                ignore_columns: vec![(1, 5)],
+                ..Default::default()
+            },
+        );
+        assert_eq!(log_merge.diff_hunk_count, 0);
+        assert_eq!(log_merge.equal_hunk_count, 1);
+        assert_eq!(log_merge.merged_text, "00:01 ok");
+
+        // Identical inputs yield 1 equal hunk and 0 unresolved diffs
+        let eq = merge_two_way_lines("x\ny", "x\ny", &TextDiffOptions::default());
+        assert_eq!(eq.equal_hunk_count, 1);
+        assert_eq!(eq.diff_hunk_count, 0);
+        assert_eq!(eq.unresolved_count, 0);
+        assert_eq!(eq.merged_text, "x\ny");
+    }
+
+    #[test]
+    fn three_way_merge_manual_anchors_split_and_isolate_segments_independently() {
+        let base = "a\nblock1_old\nSEP\nblock2_old\nz";
+        let left = "a\nextra_L\nblock1_L\nSEP_L\nblock2_old\nz";
+        let right = "a\nblock1_old\nSEP_R\nextra_R\nblock2_R\nz";
+
+        // Without anchors, adjacent Left/Right edits around modified SEP merge into one big conflict.
+        let unanchored = merge_three_way(left, base, right);
+        assert_eq!(unanchored.conflict_count, 1);
+        assert_eq!(unanchored.auto_merged_count, 0);
+
+        // Pinning base=3, left=4, right=3 splits before/after SEP cleanly:
+        // Segment 1 auto-merges Left, Segment 2 auto-merges Right, only SEP line is a 1-line conflict!
+        let anchored = merge_three_way_with_anchors(
+            left,
+            base,
+            right,
+            &MergeOptions::default(),
+            &[ThreeWayAlignmentAnchor {
+                base_line: Some(3),
+                left_line: Some(4),
+                right_line: Some(3),
+            }],
+        );
+        assert_eq!(anchored.conflict_count, 1);
+        assert_eq!(anchored.auto_merged_count, 2);
+        let conflict = anchored
+            .hunks
+            .iter()
+            .find(|h| h.kind == MergeHunkKind::Conflict)
+            .expect("isolated SEP conflict");
+        assert_eq!(conflict.base_start, 3);
+        assert_eq!(conflict.left_start, 4);
+        assert_eq!(conflict.right_start, 3);
+        assert_eq!(conflict.base_lines, vec!["SEP"]);
+        assert_eq!(conflict.left_lines, vec!["SEP_L"]);
+        assert_eq!(conflict.right_lines, vec!["SEP_R"]);
+        assert!(anchored.merged_text.contains("extra_L\nblock1_L"));
+        assert!(anchored.merged_text.contains("extra_R\nblock2_R"));
+
+        // 2-pane anchor (right_line: None) resolves Right automatically via base->right diff
+        let right_same_sep = "a\nblock1_old\nSEP\nextra_R\nblock2_R\nz";
+        let partial = merge_three_way_with_options(
+            left,
+            base,
+            right_same_sep,
+            &MergeOptions {
+                manual_anchors: vec![ThreeWayAlignmentAnchor {
+                    base_line: Some(3),
+                    left_line: Some(4),
+                    right_line: None,
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(partial.conflict_count, 0);
+        assert_eq!(
+            partial.merged_text,
+            "a\nextra_L\nblock1_L\nSEP_L\nextra_R\nblock2_R\nz"
+        );
+
+        // Out-of-bounds / crossing anchors are ignored safely without panicking
+        let safe = merge_three_way_with_anchors(
+            left,
+            base,
+            right,
+            &MergeOptions::default(),
+            &[
+                ThreeWayAlignmentAnchor {
+                    base_line: Some(0),
+                    left_line: Some(1),
+                    right_line: Some(1),
+                },
+                ThreeWayAlignmentAnchor {
+                    base_line: Some(999),
+                    left_line: Some(1),
+                    right_line: Some(1),
+                },
+            ],
+        );
+        assert_eq!(safe.conflict_count, 1);
+
+        // Serde backwards compatibility for MergeOptions without manualAnchors
+        let legacy: MergeOptions =
+            serde_json::from_str(r#"{"ignoreCase":true}"#).expect("legacy MergeOptions JSON");
+        assert!(legacy.ignore_case);
+        assert!(legacy.manual_anchors.is_empty());
     }
 }

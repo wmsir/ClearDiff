@@ -1,9 +1,31 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { t, tr } from '../i18n';
-import { activateLicense, isAppStoreBuild, isHarmonyRuntime, openExternalUrl } from '../api/ipc';
-import type { LicenseStatusDto } from '../api/types';
+import { localizeDisplayText, t, tr } from '../i18n';
+import {
+  activateLicense,
+  getAppInfo,
+  getHuaweiIapStatus,
+  getLicenseStatus,
+  isAppStoreBuild,
+  isHarmonyRuntime,
+  listHuaweiIapProducts,
+  openExternalUrl,
+  purchaseHuaweiIapProduct,
+  restoreHuaweiIapPurchases,
+  storekitEntitlementStatus,
+  storekitPurchaseProduct,
+  storekitQueryProducts,
+  storekitRestorePurchases,
+} from '../api/ipc';
+import type {
+  AppInfoDto,
+  HuaweiIapProduct,
+  HuaweiIapStatusDto,
+  LicenseStatusDto,
+  StoreKitEntitlementStatus,
+  StoreKitProduct,
+} from '../api/types';
 import { renderQrSvgDataUrl } from '../utils/qrSvg';
 import { formatUserError } from '../utils/errors';
 
@@ -14,6 +36,7 @@ const POLL_FAILURE_BANNER_THRESHOLD = 3;
 
 const props = defineProps<{
   open: boolean;
+  distributionChannel?: AppInfoDto['distributionChannel'];
 }>();
 
 const emit = defineEmits<{
@@ -64,7 +87,44 @@ const PLANS: CheckoutPlan[] = [
   { tier: 'team_seat', planId: 'team_seat_usd', currency: 'USD', priceMinor: 2900, minQty: 1, maxQty: 200 },
 ];
 
-const isBlockedRuntime = computed(() => isHarmonyRuntime() || isAppStoreBuild());
+const detectedChannel = ref<AppInfoDto['distributionChannel'] | undefined>(undefined);
+const isMacAppStoreMode = computed(
+  () =>
+    props.distributionChannel === 'macAppStore' ||
+    detectedChannel.value === 'macAppStore' ||
+    isAppStoreBuild(),
+);
+const isHarmonyMode = computed(
+  () =>
+    !isMacAppStoreMode.value &&
+    (props.distributionChannel === 'harmonyos' ||
+      detectedChannel.value === 'harmonyos' ||
+      isHarmonyRuntime()),
+);
+const checkoutMode = computed<'macAppStore' | 'harmonyos' | 'direct'>(() => {
+  if (isMacAppStoreMode.value) return 'macAppStore';
+  if (isHarmonyMode.value) return 'harmonyos';
+  return 'direct';
+});
+
+// Native StoreKit 2 state (Mac App Store)
+const masLoading = ref(false);
+const masBusy = ref(false);
+const masProducts = shallowRef<StoreKitProduct[]>([]);
+const masEntitlement = shallowRef<StoreKitEntitlementStatus | null>(null);
+const masNotice = ref('');
+const masVisibleProducts = computed<StoreKitProduct[]>(() =>
+  masProducts.value.length > 0 ? masProducts.value : masEntitlement.value?.products ?? [],
+);
+
+// Native Huawei IAP state (HarmonyOS AppGallery)
+const huaweiLoading = ref(false);
+const huaweiBusy = ref(false);
+const huaweiStatus = shallowRef<HuaweiIapStatusDto | null>(null);
+const huaweiProducts = shallowRef<HuaweiIapProduct[]>([]);
+const huaweiRestoredIds = ref<string[]>([]);
+const huaweiNotice = ref('');
+
 const activeSection = ref<'checkout' | 'selfService'>('checkout');
 const currency = ref<CheckoutCurrency>('CNY');
 const selectedTier = ref<PlanTier>('pro_lifetime');
@@ -176,6 +236,159 @@ function stopPolling() {
   }
 }
 
+async function loadNativeStoreState() {
+  if (!props.distributionChannel && !detectedChannel.value) {
+    const info = await getAppInfo().catch(() => null);
+    if (info?.distributionChannel) {
+      detectedChannel.value = info.distributionChannel;
+    }
+  }
+  if (isMacAppStoreMode.value) {
+    masLoading.value = true;
+    masNotice.value = '';
+    try {
+      const [ent, prods] = await Promise.all([
+        storekitEntitlementStatus().catch(() => null),
+        storekitQueryProducts().catch(() => []),
+      ]);
+      masEntitlement.value = ent;
+      masProducts.value = Array.isArray(prods) ? prods : [];
+      if (ent?.message) masNotice.value = localizeDisplayText(ent.message);
+    } finally {
+      masLoading.value = false;
+    }
+    return;
+  }
+  if (isHarmonyMode.value) {
+    huaweiLoading.value = true;
+    huaweiNotice.value = '';
+    try {
+      const st = await getHuaweiIapStatus();
+      huaweiStatus.value = st;
+      if (st.enabled) {
+        const res = await listHuaweiIapProducts();
+        huaweiProducts.value = Array.isArray(res.products) ? res.products : [];
+        if (res.message) huaweiNotice.value = localizeDisplayText(res.message);
+      } else {
+        huaweiProducts.value = [];
+        if (st.message) huaweiNotice.value = localizeDisplayText(st.message);
+      }
+    } catch (err) {
+      huaweiNotice.value = formatUserError(err);
+    } finally {
+      huaweiLoading.value = false;
+    }
+  }
+}
+
+async function handleMacStorePurchase(productId: string) {
+  if (masBusy.value || !isMacAppStoreMode.value) return;
+  masBusy.value = true;
+  masNotice.value = '';
+  try {
+    const res = await storekitPurchaseProduct(productId);
+    if (res.ok) {
+      masEntitlement.value = await storekitEntitlementStatus().catch(() => masEntitlement.value);
+      const lic = await getLicenseStatus().catch(() => null);
+      if (lic) emit('activated', lic);
+      emit('notify', tr('App Store 购买成功，专业版权益已激活', 'App Store purchase completed; Pro entitlement activated'), 'success');
+    } else if (res.status === 'cancelled') {
+      masNotice.value = tr('已取消购买', 'Purchase cancelled');
+    } else {
+      const msg = res.error ? localizeDisplayText(res.error) : tr('App Store 购买未完成', 'App Store purchase did not complete');
+      masNotice.value = msg;
+      emit('notify', msg, 'error');
+    }
+  } catch (err) {
+    const msg = formatUserError(err);
+    masNotice.value = msg;
+    emit('notify', msg, 'error');
+  } finally {
+    masBusy.value = false;
+  }
+}
+
+async function handleMacStoreRestore() {
+  if (masBusy.value || !isMacAppStoreMode.value) return;
+  masBusy.value = true;
+  masNotice.value = '';
+  try {
+    const ent = await storekitRestorePurchases();
+    masEntitlement.value = ent;
+    if (ent.entitled) {
+      const lic = await getLicenseStatus().catch(() => null);
+      if (lic) emit('activated', lic);
+      emit('notify', tr('已从 App Store 恢复您的购买记录', 'Purchases restored from App Store'), 'success');
+    } else {
+      const msg = tr('未检测到已购买的 App Store 项目', 'No previous App Store purchases found');
+      masNotice.value = msg;
+      emit('notify', msg, 'info');
+    }
+  } catch (err) {
+    const msg = formatUserError(err);
+    masNotice.value = msg;
+    emit('notify', msg, 'error');
+  } finally {
+    masBusy.value = false;
+  }
+}
+
+async function handleHuaweiPurchase(productId: string) {
+  if (huaweiBusy.value || !isHarmonyMode.value) return;
+  huaweiBusy.value = true;
+  huaweiNotice.value = '';
+  try {
+    const res = await purchaseHuaweiIapProduct(productId);
+    if (res.ok) {
+      if (!huaweiRestoredIds.value.includes(res.productId)) {
+        huaweiRestoredIds.value = [...huaweiRestoredIds.value, res.productId];
+      }
+      const lic = await getLicenseStatus().catch(() => null);
+      if (lic) emit('activated', lic);
+      emit('notify', tr('华为应用内购买已完成', 'AppGallery in-app purchase completed'), 'success');
+    } else {
+      const msg = res.message
+        ? localizeDisplayText(res.message)
+        : tr('应用内购买未完成', 'In-app purchase did not complete');
+      huaweiNotice.value = msg;
+      emit('notify', msg, res.status === 'cancelled' ? 'info' : 'error');
+    }
+  } catch (err) {
+    const msg = formatUserError(err);
+    huaweiNotice.value = msg;
+    emit('notify', msg, 'error');
+  } finally {
+    huaweiBusy.value = false;
+  }
+}
+
+async function handleHuaweiRestore() {
+  if (huaweiBusy.value || !isHarmonyMode.value) return;
+  huaweiBusy.value = true;
+  huaweiNotice.value = '';
+  try {
+    const res = await restoreHuaweiIapPurchases();
+    huaweiRestoredIds.value = Array.isArray(res.restoredProductIds) ? res.restoredProductIds : [];
+    if (res.ok && huaweiRestoredIds.value.length > 0) {
+      const lic = await getLicenseStatus().catch(() => null);
+      if (lic) emit('activated', lic);
+      emit('notify', tr('已恢复华为应用市场购买权益', 'Restored AppGallery purchases'), 'success');
+    } else {
+      const msg = res.message
+        ? localizeDisplayText(res.message)
+        : tr('未找到可恢复的购买记录', 'No restorable purchases found');
+      huaweiNotice.value = msg;
+      emit('notify', msg, 'info');
+    }
+  } catch (err) {
+    const msg = formatUserError(err);
+    huaweiNotice.value = msg;
+    emit('notify', msg, 'error');
+  } finally {
+    huaweiBusy.value = false;
+  }
+}
+
 watch(
   () => props.open,
   (val) => {
@@ -192,6 +405,7 @@ watch(
       pollTimedOut.value = false;
       ssError.value = '';
       ssCodeSentMsg.value = '';
+      void loadNativeStoreState();
     }
   },
   { immediate: true },
@@ -524,8 +738,167 @@ async function openPortalCheckout() {
 </script>
 
 <template>
-  <div v-if="open && !isBlockedRuntime" class="cd-buy-mask" @mousedown.self="emit('close')">
-    <div class="cd-buy-card" role="dialog" aria-modal="true">
+  <div v-if="open" class="cd-buy-mask" @mousedown.self="emit('close')">
+    <!-- Mode A: Mac App Store Native StoreKit 2 Checkout (strict Apple Guidelines 2.4.5(vi) & 3.1.1: zero external links / .cdlic / third-party pay) -->
+    <div
+      v-if="checkoutMode === 'macAppStore'"
+      class="cd-buy-card"
+      role="dialog"
+      aria-modal="true"
+      data-testid="mas-iap-checkout"
+    >
+      <header class="cd-buy-head">
+        <div>
+          <h3>{{ tr('App Store 专业版升级', 'App Store Pro Upgrade') }}</h3>
+          <p class="cd-buy-sub">
+            {{ tr('通过 Apple App Store 安全结算与恢复购买', 'Secure billing and purchase restoration via the Apple App Store') }}
+          </p>
+        </div>
+        <button type="button" class="btn ghost sm" :aria-label="t('close')" @click="emit('close')">
+          <Icon name="close" :size="14" />
+        </button>
+      </header>
+      <div class="cd-buy-body">
+        <div v-if="masEntitlement?.entitled" class="cd-ss-info" role="status" data-testid="mas-iap-entitled">
+          ✓ {{ tr('当前 Apple 账号已激活专业版权益', 'Pro entitlement is active for your Apple Account') }}
+          <span v-if="masEntitlement.activeProductId" class="mono"> ({{ masEntitlement.activeProductId }})</span>
+        </div>
+
+        <div v-if="masLoading" class="cd-manual-box">
+          {{ tr('正在加载 App Store 商品列表...', 'Loading App Store products...') }}
+        </div>
+        <div v-else-if="masVisibleProducts.length === 0" class="cd-manual-box">
+          {{ tr('暂未获取到可购买的 App Store 商品，请稍后重试或点击恢复购买。', 'No App Store products are currently available. Please try again later or restore previous purchases.') }}
+        </div>
+        <div v-else class="cd-buy-plans">
+          <div v-for="prod in masVisibleProducts" :key="prod.productId" class="cd-plan-btn">
+            <div class="cd-plan-top">
+              <strong>{{ prod.displayName }}</strong>
+              <span class="stat-pill blue">{{ prod.displayPrice }}</span>
+            </div>
+            <div v-if="prod.description" class="cd-plan-desc">{{ prod.description }}</div>
+            <div style="display: flex; justify-content: flex-end; margin-top: 8px">
+              <button
+                type="button"
+                class="btn sm primary"
+                :data-testid="`btn-mas-iap-buy-${prod.productId}`"
+                :disabled="masBusy || !prod.isAvailable"
+                @click="handleMacStorePurchase(prod.productId)"
+              >
+                {{ masBusy ? t('fbBusy') : tr('立即购买', 'Purchase') }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="masNotice" class="cd-manual-box" role="status">{{ masNotice }}</div>
+
+        <div class="cd-buy-summary">
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="btn-mas-iap-restore"
+            :disabled="masBusy || masLoading"
+            @click="handleMacStoreRestore"
+          >
+            {{ tr('恢复已购买项目', 'Restore Purchases') }}
+          </button>
+          <button type="button" class="btn ghost sm" @click="emit('close')">
+            {{ t('close') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Mode B: HarmonyOS AppGallery Native Huawei IAP Checkout (clean free/offline fallback when disabled) -->
+    <div
+      v-else-if="checkoutMode === 'harmonyos'"
+      class="cd-buy-card"
+      role="dialog"
+      aria-modal="true"
+      data-testid="harmony-iap-checkout"
+    >
+      <header class="cd-buy-head">
+        <div>
+          <h3>{{ tr('应用内购买与授权', 'In-App Purchases & Access') }}</h3>
+          <p class="cd-buy-sub">
+            {{ tr('华为应用市场官方应用内购买通道', 'Official AppGallery In-App Purchase channel') }}
+          </p>
+        </div>
+        <button type="button" class="btn ghost sm" :aria-label="t('close')" @click="emit('close')">
+          <Icon name="close" :size="14" />
+        </button>
+      </header>
+      <div class="cd-buy-body">
+        <div v-if="huaweiLoading" class="cd-manual-box">
+          {{ tr('正在查询应用内购买服务状态...', 'Checking in-app purchase availability...') }}
+        </div>
+        <template v-else-if="huaweiStatus?.enabled">
+          <div v-if="huaweiRestoredIds.length > 0" class="cd-ss-info" role="status">
+            ✓ {{ tr('已激活项目', 'Active items') }}: {{ huaweiRestoredIds.join(', ') }}
+          </div>
+          <div v-if="huaweiProducts.length === 0" class="cd-manual-box">
+            {{ tr('暂未返回可购买商品列表，请稍后重试。', 'No purchasable products returned. Please try again later.') }}
+          </div>
+          <div v-else class="cd-buy-plans">
+            <div v-for="prod in huaweiProducts" :key="prod.productId" class="cd-plan-btn">
+              <div class="cd-plan-top">
+                <strong>{{ prod.name }}</strong>
+                <span class="stat-pill blue">{{ prod.localPrice }}</span>
+              </div>
+              <div v-if="prod.description" class="cd-plan-desc">{{ prod.description }}</div>
+              <div style="display: flex; justify-content: flex-end; margin-top: 8px">
+                <button
+                  type="button"
+                  class="btn sm primary"
+                  :data-testid="`btn-huawei-iap-buy-${prod.productId}`"
+                  :disabled="huaweiBusy || !prod.isAvailable"
+                  @click="handleHuaweiPurchase(prod.productId)"
+                >
+                  {{ huaweiBusy ? t('fbBusy') : tr('立即购买', 'Purchase') }}
+                </button>
+              </div>
+            </div>
+          </div>
+          <div v-if="huaweiNotice" class="cd-manual-box" role="status">{{ huaweiNotice }}</div>
+          <div class="cd-buy-summary">
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="btn-huawei-iap-restore"
+              :disabled="huaweiBusy"
+              @click="handleHuaweiRestore"
+            >
+              {{ tr('恢复购买', 'Restore Purchases') }}
+            </button>
+            <button type="button" class="btn ghost sm" @click="emit('close')">
+              {{ t('close') }}
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <div class="cd-ss-info" data-testid="harmony-free-offline-notice">
+            <strong>{{ tr('当前为免费纯离线版本', 'Free 100% Offline Edition') }}</strong>
+            <p style="margin: 6px 0 0">
+              {{
+                tr(
+                  '本版本所有核心文件、文件夹、文本、表格、十六进制与图片对比合并能力均完全免费且纯本地离线运行，无需额外内购。',
+                  'All core folder, text, table, hex, and image compare & merge features run 100% free and offline on this device with no purchase required.',
+                )
+              }}
+            </p>
+            <p v-if="huaweiNotice" style="margin: 6px 0 0; opacity: 0.85">{{ huaweiNotice }}</p>
+          </div>
+          <div class="cd-buy-summary">
+            <span />
+            <button type="button" class="btn primary sm" @click="emit('close')">{{ t('close') }}</button>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- Mode C: Direct Desktop Commercial License Checkout & Self-Service Recovery -->
+    <div v-else class="cd-buy-card" role="dialog" aria-modal="true">
       <header class="cd-buy-head">
         <div>
           <h3>{{ tr('购买商业授权（支付后自动导入离线证书）', 'Purchase Commercial License (Auto-Activated)') }}</h3>

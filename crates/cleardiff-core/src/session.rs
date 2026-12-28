@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::converter::{default_file_format_conversion_rules, FileFormatConversionRule};
 use crate::CoreResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +23,10 @@ pub enum SessionKind {
     PatchApply,
     /// Three-way Folder Merge against a common ancestor directory (v1.0.3).
     FolderMerge,
+    /// Windows Registry (`.reg` file or live hive) comparison (v1.9.0).
+    RegistryCompare,
+    /// Standalone single-file text editor session (v1.9.0).
+    TextEdit,
 }
 
 fn default_session_folder() -> String {
@@ -87,6 +93,36 @@ pub struct RecentComparison {
     pub opened_at: String,
 }
 
+/// Optional custom diff highlight background color overrides (`None` = theme default).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiffColorPalette {
+    pub added_bg: Option<String>,
+    pub removed_bg: Option<String>,
+    pub modified_bg: Option<String>,
+    pub unimportant_bg: Option<String>,
+    pub conflict_bg: Option<String>,
+}
+
+/// Persistent folder alignment override preference (`leftPattern` -> `rightPattern`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AlignmentOverridePref {
+    pub left_pattern: String,
+    pub right_pattern: String,
+    pub enabled: bool,
+}
+
+impl Default for AlignmentOverridePref {
+    fn default() -> Self {
+        Self {
+            left_pattern: String::new(),
+            right_pattern: String::new(),
+            enabled: true,
+        }
+    }
+}
+
 /// Application preferences persisted in `sessions.json`.
 ///
 /// Every field falls back to [`AppPreferences::default`] when missing so files written by
@@ -105,7 +141,7 @@ pub struct AppPreferences {
     pub timestamp_tolerance_secs: i64,
     /// Editor font family override (empty = theme default monospace stack).
     pub editor_font_family: String,
-    /// Query domestic mirror (fwpt.cn) / GitHub releases for a newer version on startup.
+    /// Query domestic mirror (fwpt.cn) / release manifest for a newer version on startup.
     pub check_updates: bool,
     /// Preferred update channel (`"stable"` or `"beta"`).
     pub update_channel: String,
@@ -134,7 +170,25 @@ pub struct AppPreferences {
     pub restore_last_tabs: bool,
     /// Reduce UI animations and transitions (also honors OS `prefers-reduced-motion`).
     pub reduce_motion: bool,
+    /// Automatically write a `<filename>.bak` backup before overwriting files on save.
+    #[serde(default)]
+    pub create_bak_on_save: bool,
+    /// Custom keyboard shortcut bindings (`actionId` -> shortcut string).
+    #[serde(default)]
+    pub custom_keybindings: BTreeMap<String, String>,
+    /// Optional custom color palette overrides for diff highlight categories.
+    #[serde(default)]
+    pub diff_palette: DiffColorPalette,
+    /// Built-in & user-configured external file format conversion rules.
+    #[serde(default = "default_file_format_conversion_rules")]
+    pub file_format_converters: Vec<FileFormatConversionRule>,
+    /// Default folder alignment override patterns (`leftPattern` -> `rightPattern`).
+    #[serde(default)]
+    pub alignment_overrides: Vec<AlignmentOverridePref>,
 }
+
+/// Alias for [`AppPreferences`] kept for ergonomic session-store callers.
+pub type SessionPreferences = AppPreferences;
 
 impl Default for AppPreferences {
     fn default() -> Self {
@@ -162,6 +216,11 @@ impl Default for AppPreferences {
             online_license_revocation_check: false,
             restore_last_tabs: true,
             reduce_motion: false,
+            create_bak_on_save: false,
+            custom_keybindings: BTreeMap::new(),
+            diff_palette: DiffColorPalette::default(),
+            file_format_converters: default_file_format_conversion_rules(),
+            alignment_overrides: Vec::new(),
         }
     }
 }
@@ -440,6 +499,11 @@ mod tests {
         assert!(data.preferences.check_updates);
         assert!(data.preferences.auto_refresh);
         assert!(!data.preferences.permanent_delete);
+        assert!(!data.preferences.create_bak_on_save);
+        assert!(data.preferences.custom_keybindings.is_empty());
+        assert_eq!(data.preferences.diff_palette, DiffColorPalette::default());
+        assert_eq!(data.preferences.file_format_converters.len(), 5);
+        assert!(data.preferences.alignment_overrides.is_empty());
         assert!(data.preferences.view_defaults.is_object());
         assert!(data.folder_filter_presets.is_empty());
 
@@ -448,11 +512,51 @@ mod tests {
             serde_json::from_str(r#"{"preferences":{"theme":"eyecare"}}"#).unwrap();
         assert_eq!(partial.preferences.theme, "eyecare");
         assert_eq!(partial.preferences.locale, "auto");
+        assert!(!partial.preferences.create_bak_on_save);
+
+        // Explicit v1.9.0 preferences fields round-trip cleanly in camelCase.
+        let v19_json = r##"{
+            "preferences": {
+                "createBakOnSave": true,
+                "customKeybindings": { "nextDiff": "Alt+Down" },
+                "diffPalette": { "addedBg": "#16a34a33", "conflictBg": "#dc262633" },
+                "fileFormatConverters": [],
+                "alignmentOverrides": [{ "leftPattern": "*.gif", "rightPattern": "*.png", "enabled": true }]
+            }
+        }"##;
+        let v19: SessionStoreData = serde_json::from_str(v19_json).unwrap();
+        assert!(v19.preferences.create_bak_on_save);
+        assert_eq!(
+            v19.preferences.custom_keybindings.get("nextDiff").map(String::as_str),
+            Some("Alt+Down")
+        );
+        assert_eq!(
+            v19.preferences.diff_palette.added_bg.as_deref(),
+            Some("#16a34a33")
+        );
+        assert_eq!(v19.preferences.diff_palette.removed_bg, None);
+        assert!(v19.preferences.file_format_converters.is_empty());
+        assert_eq!(v19.preferences.alignment_overrides.len(), 1);
+        assert_eq!(v19.preferences.alignment_overrides[0].left_pattern, "*.gif");
+        assert_eq!(v19.preferences.alignment_overrides[0].right_pattern, "*.png");
+        assert!(v19.preferences.alignment_overrides[0].enabled);
 
         let kind: SessionKind = serde_json::from_str("\"folderMerge\"").unwrap();
         assert_eq!(kind, SessionKind::FolderMerge);
         let kind: SessionKind = serde_json::from_str("\"patchApply\"").unwrap();
         assert_eq!(kind, SessionKind::PatchApply);
+        let kind: SessionKind = serde_json::from_str("\"registryCompare\"").unwrap();
+        assert_eq!(kind, SessionKind::RegistryCompare);
+        assert_eq!(
+            serde_json::to_string(&SessionKind::RegistryCompare).unwrap(),
+            "\"registryCompare\""
+        );
+        let kind: SessionKind = serde_json::from_str("\"textEdit\"").unwrap();
+        assert_eq!(kind, SessionKind::TextEdit);
+        assert_eq!(
+            serde_json::to_string(&SessionKind::TextEdit).unwrap(),
+            "\"textEdit\""
+        );
     }
 
     #[test]

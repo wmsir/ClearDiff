@@ -37,10 +37,25 @@ export interface TextReplacementRule {
   caseSensitive?: boolean;
 }
 
+export interface DelimitedIgnoreRuleWeb {
+  start: string;
+  end: string;
+  caseInsensitive?: boolean;
+  multiline?: boolean;
+}
+
 export type TextDiffOptionsWeb = Omit<TextDiffOptions, 'algorithm'> & {
   algorithm: DiffAlgorithmKindWeb;
   replacements?: TextReplacementRule[];
+  ignoreColumns?: [number, number][];
+  ignoreDelimited?: DelimitedIgnoreRuleWeb[];
+  ignoredLeftLines?: number[];
+  ignoredRightLines?: number[];
 };
+
+export interface AlignedDiffRowWeb extends AlignedDiffRow {
+  manuallyIgnored?: boolean;
+}
 
 type CompiledReplacement = (line: string) => string;
 
@@ -89,6 +104,96 @@ function applyReplacementRules(line: string, rules: CompiledReplacement[]): stri
   return out;
 }
 
+function stripColumnRanges(line: string, ranges?: [number, number][]): string {
+  if (!ranges || ranges.length === 0 || line.length === 0) return line;
+  const valid: Array<[number, number]> = [];
+  for (let i = 0; i < ranges.length; i++) {
+    const r = ranges[i];
+    if (!Array.isArray(r) || r.length < 2) continue;
+    const a = Math.floor(Number(r[0]));
+    const b = Math.floor(Number(r[1]));
+    if (!Number.isFinite(a) || !Number.isFinite(b) || a < 1 || b < 1) continue;
+    valid.push(a <= b ? [a, b] : [b, a]);
+  }
+  if (valid.length === 0) return line;
+  const chars = Array.from(line);
+  let out = '';
+  for (let idx = 0; idx < chars.length; idx++) {
+    const col = idx + 1;
+    let skip = false;
+    for (let j = 0; j < valid.length; j++) {
+      if (col >= valid[j][0] && col <= valid[j][1]) {
+        skip = true;
+        break;
+      }
+    }
+    if (!skip) out += chars[idx];
+  }
+  return out;
+}
+
+function applyDelimitedIgnoreLines(lines: string[], rules?: DelimitedIgnoreRuleWeb[]): string[] {
+  if (!rules || rules.length === 0 || lines.length === 0) return lines;
+  const active = rules.filter(
+    (r) => r && typeof r.start === 'string' && r.start.length > 0 && typeof r.end === 'string' && r.end.length > 0,
+  );
+  if (active.length === 0) return lines;
+
+  let cur = lines.slice();
+  for (const rule of active) {
+    const ci = Boolean(rule.caseInsensitive);
+    const ml = Boolean(rule.multiline);
+    const startNeedle = ci ? rule.start.toLowerCase() : rule.start;
+    const endNeedle = ci ? rule.end.toLowerCase() : rule.end;
+    const startLen = rule.start.length;
+    const endLen = rule.end.length;
+    let inBlock = false;
+    const nextLines: string[] = new Array(cur.length);
+
+    for (let li = 0; li < cur.length; li++) {
+      const raw = cur[li];
+      const hay = ci ? raw.toLowerCase() : raw;
+      let pos = 0;
+      let out = '';
+
+      while (pos < raw.length) {
+        if (inBlock) {
+          const endIdx = hay.indexOf(endNeedle, pos);
+          if (endIdx < 0) {
+            pos = raw.length;
+            break;
+          }
+          pos = endIdx + endLen;
+          inBlock = false;
+        } else {
+          const startIdx = hay.indexOf(startNeedle, pos);
+          if (startIdx < 0) {
+            out += raw.slice(pos);
+            break;
+          }
+          out += raw.slice(pos, startIdx);
+          const afterStart = startIdx + startLen;
+          const endIdx = hay.indexOf(endNeedle, afterStart);
+          if (endIdx >= 0) {
+            pos = endIdx + endLen;
+          } else if (ml) {
+            inBlock = true;
+            pos = raw.length;
+            break;
+          } else {
+            // Single-line mode with unclosed start delimiter: preserve rest of line
+            out += raw.slice(startIdx);
+            break;
+          }
+        }
+      }
+      nextLines[li] = out;
+    }
+    cur = nextLines;
+  }
+  return cur;
+}
+
 // ---------- Text Diff Engine (Linear-Space Myers O(ND) + Patience + Histogram + Inline Diff) ----------
 
 function normalizeLine(
@@ -98,6 +203,9 @@ function normalizeLine(
   replacements?: CompiledReplacement[],
 ): string {
   let s = opts.ignoreLineEndings ? line.replace(/\r$/, '') : line;
+  if (opts.ignoreColumns && opts.ignoreColumns.length > 0) {
+    s = stripColumnRanges(s, opts.ignoreColumns);
+  }
   if (replacements && replacements.length > 0) {
     s = applyReplacementRules(s, replacements);
   }
@@ -829,6 +937,8 @@ export function diffTextsWeb(
     if (re) regexes.push(re);
   }
   const compiledReplacements = compileReplacementRules(opts.replacements);
+  const hasIgnoreCols = Boolean(opts.ignoreColumns && opts.ignoreColumns.length > 0);
+  const hasIgnoreDelim = Boolean(opts.ignoreDelimited && opts.ignoreDelimited.length > 0);
   const fastExact =
     !opts.ignoreCase &&
     !opts.ignoreComments &&
@@ -836,14 +946,28 @@ export function diffTextsWeb(
     !opts.ignoreBlankLines &&
     opts.whitespace === 'exact' &&
     regexes.length === 0 &&
-    compiledReplacements.length === 0;
+    compiledReplacements.length === 0 &&
+    !hasIgnoreCols &&
+    !hasIgnoreDelim;
   const stripCr = (s: string) => (s.length > 0 && s.charCodeAt(s.length - 1) === 13 ? s.slice(0, -1) : s);
+  const leftForNorm = hasIgnoreDelim
+    ? applyDelimitedIgnoreLines(
+        opts.ignoreLineEndings ? leftRaw.map(stripCr) : leftRaw,
+        opts.ignoreDelimited,
+      )
+    : leftRaw;
+  const rightForNorm = hasIgnoreDelim
+    ? applyDelimitedIgnoreLines(
+        opts.ignoreLineEndings ? rightRaw.map(stripCr) : rightRaw,
+        opts.ignoreDelimited,
+      )
+    : rightRaw;
   const lk = fastExact
     ? (opts.ignoreLineEndings ? leftRaw.map(stripCr) : leftRaw)
-    : leftRaw.map((l) => normalizeLine(l, opts, regexes, compiledReplacements));
+    : leftForNorm.map((l) => normalizeLine(l, opts, regexes, compiledReplacements));
   const rk = fastExact
     ? (opts.ignoreLineEndings ? rightRaw.map(stripCr) : rightRaw)
-    : rightRaw.map((r) => normalizeLine(r, opts, regexes));
+    : rightForNorm.map((r) => normalizeLine(r, opts, regexes));
   const algo: DiffAlgorithmKindWeb =
     opts.algorithm === 'histogram'
       ? 'histogram'
@@ -1032,6 +1156,83 @@ export function diffTextsWeb(
       }
     }
   }
+  // Apply manual session line ignores (B7): downgrade matching rows to 'unimportant' and rebuild hunks
+  const ignoredLeftSet =
+    opts.ignoredLeftLines && opts.ignoredLeftLines.length > 0 ? new Set(opts.ignoredLeftLines) : null;
+  const ignoredRightSet =
+    opts.ignoredRightLines && opts.ignoredRightLines.length > 0 ? new Set(opts.ignoredRightLines) : null;
+  if (ignoredLeftSet || ignoredRightSet) {
+    let downgradedAny = false;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i] as AlignedDiffRowWeb;
+      if (row.kind === 'equal' || row.kind === 'unimportant') continue;
+      let shouldIgnore = false;
+      if (row.kind === 'leftOnly') {
+        shouldIgnore = Boolean(ignoredLeftSet && row.leftLineNo != null && ignoredLeftSet.has(row.leftLineNo));
+      } else if (row.kind === 'rightOnly') {
+        shouldIgnore = Boolean(ignoredRightSet && row.rightLineNo != null && ignoredRightSet.has(row.rightLineNo));
+      } else if (row.kind === 'changed') {
+        const lOk = row.leftLineNo == null || Boolean(ignoredLeftSet && ignoredLeftSet.has(row.leftLineNo));
+        const rOk = row.rightLineNo == null || Boolean(ignoredRightSet && ignoredRightSet.has(row.rightLineNo));
+        shouldIgnore = lOk && rOk;
+      }
+      if (shouldIgnore) {
+        if (row.kind === 'changed') stats.changedLines--;
+        else if (row.kind === 'leftOnly') stats.leftOnlyLines--;
+        else if (row.kind === 'rightOnly') stats.rightOnlyLines--;
+        stats.unimportantLines++;
+        row.kind = 'unimportant';
+        row.hunkId = null;
+        row.leftSpans = null;
+        row.rightSpans = null;
+        row.manuallyIgnored = true;
+        downgradedAny = true;
+      }
+    }
+    if (downgradedAny) {
+      hunks.length = 0;
+      let i = 0;
+      while (i < rows.length) {
+        if (rows[i].kind === 'equal' || rows[i].kind === 'unimportant') {
+          rows[i].hunkId = null;
+          i++;
+          continue;
+        }
+        const startRow = i;
+        let leftStart = 0;
+        let rightStart = 0;
+        let leftCount = 0;
+        let rightCount = 0;
+        const hunkId = hunks.length;
+        while (i < rows.length && rows[i].kind !== 'equal' && rows[i].kind !== 'unimportant') {
+          const r = rows[i];
+          r.hunkId = hunkId;
+          if (r.leftLineNo != null) {
+            if (leftStart === 0) leftStart = r.leftLineNo;
+            leftCount++;
+          }
+          if (r.rightLineNo != null) {
+            if (rightStart === 0) rightStart = r.rightLineNo;
+            rightCount++;
+          }
+          i++;
+        }
+        const hunkKind: DiffRowKind =
+          leftCount > 0 && rightCount > 0 ? 'changed' : leftCount > 0 ? 'leftOnly' : 'rightOnly';
+        hunks.push({
+          id: hunkId,
+          startRow,
+          endRow: i - 1,
+          leftStartLine: leftStart || 1,
+          leftLineCount: leftCount,
+          rightStartLine: rightStart || 1,
+          rightLineCount: rightCount,
+          kind: hunkKind,
+        });
+      }
+    }
+  }
+
   stats.totalRows = rows.length;
   stats.totalHunks = hunks.length;
   const result: TextDiffResult = approximate ? { rows, hunks, stats, approximate: true } : { rows, hunks, stats };
@@ -1039,6 +1240,15 @@ export function diffTextsWeb(
     return annotateMovedBlocks(result, opts as TextDiffOptions);
   }
   return result;
+}
+
+/** Alias matching v1.9.0 naming (`diffTextWeb`). */
+export function diffTextWeb(
+  left: string,
+  right: string,
+  opts: TextDiffOptionsWeb,
+): TextDiffResult {
+  return diffTextsWeb(left, right, opts);
 }
 
 /** Alias matching Wave 2 naming (`computeTextDiffWeb`) with full Histogram & replacement rule parity. */
@@ -1050,15 +1260,406 @@ export function computeTextDiffWeb(
   return diffTextsWeb(left, right, opts);
 }
 
-// ---------- 3-Way Merge Engine ----------
+// ---------- Line Details Char + UTF-8 Hex Byte Alignment Inspector (B6) ----------
 
-export function mergeThreeWayWeb(left: string, base: string, right: string): ThreeWayMergeResult {
-  const ll = left === '' ? [] : left.replace(/\r\n/g, '\n').split('\n');
-  const bl = base === '' ? [] : base.replace(/\r\n/g, '\n').split('\n');
-  const rl = right === '' ? [] : right.replace(/\r\n/g, '\n').split('\n');
+export interface LineDetailChar {
+  ch: string | null;
+  codepoint: number | null;
+  utf8Hex: string;
+  changed: boolean;
+  invisibleTag: string | null;
+}
 
-  const lOps = lcsDiffOps(bl, ll).ops.filter((o) => o.type !== 'equal');
-  const rOps = lcsDiffOps(bl, rl).ops.filter((o) => o.type !== 'equal');
+export interface LineDetailByte {
+  byte: number | null;
+  hex: string;
+  ascii: string;
+  changed: boolean;
+}
+
+export interface LineDetailAlignment {
+  leftChars: LineDetailChar[];
+  rightChars: LineDetailChar[];
+  leftHexBytes: LineDetailByte[];
+  rightHexBytes: LineDetailByte[];
+  invisibleWarnings: string[];
+}
+
+const HOMOGLYPH_CODEPOINTS = new Set<number>([
+  // Cyrillic lookalikes
+  0x0410, 0x0412, 0x0415, 0x041a, 0x041c, 0x041d, 0x041e, 0x0420, 0x0421, 0x0422, 0x0425,
+  0x0430, 0x0435, 0x043e, 0x0440, 0x0441, 0x0443, 0x0445, 0x0455, 0x0456, 0x0458,
+  // Greek lookalikes
+  0x0391, 0x0392, 0x0395, 0x0396, 0x0397, 0x0399, 0x039a, 0x039c, 0x039d, 0x039f, 0x03a1,
+  0x03a4, 0x03a5, 0x03a7, 0x03b1, 0x03bd, 0x03bf, 0x03c1,
+]);
+
+const FULLWIDTH_SMART_CODEPOINTS = new Set<number>([
+  0x2018, 0x2019, 0x201c, 0x201d, 0xff01, 0xff02, 0xff07, 0xff08, 0xff09, 0xff0c, 0xff0e, 0xff1a, 0xff1b,
+]);
+
+function detectInvisibleTag(ch: string, cp: number): string | null {
+  if (cp === 0x200b) return 'ZWSP';
+  if (cp === 0x200c) return 'ZWNJ';
+  if (cp === 0x200d) return 'ZWJ';
+  if (cp === 0xfeff) return 'BOM';
+  if (cp === 0x2060) return 'WJ';
+  if (cp === 0x00ad) return 'SHY';
+  if (cp === 0x00a0) return 'NBSP';
+  if (cp === 0x3000) return 'IDSP';
+  if (cp === 0x09) return 'TAB';
+  if (cp === 0x0d) return 'CR';
+  if (cp === 0x0a) return 'LF';
+  if (
+    cp === 0x200e ||
+    cp === 0x200f ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2066 && cp <= 0x2069)
+  ) {
+    return 'BIDI';
+  }
+  if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return 'CTRL';
+  if (HOMOGLYPH_CODEPOINTS.has(cp)) return 'HOMOGLYPH';
+  if (FULLWIDTH_SMART_CODEPOINTS.has(cp) || (ch.length === 1 && cp >= 0xff01 && cp <= 0xff5e)) {
+    return 'FULLWIDTH';
+  }
+  return null;
+}
+
+const LINE_DETAIL_ENCODER = new TextEncoder();
+
+function charToUtf8Hex(ch: string): string {
+  const bytes = LINE_DETAIL_ENCODER.encode(ch);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    if (i > 0) out += ' ';
+    out += bytes[i].toString(16).toUpperCase().padStart(2, '0');
+  }
+  return out;
+}
+
+function makeDetailChar(ch: string | null, changed: boolean): LineDetailChar {
+  if (ch === null) {
+    return { ch: null, codepoint: null, utf8Hex: '', changed, invisibleTag: null };
+  }
+  const cp = ch.codePointAt(0) ?? 0;
+  return {
+    ch,
+    codepoint: cp,
+    utf8Hex: charToUtf8Hex(ch),
+    changed,
+    invisibleTag: detectInvisibleTag(ch, cp),
+  };
+}
+
+function makeDetailByte(b: number | null, changed: boolean): LineDetailByte {
+  if (b === null) {
+    return { byte: null, hex: '', ascii: '', changed };
+  }
+  return {
+    byte: b,
+    hex: b.toString(16).toUpperCase().padStart(2, '0'),
+    ascii: b >= 0x20 && b <= 0x7e ? String.fromCharCode(b) : '.',
+    changed,
+  };
+}
+
+/**
+ * Computes dual-row character alignment + UTF-8 hex byte alignment + invisible/homoglyph warnings
+ * for the bottom Line Details inspector panel (B6).
+ */
+export function computeLineDetailAlignmentWeb(left: string, right: string): LineDetailAlignment {
+  const MAX_DETAIL_CHARS = 4096;
+  const lCharsRaw = Array.from(left).slice(0, MAX_DETAIL_CHARS);
+  const rCharsRaw = Array.from(right).slice(0, MAX_DETAIL_CHARS);
+
+  const leftChars: LineDetailChar[] = [];
+  const rightChars: LineDetailChar[] = [];
+  const charOps = lcsDiffOps(lCharsRaw, rCharsRaw, 'myers').ops;
+
+  for (const op of charOps) {
+    if (op.type === 'equal') {
+      for (let k = 0; k < op.a1 - op.a0; k++) {
+        leftChars.push(makeDetailChar(lCharsRaw[op.a0 + k], false));
+        rightChars.push(makeDetailChar(rCharsRaw[op.b0 + k], false));
+      }
+    } else {
+      const lenA = op.a1 - op.a0;
+      const lenB = op.b1 - op.b0;
+      const maxLen = Math.max(lenA, lenB);
+      for (let k = 0; k < maxLen; k++) {
+        leftChars.push(makeDetailChar(k < lenA ? lCharsRaw[op.a0 + k] : null, true));
+        rightChars.push(makeDetailChar(k < lenB ? rCharsRaw[op.b0 + k] : null, true));
+      }
+    }
+  }
+
+  const MAX_DETAIL_BYTES = 4096;
+  const lBytes = LINE_DETAIL_ENCODER.encode(lCharsRaw.join('')).subarray(0, MAX_DETAIL_BYTES);
+  const rBytes = LINE_DETAIL_ENCODER.encode(rCharsRaw.join('')).subarray(0, MAX_DETAIL_BYTES);
+  const lByteKeys = Array.from(lBytes, (b) => b.toString(16).padStart(2, '0'));
+  const rByteKeys = Array.from(rBytes, (b) => b.toString(16).padStart(2, '0'));
+
+  const leftHexBytes: LineDetailByte[] = [];
+  const rightHexBytes: LineDetailByte[] = [];
+  const byteOps = lcsDiffOps(lByteKeys, rByteKeys, 'myers').ops;
+
+  for (const op of byteOps) {
+    if (op.type === 'equal') {
+      for (let k = 0; k < op.a1 - op.a0; k++) {
+        leftHexBytes.push(makeDetailByte(lBytes[op.a0 + k], false));
+        rightHexBytes.push(makeDetailByte(rBytes[op.b0 + k], false));
+      }
+    } else {
+      const lenA = op.a1 - op.a0;
+      const lenB = op.b1 - op.b0;
+      const maxLen = Math.max(lenA, lenB);
+      for (let k = 0; k < maxLen; k++) {
+        leftHexBytes.push(makeDetailByte(k < lenA ? lBytes[op.a0 + k] : null, true));
+        rightHexBytes.push(makeDetailByte(k < lenB ? rBytes[op.b0 + k] : null, true));
+      }
+    }
+  }
+
+  const warningSet = new Set<string>();
+  const scanTags = (list: LineDetailChar[], sideLabel: string) => {
+    for (const c of list) {
+      if (!c.invisibleTag || c.codepoint === null) continue;
+      if (c.invisibleTag === 'HOMOGLYPH') {
+        warningSet.add(
+          `${sideLabel}: homoglyph lookalike U+${c.codepoint.toString(16).toUpperCase().padStart(4, '0')}`,
+        );
+      } else if (
+        c.invisibleTag === 'ZWSP' ||
+        c.invisibleTag === 'ZWNJ' ||
+        c.invisibleTag === 'ZWJ' ||
+        c.invisibleTag === 'BOM' ||
+        c.invisibleTag === 'WJ' ||
+        c.invisibleTag === 'SHY' ||
+        c.invisibleTag === 'BIDI'
+      ) {
+        warningSet.add(
+          `${sideLabel}: invisible ${c.invisibleTag} (U+${c.codepoint.toString(16).toUpperCase().padStart(4, '0')})`,
+        );
+      } else if (c.invisibleTag === 'NBSP' || c.invisibleTag === 'IDSP') {
+        warningSet.add(
+          `${sideLabel}: non-ASCII space ${c.invisibleTag} (U+${c.codepoint.toString(16).toUpperCase().padStart(4, '0')})`,
+        );
+      } else if (c.changed && (c.invisibleTag === 'TAB' || c.invisibleTag === 'CR' || c.invisibleTag === 'LF')) {
+        warningSet.add(`${sideLabel}: whitespace/EOL ${c.invisibleTag}`);
+      } else if (c.changed && c.invisibleTag === 'FULLWIDTH') {
+        warningSet.add(
+          `${sideLabel}: full-width/smart punctuation (U+${c.codepoint.toString(16).toUpperCase().padStart(4, '0')})`,
+        );
+      }
+    }
+  };
+  scanTags(leftChars, 'Left');
+  scanTags(rightChars, 'Right');
+
+  return {
+    leftChars,
+    rightChars,
+    leftHexBytes,
+    rightHexBytes,
+    invisibleWarnings: Array.from(warningSet),
+  };
+}
+
+// ---------- 2-Way Merge Engine (B9) ----------
+
+export type TwoWayMergeHunkKind = 'equal' | 'leftOnly' | 'rightOnly' | 'modified';
+export type TwoWayMergeChoice =
+  | 'autoEqual'
+  | 'unresolved'
+  | 'left'
+  | 'right'
+  | 'bothLeftFirst'
+  | 'bothRightFirst'
+  | 'neither'
+  | 'custom';
+
+export interface TwoWayMergeHunk {
+  id: number;
+  kind: TwoWayMergeHunkKind;
+  choice: TwoWayMergeChoice;
+  leftStart: number;
+  rightStart: number;
+  leftLines: string[];
+  rightLines: string[];
+  mergedLines: string[];
+}
+
+export interface TwoWayMergeResult {
+  hunks: TwoWayMergeHunk[];
+  mergedText: string;
+  equalHunkCount: number;
+  diffHunkCount: number;
+  unresolvedCount: number;
+}
+
+const DEFAULT_TWO_WAY_DIFF_OPTS: TextDiffOptionsWeb = {
+  ignoreCase: false,
+  whitespace: 'exact',
+  ignoreBlankLines: false,
+  ignoreLineEndings: true,
+  ignoreComments: false,
+  unimportantRegexes: [],
+  algorithm: 'myers',
+  computeInline: false,
+};
+
+/**
+ * Builds 2-way aligned merge hunks (`equal`, `leftOnly`, `rightOnly`, `modified`)
+ * matching `cleardiff_diff::merge_two_way_lines` 100% camelCase DTO parity (B9).
+ */
+export function mergeTwoWayLinesWeb(
+  left: string,
+  right: string,
+  options?: Partial<TextDiffOptionsWeb>,
+): TwoWayMergeResult {
+  const diff = diffTextsWeb(left, right, {
+    ...DEFAULT_TWO_WAY_DIFF_OPTS,
+    ...(options ?? {}),
+    computeInline: false,
+  });
+
+  const hunks: TwoWayMergeHunk[] = [];
+  let diffHunkCount = 0;
+  let equalHunkCount = 0;
+  let unresolvedCount = 0;
+  let i = 0;
+  let lastLeftLine = 0;
+  let lastRightLine = 0;
+
+  while (i < diff.rows.length) {
+    const first = diff.rows[i];
+    const isEq = first.kind === 'equal' || first.kind === 'unimportant';
+    if (isEq) {
+      const leftLines: string[] = [];
+      const rightLines: string[] = [];
+      let leftStart = 0;
+      let rightStart = 0;
+      while (i < diff.rows.length && (diff.rows[i].kind === 'equal' || diff.rows[i].kind === 'unimportant')) {
+        const r = diff.rows[i];
+        if (r.leftLineNo != null) {
+          if (leftStart === 0) leftStart = r.leftLineNo;
+          lastLeftLine = r.leftLineNo;
+          leftLines.push(r.leftText ?? '');
+        }
+        if (r.rightLineNo != null) {
+          if (rightStart === 0) rightStart = r.rightLineNo;
+          lastRightLine = r.rightLineNo;
+          rightLines.push(r.rightText ?? '');
+        }
+        i++;
+      }
+      equalHunkCount++;
+      hunks.push({
+        id: hunks.length,
+        kind: 'equal',
+        choice: 'autoEqual',
+        leftStart: leftStart || lastLeftLine + 1,
+        rightStart: rightStart || lastRightLine + 1,
+        leftLines,
+        rightLines,
+        mergedLines: leftLines.slice(),
+      });
+    } else {
+      const hunkIdRef = first.hunkId;
+      const leftLines: string[] = [];
+      const rightLines: string[] = [];
+      let leftStart = 0;
+      let rightStart = 0;
+      while (
+        i < diff.rows.length &&
+        diff.rows[i].kind !== 'equal' &&
+        diff.rows[i].kind !== 'unimportant' &&
+        diff.rows[i].hunkId === hunkIdRef
+      ) {
+        const r = diff.rows[i];
+        if (r.leftLineNo != null) {
+          if (leftStart === 0) leftStart = r.leftLineNo;
+          lastLeftLine = r.leftLineNo;
+          leftLines.push(r.leftText ?? '');
+        }
+        if (r.rightLineNo != null) {
+          if (rightStart === 0) rightStart = r.rightLineNo;
+          lastRightLine = r.rightLineNo;
+          rightLines.push(r.rightText ?? '');
+        }
+        i++;
+      }
+      const kind: TwoWayMergeHunkKind =
+        leftLines.length > 0 && rightLines.length > 0
+          ? 'modified'
+          : leftLines.length > 0
+            ? 'leftOnly'
+            : 'rightOnly';
+      diffHunkCount++;
+      unresolvedCount++;
+      hunks.push({
+        id: hunks.length,
+        kind,
+        choice: 'unresolved',
+        leftStart: leftStart || lastLeftLine + 1,
+        rightStart: rightStart || lastRightLine + 1,
+        leftLines,
+        rightLines,
+        mergedLines: leftLines.length > 0 ? leftLines.slice() : rightLines.slice(),
+      });
+    }
+  }
+
+  return {
+    hunks,
+    mergedText: hunks.flatMap((h) => h.mergedLines).join('\n'),
+    equalHunkCount,
+    diffHunkCount,
+    unresolvedCount,
+  };
+}
+
+// ---------- 3-Way Merge Engine (with Manual Alignment Anchors, B9) ----------
+
+export interface ThreeWayAlignmentAnchor {
+  baseLine?: number | null;
+  leftLine?: number | null;
+  rightLine?: number | null;
+}
+
+export interface MergeThreeWayOptionsWeb {
+  ignoreCase?: boolean;
+  ignoreWhitespace?: boolean;
+  manualAnchors?: ThreeWayAlignmentAnchor[];
+}
+
+function normalizeMergeLineKey(line: string, opts?: MergeThreeWayOptionsWeb): string {
+  let s = line;
+  if (opts?.ignoreWhitespace) s = s.replace(/\s+/g, ' ').trim();
+  if (opts?.ignoreCase) s = s.toLowerCase();
+  return s;
+}
+
+function mergeThreeWaySliceWeb(
+  ll: string[],
+  bl: string[],
+  rl: string[],
+  lOffset: number,
+  bOffset: number,
+  rOffset: number,
+  opts?: MergeThreeWayOptionsWeb,
+): { hunks: MergeHunk[]; conflictCount: number; autoMergedCount: number } {
+  if (ll.length === 0 && bl.length === 0 && rl.length === 0) {
+    return { hunks: [], conflictCount: 0, autoMergedCount: 0 };
+  }
+  const useNorm = Boolean(opts?.ignoreCase || opts?.ignoreWhitespace);
+  const lk = useNorm ? ll.map((x) => normalizeMergeLineKey(x, opts)) : ll;
+  const bk = useNorm ? bl.map((x) => normalizeMergeLineKey(x, opts)) : bl;
+  const rk = useNorm ? rl.map((x) => normalizeMergeLineKey(x, opts)) : rl;
+
+  const lOps = lcsDiffOps(bk, lk).ops.filter((o) => o.type !== 'equal');
+  const rOps = lcsDiffOps(bk, rk).ops.filter((o) => o.type !== 'equal');
 
   const hunks: MergeHunk[] = [];
   let conflictCount = 0;
@@ -1081,9 +1682,9 @@ export function mergeThreeWayWeb(left: string, base: string, right: string): Thr
         id: hunks.length,
         kind: 'equal',
         resolution: 'autoMerged',
-        baseStart: bPos + 1,
-        leftStart: lPos + 1,
-        rightStart: rPos + 1,
+        baseStart: bOffset + bPos + 1,
+        leftStart: lOffset + lPos + 1,
+        rightStart: rOffset + rPos + 1,
         baseLines: seg,
         leftLines: ll.slice(lPos, lPos + cnt),
         rightLines: rl.slice(rPos, rPos + cnt),
@@ -1134,33 +1735,35 @@ export function mergeThreeWayWeb(left: string, base: string, right: string): Thr
     const bSeg = bl.slice(bPos, bEnd);
     const lSeg = ll.slice(lPos, lEnd);
     const rSeg = rl.slice(rPos, rEnd);
+    const lKeySeg = lk.slice(lPos, lEnd).join('\n');
+    const rKeySeg = rk.slice(rPos, rEnd).join('\n');
 
     if (hasL && !hasR) {
       autoMergedCount++;
       hunks.push({
         id: hunks.length, kind: 'leftChanged', resolution: 'autoMerged',
-        baseStart: bPos + 1, leftStart: lPos + 1, rightStart: rPos + 1,
+        baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: lSeg,
       });
     } else if (!hasL && hasR) {
       autoMergedCount++;
       hunks.push({
         id: hunks.length, kind: 'rightChanged', resolution: 'autoMerged',
-        baseStart: bPos + 1, leftStart: lPos + 1, rightStart: rPos + 1,
+        baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: rSeg,
       });
-    } else if (lSeg.join('\n') === rSeg.join('\n')) {
+    } else if (lKeySeg === rKeySeg) {
       autoMergedCount++;
       hunks.push({
         id: hunks.length, kind: 'bothSame', resolution: 'autoMerged',
-        baseStart: bPos + 1, leftStart: lPos + 1, rightStart: rPos + 1,
+        baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg, mergedLines: lSeg,
       });
     } else {
       conflictCount++;
       hunks.push({
         id: hunks.length, kind: 'conflict', resolution: 'unresolved',
-        baseStart: bPos + 1, leftStart: lPos + 1, rightStart: rPos + 1,
+        baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
         baseLines: bSeg, leftLines: lSeg, rightLines: rSeg,
         mergedLines: ['<<<<<<< LEFT', ...lSeg, '=======', ...rSeg, '>>>>>>> RIGHT'],
       });
@@ -1175,16 +1778,620 @@ export function mergeThreeWayWeb(left: string, base: string, right: string): Thr
     const seg = bl.slice(bPos);
     hunks.push({
       id: hunks.length, kind: 'equal', resolution: 'autoMerged',
-      baseStart: bPos + 1, leftStart: lPos + 1, rightStart: rPos + 1,
+      baseStart: bOffset + bPos + 1, leftStart: lOffset + lPos + 1, rightStart: rOffset + rPos + 1,
       baseLines: seg, leftLines: ll.slice(lPos), rightLines: rl.slice(rPos), mergedLines: seg,
     });
   }
 
+  return { hunks, conflictCount, autoMergedCount };
+}
+
+export function mergeThreeWayWeb(
+  left: string,
+  base: string,
+  right: string,
+  options?: MergeThreeWayOptionsWeb,
+): ThreeWayMergeResult {
+  const ll = left === '' ? [] : left.replace(/\r\n/g, '\n').split('\n');
+  const bl = base === '' ? [] : base.replace(/\r\n/g, '\n').split('\n');
+  const rl = right === '' ? [] : right.replace(/\r\n/g, '\n').split('\n');
+
+  const rawAnchors = options?.manualAnchors ?? [];
+  if (rawAnchors.length === 0) {
+    const res = mergeThreeWaySliceWeb(ll, bl, rl, 0, 0, 0, options);
+    return {
+      hunks: res.hunks,
+      mergedText: res.hunks.flatMap((h) => h.mergedLines).join('\n'),
+      conflictCount: res.conflictCount,
+      autoMergedCount: res.autoMergedCount,
+    };
+  }
+
+  // Normalize & keep strictly monotonic in-bounds anchors (0-based indices)
+  interface ResolvedAnchor {
+    bIdx: number;
+    lIdx: number;
+    rIdx: number;
+  }
+  const candidates: ResolvedAnchor[] = [];
+  for (const a of rawAnchors) {
+    if (!a) continue;
+    const bVal = a.baseLine != null && a.baseLine >= 1 && a.baseLine <= bl.length ? Math.floor(a.baseLine) - 1 : null;
+    const lVal = a.leftLine != null && a.leftLine >= 1 && a.leftLine <= ll.length ? Math.floor(a.leftLine) - 1 : null;
+    const rVal = a.rightLine != null && a.rightLine >= 1 && a.rightLine <= rl.length ? Math.floor(a.rightLine) - 1 : null;
+    const present = (bVal !== null ? 1 : 0) + (lVal !== null ? 1 : 0) + (rVal !== null ? 1 : 0);
+    if (present < 2) continue;
+    const clampIdx = (val: number, len: number) => Math.max(0, Math.min(Math.max(0, len - 1), val));
+    const bIdx = bVal !== null ? bVal : clampIdx(lVal ?? rVal ?? 0, bl.length);
+    const lIdx = lVal !== null ? lVal : clampIdx(bVal ?? rVal ?? 0, ll.length);
+    const rIdx = rVal !== null ? rVal : clampIdx(bVal ?? lVal ?? 0, rl.length);
+    if (bIdx < bl.length && lIdx < ll.length && rIdx < rl.length) {
+      candidates.push({ bIdx, lIdx, rIdx });
+    }
+  }
+  candidates.sort((x, y) => x.bIdx - y.bIdx || x.lIdx - y.lIdx || x.rIdx - y.rIdx);
+
+  const anchors: ResolvedAnchor[] = [];
+  for (const c of candidates) {
+    const prev = anchors[anchors.length - 1];
+    if (!prev || (c.bIdx > prev.bIdx && c.lIdx > prev.lIdx && c.rIdx > prev.rIdx)) {
+      anchors.push(c);
+    }
+  }
+
+  if (anchors.length === 0) {
+    const res = mergeThreeWaySliceWeb(ll, bl, rl, 0, 0, 0, options);
+    return {
+      hunks: res.hunks,
+      mergedText: res.hunks.flatMap((h) => h.mergedLines).join('\n'),
+      conflictCount: res.conflictCount,
+      autoMergedCount: res.autoMergedCount,
+    };
+  }
+
+  const allHunks: MergeHunk[] = [];
+  let conflictCount = 0;
+  let autoMergedCount = 0;
+  let prevB = 0;
+  let prevL = 0;
+  let prevR = 0;
+
+  const appendPart = (part: { hunks: MergeHunk[]; conflictCount: number; autoMergedCount: number }) => {
+    for (const h of part.hunks) {
+      allHunks.push({ ...h, id: allHunks.length });
+    }
+    conflictCount += part.conflictCount;
+    autoMergedCount += part.autoMergedCount;
+  };
+
+  for (const anc of anchors) {
+    appendPart(
+      mergeThreeWaySliceWeb(
+        ll.slice(prevL, anc.lIdx),
+        bl.slice(prevB, anc.bIdx),
+        rl.slice(prevR, anc.rIdx),
+        prevL,
+        prevB,
+        prevR,
+        options,
+      ),
+    );
+    // Pinned single anchor line unit
+    const bLine = bl[anc.bIdx];
+    const lLine = ll[anc.lIdx];
+    const rLine = rl[anc.rIdx];
+    const bk = normalizeMergeLineKey(bLine, options);
+    const lk = normalizeMergeLineKey(lLine, options);
+    const rk = normalizeMergeLineKey(rLine, options);
+    if (lk === bk && rk === bk) {
+      allHunks.push({
+        id: allHunks.length,
+        kind: 'equal',
+        resolution: 'autoMerged',
+        baseStart: anc.bIdx + 1,
+        leftStart: anc.lIdx + 1,
+        rightStart: anc.rIdx + 1,
+        baseLines: [bLine],
+        leftLines: [lLine],
+        rightLines: [rLine],
+        mergedLines: [bLine],
+      });
+    } else if (lk !== bk && rk === bk) {
+      autoMergedCount++;
+      allHunks.push({
+        id: allHunks.length,
+        kind: 'leftChanged',
+        resolution: 'autoMerged',
+        baseStart: anc.bIdx + 1,
+        leftStart: anc.lIdx + 1,
+        rightStart: anc.rIdx + 1,
+        baseLines: [bLine],
+        leftLines: [lLine],
+        rightLines: [rLine],
+        mergedLines: [lLine],
+      });
+    } else if (lk === bk && rk !== bk) {
+      autoMergedCount++;
+      allHunks.push({
+        id: allHunks.length,
+        kind: 'rightChanged',
+        resolution: 'autoMerged',
+        baseStart: anc.bIdx + 1,
+        leftStart: anc.lIdx + 1,
+        rightStart: anc.rIdx + 1,
+        baseLines: [bLine],
+        leftLines: [lLine],
+        rightLines: [rLine],
+        mergedLines: [rLine],
+      });
+    } else if (lk === rk) {
+      autoMergedCount++;
+      allHunks.push({
+        id: allHunks.length,
+        kind: 'bothSame',
+        resolution: 'autoMerged',
+        baseStart: anc.bIdx + 1,
+        leftStart: anc.lIdx + 1,
+        rightStart: anc.rIdx + 1,
+        baseLines: [bLine],
+        leftLines: [lLine],
+        rightLines: [rLine],
+        mergedLines: [lLine],
+      });
+    } else {
+      conflictCount++;
+      allHunks.push({
+        id: allHunks.length,
+        kind: 'conflict',
+        resolution: 'unresolved',
+        baseStart: anc.bIdx + 1,
+        leftStart: anc.lIdx + 1,
+        rightStart: anc.rIdx + 1,
+        baseLines: [bLine],
+        leftLines: [lLine],
+        rightLines: [rLine],
+        mergedLines: ['<<<<<<< LEFT', lLine, '=======', rLine, '>>>>>>> RIGHT'],
+      });
+    }
+    prevB = anc.bIdx + 1;
+    prevL = anc.lIdx + 1;
+    prevR = anc.rIdx + 1;
+  }
+
+  appendPart(
+    mergeThreeWaySliceWeb(
+      ll.slice(prevL),
+      bl.slice(prevB),
+      rl.slice(prevR),
+      prevL,
+      prevB,
+      prevR,
+      options,
+    ),
+  );
+
   return {
-    hunks,
-    mergedText: hunks.flatMap((h) => h.mergedLines).join('\n'),
+    hunks: allHunks,
+    mergedText: allHunks.flatMap((h) => h.mergedLines).join('\n'),
     conflictCount,
     autoMergedCount,
+  };
+}
+
+export function mergeThreeWayWithAnchorsWeb(
+  left: string,
+  base: string,
+  right: string,
+  manualAnchors: ThreeWayAlignmentAnchor[],
+  options?: Omit<MergeThreeWayOptionsWeb, 'manualAnchors'>,
+): ThreeWayMergeResult {
+  return mergeThreeWayWeb(left, base, right, { ...options, manualAnchors });
+}
+
+// ---------- Standalone Side-by-Side Patch Visual Preview (B11) ----------
+
+export type PatchVisualFileStatus = 'added' | 'deleted' | 'modified' | 'renamed';
+
+export interface PatchVisualRow {
+  kind: DiffRowKind;
+  oldLineNo: number | null;
+  newLineNo: number | null;
+  oldText: string | null;
+  newText: string | null;
+  oldSpans?: InlineSpan[] | null;
+  newSpans?: InlineSpan[] | null;
+  oldNoNewline?: boolean;
+  newNoNewline?: boolean;
+}
+
+export interface PatchVisualHunk {
+  index: number;
+  header: string;
+  section: string;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  addedLines: number;
+  removedLines: number;
+  rows: PatchVisualRow[];
+}
+
+export interface PatchVisualFile {
+  oldPath: string;
+  newPath: string;
+  status: PatchVisualFileStatus;
+  isBinary: boolean;
+  addedLines: number;
+  removedLines: number;
+  header: string[];
+  hunks: PatchVisualHunk[];
+}
+
+export interface PatchVisualPreview {
+  totalFiles: number;
+  totalAddedLines: number;
+  totalRemovedLines: number;
+  files: PatchVisualFile[];
+}
+
+function unquotePatchFilePath(raw: string): string {
+  const trimmed = raw.split('\t')[0]?.trim() ?? '';
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    const inner = trimmed.slice(1, -1);
+    let out = '';
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch === '\\' && i + 1 < inner.length) {
+        const next = inner[++i];
+        if (next === 't') out += '\t';
+        else if (next === 'n') out += '\n';
+        else if (next === '"') out += '"';
+        else if (next === '\\') out += '\\';
+        else out += `\\${next}`;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+  return trimmed;
+}
+
+function cleanPatchHeaderPath(rest: string, prefix: 'a/' | 'b/'): [string, boolean] {
+  const unq = unquotePatchFilePath(rest);
+  if (unq === '/dev/null' || unq === 'dev/null') return ['/dev/null', true];
+  return [unq.startsWith(prefix) ? unq.slice(2) : unq, false];
+}
+
+function parsePatchRangePair(token: string, expectedSign: '-' | '+'): [number, number] | null {
+  if (!token || !token.startsWith(expectedSign)) return null;
+  const body = token.slice(1);
+  const comma = body.indexOf(',');
+  if (comma >= 0) {
+    const s = Number.parseInt(body.slice(0, comma), 10);
+    const c = Number.parseInt(body.slice(comma + 1), 10);
+    return Number.isFinite(s) && Number.isFinite(c) && s >= 0 && c >= 0 ? [s, c] : null;
+  }
+  const s = Number.parseInt(body, 10);
+  return Number.isFinite(s) && s >= 0 ? [s, 1] : null;
+}
+
+/**
+ * Converts any unified or Git `.patch`/`.diff` directly into a structured side-by-side
+ * visual diff preview with intra-line highlights — zero original target files required (B11).
+ * 100% camelCase DTO parity with `cleardiff_diff::build_patch_side_by_side_preview`.
+ */
+export function buildPatchSideBySidePreviewWeb(patchText: string): PatchVisualPreview {
+  const rawLines = patchText.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
+
+  interface RawParsedHunk {
+    header: string;
+    section: string;
+    oldStart: number;
+    oldCount: number;
+    newStart: number;
+    newCount: number;
+    lines: Array<{ kind: 'context' | 'remove' | 'add'; text: string; noNewline: boolean }>;
+  }
+  interface RawParsedFile {
+    oldPath: string;
+    newPath: string;
+    isNew: boolean;
+    isDeleted: boolean;
+    isRenamed: boolean;
+    isBinary: boolean;
+    header: string[];
+    hunks: RawParsedHunk[];
+  }
+
+  const parsedFiles: RawParsedFile[] = [];
+  let cur: RawParsedFile | null = null;
+  let i = 0;
+
+  while (i < rawLines.length) {
+    const line = rawLines[i];
+
+    if (line.startsWith('diff --git ')) {
+      if (cur) parsedFiles.push(cur);
+      const rest = line.slice('diff --git '.length).trim();
+      const splitPos = rest.indexOf(' b/');
+      let oldPath = '';
+      let newPath = '';
+      if (splitPos >= 0) {
+        [oldPath] = cleanPatchHeaderPath(rest.slice(0, splitPos), 'a/');
+        [newPath] = cleanPatchHeaderPath(rest.slice(splitPos + 1), 'b/');
+      } else {
+        const parts = rest.split(/\s+/);
+        [oldPath] = cleanPatchHeaderPath(parts[0] ?? '', 'a/');
+        [newPath] = cleanPatchHeaderPath(parts[1] ?? '', 'b/');
+      }
+      cur = {
+        oldPath,
+        newPath,
+        isNew: false,
+        isDeleted: false,
+        isRenamed: false,
+        isBinary: false,
+        header: [line],
+        hunks: [],
+      };
+      i++;
+      continue;
+    }
+
+    if (line.startsWith('--- ') && i + 1 < rawLines.length && rawLines[i + 1].startsWith('+++ ')) {
+      const [oldPath, isNew] = cleanPatchHeaderPath(line.slice(4), 'a/');
+      const [newPath, isDeleted] = cleanPatchHeaderPath(rawLines[i + 1].slice(4), 'b/');
+      if (cur && cur.hunks.length === 0) {
+        if (!isNew && oldPath) cur.oldPath = oldPath;
+        if (!isDeleted && newPath) cur.newPath = newPath;
+        cur.isNew = cur.isNew || isNew;
+        cur.isDeleted = cur.isDeleted || isDeleted;
+      } else {
+        if (cur) parsedFiles.push(cur);
+        cur = {
+          oldPath,
+          newPath,
+          isNew,
+          isDeleted,
+          isRenamed: false,
+          isBinary: false,
+          header: [],
+          hunks: [],
+        };
+      }
+      i += 2;
+      continue;
+    }
+
+    if (line.startsWith('@@ ')) {
+      const afterOpen = line.slice(3);
+      const endMarker = afterOpen.indexOf(' @@');
+      if (endMarker >= 0) {
+        const ranges = afterOpen.slice(0, endMarker).trim().split(/\s+/);
+        const section = afterOpen.slice(endMarker + 3).trim();
+        const oldPair = parsePatchRangePair(ranges[0] ?? '', '-');
+        const newPair = parsePatchRangePair(ranges[1] ?? '', '+');
+        if (oldPair && newPair) {
+          const [oldStart, oldCount] = oldPair;
+          const [newStart, newCount] = newPair;
+          if (!cur) {
+            cur = {
+              oldPath: '',
+              newPath: '',
+              isNew: oldStart === 0 && oldCount === 0,
+              isDeleted: newStart === 0 && newCount === 0,
+              isRenamed: false,
+              isBinary: false,
+              header: [],
+              hunks: [],
+            };
+          }
+          const hunk: RawParsedHunk = {
+            header: line,
+            section,
+            oldStart,
+            oldCount,
+            newStart,
+            newCount,
+            lines: [],
+          };
+          let remOld = oldCount;
+          let remNew = newCount;
+          i++;
+          while (i < rawLines.length && (remOld > 0 || remNew > 0)) {
+            const hl = rawLines[i];
+            if (hl.startsWith('\\ ')) {
+              if (hunk.lines.length > 0) hunk.lines[hunk.lines.length - 1].noNewline = true;
+              i++;
+              continue;
+            }
+            if (hl.startsWith(' ')) {
+              hunk.lines.push({ kind: 'context', text: hl.slice(1), noNewline: false });
+              remOld = Math.max(0, remOld - 1);
+              remNew = Math.max(0, remNew - 1);
+              i++;
+            } else if (hl.startsWith('-')) {
+              hunk.lines.push({ kind: 'remove', text: hl.slice(1), noNewline: false });
+              remOld = Math.max(0, remOld - 1);
+              i++;
+            } else if (hl.startsWith('+')) {
+              hunk.lines.push({ kind: 'add', text: hl.slice(1), noNewline: false });
+              remNew = Math.max(0, remNew - 1);
+              i++;
+            } else if (hl === '' && remOld > 0 && remNew > 0) {
+              hunk.lines.push({ kind: 'context', text: '', noNewline: false });
+              remOld--;
+              remNew--;
+              i++;
+            } else {
+              break;
+            }
+          }
+          if (i < rawLines.length && rawLines[i].startsWith('\\ ')) {
+            if (hunk.lines.length > 0) hunk.lines[hunk.lines.length - 1].noNewline = true;
+            i++;
+          }
+          cur.hunks.push(hunk);
+          continue;
+        }
+      }
+    }
+
+    if (cur && cur.hunks.length === 0) {
+      if (line.startsWith('new file mode ')) {
+        cur.isNew = true;
+        cur.header.push(line);
+      } else if (line.startsWith('deleted file mode ')) {
+        cur.isDeleted = true;
+        cur.header.push(line);
+      } else if (line.startsWith('rename from ')) {
+        cur.isRenamed = true;
+        cur.oldPath = unquotePatchFilePath(line.slice('rename from '.length));
+        cur.header.push(line);
+      } else if (line.startsWith('rename to ')) {
+        cur.isRenamed = true;
+        cur.newPath = unquotePatchFilePath(line.slice('rename to '.length));
+        cur.header.push(line);
+      } else if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
+        cur.isBinary = true;
+        cur.header.push(line);
+      } else if (
+        line.startsWith('index ') ||
+        line.startsWith('old mode ') ||
+        line.startsWith('new mode ') ||
+        line.startsWith('similarity index ') ||
+        line.startsWith('dissimilarity index ')
+      ) {
+        cur.header.push(line);
+      }
+    }
+
+    i++;
+  }
+  if (cur) parsedFiles.push(cur);
+
+  let totalAddedLines = 0;
+  let totalRemovedLines = 0;
+  const files: PatchVisualFile[] = parsedFiles.map((pf) => {
+    let addedLines = 0;
+    let removedLines = 0;
+    const visualHunks: PatchVisualHunk[] = pf.hunks.map((h, hIdx) => {
+      const rows: PatchVisualRow[] = [];
+      let oldLn = h.oldStart;
+      let newLn = h.newStart;
+      let hunkAdded = 0;
+      let hunkRemoved = 0;
+      let li = 0;
+
+      while (li < h.lines.length) {
+        const entry = h.lines[li];
+        if (entry.kind === 'context') {
+          rows.push({
+            kind: 'equal',
+            oldLineNo: oldLn++,
+            newLineNo: newLn++,
+            oldText: entry.text,
+            newText: entry.text,
+            ...(entry.noNewline ? { oldNoNewline: true, newNoNewline: true } : {}),
+          });
+          li++;
+          continue;
+        }
+        const dels: Array<{ text: string; noNewline: boolean }> = [];
+        const adds: Array<{ text: string; noNewline: boolean }> = [];
+        while (li < h.lines.length && h.lines[li].kind === 'remove') {
+          dels.push({ text: h.lines[li].text, noNewline: h.lines[li].noNewline });
+          removedLines++;
+          hunkRemoved++;
+          li++;
+        }
+        while (li < h.lines.length && h.lines[li].kind === 'add') {
+          adds.push({ text: h.lines[li].text, noNewline: h.lines[li].noNewline });
+          addedLines++;
+          hunkAdded++;
+          li++;
+        }
+        const pairCount = Math.max(dels.length, adds.length);
+        for (let k = 0; k < pairCount; k++) {
+          const hasL = k < dels.length;
+          const hasR = k < adds.length;
+          if (hasL && hasR) {
+            const [oldSpans, newSpans] = computeInlineWeb(dels[k].text, adds[k].text, false);
+            rows.push({
+              kind: 'changed',
+              oldLineNo: oldLn++,
+              newLineNo: newLn++,
+              oldText: dels[k].text,
+              newText: adds[k].text,
+              oldSpans,
+              newSpans,
+              ...(dels[k].noNewline ? { oldNoNewline: true } : {}),
+              ...(adds[k].noNewline ? { newNoNewline: true } : {}),
+            });
+          } else if (hasL) {
+            rows.push({
+              kind: 'leftOnly',
+              oldLineNo: oldLn++,
+              newLineNo: null,
+              oldText: dels[k].text,
+              newText: null,
+              ...(dels[k].noNewline ? { oldNoNewline: true } : {}),
+            });
+          } else {
+            rows.push({
+              kind: 'rightOnly',
+              oldLineNo: null,
+              newLineNo: newLn++,
+              oldText: null,
+              newText: adds[k].text,
+              ...(adds[k].noNewline ? { newNoNewline: true } : {}),
+            });
+          }
+        }
+      }
+
+      return {
+        index: hIdx,
+        header: h.header,
+        section: h.section,
+        oldStart: h.oldStart,
+        oldCount: h.oldCount,
+        newStart: h.newStart,
+        newCount: h.newCount,
+        addedLines: hunkAdded,
+        removedLines: hunkRemoved,
+        rows,
+      };
+    });
+
+    totalAddedLines += addedLines;
+    totalRemovedLines += removedLines;
+    const status: PatchVisualFileStatus = pf.isRenamed
+      ? 'renamed'
+      : pf.isNew
+        ? 'added'
+        : pf.isDeleted
+          ? 'deleted'
+          : 'modified';
+    return {
+      oldPath: pf.oldPath,
+      newPath: pf.newPath,
+      status,
+      isBinary: pf.isBinary,
+      addedLines,
+      removedLines,
+      header: pf.header,
+      hunks: visualHunks,
+    };
+  });
+
+  return {
+    totalFiles: files.length,
+    totalAddedLines,
+    totalRemovedLines,
+    files,
   };
 }
 

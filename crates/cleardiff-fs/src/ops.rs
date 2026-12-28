@@ -648,6 +648,219 @@ pub fn rename_path(src: &Path, new_name: &str) -> CoreResult<String> {
     Ok(clean_display_path(&dst))
 }
 
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_SAME_DEVICE = 17
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(unix)]
+    {
+        // EXDEV = 18
+        err.raw_os_error() == Some(18)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
+fn count_regular_tree(root: &Path) -> CoreResult<(usize, u64, bool)> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut has_symlink = false;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if is_symlink_or_reparse(&meta) {
+                has_symlink = true;
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok((files, bytes, has_symlink))
+}
+
+fn move_path_via_copy_remove(
+    src: &Path,
+    dst: &Path,
+    src_meta: &std::fs::Metadata,
+) -> CoreResult<()> {
+    if is_symlink_or_reparse(src_meta) {
+        return Err(CoreError::PermissionDenied(format!(
+            "不支持跨卷移动符号链接 / Cross-volume symlink move is not supported: {}",
+            clean_display_path(src)
+        )));
+    }
+
+    if src_meta.is_file() {
+        let expected_size = src_meta.len();
+        let copied = copy_path(src, dst)?;
+        let dst_meta = std::fs::symlink_metadata(dst)?;
+        if !dst_meta.is_file() || dst_meta.len() != expected_size || copied != expected_size {
+            let _ = std::fs::remove_file(dst);
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "跨卷移动校验失败（期望 {expected_size} 字节，目标 {} 字节），已保留源文件 / Cross-volume move verification failed; source preserved",
+                dst_meta.len()
+            ))));
+        }
+        remove_permanent(src, src_meta)?;
+        return Ok(());
+    }
+
+    if src_meta.is_dir() {
+        if dst.exists() {
+            return Err(CoreError::InvalidInput(format!(
+                "跨卷移动目录时目标目录已存在 / Destination directory already exists for cross-volume move: {}",
+                clean_display_path(dst)
+            )));
+        }
+        let (src_files, src_bytes, has_symlink) = count_regular_tree(src)?;
+        if has_symlink {
+            return Err(CoreError::PermissionDenied(format!(
+                "源目录包含符号链接，拒绝跨卷复制后删除以免丢失链接 / Source directory contains symlinks; refusing cross-volume move: {}",
+                clean_display_path(src)
+            )));
+        }
+        copy_path(src, dst)?;
+        let (dst_files, dst_bytes, _) = count_regular_tree(dst)?;
+        if dst_files != src_files || dst_bytes != src_bytes {
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "跨卷移动目录校验失败（源 {src_files} 文件/{src_bytes} 字节 vs 目标 {dst_files} 文件/{dst_bytes} 字节），已保留源目录 / Cross-volume directory move verification failed; source preserved"
+            ))));
+        }
+        remove_permanent(src, src_meta)?;
+        return Ok(());
+    }
+
+    Err(CoreError::InvalidInput(format!(
+        "不支持移动该文件类型 / Unsupported file type for move: {}",
+        clean_display_path(src)
+    )))
+}
+
+/// Moves a file or directory across directories or filesystem volumes.
+///
+/// Attempts an atomic `std::fs::rename` first and falls back to a verified copy-then-remove
+/// sequence when moving across volumes/mount points, while guarding against filesystem roots,
+/// `$HOME`, traversal paths (`..`), symlink overwrites, and moving a folder into itself.
+pub fn move_path(src: &Path, dst: &Path) -> CoreResult<()> {
+    validate_path(src)?;
+    validate_path(dst)?;
+    reject_archive_virtual(src, "移动")?;
+    reject_archive_virtual(dst, "移动")?;
+
+    if is_dangerous_delete_target(src) {
+        return Err(CoreError::PermissionDenied(format!(
+            "拒绝移动系统根目录或用户主目录 / Refusing to move filesystem root or home directory: {}",
+            clean_display_path(src)
+        )));
+    }
+    if is_dangerous_delete_target(dst) {
+        return Err(CoreError::PermissionDenied(format!(
+            "拒绝移动到系统根目录或用户主目录 / Refusing to move onto filesystem root or home directory: {}",
+            clean_display_path(dst)
+        )));
+    }
+
+    let src_meta = std::fs::symlink_metadata(src).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CoreError::NotFound(clean_display_path(src))
+        } else {
+            CoreError::Io(e)
+        }
+    })?;
+
+    let existing_dst_meta = match std::fs::symlink_metadata(dst) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(CoreError::Io(e)),
+    };
+
+    if existing_dst_meta.is_some() && same_canonical_path(src, dst) {
+        // Allow case-only rename within the same parent directory on case-insensitive filesystems.
+        if src.parent() == dst.parent() && src.file_name() != dst.file_name() {
+            std::fs::rename(src, dst)?;
+        }
+        return Ok(());
+    }
+
+    if src_meta.is_dir() && is_same_or_descendant(src, dst) {
+        return Err(CoreError::InvalidInput(format!(
+            "无法将文件夹移动到其自身或子目录中 / Cannot move directory into itself or a descendant: {} -> {}",
+            clean_display_path(src),
+            clean_display_path(dst)
+        )));
+    }
+
+    let mut dst_was_readonly = false;
+    if let Some(ref dst_meta) = existing_dst_meta {
+        if is_symlink_or_reparse(dst_meta) {
+            return Err(CoreError::PermissionDenied(format!(
+                "拒绝通过目标符号链接覆盖外部文件 / Refusing to move over destination symlink: {}",
+                clean_display_path(dst)
+            )));
+        }
+        if src_meta.is_dir() != dst_meta.is_dir() {
+            return Err(CoreError::InvalidInput(format!(
+                "源和目标类型不一致（文件 vs 文件夹）/ Source and destination type mismatch: {} -> {}",
+                clean_display_path(src),
+                clean_display_path(dst)
+            )));
+        }
+        if dst_meta.is_dir() {
+            let mut rd = std::fs::read_dir(dst)?;
+            if rd.next().is_some() {
+                return Err(CoreError::InvalidInput(format!(
+                    "目标文件夹已存在且非空 / Destination directory already exists and is not empty: {}",
+                    clean_display_path(dst)
+                )));
+            }
+        } else if dst_meta.permissions().readonly() {
+            dst_was_readonly = true;
+            let _ = set_readonly(dst, false);
+        }
+    }
+
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_error(&err) => {
+            if let Err(fb_err) = move_path_via_copy_remove(src, dst, &src_meta) {
+                if dst_was_readonly {
+                    let _ = set_readonly(dst, true);
+                }
+                Err(fb_err)
+            } else {
+                Ok(())
+            }
+        }
+        Err(err) => {
+            if dst_was_readonly {
+                let _ = set_readonly(dst, true);
+            }
+            Err(CoreError::Io(err))
+        }
+    }
+}
+
 /// Creates a new child directory named `dir_name` inside `parent`.
 pub fn create_dir_path(parent: &Path, dir_name: &str) -> CoreResult<String> {
     validate_path(parent)?;
@@ -1261,6 +1474,84 @@ mod tests {
         assert_eq!(applied.renamed_count, 2);
         assert!(export_dir.join("v2_item_01.txt").is_file());
         assert!(export_dir.join("nested/v2_item_02.txt").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn move_path_moves_files_and_dirs_with_safety_guards_and_verified_fallback() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff_ops_move_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let src_dir = tmp.join("src_dir");
+        let dst_dir = tmp.join("dst_dir");
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        // 1. Move single file across directories (creates missing parent automatically)
+        let f1 = src_dir.join("hello.txt");
+        std::fs::write(&f1, b"move payload").unwrap();
+        let f1_dst = dst_dir.join("nested/moved_hello.txt");
+        move_path(&f1, &f1_dst).unwrap();
+        assert!(!f1.exists());
+        assert_eq!(std::fs::read(&f1_dst).unwrap(), b"move payload");
+
+        // 2. Move directory tree across directories
+        let tree_src = src_dir.join("sub");
+        std::fs::write(tree_src.join("inside.txt"), b"tree data").unwrap();
+        let tree_dst = dst_dir.join("relocated_sub");
+        move_path(&tree_src, &tree_dst).unwrap();
+        assert!(!tree_src.exists());
+        assert_eq!(
+            std::fs::read(tree_dst.join("inside.txt")).unwrap(),
+            b"tree data"
+        );
+
+        // 3. Verified copy+remove fallback (simulating cross-volume move) for both file & dir
+        let f2 = tmp.join("fallback_file.bin");
+        std::fs::write(&f2, b"cross-volume file bytes").unwrap();
+        let f2_meta = std::fs::symlink_metadata(&f2).unwrap();
+        let f2_dst = dst_dir.join("fallback_file_dst.bin");
+        move_path_via_copy_remove(&f2, &f2_dst, &f2_meta).unwrap();
+        assert!(!f2.exists());
+        assert_eq!(std::fs::read(&f2_dst).unwrap(), b"cross-volume file bytes");
+
+        let d2 = tmp.join("fallback_dir");
+        std::fs::create_dir_all(d2.join("deep")).unwrap();
+        std::fs::write(d2.join("deep/a.txt"), b"alpha").unwrap();
+        let d2_meta = std::fs::symlink_metadata(&d2).unwrap();
+        let d2_dst = dst_dir.join("fallback_dir_dst");
+        move_path_via_copy_remove(&d2, &d2_dst, &d2_meta).unwrap();
+        assert!(!d2.exists());
+        assert_eq!(
+            std::fs::read(d2_dst.join("deep/a.txt")).unwrap(),
+            b"alpha"
+        );
+
+        // 4. Safety guards: reject self-descendant, root, traversal, archive virtual, missing src
+        assert!(move_path(&dst_dir, &dst_dir.join("child")).is_err());
+        assert!(move_path(&f1_dst, &tmp.join("../escape.txt")).is_err());
+        assert!(move_path(Path::new("C:/pkg.zip!/a.txt"), &dst_dir.join("x.txt")).is_err());
+        assert!(move_path(&f1_dst, Path::new("C:/pkg.zip!/x.txt")).is_err());
+        assert!(matches!(
+            move_path(&tmp.join("does_not_exist.txt"), &dst_dir.join("y.txt")),
+            Err(CoreError::NotFound(_))
+        ));
+        #[cfg(target_os = "windows")]
+        let root = Path::new("C:\\");
+        #[cfg(not(target_os = "windows"))]
+        let root = Path::new("/");
+        assert!(move_path(root, &dst_dir.join("root_copy")).is_err());
+        assert!(move_path(&f1_dst, root).is_err());
+
+        // Reject moving directory onto non-empty existing directory
+        let non_empty_a = tmp.join("ne_a");
+        let non_empty_b = tmp.join("ne_b");
+        std::fs::create_dir_all(&non_empty_a).unwrap();
+        std::fs::create_dir_all(&non_empty_b).unwrap();
+        std::fs::write(non_empty_b.join("keep.txt"), b"stay").unwrap();
+        assert!(move_path(&non_empty_a, &non_empty_b).is_err());
+        assert!(non_empty_a.is_dir());
+        assert!(non_empty_b.join("keep.txt").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

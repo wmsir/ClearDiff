@@ -8,7 +8,9 @@ export type SessionKind =
   | 'tableCompare'
   | 'hexCompare'
   | 'pictureCompare'
-  | 'gitCompare';
+  | 'gitCompare'
+  | 'registryCompare'
+  | 'textEdit';
 
 export interface SavedSession {
   id: string;
@@ -53,6 +55,40 @@ export type AppLocaleCode =
   | 'ar'
   | 'vi';
 
+export interface DiffColorPalette {
+  addedBg?: string | null;
+  removedBg?: string | null;
+  modifiedBg?: string | null;
+  unimportantBg?: string | null;
+  conflictBg?: string | null;
+}
+
+export interface AlignmentOverridePref {
+  leftPattern: string;
+  rightPattern: string;
+  enabled: boolean;
+}
+
+export interface FileFormatConversionRule {
+  id: string;
+  name: string;
+  extensions: string[];
+  builtin?: string | null;
+  command: string;
+  args: string[];
+  timeoutSecs: number;
+  enabled: boolean;
+}
+
+export interface ConvertedFileResult {
+  ruleId: string;
+  ruleName: string;
+  content: string;
+  suggestedLanguage: string;
+  truncated: boolean;
+  elapsedMs: number;
+}
+
 export interface AppPreferences {
   locale: 'auto' | AppLocaleCode;
   theme: 'auto' | 'dark' | 'light' | 'eyecare';
@@ -77,6 +113,11 @@ export interface AppPreferences {
   onlineLicenseRevocationCheck?: boolean;
   restoreLastTabs?: boolean;
   reduceMotion?: boolean;
+  createBakOnSave?: boolean;
+  customKeybindings?: Record<string, string>;
+  diffPalette?: DiffColorPalette;
+  fileFormatConverters?: FileFormatConversionRule[];
+  alignmentOverrides?: AlignmentOverridePref[];
 }
 
 export type LicenseEdition = 'noncommercial' | 'proYearly' | 'proLifetime' | 'team' | 'enterprise';
@@ -166,7 +207,9 @@ export type RemoteProtocol =
   | 'dropbox'
   | 'googleDrive'
   | 'aliyunDrive'
-  | 'baiduNetdisk';
+  | 'baiduNetdisk'
+  | 'smb'
+  | 'svn';
 
 export interface RemoteProfile {
   id: string;
@@ -194,6 +237,29 @@ export interface RemoteSecret {
   sessionToken: string;
   accessToken?: string;
   refreshToken?: string;
+  tokenExpiresAtMs?: number | null;
+  oauthClientId?: string;
+  oauthClientSecret?: string;
+  oauthTokenEndpoint?: string;
+}
+
+export interface CloudOAuthStartRequest {
+  provider: RemoteProtocol;
+  clientId: string;
+  clientSecret?: string | null;
+  scopes?: string[];
+  timeoutSecs?: number | null;
+  authorizeEndpointOverride?: string | null;
+  tokenEndpointOverride?: string | null;
+  callbackPath?: string | null;
+}
+
+export interface CloudOAuthTokenSet {
+  accessToken: string;
+  refreshToken?: string | null;
+  expiresAtMs?: number | null;
+  tokenType: string;
+  scope?: string | null;
 }
 
 export interface RemoteTestResult {
@@ -458,10 +524,14 @@ export interface TextFileDocument {
   isBinary: boolean;
   readOnly: boolean;
   modifiedMs?: number | null;
-  /** `docx` / `pdf` / `pptx` / `odt` / `odp` / `rtf` when content is extracted body text. */
+  /** `docx` / `pdf` / `pptx` / `odt` / `odp` / `rtf` or converter rule id when extracted. */
   sourceFormat?: string;
   extractionNote?: string;
+  /** Present when the file was converted via a built-in or external file format converter (B10). */
+  convertedByRule?: string | null;
 }
+
+export type TextFileDto = TextFileDocument;
 
 export interface TextFileStats {
   path: string;
@@ -488,6 +558,13 @@ export interface ReplacementRule {
   caseSensitive?: boolean;
 }
 
+export interface DelimitedIgnoreRule {
+  start: string;
+  end: string;
+  caseInsensitive?: boolean;
+  multiline?: boolean;
+}
+
 export interface TextDiffOptions {
   ignoreCase: boolean;
   whitespace: WhitespaceRule;
@@ -502,6 +579,10 @@ export interface TextDiffOptions {
   ignoreNumbers?: boolean;
   detectMoved?: boolean;
   movedMinLines?: number;
+  ignoreColumns?: [number, number][];
+  ignoreDelimited?: DelimitedIgnoreRule[];
+  ignoredLeftLines?: number[];
+  ignoredRightLines?: number[];
 }
 
 export type DiffRowKind = 'equal' | 'unimportant' | 'changed' | 'leftOnly' | 'rightOnly';
@@ -523,6 +604,30 @@ export interface AlignedDiffRow {
   rightSpans?: InlineSpan[] | null;
   leftMovedId?: number | null;
   rightMovedId?: number | null;
+  manuallyIgnored?: boolean;
+}
+
+export interface LineDetailChar {
+  ch: string | null;
+  codepoint: number | null;
+  utf8Hex: string;
+  changed: boolean;
+  invisibleTag: string | null;
+}
+
+export interface LineDetailByte {
+  byte: number | null;
+  hex: string;
+  ascii: string;
+  changed: boolean;
+}
+
+export interface LineDetailAlignment {
+  leftChars: LineDetailChar[];
+  rightChars: LineDetailChar[];
+  leftHexBytes: LineDetailByte[];
+  rightHexBytes: LineDetailByte[];
+  invisibleWarnings: string[];
 }
 
 export interface DiffHunkSummary {
@@ -683,10 +788,19 @@ export interface MergeHunk {
   mergedLines: string[];
 }
 
+export interface ThreeWayAlignmentAnchor {
+  baseLine?: number | null;
+  leftLine?: number | null;
+  rightLine?: number | null;
+}
+
 export interface MergeOptions {
   ignoreCase: boolean;
   ignoreWhitespace: boolean;
+  manualAnchors?: ThreeWayAlignmentAnchor[];
 }
+
+export type ThreeWayMergeOptions = MergeOptions;
 
 export interface ThreeWayMergeResult {
   hunks: MergeHunk[];
@@ -695,7 +809,95 @@ export interface ThreeWayMergeResult {
   autoMergedCount: number;
 }
 
+export type TwoWayMergeHunkKind = 'equal' | 'leftOnly' | 'rightOnly' | 'modified';
+export type TwoWayMergeChoice =
+  | 'autoEqual'
+  | 'unresolved'
+  | 'left'
+  | 'right'
+  | 'bothLeftFirst'
+  | 'bothRightFirst'
+  | 'neither'
+  | 'custom';
+
+export interface TwoWayMergeHunk {
+  id: number;
+  kind: TwoWayMergeHunkKind;
+  choice: TwoWayMergeChoice;
+  leftStart: number;
+  rightStart: number;
+  leftLines: string[];
+  rightLines: string[];
+  mergedLines: string[];
+}
+
+export interface TwoWayMergeResult {
+  hunks: TwoWayMergeHunk[];
+  mergedText: string;
+  equalHunkCount: number;
+  diffHunkCount: number;
+  unresolvedCount: number;
+}
+
+export interface PatchVisualRow {
+  kind: DiffRowKind;
+  oldLineNo: number | null;
+  newLineNo: number | null;
+  oldText: string | null;
+  newText: string | null;
+  oldSpans?: InlineSpan[] | null;
+  newSpans?: InlineSpan[] | null;
+  oldNoNewline?: boolean;
+  newNoNewline?: boolean;
+}
+
+export interface PatchVisualHunk {
+  index: number;
+  header: string;
+  section: string;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  addedLines: number;
+  removedLines: number;
+  rows: PatchVisualRow[];
+}
+
+export type PatchVisualFileStatus = 'added' | 'deleted' | 'modified' | 'renamed';
+
+export interface PatchVisualFile {
+  oldPath: string;
+  newPath: string;
+  status: PatchVisualFileStatus | string;
+  isBinary: boolean;
+  addedLines: number;
+  removedLines: number;
+  header: string[];
+  hunks: PatchVisualHunk[];
+}
+
+export interface PatchVisualPreview {
+  totalFiles: number;
+  totalAddedLines: number;
+  totalRemovedLines: number;
+  files: PatchVisualFile[];
+}
+
 export type CompareCriteria = 'timestampSize' | 'binary' | 'crc32' | 'sha256' | 'rulesBased';
+
+export interface AlignmentOverrideRule {
+  leftPattern: string;
+  rightPattern: string;
+  enabled: boolean;
+}
+
+export interface ManualAlignmentPair {
+  leftRel: string;
+  rightRel: string;
+}
+
+export type ArchiveCompareMode = 'expand' | 'binary' | 'documentText';
 
 export interface FolderCompareOptions {
   criteria: CompareCriteria;
@@ -714,6 +916,15 @@ export interface FolderCompareOptions {
   comparePermissions?: boolean;
   compareSymlinks?: boolean;
   archivePassword?: string | null;
+  alignmentOverrides?: AlignmentOverrideRule[];
+  manualAlignments?: ManualAlignmentPair[];
+  normalizeUnicodeFilenames?: boolean;
+  ignoreFolderStructure?: boolean;
+  contentIncludeKeyword?: string | null;
+  contentExcludeKeyword?: string | null;
+  contentKeywordCaseSensitive?: boolean;
+  archiveCompareMode?: ArchiveCompareMode;
+  ignoredRelPaths?: string[];
 }
 
 export interface CopyToFolderReport {
@@ -790,6 +1001,108 @@ export interface FolderEntryNode {
   contentDiff?: boolean;
   diffChildCount?: number;
   metadataDiffNote?: string | null;
+  alignedRightRelPath?: string | null;
+  manuallyAligned?: boolean;
+  manuallyIgnored?: boolean;
+  duplicateNameGroup?: string | null;
+}
+
+export interface LinkedHtmlReportResult {
+  indexHtmlPath: string;
+  filesDirPath: string;
+  generatedFileReports: number;
+  skippedBinaryOrLarge: number;
+  skippedOverCap: number;
+  totalEntries: number;
+}
+
+export type ZipBatchOp =
+  | { kind: 'writeBytes'; entryRel: string; bytes: number[] }
+  | { kind: 'copyFromLocal'; srcPath: string; entryRel: string }
+  | {
+      kind: 'copyFromArchive';
+      srcArchivePath: string;
+      srcEntryRel: string;
+      srcPassword?: string | null;
+      dstEntryRel: string;
+    }
+  | { kind: 'delete'; entryRel: string }
+  | { kind: 'rename'; oldRel: string; newRel: string }
+  | { kind: 'createDir'; entryRel: string };
+
+export interface ZipMutationReport {
+  archivePath: string;
+  entriesWritten: number;
+  entriesUpdated: number;
+  entriesAdded: number;
+  entriesDeleted: number;
+  entriesRenamed: number;
+  entriesPreserved: number;
+  totalEntries: number;
+  archiveSizeBytes: number;
+  backupPath?: string | null;
+}
+
+export type RegValueType =
+  | 'string'
+  | 'expandString'
+  | 'dword'
+  | 'qword'
+  | 'multiString'
+  | 'binary'
+  | 'none'
+  | 'deleteMarker';
+
+export interface RegValueEntry {
+  name: string;
+  valueType: RegValueType;
+  dataDisplay: string;
+  rawHex: string;
+}
+
+export interface RegKeyNode {
+  keyPath: string;
+  deleted: boolean;
+  values: Record<string, RegValueEntry>;
+}
+
+export interface RegDocument {
+  header: string;
+  keys: Record<string, RegKeyNode>;
+}
+
+export type RegDiffStatus = 'equal' | 'modified' | 'leftOnly' | 'rightOnly';
+
+export interface RegValueDiffRow {
+  keyPath: string;
+  valueName: string;
+  status: RegDiffStatus;
+  left: RegValueEntry | null;
+  right: RegValueEntry | null;
+}
+
+export interface RegCompareResult {
+  leftSource: string;
+  rightSource: string;
+  leftIsLive: boolean;
+  rightIsLive: boolean;
+  totalKeys: number;
+  diffKeys: number;
+  equalValues: number;
+  modifiedValues: number;
+  leftOnlyValues: number;
+  rightOnlyValues: number;
+  rows: RegValueDiffRow[];
+  keyPaths: string[];
+}
+
+export interface RegEditOp {
+  keyPath: string;
+  valueName?: string | null;
+  valueType?: RegValueType | null;
+  dataDisplay?: string | null;
+  deleteValue?: boolean;
+  deleteKey?: boolean;
 }
 
 export interface NestedArchiveEntry {
@@ -995,6 +1308,7 @@ export interface TableCompareOptions {
   columnRules?: TableColumnRule[];
   columnOrder?: number[];
   compareFormulas?: boolean;
+  sortBeforeCompare?: boolean;
 }
 
 export interface TableColumnInfo {
@@ -1116,6 +1430,42 @@ export interface HexEditResult {
   newSize: number;
   appliedOps: number;
   sha256: string;
+}
+
+export type HexSearchMode = 'hex' | 'ascii' | 'utf8';
+
+export interface HexReplaceReport {
+  replacedCount: number;
+  firstOffset: number | null;
+  oldSize: number;
+  newSize: number;
+  sha256: string;
+}
+
+export interface HexDiffOnlyRow {
+  offset: number;
+  leftBytes: number[];
+  rightBytes: number[];
+  hasDiff: boolean;
+  skippedEqualRows: number;
+  gapStartOffset: number;
+}
+
+export interface HexDiffOnlyPage {
+  bytesPerRow: number;
+  contextRows: number;
+  pageIndex: number;
+  maxRowsPerPage: number;
+  leftSize: number;
+  rightSize: number;
+  scannedBytes: number;
+  truncatedScan: boolean;
+  totalDiffRows: number;
+  totalVisibleRows: number;
+  totalPages: number;
+  trailingSkippedEqualRows: number;
+  trailingGapStartOffset: number;
+  rows: HexDiffOnlyRow[];
 }
 
 export interface BinaryFieldNode {
@@ -1254,9 +1604,16 @@ export interface ImageDiffStats {
   sameDimensions: boolean;
   diffBbox?: DiffBoundingBox | null;
   svgDiffStats?: SvgDiffStats | null;
+  ignoredReplacedPixels?: number;
 }
 
 export type ImageDiffMode = 'highlight' | 'heatmap' | 'grayscale';
+
+export interface ColorReplacementPair {
+  leftHex: string;
+  rightHex: string;
+  tolerance?: number;
+}
 
 export interface ImageCompareOptions {
   tolerance: number;
@@ -1267,6 +1624,7 @@ export interface ImageCompareOptions {
   diffMode: ImageDiffMode;
   includeSources?: boolean;
   frameIndex?: number | null;
+  replacedColors?: ColorReplacementPair[];
 }
 
 export interface ImageAlignResult {
@@ -1636,6 +1994,53 @@ export interface IdeVcsIntegrationReport {
   platform: string;
   executablePath: string | null;
   tools: IdeVcsToolStatus[];
+}
+
+export interface HuaweiIapStatusDto {
+  enabled: boolean;
+  status: string;
+  proYearlyId: string;
+  proLifetimeId: string;
+  message: string;
+}
+
+export interface HuaweiIapProduct {
+  productId: string;
+  productType: number;
+  name: string;
+  description: string;
+  localPrice: string;
+  currency: string;
+  isAvailable: boolean;
+}
+
+export interface HuaweiIapQueryResult {
+  ok: boolean;
+  enabled: boolean;
+  status: string;
+  products: HuaweiIapProduct[];
+  message: string;
+}
+
+export interface HuaweiIapPurchaseResult {
+  ok: boolean;
+  enabled: boolean;
+  status: string;
+  productId: string;
+  purchaseToken: string;
+  purchaseOrderId: string;
+  jwsPurchaseOrder: string;
+  jwsSubscriptionStatus: string;
+  message: string;
+}
+
+export interface HuaweiIapRestoreResult {
+  ok: boolean;
+  enabled: boolean;
+  status: string;
+  restoredProductIds: string[];
+  jwsReceipts: string[];
+  message: string;
 }
 
 export type {

@@ -18,6 +18,9 @@ use std::time::Duration;
 use chrono::DateTime;
 use serde_json::{json, Value};
 
+use crate::cloud_oauth::{
+    now_epoch_ms, refresh_cloud_oauth_token, CloudOAuthTokenSet, OAUTH_REFRESH_LEAD_MS,
+};
 use crate::types::{
     is_safe_remote_child_name, join_remote_paths, normalize_remote_rel_path, reject_control_chars,
     RemoteBackend, RemoteEntry, RemoteProfile, RemoteProtocol, RemoteSecret, RemoteTestResult,
@@ -219,13 +222,208 @@ fn read_bounded_json(resp: ureq::Response, label: &str) -> Result<Value, String>
         .map_err(|e| format!("解析 {label} JSON 响应失败: {e}"))
 }
 
-fn download_with_single_redirect(
+enum CloudOpError {
+    Unauthorized(String),
+    Other(String),
+}
+
+impl CloudOpError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unauthorized(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+fn map_ureq_cloud_err(err: ureq::Error, context: &str) -> CloudOpError {
+    match err {
+        ureq::Error::Status(401, _) => {
+            CloudOpError::Unauthorized(format!("{context}: HTTP 401 Unauthorized"))
+        }
+        other => CloudOpError::Other(format!("{context}: {other}")),
+    }
+}
+
+struct CloudTokenState {
+    access_token: String,
+    refresh_token: String,
+    expires_at_ms: Option<i64>,
+}
+
+struct CloudTokenManager {
+    provider: RemoteProtocol,
+    client_id: String,
+    client_secret: Option<String>,
+    token_endpoint_override: Option<String>,
+    state: Mutex<CloudTokenState>,
+}
+
+impl CloudTokenManager {
+    fn new(
+        profile: &RemoteProfile,
+        secret: &RemoteSecret,
+        provider_name: &str,
+    ) -> Result<Self, String> {
+        let access_token = secret.effective_access_token().to_string();
+        let refresh_token = secret.refresh_token.trim().to_string();
+        let client_id = if !secret.oauth_client_id.trim().is_empty() {
+            secret.oauth_client_id.trim().to_string()
+        } else {
+            profile.oauth_client_id.trim().to_string()
+        };
+        let client_secret = {
+            let trimmed = secret.oauth_client_secret.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let token_endpoint_override = {
+            let trimmed = secret.oauth_token_endpoint.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
+        if access_token.is_empty() && (refresh_token.is_empty() || client_id.is_empty()) {
+            return Err(format!(
+                "{provider_name} 访问令牌 (Access Token) 不能为空 / {provider_name} access token is required"
+            ));
+        }
+        reject_control_chars(&access_token, &format!("{provider_name} access_token"))?;
+        reject_control_chars(&refresh_token, &format!("{provider_name} refresh_token"))?;
+        reject_control_chars(&client_id, &format!("{provider_name} oauth_client_id"))?;
+        if let Some(ref sec) = client_secret {
+            reject_control_chars(sec, &format!("{provider_name} oauth_client_secret"))?;
+        }
+        if let Some(ref ep) = token_endpoint_override {
+            reject_control_chars(ep, &format!("{provider_name} oauth_token_endpoint"))?;
+        }
+
+        Ok(Self {
+            provider: profile.protocol,
+            client_id,
+            client_secret,
+            token_endpoint_override,
+            state: Mutex::new(CloudTokenState {
+                access_token,
+                refresh_token,
+                expires_at_ms: secret.token_expires_at_ms,
+            }),
+        })
+    }
+
+    fn current_access_token(&self) -> Result<String, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "云盘令牌状态锁异常 / Cloud token lock poisoned".to_string())?;
+        let can_refresh = !guard.refresh_token.is_empty() && !self.client_id.is_empty();
+        let expiring_soon = guard.access_token.is_empty()
+            || guard
+                .expires_at_ms
+                .is_some_and(|exp| exp <= now_epoch_ms().saturating_add(OAUTH_REFRESH_LEAD_MS));
+
+        if can_refresh && expiring_soon {
+            let renewed = refresh_cloud_oauth_token(
+                self.provider,
+                &self.client_id,
+                self.client_secret.as_deref(),
+                &guard.refresh_token,
+                self.token_endpoint_override.as_deref(),
+            )?;
+            guard.access_token = renewed.access_token;
+            if let Some(rt) = renewed.refresh_token.filter(|s| !s.is_empty()) {
+                guard.refresh_token = rt;
+            }
+            guard.expires_at_ms = renewed.expires_at_ms;
+        }
+        if guard.access_token.is_empty() {
+            return Err("云盘访问令牌为空 / Cloud access token is empty".into());
+        }
+        Ok(guard.access_token.clone())
+    }
+
+    fn refresh_after_unauthorized(&self, failed_token: &str) -> Result<Option<String>, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "云盘令牌状态锁异常 / Cloud token lock poisoned".to_string())?;
+        if !guard.access_token.is_empty() && guard.access_token != failed_token {
+            return Ok(Some(guard.access_token.clone()));
+        }
+        if guard.refresh_token.is_empty() || self.client_id.is_empty() {
+            return Ok(None);
+        }
+        let renewed = refresh_cloud_oauth_token(
+            self.provider,
+            &self.client_id,
+            self.client_secret.as_deref(),
+            &guard.refresh_token,
+            self.token_endpoint_override.as_deref(),
+        )?;
+        guard.access_token = renewed.access_token;
+        if let Some(rt) = renewed.refresh_token.filter(|s| !s.is_empty()) {
+            guard.refresh_token = rt;
+        }
+        guard.expires_at_ms = renewed.expires_at_ms;
+        Ok(Some(guard.access_token.clone()))
+    }
+
+    fn with_token<T, F>(&self, mut op: F) -> Result<T, String>
+    where
+        F: FnMut(&str) -> Result<T, CloudOpError>,
+    {
+        let token = self.current_access_token()?;
+        match op(&token) {
+            Ok(v) => Ok(v),
+            Err(CloudOpError::Other(msg)) => Err(msg),
+            Err(CloudOpError::Unauthorized(orig)) => {
+                match self.refresh_after_unauthorized(&token) {
+                    Ok(Some(new_token)) => op(&new_token).map_err(CloudOpError::into_message),
+                    Ok(None) => Err(orig),
+                    Err(refresh_err) => Err(format!(
+                        "{orig} (自动刷新令牌失败 / auto-refresh failed: {refresh_err})"
+                    )),
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self) -> CloudOAuthTokenSet {
+        match self.state.lock() {
+            Ok(guard) => CloudOAuthTokenSet {
+                access_token: guard.access_token.clone(),
+                refresh_token: if guard.refresh_token.is_empty() {
+                    None
+                } else {
+                    Some(guard.refresh_token.clone())
+                },
+                expires_at_ms: guard.expires_at_ms,
+                token_type: "Bearer".to_string(),
+                scope: None,
+            },
+            Err(_) => CloudOAuthTokenSet {
+                access_token: String::new(),
+                refresh_token: None,
+                expires_at_ms: None,
+                token_type: "Bearer".to_string(),
+                scope: None,
+            },
+        }
+    }
+}
+
+fn download_with_single_redirect_op(
     agent: &ureq::Agent,
     mut req: ureq::Request,
     offset: u64,
     allow_loopback: bool,
     label: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, CloudOpError> {
     let range_header = if offset > 0 {
         Some(format!("bytes={offset}-"))
     } else {
@@ -238,15 +436,15 @@ fn download_with_single_redirect(
     let first_resp = match req.call() {
         Ok(r) => r,
         Err(ureq::Error::Status(416, _)) => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{label} 下载失败: {e}")),
+        Err(e) => return Err(map_ureq_cloud_err(e, &format!("{label} 下载失败"))),
     };
 
     let final_resp = if matches!(first_resp.status(), 301 | 302 | 303 | 307 | 308) {
         let loc = first_resp
             .header("location")
-            .ok_or_else(|| format!("{label} 重定向缺少 Location 头"))?
+            .ok_or_else(|| CloudOpError::Other(format!("{label} 重定向缺少 Location 头")))?
             .to_string();
-        validate_cloud_url(&loc, allow_loopback)?;
+        validate_cloud_url(&loc, allow_loopback).map_err(CloudOpError::Other)?;
         // Never forward Bearer Authorization headers across redirects to pre-signed CDN URLs.
         let mut redir_req = agent.get(&loc);
         if let Some(ref rh) = range_header {
@@ -255,7 +453,7 @@ fn download_with_single_redirect(
         match redir_req.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(416, _)) => return Ok(Vec::new()),
-            Err(e) => return Err(format!("{label} 重定向下载失败: {e}")),
+            Err(e) => return Err(CloudOpError::Other(format!("{label} 重定向下载失败: {e}"))),
         }
     } else {
         first_resp
@@ -263,9 +461,12 @@ fn download_with_single_redirect(
 
     let status = final_resp.status();
     if !(200..300).contains(&status) {
-        return Err(format!("{label} 下载返回异常状态码 {status}"));
+        return Err(CloudOpError::Other(format!(
+            "{label} 下载返回异常状态码 {status}"
+        )));
     }
-    let buf = read_bounded_bytes(final_resp, MAX_REMOTE_FILE_BYTES, label)?;
+    let buf =
+        read_bounded_bytes(final_resp, MAX_REMOTE_FILE_BYTES, label).map_err(CloudOpError::Other)?;
     if offset == 0 || status == 206 {
         Ok(buf)
     } else {
@@ -278,6 +479,17 @@ fn download_with_single_redirect(
             Ok(buf[off..].to_vec())
         }
     }
+}
+
+fn download_with_single_redirect(
+    agent: &ureq::Agent,
+    req: ureq::Request,
+    offset: u64,
+    allow_loopback: bool,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    download_with_single_redirect_op(agent, req, offset, allow_loopback, label)
+        .map_err(CloudOpError::into_message)
 }
 
 fn parse_rfc3339_ms(raw: Option<&str>) -> i64 {
@@ -305,17 +517,6 @@ fn resolve_api_base(profile: &RemoteProfile, default_base: &str) -> Result<(Stri
     let allow_loopback = is_loopback_url(&raw);
     validate_cloud_url(&raw, allow_loopback)?;
     Ok((raw, allow_loopback))
-}
-
-fn require_bearer_token(secret: &RemoteSecret, provider: &str) -> Result<String, String> {
-    let token = secret.effective_access_token();
-    if token.is_empty() {
-        return Err(format!(
-            "{provider} 访问令牌 (Access Token) 不能为空 / {provider} access token is required"
-        ));
-    }
-    reject_control_chars(token, &format!("{provider} access_token"))?;
-    Ok(token.to_string())
 }
 
 fn encode_url_path_segments(rel: &str) -> String {
@@ -439,14 +640,14 @@ pub struct OneDriveClient {
     api_base: String,
     drive_prefix: String,
     base_path: String,
-    auth_header: String,
+    auth: CloudTokenManager,
     allow_loopback: bool,
     agent: ureq::Agent,
 }
 
 impl OneDriveClient {
     pub fn new(profile: &RemoteProfile, secret: &RemoteSecret) -> Result<Self, String> {
-        let token = require_bearer_token(secret, "OneDrive")?;
+        let auth = CloudTokenManager::new(profile, secret, "OneDrive")?;
         let (api_base, allow_loopback) =
             resolve_api_base(profile, "https://graph.microsoft.com/v1.0")?;
         reject_control_chars(&profile.drive_id, "OneDrive drive_id")?;
@@ -461,10 +662,15 @@ impl OneDriveClient {
             api_base,
             drive_prefix,
             base_path: normalize_remote_rel_path(&profile.base_path),
-            auth_header: format!("Bearer {token}"),
+            auth,
             allow_loopback,
-            agent: build_cloud_agent("ClearDiff-OneDrive/1.6"),
+            agent: build_cloud_agent("ClearDiff-OneDrive/1.9"),
         })
+    }
+
+    /// Returns the client's current OAuth token state (including any silently refreshed tokens).
+    pub fn current_oauth_tokens(&self) -> CloudOAuthTokenSet {
+        self.auth.snapshot()
     }
 
     fn children_url(&self, full_rel: &str, top: Option<usize>) -> String {
@@ -516,13 +722,16 @@ impl OneDriveClient {
             }
             validate_cloud_url(&url, self.allow_loopback)?;
             pages += 1;
-            let resp = self
-                .agent
-                .get(&url)
-                .set("Authorization", &self.auth_header)
-                .call()
-                .map_err(|e| format!("OneDrive 目录列表请求失败: {e}"))?;
-            let json = read_bounded_json(resp, "OneDrive")?;
+            let json = self.auth.with_token(|token| {
+                let auth_hdr = format!("Bearer {token}");
+                let resp = self
+                    .agent
+                    .get(&url)
+                    .set("Authorization", &auth_hdr)
+                    .call()
+                    .map_err(|e| map_ureq_cloud_err(e, "OneDrive 目录列表请求失败"))?;
+                read_bounded_json(resp, "OneDrive").map_err(CloudOpError::Other)
+            })?;
             if let Some(items) = json.get("value").and_then(Value::as_array) {
                 for item in items {
                     let Some(name) = item.get("name").and_then(Value::as_str) else {
@@ -566,14 +775,17 @@ impl OneDriveClient {
             "item": { "@microsoft.graph.conflictBehavior": "replace" }
         }))
         .map_err(|e| e.to_string())?;
-        let resp = self
-            .agent
-            .post(&session_url)
-            .set("Authorization", &self.auth_header)
-            .set("Content-Type", "application/json")
-            .send_string(&payload)
-            .map_err(|e| format!("OneDrive 创建分片上传会话失败: {e}"))?;
-        let val = read_bounded_json(resp, "OneDrive createUploadSession")?;
+        let val = self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            let resp = self
+                .agent
+                .post(&session_url)
+                .set("Authorization", &auth_hdr)
+                .set("Content-Type", "application/json")
+                .send_string(&payload)
+                .map_err(|e| map_ureq_cloud_err(e, "OneDrive 创建分片上传会话失败"))?;
+            read_bounded_json(resp, "OneDrive createUploadSession").map_err(CloudOpError::Other)
+        })?;
         let upload_url = val
             .get("uploadUrl")
             .and_then(Value::as_str)
@@ -668,8 +880,17 @@ impl RemoteBackend for OneDriveClient {
         reject_control_chars(full_rel_path, "OneDrive path")?;
         let full = join_remote_paths(&self.base_path, full_rel_path);
         let url = self.content_url(&full)?;
-        let req = self.agent.get(&url).set("Authorization", &self.auth_header);
-        download_with_single_redirect(&self.agent, req, offset, self.allow_loopback, "OneDrive")
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            let req = self.agent.get(&url).set("Authorization", &auth_hdr);
+            download_with_single_redirect_op(
+                &self.agent,
+                req,
+                offset,
+                self.allow_loopback,
+                "OneDrive",
+            )
+        })
     }
 
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
@@ -679,13 +900,16 @@ impl RemoteBackend for OneDriveClient {
             return self.upload_large_session(&full, data);
         }
         let url = self.content_url(&full)?;
-        self.agent
-            .put(&url)
-            .set("Authorization", &self.auth_header)
-            .set("Content-Type", "application/octet-stream")
-            .send_bytes(data)
-            .map_err(|e| format!("OneDrive 上传失败 ({full}): {e}"))?;
-        Ok(())
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            self.agent
+                .put(&url)
+                .set("Authorization", &auth_hdr)
+                .set("Content-Type", "application/octet-stream")
+                .send_bytes(data)
+                .map_err(|e| map_ureq_cloud_err(e, &format!("OneDrive 上传失败 ({full})")))?;
+            Ok(())
+        })
     }
 
     fn create_dir(&self, full_rel_path: &str) -> Result<(), String> {
@@ -703,16 +927,22 @@ impl RemoteBackend for OneDriveClient {
                 "@microsoft.graph.conflictBehavior": "fail"
             }))
             .map_err(|e| e.to_string())?;
-            match self
-                .agent
-                .post(&parent_url)
-                .set("Authorization", &self.auth_header)
-                .set("Content-Type", "application/json")
-                .send_string(&body)
-            {
-                Ok(_) | Err(ureq::Error::Status(409, _)) => {}
-                Err(e) => return Err(format!("OneDrive 创建目录失败 ({seg}): {e}")),
-            }
+            self.auth.with_token(|token| {
+                let auth_hdr = format!("Bearer {token}");
+                match self
+                    .agent
+                    .post(&parent_url)
+                    .set("Authorization", &auth_hdr)
+                    .set("Content-Type", "application/json")
+                    .send_string(&body)
+                {
+                    Ok(_) | Err(ureq::Error::Status(409, _)) => Ok(()),
+                    Err(e) => Err(map_ureq_cloud_err(
+                        e,
+                        &format!("OneDrive 创建目录失败 ({seg})"),
+                    )),
+                }
+            })?;
             acc = if acc.is_empty() {
                 seg.to_string()
             } else {
@@ -726,12 +956,15 @@ impl RemoteBackend for OneDriveClient {
         reject_control_chars(full_rel_path, "OneDrive path")?;
         let full = join_remote_paths(&self.base_path, full_rel_path);
         let url = self.item_url(&full)?;
-        self.agent
-            .delete(&url)
-            .set("Authorization", &self.auth_header)
-            .call()
-            .map_err(|e| format!("OneDrive 删除失败 ({full}): {e}"))?;
-        Ok(())
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            self.agent
+                .delete(&url)
+                .set("Authorization", &auth_hdr)
+                .call()
+                .map_err(|e| map_ureq_cloud_err(e, &format!("OneDrive 删除失败 ({full})")))?;
+            Ok(())
+        })
     }
 
     fn supports_byte_resume(&self) -> bool {
@@ -762,13 +995,21 @@ impl RemoteBackend for OneDriveClient {
             body["parentReference"] = json!({ "path": parent_ref });
         }
         let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-        self.agent
-            .request("PATCH", &url)
-            .set("Authorization", &self.auth_header)
-            .set("Content-Type", "application/json")
-            .send_string(&payload)
-            .map_err(|e| format!("OneDrive 重命名失败 ({old_full} -> {new_full}): {e}"))?;
-        Ok(())
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            self.agent
+                .request("PATCH", &url)
+                .set("Authorization", &auth_hdr)
+                .set("Content-Type", "application/json")
+                .send_string(&payload)
+                .map_err(|e| {
+                    map_ureq_cloud_err(
+                        e,
+                        &format!("OneDrive 重命名失败 ({old_full} -> {new_full})"),
+                    )
+                })?;
+            Ok(())
+        })
     }
 
     fn set_mtime(&self, _path: &str, _unix_secs: i64) -> Result<(), String> {
@@ -784,14 +1025,14 @@ pub struct DropboxClient {
     rpc_base: String,
     content_base: String,
     base_path: String,
-    auth_header: String,
+    auth: CloudTokenManager,
     allow_loopback: bool,
     agent: ureq::Agent,
 }
 
 impl DropboxClient {
     pub fn new(profile: &RemoteProfile, secret: &RemoteSecret) -> Result<Self, String> {
-        let token = require_bearer_token(secret, "Dropbox")?;
+        let auth = CloudTokenManager::new(profile, secret, "Dropbox")?;
         reject_control_chars(&profile.base_path, "Dropbox base_path")?;
 
         let has_custom = !profile.api_endpoint.trim().is_empty() || !profile.host.trim().is_empty();
@@ -815,10 +1056,15 @@ impl DropboxClient {
             rpc_base,
             content_base,
             base_path: normalize_remote_rel_path(&profile.base_path),
-            auth_header: format!("Bearer {token}"),
+            auth,
             allow_loopback,
-            agent: build_cloud_agent("ClearDiff-Dropbox/1.6"),
+            agent: build_cloud_agent("ClearDiff-Dropbox/1.9"),
         })
+    }
+
+    /// Returns the client's current OAuth token state (including any silently refreshed tokens).
+    pub fn current_oauth_tokens(&self) -> CloudOAuthTokenSet {
+        self.auth.snapshot()
     }
 
     fn dropbox_path(&self, rel: &str) -> String {
@@ -834,14 +1080,17 @@ impl DropboxClient {
         let url = format!("{}/{endpoint}", self.rpc_base);
         validate_cloud_url(&url, self.allow_loopback)?;
         let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
-        let resp = self
-            .agent
-            .post(&url)
-            .set("Authorization", &self.auth_header)
-            .set("Content-Type", "application/json")
-            .send_string(&payload)
-            .map_err(|e| format!("Dropbox {label} 失败: {e}"))?;
-        read_bounded_json(resp, &format!("Dropbox {label}"))
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            let resp = self
+                .agent
+                .post(&url)
+                .set("Authorization", &auth_hdr)
+                .set("Content-Type", "application/json")
+                .send_string(&payload)
+                .map_err(|e| map_ureq_cloud_err(e, &format!("Dropbox {label} 失败")))?;
+            read_bounded_json(resp, &format!("Dropbox {label}")).map_err(CloudOpError::Other)
+        })
     }
 }
 
@@ -979,12 +1228,21 @@ impl RemoteBackend for DropboxClient {
         let url = format!("{}/files/download", self.content_base);
         validate_cloud_url(&url, self.allow_loopback)?;
         let api_arg = encode_dropbox_api_arg(&json!({ "path": path }))?;
-        let req = self
-            .agent
-            .post(&url)
-            .set("Authorization", &self.auth_header)
-            .set("Dropbox-API-Arg", &api_arg);
-        download_with_single_redirect(&self.agent, req, offset, self.allow_loopback, "Dropbox")
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            let req = self
+                .agent
+                .post(&url)
+                .set("Authorization", &auth_hdr)
+                .set("Dropbox-API-Arg", &api_arg);
+            download_with_single_redirect_op(
+                &self.agent,
+                req,
+                offset,
+                self.allow_loopback,
+                "Dropbox",
+            )
+        })
     }
 
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
@@ -1001,14 +1259,17 @@ impl RemoteBackend for DropboxClient {
             "autorename": false,
             "mute": true
         }))?;
-        self.agent
-            .post(&url)
-            .set("Authorization", &self.auth_header)
-            .set("Content-Type", "application/octet-stream")
-            .set("Dropbox-API-Arg", &api_arg)
-            .send_bytes(data)
-            .map_err(|e| format!("Dropbox 上传失败 ({path}): {e}"))?;
-        Ok(())
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            self.agent
+                .post(&url)
+                .set("Authorization", &auth_hdr)
+                .set("Content-Type", "application/octet-stream")
+                .set("Dropbox-API-Arg", &api_arg)
+                .send_bytes(data)
+                .map_err(|e| map_ureq_cloud_err(e, &format!("Dropbox 上传失败 ({path})")))?;
+            Ok(())
+        })
     }
 
     fn create_dir(&self, full_rel_path: &str) -> Result<(), String> {
@@ -1024,16 +1285,22 @@ impl RemoteBackend for DropboxClient {
             "autorename": false
         }))
         .map_err(|e| e.to_string())?;
-        match self
-            .agent
-            .post(&url)
-            .set("Authorization", &self.auth_header)
-            .set("Content-Type", "application/json")
-            .send_string(&payload)
-        {
-            Ok(_) | Err(ureq::Error::Status(409, _)) => Ok(()),
-            Err(e) => Err(format!("Dropbox 创建目录失败 ({path}): {e}")),
-        }
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            match self
+                .agent
+                .post(&url)
+                .set("Authorization", &auth_hdr)
+                .set("Content-Type", "application/json")
+                .send_string(&payload)
+            {
+                Ok(_) | Err(ureq::Error::Status(409, _)) => Ok(()),
+                Err(e) => Err(map_ureq_cloud_err(
+                    e,
+                    &format!("Dropbox 创建目录失败 ({path})"),
+                )),
+            }
+        })
     }
 
     fn delete_path(&self, full_rel_path: &str, _is_dir: bool) -> Result<(), String> {
@@ -1089,7 +1356,7 @@ pub struct GoogleDriveClient {
     api_base: String,
     root_folder_id: String,
     base_path: String,
-    auth_header: String,
+    auth: CloudTokenManager,
     allow_loopback: bool,
     agent: ureq::Agent,
 }
@@ -1100,7 +1367,7 @@ fn escape_gdrive_query(s: &str) -> String {
 
 impl GoogleDriveClient {
     pub fn new(profile: &RemoteProfile, secret: &RemoteSecret) -> Result<Self, String> {
-        let token = require_bearer_token(secret, "Google Drive")?;
+        let auth = CloudTokenManager::new(profile, secret, "Google Drive")?;
         let (api_base, allow_loopback) =
             resolve_api_base(profile, "https://www.googleapis.com")?;
         reject_control_chars(&profile.drive_id, "Google Drive root/drive_id")?;
@@ -1114,10 +1381,15 @@ impl GoogleDriveClient {
             api_base,
             root_folder_id,
             base_path: normalize_remote_rel_path(&profile.base_path),
-            auth_header: format!("Bearer {token}"),
+            auth,
             allow_loopback,
-            agent: build_cloud_agent("ClearDiff-GoogleDrive/1.6"),
+            agent: build_cloud_agent("ClearDiff-GoogleDrive/1.9"),
         })
+    }
+
+    /// Returns the client's current OAuth token state (including any silently refreshed tokens).
+    pub fn current_oauth_tokens(&self) -> CloudOAuthTokenSet {
+        self.auth.snapshot()
     }
 
     fn query_files(
@@ -1129,22 +1401,28 @@ impl GoogleDriveClient {
         let url = format!("{}/drive/v3/files", self.api_base);
         validate_cloud_url(&url, self.allow_loopback)?;
         let ps = page_size.to_string();
-        let mut req = self
-            .agent
-            .get(&url)
-            .set("Authorization", &self.auth_header)
-            .query("q", q)
-            .query("fields", "nextPageToken,files(id,name,mimeType,size,modifiedTime)")
-            .query("pageSize", &ps)
-            .query("supportsAllDrives", "true")
-            .query("includeItemsFromAllDrives", "true");
-        if let Some(tok) = page_token {
-            req = req.query("pageToken", tok);
-        }
-        let resp = req
-            .call()
-            .map_err(|e| format!("Google Drive 查询文件失败: {e}"))?;
-        let val = read_bounded_json(resp, "Google Drive")?;
+        let val = self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            let mut req = self
+                .agent
+                .get(&url)
+                .set("Authorization", &auth_hdr)
+                .query("q", q)
+                .query(
+                    "fields",
+                    "nextPageToken,files(id,name,mimeType,size,modifiedTime)",
+                )
+                .query("pageSize", &ps)
+                .query("supportsAllDrives", "true")
+                .query("includeItemsFromAllDrives", "true");
+            if let Some(tok) = page_token {
+                req = req.query("pageToken", tok);
+            }
+            let resp = req
+                .call()
+                .map_err(|e| map_ureq_cloud_err(e, "Google Drive 查询文件失败"))?;
+            read_bounded_json(resp, "Google Drive").map_err(CloudOpError::Other)
+        })?;
         let mut out = Vec::new();
         if let Some(files) = val.get("files").and_then(Value::as_array) {
             for item in files {
@@ -1231,15 +1509,20 @@ impl GoogleDriveClient {
                 "parents": [cur_id]
             }))
             .map_err(|e| e.to_string())?;
-            let resp = self
-                .agent
-                .post(&create_url)
-                .set("Authorization", &self.auth_header)
-                .set("Content-Type", "application/json")
-                .query("supportsAllDrives", "true")
-                .send_string(&payload)
-                .map_err(|e| format!("Google Drive 创建文件夹失败 ({seg}): {e}"))?;
-            let val = read_bounded_json(resp, "Google Drive create folder")?;
+            let val = self.auth.with_token(|token| {
+                let auth_hdr = format!("Bearer {token}");
+                let resp = self
+                    .agent
+                    .post(&create_url)
+                    .set("Authorization", &auth_hdr)
+                    .set("Content-Type", "application/json")
+                    .query("supportsAllDrives", "true")
+                    .send_string(&payload)
+                    .map_err(|e| {
+                        map_ureq_cloud_err(e, &format!("Google Drive 创建文件夹失败 ({seg})"))
+                    })?;
+                read_bounded_json(resp, "Google Drive create folder").map_err(CloudOpError::Other)
+            })?;
             cur_id = val
                 .get("id")
                 .and_then(Value::as_str)
@@ -1354,14 +1637,17 @@ impl RemoteBackend for GoogleDriveClient {
             percent_encode_segment(&file_id)
         );
         validate_cloud_url(&url, self.allow_loopback)?;
-        let req = self.agent.get(&url).set("Authorization", &self.auth_header);
-        download_with_single_redirect(
-            &self.agent,
-            req,
-            offset,
-            self.allow_loopback,
-            "Google Drive",
-        )
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            let req = self.agent.get(&url).set("Authorization", &auth_hdr);
+            download_with_single_redirect_op(
+                &self.agent,
+                req,
+                offset,
+                self.allow_loopback,
+                "Google Drive",
+            )
+        })
     }
 
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
@@ -1386,13 +1672,18 @@ impl RemoteBackend for GoogleDriveClient {
                 percent_encode_segment(&existing_id)
             );
             validate_cloud_url(&url, self.allow_loopback)?;
-            self.agent
-                .request("PATCH", &url)
-                .set("Authorization", &self.auth_header)
-                .set("Content-Type", "application/octet-stream")
-                .send_bytes(data)
-                .map_err(|e| format!("Google Drive 更新文件失败 ({full}): {e}"))?;
-            return Ok(());
+            return self.auth.with_token(|token| {
+                let auth_hdr = format!("Bearer {token}");
+                self.agent
+                    .request("PATCH", &url)
+                    .set("Authorization", &auth_hdr)
+                    .set("Content-Type", "application/octet-stream")
+                    .send_bytes(data)
+                    .map_err(|e| {
+                        map_ureq_cloud_err(e, &format!("Google Drive 更新文件失败 ({full})"))
+                    })?;
+                Ok(())
+            });
         }
 
         // Create new file via standard Drive API v3 multipart/related upload
@@ -1416,16 +1707,19 @@ impl RemoteBackend for GoogleDriveClient {
             self.api_base
         );
         validate_cloud_url(&url, self.allow_loopback)?;
-        self.agent
-            .post(&url)
-            .set("Authorization", &self.auth_header)
-            .set(
-                "Content-Type",
-                &format!("multipart/related; boundary={boundary}"),
-            )
-            .send_bytes(&body)
-            .map_err(|e| format!("Google Drive 上传新文件失败 ({full}): {e}"))?;
-        Ok(())
+        let content_type = format!("multipart/related; boundary={boundary}");
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            self.agent
+                .post(&url)
+                .set("Authorization", &auth_hdr)
+                .set("Content-Type", &content_type)
+                .send_bytes(&body)
+                .map_err(|e| {
+                    map_ureq_cloud_err(e, &format!("Google Drive 上传新文件失败 ({full})"))
+                })?;
+            Ok(())
+        })
     }
 
     fn create_dir(&self, full_rel_path: &str) -> Result<(), String> {
@@ -1447,12 +1741,15 @@ impl RemoteBackend for GoogleDriveClient {
             percent_encode_segment(&item_id)
         );
         validate_cloud_url(&url, self.allow_loopback)?;
-        self.agent
-            .delete(&url)
-            .set("Authorization", &self.auth_header)
-            .call()
-            .map_err(|e| format!("Google Drive 删除失败 ({full}): {e}"))?;
-        Ok(())
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            self.agent
+                .delete(&url)
+                .set("Authorization", &auth_hdr)
+                .call()
+                .map_err(|e| map_ureq_cloud_err(e, &format!("Google Drive 删除失败 ({full})")))?;
+            Ok(())
+        })
     }
 
     fn supports_byte_resume(&self) -> bool {
@@ -1484,24 +1781,40 @@ impl RemoteBackend for GoogleDriveClient {
             percent_encode_segment(&item_id)
         );
         validate_cloud_url(&url, self.allow_loopback)?;
-        let mut req = self
-            .agent
-            .request("PATCH", &url)
-            .set("Authorization", &self.auth_header)
-            .set("Content-Type", "application/json")
-            .query("supportsAllDrives", "true");
-        if old_parent != new_parent {
-            let add_parent_id = self.ensure_folder_path(new_parent)?;
-            req = req.query("addParents", &add_parent_id);
-            if let Some((old_pid, _)) = self.resolve_path(old_parent)? {
-                req = req.query("removeParents", &old_pid);
-            }
-        }
+        let add_parent_id = if old_parent != new_parent {
+            Some(self.ensure_folder_path(new_parent)?)
+        } else {
+            None
+        };
+        let remove_parent_id = if old_parent != new_parent {
+            self.resolve_path(old_parent)?.map(|(pid, _)| pid)
+        } else {
+            None
+        };
         let payload = serde_json::to_string(&json!({ "name": new_name }))
             .map_err(|e| e.to_string())?;
-        req.send_string(&payload)
-            .map_err(|e| format!("Google Drive 重命名失败 ({old_full} -> {new_full}): {e}"))?;
-        Ok(())
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            let mut req = self
+                .agent
+                .request("PATCH", &url)
+                .set("Authorization", &auth_hdr)
+                .set("Content-Type", "application/json")
+                .query("supportsAllDrives", "true");
+            if let Some(ref add_pid) = add_parent_id {
+                req = req.query("addParents", add_pid);
+            }
+            if let Some(ref rem_pid) = remove_parent_id {
+                req = req.query("removeParents", rem_pid);
+            }
+            req.send_string(&payload).map_err(|e| {
+                map_ureq_cloud_err(
+                    e,
+                    &format!("Google Drive 重命名失败 ({old_full} -> {new_full})"),
+                )
+            })?;
+            Ok(())
+        })
     }
 
     fn set_mtime(&self, _path: &str, _unix_secs: i64) -> Result<(), String> {
@@ -1550,7 +1863,7 @@ fn make_webdav_bridge_client(
 struct AliyunOpenApi {
     api_base: String,
     base_path: String,
-    auth_header: String,
+    auth: CloudTokenManager,
     drive_id: Mutex<Option<String>>,
     allow_loopback: bool,
     agent: ureq::Agent,
@@ -1561,14 +1874,17 @@ impl AliyunOpenApi {
         let url = format!("{}{path}", self.api_base);
         validate_cloud_url(&url, self.allow_loopback)?;
         let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
-        let resp = self
-            .agent
-            .post(&url)
-            .set("Authorization", &self.auth_header)
-            .set("Content-Type", "application/json")
-            .send_string(&payload)
-            .map_err(|e| format!("阿里云盘 {label} 失败: {e}"))?;
-        read_bounded_json(resp, &format!("Aliyun Drive {label}"))
+        self.auth.with_token(|token| {
+            let auth_hdr = format!("Bearer {token}");
+            let resp = self
+                .agent
+                .post(&url)
+                .set("Authorization", &auth_hdr)
+                .set("Content-Type", "application/json")
+                .send_string(&payload)
+                .map_err(|e| map_ureq_cloud_err(e, &format!("阿里云盘 {label} 失败")))?;
+            read_bounded_json(resp, &format!("Aliyun Drive {label}")).map_err(CloudOpError::Other)
+        })
     }
 
     fn resolve_drive_id(&self) -> Result<String, String> {
@@ -1739,7 +2055,7 @@ impl AliyunDriveClient {
                 mode: AliyunMode::WebDavBridge(Box::new(dav)),
             });
         }
-        let token = require_bearer_token(secret, "Aliyun Drive")?;
+        let auth = CloudTokenManager::new(profile, secret, "Aliyun Drive")?;
         let (api_base, allow_loopback) =
             resolve_api_base(profile, "https://openapi.alipan.com")?;
         reject_control_chars(&profile.drive_id, "Aliyun Drive drive_id")?;
@@ -1753,12 +2069,20 @@ impl AliyunDriveClient {
             mode: AliyunMode::OpenApi(Box::new(AliyunOpenApi {
                 api_base,
                 base_path: normalize_remote_rel_path(&profile.base_path),
-                auth_header: format!("Bearer {token}"),
+                auth,
                 drive_id: Mutex::new(initial_drive_id),
                 allow_loopback,
-                agent: build_cloud_agent("ClearDiff-AliyunDrive/1.6"),
+                agent: build_cloud_agent("ClearDiff-AliyunDrive/1.9"),
             })),
         })
+    }
+
+    /// Returns the client's current OAuth token state when operating in OpenAPI mode.
+    pub fn current_oauth_tokens(&self) -> Option<CloudOAuthTokenSet> {
+        match &self.mode {
+            AliyunMode::OpenApi(api) => Some(api.auth.snapshot()),
+            AliyunMode::WebDavBridge(_) => None,
+        }
     }
 }
 
@@ -2062,7 +2386,7 @@ struct BaiduOpenApi {
     api_base: String,
     upload_base: String,
     base_path: String,
-    access_token: String,
+    auth: CloudTokenManager,
     allow_loopback: bool,
     agent: ureq::Agent,
 }
@@ -2077,14 +2401,18 @@ impl BaiduOpenApi {
         }
     }
 
-    fn check_errno(val: &Value, label: &str) -> Result<(), String> {
+    fn check_errno_op(val: &Value, label: &str) -> Result<(), CloudOpError> {
         let errno = val.get("errno").and_then(Value::as_i64).unwrap_or(0);
         if errno != 0 {
             let msg = val
                 .get("errmsg")
                 .and_then(Value::as_str)
                 .unwrap_or("API error");
-            return Err(format!("百度网盘 {label} 返回错误 (errno={errno}): {msg}"));
+            let formatted = format!("百度网盘 {label} 返回错误 (errno={errno}): {msg}");
+            if errno == 111 {
+                return Err(CloudOpError::Unauthorized(formatted));
+            }
+            return Err(CloudOpError::Other(formatted));
         }
         Ok(())
     }
@@ -2108,18 +2436,22 @@ impl BaiduOpenApi {
             pages += 1;
             let start_s = start.to_string();
             let limit_s = limit.to_string();
-            let resp = self
-                .agent
-                .get(&url)
-                .query("method", "list")
-                .query("dir", dir_abs)
-                .query("start", &start_s)
-                .query("limit", &limit_s)
-                .query("access_token", &self.access_token)
-                .call()
-                .map_err(|e| format!("百度网盘目录列表请求失败: {e}"))?;
-            let val = read_bounded_json(resp, "Baidu Netdisk list")?;
-            Self::check_errno(&val, "list")?;
+            let val = self.auth.with_token(|token| {
+                let resp = self
+                    .agent
+                    .get(&url)
+                    .query("method", "list")
+                    .query("dir", dir_abs)
+                    .query("start", &start_s)
+                    .query("limit", &limit_s)
+                    .query("access_token", token)
+                    .call()
+                    .map_err(|e| map_ureq_cloud_err(e, "百度网盘目录列表请求失败"))?;
+                let parsed =
+                    read_bounded_json(resp, "Baidu Netdisk list").map_err(CloudOpError::Other)?;
+                Self::check_errno_op(&parsed, "list")?;
+                Ok(parsed)
+            })?;
             let items = val
                 .get("list")
                 .and_then(Value::as_array)
@@ -2176,7 +2508,7 @@ impl BaiduNetdiskClient {
                 mode: BaiduMode::WebDavBridge(Box::new(dav)),
             });
         }
-        let token = require_bearer_token(secret, "Baidu Netdisk")?;
+        let auth = CloudTokenManager::new(profile, secret, "Baidu Netdisk")?;
         let has_custom = !profile.api_endpoint.trim().is_empty() || !profile.host.trim().is_empty();
         let (api_base, allow_loopback) = resolve_api_base(profile, "https://pan.baidu.com")?;
         let upload_base = if has_custom {
@@ -2190,11 +2522,19 @@ impl BaiduNetdiskClient {
                 api_base,
                 upload_base,
                 base_path: normalize_remote_rel_path(&profile.base_path),
-                access_token: token,
+                auth,
                 allow_loopback,
                 agent: build_cloud_agent("pan.baidu.com"),
             })),
         })
+    }
+
+    /// Returns the client's current OAuth token state when operating in OpenAPI mode.
+    pub fn current_oauth_tokens(&self) -> Option<CloudOAuthTokenSet> {
+        match &self.mode {
+            BaiduMode::OpenApi(api) => Some(api.auth.snapshot()),
+            BaiduMode::WebDavBridge(_) => None,
+        }
     }
 }
 
@@ -2317,17 +2657,21 @@ impl RemoteBackend for BaiduNetdiskClient {
                 let meta_url = format!("{}/rest/2.0/xpan/multimedia", api.api_base);
                 validate_cloud_url(&meta_url, api.allow_loopback)?;
                 let fsids_param = format!("[{fs_id}]");
-                let resp = api
-                    .agent
-                    .get(&meta_url)
-                    .query("method", "filemetas")
-                    .query("fsids", &fsids_param)
-                    .query("dlink", "1")
-                    .query("access_token", &api.access_token)
-                    .call()
-                    .map_err(|e| format!("百度网盘获取下载链接失败: {e}"))?;
-                let val = read_bounded_json(resp, "Baidu Netdisk filemetas")?;
-                BaiduOpenApi::check_errno(&val, "filemetas")?;
+                let val = api.auth.with_token(|token| {
+                    let resp = api
+                        .agent
+                        .get(&meta_url)
+                        .query("method", "filemetas")
+                        .query("fsids", &fsids_param)
+                        .query("dlink", "1")
+                        .query("access_token", token)
+                        .call()
+                        .map_err(|e| map_ureq_cloud_err(e, "百度网盘获取下载链接失败"))?;
+                    let parsed = read_bounded_json(resp, "Baidu Netdisk filemetas")
+                        .map_err(CloudOpError::Other)?;
+                    BaiduOpenApi::check_errno_op(&parsed, "filemetas")?;
+                    Ok(parsed)
+                })?;
                 let dlink = val
                     .get("list")
                     .and_then(Value::as_array)
@@ -2336,14 +2680,16 @@ impl RemoteBackend for BaiduNetdiskClient {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "百度网盘未返回 dlink 下载地址".to_string())?;
                 validate_cloud_url(dlink, api.allow_loopback)?;
-                let req = api.agent.get(dlink).query("access_token", &api.access_token);
-                download_with_single_redirect(
-                    &api.agent,
-                    req,
-                    offset,
-                    api.allow_loopback,
-                    "Baidu Netdisk",
-                )
+                api.auth.with_token(|token| {
+                    let req = api.agent.get(dlink).query("access_token", token);
+                    download_with_single_redirect_op(
+                        &api.agent,
+                        req,
+                        offset,
+                        api.allow_loopback,
+                        "Baidu Netdisk",
+                    )
+                })
             }
         }
     }
@@ -2370,22 +2716,26 @@ impl RemoteBackend for BaiduNetdiskClient {
 
                 let pre_url = format!("{}/rest/2.0/xpan/file", api.api_base);
                 validate_cloud_url(&pre_url, api.allow_loopback)?;
-                let pre_resp = api
-                    .agent
-                    .post(&pre_url)
-                    .query("method", "precreate")
-                    .query("access_token", &api.access_token)
-                    .send_form(&[
-                        ("path", abs_path.as_str()),
-                        ("size", size_s.as_str()),
-                        ("isdir", "0"),
-                        ("autoinit", "1"),
-                        ("rtype", "3"),
-                        ("block_list", block_list_json.as_str()),
-                    ])
-                    .map_err(|e| format!("百度网盘预上传失败: {e}"))?;
-                let pre_val = read_bounded_json(pre_resp, "Baidu Netdisk precreate")?;
-                BaiduOpenApi::check_errno(&pre_val, "precreate")?;
+                let pre_val = api.auth.with_token(|token| {
+                    let pre_resp = api
+                        .agent
+                        .post(&pre_url)
+                        .query("method", "precreate")
+                        .query("access_token", token)
+                        .send_form(&[
+                            ("path", abs_path.as_str()),
+                            ("size", size_s.as_str()),
+                            ("isdir", "0"),
+                            ("autoinit", "1"),
+                            ("rtype", "3"),
+                            ("block_list", block_list_json.as_str()),
+                        ])
+                        .map_err(|e| map_ureq_cloud_err(e, "百度网盘预上传失败"))?;
+                    let parsed = read_bounded_json(pre_resp, "Baidu Netdisk precreate")
+                        .map_err(CloudOpError::Other)?;
+                    BaiduOpenApi::check_errno_op(&parsed, "precreate")?;
+                    Ok(parsed)
+                })?;
                 let upload_id = pre_val
                     .get("uploadid")
                     .and_then(Value::as_str)
@@ -2395,35 +2745,43 @@ impl RemoteBackend for BaiduNetdiskClient {
                 validate_cloud_url(&up_url, api.allow_loopback)?;
                 for (part_seq, chunk) in chunks.iter().enumerate() {
                     let seq_s = part_seq.to_string();
-                    api.agent
-                        .post(&up_url)
-                        .query("method", "upload")
-                        .query("type", "tmpfile")
-                        .query("path", &abs_path)
-                        .query("uploadid", upload_id)
-                        .query("partseq", &seq_s)
-                        .query("access_token", &api.access_token)
-                        .set("Content-Type", "application/octet-stream")
-                        .send_bytes(chunk)
-                        .map_err(|e| format!("百度网盘分片 #{part_seq} 上传失败: {e}"))?;
+                    api.auth.with_token(|token| {
+                        api.agent
+                            .post(&up_url)
+                            .query("method", "upload")
+                            .query("type", "tmpfile")
+                            .query("path", &abs_path)
+                            .query("uploadid", upload_id)
+                            .query("partseq", &seq_s)
+                            .query("access_token", token)
+                            .set("Content-Type", "application/octet-stream")
+                            .send_bytes(chunk)
+                            .map_err(|e| {
+                                map_ureq_cloud_err(e, &format!("百度网盘分片 #{part_seq} 上传失败"))
+                            })?;
+                        Ok(())
+                    })?;
                 }
 
-                let create_resp = api
-                    .agent
-                    .post(&pre_url)
-                    .query("method", "create")
-                    .query("access_token", &api.access_token)
-                    .send_form(&[
-                        ("path", abs_path.as_str()),
-                        ("size", size_s.as_str()),
-                        ("isdir", "0"),
-                        ("rtype", "3"),
-                        ("uploadid", upload_id),
-                        ("block_list", block_list_json.as_str()),
-                    ])
-                    .map_err(|e| format!("百度网盘提交文件失败: {e}"))?;
-                let create_val = read_bounded_json(create_resp, "Baidu Netdisk create")?;
-                BaiduOpenApi::check_errno(&create_val, "create")
+                api.auth.with_token(|token| {
+                    let create_resp = api
+                        .agent
+                        .post(&pre_url)
+                        .query("method", "create")
+                        .query("access_token", token)
+                        .send_form(&[
+                            ("path", abs_path.as_str()),
+                            ("size", size_s.as_str()),
+                            ("isdir", "0"),
+                            ("rtype", "3"),
+                            ("uploadid", upload_id),
+                            ("block_list", block_list_json.as_str()),
+                        ])
+                        .map_err(|e| map_ureq_cloud_err(e, "百度网盘提交文件失败"))?;
+                    let create_val = read_bounded_json(create_resp, "Baidu Netdisk create")
+                        .map_err(CloudOpError::Other)?;
+                    BaiduOpenApi::check_errno_op(&create_val, "create")
+                })
             }
         }
     }
@@ -2439,19 +2797,22 @@ impl RemoteBackend for BaiduNetdiskClient {
                 }
                 let url = format!("{}/rest/2.0/xpan/file", api.api_base);
                 validate_cloud_url(&url, api.allow_loopback)?;
-                let resp = api
-                    .agent
-                    .post(&url)
-                    .query("method", "create")
-                    .query("access_token", &api.access_token)
-                    .send_form(&[
-                        ("path", abs_path.as_str()),
-                        ("isdir", "1"),
-                        ("rtype", "0"),
-                    ])
-                    .map_err(|e| format!("百度网盘创建目录失败: {e}"))?;
-                let val = read_bounded_json(resp, "Baidu Netdisk create_dir")?;
-                BaiduOpenApi::check_errno(&val, "create_dir")
+                api.auth.with_token(|token| {
+                    let resp = api
+                        .agent
+                        .post(&url)
+                        .query("method", "create")
+                        .query("access_token", token)
+                        .send_form(&[
+                            ("path", abs_path.as_str()),
+                            ("isdir", "1"),
+                            ("rtype", "0"),
+                        ])
+                        .map_err(|e| map_ureq_cloud_err(e, "百度网盘创建目录失败"))?;
+                    let val = read_bounded_json(resp, "Baidu Netdisk create_dir")
+                        .map_err(CloudOpError::Other)?;
+                    BaiduOpenApi::check_errno_op(&val, "create_dir")
+                })
             }
         }
     }
@@ -2469,16 +2830,19 @@ impl RemoteBackend for BaiduNetdiskClient {
                 validate_cloud_url(&url, api.allow_loopback)?;
                 let filelist =
                     serde_json::to_string(&[&abs_path]).map_err(|e| e.to_string())?;
-                let resp = api
-                    .agent
-                    .post(&url)
-                    .query("method", "filemanager")
-                    .query("opera", "delete")
-                    .query("access_token", &api.access_token)
-                    .send_form(&[("async", "0"), ("filelist", filelist.as_str())])
-                    .map_err(|e| format!("百度网盘删除失败: {e}"))?;
-                let val = read_bounded_json(resp, "Baidu Netdisk delete")?;
-                BaiduOpenApi::check_errno(&val, "delete")
+                api.auth.with_token(|token| {
+                    let resp = api
+                        .agent
+                        .post(&url)
+                        .query("method", "filemanager")
+                        .query("opera", "delete")
+                        .query("access_token", token)
+                        .send_form(&[("async", "0"), ("filelist", filelist.as_str())])
+                        .map_err(|e| map_ureq_cloud_err(e, "百度网盘删除失败"))?;
+                    let val = read_bounded_json(resp, "Baidu Netdisk delete")
+                        .map_err(CloudOpError::Other)?;
+                    BaiduOpenApi::check_errno_op(&val, "delete")
+                })
             }
         }
     }
@@ -2523,16 +2887,19 @@ impl RemoteBackend for BaiduNetdiskClient {
                     )
                 };
                 let filelist = serde_json::to_string(&filelist_val).map_err(|e| e.to_string())?;
-                let resp = api
-                    .agent
-                    .post(&url)
-                    .query("method", "filemanager")
-                    .query("opera", opera)
-                    .query("access_token", &api.access_token)
-                    .send_form(&[("async", "0"), ("filelist", filelist.as_str())])
-                    .map_err(|e| format!("百度网盘重命名/移动失败: {e}"))?;
-                let val = read_bounded_json(resp, "Baidu Netdisk rename")?;
-                BaiduOpenApi::check_errno(&val, opera)
+                api.auth.with_token(|token| {
+                    let resp = api
+                        .agent
+                        .post(&url)
+                        .query("method", "filemanager")
+                        .query("opera", opera)
+                        .query("access_token", token)
+                        .send_form(&[("async", "0"), ("filelist", filelist.as_str())])
+                        .map_err(|e| map_ureq_cloud_err(e, "百度网盘重命名/移动失败"))?;
+                    let val = read_bounded_json(resp, "Baidu Netdisk rename")
+                        .map_err(CloudOpError::Other)?;
+                    BaiduOpenApi::check_errno_op(&val, opera)
+                })
             }
         }
     }
@@ -2912,5 +3279,276 @@ mod tests {
         assert_eq!(client.read_bytes("doc.txt").unwrap(), b"gdrive-ok");
         client.write_bytes("new.txt", b"hello").unwrap();
         client.delete_path("doc.txt", false).unwrap();
+    }
+
+    #[test]
+    fn onedrive_silent_refresh_retries_once_on_http_401() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let parts: Vec<&str> = first.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let (method, target) = (parts[0], parts[1]);
+                let mut content_len = 0usize;
+                let mut auth_hdr = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("Authorization") {
+                            auth_hdr = v.trim().to_string();
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut sock = stream;
+                if method == "POST" && target == "/oauth/token" {
+                    let json = r#"{"access_token":"fresh-od-token","refresh_token":"rotated-od-refresh","expires_in":3600,"token_type":"Bearer"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if auth_hdr != "Bearer fresh-od-token" {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let json = r#"{"value":[{"name":"after_refresh.txt","size":5,"lastModifiedDateTime":"2026-12-28T10:00:00Z"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let profile = RemoteProfile {
+            id: "od-refresh".into(),
+            name: "OneDrive AutoRefresh".into(),
+            protocol: RemoteProtocol::OneDrive,
+            api_endpoint: base_url.clone(),
+            oauth_client_id: "od-client-id".into(),
+            use_tls: false,
+            ..Default::default()
+        };
+        let secret = RemoteSecret {
+            access_token: "stale-od-token".into(),
+            refresh_token: "initial-od-refresh".into(),
+            oauth_token_endpoint: format!("{base_url}/oauth/token"),
+            ..Default::default()
+        };
+
+        let client = OneDriveClient::new(&profile, &secret).unwrap();
+        let entries = client.list_recursive("", None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, "after_refresh.txt");
+
+        let snap = client.current_oauth_tokens();
+        assert_eq!(snap.access_token, "fresh-od-token");
+        assert_eq!(snap.refresh_token.as_deref(), Some("rotated-od-refresh"));
+        assert!(snap.expires_at_ms.unwrap() > now_epoch_ms());
+    }
+
+    #[test]
+    fn dropbox_proactive_silent_refresh_triggers_within_60s_of_expiry() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(3).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let parts: Vec<&str> = first.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let target = parts[1];
+                let mut content_len = 0usize;
+                let mut auth_hdr = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("Authorization") {
+                            auth_hdr = v.trim().to_string();
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut sock = stream;
+                if target == "/oauth2/token" {
+                    let json = r#"{"access_token":"proactive-dbx-token","expires_in":7200,"token_type":"bearer"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if target.ends_with("/files/list_folder")
+                    && auth_hdr == "Bearer proactive-dbx-token"
+                {
+                    let json = r#"{"entries":[{"path_display":"/proactive.txt",".tag":"file","size":3,"server_modified":"2026-12-28T10:00:00Z"}],"has_more":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let profile = RemoteProfile {
+            id: "dbx-proactive".into(),
+            name: "Dropbox Proactive".into(),
+            protocol: RemoteProtocol::Dropbox,
+            api_endpoint: base_url.clone(),
+            use_tls: false,
+            ..Default::default()
+        };
+        let secret = RemoteSecret {
+            access_token: "expiring-soon-token".into(),
+            refresh_token: "dbx-ref-1".into(),
+            token_expires_at_ms: Some(now_epoch_ms().saturating_add(15_000)),
+            oauth_client_id: "dbx-cid-1".into(),
+            oauth_client_secret: "dbx-secret-1".into(),
+            oauth_token_endpoint: format!("{base_url}/oauth2/token"),
+            ..Default::default()
+        };
+
+        let client = DropboxClient::new(&profile, &secret).unwrap();
+        let res = client.test_connection("").unwrap();
+        assert!(res.ok);
+        assert_eq!(res.sample_entries, 1);
+        assert_eq!(
+            client.current_oauth_tokens().access_token,
+            "proactive-dbx-token"
+        );
+    }
+
+    #[test]
+    fn baidu_silent_refresh_retries_on_errno_111() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let parts: Vec<&str> = first.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let (method, target) = (parts[0], parts[1]);
+                let mut content_len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut body);
+                }
+                let mut sock = stream;
+                if method == "POST" && target == "/oauth/2.0/token" {
+                    let json = r#"{"access_token":"fresh-bd-token","refresh_token":"fresh-bd-ref","expires_in":2592000}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else if target.contains("access_token=fresh-bd-token") {
+                    let json = r#"{"errno":0,"list":[{"fs_id":101,"server_filename":"synced.txt","isdir":0,"size":12,"server_mtime":1735380000}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                } else {
+                    let json = r#"{"errno":111,"errmsg":"Access token expired"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json.len(),
+                        json
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let profile = RemoteProfile {
+            id: "bd-refresh".into(),
+            name: "Baidu Refresh".into(),
+            protocol: RemoteProtocol::BaiduNetdisk,
+            api_endpoint: base_url.clone(),
+            oauth_client_id: "bd-app-key".into(),
+            use_tls: false,
+            ..Default::default()
+        };
+        let secret = RemoteSecret {
+            access_token: "expired-bd-token".into(),
+            refresh_token: "old-bd-ref".into(),
+            oauth_client_secret: "bd-secret-key".into(),
+            oauth_token_endpoint: format!("{base_url}/oauth/2.0/token"),
+            ..Default::default()
+        };
+
+        let client = BaiduNetdiskClient::new(&profile, &secret).unwrap();
+        let entries = client.list_recursive("", None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].rel_path, "synced.txt");
+        assert_eq!(
+            client.current_oauth_tokens().unwrap().access_token,
+            "fresh-bd-token"
+        );
     }
 }
