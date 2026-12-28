@@ -287,7 +287,7 @@ fn read_local_file_bounded(path: &Path) -> CoreResult<Vec<u8>> {
     }
     let mut file = File::open(path)?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.by_ref()
+    Read::by_ref(&mut file)
         .take(MAX_REMOTE_FILE_BYTES + 1)
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_REMOTE_FILE_BYTES {
@@ -368,7 +368,7 @@ fn write_local_staging_and_commit(
     // Compute full SHA-256 across the complete reassembled file on disk before commit.
     file.seek(SeekFrom::Start(0))?;
     let mut full_bytes = Vec::new();
-    file.by_ref()
+    Read::by_ref(&mut file)
         .take(MAX_REMOTE_FILE_BYTES + 1)
         .read_to_end(&mut full_bytes)?;
     drop(file);
