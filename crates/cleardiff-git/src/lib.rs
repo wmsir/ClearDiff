@@ -1161,12 +1161,12 @@ size 123456
         assert_eq!(lfs_file.lfs_size, Some(123_456));
 
         // Submodule status parser covers all four status prefixes
-        let sample = "\
- 0123456789abcdef0123456789abcdef01234567 libs/clean (v1.2.3)
--fedcba9876543210fedcba9876543210fedcba98 libs/uninit
-+1111111111111111111111111111111111111111 libs/dirty (heads/dev)
-U2222222222222222222222222222222222222222 libs/conflict
-";
+        let sample = concat!(
+            " 0123456789abcdef0123456789abcdef01234567 libs/clean (v1.2.3)\n",
+            "-fedcba9876543210fedcba9876543210fedcba98 libs/uninit\n",
+            "+1111111111111111111111111111111111111111 libs/dirty (heads/dev)\n",
+            "U2222222222222222222222222222222222222222 libs/conflict\n",
+        );
         let subs = repo::parse_submodule_status(sample);
         assert_eq!(subs.len(), 4);
         assert_eq!(subs[0].status, "clean");
