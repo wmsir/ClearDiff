@@ -509,6 +509,9 @@ pub fn compare_sides_with_remote(
     compare_sides_with_remote_cancellable(left, right, options, None, None)
 }
 
+/// Progress callback invoked with `(processed_count, rel_path)` during remote compare, copy, or sync.
+pub type RemoteProgressCallback<'a> = &'a dyn Fn(u64, &str);
+
 /// Cancellable & progress-reporting variant of [`compare_sides_with_remote`].
 /// Checks `cancel_flag` throughout scanning and file comparison and reports `(processed_count, rel_path)`
 /// via `on_progress`.
@@ -517,7 +520,7 @@ pub fn compare_sides_with_remote_cancellable(
     right: SideSource,
     options: &FolderCompareOptions,
     cancel_flag: Option<Arc<AtomicBool>>,
-    on_progress: Option<&dyn Fn(u64, &str)>,
+    on_progress: Option<RemoteProgressCallback<'_>>,
 ) -> Result<FolderCompareResult, String> {
     if is_cancelled(&cancel_flag) {
         return Err(CANCELLED_ERR.into());
@@ -846,7 +849,7 @@ pub fn copy_remote_recursive(
     src: &SideSource,
     dst: &SideSource,
     cancel_flag: Option<Arc<AtomicBool>>,
-    on_progress: Option<&dyn Fn(u64, &str)>,
+    on_progress: Option<RemoteProgressCallback<'_>>,
 ) -> Result<RemoteRecursiveCopyReport, String> {
     if is_cancelled(&cancel_flag) {
         return Err(CANCELLED_ERR.into());
@@ -1146,7 +1149,7 @@ pub fn execute_remote_folder_sync(
     items: &[SyncActionItem],
     options: &RemoteFolderSyncOptions,
     cancel_flag: Option<Arc<AtomicBool>>,
-    on_progress: Option<&dyn Fn(u64, &str)>,
+    on_progress: Option<RemoteProgressCallback<'_>>,
 ) -> Result<SyncExecutionReport, String> {
     if is_cancelled(&cancel_flag) {
         return Err(CANCELLED_ERR.into());

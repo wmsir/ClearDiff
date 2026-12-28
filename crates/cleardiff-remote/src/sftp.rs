@@ -1276,37 +1276,27 @@ pub fn parse_ssh_config_str_for_host(content: &str, host: &str) -> Option<SshCon
             "match" => {
                 active = false;
             }
-            "hostname" if active => {
-                if hint.hostname.is_none() {
-                    hint.hostname = Some(val.trim_matches('"').to_string());
+            "hostname" if active && hint.hostname.is_none() => {
+                hint.hostname = Some(val.trim_matches('"').to_string());
+                matched_any_directive = true;
+            }
+            "user" if active && hint.user.is_none() => {
+                hint.user = Some(val.trim_matches('"').to_string());
+                matched_any_directive = true;
+            }
+            "port" if active && hint.port.is_none() => {
+                if let Ok(p) = val.trim_matches('"').parse::<u16>() {
+                    hint.port = Some(p);
                     matched_any_directive = true;
                 }
             }
-            "user" if active => {
-                if hint.user.is_none() {
-                    hint.user = Some(val.trim_matches('"').to_string());
-                    matched_any_directive = true;
-                }
+            "identityfile" if active && hint.identity_file.is_none() => {
+                hint.identity_file = Some(expand_ssh_tilde(val));
+                matched_any_directive = true;
             }
-            "port" if active => {
-                if hint.port.is_none() {
-                    if let Ok(p) = val.trim_matches('"').parse::<u16>() {
-                        hint.port = Some(p);
-                        matched_any_directive = true;
-                    }
-                }
-            }
-            "identityfile" if active => {
-                if hint.identity_file.is_none() {
-                    hint.identity_file = Some(expand_ssh_tilde(val));
-                    matched_any_directive = true;
-                }
-            }
-            "proxyjump" if active => {
-                if hint.proxy_jump.is_none() {
-                    hint.proxy_jump = Some(val.trim_matches('"').to_string());
-                    matched_any_directive = true;
-                }
+            "proxyjump" if active && hint.proxy_jump.is_none() => {
+                hint.proxy_jump = Some(val.trim_matches('"').to_string());
+                matched_any_directive = true;
             }
             _ => {}
         }

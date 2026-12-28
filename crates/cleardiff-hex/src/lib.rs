@@ -1748,7 +1748,7 @@ fn parse_pdf_structure(
             if let Some(kpos) = tslice.find(key) {
                 let after = tslice[kpos + key.len()..].trim_start();
                 let val_end = after
-                    .find(|c: char| c == '/' || c == '>' || c == '\r' || c == '\n')
+                    .find(['/', '>', '\r', '\n'])
                     .unwrap_or(after.len().min(40));
                 let val = after[..val_end].trim();
                 if !val.is_empty() {

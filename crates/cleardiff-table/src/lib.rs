@@ -2598,7 +2598,7 @@ fn apply_structural_edits_to_xlsx(
     for edit in edits {
         match edit {
             TableStructuralEdit::UpdateCell { row, col, value } => {
-                if *row >= MAX_TABLE_ROWS + 1 {
+                if *row > MAX_TABLE_ROWS {
                     return Err(CoreError::InvalidInput(format!(
                         "行索引 {row} 超出上限 {MAX_TABLE_ROWS}"
                     )));
@@ -2631,7 +2631,7 @@ fn apply_structural_edits_to_xlsx(
                         "插入行位置 {at_row} 超出当前行数 {max_row}"
                     )));
                 }
-                if max_row >= MAX_TABLE_ROWS + 1 {
+                if max_row > MAX_TABLE_ROWS {
                     return Err(CoreError::FileTooLarge(format!(
                         "表格行数超过编辑上限 {MAX_TABLE_ROWS} 行"
                     )));
