@@ -496,10 +496,9 @@ pub fn apply_hex_edits(path: &Path, ops: &[HexEditOp]) -> CoreResult<HexEditResu
             clean_display_path(path)
         )));
     }
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let mut data = Vec::with_capacity((meta.len() as usize).min(16 * 1024 * 1024));
-    file.by_ref()
-        .take(MAX_HEX_EDIT_FILE_BYTES.saturating_add(1))
+    file.take(MAX_HEX_EDIT_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut data)?;
     if data.len() as u64 > MAX_HEX_EDIT_FILE_BYTES {
         return Err(CoreError::FileTooLarge(format!(
