@@ -1,0 +1,42 @@
+{
+  "schemaVersion": "1.0",
+  "appId": "cn.fwpt.cleardiff",
+  "appName": "明镜比对 ClearDiff",
+  "version": "__VERSION__",
+  "architecture": "__ARCH__",
+  "vendor": "fwpt.cn",
+  "homepage": "https://fwpt.cn/cleardiff.html",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "category": "Development",
+  "targetOs": [
+    "KylinOS Desktop V10 SP1",
+    "KylinOS Desktop V11"
+  ],
+  "security": {
+    "kysecMode": "enforce-compatible",
+    "requiresRoot": false,
+    "networkAccess": "optional-update-check-and-remote-compare",
+    "offlineCapable": true,
+    "permissions": [
+      "filesystem:user-selected",
+      "clipboard:read-write",
+      "notifications:basic"
+    ],
+    "signature": {
+      "algorithm": "SHA-256",
+      "status": "__SIGN_STATUS__",
+      "signedBy": "fwpt.cn"
+    }
+  },
+  "artifacts": [
+    {
+      "path": "/opt/apps/cn.fwpt.cleardiff/files/bin/ClearDiff",
+      "role": "main-executable",
+      "sha256": "__BINARY_SHA256__"
+    },
+    {
+      "path": "/usr/share/applications/cn.fwpt.cleardiff.desktop",
+      "role": "desktop-entry"
+    }
+  ]
+}

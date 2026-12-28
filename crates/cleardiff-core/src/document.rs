@@ -27,11 +27,17 @@ static ACTIVE_PDF_WORKERS: AtomicUsize = AtomicUsize::new(0);
 /// Machine-detectable prefix included in parse errors when an encrypted PDF needs a password.
 pub const PDF_ENCRYPTED_ERROR_TAG: &str = "[CLEARDIFF_PDF_ENCRYPTED]";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct DocumentExtractOptions {
     pub pdf_password: Option<String>,
     pub pdf_timeout_secs: u64,
     pub include_comments_and_headers: bool,
+    pub include_formatting: bool,
+    pub include_media_manifest: bool,
+    pub enable_ocr_fallback: bool,
+    pub ocr_language: Option<String>,
+    pub ocr_binary_path: Option<String>,
 }
 
 impl Default for DocumentExtractOptions {
@@ -40,6 +46,11 @@ impl Default for DocumentExtractOptions {
             pdf_password: None,
             pdf_timeout_secs: DEFAULT_PDF_TIMEOUT_SECS,
             include_comments_and_headers: true,
+            include_formatting: false,
+            include_media_manifest: false,
+            enable_ocr_fallback: false,
+            ocr_language: None,
+            ocr_binary_path: None,
         }
     }
 }
@@ -91,14 +102,9 @@ pub fn extract_document_bytes_with_options(
         return Ok(None);
     };
     let text = match format_id {
-        "docx" => extract_ooxml_package(
-            raw,
-            "word/document.xml",
-            false,
-            opts.include_comments_and_headers,
-        )?,
+        "docx" => extract_ooxml_package(raw, "word/document.xml", false, opts)?,
         "doc" => extract_legacy_doc(raw)?,
-        "pptx" => extract_ooxml_package(raw, "", true, opts.include_comments_and_headers)?,
+        "pptx" => extract_ooxml_package(raw, "", true, opts)?,
         "ppt" => extract_legacy_ppt(raw)?,
         "odt" | "odp" => extract_odf_package(raw)?,
         "rtf" => extract_rtf(raw)?,
@@ -109,10 +115,14 @@ pub fn extract_document_bytes_with_options(
             )))
         }
     };
-    Ok(Some(finish_text(format_id, text)))
+    Ok(Some(finish_text(format_id, text, opts)))
 }
 
-fn finish_text(format_id: &'static str, raw: String) -> ExtractedDocument {
+fn finish_text(
+    format_id: &'static str,
+    raw: String,
+    opts: &DocumentExtractOptions,
+) -> ExtractedDocument {
     let mut text = normalize_extracted(&raw);
     if text.chars().count() > MAX_EXTRACTED_CHARS {
         text = text.chars().take(MAX_EXTRACTED_CHARS).collect();
@@ -120,8 +130,23 @@ fn finish_text(format_id: &'static str, raw: String) -> ExtractedDocument {
     }
     ExtractedDocument {
         format_id,
-        note: note_for(format_id),
+        note: note_for_with_options(format_id, opts),
         text,
+    }
+}
+
+fn note_for_with_options(format_id: &str, opts: &DocumentExtractOptions) -> String {
+    match format_id {
+        "docx" if opts.include_formatting || opts.include_media_manifest => {
+            "Word 富格式比对（含标题层级、样式变更、合并单元格结构与嵌入媒体清单，按接受修订处理） / Word rich diff (headings, styles, merged table cells & embedded media manifest; revisions accepted)".into()
+        }
+        "pptx" if opts.include_formatting || opts.include_media_manifest => {
+            "演示文稿富格式比对（含幻灯片标题、样式变更、合并表格与嵌入媒体清单） / Slide rich diff (titles, styles, merged tables & embedded media manifest)".into()
+        }
+        "pdf" if opts.enable_ocr_fallback => {
+            "PDF 文本层提取（支持密码解密与本地离线 OCR 扫描件兜底） / PDF text layer (supports password decryption & local offline OCR fallback for scans)".into()
+        }
+        _ => note_for(format_id),
     }
 }
 
@@ -159,12 +184,73 @@ fn normalize_extracted(text: &str) -> String {
     out.trim().to_string()
 }
 
+const MAX_TOTAL_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
+
+fn extract_ooxml_with_mode(xml: &str, include_formatting: bool) -> String {
+    if include_formatting {
+        extract_ooxml_rich(xml)
+    } else {
+        extract_ooxml(xml)
+    }
+}
+
+fn collect_ooxml_media_manifest(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    media_prefix: &str,
+) -> CoreResult<Vec<String>> {
+    let prefix_lower = media_prefix.to_ascii_lowercase();
+    let mut matched: Vec<(String, usize)> = Vec::new();
+    for i in 0..archive.len() {
+        let Some(raw_name) = archive.name_for_index(i) else {
+            continue;
+        };
+        let norm = raw_name.replace('\\', "/");
+        if norm.ends_with('/') {
+            continue;
+        }
+        let lower = norm.to_ascii_lowercase();
+        if lower.starts_with(&prefix_lower) && norm.len() > prefix_lower.len() {
+            matched.push((norm, i));
+        }
+    }
+    matched.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut lines = Vec::with_capacity(matched.len());
+    let mut total_media_bytes = 0u64;
+    for (norm, idx) in matched {
+        let remaining = MAX_TOTAL_MEDIA_BYTES.saturating_sub(total_media_bytes);
+        let bytes = {
+            let mut file = archive.by_index(idx).map_err(zip_err)?;
+            read_limited(&mut file, &norm, remaining)?
+        };
+        total_media_bytes = total_media_bytes.saturating_add(bytes.len() as u64);
+        let full_hash = crate::sha256_hex(&bytes);
+        let prefix16 = &full_hash[..16];
+        lines.push(format!("[Media] {norm} ({}B, sha256={prefix16})", bytes.len()));
+    }
+    Ok(lines)
+}
+
+fn append_media_manifest(out: &mut String, manifest: &[String]) {
+    if manifest.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str("--- Embedded Media ---\n");
+    out.push_str(&manifest.join("\n"));
+}
+
 fn extract_ooxml_package(
     raw: &[u8],
     single: &str,
     slides: bool,
-    include_extras: bool,
+    opts: &DocumentExtractOptions,
 ) -> CoreResult<String> {
+    let include_extras = opts.include_comments_and_headers;
+    let include_formatting = opts.include_formatting;
+    let include_media_manifest = opts.include_media_manifest;
     let mut archive = open_zip(raw)?;
     let mut total_xml_bytes = 0u64;
     if slides {
@@ -200,7 +286,8 @@ fn extract_ooxml_package(
             };
             total_xml_bytes = total_xml_bytes.saturating_add(bytes.len() as u64);
             let xml = String::from_utf8_lossy(&bytes);
-            let mut slide_text = normalize_extracted(&extract_ooxml(&xml));
+            let mut slide_text =
+                normalize_extracted(&extract_ooxml_with_mode(&xml, include_formatting));
             if include_extras {
                 let notes_name = format!("ppt/notesSlides/notesSlide{slide_num}.xml");
                 if let Some(&notes_idx) = name_to_idx.get(&notes_name) {
@@ -210,8 +297,9 @@ fn extract_ooxml_package(
                         read_limited(&mut nf, &notes_name, rem)?
                     };
                     total_xml_bytes = total_xml_bytes.saturating_add(notes_bytes.len() as u64);
-                    let notes_txt = normalize_extracted(&extract_ooxml(
+                    let notes_txt = normalize_extracted(&extract_ooxml_with_mode(
                         &String::from_utf8_lossy(&notes_bytes),
+                        include_formatting,
                     ));
                     if !notes_txt.is_empty() {
                         if !slide_text.is_empty() {
@@ -234,6 +322,10 @@ fn extract_ooxml_package(
                 }
             }
         }
+        if include_media_manifest {
+            let manifest = collect_ooxml_media_manifest(&mut archive, "ppt/media/")?;
+            append_media_manifest(&mut out, &manifest);
+        }
         return Ok(out);
     }
     let xml = read_zip_named(&mut archive, single, &mut total_xml_bytes)?.ok_or_else(|| {
@@ -241,7 +333,10 @@ fn extract_ooxml_package(
             "压缩包中缺少 {single} / Office package is missing {single}"
         ))
     })?;
-    let mut out = normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&xml)));
+    let mut out = normalize_extracted(&extract_ooxml_with_mode(
+        &String::from_utf8_lossy(&xml),
+        include_formatting,
+    ));
     if include_extras && single.eq_ignore_ascii_case("word/document.xml") {
         let mut header_names = Vec::new();
         let mut footer_names = Vec::new();
@@ -262,7 +357,10 @@ fn extract_ooxml_package(
         let mut headers_txt = Vec::new();
         for hn in &header_names {
             if let Some(b) = read_zip_named(&mut archive, hn, &mut total_xml_bytes)? {
-                let t = normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&b)));
+                let t = normalize_extracted(&extract_ooxml_with_mode(
+                    &String::from_utf8_lossy(&b),
+                    include_formatting,
+                ));
                 if !t.is_empty() {
                     headers_txt.push(t);
                 }
@@ -276,7 +374,10 @@ fn extract_ooxml_package(
         let mut footers_txt = Vec::new();
         for fn_name in &footer_names {
             if let Some(b) = read_zip_named(&mut archive, fn_name, &mut total_xml_bytes)? {
-                let t = normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&b)));
+                let t = normalize_extracted(&extract_ooxml_with_mode(
+                    &String::from_utf8_lossy(&b),
+                    include_formatting,
+                ));
                 if !t.is_empty() {
                     footers_txt.push(t);
                 }
@@ -290,13 +391,19 @@ fn extract_ooxml_package(
         if let Some(comments_bytes) =
             read_zip_named(&mut archive, "word/comments.xml", &mut total_xml_bytes)?
         {
-            let comments_txt =
-                normalize_extracted(&extract_ooxml(&String::from_utf8_lossy(&comments_bytes)));
+            let comments_txt = normalize_extracted(&extract_ooxml_with_mode(
+                &String::from_utf8_lossy(&comments_bytes),
+                include_formatting,
+            ));
             if !comments_txt.is_empty() {
                 out.push_str("\n\n--- Comments ---\n");
                 out.push_str(&comments_txt);
             }
         }
+    }
+    if include_media_manifest && single.eq_ignore_ascii_case("word/document.xml") {
+        let manifest = collect_ooxml_media_manifest(&mut archive, "word/media/")?;
+        append_media_manifest(&mut out, &manifest);
     }
     Ok(out)
 }
@@ -575,6 +682,746 @@ fn extract_ooxml(xml: &str) -> String {
             let (inner, next) = take_until_close_t(rest);
             rest = next;
             out.push_str(&plain_inner(inner));
+        }
+    }
+    out
+}
+
+fn find_xml_attr(tag_raw: &str, local_key: &str) -> Option<String> {
+    let bytes = tag_raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < len && bytes[i] == b'/' {
+        return None;
+    }
+    // Skip tag name
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < len && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name_end = i;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < len && bytes[i] != quote {
+            i += 1;
+        }
+        let val_end = i;
+        if i < len && bytes[i] == quote {
+            i += 1;
+        }
+        let attr_name = &tag_raw[name_start..name_end];
+        let attr_local = attr_name.rsplit(':').next().unwrap_or(attr_name);
+        if attr_local == local_key {
+            return Some(xml_unescape(&tag_raw[val_start..val_end]));
+        }
+    }
+    None
+}
+
+fn parse_ooxml_bool_default_true(tag_raw: &str) -> bool {
+    match find_xml_attr(tag_raw, "val") {
+        None => true,
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "none"
+        ),
+    }
+}
+
+fn parse_ooxml_heading_style(val: &str) -> Option<u8> {
+    let trimmed = val.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "title" {
+        return Some(1);
+    }
+    if lower == "subtitle" {
+        return Some(2);
+    }
+    if let Some(rest) = lower.strip_prefix("heading") {
+        let num = rest.trim_start_matches([' ', '-', '_']);
+        if num.len() == 1 {
+            let b = num.as_bytes()[0];
+            if (b'1'..=b'6').contains(&b) {
+                return Some(b - b'0');
+            }
+        }
+    }
+    if lower.len() == 2 && lower.starts_with('h') {
+        let b = lower.as_bytes()[1];
+        if (b'1'..=b'6').contains(&b) {
+            return Some(b - b'0');
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix("标题") {
+        let num = rest.trim_start_matches([' ', '-', '_']);
+        if num.len() == 1 {
+            let b = num.as_bytes()[0];
+            if (b'1'..=b'6').contains(&b) {
+                return Some(b - b'0');
+            }
+        }
+    }
+    None
+}
+
+fn normalize_ooxml_align(val: &str) -> Option<&'static str> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "left" | "start" | "l" => Some("left"),
+        "center" | "ctr" => Some("center"),
+        "right" | "end" | "r" => Some("right"),
+        "both" | "distribute" | "justify" | "just" | "dist" => Some("justify"),
+        _ => None,
+    }
+}
+
+fn normalize_ooxml_hex_color(val: &str) -> Option<String> {
+    let cleaned = val.trim().trim_start_matches('#');
+    if cleaned.len() == 6 && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("#{}", cleaned.to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+fn format_tenths_pt(tenths: u32) -> String {
+    if tenths.is_multiple_of(10) {
+        format!("{}pt", tenths / 10)
+    } else {
+        format!("{}.{}pt", tenths / 10, tenths % 10)
+    }
+}
+
+#[derive(Default)]
+struct CellMergeState {
+    colspan: Option<u32>,
+    vmerge: Option<&'static str>,
+    markers_emitted: bool,
+}
+
+impl CellMergeState {
+    fn format_markers(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(cs) = self.colspan {
+            if cs > 1 {
+                parts.push(format!("[colspan={cs}]"));
+            }
+        }
+        if let Some(vm) = self.vmerge {
+            parts.push(format!("[vMerge={vm}]"));
+        }
+        parts.join(" ")
+    }
+}
+
+#[derive(Default, Clone)]
+struct RunStyle {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    font: Option<String>,
+    size_tenths_pt: Option<u32>,
+    color: Option<String>,
+}
+
+impl RunStyle {
+    fn format(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if self.bold {
+            parts.push("bold".into());
+        }
+        if self.italic {
+            parts.push("italic".into());
+        }
+        if self.underline {
+            parts.push("underline".into());
+        }
+        if self.strike {
+            parts.push("strike".into());
+        }
+        if let Some(ref font) = self.font {
+            if !font.is_empty() {
+                parts.push(format!("font={font}"));
+            }
+        }
+        if let Some(sz) = self.size_tenths_pt {
+            if sz > 0 {
+                parts.push(format!("size={}", format_tenths_pt(sz)));
+            }
+        }
+        if let Some(ref color) = self.color {
+            parts.push(format!("color={color}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParagraphState {
+    heading: Option<u8>,
+    align: Option<&'static str>,
+    indent_tenths_pt: Option<u32>,
+    buf: String,
+    active_style: Option<String>,
+    has_visible_text: bool,
+}
+
+fn apply_pptx_ppr_attrs(tag_raw: &str, para: &mut ParagraphState) {
+    if let Some(algn) = find_xml_attr(tag_raw, "algn") {
+        if let Some(norm) = normalize_ooxml_align(&algn) {
+            para.align = Some(norm);
+        }
+    }
+    let indent_emu = find_xml_attr(tag_raw, "marL")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            find_xml_attr(tag_raw, "indent")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|&v| v > 0)
+        });
+    if let Some(emu) = indent_emu {
+        let tenths = ((emu as u64).saturating_mul(10).saturating_add(6350) / 12_700) as u32;
+        if tenths > 0 {
+            para.indent_tenths_pt = Some(tenths);
+        }
+    }
+}
+
+fn apply_pptx_rpr_attrs(tag_raw: &str, run: &mut RunStyle) {
+    if let Some(b) = find_xml_attr(tag_raw, "b") {
+        run.bold = matches!(b.trim().to_ascii_lowercase().as_str(), "1" | "true");
+    }
+    if let Some(i) = find_xml_attr(tag_raw, "i") {
+        run.italic = matches!(i.trim().to_ascii_lowercase().as_str(), "1" | "true");
+    }
+    if let Some(u) = find_xml_attr(tag_raw, "u") {
+        let low = u.trim().to_ascii_lowercase();
+        run.underline = !low.is_empty() && low != "none" && low != "0" && low != "false";
+    }
+    if let Some(s) = find_xml_attr(tag_raw, "strike") {
+        let low = s.trim().to_ascii_lowercase();
+        run.strike = !low.is_empty() && low != "nostrike" && low != "none" && low != "0";
+    }
+    if let Some(sz) = find_xml_attr(tag_raw, "sz") {
+        if let Ok(hundredths) = sz.trim().parse::<u32>() {
+            if hundredths > 0 {
+                run.size_tenths_pt = Some(hundredths.saturating_add(5) / 10);
+            }
+        }
+    }
+}
+
+/// Rich WordprocessingML / DrawingML extraction emitting deterministic heading, alignment/indent,
+/// run-style, and table-merge (`colspan`/`vMerge`) annotations. Mirrors `ui/src/utils/documentText.ts`.
+#[allow(clippy::cognitive_complexity)]
+fn extract_ooxml_rich(xml: &str) -> String {
+    let mut out = String::new();
+    let mut rest = xml.trim_start_matches('\u{feff}');
+    let mut del_depth = 0i32;
+    let mut fallback_depth = 0i32;
+    let mut shape_depth = 0i32;
+    let mut shape_heading: Option<u8> = None;
+    let mut cell_stack: Vec<CellMergeState> = Vec::new();
+    let mut in_tc_pr = false;
+    let mut in_para = false;
+    let mut in_p_pr = false;
+    let mut in_run = false;
+    let mut in_r_pr = false;
+    let mut in_solid_fill = false;
+    let mut para = ParagraphState::default();
+    let mut current_run = RunStyle::default();
+    const MAX_OUT_BYTES: usize = MAX_EXTRACTED_CHARS * 4;
+
+    while !rest.is_empty() {
+        if out.len() >= MAX_OUT_BYTES {
+            break;
+        }
+        if rest.starts_with("<!--") {
+            if let Some(end) = rest.find("-->") {
+                rest = &rest[end + 3..];
+                continue;
+            }
+            break;
+        }
+        if rest.starts_with("<![CDATA[") {
+            if let Some(end) = rest[9..].find("]]>") {
+                rest = &rest[9 + end + 3..];
+                continue;
+            }
+            break;
+        }
+        if !rest.starts_with('<') {
+            let end = rest.find('<').unwrap_or(rest.len());
+            rest = &rest[end..];
+            continue;
+        }
+        let Some((raw, after)) = split_tag(rest) else {
+            break;
+        };
+        rest = after;
+        if raw.starts_with('?') || raw.starts_with('!') {
+            continue;
+        }
+        let tag = parse_tag(raw);
+        if tag.local == "del" {
+            if tag.closing {
+                del_depth = (del_depth - 1).max(0);
+            } else if !tag.self_closing {
+                del_depth += 1;
+            }
+            continue;
+        }
+        if tag.local == "Fallback" {
+            if tag.closing {
+                fallback_depth = (fallback_depth - 1).max(0);
+            } else if !tag.self_closing {
+                fallback_depth += 1;
+            }
+            continue;
+        }
+        if tag.local == "tc" || tag.local == "table-cell" {
+            if tag.closing {
+                in_tc_pr = false;
+                let popped = cell_stack.pop();
+                if del_depth == 0 && fallback_depth == 0 {
+                    if let Some(cell) = popped {
+                        if !cell.markers_emitted {
+                            let markers = cell.format_markers();
+                            if !markers.is_empty() {
+                                out.push_str(&markers);
+                            }
+                        }
+                    }
+                    pop_trailing_spaces(&mut out);
+                    out.push('\t');
+                }
+            } else if !tag.self_closing {
+                let mut cell = CellMergeState::default();
+                if let Some(gs) = find_xml_attr(tag.raw, "gridSpan")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                {
+                    if gs > 1 {
+                        cell.colspan = Some(gs);
+                    }
+                }
+                if let Some(rs) = find_xml_attr(tag.raw, "rowSpan")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                {
+                    if rs > 1 {
+                        cell.vmerge = Some("start");
+                    }
+                }
+                if let Some(vm) = find_xml_attr(tag.raw, "vMerge") {
+                    if matches!(vm.trim().to_ascii_lowercase().as_str(), "1" | "true") {
+                        cell.vmerge = Some("cont");
+                    }
+                }
+                cell_stack.push(cell);
+            }
+            continue;
+        }
+        if del_depth > 0 || fallback_depth > 0 {
+            continue;
+        }
+
+        // PowerPoint shape / placeholder heading detection
+        if tag.local == "sp" {
+            if tag.closing {
+                shape_depth = (shape_depth - 1).max(0);
+                if shape_depth == 0 {
+                    shape_heading = None;
+                }
+            } else if !tag.self_closing {
+                shape_depth += 1;
+            }
+            continue;
+        }
+        if !tag.closing && tag.local == "ph" && shape_depth > 0 {
+            if let Some(ph_type) = find_xml_attr(tag.raw, "type") {
+                match ph_type.trim().to_ascii_lowercase().as_str() {
+                    "title" | "ctrtitle" => shape_heading = Some(1),
+                    "subtitle" => shape_heading = Some(2),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        // Table cell properties (<w:tcPr>)
+        if tag.local == "tcPr" {
+            if tag.closing {
+                in_tc_pr = false;
+            } else if !tag.self_closing {
+                in_tc_pr = true;
+            }
+            continue;
+        }
+        if in_tc_pr && !tag.closing {
+            if let Some(cell) = cell_stack.last_mut() {
+                if tag.local == "gridSpan" {
+                    if let Some(n) = find_xml_attr(tag.raw, "val")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                    {
+                        if n > 1 {
+                            cell.colspan = Some(n);
+                        }
+                    }
+                } else if tag.local == "vMerge" {
+                    let val = find_xml_attr(tag.raw, "val");
+                    if val
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("restart"))
+                    {
+                        cell.vmerge = Some("start");
+                    } else {
+                        cell.vmerge = Some("cont");
+                    }
+                }
+            }
+            continue;
+        }
+
+        if tag.closing && (tag.local == "tr" || tag.local == "table-row") {
+            pop_trailing_spaces(&mut out);
+            out.push('\n');
+            continue;
+        }
+
+        // Paragraph boundaries (<w:p> / <a:p> / <h>)
+        if tag.local == "p" || tag.local == "h" {
+            if tag.closing {
+                in_para = false;
+                in_p_pr = false;
+                in_run = false;
+                in_r_pr = false;
+                in_solid_fill = false;
+                current_run = RunStyle::default();
+
+                if para.has_visible_text || !para.buf.trim().is_empty() {
+                    if let Some(cell) = cell_stack.last_mut() {
+                        if !cell.markers_emitted {
+                            let markers = cell.format_markers();
+                            if !markers.is_empty() {
+                                out.push_str(&markers);
+                                out.push(' ');
+                            }
+                            cell.markers_emitted = true;
+                        }
+                    }
+                    let mut prefixes: Vec<String> = Vec::new();
+                    if let Some(lvl) = para.heading {
+                        prefixes.push(format!("[H{lvl}]"));
+                    }
+                    let mut align_parts: Vec<String> = Vec::new();
+                    if let Some(al) = para.align {
+                        align_parts.push(al.to_string());
+                    }
+                    if let Some(ind) = para.indent_tenths_pt {
+                        align_parts.push(format!("indent={}", format_tenths_pt(ind)));
+                    }
+                    if !align_parts.is_empty() {
+                        prefixes.push(format!("[Align: {}]", align_parts.join(", ")));
+                    }
+                    if !prefixes.is_empty() {
+                        out.push_str(&prefixes.join(" "));
+                        out.push(' ');
+                    }
+                    out.push_str(&para.buf);
+                    out.push(if !cell_stack.is_empty() { ' ' } else { '\n' });
+                } else if cell_stack.is_empty() {
+                    out.push('\n');
+                }
+                para = ParagraphState::default();
+            } else if tag.self_closing {
+                if cell_stack.is_empty() {
+                    out.push('\n');
+                }
+            } else {
+                in_para = true;
+                in_p_pr = false;
+                para = ParagraphState {
+                    heading: shape_heading,
+                    ..ParagraphState::default()
+                };
+            }
+            continue;
+        }
+
+        // Paragraph properties (<w:pPr> / <a:pPr>)
+        if tag.local == "pPr" {
+            if tag.closing {
+                in_p_pr = false;
+            } else if in_para {
+                apply_pptx_ppr_attrs(tag.raw, &mut para);
+                if !tag.self_closing {
+                    in_p_pr = true;
+                }
+            }
+            continue;
+        }
+        if in_p_pr && !tag.closing {
+            match tag.local {
+                "pStyle" => {
+                    if let Some(val) = find_xml_attr(tag.raw, "val") {
+                        if let Some(lvl) = parse_ooxml_heading_style(&val) {
+                            para.heading = Some(lvl);
+                        }
+                    }
+                }
+                "outlineLvl" => {
+                    if para.heading.is_none() {
+                        if let Some(n) = find_xml_attr(tag.raw, "val")
+                            .and_then(|v| v.trim().parse::<u8>().ok())
+                        {
+                            if n <= 5 {
+                                para.heading = Some(n + 1);
+                            }
+                        }
+                    }
+                }
+                "jc" => {
+                    if let Some(val) = find_xml_attr(tag.raw, "val") {
+                        if let Some(norm) = normalize_ooxml_align(&val) {
+                            para.align = Some(norm);
+                        }
+                    }
+                }
+                "ind" => {
+                    let twips = find_xml_attr(tag.raw, "left")
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .filter(|&v| v > 0)
+                        .or_else(|| {
+                            find_xml_attr(tag.raw, "start")
+                                .and_then(|s| s.trim().parse::<i64>().ok())
+                                .filter(|&v| v > 0)
+                        })
+                        .or_else(|| {
+                            find_xml_attr(tag.raw, "firstLine")
+                                .and_then(|s| s.trim().parse::<i64>().ok())
+                                .filter(|&v| v > 0)
+                        })
+                        .or_else(|| {
+                            find_xml_attr(tag.raw, "hanging")
+                                .and_then(|s| s.trim().parse::<i64>().ok())
+                                .filter(|&v| v > 0)
+                        });
+                    if let Some(tw) = twips {
+                        let tenths = ((tw as u64).saturating_mul(10).saturating_add(10) / 20) as u32;
+                        if tenths > 0 {
+                            para.indent_tenths_pt = Some(tenths);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // Run boundaries (<w:r> / <a:r>)
+        if tag.local == "r" {
+            if tag.closing {
+                in_run = false;
+                in_r_pr = false;
+                in_solid_fill = false;
+                current_run = RunStyle::default();
+            } else if !tag.self_closing {
+                in_run = true;
+                in_r_pr = false;
+                in_solid_fill = false;
+                current_run = RunStyle::default();
+            }
+            continue;
+        }
+
+        // Run properties (<w:rPr> / <a:rPr>) — only inside an active run (never paragraph-mark rPr in pPr)
+        if tag.local == "rPr" {
+            if tag.closing {
+                in_r_pr = false;
+                in_solid_fill = false;
+            } else if in_run && !in_p_pr {
+                apply_pptx_rpr_attrs(tag.raw, &mut current_run);
+                if !tag.self_closing {
+                    in_r_pr = true;
+                }
+            }
+            continue;
+        }
+        if in_r_pr {
+            if tag.local == "solidFill" {
+                if tag.closing {
+                    in_solid_fill = false;
+                } else if !tag.self_closing {
+                    in_solid_fill = true;
+                }
+                continue;
+            }
+            if !tag.closing {
+                match tag.local {
+                    "b" => current_run.bold = parse_ooxml_bool_default_true(tag.raw),
+                    "i" => current_run.italic = parse_ooxml_bool_default_true(tag.raw),
+                    "u" => {
+                        let val = find_xml_attr(tag.raw, "val");
+                        current_run.underline = match val {
+                            None => true,
+                            Some(v) => !matches!(
+                                v.trim().to_ascii_lowercase().as_str(),
+                                "none" | "0" | "false"
+                            ),
+                        };
+                    }
+                    "strike" | "dstrike" => {
+                        current_run.strike = parse_ooxml_bool_default_true(tag.raw);
+                    }
+                    "rFonts" => {
+                        let picked = find_xml_attr(tag.raw, "ascii")
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                find_xml_attr(tag.raw, "eastAsia").filter(|s| !s.trim().is_empty())
+                            })
+                            .or_else(|| {
+                                find_xml_attr(tag.raw, "hAnsi").filter(|s| !s.trim().is_empty())
+                            })
+                            .or_else(|| {
+                                find_xml_attr(tag.raw, "cs").filter(|s| !s.trim().is_empty())
+                            });
+                        if let Some(font) = picked {
+                            current_run.font = Some(font.trim().to_string());
+                        }
+                    }
+                    "latin" => {
+                        if let Some(tf) = find_xml_attr(tag.raw, "typeface") {
+                            let t = tf.trim();
+                            if !t.is_empty() && !t.starts_with('+') {
+                                current_run.font = Some(t.to_string());
+                            }
+                        }
+                    }
+                    "ea" => {
+                        if current_run.font.is_none() {
+                            if let Some(tf) = find_xml_attr(tag.raw, "typeface") {
+                                let t = tf.trim();
+                                if !t.is_empty() && !t.starts_with('+') {
+                                    current_run.font = Some(t.to_string());
+                                }
+                            }
+                        }
+                    }
+                    "sz" => {
+                        if let Some(hp) = find_xml_attr(tag.raw, "val")
+                            .and_then(|v| v.trim().parse::<u32>().ok())
+                        {
+                            if hp > 0 {
+                                current_run.size_tenths_pt = Some(hp.saturating_mul(5));
+                            }
+                        }
+                    }
+                    "szCs" => {
+                        if current_run.size_tenths_pt.is_none() {
+                            if let Some(hp) = find_xml_attr(tag.raw, "val")
+                                .and_then(|v| v.trim().parse::<u32>().ok())
+                            {
+                                if hp > 0 {
+                                    current_run.size_tenths_pt = Some(hp.saturating_mul(5));
+                                }
+                            }
+                        }
+                    }
+                    "color" => {
+                        if let Some(val) = find_xml_attr(tag.raw, "val") {
+                            if let Some(hex) = normalize_ooxml_hex_color(&val) {
+                                current_run.color = Some(hex);
+                            }
+                        }
+                    }
+                    "srgbClr" if in_solid_fill => {
+                        if let Some(val) = find_xml_attr(tag.raw, "val") {
+                            if let Some(hex) = normalize_ooxml_hex_color(&val) {
+                                current_run.color = Some(hex);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if !tag.closing && (tag.local == "tab" || tag.local == "br" || tag.local == "cr") {
+            let ch = if tag.local == "tab" { '\t' } else { '\n' };
+            if in_para {
+                para.buf.push(ch);
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if !tag.closing && tag.local == "t" && !tag.self_closing {
+            let (inner, next) = take_until_close_t(rest);
+            rest = next;
+            let txt = plain_inner(inner);
+            if txt.is_empty() {
+                continue;
+            }
+            if in_para {
+                if !txt.trim().is_empty() {
+                    para.has_visible_text = true;
+                    let run_style = current_run.format();
+                    if run_style != para.active_style {
+                        if !para.buf.is_empty() && !para.buf.ends_with([' ', '\t', '\n']) {
+                            para.buf.push(' ');
+                        }
+                        match &run_style {
+                            Some(s) => para.buf.push_str(&format!("[Style: {s}]")),
+                            None => para.buf.push_str("[/Style]"),
+                        }
+                        if !txt.starts_with([' ', '\t', '\n']) {
+                            para.buf.push(' ');
+                        }
+                        para.active_style = run_style;
+                    }
+                }
+                para.buf.push_str(&txt);
+            } else {
+                out.push_str(&txt);
+            }
         }
     }
     out
@@ -895,8 +1742,8 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
         )));
     }
 
-    let text = match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-        Ok(res) => res?,
+    let extracted_res = match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+        Ok(res) => res,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             return Err(CoreError::ParseError(format!(
                 "PDF 解析超时（超过 {timeout_secs} 秒，文件可能构造畸形或过于复杂）。请另存为 DOCX 或改用十六进制对比 / PDF extraction timed out after {timeout_secs}s (malformed or overly complex PDF). Save as DOCX or use Hex Compare."
@@ -908,13 +1755,47 @@ fn extract_pdf_with_options(raw: &[u8], opts: &DocumentExtractOptions) -> CoreRe
             ));
         }
     };
-    if text.trim().is_empty() {
+    match extracted_res {
+        Ok(text) if !text.trim().is_empty() => Ok(text),
+        Ok(_) => {
+            if opts.enable_ocr_fallback {
+                return run_pdf_ocr_fallback(raw, opts);
+            }
+            Err(CoreError::ParseError(
+                "PDF 中没有可提取的文本层，可能是扫描件。请开启本地离线 OCR 或改用视觉对比 / 十六进制对比。 / This PDF has no extractable text layer (it may be a scan). Enable local offline OCR or use visual comparison."
+                    .into(),
+            ))
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if opts.enable_ocr_fallback && !msg.contains(PDF_ENCRYPTED_ERROR_TAG) {
+                if let Ok(ocr_text) = run_pdf_ocr_fallback(raw, opts) {
+                    return Ok(ocr_text);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_pdf_ocr_fallback(raw: &[u8], opts: &DocumentExtractOptions) -> CoreResult<String> {
+    let tmp = crate::ocr::TempDirGuard::new("doc-pdf-ocr")?;
+    let tmp_pdf = tmp.path().join("scan.pdf");
+    std::fs::write(&tmp_pdf, raw)?;
+    let ocr_opts = crate::ocr::OcrOptions {
+        language: opts.ocr_language.clone(),
+        custom_binary_path: opts.ocr_binary_path.clone(),
+        pdf_password: opts.pdf_password.clone(),
+        ..crate::ocr::OcrOptions::default()
+    };
+    let res = crate::ocr::run_local_ocr_on_pdf(&tmp_pdf, &ocr_opts)?;
+    if res.text.trim().is_empty() {
         return Err(CoreError::ParseError(
-            "PDF 中没有可提取的文本层，可能是扫描件。请改用十六进制对比，或先做 OCR / 另存为 DOCX。 / This PDF has no extractable text layer (it may be a scan)."
+            "本地离线 OCR 未能从此扫描 PDF 识别出文字内容 / Local offline OCR did not recognize any text from this PDF"
                 .into(),
         ));
     }
-    Ok(text)
+    Ok(res.text)
 }
 
 fn is_skip_destination(word: &str) -> bool {
@@ -1976,7 +2857,12 @@ fn extract_legacy_doc(raw: &[u8]) -> CoreResult<String> {
         return extract_rtf(trimmed);
     }
     if trimmed.starts_with(b"PK\x03\x04") {
-        return extract_ooxml_package(trimmed, "word/document.xml", false, true);
+        return extract_ooxml_package(
+            trimmed,
+            "word/document.xml",
+            false,
+            &DocumentExtractOptions::default(),
+        );
     }
     if starts_with_ascii_ci(trimmed, b"<html")
         || starts_with_ascii_ci(trimmed, b"<!doctype")
@@ -2295,7 +3181,7 @@ fn format_ppt_slide_group(slides: &[String]) -> String {
 fn extract_legacy_ppt(raw: &[u8]) -> CoreResult<String> {
     let trimmed = trim_bom_and_ascii_ws(raw);
     if trimmed.starts_with(b"PK\x03\x04") {
-        return extract_ooxml_package(trimmed, "", true, true);
+        return extract_ooxml_package(trimmed, "", true, &DocumentExtractOptions::default());
     }
     let cfbf = CfbfArchive::parse(raw)?;
     let ppt_stream = cfbf.read_stream("PowerPoint Document")?;
@@ -3081,5 +3967,130 @@ mod tests {
             msg_wrong.contains(PDF_ENCRYPTED_ERROR_TAG),
             "expected structured tag with wrong password, got: {msg_wrong}"
         );
+    }
+
+    #[test]
+    fn shared_rich_golden_fixtures_match_rich_expected() {
+        let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("fixtures")
+            .join("documents");
+        let expected_raw = std::fs::read_to_string(fixtures_dir.join("rich_expected.json"))
+            .expect("tests/fixtures/documents/rich_expected.json must exist");
+        let expected: serde_json::Value = serde_json::from_str(&expected_raw).unwrap();
+        let map = expected.as_object().unwrap();
+
+        let rich_opts = DocumentExtractOptions {
+            include_formatting: true,
+            include_media_manifest: true,
+            ..DocumentExtractOptions::default()
+        };
+
+        for (file_name, spec) in map {
+            let bytes = std::fs::read(fixtures_dir.join(file_name))
+                .unwrap_or_else(|e| panic!("failed reading fixture {file_name}: {e}"));
+
+            if spec
+                .get("expectError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let err = extract_document_bytes_with_options(
+                    file_name,
+                    &bytes,
+                    &DocumentExtractOptions::default(),
+                )
+                .unwrap_err();
+                if spec
+                    .get("expectEncrypted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    assert!(
+                        err.to_string().contains(PDF_ENCRYPTED_ERROR_TAG),
+                        "expected encrypted tag for {file_name}, got: {err}"
+                    );
+                }
+                continue;
+            }
+
+            if let Some(plain_exact) = spec.get("plainExact").and_then(|v| v.as_str()) {
+                let plain = extract_document_bytes(file_name, &bytes)
+                    .unwrap_or_else(|e| panic!("plain extraction failed on {file_name}: {e}"))
+                    .unwrap();
+                assert_eq!(
+                    plain.text, plain_exact,
+                    "plain exact mismatch on {file_name}"
+                );
+            }
+
+            if let Some(rich_exact) = spec.get("richExact").and_then(|v| v.as_str()) {
+                let rich = extract_document_bytes_with_options(file_name, &bytes, &rich_opts)
+                    .unwrap_or_else(|e| panic!("rich extraction failed on {file_name}: {e}"))
+                    .unwrap();
+                assert_eq!(rich.text, rich_exact, "rich exact mismatch on {file_name}");
+                if let Some(forbidden) = spec.get("mustNotContain").and_then(|v| v.as_array()) {
+                    for item in forbidden {
+                        let needle = item.as_str().unwrap();
+                        assert!(
+                            !rich.text.contains(needle),
+                            "rich output on {file_name} unexpectedly contained {needle}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rich_ooxml_options_toggle_formatting_and_media_independently() {
+        let xml = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading2"/><w:jc w:val="right"/></w:pPr>
+      <w:r><w:rPr><w:b/><w:sz w:val="21"/></w:rPr><w:t>Section</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let bytes = zip_stored(&[
+            ("word/document.xml", xml),
+            ("word/media/stamp.bin", "STAMP_PAYLOAD"),
+        ]);
+
+        let plain = extract_document_bytes("t.docx", &bytes).unwrap().unwrap();
+        assert_eq!(plain.text, "Section");
+
+        let fmt_only = extract_document_bytes_with_options(
+            "t.docx",
+            &bytes,
+            &DocumentExtractOptions {
+                include_formatting: true,
+                include_media_manifest: false,
+                ..DocumentExtractOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fmt_only.text,
+            "[H2] [Align: right] [Style: bold, size=10.5pt] Section"
+        );
+        assert!(!fmt_only.text.contains("[Media]"));
+
+        let media_only = extract_document_bytes_with_options(
+            "t.docx",
+            &bytes,
+            &DocumentExtractOptions {
+                include_formatting: false,
+                include_media_manifest: true,
+                ..DocumentExtractOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(media_only.text.starts_with("Section\n\n--- Embedded Media ---\n[Media] word/media/stamp.bin (13B, sha256="));
     }
 }

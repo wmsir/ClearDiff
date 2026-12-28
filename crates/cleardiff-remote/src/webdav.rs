@@ -246,6 +246,48 @@ impl RemoteBackend for WebDavClient {
             .map_err(|e| format!("WebDAV 删除失败 ({url}): {e}"))?;
         Ok(())
     }
+
+    fn read_bytes_from(&self, full_rel_path: &str, offset: u64) -> Result<Vec<u8>, String> {
+        if offset == 0 {
+            return self.read_bytes(full_rel_path);
+        }
+        let url = self.build_url(full_rel_path, false);
+        let range_val = format!("bytes={offset}-");
+        let resp = match self
+            .apply_auth(self.agent.get(&url))
+            .set("Range", &range_val)
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, _)) => return Ok(Vec::new()),
+            Err(e) => return Err(format!("WebDAV 断点下载失败 ({url}): {e}")),
+        };
+        let status = resp.status();
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_REMOTE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取 WebDAV 断点文件失败: {e}"))?;
+        if buf.len() as u64 > MAX_REMOTE_FILE_BYTES {
+            return Err("远程文件体积超过 64 MB 限制 / Remote file exceeds 64 MB limit".into());
+        }
+        if status == 206 {
+            Ok(buf)
+        } else {
+            let Ok(off) = usize::try_from(offset) else {
+                return Ok(Vec::new());
+            };
+            if off >= buf.len() {
+                Ok(Vec::new())
+            } else {
+                Ok(buf[off..].to_vec())
+            }
+        }
+    }
+
+    fn supports_byte_resume(&self) -> bool {
+        true
+    }
 }
 
 pub(crate) fn percent_encode_segment(input: &str) -> String {
@@ -498,13 +540,10 @@ mod tests {
             port: addr.port(),
             username: "admin".into(),
             base_path: "dav".into(),
-            bucket: String::new(),
-            region: String::new(),
             use_tls: false,
             path_style: true,
-            private_key_path: String::new(),
-            host_fingerprint: String::new(),
             has_secret: true,
+            ..Default::default()
         };
         let secret = RemoteSecret {
             password: "pass".into(),

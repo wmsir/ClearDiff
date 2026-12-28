@@ -17,6 +17,8 @@ use crate::types::{
 use crate::webdav::percent_encode_segment;
 
 const MAX_S3_XML_BYTES: u64 = 8 * 1024 * 1024;
+const S3_MULTIPART_THRESHOLD_BYTES: usize = 5 * 1024 * 1024;
+const S3_MULTIPART_PART_BYTES: usize = 5 * 1024 * 1024;
 
 fn reject_ctl(val: &str, label: &str) -> Result<(), String> {
     if val.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
@@ -273,6 +275,75 @@ impl S3Client {
         let xml = String::from_utf8_lossy(&xml_buf);
         parse_s3_list_xml(&xml)
     }
+
+    fn upload_multipart(&self, key: &str, data: &[u8]) -> Result<(), String> {
+        // 1. Initiate multipart upload
+        let init_req = self.signed_request("POST", Some(key), &[("uploads", "")], b"")?;
+        let init_resp = init_req
+            .call()
+            .map_err(|e| format!("S3 初始化分片上传失败 ({key}): {e}"))?;
+        let mut init_xml = Vec::new();
+        init_resp
+            .into_reader()
+            .take(1024 * 1024)
+            .read_to_end(&mut init_xml)
+            .map_err(|e| format!("读取 S3 分片初始化响应失败: {e}"))?;
+        let upload_id = parse_s3_upload_id(&String::from_utf8_lossy(&init_xml))
+            .ok_or_else(|| "S3 初始化分片上传未返回 UploadId".to_string())?;
+
+        // 2. Upload 5 MiB parts; abort multipart upload on any failure to avoid leaked parts.
+        let mut completed_parts: Vec<(usize, String)> = Vec::new();
+        for (idx, chunk) in data.chunks(S3_MULTIPART_PART_BYTES).enumerate() {
+            let part_num = idx + 1;
+            let part_s = part_num.to_string();
+            let part_req = match self.signed_request(
+                "PUT",
+                Some(key),
+                &[("partNumber", &part_s), ("uploadId", &upload_id)],
+                chunk,
+            ) {
+                Ok(r) => r.set("Content-Type", "application/octet-stream"),
+                Err(e) => {
+                    self.abort_multipart(key, &upload_id);
+                    return Err(e);
+                }
+            };
+            match part_req.send_bytes(chunk) {
+                Ok(resp) => {
+                    let etag = resp.header("etag").unwrap_or("").trim().to_string();
+                    completed_parts.push((part_num, etag));
+                }
+                Err(e) => {
+                    self.abort_multipart(key, &upload_id);
+                    return Err(format!("S3 分片 #{part_num} 上传失败 ({key}): {e}"));
+                }
+            }
+        }
+
+        // 3. Complete multipart upload
+        let mut body = String::from("<CompleteMultipartUpload>");
+        for (part_num, etag) in &completed_parts {
+            let clean_etag = etag.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            body.push_str(&format!(
+                "<Part><PartNumber>{part_num}</PartNumber><ETag>{clean_etag}</ETag></Part>"
+            ));
+        }
+        body.push_str("</CompleteMultipartUpload>");
+        let complete_req = self
+            .signed_request("POST", Some(key), &[("uploadId", &upload_id)], body.as_bytes())?
+            .set("Content-Type", "application/xml");
+        if let Err(e) = complete_req.send_bytes(body.as_bytes()) {
+            self.abort_multipart(key, &upload_id);
+            return Err(format!("S3 合并分片失败 ({key}): {e}"));
+        }
+        Ok(())
+    }
+
+    fn abort_multipart(&self, key: &str, upload_id: &str) {
+        if let Ok(req) = self.signed_request("DELETE", Some(key), &[("uploadId", upload_id)], b"") {
+            let _ = req.call();
+        }
+    }
 }
 
 impl RemoteBackend for S3Client {
@@ -390,6 +461,9 @@ impl RemoteBackend for S3Client {
 
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String> {
         let key = join_remote_paths(&self.base_prefix, full_rel_path);
+        if data.len() > S3_MULTIPART_THRESHOLD_BYTES {
+            return self.upload_multipart(&key, data);
+        }
         let req = self
             .signed_request("PUT", Some(&key), &[], data)?
             .set("Content-Type", "application/octet-stream");
@@ -413,6 +487,47 @@ impl RemoteBackend for S3Client {
         req.call()
             .map_err(|e| format!("S3 DeleteObject 失败 ({key}): {e}"))?;
         Ok(())
+    }
+
+    fn read_bytes_from(&self, full_rel_path: &str, offset: u64) -> Result<Vec<u8>, String> {
+        if offset == 0 {
+            return self.read_bytes(full_rel_path);
+        }
+        let key = join_remote_paths(&self.base_prefix, full_rel_path);
+        let range_val = format!("bytes={offset}-");
+        let req = self
+            .signed_request("GET", Some(&key), &[], b"")?
+            .set("Range", &range_val);
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, _)) => return Ok(Vec::new()),
+            Err(e) => return Err(format!("S3 Range GetObject 失败 ({key}): {e}")),
+        };
+        let status = resp.status();
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .take(MAX_REMOTE_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取 S3 断点对象失败: {e}"))?;
+        if buf.len() as u64 > MAX_REMOTE_FILE_BYTES {
+            return Err("S3 对象体积超过 64 MB 限制 / S3 object exceeds 64 MB limit".into());
+        }
+        if status == 206 {
+            Ok(buf)
+        } else {
+            let Ok(off) = usize::try_from(offset) else {
+                return Ok(Vec::new());
+            };
+            if off >= buf.len() {
+                Ok(Vec::new())
+            } else {
+                Ok(buf[off..].to_vec())
+            }
+        }
+    }
+
+    fn supports_byte_resume(&self) -> bool {
+        true
     }
 }
 
@@ -533,6 +648,45 @@ fn parse_s3_list_xml(xml: &str) -> Result<S3ListPage, String> {
     Ok((items, token))
 }
 
+fn parse_s3_upload_id(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    reader.trim_text(true);
+    let mut in_upload_id = false;
+    let mut out = String::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = raw.rsplit(':').next().unwrap_or(&raw);
+                if name == "UploadId" {
+                    in_upload_id = true;
+                }
+            }
+            Ok(Event::Text(ref e)) if in_upload_id => {
+                if let Ok(txt) = e.unescape() {
+                    out.push_str(txt.trim());
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let raw = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = raw.rsplit(':').next().unwrap_or(&raw);
+                if name == "UploadId" {
+                    break;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,9 +796,8 @@ mod tests {
             region: "cn-beijing".into(),
             use_tls: false,
             path_style: true,
-            private_key_path: String::new(),
-            host_fingerprint: String::new(),
             has_secret: true,
+            ..Default::default()
         };
         let secret = RemoteSecret {
             password: "SUPERSECRETKEY".into(),

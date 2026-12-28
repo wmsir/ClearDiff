@@ -8,8 +8,10 @@ import {
   compareFileInfo,
   compareFolders,
   copyEntriesToFolder,
+  copyFileIntoArchive,
   copyPath,
   createDirPath,
+  deleteArchiveEntry,
   deleteFilterPreset,
   deletePath,
   detectSessionKind,
@@ -18,6 +20,7 @@ import {
   exportFolderDiffHtml,
   exportFolderDiffPatch,
   isTauriRuntime,
+  listPortableDevices,
   loadSessionStore,
   pickFile,
   pickFolder,
@@ -38,23 +41,46 @@ import type {
   FileInfoCompare,
   FolderCompareOptions,
   FolderCompareResult,
-  FolderCompareStats,
   FolderDiffStatus,
   FolderEntryNode,
   FolderFilterPreset,
+  PortableDeviceInfo,
   SessionKind,
   SideFileMeta,
 } from '../api/types';
+import {
+  buildMatchedFileEntries,
+  computeCollapsedDirsForDiffsOnly,
+  computeContentDiffCount,
+  dedupeTopLevelEntries,
+  flattenVisibleFolderTree,
+  formatFolderMasks,
+  hasActiveAttrFilter,
+  isEntryContentDiff,
+  isEntrySizeDifferent,
+  isPureDirEntry,
+  normalizeAttrFilterBounds,
+  parseFolderMasks,
+  previewBatchRename,
+  type DateFilterPreset,
+  type FolderAttrFilter,
+  type FolderFilterMode,
+  type FolderSortDir,
+  type FolderSortKey,
+} from '../composables/useFolderViewHelpers';
 import { basename, formatBytes, formatTime } from '../utils/format';
 import { isDocumentPath } from '../utils/documentKinds';
 import { appConfirm, appPrompt } from '../composables/useAppDialog';
 
 const minSizeKb = ref('');
 const maxSizeKb = ref('');
-const dateFilterPreset = ref<'any' | '24h' | '7d' | '30d'>('any');
-const hasAttrFilter = computed(
-  () => minSizeKb.value.trim() !== '' || maxSizeKb.value.trim() !== '' || dateFilterPreset.value !== 'any',
-);
+const dateFilterPreset = ref<DateFilterPreset>('any');
+const attrFilter = computed<FolderAttrFilter>(() => ({
+  minSizeKb: minSizeKb.value,
+  maxSizeKb: maxSizeKb.value,
+  datePreset: dateFilterPreset.value,
+}));
+const hasAttrFilter = computed(() => hasActiveAttrFilter(attrFilter.value));
 
 const fileInfoModal = shallowRef<FileInfoCompare | null>(null);
 const fileInfoBusy = ref(false);
@@ -121,23 +147,47 @@ function scheduleBatchRenamePreview() {
   }, 150);
 }
 
+function buildExistingSiblingsByDir(side: 'left' | 'right'): Map<string, Set<string>> {
+  const map = new Map<string, Set<string>>();
+  if (!result.value) return map;
+  for (const entry of result.value.entries) {
+    const meta = side === 'left' ? entry.left : entry.right;
+    if (!meta) continue;
+    const parent = entry.parentRel || '';
+    let siblings = map.get(parent);
+    if (!siblings) {
+      siblings = new Set<string>();
+      map.set(parent, siblings);
+    }
+    siblings.add(entry.name);
+  }
+  return map;
+}
+
 async function refreshBatchRenamePreview() {
   if (!result.value || batchRenameRels.value.length === 0) return;
   const seq = ++batchPreviewSeq;
+  const options = {
+    find: batchFind.value,
+    replace: batchReplace.value,
+    useRegex: batchRegex.value,
+    caseSensitive: batchCaseSensitive.value,
+    prefix: batchPrefix.value,
+    suffix: batchSuffix.value,
+    caseMode: batchCaseMode.value,
+    startIndex: Math.max(1, Number(batchStartIndex.value) || 1),
+    dryRun: true,
+  };
+  batchPreview.value = previewBatchRename(
+    batchRenameRels.value,
+    options,
+    buildExistingSiblingsByDir(batchRenameSide.value),
+  );
+  if (!isTauriRuntime()) return;
   batchBusy.value = true;
   try {
     const root = batchRenameSide.value === 'left' ? result.value.leftRoot : result.value.rightRoot;
-    const preview = await batchRenameEntries(root, batchRenameRels.value, {
-      find: batchFind.value,
-      replace: batchReplace.value,
-      useRegex: batchRegex.value,
-      caseSensitive: batchCaseSensitive.value,
-      prefix: batchPrefix.value,
-      suffix: batchSuffix.value,
-      caseMode: batchCaseMode.value,
-      startIndex: Math.max(1, Number(batchStartIndex.value) || 1),
-      dryRun: true,
-    });
+    const preview = await batchRenameEntries(root, batchRenameRels.value, options);
     if (seq !== batchPreviewSeq) return;
     batchPreview.value = preview;
   } catch (err) {
@@ -207,66 +257,18 @@ async function exportPatchReport() {
 }
 
 // ---------------------------------------------------------------------------
-// Local extended types (for fields wired by @platform in v1.0.3)
+// Local type aliases backed by FolderCompareResult / useFolderViewHelpers
 // ---------------------------------------------------------------------------
-type ExtFolderDiffStatus = FolderDiffStatus | 'renamed';
+type ExtFolderDiffStatus = FolderDiffStatus;
+type ExtFolderCompareOptions = FolderCompareOptions;
+type ExtFolderEntryNode = FolderEntryNode;
+type ExtFolderCompareResult = FolderCompareResult;
+type FilterMode = FolderFilterMode;
+type SortKey = FolderSortKey;
+type SortDir = FolderSortDir;
 
-interface ExtFolderCompareOptions extends FolderCompareOptions {
-  detectRenames?: boolean;
-}
-
-interface ExtFolderEntryNode extends Omit<FolderEntryNode, 'status'> {
-  status: ExtFolderDiffStatus;
-  pairedRelPath?: string | null;
-  contentDiff?: boolean;
-  diffChildCount?: number;
-}
-
-interface ExtFolderCompareStats extends FolderCompareStats {
-  renamedFiles?: number;
-  contentDiffFiles?: number;
-}
-
-interface ExtFolderCompareResult extends Omit<FolderCompareResult, 'entries' | 'stats'> {
-  entries: ExtFolderEntryNode[];
-  stats: ExtFolderCompareStats;
-}
-
-type FilterMode =
-  | 'all'
-  | 'diffs'
-  | 'contentDiff'
-  | 'same'
-  | 'leftOrphan'
-  | 'rightOrphan'
-  | 'newer'
-  | 'leftNewer'
-  | 'rightNewer'
-  | 'renamed';
-type SortKey =
-  | 'default'
-  | 'leftName'
-  | 'leftSize'
-  | 'leftTime'
-  | 'status'
-  | 'rightName'
-  | 'rightSize'
-  | 'rightTime';
-type SortDir = 'asc' | 'desc';
-
-const STATUS_ORDER: Record<ExtFolderDiffStatus, number> = {
-  diff: 0,
-  leftNewer: 1,
-  rightNewer: 2,
-  renamed: 3,
-  leftOrphan: 4,
-  rightOrphan: 5,
-  error: 6,
-  same: 7,
-};
-
-const DEFAULT_SYSTEM_EXCLUDES = ['.git', '.DS_Store', 'Thumbs.db'];
 const ARCHIVE_EXTENSIONS = ['zip', 'jar', 'war', 'ear', 'apk', 'aar', 'nupkg', 'vsix', 'whl', 'tar', 'gz', 'tgz', '7z', 'cdsnap'];
+const WRITABLE_ZIP_ARCHIVE_RE = /\.(zip|jar|war|ear|apk|aar|nupkg|vsix|whl)$/i;
 const CRITERIA_VALUES: readonly CompareCriteria[] = ['timestampSize', 'binary', 'crc32', 'sha256', 'rulesBased'];
 const ROW_HEIGHT = 28;
 const VIRTUAL_THRESHOLD = 250;
@@ -532,28 +534,169 @@ watch(
 );
 
 function parseMasks(raw: string): { include: string[]; exclude: string[] } {
-  const include: string[] = [];
-  const exclude: string[] = useDefaultExcludes.value ? [...DEFAULT_SYSTEM_EXCLUDES] : [];
-  for (const token of raw.split(/[;,]+/)) {
-    const s = token.trim();
-    if (!s) continue;
-    if (s.startsWith('-')) {
-      const ex = s.slice(1).trim();
-      if (ex && !exclude.includes(ex)) exclude.push(ex);
-    } else if (!include.includes(s)) {
-      include.push(s);
-    }
-  }
-  return { include, exclude };
+  return parseFolderMasks(raw, useDefaultExcludes.value);
 }
 
 function formatMasksToInput(include: string[], exclude: string[]): string {
-  const parts: string[] = [...include];
-  for (const ex of exclude) {
-    if (useDefaultExcludes.value && DEFAULT_SYSTEM_EXCLUDES.includes(ex)) continue;
-    parts.push(`-${ex}`);
+  return formatFolderMasks(include, exclude, useDefaultExcludes.value);
+}
+
+// ---------------------------------------------------------------------------
+// ZIP Archive In-Place Write-Back & MTP / Portable Devices Picker
+// ---------------------------------------------------------------------------
+function isWritableZipRoot(rootPath?: string | null): boolean {
+  return isTauriRuntime() && Boolean(rootPath && WRITABLE_ZIP_ARCHIVE_RE.test(rootPath.trim()));
+}
+
+const leftIsWritableArchive = computed(() => isWritableZipRoot(result.value?.leftRoot));
+const rightIsWritableArchive = computed(() => isWritableZipRoot(result.value?.rightRoot));
+const archiveWriteBusy = ref(false);
+
+const selectedWritableToRight = computed(() =>
+  rightIsWritableArchive.value
+    ? selectedEntries.value.filter(
+        (e) => !isPureDirEntry(e) && Boolean(e.left && !e.left.isDir && !e.left.isArchiveEntry),
+      )
+    : [],
+);
+const selectedWritableToLeft = computed(() =>
+  leftIsWritableArchive.value
+    ? selectedEntries.value.filter(
+        (e) => !isPureDirEntry(e) && Boolean(e.right && !e.right.isDir && !e.right.isArchiveEntry),
+      )
+    : [],
+);
+const selectedArchiveDeletableLeft = computed(() =>
+  leftIsWritableArchive.value
+    ? selectedEntries.value.filter((e) => !isPureDirEntry(e) && Boolean(e.left && !e.left.isDir))
+    : [],
+);
+const selectedArchiveDeletableRight = computed(() =>
+  rightIsWritableArchive.value
+    ? selectedEntries.value.filter((e) => !isPureDirEntry(e) && Boolean(e.right && !e.right.isDir))
+    : [],
+);
+
+async function writeSelectedToArchive(targetSide: 'left' | 'right', singleEntry?: ExtFolderEntryNode) {
+  if (!result.value || archiveWriteBusy.value) return;
+  const archivePath = targetSide === 'right' ? result.value.rightRoot : result.value.leftRoot;
+  if (!isWritableZipRoot(archivePath)) return;
+  const candidates = singleEntry
+    ? [singleEntry]
+    : targetSide === 'right'
+      ? selectedWritableToRight.value
+      : selectedWritableToLeft.value;
+  const eligible = candidates.filter((e) => {
+    if (isPureDirEntry(e)) return false;
+    const srcMeta = targetSide === 'right' ? e.left : e.right;
+    return Boolean(srcMeta && !srcMeta.isDir && !srcMeta.isArchiveEntry);
+  });
+  if (eligible.length === 0) return;
+
+  archiveWriteBusy.value = true;
+  try {
+    let lastPreserved = 0;
+    let writtenCount = 0;
+    for (const e of eligible) {
+      const srcMeta = targetSide === 'right' ? e.left : e.right;
+      if (!srcMeta) continue;
+      const summary = await copyFileIntoArchive(srcMeta.fullPath, archivePath, e.relPath);
+      lastPreserved = summary.entriesPreserved;
+      writtenCount++;
+    }
+    if (writtenCount > 0) {
+      emit('notify', t('folder.adv.archiveWriteDone', { preserved: lastPreserved }), 'success');
+      await runCompare();
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    archiveWriteBusy.value = false;
   }
-  return parts.join(';');
+}
+
+async function deleteSelectedFromArchive(targetSide: 'left' | 'right', singleEntry?: ExtFolderEntryNode) {
+  if (!result.value || archiveWriteBusy.value) return;
+  const archivePath = targetSide === 'right' ? result.value.rightRoot : result.value.leftRoot;
+  if (!isWritableZipRoot(archivePath)) return;
+  const candidates = singleEntry
+    ? [singleEntry]
+    : targetSide === 'right'
+      ? selectedArchiveDeletableRight.value
+      : selectedArchiveDeletableLeft.value;
+  const eligible = candidates.filter((e) => {
+    if (isPureDirEntry(e)) return false;
+    const meta = targetSide === 'right' ? e.right : e.left;
+    return Boolean(meta && !meta.isDir);
+  });
+  if (eligible.length === 0) return;
+
+  const previewList = eligible
+    .slice(0, 5)
+    .map((e) => e.relPath)
+    .join('\n');
+  const ok = await appConfirm(`${t('folder.adv.archiveDelete')}\n${previewList}`, {
+    title: t('folder.adv.archiveDelete'),
+    confirmText: t('confirm'),
+    cancelText: t('cancel'),
+    danger: true,
+  });
+  if (!ok) return;
+
+  archiveWriteBusy.value = true;
+  try {
+    let lastPreserved = 0;
+    let deletedCount = 0;
+    for (const e of eligible) {
+      const summary = await deleteArchiveEntry(archivePath, e.relPath);
+      lastPreserved = summary.entriesPreserved;
+      deletedCount++;
+    }
+    if (deletedCount > 0) {
+      emit('notify', t('folder.adv.archiveWriteDone', { preserved: lastPreserved }), 'success');
+      await runCompare();
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    archiveWriteBusy.value = false;
+  }
+}
+
+const mtpOpen = ref(false);
+const mtpLoading = ref(false);
+const mtpDevices = ref<PortableDeviceInfo[]>([]);
+
+async function refreshPortableDevices() {
+  mtpLoading.value = true;
+  try {
+    const list = await listPortableDevices();
+    mtpDevices.value = Array.isArray(list) ? list : [];
+  } catch (err) {
+    mtpDevices.value = [];
+    emit('notify', String(err), 'error');
+  } finally {
+    mtpLoading.value = false;
+  }
+}
+
+function toggleMtpPopover() {
+  presetsOpen.value = false;
+  ctxMenu.value = null;
+  mtpOpen.value = !mtpOpen.value;
+  if (mtpOpen.value) {
+    void refreshPortableDevices();
+  }
+}
+
+function pickPortableDevice(dev: PortableDeviceInfo, side: 'left' | 'right') {
+  if (side === 'left') leftInput.value = dev.mountPath;
+  else rightInput.value = dev.mountPath;
+  mtpOpen.value = false;
+  emit('update-paths', leftInput.value.trim(), rightInput.value.trim());
+  if (leftInput.value.trim() && rightInput.value.trim()) {
+    void runCompare();
+  }
 }
 
 async function hydrateStoreMetadata() {
@@ -664,17 +807,7 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
   const seq = ++compareSeq;
   try {
     const { include, exclude } = parseMasks(maskInput.value);
-    const minKbNum = minSizeKb.value.trim() === '' ? null : Number(minSizeKb.value);
-    const maxKbNum = maxSizeKb.value.trim() === '' ? null : Number(maxSizeKb.value);
-    const nowMs = Date.now();
-    const modifiedAfterMs =
-      dateFilterPreset.value === '24h'
-        ? nowMs - 86_400_000
-        : dateFilterPreset.value === '7d'
-          ? nowMs - 7 * 86_400_000
-          : dateFilterPreset.value === '30d'
-            ? nowMs - 30 * 86_400_000
-            : null;
+    const attrBounds = normalizeAttrFilterBounds(attrFilter.value);
     const opts: ExtFolderCompareOptions = {
       criteria: criteria.value,
       timestampToleranceSecs: effectiveToleranceSecs.value,
@@ -684,10 +817,10 @@ async function runCompare(runOpts: { silent?: boolean } = {}): Promise<boolean> 
       followSymlinks: false,
       maxDepth: null,
       detectRenames: detectRenames.value,
-      minSizeBytes: minKbNum != null && Number.isFinite(minKbNum) && minKbNum >= 0 ? Math.round(minKbNum * 1024) : null,
-      maxSizeBytes: maxKbNum != null && Number.isFinite(maxKbNum) && maxKbNum >= 0 ? Math.round(maxKbNum * 1024) : null,
-      modifiedAfterMs,
-      modifiedBeforeMs: null,
+      minSizeBytes: attrBounds.minSizeBytes,
+      maxSizeBytes: attrBounds.maxSizeBytes,
+      modifiedAfterMs: attrBounds.modifiedAfterMs,
+      modifiedBeforeMs: attrBounds.modifiedBeforeMs,
       textRules: {
         ignoreCase: false,
         whitespace: 'exact',
@@ -915,27 +1048,14 @@ function collapseAll() {
 /** Collapses all identical folders while expanding only ancestor directories containing changes. */
 function expandDiffsOnly() {
   if (!result.value) return;
-  const allDirs = new Set<string>();
-  const keepOpen = new Set<string>();
-  for (const e of result.value.entries) {
-    if (e.isDir) allDirs.add(e.relPath);
-    if (!isPureDir(e) && e.status !== 'same') {
-      let p = e.parentRel;
-      while (p) {
-        keepOpen.add(p);
-        const idx = p.lastIndexOf('/');
-        p = idx >= 0 ? p.slice(0, idx) : '';
-      }
-    }
-  }
-  for (const open of keepOpen) {
-    allDirs.delete(open);
-  }
-  collapsedDirs.value = allDirs;
+  const { collapsedDirs: nextCollapsed, expandedCount } = computeCollapsedDirsForDiffsOnly(
+    result.value.entries,
+  );
+  collapsedDirs.value = nextCollapsed;
   emit(
     'status',
-    keepOpen.size > 0
-      ? tr(`已仅展开 ${keepOpen.size} 个包含差异的目录`, `Expanded ${keepOpen.size} folder(s) containing diffs`)
+    expandedCount > 0
+      ? tr(`已仅展开 ${expandedCount} 个包含差异的目录`, `Expanded ${expandedCount} folder(s) containing diffs`)
       : tr('所有子目录均无差异，已折叠全部目录', 'No sub-folder diffs found — collapsed all folders'),
   );
 }
@@ -1068,151 +1188,8 @@ function sortIndicator(key: Exclude<SortKey, 'default'>): string {
   return sortDir.value === 'asc' ? ' ▲' : ' ▼';
 }
 
-function compareNullableNumber(a: number | null, b: number | null, dir: SortDir): number {
-  if (a === null && b === null) return 0;
-  if (a === null) return 1;
-  if (b === null) return -1;
-  return dir === 'asc' ? a - b : b - a;
-}
-
-const NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
-
-function compareNullableString(a: string | null, b: string | null, dir: SortDir): number {
-  if (a === null && b === null) return 0;
-  if (a === null) return 1;
-  if (b === null) return -1;
-  const cmp = NAME_COLLATOR.compare(a, b);
-  return dir === 'asc' ? cmp : -cmp;
-}
-
-function compareEntries(a: ExtFolderEntryNode, b: ExtFolderEntryNode): number {
-  const dir = sortDir.value;
-  const key = sortKey.value;
-  const flat = flattenView.value;
-  let diff = 0;
-
-  switch (key) {
-    case 'leftName':
-      diff = compareNullableString(
-        a.left ? (flat ? a.relPath : a.name) : null,
-        b.left ? (flat ? b.relPath : b.name) : null,
-        dir,
-      );
-      break;
-    case 'rightName':
-      diff = compareNullableString(
-        a.right ? (flat ? a.relPath : a.name) : null,
-        b.right ? (flat ? b.relPath : b.name) : null,
-        dir,
-      );
-      break;
-    case 'leftSize':
-      diff = compareNullableNumber(
-        a.left && !a.left.isDir ? a.left.size : null,
-        b.left && !b.left.isDir ? b.left.size : null,
-        dir,
-      );
-      break;
-    case 'rightSize':
-      diff = compareNullableNumber(
-        a.right && !a.right.isDir ? a.right.size : null,
-        b.right && !b.right.isDir ? b.right.size : null,
-        dir,
-      );
-      break;
-    case 'leftTime':
-      diff = compareNullableNumber(
-        a.left && !a.left.isDir ? a.left.modifiedMs : null,
-        b.left && !b.left.isDir ? b.left.modifiedMs : null,
-        dir,
-      );
-      break;
-    case 'rightTime':
-      diff = compareNullableNumber(
-        a.right && !a.right.isDir ? a.right.modifiedMs : null,
-        b.right && !b.right.isDir ? b.right.modifiedMs : null,
-        dir,
-      );
-      break;
-    case 'status': {
-      const sa = STATUS_ORDER[a.status] ?? 99;
-      const sb = STATUS_ORDER[b.status] ?? 99;
-      diff = dir === 'asc' ? sa - sb : sb - sa;
-      break;
-    }
-    default:
-      return 0;
-  }
-
-  if (diff !== 0) return diff;
-  return NAME_COLLATOR.compare(a.relPath, b.relPath);
-}
-
-function sortTreeEntries(
-  entries: ExtFolderEntryNode[],
-  cmp: (a: ExtFolderEntryNode, b: ExtFolderEntryNode) => number,
-): ExtFolderEntryNode[] {
-  const present = new Set(entries.map((e) => e.relPath));
-  const childrenByParent = new Map<string, ExtFolderEntryNode[]>();
-
-  for (const e of entries) {
-    const parentKey = e.parentRel && present.has(e.parentRel) ? e.parentRel : '';
-    const list = childrenByParent.get(parentKey);
-    if (list) list.push(e);
-    else childrenByParent.set(parentKey, [e]);
-  }
-
-  for (const list of childrenByParent.values()) {
-    list.sort((a, b) => {
-      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-      return cmp(a, b);
-    });
-  }
-
-  const ordered: ExtFolderEntryNode[] = [];
-  const visit = (parentKey: string) => {
-    const list = childrenByParent.get(parentKey);
-    if (!list) return;
-    for (const item of list) {
-      ordered.push(item);
-      if (item.isDir) visit(item.relPath);
-    }
-  };
-  visit('');
-  return ordered;
-}
-
-function isPureDir(e: ExtFolderEntryNode): boolean {
-  return e.isDir && (e.left ? e.left.isDir : true) && (e.right ? e.right.isDir : true);
-}
-
-function isEntryContentDiff(e: ExtFolderEntryNode): boolean {
-  if (e.contentDiff) return true;
-  if (e.status === 'diff') return true;
-  if (
-    (e.status === 'leftNewer' || e.status === 'rightNewer') &&
-    e.left &&
-    e.right &&
-    !e.left.isDir &&
-    !e.right.isDir &&
-    e.left.size !== e.right.size
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function computeContentDiffCount(res: ExtFolderCompareResult | null): number {
-  if (!res) return 0;
-  if (typeof res.stats.contentDiffFiles === 'number') {
-    return res.stats.contentDiffFiles;
-  }
-  let cnt = 0;
-  for (const e of res.entries) {
-    if (!isPureDir(e) && isEntryContentDiff(e)) cnt++;
-  }
-  return cnt;
-}
+const isPureDir = isPureDirEntry;
+const isSizeDifferent = isEntrySizeDifferent;
 
 const contentDiffCount = computed(() => computeContentDiffCount(result.value));
 const totalDiffCount = computed(() => {
@@ -1229,10 +1206,6 @@ const activeEntry = computed<ExtFolderEntryNode | null>(() => {
   if (!activeRel.value) return null;
   return entryByRel.value.get(activeRel.value) ?? null;
 });
-
-function isSizeDifferent(e: ExtFolderEntryNode): boolean {
-  return Boolean(e.left && e.right && !e.left.isDir && !e.right.isDir && e.left.size !== e.right.size);
-}
 
 function formatEntryBadge(e: ExtFolderEntryNode): string {
   if (isPureDir(e)) {
@@ -1253,20 +1226,6 @@ function formatEntryBadge(e: ExtFolderEntryNode): string {
   return statusLabel(e.status);
 }
 
-function matchesLeafFilterMode(e: ExtFolderEntryNode, fm: FilterMode): boolean {
-  if (fm === 'all') return true;
-  if (fm === 'diffs') return e.status !== 'same';
-  if (fm === 'contentDiff') return isEntryContentDiff(e);
-  if (fm === 'same') return e.status === 'same';
-  if (fm === 'leftOrphan') return e.status === 'leftOrphan';
-  if (fm === 'rightOrphan') return e.status === 'rightOrphan';
-  if (fm === 'newer') return e.status === 'leftNewer' || e.status === 'rightNewer' || e.status === 'diff';
-  if (fm === 'leftNewer') return e.status === 'leftNewer';
-  if (fm === 'rightNewer') return e.status === 'rightNewer';
-  if (fm === 'renamed') return e.status === 'renamed';
-  return true;
-}
-
 function clearActiveFilters() {
   filterMode.value = 'all';
   searchQuery.value = '';
@@ -1282,101 +1241,28 @@ const entryByRel = computed(() => {
   return map;
 });
 
-/** Entries matching active filterMode + searchQuery (ignoring collapse state — used by both tree & batchSelect). */
+/** Entries matching active filterMode + searchQuery + attrFilter (used by both tree & batchSelect). */
 const matchedFileEntries = computed<ExtFolderEntryNode[]>(() => {
   if (!result.value) return [];
-  const fm = filterMode.value;
-  const q = debouncedSearchQuery.value.toLowerCase();
-  return result.value.entries.filter((e) => {
-    if (isPureDir(e)) return false;
-    if (!matchesLeafFilterMode(e, fm)) return false;
-    if (
-      q &&
-      !e.relPath.toLowerCase().includes(q) &&
-      !e.name.toLowerCase().includes(q) &&
-      !(e.pairedRelPath && e.pairedRelPath.toLowerCase().includes(q))
-    ) {
-      return false;
-    }
-    return true;
-  });
+  return buildMatchedFileEntries(
+    result.value.entries,
+    filterMode.value,
+    debouncedSearchQuery.value,
+    attrFilter.value,
+  );
 });
 
 const visibleEntries = computed<ExtFolderEntryNode[]>(() => {
   if (!result.value) return [];
-  const collapsed = collapsedDirs.value;
-  const fm = filterMode.value;
-  const q = debouncedSearchQuery.value.toLowerCase();
-
-  if (flattenView.value) {
-    const flat = matchedFileEntries.value;
-    return sortKey.value === 'default' ? flat : [...flat].sort(compareEntries);
-  }
-
-  let filtered: ExtFolderEntryNode[];
-  if (fm === 'all' && !q) {
-    filtered = result.value.entries.filter((e) => {
-      let p = e.parentRel;
-      while (p) {
-        if (collapsed.has(p)) return false;
-        const idx = p.lastIndexOf('/');
-        p = idx >= 0 ? p.slice(0, idx) : '';
-      }
-      return true;
-    });
-  } else {
-    // Include every matching entry plus its ancestor directories so filtered trees stay coherent
-    // (fixes orphaned indentation under 'same' and avoids false empty 'diff' dirs under 'leftOrphan'/'rightOrphan').
-    const includedRels = new Set<string>();
-    const addWithAncestors = (e: ExtFolderEntryNode) => {
-      includedRels.add(e.relPath);
-      let p = e.parentRel;
-      while (p) {
-        includedRels.add(p);
-        const idx = p.lastIndexOf('/');
-        p = idx >= 0 ? p.slice(0, idx) : '';
-      }
-    };
-
-    for (const e of result.value.entries) {
-      if (isPureDir(e)) {
-        // Keep explicitly matching empty/orphan dirs when they match filter+search directly
-        const matchesDirStatus =
-          (fm === 'leftOrphan' && e.status === 'leftOrphan') ||
-          (fm === 'rightOrphan' && e.status === 'rightOrphan') ||
-          (fm === 'all' && q.length > 0 && (e.relPath.toLowerCase().includes(q) || e.name.toLowerCase().includes(q)));
-        if (matchesDirStatus && (!q || e.relPath.toLowerCase().includes(q) || e.name.toLowerCase().includes(q))) {
-          addWithAncestors(e);
-        }
-        continue;
-      }
-      if (!matchesLeafFilterMode(e, fm)) continue;
-      if (
-        q &&
-        !e.relPath.toLowerCase().includes(q) &&
-        !e.name.toLowerCase().includes(q) &&
-        !(e.pairedRelPath && e.pairedRelPath.toLowerCase().includes(q))
-      ) {
-        continue;
-      }
-      addWithAncestors(e);
-    }
-
-    filtered = result.value.entries.filter((e) => {
-      if (!includedRels.has(e.relPath)) return false;
-      if (q) return true; // Ignore collapse state while actively searching
-      let p = e.parentRel;
-      while (p) {
-        if (collapsed.has(p)) return false;
-        const idx = p.lastIndexOf('/');
-        p = idx >= 0 ? p.slice(0, idx) : '';
-      }
-      return true;
-    });
-  }
-
-  if (sortKey.value === 'default') return filtered;
-  return sortTreeEntries(filtered, compareEntries);
+  return flattenVisibleFolderTree(result.value.entries, {
+    filterMode: filterMode.value,
+    searchQuery: debouncedSearchQuery.value,
+    flattenView: flattenView.value,
+    collapsedDirs: collapsedDirs.value,
+    sortKey: sortKey.value,
+    sortDir: sortDir.value,
+    attrFilter: attrFilter.value,
+  });
 });
 
 // Lightweight virtual windowing for large trees (> 250 visible rows)
@@ -1932,13 +1818,6 @@ const selectedEntries = computed<ExtFolderEntryNode[]>(() => {
   return result.value.entries.filter((e) => selectedRels.value.has(e.relPath));
 });
 
-/** Deduplicates nested selections so selecting both a folder and its children only operates once. */
-function dedupeTopLevelEntries(entries: ExtFolderEntryNode[]): ExtFolderEntryNode[] {
-  const dirPrefixes = entries.filter((e) => e.isDir).map((e) => `${e.relPath}/`);
-  if (dirPrefixes.length === 0) return entries;
-  return entries.filter((e) => !dirPrefixes.some((p) => e.relPath.startsWith(p)));
-}
-
 function archiveTagLabel(name: string): string {
   const lower = name.toLowerCase();
   if (lower.endsWith('.tar.gz')) return 'TAR.GZ';
@@ -2259,6 +2138,7 @@ async function exportCsvReport() {
 function openContextMenu(entry: ExtFolderEntryNode, ev: MouseEvent) {
   ev.preventDefault();
   presetsOpen.value = false;
+  mtpOpen.value = false;
   if (!selectedRels.value.has(entry.relPath)) {
     selectedRels.value = new Set([entry.relPath]);
     activeRel.value = entry.relPath;
@@ -2292,6 +2172,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
   if (ev.key === 'Escape') {
     ctxMenu.value = null;
     presetsOpen.value = false;
+    mtpOpen.value = false;
   } else if (ev.key === 'F7' && result.value) {
     ev.preventDefault();
     void jumpDiffFile(ev.shiftKey ? -1 : 1);
@@ -2333,7 +2214,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="rootRef" class="session-view" @click="ctxMenu = null; presetsOpen = false">
+  <div ref="rootRef" class="session-view" @click="ctxMenu = null; presetsOpen = false; mtpOpen = false">
     <!-- Action Toolbar -->
     <div class="session-toolbar">
       <button class="btn primary" :disabled="loading || !leftInput || !rightInput" @click="runCompare()">
@@ -2551,6 +2432,118 @@ onBeforeUnmount(() => {
       >
         {{ t('copyRightToLeft') }}
       </button>
+      <template v-if="rightIsWritableArchive">
+        <button
+          type="button"
+          class="btn sm primary"
+          data-testid="btn-archive-write-lr"
+          :title="t('folder.adv.archiveWriteTip')"
+          :disabled="archiveWriteBusy || selectedWritableToRight.length === 0"
+          @click="writeSelectedToArchive('right')"
+        >
+          <Icon name="archive" :size="12" />
+          {{ t('folder.adv.archiveWrite') }} ({{ t('rightSide') }})
+        </button>
+        <button
+          type="button"
+          class="btn sm danger"
+          data-testid="btn-archive-delete-right"
+          :disabled="archiveWriteBusy || selectedArchiveDeletableRight.length === 0"
+          @click="deleteSelectedFromArchive('right')"
+        >
+          <Icon name="trash" :size="12" />
+          {{ t('folder.adv.archiveDelete') }} ({{ t('rightSide') }})
+        </button>
+      </template>
+      <template v-if="leftIsWritableArchive">
+        <button
+          type="button"
+          class="btn sm primary"
+          data-testid="btn-archive-write-rl"
+          :title="t('folder.adv.archiveWriteTip')"
+          :disabled="archiveWriteBusy || selectedWritableToLeft.length === 0"
+          @click="writeSelectedToArchive('left')"
+        >
+          <Icon name="archive" :size="12" />
+          {{ t('folder.adv.archiveWrite') }} ({{ t('leftSide') }})
+        </button>
+        <button
+          type="button"
+          class="btn sm danger"
+          data-testid="btn-archive-delete-left"
+          :disabled="archiveWriteBusy || selectedArchiveDeletableLeft.length === 0"
+          @click="deleteSelectedFromArchive('left')"
+        >
+          <Icon name="trash" :size="12" />
+          {{ t('folder.adv.archiveDelete') }} ({{ t('leftSide') }})
+        </button>
+      </template>
+      <div class="fc-mtp-group" @click.stop>
+        <button
+          type="button"
+          class="btn sm"
+          data-testid="btn-mtp-devices"
+          :class="{ active: mtpOpen }"
+          :title="t('folder.adv.mtpDevices')"
+          :aria-expanded="mtpOpen"
+          @click="toggleMtpPopover"
+        >
+          <Icon name="folder" :size="12" />
+          {{ t('folder.adv.mtpDevices') }}
+        </button>
+        <div v-if="mtpOpen" class="fc-mtp-popover" data-testid="mtp-devices-popover" @click.stop>
+          <div class="fc-mtp-head">
+            <span class="fc-mtp-title">{{ t('folder.adv.mtpDevices') }}</span>
+            <button
+              type="button"
+              class="btn sm ghost"
+              data-testid="btn-mtp-refresh"
+              :disabled="mtpLoading"
+              @click="refreshPortableDevices"
+            >
+              <Icon name="refresh" :size="12" />
+              {{ t('folder.adv.mtpRefresh') }}
+            </button>
+          </div>
+          <div v-if="mtpDevices.length === 0 && !mtpLoading" class="fc-mtp-empty">
+            <div>{{ t('folder.adv.mtpEmpty') }}</div>
+            <button type="button" class="btn sm" @click="refreshPortableDevices">
+              <Icon name="refresh" :size="12" />
+              {{ t('folder.adv.mtpRefresh') }}
+            </button>
+          </div>
+          <div v-else class="fc-mtp-list">
+            <div v-for="dev in mtpDevices" :key="dev.id" class="fc-mtp-item">
+              <div class="fc-mtp-item-head">
+                <strong class="fc-mtp-name">{{ dev.name }}</strong>
+                <span class="stat-pill blue">{{ String(dev.protocol || 'usb').toUpperCase() }}</span>
+              </div>
+              <div class="fc-mtp-meta mono">{{ dev.mountPath }}</div>
+              <div v-if="dev.totalBytes != null" class="fc-mtp-space">
+                {{ dev.freeBytes != null ? formatBytes(dev.freeBytes) : '—' }} / {{ formatBytes(dev.totalBytes) }}
+              </div>
+              <div class="fc-mtp-actions">
+                <button
+                  type="button"
+                  class="btn sm primary"
+                  :data-testid="`btn-mtp-pick-left-${dev.id}`"
+                  @click="pickPortableDevice(dev, 'left')"
+                >
+                  {{ t('leftSide') }}
+                </button>
+                <button
+                  type="button"
+                  class="btn sm"
+                  :data-testid="`btn-mtp-pick-right-${dev.id}`"
+                  @click="pickPortableDevice(dev, 'right')"
+                >
+                  {{ t('rightSide') }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
       <button class="btn sm" :disabled="flattenView" @click="expandAll">{{ t('expandAll') }}</button>
       <button
         class="btn sm"
@@ -3218,6 +3211,44 @@ onBeforeUnmount(() => {
         <Icon name="arrowLeft" :size="13" /> {{ t('copyRightToLeft') }}
       </button>
       <button
+        v-if="rightIsWritableArchive && !isPureDir(ctxMenu.entry) && ctxMenu.entry.left && !ctxMenu.entry.left.isDir && !ctxMenu.entry.left.isArchiveEntry"
+        class="fc-ctx-item"
+        data-testid="ctx-archive-write-lr"
+        :title="t('folder.adv.archiveWriteTip')"
+        :disabled="archiveWriteBusy"
+        @click="writeSelectedToArchive('right', ctxMenu.entry); ctxMenu = null"
+      >
+        <Icon name="archive" :size="13" /> {{ t('folder.adv.archiveWrite') }} ({{ t('rightSide') }})
+      </button>
+      <button
+        v-if="leftIsWritableArchive && !isPureDir(ctxMenu.entry) && ctxMenu.entry.right && !ctxMenu.entry.right.isDir && !ctxMenu.entry.right.isArchiveEntry"
+        class="fc-ctx-item"
+        data-testid="ctx-archive-write-rl"
+        :title="t('folder.adv.archiveWriteTip')"
+        :disabled="archiveWriteBusy"
+        @click="writeSelectedToArchive('left', ctxMenu.entry); ctxMenu = null"
+      >
+        <Icon name="archive" :size="13" /> {{ t('folder.adv.archiveWrite') }} ({{ t('leftSide') }})
+      </button>
+      <button
+        v-if="leftIsWritableArchive && !isPureDir(ctxMenu.entry) && ctxMenu.entry.left && !ctxMenu.entry.left.isDir"
+        class="fc-ctx-item danger"
+        data-testid="ctx-archive-delete-left"
+        :disabled="archiveWriteBusy"
+        @click="deleteSelectedFromArchive('left', ctxMenu.entry); ctxMenu = null"
+      >
+        <Icon name="trash" :size="13" /> {{ t('folder.adv.archiveDelete') }} ({{ t('leftSide') }})
+      </button>
+      <button
+        v-if="rightIsWritableArchive && !isPureDir(ctxMenu.entry) && ctxMenu.entry.right && !ctxMenu.entry.right.isDir"
+        class="fc-ctx-item danger"
+        data-testid="ctx-archive-delete-right"
+        :disabled="archiveWriteBusy"
+        @click="deleteSelectedFromArchive('right', ctxMenu.entry); ctxMenu = null"
+      >
+        <Icon name="trash" :size="13" /> {{ t('folder.adv.archiveDelete') }} ({{ t('rightSide') }})
+      </button>
+      <button
         v-if="ctxMenu.entry.left && ctxMenu.entry.right && !ctxMenu.entry.right.isArchiveEntry && !ctxMenu.entry.isDir"
         class="fc-ctx-item"
         @click="touchSelected('lr'); ctxMenu = null"
@@ -3439,6 +3470,90 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+.fc-mtp-group {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.fc-mtp-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 900;
+  width: min(340px, calc(100vw - 24px));
+  max-height: 360px;
+  overflow: auto;
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fc-mtp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fc-mtp-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.fc-mtp-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+.fc-mtp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fc-mtp-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.fc-mtp-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+.fc-mtp-name {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fc-mtp-meta {
+  font-size: 11px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+.fc-mtp-space {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.fc-mtp-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
 }
 .fc-presets-popover {
   position: absolute;

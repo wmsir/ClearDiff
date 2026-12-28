@@ -742,6 +742,25 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Drops any cached read handle for `archive_path` on the current thread so subsequent
+/// atomic in-place rewrites (especially on Windows) never hit file-sharing violations.
+pub(crate) fn invalidate_zip_handle_cache(archive_path: &Path) {
+    let canon = std::fs::canonicalize(archive_path).ok();
+    ZIP_HANDLE_CACHE.with(|cell| {
+        cell.borrow_mut().retain(|c| {
+            if c.path == archive_path {
+                return false;
+            }
+            if let Some(ref target_canon) = canon {
+                if let Ok(cached_canon) = std::fs::canonicalize(&c.path) {
+                    return cached_canon != *target_canon;
+                }
+            }
+            true
+        });
+    });
+}
+
 fn zip_file_stamp(archive_path: &Path) -> Option<(u64, u128)> {
     let meta = std::fs::metadata(archive_path).ok()?;
     let mtime_nanos = meta

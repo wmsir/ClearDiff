@@ -17,21 +17,23 @@ use std::path::{Component, Path, PathBuf};
 
 use cleardiff_core::encoding::MAX_TEXT_FILE_BYTES;
 use cleardiff_core::{
-    atomic_write_bytes, clean_display_path, decode_bytes_raw, detect_session_kind,
-    document_format_of_path, install_license, load_enterprise_policy, load_license_status,
-    read_text_file, read_text_file_with_options, resolve_user_path, validate_path, SessionKind,
-    SessionStoreData, TextReadOptions,
+    apply_document_extraction_with_options, atomic_write_bytes, clean_display_path,
+    decode_bytes_raw, detect_language_from_path, detect_session_kind, document_format_of_path,
+    install_license, load_enterprise_policy, load_license_status, read_text_file,
+    read_text_file_with_options, resolve_user_path, run_local_ocr_on_image, run_local_ocr_on_pdf,
+    validate_path, DocumentExtractOptions, LineEnding, OcrOptions, SessionKind, SessionStoreData,
+    TextFileDocument, TextReadOptions,
 };
 use cleardiff_diff::{
-    apply_patch_text, diff_texts, export_text_diff_html, export_unified_patch, merge_three_way,
-    DiffAlgorithmKind, DiffRowKind, MergeHunkKind, PatchApplyOptions, TextDiffOptions,
-    WhitespaceRule,
+    apply_patch_text, compare_semantic, diff_texts, export_text_diff_html, export_unified_patch,
+    merge_three_way, DiffAlgorithmKind, DiffRowKind, MergeHunkKind, PatchApplyOptions,
+    SemanticChangeKind, TextDiffOptions, WhitespaceRule,
 };
 use cleardiff_fs::{
     compare_folders, compare_folders_three_way, execute_folder_merge_with_options,
     execute_folder_sync_with_options, export_folder_diff_csv, export_folder_diff_html,
-    plan_folder_sync, save_folder_snapshot, CompareCriteria, FolderCompareOptions,
-    FolderDiffStatus, FolderMergeAction, SyncPreset,
+    list_portable_devices, plan_folder_sync, save_folder_snapshot, CompareCriteria,
+    FolderCompareOptions, FolderDiffStatus, FolderMergeAction, SyncPreset,
 };
 use cleardiff_git::{
     compare_git_refs, compare_git_refs_merge_base, export_git_diff_html, export_git_diff_patch,
@@ -51,6 +53,7 @@ pub const EXIT_ERROR: i32 = 2;
 pub enum CliKind {
     Text,
     Document,
+    Semantic,
     Folder,
     Table,
     Hex,
@@ -64,6 +67,7 @@ impl CliKind {
         match raw.trim().to_ascii_lowercase().as_str() {
             "text" | "txt" => Ok(Self::Text),
             "document" | "doc" | "office" | "pdf" => Ok(Self::Document),
+            "semantic" | "ast" => Ok(Self::Semantic),
             "folder" | "dir" | "directory" => Ok(Self::Folder),
             "table" | "csv" | "excel" => Ok(Self::Table),
             "hex" | "binary" | "bin" => Ok(Self::Hex),
@@ -71,7 +75,7 @@ impl CliKind {
             "git" => Ok(Self::Git),
             "version" | "audio" | "mp3" | "info" | "metadata" => Ok(Self::Info),
             other => Err(format!(
-                "unknown --kind '{other}' (expected text|document|folder|table|hex|picture|git|version|audio)"
+                "unknown --kind '{other}' (expected text|document|semantic|folder|table|hex|picture|git|version|audio)"
             )),
         }
     }
@@ -95,6 +99,7 @@ impl CliKind {
         match self {
             Self::Text => "text",
             Self::Document => "document",
+            Self::Semantic => "semantic",
             Self::Folder => "folder",
             Self::Table => "table",
             Self::Hex => "hex",
@@ -161,6 +166,14 @@ pub struct CliOptions {
     pub session: Option<String>,
     /// Create a portable `.cdsnap` folder snapshot (`--snapshot <dir> --output <out.cdsnap>`).
     pub snapshot: Option<String>,
+    /// Run structural semantic code diff (`--semantic`).
+    pub semantic: bool,
+    /// Enable rich Office document extraction (styles, merged cells, media manifest) (`--rich-doc`).
+    pub rich_doc: bool,
+    /// Enable local offline OCR fallback for scanned PDFs / images (`--ocr`).
+    pub ocr: bool,
+    /// List attached MTP / PTP / removable portable devices as JSON (`--list-mtp`).
+    pub list_mtp: bool,
     pub license_status: bool,
     pub activate_license: Option<String>,
     pub quiet: bool,
@@ -179,6 +192,10 @@ const HEADLESS_FLAGS: &[&str] = &[
     "--script",
     "--session",
     "--snapshot",
+    "--semantic",
+    "--rich-doc",
+    "--ocr",
+    "--list-mtp",
     "--license-status",
     "--activate-license",
     "--quiet",
@@ -273,6 +290,10 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--script" => opts.script = Some(take_value("--script")?),
             "--session" => opts.session = Some(take_value("--session")?),
             "--snapshot" => opts.snapshot = Some(take_value("--snapshot")?),
+            "--semantic" => opts.semantic = true,
+            "--rich-doc" => opts.rich_doc = true,
+            "--ocr" => opts.ocr = true,
+            "--list-mtp" => opts.list_mtp = true,
             "--license-status" => opts.license_status = true,
             "--activate-license" => opts.activate_license = Some(take_value("--activate-license")?),
             "--quiet" | "-q" => opts.quiet = true,
@@ -462,6 +483,90 @@ fn read_text(path: &Path) -> Result<String, String> {
 }
 
 fn read_text_with_password(path: &Path, pdf_password: Option<&str>) -> Result<String, String> {
+    read_text_with_doc_options(path, pdf_password, false, false)
+}
+
+fn is_ocr_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|e| {
+            matches!(
+                e.as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
+            )
+        })
+}
+
+fn read_text_with_doc_options(
+    path: &Path,
+    pdf_password: Option<&str>,
+    rich_doc: bool,
+    enable_ocr: bool,
+) -> Result<String, String> {
+    if enable_ocr && is_ocr_image_path(path) {
+        let ocr_opts = OcrOptions::default();
+        let res = run_local_ocr_on_image(path, &ocr_opts)
+            .map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+        return Ok(res.text);
+    }
+    if (rich_doc || enable_ocr) && document_format_of_path(path).is_some() {
+        validate_path(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+        if !path.is_file() {
+            return Err(format!("file not found: {}", clean_display_path(path)));
+        }
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+        if meta.len() > MAX_TEXT_FILE_BYTES {
+            return Err(format!(
+                "{}: exceeds 64 MB text limit",
+                clean_display_path(path)
+            ));
+        }
+        let file =
+            std::fs::File::open(path).map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+        let mut raw = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+        file.take(MAX_TEXT_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+        if raw.len() as u64 > MAX_TEXT_FILE_BYTES {
+            return Err(format!(
+                "{}: exceeds 64 MB text limit",
+                clean_display_path(path)
+            ));
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let mut doc = TextFileDocument {
+            language: "plaintext".to_string(),
+            path: clean_display_path(path),
+            file_name,
+            content: String::new(),
+            encoding: "UTF-8".to_string(),
+            has_bom: false,
+            line_ending: LineEnding::Lf.as_str().to_string(),
+            byte_size: raw.len() as u64,
+            line_count: 0,
+            is_binary: false,
+            read_only: true,
+            modified_ms: None,
+            source_format: String::new(),
+            extraction_note: String::new(),
+        };
+        let doc_opts = DocumentExtractOptions {
+            pdf_password: pdf_password.map(str::to_string),
+            include_formatting: rich_doc,
+            include_media_manifest: rich_doc,
+            enable_ocr_fallback: enable_ocr,
+            ..Default::default()
+        };
+        apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)
+            .map_err(|e| format!("{}: {e}", clean_display_path(path)))?;
+        return Ok(doc.content);
+    }
     let opts = TextReadOptions {
         encoding_override: None,
         max_bytes: None,
@@ -541,6 +646,7 @@ fn display(path: &Path) -> String {
     clean_display_path(path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_text_or_document(
     left: &Path,
     right: &Path,
@@ -548,20 +654,23 @@ fn run_text_or_document(
     format: Option<ReportFormat>,
     pdf_password: Option<&str>,
     is_document: bool,
+    rich_doc: bool,
+    enable_ocr: bool,
 ) -> Result<(bool, String, Option<String>), String> {
     if is_document
         && document_format_of_path(left).is_none()
         && document_format_of_path(right).is_none()
+        && !(enable_ocr && (is_ocr_image_path(left) || is_ocr_image_path(right)))
     {
         return Err(
             "--kind document requires at least one office/PDF document (.docx/.doc/.odt/.rtf/.pptx/.ppt/.odp/.pdf)"
                 .into(),
         );
     }
-    let (l, r) = if is_document || rules.text.ignore_line_endings {
+    let (l, r) = if is_document || rich_doc || enable_ocr || rules.text.ignore_line_endings {
         (
-            read_text_with_password(left, pdf_password)?,
-            read_text_with_password(right, pdf_password)?,
+            read_text_with_doc_options(left, pdf_password, rich_doc, enable_ocr)?,
+            read_text_with_doc_options(right, pdf_password, rich_doc, enable_ocr)?,
         )
     } else {
         (
@@ -1714,14 +1823,188 @@ pub fn run_batch_script(
     })
 }
 
+fn semantic_change_label(change: SemanticChangeKind) -> &'static str {
+    match change {
+        SemanticChangeKind::Unchanged => "unchanged",
+        SemanticChangeKind::CosmeticOnly => "cosmeticOnly",
+        SemanticChangeKind::Modified => "modified",
+        SemanticChangeKind::Moved => "moved",
+        SemanticChangeKind::MovedAndModified => "movedAndModified",
+        SemanticChangeKind::Renamed => "renamed",
+        SemanticChangeKind::Added => "added",
+        SemanticChangeKind::Deleted => "deleted",
+    }
+}
+
+fn run_semantic(
+    left: &Path,
+    right: &Path,
+    format: Option<ReportFormat>,
+) -> Result<(bool, String, Option<String>), String> {
+    let l = read_text(left)?;
+    let r = read_text(right)?;
+    let mut lang = detect_language_from_path(&display(left));
+    if lang == "plaintext" {
+        lang = detect_language_from_path(&display(right));
+    }
+    let sem = compare_semantic(&l, &r, &lang);
+    let st = &sem.summary;
+    let identical = st.meaningful_changes == 0;
+    let summary = format!(
+        "{} ({} symbol(s): {} meaningful, {} modified, {} moved, {} moved+modified, {} renamed, {} added, {} deleted, {} cosmetic-only)",
+        sem.language,
+        st.total_symbols,
+        st.meaningful_changes,
+        st.modified,
+        st.moved,
+        st.moved_and_modified,
+        st.renamed,
+        st.added,
+        st.deleted,
+        st.cosmetic_only,
+    );
+    let rows: Vec<Vec<String>> = sem
+        .flat_entries
+        .iter()
+        .filter(|e| e.change != SemanticChangeKind::Unchanged)
+        .map(|e| {
+            let l_span = e
+                .left_range
+                .map(|r| format!("L{}-{}", r.start_line, r.end_line))
+                .unwrap_or_else(|| "-".into());
+            let r_span = e
+                .right_range
+                .map(|r| format!("R{}-{}", r.start_line, r.end_line))
+                .unwrap_or_else(|| "-".into());
+            vec![
+                semantic_change_label(e.change).into(),
+                format!("{:?}", e.kind),
+                e.qualified_name.clone(),
+                l_span,
+                r_span,
+            ]
+        })
+        .collect();
+    let report = match format {
+        None => None,
+        Some(ReportFormat::Html) => Some(simple_html(
+            &format!(
+                "ClearDiff Semantic Report: {} ⇄ {}",
+                display(left),
+                display(right)
+            ),
+            &summary,
+            &["Change", "Kind", "Symbol", "Left Lines", "Right Lines"],
+            &rows,
+        )),
+        Some(ReportFormat::Csv) => {
+            let mut out = csv_row(&[
+                "change".into(),
+                "kind".into(),
+                "symbol".into(),
+                "left_lines".into(),
+                "right_lines".into(),
+            ]);
+            for row in &rows {
+                out.push_str(&csv_row(row));
+            }
+            Some(out)
+        }
+        Some(ReportFormat::Patch) => {
+            let mut out = format!(
+                "# ClearDiff Semantic Diff ({})\n# Left:  {}\n# Right: {}\n# Summary: {}\n",
+                sem.language,
+                display(left),
+                display(right),
+                summary
+            );
+            for row in &rows {
+                let _ = writeln!(
+                    out,
+                    "[{}] {} {} ({} -> {})",
+                    row[0], row[1], row[2], row[3], row[4]
+                );
+            }
+            Some(out)
+        }
+    };
+    Ok((identical, summary, report))
+}
+
+fn run_single_file_ocr(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if load_enterprise_policy().disable_ocr {
+        return Err("local OCR is disabled by enterprise policy".into());
+    }
+    let path = resolve_cli_path(&opts.positional[0])?;
+    if !path.is_file() {
+        return Err(format!("file not found: {}", opts.positional[0]));
+    }
+    let ocr_opts = OcrOptions {
+        pdf_password: opts.pdf_password.clone(),
+        ..Default::default()
+    };
+    let res = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        run_local_ocr_on_pdf(&path, &ocr_opts).map_err(|e| e.to_string())?
+    } else {
+        run_local_ocr_on_image(&path, &ocr_opts).map_err(|e| e.to_string())?
+    };
+    let out_target = opts.output.as_deref().or(opts.report.as_deref());
+    let written = match out_target {
+        Some("-") | None => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(res.text.as_bytes());
+            if !res.text.ends_with('\n') {
+                let _ = out.write_all(b"\n");
+            }
+            let _ = out.flush();
+            Some("-".to_string())
+        }
+        Some(p) => {
+            let dest = resolve_cli_path(p)?;
+            atomic_write_bytes(&dest, res.text.as_bytes()).map_err(|e| format!("{p}: {e}"))?;
+            Some(clean_display_path(&dest))
+        }
+    };
+    Ok(HeadlessOutcome {
+        identical: true,
+        summary: format!(
+            "[ocr] {} page(s), {} char(s) in {}ms via {}",
+            res.total_pages,
+            res.text.chars().count(),
+            res.elapsed_ms,
+            res.engine.engine_name
+        ),
+        report: written,
+    })
+}
+
 /// Runs one headless comparison and writes the report (if requested).
 pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
+    if opts.list_mtp {
+        let devices = list_portable_devices();
+        let json = serde_json::to_string_pretty(&devices).map_err(|e| e.to_string())?;
+        return Ok(HeadlessOutcome {
+            identical: true,
+            summary: format!("[mtp] {} portable device(s) detected", devices.len()),
+            report: Some(json),
+        });
+    }
+    if opts.ocr && load_enterprise_policy().disable_ocr {
+        return Err("local OCR is disabled by enterprise policy".into());
+    }
     if let Some(ref script_raw) = opts.script {
         let sp = resolve_cli_path(script_raw)?;
         return run_batch_script(&sp, &opts.positional, opts.dry_run);
     }
     if opts.snapshot.is_some() {
         return run_headless_snapshot(opts);
+    }
+    if opts.ocr && opts.positional.len() == 1 && opts.session.is_none() {
+        return run_single_file_ocr(opts);
     }
 
     // Resolve `--session <name>` from workspace `sessions.json` if provided.
@@ -1774,16 +2057,23 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     };
 
     let left: PathBuf = resolve_cli_path(left_raw)?;
-    let kind = match &opts.kind {
-        Some(k) => CliKind::parse(k)?,
-        None => {
-            let r = resolve_cli_path(right_raw)?;
-            if document_format_of_path(&left).is_some() || document_format_of_path(&r).is_some() {
-                CliKind::Document
-            } else if is_version_or_audio_path(&left) && is_version_or_audio_path(&r) {
-                CliKind::Info
-            } else {
-                CliKind::from_session(detect_session_kind(&left, &r, None))
+    let kind = if opts.semantic {
+        CliKind::Semantic
+    } else {
+        match &opts.kind {
+            Some(k) => CliKind::parse(k)?,
+            None => {
+                let r = resolve_cli_path(right_raw)?;
+                if opts.rich_doc
+                    || document_format_of_path(&left).is_some()
+                    || document_format_of_path(&r).is_some()
+                {
+                    CliKind::Document
+                } else if is_version_or_audio_path(&left) && is_version_or_audio_path(&r) {
+                    CliKind::Info
+                } else {
+                    CliKind::from_session(detect_session_kind(&left, &r, None))
+                }
             }
         }
     };
@@ -1807,6 +2097,8 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                 format,
                 opts.pdf_password.as_deref(),
                 false,
+                opts.rich_doc,
+                opts.ocr,
             )?,
             CliKind::Document => run_text_or_document(
                 &left,
@@ -1815,7 +2107,10 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                 format,
                 opts.pdf_password.as_deref(),
                 true,
+                opts.rich_doc,
+                opts.ocr,
             )?,
+            CliKind::Semantic => run_semantic(&left, &right, format)?,
             CliKind::Folder => {
                 run_folder(&left, &right, &rules, &opts.include, &opts.exclude, format)?
             }
@@ -1870,7 +2165,11 @@ License Management (Offline Ed25519):
   ClearDiff --activate-license <certificate.cdlic|CLEARDIFF1...>
 
 Options:
-  --kind <text|document|folder|table|hex|picture|git|version|audio>   force compare type (default: auto-detect)
+  --kind <text|document|semantic|folder|table|hex|picture|git|version|audio>   force compare type (default: auto-detect)
+  --semantic              compare source files structurally by symbols (ignores cosmetic-only edits)
+  --rich-doc              include Office headings, styles, merged table spans & embedded media manifest
+  --ocr                   enable local offline OCR fallback for scanned PDFs/images (or OCR a single file)
+  --list-mtp              list attached portable / MTP / USB storage devices as JSON and exit
   --pdf-password <pwd>    password for decrypting encrypted PDF documents
   --rules <r1,r2,...>     ignore-case, ignore-ws, ignore-ws-change, ignore-leading-ws,
                           ignore-trailing-ws, ignore-blank-lines, ignore-comments,
@@ -1982,6 +2281,13 @@ pub fn try_run_headless() -> Option<i32> {
         let ws = default_cli_workspace_dir();
         let st = load_license_status(&ws);
         if let Ok(json) = serde_json::to_string_pretty(&st) {
+            println!("{json}");
+        }
+        return Some(0);
+    }
+    if opts.list_mtp {
+        let devices = list_portable_devices();
+        if let Ok(json) = serde_json::to_string_pretty(&devices) {
             println!("{json}");
         }
         return Some(0);
@@ -2387,6 +2693,62 @@ mod tests {
         assert!(!info_res.identical);
         let csv_txt = std::fs::read_to_string(&info_csv).unwrap();
         assert!(csv_txt.contains("x86_64") && csv_txt.contains("AArch64"), "{csv_txt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_new_v17_flags_and_runs_semantic_diff() {
+        assert!(wants_headless(&s(&["--semantic", "a.ts", "b.ts"])));
+        assert!(wants_headless(&s(&["--rich-doc", "a.docx", "b.docx"])));
+        assert!(wants_headless(&s(&["--ocr", "scan.pdf"])));
+        assert!(wants_headless(&s(&["--list-mtp"])));
+
+        let parsed = parse_args(&s(&[
+            "--semantic",
+            "--rich-doc",
+            "--ocr",
+            "--list-mtp",
+            "a.ts",
+            "b.ts",
+        ]))
+        .unwrap();
+        assert!(parsed.semantic && parsed.rich_doc && parsed.ocr && parsed.list_mtp);
+
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_sem_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.ts");
+        let b = dir.join("b.ts");
+        let c = dir.join("c.ts");
+        std::fs::write(&a, "export function add(x: number, y: number) {\n  return x + y;\n}\n")
+            .unwrap();
+        // Cosmetic-only formatting change
+        std::fs::write(&b, "export function add(x: number, y: number) {\n  // sum\n  return x + y;\n}\n")
+            .unwrap();
+        // Meaningful logic change
+        std::fs::write(&c, "export function add(x: number, y: number) {\n  return x * y;\n}\n")
+            .unwrap();
+
+        let cosmetic_res = run_compare(&CliOptions {
+            semantic: true,
+            positional: vec![a.display().to_string(), b.display().to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cosmetic_res.identical, "{}", cosmetic_res.summary);
+
+        let changed_csv = dir.join("sem.csv");
+        let changed_res = run_compare(&CliOptions {
+            semantic: true,
+            report: Some(changed_csv.display().to_string()),
+            positional: vec![a.display().to_string(), c.display().to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!changed_res.identical, "{}", changed_res.summary);
+        let csv_body = std::fs::read_to_string(&changed_csv).unwrap();
+        assert!(csv_body.contains("modified") && csv_body.contains("add"), "{csv_body}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

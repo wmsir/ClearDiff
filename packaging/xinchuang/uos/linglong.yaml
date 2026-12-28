@@ -1,0 +1,40 @@
+version: "1"
+
+package:
+  id: cn.fwpt.cleardiff
+  name: ClearDiff
+  version: 1.6.3.0
+  kind: app
+  description: >
+    Offline desktop file, folder, table, hex, picture, and Git compare & merge tool.
+
+command:
+  - /opt/apps/cn.fwpt.cleardiff/files/bin/ClearDiff
+
+base: org.deepin.foundation/23.0.0
+runtime: org.deepin.Runtime/23.0.1
+
+build: |
+  set -euo pipefail
+  BIN_SRC="${CLEARDIFF_BIN:-target/release/ClearDiff}"
+  if [ ! -f "$BIN_SRC" ]; then
+    echo "Prebuilt binary not found at $BIN_SRC; set CLEARDIFF_BIN before running ll-builder build." >&2
+    exit 1
+  fi
+  install -Dm0755 "$BIN_SRC" "$PREFIX/bin/ClearDiff"
+  install -Dm0644 src-tauri/icons/128x128.png "$PREFIX/share/icons/hicolor/128x128/apps/cn.fwpt.cleardiff.png"
+  install -Dm0644 src-tauri/icons/128x128@2x.png "$PREFIX/share/icons/hicolor/256x256/apps/cn.fwpt.cleardiff.png"
+  mkdir -p "$PREFIX/share/applications"
+  cat > "$PREFIX/share/applications/cn.fwpt.cleardiff.desktop" <<'EOF'
+  [Desktop Entry]
+  Type=Application
+  Name=ClearDiff
+  Name[zh_CN]=明镜比对 ClearDiff
+  Comment=Offline file, folder, table, hex, picture, and Git compare & merge tool
+  Comment[zh_CN]=离线文件、目录、表格、十六进制、图片与 Git 对比合并工具
+  Exec=ClearDiff %F
+  Icon=cn.fwpt.cleardiff
+  Terminal=false
+  Categories=Development;Utility;
+  MimeType=text/x-diff;text/x-patch;
+  EOF

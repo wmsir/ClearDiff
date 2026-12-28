@@ -1,0 +1,57 @@
+<idea-plugin>
+    <id>cn.fwpt.cleardiff</id>
+    <name>ClearDiff Integration</name>
+    <vendor email="admin@fwpt.cn" url="https://fwpt.cn/cleardiff.html">fwpt.cn</vendor>
+
+    <description><![CDATA[
+        <p>Launch <b>ClearDiff</b> directly from IntelliJ IDEA, PyCharm, WebStorm, GoLand, CLion, Rider, and other JetBrains IDEs.</p>
+        <ul>
+            <li>Compare 2 selected files or folders side-by-side in ClearDiff.</li>
+            <li>Launch 3-way merge when 3 files or folders are selected.</li>
+            <li>Mark any file or folder as Left Side and compare with another item across directories.</li>
+            <li>Cross-platform automatic binary detection on Windows, macOS, and Linux.</li>
+        </ul>
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationConfigurable
+            parentId="tools"
+            instance="cn.fwpt.cleardiff.ClearDiffSettingsConfigurable"
+            id="cn.fwpt.cleardiff.settings"
+            displayName="ClearDiff"/>
+        <notificationGroup
+            id="ClearDiff.Notifications"
+            displayType="BALLOON"/>
+    </extensions>
+
+    <actions>
+        <group
+            id="cn.fwpt.cleardiff.ActionGroup"
+            text="ClearDiff"
+            description="Compare and merge files or folders with ClearDiff"
+            popup="false">
+            <separator/>
+            <action
+                id="cn.fwpt.cleardiff.CompareSelected"
+                class="cn.fwpt.cleardiff.CompareWithClearDiffAction"
+                text="Compare with ClearDiff"
+                description="Compare 2 selected files/folders or launch 3-way merge for 3 items in ClearDiff"/>
+            <action
+                id="cn.fwpt.cleardiff.SelectLeft"
+                class="cn.fwpt.cleardiff.SelectLeftForClearDiffAction"
+                text="ClearDiff: Select Left Side"
+                description="Mark the selected file or folder as the left comparison side"/>
+            <action
+                id="cn.fwpt.cleardiff.CompareWithLeft"
+                class="cn.fwpt.cleardiff.CompareWithMarkedLeftAction"
+                text="ClearDiff: Compare with Selected Left"
+                description="Compare the marked left file or folder against the current item in ClearDiff"/>
+            <separator/>
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <add-to-group group-id="EditorTabPopupMenu" anchor="last"/>
+        </group>
+    </actions>
+</idea-plugin>

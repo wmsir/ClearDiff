@@ -21,9 +21,17 @@ use crate::{atomic_write_bytes, CoreError, CoreResult};
 
 pub const LICENSE_PREFIX: &str = "CLEARDIFF1";
 pub const REVOCATION_PREFIX: &str = "CLEARDIFF_REV1";
+pub const CRL_PREFIX: &str = "CLEARDIFF_CRL1";
+pub const SEAT_LEASE_PREFIX: &str = "CLEARDIFF_LEASE1";
 pub const LICENSE_FILE_NAME: &str = "license.cdlic";
 pub const REVOCATION_CACHE_FILE_NAME: &str = "license_revocation.json";
+pub const CRL_CACHE_FILE_NAME: &str = "license_crl.json";
+pub const SEAT_LEASE_CACHE_FILE_NAME: &str = "seat_lease.json";
 pub const LICENSE_FORMAT_ID: &str = "cleardiff-license-v1";
+
+const MAX_CRL_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CRL_ENTRIES: usize = 100_000;
+const MAX_SEAT_LEASE_FILE_BYTES: u64 = 128 * 1024;
 
 /// Official production Ed25519 public verifying key compiled into ClearDiff releases.
 /// Private signing key is NEVER stored in this repository.
@@ -92,6 +100,68 @@ pub struct RevocationAttestationPayload {
 #[serde(rename_all = "camelCase")]
 struct CachedRevocationRecord {
     attestation: String,
+}
+
+/// Ed25519-signed Certificate Revocation List (`GET /api/v1/license/crl`) for offline verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedCrlPayload {
+    pub version: u64,
+    pub generated_at: u64,
+    #[serde(default)]
+    pub revoked_license_ids: Vec<String>,
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SeatLeaseMode {
+    Fixed,
+    #[default]
+    Floating,
+}
+
+/// Active seat lease issued by the team/enterprise floating license pool (`POST /api/v1/seats/checkout`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeatLeaseState {
+    pub lease_id: String,
+    pub license_id: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub mode: SeatLeaseMode,
+    pub issued_at: u64,
+    #[serde(default)]
+    pub last_heartbeat_at: u64,
+    /// Epoch milliseconds when floating seat lease expires (`0` for fixed perpetual seats).
+    #[serde(default)]
+    pub expires_at: u64,
+    #[serde(default)]
+    pub heartbeat_interval_sec: u32,
+    #[serde(default)]
+    pub seats_total: u32,
+    #[serde(default)]
+    pub seats_used: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hex: Option<String>,
+}
+
+impl SeatLeaseState {
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at > 0 && now_ms >= self.expires_at
+    }
+
+    pub fn needs_heartbeat(&self, now_ms: u64) -> bool {
+        if self.mode != SeatLeaseMode::Floating || self.heartbeat_interval_sec == 0 {
+            return false;
+        }
+        let interval_ms = u64::from(self.heartbeat_interval_sec).saturating_mul(1000);
+        now_ms.saturating_sub(self.last_heartbeat_at) >= interval_ms
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +473,273 @@ fn load_verified_revocation_with_key(
     }
 }
 
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_fixed<const N: usize>(raw: &str) -> Result<[u8; N], String> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() != N * 2 {
+        return Err(format!(
+            "十六进制长度无效（期望 {} 字符，实际 {} 字符） / Invalid hex length",
+            N * 2,
+            bytes.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = decode_hex_nibble(chunk[0])
+            .ok_or_else(|| "包含非法十六进制字符 / Invalid hex character".to_string())?;
+        let lo = decode_hex_nibble(chunk[1])
+            .ok_or_else(|| "包含非法十六进制字符 / Invalid hex character".to_string())?;
+        *dst = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn resolve_pubkey_bytes(pubkey_hex: Option<&str>) -> CoreResult<[u8; 32]> {
+    match pubkey_hex {
+        Some(hex_str) if !hex_str.trim().is_empty() => {
+            decode_hex_fixed::<32>(hex_str).map_err(CoreError::InvalidInput)
+        }
+        _ => Ok(DEFAULT_LICENSE_PUBLIC_KEY),
+    }
+}
+
+/// Builds the deterministic canonical signing string for an Ed25519 Signed CRL,
+/// matching `server/license_server.mjs` byte-for-byte.
+pub fn crl_signing_input(
+    version: u64,
+    generated_at: u64,
+    revoked_license_ids: &[String],
+) -> String {
+    let joined = revoked_license_ids.join("\n");
+    format!("{CRL_PREFIX}\n{version}\n{generated_at}\n{joined}")
+}
+
+/// Cryptographically verifies a JSON Signed CRL using an explicit 32-byte Ed25519 public key.
+pub fn verify_signed_crl_with_key(
+    raw_json: &str,
+    pubkey_bytes: &[u8; 32],
+) -> CoreResult<SignedCrlPayload> {
+    let payload: SignedCrlPayload = serde_json::from_str(raw_json.trim())
+        .map_err(|e| CoreError::InvalidInput(format!("CRL JSON 解析失败 / Invalid CRL JSON: {e}")))?;
+    if payload.version == 0 {
+        return Err(CoreError::InvalidInput(
+            "CRL 版本号无效 / CRL version must be >= 1".into(),
+        ));
+    }
+    if payload.revoked_license_ids.len() > MAX_CRL_ENTRIES {
+        return Err(CoreError::FileTooLarge(
+            "CRL 条目数量超过安全上限 / CRL entry count exceeds safety limit".into(),
+        ));
+    }
+    if payload
+        .revoked_license_ids
+        .iter()
+        .any(|id| id.contains('\n') || id.contains('\r'))
+    {
+        return Err(CoreError::InvalidInput(
+            "CRL 包含非法换行字符 / CRL entry contains invalid newline".into(),
+        ));
+    }
+    let sig_array =
+        decode_hex_fixed::<64>(&payload.signature_hex).map_err(CoreError::InvalidInput)?;
+    let signature = Signature::from_bytes(&sig_array);
+    let verifying_key = VerifyingKey::from_bytes(pubkey_bytes)
+        .map_err(|_| CoreError::InvalidInput("内置授权公钥异常 / Built-in verifying key error".into()))?;
+    let signing_input = crl_signing_input(
+        payload.version,
+        payload.generated_at,
+        &payload.revoked_license_ids,
+    );
+    verifying_key
+        .verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| {
+            CoreError::InvalidInput(
+                "CRL 数字签名校验未通过 / CRL Ed25519 signature verification failed".into(),
+            )
+        })?;
+    Ok(payload)
+}
+
+/// Verifies a JSON Signed CRL against either an optional hex-encoded Ed25519 public key
+/// or the built-in production `DEFAULT_LICENSE_PUBLIC_KEY`.
+pub fn verify_signed_crl(
+    raw_json: &str,
+    pubkey_hex: Option<&str>,
+) -> CoreResult<SignedCrlPayload> {
+    let pubkey_bytes = resolve_pubkey_bytes(pubkey_hex)?;
+    verify_signed_crl_with_key(raw_json, &pubkey_bytes)
+}
+
+/// Returns `true` if `license_id` appears in the verified Signed CRL.
+pub fn is_license_revoked_by_crl(license_id: &str, crl: &SignedCrlPayload) -> bool {
+    let target = license_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    crl.revoked_license_ids
+        .iter()
+        .any(|id| id.trim().eq_ignore_ascii_case(target))
+}
+
+fn load_cached_crl_with_key(
+    workspace_dir: &Path,
+    pubkey_bytes: &[u8; 32],
+) -> Option<SignedCrlPayload> {
+    let cache_path = workspace_dir.join(CRL_CACHE_FILE_NAME);
+    let meta = std::fs::metadata(&cache_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CRL_FILE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&cache_path).ok()?;
+    verify_signed_crl_with_key(&raw, pubkey_bytes).ok()
+}
+
+/// Verifies and atomically persists a Signed CRL in `<workspace_dir>/license_crl.json`,
+/// enforcing monotonic anti-rollback protection against older CRL versions.
+pub fn save_cached_crl(
+    workspace_dir: &Path,
+    raw_json: &str,
+    pubkey_hex: Option<&str>,
+) -> CoreResult<SignedCrlPayload> {
+    let pubkey_bytes = resolve_pubkey_bytes(pubkey_hex)?;
+    let verified = verify_signed_crl_with_key(raw_json, &pubkey_bytes)?;
+    if let Some(existing) = load_cached_crl_with_key(workspace_dir, &pubkey_bytes) {
+        let is_older = verified.version < existing.version
+            || (verified.version == existing.version
+                && verified.generated_at < existing.generated_at);
+        if is_older {
+            return Err(CoreError::InvalidInput(
+                "拒绝回滚至更旧版本的吊销列表 / Refusing to roll back to an older CRL version"
+                    .into(),
+            ));
+        }
+    }
+    let json = serde_json::to_string_pretty(&verified)
+        .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+    let cache_path = workspace_dir.join(CRL_CACHE_FILE_NAME);
+    atomic_write_bytes(&cache_path, json.as_bytes())?;
+    Ok(verified)
+}
+
+/// Loads and cryptographically re-verifies the workspace cached Signed CRL (if present).
+pub fn load_cached_crl(
+    workspace_dir: &Path,
+    pubkey_hex: Option<&str>,
+) -> Option<SignedCrlPayload> {
+    let pubkey_bytes = resolve_pubkey_bytes(pubkey_hex).ok()?;
+    load_cached_crl_with_key(workspace_dir, &pubkey_bytes)
+}
+
+/// Cryptographically verifies a signed `CLEARDIFF_LEASE1.<payload>.<sig>` seat lease token.
+pub fn verify_seat_lease_token_with_key(
+    token: &str,
+    pubkey_bytes: &[u8; 32],
+    now_ms: u64,
+) -> CoreResult<SeatLeaseState> {
+    let trimmed = token.trim();
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() != 3 || parts[0] != SEAT_LEASE_PREFIX {
+        return Err(CoreError::InvalidInput(
+            "席位租约格式无效 / Malformed CLEARDIFF_LEASE1 token".into(),
+        ));
+    }
+    let payload_b64 = parts[1];
+    let sig_b64 = parts[2];
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| CoreError::InvalidInput("席位租约签名编码无效 / Invalid lease signature encoding".into()))?;
+    let sig_array: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| CoreError::InvalidInput("席位租约签名长度无效 / Invalid lease signature length".into()))?;
+    let signature = Signature::from_bytes(&sig_array);
+    let verifying_key = VerifyingKey::from_bytes(pubkey_bytes)
+        .map_err(|_| CoreError::InvalidInput("内置授权公钥异常 / Built-in verifying key error".into()))?;
+    let signing_input = format!("{SEAT_LEASE_PREFIX}.{payload_b64}");
+    verifying_key
+        .verify(signing_input.as_bytes(), &signature)
+        .map_err(|_| {
+            CoreError::InvalidInput(
+                "席位租约签名校验未通过 / Seat lease Ed25519 signature verification failed".into(),
+            )
+        })?;
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| CoreError::InvalidInput("席位租约载荷编码无效 / Invalid lease payload".into()))?;
+    let mut lease: SeatLeaseState = serde_json::from_slice(&payload_bytes)
+        .map_err(|e| CoreError::InvalidInput(format!("席位租约内容损坏 / Corrupted seat lease payload: {e}")))?;
+    if lease.lease_id.trim().is_empty()
+        || lease.license_id.trim().is_empty()
+        || lease.device_id.trim().is_empty()
+    {
+        return Err(CoreError::InvalidInput(
+            "席位租约缺少必要标识字段 / Seat lease missing required fields".into(),
+        ));
+    }
+    if lease.is_expired(now_ms) {
+        return Err(CoreError::PermissionDenied(
+            "浮动席位租约已到期，请重新签出 / Floating seat lease has expired".into(),
+        ));
+    }
+    lease.lease_token = Some(trimmed.to_string());
+    lease.signature_hex = Some(encode_hex_lower(&sig_array));
+    Ok(lease)
+}
+
+pub fn verify_seat_lease_token(
+    token: &str,
+    pubkey_hex: Option<&str>,
+    now_ms: u64,
+) -> CoreResult<SeatLeaseState> {
+    let pubkey_bytes = resolve_pubkey_bytes(pubkey_hex)?;
+    verify_seat_lease_token_with_key(token, &pubkey_bytes, now_ms)
+}
+
+/// Atomically persists the active `SeatLeaseState` into `<workspace_dir>/seat_lease.json`.
+pub fn save_seat_lease(workspace_dir: &Path, lease: &SeatLeaseState) -> CoreResult<()> {
+    let json = serde_json::to_string_pretty(lease)
+        .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+    let path = workspace_dir.join(SEAT_LEASE_CACHE_FILE_NAME);
+    atomic_write_bytes(&path, json.as_bytes())?;
+    Ok(())
+}
+
+/// Loads the persisted `SeatLeaseState` from `<workspace_dir>/seat_lease.json` (if present).
+pub fn load_seat_lease(workspace_dir: &Path) -> Option<SeatLeaseState> {
+    let path = workspace_dir.join(SEAT_LEASE_CACHE_FILE_NAME);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SEAT_LEASE_FILE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Removes the cached seat lease file from `<workspace_dir>/seat_lease.json`.
+pub fn clear_seat_lease(workspace_dir: &Path) -> CoreResult<()> {
+    let path = workspace_dir.join(SEAT_LEASE_CACHE_FILE_NAME);
+    if path.is_file() {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
 /// Reads the raw `CLEARDIFF1.` token from the active workspace or system license file (if present).
 pub fn read_active_license_token(workspace_dir: &Path) -> Option<String> {
     let ws_path = workspace_dir.join(LICENSE_FILE_NAME);
@@ -537,15 +874,20 @@ pub fn load_license_status_with_key(
 ) -> LicenseStatusDto {
     let apply_revocation = |mut status: LicenseStatusDto| -> LicenseStatusDto {
         if let Some(ref lid) = status.license_id {
-            if let Some(rev) = load_verified_revocation_with_key(workspace_dir, pubkey) {
-                if rev.license_id == *lid && rev.revoked {
-                    status.state = LicenseState::Revoked;
-                    status.commercial = false;
-                    let reason = rev.reason.unwrap_or_else(|| "refund".into());
-                    status.error = Some(format!(
-                        "该商业授权证书已被官方吊销（原因：{reason}），已自动恢复为非商业版 / Commercial license revoked ({reason})"
-                    ));
-                }
+            let rev_reason = load_verified_revocation_with_key(workspace_dir, pubkey)
+                .filter(|rev| rev.license_id == *lid && rev.revoked)
+                .map(|rev| rev.reason.unwrap_or_else(|| "refund".into()))
+                .or_else(|| {
+                    load_cached_crl_with_key(workspace_dir, pubkey)
+                        .filter(|crl| is_license_revoked_by_crl(lid, crl))
+                        .map(|_| "crl".to_string())
+                });
+            if let Some(reason) = rev_reason {
+                status.state = LicenseState::Revoked;
+                status.commercial = false;
+                status.error = Some(format!(
+                    "该商业授权证书已被官方吊销（原因：{reason}），已自动恢复为非商业版 / Commercial license revoked ({reason})"
+                ));
             }
         }
         status
@@ -751,6 +1093,129 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("吊销"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn sign_crl_json(sk: &SigningKey, version: u64, generated_at: u64, ids: &[&str]) -> String {
+        let mut list: Vec<String> = ids.iter().map(|s| (*s).to_string()).collect();
+        list.sort();
+        let signing_input = crl_signing_input(version, generated_at, &list);
+        let sig = sk.sign(signing_input.as_bytes());
+        let crl = SignedCrlPayload {
+            version,
+            generated_at,
+            revoked_license_ids: list,
+            signature_hex: encode_hex_lower(&sig.to_bytes()),
+        };
+        serde_json::to_string(&crl).unwrap()
+    }
+
+    #[test]
+    fn verifies_signed_crl_caches_with_anti_rollback_and_revokes_active_license() {
+        let (sk, pk) = make_test_key();
+        let pk_hex = encode_hex_lower(&pk);
+        let now = 1_800_000_000_000u64;
+
+        let crl_v2_json = sign_crl_json(&sk, 2, now, &["CD-LIC-REV99", "CD-LIC-REV01"]);
+        let crl = verify_signed_crl(&crl_v2_json, Some(&pk_hex)).unwrap();
+        assert_eq!(crl.version, 2);
+        assert!(is_license_revoked_by_crl("CD-LIC-REV99", &crl));
+        assert!(is_license_revoked_by_crl("cd-lic-rev01", &crl));
+        assert!(!is_license_revoked_by_crl("CD-LIC-GOOD1", &crl));
+
+        // Tampering revoked list fails signature check
+        let tampered = crl_v2_json.replace("CD-LIC-REV99", "CD-LIC-OTHER");
+        assert!(verify_signed_crl(&tampered, Some(&pk_hex)).is_err());
+
+        // Workspace caching persists safely and blocks rollback to version 1
+        let tmp = std::env::temp_dir().join(format!("cd-crl-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let saved = save_cached_crl(&tmp, &crl_v2_json, Some(&pk_hex)).unwrap();
+        assert_eq!(saved.version, 2);
+        let reloaded = load_cached_crl(&tmp, Some(&pk_hex)).unwrap();
+        assert_eq!(reloaded, saved);
+
+        let crl_v1_json = sign_crl_json(&sk, 1, now - 10_000, &[]);
+        assert!(save_cached_crl(&tmp, &crl_v1_json, Some(&pk_hex)).is_err());
+
+        // Install an active license matching a CRL entry -> load_license_status marks it Revoked
+        let lic_payload = LicensePayload {
+            license_id: "CD-LIC-REV99".into(),
+            product_id: "cn.fwpt.cleardiff.team.seat".into(),
+            edition: LicenseEdition::Team,
+            licensee: "Revoked Via CRL Corp".into(),
+            email: None,
+            seats: 5,
+            issued_at: now - 50_000,
+            expires_at: 0,
+            maintenance_until: now + 365 * 86_400_000,
+            features: vec!["desktop".into(), "cli".into()],
+            order_id: None,
+            notes: None,
+        };
+        let tok = sign_payload(&sk, &lic_payload);
+        install_license_with_key(&tmp, &tok, &pk, now).unwrap();
+
+        let status = load_license_status_with_key(&tmp, &pk, now);
+        assert_eq!(status.state, LicenseState::Revoked);
+        assert!(!status.commercial);
+        assert!(status.error.as_deref().unwrap_or("").contains("crl"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verifies_and_persists_signed_seat_lease_state() {
+        let (sk, pk) = make_test_key();
+        let pk_hex = encode_hex_lower(&pk);
+        let now = 1_800_000_000_000u64;
+
+        let raw_lease = SeatLeaseState {
+            lease_id: "CD-LEASE-1001".into(),
+            license_id: "CD-LIC-TEAM01".into(),
+            device_id: "dev-workstation-01".into(),
+            device_name: "Dev Box".into(),
+            mode: SeatLeaseMode::Floating,
+            issued_at: now - 10_000,
+            last_heartbeat_at: now - 5_000,
+            expires_at: now + 900_000,
+            heartbeat_interval_sec: 300,
+            seats_total: 10,
+            seats_used: 3,
+            lease_token: None,
+            signature_hex: None,
+        };
+        let b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&raw_lease).unwrap());
+        let signing_input = format!("{SEAT_LEASE_PREFIX}.{b64}");
+        let sig = sk.sign(signing_input.as_bytes());
+        let tok = format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(sig.to_bytes())
+        );
+
+        let verified = verify_seat_lease_token(&tok, Some(&pk_hex), now).unwrap();
+        assert_eq!(verified.lease_id, "CD-LEASE-1001");
+        assert_eq!(verified.seats_total, 10);
+        assert_eq!(verified.seats_used, 3);
+        assert!(!verified.is_expired(now));
+        assert!(!verified.needs_heartbeat(now));
+        assert!(verified.needs_heartbeat(now + 300_000));
+        assert!(verified.lease_token.is_some());
+        assert!(verified.signature_hex.is_some());
+
+        // Expired lease is rejected
+        assert!(verify_seat_lease_token(&tok, Some(&pk_hex), now + 900_001).is_err());
+
+        // Round-trip persistence in workspace dir
+        let tmp = std::env::temp_dir().join(format!("cd-seat-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        save_seat_lease(&tmp, &verified).unwrap();
+        let loaded = load_seat_lease(&tmp).unwrap();
+        assert_eq!(loaded, verified);
+        clear_seat_lease(&tmp).unwrap();
+        assert!(load_seat_lease(&tmp).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

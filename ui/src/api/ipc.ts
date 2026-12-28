@@ -3,6 +3,7 @@ import { htmlLangTag, isRtlLocale, localeTag, matchLocaleTag, t, tr as trIpc, ty
 import type {
   AppInfoDto,
   AppPreferences,
+  ArchiveWriteSummary,
   AuditLogEntry,
   AuditVerifyReport,
   BatchRenameOptions,
@@ -33,6 +34,8 @@ import type {
   HexResyncOptions,
   HexScanSummary,
   IdeIntegrationSnippetDto,
+  IdeVcsIntegrationReport,
+  IdeVcsToolStatus,
   ImageAlignResult,
   ImageCompareOptions,
   ImageCompareResult,
@@ -40,16 +43,31 @@ import type {
   LargeTextWindowPair,
   LicenseStatusDto,
   MergeOptions,
+  OcrEngineInfo,
+  OcrResult,
   PatchApplyOptions,
   PatchApplyResult,
+  PdfDocumentInfo,
+  PdfPageVisualDiff,
+  PortableDeviceInfo,
+  RemoteEntry,
   RemoteProfile,
   RemoteSecret,
+  RemoteSyncDirection,
   RemoteTestResult,
+  RemoteToRemoteSyncResult,
   SavedSession,
   SavedWorkspace,
+  SeatLeaseMode,
+  SeatLeaseState,
+  SemanticDiffResult,
   SessionKind,
   SessionStoreData,
   ShellMenuStatus,
+  SignedCrlPayload,
+  StoreKitEntitlementStatus,
+  StoreKitProduct,
+  StoreKitPurchaseResult,
   SyncActionItem,
   SyncExecutionReport,
   SyncPlan,
@@ -61,6 +79,7 @@ import type {
   TextDiffResult,
   TextFileDocument,
   TextFileStats,
+  TextReadOptions,
   ThreeWayMergeResult,
   UnifiedPatch,
 } from './types';
@@ -81,6 +100,24 @@ type PatchApplyModule = typeof import('../utils/patchApply');
 let patchApplyPromise: Promise<PatchApplyModule> | null = null;
 function loadPatchApply(): Promise<PatchApplyModule> {
   return (patchApplyPromise ??= import('../utils/patchApply'));
+}
+
+type SemanticDiffModule = typeof import('../utils/semanticDiff');
+let semanticDiffPromise: Promise<SemanticDiffModule> | null = null;
+function loadSemanticDiff(): Promise<SemanticDiffModule> {
+  return (semanticDiffPromise ??= import('../utils/semanticDiff'));
+}
+
+type PdfVisualModule = typeof import('../utils/pdfVisual');
+let pdfVisualPromise: Promise<PdfVisualModule> | null = null;
+function loadPdfVisual(): Promise<PdfVisualModule> {
+  return (pdfVisualPromise ??= import('../utils/pdfVisual'));
+}
+
+type DocumentTextModule = typeof import('../utils/documentText');
+let documentTextPromise: Promise<DocumentTextModule> | null = null;
+function loadDocumentText(): Promise<DocumentTextModule> {
+  return (documentTextPromise ??= import('../utils/documentText'));
 }
 
 function getHarmonyBridge(): HarmonyBridgeApi | null {
@@ -688,17 +725,84 @@ export async function ensureDemoWorkspace(): Promise<DemoPathsDto> {
 
 export async function readTextFile(
   path: string,
-  encodingOverride?: string | null,
+  encodingOverrideOrOptions?: string | TextReadOptions | null,
   pdfPassword?: string | null,
+  extractOptions?: Omit<TextReadOptions, 'encodingOverride' | 'pdfPassword'> | null,
 ): Promise<TextFileDocument> {
+  let encodingOverride: string | null = null;
+  let resolvedPdfPassword: string | null = pdfPassword ?? null;
+  let resolvedExtract: Omit<TextReadOptions, 'encodingOverride' | 'pdfPassword'> | null =
+    extractOptions ?? null;
+
+  if (encodingOverrideOrOptions && typeof encodingOverrideOrOptions === 'object') {
+    encodingOverride = encodingOverrideOrOptions.encodingOverride ?? null;
+    resolvedPdfPassword = encodingOverrideOrOptions.pdfPassword ?? resolvedPdfPassword;
+    resolvedExtract = {
+      includeCommentsAndHeaders: encodingOverrideOrOptions.includeCommentsAndHeaders,
+      includeFormatting: encodingOverrideOrOptions.includeFormatting,
+      includeMediaManifest: encodingOverrideOrOptions.includeMediaManifest,
+      enableOcrFallback: encodingOverrideOrOptions.enableOcrFallback,
+      ocrLanguage: encodingOverrideOrOptions.ocrLanguage,
+      ocrBinaryPath: encodingOverrideOrOptions.ocrBinaryPath,
+    };
+  } else {
+    encodingOverride = encodingOverrideOrOptions ?? null;
+  }
+
+  const hasExtractOpts = Boolean(
+    resolvedExtract &&
+      (resolvedExtract.includeCommentsAndHeaders === false ||
+        resolvedExtract.includeFormatting ||
+        resolvedExtract.includeMediaManifest ||
+        resolvedExtract.enableOcrFallback ||
+        resolvedExtract.ocrLanguage ||
+        resolvedExtract.ocrBinaryPath),
+  );
+
   if (isTauriRuntime()) {
     return invoke<TextFileDocument>('read_text_file_cmd', {
       path,
-      encodingOverride: encodingOverride ?? null,
-      pdfPassword: pdfPassword ?? null,
+      encodingOverride,
+      pdfPassword: resolvedPdfPassword,
+      extractOptions: hasExtractOpts ? resolvedExtract : null,
     });
   }
   const web = await loadWebEngine();
+  if (hasExtractOpts && resolvedExtract) {
+    const docMod = await loadDocumentText();
+    const fileName = path.split(/[\\/]/).pop() || path;
+    const docKind = docMod.documentKindFromPath(fileName);
+    if (docKind) {
+      const bytes = await web.readRawBytesWeb(path);
+      const extracted = await docMod.extractDocumentFromBytes(fileName, bytes, {
+        includeCommentsAndHeaders: resolvedExtract.includeCommentsAndHeaders,
+        includeFormatting: resolvedExtract.includeFormatting,
+        includeMediaManifest: resolvedExtract.includeMediaManifest,
+      });
+      if (extracted) {
+        const content = extracted.text;
+        return {
+          path,
+          fileName,
+          content,
+          encoding: 'UTF-8',
+          hasBom: false,
+          lineEnding: 'LF',
+          byteSize: bytes.length,
+          lineCount: content === '' ? 0 : content.split('\n').length,
+          language: 'plaintext',
+          isBinary: false,
+          readOnly: true,
+          modifiedMs: Date.now(),
+          sourceFormat: extracted.format,
+          extractionNote: trIpc(
+            docMod.documentExtractionNote(docKind, false),
+            docMod.documentExtractionNote(docKind, true),
+          ),
+        };
+      }
+    }
+  }
   return web.readTextFileWeb(path, encodingOverride);
 }
 
@@ -1998,6 +2102,11 @@ export async function getEnterprisePolicy(): Promise<EffectivePolicyDto> {
     auditLogPath: null,
     maxTextFileMb: null,
     updateEndpointUrl: null,
+    floatingLicenseUrl: null,
+    enforceOnlineSeatCheck: false,
+    crlCheckIntervalHours: null,
+    disableCloudDrives: false,
+    disableOcr: false,
     lockedFields: [],
   };
 }
@@ -2359,4 +2468,460 @@ export async function exportThreeWayMergeHtml(
     )
     .join('\n');
   return `<!DOCTYPE html><html lang="${htmlLangTag()}"><head><meta charset="utf-8"><title>${escapeHtmlBasic(title)}</title><style>body{font-family:system-ui,sans-serif;background:#1e1f22;color:#dfe1e5}table{width:100%;border-collapse:collapse;font-size:12px}th,td{border:1px solid #323438;padding:4px 6px;vertical-align:top}pre{margin:0;white-space:pre-wrap}</style></head><body><h2>${escapeHtmlBasic(title)}</h2><table><thead><tr><th>Status</th><th>${escapeHtmlBasic(leftLabel)}</th><th>${escapeHtmlBasic(baseLabel)}</th><th>${escapeHtmlBasic(rightLabel)}</th><th>Merged</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+}
+
+// ============================================================================
+// Local Offline OCR & Visual PDF Page Diff
+// ============================================================================
+
+export async function detectOcrEngine(customPath?: string | null): Promise<OcrEngineInfo> {
+  if (isTauriRuntime()) {
+    return invoke<OcrEngineInfo>('detect_ocr_engine_cmd', {
+      customPath: customPath ?? null,
+    });
+  }
+  return {
+    available: false,
+    kind: 'unavailable',
+    engineName: trIpc('未检测到', 'Unavailable'),
+    binaryPath: null,
+    version: null,
+    detail: trIpc(
+      '本地离线 OCR 识别仅在桌面客户端中提供',
+      'Local offline OCR is available in the desktop client only',
+    ),
+  };
+}
+
+export async function runOcrOnFile(
+  path: string,
+  language?: string | null,
+  customPath?: string | null,
+  maxPages?: number | null,
+  pdfPassword?: string | null,
+): Promise<OcrResult> {
+  if (isTauriRuntime()) {
+    return invoke<OcrResult>('run_ocr_on_file_cmd', {
+      path,
+      language: language ?? null,
+      customPath: customPath ?? null,
+      maxPages: maxPages ?? null,
+      pdfPassword: pdfPassword ?? null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '本地离线 OCR 文本识别需要桌面客户端运行环境',
+      'Local offline OCR requires the desktop client runtime',
+    ),
+  );
+}
+
+export async function inspectPdfDocument(
+  path: string,
+  password?: string | null,
+): Promise<PdfDocumentInfo> {
+  if (isTauriRuntime()) {
+    return invoke<PdfDocumentInfo>('inspect_pdf_document_cmd', {
+      path,
+      password: password ?? null,
+    });
+  }
+  const [web, pdfVis] = await Promise.all([loadWebEngine(), loadPdfVisual()]);
+  const bytes = await web.readRawBytesWeb(path);
+  const lite = pdfVis.inspectPdfPagesLite(bytes);
+  return {
+    path,
+    pageCount: lite.pageCount,
+    isEncrypted: lite.isEncrypted,
+    pdfVersion: '1.4',
+    pages: lite.pages.map((p) => ({
+      pageIndex: p.pageIndex,
+      pageNumber: p.pageNumber,
+      widthPt: p.widthPt,
+      heightPt: p.heightPt,
+      rotation: 0,
+      hasTextLayer: !lite.isEncrypted,
+      textCharCount: 0,
+      imageCount: 0,
+    })),
+  };
+}
+
+export async function comparePdfVisualPage(
+  leftPath: string,
+  rightPath: string,
+  pageIndex: number,
+  dpi?: number | null,
+  leftPassword?: string | null,
+  rightPassword?: string | null,
+): Promise<PdfPageVisualDiff> {
+  if (isTauriRuntime()) {
+    return invoke<PdfPageVisualDiff>('compare_pdf_visual_page_cmd', {
+      leftPath,
+      rightPath,
+      pageIndex,
+      dpi: dpi ?? null,
+      leftPassword: leftPassword ?? null,
+      rightPassword: rightPassword ?? null,
+    });
+  }
+  const [web, pdfVis] = await Promise.all([loadWebEngine(), loadPdfVisual()]);
+  const [leftBytes, rightBytes] = await Promise.all([
+    web.readRawBytesWeb(leftPath),
+    web.readRawBytesWeb(rightPath),
+  ]);
+  const effDpi = dpi && dpi > 0 ? dpi : 144;
+  const fallback = await pdfVis.comparePdfPagesFallbackVisual(
+    leftBytes,
+    rightBytes,
+    pageIndex,
+    effDpi,
+  );
+  const mapPreview = (
+    p: Awaited<ReturnType<typeof pdfVis.renderPdfPageFallbackSvg>> | null,
+  ): PdfPageVisualDiff['left'] =>
+    p
+      ? {
+          pageIndex: p.pageIndex,
+          pageNumber: p.pageNumber,
+          widthPx: p.widthPx,
+          heightPx: p.heightPx,
+          widthPt: p.widthPt,
+          heightPt: p.heightPt,
+          dpi: effDpi,
+          mimeType: 'image/svg+xml',
+          dataUrl: p.dataUrl,
+          backend: 'builtinVectorFallback',
+          hasTextLayer: p.hasTextLayer,
+          imageCount: 0,
+          textPreview: p.textPreview,
+          contentSha256: p.contentSha256,
+        }
+      : null;
+
+  return {
+    pageIndex: fallback.pageIndex,
+    leftPageCount: fallback.leftPageCount,
+    rightPageCount: fallback.rightPageCount,
+    left: mapPreview(fallback.left),
+    right: mapPreview(fallback.right),
+    dimensionsMatch: fallback.dimensionsMatch,
+    visualIdentical: fallback.visualIdentical,
+    textIdentical: fallback.textIdentical,
+    textChangeRatio: fallback.textIdentical ? 0 : 1,
+    leftTextSummary: fallback.left?.textPreview ?? '',
+    rightTextSummary: fallback.right?.textPreview ?? '',
+    summary: fallback.summary,
+  };
+}
+
+// ============================================================================
+// Archive In-Place Write-Back & Portable / MTP Devices
+// ============================================================================
+
+export async function writeArchiveEntry(
+  archivePath: string,
+  innerPath: string,
+  contentBase64: string,
+): Promise<ArchiveWriteSummary> {
+  if (isTauriRuntime()) {
+    return invoke<ArchiveWriteSummary>('write_archive_entry_cmd', {
+      archivePath,
+      innerPath,
+      contentBase64,
+      textContent: null,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '压缩包原地回写仅在桌面客户端中提供',
+      'Archive in-place write-back requires the desktop client',
+    ),
+  );
+}
+
+export async function writeArchiveTextEntry(
+  archivePath: string,
+  innerPath: string,
+  textContent: string,
+): Promise<ArchiveWriteSummary> {
+  if (isTauriRuntime()) {
+    return invoke<ArchiveWriteSummary>('write_archive_entry_cmd', {
+      archivePath,
+      innerPath,
+      contentBase64: null,
+      textContent,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '压缩包原地回写仅在桌面客户端中提供',
+      'Archive in-place write-back requires the desktop client',
+    ),
+  );
+}
+
+export async function copyFileIntoArchive(
+  srcPath: string,
+  archivePath: string,
+  innerPath: string,
+): Promise<ArchiveWriteSummary> {
+  if (isTauriRuntime()) {
+    return invoke<ArchiveWriteSummary>('copy_file_into_archive_cmd', {
+      srcPath,
+      archivePath,
+      innerPath,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '将文件写入压缩包仅在桌面客户端中提供',
+      'Copying files into archives requires the desktop client',
+    ),
+  );
+}
+
+export async function deleteArchiveEntry(
+  archivePath: string,
+  innerPath: string,
+): Promise<ArchiveWriteSummary> {
+  if (isTauriRuntime()) {
+    return invoke<ArchiveWriteSummary>('delete_archive_entry_cmd', {
+      archivePath,
+      innerPath,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '删除压缩包条目仅在桌面客户端中提供',
+      'Deleting archive entries requires the desktop client',
+    ),
+  );
+}
+
+export async function listPortableDevices(): Promise<PortableDeviceInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<PortableDeviceInfo[]>('list_portable_devices_cmd');
+}
+
+// ============================================================================
+// Cloud Storage Listing & Resumable Remote-to-Remote Sync
+// ============================================================================
+
+export async function listRemoteDir(
+  profileId: string,
+  subPath = '',
+  maxDepth?: number | null,
+): Promise<RemoteEntry[]> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) {
+    throw new Error(
+      trIpc(
+        '远程与云盘目录浏览仅在桌面端提供',
+        'Remote and cloud directory browsing is available on desktop only',
+      ),
+    );
+  }
+  return invoke<RemoteEntry[]>('list_remote_dir_cmd', {
+    profileId,
+    subPath,
+    maxDepth: maxDepth ?? null,
+  });
+}
+
+export async function syncRemoteToRemote(
+  leftProfileId: string,
+  leftSubPath: string,
+  rightProfileId: string,
+  rightSubPath: string,
+  direction: RemoteSyncDirection | string,
+  dryRun: boolean,
+  resumeCheckpoint?: boolean | null,
+): Promise<RemoteToRemoteSyncResult> {
+  if (isHarmonyRuntime() || !isTauriRuntime()) {
+    throw new Error(
+      trIpc(
+        '跨协议远程同步与断点续传仅在桌面端提供',
+        'Cross-protocol remote sync with resume is available on desktop only',
+      ),
+    );
+  }
+  return invoke<RemoteToRemoteSyncResult>('sync_remote_to_remote_cmd', {
+    leftProfileId,
+    leftSubPath,
+    rightProfileId,
+    rightSubPath,
+    direction,
+    dryRun,
+    resumeCheckpoint: resumeCheckpoint ?? null,
+  });
+}
+
+// ============================================================================
+// Structural Semantic Code Diff
+// ============================================================================
+
+export async function compareSemanticCode(
+  leftText: string,
+  rightText: string,
+  language: string,
+): Promise<SemanticDiffResult> {
+  if (isTauriRuntime()) {
+    return invoke<SemanticDiffResult>('compare_semantic_code_cmd', {
+      leftText,
+      rightText,
+      language,
+    });
+  }
+  const mod = await loadSemanticDiff();
+  return mod.compareSemantic(leftText, rightText, language);
+}
+
+// ============================================================================
+// Enterprise Floating Seats & Signed CRL Revocation Sync
+// ============================================================================
+
+export async function checkoutFloatingSeat(
+  serverUrl?: string | null,
+  mode?: SeatLeaseMode | string | null,
+): Promise<SeatLeaseState> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      trIpc(
+        '企业浮动席位签出仅在桌面客户端中提供',
+        'Floating seat checkout requires the desktop client',
+      ),
+    );
+  }
+  return invoke<SeatLeaseState>('checkout_floating_seat_cmd', {
+    serverUrl: serverUrl ?? null,
+    mode: mode ?? null,
+  });
+}
+
+export async function heartbeatFloatingSeat(serverUrl?: string | null): Promise<SeatLeaseState> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      trIpc(
+        '企业浮动席位心跳续租仅在桌面客户端中提供',
+        'Floating seat heartbeat requires the desktop client',
+      ),
+    );
+  }
+  return invoke<SeatLeaseState>('heartbeat_floating_seat_cmd', {
+    serverUrl: serverUrl ?? null,
+  });
+}
+
+export async function releaseFloatingSeat(serverUrl?: string | null): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>('release_floating_seat_cmd', {
+    serverUrl: serverUrl ?? null,
+  });
+}
+
+export async function getSeatLeaseStatus(): Promise<SeatLeaseState | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<SeatLeaseState | null>('get_seat_lease_status_cmd');
+}
+
+export async function syncSignedCrl(serverUrl?: string | null): Promise<SignedCrlPayload> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      trIpc(
+        '吊销列表同步仅在桌面客户端中提供',
+        'Signed revocation list sync requires the desktop client',
+      ),
+    );
+  }
+  return invoke<SignedCrlPayload>('sync_signed_crl_cmd', {
+    serverUrl: serverUrl ?? null,
+  });
+}
+
+// ============================================================================
+// Mac App Store StoreKit 2
+// ============================================================================
+
+export async function storekitQueryProducts(): Promise<StoreKitProduct[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<StoreKitProduct[]>('storekit_query_products_cmd');
+}
+
+export async function storekitPurchaseProduct(productId: string): Promise<StoreKitPurchaseResult> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      isMasBuild: false,
+      status: 'not_mas_build',
+      productId,
+      error: trIpc(
+        '当前运行环境非 Mac App Store 版本',
+        'Store purchases are available in the Mac App Store edition only',
+      ),
+    };
+  }
+  return invoke<StoreKitPurchaseResult>('storekit_purchase_product_cmd', { productId });
+}
+
+export async function storekitRestorePurchases(): Promise<StoreKitEntitlementStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      isMasBuild: false,
+      storeAvailable: false,
+      receiptPresent: false,
+      receiptValidFormat: false,
+      entitled: false,
+      isLifetime: false,
+      status: 'not_mas_build',
+      products: [],
+    };
+  }
+  return invoke<StoreKitEntitlementStatus>('storekit_restore_purchases_cmd');
+}
+
+export async function storekitEntitlementStatus(): Promise<StoreKitEntitlementStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      isMasBuild: false,
+      storeAvailable: false,
+      receiptPresent: false,
+      receiptValidFormat: false,
+      entitled: false,
+      isLifetime: false,
+      status: 'not_mas_build',
+      products: [],
+    };
+  }
+  return invoke<StoreKitEntitlementStatus>('storekit_entitlement_status_cmd');
+}
+
+// ============================================================================
+// One-Click IDE / VCS Integration Wizard
+// ============================================================================
+
+export async function detectIdeVcsIntegrations(): Promise<IdeVcsIntegrationReport> {
+  if (!isTauriRuntime()) {
+    return {
+      platform: isHarmonyRuntime() ? 'harmonyos-pc' : 'web',
+      executablePath: null,
+      tools: [],
+    };
+  }
+  return invoke<IdeVcsIntegrationReport>('detect_ide_vcs_integrations_cmd');
+}
+
+export async function configureIdeVcsTool(
+  toolId: string,
+  enable: boolean,
+): Promise<IdeVcsToolStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      trIpc(
+        '一键集成外部 IDE 与版本控制工具仅在桌面客户端中提供',
+        'One-click IDE/VCS integration requires the desktop client',
+      ),
+    );
+  }
+  return invoke<IdeVcsToolStatus>('configure_ide_vcs_tool_cmd', { toolId, enable });
 }

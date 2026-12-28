@@ -1,0 +1,175 @@
+name: Ecosystem & Xinchuang Compatibility
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'integrations/**'
+      - 'packaging/xinchuang/**'
+      - 'src-tauri/src/ide_vcs_integration.rs'
+      - '.github/workflows/xinchuang-compat.yml'
+  workflow_dispatch:
+    inputs:
+      build_low_glibc_packages:
+        description: 'Run on-demand Linux build & UOS/Kylin .deb packaging job'
+        required: false
+        type: boolean
+        default: true
+      target_base:
+        description: 'Linux build baseline (debian11-glibc231 or ubuntu2204)'
+        required: false
+        type: choice
+        default: 'debian11-glibc231'
+        options:
+          - debian11-glibc231
+          - ubuntu2204
+
+permissions:
+  contents: read
+
+jobs:
+  validate-ecosystem-and-xinchuang:
+    name: Validate VS Code Extension, JetBrains Metadata & Xinchuang Packaging Kit
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run VS Code extension unit tests
+        run: node --test integrations/vscode-cleardiff/test/extension.test.mjs
+
+      - name: Validate Xinchuang shell scripts syntax (bash -n)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for script in \
+            packaging/xinchuang/uos/build-uos-deb.sh \
+            packaging/xinchuang/kylin/build-kylin-deb.sh \
+            packaging/xinchuang/loongarch64/build-loongarch64.sh; do
+            echo "Checking syntax: $script"
+            bash -n "$script"
+          done
+
+      - name: Validate JSON, XML, and Linglong YAML manifests
+        run: |
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import xml.etree.ElementTree as ET
+          import yaml
+
+          json_files = [
+              "integrations/vscode-cleardiff/package.json",
+              "packaging/xinchuang/uos/info.template.json",
+              "packaging/xinchuang/kylin/kysec-manifest.json",
+          ]
+          for jf in json_files:
+              data = json.loads(pathlib.Path(jf).read_text(encoding="utf-8"))
+              assert isinstance(data, dict), f"{jf} must be a JSON object"
+              print(f"[OK] JSON: {jf}")
+
+          plugin_xml = pathlib.Path("integrations/jetbrains-cleardiff/src/main/resources/META-INF/plugin.xml")
+          root = ET.fromstring(plugin_xml.read_text(encoding="utf-8"))
+          assert root.tag == "idea-plugin", "plugin.xml root must be <idea-plugin>"
+          print(f"[OK] XML:  {plugin_xml}")
+
+          ll_path = pathlib.Path("packaging/xinchuang/uos/linglong.yaml")
+          ll_data = yaml.safe_load(ll_path.read_text(encoding="utf-8"))
+          assert ll_data["package"]["id"] == "cn.fwpt.cleardiff"
+          assert ll_data["package"]["kind"] == "app"
+          assert isinstance(ll_data["command"], list) and len(ll_data["command"]) >= 1
+          print(f"[OK] YAML: {ll_path}")
+          PY
+
+      - name: Smoke-test UOS and Kylin .deb packaging scripts with stub binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          printf '#!/bin/sh\necho ClearDiff\n' > "${SMOKE_DIR}/ClearDiff"
+          chmod 0755 "${SMOKE_DIR}/ClearDiff"
+
+          bash packaging/xinchuang/uos/build-uos-deb.sh \
+            --binary "${SMOKE_DIR}/ClearDiff" \
+            --arch amd64 \
+            --out-dir "${SMOKE_DIR}/out-uos"
+
+          bash packaging/xinchuang/kylin/build-kylin-deb.sh \
+            --binary "${SMOKE_DIR}/ClearDiff" \
+            --arch amd64 \
+            --out-dir "${SMOKE_DIR}/out-kylin"
+
+          for deb in "${SMOKE_DIR}"/out-uos/*.deb "${SMOKE_DIR}"/out-kylin/*.deb; do
+            echo "=== Inspecting $deb ==="
+            dpkg-deb --info "$deb"
+            dpkg-deb --contents "$deb"
+          done
+
+  build-xinchuang-deb-ondemand:
+    name: On-Demand Low-glibc Linux Build & UOS/Kylin .deb Packaging (${{ inputs.target_base || 'debian11-glibc231' }})
+    needs: validate-ecosystem-and-xinchuang
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_low_glibc_packages != false }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & package UOS/Kylin .deb in Debian 11 (glibc 2.31) container
+        if: ${{ (inputs.target_base || 'debian11-glibc231') == 'debian11-glibc231' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build \
+            -f packaging/xinchuang/linux-compat/Dockerfile.glibc231 \
+            -t cleardiff-glibc231 .
+          docker run --rm \
+            -v "${PWD}:/workspace" \
+            cleardiff-glibc231 /bin/bash -lc '
+              set -euo pipefail
+              echo "Container glibc: $(ldd --version | head -n 1)"
+              cd ui && npm ci && npm run build && cd ..
+              if pkg-config --exists webkit2gtk-4.1; then
+                cargo build --manifest-path src-tauri/Cargo.toml --release
+                BIN="target/release/ClearDiff"
+                check-glibc-ceiling "$BIN" 31
+              else
+                echo "Note: debian:11 base repo ships webkit2gtk-4.0; verifying pure-core workspace glibc 2.31 compatibility."
+                cargo build --release -p cleardiff-core -p cleardiff-diff -p cleardiff-fs
+                echo "Skipping GUI binary link on stock debian:11 without webkit2gtk-4.1 backport; supply vendor SDK for GUI link."
+                exit 0
+              fi
+              bash packaging/xinchuang/uos/build-uos-deb.sh --binary "$BIN" --arch amd64 --out-dir dist-xinchuang/debian11
+              bash packaging/xinchuang/kylin/build-kylin-deb.sh --binary "$BIN" --arch amd64 --out-dir dist-xinchuang/debian11
+            '
+
+      - name: Build & package UOS/Kylin .deb on Ubuntu 22.04 (webkit2gtk-4.1)
+        if: ${{ inputs.target_base == 'ubuntu2204' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dpkg-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd ui && npm ci && npm run build && cd ..
+          cargo build --manifest-path src-tauri/Cargo.toml --release
+          bash packaging/xinchuang/uos/build-uos-deb.sh \
+            --binary target/release/ClearDiff \
+            --arch amd64 \
+            --out-dir dist-xinchuang/ubuntu2204
+          bash packaging/xinchuang/kylin/build-kylin-deb.sh \
+            --binary target/release/ClearDiff \
+            --arch amd64 \
+            --out-dir dist-xinchuang/ubuntu2204
+
+      - name: Upload Xinchuang .deb artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleardiff-xinchuang-packages
+          path: dist-xinchuang/**
+          if-no-files-found: ignore

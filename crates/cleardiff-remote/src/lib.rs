@@ -1,10 +1,14 @@
 //! Unified remote storage & comparison engine for ClearDiff.
 //!
-//! Supports FTP, Explicit FTPS, SFTP, WebDAV, and S3 / S3-compatible object storage
+//! Supports FTP, Explicit FTPS, SFTP, WebDAV, S3 / S3-compatible object storage,
+//! and Cloud drives (OneDrive, Dropbox, Google Drive, Aliyun Drive, Baidu Netdisk)
 //! via virtual `remote://<profile_id>/<subpath>` URIs that plug cleanly into ClearDiff's
-//! native `FolderCompareResult` and `TextFileDocument` models.
+//! native `FolderCompareResult` and `TextFileDocument` models, plus resumable
+//! cross-protocol Remote-to-Remote synchronization.
 
+pub mod cloud;
 pub mod ftp;
+pub mod resume;
 pub mod s3;
 pub mod sftp;
 pub mod types;
@@ -29,10 +33,22 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
+pub use cloud::{
+    connect_cloud, encode_dropbox_api_arg, is_loopback_url, validate_cloud_url, AliyunDriveClient,
+    BaiduNetdiskClient, DropboxClient, GoogleDriveClient, OneDriveClient,
+};
+pub use resume::{
+    resumable_transfer_file, sync_remote_to_remote, CheckpointFileEntry, CheckpointFileStatus,
+    RemoteSyncDirection, RemoteSyncOpKind, RemoteSyncPlanItem, RemoteToRemoteSyncRequest,
+    RemoteToRemoteSyncResult, ResumableTransferOptions, ResumableTransferReport, SyncCheckpoint,
+    TransferDirection, TransferEndpoint, CHECKPOINT_SCHEMA_VERSION, DEFAULT_CHECKPOINT_FILENAME,
+    MAX_TRANSFER_RETRIES,
+};
 pub use types::{
     build_remote_uri, is_remote_uri, join_remote_paths, normalize_remote_rel_path,
-    parse_remote_uri, RemoteBackend, RemoteEntry, RemoteProfile, RemoteProtocol, RemoteReader,
-    RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES, REMOTE_URI_SCHEME,
+    parse_remote_uri, RemoteBackend, RemoteConnectionConfig, RemoteEntry, RemoteProfile,
+    RemoteProtocol, RemoteReader, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES,
+    MAX_REMOTE_FILE_BYTES, REMOTE_URI_SCHEME,
 };
 
 pub fn connect_remote(
@@ -46,7 +62,74 @@ pub fn connect_remote(
             Ok(Box::new(ftp::FtpClient::new(profile, secret)?))
         }
         RemoteProtocol::Sftp => Ok(Box::new(sftp::SftpClient::new(profile, secret)?)),
+        RemoteProtocol::OneDrive
+        | RemoteProtocol::Dropbox
+        | RemoteProtocol::GoogleDrive
+        | RemoteProtocol::AliyunDrive
+        | RemoteProtocol::BaiduNetdisk => cloud::connect_cloud(profile, secret),
     }
+}
+
+/// Tests connectivity to any supported remote/cloud profile at `sub_path`.
+pub fn test_remote_connection(
+    profile: &RemoteProfile,
+    secret: &RemoteSecret,
+    sub_path: &str,
+) -> Result<RemoteTestResult, String> {
+    let backend = connect_remote(profile, secret)?;
+    backend.test_connection(sub_path)
+}
+
+/// Recursively lists entries under `sub_path` for any supported remote/cloud profile.
+pub fn list_remote_dir(
+    profile: &RemoteProfile,
+    secret: &RemoteSecret,
+    sub_path: &str,
+    max_depth: Option<usize>,
+) -> Result<Vec<RemoteEntry>, String> {
+    let backend = connect_remote(profile, secret)?;
+    backend.list_recursive(sub_path, max_depth)
+}
+
+/// Reads raw bytes of a remote/cloud file (bounded by [`MAX_REMOTE_FILE_BYTES`]).
+pub fn read_remote_file(
+    profile: &RemoteProfile,
+    secret: &RemoteSecret,
+    sub_path: &str,
+) -> Result<Vec<u8>, String> {
+    let backend = connect_remote(profile, secret)?;
+    backend.read_bytes(sub_path)
+}
+
+/// Writes raw bytes to a remote/cloud file, creating intermediate directories when needed.
+pub fn write_remote_file(
+    profile: &RemoteProfile,
+    secret: &RemoteSecret,
+    sub_path: &str,
+    data: &[u8],
+) -> Result<(), String> {
+    let backend = connect_remote(profile, secret)?;
+    backend.write_bytes(sub_path, data)
+}
+
+/// Deletes a file or directory on any supported remote/cloud backend.
+pub fn delete_remote_file(
+    profile: &RemoteProfile,
+    secret: &RemoteSecret,
+    sub_path: &str,
+    is_dir: bool,
+) -> Result<(), String> {
+    let backend = connect_remote(profile, secret)?;
+    backend.delete_path(sub_path, is_dir)
+}
+
+/// Compares any combination of Local/Remote/Cloud folders (alias to [`compare_sides_with_remote`]).
+pub fn compare_remote_folders(
+    left: SideSource,
+    right: SideSource,
+    options: &FolderCompareOptions,
+) -> Result<FolderCompareResult, String> {
+    compare_sides_with_remote(left, right, options)
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -685,15 +768,10 @@ mod tests {
             protocol: RemoteProtocol::Webdav,
             host: format!("http://{addr}"),
             port: addr.port(),
-            username: String::new(),
             base_path: "root".into(),
-            bucket: String::new(),
-            region: String::new(),
             use_tls: false,
             path_style: true,
-            private_key_path: String::new(),
-            host_fingerprint: String::new(),
-            has_secret: false,
+            ..Default::default()
         };
         let res = compare_sides_with_remote(
             SideSource::Local(local_dir.clone()),

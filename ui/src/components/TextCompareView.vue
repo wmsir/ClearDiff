@@ -1,14 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
-import { t, tr } from '../i18n';
+import SemanticOutlineDrawer from './SemanticOutlineDrawer.vue';
+import PdfVisualComparePane from './PdfVisualComparePane.vue';
+import { localizeDisplayText, t, tr } from '../i18n';
 import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentKinds';
 import {
+  compareSemanticCode,
+  detectOcrEngine,
   diffTexts,
   exportTextDiffHtml,
   exportUnifiedPatch,
   findNextLargeTextDiffWindow,
   formatStructuredText,
+  getEnterprisePolicy,
   getHarmonyFileSize,
   isHarmonyRuntime,
   isTauriRuntime,
@@ -16,6 +21,7 @@ import {
   readClipboardText,
   readLargeTextWindow,
   readTextFile,
+  runOcrOnFile,
   saveExportReport,
   saveFileDialog,
   saveTextFile,
@@ -31,7 +37,13 @@ import {
   saveDraftSnapshot,
   type TextCompareDraftSnapshot,
 } from '../composables/useDraftRecovery';
-import type { DiffRowKind, InlineSpan } from '../api/types';
+import type {
+  DiffRowKind,
+  EffectivePolicyDto,
+  InlineSpan,
+  SemanticDiffEntry,
+  SemanticDiffResult,
+} from '../api/types';
 import { basename, countLines, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
 import { isPotentiallyUnsafeRegex } from '../utils/safeRegex';
 import {
@@ -44,6 +56,18 @@ import {
 } from '../utils/movedBlocks';
 import { useVirtualList } from '../composables/useVirtualList';
 import { usePathAutocomplete } from '../composables/usePathAutocomplete';
+import { useTextBookmarks } from '../composables/useTextBookmarks';
+import {
+  useCodeFoldSync,
+  type FoldLineLink,
+  type FoldRegion,
+} from '../composables/useCodeFoldSync';
+import {
+  applyBuiltinTextMacroStep,
+  useEditorMacros,
+  type EditorMacroStep,
+} from '../composables/useEditorMacros';
+import { useMultiCursor } from '../composables/useMultiCursor';
 import {
   computeAnchoredDiff,
   upsertManualAlignAnchor,
@@ -111,11 +135,6 @@ interface HunkRowSpan {
   rLast: number;
 }
 
-interface BookmarkAnchor {
-  side: 'left' | 'right';
-  lineNo: number;
-}
-
 interface UndoSnapshot {
   left: string;
   right: string;
@@ -135,7 +154,7 @@ interface UndoSnapshot {
   rightLang: string;
   leftSourceFormat: string;
   rightSourceFormat: string;
-  bookmarks: BookmarkAnchor[];
+  bookmarksSerialized: string;
 }
 
 const CONTEXT_LINES = 3;
@@ -180,6 +199,7 @@ const props = defineProps<{
   refreshNonce?: number;
   refreshPaths?: string[];
   defaultOptions?: Record<string, unknown>;
+  enterprisePolicy?: EffectivePolicyDto | null;
 }>();
 
 const emit = defineEmits<{
@@ -331,7 +351,17 @@ const wordWrap = ref(Boolean(props.wordWrap));
 const showRules = ref(false);
 const showFind = ref(false);
 const showGoto = ref(false);
-const showFormatMenu = ref(false);
+type ToolbarPopoverKind = 'format' | 'bookmarks' | 'fold' | 'macros' | 'multicursor' | 'export';
+const activePopover = ref<ToolbarPopoverKind | null>(null);
+const showFormatMenu = computed({
+  get: () => activePopover.value === 'format',
+  set: (v: boolean) => {
+    activePopover.value = v ? 'format' : activePopover.value === 'format' ? null : activePopover.value;
+  },
+});
+function togglePopover(kind: ToolbarPopoverKind) {
+  activePopover.value = activePopover.value === kind ? null : kind;
+}
 const findQuery = ref('');
 const debouncedFindQuery = ref('');
 const findCaseSensitive = ref(false);
@@ -364,8 +394,482 @@ const findInputRef = ref<HTMLInputElement | null>(null);
 const replaceInputRef = ref<HTMLInputElement | null>(null);
 const gotoInputRef = ref<HTMLInputElement | null>(null);
 const formatMenuRef = ref<HTMLElement | null>(null);
+const bookmarksMenuRef = ref<HTMLElement | null>(null);
+const foldMenuRef = ref<HTMLElement | null>(null);
+const macrosMenuRef = ref<HTMLElement | null>(null);
+const multiCursorMenuRef = ref<HTMLElement | null>(null);
+const exportMenuRef = ref<HTMLElement | null>(null);
+const multiCursorFindInputRef = ref<HTMLInputElement | null>(null);
 const scrollContainer = ref<HTMLElement | null>(null);
 const hScrollBarRef = ref<HTMLElement | null>(null);
+
+// ---------- Enterprise Policy, Rich Office Format, Visual PDF & Local OCR ----------
+const OFFICE_DOC_FORMATS = new Set(['docx', 'pptx', 'doc', 'ppt', 'odt', 'odp']);
+const IMAGE_OCR_EXT_RE = /\.(png|jpe?g|webp|bmp|tiff?|gif)$/i;
+
+const loadedEnterprisePolicy = ref<EffectivePolicyDto | null>(null);
+const effectiveEnterprisePolicy = computed<EffectivePolicyDto | null>(
+  () => props.enterprisePolicy ?? loadedEnterprisePolicy.value,
+);
+const ocrDisabledByPolicy = computed<boolean>(() =>
+  Boolean(effectiveEnterprisePolicy.value?.disableOcr),
+);
+
+const includeRichDocFormat = ref(false);
+const leftPdfPassword = ref('');
+const rightPdfPassword = ref('');
+const showPdfVisual = ref(false);
+const ocrRunning = ref(false);
+
+function isOfficeDocSide(path: string, sourceFmt: string): boolean {
+  const kind = documentKindFromPath(path.trim()) || sourceFmt;
+  return Boolean(kind && OFFICE_DOC_FORMATS.has(kind));
+}
+
+function isPdfSide(path: string, sourceFmt: string): boolean {
+  return documentKindFromPath(path.trim()) === 'pdf' || sourceFmt === 'pdf';
+}
+
+function isOcrEligibleSide(path: string, sourceFmt: string): boolean {
+  const trimmed = path.trim();
+  return isPdfSide(trimmed, sourceFmt) || IMAGE_OCR_EXT_RE.test(trimmed);
+}
+
+const hasOfficeDoc = computed<boolean>(
+  () =>
+    isOfficeDocSide(leftPathInput.value, leftSourceFormat.value) ||
+    isOfficeDocSide(rightPathInput.value, rightSourceFormat.value),
+);
+
+const hasPdfDoc = computed<boolean>(
+  () =>
+    isPdfSide(leftPathInput.value, leftSourceFormat.value) ||
+    isPdfSide(rightPathInput.value, rightSourceFormat.value),
+);
+
+const hasOcrEligibleDoc = computed<boolean>(
+  () =>
+    isOcrEligibleSide(leftPathInput.value, leftSourceFormat.value) ||
+    isOcrEligibleSide(rightPathInput.value, rightSourceFormat.value),
+);
+
+watch(hasPdfDoc, (isPdf) => {
+  if (!isPdf && showPdfVisual.value) {
+    showPdfVisual.value = false;
+  }
+});
+
+async function toggleRichDocFormat() {
+  includeRichDocFormat.value = !includeRichDocFormat.value;
+  const tasks: Promise<void>[] = [];
+  if (leftPathInput.value.trim() && isOfficeDocSide(leftPathInput.value, leftSourceFormat.value)) {
+    tasks.push(loadSide('left', null, true));
+  }
+  if (rightPathInput.value.trim() && isOfficeDocSide(rightPathInput.value, rightSourceFormat.value)) {
+    tasks.push(loadSide('right', null, true));
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+    await computeDiff();
+  }
+}
+
+function togglePdfVisual() {
+  if (!hasPdfDoc.value) return;
+  showPdfVisual.value = !showPdfVisual.value;
+  if (showPdfVisual.value) {
+    editRawMode.value = false;
+    activePopover.value = null;
+  }
+}
+
+async function handleOcrTextApplied(payload: {
+  side: 'left' | 'right';
+  text: string;
+  pages: number;
+  elapsedMs: number;
+}) {
+  pushUndo();
+  if (payload.side === 'left') {
+    leftText.value = payload.text;
+    leftDirty.value = false;
+  } else {
+    rightText.value = payload.text;
+    rightDirty.value = false;
+  }
+  showPdfVisual.value = false;
+  await computeDiff();
+  emit(
+    'notify',
+    t('text.docAdv.ocrSuccess', {
+      pages: payload.pages,
+      ms: payload.elapsedMs,
+    }),
+    'success',
+  );
+}
+
+async function runLocalOcr() {
+  if (ocrDisabledByPolicy.value || ocrRunning.value) return;
+  const targets: Array<{ side: 'left' | 'right'; path: string; password: string | null }> = [];
+  const lp = leftPathInput.value.trim();
+  const rp = rightPathInput.value.trim();
+  if (lp && isOcrEligibleSide(lp, leftSourceFormat.value)) {
+    targets.push({ side: 'left', path: lp, password: leftPdfPassword.value || null });
+  }
+  if (rp && isOcrEligibleSide(rp, rightSourceFormat.value)) {
+    targets.push({ side: 'right', path: rp, password: rightPdfPassword.value || null });
+  }
+  if (targets.length === 0) return;
+
+  ocrRunning.value = true;
+  try {
+    const engine = await detectOcrEngine();
+    if (!engine.available) {
+      emit('notify', t('text.docAdv.ocrUnavailable'), 'info');
+      return;
+    }
+    let totalPages = 0;
+    let totalMs = 0;
+    const results: Array<{ side: 'left' | 'right'; text: string }> = [];
+    for (const target of targets) {
+      const res = await runOcrOnFile(target.path, null, null, null, target.password);
+      totalPages += res.totalPages || res.pages.length || 1;
+      totalMs += res.elapsedMs || 0;
+      results.push({ side: target.side, text: res.text });
+    }
+    if (results.length > 0) {
+      pushUndo();
+      for (const item of results) {
+        if (item.side === 'left') {
+          leftText.value = item.text;
+          leftDirty.value = false;
+        } else {
+          rightText.value = item.text;
+          rightDirty.value = false;
+        }
+      }
+      showPdfVisual.value = false;
+      await computeDiff();
+      emit('notify', t('text.docAdv.ocrSuccess', { pages: totalPages, ms: totalMs }), 'success');
+    }
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const msg = /unavailable|desktop|未检测到|桌面客户端/i.test(raw)
+      ? t('text.docAdv.ocrUnavailable')
+      : localizeDisplayText(raw);
+    emit('notify', msg, 'error');
+  } finally {
+    ocrRunning.value = false;
+  }
+}
+
+// ---------- Structural Semantic Outline Drawer ----------
+const showSemanticOutline = ref(false);
+const semanticHideCosmetic = ref(false);
+const semanticLoading = ref(false);
+const semanticResult = shallowRef<SemanticDiffResult | null>(null);
+const activeSemanticEntryId = ref<string | null>(null);
+let semanticSeq = 0;
+
+const effectiveLanguage = computed<string>(() => {
+  if (leftLang.value && leftLang.value !== 'plaintext') return leftLang.value;
+  if (rightLang.value && rightLang.value !== 'plaintext') return rightLang.value;
+  return inferLanguage(
+    leftPathInput.value || rightPathInput.value || leftLabel.value || rightLabel.value,
+    leftText.value || rightText.value,
+  );
+});
+
+async function refreshSemanticOutline() {
+  const seq = ++semanticSeq;
+  semanticLoading.value = true;
+  try {
+    const res = await compareSemanticCode(leftText.value, rightText.value, effectiveLanguage.value);
+    if (seq !== semanticSeq) return;
+    semanticResult.value = res;
+  } catch (err) {
+    if (seq !== semanticSeq) return;
+    emit('notify', localizeDisplayText(err instanceof Error ? err.message : String(err)), 'error');
+  } finally {
+    if (seq === semanticSeq) semanticLoading.value = false;
+  }
+}
+
+function toggleSemanticOutline() {
+  showSemanticOutline.value = !showSemanticOutline.value;
+  if (showSemanticOutline.value) {
+    showPdfVisual.value = false;
+    void refreshSemanticOutline();
+  }
+}
+
+function jumpToSemanticEntry(entry: SemanticDiffEntry) {
+  activeSemanticEntryId.value = entry.id;
+  showPdfVisual.value = false;
+  editRawMode.value = false;
+  const rows = diffResult.value?.rows ?? [];
+  if (rows.length === 0) return;
+
+  let target: ExtendedDiffRow | undefined;
+  if (entry.leftRange) {
+    target = rows.find((r) => r.leftLineNo === entry.leftRange!.startLine);
+  }
+  if (!target && entry.rightRange) {
+    target = rows.find((r) => r.rightLineNo === entry.rightRange!.startLine);
+  }
+  if (target) {
+    jumpToRow(target.rowIndex);
+  }
+}
+
+// ---------- Pro Editor Composables: Bookmarks, Sync Fold, Macros, Multi-Cursor ----------
+const bookmarkSessionKey = computed<string>(() => {
+  const lp = leftPathInput.value.trim();
+  const rp = rightPathInput.value.trim();
+  return lp || rp ? `${lp}::${rp}` : '';
+});
+const textBookmarks = useTextBookmarks({ sessionKey: bookmarkSessionKey });
+
+const codeFold = useCodeFoldSync({ syncFold: true });
+watch(
+  leftText,
+  (val) => {
+    codeFold.updateLines('left', val === '' ? [] : val.split('\n'));
+  },
+  { immediate: true },
+);
+watch(
+  rightText,
+  (val) => {
+    codeFold.updateLines('right', val === '' ? [] : val.split('\n'));
+  },
+  { immediate: true },
+);
+watch(
+  effectiveLanguage,
+  (lang) => {
+    codeFold.setLanguage(lang);
+  },
+  { immediate: true },
+);
+
+const leftFoldStartMap = computed<Map<number, FoldRegion>>(() => {
+  const map = new Map<number, FoldRegion>();
+  for (const r of codeFold.leftRegions.value) {
+    map.set(r.startLine, r);
+  }
+  return map;
+});
+
+const rightFoldStartMap = computed<Map<number, FoldRegion>>(() => {
+  const map = new Map<number, FoldRegion>();
+  for (const r of codeFold.rightRegions.value) {
+    map.set(r.startLine, r);
+  }
+  return map;
+});
+
+function toggleSyncFoldMode() {
+  codeFold.syncFold.value = !codeFold.syncFold.value;
+}
+
+function handleFoldAll() {
+  codeFold.foldAll();
+  activePopover.value = null;
+}
+
+function handleUnfoldAll() {
+  codeFold.unfoldAll();
+  activePopover.value = null;
+}
+
+const editorMacros = useEditorMacros();
+let isPlayingMacro = false;
+
+function recordMacroStepIfActive(step: EditorMacroStep) {
+  if (!isPlayingMacro && editorMacros.isRecording.value) {
+    editorMacros.recordStep(step);
+  }
+}
+
+function startMacroRecording() {
+  editorMacros.startRecording();
+  activePopover.value = null;
+}
+
+async function stopAndSaveMacro() {
+  if (!editorMacros.isRecording.value) return;
+  if (editorMacros.currentSteps.value.length === 0) {
+    editorMacros.cancelRecording();
+    return;
+  }
+  const entered = await appPrompt(t('text.proEditor.macroNamePrompt'), {
+    title: t('text.proEditor.macros'),
+    confirmText: t('confirm'),
+  });
+  if (entered && entered.trim()) {
+    editorMacros.stopRecording(entered.trim());
+  } else {
+    editorMacros.cancelRecording();
+  }
+}
+
+async function playSavedMacro(name: string) {
+  if (isPlayingMacro || computing.value) return;
+  activePopover.value = null;
+  isPlayingMacro = true;
+  try {
+    const result = await editorMacros.playMacro(name, async (step) => {
+      switch (step.type) {
+        case 'nextDiff':
+          jumpHunk(1);
+          return true;
+        case 'prevDiff':
+          jumpHunk(-1);
+          return true;
+        case 'copyLeftToRight': {
+          const row = activeRow.value;
+          if (!row) return true;
+          const hunk = row.hunkId != null ? hunkById.value.get(row.hunkId) : null;
+          if (hunk) copyHunk(hunk, 'lr');
+          else copySingleLine(row, 'lr');
+          return true;
+        }
+        case 'copyRightToLeft': {
+          const row = activeRow.value;
+          if (!row) return true;
+          const hunk = row.hunkId != null ? hunkById.value.get(row.hunkId) : null;
+          if (hunk) copyHunk(hunk, 'rl');
+          else copySingleLine(row, 'rl');
+          return true;
+        }
+        case 'toggleBookmark':
+          if (step.side && typeof step.line === 'number') {
+            textBookmarks.toggleBookmark(step.side, step.line);
+          } else {
+            toggleBookmarkAtActiveRow();
+          }
+          return true;
+        case 'trimTrailing':
+        case 'sortLines':
+        case 'replaceRegex':
+        case 'transformLine': {
+          const applyLeft = (!step.side || step.side === 'left') && !leftLocked.value;
+          const applyRight = (!step.side || step.side === 'right') && !rightLocked.value;
+          const nextLeft = applyLeft ? applyBuiltinTextMacroStep(leftText.value, step) : leftText.value;
+          const nextRight = applyRight ? applyBuiltinTextMacroStep(rightText.value, step) : rightText.value;
+          if (nextLeft !== leftText.value || nextRight !== rightText.value) {
+            pushUndo();
+            if (nextLeft !== leftText.value) {
+              leftText.value = nextLeft;
+              leftDirty.value = true;
+            }
+            if (nextRight !== rightText.value) {
+              rightText.value = nextRight;
+              rightDirty.value = true;
+            }
+            await computeDiff();
+          }
+          return true;
+        }
+      }
+    });
+    if (result.error) {
+      emit('notify', localizeDisplayText(result.error), 'error');
+    }
+  } finally {
+    isPlayingMacro = false;
+  }
+}
+
+const multiCursor = useMultiCursor();
+const multiCursorSide = ref<'left' | 'right'>('right');
+const multiCursorNeedle = ref('');
+const multiCursorReplacement = ref('');
+
+function syncMultiCursorMatches() {
+  const buf = multiCursorSide.value === 'left' ? leftText.value : rightText.value;
+  multiCursor.text.value = buf;
+  const needle = multiCursorNeedle.value;
+  if (!needle) {
+    multiCursor.setPrimarySelection(0, 0);
+    return;
+  }
+  const idx = buf.indexOf(needle);
+  if (idx < 0) {
+    multiCursor.setPrimarySelection(0, 0);
+    return;
+  }
+  multiCursor.setPrimarySelection(idx, idx + needle.length);
+  multiCursor.selectAllOccurrences(buf, { caseSensitive: true, wholeWord: false });
+}
+
+const multiCursorMatchCount = computed<number>(() => {
+  if (!multiCursorNeedle.value) return 0;
+  return multiCursor.ranges.value.filter((r) => r.end > r.start).length;
+});
+
+watch([multiCursorSide, multiCursorNeedle, leftText, rightText], () => {
+  if (activePopover.value === 'multicursor') {
+    syncMultiCursorMatches();
+  }
+});
+
+function extractSeedWordForMultiCursor(side: 'left' | 'right'): string {
+  const winSel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() ?? '' : '';
+  if (winSel && !winSel.includes('\n') && winSel.length <= 120) {
+    return winSel;
+  }
+  const row = activeRow.value;
+  const lineText = side === 'left' ? (row?.leftText ?? '') : (row?.rightText ?? '');
+  const wordMatch = lineText.match(/[A-Za-z_$\p{L}][A-Za-z0-9_$\p{L}\p{N}]*/u);
+  if (wordMatch?.[0]) return wordMatch[0];
+  return findQuery.value.trim();
+}
+
+function openMultiCursorPopover(fromShortcut = false) {
+  if (multiCursorSide.value === 'right' && rightLocked.value && !leftLocked.value) {
+    multiCursorSide.value = 'left';
+  } else if (multiCursorSide.value === 'left' && leftLocked.value && !rightLocked.value) {
+    multiCursorSide.value = 'right';
+  }
+  if (fromShortcut || !multiCursorNeedle.value) {
+    const seed = extractSeedWordForMultiCursor(multiCursorSide.value);
+    if (seed) multiCursorNeedle.value = seed;
+  }
+  activePopover.value = 'multicursor';
+  syncMultiCursorMatches();
+  void nextTick(() => {
+    multiCursorFindInputRef.value?.focus();
+    multiCursorFindInputRef.value?.select();
+  });
+}
+
+async function applyMultiCursorBatchEdit() {
+  const side = multiCursorSide.value;
+  if (!guardWritable(side) || computing.value) return;
+  syncMultiCursorMatches();
+  if (multiCursorMatchCount.value === 0) return;
+
+  const targetBuf = side === 'left' ? leftText.value : rightText.value;
+  pushUndo();
+  const res = multiCursor.applyEdit(multiCursorReplacement.value, targetBuf);
+  if (res.text !== targetBuf) {
+    if (side === 'left') {
+      leftText.value = res.text;
+      leftDirty.value = true;
+    } else {
+      rightText.value = res.text;
+      rightDirty.value = true;
+    }
+    await computeDiff();
+  }
+  if (multiCursorReplacement.value) {
+    multiCursorNeedle.value = multiCursorReplacement.value;
+  }
+  syncMultiCursorMatches();
+}
 
 const diffOptions = ref<ExtendedDiffOptions>({
   ignoreCase: false,
@@ -442,8 +946,6 @@ let diffSeq = 0;
 let flashMovedTimer: number | null = null;
 let findDebounceTimer: number | null = null;
 
-// Line-anchored bookmarks (survive edits & hunk copies accurately!)
-const bookmarkAnchors = ref<BookmarkAnchor[]>([]);
 // Beyond Compare–style manual line alignment anchors ("Align With...")
 const manualAlignAnchors = ref<ManualAlignAnchor[]>([]);
 const pendingAlignLeftLine = ref<number | null>(null);
@@ -1205,6 +1707,11 @@ async function applyTransform(kind: TransformKind) {
     if (hasLeft) leftLang.value = 'toml';
     if (hasRight) rightLang.value = 'toml';
   }
+  if (kind === 'trim-trailing') {
+    recordMacroStepIfActive({ type: 'trimTrailing' });
+  } else if (kind === 'lines-sort' || kind === 'lines-sort-unique') {
+    recordMacroStepIfActive({ type: 'sortLines', unique: kind === 'lines-sort-unique' });
+  }
   void computeDiff();
   emit('notify', tr(`已完成双侧「${label}」（可撤销）`, `Applied "${label}" to both sides (undoable)`), 'success');
 }
@@ -1264,16 +1771,27 @@ async function computeDiff() {
     }
     diffResult.value = res;
 
+    // Update code-fold aligned line links
+    const foldLinks: FoldLineLink[] = [];
+    for (const r of res.rows) {
+      if (r.leftLineNo != null && r.rightLineNo != null) {
+        foldLinks.push({ leftLine: r.leftLineNo, rightLine: r.rightLineNo });
+      }
+    }
+    codeFold.setLineLinks(foldLinks);
+
     // Prune bookmarks referencing line numbers past EOF
     const maxL = leftLineTotal.value;
     const maxR = rightLineTotal.value;
-    if (bookmarkAnchors.value.length > 0) {
-      const valid = bookmarkAnchors.value.filter((b) =>
-        b.side === 'left' ? b.lineNo >= 1 && b.lineNo <= maxL : b.lineNo >= 1 && b.lineNo <= maxR,
-      );
-      if (valid.length !== bookmarkAnchors.value.length) {
-        bookmarkAnchors.value = valid;
-      }
+    for (const ln of textBookmarks.leftBookmarks.value) {
+      if (ln < 1 || ln > maxL) textBookmarks.removeBookmark('left', ln);
+    }
+    for (const ln of textBookmarks.rightBookmarks.value) {
+      if (ln < 1 || ln > maxR) textBookmarks.removeBookmark('right', ln);
+    }
+
+    if (showSemanticOutline.value) {
+      void refreshSemanticOutline();
     }
 
     if (activeRowIndex.value >= res.rows.length && res.rows.length > 0) {
@@ -1414,9 +1932,13 @@ async function loadSide(
     }
     let doc;
     let pdfPwd: string | null = null;
+    const useRichExtract = includeRichDocFormat.value && isOfficeDocSide(path, '');
+    const extractOpts = useRichExtract
+      ? { includeFormatting: true, includeMediaManifest: true }
+      : null;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        doc = await readTextFile(path, encodingOverride, pdfPwd);
+        doc = await readTextFile(path, encodingOverride, pdfPwd, extractOpts);
         break;
       } catch (readErr) {
         const msg = String(readErr);
@@ -1463,6 +1985,7 @@ async function loadSide(
       leftText.value = doc.content;
       leftSourceFormat.value = doc.sourceFormat || '';
       leftExtractionNote.value = doc.extractionNote || '';
+      leftPdfPassword.value = isPdfSide(path, leftSourceFormat.value) ? (pdfPwd ?? '') : '';
       leftLocked.value = Boolean(doc.readOnly || doc.sourceFormat);
       leftEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
       lastLoadedLeftEncoding.value = leftEncoding.value;
@@ -1475,6 +1998,7 @@ async function loadSide(
       rightText.value = doc.content;
       rightSourceFormat.value = doc.sourceFormat || '';
       rightExtractionNote.value = doc.extractionNote || '';
+      rightPdfPassword.value = isPdfSide(path, rightSourceFormat.value) ? (pdfPwd ?? '') : '';
       rightLocked.value = Boolean(doc.readOnly || doc.sourceFormat);
       rightEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
       lastLoadedRightEncoding.value = rightEncoding.value;
@@ -1778,9 +2302,13 @@ function clearBoth() {
   rightSourceFormat.value = '';
   leftExtractionNote.value = '';
   rightExtractionNote.value = '';
+  leftPdfPassword.value = '';
+  rightPdfPassword.value = '';
+  showPdfVisual.value = false;
   leftDirty.value = false;
   rightDirty.value = false;
-  bookmarkAnchors.value = [];
+  textBookmarks.clearBookmarks();
+  codeFold.unfoldAll();
   expandedFolds.value = new Set();
   activeRowIndex.value = 0;
   activeHunkIdx.value = -1;
@@ -1811,7 +2339,7 @@ function captureSnapshot(): UndoSnapshot {
     rightLang: rightLang.value,
     leftSourceFormat: leftSourceFormat.value,
     rightSourceFormat: rightSourceFormat.value,
-    bookmarks: bookmarkAnchors.value.map((b) => ({ ...b })),
+    bookmarksSerialized: textBookmarks.serializeBookmarks(),
   };
 }
 
@@ -1835,7 +2363,7 @@ function restoreSnapshot(snap: UndoSnapshot) {
   rightLang.value = snap.rightLang;
   leftSourceFormat.value = snap.leftSourceFormat;
   rightSourceFormat.value = snap.rightSourceFormat;
-  bookmarkAnchors.value = snap.bookmarks.map((b) => ({ ...b }));
+  textBookmarks.restoreBookmarks(snap.bookmarksSerialized);
   if (pathsChanged) {
     emit('update-paths', leftPathInput.value, rightPathInput.value);
   }
@@ -1892,11 +2420,11 @@ function swapSides() {
   [leftLang.value, rightLang.value] = [rightLang.value, leftLang.value];
   [leftSourceFormat.value, rightSourceFormat.value] = [rightSourceFormat.value, leftSourceFormat.value];
   [leftExtractionNote.value, rightExtractionNote.value] = [rightExtractionNote.value, leftExtractionNote.value];
+  [leftPdfPassword.value, rightPdfPassword.value] = [rightPdfPassword.value, leftPdfPassword.value];
   [leftDirty.value, rightDirty.value] = [rightDirty.value, leftDirty.value];
-  bookmarkAnchors.value = bookmarkAnchors.value.map((b) => ({
-    side: b.side === 'left' ? 'right' : 'left',
-    lineNo: b.lineNo,
-  }));
+  const curLeftBms = [...textBookmarks.leftBookmarks.value];
+  const curRightBms = [...textBookmarks.rightBookmarks.value];
+  textBookmarks.restoreBookmarks({ version: 1, left: curRightBms, right: curLeftBms });
   emit('update-paths', leftPathInput.value, rightPathInput.value);
   void computeDiff();
 }
@@ -1904,21 +2432,17 @@ function swapSides() {
 function adjustBookmarksForSplice(side: 'left' | 'right', startLine1: number, removedCount: number, insertedCount: number) {
   const delta = insertedCount - removedCount;
   if (delta === 0 && removedCount === 0) return;
-  const endRemoved = startLine1 + removedCount;
-  const next: BookmarkAnchor[] = [];
-  for (const b of bookmarkAnchors.value) {
-    if (b.side !== side) {
-      next.push(b);
-      continue;
+  if (delta !== 0) {
+    textBookmarks.adjustBookmarksForEdit(side, startLine1, delta);
+  } else if (removedCount > 0) {
+    const endRemoved = startLine1 + removedCount;
+    const list = side === 'left' ? textBookmarks.leftBookmarks.value : textBookmarks.rightBookmarks.value;
+    for (const ln of list) {
+      if (ln >= startLine1 && ln < endRemoved) {
+        textBookmarks.removeBookmark(side, ln);
+      }
     }
-    if (b.lineNo < startLine1) {
-      next.push(b);
-    } else if (b.lineNo >= endRemoved) {
-      next.push({ side: b.side, lineNo: Math.max(1, b.lineNo + delta) });
-    }
-    // Bookmarks inside a deleted/replaced range are dropped cleanly
   }
-  bookmarkAnchors.value = next;
 }
 
 function copyHunk(hunk: ExtendedDiffHunk, direction: 'lr' | 'rl') {
@@ -1945,6 +2469,7 @@ function copyHunk(hunk: ExtendedDiffHunk, direction: 'lr' | 'rl') {
     leftText.value = lLines.join('\n');
     leftDirty.value = true;
   }
+  recordMacroStepIfActive({ type: direction === 'lr' ? 'copyLeftToRight' : 'copyRightToLeft' });
   void computeDiff();
 }
 
@@ -1993,6 +2518,7 @@ function copySingleLine(row: ExtendedDiffRow, direction: 'lr' | 'rl') {
     leftText.value = lLines.join('\n');
     leftDirty.value = true;
   }
+  recordMacroStepIfActive({ type: direction === 'lr' ? 'copyLeftToRight' : 'copyRightToLeft' });
   void computeDiff();
 }
 
@@ -2205,18 +2731,37 @@ const visibleRows = computed<ExtendedDiffRow[]>(() => {
   if (!diffResult.value) return [];
   const all = diffResult.value.rows;
   const fm = filterMode.value;
-  if (fm === 'all') return all;
-  if (fm === 'diffs') return all.filter((r) => r.kind !== 'equal' && r.kind !== 'unimportant');
-  if (fm === 'same') return all.filter((r) => r.kind === 'equal' || r.kind === 'unimportant');
-  const keep = new Uint8Array(all.length);
-  for (let i = 0; i < all.length; i++) {
-    if (all[i].kind !== 'equal' && all[i].kind !== 'unimportant') {
-      const lo = Math.max(0, i - 3);
-      const hi = Math.min(all.length - 1, i + 3);
-      for (let j = lo; j <= hi; j++) keep[j] = 1;
+  let filtered: ExtendedDiffRow[];
+  if (fm === 'all') {
+    filtered = all;
+  } else if (fm === 'diffs') {
+    filtered = all.filter((r) => r.kind !== 'equal' && r.kind !== 'unimportant');
+  } else if (fm === 'same') {
+    filtered = all.filter((r) => r.kind === 'equal' || r.kind === 'unimportant');
+  } else {
+    const keep = new Uint8Array(all.length);
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].kind !== 'equal' && all[i].kind !== 'unimportant') {
+        const lo = Math.max(0, i - 3);
+        const hi = Math.min(all.length - 1, i + 3);
+        for (let j = lo; j <= hi; j++) keep[j] = 1;
+      }
     }
+    filtered = all.filter((_, idx) => keep[idx] === 1);
   }
-  return all.filter((_, idx) => keep[idx] === 1);
+
+  if (codeFold.collapsedLeft.value.size > 0 || codeFold.collapsedRight.value.size > 0) {
+    filtered = filtered.filter((r) => {
+      const leftHidden = r.leftLineNo != null && codeFold.isLineHidden('left', r.leftLineNo);
+      const rightHidden = r.rightLineNo != null && codeFold.isLineHidden('right', r.rightLineNo);
+      if (r.leftLineNo != null && r.rightLineNo != null) return !(leftHidden && rightHidden);
+      if (r.leftLineNo != null) return !leftHidden;
+      if (r.rightLineNo != null) return !rightHidden;
+      return true;
+    });
+  }
+
+  return filtered;
 });
 
 const hunkById = computed<Map<number, ExtendedDiffHunk>>(() => {
@@ -2347,7 +2892,11 @@ const hScrollOverflowPx = computed<number>(() => {
 const hScrollContentWidth = computed<number>(() => scrollViewportWidth.value + hScrollOverflowPx.value);
 
 const showHScrollBar = computed<boolean>(
-  () => !wordWrap.value && !editRawMode.value && hScrollOverflowPx.value > 0,
+  () =>
+    !wordWrap.value &&
+    !editRawMode.value &&
+    !(showPdfVisual.value && hasPdfDoc.value) &&
+    hScrollOverflowPx.value > 0,
 );
 
 const codeInnerStyle = computed<Record<string, string> | undefined>(() => {
@@ -2631,19 +3180,54 @@ watch(
 // Resolve line-anchored bookmarks onto current aligned row indexes
 const bookmarkedRows = computed<Set<number>>(() => {
   const set = new Set<number>();
-  if (bookmarkAnchors.value.length === 0 || !diffResult.value) return set;
+  if (textBookmarks.bookmarkCount.value === 0 || !diffResult.value) return set;
   const leftMap = new Map<number, number>();
   const rightMap = new Map<number, number>();
   for (const r of diffResult.value.rows) {
     if (r.leftLineNo != null) leftMap.set(r.leftLineNo, r.rowIndex);
     if (r.rightLineNo != null) rightMap.set(r.rightLineNo, r.rowIndex);
   }
-  for (const bm of bookmarkAnchors.value) {
-    const rowIdx = bm.side === 'left' ? leftMap.get(bm.lineNo) : rightMap.get(bm.lineNo);
+  for (const ln of textBookmarks.leftBookmarks.value) {
+    const rowIdx = leftMap.get(ln);
+    if (rowIdx !== undefined) set.add(rowIdx);
+  }
+  for (const ln of textBookmarks.rightBookmarks.value) {
+    const rowIdx = rightMap.get(ln);
     if (rowIdx !== undefined) set.add(rowIdx);
   }
   return set;
 });
+
+interface BookmarkListItem {
+  key: string;
+  side: 'left' | 'right';
+  line: number;
+  preview: string;
+}
+
+const bookmarkListItems = computed<BookmarkListItem[]>(() => {
+  const lLines = leftText.value === '' ? [] : leftText.value.split('\n');
+  const rLines = rightText.value === '' ? [] : rightText.value.split('\n');
+  return textBookmarks.listBookmarks().map((bm) => {
+    const src = bm.side === 'left' ? lLines : rLines;
+    const rawLine = src[bm.line - 1] ?? '';
+    return {
+      key: `${bm.side}:${bm.line}`,
+      side: bm.side,
+      line: bm.line,
+      preview: rawLine.trim().slice(0, 64),
+    };
+  });
+});
+
+function jumpToLineForSide(side: 'left' | 'right', lineNo: number) {
+  const rows = diffResult.value?.rows ?? [];
+  const row = rows.find((r) => (side === 'left' ? r.leftLineNo === lineNo : r.rightLineNo === lineNo));
+  if (row) {
+    activePopover.value = null;
+    jumpToRow(row.rowIndex);
+  }
+}
 
 function setFilterMode(mode: 'all' | 'diffs' | 'context' | 'same') {
   filterMode.value = mode;
@@ -3066,10 +3650,42 @@ function scrollToDisplayForRow(rowIndex: number) {
   }
 }
 
+function unfoldCodeRegionsForRow(rowIndex: number): boolean {
+  const row = diffResult.value?.rows[rowIndex];
+  if (!row) return false;
+  let unfolded = false;
+  if (row.leftLineNo != null && codeFold.isLineHidden('left', row.leftLineNo)) {
+    for (const region of codeFold.leftRegions.value) {
+      if (
+        codeFold.isCollapsed('left', region.startLine) &&
+        row.leftLineNo > region.startLine &&
+        row.leftLineNo <= region.endLine
+      ) {
+        codeFold.setFold('left', region.startLine, false);
+        unfolded = true;
+      }
+    }
+  }
+  if (row.rightLineNo != null && codeFold.isLineHidden('right', row.rightLineNo)) {
+    for (const region of codeFold.rightRegions.value) {
+      if (
+        codeFold.isCollapsed('right', region.startLine) &&
+        row.rightLineNo > region.startLine &&
+        row.rightLineNo <= region.endLine
+      ) {
+        codeFold.setFold('right', region.startLine, false);
+        unfolded = true;
+      }
+    }
+  }
+  return unfolded;
+}
+
 function jumpToRow(rowIndex: number) {
   activeRowIndex.value = rowIndex;
+  const codeUnfolded = unfoldCodeRegionsForRow(rowIndex);
   const expanded = expandFoldContaining(rowIndex);
-  if (expanded) {
+  if (expanded || codeUnfolded) {
     void nextTick(() => {
       vList.rebuild(false);
       scrollToDisplayForRow(rowIndex);
@@ -3118,40 +3734,26 @@ function jumpHunk(step: 1 | -1) {
   if (next < 0) next = hunks.length - 1;
   activeHunkIdx.value = next;
   jumpToRow(hunks[next].startRow);
+  recordMacroStepIfActive({ type: step === 1 ? 'nextDiff' : 'prevDiff' });
 }
 
 function toggleBookmarkForRow(row: ExtendedDiffRow, preferSide: 'left' | 'right' = 'left') {
-  const anchor: BookmarkAnchor | null =
+  const targetSide: 'left' | 'right' | null =
     preferSide === 'left'
       ? row.leftLineNo != null
-        ? { side: 'left', lineNo: row.leftLineNo }
+        ? 'left'
         : row.rightLineNo != null
-          ? { side: 'right', lineNo: row.rightLineNo }
+          ? 'right'
           : null
       : row.rightLineNo != null
-        ? { side: 'right', lineNo: row.rightLineNo }
+        ? 'right'
         : row.leftLineNo != null
-          ? { side: 'left', lineNo: row.leftLineNo }
+          ? 'left'
           : null;
-  if (!anchor) return;
-
-  // If this row is already bookmarked (on either side), remove matching anchors for this row
-  const existingIdx = bookmarkAnchors.value.findIndex(
-    (b) =>
-      (b.side === 'left' && row.leftLineNo != null && b.lineNo === row.leftLineNo) ||
-      (b.side === 'right' && row.rightLineNo != null && b.lineNo === row.rightLineNo),
-  );
-  if (existingIdx >= 0) {
-    bookmarkAnchors.value = bookmarkAnchors.value.filter(
-      (b) =>
-        !(
-          (b.side === 'left' && row.leftLineNo != null && b.lineNo === row.leftLineNo) ||
-          (b.side === 'right' && row.rightLineNo != null && b.lineNo === row.rightLineNo)
-        ),
-    );
-  } else {
-    bookmarkAnchors.value = [...bookmarkAnchors.value, anchor];
-  }
+  if (!targetSide) return;
+  const lineNo = targetSide === 'left' ? row.leftLineNo! : row.rightLineNo!;
+  textBookmarks.toggleBookmark(targetSide, lineNo);
+  recordMacroStepIfActive({ type: 'toggleBookmark', side: targetSide, line: lineNo });
 }
 
 function toggleBookmarkAtActiveRow() {
@@ -3162,7 +3764,7 @@ function toggleBookmarkAtActiveRow() {
 function jumpBookmark(step: 1 | -1) {
   const list = sortedBookmarks.value;
   if (list.length === 0) {
-    emit('notify', tr('暂无行书签，点击行号列即可添加书签', 'No bookmarks yet — click any line number to toggle'), 'info');
+    emit('notify', t('text.proEditor.noBookmarks'), 'info');
     return;
   }
   if (step === 1) {
@@ -3410,6 +4012,13 @@ function replaceAll(side: 'left' | 'right') {
     rightText.value = next;
     rightDirty.value = true;
   }
+  recordMacroStepIfActive({
+    type: 'replaceRegex',
+    side,
+    pattern: compiled.re.source,
+    replacement: replaceQuery.value,
+    flags: compiled.re.flags,
+  });
   void computeDiff();
   emit(
     'notify',
@@ -3633,6 +4242,9 @@ function handleKeydown(ev: KeyboardEvent) {
     } else {
       jumpBookmark(ev.shiftKey ? -1 : 1);
     }
+  } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'd') {
+    ev.preventDefault();
+    openMultiCursorPopover(true);
   } else if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === 'f') {
     ev.preventDefault();
     openFindBar(false);
@@ -3661,8 +4273,8 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if (ev.key === 'Escape') {
     if (rowCtxMenu.value) {
       rowCtxMenu.value = null;
-    } else if (showFormatMenu.value) {
-      showFormatMenu.value = false;
+    } else if (activePopover.value) {
+      activePopover.value = null;
     } else if (showGoto.value) {
       showGoto.value = false;
     } else if (showFind.value) {
@@ -3673,10 +4285,19 @@ function handleKeydown(ev: KeyboardEvent) {
 
 function handleDocumentClick(ev: MouseEvent) {
   rowCtxMenu.value = null;
-  if (!showFormatMenu.value) return;
+  if (!activePopover.value) return;
   const target = ev.target as Node | null;
-  if (formatMenuRef.value && target && !formatMenuRef.value.contains(target)) {
-    showFormatMenu.value = false;
+  const containerMap: Record<ToolbarPopoverKind, HTMLElement | null> = {
+    format: formatMenuRef.value,
+    bookmarks: bookmarksMenuRef.value,
+    fold: foldMenuRef.value,
+    macros: macrosMenuRef.value,
+    multicursor: multiCursorMenuRef.value,
+    export: exportMenuRef.value,
+  };
+  const activeContainer = containerMap[activePopover.value];
+  if (activeContainer && target && !activeContainer.contains(target)) {
+    activePopover.value = null;
   }
 }
 
@@ -3709,6 +4330,13 @@ watch(
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown);
   window.addEventListener('click', handleDocumentClick);
+  if (props.enterprisePolicy === undefined) {
+    void getEnterprisePolicy()
+      .then((pol) => {
+        loadedEnterprisePolicy.value = pol;
+      })
+      .catch(() => {});
+  }
   void loadBoth();
 });
 
@@ -3739,14 +4367,110 @@ onBeforeUnmount(() => {
       <button class="btn sm" @click="jumpHunk(1)" :title="`${t('nextDiff')} (F7)`">
         <Icon name="arrowDown" :size="13" /> {{ t('nextDiff') }}
       </button>
-      <button
-        class="btn sm"
-        :disabled="bookmarkedRows.size === 0"
-        @click="jumpBookmark(1)"
-        :title="tr('跳转下一书签 (F2 / Shift+F2；点击行号列切换书签)', 'Next bookmark (F2 / Shift+F2; click line numbers to toggle)')"
-      >
-        <span class="bm-btn-dot" /> {{ tr('下一书签', 'Bookmark') }}<span v-if="bookmarkedRows.size > 0"> ({{ bookmarkedRows.size }})</span>
-      </button>
+
+      <!-- Bookmarks Popover (Ctrl+F2 / F2 / Shift+F2) -->
+      <div ref="bookmarksMenuRef" class="pro-dropdown">
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: activePopover === 'bookmarks' }"
+          data-testid="btn-bookmarks-menu"
+          :aria-expanded="activePopover === 'bookmarks'"
+          :title="t('text.proEditor.toggleBookmark')"
+          @click.stop="togglePopover('bookmarks')"
+        >
+          <span class="bm-btn-dot" aria-hidden="true" />
+          <span>{{ t('text.proEditor.bookmarks') }}</span>
+          <span v-if="textBookmarks.bookmarkCount.value > 0" class="fold-count-pill">
+            {{ textBookmarks.bookmarkCount.value }}
+          </span>
+        </button>
+        <div
+          v-if="activePopover === 'bookmarks'"
+          class="pro-popover"
+          data-testid="bookmarks-popover"
+          role="region"
+          :aria-label="t('text.proEditor.bookmarks')"
+          @click.stop
+        >
+          <div class="pro-popover-head">
+            <span class="pro-popover-title">{{ t('text.proEditor.bookmarks') }}</span>
+            <button
+              type="button"
+              class="btn ghost sm pro-icon-close"
+              :aria-label="t('close')"
+              @click="activePopover = null"
+            >
+              <Icon name="close" :size="12" />
+            </button>
+          </div>
+          <div class="pro-popover-actions">
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="btn-bookmark-toggle"
+              @click="toggleBookmarkAtActiveRow"
+            >
+              {{ t('text.proEditor.toggleBookmark') }}
+            </button>
+            <div class="pro-popover-btn-row">
+              <button
+                type="button"
+                class="btn sm"
+                data-testid="btn-bookmark-prev"
+                :disabled="sortedBookmarks.length === 0"
+                @click="jumpBookmark(-1)"
+              >
+                {{ t('text.proEditor.prevBookmark') }}
+              </button>
+              <button
+                type="button"
+                class="btn sm"
+                data-testid="btn-bookmark-next"
+                :disabled="sortedBookmarks.length === 0"
+                @click="jumpBookmark(1)"
+              >
+                {{ t('text.proEditor.nextBookmark') }}
+              </button>
+            </div>
+          </div>
+          <div v-if="bookmarkListItems.length === 0" class="pro-popover-empty">
+            {{ t('text.proEditor.noBookmarks') }}
+          </div>
+          <ul v-else class="pro-popover-list" role="list">
+            <li v-for="bm in bookmarkListItems" :key="bm.key" class="pro-popover-list-row">
+              <button
+                type="button"
+                class="pro-popover-item"
+                @click="jumpToLineForSide(bm.side, bm.line)"
+              >
+                <span class="side-pill" :class="bm.side">{{ bm.side === 'left' ? 'L' : 'R' }}{{ bm.line }}</span>
+                <span class="pro-item-preview">{{ bm.preview || '—' }}</span>
+              </button>
+              <button
+                type="button"
+                class="btn ghost sm pro-item-remove"
+                :title="t('trRemove')"
+                :aria-label="t('trRemove')"
+                @click="textBookmarks.removeBookmark(bm.side, bm.line)"
+              >
+                <Icon name="close" :size="11" />
+              </button>
+            </li>
+          </ul>
+          <div v-if="bookmarkListItems.length > 0" class="pro-popover-foot">
+            <button
+              type="button"
+              class="btn sm danger"
+              data-testid="btn-bookmark-clear"
+              @click="textBookmarks.clearBookmarks()"
+            >
+              {{ t('text.proEditor.clearBookmarks') }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div class="toolbar-sep" />
 
       <button class="btn sm" :class="{ active: filterMode === 'all' && !collapseUnchanged }" @click="setFilterMode('all')">{{ t('filterAll') }}</button>
@@ -3784,6 +4508,112 @@ onBeforeUnmount(() => {
         ⋯ {{ tr('折叠未变更', 'Collapse') }}
         <span v-if="collapseUnchanged && collapsedLineTotal > 0" class="fold-count-pill">{{ collapsedLineTotal }}</span>
       </button>
+
+      <!-- Semantic Structure Outline Toggle -->
+      <button
+        type="button"
+        class="btn sm"
+        :class="{ active: showSemanticOutline }"
+        :aria-pressed="showSemanticOutline"
+        data-testid="btn-semantic-outline"
+        :title="t('text.semantic.title')"
+        @click="toggleSemanticOutline"
+      >
+        {{ t('text.semantic.toggle') }}
+      </button>
+
+      <!-- Sync Code Fold Toggle + Fold All / Unfold All Popover -->
+      <div ref="foldMenuRef" class="pro-dropdown fold-split-group">
+        <button
+          type="button"
+          class="btn sm fold-main-btn"
+          :class="{ active: codeFold.syncFold.value }"
+          :aria-pressed="codeFold.syncFold.value"
+          data-testid="btn-sync-fold"
+          :title="t('text.proEditor.syncFold')"
+          @click="toggleSyncFoldMode"
+        >
+          {{ t('text.proEditor.syncFold') }}
+        </button>
+        <button
+          type="button"
+          class="btn sm fold-caret-btn"
+          :class="{ active: activePopover === 'fold' }"
+          :aria-expanded="activePopover === 'fold'"
+          :aria-label="t('text.proEditor.syncFold')"
+          data-testid="btn-fold-menu"
+          @click.stop="togglePopover('fold')"
+        >
+          ▾
+        </button>
+        <div
+          v-if="activePopover === 'fold'"
+          class="pro-popover pro-popover-compact"
+          data-testid="fold-popover"
+          role="region"
+          :aria-label="t('text.proEditor.syncFold')"
+          @click.stop
+        >
+          <button
+            type="button"
+            class="pro-popover-item"
+            data-testid="btn-fold-all"
+            @click="handleFoldAll"
+          >
+            {{ t('text.proEditor.foldAll') }}
+          </button>
+          <button
+            type="button"
+            class="pro-popover-item"
+            data-testid="btn-unfold-all"
+            @click="handleUnfoldAll"
+          >
+            {{ t('text.proEditor.unfoldAll') }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Contextual Rich Office Format & Media Toggle -->
+      <button
+        v-if="hasOfficeDoc"
+        type="button"
+        class="btn sm"
+        :class="{ active: includeRichDocFormat }"
+        :aria-pressed="includeRichDocFormat"
+        data-testid="btn-rich-doc-format"
+        :title="t('text.docAdv.richFormatTip')"
+        @click="toggleRichDocFormat"
+      >
+        {{ t('text.docAdv.richFormat') }}
+      </button>
+
+      <!-- Contextual Visual PDF Page Diff Toggle -->
+      <button
+        v-if="hasPdfDoc"
+        type="button"
+        class="btn sm"
+        :class="{ active: showPdfVisual }"
+        :aria-pressed="showPdfVisual"
+        data-testid="btn-pdf-visual"
+        :title="t('text.docAdv.pdfVisual')"
+        @click="togglePdfVisual"
+      >
+        {{ t('text.docAdv.pdfVisual') }}
+      </button>
+
+      <!-- Contextual Local Offline OCR Action (respects enterprisePolicy.disableOcr) -->
+      <button
+        v-if="hasOcrEligibleDoc && !ocrDisabledByPolicy"
+        type="button"
+        class="btn sm"
+        :disabled="ocrRunning"
+        data-testid="btn-local-ocr"
+        :title="t('text.docAdv.ocrRun')"
+        @click="runLocalOcr"
+      >
+        {{ ocrRunning ? t('text.docAdv.ocrRunning') : t('text.docAdv.ocrRun') }}
+      </button>
+
       <button
         v-if="manualAlignAnchors.length > 0 || pendingAlignLeftLine != null"
         class="btn sm active"
@@ -3888,6 +4718,173 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- Macros Popover -->
+      <div ref="macrosMenuRef" class="pro-dropdown">
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: activePopover === 'macros' || editorMacros.isRecording.value }"
+          :aria-expanded="activePopover === 'macros'"
+          data-testid="btn-macros-menu"
+          :title="t('text.proEditor.macros')"
+          @click.stop="togglePopover('macros')"
+        >
+          <span v-if="editorMacros.isRecording.value" class="macro-rec-dot" aria-hidden="true" />
+          <span>{{ t('text.proEditor.macros') }}</span>
+        </button>
+        <div
+          v-if="activePopover === 'macros'"
+          class="pro-popover"
+          data-testid="macros-popover"
+          role="region"
+          :aria-label="t('text.proEditor.macros')"
+          @click.stop
+        >
+          <div class="pro-popover-head">
+            <span class="pro-popover-title">{{ t('text.proEditor.macros') }}</span>
+            <button
+              type="button"
+              class="btn ghost sm pro-icon-close"
+              :aria-label="t('close')"
+              @click="activePopover = null"
+            >
+              <Icon name="close" :size="12" />
+            </button>
+          </div>
+          <div class="pro-popover-actions">
+            <button
+              v-if="!editorMacros.isRecording.value"
+              type="button"
+              class="btn sm primary"
+              data-testid="btn-macro-record"
+              @click="startMacroRecording"
+            >
+              {{ t('text.proEditor.macroRecord') }}
+            </button>
+            <div v-else class="pro-popover-btn-row">
+              <button
+                type="button"
+                class="btn sm primary"
+                data-testid="btn-macro-stop"
+                @click="stopAndSaveMacro"
+              >
+                {{ t('text.proEditor.macroStop') }} ({{ editorMacros.currentSteps.value.length }})
+              </button>
+              <button
+                type="button"
+                class="btn sm"
+                @click="editorMacros.cancelRecording()"
+              >
+                {{ t('cancel') }}
+              </button>
+            </div>
+          </div>
+          <div v-if="editorMacros.macros.value.length === 0" class="pro-popover-empty">
+            {{ t('text.proEditor.macroEmpty') }}
+          </div>
+          <ul v-else class="pro-popover-list" role="list">
+            <li v-for="macro in editorMacros.macros.value" :key="macro.id" class="pro-popover-list-row">
+              <span class="pro-macro-name" :title="macro.name">
+                {{ macro.name }}
+                <span class="pro-macro-steps">({{ macro.steps.length }})</span>
+              </span>
+              <button
+                type="button"
+                class="btn sm"
+                :data-testid="`btn-macro-play-${macro.id}`"
+                @click="playSavedMacro(macro.name)"
+              >
+                {{ t('text.proEditor.macroPlay') }}
+              </button>
+              <button
+                type="button"
+                class="btn sm ghost danger"
+                :data-testid="`btn-macro-delete-${macro.id}`"
+                @click="editorMacros.deleteMacro(macro.name)"
+              >
+                {{ t('text.proEditor.macroDelete') }}
+              </button>
+            </li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- Multi-Cursor Quick Replace Popover (Ctrl+D) -->
+      <div ref="multiCursorMenuRef" class="pro-dropdown">
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: activePopover === 'multicursor' }"
+          :aria-expanded="activePopover === 'multicursor'"
+          data-testid="btn-multicursor-menu"
+          :title="t('text.proEditor.multiCursor')"
+          :aria-label="t('text.proEditor.multiCursor')"
+          @click.stop="activePopover === 'multicursor' ? (activePopover = null) : openMultiCursorPopover(false)"
+        >
+          Ctrl+D
+        </button>
+        <div
+          v-if="activePopover === 'multicursor'"
+          class="pro-popover align-right"
+          data-testid="multicursor-popover"
+          role="region"
+          :aria-label="t('text.proEditor.multiCursor')"
+          @click.stop
+        >
+          <div class="pro-popover-head">
+            <span class="pro-popover-title">{{ t('text.proEditor.multiCursor') }}</span>
+            <button
+              type="button"
+              class="btn ghost sm pro-icon-close"
+              :aria-label="t('close')"
+              @click="activePopover = null"
+            >
+              <Icon name="close" :size="12" />
+            </button>
+          </div>
+          <div class="pro-popover-form">
+            <label class="pro-field-row">
+              <span class="pro-field-label">{{ t('replaceSideLabel') }}</span>
+              <select v-model="multiCursorSide" class="select pro-field-input">
+                <option value="left">{{ t('leftSide') }}</option>
+                <option value="right">{{ t('rightSide') }}</option>
+              </select>
+            </label>
+            <input
+              ref="multiCursorFindInputRef"
+              v-model="multiCursorNeedle"
+              class="input mono"
+              data-testid="multicursor-find-input"
+              :placeholder="t('find')"
+              :aria-label="t('find')"
+              @keydown.enter.prevent="applyMultiCursorBatchEdit"
+            />
+            <input
+              v-model="multiCursorReplacement"
+              class="input mono"
+              data-testid="multicursor-replace-input"
+              :placeholder="t('replace')"
+              :aria-label="t('replace')"
+              @keydown.enter.prevent="applyMultiCursorBatchEdit"
+            />
+            <div class="pro-mc-footer">
+              <span class="stat-pill blue" data-testid="multicursor-count">
+                {{ t('text.proEditor.multiCursorCount', { count: multiCursorMatchCount }) }}
+              </span>
+              <button
+                type="button"
+                class="btn sm primary"
+                data-testid="btn-multicursor-apply"
+                :disabled="computing || multiCursorMatchCount === 0"
+                @click="applyMultiCursorBatchEdit"
+              >
+                {{ t('text.proEditor.multiCursorApply') }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="toolbar-sep" />
 
       <button class="btn sm" :class="{ active: showRules }" @click="showRules = !showRules">
@@ -3943,15 +4940,66 @@ onBeforeUnmount(() => {
       <button class="btn sm" :disabled="!rightDirty" @click="saveSide('right')">
         <Icon name="save" :size="13" /> {{ t('saveRight') }}<span v-if="rightDirty">*</span>
       </button>
-      <button class="btn sm" @click="doCopyDiffMarkdown" :title="tr('复制 Markdown 格式的 Unified Diff 到剪贴板', 'Copy Markdown Unified Diff to clipboard')">
-        <Icon name="clipboard" :size="12" /> {{ tr('复制差异', 'Copy Diff') }}
-      </button>
-      <button class="btn sm" @click="openApplyPatchTab" :title="tr('打开应用补丁 (Text Patch) 视图', 'Open Apply Patch view')">
-        {{ tr('应用补丁', 'Apply Patch') }}
-      </button>
-      <button class="btn sm" @click="doExportPatch">{{ t('exportPatch') }}</button>
-      <button class="btn sm" @click="doExportHtml">{{ t('exportHtml') }}</button>
-      <button class="btn sm" :title="t('printDiffTitle')" @click="printDiffView">{{ t('printDiffBtn') }}</button>
+
+      <!-- Consolidated Export / Patch / Print Popover -->
+      <div ref="exportMenuRef" class="pro-dropdown">
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: activePopover === 'export' }"
+          :aria-expanded="activePopover === 'export'"
+          data-testid="btn-export-menu"
+          @click.stop="togglePopover('export')"
+        >
+          <Icon name="export" :size="12" /> {{ t('exportReport') }} ▾
+        </button>
+        <div
+          v-if="activePopover === 'export'"
+          class="pro-popover pro-popover-compact align-right"
+          data-testid="export-popover"
+          role="region"
+          :aria-label="t('exportReport')"
+          @click.stop
+        >
+          <button
+            type="button"
+            class="pro-popover-item"
+            @click="activePopover = null; doCopyDiffMarkdown()"
+          >
+            <Icon name="clipboard" :size="12" /> {{ t('trCopyDiff') }}
+          </button>
+          <button
+            type="button"
+            class="pro-popover-item"
+            @click="activePopover = null; openApplyPatchTab()"
+          >
+            <Icon name="patchApply" :size="12" /> {{ t('trApplyPatch') }}
+          </button>
+          <button
+            type="button"
+            class="pro-popover-item"
+            @click="activePopover = null; doExportPatch()"
+          >
+            {{ t('exportPatch') }}
+          </button>
+          <button
+            type="button"
+            class="pro-popover-item"
+            @click="activePopover = null; doExportHtml()"
+          >
+            {{ t('exportHtml') }}
+          </button>
+          <button
+            type="button"
+            class="pro-popover-item"
+            :title="t('printDiffTitle')"
+            @click="activePopover = null; printDiffView()"
+          >
+            {{ t('printDiffBtn') }}
+          </button>
+        </div>
+      </div>
+
       <button class="btn sm" @click="emit('save-session', leftPathInput, rightPathInput)">
         <Icon name="pin" :size="13" /> {{ t('saveSession') }}
       </button>
@@ -4366,8 +5414,32 @@ onBeforeUnmount(() => {
       />
     </div>
 
+    <!-- Visual PDF Page Diff Pane -->
+    <PdfVisualComparePane
+      v-else-if="showPdfVisual && hasPdfDoc"
+      :left-path="leftPathInput"
+      :right-path="rightPathInput"
+      :left-password="leftPdfPassword"
+      :right-password="rightPdfPassword"
+      :ocr-disabled="ocrDisabledByPolicy"
+      @close="showPdfVisual = false"
+      @ocr-text="handleOcrTextApplied"
+    />
+
     <!-- Synchronized Virtualized Diff Workspace -->
     <div v-else class="td-workspace" @wheel="onWorkspaceWheel">
+      <!-- Structural Semantic Outline Drawer -->
+      <SemanticOutlineDrawer
+        v-if="showSemanticOutline"
+        :result="semanticResult"
+        :hide-cosmetic="semanticHideCosmetic"
+        :active-entry-id="activeSemanticEntryId"
+        :loading="semanticLoading"
+        @toggle-hide-cosmetic="semanticHideCosmetic = !semanticHideCosmetic"
+        @jump="jumpToSemanticEntry"
+        @close="showSemanticOutline = false"
+      />
+
       <!-- Vertical Diff Overview Minimap (Aligned with Display Items) -->
       <div
         class="td-minimap"
@@ -4518,19 +5590,58 @@ onBeforeUnmount(() => {
                   <div
                     v-if="showLineNums"
                     class="td-ln"
-                    :class="{ bookmarked: bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex) }"
+                    :class="{
+                      bookmarked:
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo != null &&
+                        textBookmarks.hasBookmark(
+                          'left',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo!,
+                        ),
+                    }"
                     role="button"
                     tabindex="0"
-                    :title="tr('点击切换行书签 (F2 跳转)', 'Click to toggle bookmark (F2 to jump)')"
+                    :title="t('text.proEditor.toggleBookmark')"
                     @click.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'left')"
                     @keydown.enter.prevent.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'left')"
                     @keydown.space.prevent.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'left')"
                   >
                     <span
-                      v-if="bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)"
+                      v-if="
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo != null &&
+                        textBookmarks.hasBookmark(
+                          'left',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo!,
+                        )
+                      "
                       class="bm-dot"
                       aria-hidden="true"
                     />
+                    <button
+                      v-if="
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo != null &&
+                        leftFoldStartMap.has(
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo!,
+                        )
+                      "
+                      type="button"
+                      class="td-fold-chevron"
+                      :aria-label="t('text.proEditor.syncFold')"
+                      @click.stop="
+                        codeFold.toggleFold(
+                          'left',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo!,
+                        )
+                      "
+                    >
+                      {{
+                        codeFold.isCollapsed(
+                          'left',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo!,
+                        )
+                          ? '▸'
+                          : '▾'
+                      }}
+                    </button>
                     <span>{{ (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo ?? '' }}</span>
                   </div>
 
@@ -4545,6 +5656,31 @@ onBeforeUnmount(() => {
                     :title="tr('双击可直接在行内编辑此行', 'Double-click to edit line inline')"
                     @dblclick.stop="startInlineEdit((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'left')"
                   >
+                    <button
+                      v-if="
+                        !isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'left') &&
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo != null &&
+                        codeFold.getFoldedSummary(
+                          'left',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo!,
+                        )
+                      "
+                      type="button"
+                      class="td-folded-pill"
+                      @click.stop="
+                        codeFold.toggleFold(
+                          'left',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo!,
+                        )
+                      "
+                    >
+                      … +{{
+                        codeFold.getFoldedSummary(
+                          'left',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.leftLineNo!,
+                        )?.hiddenCount
+                      }}
+                    </button>
                     <button
                       v-if="
                         !isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'left') &&
@@ -4650,19 +5786,58 @@ onBeforeUnmount(() => {
                   <div
                     v-if="showLineNums"
                     class="td-ln"
-                    :class="{ bookmarked: bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex) }"
+                    :class="{
+                      bookmarked:
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo != null &&
+                        textBookmarks.hasBookmark(
+                          'right',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo!,
+                        ),
+                    }"
                     role="button"
                     tabindex="0"
-                    :title="tr('点击切换行书签 (F2 跳转)', 'Click to toggle bookmark (F2 to jump)')"
+                    :title="t('text.proEditor.toggleBookmark')"
                     @click.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'right')"
                     @keydown.enter.prevent.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'right')"
                     @keydown.space.prevent.stop="toggleBookmarkForRow((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'right')"
                   >
                     <span
-                      v-if="bookmarkedRows.has((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex)"
+                      v-if="
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo != null &&
+                        textBookmarks.hasBookmark(
+                          'right',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo!,
+                        )
+                      "
                       class="bm-dot"
                       aria-hidden="true"
                     />
+                    <button
+                      v-if="
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo != null &&
+                        rightFoldStartMap.has(
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo!,
+                        )
+                      "
+                      type="button"
+                      class="td-fold-chevron"
+                      :aria-label="t('text.proEditor.syncFold')"
+                      @click.stop="
+                        codeFold.toggleFold(
+                          'right',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo!,
+                        )
+                      "
+                    >
+                      {{
+                        codeFold.isCollapsed(
+                          'right',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo!,
+                        )
+                          ? '▸'
+                          : '▾'
+                      }}
+                    </button>
                     <span>{{ (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo ?? '' }}</span>
                   </div>
 
@@ -4677,6 +5852,31 @@ onBeforeUnmount(() => {
                     :title="tr('双击可直接在行内编辑此行', 'Double-click to edit line inline')"
                     @dblclick.stop="startInlineEdit((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row, 'right')"
                   >
+                    <button
+                      v-if="
+                        !isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'right') &&
+                        (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo != null &&
+                        codeFold.getFoldedSummary(
+                          'right',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo!,
+                        )
+                      "
+                      type="button"
+                      class="td-folded-pill"
+                      @click.stop="
+                        codeFold.toggleFold(
+                          'right',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo!,
+                        )
+                      "
+                    >
+                      … +{{
+                        codeFold.getFoldedSummary(
+                          'right',
+                          (sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rightLineNo!,
+                        )?.hiddenCount
+                      }}
+                    </button>
                     <button
                       v-if="
                         !isEditingCell((sideDisplayItems[vi] as Extract<DisplayItem, { type: 'row' }>).row.rowIndex, 'right') &&
@@ -4989,7 +6189,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Bottom Line-by-Line Detail Inspector + Single-Line Copy + Moved Jump -->
-    <div v-if="activeRow" class="line-detail-panel">
+    <div v-if="activeRow && !(showPdfVisual && hasPdfDoc)" class="line-detail-panel">
       <div class="ld-header">
         <div class="ld-header-left">
           <span>{{ t('lineDetail') }}</span>
@@ -5649,7 +6849,7 @@ onBeforeUnmount(() => {
 
 .td-row {
   display: grid;
-  grid-template-columns: 54px minmax(0, 1fr) 46px 54px minmax(0, 1fr);
+  grid-template-columns: 64px minmax(0, 1fr) 46px 64px minmax(0, 1fr);
   height: var(--td-row-h, 21px);
   overflow: hidden;
   border-bottom: 1px solid transparent;
@@ -5684,8 +6884,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
-  padding: 0 7px 0 4px;
+  gap: 2px;
+  padding: 0 5px 0 3px;
   text-align: right;
   color: var(--text-muted);
   background: var(--bg-gutter);
@@ -6014,5 +7214,257 @@ mark.find-hl {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* Pro Editor Flat Popovers & Fold Controls */
+.pro-dropdown {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.fold-split-group {
+  display: inline-flex;
+  align-items: center;
+}
+.fold-main-btn {
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+.fold-caret-btn {
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  border-inline-start: none;
+  padding: 0 5px;
+  min-width: 20px;
+  justify-content: center;
+}
+.pro-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  inset-inline-start: 0;
+  z-index: 80;
+  width: min(300px, calc(100vw - 24px));
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: var(--shadow-modal);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  color: var(--text-primary);
+}
+:global(:root[data-theme='dark']) .pro-popover {
+  background: var(--bg-elevated);
+}
+.pro-popover.align-right {
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+}
+.pro-popover-compact {
+  width: max-content;
+  min-width: 168px;
+  max-width: min(240px, calc(100vw - 24px));
+  padding: 5px;
+  gap: 2px;
+}
+.pro-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pro-popover-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.pro-icon-close {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 4px;
+  justify-content: center;
+}
+.pro-popover-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.pro-popover-btn-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.pro-popover-btn-row .btn {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+.pro-popover-empty {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  padding: 8px 4px;
+  text-align: center;
+  line-height: 1.45;
+}
+.pro-popover-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.pro-popover-list-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.pro-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  min-height: 26px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: start;
+  cursor: pointer;
+}
+.pro-popover-item:hover {
+  background: var(--bg-hover);
+  color: var(--accent-text);
+}
+.pro-popover-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.pro-item-preview {
+  font-family: var(--font-mono);
+  font-size: 11.2px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+.pro-item-remove {
+  flex-shrink: 0;
+  min-width: 22px;
+  padding: 0 4px;
+  justify-content: center;
+}
+.pro-popover-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+.pro-macro-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pro-macro-steps {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.macro-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--diff-red);
+  flex-shrink: 0;
+}
+.pro-popover-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pro-field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pro-field-label {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+.pro-field-input {
+  width: 110px;
+}
+.pro-mc-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 2px;
+}
+.td-fold-chevron {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1;
+  padding: 0 2px;
+  min-width: 14px;
+  height: 16px;
+  border-radius: 3px;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.td-fold-chevron:hover {
+  background: var(--bg-hover);
+  color: var(--accent-text);
+}
+.td-fold-chevron:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 0;
+}
+.td-folded-pill {
+  position: absolute;
+  inset-inline-end: 6px;
+  top: 1px;
+  z-index: 3;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  cursor: pointer;
+}
+.td-folded-pill:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.td-folded-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 </style>

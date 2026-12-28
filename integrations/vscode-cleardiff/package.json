@@ -1,0 +1,168 @@
+{
+  "name": "cleardiff-vscode",
+  "displayName": "ClearDiff — File & Folder Compare",
+  "description": "Compare files, folders, clipboard text, and Git HEAD versions side-by-side in ClearDiff directly from VS Code.",
+  "version": "1.6.3",
+  "publisher": "fwpt",
+  "license": "MIT",
+  "homepage": "https://fwpt.cn/cleardiff.html",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other",
+    "SCM Providers"
+  ],
+  "keywords": [
+    "diff",
+    "compare",
+    "merge",
+    "cleardiff",
+    "folder compare",
+    "git diff",
+    "clipboard diff"
+  ],
+  "main": "./src/extension.js",
+  "scripts": {
+    "test": "node --test test/extension.test.mjs"
+  },
+  "activationEvents": [
+    "onCommand:cleardiff.selectForCompare",
+    "onCommand:cleardiff.compareWithSelected",
+    "onCommand:cleardiff.compareSelectedPair",
+    "onCommand:cleardiff.compareWithActiveEditor",
+    "onCommand:cleardiff.compareWithClipboard",
+    "onCommand:cleardiff.compareWithGitHead",
+    "onCommand:cleardiff.openSettings"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "cleardiff.selectForCompare",
+        "title": "Select for Compare",
+        "category": "ClearDiff"
+      },
+      {
+        "command": "cleardiff.compareWithSelected",
+        "title": "Compare with Selected",
+        "category": "ClearDiff"
+      },
+      {
+        "command": "cleardiff.compareSelectedPair",
+        "title": "Compare Selected Files / Folders",
+        "category": "ClearDiff"
+      },
+      {
+        "command": "cleardiff.compareWithActiveEditor",
+        "title": "Compare with Active Editor",
+        "category": "ClearDiff"
+      },
+      {
+        "command": "cleardiff.compareWithClipboard",
+        "title": "Compare with Clipboard",
+        "category": "ClearDiff"
+      },
+      {
+        "command": "cleardiff.compareWithGitHead",
+        "title": "Compare with Git HEAD",
+        "category": "ClearDiff"
+      },
+      {
+        "command": "cleardiff.openSettings",
+        "title": "Open Settings",
+        "category": "ClearDiff"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "cleardiff.selectForCompare",
+          "group": "cleardiff@1",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "cleardiff.compareWithSelected",
+          "group": "cleardiff@2",
+          "when": "resourceScheme == file && cleardiff.hasSelectedForCompare"
+        },
+        {
+          "command": "cleardiff.compareSelectedPair",
+          "group": "cleardiff@3",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "cleardiff.compareWithActiveEditor",
+          "group": "cleardiff@4",
+          "when": "resourceScheme == file && editorIsOpen && !explorerResourceIsFolder"
+        },
+        {
+          "command": "cleardiff.compareWithGitHead",
+          "group": "cleardiff@5",
+          "when": "resourceScheme == file && !explorerResourceIsFolder"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "cleardiff.selectForCompare",
+          "group": "cleardiff@1",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "cleardiff.compareWithSelected",
+          "group": "cleardiff@2",
+          "when": "resourceScheme == file && cleardiff.hasSelectedForCompare"
+        },
+        {
+          "command": "cleardiff.compareWithClipboard",
+          "group": "cleardiff@3",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "cleardiff.compareWithGitHead",
+          "group": "cleardiff@4",
+          "when": "resourceScheme == file"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "cleardiff.selectForCompare",
+          "group": "cleardiff@1",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "cleardiff.compareWithSelected",
+          "group": "cleardiff@2",
+          "when": "resourceScheme == file && cleardiff.hasSelectedForCompare"
+        },
+        {
+          "command": "cleardiff.compareWithClipboard",
+          "group": "cleardiff@3",
+          "when": "resourceScheme == file"
+        },
+        {
+          "command": "cleardiff.compareWithGitHead",
+          "group": "cleardiff@4",
+          "when": "resourceScheme == file"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "ClearDiff",
+      "properties": {
+        "cleardiff.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Custom path to the ClearDiff executable. Leave empty to auto-detect on Windows, macOS, and Linux."
+        },
+        "cleardiff.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Optional extra arguments passed to ClearDiff before the '--' target path terminator."
+        }
+      }
+    }
+  }
+}

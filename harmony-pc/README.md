@@ -12,6 +12,27 @@
 - **免费无内购定位 + 离线企业证书支持**：在华为应用市场定位为免费、无 IAP、零网络权限引流版；同时支持企业商业用户在「关于」窗口离线导入 `.cdlic` / `CLEARDIFF1.` Ed25519 数字证书，纯本地通过 WebCrypto 验签展示合规授权凭证。
 - **1024×1024 分层图标与商店视觉素材**：`AppScope` 与 `entry` 均配备 `1024×1024` 分层前景/背景图标及 `256×256` 冷启动图标，`store-assets/` 预置 AGC 标准无圆角直角纯底色 `1024×1024` / `216×216` 商店图标与 `1920×1080` PC 商店截图。
 
+## 华为应用内支付（Huawei IAP Kit）商业版预留桥接
+
+工程已预置 `entry/src/main/ets/bridge/HuaweiIapBridge.ets`，默认通过编译期常量 `export const ENABLE_HUAWEI_IAP: boolean = false;` 彻底关闭，确保当前华为应用市场「免费、无内购、零网络权限」上架版本 100% 保持合规且不静态链接支付 SDK。
+
+### 预置商品标识与能力接口
+
+- `cn.fwpt.cleardiff.pro.yearly`（自动续期订阅，`HuaweiIapProductType.AUTORENEWABLE`）
+- `cn.fwpt.cleardiff.pro.lifetime`（非消耗型永久买断，`HuaweiIapProductType.NONCONSUMABLE`）
+- 导出接口：
+  - `queryProProducts(context)` — 查询商业 Pro 商品价格与本地化信息
+  - `purchaseProProduct(context, productId, developerPayload)` — 拉起华为支付并在成功后执行 `finishPurchase` 发货确认
+  - `restorePurchases(context)` — 恢复当前华为账号已购的非消耗型与订阅权益
+  - `verifyJwsReceiptHandoff(jwsCompact)` — 校验 JWS 三段式结构（拒绝 `alg: "none"` 与未知商品 ID），封装待服务端验签的回执对象（客户端绝不跳过服务端华为 AGC `x5c` 根证书链验签直接放行授权）
+
+### 未来开启商业内购版的上线步骤
+
+1. 在华为 AppGallery Connect 控制台开启「应用内支付服务（IAP Kit）」并创建上述两项商品 ID；
+2. 在 `entry/src/main/module.json5` 的 `requestPermissions` 中按需补充 `ohos.permission.INTERNET` 并同步更新应用隐私政策声明；
+3. 在应用初始化处基于 `@kit.IAPKit`（`iap.queryProducts` / `iap.createPurchase` / `iap.queryPurchases` / `iap.finishPurchase`）实现 `HuaweiIapKitAdapter` 并调用 `HuaweiIapBridge.registerKitAdapter(adapter)`；
+4. 将 `HuaweiIapBridge.ets` 中的 `ENABLE_HUAWEI_IAP` 切换为 `true`，并对接授权服务端完成 JWS 证书链验签与 `CLEARDIFF1` 离线凭证签发。
+
 ## 命令行编译、合规扫描与签名（推荐）
 
 ### 方式 A：仓库内置一键构建、CodeLinter 扫描与签名脚本（推荐）

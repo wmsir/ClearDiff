@@ -1,6 +1,7 @@
 pub mod merge;
 pub mod patch;
 pub mod report;
+pub mod semantic;
 pub mod text;
 pub mod transform;
 
@@ -16,6 +17,11 @@ pub use patch::{
 pub use report::{
     export_text_diff_html, export_text_diff_html_localized,
     export_three_way_merge_html_localized, export_unified_patch,
+};
+pub use semantic::{
+    compare_semantic, extract_semantic_symbols, normalize_semantic_language, SemanticChangeKind,
+    SemanticDiffEntry, SemanticDiffResult, SemanticDiffSummary, SemanticLineRange, SemanticSymbol,
+    SemanticSymbolKind,
 };
 pub use text::{
     compute_inline_spans, compute_word_inline_spans, diff_texts, AlignedDiffRow, DiffAlgorithmKind,

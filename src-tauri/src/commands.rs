@@ -6,38 +6,47 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use cleardiff_core::{
     append_audit_event, apply_document_extraction_with_options,
-    apply_signed_revocation_attestation, clean_display_path, decode_bytes,
-    detect_language_from_path, detect_session_kind, effective_text_limit_bytes,
-    enforce_policy_on_preferences, find_next_large_text_diff_window, import_external_config,
-    install_license, is_probably_binary, load_enterprise_policy, load_license_status,
+    apply_signed_revocation_attestation, clean_display_path, clear_seat_lease,
+    compare_pdf_pages_visual, decode_bytes, detect_language_from_path, detect_local_ocr_engine,
+    detect_session_kind, effective_text_limit_bytes, enforce_policy_on_preferences,
+    find_next_large_text_diff_window, import_external_config, inspect_pdf_pages, install_license,
+    is_probably_binary, load_enterprise_policy, load_license_status, load_seat_lease, now_epoch_ms,
     read_active_license_token, read_large_text_window_pair, read_recent_audit_entries,
     read_text_file_with_options, remove_workspace_license, resolve_user_path,
-    split_archive_virtual_path, verify_audit_log, write_text_file, AppPreferences, AuditLogEntry,
-    AuditVerifyReport, DocumentExtractOptions, EffectivePolicyDto, FolderFilterPreset,
-    LargeTextWindowPair, LicenseStatusDto, LineEnding, SavedSession, SavedWorkspace, SessionKind,
-    SessionStoreData, TextFileDocument, TextFileStats, TextReadOptions, DEFAULT_CHUNK_LINES,
+    run_local_ocr_on_image, run_local_ocr_on_pdf, save_cached_crl, save_seat_lease,
+    split_archive_virtual_path, verify_audit_log, verify_seat_lease_token, verify_signed_crl,
+    write_text_file, AppPreferences, AuditLogEntry, AuditVerifyReport, DocumentExtractOptions,
+    EffectivePolicyDto, FolderFilterPreset, LargeTextWindowPair, LicenseStatusDto, LineEnding,
+    OcrEngineInfo, OcrEngineKind, OcrOptions, OcrResult, PdfDocumentInfo, PdfPageVisualDiff,
+    SavedSession, SavedWorkspace, SeatLeaseState, SessionKind, SessionStoreData, SignedCrlPayload,
+    TextFileDocument, TextFileStats, TextReadOptions, DEFAULT_CHUNK_LINES,
 };
 use cleardiff_remote::{
-    compare_sides_with_remote, connect_remote, is_remote_uri, read_remote_text_document,
-    write_remote_text_document, RemoteProfile, RemoteSecret, RemoteTestResult, SideSource,
+    compare_sides_with_remote, connect_remote, is_remote_uri, list_remote_dir,
+    read_remote_text_document, sync_remote_to_remote, write_remote_text_document,
+    RemoteConnectionConfig, RemoteEntry, RemoteProfile, RemoteSecret, RemoteSyncDirection,
+    RemoteTestResult, RemoteToRemoteSyncRequest, RemoteToRemoteSyncResult, SideSource,
+    DEFAULT_CHECKPOINT_FILENAME,
 };
 use cleardiff_diff::{
-    apply_patch_text, diff_texts, export_text_diff_html_localized,
+    apply_patch_text, compare_semantic, diff_texts, export_text_diff_html_localized,
     export_three_way_merge_html_localized, export_unified_patch, format_structured_text,
     merge_three_way, merge_three_way_with_options, parse_unified_patch, MergeOptions,
-    PatchApplyOptions, PatchApplyResult, TextDiffOptions, TextDiffResult, ThreeWayMergeResult,
-    UnifiedPatch,
+    PatchApplyOptions, PatchApplyResult, SemanticDiffResult, TextDiffOptions, TextDiffResult,
+    ThreeWayMergeResult, UnifiedPatch,
 };
 use cleardiff_fs::{
     batch_rename_entries, compare_folders, compare_folders_three_way,
-    compare_folders_with_control, compute_file_checksum, copy_entries_to_folder, copy_path,
-    create_dir_path, delete_path_with_mode, execute_folder_merge_with_options,
-    execute_folder_sync_with_options, export_folder_diff_csv, export_folder_diff_html_localized,
-    export_folder_diff_patch, find_duplicate_files_cancellable, plan_folder_sync,
-    read_archive_entry_bytes, rename_path, save_folder_snapshot, touch_path, BatchRenameOptions,
+    compare_folders_with_control, compute_file_checksum, copy_entries_to_folder,
+    copy_file_into_zip, copy_path, create_dir_path, delete_path_with_mode, delete_zip_entry,
+    execute_folder_merge_with_options, execute_folder_sync_with_options, export_folder_diff_csv,
+    export_folder_diff_html_localized, export_folder_diff_patch, find_duplicate_files_cancellable,
+    list_portable_devices, plan_folder_sync, read_archive_entry_bytes, rename_path,
+    save_folder_snapshot, touch_path, write_zip_entry, ArchiveWriteSummary, BatchRenameOptions,
     BatchRenameReport, CopyToFolderReport, DuplicateGroup, FileChecksumDto, FolderCompareOptions,
-    FolderCompareProgress, FolderCompareResult, FolderMergePlan, FolderMergeReport, SyncActionItem,
-    SyncExecutionReport, SyncPlan, SyncPreset,
+    FolderCompareProgress, FolderCompareResult, FolderMergePlan, FolderMergeReport,
+    PortableDeviceInfo, SyncActionItem, SyncExecutionReport, SyncPlan, SyncPreset,
+    MAX_ARCHIVE_ENTRY_BYTES,
 };
 use cleardiff_git::{
     checkout_git_file, compare_git_commit, compare_git_refs, compare_git_refs_merge_base,
@@ -67,9 +76,11 @@ use tauri::State;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::demo::{ensure_demo_workspace, DemoPathsDto};
+use crate::ide_vcs_integration::{IdeVcsIntegrationReport, IdeVcsToolStatus};
 use crate::shell_integration::{
     get_context_menu_status, register_context_menu, unregister_context_menu, ShellMenuStatus,
 };
+use crate::storekit_macos::{StoreKitEntitlementStatus, StoreKitProduct, StoreKitPurchaseResult};
 use crate::watcher::WatcherManager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1353,19 +1364,126 @@ pub async fn ensure_demo_workspace_cmd(state: State<'_, AppState>) -> Result<Dem
         .map_err(map_err)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TextReadDocumentOptionsDto {
+    pub include_comments_and_headers: Option<bool>,
+    pub include_formatting: bool,
+    pub include_media_manifest: bool,
+    pub enable_ocr_fallback: bool,
+    pub ocr_language: Option<String>,
+    pub ocr_binary_path: Option<String>,
+}
+
+fn build_document_extract_options(
+    pdf_password: Option<String>,
+    extract_options: Option<&TextReadDocumentOptionsDto>,
+    policy: &EffectivePolicyDto,
+) -> Result<(DocumentExtractOptions, bool), String> {
+    let mut doc_opts = DocumentExtractOptions {
+        pdf_password,
+        ..Default::default()
+    };
+    let mut has_rich_or_ocr = false;
+    if let Some(ext) = extract_options {
+        if ext.enable_ocr_fallback && policy.disable_ocr {
+            return Err(
+                "企业 IT 策略已禁用本地 OCR 文本识别 / Local OCR is disabled by enterprise policy"
+                    .into(),
+            );
+        }
+        if let Some(inc) = ext.include_comments_and_headers {
+            doc_opts.include_comments_and_headers = inc;
+            if !inc {
+                has_rich_or_ocr = true;
+            }
+        }
+        doc_opts.include_formatting = ext.include_formatting;
+        doc_opts.include_media_manifest = ext.include_media_manifest;
+        doc_opts.enable_ocr_fallback = !policy.disable_ocr && ext.enable_ocr_fallback;
+        doc_opts.ocr_language = ext
+            .ocr_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        doc_opts.ocr_binary_path = ext
+            .ocr_binary_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if doc_opts.include_formatting
+            || doc_opts.include_media_manifest
+            || doc_opts.enable_ocr_fallback
+        {
+            has_rich_or_ocr = true;
+        }
+    }
+    Ok((doc_opts, has_rich_or_ocr))
+}
+
+fn ensure_remote_protocol_allowed(
+    profile: &RemoteProfile,
+    policy: &EffectivePolicyDto,
+) -> Result<(), String> {
+    if policy.disable_cloud_drives && profile.protocol.is_cloud() {
+        return Err(format!(
+            "企业 IT 策略已禁用云盘连接 ({}) / Cloud storage connectors ({}) are disabled by enterprise policy",
+            profile.protocol.label(),
+            profile.protocol.label(),
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn read_text_file_cmd(
     state: State<'_, AppState>,
     path: String,
     encoding_override: Option<String>,
     pdf_password: Option<String>,
+    extract_options: Option<TextReadDocumentOptionsDto>,
 ) -> Result<TextFileDocument, String> {
+    let (doc_opts, has_rich_or_ocr) =
+        build_document_extract_options(pdf_password.clone(), extract_options.as_ref(), &state.policy)?;
     if is_remote_uri(&path) {
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
+        let policy = state.policy.clone();
         return tokio::task::spawn_blocking(move || {
             let (profile, secret, sub_path) =
                 crate::remote_store::resolve_remote_uri(&dir, portable, &path)?;
+            ensure_remote_protocol_allowed(&profile, &policy)?;
+            let file_name = sub_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&sub_path)
+                .to_string();
+            if has_rich_or_ocr
+                && cleardiff_core::document::document_format_of_name(&file_name).is_some()
+            {
+                let raw = connect_remote(&profile, &secret)?.read_bytes(&sub_path)?;
+                let mut doc = TextFileDocument {
+                    language: "plaintext".into(),
+                    path,
+                    file_name,
+                    content: String::new(),
+                    encoding: "UTF-8".into(),
+                    has_bom: false,
+                    line_ending: "LF".into(),
+                    byte_size: raw.len() as u64,
+                    line_count: 0,
+                    is_binary: false,
+                    read_only: true,
+                    modified_ms: None,
+                    source_format: String::new(),
+                    extraction_note: String::new(),
+                };
+                apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)
+                    .map_err(map_err)?;
+                return Ok(doc);
+            }
             read_remote_text_document(
                 &profile,
                 &secret,
@@ -1382,27 +1500,36 @@ pub async fn read_text_file_cmd(
         .read()
         .map(|g| effective_text_limit_bytes(&g.preferences, &state.policy))
         .unwrap_or(cleardiff_core::encoding::MAX_TEXT_FILE_BYTES);
-    read_text_file_inner(path, encoding_override, pdf_password, max_bytes).await
+    read_text_file_inner(
+        path,
+        encoding_override,
+        pdf_password,
+        doc_opts,
+        has_rich_or_ocr,
+        max_bytes,
+    )
+    .await
 }
 
 async fn read_text_file_inner(
     path: String,
     encoding_override: Option<String>,
     pdf_password: Option<String>,
+    doc_opts: DocumentExtractOptions,
+    has_rich_or_ocr: bool,
     max_bytes: u64,
 ) -> Result<TextFileDocument, String> {
     tokio::task::spawn_blocking(move || {
-        let doc_opts = DocumentExtractOptions {
-            pdf_password: pdf_password.clone(),
-            ..Default::default()
-        };
         // Support virtual Git blob paths formatted as `git::<repo>::<ref>::<rel_path>`
         if let Some((repo, git_ref, rel)) = parse_git_virtual_path(&path) {
-            if let Some(enc_ovr) = encoding_override
+            let rel_norm = rel.replace('\\', "/");
+            let file_name = rel_norm.rsplit('/').next().unwrap_or(&rel_norm).to_string();
+            let is_doc = cleardiff_core::document::document_format_of_name(&file_name).is_some();
+            let enc_ovr = encoding_override
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if enc_ovr.is_some() || (is_doc && (has_rich_or_ocr || pdf_password.is_some())) {
                 let materialized = materialize_maybe_git_path(&path, true)?;
                 let file = std::fs::File::open(materialized.as_path())?;
                 let mut raw = Vec::new();
@@ -1413,10 +1540,8 @@ async fn read_text_file_inner(
                         "Git 文件体积超过 64 MB 限制 / Git file exceeds 64 MB limit".into(),
                     ));
                 }
-                let rel_norm = rel.replace('\\', "/");
-                let file_name = rel_norm.rsplit('/').next().unwrap_or(&rel_norm).to_string();
                 let read_only = git_ref.trim() != REF_WORKING_TREE;
-                if cleardiff_core::document::document_format_of_name(&file_name).is_some() {
+                if is_doc {
                     let mut doc = TextFileDocument {
                         language: "plaintext".to_string(),
                         path,
@@ -1437,7 +1562,7 @@ async fn read_text_file_inner(
                     return Ok(doc);
                 }
                 let is_binary = is_probably_binary(&raw);
-                let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, Some(enc_ovr));
+                let (content, encoding, has_bom, line_ending) = decode_bytes(&raw, enc_ovr);
                 let line_count = if content.is_empty() {
                     0
                 } else {
@@ -1523,6 +1648,62 @@ async fn read_text_file_inner(
             });
         }
         let resolved = resolve_user_path(&path)?;
+        if has_rich_or_ocr && cleardiff_core::document::document_format_of_path(&resolved).is_some()
+        {
+            if !resolved.is_file() {
+                return Err(cleardiff_core::CoreError::NotFound(
+                    resolved.display().to_string(),
+                ));
+            }
+            let cap_bytes = max_bytes.clamp(16 * 1024 * 1024, 512 * 1024 * 1024);
+            let cap_mb = cap_bytes / (1024 * 1024);
+            let meta = std::fs::metadata(&resolved)?;
+            if meta.len() > cap_bytes {
+                return Err(cleardiff_core::CoreError::FileTooLarge(format!(
+                    "{} 超过文本对比上限 {cap_mb}MB / exceeds {cap_mb}MB text limit",
+                    resolved.display()
+                )));
+            }
+            let file = std::fs::File::open(&resolved)?;
+            let mut raw = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+            file.take(cap_bytes.saturating_add(1))
+                .read_to_end(&mut raw)?;
+            if raw.len() as u64 > cap_bytes {
+                return Err(cleardiff_core::CoreError::FileTooLarge(format!(
+                    "{} 超过文本对比上限 {cap_mb}MB / exceeds {cap_mb}MB text limit",
+                    resolved.display()
+                )));
+            }
+            let display = clean_display_path(&resolved);
+            let file_name = resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64);
+            let mut doc = TextFileDocument {
+                language: "plaintext".to_string(),
+                path: display,
+                file_name,
+                content: String::new(),
+                encoding: "UTF-8".to_string(),
+                has_bom: false,
+                line_ending: LineEnding::Lf.as_str().to_string(),
+                byte_size: raw.len() as u64,
+                line_count: 0,
+                is_binary: false,
+                read_only: true,
+                modified_ms,
+                source_format: String::new(),
+                extraction_note: String::new(),
+            };
+            apply_document_extraction_with_options(&mut doc, &raw, &doc_opts)?;
+            return Ok(doc);
+        }
         let read_opts = TextReadOptions {
             encoding_override,
             max_bytes: Some(max_bytes),
@@ -1590,9 +1771,17 @@ pub async fn read_archive_text_entry_cmd(
     entry_rel: String,
     encoding_override: Option<String>,
     pdf_password: Option<String>,
+    extract_options: Option<TextReadDocumentOptionsDto>,
 ) -> Result<TextFileDocument, String> {
     let combined = format!("{archive_path}!/{entry_rel}");
-    read_text_file_cmd(state, combined, encoding_override, pdf_password).await
+    read_text_file_cmd(
+        state,
+        combined,
+        encoding_override,
+        pdf_password,
+        extract_options,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1607,6 +1796,7 @@ pub async fn save_text_file_cmd(
     if is_remote_uri(&path) {
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
+        let policy = state.policy.clone();
         let path_for_res = path.clone();
         let line_count = if content.is_empty() {
             0
@@ -1624,6 +1814,7 @@ pub async fn save_text_file_cmd(
         tokio::task::spawn_blocking(move || {
             let (profile, secret, sub_path) =
                 crate::remote_store::resolve_remote_uri(&dir, portable, &path)?;
+            ensure_remote_protocol_allowed(&profile, &policy)?;
             write_remote_text_document(&profile, &secret, &sub_path, &content, &encoding, with_bom, le)
         })
         .await
@@ -1838,6 +2029,7 @@ pub async fn compare_folders_cmd(
     if is_remote_uri(&left_root) || is_remote_uri(&right_root) {
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
+        let policy = state.policy.clone();
         return tokio::task::spawn_blocking(move || {
             if cancel_flag
                 .as_ref()
@@ -1848,6 +2040,7 @@ pub async fn compare_folders_cmd(
             let left_src = if is_remote_uri(&left_root) {
                 let (profile, secret, sub_path) =
                     crate::remote_store::resolve_remote_uri(&dir, portable, &left_root)?;
+                ensure_remote_protocol_allowed(&profile, &policy)?;
                 SideSource::Remote {
                     profile,
                     secret,
@@ -1859,6 +2052,7 @@ pub async fn compare_folders_cmd(
             let right_src = if is_remote_uri(&right_root) {
                 let (profile, secret, sub_path) =
                     crate::remote_store::resolve_remote_uri(&dir, portable, &right_root)?;
+                ensure_remote_protocol_allowed(&profile, &policy)?;
                 SideSource::Remote {
                     profile,
                     secret,
@@ -2070,10 +2264,12 @@ pub async fn copy_path_cmd(
     if is_remote_uri(&src) || is_remote_uri(&dst) {
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
+        let policy = state.policy.clone();
         let watcher = state.watcher.clone();
         return tokio::task::spawn_blocking(move || -> Result<u64, String> {
             let bytes = if is_remote_uri(&src) {
                 let (p, s, sub) = crate::remote_store::resolve_remote_uri(&dir, portable, &src)?;
+                ensure_remote_protocol_allowed(&p, &policy)?;
                 connect_remote(&p, &s)?.read_bytes(&sub)?
             } else {
                 use std::io::Read as _;
@@ -2101,6 +2297,7 @@ pub async fn copy_path_cmd(
             let len = bytes.len() as u64;
             if is_remote_uri(&dst) {
                 let (p, s, sub) = crate::remote_store::resolve_remote_uri(&dir, portable, &dst)?;
+                ensure_remote_protocol_allowed(&p, &policy)?;
                 connect_remote(&p, &s)?.write_bytes(&sub, &bytes)?;
             } else {
                 let dp = resolve_user_path(&dst).map_err(map_err)?;
@@ -2145,9 +2342,11 @@ pub async fn delete_path_cmd(
     if is_remote_uri(&target) {
         let dir = state.workspace_dir.clone();
         let portable = state.portable;
+        let policy = state.policy.clone();
         let target_audit = target.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let (p, s, sub) = crate::remote_store::resolve_remote_uri(&dir, portable, &target)?;
+            ensure_remote_protocol_allowed(&p, &policy)?;
             let backend = connect_remote(&p, &s)?;
             backend
                 .delete_path(&sub, false)
@@ -3494,6 +3693,7 @@ pub async fn save_remote_profile_cmd(
     profile: RemoteProfile,
     secret: Option<RemoteSecret>,
 ) -> Result<RemoteProfile, String> {
+    ensure_remote_protocol_allowed(&profile, &state.policy)?;
     let dir = state.workspace_dir.clone();
     let portable = state.portable;
     tokio::task::spawn_blocking(move || {
@@ -3521,21 +3721,16 @@ pub async fn test_remote_profile_cmd(
     profile: RemoteProfile,
     secret: Option<RemoteSecret>,
 ) -> Result<RemoteTestResult, String> {
+    ensure_remote_protocol_allowed(&profile, &state.policy)?;
     let dir = state.workspace_dir.clone();
     let portable = state.portable;
     tokio::task::spawn_blocking(move || {
         let effective_secret = match secret {
-            Some(s)
-                if !s.password.is_empty()
-                    || !s.private_key_passphrase.is_empty()
-                    || !s.session_token.is_empty() =>
-            {
-                s
-            }
+            Some(s) if s.has_any_secret() => s,
             _ if !profile.id.is_empty() => {
                 // Security: only attach persisted credentials when the target endpoint identity
                 // matches the saved profile on disk, preventing credential exfiltration by
-                // editing host/port/bucket/username before clicking "Test Connection".
+                // editing host/port/bucket/username/endpoint before clicking "Test Connection".
                 let saved = crate::remote_store::load_profiles_raw(&dir)
                     .into_iter()
                     .find(|p| p.id == profile.id);
@@ -3548,6 +3743,11 @@ pub async fn test_remote_profile_cmd(
                         && s.path_style == profile.path_style
                         && s.use_tls == profile.use_tls
                         && s.username.trim() == profile.username.trim()
+                        && s.drive_id.trim() == profile.drive_id.trim()
+                        && s.api_endpoint
+                            .trim()
+                            .eq_ignore_ascii_case(profile.api_endpoint.trim())
+                        && s.oauth_client_id.trim() == profile.oauth_client_id.trim()
                 });
                 if identity_matches {
                     crate::remote_store::load_secret_for_profile(&dir, portable, &profile.id)
@@ -3741,12 +3941,1093 @@ pub async fn export_three_way_merge_html_cmd(
     .map_err(map_err)
 }
 
+// ============================================================================
+// Rich Office / Local Offline OCR / Visual PDF Page Diff Commands
+// ============================================================================
+
+#[tauri::command]
+pub async fn detect_ocr_engine_cmd(
+    state: State<'_, AppState>,
+    custom_path: Option<String>,
+) -> Result<OcrEngineInfo, String> {
+    if state.policy.disable_ocr {
+        return Ok(OcrEngineInfo {
+            available: false,
+            kind: OcrEngineKind::Unavailable,
+            engine_name: "Disabled by Policy".into(),
+            binary_path: None,
+            version: None,
+            detail: "企业 IT 策略已禁用本地 OCR 文本识别 / Local OCR is disabled by enterprise policy"
+                .into(),
+        });
+    }
+    tokio::task::spawn_blocking(move || detect_local_ocr_engine(custom_path.as_deref()))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn run_ocr_on_file_cmd(
+    state: State<'_, AppState>,
+    path: String,
+    language: Option<String>,
+    custom_path: Option<String>,
+    max_pages: Option<usize>,
+    pdf_password: Option<String>,
+) -> Result<OcrResult, String> {
+    if state.policy.disable_ocr {
+        return Err(
+            "企业 IT 策略已禁用本地 OCR 文本识别 / Local OCR is disabled by enterprise policy"
+                .into(),
+        );
+    }
+    tokio::task::spawn_blocking(move || {
+        let materialized = materialize_maybe_git_path(&path, false)?;
+        let mut opts = OcrOptions {
+            language: language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            custom_binary_path: custom_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            pdf_password,
+            ..Default::default()
+        };
+        if let Some(mp) = max_pages {
+            opts.max_pages = mp;
+        }
+        let is_pdf = path
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with(".pdf")
+            || materialized
+                .as_path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if is_pdf {
+            run_local_ocr_on_pdf(materialized.as_path(), &opts)
+        } else {
+            run_local_ocr_on_image(materialized.as_path(), &opts)
+        }
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn inspect_pdf_document_cmd(
+    path: String,
+    password: Option<String>,
+) -> Result<PdfDocumentInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        let materialized = materialize_maybe_git_path(&path, false)?;
+        let mut info = inspect_pdf_pages(materialized.as_path(), password.as_deref())?;
+        if parse_git_virtual_path(&path).is_some() || is_virtual_archive_path(&path).is_some() {
+            info.path = path;
+        }
+        Ok::<PdfDocumentInfo, cleardiff_core::CoreError>(info)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn compare_pdf_visual_page_cmd(
+    left_path: String,
+    right_path: String,
+    page_index: usize,
+    dpi: Option<u32>,
+    left_password: Option<String>,
+    right_password: Option<String>,
+) -> Result<PdfPageVisualDiff, String> {
+    tokio::task::spawn_blocking(move || {
+        let l = materialize_maybe_git_path(&left_path, false)?;
+        let r = materialize_maybe_git_path(&right_path, false)?;
+        compare_pdf_pages_visual(
+            l.as_path(),
+            r.as_path(),
+            page_index,
+            dpi.unwrap_or(144),
+            left_password.as_deref(),
+            right_password.as_deref(),
+        )
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)
+}
+
+// ============================================================================
+// Atomic ZIP Archive Write-Back & Portable / MTP Device Discovery
+// ============================================================================
+
+#[tauri::command]
+pub async fn write_archive_entry_cmd(
+    state: State<'_, AppState>,
+    archive_path: String,
+    inner_path: String,
+    content_base64: Option<String>,
+    text_content: Option<String>,
+) -> Result<ArchiveWriteSummary, String> {
+    if let Ok(arch) = resolve_user_path(&archive_path) {
+        state.watcher.mark_self_write(&arch);
+    }
+    let inner_audit = inner_path.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        let arch = resolve_user_path(&archive_path)?;
+        let bytes = if let Some(b64) = content_base64 {
+            cleardiff_media::decode_base64_bounded(&b64, MAX_ARCHIVE_ENTRY_BYTES as usize)?
+        } else if let Some(txt) = text_content {
+            if txt.len() as u64 > MAX_ARCHIVE_ENTRY_BYTES {
+                return Err(cleardiff_core::CoreError::FileTooLarge(
+                    "写入压缩包的文本体积超出上限 / Archive text entry exceeds size limit".into(),
+                ));
+            }
+            txt.into_bytes()
+        } else {
+            return Err(cleardiff_core::CoreError::InvalidInput(
+                "必须提供 contentBase64 或 textContent / Either contentBase64 or textContent is required"
+                    .into(),
+            ));
+        };
+        write_zip_entry(&arch, &inner_path, &bytes)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&summary.archive_path));
+    state.record_audit(
+        "archive_write_entry",
+        "ok",
+        vec![format!("{}!/{inner_audit}", summary.archive_path)],
+        format!(
+            "written={}, updated={}, added={}, bytes={}",
+            summary.entries_written,
+            summary.entries_updated,
+            summary.entries_added,
+            summary.archive_size_bytes
+        ),
+    );
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn copy_file_into_archive_cmd(
+    state: State<'_, AppState>,
+    src_path: String,
+    archive_path: String,
+    inner_path: String,
+) -> Result<ArchiveWriteSummary, String> {
+    if let Ok(arch) = resolve_user_path(&archive_path) {
+        state.watcher.mark_self_write(&arch);
+    }
+    let src_audit = src_path.clone();
+    let inner_audit = inner_path.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        let src = materialize_maybe_git_path(&src_path, false)?;
+        let arch = resolve_user_path(&archive_path)?;
+        copy_file_into_zip(src.as_path(), &arch, &inner_path)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&summary.archive_path));
+    state.record_audit(
+        "archive_copy_entry",
+        "ok",
+        vec![src_audit, format!("{}!/{inner_audit}", summary.archive_path)],
+        format!(
+            "written={}, updated={}, added={}, bytes={}",
+            summary.entries_written,
+            summary.entries_updated,
+            summary.entries_added,
+            summary.archive_size_bytes
+        ),
+    );
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn delete_archive_entry_cmd(
+    state: State<'_, AppState>,
+    archive_path: String,
+    inner_path: String,
+) -> Result<ArchiveWriteSummary, String> {
+    if state.policy.disable_permanent_delete {
+        return Err(
+            "企业 IT 策略已禁止永久删除操作，无法从压缩包内永久移除条目 / Permanent deletion is disabled by enterprise policy; cannot delete entries inside an archive"
+                .into(),
+        );
+    }
+    if let Ok(arch) = resolve_user_path(&archive_path) {
+        state.watcher.mark_self_write(&arch);
+    }
+    let inner_audit = inner_path.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        let arch = resolve_user_path(&archive_path)?;
+        delete_zip_entry(&arch, &inner_path)
+    })
+    .await
+    .map_err(map_err)?
+    .map_err(map_err)?;
+    state.watcher.mark_self_write(Path::new(&summary.archive_path));
+    state.record_audit(
+        "archive_delete_entry",
+        "ok",
+        vec![format!("{}!/{inner_audit}", summary.archive_path)],
+        format!(
+            "deleted={}, remaining={}, bytes={}",
+            summary.entries_deleted, summary.total_entries, summary.archive_size_bytes
+        ),
+    );
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn list_portable_devices_cmd() -> Result<Vec<PortableDeviceInfo>, String> {
+    tokio::task::spawn_blocking(list_portable_devices)
+        .await
+        .map_err(map_err)
+}
+
+// ============================================================================
+// Cloud Storage Listing & Resumable Remote-to-Remote Sync
+// ============================================================================
+
+#[tauri::command]
+pub async fn list_remote_dir_cmd(
+    state: State<'_, AppState>,
+    profile_id: String,
+    sub_path: Option<String>,
+    max_depth: Option<usize>,
+) -> Result<Vec<RemoteEntry>, String> {
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    tokio::task::spawn_blocking(move || {
+        let (profile, secret) =
+            crate::remote_store::load_profile_with_secret(&dir, portable, &profile_id)?;
+        ensure_remote_protocol_allowed(&profile, &policy)?;
+        list_remote_dir(&profile, &secret, sub_path.as_deref().unwrap_or(""), max_depth)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+fn parse_remote_sync_direction(raw: &str) -> Result<RemoteSyncDirection, String> {
+    match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "lefttoright" | "left-to-right" | "lr" | "update-lr" => {
+            Ok(RemoteSyncDirection::LeftToRight)
+        }
+        "righttoleft" | "right-to-left" | "rl" | "update-rl" => {
+            Ok(RemoteSyncDirection::RightToLeft)
+        }
+        "mirrorlefttoright" | "mirror-left-to-right" | "mirror-lr" | "mirror" => {
+            Ok(RemoteSyncDirection::MirrorLeftToRight)
+        }
+        "bidirectional" | "twoway" | "two-way" => Ok(RemoteSyncDirection::Bidirectional),
+        other => Err(format!(
+            "不支持的远程同步方向 ({other}) / Unsupported remote sync direction"
+        )),
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_remote_to_remote_cmd(
+    state: State<'_, AppState>,
+    left_profile_id: String,
+    left_sub_path: String,
+    right_profile_id: String,
+    right_sub_path: String,
+    direction: String,
+    dry_run: bool,
+    resume_checkpoint: Option<bool>,
+) -> Result<RemoteToRemoteSyncResult, String> {
+    let sync_dir = parse_remote_sync_direction(&direction)?;
+    if !dry_run
+        && sync_dir == RemoteSyncDirection::MirrorLeftToRight
+        && state.policy.disable_permanent_delete
+    {
+        return Err(
+            "企业 IT 策略已禁止永久删除操作，镜像同步（删除目标端多余文件）已被阻止 / Permanent deletion is disabled by enterprise policy; mirror sync deletion is blocked"
+                .into(),
+        );
+    }
+    let dir = state.workspace_dir.clone();
+    let portable = state.portable;
+    let policy = state.policy.clone();
+    let use_checkpoint = resume_checkpoint != Some(false);
+    let left_audit = format!("remote://{left_profile_id}/{left_sub_path}");
+    let right_audit = format!("remote://{right_profile_id}/{right_sub_path}");
+
+    let res = tokio::task::spawn_blocking(move || -> Result<RemoteToRemoteSyncResult, String> {
+        let (left_profile, left_secret) =
+            crate::remote_store::load_profile_with_secret(&dir, portable, &left_profile_id)?;
+        let (right_profile, right_secret) =
+            crate::remote_store::load_profile_with_secret(&dir, portable, &right_profile_id)?;
+        ensure_remote_protocol_allowed(&left_profile, &policy)?;
+        ensure_remote_protocol_allowed(&right_profile, &policy)?;
+
+        let left_cfg =
+            RemoteConnectionConfig::new(left_profile, left_secret).with_sub_path(&left_sub_path);
+        let right_cfg = RemoteConnectionConfig::new(right_profile, right_secret)
+            .with_sub_path(&right_sub_path);
+        let req = RemoteToRemoteSyncRequest {
+            direction: sync_dir,
+            dry_run,
+            left_sub_path: String::new(),
+            right_sub_path: String::new(),
+            resume_from_checkpoint: use_checkpoint,
+            ..Default::default()
+        };
+        let pair_hash = cleardiff_core::sha256_hex(
+            format!("{}->{}", left_cfg.endpoint_uri(), right_cfg.endpoint_uri()).as_bytes(),
+        );
+        let ckpt_path = dir
+            .join("remote-sync")
+            .join(&pair_hash[..16])
+            .join(DEFAULT_CHECKPOINT_FILENAME);
+        let ckpt_arg = if use_checkpoint {
+            Some(ckpt_path.as_path())
+        } else {
+            None
+        };
+        sync_remote_to_remote(&left_cfg, &right_cfg, &req, ckpt_arg).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+
+    if !dry_run {
+        state.record_audit(
+            "remote_to_remote_sync",
+            if res.errors.is_empty() { "ok" } else { "partial" },
+            vec![left_audit, right_audit],
+            format!(
+                "direction={direction}, transferred={}, skipped={}, deleted={}, bytes={}",
+                res.files_transferred,
+                res.files_skipped_resumed,
+                res.files_deleted,
+                res.bytes_transferred
+            ),
+        );
+    }
+    Ok(res)
+}
+
+// ============================================================================
+// Structural Semantic Code Diff
+// ============================================================================
+
+#[tauri::command]
+pub async fn compare_semantic_code_cmd(
+    left_text: String,
+    right_text: String,
+    language: String,
+) -> Result<SemanticDiffResult, String> {
+    tokio::task::spawn_blocking(move || compare_semantic(&left_text, &right_text, &language))
+        .await
+        .map_err(map_err)
+}
+
+// ============================================================================
+// Enterprise Floating Seat Leases & Signed CRL Revocation Sync
+// ============================================================================
+
+const DEFAULT_LICENSE_SERVER_URL: &str = "https://fwpt.cn/cleardiff-api";
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == "localhost"
+        || lower == "127.0.0.1"
+        || lower == "[::1]"
+        || lower == "::1"
+        || lower.starts_with("127.")
+}
+
+fn is_forbidden_metadata_host(host: &str) -> bool {
+    let lower = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "0.0.0.0"
+        || lower == "::"
+        || lower.starts_with("169.254.")
+        || lower.starts_with("fe80:")
+        || lower == "100.100.100.200"
+        || lower == "metadata.google.internal"
+        || lower == "metadata"
+}
+
+fn extract_host_from_authority(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &authority[..=end + 1];
+        }
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+pub fn validate_license_server_url(
+    raw: &str,
+    allow_http_non_loopback: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err("无效的授权服务器地址 / Invalid license server URL".into());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '@' | '?' | '#' | '\\' | '"' | '\'' | '`' | '<' | '>')
+    }) {
+        return Err(
+            "授权服务器地址包含非法字符 / License server URL contains disallowed characters".into(),
+        );
+    }
+    let (is_http, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (false, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (true, r)
+    } else {
+        return Err(
+            "授权服务器地址必须使用 https://（本机调试允许 http://127.0.0.1） / License server URL must use https://"
+                .into(),
+        );
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("无效的授权服务器主机名 / Invalid license server host".into());
+    }
+    let host = extract_host_from_authority(authority);
+    if is_forbidden_metadata_host(host) {
+        return Err(
+            "拒绝访问保留元数据或非法主机地址 / Refusing disallowed or link-local metadata host"
+                .into(),
+        );
+    }
+    if is_http && !allow_http_non_loopback && !is_loopback_host(host) {
+        return Err(
+            "非本机授权服务器必须使用 https:// / Non-loopback license server URLs must use https://"
+                .into(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_license_server_base(
+    policy: &EffectivePolicyDto,
+    requested_url: Option<&str>,
+) -> Result<String, String> {
+    if let Some(ref locked) = policy.floating_license_url {
+        return validate_license_server_url(locked, true);
+    }
+    if let Some(custom) = requested_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_license_server_url(custom, false);
+    }
+    Ok(DEFAULT_LICENSE_SERVER_URL.to_string())
+}
+
+fn load_or_create_device_id(workspace_dir: &Path) -> String {
+    let path = workspace_dir.join("device_id.txt");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if (8..=128).contains(&trimmed.len())
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return trimmed.to_string();
+        }
+    }
+    let generated = format!("cd-{}", uuid::Uuid::new_v4().simple());
+    let _ = cleardiff_core::atomic_write_bytes(&path, generated.as_bytes());
+    generated
+}
+
+fn current_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect())
+        .unwrap_or_else(|| format!("ClearDiff ({})", std::env::consts::OS))
+}
+
+fn license_http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(8))
+        .timeout_read(std::time::Duration::from_secs(15))
+        .timeout_write(std::time::Duration::from_secs(10))
+        .user_agent(&format!("ClearDiff/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
+fn read_bounded_ureq_response(
+    res: Result<ureq::Response, ureq::Error>,
+    max_bytes: u64,
+    context_label: &str,
+) -> Result<(u16, String), String> {
+    let (status, resp) = match res {
+        Ok(r) => (r.status(), r),
+        Err(ureq::Error::Status(st, r)) => (st, r),
+        Err(e) => {
+            return Err(format!(
+                "无法连接{context_label} / Unable to reach {context_label}: {e}"
+            ));
+        }
+    };
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取{context_label}响应失败 / Failed to read response: {e}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{context_label}响应体积超出安全上限 / Response exceeds safety size limit"
+        ));
+    }
+    String::from_utf8(buf)
+        .map(|s| (status, s))
+        .map_err(|e| format!("{context_label}响应编码无效 / Invalid UTF-8 response: {e}"))
+}
+
+fn extract_api_error_message(val: &serde_json::Value, status: u16, fallback: &str) -> String {
+    val.get("message")
+        .or_else(|| val.get("error"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{fallback} (HTTP {status})"))
+}
+
+#[tauri::command]
+pub async fn checkout_floating_seat_cmd(
+    state: State<'_, AppState>,
+    server_url: Option<String>,
+    mode: Option<String>,
+) -> Result<SeatLeaseState, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 版本不适用企业浮动席位签出 / Floating seat checkout is not used in the Mac App Store edition"
+                .into(),
+        );
+    }
+    if state.policy.disable_update_checks {
+        return Err(
+            "企业 IT 策略已启用纯离线模式，禁止联网签出浮动席位 / Floating seat checkout is disabled by enterprise offline policy"
+                .into(),
+        );
+    }
+    let normalized_mode = match mode.as_deref().map(str::trim).unwrap_or("floating") {
+        "" | "floating" | "Floating" => "floating",
+        "fixed" | "Fixed" => "fixed",
+        other => {
+            return Err(format!(
+                "不支持的席位模式 ({other})，仅支持 floating 或 fixed / Unsupported seat mode"
+            ));
+        }
+    };
+    let base_url = resolve_license_server_base(&state.policy, server_url.as_deref())?;
+    let dir = state.workspace_dir.clone();
+
+    let lease = tokio::task::spawn_blocking(move || -> Result<SeatLeaseState, String> {
+        let token = read_active_license_token(&dir).ok_or_else(|| {
+            "尚未安装商业授权证书，无法签出浮动席位 / No active commercial license installed"
+                .to_string()
+        })?;
+        let device_id = load_or_create_device_id(&dir);
+        let device_name = current_device_name();
+        let url = format!("{base_url}/api/v1/seats/checkout");
+        let body = serde_json::json!({
+            "licenseToken": token,
+            "deviceId": device_id,
+            "deviceName": device_name,
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS,
+            "mode": normalized_mode,
+        })
+        .to_string();
+        let (status, raw_text) = read_bounded_ureq_response(
+            license_http_agent()
+                .post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body),
+            256 * 1024,
+            "企业浮动席位服务",
+        )?;
+        let val: serde_json::Value = serde_json::from_str(&raw_text)
+            .map_err(|e| format!("解析席位签出响应失败 / Failed to parse checkout response: {e}"))?;
+        if status != 200 || !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(extract_api_error_message(
+                &val,
+                status,
+                "浮动席位签出失败 / Seat checkout failed",
+            ));
+        }
+        let lease_token = val
+            .get("leaseToken")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "服务器未返回签名的席位租约令牌 / Missing signed leaseToken".to_string())?;
+        let verified =
+            verify_seat_lease_token(lease_token, None, now_epoch_ms()).map_err(map_err)?;
+        save_seat_lease(&dir, &verified).map_err(map_err)?;
+        Ok(verified)
+    })
+    .await
+    .map_err(map_err)??;
+
+    state.record_audit(
+        "seat_checkout",
+        "ok",
+        vec![lease.license_id.clone()],
+        format!(
+            "lease_id={}, mode={:?}, used={}/{}",
+            lease.lease_id, lease.mode, lease.seats_used, lease.seats_total
+        ),
+    );
+    Ok(lease)
+}
+
+#[tauri::command]
+pub async fn heartbeat_floating_seat_cmd(
+    state: State<'_, AppState>,
+    server_url: Option<String>,
+) -> Result<SeatLeaseState, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 版本不适用企业浮动席位心跳 / Floating seat heartbeat is not used in the Mac App Store edition"
+                .into(),
+        );
+    }
+    if state.policy.disable_update_checks {
+        return Err(
+            "企业 IT 策略已启用纯离线模式，禁止联网续租浮动席位 / Floating seat heartbeat is disabled by enterprise offline policy"
+                .into(),
+        );
+    }
+    let base_url = resolve_license_server_base(&state.policy, server_url.as_deref())?;
+    let dir = state.workspace_dir.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<SeatLeaseState, String> {
+        let cached = load_seat_lease(&dir);
+        let license_token = read_active_license_token(&dir);
+        if cached.is_none() && license_token.is_none() {
+            return Err(
+                "当前无活跃席位租约或商业授权，请先签出租约 / No active seat lease or license found"
+                    .into(),
+            );
+        }
+        let device_id = cached
+            .as_ref()
+            .map(|c| c.device_id.clone())
+            .unwrap_or_else(|| load_or_create_device_id(&dir));
+        let mut payload = serde_json::Map::new();
+        payload.insert("deviceId".into(), serde_json::Value::String(device_id));
+        payload.insert(
+            "appVersion".into(),
+            serde_json::Value::String(env!("CARGO_PKG_VERSION").to_string()),
+        );
+        if let Some(ref c) = cached {
+            payload.insert(
+                "licenseId".into(),
+                serde_json::Value::String(c.license_id.clone()),
+            );
+            payload.insert(
+                "leaseId".into(),
+                serde_json::Value::String(c.lease_id.clone()),
+            );
+            if let Some(ref lt) = c.lease_token {
+                payload.insert("leaseToken".into(), serde_json::Value::String(lt.clone()));
+            }
+        }
+        if let Some(ref tok) = license_token {
+            payload.insert("licenseToken".into(), serde_json::Value::String(tok.clone()));
+        }
+        let body = serde_json::Value::Object(payload).to_string();
+        let url = format!("{base_url}/api/v1/seats/heartbeat");
+        let (status, raw_text) = read_bounded_ureq_response(
+            license_http_agent()
+                .post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body),
+            256 * 1024,
+            "企业浮动席位心跳服务",
+        )?;
+        let val: serde_json::Value = serde_json::from_str(&raw_text)
+            .map_err(|e| format!("解析席位心跳响应失败 / Failed to parse heartbeat response: {e}"))?;
+        if status != 200 || !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if matches!(status, 403 | 404 | 409) {
+                let _ = clear_seat_lease(&dir);
+            }
+            return Err(extract_api_error_message(
+                &val,
+                status,
+                "浮动席位续租失败 / Seat heartbeat failed",
+            ));
+        }
+        let lease_token = val
+            .get("leaseToken")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "服务器未返回续签的席位租约令牌 / Missing renewed leaseToken".to_string())?;
+        let verified =
+            verify_seat_lease_token(lease_token, None, now_epoch_ms()).map_err(map_err)?;
+        save_seat_lease(&dir, &verified).map_err(map_err)?;
+        Ok(verified)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn release_floating_seat_cmd(
+    state: State<'_, AppState>,
+    server_url: Option<String>,
+) -> Result<bool, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Ok(false);
+    }
+    if state.policy.disable_update_checks {
+        return Err(
+            "企业 IT 策略已启用纯离线模式，无法在线释放浮动席位 / Floating seat release is disabled by enterprise offline policy"
+                .into(),
+        );
+    }
+    let base_url = resolve_license_server_base(&state.policy, server_url.as_deref())?;
+    let dir = state.workspace_dir.clone();
+
+    let released = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let cached = load_seat_lease(&dir);
+        let license_token = read_active_license_token(&dir);
+        if cached.is_none() && license_token.is_none() {
+            let _ = clear_seat_lease(&dir);
+            return Ok(false);
+        }
+        let device_id = cached
+            .as_ref()
+            .map(|c| c.device_id.clone())
+            .unwrap_or_else(|| load_or_create_device_id(&dir));
+        let mut payload = serde_json::Map::new();
+        payload.insert("deviceId".into(), serde_json::Value::String(device_id));
+        if let Some(ref c) = cached {
+            payload.insert(
+                "licenseId".into(),
+                serde_json::Value::String(c.license_id.clone()),
+            );
+            if let Some(ref lt) = c.lease_token {
+                payload.insert("leaseToken".into(), serde_json::Value::String(lt.clone()));
+            }
+        }
+        if let Some(ref tok) = license_token {
+            payload.insert("licenseToken".into(), serde_json::Value::String(tok.clone()));
+        }
+        let body = serde_json::Value::Object(payload).to_string();
+        let url = format!("{base_url}/api/v1/seats/release");
+        let (status, raw_text) = read_bounded_ureq_response(
+            license_http_agent()
+                .post(&url)
+                .set("Content-Type", "application/json")
+                .send_string(&body),
+            256 * 1024,
+            "企业浮动席位释放服务",
+        )?;
+        let val: serde_json::Value = serde_json::from_str(&raw_text)
+            .map_err(|e| format!("解析席位释放响应失败 / Failed to parse release response: {e}"))?;
+        if status != 200 || !val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return Err(extract_api_error_message(
+                &val,
+                status,
+                "浮动席位释放失败 / Seat release failed",
+            ));
+        }
+        clear_seat_lease(&dir).map_err(map_err)?;
+        Ok(val.get("released").and_then(|v| v.as_bool()).unwrap_or(true))
+    })
+    .await
+    .map_err(map_err)??;
+
+    state.record_audit(
+        "seat_release",
+        "ok",
+        vec![],
+        format!("released={released}"),
+    );
+    Ok(released)
+}
+
+#[tauri::command]
+pub async fn get_seat_lease_status_cmd(
+    state: State<'_, AppState>,
+) -> Result<Option<SeatLeaseState>, String> {
+    let dir = state.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || load_seat_lease(&dir))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn sync_signed_crl_cmd(
+    state: State<'_, AppState>,
+    server_url: Option<String>,
+) -> Result<SignedCrlPayload, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 版本不适用外部吊销列表同步 / External CRL sync is not used in the Mac App Store edition"
+                .into(),
+        );
+    }
+    if state.policy.disable_update_checks {
+        return Err(
+            "企业 IT 策略已启用纯离线模式，禁止联网同步吊销列表 / Signed CRL sync is disabled by enterprise offline policy"
+                .into(),
+        );
+    }
+    let base_url = resolve_license_server_base(&state.policy, server_url.as_deref())?;
+    let dir = state.workspace_dir.clone();
+
+    let crl = tokio::task::spawn_blocking(move || -> Result<SignedCrlPayload, String> {
+        let url = format!("{base_url}/api/v1/license/crl");
+        let (status, raw_text) = read_bounded_ureq_response(
+            license_http_agent()
+                .get(&url)
+                .set("Accept", "application/json")
+                .call(),
+            4 * 1024 * 1024,
+            "授权吊销列表服务",
+        )?;
+        if status != 200 {
+            let val: serde_json::Value =
+                serde_json::from_str(&raw_text).unwrap_or(serde_json::Value::Null);
+            return Err(extract_api_error_message(
+                &val,
+                status,
+                "同步授权吊销列表失败 / Failed to fetch signed CRL",
+            ));
+        }
+        let _ = verify_signed_crl(&raw_text, None).map_err(map_err)?;
+        save_cached_crl(&dir, &raw_text, None).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
+
+    state.record_audit(
+        "crl_sync",
+        "ok",
+        vec![],
+        format!(
+            "version={}, revoked_count={}",
+            crl.version,
+            crl.revoked_license_ids.len()
+        ),
+    );
+    Ok(crl)
+}
+
+// ============================================================================
+// Mac App Store StoreKit 2 Commands
+// ============================================================================
+
+#[tauri::command]
+pub async fn storekit_query_products_cmd() -> Result<Vec<StoreKitProduct>, String> {
+    tokio::task::spawn_blocking(crate::storekit_macos::query_storekit_products)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn storekit_purchase_product_cmd(
+    state: State<'_, AppState>,
+    product_id: String,
+) -> Result<StoreKitPurchaseResult, String> {
+    let pid_audit = product_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        crate::storekit_macos::purchase_storekit_product(&product_id)
+    })
+    .await
+    .map_err(map_err)?;
+    state.record_audit(
+        "storekit_purchase",
+        if res.ok { "ok" } else { "failed" },
+        vec![pid_audit],
+        format!("status={}", res.status),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn storekit_restore_purchases_cmd(
+    state: State<'_, AppState>,
+) -> Result<StoreKitEntitlementStatus, String> {
+    let status = tokio::task::spawn_blocking(|| {
+        let restore_res = crate::storekit_macos::restore_storekit_purchases();
+        let mut ent = crate::storekit_macos::get_storekit_entitlement_status();
+        if restore_res.ok && !ent.entitled && restore_res.status == "restored" {
+            ent.entitled = true;
+            ent.status = "active".to_string();
+            if !restore_res.product_id.is_empty() {
+                ent.is_lifetime =
+                    restore_res.product_id == crate::storekit_macos::PRO_LIFETIME_PRODUCT_ID;
+                ent.active_product_id = Some(restore_res.product_id);
+            }
+            if restore_res.original_transaction_id.is_some() {
+                ent.original_transaction_id = restore_res.original_transaction_id;
+            }
+            if restore_res.expires_at.is_some() {
+                ent.expires_at = restore_res.expires_at;
+            }
+        } else if !restore_res.ok && ent.message.is_none() {
+            ent.message = restore_res.error;
+        }
+        ent
+    })
+    .await
+    .map_err(map_err)?;
+    state.record_audit(
+        "storekit_restore",
+        if status.entitled { "ok" } else { "none" },
+        vec![],
+        format!("status={}, entitled={}", status.status, status.entitled),
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn storekit_entitlement_status_cmd() -> Result<StoreKitEntitlementStatus, String> {
+    tokio::task::spawn_blocking(crate::storekit_macos::get_storekit_entitlement_status)
+        .await
+        .map_err(map_err)
+}
+
+// ============================================================================
+// One-Click IDE / VCS Integration Wizard
+// ============================================================================
+
+#[tauri::command]
+pub async fn detect_ide_vcs_integrations_cmd() -> Result<IdeVcsIntegrationReport, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Ok(IdeVcsIntegrationReport {
+            platform: std::env::consts::OS.to_string(),
+            executable_path: None,
+            tools: Vec::new(),
+        });
+    }
+    tokio::task::spawn_blocking(crate::ide_vcs_integration::detect_ide_vcs_integrations)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn configure_ide_vcs_tool_cmd(
+    state: State<'_, AppState>,
+    tool_id: String,
+    enable: bool,
+) -> Result<IdeVcsToolStatus, String> {
+    if cfg!(feature = "mac-app-store") {
+        return Err(
+            "Mac App Store 沙盒版不支持写入外部 IDE / VCS 配置文件 / External IDE/VCS configuration is unavailable in the sandboxed Mac App Store edition"
+                .into(),
+        );
+    }
+    let tool_audit = tool_id.clone();
+    let status = tokio::task::spawn_blocking(move || -> Result<IdeVcsToolStatus, String> {
+        let exe_path = crate::shell_integration::current_app_exe_path().map_err(map_err)?;
+        crate::ide_vcs_integration::configure_ide_vcs_tool(&tool_id, enable, &exe_path)
+    })
+    .await
+    .map_err(map_err)??;
+    state.record_audit(
+        "ide_vcs_integration",
+        "ok",
+        vec![tool_audit],
+        format!("enable={enable}, registered={}", status.registered),
+    );
+    Ok(status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        is_virtual_archive_path, validate_https_url, validate_report_output_path,
-        validate_virtual_rel_path,
+        build_document_extract_options, ensure_remote_protocol_allowed, is_virtual_archive_path,
+        parse_remote_sync_direction, validate_https_url, validate_license_server_url,
+        validate_report_output_path, validate_virtual_rel_path, TextReadDocumentOptionsDto,
     };
+    use cleardiff_core::EffectivePolicyDto;
+    use cleardiff_remote::{RemoteProfile, RemoteProtocol, RemoteSyncDirection};
+
+    #[test]
+    fn validates_license_server_urls_and_policy_guards() {
+        assert_eq!(
+            validate_license_server_url("https://license.corp.example:8790/", false).unwrap(),
+            "https://license.corp.example:8790"
+        );
+        assert_eq!(
+            validate_license_server_url("http://127.0.0.1:8790/", false).unwrap(),
+            "http://127.0.0.1:8790"
+        );
+        assert!(validate_license_server_url("http://evil.example.com", false).is_err());
+        assert!(validate_license_server_url("http://169.254.169.254/latest", true).is_err());
+        assert!(validate_license_server_url("https://100.100.100.200/meta", true).is_err());
+        assert!(validate_license_server_url("https://good@evil.com", false).is_err());
+
+        assert_eq!(
+            parse_remote_sync_direction("leftToRight").unwrap(),
+            RemoteSyncDirection::LeftToRight
+        );
+        assert_eq!(
+            parse_remote_sync_direction("mirror-lr").unwrap(),
+            RemoteSyncDirection::MirrorLeftToRight
+        );
+        assert_eq!(
+            parse_remote_sync_direction("bidirectional").unwrap(),
+            RemoteSyncDirection::Bidirectional
+        );
+        assert!(parse_remote_sync_direction("unknown-dir").is_err());
+
+        let policy_blocked = EffectivePolicyDto {
+            disable_cloud_drives: true,
+            disable_ocr: true,
+            ..Default::default()
+        };
+        let cloud_prof = RemoteProfile {
+            protocol: RemoteProtocol::OneDrive,
+            ..Default::default()
+        };
+        let sftp_prof = RemoteProfile {
+            protocol: RemoteProtocol::Sftp,
+            ..Default::default()
+        };
+        assert!(ensure_remote_protocol_allowed(&cloud_prof, &policy_blocked).is_err());
+        assert!(ensure_remote_protocol_allowed(&sftp_prof, &policy_blocked).is_ok());
+
+        let ocr_req = TextReadDocumentOptionsDto {
+            enable_ocr_fallback: true,
+            ..Default::default()
+        };
+        assert!(build_document_extract_options(None, Some(&ocr_req), &policy_blocked).is_err());
+        let rich_req = TextReadDocumentOptionsDto {
+            include_formatting: true,
+            include_media_manifest: true,
+            ..Default::default()
+        };
+        let (doc_opts, active) =
+            build_document_extract_options(None, Some(&rich_req), &policy_blocked).unwrap();
+        assert!(active);
+        assert!(doc_opts.include_formatting);
+        assert!(doc_opts.include_media_manifest);
+        assert!(!doc_opts.enable_ocr_fallback);
+    }
 
     #[test]
     fn validates_https_urls_strictly() {

@@ -15,6 +15,9 @@ use crate::session::AppPreferences;
 pub const DEFAULT_MAX_TEXT_FILE_MB: u32 = 64;
 pub const MIN_CONFIGURABLE_TEXT_FILE_MB: u32 = 16;
 pub const MAX_CONFIGURABLE_TEXT_FILE_MB: u32 = 512;
+pub const DEFAULT_CRL_CHECK_INTERVAL_HOURS: u32 = 24;
+pub const MIN_CRL_CHECK_INTERVAL_HOURS: u32 = 1;
+pub const MAX_CRL_CHECK_INTERVAL_HOURS: u32 = 720;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -35,10 +38,25 @@ pub struct EnterprisePolicy {
     pub max_text_file_mb: Option<u32>,
     /// Optional private intranet update manifest URL (replaces public `fwpt.cn` mirror).
     pub update_endpoint_url: Option<String>,
+    /// Optional enterprise floating license server base URL (`https://...` or `http://...`).
+    #[serde(default)]
+    pub floating_license_url: Option<String>,
+    /// When `true`, requires online seat lease checkout/heartbeat against the floating pool.
+    #[serde(default)]
+    pub enforce_online_seat_check: bool,
+    /// Optional interval in hours (1..=720) for refreshing the signed offline CRL revocation cache.
+    #[serde(default)]
+    pub crl_check_interval_hours: Option<u32>,
+    /// When `true`, disables cloud drive connectors and remote cloud storage mounts.
+    #[serde(default)]
+    pub disable_cloud_drives: bool,
+    /// When `true`, disables OCR text extraction on scanned documents and images.
+    #[serde(default)]
+    pub disable_ocr: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EffectivePolicyDto {
     pub active: bool,
     pub source_path: Option<String>,
@@ -50,6 +68,16 @@ pub struct EffectivePolicyDto {
     pub audit_log_path: Option<String>,
     pub max_text_file_mb: Option<u32>,
     pub update_endpoint_url: Option<String>,
+    #[serde(default)]
+    pub floating_license_url: Option<String>,
+    #[serde(default)]
+    pub enforce_online_seat_check: bool,
+    #[serde(default)]
+    pub crl_check_interval_hours: Option<u32>,
+    #[serde(default)]
+    pub disable_cloud_drives: bool,
+    #[serde(default)]
+    pub disable_ocr: bool,
     pub locked_fields: Vec<String>,
 }
 
@@ -133,6 +161,36 @@ pub fn to_effective_dto(policy: EnterprisePolicy, source: Option<&Path>) -> Effe
     if update_endpoint_url.is_some() {
         locked.push("updateEndpointUrl".into());
     }
+    let floating_license_url = policy
+        .floating_license_url
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| {
+            let rest = s
+                .strip_prefix("https://")
+                .or_else(|| s.strip_prefix("http://"));
+            rest.is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace))
+        });
+    if floating_license_url.is_some() {
+        locked.push("floatingLicenseUrl".into());
+    }
+    let enforce_online_seat_check = policy.enforce_online_seat_check;
+    if enforce_online_seat_check {
+        locked.push("enforceOnlineSeatCheck".into());
+    }
+    let crl_check_interval_hours = policy
+        .crl_check_interval_hours
+        .map(|h| h.clamp(MIN_CRL_CHECK_INTERVAL_HOURS, MAX_CRL_CHECK_INTERVAL_HOURS));
+    if crl_check_interval_hours.is_some() {
+        locked.push("crlCheckIntervalHours".into());
+    }
+    let disable_cloud_drives = policy.disable_cloud_drives;
+    if disable_cloud_drives {
+        locked.push("disableCloudDrives".into());
+    }
+    let disable_ocr = policy.disable_ocr;
+    if disable_ocr {
+        locked.push("disableOcr".into());
+    }
     let require_commercial_license = policy.require_commercial_license.unwrap_or(false);
 
     EffectivePolicyDto {
@@ -155,6 +213,11 @@ pub fn to_effective_dto(policy: EnterprisePolicy, source: Option<&Path>) -> Effe
             .filter(|s| !s.is_empty()),
         max_text_file_mb,
         update_endpoint_url,
+        floating_license_url,
+        enforce_online_seat_check,
+        crl_check_interval_hours,
+        disable_cloud_drives,
+        disable_ocr,
         locked_fields: locked,
     }
 }
@@ -179,6 +242,8 @@ pub fn enforce_policy_on_preferences(prefs: &mut AppPreferences, policy: &Effect
         prefs.check_updates = false;
         prefs.allow_anonymous_telemetry = false;
         prefs.online_license_revocation_check = false;
+    } else if policy.enforce_online_seat_check {
+        prefs.online_license_revocation_check = true;
     }
     if policy.disable_permanent_delete {
         prefs.permanent_delete = false;
@@ -223,6 +288,7 @@ mod tests {
                 audit_log_path: None,
                 max_text_file_mb: Some(128),
                 update_endpoint_url: None,
+                ..Default::default()
             },
             None,
         );
@@ -242,5 +308,79 @@ mod tests {
         assert!(policy
             .locked_fields
             .contains(&"permanentDelete".to_string()));
+    }
+
+    #[test]
+    fn deserializes_legacy_policy_json_with_safe_enterprise_defaults() {
+        let legacy_json = r#"{
+            "organizationName": "旧版政企部署",
+            "disableUpdateChecks": true,
+            "maxTextFileMb": 64
+        }"#;
+        let parsed: EnterprisePolicy = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.floating_license_url, None);
+        assert!(!parsed.enforce_online_seat_check);
+        assert_eq!(parsed.crl_check_interval_hours, None);
+        assert!(!parsed.disable_cloud_drives);
+        assert!(!parsed.disable_ocr);
+
+        let dto = to_effective_dto(parsed, None);
+        assert!(dto.active);
+        assert_eq!(dto.floating_license_url, None);
+        assert!(!dto.enforce_online_seat_check);
+        assert_eq!(dto.crl_check_interval_hours, None);
+        assert!(!dto.disable_cloud_drives);
+        assert!(!dto.disable_ocr);
+    }
+
+    #[test]
+    fn applies_floating_license_crl_and_feature_lock_fields() {
+        let raw_json = r#"{
+            "organizationName": "明镜企业安全中心",
+            "floatingLicenseUrl": "https://license.intranet.corp:8790/",
+            "enforceOnlineSeatCheck": true,
+            "crlCheckIntervalHours": 9999,
+            "disableCloudDrives": true,
+            "disableOcr": true
+        }"#;
+        let parsed: EnterprisePolicy = serde_json::from_str(raw_json).unwrap();
+        let dto = to_effective_dto(parsed, None);
+        assert!(dto.active);
+        assert_eq!(
+            dto.floating_license_url.as_deref(),
+            Some("https://license.intranet.corp:8790")
+        );
+        assert!(dto.enforce_online_seat_check);
+        assert_eq!(dto.crl_check_interval_hours, Some(MAX_CRL_CHECK_INTERVAL_HOURS));
+        assert!(dto.disable_cloud_drives);
+        assert!(dto.disable_ocr);
+        assert!(dto.locked_fields.contains(&"floatingLicenseUrl".to_string()));
+        assert!(dto
+            .locked_fields
+            .contains(&"enforceOnlineSeatCheck".to_string()));
+        assert!(dto
+            .locked_fields
+            .contains(&"crlCheckIntervalHours".to_string()));
+        assert!(dto.locked_fields.contains(&"disableCloudDrives".to_string()));
+        assert!(dto.locked_fields.contains(&"disableOcr".to_string()));
+
+        let mut prefs = AppPreferences::default();
+        enforce_policy_on_preferences(&mut prefs, &dto);
+        assert!(prefs.online_license_revocation_check);
+
+        // Invalid scheme floating URL is rejected cleanly and interval 0 clamps to 1
+        let bad_url_dto = to_effective_dto(
+            EnterprisePolicy {
+                floating_license_url: Some("ftp://bad.example.com".into()),
+                crl_check_interval_hours: Some(0),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(bad_url_dto.floating_license_url, None);
+        assert_eq!(
+            bad_url_dto.crl_check_interval_hours,
+            Some(MIN_CRL_CHECK_INTERVAL_HOURS)
+        );
     }
 }

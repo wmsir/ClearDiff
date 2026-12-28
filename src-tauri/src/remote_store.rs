@@ -72,10 +72,7 @@ pub fn upsert_profile(
     }
 
     if let Some(sec) = secret_opt {
-        let has_any = !sec.password.is_empty()
-            || !sec.private_key_passphrase.is_empty()
-            || !sec.session_token.is_empty();
-        if has_any {
+        if sec.has_any_secret() {
             let raw = serde_json::to_string(&sec).map_err(|e| e.to_string())?;
             credential_store::store_secret(
                 REMOTE_KEYRING_SERVICE,
@@ -127,6 +124,26 @@ pub fn load_secret_for_profile(
         .unwrap_or_default()
 }
 
+pub fn load_profile_with_secret(
+    workspace_dir: &Path,
+    portable: bool,
+    profile_id: &str,
+) -> Result<(RemoteProfile, RemoteSecret), String> {
+    let clean_id = profile_id.trim();
+    let profiles = load_profiles_raw(workspace_dir);
+    let mut profile = profiles
+        .into_iter()
+        .find(|p| p.id == clean_id)
+        .ok_or_else(|| {
+            format!(
+                "未找到远程连接配置 ({clean_id})，请先在「远程连接」中配置 / Remote profile not found"
+            )
+        })?;
+    let secret = load_secret_for_profile(workspace_dir, portable, &profile.id);
+    profile.has_secret = secret.has_any_secret();
+    Ok((profile, secret))
+}
+
 pub fn resolve_remote_uri(
     workspace_dir: &Path,
     portable: bool,
@@ -134,18 +151,6 @@ pub fn resolve_remote_uri(
 ) -> Result<(RemoteProfile, RemoteSecret, String), String> {
     let (profile_id, sub_path) =
         parse_remote_uri(uri).ok_or_else(|| format!("无效的远程路径: {uri}"))?;
-    let profiles = load_profiles_raw(workspace_dir);
-    let mut profile = profiles
-        .into_iter()
-        .find(|p| p.id == profile_id)
-        .ok_or_else(|| {
-            format!(
-                "未找到远程连接配置 ({profile_id})，请先在「远程连接」中配置 / Remote profile not found"
-            )
-        })?;
-    let secret = load_secret_for_profile(workspace_dir, portable, &profile.id);
-    profile.has_secret = !secret.password.is_empty()
-        || !secret.private_key_passphrase.is_empty()
-        || !secret.session_token.is_empty();
+    let (profile, secret) = load_profile_with_secret(workspace_dir, portable, &profile_id)?;
     Ok((profile, secret, sub_path))
 }

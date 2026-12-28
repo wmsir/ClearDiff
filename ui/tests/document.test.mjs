@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +26,7 @@ async function loadTsModule(relPath) {
 }
 
 const docs = await loadTsModule('src/utils/documentText.ts');
+const pdfVisual = await loadTsModule('src/utils/pdfVisual.ts');
 
 const WORD_XML = `<?xml version="1.0"?>
 <w:document>
@@ -663,4 +665,160 @@ test('shared cross-engine golden fixtures match expected.json identically to Rus
       );
     }
   }
+});
+
+test('sha256Hex matches Node crypto SHA-256 across empty, ASCII, and CJK payloads', () => {
+  for (const sample of ['', 'ClearDiff', '明镜比对 rich diff 2026', 'x'.repeat(200)]) {
+    const bytes = new TextEncoder().encode(sample);
+    const expected = crypto.createHash('sha256').update(bytes).digest('hex');
+    assert.equal(docs.sha256Hex(bytes), expected);
+  }
+});
+
+test('rich OOXML formatting, merged cells, and embedded media match rich_expected.json identically across engines', async () => {
+  const fixturesDir = path.resolve(UI_ROOT, '..', 'tests', 'fixtures', 'documents');
+  const expected = JSON.parse(fs.readFileSync(path.join(fixturesDir, 'rich_expected.json'), 'utf8'));
+
+  for (const [fileName, spec] of Object.entries(expected)) {
+    const bytes = new Uint8Array(fs.readFileSync(path.join(fixturesDir, fileName)));
+    if (spec.expectError) {
+      await assert.rejects(() => docs.extractDocumentFromBytes(fileName, bytes));
+      continue;
+    }
+
+    if (typeof spec.plainExact === 'string') {
+      const plain = await docs.extractDocumentFromBytes(fileName, bytes);
+      assert.ok(plain, `plain extraction returned null for ${fileName}`);
+      assert.equal(plain.text, spec.plainExact, `plainExact mismatch on ${fileName}`);
+    }
+
+    if (typeof spec.richExact === 'string') {
+      const rich = await docs.extractDocumentFromBytes(fileName, bytes, {
+        includeFormatting: true,
+        includeMediaManifest: true,
+      });
+      assert.ok(rich, `rich extraction returned null for ${fileName}`);
+      assert.equal(rich.text, spec.richExact, `richExact mismatch on ${fileName}`);
+      for (const forbidden of spec.mustNotContain || []) {
+        assert.ok(
+          !rich.text.includes(forbidden),
+          `rich output for ${fileName} unexpectedly contained "${forbidden}"`,
+        );
+      }
+    }
+  }
+});
+
+test('rich OOXML formatting handles half-point sizes, inline style resets, and independent toggles', async () => {
+  const richXml = `<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:pStyle w:val="Heading2"/><w:jc w:val="right"/><w:rPr><w:b/></w:rPr></w:pPr>
+      <w:r><w:rPr><w:b/><w:sz w:val="21"/></w:rPr><w:t>Section</w:t></w:r>
+      <w:r><w:t> Plain</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>`;
+  const plainOut = docs.normalizeExtracted(docs.extractWordprocessingXml(richXml));
+  assert.equal(plainOut, 'Section Plain');
+
+  const richOut = docs.normalizeExtracted(
+    docs.extractWordprocessingXml(richXml, { includeFormatting: true }),
+  );
+  assert.equal(richOut, '[H2] [Align: right] [Style: bold, size=10.5pt] Section [/Style] Plain');
+
+  // Ensure media-only toggle on rich_contract.docx omits formatting annotations while keeping media lines
+  const fixturesDir = path.resolve(UI_ROOT, '..', 'tests', 'fixtures', 'documents');
+  const docxBytes = new Uint8Array(fs.readFileSync(path.join(fixturesDir, 'rich_contract.docx')));
+  const mediaOnly = await docs.extractDocumentFromBytes('rich_contract.docx', docxBytes, {
+    includeFormatting: false,
+    includeMediaManifest: true,
+  });
+  assert.ok(mediaOnly);
+  assert.doesNotMatch(mediaOnly.text, /\[H1\]|\[Style:/);
+  assert.match(mediaOnly.text, /--- Embedded Media ---/);
+  assert.match(mediaOnly.text, /\[Media\] word\/media\/logo\.png \(\d+B, sha256=[0-9a-f]{16}\)/);
+  assert.match(mediaOnly.text, /\[Media\] word\/media\/seal\.png \(\d+B, sha256=[0-9a-f]{16}\)/);
+});
+
+test('pdfVisual computes RGBA pixel diffs, changed regions, and blend modes accurately', () => {
+  const makeSolid = (w, h, r, g, b) => {
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      data[i * 4] = r;
+      data[i * 4 + 1] = g;
+      data[i * 4 + 2] = b;
+      data[i * 4 + 3] = 255;
+    }
+    return { width: w, height: h, data };
+  };
+
+  const a = makeSolid(40, 40, 255, 255, 255);
+  const b = makeSolid(40, 40, 255, 255, 255);
+  const same = pdfVisual.computeRgbaVisualDiff(a, b);
+  assert.equal(same.changedPixels, 0);
+  assert.equal(same.changedPercent, 0);
+  assert.equal(same.regions.length, 0);
+
+  // Paint a 10x10 dark ink block on right buffer (100 / 1600 = 6.25%)
+  for (let y = 5; y < 15; y++) {
+    for (let x = 5; x < 15; x++) {
+      const off = (y * 40 + x) * 4;
+      b.data[off] = 10;
+      b.data[off + 1] = 10;
+      b.data[off + 2] = 10;
+    }
+  }
+  const diffRes = pdfVisual.computeRgbaVisualDiff(a, b, { mode: 'diff', threshold: 18 });
+  assert.equal(diffRes.changedPixels, 100);
+  assert.equal(diffRes.changedPercent, 6.25);
+  assert.equal(diffRes.regions.length, 1);
+  assert.equal(diffRes.regions[0].changedPixels, 100);
+  // Changed pixel at (5,5) is highlighted crimson red (220, 38, 38)
+  const changedOff = (5 * 40 + 5) * 4;
+  assert.equal(diffRes.rgba[changedOff], 220);
+  assert.equal(diffRes.rgba[changedOff + 1], 38);
+  assert.equal(diffRes.rgba[changedOff + 2], 38);
+
+  const overlay = pdfVisual.computeRgbaVisualDiff(a, b, { mode: 'overlay' });
+  assert.equal(overlay.changedPixels, 100);
+
+  const onion = pdfVisual.computeRgbaVisualDiff(a, b, { mode: 'onion', onionAlpha: 0.5 });
+  assert.equal(onion.width, 40);
+  assert.equal(onion.rgba[changedOff], Math.round(255 * 0.5 + 10 * 0.5));
+
+  const sbs = pdfVisual.computeRgbaVisualDiff(a, b, { mode: 'side-by-side' });
+  assert.equal(sbs.width, 82); // 40 + 2px separator + 40
+  assert.equal(sbs.height, 40);
+});
+
+test('pdfVisual inspects PDF pages, renders fallback SVG previews, and flags encrypted/malformed PDFs', async () => {
+  const fixturesDir = path.resolve(UI_ROOT, '..', 'tests', 'fixtures', 'documents');
+  const samplePdf = new Uint8Array(fs.readFileSync(path.join(fixturesDir, 'sample_text.pdf')));
+  const encPdf = new Uint8Array(fs.readFileSync(path.join(fixturesDir, 'encrypted_sample.pdf')));
+  const badPdf = new Uint8Array(fs.readFileSync(path.join(fixturesDir, 'malformed_sample.pdf')));
+
+  const info = pdfVisual.inspectPdfPagesLite(samplePdf);
+  assert.equal(info.pageCount, 1);
+  assert.equal(info.isEncrypted, false);
+
+  const preview = await pdfVisual.renderPdfPageFallbackSvg(samplePdf, 0, 144);
+  assert.equal(preview.pageNumber, 1);
+  assert.equal(preview.hasTextLayer, true);
+  assert.match(preview.dataUrl, /^data:image\/svg\+xml;base64,/);
+  assert.match(preview.svgMarkup, /ClearDiff Golden Fixture/);
+
+  const cmpSame = await pdfVisual.comparePdfPagesFallbackVisual(samplePdf, samplePdf, 0, 144);
+  assert.equal(cmpSame.visualIdentical, true);
+  assert.equal(cmpSame.dimensionsMatch, true);
+
+  const encInfo = pdfVisual.inspectPdfPagesLite(encPdf);
+  assert.equal(encInfo.isEncrypted, true);
+  await assert.rejects(
+    () => pdfVisual.renderPdfPageFallbackSvg(encPdf, 0),
+    /CLEARDIFF_PDF_ENCRYPTED/,
+  );
+
+  assert.throws(() => pdfVisual.inspectPdfPagesLite(badPdf), /Malformed|损坏/);
 });

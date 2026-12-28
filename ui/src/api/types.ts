@@ -111,7 +111,17 @@ export interface LargeTextWindowPair {
   hasMoreRight: boolean;
 }
 
-export type RemoteProtocol = 'ftp' | 'ftps' | 'sftp' | 'webdav' | 's3';
+export type RemoteProtocol =
+  | 'ftp'
+  | 'ftps'
+  | 'sftp'
+  | 'webdav'
+  | 's3'
+  | 'oneDrive'
+  | 'dropbox'
+  | 'googleDrive'
+  | 'aliyunDrive'
+  | 'baiduNetdisk';
 
 export interface RemoteProfile {
   id: string;
@@ -128,12 +138,17 @@ export interface RemoteProfile {
   privateKeyPath: string;
   hostFingerprint?: string;
   hasSecret: boolean;
+  driveId?: string;
+  apiEndpoint?: string;
+  oauthClientId?: string;
 }
 
 export interface RemoteSecret {
   password: string;
   privateKeyPassphrase: string;
   sessionToken: string;
+  accessToken?: string;
+  refreshToken?: string;
 }
 
 export interface RemoteTestResult {
@@ -141,6 +156,51 @@ export interface RemoteTestResult {
   protocol: RemoteProtocol;
   summary: string;
   sampleEntries: number;
+}
+
+export interface RemoteEntry {
+  relPath: string;
+  isDir: boolean;
+  size: number;
+  modifiedMs: number;
+}
+
+export type RemoteSyncDirection =
+  | 'leftToRight'
+  | 'rightToLeft'
+  | 'mirrorLeftToRight'
+  | 'bidirectional';
+
+export type RemoteSyncOpKind =
+  | 'copyLeftToRight'
+  | 'copyRightToLeft'
+  | 'deleteRight'
+  | 'createDirLeft'
+  | 'createDirRight'
+  | 'skipCompleted'
+  | 'conflict';
+
+export interface RemoteSyncPlanItem {
+  relPath: string;
+  isDir: boolean;
+  op: RemoteSyncOpKind;
+  size: number;
+  reason: string;
+}
+
+export interface RemoteToRemoteSyncResult {
+  transferId: string;
+  direction: RemoteSyncDirection;
+  dryRun: boolean;
+  plannedItems: RemoteSyncPlanItem[];
+  filesTransferred: number;
+  filesSkippedResumed: number;
+  filesDeleted: number;
+  dirsCreated: number;
+  conflicts: number;
+  bytesTransferred: number;
+  checkpointPath: string | null;
+  errors: string[];
 }
 
 export interface LicenseStatusDto {
@@ -174,6 +234,11 @@ export interface EffectivePolicyDto {
   auditLogPath: string | null;
   maxTextFileMb: number | null;
   updateEndpointUrl: string | null;
+  floatingLicenseUrl?: string | null;
+  enforceOnlineSeatCheck?: boolean;
+  crlCheckIntervalHours?: number | null;
+  disableCloudDrives?: boolean;
+  disableOcr?: boolean;
   lockedFields: string[];
 }
 
@@ -285,6 +350,17 @@ export interface DemoPathsDto {
   imageLeft: string;
   imageRight: string;
   gitRepo: string;
+}
+
+export interface TextReadOptions {
+  encodingOverride?: string | null;
+  pdfPassword?: string | null;
+  includeCommentsAndHeaders?: boolean;
+  includeFormatting?: boolean;
+  includeMediaManifest?: boolean;
+  enableOcrFallback?: boolean;
+  ocrLanguage?: string | null;
+  ocrBinaryPath?: string | null;
 }
 
 export interface TextFileDocument {
@@ -1115,3 +1191,218 @@ export interface WorkbenchTab {
   initialLeftLabel?: string;
   initialRightLabel?: string;
 }
+
+export type OcrEngineKind = 'custom' | 'tesseract' | 'windowsWinRt' | 'macOsVision' | 'unavailable';
+
+export interface OcrEngineInfo {
+  available: boolean;
+  kind: OcrEngineKind;
+  engineName: string;
+  binaryPath: string | null;
+  version: string | null;
+  detail: string;
+}
+
+export interface OcrPageText {
+  pageIndex: number;
+  text: string;
+  elapsedMs: number;
+}
+
+export interface OcrResult {
+  engine: OcrEngineInfo;
+  text: string;
+  pages: OcrPageText[];
+  totalPages: number;
+  truncatedByPageLimit: boolean;
+  elapsedMs: number;
+}
+
+export interface PdfPageInfo {
+  pageIndex: number;
+  pageNumber: number;
+  widthPt: number;
+  heightPt: number;
+  rotation: number;
+  hasTextLayer: boolean;
+  textCharCount: number;
+  imageCount: number;
+}
+
+export interface PdfDocumentInfo {
+  path: string;
+  pageCount: number;
+  isEncrypted: boolean;
+  pdfVersion: string;
+  pages: PdfPageInfo[];
+}
+
+export type PdfRenderBackend =
+  | 'pdftoppm'
+  | 'mutool'
+  | 'macOsQuickLook'
+  | 'builtinVectorFallback';
+
+export interface RenderedPdfPage {
+  pageIndex: number;
+  pageNumber: number;
+  widthPx: number;
+  heightPx: number;
+  widthPt: number;
+  heightPt: number;
+  dpi: number;
+  mimeType: string;
+  dataUrl: string;
+  backend: PdfRenderBackend;
+  hasTextLayer: boolean;
+  imageCount: number;
+  textPreview: string;
+  contentSha256: string;
+}
+
+export interface PdfPageVisualDiff {
+  pageIndex: number;
+  leftPageCount: number;
+  rightPageCount: number;
+  left: RenderedPdfPage | null;
+  right: RenderedPdfPage | null;
+  dimensionsMatch: boolean;
+  visualIdentical: boolean;
+  textIdentical: boolean;
+  textChangeRatio: number;
+  leftTextSummary: string;
+  rightTextSummary: string;
+  summary: string;
+}
+
+export interface ArchiveWriteSummary {
+  archivePath: string;
+  entriesWritten: number;
+  entriesUpdated: number;
+  entriesAdded: number;
+  entriesDeleted: number;
+  entriesPreserved: number;
+  totalEntries: number;
+  archiveSizeBytes: number;
+}
+
+export type PortableDeviceProtocol = 'mtp' | 'ptp' | 'usb';
+
+export interface PortableDeviceInfo {
+  id: string;
+  name: string;
+  mountPath: string;
+  protocol: PortableDeviceProtocol | string;
+  writable: boolean;
+  freeBytes: number | null;
+  totalBytes: number | null;
+}
+
+export type SeatLeaseMode = 'fixed' | 'floating';
+
+export interface SeatLeaseState {
+  leaseId: string;
+  licenseId: string;
+  deviceId: string;
+  deviceName: string;
+  mode: SeatLeaseMode;
+  issuedAt: number;
+  lastHeartbeatAt: number;
+  expiresAt: number;
+  heartbeatIntervalSec: number;
+  seatsTotal: number;
+  seatsUsed: number;
+  leaseToken?: string | null;
+  signatureHex?: string | null;
+}
+
+export interface SignedCrlPayload {
+  version: number;
+  generatedAt: number;
+  revokedLicenseIds: string[];
+  signatureHex: string;
+}
+
+export type StoreKitProductType = 'autoRenewable' | 'nonConsumable';
+
+export interface StoreKitProduct {
+  productId: string;
+  displayName: string;
+  description: string;
+  displayPrice: string;
+  currencyCode: string;
+  productType: StoreKitProductType | string;
+  isAvailable: boolean;
+}
+
+export type StoreKitPurchaseStatus =
+  | 'purchased'
+  | 'restored'
+  | 'pending'
+  | 'cancelled'
+  | 'store_unavailable'
+  | 'not_mas_build'
+  | 'invalid_product'
+  | 'error';
+
+export interface StoreKitPurchaseResult {
+  ok: boolean;
+  isMasBuild: boolean;
+  status: StoreKitPurchaseStatus | string;
+  productId: string;
+  transactionId?: string | null;
+  originalTransactionId?: string | null;
+  jwsRepresentation?: string | null;
+  expiresAt?: number | null;
+  error?: string | null;
+}
+
+export type StoreKitEntitlementState =
+  | 'active'
+  | 'not_purchased'
+  | 'store_unavailable'
+  | 'not_mas_build';
+
+export interface StoreKitEntitlementStatus {
+  isMasBuild: boolean;
+  storeAvailable: boolean;
+  receiptPresent: boolean;
+  receiptValidFormat: boolean;
+  receiptSha256?: string | null;
+  entitled: boolean;
+  isLifetime: boolean;
+  activeProductId?: string | null;
+  originalTransactionId?: string | null;
+  expiresAt?: number | null;
+  status: StoreKitEntitlementState | string;
+  products: StoreKitProduct[];
+  message?: string | null;
+}
+
+export interface IdeVcsToolStatus {
+  id: string;
+  name: string;
+  supported: boolean;
+  installed: boolean;
+  registered: boolean;
+  configPaths: string[];
+  backupPaths: string[];
+  detail: string;
+}
+
+export interface IdeVcsIntegrationReport {
+  platform: string;
+  executablePath: string | null;
+  tools: IdeVcsToolStatus[];
+}
+
+export type {
+  SemanticChangeKind,
+  SemanticDiffEntry,
+  SemanticDiffResult,
+  SemanticDiffSummary,
+  SemanticLanguage,
+  SemanticLineRange,
+  SemanticSymbol,
+  SemanticSymbolKind,
+} from '../utils/semanticDiff';

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 pub const REMOTE_URI_SCHEME: &str = "remote://";
@@ -10,8 +12,18 @@ pub enum RemoteProtocol {
     Ftp,
     Ftps,
     Sftp,
+    #[serde(alias = "webDav", alias = "web_dav")]
     Webdav,
     S3,
+    #[serde(alias = "one_drive", alias = "onedrive")]
+    OneDrive,
+    Dropbox,
+    #[serde(alias = "google_drive", alias = "googledrive")]
+    GoogleDrive,
+    #[serde(alias = "aliyun_drive", alias = "aliyundrive")]
+    AliyunDrive,
+    #[serde(alias = "baidu_netdisk", alias = "baidunetdisk")]
+    BaiduNetdisk,
 }
 
 impl RemoteProtocol {
@@ -19,7 +31,13 @@ impl RemoteProtocol {
         match self {
             Self::Ftp | Self::Ftps => 21,
             Self::Sftp => 22,
-            Self::Webdav | Self::S3 => 443,
+            Self::Webdav
+            | Self::S3
+            | Self::OneDrive
+            | Self::Dropbox
+            | Self::GoogleDrive
+            | Self::AliyunDrive
+            | Self::BaiduNetdisk => 443,
         }
     }
 
@@ -30,27 +48,44 @@ impl RemoteProtocol {
             Self::Sftp => "SFTP",
             Self::Webdav => "WebDAV",
             Self::S3 => "S3",
+            Self::OneDrive => "OneDrive",
+            Self::Dropbox => "Dropbox",
+            Self::GoogleDrive => "Google Drive",
+            Self::AliyunDrive => "Aliyun Drive",
+            Self::BaiduNetdisk => "Baidu Netdisk",
         }
+    }
+
+    pub fn is_cloud(self) -> bool {
+        matches!(
+            self,
+            Self::OneDrive
+                | Self::Dropbox
+                | Self::GoogleDrive
+                | Self::AliyunDrive
+                | Self::BaiduNetdisk
+        )
     }
 }
 
-/// Persisted remote connection profile metadata (stored in `sessions.json`).
-/// Sensitive credentials (passwords, S3 Secret Access Keys, SSH key passphrases) are NEVER stored
-/// in this struct — they live in `RemoteSecret` inside the OS credential vault (`credential_store`).
+/// Persisted remote connection profile metadata (stored in `remote_profiles.json`).
+/// Sensitive credentials (passwords, S3 Secret Access Keys, SSH key passphrases, OAuth tokens)
+/// are NEVER stored in this struct — they live in `RemoteSecret` inside the OS credential vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteProfile {
     pub id: String,
     pub name: String,
     pub protocol: RemoteProtocol,
-    /// Hostname (FTP/FTPS/SFTP) or endpoint base URL (WebDAV / S3-compatible).
+    /// Hostname (FTP/FTPS/SFTP) or endpoint base URL (WebDAV / S3 / Cloud WebDAV bridge).
+    #[serde(default)]
     pub host: String,
     #[serde(default)]
     pub port: u16,
     /// Username (FTP/SFTP/WebDAV) or Access Key ID (S3).
     #[serde(default)]
     pub username: String,
-    /// Remote root directory or S3 key prefix (e.g. `/var/www` or `releases/`).
+    /// Remote root directory or object key prefix (e.g. `/var/www` or `releases/`).
     #[serde(default)]
     pub base_path: String,
     /// S3 bucket name (used when `protocol == RemoteProtocol::S3`).
@@ -59,7 +94,7 @@ pub struct RemoteProfile {
     /// S3 region (e.g. `us-east-1`, `cn-beijing`, `auto`).
     #[serde(default)]
     pub region: String,
-    /// Use HTTPS/TLS (WebDAV HTTPS, S3 HTTPS, FTPS explicit TLS).
+    /// Use HTTPS/TLS (WebDAV HTTPS, S3 HTTPS, FTPS explicit TLS, Cloud APIs).
     #[serde(default = "default_true")]
     pub use_tls: bool,
     /// For S3-compatible services (MinIO, Ceph, local gateways), use path-style `endpoint/bucket/key`.
@@ -74,14 +109,48 @@ pub struct RemoteProfile {
     /// Indicates to the UI whether a secret has been saved in the OS credential vault.
     #[serde(default)]
     pub has_secret: bool,
+    /// Optional cloud drive / root container ID (OneDrive driveId, Aliyun Drive drive_id, Google Drive root/shared ID).
+    #[serde(default)]
+    pub drive_id: String,
+    /// Optional custom cloud OpenAPI endpoint or WebDAV bridge URL (Aliyun Drive / Baidu Netdisk / custom gateway).
+    #[serde(default)]
+    pub api_endpoint: String,
+    /// Optional non-sensitive OAuth application/client identifier.
+    #[serde(default)]
+    pub oauth_client_id: String,
+}
+
+impl Default for RemoteProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            protocol: RemoteProtocol::Webdav,
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            base_path: String::new(),
+            bucket: String::new(),
+            region: String::new(),
+            use_tls: true,
+            path_style: true,
+            private_key_path: String::new(),
+            host_fingerprint: String::new(),
+            has_secret: false,
+            drive_id: String::new(),
+            api_endpoint: String::new(),
+            oauth_client_id: String::new(),
+        }
+    }
 }
 
 fn default_true() -> bool {
     true
 }
 
-/// Sensitive credentials loaded transiently from the OS credential vault (never serialized to sessions.json).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Sensitive credentials loaded transiently from the OS credential vault (never serialized to profile lists).
+/// Custom `Debug` redacts all non-empty credential values so secrets never leak into logs.
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteSecret {
     /// FTP / SFTP / WebDAV password, or S3 Secret Access Key.
@@ -93,6 +162,116 @@ pub struct RemoteSecret {
     /// Optional S3 STS session token.
     #[serde(default)]
     pub session_token: String,
+    /// OAuth2 / OpenAPI Bearer access token (OneDrive, Dropbox, Google Drive, Aliyun Drive, Baidu Netdisk).
+    #[serde(default)]
+    pub access_token: String,
+    /// Optional OAuth2 refresh token for cloud providers.
+    #[serde(default)]
+    pub refresh_token: String,
+}
+
+impl RemoteSecret {
+    pub fn has_any_secret(&self) -> bool {
+        !self.password.is_empty()
+            || !self.private_key_passphrase.is_empty()
+            || !self.session_token.is_empty()
+            || !self.access_token.is_empty()
+            || !self.refresh_token.is_empty()
+    }
+
+    /// Returns the effective bearer token (`access_token`, falling back to `password` for
+    /// backward compatibility with clients that supply tokens in the password slot).
+    pub fn effective_access_token(&self) -> &str {
+        let tok = self.access_token.trim();
+        if !tok.is_empty() {
+            tok
+        } else {
+            self.password.trim()
+        }
+    }
+}
+
+fn redacted_marker(val: &str) -> &'static str {
+    if val.is_empty() {
+        ""
+    } else {
+        "[REDACTED]"
+    }
+}
+
+impl fmt::Debug for RemoteSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteSecret")
+            .field("password", &redacted_marker(&self.password))
+            .field(
+                "private_key_passphrase",
+                &redacted_marker(&self.private_key_passphrase),
+            )
+            .field("session_token", &redacted_marker(&self.session_token))
+            .field("access_token", &redacted_marker(&self.access_token))
+            .field("refresh_token", &redacted_marker(&self.refresh_token))
+            .finish()
+    }
+}
+
+/// Combined transient connection configuration pairing a `RemoteProfile`, its redacted
+/// `RemoteSecret`, and an optional target subpath (used by remote-to-remote sync and transfers).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteConnectionConfig {
+    pub profile: RemoteProfile,
+    #[serde(default)]
+    pub secret: RemoteSecret,
+    #[serde(default)]
+    pub sub_path: String,
+}
+
+impl RemoteConnectionConfig {
+    pub fn new(profile: RemoteProfile, secret: RemoteSecret) -> Self {
+        Self {
+            profile,
+            secret,
+            sub_path: String::new(),
+        }
+    }
+
+    pub fn with_sub_path(mut self, sub_path: impl Into<String>) -> Self {
+        self.sub_path = sub_path.into();
+        self
+    }
+
+    /// Returns a stable, non-sensitive endpoint identifier for checkpoints and diagnostics.
+    pub fn endpoint_uri(&self) -> String {
+        if !self.profile.id.trim().is_empty() {
+            return build_remote_uri(&self.profile.id, &self.sub_path);
+        }
+        let host = if !self.profile.api_endpoint.trim().is_empty() {
+            self.profile.api_endpoint.trim()
+        } else if !self.profile.host.trim().is_empty() {
+            self.profile.host.trim()
+        } else {
+            self.profile.protocol.label()
+        };
+        let sub = join_remote_paths(&self.profile.base_path, &self.sub_path);
+        if sub.is_empty() {
+            format!("{}://{host}", self.profile.protocol.label().to_ascii_lowercase())
+        } else {
+            format!(
+                "{}://{host}/{sub}",
+                self.profile.protocol.label().to_ascii_lowercase()
+            )
+        }
+    }
+}
+
+impl fmt::Debug for RemoteConnectionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteConnectionConfig")
+            .field("profile", &self.profile)
+            .field("secret", &self.secret)
+            .field("sub_path", &self.sub_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,12 +327,14 @@ pub const DEFAULT_MAX_REMOTE_DEPTH: usize = 64;
 /// Rejects CR, LF, NUL, and other ASCII control characters (prevents FTP/HTTP header/command injection).
 pub fn reject_control_chars(s: &str, field: &str) -> Result<(), String> {
     if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(format!("{field} 包含非法控制字符 / {field} contains invalid control characters"));
+        return Err(format!(
+            "{field} 包含非法控制字符 / {field} contains invalid control characters"
+        ));
     }
     Ok(())
 }
 
-/// Validates a single directory child name returned by a remote server (SFTP/FTP/WebDAV).
+/// Validates a single directory child name returned by a remote server (SFTP/FTP/WebDAV/Cloud).
 pub fn is_safe_remote_child_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -208,11 +389,49 @@ pub trait RemoteBackend: Send + Sync {
     ) -> Result<Vec<RemoteEntry>, String>;
     fn read_bytes(&self, full_rel_path: &str) -> Result<Vec<u8>, String>;
     /// Opens a reusable read session (reusing TCP/SSH/FTP connections across bulk file comparisons).
-    /// Backends that already pool connections (HTTP/WebDAV/S3) inherit the default delegation.
+    /// Backends that already pool connections (HTTP/WebDAV/S3/Cloud) inherit the default delegation.
     fn open_reader(&self) -> Result<Box<dyn RemoteReader + '_>, String> {
         Ok(Box::new(DefaultRemoteReader(self)))
     }
     fn write_bytes(&self, full_rel_path: &str, data: &[u8]) -> Result<(), String>;
     fn create_dir(&self, full_rel_path: &str) -> Result<(), String>;
     fn delete_path(&self, full_rel_path: &str, is_dir: bool) -> Result<(), String>;
+
+    /// Reads file bytes starting from byte `offset` for resumable downloads.
+    /// Protocols supporting native byte-range / offset reads override this method.
+    fn read_bytes_from(&self, full_rel_path: &str, offset: u64) -> Result<Vec<u8>, String> {
+        let all = self.read_bytes(full_rel_path)?;
+        if offset == 0 {
+            return Ok(all);
+        }
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(Vec::new());
+        };
+        if off >= all.len() {
+            Ok(Vec::new())
+        } else {
+            Ok(all[off..].to_vec())
+        }
+    }
+
+    /// Writes `data` starting at byte `offset` on the remote target when supported (e.g. SFTP
+    /// seek/offset write or FTP `REST`/`APPE`). Returns `Ok(true)` if the write succeeded via
+    /// native offset resume, or `Ok(false)` if the caller should fall back to full `write_bytes`.
+    fn write_bytes_at(
+        &self,
+        full_rel_path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<bool, String> {
+        if offset == 0 {
+            self.write_bytes(full_rel_path, data)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Indicates whether this backend natively supports byte-offset resume operations.
+    fn supports_byte_resume(&self) -> bool {
+        false
+    }
 }

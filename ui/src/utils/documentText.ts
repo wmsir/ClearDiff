@@ -23,10 +23,107 @@ export {
 };
 
 const MAX_DOC_DECOMPRESSED_BYTES = 48 * 1024 * 1024; // 48 MiB cumulative XML / PDF budget
+const MAX_MEDIA_MANIFEST_BYTES = 64 * 1024 * 1024; // 64 MiB cumulative embedded media hash budget
 const MAX_CFBF_STREAM_BYTES = 32 * 1024 * 1024; // 32 MiB per OLE2 / CFBF stream
 const MAX_PDF_STREAM_BYTES = 16 * 1024 * 1024; // 16 MiB per PDF FlateDecode stream
 const MAX_EXTRACTED_CHARS = 8_000_000;
 const MAX_BFRANGE_SPAN = 65_536;
+
+export interface ExtractDocumentOptions {
+  /** Include Word headers/footers/comments and slide speaker notes (default true). */
+  includeCommentsAndHeaders?: boolean;
+  /** Emit deterministic heading, alignment/indent, run style, and table merge annotations (default false). */
+  includeFormatting?: boolean;
+  /** Append sorted embedded media inventory with byte size and SHA-256 prefix (default false). */
+  includeMediaManifest?: boolean;
+}
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/** Synchronous zero-dependency SHA-256 returning lowercase 64-char hex (identical across all runtimes). */
+export function sha256Hex(data: Uint8Array): string {
+  const len = data.byteLength;
+  const bitLenHi = Math.floor((len * 8) / 0x100000000);
+  const bitLenLo = (len * 8) >>> 0;
+  const paddedLen = ((len + 9 + 63) & ~63);
+  const buf = new Uint8Array(paddedLen);
+  buf.set(data, 0);
+  buf[len] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi >>> 0, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(off + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 =
+        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
+        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
+        (w[i - 15] >>> 3);
+      const s1 =
+        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
+        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
+        (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((n) => n.toString(16).padStart(8, '0'))
+    .join('');
+}
 
 // Hoisted reusable TextDecoders eliminate hundreds of thousands of per-token allocations in RTF/PDF.
 const LATIN1_DECODER = new TextDecoder('latin1');
@@ -45,11 +142,57 @@ function getCachedDecoder(label: string): TextDecoder {
   return dec;
 }
 
+async function collectOoxmlMediaManifest(
+  index: ReturnType<typeof parseZipIndex>,
+  mediaPrefix: string,
+): Promise<string[]> {
+  const prefixLower = mediaPrefix.toLowerCase();
+  const matched = index.entries
+    .filter((entry) => {
+      if (entry.isDir) return false;
+      const norm = entry.relPath.replace(/\\/g, '/');
+      return norm.toLowerCase().startsWith(prefixLower) && norm.length > prefixLower.length;
+    })
+    .map((entry) => ({
+      norm: entry.relPath.replace(/\\/g, '/'),
+      relPath: entry.relPath,
+    }))
+    .sort((a, b) => (a.norm < b.norm ? -1 : a.norm > b.norm ? 1 : 0));
+
+  const lines: string[] = [];
+  let totalBytes = 0;
+  for (const item of matched) {
+    const raw = await extractZipEntry(index, item.relPath);
+    totalBytes += raw.byteLength;
+    if (totalBytes > MAX_MEDIA_MANIFEST_BYTES) {
+      throw new Error(
+        `嵌入媒体总大小超出安全上限 (64 MB) / Embedded media total size exceeds safety limit (64 MB): ${item.norm}`,
+      );
+    }
+    const prefix16 = sha256Hex(raw).slice(0, 16);
+    lines.push(`[Media] ${item.norm} (${raw.byteLength}B, sha256=${prefix16})`);
+  }
+  return lines;
+}
+
+function appendMediaManifest(base: string, manifest: string[]): string {
+  if (manifest.length === 0) return base;
+  const block = `--- Embedded Media ---\n${manifest.join('\n')}`;
+  return base ? `${base}\n\n${block}` : block;
+}
+
 async function extractOoxmlPackage(
   bytes: Uint8Array,
   singleEntry: string,
   slides: boolean,
+  options?: ExtractDocumentOptions,
 ): Promise<string> {
+  const includeExtras = options?.includeCommentsAndHeaders !== false;
+  const includeFormatting = options?.includeFormatting === true;
+  const includeMediaManifest = options?.includeMediaManifest === true;
+  const extractXml = (xml: string) =>
+    extractWordprocessingXml(xml, { includeFormatting });
+
   const index = parseZipIndex(bytes);
   const dec = new TextDecoder('utf-8');
   let totalXmlBytes = 0;
@@ -72,8 +215,8 @@ async function extractOoxmlPackage(
     if (mainXml === null) {
       throw new Error(`文档压缩包中缺少 ${singleEntry} / Document package is missing ${singleEntry}`);
     }
-    let out = normalizeExtracted(extractWordprocessingXml(mainXml));
-    if (singleEntry.toLowerCase() === 'word/document.xml') {
+    let out = normalizeExtracted(extractXml(mainXml));
+    if (includeExtras && singleEntry.toLowerCase() === 'word/document.xml') {
       const headerEntries = index.entries
         .map((e) => e.relPath)
         .filter((rel) => /^word\/header.*\.xml$/i.test(rel))
@@ -87,7 +230,7 @@ async function extractOoxmlPackage(
       for (const hRel of headerEntries) {
         const hXml = await readEntryLimited(hRel);
         if (hXml !== null) {
-          const t = normalizeExtracted(extractWordprocessingXml(hXml));
+          const t = normalizeExtracted(extractXml(hXml));
           if (t) headersTxt.push(t);
         }
       }
@@ -99,7 +242,7 @@ async function extractOoxmlPackage(
       for (const fRel of footerEntries) {
         const fXml = await readEntryLimited(fRel);
         if (fXml !== null) {
-          const t = normalizeExtracted(extractWordprocessingXml(fXml));
+          const t = normalizeExtracted(extractXml(fXml));
           if (t) footersTxt.push(t);
         }
       }
@@ -109,11 +252,15 @@ async function extractOoxmlPackage(
 
       const commentsXml = await readEntryLimited('word/comments.xml');
       if (commentsXml !== null) {
-        const commentsTxt = normalizeExtracted(extractWordprocessingXml(commentsXml));
+        const commentsTxt = normalizeExtracted(extractXml(commentsXml));
         if (commentsTxt) {
           out += `\n\n--- Comments ---\n${commentsTxt}`;
         }
       }
+    }
+    if (includeMediaManifest && singleEntry.toLowerCase() === 'word/document.xml') {
+      const manifest = await collectOoxmlMediaManifest(index, 'word/media/');
+      out = appendMediaManifest(out, manifest);
     }
     return out;
   }
@@ -130,13 +277,15 @@ async function extractOoxmlPackage(
   for (const rel of slideEntries) {
     const slideXml = await readEntryLimited(rel);
     if (slideXml === null) continue;
-    let slideText = normalizeExtracted(extractWordprocessingXml(slideXml));
-    const num = slideNum(rel);
-    const notesXml = await readEntryLimited(`ppt/notesSlides/notesSlide${num}.xml`);
-    if (notesXml !== null) {
-      const notesTxt = normalizeExtracted(extractWordprocessingXml(notesXml));
-      if (notesTxt) {
-        slideText = slideText ? `${slideText}\n[Notes] ${notesTxt}` : `[Notes] ${notesTxt}`;
+    let slideText = normalizeExtracted(extractXml(slideXml));
+    if (includeExtras) {
+      const num = slideNum(rel);
+      const notesXml = await readEntryLimited(`ppt/notesSlides/notesSlide${num}.xml`);
+      if (notesXml !== null) {
+        const notesTxt = normalizeExtracted(extractXml(notesXml));
+        if (notesTxt) {
+          slideText = slideText ? `${slideText}\n[Notes] ${notesTxt}` : `[Notes] ${notesTxt}`;
+        }
       }
     }
     if (!slideText) continue;
@@ -148,22 +297,28 @@ async function extractOoxmlPackage(
     parts.push(slideText);
     totalChars += slideText.length;
   }
-  return parts.join('\n');
+  let out = parts.join('\n');
+  if (includeMediaManifest) {
+    const manifest = await collectOoxmlMediaManifest(index, 'ppt/media/');
+    out = appendMediaManifest(out, manifest);
+  }
+  return out;
 }
 
 export async function extractDocumentFromBytes(
   fileName: string,
   bytes: Uint8Array,
+  options?: ExtractDocumentOptions,
 ): Promise<{ format: DocumentFormatId; text: string } | null> {
   const format = documentKindFromPath(fileName);
   if (!format) return null;
   let text = '';
   if (format === 'docx') {
-    text = await extractOoxmlPackage(bytes, 'word/document.xml', false);
+    text = await extractOoxmlPackage(bytes, 'word/document.xml', false, options);
   } else if (format === 'doc') {
     text = await extractLegacyDoc(bytes);
   } else if (format === 'pptx') {
-    text = await extractOoxmlPackage(bytes, '', true);
+    text = await extractOoxmlPackage(bytes, '', true, options);
   } else if (format === 'ppt') {
     text = await extractLegacyPpt(bytes);
   } else if (format === 'odt' || format === 'odp') {
@@ -174,7 +329,7 @@ export async function extractDocumentFromBytes(
     text = await extractPdfText(bytes);
     if (!text.trim()) {
       throw new Error(
-        'PDF 中没有可提取的文本层，可能是扫描件、已加密，或使用了尚未支持的字体编码。请改用十六进制对比，或另存为 DOCX。 / This PDF has no extractable text layer (it may be scanned, encrypted, or use an unsupported font encoding). Use Hex Compare or save as DOCX.',
+        'PDF 中没有可提取的文本层，可能是扫描件、已加密，或使用了尚未支持的字体编码。请改用视觉对比或十六进制对比，或另存为 DOCX。 / This PDF has no extractable text layer (it may be scanned, encrypted, or use an unsupported font encoding). Use Visual Compare, Hex Compare, or save as DOCX.',
       );
     }
   }
@@ -330,7 +485,13 @@ function plainInner(inner: string): string {
 }
 
 /** Word / PowerPoint text. Deletions and <mc:Fallback> branches are dropped; insertions are kept. */
-export function extractWordprocessingXml(xml: string): string {
+export function extractWordprocessingXml(
+  xml: string,
+  options?: { includeFormatting?: boolean },
+): string {
+  if (options?.includeFormatting) {
+    return extractWordprocessingXmlRich(xml);
+  }
   const src = xml.charCodeAt(0) === 0xfeff ? xml.slice(1) : xml;
   const parts: string[] = [];
   let outLen = 0;
@@ -404,6 +565,596 @@ export function extractWordprocessingXml(xml: string): string {
       const taken = takeUntilCloseTAt(src, pos);
       pos = taken.nextPos;
       push(plainInner(taken.inner));
+    }
+  }
+  return parts.join('');
+}
+
+function findXmlAttr(tagRaw: string, localKey: string): string | null {
+  const len = tagRaw.length;
+  let i = 0;
+  while (i < len && tagRaw.charCodeAt(i) <= 32) i++;
+  if (i < len && tagRaw.charCodeAt(i) === 47) return null; // closing tag
+  // Skip tag name
+  while (i < len && tagRaw.charCodeAt(i) > 32 && tagRaw.charCodeAt(i) !== 47) i++;
+
+  while (i < len) {
+    while (i < len && tagRaw.charCodeAt(i) <= 32) i++;
+    if (i >= len || tagRaw.charCodeAt(i) === 47) break;
+    const nameStart = i;
+    while (
+      i < len &&
+      tagRaw.charCodeAt(i) !== 61 &&
+      tagRaw.charCodeAt(i) > 32 &&
+      tagRaw.charCodeAt(i) !== 47
+    ) {
+      i++;
+    }
+    const nameEnd = i;
+    while (i < len && tagRaw.charCodeAt(i) <= 32) i++;
+    if (i >= len || tagRaw.charCodeAt(i) !== 61) continue;
+    i++; // '='
+    while (i < len && tagRaw.charCodeAt(i) <= 32) i++;
+    if (i >= len) break;
+    const quote = tagRaw.charCodeAt(i);
+    if (quote !== 34 && quote !== 39) {
+      while (i < len && tagRaw.charCodeAt(i) > 32 && tagRaw.charCodeAt(i) !== 47) i++;
+      continue;
+    }
+    i++;
+    const valStart = i;
+    while (i < len && tagRaw.charCodeAt(i) !== quote) i++;
+    const valEnd = i;
+    if (i < len && tagRaw.charCodeAt(i) === quote) i++;
+
+    const attrName = tagRaw.slice(nameStart, nameEnd);
+    const colon = attrName.lastIndexOf(':');
+    const attrLocal = colon >= 0 ? attrName.slice(colon + 1) : attrName;
+    if (attrLocal === localKey) {
+      return xmlUnescape(tagRaw.slice(valStart, valEnd));
+    }
+  }
+  return null;
+}
+
+function parseOoxmlBoolDefaultTrue(tagRaw: string): boolean {
+  const val = findXmlAttr(tagRaw, 'val');
+  if (val === null) return true;
+  const low = val.trim().toLowerCase();
+  return low !== '0' && low !== 'false' && low !== 'off' && low !== 'none';
+}
+
+function parseOoxmlHeadingStyle(val: string): number | null {
+  const trimmed = val.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === 'title') return 1;
+  if (lower === 'subtitle') return 2;
+  if (lower.startsWith('heading')) {
+    const rest = lower.slice(7).replace(/^[ _-]+/, '');
+    if (rest.length === 1 && rest >= '1' && rest <= '6') return Number(rest);
+  }
+  if (lower.length === 2 && lower[0] === 'h' && lower[1] >= '1' && lower[1] <= '6') {
+    return Number(lower[1]);
+  }
+  if (trimmed.startsWith('标题')) {
+    const rest = trimmed.slice(2).replace(/^[ _-]+/, '');
+    if (rest.length === 1 && rest >= '1' && rest <= '6') return Number(rest);
+  }
+  return null;
+}
+
+function normalizeOoxmlAlign(val: string): string | null {
+  switch (val.trim().toLowerCase()) {
+    case 'left':
+    case 'start':
+    case 'l':
+      return 'left';
+    case 'center':
+    case 'ctr':
+      return 'center';
+    case 'right':
+    case 'end':
+    case 'r':
+      return 'right';
+    case 'both':
+    case 'distribute':
+    case 'justify':
+    case 'just':
+    case 'dist':
+      return 'justify';
+    default:
+      return null;
+  }
+}
+
+function normalizeOoxmlHexColor(val: string): string | null {
+  const cleaned = val.trim().replace(/^#/, '');
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return `#${cleaned.toUpperCase()}`;
+  }
+  return null;
+}
+
+function formatTenthsPt(tenths: number): string {
+  if (tenths % 10 === 0) return `${Math.floor(tenths / 10)}pt`;
+  return `${Math.floor(tenths / 10)}.${tenths % 10}pt`;
+}
+
+function parsePositiveInt(val: string | null): number | null {
+  if (val === null) return null;
+  const t = val.trim();
+  if (!/^-?\d+$/.test(t)) return null;
+  const n = Number.parseInt(t, 10);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+interface CellMergeState {
+  colspan: number | null;
+  vmerge: 'start' | 'cont' | null;
+  markersEmitted: boolean;
+}
+
+function formatCellMarkers(cell: CellMergeState): string {
+  const parts: string[] = [];
+  if (cell.colspan !== null && cell.colspan > 1) {
+    parts.push(`[colspan=${cell.colspan}]`);
+  }
+  if (cell.vmerge !== null) {
+    parts.push(`[vMerge=${cell.vmerge}]`);
+  }
+  return parts.join(' ');
+}
+
+interface RunStyleState {
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  font: string | null;
+  sizeTenthsPt: number | null;
+  color: string | null;
+}
+
+function emptyRunStyle(): RunStyleState {
+  return {
+    bold: false,
+    italic: false,
+    underline: false,
+    strike: false,
+    font: null,
+    sizeTenthsPt: null,
+    color: null,
+  };
+}
+
+function formatRunStyle(style: RunStyleState): string | null {
+  const parts: string[] = [];
+  if (style.bold) parts.push('bold');
+  if (style.italic) parts.push('italic');
+  if (style.underline) parts.push('underline');
+  if (style.strike) parts.push('strike');
+  if (style.font) parts.push(`font=${style.font}`);
+  if (style.sizeTenthsPt !== null && style.sizeTenthsPt > 0) {
+    parts.push(`size=${formatTenthsPt(style.sizeTenthsPt)}`);
+  }
+  if (style.color) parts.push(`color=${style.color}`);
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
+interface RichParagraphState {
+  heading: number | null;
+  align: string | null;
+  indentTenthsPt: number | null;
+  buf: string;
+  activeStyle: string | null;
+  hasVisibleText: boolean;
+}
+
+function emptyParagraph(heading: number | null): RichParagraphState {
+  return {
+    heading,
+    align: null,
+    indentTenthsPt: null,
+    buf: '',
+    activeStyle: null,
+    hasVisibleText: false,
+  };
+}
+
+function applyPptxPprAttrs(tagRaw: string, para: RichParagraphState): void {
+  const algn = findXmlAttr(tagRaw, 'algn');
+  if (algn !== null) {
+    const norm = normalizeOoxmlAlign(algn);
+    if (norm) para.align = norm;
+  }
+  const emu = parsePositiveInt(findXmlAttr(tagRaw, 'marL')) ?? parsePositiveInt(findXmlAttr(tagRaw, 'indent'));
+  if (emu !== null) {
+    const tenths = Math.floor((emu * 10 + 6350) / 12700);
+    if (tenths > 0) para.indentTenthsPt = tenths;
+  }
+}
+
+function applyPptxRprAttrs(tagRaw: string, run: RunStyleState): void {
+  const b = findXmlAttr(tagRaw, 'b');
+  if (b !== null) {
+    const low = b.trim().toLowerCase();
+    run.bold = low === '1' || low === 'true';
+  }
+  const it = findXmlAttr(tagRaw, 'i');
+  if (it !== null) {
+    const low = it.trim().toLowerCase();
+    run.italic = low === '1' || low === 'true';
+  }
+  const u = findXmlAttr(tagRaw, 'u');
+  if (u !== null) {
+    const low = u.trim().toLowerCase();
+    run.underline = low !== '' && low !== 'none' && low !== '0' && low !== 'false';
+  }
+  const s = findXmlAttr(tagRaw, 'strike');
+  if (s !== null) {
+    const low = s.trim().toLowerCase();
+    run.strike = low !== '' && low !== 'nostrike' && low !== 'none' && low !== '0';
+  }
+  const sz = parsePositiveInt(findXmlAttr(tagRaw, 'sz'));
+  if (sz !== null) {
+    run.sizeTenthsPt = Math.floor((sz + 5) / 10);
+  }
+}
+
+function extractWordprocessingXmlRich(xml: string): string {
+  const src = xml.charCodeAt(0) === 0xfeff ? xml.slice(1) : xml;
+  const parts: string[] = [];
+  let outLen = 0;
+  let pos = 0;
+  let delDepth = 0;
+  let fallbackDepth = 0;
+  let shapeDepth = 0;
+  let shapeHeading: number | null = null;
+  const cellStack: CellMergeState[] = [];
+  let inTcPr = false;
+  let inPara = false;
+  let inPPr = false;
+  let inRun = false;
+  let inRPr = false;
+  let inSolidFill = false;
+  let para = emptyParagraph(null);
+  let currentRun = emptyRunStyle();
+
+  const push = (s: string) => {
+    if (!s) return;
+    parts.push(s);
+    outLen += s.length;
+  };
+
+  while (pos < src.length && outLen <= MAX_EXTRACTED_CHARS) {
+    const lt = src.indexOf('<', pos);
+    if (lt < 0) break;
+    pos = lt;
+    if (src.startsWith('<!--', pos)) {
+      const end = src.indexOf('-->', pos + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    if (src.startsWith('<![CDATA[', pos)) {
+      const end = src.indexOf(']]>', pos + 9);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    const gt = findTagEnd(src, pos);
+    if (gt < 0) break;
+    const rawTag = src.slice(pos + 1, gt);
+    pos = gt + 1;
+    if (rawTag.startsWith('?') || rawTag.startsWith('!')) continue;
+    const tag = parseTag(rawTag);
+
+    if (tag.local === 'del') {
+      if (tag.closing) delDepth = Math.max(0, delDepth - 1);
+      else if (!tag.selfClosing) delDepth += 1;
+      continue;
+    }
+    if (tag.local === 'Fallback') {
+      if (tag.closing) fallbackDepth = Math.max(0, fallbackDepth - 1);
+      else if (!tag.selfClosing) fallbackDepth += 1;
+      continue;
+    }
+    if (tag.local === 'tc' || tag.local === 'table-cell') {
+      if (tag.closing) {
+        inTcPr = false;
+        const popped = cellStack.pop();
+        if (delDepth === 0 && fallbackDepth === 0) {
+          if (popped && !popped.markersEmitted) {
+            const markers = formatCellMarkers(popped);
+            if (markers) push(markers);
+          }
+          outLen -= trimTrailingSpacesParts(parts);
+          push('\t');
+        }
+      } else if (!tag.selfClosing) {
+        const cell: CellMergeState = { colspan: null, vmerge: null, markersEmitted: false };
+        const gs = parsePositiveInt(findXmlAttr(tag.raw, 'gridSpan'));
+        if (gs !== null && gs > 1) cell.colspan = gs;
+        const rs = parsePositiveInt(findXmlAttr(tag.raw, 'rowSpan'));
+        if (rs !== null && rs > 1) cell.vmerge = 'start';
+        const vm = findXmlAttr(tag.raw, 'vMerge');
+        if (vm !== null) {
+          const low = vm.trim().toLowerCase();
+          if (low === '1' || low === 'true') cell.vmerge = 'cont';
+        }
+        cellStack.push(cell);
+      }
+      continue;
+    }
+    if (delDepth > 0 || fallbackDepth > 0) continue;
+
+    // PowerPoint shape / title placeholder heading detection
+    if (tag.local === 'sp') {
+      if (tag.closing) {
+        shapeDepth = Math.max(0, shapeDepth - 1);
+        if (shapeDepth === 0) shapeHeading = null;
+      } else if (!tag.selfClosing) {
+        shapeDepth += 1;
+      }
+      continue;
+    }
+    if (!tag.closing && tag.local === 'ph' && shapeDepth > 0) {
+      const phType = findXmlAttr(tag.raw, 'type');
+      if (phType !== null) {
+        const low = phType.trim().toLowerCase();
+        if (low === 'title' || low === 'ctrtitle') shapeHeading = 1;
+        else if (low === 'subtitle') shapeHeading = 2;
+      }
+      continue;
+    }
+
+    // Table cell properties (<w:tcPr>)
+    if (tag.local === 'tcPr') {
+      if (tag.closing) inTcPr = false;
+      else if (!tag.selfClosing) inTcPr = true;
+      continue;
+    }
+    if (inTcPr && !tag.closing) {
+      const cell = cellStack[cellStack.length - 1];
+      if (cell) {
+        if (tag.local === 'gridSpan') {
+          const n = parsePositiveInt(findXmlAttr(tag.raw, 'val'));
+          if (n !== null && n > 1) cell.colspan = n;
+        } else if (tag.local === 'vMerge') {
+          const val = findXmlAttr(tag.raw, 'val');
+          if (val !== null && val.trim().toLowerCase() === 'restart') {
+            cell.vmerge = 'start';
+          } else {
+            cell.vmerge = 'cont';
+          }
+        }
+      }
+      continue;
+    }
+
+    if (tag.closing && (tag.local === 'tr' || tag.local === 'table-row')) {
+      outLen -= trimTrailingSpacesParts(parts);
+      push('\n');
+      continue;
+    }
+
+    // Paragraph boundaries
+    if (tag.local === 'p' || tag.local === 'h') {
+      if (tag.closing) {
+        inPara = false;
+        inPPr = false;
+        inRun = false;
+        inRPr = false;
+        inSolidFill = false;
+        currentRun = emptyRunStyle();
+
+        if (para.hasVisibleText || para.buf.trim().length > 0) {
+          const cell = cellStack[cellStack.length - 1];
+          if (cell && !cell.markersEmitted) {
+            const markers = formatCellMarkers(cell);
+            if (markers) push(`${markers} `);
+            cell.markersEmitted = true;
+          }
+          const prefixes: string[] = [];
+          if (para.heading !== null) prefixes.push(`[H${para.heading}]`);
+          const alignParts: string[] = [];
+          if (para.align) alignParts.push(para.align);
+          if (para.indentTenthsPt !== null) {
+            alignParts.push(`indent=${formatTenthsPt(para.indentTenthsPt)}`);
+          }
+          if (alignParts.length > 0) {
+            prefixes.push(`[Align: ${alignParts.join(', ')}]`);
+          }
+          if (prefixes.length > 0) {
+            push(`${prefixes.join(' ')} `);
+          }
+          push(para.buf);
+          push(cellStack.length > 0 ? ' ' : '\n');
+        } else if (cellStack.length === 0) {
+          push('\n');
+        }
+        para = emptyParagraph(null);
+      } else if (tag.selfClosing) {
+        if (cellStack.length === 0) push('\n');
+      } else {
+        inPara = true;
+        inPPr = false;
+        para = emptyParagraph(shapeHeading);
+      }
+      continue;
+    }
+
+    // Paragraph properties (<w:pPr> / <a:pPr>)
+    if (tag.local === 'pPr') {
+      if (tag.closing) {
+        inPPr = false;
+      } else if (inPara) {
+        applyPptxPprAttrs(tag.raw, para);
+        if (!tag.selfClosing) inPPr = true;
+      }
+      continue;
+    }
+    if (inPPr && !tag.closing) {
+      if (tag.local === 'pStyle') {
+        const val = findXmlAttr(tag.raw, 'val');
+        if (val !== null) {
+          const lvl = parseOoxmlHeadingStyle(val);
+          if (lvl !== null) para.heading = lvl;
+        }
+      } else if (tag.local === 'outlineLvl') {
+        if (para.heading === null) {
+          const val = findXmlAttr(tag.raw, 'val');
+          if (val !== null && /^\d+$/.test(val.trim())) {
+            const n = Number.parseInt(val.trim(), 10);
+            if (n >= 0 && n <= 5) para.heading = n + 1;
+          }
+        }
+      } else if (tag.local === 'jc') {
+        const val = findXmlAttr(tag.raw, 'val');
+        if (val !== null) {
+          const norm = normalizeOoxmlAlign(val);
+          if (norm) para.align = norm;
+        }
+      } else if (tag.local === 'ind') {
+        const tw =
+          parsePositiveInt(findXmlAttr(tag.raw, 'left')) ??
+          parsePositiveInt(findXmlAttr(tag.raw, 'start')) ??
+          parsePositiveInt(findXmlAttr(tag.raw, 'firstLine')) ??
+          parsePositiveInt(findXmlAttr(tag.raw, 'hanging'));
+        if (tw !== null) {
+          const tenths = Math.floor((tw * 10 + 10) / 20);
+          if (tenths > 0) para.indentTenthsPt = tenths;
+        }
+      }
+      continue;
+    }
+
+    // Run boundaries (<w:r> / <a:r>)
+    if (tag.local === 'r') {
+      if (tag.closing) {
+        inRun = false;
+        inRPr = false;
+        inSolidFill = false;
+        currentRun = emptyRunStyle();
+      } else if (!tag.selfClosing) {
+        inRun = true;
+        inRPr = false;
+        inSolidFill = false;
+        currentRun = emptyRunStyle();
+      }
+      continue;
+    }
+
+    // Run properties (<w:rPr> / <a:rPr>)
+    if (tag.local === 'rPr') {
+      if (tag.closing) {
+        inRPr = false;
+        inSolidFill = false;
+      } else if (inRun && !inPPr) {
+        applyPptxRprAttrs(tag.raw, currentRun);
+        if (!tag.selfClosing) inRPr = true;
+      }
+      continue;
+    }
+    if (inRPr) {
+      if (tag.local === 'solidFill') {
+        if (tag.closing) inSolidFill = false;
+        else if (!tag.selfClosing) inSolidFill = true;
+        continue;
+      }
+      if (!tag.closing) {
+        if (tag.local === 'b') {
+          currentRun.bold = parseOoxmlBoolDefaultTrue(tag.raw);
+        } else if (tag.local === 'i') {
+          currentRun.italic = parseOoxmlBoolDefaultTrue(tag.raw);
+        } else if (tag.local === 'u') {
+          const val = findXmlAttr(tag.raw, 'val');
+          if (val === null) {
+            currentRun.underline = true;
+          } else {
+            const low = val.trim().toLowerCase();
+            currentRun.underline = low !== 'none' && low !== '0' && low !== 'false';
+          }
+        } else if (tag.local === 'strike' || tag.local === 'dstrike') {
+          currentRun.strike = parseOoxmlBoolDefaultTrue(tag.raw);
+        } else if (tag.local === 'rFonts') {
+          const pick = (k: string) => {
+            const v = findXmlAttr(tag.raw, k);
+            return v && v.trim() ? v.trim() : null;
+          };
+          const font = pick('ascii') ?? pick('eastAsia') ?? pick('hAnsi') ?? pick('cs');
+          if (font) currentRun.font = font;
+        } else if (tag.local === 'latin') {
+          const tf = findXmlAttr(tag.raw, 'typeface');
+          if (tf && tf.trim() && !tf.trim().startsWith('+')) {
+            currentRun.font = tf.trim();
+          }
+        } else if (tag.local === 'ea') {
+          if (currentRun.font === null) {
+            const tf = findXmlAttr(tag.raw, 'typeface');
+            if (tf && tf.trim() && !tf.trim().startsWith('+')) {
+              currentRun.font = tf.trim();
+            }
+          }
+        } else if (tag.local === 'sz') {
+          const hp = parsePositiveInt(findXmlAttr(tag.raw, 'val'));
+          if (hp !== null) currentRun.sizeTenthsPt = hp * 5;
+        } else if (tag.local === 'szCs') {
+          if (currentRun.sizeTenthsPt === null) {
+            const hp = parsePositiveInt(findXmlAttr(tag.raw, 'val'));
+            if (hp !== null) currentRun.sizeTenthsPt = hp * 5;
+          }
+        } else if (tag.local === 'color') {
+          const val = findXmlAttr(tag.raw, 'val');
+          if (val !== null) {
+            const hex = normalizeOoxmlHexColor(val);
+            if (hex) currentRun.color = hex;
+          }
+        } else if (tag.local === 'srgbClr' && inSolidFill) {
+          const val = findXmlAttr(tag.raw, 'val');
+          if (val !== null) {
+            const hex = normalizeOoxmlHexColor(val);
+            if (hex) currentRun.color = hex;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (!tag.closing && (tag.local === 'tab' || tag.local === 'br' || tag.local === 'cr')) {
+      const ch = tag.local === 'tab' ? '\t' : '\n';
+      if (inPara) para.buf += ch;
+      else push(ch);
+      continue;
+    }
+    if (!tag.closing && tag.local === 't' && !tag.selfClosing) {
+      const taken = takeUntilCloseTAt(src, pos);
+      pos = taken.nextPos;
+      const txt = plainInner(taken.inner);
+      if (!txt) continue;
+      if (inPara) {
+        if (txt.trim().length > 0) {
+          para.hasVisibleText = true;
+          const runStyle = formatRunStyle(currentRun);
+          if (runStyle !== para.activeStyle) {
+            if (para.buf.length > 0) {
+              const lastCh = para.buf[para.buf.length - 1];
+              if (lastCh !== ' ' && lastCh !== '\t' && lastCh !== '\n') {
+                para.buf += ' ';
+              }
+            }
+            para.buf += runStyle !== null ? `[Style: ${runStyle}]` : '[/Style]';
+            const firstCh = txt[0];
+            if (firstCh !== ' ' && firstCh !== '\t' && firstCh !== '\n') {
+              para.buf += ' ';
+            }
+            para.activeStyle = runStyle;
+          }
+        }
+        para.buf += txt;
+      } else {
+        push(txt);
+      }
     }
   }
   return parts.join('');

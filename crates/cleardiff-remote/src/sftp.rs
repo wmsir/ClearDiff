@@ -413,6 +413,10 @@ impl SftpSession {
     }
 
     async fn read_file(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        self.read_file_from(path, 0).await
+    }
+
+    async fn read_file_from(&mut self, path: &str, start_offset: u64) -> Result<Vec<u8>, String> {
         let id = self.alloc_id();
         let mut open_buf = Vec::new();
         open_buf.extend_from_slice(&id.to_be_bytes());
@@ -424,7 +428,8 @@ impl SftpSession {
         let handle = parse_handle_or_error(ptype, &payload)?;
 
         let mut out = Vec::new();
-        let mut offset: u64 = 0;
+        let mut offset: u64 = start_offset;
+        let max_end = start_offset.saturating_add(MAX_REMOTE_FILE_BYTES);
         // 64 KB SFTP read chunks with 8-way pipelining cuts high-RTT transfer time by ~8-16x
         const CHUNK_LEN: u32 = 64 * 1024;
         const PIPELINE: usize = 8;
@@ -433,8 +438,8 @@ impl SftpSession {
         while !eof_reached {
             let mut batch_ids: Vec<(u32, u64)> = Vec::with_capacity(PIPELINE);
             for k in 0..PIPELINE {
-                let req_off = offset + (k as u64) * (CHUNK_LEN as u64);
-                if req_off > MAX_REMOTE_FILE_BYTES {
+                let req_off = offset.saturating_add((k as u64) * (CHUNK_LEN as u64));
+                if req_off > max_end {
                     break;
                 }
                 let rid = self.alloc_id();
@@ -537,11 +542,26 @@ impl SftpSession {
     }
 
     async fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.write_file_at(path, 0, data).await
+    }
+
+    async fn write_file_at(
+        &mut self,
+        path: &str,
+        start_offset: u64,
+        data: &[u8],
+    ) -> Result<(), String> {
         let id = self.alloc_id();
         let mut open_buf = Vec::new();
         open_buf.extend_from_slice(&id.to_be_bytes());
         put_ssh_str(&mut open_buf, path.as_bytes());
-        open_buf.extend_from_slice(&(SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC).to_be_bytes());
+        let flags = if start_offset == 0 {
+            SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC
+        } else {
+            // Preserve bytes [0..start_offset] when resuming a partial SFTP upload
+            SSH_FXF_WRITE | SSH_FXF_CREAT
+        };
+        open_buf.extend_from_slice(&flags.to_be_bytes());
         open_buf.extend_from_slice(&0u32.to_be_bytes()); // empty attrs
         self.send_packet(SSH_FXP_OPEN, &open_buf).await?;
         let (ptype, payload) = self.recv_packet().await?;
@@ -550,7 +570,7 @@ impl SftpSession {
         // 64 KB chunks with 8-way pipelined SSH_FXP_WRITE (cuts high-RTT upload time by ~8-16x)
         const WRITE_CHUNK: usize = 64 * 1024;
         const WRITE_PIPELINE: usize = 8;
-        let mut offset: u64 = 0;
+        let mut offset: u64 = start_offset;
         let chunks: Vec<&[u8]> = data.chunks(WRITE_CHUNK).collect();
         for batch in chunks.chunks(WRITE_PIPELINE) {
             let mut pending_ids: Vec<u32> = Vec::with_capacity(batch.len());
@@ -755,6 +775,44 @@ impl RemoteBackend for SftpClient {
             let path = self.remote_abs_path(full_rel_path);
             sftp.remove(&path, is_dir).await
         })
+    }
+
+    fn read_bytes_from(&self, full_rel_path: &str, offset: u64) -> Result<Vec<u8>, String> {
+        self.run_async(async {
+            let mut sftp = self.open_sftp_session().await?;
+            let path = self.remote_abs_path(full_rel_path);
+            sftp.read_file_from(&path, offset).await
+        })
+    }
+
+    fn write_bytes_at(
+        &self,
+        full_rel_path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<bool, String> {
+        self.run_async(async {
+            let mut sftp = self.open_sftp_session().await?;
+            let clean = normalize_remote_rel_path(full_rel_path);
+            if let Some((parent, _)) = clean.rsplit_once('/') {
+                let mut acc = String::new();
+                for seg in parent.split('/') {
+                    acc = if acc.is_empty() {
+                        seg.to_string()
+                    } else {
+                        format!("{acc}/{seg}")
+                    };
+                    let _ = sftp.mkdir(&self.remote_abs_path(&acc)).await;
+                }
+            }
+            let path = self.remote_abs_path(&clean);
+            sftp.write_file_at(&path, offset, data).await?;
+            Ok(true)
+        })
+    }
+
+    fn supports_byte_resume(&self) -> bool {
+        true
     }
 }
 

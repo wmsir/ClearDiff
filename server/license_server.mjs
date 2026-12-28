@@ -14,9 +14,16 @@
  *   GET  /api/v1/orders/:orderId   - Poll order status & retrieve signed CLEARDIFF1 certificate once paid
  *   POST /api/v1/orders/confirm    - (Admin Bearer) Idempotently mark order paid & auto-mint certificate
  *   POST /api/v1/webhooks/payment  - (HMAC X-ClearDiff-Signature or Admin) Auto-mint on paid / revoke on refund
+ *   POST /api/v1/webhooks/einvoice - (HMAC X-EInvoice-Signature) External e-invoice provider issuance callback
  *   POST /api/v1/license/issue     - (Admin Bearer) Mint custom Pro / Team / Enterprise Site offline certificate
  *   POST /api/v1/license/verify    - Verify Ed25519 token + expiry + revocation status
  *   POST /api/v1/license/revoke    - (Admin Bearer) Revoke a license ID (e.g. refund)
+ *   GET  /api/v1/license/crl       - Ed25519-signed Certificate Revocation List for offline verification
+ *   POST /api/v1/seats/checkout    - Checkout fixed/floating seat lease enforcing team/enterprise seats cap
+ *   POST /api/v1/seats/heartbeat   - Renew sliding TTL on an active floating/fixed seat lease
+ *   POST /api/v1/seats/release     - Authenticated immediate seat release for a device
+ *   GET  /api/v1/seats/status      - (License token or Admin Bearer) Seat pool utilization & active devices
+ *   POST /api/v1/admin/seats/revoke-device - (Admin Bearer) Force-release a device from a seat pool
  *   GET  /api/v1/admin/overview    - (Admin Bearer) Orders, revenue & issued certificates summary
  *
  * CLI utility:
@@ -43,12 +50,22 @@ import {
   verifyAlipayRsa2Notify,
   verifyWechatWebhookSignature,
 } from './payment_gateways.mjs';
+import {
+  dispatchEInvoiceIssuance,
+  isEInvoiceConfigured,
+  loadEInvoiceConfig,
+  validateEInvoiceEndpointUrl,
+  verifyEInvoiceWebhookSignature,
+} from './einvoice_adapter.mjs';
 
-export const SERVER_VERSION = '1.6.3';
+export const SERVER_VERSION = '1.7.0';
 export const CLIENT_EMBEDDED_PUBLIC_KEY_HEX =
   'c7bb10b015278b14ba70ba71a2d18a3e23f49862a28e6f23f6452d729f202b2d';
 export const LICENSE_PREFIX = 'CLEARDIFF1';
 export const REVOCATION_PREFIX = 'CLEARDIFF_REV1';
+export const SEAT_LEASE_PREFIX = 'CLEARDIFF_LEASE1';
+export const CRL_PREFIX = 'CLEARDIFF_CRL1';
+export const DEFAULT_FLOATING_LEASE_SEC = 900;
 export const LICENSE_FORMAT_ID = 'cleardiff-license-v1';
 export const FWPT_SUITE_PRODUCT_ID = 'cn.fwpt.cleardiff.fwpt_suite';
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -253,6 +270,151 @@ export function verifyLicenseToken(token, publicKeyObj, nowMs = Date.now()) {
   }
   const expired = Number(payload.expiresAt || 0) > 0 && nowMs > Number(payload.expiresAt);
   return { valid: !expired, expired, payload };
+}
+
+export function signSeatLeasePayload(payload, privateKeyObj) {
+  const issuedAt = Math.trunc(Number(payload.issuedAt || Date.now()));
+  const clean = {
+    leaseId: String(payload.leaseId || '').trim(),
+    licenseId: String(payload.licenseId || '').trim(),
+    deviceId: String(payload.deviceId || '').trim(),
+    deviceName: String(payload.deviceName || '').trim().slice(0, 80),
+    mode: payload.mode === 'fixed' ? 'fixed' : 'floating',
+    issuedAt,
+    lastHeartbeatAt: Math.trunc(Number(payload.lastHeartbeatAt || issuedAt)),
+    expiresAt: Math.trunc(Number(payload.expiresAt || 0)),
+    heartbeatIntervalSec: Math.max(0, Math.trunc(Number(payload.heartbeatIntervalSec || 0))),
+    seatsTotal: Math.max(0, Math.trunc(Number(payload.seatsTotal || 0))),
+    seatsUsed: Math.max(0, Math.trunc(Number(payload.seatsUsed || 0))),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(clean), 'utf8').toString('base64url');
+  const signingInput = `${SEAT_LEASE_PREFIX}.${payloadB64}`;
+  const sig = crypto.sign(null, Buffer.from(signingInput, 'utf8'), privateKeyObj);
+  return {
+    leaseToken: `${signingInput}.${sig.toString('base64url')}`,
+    signatureHex: sig.toString('hex'),
+    payload: clean,
+  };
+}
+
+export function verifySeatLeaseToken(token, publicKeyObj, nowMs = Date.now()) {
+  const trimmed = String(token || '').trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || parts[0] !== SEAT_LEASE_PREFIX) {
+    return { valid: false, error: 'Malformed CLEARDIFF_LEASE1 token' };
+  }
+  const [, payloadB64, sigB64] = parts;
+  let sigBytes;
+  try {
+    sigBytes = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return { valid: false, error: 'Invalid lease signature encoding' };
+  }
+  if (sigBytes.length !== 64) {
+    return { valid: false, error: 'Invalid Ed25519 lease signature length' };
+  }
+  const signingInput = `${SEAT_LEASE_PREFIX}.${payloadB64}`;
+  if (!crypto.verify(null, Buffer.from(signingInput, 'utf8'), publicKeyObj, sigBytes)) {
+    return { valid: false, error: 'Lease signature verification failed' };
+  }
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false, error: 'Corrupted lease payload' };
+  }
+  const expired = Number(payload.expiresAt || 0) > 0 && nowMs >= Number(payload.expiresAt);
+  return { valid: !expired, expired, payload };
+}
+
+function publicKeyFromHexOrObj(publicKeyObjOrHex) {
+  if (typeof publicKeyObjOrHex === 'string') {
+    const cleanHex = publicKeyObjOrHex.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanHex)) {
+      throw new Error('Invalid Ed25519 public key hex');
+    }
+    const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+    const spkiDer = Buffer.concat([spkiPrefix, Buffer.from(cleanHex, 'hex')]);
+    return crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
+  }
+  return publicKeyObjOrHex;
+}
+
+export function buildSignedCrl(revokedLicenseIds, version, privateKeyObj, generatedAt = Date.now()) {
+  const uniqueIds = new Set();
+  for (const raw of Array.isArray(revokedLicenseIds) ? revokedLicenseIds : []) {
+    const id = String(raw || '').trim();
+    if (id && !/[\r\n]/.test(id)) {
+      uniqueIds.add(id);
+    }
+  }
+  const sortedIds = Array.from(uniqueIds).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const cleanVersion = Math.max(1, Math.trunc(Number(version || 1)));
+  const cleanGeneratedAt = Math.trunc(Number(generatedAt || Date.now()));
+  const signingInput = `${CRL_PREFIX}\n${cleanVersion}\n${cleanGeneratedAt}\n${sortedIds.join('\n')}`;
+  const sig = crypto.sign(null, Buffer.from(signingInput, 'utf8'), privateKeyObj);
+  return {
+    version: cleanVersion,
+    generatedAt: cleanGeneratedAt,
+    revokedLicenseIds: sortedIds,
+    signatureHex: sig.toString('hex'),
+  };
+}
+
+export function verifySignedCrl(crlOrJson, publicKeyObjOrHex) {
+  let crl = crlOrJson;
+  if (typeof crlOrJson === 'string') {
+    try {
+      crl = JSON.parse(crlOrJson);
+    } catch {
+      return { valid: false, error: 'Malformed CRL JSON' };
+    }
+  }
+  if (!crl || typeof crl !== 'object' || Array.isArray(crl)) {
+    return { valid: false, error: 'CRL payload must be an object' };
+  }
+  const version = Number(crl.version);
+  const generatedAt = Number(crl.generatedAt);
+  if (!Number.isSafeInteger(version) || version < 1) {
+    return { valid: false, error: 'Invalid CRL version' };
+  }
+  if (!Number.isSafeInteger(generatedAt) || generatedAt < 0) {
+    return { valid: false, error: 'Invalid CRL generatedAt' };
+  }
+  if (!Array.isArray(crl.revokedLicenseIds)) {
+    return { valid: false, error: 'revokedLicenseIds must be an array' };
+  }
+  const ids = [];
+  for (const item of crl.revokedLicenseIds) {
+    if (typeof item !== 'string' || /[\r\n]/.test(item)) {
+      return { valid: false, error: 'Invalid licenseId entry in CRL' };
+    }
+    ids.push(item);
+  }
+  const sigHex = String(crl.signatureHex || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{128}$/.test(sigHex)) {
+    return { valid: false, error: 'Invalid CRL signatureHex length or format' };
+  }
+  let pubObj;
+  try {
+    pubObj = publicKeyFromHexOrObj(publicKeyObjOrHex);
+  } catch (err) {
+    return { valid: false, error: err?.message || 'Invalid public key' };
+  }
+  const signingInput = `${CRL_PREFIX}\n${version}\n${generatedAt}\n${ids.join('\n')}`;
+  const sigBuf = Buffer.from(sigHex, 'hex');
+  if (!crypto.verify(null, Buffer.from(signingInput, 'utf8'), pubObj, sigBuf)) {
+    return { valid: false, error: 'CRL Ed25519 signature verification failed' };
+  }
+  return {
+    valid: true,
+    crl: {
+      version,
+      generatedAt,
+      revokedLicenseIds: ids,
+      signatureHex: sigHex,
+    },
+  };
 }
 
 const PLANS_RESPONSE_JSON = JSON.stringify({
@@ -491,6 +653,21 @@ export function createLicenseServer(options = {}) {
 
   const wechatReady = isWechatConfigured(gateways.wechat);
   const alipayReady = isAlipayConfigured(gateways.alipay);
+  const einvoiceConfig = loadEInvoiceConfig(options.einvoice || {}, process.env);
+  const einvoiceReady = isEInvoiceConfigured(einvoiceConfig);
+
+  const rawLeaseMsOpt = Number(options.floatingLeaseMs);
+  const rawLeaseSecCfg = Number(
+    options.floatingLeaseSec ?? process.env.CLEARDIFF_FLOATING_LEASE_SEC ?? DEFAULT_FLOATING_LEASE_SEC,
+  );
+  const floatingLeaseMs =
+    Number.isFinite(rawLeaseMsOpt) && rawLeaseMsOpt >= 50
+      ? Math.trunc(rawLeaseMsOpt)
+      : Number.isFinite(rawLeaseSecCfg) && rawLeaseSecCfg > 0
+        ? Math.max(100, Math.round(rawLeaseSecCfg * 1000))
+        : DEFAULT_FLOATING_LEASE_SEC * 1000;
+  const floatingLeaseSec = Math.max(1, Math.round(floatingLeaseMs / 1000));
+  const floatingHeartbeatIntervalSec = Math.max(1, Math.min(300, Math.floor(floatingLeaseSec / 3)));
 
   // Sliding-window per-IP rate limiter to protect checkout, polling, verification, and invoice endpoints
   const rateLimitConfig = {
@@ -501,6 +678,8 @@ export function createLicenseServer(options = {}) {
     invoiceRequest: Math.max(1, Number(options.rateLimits?.invoiceRequest ?? 15)),
     adminAuthFail: Math.max(1, Number(options.rateLimits?.adminAuthFail ?? 20)),
     webhooks: Math.max(1, Number(options.rateLimits?.webhooks ?? 120)),
+    seats: Math.max(1, Number(options.rateLimits?.seats ?? 120)),
+    crl: Math.max(1, Number(options.rateLimits?.crl ?? 120)),
   };
   const MAX_RATE_BUCKETS = 20_000;
   const MAX_ENTERPRISE_DEVICES = 2_000;
@@ -631,17 +810,31 @@ export function createLicenseServer(options = {}) {
     revoked: Object.create(null),
     invoices: Object.create(null),
     refunds: Object.create(null),
+    seatLeases: Object.create(null),
+    meta: { crlVersion: 1 },
   };
   if (fs.existsSync(statePath)) {
     try {
       const loaded = JSON.parse(fs.readFileSync(statePath, 'utf8'));
       if (loaded && typeof loaded === 'object') {
+        const rawSeatPools = toNullProto(loaded.seatLeases);
+        const cleanSeatPools = Object.create(null);
+        for (const [lid, pool] of Object.entries(rawSeatPools)) {
+          if (pool && typeof pool === 'object' && !Array.isArray(pool)) {
+            cleanSeatPools[lid] = toNullProto(pool);
+          }
+        }
+        const loadedCrlVer = Number(loaded.meta?.crlVersion);
         ledger = {
           orders: toNullProto(loaded.orders),
           licenses: toNullProto(loaded.licenses),
           revoked: toNullProto(loaded.revoked),
           invoices: toNullProto(loaded.invoices),
           refunds: toNullProto(loaded.refunds),
+          seatLeases: cleanSeatPools,
+          meta: {
+            crlVersion: Number.isSafeInteger(loadedCrlVer) && loadedCrlVer >= 1 ? loadedCrlVer : 1,
+          },
         };
       }
     } catch {
@@ -744,6 +937,189 @@ export function createLicenseServer(options = {}) {
     }
   }
 
+  function bumpCrlVersion() {
+    if (!ledger.meta || typeof ledger.meta !== 'object') {
+      ledger.meta = { crlVersion: 1 };
+    }
+    const cur = Number(ledger.meta.crlVersion || 1);
+    ledger.meta.crlVersion = Number.isSafeInteger(cur) && cur >= 1 ? cur + 1 : 2;
+  }
+
+  function revokeLicenseInLedger(licenseId, reason, now = Date.now()) {
+    if (!licenseId || isUnsafeKey(licenseId)) return;
+    safeSet(ledger.revoked, licenseId, {
+      revokedAt: now,
+      reason: String(reason || 'revoked'),
+    });
+    const lic = safeGet(ledger.licenses, licenseId);
+    if (lic) {
+      lic.status = 'revoked';
+    }
+    safeDel(ledger.seatLeases, licenseId);
+    bumpCrlVersion();
+  }
+
+  function unrevokeLicenseInLedger(licenseId) {
+    if (!licenseId || isUnsafeKey(licenseId)) return;
+    const hadRev = safeDel(ledger.revoked, licenseId);
+    const lic = safeGet(ledger.licenses, licenseId);
+    if (lic) {
+      lic.status = 'active';
+    }
+    if (hadRev) {
+      bumpCrlVersion();
+    }
+  }
+
+  function maskIdentifier(raw) {
+    const s = String(raw || '').trim();
+    if (s.length <= 4) return '****';
+    return `${s.slice(0, 3)}***${s.slice(-2)}`;
+  }
+
+  function redactSeatLeaseSummary(lease) {
+    return {
+      deviceIdRedacted: maskIdentifier(lease.deviceId),
+      deviceName: String(lease.deviceName || 'Device').slice(0, 32),
+      mode: lease.mode === 'fixed' ? 'fixed' : 'floating',
+      appVersion: String(lease.appVersion || '').slice(0, 32),
+      issuedAt: Number(lease.issuedAt || 0),
+      lastHeartbeatAt: Number(lease.lastHeartbeatAt || 0),
+      expiresAt: Number(lease.expiresAt || 0),
+    };
+  }
+
+  function formatAdminSeatLease(lease) {
+    return {
+      leaseId: lease.leaseId,
+      deviceId: lease.deviceId,
+      deviceIdRedacted: maskIdentifier(lease.deviceId),
+      deviceName: String(lease.deviceName || 'Device').slice(0, 80),
+      mode: lease.mode === 'fixed' ? 'fixed' : 'floating',
+      appVersion: String(lease.appVersion || '').slice(0, 32),
+      issuedAt: Number(lease.issuedAt || 0),
+      lastHeartbeatAt: Number(lease.lastHeartbeatAt || 0),
+      expiresAt: Number(lease.expiresAt || 0),
+      heartbeatIntervalSec: Number(lease.heartbeatIntervalSec || 0),
+    };
+  }
+
+  function getOrCreateSeatPool(licenseId) {
+    let pool = safeGet(ledger.seatLeases, licenseId);
+    if (!pool || typeof pool !== 'object' || Array.isArray(pool)) {
+      pool = Object.create(null);
+      safeSet(ledger.seatLeases, licenseId, pool);
+    }
+    return pool;
+  }
+
+  function sweepStaleSeatLeases(now = Date.now(), onlyLicenseId = null) {
+    let changed = false;
+    const targetIds = onlyLicenseId ? [onlyLicenseId] : Object.keys(ledger.seatLeases);
+    for (const lid of targetIds) {
+      const pool = safeGet(ledger.seatLeases, lid);
+      if (!pool || typeof pool !== 'object') continue;
+      if (safeGet(ledger.revoked, lid)) {
+        safeDel(ledger.seatLeases, lid);
+        changed = true;
+        continue;
+      }
+      for (const [devId, lease] of Object.entries(pool)) {
+        const exp = Number(lease?.expiresAt || 0);
+        if (!lease || (lease.mode === 'floating' && exp > 0 && now >= exp)) {
+          safeDel(pool, devId);
+          changed = true;
+        }
+      }
+      if (Object.keys(pool).length === 0) {
+        safeDel(ledger.seatLeases, lid);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function pruneEnterpriseSeatPool(pool, seatsTotal) {
+    if (seatsTotal > 0 || !pool) return;
+    const keys = Object.keys(pool);
+    if (keys.length <= MAX_ENTERPRISE_DEVICES) return;
+    keys.sort(
+      (a, b) =>
+        Number(pool[a]?.lastHeartbeatAt || pool[a]?.issuedAt || 0) -
+        Number(pool[b]?.lastHeartbeatAt || pool[b]?.issuedAt || 0),
+    );
+    const excess = keys.length - MAX_ENTERPRISE_DEVICES;
+    for (let i = 0; i < excess; i += 1) {
+      safeDel(pool, keys[i]);
+    }
+  }
+
+  function resolveLicenseFromSeatInput(rawToken, rawCode, now = Date.now()) {
+    const tok = String(rawToken || '').trim();
+    const code = String(rawCode || '').trim();
+    if (!tok && !code) {
+      return { ok: false, statusCode: 400, error: 'LICENSE_REQUIRED', message: '请提供 licenseToken 或 activationCode' };
+    }
+    if (tok) {
+      const chk = verifyLicenseToken(tok, publicKeyObj, now);
+      if (!chk.payload) {
+        return { ok: false, statusCode: 401, error: 'INVALID_LICENSE', message: chk.error || '授权令牌签名无效' };
+      }
+      const licenseId = String(chk.payload.licenseId || '').trim();
+      if (!licenseId || isUnsafeKey(licenseId)) {
+        return { ok: false, statusCode: 400, error: 'INVALID_LICENSE', message: '授权缺少有效 licenseId' };
+      }
+      const lic = safeGet(ledger.licenses, licenseId) || null;
+      const revRec = safeGet(ledger.revoked, licenseId) || null;
+      if (revRec || lic?.status === 'revoked') {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: 'LICENSE_REVOKED',
+          message: revRec?.reason || '该授权已被吊销',
+        };
+      }
+      const effectivePayload = lic?.payload || chk.payload;
+      const exp = Number(effectivePayload.expiresAt || 0);
+      if (chk.expired || (exp > 0 && now > exp)) {
+        return { ok: false, statusCode: 403, error: 'LICENSE_EXPIRED', message: '该授权已过期' };
+      }
+      return { ok: true, licenseId, payload: effectivePayload, lic };
+    }
+
+    const normCode = code.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    const lic = findLicenseBySecretInput(code, normCode);
+    if (!lic) {
+      return { ok: false, statusCode: 404, error: 'LICENSE_NOT_FOUND', message: '激活码不存在' };
+    }
+    const revRec = safeGet(ledger.revoked, lic.licenseId) || null;
+    if (revRec || lic.status === 'revoked') {
+      return {
+        ok: false,
+        statusCode: 403,
+        error: 'LICENSE_REVOKED',
+        message: revRec?.reason || '该激活码已被吊销',
+      };
+    }
+    const exp = Number(lic.payload?.expiresAt || 0);
+    if (exp > 0 && now > exp) {
+      return { ok: false, statusCode: 403, error: 'LICENSE_EXPIRED', message: '该授权已过期' };
+    }
+    return { ok: true, licenseId: lic.licenseId, payload: lic.payload, lic };
+  }
+
+  function extractLicenseTokenHeader(req) {
+    const direct = String(req.headers['x-license-token'] || req.headers['x-cleardiff-license'] || '').trim();
+    if (direct) return direct;
+    const auth = String(req.headers.authorization || '').trim();
+    if (auth.startsWith('License ')) return auth.slice(8).trim();
+    if (auth.startsWith('Bearer ')) {
+      const candidate = auth.slice(7).trim();
+      if (candidate.startsWith(`${LICENSE_PREFIX}.`)) return candidate;
+    }
+    return '';
+  }
+
   // Debounced single-flight async persistence prevents blocking the Node event loop on every request,
   // while still guaranteeing atomic writes, error retry, and synchronous flush on server shutdown.
   let persistDirty = false;
@@ -826,7 +1202,7 @@ export function createLicenseServer(options = {}) {
         seenWebhookEvents.delete(k);
       }
     }
-    if (pruneExpiredUnpaidOrders(now, false)) {
+    if (pruneExpiredUnpaidOrders(now, false) || sweepStaleSeatLeases(now)) {
       persist();
     }
   }, 30_000);
@@ -1004,6 +1380,8 @@ export function createLicenseServer(options = {}) {
             wechat: wechatReady ? 'wechat_v3' : 'manual',
             alipay: alipayReady ? 'alipay_rsa2' : 'manual',
           },
+          einvoice: einvoiceReady ? 'external_api' : 'pending_manual',
+          floatingLeaseSec,
           ordersCount,
           licensesCount,
         });
@@ -1269,13 +1647,8 @@ export function createLicenseServer(options = {}) {
         if (event === 'refunded' || event === 'payment.refunded') {
           order.status = 'refunded';
           unpaidOrderIds.delete(order.orderId);
-          const linkedLic = order.licenseId ? safeGet(ledger.licenses, order.licenseId) : null;
-          if (linkedLic) {
-            linkedLic.status = 'revoked';
-            safeSet(ledger.revoked, order.licenseId, {
-              revokedAt: Date.now(),
-              reason: String(body.reason || 'refund'),
-            });
+          if (order.licenseId) {
+            revokeLicenseInLedger(order.licenseId, String(body.reason || 'refund'));
           }
           persist();
           return sendJson(res, 200, { ok: true, orderId: order.orderId, status: 'refunded' });
@@ -1343,13 +1716,8 @@ export function createLicenseServer(options = {}) {
         if (eventType === 'REFUND.SUCCESS' && plain.refund_status === 'SUCCESS') {
           order.status = 'refunded';
           unpaidOrderIds.delete(order.orderId);
-          const linkedLic = order.licenseId ? safeGet(ledger.licenses, order.licenseId) : null;
-          if (linkedLic) {
-            linkedLic.status = 'revoked';
-            safeSet(ledger.revoked, order.licenseId, {
-              revokedAt: Date.now(),
-              reason: 'wechat_refund',
-            });
+          if (order.licenseId) {
+            revokeLicenseInLedger(order.licenseId, 'wechat_refund');
           }
           persist();
           return sendJson(res, 200, { code: 'SUCCESS', message: '成功' });
@@ -1445,13 +1813,8 @@ export function createLicenseServer(options = {}) {
         } else if (status === 'TRADE_CLOSED' && Number(paramsObj.refund_fee || 0) > 0) {
           order.status = 'refunded';
           unpaidOrderIds.delete(order.orderId);
-          const linkedLic = order.licenseId ? safeGet(ledger.licenses, order.licenseId) : null;
-          if (linkedLic) {
-            linkedLic.status = 'revoked';
-            safeSet(ledger.revoked, order.licenseId, {
-              revokedAt: Date.now(),
-              reason: 'alipay_refund',
-            });
+          if (order.licenseId) {
+            revokeLicenseInLedger(order.licenseId, 'alipay_refund');
           }
           persist();
         }
@@ -1899,11 +2262,9 @@ export function createLicenseServer(options = {}) {
           lic.paidAmountCents = Math.trunc(pc);
         }
         if (body.status === 'revoked') {
-          lic.status = 'revoked';
-          safeSet(ledger.revoked, licenseId, { revokedAt: now, reason: String(body.revokedReason || 'admin_revoked') });
+          revokeLicenseInLedger(licenseId, String(body.revokedReason || 'admin_revoked'), now);
         } else if (body.status === 'active') {
-          lic.status = 'active';
-          safeDel(ledger.revoked, licenseId);
+          unrevokeLicenseInLedger(licenseId);
         }
         if (payloadChanged) {
           if (lic.token) licenseByToken.delete(lic.token);
@@ -2124,19 +2485,555 @@ export function createLicenseServer(options = {}) {
         const raw = await readBody(req);
         const body = parseJsonObject(raw);
         const licenseId = String(body.licenseId || '').trim();
+        if (!licenseId || isUnsafeKey(licenseId) || /[\r\n]/.test(licenseId)) {
+          return sendJson(res, 400, { ok: false, error: 'licenseId is required' });
+        }
+        revokeLicenseInLedger(licenseId, String(body.reason || 'revoked'));
+        persist();
+        return sendJson(res, 200, { ok: true, licenseId, revoked: true, crlVersion: ledger.meta.crlVersion });
+      }
+
+      // Ed25519 Signed Certificate Revocation List (offline verifiable by desktop clients)
+      if (method === 'GET' && pathname === '/api/v1/license/crl') {
+        const rl = checkRateLimit('license_crl', req, rateLimitConfig.crl);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many CRL requests', retryAfterSecs: rl.retryAfterSecs },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        const crl = buildSignedCrl(
+          Object.keys(ledger.revoked),
+          Number(ledger.meta?.crlVersion || 1),
+          privateKeyObj,
+          Date.now(),
+        );
+        return sendJson(res, 200, { ok: true, ...crl });
+      }
+
+      // Team Seat Binding & Enterprise Floating License Pool: Checkout
+      if (method === 'POST' && pathname === '/api/v1/seats/checkout') {
+        const rl = checkRateLimit('seats_checkout', req, rateLimitConfig.seats);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many seat checkout requests', retryAfterSecs: rl.retryAfterSecs },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        const raw = await readBody(req);
+        const body = parseJsonObject(raw);
+        const deviceId = String(body.deviceId || body.machineId || '').trim().slice(0, 128);
+        if (!isValidMachineId(deviceId)) {
+          return sendJson(res, 400, { ok: false, error: 'INVALID_DEVICE_ID', message: '缺少有效 deviceId' });
+        }
+        const mode = String(body.mode || 'floating').trim().toLowerCase();
+        if (mode !== 'fixed' && mode !== 'floating') {
+          return sendJson(res, 400, { ok: false, error: 'INVALID_MODE', message: 'mode 仅支持 fixed 或 floating' });
+        }
+        const deviceName = String(body.deviceName || '未命名设备').trim().slice(0, 80);
+        const appVersion = String(body.appVersion || '').trim().slice(0, 32);
+        const platform = String(body.platform || 'unknown').trim().slice(0, 40);
+        const now = Date.now();
+
+        const resolved = resolveLicenseFromSeatInput(
+          body.licenseToken || body.token,
+          body.activationCode || body.licenseCode || body.code,
+          now,
+        );
+        if (!resolved.ok) {
+          return sendJson(res, resolved.statusCode, {
+            ok: false,
+            error: resolved.error,
+            message: resolved.message,
+          });
+        }
+        const { licenseId, payload } = resolved;
+        if (sweepStaleSeatLeases(now, licenseId)) {
+          persist();
+        }
+
+        const pool = getOrCreateSeatPool(licenseId);
+        const seatsTotal = Math.max(0, Math.trunc(Number(payload?.seats ?? 1)));
+        const existing = safeGet(pool, deviceId);
+        const currentUsed = Object.keys(pool).length;
+        if (!existing && seatsTotal > 0 && currentUsed >= seatsTotal) {
+          const activeDevices = Object.values(pool).map(redactSeatLeaseSummary);
+          return sendJson(res, 409, {
+            ok: false,
+            error: 'SEATS_EXHAUSTED',
+            message: `授权席位已满（${currentUsed}/${seatsTotal}），请稍后重试或释放空闲设备 / Licensed seat pool exhausted`,
+            seatsTotal,
+            seatsUsed: currentUsed,
+            activeDevices,
+          });
+        }
+
+        const leaseId = existing?.leaseId || randomId('CD-LEASE', 8);
+        const issuedAt = existing?.issuedAt || now;
+        const expiresAt =
+          mode === 'floating' ? now + floatingLeaseMs : Math.trunc(Number(payload?.expiresAt || 0));
+        const heartbeatIntervalSec = mode === 'floating' ? floatingHeartbeatIntervalSec : 0;
+        const nextSeatsUsed = existing ? currentUsed : currentUsed + 1;
+
+        const signed = signSeatLeasePayload(
+          {
+            leaseId,
+            licenseId,
+            deviceId,
+            deviceName,
+            mode,
+            issuedAt,
+            lastHeartbeatAt: now,
+            expiresAt,
+            heartbeatIntervalSec,
+            seatsTotal,
+            seatsUsed: nextSeatsUsed,
+          },
+          privateKeyObj,
+        );
+
+        const leaseRec = {
+          leaseId,
+          licenseId,
+          deviceId,
+          deviceName,
+          appVersion,
+          platform,
+          mode,
+          seatsTotal,
+          issuedAt,
+          lastHeartbeatAt: now,
+          expiresAt,
+          heartbeatIntervalSec,
+          leaseToken: signed.leaseToken,
+          signatureHex: signed.signatureHex,
+        };
+        safeSet(pool, deviceId, leaseRec);
+        pruneEnterpriseSeatPool(pool, seatsTotal);
+        persist();
+
+        const seatsUsed = Object.keys(pool).length;
+        return sendJson(res, 200, {
+          ok: true,
+          leaseId,
+          licenseId,
+          deviceId,
+          mode,
+          expiresAt,
+          heartbeatIntervalSec,
+          leaseToken: signed.leaseToken,
+          signatureHex: signed.signatureHex,
+          seatsTotal,
+          seatsUsed,
+          lease: leaseRec,
+        });
+      }
+
+      // Team Seat Binding & Enterprise Floating License Pool: Heartbeat
+      if (method === 'POST' && pathname === '/api/v1/seats/heartbeat') {
+        const rl = checkRateLimit('seats_heartbeat', req, rateLimitConfig.seats);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many heartbeat requests', retryAfterSecs: rl.retryAfterSecs },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        const raw = await readBody(req);
+        const body = parseJsonObject(raw);
+        const now = Date.now();
+        const rawLeaseToken = String(body.leaseToken || '').trim();
+        const rawLicenseToken = String(body.licenseToken || body.token || '').trim();
+        let licenseId = String(body.licenseId || '').trim();
+        let deviceId = String(body.deviceId || body.machineId || '').trim().slice(0, 128);
+        let expectedLeaseId = String(body.leaseId || '').trim();
+
+        if (rawLeaseToken) {
+          const leaseChk = verifySeatLeaseToken(rawLeaseToken, publicKeyObj, now);
+          if (!leaseChk.payload) {
+            return sendJson(res, 401, {
+              ok: false,
+              error: 'INVALID_LEASE_TOKEN',
+              message: leaseChk.error || '无效的席位租约签名',
+            });
+          }
+          if (licenseId && licenseId !== leaseChk.payload.licenseId) {
+            return sendJson(res, 403, { ok: false, error: 'LICENSE_MISMATCH', message: 'licenseId 与租约不匹配' });
+          }
+          if (deviceId && deviceId !== leaseChk.payload.deviceId) {
+            return sendJson(res, 403, { ok: false, error: 'DEVICE_MISMATCH', message: 'deviceId 与租约不匹配' });
+          }
+          licenseId = leaseChk.payload.licenseId;
+          deviceId = leaseChk.payload.deviceId;
+          expectedLeaseId = leaseChk.payload.leaseId;
+        } else if (rawLicenseToken) {
+          const resolved = resolveLicenseFromSeatInput(rawLicenseToken, '', now);
+          if (!resolved.ok) {
+            return sendJson(res, resolved.statusCode, {
+              ok: false,
+              error: resolved.error,
+              message: resolved.message,
+            });
+          }
+          if (licenseId && licenseId !== resolved.licenseId) {
+            return sendJson(res, 403, { ok: false, error: 'LICENSE_MISMATCH', message: 'licenseId 与授权不匹配' });
+          }
+          licenseId = resolved.licenseId;
+        } else {
+          return sendJson(res, 401, {
+            ok: false,
+            error: 'AUTH_REQUIRED',
+            message: '心跳续租需要有效的 leaseToken 或 licenseToken',
+          });
+        }
+
+        if (!licenseId || isUnsafeKey(licenseId) || !isValidMachineId(deviceId)) {
+          return sendJson(res, 400, { ok: false, error: 'INVALID_REQUEST', message: '缺少有效 licenseId 或 deviceId' });
+        }
+
+        const lic = safeGet(ledger.licenses, licenseId) || null;
+        const revRec = safeGet(ledger.revoked, licenseId) || null;
+        if (revRec || lic?.status === 'revoked') {
+          safeDel(ledger.seatLeases, licenseId);
+          persist();
+          return sendJson(res, 403, {
+            ok: false,
+            error: 'LICENSE_REVOKED',
+            reason: revRec?.reason || 'revoked',
+          });
+        }
+        const licExp = Number(lic?.payload?.expiresAt || 0);
+        if (licExp > 0 && now > licExp) {
+          return sendJson(res, 403, { ok: false, error: 'LICENSE_EXPIRED', message: '授权已过期' });
+        }
+
+        if (sweepStaleSeatLeases(now, licenseId)) {
+          persist();
+        }
+        const pool = safeGet(ledger.seatLeases, licenseId);
+        const leaseRec = pool ? safeGet(pool, deviceId) : null;
+        if (!leaseRec) {
+          return sendJson(res, 404, {
+            ok: false,
+            error: 'LEASE_NOT_FOUND',
+            message: '席位租约已过期或已被释放，请重新签出 / Seat lease expired or released',
+          });
+        }
+        if (expectedLeaseId && leaseRec.leaseId !== expectedLeaseId) {
+          return sendJson(res, 409, {
+            ok: false,
+            error: 'LEASE_SUPERSEDED',
+            message: '当前设备已签出新租约，旧租约已失效 / Lease superseded',
+          });
+        }
+
+        const seatsTotal = Math.max(0, Math.trunc(Number(lic?.payload?.seats ?? leaseRec.seatsTotal ?? 1)));
+        const seatsUsed = Object.keys(pool).length;
+        leaseRec.lastHeartbeatAt = now;
+        if (body.appVersion) {
+          leaseRec.appVersion = String(body.appVersion).trim().slice(0, 32);
+        }
+        if (leaseRec.mode === 'floating') {
+          leaseRec.expiresAt = now + floatingLeaseMs;
+          leaseRec.heartbeatIntervalSec = floatingHeartbeatIntervalSec;
+        }
+        const signed = signSeatLeasePayload(
+          {
+            leaseId: leaseRec.leaseId,
+            licenseId,
+            deviceId,
+            deviceName: leaseRec.deviceName,
+            mode: leaseRec.mode,
+            issuedAt: leaseRec.issuedAt,
+            lastHeartbeatAt: leaseRec.lastHeartbeatAt,
+            expiresAt: leaseRec.expiresAt,
+            heartbeatIntervalSec: leaseRec.heartbeatIntervalSec,
+            seatsTotal,
+            seatsUsed,
+          },
+          privateKeyObj,
+        );
+        leaseRec.leaseToken = signed.leaseToken;
+        leaseRec.signatureHex = signed.signatureHex;
+        persist();
+
+        return sendJson(res, 200, {
+          ok: true,
+          leaseId: leaseRec.leaseId,
+          licenseId,
+          deviceId,
+          mode: leaseRec.mode,
+          expiresAt: leaseRec.expiresAt,
+          heartbeatIntervalSec: leaseRec.heartbeatIntervalSec,
+          leaseToken: signed.leaseToken,
+          signatureHex: signed.signatureHex,
+          seatsTotal,
+          seatsUsed,
+          lease: leaseRec,
+        });
+      }
+
+      // Team Seat Binding & Enterprise Floating License Pool: Release
+      if (method === 'POST' && pathname === '/api/v1/seats/release') {
+        const rl = checkRateLimit('seats_release', req, rateLimitConfig.seats);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many release requests', retryAfterSecs: rl.retryAfterSecs },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        const raw = await readBody(req);
+        const body = parseJsonObject(raw);
+        const now = Date.now();
+        const rawLeaseToken = String(body.leaseToken || '').trim();
+        const rawLicenseToken = String(body.licenseToken || body.token || '').trim();
+        const rawCode = String(body.activationCode || body.licenseCode || body.code || '').trim();
+        let licenseId = String(body.licenseId || '').trim();
+        const deviceId = String(body.deviceId || body.machineId || '').trim().slice(0, 128);
+
+        if (!isValidMachineId(deviceId)) {
+          return sendJson(res, 400, { ok: false, error: 'INVALID_DEVICE_ID', message: '缺少有效 deviceId' });
+        }
+
+        let authorized = false;
+        let authLicenseId = '';
+
+        if (rawLeaseToken) {
+          const leaseChk = verifySeatLeaseToken(rawLeaseToken, publicKeyObj, now);
+          if (!leaseChk.payload) {
+            return sendJson(res, 401, { ok: false, error: 'INVALID_LEASE_TOKEN', message: leaseChk.error || '无效的 leaseToken' });
+          }
+          if (leaseChk.payload.deviceId !== deviceId) {
+            return sendJson(res, 403, { ok: false, error: 'DEVICE_MISMATCH', message: '租约与目标 deviceId 不匹配，禁止代释放他人席位' });
+          }
+          if (licenseId && licenseId !== leaseChk.payload.licenseId) {
+            return sendJson(res, 403, { ok: false, error: 'LICENSE_MISMATCH', message: '租约与 licenseId 不匹配' });
+          }
+          authLicenseId = leaseChk.payload.licenseId;
+          authorized = true;
+        } else if (rawLicenseToken) {
+          const tokChk = verifyLicenseToken(rawLicenseToken, publicKeyObj, now);
+          if (!tokChk.payload) {
+            return sendJson(res, 401, { ok: false, error: 'INVALID_LICENSE', message: tokChk.error || '无效的 licenseToken' });
+          }
+          if (licenseId && licenseId !== tokChk.payload.licenseId) {
+            return sendJson(res, 403, { ok: false, error: 'LICENSE_MISMATCH', message: 'licenseToken 与 licenseId 不匹配' });
+          }
+          authLicenseId = tokChk.payload.licenseId;
+          authorized = true;
+        } else if (rawCode) {
+          const normCode = rawCode.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+          const lic = findLicenseBySecretInput(rawCode, normCode);
+          if (!lic) {
+            return sendJson(res, 401, { ok: false, error: 'UNAUTHORIZED_RELEASE', message: '无效的激活码凭证' });
+          }
+          if (licenseId && licenseId !== lic.licenseId) {
+            return sendJson(res, 403, { ok: false, error: 'LICENSE_MISMATCH', message: '激活码与 licenseId 不匹配' });
+          }
+          authLicenseId = lic.licenseId;
+          authorized = true;
+        } else if (isAdminAuthorized(req)) {
+          if (!licenseId || isUnsafeKey(licenseId)) {
+            return sendJson(res, 400, { ok: false, error: 'LICENSE_ID_REQUIRED', message: '缺少 licenseId' });
+          }
+          authLicenseId = licenseId;
+          authorized = true;
+        }
+
+        if (!authorized || !authLicenseId || isUnsafeKey(authLicenseId)) {
+          return sendJson(res, 401, {
+            ok: false,
+            error: 'UNAUTHORIZED_RELEASE',
+            message: '释放席位必须提供匹配的 leaseToken 或 licenseToken',
+          });
+        }
+        licenseId = authLicenseId;
+
+        const swept = sweepStaleSeatLeases(now, licenseId);
+        const pool = safeGet(ledger.seatLeases, licenseId);
+        const existed = Boolean(pool && safeDel(pool, deviceId));
+        if (pool && Object.keys(pool).length === 0) {
+          safeDel(ledger.seatLeases, licenseId);
+        }
+        if (existed || swept) {
+          persist();
+        }
+        const lic = safeGet(ledger.licenses, licenseId);
+        const seatsTotal = Math.max(0, Math.trunc(Number(lic?.payload?.seats ?? 0)));
+        const seatsUsed = pool ? Object.keys(pool).length : 0;
+        return sendJson(res, 200, {
+          ok: true,
+          released: existed,
+          licenseId,
+          deviceId,
+          seatsTotal,
+          seatsUsed,
+        });
+      }
+
+      // Team Seat Binding & Enterprise Floating License Pool: Status
+      if (method === 'GET' && pathname === '/api/v1/seats/status') {
+        const rl = checkRateLimit('seats_status', req, rateLimitConfig.seats);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many seat status requests', retryAfterSecs: rl.retryAfterSecs },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        const now = Date.now();
+        const isAdmin = isAdminAuthorized(req);
+        let licenseId = String(url.searchParams.get('licenseId') || '').trim();
+        let tokenPayload = null;
+
+        if (!isAdmin) {
+          const licTok = extractLicenseTokenHeader(req);
+          if (!licTok) {
+            return sendJson(res, 401, {
+              ok: false,
+              error: 'AUTH_REQUIRED',
+              message: '查询席位状态需要 X-License-Token 或管理员认证',
+            });
+          }
+          const chk = verifyLicenseToken(licTok, publicKeyObj, now);
+          if (!chk.payload) {
+            return sendJson(res, 401, { ok: false, error: 'INVALID_LICENSE', message: chk.error || '授权令牌无效' });
+          }
+          if (licenseId && licenseId !== chk.payload.licenseId) {
+            return sendJson(res, 403, { ok: false, error: 'LICENSE_MISMATCH', message: '无权查看其他授权席位状态' });
+          }
+          licenseId = chk.payload.licenseId;
+          tokenPayload = chk.payload;
+        }
+
+        if (isAdmin && !licenseId) {
+          if (sweepStaleSeatLeases(now)) {
+            persist();
+          }
+          const pools = Object.entries(ledger.seatLeases).map(([lid, pool]) => {
+            const lic = safeGet(ledger.licenses, lid);
+            const seatsTotal = Math.max(0, Math.trunc(Number(lic?.payload?.seats ?? 0)));
+            const devs = Object.values(pool || {}).map(formatAdminSeatLease);
+            return {
+              licenseId: lid,
+              licensee: lic?.payload?.licensee || '',
+              edition: lic?.payload?.edition || '',
+              seatsTotal,
+              seatsUsed: devs.length,
+              seatsAvailable: seatsTotal > 0 ? Math.max(0, seatsTotal - devs.length) : null,
+              activeDevices: devs,
+            };
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            floatingLeaseSec,
+            poolCount: pools.length,
+            pools,
+          });
+        }
+
+        if (!licenseId || isUnsafeKey(licenseId)) {
+          return sendJson(res, 400, { ok: false, error: 'INVALID_LICENSE_ID', message: '无效 licenseId' });
+        }
+
+        if (sweepStaleSeatLeases(now, licenseId)) {
+          persist();
+        }
+        const lic = safeGet(ledger.licenses, licenseId) || null;
+        const effectivePayload = lic?.payload || tokenPayload;
+        if (!effectivePayload) {
+          return sendJson(res, 404, { ok: false, error: 'LICENSE_NOT_FOUND', message: '授权不存在' });
+        }
+        const revRec = safeGet(ledger.revoked, licenseId) || null;
+        const pool = safeGet(ledger.seatLeases, licenseId) || Object.create(null);
+        const seatsTotal = Math.max(0, Math.trunc(Number(effectivePayload.seats ?? 1)));
+        const callerDeviceId = String(
+          req.headers['x-device-id'] || url.searchParams.get('deviceId') || '',
+        ).trim();
+        const activeDevices = Object.values(pool).map((lease) => {
+          if (isAdmin) return formatAdminSeatLease(lease);
+          const summary = redactSeatLeaseSummary(lease);
+          if (callerDeviceId && lease.deviceId === callerDeviceId) {
+            return { ...summary, isSelf: true };
+          }
+          return summary;
+        });
+        const seatsUsed = activeDevices.length;
+        return sendJson(res, 200, {
+          ok: true,
+          licenseId,
+          edition: effectivePayload.edition || '',
+          licensee: effectivePayload.licensee || '',
+          revoked: Boolean(revRec || lic?.status === 'revoked'),
+          seatsTotal,
+          seatsUsed,
+          seatsAvailable: seatsTotal > 0 ? Math.max(0, seatsTotal - seatsUsed) : null,
+          floatingLeaseSec,
+          activeDevices,
+        });
+      }
+
+      // Admin Force-Release a Device from Team / Enterprise Seat Pool
+      if (method === 'POST' && pathname === '/api/v1/admin/seats/revoke-device') {
+        if (!isAdminAuthorized(req)) {
+          return sendJson(res, 401, { ok: false, error: 'Admin authorization required' });
+        }
+        const raw = await readBody(req);
+        const body = parseJsonObject(raw);
+        const licenseId = String(body.licenseId || '').trim();
+        const deviceId = String(body.deviceId || body.machineId || '').trim();
         if (!licenseId || isUnsafeKey(licenseId)) {
           return sendJson(res, 400, { ok: false, error: 'licenseId is required' });
         }
-        safeSet(ledger.revoked, licenseId, {
-          revokedAt: Date.now(),
-          reason: String(body.reason || 'revoked'),
-        });
-        const lic = safeGet(ledger.licenses, licenseId);
-        if (lic) {
-          lic.status = 'revoked';
+        if (!deviceId && body.all !== true) {
+          return sendJson(res, 400, { ok: false, error: 'deviceId is required (or set all: true)' });
         }
-        persist();
-        return sendJson(res, 200, { ok: true, licenseId, revoked: true });
+        const now = Date.now();
+        const swept = sweepStaleSeatLeases(now, licenseId);
+        const pool = safeGet(ledger.seatLeases, licenseId);
+        let removedCount = 0;
+        if (pool) {
+          if (body.all === true) {
+            removedCount = Object.keys(pool).length;
+            safeDel(ledger.seatLeases, licenseId);
+          } else if (safeDel(pool, deviceId)) {
+            removedCount = 1;
+            if (Object.keys(pool).length === 0) {
+              safeDel(ledger.seatLeases, licenseId);
+            }
+          }
+        }
+        const lic = safeGet(ledger.licenses, licenseId);
+        if (lic && lic.devices && typeof lic.devices === 'object') {
+          if (body.all === true) {
+            lic.devices = Object.create(null);
+          } else if (deviceId) {
+            safeDel(lic.devices, deviceId);
+          }
+        }
+        if (removedCount > 0 || swept) {
+          persist();
+        }
+        const remainingPool = safeGet(ledger.seatLeases, licenseId);
+        const seatsTotal = Math.max(0, Math.trunc(Number(lic?.payload?.seats ?? 0)));
+        const seatsUsed = remainingPool ? Object.keys(remainingPool).length : 0;
+        return sendJson(res, 200, {
+          ok: true,
+          revoked: removedCount > 0,
+          removedCount,
+          licenseId,
+          deviceId: deviceId || null,
+          seatsTotal,
+          seatsUsed,
+        });
       }
 
       // Active Admin Refund API (invokes official WeChat APIv3 / Alipay RSA2 refund gateway & revokes certificate)
@@ -2189,13 +3086,8 @@ export function createLicenseServer(options = {}) {
           order.status = 'refunded';
           order.refundedAt = Date.now();
           unpaidOrderIds.delete(orderId);
-          const linkedLic = order.licenseId ? safeGet(ledger.licenses, order.licenseId) : null;
-          if (linkedLic) {
-            linkedLic.status = 'revoked';
-            safeSet(ledger.revoked, order.licenseId, {
-              revokedAt: order.refundedAt,
-              reason: `refund:${reason}`,
-            });
+          if (order.licenseId) {
+            revokeLicenseInLedger(order.licenseId, `refund:${reason}`, order.refundedAt);
           }
           const refundRec = {
             orderId,
@@ -2368,14 +3260,130 @@ export function createLicenseServer(options = {}) {
           receiverEmail,
           remarks: String(body.remarks || '').trim().slice(0, 200),
           status: 'requested',
+          providerMode: 'pending_manual',
+          dispatchState: 'pending_manual',
+          providerTaskId: null,
+          providerError: null,
           requestedAt: Date.now(),
           issuedAt: 0,
           invoiceNo: null,
           downloadUrl: null,
+          pdfUrl: null,
+          ofdUrl: null,
         };
+        const einvoiceResult = await dispatchEInvoiceIssuance(invoiceRec, order, einvoiceConfig, {
+          fetchImpl,
+          dnsLookup: options.einvoiceDnsLookup,
+          resolveDns: options.einvoiceResolveDns,
+          allowPrivateEndpoints: einvoiceConfig.allowPrivateEndpoints,
+        });
+        invoiceRec.providerMode = einvoiceResult.mode;
+        invoiceRec.dispatchState = einvoiceResult.status;
+        invoiceRec.providerTaskId = einvoiceResult.providerTaskId;
+        invoiceRec.providerError = einvoiceResult.error;
+        if (einvoiceResult.pdfUrl) invoiceRec.pdfUrl = einvoiceResult.pdfUrl;
+        if (einvoiceResult.ofdUrl) invoiceRec.ofdUrl = einvoiceResult.ofdUrl;
+        if (einvoiceResult.status === 'issued' && einvoiceResult.invoiceNo) {
+          invoiceRec.status = 'issued';
+          invoiceRec.invoiceNo = einvoiceResult.invoiceNo;
+          invoiceRec.downloadUrl = einvoiceResult.pdfUrl || einvoiceResult.ofdUrl || null;
+          invoiceRec.issuedAt = Date.now();
+        } else if (einvoiceResult.dispatched) {
+          invoiceRec.status = 'processing';
+        }
         safeSet(ledger.invoices, orderId, invoiceRec);
         persist();
-        return sendJson(res, 201, { ok: true, invoice: invoiceRec });
+        return sendJson(res, 201, { ok: true, invoice: invoiceRec, einvoice: einvoiceResult });
+      }
+
+      // External Electronic Invoice (数电票) Provider Webhook Callback (HMAC-verified)
+      if (method === 'POST' && pathname === '/api/v1/webhooks/einvoice') {
+        const rl = checkRateLimit('webhook_einvoice', req, rateLimitConfig.webhooks);
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many e-invoice webhook requests', retryAfterSecs: rl.retryAfterSecs },
+            { 'Retry-After': String(rl.retryAfterSecs) },
+          );
+        }
+        if (!einvoiceConfig.hmacSecret) {
+          return sendJson(res, 503, { ok: false, error: 'E-invoice webhook secret not configured' });
+        }
+        const raw = await readBody(req);
+        const sigCheck = verifyEInvoiceWebhookSignature(req.headers, raw, einvoiceConfig);
+        if (!sigCheck.ok) {
+          return sendJson(res, 401, { ok: false, error: sigCheck.error });
+        }
+        const body = parseJsonObject(raw);
+        const eventId = String(body.eventId || body.id || '').trim();
+        if (eventId && markWebhookEventSeen(`einvoice:${eventId}`)) {
+          return sendJson(res, 200, { ok: true, duplicate: true });
+        }
+        const orderId = String(body.orderId || '').trim();
+        const requestId = String(body.requestId || body.invoiceRequestId || '').trim();
+        const providerTaskId = String(body.providerTaskId || body.taskId || '').trim();
+        let inv = orderId ? safeGet(ledger.invoices, orderId) : null;
+        if (!inv && (requestId || providerTaskId)) {
+          for (const candidate of Object.values(ledger.invoices)) {
+            if (
+              (requestId && candidate.invoiceRequestId === requestId) ||
+              (providerTaskId && candidate.providerTaskId === providerTaskId)
+            ) {
+              inv = candidate;
+              break;
+            }
+          }
+        }
+        if (!inv) {
+          return sendJson(res, 404, { ok: false, error: 'Invoice record not found' });
+        }
+        const ev = String(body.status || body.event || '').trim().toLowerCase();
+        if (ev === 'issued' || ev === 'invoice.issued' || ev === 'success') {
+          const invoiceNo = String(body.invoiceNo || '').trim().slice(0, 80);
+          if (!invoiceNo) {
+            return sendJson(res, 400, { ok: false, error: 'invoiceNo is required for issued event' });
+          }
+          const validateDocUrl = (val, field) => {
+            if (val === undefined || val === null || String(val).trim() === '') return { ok: true, url: null };
+            const chk = validateEInvoiceEndpointUrl(String(val), {
+              allowHttp: true,
+              allowPrivateEndpoints: einvoiceConfig.allowPrivateEndpoints,
+            });
+            if (!chk.ok) return { ok: false, error: `${field}: ${chk.error}` };
+            return { ok: true, url: chk.url };
+          };
+          const pdfChk = validateDocUrl(body.pdfUrl, 'pdfUrl');
+          if (!pdfChk.ok) return sendJson(res, 400, { ok: false, error: pdfChk.error });
+          const ofdChk = validateDocUrl(body.ofdUrl, 'ofdUrl');
+          if (!ofdChk.ok) return sendJson(res, 400, { ok: false, error: ofdChk.error });
+          const dlChk = validateDocUrl(body.downloadUrl, 'downloadUrl');
+          if (!dlChk.ok) return sendJson(res, 400, { ok: false, error: dlChk.error });
+
+          inv.status = 'issued';
+          inv.providerMode = 'external_api';
+          inv.dispatchState = 'issued';
+          inv.providerError = null;
+          if (providerTaskId) inv.providerTaskId = providerTaskId.slice(0, 120);
+          inv.invoiceNo = invoiceNo;
+          if (pdfChk.url) inv.pdfUrl = pdfChk.url;
+          if (ofdChk.url) inv.ofdUrl = ofdChk.url;
+          inv.downloadUrl = dlChk.url || inv.pdfUrl || inv.ofdUrl || inv.downloadUrl;
+          inv.issuedAt = Date.now();
+          persist();
+          return sendJson(res, 200, { ok: true, invoice: inv });
+        }
+        if (ev === 'failed' || ev === 'invoice.failed') {
+          if (inv.status !== 'issued') {
+            inv.status = 'requested';
+            inv.providerMode = 'pending_manual';
+            inv.dispatchState = 'failed';
+            inv.providerError = String(body.error || body.message || 'Provider issuance failed').slice(0, 240);
+            persist();
+          }
+          return sendJson(res, 200, { ok: true, invoice: inv });
+        }
+        return sendJson(res, 400, { ok: false, error: `Unsupported e-invoice event '${ev}'` });
       }
 
       const invoiceGetMatch = pathname.match(/^\/api\/v1\/invoices\/([A-Za-z0-9_-]+)$/);
@@ -2424,9 +3432,29 @@ export function createLicenseServer(options = {}) {
           }
           downloadUrl = candidateUrl;
         }
+        let pdfUrl = inv.pdfUrl || null;
+        if (body.pdfUrl !== undefined && body.pdfUrl !== null && String(body.pdfUrl).trim() !== '') {
+          const candidatePdf = String(body.pdfUrl).trim().slice(0, 512);
+          if (!isValidHttpUrl(candidatePdf)) {
+            return sendJson(res, 400, { ok: false, error: 'pdfUrl must be a valid http(s) URL' });
+          }
+          pdfUrl = candidatePdf;
+        }
+        let ofdUrl = inv.ofdUrl || null;
+        if (body.ofdUrl !== undefined && body.ofdUrl !== null && String(body.ofdUrl).trim() !== '') {
+          const candidateOfd = String(body.ofdUrl).trim().slice(0, 512);
+          if (!isValidHttpUrl(candidateOfd)) {
+            return sendJson(res, 400, { ok: false, error: 'ofdUrl must be a valid http(s) URL' });
+          }
+          ofdUrl = candidateOfd;
+        }
         inv.status = 'issued';
+        inv.dispatchState = 'issued';
+        inv.providerError = null;
         inv.invoiceNo = invoiceNo;
-        inv.downloadUrl = downloadUrl;
+        inv.pdfUrl = pdfUrl;
+        inv.ofdUrl = ofdUrl;
+        inv.downloadUrl = downloadUrl || pdfUrl || ofdUrl;
         inv.issuedAt = Date.now();
         persist();
         return sendJson(res, 200, { ok: true, invoice: inv });
@@ -2543,7 +3571,16 @@ export function createLicenseServer(options = {}) {
         const pendingOrders = orders.filter((o) => o.status === 'pending');
         const refundedOrders = orders.filter((o) => o.status === 'refunded');
         const revenueFen = paidOrders.reduce((acc, o) => acc + Number(o.amountFen || 0), 0);
-        const pendingInvoices = Object.values(ledger.invoices).filter((i) => i.status === 'requested').length;
+        const pendingInvoices = Object.values(ledger.invoices).filter(
+          (i) => i.status === 'requested' || i.status === 'processing',
+        ).length;
+        sweepStaleSeatLeases(Date.now());
+        let activeSeatLeases = 0;
+        for (const pool of Object.values(ledger.seatLeases)) {
+          if (pool && typeof pool === 'object') {
+            activeSeatLeases += Object.keys(pool).length;
+          }
+        }
         return sendJson(res, 200, {
           ok: true,
           version: SERVER_VERSION,
@@ -2555,6 +3592,8 @@ export function createLicenseServer(options = {}) {
           revenueYuan: revenueFen / 100,
           activeLicenses: Object.values(ledger.licenses).filter((l) => l.status === 'active' && !safeGet(ledger.revoked, l.licenseId)).length,
           revokedLicenses: Object.keys(ledger.revoked).length,
+          crlVersion: Number(ledger.meta?.crlVersion || 1),
+          activeSeatLeases,
           pendingInvoices,
           totalInvoices: Object.keys(ledger.invoices).length,
         });

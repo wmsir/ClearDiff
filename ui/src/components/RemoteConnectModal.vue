@@ -1,21 +1,32 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, shallowRef, watch } from 'vue';
 import { t, tr } from '../i18n';
 import { appConfirm } from '../composables/useAppDialog';
 import { formatUserError } from '../utils/errors';
+import { formatBytes } from '../utils/format';
 import {
   deleteRemoteProfile,
+  getEnterprisePolicy,
   listRemoteProfiles,
   pickFile,
   pickFolder,
   saveRemoteProfile,
+  syncRemoteToRemote,
   testRemoteProfile,
   writeClipboardText,
 } from '../api/ipc';
-import type { RemoteProfile, RemoteProtocol, RemoteSecret } from '../api/types';
+import type {
+  EffectivePolicyDto,
+  RemoteProfile,
+  RemoteProtocol,
+  RemoteSecret,
+  RemoteSyncDirection,
+  RemoteToRemoteSyncResult,
+} from '../api/types';
 
 const props = defineProps<{
   open: boolean;
+  enterprisePolicy?: EffectivePolicyDto | null;
 }>();
 
 const emit = defineEmits<{
@@ -24,10 +35,53 @@ const emit = defineEmits<{
   (e: 'notify', msg: string, level?: 'info' | 'success' | 'error'): void;
 }>();
 
+const CLOUD_PROTOCOLS: readonly RemoteProtocol[] = [
+  'oneDrive',
+  'dropbox',
+  'googleDrive',
+  'aliyunDrive',
+  'baiduNetdisk',
+];
+
+function isCloudProtocol(proto: RemoteProtocol): boolean {
+  return CLOUD_PROTOCOLS.includes(proto);
+}
+
+function protocolDisplayLabel(proto: RemoteProtocol): string {
+  switch (proto) {
+    case 'oneDrive':
+      return t('remote.cloud.oneDrive');
+    case 'dropbox':
+      return t('remote.cloud.dropbox');
+    case 'googleDrive':
+      return t('remote.cloud.googleDrive');
+    case 'aliyunDrive':
+      return t('remote.cloud.aliyunDrive');
+    case 'baiduNetdisk':
+      return t('remote.cloud.baiduNetdisk');
+    default:
+      return proto.toUpperCase();
+  }
+}
+
+const fetchedPolicy = shallowRef<EffectivePolicyDto | null>(null);
+const effectivePolicy = computed(() => props.enterprisePolicy ?? fetchedPolicy.value);
+const cloudDrivesDisabled = computed(() => Boolean(effectivePolicy.value?.disableCloudDrives));
+
+const activeTab = ref<'profiles' | 'r2r'>('profiles');
 const profiles = ref<RemoteProfile[]>([]);
 const loading = ref(false);
 const saving = ref(false);
 const testing = ref(false);
+
+const r2rSourceId = ref('');
+const r2rSourceSub = ref('');
+const r2rTargetId = ref('');
+const r2rTargetSub = ref('');
+const r2rDirection = ref<RemoteSyncDirection>('leftToRight');
+const r2rDryRun = ref(true);
+const r2rBusy = ref(false);
+const r2rResult = shallowRef<RemoteToRemoteSyncResult | null>(null);
 
 function makeBlankProfile(): RemoteProfile {
   return {
@@ -45,16 +99,45 @@ function makeBlankProfile(): RemoteProfile {
     privateKeyPath: '',
     hostFingerprint: '',
     hasSecret: false,
+    driveId: '',
+    apiEndpoint: '',
+    oauthClientId: '',
+  };
+}
+
+function makeBlankSecret(): RemoteSecret {
+  return {
+    password: '',
+    privateKeyPassphrase: '',
+    sessionToken: '',
+    accessToken: '',
+    refreshToken: '',
   };
 }
 
 const form = ref<RemoteProfile>(makeBlankProfile());
-const secretForm = ref<RemoteSecret>({ password: '', privateKeyPassphrase: '', sessionToken: '' });
+const secretForm = ref<RemoteSecret>(makeBlankSecret());
+const isCloud = computed(() => isCloudProtocol(form.value.protocol));
+const r2rEligibleProfiles = computed(() =>
+  cloudDrivesDisabled.value
+    ? profiles.value.filter((p) => !isCloudProtocol(p.protocol))
+    : profiles.value,
+);
 
 async function refreshProfiles() {
   loading.value = true;
   try {
-    profiles.value = await listRemoteProfiles();
+    const list = await listRemoteProfiles();
+    profiles.value = Array.isArray(list) ? list : [];
+    const eligible = r2rEligibleProfiles.value;
+    if (eligible.length >= 1 && !eligible.some((p) => p.id === r2rSourceId.value)) {
+      r2rSourceId.value = eligible[0].id;
+    }
+    if (eligible.length >= 2 && !eligible.some((p) => p.id === r2rTargetId.value)) {
+      r2rTargetId.value = eligible[1].id;
+    } else if (eligible.length === 1 && !r2rTargetId.value) {
+      r2rTargetId.value = eligible[0].id;
+    }
   } catch (err) {
     emit('notify', formatUserError(err), 'error');
   } finally {
@@ -64,23 +147,48 @@ async function refreshProfiles() {
 
 watch(
   () => props.open,
-  (val) => {
-    if (val) void refreshProfiles();
+  async (val) => {
+    if (!val) return;
+    if (!props.enterprisePolicy) {
+      fetchedPolicy.value = await getEnterprisePolicy().catch(() => null);
+    }
+    if (cloudDrivesDisabled.value && isCloudProtocol(form.value.protocol)) {
+      onProtocolChange('sftp');
+    }
+    void refreshProfiles();
   },
   { immediate: true },
 );
 
+watch(cloudDrivesDisabled, (blocked) => {
+  if (blocked && isCloudProtocol(form.value.protocol)) {
+    onProtocolChange('sftp');
+  }
+});
+
 function selectProfile(p: RemoteProfile) {
-  form.value = { ...p };
-  secretForm.value = { password: '', privateKeyPassphrase: '', sessionToken: '' };
+  form.value = {
+    ...makeBlankProfile(),
+    ...p,
+    driveId: p.driveId ?? '',
+    apiEndpoint: p.apiEndpoint ?? '',
+    oauthClientId: p.oauthClientId ?? '',
+  };
+  secretForm.value = makeBlankSecret();
 }
 
 function resetNew() {
   form.value = makeBlankProfile();
-  secretForm.value = { password: '', privateKeyPassphrase: '', sessionToken: '' };
+  secretForm.value = makeBlankSecret();
 }
 
 function onProtocolChange(proto: RemoteProtocol) {
+  if (cloudDrivesDisabled.value && isCloudProtocol(proto)) {
+    form.value.protocol = 'sftp';
+    form.value.port = 22;
+    form.value.useTls = true;
+    return;
+  }
   form.value.protocol = proto;
   if (proto === 'ftp' || proto === 'ftps') {
     form.value.port = 21;
@@ -103,14 +211,48 @@ async function handleSave() {
   saving.value = true;
   try {
     const saved = await saveRemoteProfile(form.value, secretForm.value);
-    form.value = { ...saved };
-    secretForm.value = { password: '', privateKeyPassphrase: '', sessionToken: '' };
+    form.value = {
+      ...makeBlankProfile(),
+      ...saved,
+      driveId: saved.driveId ?? '',
+      apiEndpoint: saved.apiEndpoint ?? '',
+      oauthClientId: saved.oauthClientId ?? '',
+    };
+    secretForm.value = makeBlankSecret();
     await refreshProfiles();
     emit('notify', t('remoteSavedOk'), 'success');
   } catch (err) {
     emit('notify', formatUserError(err), 'error');
   } finally {
     saving.value = false;
+  }
+}
+
+async function handleRunR2rSync() {
+  if (r2rBusy.value || !r2rSourceId.value || !r2rTargetId.value) return;
+  r2rBusy.value = true;
+  r2rResult.value = null;
+  try {
+    const res = await syncRemoteToRemote(
+      r2rSourceId.value,
+      r2rSourceSub.value.trim(),
+      r2rTargetId.value,
+      r2rTargetSub.value.trim(),
+      r2rDirection.value,
+      r2rDryRun.value,
+      true,
+    );
+    r2rResult.value = res;
+    const summaryMsg = t('remote.cloud.r2rDone', {
+      transferred: res.filesTransferred,
+      skipped: res.filesSkippedResumed,
+      failed: res.errors.length,
+    });
+    emit('notify', summaryMsg, res.errors.length > 0 ? 'error' : 'success');
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  } finally {
+    r2rBusy.value = false;
   }
 }
 
@@ -230,7 +372,32 @@ async function handleCopyUri(profile: RemoteProfile) {
         </button>
       </header>
 
-      <div class="cd-rem-body">
+      <div class="cd-rem-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          class="cd-rem-tab"
+          :class="{ active: activeTab === 'profiles' }"
+          :aria-selected="activeTab === 'profiles'"
+          data-testid="btn-remote-profiles-tab"
+          @click="activeTab = 'profiles'"
+        >
+          {{ t('remoteSavedProfiles') }}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="cd-rem-tab"
+          :class="{ active: activeTab === 'r2r' }"
+          :aria-selected="activeTab === 'r2r'"
+          data-testid="btn-r2r-sync-tab"
+          @click="activeTab = 'r2r'"
+        >
+          {{ t('remote.cloud.r2rSync') }}
+        </button>
+      </div>
+
+      <div v-if="activeTab === 'profiles'" class="cd-rem-body">
         <aside class="cd-rem-list">
           <div class="cd-rem-list-head">
             <strong>{{ t('remoteSavedProfiles') }}</strong>
@@ -250,16 +417,33 @@ async function handleCopyUri(profile: RemoteProfile) {
           >
             <div class="cd-rem-item-top">
               <strong>{{ p.name }}</strong>
-              <span class="stat-pill blue">{{ p.protocol.toUpperCase() }}</span>
+              <span class="stat-pill blue">{{ protocolDisplayLabel(p.protocol) }}</span>
             </div>
             <div class="cd-rem-item-meta mono">
-              remote://{{ p.id }} · {{ p.protocol === 's3' ? p.bucket : p.host }}
+              remote://{{ p.id }} ·
+              {{
+                isCloudProtocol(p.protocol)
+                  ? p.driveId || p.apiEndpoint || p.basePath || '/'
+                  : p.protocol === 's3'
+                    ? p.bucket
+                    : p.host
+              }}
             </div>
             <div class="cd-rem-item-actions" @click.stop>
-              <button type="button" class="btn sm primary" @click="handleCompareWithLocal(p, true)">
+              <button
+                type="button"
+                class="btn sm primary"
+                :disabled="cloudDrivesDisabled && isCloudProtocol(p.protocol)"
+                @click="handleCompareWithLocal(p, true)"
+              >
                 {{ t('remoteCompareLocalLeft') }}
               </button>
-              <button type="button" class="btn sm" @click="handleCompareWithLocal(p, false)">
+              <button
+                type="button"
+                class="btn sm"
+                :disabled="cloudDrivesDisabled && isCloudProtocol(p.protocol)"
+                @click="handleCompareWithLocal(p, false)"
+              >
                 {{ t('remoteCompareLocalRight') }}
               </button>
               <button type="button" class="btn sm ghost" @click="handleCopyUri(p)">
@@ -281,6 +465,7 @@ async function handleCopyUri(profile: RemoteProfile) {
             <label class="cd-rem-field">
               <span>{{ t('remoteProtocolLabel') }}</span>
               <select
+                data-testid="remote-protocol-select"
                 :value="form.protocol"
                 class="select"
                 @change="onProtocolChange(($event.target as HTMLSelectElement).value as RemoteProtocol)"
@@ -290,62 +475,104 @@ async function handleCopyUri(profile: RemoteProfile) {
                 <option value="s3">S3 / OSS / COS / MinIO</option>
                 <option value="ftps">FTPS (Explicit TLS)</option>
                 <option value="ftp">FTP</option>
+                <template v-if="!cloudDrivesDisabled">
+                  <option value="oneDrive">{{ t('remote.cloud.oneDrive') }}</option>
+                  <option value="dropbox">{{ t('remote.cloud.dropbox') }}</option>
+                  <option value="googleDrive">{{ t('remote.cloud.googleDrive') }}</option>
+                  <option value="aliyunDrive">{{ t('remote.cloud.aliyunDrive') }}</option>
+                  <option value="baiduNetdisk">{{ t('remote.cloud.baiduNetdisk') }}</option>
+                </template>
               </select>
             </label>
           </div>
 
-          <div class="cd-rem-grid-2">
+          <template v-if="isCloud">
             <label class="cd-rem-field">
-              <span>{{ t('remoteHostLabel') }}</span>
+              <span>{{ t('remote.cloud.accessToken') }}</span>
               <input
-                v-model="form.host"
-                required
-                class="input"
-                :placeholder="
-                  form.protocol === 's3'
-                    ? 'https://oss-cn-beijing.aliyuncs.com'
-                    : form.protocol === 'webdav'
-                      ? 'https://dav.example.com'
-                      : '192.168.1.10'
-                "
-              />
-            </label>
-            <label class="cd-rem-field">
-              <span>{{ t('remotePortLabel') }}</span>
-              <input v-model.number="form.port" type="number" min="1" max="65535" class="input" />
-            </label>
-          </div>
-
-          <div v-if="form.protocol === 's3'" class="cd-rem-grid-2">
-            <label class="cd-rem-field">
-              <span>{{ t('remoteBucketLabel') }}</span>
-              <input v-model="form.bucket" required class="input" placeholder="my-releases-bucket" />
-            </label>
-            <label class="cd-rem-field">
-              <span>{{ t('remoteRegionLabel') }}</span>
-              <input v-model="form.region" class="input" placeholder="cn-beijing / us-east-1" />
-            </label>
-          </div>
-
-          <div class="cd-rem-grid-2">
-            <label class="cd-rem-field">
-              <span>{{ t('remoteUserLabel') }}</span>
-              <input v-model="form.username" class="input" />
-            </label>
-            <label class="cd-rem-field">
-              <span>{{ t('remotePasswordLabel') }}</span>
-              <input
-                v-model="secretForm.password"
+                v-model="secretForm.accessToken"
+                data-testid="remote-cloud-access-token"
                 type="password"
-                class="input"
+                class="input mono"
                 :placeholder="form.hasSecret ? '••••••••' : ''"
               />
             </label>
-          </div>
+
+            <div class="cd-rem-grid-2">
+              <label class="cd-rem-field">
+                <span>{{ t('remote.cloud.apiEndpoint') }}</span>
+                <input
+                  v-model="form.apiEndpoint"
+                  data-testid="remote-cloud-api-endpoint"
+                  class="input mono"
+                  placeholder="https://..."
+                />
+              </label>
+              <label class="cd-rem-field">
+                <span>{{ t('remote.cloud.driveId') }}</span>
+                <input
+                  v-model="form.driveId"
+                  data-testid="remote-cloud-drive-id"
+                  class="input mono"
+                />
+              </label>
+            </div>
+          </template>
+
+          <template v-else>
+            <div class="cd-rem-grid-2">
+              <label class="cd-rem-field">
+                <span>{{ t('remoteHostLabel') }}</span>
+                <input
+                  v-model="form.host"
+                  required
+                  class="input"
+                  :placeholder="
+                    form.protocol === 's3'
+                      ? 'https://oss-cn-beijing.aliyuncs.com'
+                      : form.protocol === 'webdav'
+                        ? 'https://dav.example.com'
+                        : '192.168.1.10'
+                  "
+                />
+              </label>
+              <label class="cd-rem-field">
+                <span>{{ t('remotePortLabel') }}</span>
+                <input v-model.number="form.port" type="number" min="1" max="65535" class="input" />
+              </label>
+            </div>
+
+            <div v-if="form.protocol === 's3'" class="cd-rem-grid-2">
+              <label class="cd-rem-field">
+                <span>{{ t('remoteBucketLabel') }}</span>
+                <input v-model="form.bucket" required class="input" placeholder="my-releases-bucket" />
+              </label>
+              <label class="cd-rem-field">
+                <span>{{ t('remoteRegionLabel') }}</span>
+                <input v-model="form.region" class="input" placeholder="cn-beijing / us-east-1" />
+              </label>
+            </div>
+
+            <div class="cd-rem-grid-2">
+              <label class="cd-rem-field">
+                <span>{{ t('remoteUserLabel') }}</span>
+                <input v-model="form.username" class="input" />
+              </label>
+              <label class="cd-rem-field">
+                <span>{{ t('remotePasswordLabel') }}</span>
+                <input
+                  v-model="secretForm.password"
+                  type="password"
+                  class="input"
+                  :placeholder="form.hasSecret ? '••••••••' : ''"
+                />
+              </label>
+            </div>
+          </template>
 
           <label class="cd-rem-field">
             <span>{{ t('remoteBasePathLabel') }}</span>
-            <input v-model="form.basePath" class="input" :placeholder="tr('/var/www 或 releases/', '/var/www or releases/')" />
+            <input v-model="form.basePath" class="input" :placeholder="t('trRemotePathExample')" />
           </label>
 
           <div v-if="form.protocol === 'sftp'" class="cd-rem-grid-2">
@@ -363,7 +590,7 @@ async function handleCopyUri(profile: RemoteProfile) {
           </div>
 
           <label v-if="form.protocol === 'sftp'" class="cd-rem-field">
-            <span>{{ tr('已信任的 SSH 主机指纹（SHA-256，首次测试连接自动核对锁定）', 'Pinned SSH Host Key Fingerprint (SHA-256, verified on first connect)') }}</span>
+            <span>{{ t('trPinnedSshFingerprint') }}</span>
             <div style="display: flex; gap: 6px">
               <input
                 v-model="form.hostFingerprint"
@@ -377,12 +604,12 @@ async function handleCopyUri(profile: RemoteProfile) {
                 class="btn sm danger"
                 @click="form.hostFingerprint = ''"
               >
-                {{ tr('重置指纹', 'Reset') }}
+                {{ t('trReset') }}
               </button>
             </div>
           </label>
 
-          <div class="cd-rem-checks">
+          <div v-if="!isCloud" class="cd-rem-checks">
             <label v-if="form.protocol !== 'sftp' && form.protocol !== 'ftp'" class="form-check">
               <input v-model="form.useTls" type="checkbox" />
               {{ t('remoteUseTls') }}
@@ -402,6 +629,109 @@ async function handleCopyUri(profile: RemoteProfile) {
             </button>
           </div>
         </form>
+      </div>
+
+      <div v-else class="cd-rem-r2r" data-testid="r2r-sync-panel">
+        <div v-if="r2rEligibleProfiles.length === 0" class="cd-rem-empty">
+          {{ t('remoteNoProfiles') }}
+        </div>
+        <template v-else>
+          <div class="cd-rem-grid-2">
+            <label class="cd-rem-field">
+              <span>{{ t('remote.cloud.r2rSource') }}</span>
+              <select v-model="r2rSourceId" data-testid="r2r-source-select" class="select">
+                <option v-for="p in r2rEligibleProfiles" :key="`src-${p.id}`" :value="p.id">
+                  {{ p.name }} ({{ protocolDisplayLabel(p.protocol) }})
+                </option>
+              </select>
+            </label>
+            <label class="cd-rem-field">
+              <span>{{ t('remote.cloud.r2rTarget') }}</span>
+              <select v-model="r2rTargetId" data-testid="r2r-target-select" class="select">
+                <option v-for="p in r2rEligibleProfiles" :key="`dst-${p.id}`" :value="p.id">
+                  {{ p.name }} ({{ protocolDisplayLabel(p.protocol) }})
+                </option>
+              </select>
+            </label>
+          </div>
+
+          <div class="cd-rem-grid-2">
+            <label class="cd-rem-field">
+              <span>{{ t('remoteBasePathLabel') }} ({{ t('leftSide') }})</span>
+              <input v-model="r2rSourceSub" class="input mono" :placeholder="t('trRemotePathExample')" />
+            </label>
+            <label class="cd-rem-field">
+              <span>{{ t('remoteBasePathLabel') }} ({{ t('rightSide') }})</span>
+              <input v-model="r2rTargetSub" class="input mono" :placeholder="t('trRemotePathExample')" />
+            </label>
+          </div>
+
+          <div class="cd-rem-grid-2" style="align-items: end">
+            <label class="cd-rem-field">
+              <span>{{ t('remote.cloud.r2rDirection') }}</span>
+              <select v-model="r2rDirection" data-testid="r2r-direction-select" class="select">
+                <option value="leftToRight">{{ t('presetUpdateLR') }}</option>
+                <option value="rightToLeft">{{ t('presetUpdateRL') }}</option>
+                <option value="mirrorLeftToRight">{{ t('presetMirrorLR') }}</option>
+                <option value="bidirectional">{{ t('presetTwoWay') }}</option>
+              </select>
+            </label>
+            <label class="form-check" style="padding-bottom: 6px">
+              <input v-model="r2rDryRun" data-testid="r2r-dry-run" type="checkbox" />
+              {{ t('remote.cloud.r2rDryRun') }}
+            </label>
+          </div>
+
+          <div class="cd-rem-footer">
+            <button
+              type="button"
+              class="btn primary"
+              data-testid="btn-r2r-start"
+              :disabled="r2rBusy || !r2rSourceId || !r2rTargetId"
+              @click="handleRunR2rSync"
+            >
+              {{ r2rBusy ? t('fbBusy') : t('remote.cloud.r2rStart') }}
+            </button>
+          </div>
+
+          <div v-if="r2rResult" class="cd-rem-r2r-result" data-testid="r2r-sync-result">
+            <div class="cd-rem-r2r-summary">
+              <span>
+                {{
+                  t('remote.cloud.r2rDone', {
+                    transferred: r2rResult.filesTransferred,
+                    skipped: r2rResult.filesSkippedResumed,
+                    failed: r2rResult.errors.length,
+                  })
+                }}
+              </span>
+              <span class="stat-pill">{{ formatBytes(r2rResult.bytesTransferred) }}</span>
+            </div>
+            <div v-if="r2rResult.errors.length > 0" class="cd-rem-r2r-errors">
+              <div v-for="(errMsg, idx) in r2rResult.errors.slice(0, 10)" :key="idx" class="mono">
+                {{ errMsg }}
+              </div>
+            </div>
+            <div v-if="r2rResult.plannedItems.length > 0" class="cd-rem-r2r-plan">
+              <table class="cd-rem-plan-table">
+                <thead>
+                  <tr>
+                    <th>{{ t('reportColPath') }}</th>
+                    <th>{{ t('trAction') }}</th>
+                    <th style="text-align: right">{{ t('trSize') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="item in r2rResult.plannedItems.slice(0, 50)" :key="`${item.op}:${item.relPath}`">
+                    <td class="mono">{{ item.relPath }}</td>
+                    <td><span class="stat-pill">{{ item.op }}</span></td>
+                    <td class="mono" style="text-align: right">{{ item.isDir ? '—' : formatBytes(item.size) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </template>
       </div>
     </div>
   </div>
@@ -446,6 +776,88 @@ async function handleCopyUri(profile: RemoteProfile) {
   margin: 3px 0 0;
   font-size: 12px;
   color: var(--text-secondary);
+}
+.cd-rem-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 16px 0;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.cd-rem-tab {
+  padding: 7px 12px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 6px 6px 0 0;
+}
+.cd-rem-tab:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.cd-rem-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.cd-rem-tab.active {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+.cd-rem-r2r {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  overflow-y: auto;
+}
+.cd-rem-r2r-result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+.cd-rem-r2r-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  flex-wrap: wrap;
+}
+.cd-rem-r2r-errors {
+  font-size: 11.5px;
+  color: var(--diff-red);
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--diff-red-bg);
+}
+.cd-rem-r2r-plan {
+  max-height: 220px;
+  overflow: auto;
+}
+.cd-rem-plan-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.cd-rem-plan-table th,
+.cd-rem-plan-table td {
+  text-align: left;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  word-break: break-all;
 }
 .cd-rem-body {
   display: grid;

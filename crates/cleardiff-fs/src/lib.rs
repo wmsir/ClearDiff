@@ -1,11 +1,18 @@
 pub mod archive;
+pub mod archive_write;
 pub mod compare;
 pub mod merge;
+pub mod mtp;
 pub mod ops;
 pub mod snapshot;
 pub mod sync;
 
 pub use archive::MAX_ARCHIVE_ENTRY_BYTES;
+pub use archive_write::{
+    apply_zip_mutations, copy_file_into_zip, delete_zip_entry, validate_zip_inner_path,
+    write_zip_entry, ArchiveMutation, ArchiveWriteSummary,
+};
+pub use mtp::{list_portable_devices, PortableDeviceInfo};
 pub use compare::{
     compare_folders, compare_folders_with_control, export_folder_diff_csv, export_folder_diff_html,
     export_folder_diff_html_localized, export_folder_diff_patch, find_duplicate_files,

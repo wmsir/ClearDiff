@@ -5,6 +5,8 @@ pub mod error;
 pub mod import_compat;
 pub mod large_text;
 pub mod license;
+pub mod ocr;
+pub mod pdf_render;
 pub mod policy;
 pub mod report_i18n;
 pub mod session;
@@ -63,16 +65,31 @@ pub use large_text::{
     LargeTextWindowPair, DEFAULT_CHUNK_LINES,
 };
 pub use license::{
-    apply_signed_revocation_attestation, extract_license_token, install_license,
-    load_license_status, read_active_license_token, remove_workspace_license,
-    verify_license_content, verify_revocation_attestation_with_key, LicenseEdition, LicensePayload,
-    LicenseState, LicenseStatusDto, RevocationAttestationPayload, DEFAULT_LICENSE_PUBLIC_KEY,
-    LICENSE_PREFIX, REVOCATION_PREFIX,
+    apply_signed_revocation_attestation, clear_seat_lease, crl_signing_input,
+    extract_license_token, install_license, is_license_revoked_by_crl, load_cached_crl,
+    load_license_status, load_seat_lease, now_epoch_ms, read_active_license_token,
+    remove_workspace_license, save_cached_crl, save_seat_lease, verify_license_content,
+    verify_revocation_attestation_with_key, verify_seat_lease_token,
+    verify_seat_lease_token_with_key, verify_signed_crl, verify_signed_crl_with_key,
+    LicenseEdition, LicensePayload, LicenseState, LicenseStatusDto, RevocationAttestationPayload,
+    SeatLeaseMode, SeatLeaseState, SignedCrlPayload, CRL_CACHE_FILE_NAME, CRL_PREFIX,
+    DEFAULT_LICENSE_PUBLIC_KEY, LICENSE_PREFIX, REVOCATION_PREFIX, SEAT_LEASE_CACHE_FILE_NAME,
+    SEAT_LEASE_PREFIX,
+};
+pub use ocr::{
+    detect_local_ocr_engine, run_local_ocr_on_image, run_local_ocr_on_pdf,
+    validate_custom_ocr_binary, validate_ocr_language, OcrEngineInfo, OcrEngineKind, OcrOptions,
+    OcrPageText, OcrResult,
+};
+pub use pdf_render::{
+    compare_pdf_pages_visual, inspect_pdf_pages, render_pdf_page_png, PdfDocumentInfo, PdfPageInfo,
+    PdfPageVisualDiff, PdfRenderBackend, RenderedPdfPage,
 };
 pub use policy::{
     effective_text_limit_bytes, enforce_policy_on_preferences, load_enterprise_policy,
-    EffectivePolicyDto, EnterprisePolicy, DEFAULT_MAX_TEXT_FILE_MB, MAX_CONFIGURABLE_TEXT_FILE_MB,
-    MIN_CONFIGURABLE_TEXT_FILE_MB,
+    EffectivePolicyDto, EnterprisePolicy, DEFAULT_CRL_CHECK_INTERVAL_HOURS,
+    DEFAULT_MAX_TEXT_FILE_MB, MAX_CONFIGURABLE_TEXT_FILE_MB, MAX_CRL_CHECK_INTERVAL_HOURS,
+    MIN_CONFIGURABLE_TEXT_FILE_MB, MIN_CRL_CHECK_INTERVAL_HOURS,
 };
 pub use report_i18n::{resolve_report_locale, ReportLabels};
 pub use session::{

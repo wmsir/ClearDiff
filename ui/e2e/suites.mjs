@@ -1,0 +1,792 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { assertNoHorizontalOverflow, createCleanPage } from './browser.mjs';
+
+function assert(condition, message) {
+  if (!condition) {
+    throw new Error(`Assertion failed: ${message}`);
+  }
+}
+
+async function maybeCaptureDesktopScreenshot(page, viewport, fileName) {
+  const dir = process.env.CLEARDIFF_E2E_SCREENSHOT_DIR?.trim();
+  if (!dir || viewport.width !== 1280 || viewport.height !== 800) return;
+  fs.mkdirSync(dir, { recursive: true });
+  await page.screenshot({ path: path.join(dir, fileName), fullPage: false });
+}
+
+/**
+ * Clicks the Home tab (or brand button) to return to HomeView.
+ */
+async function goHome(page) {
+  await page.locator('.wb-brand').click();
+  await page.locator('.home-layout').waitFor({ state: 'visible' });
+}
+
+/**
+ * Launches a built-in demo directly from HomeView's session card grid by card index.
+ * Card order in HomeView.vue SESSION_CARDS:
+ * 0: folderCompare, 1: folderSync, 2: folderMerge, 3: textCompare, 4: textMerge,
+ * 5: patchApply, 6: tableCompare, 7: hexCompare, 8: pictureCompare, 9: gitCompare
+ */
+const HOME_CARD_INDEX = {
+  folderCompare: 0,
+  folderSync: 1,
+  folderMerge: 2,
+  textCompare: 3,
+  textMerge: 4,
+  patchApply: 5,
+  tableCompare: 6,
+  hexCompare: 7,
+  pictureCompare: 8,
+  gitCompare: 9,
+};
+
+async function launchHomeDemo(page, kind) {
+  await goHome(page);
+  const idx = HOME_CARD_INDEX[kind];
+  assert(typeof idx === 'number', `Unknown demo kind: ${kind}`);
+  const card = page.locator('.session-grid .session-card').nth(idx);
+  await card.waitFor({ state: 'visible' });
+  await card.locator('.sc-demo-btn').click();
+}
+
+/**
+ * Opens a mode via the topbar "More Modes" popover (works consistently across both
+ * 1280x800 desktop and 900x700 narrow viewports).
+ */
+async function openModeFromMoreMenu(page, itemTextRegex) {
+  const trigger = page.locator('.wb-tools-trigger');
+  await trigger.waitFor({ state: 'visible' });
+  await trigger.click();
+  const popover = page.locator('.wb-tools-popover');
+  await popover.waitFor({ state: 'visible' });
+  const item = popover.locator('.wb-tools-item').filter({ hasText: itemTextRegex }).first();
+  await item.waitFor({ state: 'visible' });
+  await item.click();
+  await popover.waitFor({ state: 'hidden' });
+}
+
+/**
+ * Runs a command via Command Palette (Ctrl+K) matching the given query text.
+ */
+async function runPaletteCommand(page, searchText) {
+  await page.keyboard.press('Control+k');
+  const dialog = page.locator('.modal-card[role="dialog"]');
+  await dialog.waitFor({ state: 'visible' });
+  const input = dialog.locator('input.input');
+  await input.fill(searchText);
+  const firstItem = dialog.locator('.cmd-item').first();
+  await firstItem.waitFor({ state: 'visible' });
+  await firstItem.click();
+  await dialog.waitFor({ state: 'hidden' });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1: Home Workbench
+// ---------------------------------------------------------------------------
+async function scenarioHomeWorkbench({ browser, baseUrl, viewport }) {
+  const session = await createCleanPage(browser, baseUrl, viewport);
+  const { page } = session;
+  try {
+    // Verify Quick Start card
+    const qsCard = page.locator('.quick-start-card');
+    await qsCard.waitFor({ state: 'visible' });
+    const stepCount = await qsCard.locator('.qs-step').count();
+    assert(stepCount === 3, `Expected 3 Quick Start steps, got ${stepCount}`);
+
+    // Verify Saved Workspaces / Saved Sessions / Recent Sessions sidebar
+    const sidebar = page.locator('.home-sidebar');
+    await sidebar.waitFor({ state: 'visible' });
+    const sectionCount = await sidebar.locator('.hs-section').count();
+    assert(sectionCount >= 3, `Expected >= 3 sidebar sections, got ${sectionCount}`);
+    const cardCount = await page.locator('.session-grid .session-card').count();
+    assert(cardCount === 10, `Expected 10 session cards on Home, got ${cardCount}`);
+    await session.assertHealthy('Home Workbench initial');
+
+    // Launch Folder Compare Demo from Home
+    await launchHomeDemo(page, 'folderCompare');
+    const fcRows = page.locator('.fc-table tbody tr.fc-row');
+    await fcRows.first().waitFor({ state: 'visible' });
+    const fcCount = await fcRows.count();
+    assert(fcCount >= 5, `Expected >= 5 folder demo rows, got ${fcCount}`);
+    await session.assertHealthy('Home -> Folder Compare Demo');
+
+    // Return Home and launch Text Compare Demo
+    await launchHomeDemo(page, 'textCompare');
+    const tdRows = page.locator('.td-row');
+    await tdRows.first().waitFor({ state: 'visible' });
+    const tdCount = await tdRows.count();
+    assert(tdCount >= 10, `Expected >= 10 text demo rows, got ${tdCount}`);
+    await session.assertHealthy('Home -> Text Compare Demo');
+
+    // Return Home and verify Recent Comparisons sidebar recorded the launched demos
+    await goHome(page);
+    const recentItems = await page.locator('.home-sidebar .hs-section').nth(2).locator('.hs-item').count();
+    assert(recentItems >= 2, `Expected >= 2 recent comparison items recorded, got ${recentItems}`);
+    await session.assertHealthy('Home Workbench after demos');
+  } finally {
+    await session.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2: Folder Compare
+// ---------------------------------------------------------------------------
+async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
+  const session = await createCleanPage(browser, baseUrl, viewport);
+  const { page } = session;
+  try {
+    await launchHomeDemo(page, 'folderCompare');
+    const rows = page.locator('.fc-table tbody tr.fc-row');
+    await rows.first().waitFor({ state: 'visible' });
+    const allCount = await rows.count();
+    assert(allCount >= 6, `Expected >= 6 rows in Folder Compare demo, got ${allCount}`);
+    await session.assertHealthy('Folder Compare loaded');
+
+    // Filter pills: Diff / Left Only / Right Only / All
+    const toolbar = page.locator('.session-view:visible .session-toolbar');
+    const diffPill = toolbar.locator('button.btn.sm', { hasText: /仅差异|Diffs/i }).first();
+    await diffPill.click();
+    await page.waitForTimeout(100);
+    const diffCount = await rows.count();
+    assert(diffCount > 0 && diffCount < allCount, `Diff filter should narrow rows (all=${allCount}, diff=${diffCount})`);
+
+    const leftOnlyPill = toolbar.locator('button.btn.sm', { hasText: /仅左侧|Left Only/i }).first();
+    await leftOnlyPill.click();
+    await page.waitForTimeout(100);
+    const leftOnlyCount = await rows.count();
+    assert(leftOnlyCount > 0 && leftOnlyCount < allCount, `Left Only filter should isolate left-only items (got ${leftOnlyCount})`);
+    const leftOnlyText = await page.locator('.fc-table tbody').innerText();
+    assert(leftOnlyText.includes('legacy_adapter.ts'), 'Left Only filter should display legacy_adapter.ts');
+
+    const rightOnlyPill = toolbar.locator('button.btn.sm', { hasText: /仅右侧|Right Only/i }).first();
+    await rightOnlyPill.click();
+    await page.waitForTimeout(100);
+    const rightOnlyCount = await rows.count();
+    assert(rightOnlyCount > 0 && rightOnlyCount < allCount, `Right Only filter should isolate right-only items (got ${rightOnlyCount})`);
+    const rightOnlyText = await page.locator('.fc-table tbody').innerText();
+    assert(rightOnlyText.includes('harmony_bridge.ts'), 'Right Only filter should display harmony_bridge.ts');
+
+    const allPill = toolbar.locator('button.btn.sm', { hasText: /^全部$|^All$/i }).first();
+    await allPill.click();
+    await page.waitForTimeout(100);
+    assert((await rows.count()) === allCount, 'All filter should restore original row count');
+
+    // Live search filter
+    const searchInput = page.locator('.fc-search-input');
+    await searchInput.fill('app.toml');
+    await page.waitForTimeout(220);
+    const searchCount = await rows.count();
+    assert(searchCount > 0 && searchCount < allCount, `Search for "app.toml" should narrow rows (got ${searchCount})`);
+    const searchedText = await page.locator('.fc-table tbody').innerText();
+    assert(searchedText.includes('app.toml'), 'Filtered table should contain app.toml');
+    await page.locator('.fc-search-clear').click();
+    await page.waitForTimeout(150);
+    assert((await rows.count()) === allCount, 'Clearing search should restore all rows');
+
+    // Open & close Filter Presets / Attribute Filter popover
+    const presetsBtn = page.locator('.fc-mask-group button.btn.sm').first();
+    await presetsBtn.click();
+    const presetsPopover = page.locator('.fc-presets-popover');
+    await presetsPopover.waitFor({ state: 'visible' });
+    assert(await presetsPopover.locator('.fc-attr-filter-grid').isVisible(), 'Attribute filter inputs should be visible');
+    await session.assertHealthy('Folder Compare filter presets popover');
+    await page.keyboard.press('Escape');
+    await presetsPopover.waitFor({ state: 'hidden' });
+
+    // v1.7.0: Open & close MTP Portable Devices popover
+    const mtpBtn = page.locator('.session-view:visible [data-testid="btn-mtp-devices"]');
+    await mtpBtn.waitFor({ state: 'visible' });
+    await mtpBtn.click();
+    const mtpPopover = page.locator('.session-view:visible [data-testid="mtp-devices-popover"]');
+    await mtpPopover.waitFor({ state: 'visible' });
+    await mtpPopover.locator('[data-testid="btn-mtp-refresh"]').click();
+    await page.waitForTimeout(80);
+    await session.assertHealthy('Folder Compare MTP portable devices popover');
+    await mtpBtn.click();
+    await mtpPopover.waitFor({ state: 'hidden' });
+
+    // Open & close Batch Rename modal cleanly via file row context menu
+    const readmeRow = page.locator('tr.fc-row[data-rel="README.md"]');
+    await readmeRow.waitFor({ state: 'visible' });
+    await readmeRow.click({ button: 'right' });
+    const ctxMenu = page.locator('.fc-ctx-menu');
+    await ctxMenu.waitFor({ state: 'visible' });
+    const batchRenameBtn = ctxMenu.locator('.fc-ctx-item', { hasText: /批量重命名|Batch Rename/i }).first();
+    await batchRenameBtn.click();
+    const batchDialog = page.locator('.fc-modal-overlay[role="dialog"]');
+    await batchDialog.waitFor({ state: 'visible' });
+    assert(await batchDialog.locator('.fc-br-form').isVisible(), 'Batch Rename form should be visible');
+    await session.assertHealthy('Folder Compare Batch Rename modal');
+    await batchDialog.locator('.fc-modal-foot button.btn', { hasText: /取消|Cancel/i }).click();
+    await batchDialog.waitFor({ state: 'hidden' });
+    await session.assertHealthy('Folder Compare after closing modals');
+  } finally {
+    await session.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: Text Compare
+// ---------------------------------------------------------------------------
+async function scenarioTextCompare({ browser, baseUrl, viewport }) {
+  const session = await createCleanPage(browser, baseUrl, viewport);
+  const { page } = session;
+  try {
+    await launchHomeDemo(page, 'textCompare');
+    const tdRows = page.locator('.td-row');
+    await tdRows.first().waitFor({ state: 'visible' });
+    const rowCount = await tdRows.count();
+    assert(rowCount >= 10, `Expected >= 10 side-by-side diff rows, got ${rowCount}`);
+    const diffRowCount = await page.locator('.td-row.k-changed, .td-row.k-leftOnly, .td-row.k-rightOnly').count();
+    assert(diffRowCount > 0, 'Text Compare demo should display differing lines');
+    await session.assertHealthy('Text Compare loaded');
+
+    // Next / Prev Diff navigation
+    const toolbar = page.locator('.session-view:visible .session-toolbar');
+    const nextDiffBtn = toolbar.locator('button.btn.sm', { hasText: /下一差异|Next Diff/i }).first();
+    const prevDiffBtn = toolbar.locator('button.btn.sm', { hasText: /上一差异|Prev Diff/i }).first();
+    await nextDiffBtn.click();
+    await page.waitForTimeout(80);
+    const activeAfterFirst = await page.locator('.td-row.active').first().getAttribute('data-row');
+    assert(activeAfterFirst !== null, 'Next Diff should highlight an active row');
+
+    await nextDiffBtn.click();
+    await page.waitForTimeout(80);
+    const activeAfterSecond = await page.locator('.td-row.active').first().getAttribute('data-row');
+    assert(
+      activeAfterSecond !== null && activeAfterSecond !== activeAfterFirst,
+      `Second Next Diff click should advance active row (${activeAfterFirst} -> ${activeAfterSecond})`,
+    );
+
+    await prevDiffBtn.click();
+    await page.waitForTimeout(80);
+    const activeAfterPrev = await page.locator('.td-row.active').first().getAttribute('data-row');
+    assert(
+      activeAfterPrev === activeAfterFirst,
+      `Prev Diff should navigate back (${activeAfterPrev} === ${activeAfterFirst})`,
+    );
+
+    // Rules drawer: toggle Ignore Case & Ignore Whitespace
+    const rulesBtn = toolbar.locator('button.btn.sm', { hasText: /比较规则|Rules/i }).first();
+    await rulesBtn.click();
+    const rulesBar = page.locator('.rules-bar').first();
+    await rulesBar.waitFor({ state: 'visible' });
+
+    const ignoreCaseCheckbox = rulesBar.locator('label.rule-check', { hasText: /忽略大小写|Ignore Case/i }).locator('input[type="checkbox"]');
+    await ignoreCaseCheckbox.check();
+    assert(await ignoreCaseCheckbox.isChecked(), 'Ignore Case checkbox should toggle on');
+
+    const wsSelect = rulesBar.locator('label.rule-select', { hasText: /空白|Whitespace/i }).locator('select');
+    await wsSelect.selectOption('ignoreAll');
+    assert((await wsSelect.inputValue()) === 'ignoreAll', 'Whitespace selector should switch to ignoreAll');
+    await page.waitForTimeout(120);
+    await wsSelect.selectOption('exact');
+    await ignoreCaseCheckbox.uncheck();
+    await session.assertHealthy('Text Compare rules drawer');
+    await rulesBtn.click();
+    await rulesBar.waitFor({ state: 'hidden' });
+
+    // Format / Sort dropdown
+    const formatBtn = page.locator('.format-dropdown > button').first();
+    await formatBtn.click();
+    const formatPopover = page.locator('.format-popover');
+    await formatPopover.waitFor({ state: 'visible' });
+    const formatItems = await formatPopover.locator('.format-item').count();
+    assert(formatItems >= 8, `Expected >= 8 format/sort transforms, got ${formatItems}`);
+    await session.assertHealthy('Text Compare format dropdown');
+    await formatBtn.click();
+    await formatPopover.waitFor({ state: 'hidden' });
+
+    // v1.7.0 Pro Tools — Semantic Outline Drawer
+    const semanticBtn = page.locator('.session-view:visible [data-testid="btn-semantic-outline"]');
+    await semanticBtn.waitFor({ state: 'visible' });
+    await semanticBtn.click();
+    const semanticDrawer = page.locator('.session-view:visible [data-testid="semantic-outline-drawer"]');
+    await semanticDrawer.waitFor({ state: 'visible' });
+    await page.waitForTimeout(150);
+    await maybeCaptureDesktopScreenshot(page, viewport, 'v170-text-semantic-outline.png');
+    const hideCosmeticToggle = semanticDrawer.locator('[data-testid="semantic-hide-cosmetic"]');
+    await hideCosmeticToggle.waitFor({ state: 'visible' });
+    const hideCosmeticInput =
+      (await hideCosmeticToggle.evaluate((el) => el.tagName === 'INPUT'))
+        ? hideCosmeticToggle
+        : hideCosmeticToggle.locator('input[type="checkbox"]');
+    await hideCosmeticInput.click();
+    await page.waitForTimeout(60);
+    await hideCosmeticInput.click();
+    const semanticEntries = semanticDrawer.locator('[data-testid^="semantic-entry-"]');
+    if ((await semanticEntries.count()) > 0) {
+      await semanticEntries.first().click();
+      await page.waitForTimeout(60);
+    }
+    await session.assertHealthy('Text Compare Semantic Outline drawer');
+    await semanticDrawer.locator('[data-testid="semantic-drawer-close"]').click();
+    await semanticDrawer.waitFor({ state: 'hidden' });
+
+    // v1.7.0 Pro Tools — Bookmarks popover (toggle & clear)
+    const bookmarksBtn = page.locator('.session-view:visible [data-testid="btn-bookmarks-menu"]');
+    await bookmarksBtn.click();
+    const bookmarksPopover = page.locator('.session-view:visible [data-testid="bookmarks-popover"]');
+    await bookmarksPopover.waitFor({ state: 'visible' });
+    await bookmarksPopover.locator('[data-testid="btn-bookmark-toggle"]').click();
+    await page.waitForTimeout(60);
+    const clearBmBtn = bookmarksPopover.locator('[data-testid="btn-bookmark-clear"]');
+    await clearBmBtn.waitFor({ state: 'visible' });
+    await clearBmBtn.click();
+    await page.waitForTimeout(60);
+    await session.assertHealthy('Text Compare Bookmarks popover');
+    await bookmarksBtn.click();
+    await bookmarksPopover.waitFor({ state: 'hidden' });
+
+    // v1.7.0 Pro Tools — Sync Fold toggle & Fold All/Unfold All menu
+    const syncFoldBtn = page.locator('.session-view:visible [data-testid="btn-sync-fold"]');
+    await syncFoldBtn.click();
+    await page.waitForTimeout(60);
+    const foldMenuBtn = page.locator('.session-view:visible [data-testid="btn-fold-menu"]');
+    await foldMenuBtn.click();
+    const foldPopover = page.locator('.session-view:visible [data-testid="fold-popover"]');
+    await foldPopover.waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare Sync Fold popover');
+    await foldPopover.locator('[data-testid="btn-fold-all"]').click();
+    await page.waitForTimeout(60);
+    await foldMenuBtn.click();
+    await foldPopover.waitFor({ state: 'visible' });
+    await foldPopover.locator('[data-testid="btn-unfold-all"]').click();
+    await page.waitForTimeout(60);
+    await syncFoldBtn.click();
+
+    // v1.7.0 Pro Tools — Macros popover
+    const macrosBtn = page.locator('.session-view:visible [data-testid="btn-macros-menu"]');
+    await macrosBtn.click();
+    const macrosPopover = page.locator('.session-view:visible [data-testid="macros-popover"]');
+    await macrosPopover.waitFor({ state: 'visible' });
+    await macrosPopover.locator('[data-testid="btn-macro-record"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare Macros popover');
+    await macrosBtn.click();
+    await macrosPopover.waitFor({ state: 'hidden' });
+
+    // v1.7.0 Pro Tools — Multi-Cursor popover
+    const mcBtn = page.locator('.session-view:visible [data-testid="btn-multicursor-menu"]');
+    await mcBtn.click();
+    const mcPopover = page.locator('.session-view:visible [data-testid="multicursor-popover"]');
+    await mcPopover.waitFor({ state: 'visible' });
+    await mcPopover.locator('[data-testid="multicursor-find-input"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Text Compare Multi-Cursor popover');
+    await mcBtn.click();
+    await mcPopover.waitFor({ state: 'hidden' });
+
+    // Command Palette (Ctrl+K): open, filter, close
+    await page.keyboard.press('Control+k');
+    const palette = page.locator('.modal-card[role="dialog"]');
+    await palette.waitFor({ state: 'visible' });
+    const initialCmds = await palette.locator('.cmd-item').count();
+    assert(initialCmds >= 10, `Expected >= 10 command palette items, got ${initialCmds}`);
+    const paletteInput = palette.locator('input.input');
+    await paletteInput.fill('表格');
+    await page.waitForTimeout(80);
+    const filteredCmds = await palette.locator('.cmd-item').count();
+    assert(
+      filteredCmds > 0 && filteredCmds < initialCmds,
+      `Palette filter should narrow results (initial=${initialCmds}, filtered=${filteredCmds})`,
+    );
+    await session.assertHealthy('Text Compare Command Palette');
+    await page.keyboard.press('Escape');
+    await palette.waitFor({ state: 'hidden' });
+    await session.assertHealthy('Text Compare after closing palette');
+  } finally {
+    await session.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4: 3-Way Text Merge
+// ---------------------------------------------------------------------------
+async function scenarioTextMerge({ browser, baseUrl, viewport }) {
+  const session = await createCleanPage(browser, baseUrl, viewport);
+  const { page } = session;
+  try {
+    await launchHomeDemo(page, 'textMerge');
+    const mergeLayout = page.locator('.merge-layout');
+    await mergeLayout.waitFor({ state: 'visible' });
+
+    // Verify Left, Base, Right panes and Merged output exist with real demo content
+    assert((await mergeLayout.locator('.mh-pane.left').count()) > 0, 'Left merge pane should render');
+    assert((await mergeLayout.locator('.mh-pane.base').count()) > 0, 'Base merge pane should render');
+    assert((await mergeLayout.locator('.mh-pane.right').count()) > 0, 'Right merge pane should render');
+
+    const fullMergeText = await mergeLayout.innerText();
+    assert(fullMergeText.includes('order-engine-cn'), 'Left pane should contain order-engine-cn');
+    assert(fullMergeText.includes('order-engine'), 'Base pane should contain order-engine');
+    assert(fullMergeText.includes('maxConnections'), 'Merged output should include maxConnections');
+
+    // Verify conflict hunk exists and Next/Prev Conflict jump highlights it
+    const conflictHunks = mergeLayout.locator('.merge-hunk-block.mk-conflict');
+    const conflictCount = await conflictHunks.count();
+    assert(conflictCount >= 1, `Expected >= 1 conflict hunk in 3-way merge demo, got ${conflictCount}`);
+
+    const toolbar = page.locator('.session-view:visible .session-toolbar');
+    const nextConflictBtn = toolbar.locator('button.btn.sm', { hasText: /下一冲突|Next Conflict/i }).first();
+    const prevConflictBtn = toolbar.locator('button.btn.sm', { hasText: /上一冲突|Prev Conflict/i }).first();
+    await nextConflictBtn.click();
+    await page.waitForTimeout(80);
+    assert(
+      (await mergeLayout.locator('.merge-hunk-block.merge-hunk-active').count()) === 1,
+      'Next Conflict should activate a conflict hunk',
+    );
+    await prevConflictBtn.click();
+    await page.waitForTimeout(80);
+    assert(
+      (await mergeLayout.locator('.merge-hunk-block.merge-hunk-active').count()) === 1,
+      'Prev Conflict should keep an active conflict hunk',
+    );
+
+    // Resolve the first conflict with Take Left and verify resolved class updates
+    const takeLeftBtn = conflictHunks.first().locator('.mh-actions button', { hasText: /采用左侧|Take Left/i }).first();
+    await takeLeftBtn.click();
+    await page.waitForTimeout(80);
+    assert(
+      (await conflictHunks.first().evaluate((el) => el.classList.contains('resolved'))) === true,
+      'Conflict hunk should be marked resolved after Take Left',
+    );
+
+    await session.assertHealthy('3-Way Text Merge');
+  } finally {
+    await session.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5: Table, Picture, Hex & Patch Views
+// ---------------------------------------------------------------------------
+async function scenarioMultiModes({ browser, baseUrl, viewport }) {
+  const session = await createCleanPage(browser, baseUrl, viewport);
+  const { page } = session;
+  try {
+    // 5A. Table Compare: open via More Modes menu + load built-in demo
+    await openModeFromMoreMenu(page, /表格比较|Table Compare/i);
+    await session.assertHealthy('Table Compare empty tab via More Modes');
+    await runPaletteCommand(page, 'demo:tableCompare');
+    const tblStats = page.locator('.session-view:visible .tbl-stats');
+    await tblStats.waitFor({ state: 'visible' });
+    const tblRows = page.locator('.session-view:visible .t-row');
+    await tblRows.first().waitFor({ state: 'visible' });
+    assert((await tblRows.count()) >= 4, `Expected >= 4 table diff rows, got ${await tblRows.count()}`);
+    assert((await tblStats.innerText()).includes('CD-101') === false, 'Stats bar should render numeric summaries');
+    const tblCanvasText = await page.locator('.session-view:visible .tbl-canvas').innerText();
+    assert(tblCanvasText.includes('CD-101') && tblCanvasText.includes('CD-102'), 'Table demo should render SKU rows');
+    await session.assertHealthy('Table Compare demo');
+
+    // 5B. Picture Compare: open via More Modes menu + load built-in demo
+    await openModeFromMoreMenu(page, /图片比较|Picture Compare/i);
+    await session.assertHealthy('Picture Compare empty tab via More Modes');
+    await runPaletteCommand(page, 'demo:pictureCompare');
+    const picStats = page.locator('.session-view:visible .pic-stats');
+    await picStats.waitFor({ state: 'visible' });
+    const stageImgs = page.locator('.session-view:visible img.stage-img');
+    await stageImgs.first().waitFor({ state: 'visible' });
+    const imgDimensions = await stageImgs.evaluateAll((imgs) =>
+      imgs.map((img) => ({ complete: img.complete, w: img.naturalWidth, h: img.naturalHeight })),
+    );
+    assert(imgDimensions.length >= 2, `Expected >= 2 rendered stage images, got ${imgDimensions.length}`);
+    for (const dim of imgDimensions) {
+      assert(dim.w > 0 && dim.h > 0, `Stage image failed to load (got ${dim.w}x${dim.h})`);
+    }
+    await session.assertHealthy('Picture Compare demo');
+
+    // 5C. Hex Compare: open via More Modes menu + load built-in demo
+    await openModeFromMoreMenu(page, /十六进制|Hex Compare/i);
+    await session.assertHealthy('Hex Compare empty tab via More Modes');
+    await runPaletteCommand(page, 'demo:hexCompare');
+    const hexScroll = page.locator('.session-view:visible .hex-scroll');
+    await hexScroll.waitFor({ state: 'visible' });
+    const hexRows = page.locator('.session-view:visible .hex-row:not(.header)');
+    assert((await hexRows.count()) >= 10, `Expected >= 10 hex rows, got ${await hexRows.count()}`);
+    const diffBytes = await page.locator('.session-view:visible .hx-b.diff').count();
+    assert(diffBytes > 0, `Expected differing hex bytes highlighted, got ${diffBytes}`);
+    await page.locator('.session-view:visible .hex-subbar').waitFor({ state: 'visible' });
+    await session.assertHealthy('Hex Compare demo');
+
+    // 5D. Patch Apply: open via More Modes menu + click built-in Sample button
+    await openModeFromMoreMenu(page, /补丁应用|Apply Patch/i);
+    const patchToolbar = page.locator('.session-view:visible .session-toolbar');
+    await patchToolbar.waitFor({ state: 'visible' });
+    const sampleBtn = patchToolbar.locator('button.btn.sm', { hasText: /示例|Sample/i }).first();
+    await sampleBtn.click();
+    const paMetrics = page.locator('.session-view:visible .pa-metrics');
+    await paMetrics.waitFor({ state: 'visible' });
+    const paPills = await page.locator('.session-view:visible .pa-side-pills').innerText();
+    assert(paPills.includes('✓'), `Patch Apply should report applied hunks (got "${paPills}")`);
+    await session.assertHealthy('Patch Apply demo');
+  } finally {
+    await session.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6: Git Workbench & Remote Compare
+// ---------------------------------------------------------------------------
+async function scenarioGitAndRemote({ browser, baseUrl, viewport }) {
+  // 6A. Git Workbench in clean browser mode
+  const gitSession = await createCleanPage(browser, baseUrl, viewport);
+  try {
+    const { page } = gitSession;
+    await openModeFromMoreMenu(page, /Git/i);
+    await page.locator('.session-view:visible .git-vcs-topbar').waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('Git Workbench empty view via More Modes');
+
+    await launchHomeDemo(page, 'gitCompare');
+    const gitRoot = page.locator('.session-view:visible.git-workbench');
+    await gitRoot.waitFor({ state: 'visible' });
+    const fileRows = gitRoot.locator('.git-file-row');
+    await fileRows.first().waitFor({ state: 'visible' });
+    const fileCount = await fileRows.count();
+    assert(fileCount >= 2, `Expected >= 2 changed files in Git demo, got ${fileCount}`);
+    await gitRoot.locator('.git-summary-pills').waitFor({ state: 'visible' });
+
+    // Switch sidebar tab to Commits and back to Files
+    const commitsTab = gitRoot.locator('.git-stab').nth(1);
+    await commitsTab.click();
+    await page.waitForTimeout(100);
+    assert(await gitRoot.locator('.git-search-input').isVisible(), 'Git Commits search box should be visible');
+    await gitRoot.locator('.git-stab').nth(0).click();
+    await fileRows.first().waitFor({ state: 'visible' });
+
+    await gitSession.assertHealthy('Git Workbench demo');
+  } finally {
+    await gitSession.dispose();
+  }
+
+  // 6B. Remote Compare modal (desktop IPC runtime check for protocol selector)
+  const remoteSession = await createCleanPage(browser, baseUrl, viewport, {
+    desktopTauriMock: true,
+  });
+  try {
+    const { page } = remoteSession;
+    await openModeFromMoreMenu(page, /远程对比|Remote Compare/i);
+    const modal = page.locator('.cd-rem-card[role="dialog"]');
+    await modal.waitFor({ state: 'visible' });
+
+    const protoSelect = modal.locator('[data-testid="remote-protocol-select"]');
+    await protoSelect.waitFor({ state: 'visible' });
+    const options = await protoSelect.locator('option').evaluateAll((els) => els.map((o) => o.value));
+    const expectedProtocols = [
+      'ftp',
+      'ftps',
+      'sftp',
+      'webdav',
+      's3',
+      'oneDrive',
+      'dropbox',
+      'googleDrive',
+      'aliyunDrive',
+      'baiduNetdisk',
+    ];
+    for (const expected of expectedProtocols) {
+      assert(options.includes(expected), `Remote protocol selector missing "${expected}" (got ${options.join(', ')})`);
+    }
+    assert(options.length === 10, `Expected 10 remote protocols, got ${options.length}`);
+
+    const portInput = modal.locator('.cd-rem-form input[type="number"]');
+    assert((await portInput.inputValue()) === '22', 'Default SFTP port should be 22');
+
+    // v1.7.0 Cloud Drives: select oneDrive -> access token, API endpoint & drive ID appear
+    await protoSelect.selectOption('oneDrive');
+    await modal.locator('[data-testid="remote-cloud-access-token"]').waitFor({ state: 'visible' });
+    await modal.locator('[data-testid="remote-cloud-api-endpoint"]').waitFor({ state: 'visible' });
+    await modal.locator('[data-testid="remote-cloud-drive-id"]').waitFor({ state: 'visible' });
+    await remoteSession.assertHealthy('Remote Compare modal OneDrive cloud protocol');
+
+    // v1.7.0 Remote-to-Remote Resumable Sync tab
+    await modal.locator('[data-testid="btn-r2r-sync-tab"]').click();
+    const r2rPanel = modal.locator('[data-testid="r2r-sync-panel"]');
+    await r2rPanel.waitFor({ state: 'visible' });
+    await r2rPanel.locator('[data-testid="r2r-source-select"]').waitFor({ state: 'visible' });
+    await r2rPanel.locator('[data-testid="r2r-target-select"]').waitFor({ state: 'visible' });
+    await r2rPanel.locator('[data-testid="r2r-direction-select"]').waitFor({ state: 'visible' });
+    await maybeCaptureDesktopScreenshot(page, viewport, 'v170-remote-cloud-r2r.png');
+    await remoteSession.assertHealthy('Remote Compare modal R2R sync tab');
+
+    // Switch back to Profiles tab & verify S3 / FTP / SFTP port switching
+    await modal.locator('[data-testid="btn-remote-profiles-tab"]').click();
+    await protoSelect.waitFor({ state: 'visible' });
+    await protoSelect.selectOption('s3');
+    assert((await portInput.inputValue()) === '443', 'S3 port should switch to 443');
+    assert(
+      await modal.locator('.cd-rem-form input[placeholder="my-releases-bucket"]').isVisible(),
+      'S3 bucket field should appear when S3 protocol is selected',
+    );
+
+    await protoSelect.selectOption('ftp');
+    assert((await portInput.inputValue()) === '21', 'FTP port should switch to 21');
+
+    await protoSelect.selectOption('sftp');
+    assert((await portInput.inputValue()) === '22', 'SFTP port should switch back to 22');
+
+    await remoteSession.assertHealthy('Remote Compare modal');
+
+    // Close modal cleanly
+    await modal.locator('.cd-rem-head button').click();
+    await modal.waitFor({ state: 'hidden' });
+    await remoteSession.assertHealthy('Remote Compare modal closed');
+  } finally {
+    await remoteSession.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 7: Preferences, Theme & 17-Locale i18n (including RTL Arabic!)
+// ---------------------------------------------------------------------------
+async function scenarioThemeI18nPreferences({ browser, baseUrl, viewport }) {
+  const session = await createCleanPage(browser, baseUrl, viewport);
+  const { page } = session;
+  try {
+    // 7A. Theme switching: Light -> Dark -> Eyecare -> Light
+    const getTheme = () => page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+
+    await runPaletteCommand(page, 'theme:light');
+    await page.waitForTimeout(80);
+    assert((await getTheme()) === 'light', `Expected theme "light", got "${await getTheme()}"`);
+    await assertNoHorizontalOverflow(page, 'Theme light');
+
+    await runPaletteCommand(page, 'theme:dark');
+    await page.waitForTimeout(80);
+    assert((await getTheme()) === 'dark', `Expected theme "dark", got "${await getTheme()}"`);
+    await assertNoHorizontalOverflow(page, 'Theme dark');
+
+    await runPaletteCommand(page, 'theme:eyecare');
+    await page.waitForTimeout(80);
+    assert((await getTheme()) === 'eyecare', `Expected theme "eyecare", got "${await getTheme()}"`);
+    await assertNoHorizontalOverflow(page, 'Theme eyecare');
+
+    await runPaletteCommand(page, 'theme:light');
+    await page.waitForTimeout(80);
+    assert((await getTheme()) === 'light', `Expected theme restored to "light", got "${await getTheme()}"`);
+
+    // 7B. 17-Locale menu & RTL Arabic verification: zh-CN -> en -> ar (dir=rtl) -> zh-CN
+    const localeBtn = page.locator('.wb-locale-wrap > button');
+    await localeBtn.click();
+    const localeMenu = page.locator('.wb-locale-menu');
+    await localeMenu.waitFor({ state: 'visible' });
+    const localeItemCount = await localeMenu.locator('.wb-locale-item').count();
+    assert(localeItemCount === 17, `Expected 17 locales in switcher menu, got ${localeItemCount}`);
+
+    // Select zh-CN
+    await localeMenu.locator('.wb-locale-item', { hasText: '简体中文' }).click();
+    await page.waitForTimeout(120);
+    let docAttrs = await page.evaluate(() => ({
+      lang: document.documentElement.getAttribute('lang'),
+      dir: document.documentElement.dir,
+    }));
+    assert(docAttrs.lang === 'zh-CN' && docAttrs.dir === 'ltr', `Expected zh-CN/ltr, got ${JSON.stringify(docAttrs)}`);
+
+    // Switch to en
+    await localeBtn.click();
+    await localeMenu.waitFor({ state: 'visible' });
+    await localeMenu.locator('.wb-locale-item', { hasText: 'English' }).click();
+    await page.waitForTimeout(150);
+    docAttrs = await page.evaluate(() => ({
+      lang: document.documentElement.getAttribute('lang'),
+      dir: document.documentElement.dir,
+    }));
+    assert(docAttrs.lang === 'en' && docAttrs.dir === 'ltr', `Expected en/ltr, got ${JSON.stringify(docAttrs)}`);
+    await assertNoHorizontalOverflow(page, 'Locale en');
+
+    // Switch to ar (Arabic) -> verify RTL direction!
+    await localeBtn.click();
+    await localeMenu.waitFor({ state: 'visible' });
+    await localeMenu.locator('.wb-locale-item', { hasText: 'العربية' }).click();
+    await page.waitForTimeout(200);
+    docAttrs = await page.evaluate(() => ({
+      lang: document.documentElement.getAttribute('lang'),
+      dir: document.documentElement.dir,
+    }));
+    assert(docAttrs.lang === 'ar' && docAttrs.dir === 'rtl', `Expected ar/rtl, got ${JSON.stringify(docAttrs)}`);
+    await session.assertHealthy('Locale ar (RTL)');
+
+    // Switch back to zh-CN -> verify LTR restored
+    await localeBtn.click();
+    await localeMenu.waitFor({ state: 'visible' });
+    await localeMenu.locator('.wb-locale-item', { hasText: '简体中文' }).click();
+    await page.waitForTimeout(150);
+    docAttrs = await page.evaluate(() => ({
+      lang: document.documentElement.getAttribute('lang'),
+      dir: document.documentElement.dir,
+    }));
+    assert(docAttrs.lang === 'zh-CN' && docAttrs.dir === 'ltr', `Expected zh-CN/ltr restored, got ${JSON.stringify(docAttrs)}`);
+
+    // 7C. Preferences Modal: check all 3 tabs + Legal/Terms sub-tabs
+    const prefsBtn = page.locator('.wb-topbar-utils button[aria-label*="偏好"], .wb-topbar-utils button[aria-label*="Preferences"]').first();
+    await prefsBtn.click();
+    const prefsModal = page.locator('.modal-prefs[role="dialog"]');
+    await prefsModal.waitFor({ state: 'visible' });
+
+    const prefTabs = prefsModal.locator('.pref-tabs-bar .pref-tab-btn');
+    assert((await prefTabs.count()) === 3, `Expected 3 Preferences tabs, got ${await prefTabs.count()}`);
+
+    // Tab 1: General & Display
+    assert(await prefsModal.locator('.pref-grid-2 select').first().isVisible(), 'General tab locale/theme selects should be visible');
+    await session.assertHealthy('Preferences Tab 1 (General)');
+
+    // Tab 2: Updates & Integration (including v1.7.0 One-Click IDE & VCS Integration Wizard)
+    await prefTabs.nth(1).click();
+    await page.waitForTimeout(80);
+    assert(
+      (await prefTabs.nth(1).getAttribute('aria-selected')) === 'true',
+      'Updates & Integration tab should become active',
+    );
+    await prefsModal.locator('[data-testid="ide-vcs-wizard"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('Preferences Tab 2 (Updates & Integration + IDE/VCS Wizard)');
+
+    // Tab 3: Privacy & Terms (Legal) + sub-tabs
+    await prefTabs.nth(2).click();
+    await page.waitForTimeout(80);
+    const legalBox = prefsModal.locator('.harmony-legal-box');
+    await legalBox.waitFor({ state: 'visible' });
+    const legalSubTabs = legalBox.locator('.harmony-legal-tabs button');
+    const subTabCount = await legalSubTabs.count();
+    assert(subTabCount === 4, `Expected 4 legal sub-tabs (Privacy/Terms/Summary/Notices), got ${subTabCount}`);
+
+    for (let i = 0; i < subTabCount; i++) {
+      await legalSubTabs.nth(i).click();
+      await page.waitForTimeout(50);
+      const legalText = (await legalBox.locator('.harmony-legal-scroll').innerText()).trim();
+      assert(legalText.length > 40, `Legal sub-tab #${i} rendered unexpectedly short text (${legalText.length} chars)`);
+    }
+    await session.assertHealthy('Preferences Tab 3 (Legal & Terms)');
+
+    // Close Preferences cleanly
+    await prefsModal.locator('.modal-header button.btn.ghost').click();
+    await prefsModal.waitFor({ state: 'hidden' });
+    await session.assertHealthy('After closing Preferences');
+
+    // 7D. About Modal: verify v1.7.0 Enterprise Floating Seats & Signed CRL panel renders cleanly
+    const aboutBtn = page.locator('.wb-topbar-utils button').last();
+    await aboutBtn.click();
+    const aboutModal = page.locator('.modal-card[role="dialog"]');
+    await aboutModal.waitFor({ state: 'visible' });
+    await aboutModal.locator('[data-testid="enterprise-seat-panel"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('About Modal (Enterprise Seat Panel)');
+    await aboutModal.locator('.modal-header button.btn.ghost').click();
+    await aboutModal.waitFor({ state: 'hidden' });
+    await session.assertHealthy('After closing About Modal');
+  } finally {
+    await session.dispose();
+  }
+}
+
+export const E2E_SCENARIOS = [
+  { id: 'home-workbench', name: 'Home Workbench (Quick Start, Sidebar & Demos)', run: scenarioHomeWorkbench },
+  { id: 'folder-compare', name: 'Folder Compare (Diff Rows, Pills, Search & Modals)', run: scenarioFolderCompare },
+  { id: 'text-compare', name: 'Text Compare (Diff Nav, Rules, Format & Ctrl+K)', run: scenarioTextCompare },
+  { id: 'text-merge', name: '3-Way Text Merge (Left/Base/Right/Merged & Conflicts)', run: scenarioTextMerge },
+  { id: 'multi-modes', name: 'Table, Picture, Hex & Patch Views (More Modes + Demos)', run: scenarioMultiModes },
+  { id: 'git-and-remote', name: 'Git Workbench & Remote Compare Protocol Selector', run: scenarioGitAndRemote },
+  { id: 'theme-i18n-prefs', name: 'Preferences (3 Tabs + Legal), Themes & 17-Locale RTL', run: scenarioThemeI18nPreferences },
+];
+
+export const E2E_VIEWPORTS = [
+  { id: 'desktop', label: '1280x800', width: 1280, height: 800 },
+  { id: 'narrow', label: '900x700', width: 900, height: 700 },
+];

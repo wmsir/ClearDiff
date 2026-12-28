@@ -1,0 +1,21 @@
+{
+  "rich_contract.docx": {
+    "plainExact": "第一条 服务与付款条款\n甲方须于 15个工作日 内付款\n新违约金10%\n费用汇总\t备注\n软件授权\t79元\n\n--- Headers ---\nCONFIDENTIAL CONTRACT",
+    "richExact": "[H1] [Align: center, indent=24pt] [Style: bold, font=SimSun, size=12pt, color=#C00000] 第一条 服务与付款条款\n甲方须于 [Style: bold, italic, underline, color=#0055AA] 15个工作日 [/Style] 内付款\n[Style: bold] 新违约金10%\n[colspan=2] 费用汇总\t[vMerge=start] 备注\n软件授权\t79元\t[vMerge=cont]\n\n--- Headers ---\nCONFIDENTIAL CONTRACT\n\n--- Embedded Media ---\n[Media] word/media/logo.png (69B, sha256=567e3611094b5371)\n[Media] word/media/seal.png (69B, sha256=7a5b9edb4bb7250b)",
+    "mustNotContain": [
+      "旧违约金30%"
+    ]
+  },
+  "rich_slides.pptx": {
+    "plainExact": "Q4 Contract Review\n[Notes] Verify redline approval.\nMerged Header\tOwner\nPhase 1\tDone",
+    "richExact": "[H1] [Align: center, indent=24pt] [Style: bold, font=Arial, size=18pt, color=#1D4ED8] Q4 Contract Review\n[Notes] Verify redline approval.\n[colspan=2] Merged Header\t[vMerge=start] Owner\nPhase 1\tDone\t[vMerge=cont]\n\n--- Embedded Media ---\n[Media] ppt/media/chart1.png (69B, sha256=06ccd7de662e3da7)"
+  },
+  "encrypted_sample.pdf": {
+    "expectError": true,
+    "expectEncrypted": true
+  },
+  "malformed_sample.pdf": {
+    "expectError": true,
+    "expectEncrypted": false
+  }
+}

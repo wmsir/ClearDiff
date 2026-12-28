@@ -7,14 +7,27 @@ import path from 'node:path';
 
 import {
   COMMERCIAL_PLANS,
+  CRL_PREFIX,
   FWPT_SUITE_PRODUCT_ID,
+  SEAT_LEASE_PREFIX,
+  buildSignedCrl,
   createLicenseServer,
   generateEd25519Keypair,
   isFwptSuiteCode,
   parseFwptExpiryMs,
   verifyLicenseToken,
   verifyRevocationAttestation,
+  verifySeatLeaseToken,
+  verifySignedCrl,
 } from './license_server.mjs';
+import {
+  dispatchEInvoiceIssuance,
+  isEInvoiceConfigured,
+  loadEInvoiceConfig,
+  signEInvoiceRequest,
+  validateEInvoiceEndpointUrl,
+  verifyEInvoiceWebhookSignature,
+} from './einvoice_adapter.mjs';
 import { signAlipayRsa2 } from './payment_gateways.mjs';
 
 async function startTempServer() {
@@ -1365,6 +1378,596 @@ test('Pass 2 security hardening: proto-pollution, XFF right-to-left, licenseId t
       body: paidBody,
     });
     assert.equal(resurrect.status, 409);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('floating seat pool: checkout, 409 exhaustion with redacted summary, heartbeat renewal, authenticated release, expiry GC, and admin revoke-device', async () => {
+  const dir = makeTempDir();
+  const kp = generateEd25519Keypair();
+  const pubObj = crypto.createPublicKey(kp.publicKeyPem);
+  const adminToken = 'seat-admin-secret';
+  const { server } = createLicenseServer({
+    dataDir: dir,
+    privateKeyPem: kp.privateKeyPem,
+    adminToken,
+    floatingLeaseMs: 250,
+    disableRateLimit: true,
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const adminHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` };
+
+  try {
+    // Issue a 2-seat team license
+    const issued = await (
+      await fetch(`${baseUrl}/api/v1/license/issue`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ edition: 'team', licensee: 'Floating Pool Corp', seats: 2 }),
+      })
+    ).json();
+    assert.equal(issued.ok, true);
+
+    // 1. Device A checks out a floating seat via licenseToken
+    const coA = await (
+      await fetch(`${baseUrl}/api/v1/seats/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          licenseToken: issued.token,
+          deviceId: 'workstation-alice-001',
+          deviceName: 'Alice Desktop',
+          appVersion: '1.6.3',
+          mode: 'floating',
+        }),
+      })
+    ).json();
+    assert.equal(coA.ok, true);
+    assert.ok(coA.leaseId.startsWith('CD-LEASE-'));
+    assert.ok(coA.leaseToken.startsWith(`${SEAT_LEASE_PREFIX}.`));
+    assert.equal(coA.seatsTotal, 2);
+    assert.equal(coA.seatsUsed, 1);
+    assert.ok(coA.expiresAt > Date.now());
+    assert.ok(coA.heartbeatIntervalSec >= 1);
+    assert.match(coA.signatureHex, /^[0-9a-f]{128}$/);
+
+    // Verify signed seat lease token offline with Ed25519 public key
+    const leaseVerified = verifySeatLeaseToken(coA.leaseToken, pubObj);
+    assert.equal(leaseVerified.valid, true);
+    assert.equal(leaseVerified.payload.licenseId, issued.licenseId);
+    assert.equal(leaseVerified.payload.deviceId, 'workstation-alice-001');
+
+    // 2. Device B checks out seat 2 via activationCode in fixed mode
+    const coB = await (
+      await fetch(`${baseUrl}/api/v1/seats/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          activationCode: issued.licenseCode,
+          deviceId: 'workstation-bob-002',
+          deviceName: 'Bob MacBook',
+          appVersion: '1.6.3',
+          mode: 'fixed',
+        }),
+      })
+    ).json();
+    assert.equal(coB.ok, true);
+    assert.equal(coB.seatsUsed, 2);
+    assert.equal(coB.expiresAt, 0);
+    assert.equal(coB.heartbeatIntervalSec, 0);
+
+    // 3. Device C is rejected with HTTP 409 SEATS_EXHAUSTED + redacted activeDevices (no raw deviceId / leaseToken)
+    const coCRes = await fetch(`${baseUrl}/api/v1/seats/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        licenseToken: issued.token,
+        deviceId: 'workstation-charlie-003',
+        deviceName: 'Charlie Linux',
+        appVersion: '1.6.3',
+        mode: 'floating',
+      }),
+    });
+    assert.equal(coCRes.status, 409);
+    const coC = await coCRes.json();
+    assert.equal(coC.error, 'SEATS_EXHAUSTED');
+    assert.equal(coC.seatsTotal, 2);
+    assert.equal(coC.seatsUsed, 2);
+    assert.equal(coC.activeDevices.length, 2);
+    for (const dev of coC.activeDevices) {
+      assert.equal(dev.deviceId, undefined);
+      assert.equal(dev.leaseToken, undefined);
+      assert.ok(dev.deviceIdRedacted.includes('***'));
+    }
+
+    // 4. Heartbeat extends Device A's sliding expiry
+    await new Promise((r) => setTimeout(r, 80));
+    const hbA = await (
+      await fetch(`${baseUrl}/api/v1/seats/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ leaseToken: coA.leaseToken, deviceId: 'workstation-alice-001' }),
+      })
+    ).json();
+    assert.equal(hbA.ok, true);
+    assert.ok(hbA.expiresAt > coA.expiresAt);
+    assert.equal(hbA.seatsTotal, 2);
+    assert.equal(hbA.seatsUsed, 2);
+
+    // 5. Status endpoint: license token gets redacted summary, admin gets full deviceIds
+    const unauthStatus = await fetch(`${baseUrl}/api/v1/seats/status?licenseId=${issued.licenseId}`);
+    assert.equal(unauthStatus.status, 401);
+
+    const userStatus = await (
+      await fetch(`${baseUrl}/api/v1/seats/status`, {
+        headers: { 'X-License-Token': issued.token, 'X-Device-Id': 'workstation-alice-001' },
+      })
+    ).json();
+    assert.equal(userStatus.ok, true);
+    assert.equal(userStatus.seatsTotal, 2);
+    assert.equal(userStatus.seatsUsed, 2);
+    assert.equal(userStatus.seatsAvailable, 0);
+    assert.equal(userStatus.activeDevices.every((d) => d.deviceId === undefined), true);
+    assert.equal(userStatus.activeDevices.some((d) => d.isSelf === true), true);
+
+    const adminStatus = await (
+      await fetch(`${baseUrl}/api/v1/seats/status?licenseId=${issued.licenseId}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json();
+    assert.equal(adminStatus.ok, true);
+    assert.equal(adminStatus.activeDevices.some((d) => d.deviceId === 'workstation-bob-002'), true);
+
+    // 6. Unauthorized stranger cannot release Device A's seat (neither without auth nor with Device B's leaseToken)
+    const badRel1 = await fetch(`${baseUrl}/api/v1/seats/release`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ licenseId: issued.licenseId, deviceId: 'workstation-alice-001' }),
+    });
+    assert.equal(badRel1.status, 401);
+
+    const badRel2 = await fetch(`${baseUrl}/api/v1/seats/release`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        licenseId: issued.licenseId,
+        deviceId: 'workstation-alice-001',
+        leaseToken: coB.leaseToken,
+      }),
+    });
+    assert.equal(badRel2.status, 403);
+
+    // 7. Waiting past Device A's floating TTL automatically garbage-collects Device A while keeping fixed Device B!
+    await new Promise((r) => setTimeout(r, 290));
+    const coCAfterGc = await (
+      await fetch(`${baseUrl}/api/v1/seats/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          licenseToken: issued.token,
+          deviceId: 'workstation-charlie-003',
+          deviceName: 'Charlie Linux',
+          appVersion: '1.6.3',
+          mode: 'floating',
+        }),
+      })
+    ).json();
+    assert.equal(coCAfterGc.ok, true);
+    assert.equal(coCAfterGc.seatsUsed, 2);
+
+    // Expired Device A heartbeat fails with 404 LEASE_NOT_FOUND
+    const staleHbA = await fetch(`${baseUrl}/api/v1/seats/heartbeat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leaseToken: hbA.leaseToken }),
+    });
+    assert.equal(staleHbA.status, 404);
+
+    // 8. Device C releases its own seat with its leaseToken
+    const relC = await (
+      await fetch(`${baseUrl}/api/v1/seats/release`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          licenseId: issued.licenseId,
+          deviceId: 'workstation-charlie-003',
+          leaseToken: coCAfterGc.leaseToken,
+        }),
+      })
+    ).json();
+    assert.equal(relC.ok, true);
+    assert.equal(relC.released, true);
+    assert.equal(relC.seatsUsed, 1);
+
+    // 9. Admin force-revokes fixed Device B from seat pool
+    const kickB = await (
+      await fetch(`${baseUrl}/api/v1/admin/seats/revoke-device`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ licenseId: issued.licenseId, deviceId: 'workstation-bob-002' }),
+      })
+    ).json();
+    assert.equal(kickB.ok, true);
+    assert.equal(kickB.revoked, true);
+    assert.equal(kickB.seatsUsed, 0);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Ed25519 signed CRL endpoint generates verifiable monotonic revocation lists and clears seat pools on revoke', async () => {
+  const ctx = await startTempServer();
+  const adminHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${ctx.adminToken}` };
+  try {
+    // 1. Initial empty CRL verifies cleanly
+    const health = await (await fetch(`${ctx.baseUrl}/healthz`)).json();
+    const crl1 = await (await fetch(`${ctx.baseUrl}/api/v1/license/crl`)).json();
+    assert.equal(crl1.ok, true);
+    assert.equal(crl1.version, 1);
+    assert.deepEqual(crl1.revokedLicenseIds, []);
+    assert.match(crl1.signatureHex, /^[0-9a-f]{128}$/);
+
+    const ver1Obj = verifySignedCrl(crl1, ctx.pubObj);
+    assert.equal(ver1Obj.valid, true);
+    const ver1Hex = verifySignedCrl(JSON.stringify(crl1), health.publicKeyHex);
+    assert.equal(ver1Hex.valid, true);
+
+    // 2. Issue two licenses, check out a floating seat on lic1, then revoke both
+    const lic1 = await (
+      await fetch(`${ctx.baseUrl}/api/v1/license/issue`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ licenseId: 'CD-LIC-ZZZ01', edition: 'team', licensee: 'Org Z', seats: 3 }),
+      })
+    ).json();
+    const lic2 = await (
+      await fetch(`${ctx.baseUrl}/api/v1/license/issue`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ licenseId: 'CD-LIC-AAA02', edition: 'proLifetime', licensee: 'User A', seats: 1 }),
+      })
+    ).json();
+
+    const co = await (
+      await fetch(`${ctx.baseUrl}/api/v1/seats/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ licenseToken: lic1.token, deviceId: 'dev-crl-test-1', mode: 'floating' }),
+      })
+    ).json();
+    assert.equal(co.ok, true);
+
+    await fetch(`${ctx.baseUrl}/api/v1/license/revoke`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ licenseId: lic1.licenseId, reason: 'chargeback' }),
+    });
+    await fetch(`${ctx.baseUrl}/api/v1/license/revoke`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ licenseId: lic2.licenseId, reason: 'refund' }),
+    });
+
+    // Heartbeat on revoked license fails with 403 LICENSE_REVOKED
+    const hbRevoked = await fetch(`${ctx.baseUrl}/api/v1/seats/heartbeat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ leaseToken: co.leaseToken }),
+    });
+    assert.equal(hbRevoked.status, 403);
+    assert.equal((await hbRevoked.json()).error, 'LICENSE_REVOKED');
+
+    // 3. Updated CRL has version > 1, sorted IDs, and valid Ed25519 signature matching canonical format
+    const crl2 = await (await fetch(`${ctx.baseUrl}/api/v1/license/crl`)).json();
+    assert.equal(crl2.version, 3);
+    assert.deepEqual(crl2.revokedLicenseIds, ['CD-LIC-AAA02', 'CD-LIC-ZZZ01']);
+    assert.equal(verifySignedCrl(crl2, health.publicKeyHex).valid, true);
+
+    // Cross-verify exact canonical input byte-for-byte with Rust client expectation
+    const canonical = `${CRL_PREFIX}\n${crl2.version}\n${crl2.generatedAt}\n${crl2.revokedLicenseIds.join('\n')}`;
+    const rawOk = crypto.verify(
+      null,
+      Buffer.from(canonical, 'utf8'),
+      ctx.pubObj,
+      Buffer.from(crl2.signatureHex, 'hex'),
+    );
+    assert.equal(rawOk, true);
+
+    // 4. Tampering CRL payload fails signature verification
+    const tampered = { ...crl2, revokedLicenseIds: ['CD-LIC-AAA02'] };
+    assert.equal(verifySignedCrl(tampered, ctx.pubObj).valid, false);
+    const tamperedVer = { ...crl2, version: 99 };
+    assert.equal(verifySignedCrl(tamperedVer, ctx.pubObj).valid, false);
+
+    // Direct helper smoke check
+    const kp2 = generateEd25519Keypair();
+    const directCrl = buildSignedCrl(['B', 'A', 'A'], 5, crypto.createPrivateKey(kp2.privateKeyPem), 1_800_000_000_000);
+    assert.deepEqual(directCrl.revokedLicenseIds, ['A', 'B']);
+    assert.equal(verifySignedCrl(directCrl, kp2.publicKeyHex).valid, true);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('e-invoice adapter: SSRF validation, manual fallback when unconfigured, external HTTP dispatch, and HMAC webhook issuance', async () => {
+  // 1. Unit checks for SSRF protection and config loader
+  assert.equal(isEInvoiceConfigured(loadEInvoiceConfig({}, {})), false);
+  assert.equal(validateEInvoiceEndpointUrl('https://einvoice.provider.example/v1/issue').ok, true);
+  assert.equal(validateEInvoiceEndpointUrl('http://127.0.0.1:8080/issue').ok, false);
+  assert.equal(validateEInvoiceEndpointUrl('https://169.254.169.254/latest/meta-data').ok, false);
+  assert.equal(validateEInvoiceEndpointUrl('https://10.0.0.5/issue').ok, false);
+  assert.equal(validateEInvoiceEndpointUrl('https://localhost/issue').ok, false);
+  assert.equal(validateEInvoiceEndpointUrl('https://[::1]/issue').ok, false);
+  assert.equal(validateEInvoiceEndpointUrl('https://user:pass@einvoice.provider.example/issue').ok, false);
+  assert.equal(validateEInvoiceEndpointUrl('http://einvoice.provider.example/issue').ok, false);
+
+  // DNS rebinding to private IP is blocked cleanly without throwing
+  const rebindRes = await dispatchEInvoiceIssuance(
+    {
+      invoiceRequestId: 'CDINV-TEST1',
+      orderId: 'CDORD-TEST1',
+      invoiceType: 'enterprise_normal',
+      title: '测试企业',
+      taxId: '91000000MA00000001',
+      receiverEmail: 'fin@example.com',
+      amountFen: 19900,
+    },
+    { orderId: 'CDORD-TEST1', amountFen: 19900, planName: 'Team', quantity: 1 },
+    {
+      apiUrl: 'https://rebind.evil.example/v1/issue',
+      apiKey: 'key-1',
+      hmacSecret: 'sec-1',
+      sellerTaxId: '91310000MA12345678',
+      timeoutMs: 2000,
+    },
+    {
+      resolveDns: true,
+      dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }],
+      fetchImpl: async () => {
+        throw new Error('fetch should not be called when DNS resolves to private IP');
+      },
+    },
+  );
+  assert.equal(rebindRes.mode, 'pending_manual');
+  assert.equal(rebindRes.dispatched, false);
+  assert.match(rebindRes.error || '', /SSRF blocked/);
+
+  // 2. Manual fallback when unconfigured on live server
+  const ctxManual = await startTempServer();
+  try {
+    const h = await (await fetch(`${ctxManual.baseUrl}/healthz`)).json();
+    assert.equal(h.einvoice, 'pending_manual');
+    const ord = await (
+      await fetch(`${ctxManual.baseUrl}/api/v1/orders/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planId: 'pro_lifetime', payChannel: 'alipay', licenseeName: 'Manual Inv', contactEmail: 'm@example.com' }),
+      })
+    ).json();
+    await fetch(`${ctxManual.baseUrl}/api/v1/orders/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ctxManual.adminToken}` },
+      body: JSON.stringify({ orderId: ord.order.orderId }),
+    });
+    const reqManual = await (
+      await fetch(`${ctxManual.baseUrl}/api/v1/invoices/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Order-Token': ord.orderToken },
+        body: JSON.stringify({ orderId: ord.order.orderId, invoiceType: 'personal', title: 'Manual Inv', receiverEmail: 'm@example.com' }),
+      })
+    ).json();
+    assert.equal(reqManual.ok, true);
+    assert.equal(reqManual.invoice.status, 'requested');
+    assert.equal(reqManual.invoice.providerMode, 'pending_manual');
+    assert.equal(reqManual.einvoice.mode, 'pending_manual');
+  } finally {
+    await ctxManual.close();
+  }
+
+  // 3. Configured external e-invoice provider (mocked HTTP) + HMAC webhook callback
+  const dir = makeTempDir();
+  const kp = generateEd25519Keypair();
+  const adminToken = 'einv-admin';
+  const einvoiceHmacSecret = 'einv-hmac-secret-xyz';
+  const outboundCalls = [];
+  let providerMode = 'async';
+
+  const mockFetch = async (url, init) => {
+    const rawBody = String(init?.body || '');
+    outboundCalls.push({ url: String(url), headers: init?.headers || {}, rawBody });
+    if (providerMode === 'error') {
+      return { ok: false, status: 502, json: async () => ({ message: 'upstream tax gateway busy' }) };
+    }
+    const parsed = JSON.parse(rawBody);
+    if (providerMode === 'sync') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: 'issued',
+          providerTaskId: `TASK-SYNC-${parsed.orderId}`,
+          invoiceNo: '26312000000999888777',
+          pdfUrl: 'https://cdn.einvoice.example/26312000000999888777.pdf',
+          ofdUrl: 'https://cdn.einvoice.example/26312000000999888777.ofd',
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 202,
+      json: async () => ({
+        status: 'processing',
+        providerTaskId: `TASK-ASYNC-${parsed.orderId}`,
+      }),
+    };
+  };
+
+  const { server } = createLicenseServer({
+    dataDir: dir,
+    privateKeyPem: kp.privateKeyPem,
+    adminToken,
+    fetchImpl: mockFetch,
+    disableRateLimit: true,
+    einvoice: {
+      apiUrl: 'https://api.einvoice.example/v1/invoices/issue',
+      apiKey: 'einv-key-001',
+      hmacSecret: einvoiceHmacSecret,
+      sellerTaxId: '91310000MA9999999X',
+      timeoutMs: 5000,
+    },
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const adminHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` };
+
+  try {
+    const health = await (await fetch(`${baseUrl}/healthz`)).json();
+    assert.equal(health.einvoice, 'external_api');
+
+    const createPaidOrder = async (name) => {
+      const created = await (
+        await fetch(`${baseUrl}/api/v1/orders/create`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ planId: 'team_seat', quantity: 2, payChannel: 'alipay', licenseeName: name, contactEmail: 'fin@corp.cn' }),
+        })
+      ).json();
+      await fetch(`${baseUrl}/api/v1/orders/confirm`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ orderId: created.order.orderId }),
+      });
+      return created;
+    };
+
+    // 3a. Async external dispatch + HMAC webhook callback
+    const ordAsync = await createPaidOrder('数电票异步企业');
+    const reqAsync = await (
+      await fetch(`${baseUrl}/api/v1/invoices/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Order-Token': ordAsync.orderToken },
+        body: JSON.stringify({
+          orderId: ordAsync.order.orderId,
+          invoiceType: 'enterprise_special',
+          title: '数电票异步科技有限公司',
+          taxId: '91110000MA00011122',
+          receiverEmail: 'fin@corp.cn',
+        }),
+      })
+    ).json();
+    assert.equal(reqAsync.ok, true);
+    assert.equal(reqAsync.invoice.status, 'processing');
+    assert.equal(reqAsync.invoice.providerMode, 'external_api');
+    assert.equal(reqAsync.invoice.providerTaskId, `TASK-ASYNC-${ordAsync.order.orderId}`);
+
+    // Verify outbound HMAC signature headers sent to provider
+    assert.equal(outboundCalls.length, 1);
+    const outCall = outboundCalls[0];
+    assert.equal(outCall.headers['X-Seller-Tax-Id'], '91310000MA9999999X');
+    const expectedOutSig = signEInvoiceRequest(
+      outCall.rawBody,
+      einvoiceHmacSecret,
+      outCall.headers['X-EInvoice-Timestamp'],
+      outCall.headers['X-EInvoice-Nonce'],
+    );
+    assert.equal(outCall.headers['X-EInvoice-Signature'], expectedOutSig);
+
+    // Bad webhook signature rejected with 401
+    const whPayload = JSON.stringify({
+      eventId: 'evt-einv-001',
+      status: 'issued',
+      providerTaskId: reqAsync.invoice.providerTaskId,
+      invoiceNo: '26312000000111222333',
+      pdfUrl: 'https://cdn.einvoice.example/26312000000111222333.pdf',
+      ofdUrl: 'https://cdn.einvoice.example/26312000000111222333.ofd',
+    });
+    const badWh = await fetch(`${baseUrl}/api/v1/webhooks/einvoice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-EInvoice-Signature': 'deadbeef' },
+      body: whPayload,
+    });
+    assert.equal(badWh.status, 401);
+
+    // Valid timestamped HMAC webhook auto-marks invoice issued with pdfUrl & ofdUrl
+    const tsNow = String(Math.floor(Date.now() / 1000));
+    const whSig = crypto
+      .createHmac('sha256', einvoiceHmacSecret)
+      .update(`${tsNow}.${whPayload}`, 'utf8')
+      .digest('hex');
+    assert.equal(
+      verifyEInvoiceWebhookSignature(
+        { 'x-einvoice-timestamp': tsNow, 'x-einvoice-signature': whSig },
+        whPayload,
+        { hmacSecret: einvoiceHmacSecret },
+      ).ok,
+      true,
+    );
+    const okWh = await fetch(`${baseUrl}/api/v1/webhooks/einvoice`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-EInvoice-Timestamp': tsNow,
+        'X-EInvoice-Signature': whSig,
+      },
+      body: whPayload,
+    });
+    assert.equal(okWh.status, 200);
+
+    const polledInv = await (
+      await fetch(`${baseUrl}/api/v1/invoices/${ordAsync.order.orderId}`, {
+        headers: { 'X-Order-Token': ordAsync.orderToken },
+      })
+    ).json();
+    assert.equal(polledInv.invoice.status, 'issued');
+    assert.equal(polledInv.invoice.invoiceNo, '26312000000111222333');
+    assert.equal(polledInv.invoice.pdfUrl, 'https://cdn.einvoice.example/26312000000111222333.pdf');
+    assert.equal(polledInv.invoice.ofdUrl, 'https://cdn.einvoice.example/26312000000111222333.ofd');
+    assert.equal(polledInv.invoice.downloadUrl, 'https://cdn.einvoice.example/26312000000111222333.pdf');
+
+    // 3b. Sync provider issuance immediately sets status=issued
+    providerMode = 'sync';
+    const ordSync = await createPaidOrder('数电票同步企业');
+    const reqSync = await (
+      await fetch(`${baseUrl}/api/v1/invoices/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Order-Token': ordSync.orderToken },
+        body: JSON.stringify({
+          orderId: ordSync.order.orderId,
+          invoiceType: 'enterprise_normal',
+          title: '数电票同步企业',
+          taxId: '91110000MA00033344',
+          receiverEmail: 'fin@corp.cn',
+        }),
+      })
+    ).json();
+    assert.equal(reqSync.invoice.status, 'issued');
+    assert.equal(reqSync.invoice.invoiceNo, '26312000000999888777');
+    assert.equal(reqSync.invoice.ofdUrl, 'https://cdn.einvoice.example/26312000000999888777.ofd');
+
+    // 3c. Upstream error degrades gracefully to pending_manual queue without failing 201
+    providerMode = 'error';
+    const ordFallback = await createPaidOrder('数电票降级企业');
+    const reqFallbackRes = await fetch(`${baseUrl}/api/v1/invoices/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Order-Token': ordFallback.orderToken },
+      body: JSON.stringify({
+        orderId: ordFallback.order.orderId,
+        invoiceType: 'enterprise_normal',
+        title: '数电票降级企业',
+        taxId: '91110000MA00055566',
+        receiverEmail: 'fin@corp.cn',
+      }),
+    });
+    assert.equal(reqFallbackRes.status, 201);
+    const reqFallback = await reqFallbackRes.json();
+    assert.equal(reqFallback.invoice.status, 'requested');
+    assert.equal(reqFallback.invoice.providerMode, 'pending_manual');
+    assert.equal(reqFallback.invoice.dispatchState, 'dispatch_failed');
+    assert.match(reqFallback.invoice.providerError || '', /502/);
   } finally {
     await new Promise((r) => server.close(r));
     fs.rmSync(dir, { recursive: true, force: true });

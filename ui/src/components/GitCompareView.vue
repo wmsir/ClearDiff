@@ -24,6 +24,36 @@ import {
   writeClipboardText,
 } from '../api/ipc';
 import { appConfirm } from '../composables/useAppDialog';
+import {
+  buildGitDirectoryTree,
+  classifyGitFileStatus,
+  collectAllTreeDirKeys,
+  collectOrderedTreeFiles,
+  countGitConflictsInFiles,
+  filterGitChangedFiles,
+  filterGitCommits,
+  findAncestorDirKeys,
+  flattenGitDirectoryTree,
+  formatRefBadge as formatGitRefBadgeHelper,
+  GIT_EMPTY_TREE_SHA,
+  hasUnsafeGitRelPath,
+  highlightRevisionLines,
+  isBranchRefIn,
+  isGitImagePath,
+  isVirtualRefName,
+  joinRepoPath,
+  parseGitUnifiedDiff,
+  parseRefPair,
+  pickDefaultRefs,
+  REF_INDEX,
+  REF_WORKING_TREE,
+  sanitizeRefSlug,
+  splitDirAndName,
+  type GitFileViewMode,
+  type GitFlatTreeRow,
+  type GitStatusFilter,
+  type GitTreeNode,
+} from '../composables/useGitDiffHelpers';
 import type {
   GitBlameLine,
   GitChangedFile,
@@ -67,11 +97,7 @@ export interface GitStatusEntry {
   isConflicted: boolean;
 }
 
-const REF_WORKING_TREE = 'WORKING_TREE';
-const REF_INDEX = 'INDEX';
-const GIT_EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const DEMO_GIT_MERGE_BASE_SHA = '7d21c034f8a12b6e9c0d1234567890abcdef0003';
-const RASTER_IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|ico|avif|tiff?)$/i;
 
 const DEFAULT_SIDEBAR_WIDTH = 312;
 const MIN_SIDEBAR_WIDTH = 220;
@@ -100,39 +126,11 @@ function gt(key: string): string {
   return t(key);
 }
 
-type StatusFilter = 'all' | 'modified' | 'added' | 'deleted' | 'renamed' | 'conflict';
+type StatusFilter = GitStatusFilter;
 type SidebarTab = 'files' | 'commits';
-type FileViewMode = 'tree' | 'flat';
-
-interface DirTreeNode {
-  kind: 'dir';
-  key: string;
-  label: string;
-  fileCount: number;
-  additions: number;
-  deletions: number;
-  hasConflict: boolean;
-  children: TreeNode[];
-}
-
-interface FileTreeNode {
-  kind: 'file';
-  key: string;
-  name: string;
-  dir: string;
-  file: GitChangedFile;
-  isConflict: boolean;
-}
-
-type TreeNode = DirTreeNode | FileTreeNode;
-
-interface FlatTreeRow {
-  kind: 'dir' | 'file';
-  key: string;
-  depth: number;
-  dirNode?: DirTreeNode;
-  fileNode?: FileTreeNode;
-}
+type FileViewMode = GitFileViewMode;
+type TreeNode = GitTreeNode;
+type FlatTreeRow = GitFlatTreeRow;
 
 const rootRef = ref<HTMLElement | null>(null);
 const sidebarScrollRef = ref<HTMLElement | null>(null);
@@ -341,17 +339,7 @@ function isMissingIpcCommandError(err: unknown): boolean {
 }
 
 function filterDemoCommits(list: GitCommitInfo[], query: string, maxCount: number): GitCommitInfo[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return list.slice(0, maxCount);
-  return list
-    .filter(
-      (c) =>
-        c.shortHash.toLowerCase().includes(q) ||
-        c.hash.toLowerCase().includes(q) ||
-        c.subject.toLowerCase().includes(q) ||
-        c.author.toLowerCase().includes(q),
-    )
-    .slice(0, maxCount);
+  return filterGitCommits(list, { query, maxCount });
 }
 
 async function compareGitRefsMergeBaseLocal(
@@ -547,41 +535,7 @@ async function refreshGitStatusEntries(repoRoot: string) {
   gitStatusEntries.value = entries;
 }
 
-// ---------- Ref Parsing & Three-Dot Helpers ----------
-
-interface ParsedRefPair {
-  left: string;
-  right: string;
-  threeDot: boolean;
-}
-
-function parseRefPair(raw: string): ParsedRefPair | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const triIdx = trimmed.indexOf('...');
-  if (triIdx > 0 && triIdx + 3 < trimmed.length) {
-    const l = trimmed.slice(0, triIdx).trim();
-    const r = trimmed.slice(triIdx + 3).trim();
-    if (l && r) return { left: l, right: r, threeDot: true };
-  }
-  const idx = trimmed.indexOf('..');
-  if (idx > 0 && idx + 2 < trimmed.length) {
-    const l = trimmed.slice(0, idx).trim();
-    const r = trimmed.slice(idx + 2).trim();
-    if (l && r) return { left: l, right: r, threeDot: false };
-  }
-  return null;
-}
-
-function isVirtualRefName(refName: string): boolean {
-  return refName === REF_WORKING_TREE || refName === REF_INDEX || refName === GIT_EMPTY_TREE_SHA;
-}
-
-function isBranchRefIn(info: GitRepoInfo | null, refName: string): boolean {
-  const r = refName.trim();
-  if (!info || !r || isVirtualRefName(r)) return false;
-  return info.localBranches.includes(r) || info.remoteBranches.includes(r);
-}
+// ---------- Ref Parsing & Three-Dot Helpers (via useGitDiffHelpers) ----------
 
 const bothRefsAreBranches = computed<boolean>(() => {
   const l = leftRef.value.trim();
@@ -676,20 +630,6 @@ const knownRefsSet = computed<Set<string>>(() => {
   return set;
 });
 
-function pickDefaultRefs(info: GitRepoInfo): [string, string] {
-  if (info.isDirty || (info.conflictFiles && info.conflictFiles.length > 0)) {
-    return ['HEAD', REF_WORKING_TREE];
-  }
-  const otherBranch = info.localBranches.find((b: string) => b !== info.currentBranch);
-  if (otherBranch && info.currentBranch) {
-    return [otherBranch, info.currentBranch];
-  }
-  if (info.commits.length >= 2) {
-    return [info.commits[1].shortHash, info.commits[0].shortHash];
-  }
-  return ['HEAD', REF_WORKING_TREE];
-}
-
 async function confirmDiscardUnsaved(): Promise<boolean> {
   if (!rightDirty.value) return true;
   return appConfirm(
@@ -701,28 +641,14 @@ async function confirmDiscardUnsaved(): Promise<boolean> {
   );
 }
 
-function isImagePath(path: string): boolean {
-  return RASTER_IMAGE_RE.test(path);
-}
+const isImagePath = isGitImagePath;
 
 function formatRefBadge(refStr: string): string {
-  if (refStr === GIT_EMPTY_TREE_SHA) {
-    return tr('(初始空树)', '(Empty Tree)');
-  }
-  if (refStr === REF_WORKING_TREE) {
-    return tr('工作区', 'Working Tree');
-  }
-  if (refStr === REF_INDEX) {
-    return tr('暂存区', 'Staged Index');
-  }
-  return refStr.length > 16 && /^[0-9a-f]{40}$/i.test(refStr) ? refStr.slice(0, 8) : refStr;
-}
-
-function splitDirAndName(path: string): { dir: string; name: string } {
-  const norm = path.replace(/\\/g, '/');
-  const idx = norm.lastIndexOf('/');
-  if (idx < 0) return { dir: '', name: norm };
-  return { dir: norm.slice(0, idx), name: norm.slice(idx + 1) };
+  return formatGitRefBadgeHelper(refStr, {
+    emptyTree: tr('(初始空树)', '(Empty Tree)'),
+    workingTree: tr('工作区', 'Working Tree'),
+    index: tr('暂存区', 'Staged Index'),
+  });
 }
 
 function isFileConflicted(file: GitChangedFile): boolean {
@@ -732,23 +658,13 @@ function isFileConflicted(file: GitChangedFile): boolean {
 function statusMeta(
   file: GitChangedFile,
 ): { code: string; label: string; cls: string; nameCls: string } {
-  if (isFileConflicted(file)) {
-    return { code: 'U', label: gt('gitFilterConflict'), cls: 'st-conflict', nameCls: 'fn-conflict' };
-  }
-  const st: GitFileStatus = file.status;
-  switch (st) {
-    case 'added':
-      return { code: 'A', label: gt('gitFilterAdded'), cls: 'st-added', nameCls: 'fn-added' };
-    case 'modified':
-      return { code: 'M', label: gt('gitFilterModified'), cls: 'st-modified', nameCls: 'fn-modified' };
-    case 'deleted':
-      return { code: 'D', label: gt('gitFilterDeleted'), cls: 'st-deleted', nameCls: 'fn-deleted' };
-    case 'renamed':
-      return { code: 'R', label: gt('gitFilterRenamed'), cls: 'st-renamed', nameCls: 'fn-renamed' };
-    case 'typeChanged':
-    default:
-      return { code: 'T', label: 'Type', cls: 'st-type', nameCls: 'fn-renamed' };
-  }
+  const meta = classifyGitFileStatus(file, conflictSet.value);
+  return {
+    code: meta.code,
+    label: meta.labelKey === 'gitFilterType' ? meta.fallbackLabel : gt(meta.labelKey),
+    cls: meta.cls,
+    nameCls: meta.nameCls,
+  };
 }
 
 // Repository Inspection & Comparison
@@ -1049,159 +965,33 @@ async function onSelectRightDropdown(ev: Event) {
   }
 }
 
-// Filtering & Tree Construction (IntelliJ IDEA Compact Middle Packages)
-const conflictFilesInResultCount = computed<number>(() => {
-  if (!result.value || conflictSet.value.size === 0) return 0;
-  return result.value.files.filter((f) => conflictSet.value.has(f.path)).length;
-});
+// Filtering & Tree Construction (via useGitDiffHelpers)
+const conflictFilesInResultCount = computed<number>(() =>
+  result.value ? countGitConflictsInFiles(result.value.files, conflictSet.value) : 0,
+);
 
-const filteredFiles = computed<GitChangedFile[]>(() => {
-  if (!result.value) return [];
-  const q = debouncedSearchQuery.value.trim().toLowerCase();
-  const st = statusFilter.value;
-  return result.value.files.filter((f: GitChangedFile) => {
-    if (st === 'conflict') {
-      if (!conflictSet.value.has(f.path)) return false;
-    } else if (st !== 'all' && f.status !== st) {
-      return false;
-    }
-    if (q) {
-      const inPath = f.path.toLowerCase().includes(q);
-      const inOld = f.oldPath ? f.oldPath.toLowerCase().includes(q) : false;
-      if (!inPath && !inOld) return false;
-    }
-    return true;
-  });
-});
+const filteredFiles = computed<GitChangedFile[]>(() =>
+  result.value
+    ? filterGitChangedFiles(
+        result.value.files,
+        statusFilter.value,
+        debouncedSearchQuery.value,
+        conflictSet.value,
+      )
+    : [],
+);
 
-interface RawDirBucket {
-  name: string;
-  fullPath: string;
-  dirs: Map<string, RawDirBucket>;
-  files: GitChangedFile[];
-}
+const directoryTree = computed<TreeNode[]>(() =>
+  buildGitDirectoryTree(filteredFiles.value, {
+    compactFolders: compactFolders.value,
+    conflictSet: conflictSet.value,
+    collator: gitCollator,
+  }),
+);
 
-const directoryTree = computed<TreeNode[]>(() => {
-  const root: RawDirBucket = { name: '', fullPath: '', dirs: new Map(), files: [] };
-
-  for (const file of filteredFiles.value) {
-    const norm = file.path.replace(/\\/g, '/');
-    const parts = norm.split('/').filter(Boolean);
-    if (parts.length <= 1) {
-      root.files.push(file);
-      continue;
-    }
-    let cur = root;
-    let accum = '';
-    for (let i = 0; i < parts.length - 1; i++) {
-      const seg = parts[i];
-      accum = accum ? `${accum}/${seg}` : seg;
-      let child = cur.dirs.get(seg);
-      if (!child) {
-        child = { name: seg, fullPath: accum, dirs: new Map(), files: [] };
-        cur.dirs.set(seg, child);
-      }
-      cur = child;
-    }
-    cur.files.push(file);
-  }
-
-  const compress = compactFolders.value;
-  const conflicts = conflictSet.value;
-
-  function buildDirNode(bucket: RawDirBucket): DirTreeNode {
-    let cur = bucket;
-    let label = bucket.name;
-    while (compress && cur.files.length === 0 && cur.dirs.size === 1) {
-      const only = Array.from(cur.dirs.values())[0];
-      label = `${label}/${only.name}`;
-      cur = only;
-    }
-
-    const childDirs = Array.from(cur.dirs.values())
-      .map((d) => buildDirNode(d))
-      .sort((a, b) => gitCollator.compare(a.label, b.label));
-
-    const childFiles: FileTreeNode[] = cur.files
-      .map((f) => {
-        const { dir, name } = splitDirAndName(f.path);
-        return {
-          kind: 'file' as const,
-          key: f.path,
-          name,
-          dir,
-          file: f,
-          isConflict: conflicts.has(f.path),
-        };
-      })
-      .sort((a, b) => gitCollator.compare(a.name, b.name));
-
-    let fileCount = childFiles.length;
-    let additions = 0;
-    let deletions = 0;
-    let hasConflict = false;
-    for (const f of childFiles) {
-      additions += f.file.additions;
-      deletions += f.file.deletions;
-      if (f.isConflict) hasConflict = true;
-    }
-    for (const d of childDirs) {
-      fileCount += d.fileCount;
-      additions += d.additions;
-      deletions += d.deletions;
-      if (d.hasConflict) hasConflict = true;
-    }
-
-    return {
-      kind: 'dir',
-      key: cur.fullPath,
-      label,
-      fileCount,
-      additions,
-      deletions,
-      hasConflict,
-      children: [...childDirs, ...childFiles],
-    };
-  }
-
-  const topDirs = Array.from(root.dirs.values())
-    .map((d) => buildDirNode(d))
-    .sort((a, b) => gitCollator.compare(a.label, b.label));
-
-  const topFiles: FileTreeNode[] = [...root.files]
-    .sort((a, b) => gitCollator.compare(a.path, b.path))
-    .map((f) => ({
-      kind: 'file',
-      key: f.path,
-      name: f.path,
-      dir: '',
-      file: f,
-      isConflict: conflicts.has(f.path),
-    }));
-
-  return [...topDirs, ...topFiles];
-});
-
-const visibleTreeRows = computed<FlatTreeRow[]>(() => {
-  const rows: FlatTreeRow[] = [];
-  const collapsed = collapsedDirs.value;
-
-  function walk(nodes: TreeNode[], depth: number) {
-    for (const node of nodes) {
-      if (node.kind === 'dir') {
-        rows.push({ kind: 'dir', key: node.key, depth, dirNode: node });
-        if (!collapsed.has(node.key)) {
-          walk(node.children, depth + 1);
-        }
-      } else {
-        rows.push({ kind: 'file', key: node.key, depth, fileNode: node });
-      }
-    }
-  }
-
-  walk(directoryTree.value, 0);
-  return rows;
-});
+const visibleTreeRows = computed<FlatTreeRow[]>(() =>
+  flattenGitDirectoryTree(directoryTree.value, collapsedDirs.value),
+);
 
 const flatSortedFiles = computed<GitChangedFile[]>(() => {
   return [...filteredFiles.value].sort((a, b) => gitCollator.compare(a.path, b.path));
@@ -1281,15 +1071,7 @@ const orderedVisibleFiles = computed<GitChangedFile[]>(() => {
   if (fileViewMode.value === 'flat') {
     return flatSortedFiles.value;
   }
-  const ordered: GitChangedFile[] = [];
-  function collect(nodes: TreeNode[]) {
-    for (const node of nodes) {
-      if (node.kind === 'dir') collect(node.children);
-      else ordered.push(node.file);
-    }
-  }
-  collect(directoryTree.value);
-  return ordered;
+  return collectOrderedTreeFiles(directoryTree.value);
 });
 
 const activeFileIndex = computed<number>(() => {
@@ -1309,38 +1091,18 @@ function expandAllDirs() {
 }
 
 function collapseAllDirs() {
-  const next = new Set<string>();
-  function collectDirs(nodes: TreeNode[]) {
-    for (const node of nodes) {
-      if (node.kind === 'dir') {
-        next.add(node.key);
-        collectDirs(node.children);
-      }
-    }
-  }
-  collectDirs(directoryTree.value);
-  collapsedDirs.value = next;
+  collapsedDirs.value = collectAllTreeDirKeys(directoryTree.value);
 }
 
 function expandAncestorsForFile(filePath: string) {
   if (collapsedDirs.value.size === 0) return;
+  const ancestors = findAncestorDirKeys(directoryTree.value, filePath);
+  if (ancestors.length === 0) return;
   const next = new Set(collapsedDirs.value);
   let changed = false;
-  function walk(nodes: TreeNode[], ancestors: string[]): boolean {
-    for (const node of nodes) {
-      if (node.kind === 'file' && node.key === filePath) {
-        for (const anc of ancestors) {
-          if (next.delete(anc)) changed = true;
-        }
-        return true;
-      }
-      if (node.kind === 'dir') {
-        if (walk(node.children, [...ancestors, node.key])) return true;
-      }
-    }
-    return false;
+  for (const anc of ancestors) {
+    if (next.delete(anc)) changed = true;
   }
-  walk(directoryTree.value, []);
   if (changed) collapsedDirs.value = next;
 }
 
@@ -1465,18 +1227,12 @@ function searchInFullRepoHistory() {
 }
 
 const filteredCommits = computed<GitCommitInfo[]>(() => {
-  const q = commitSearchQuery.value.trim().toLowerCase();
+  const q = commitSearchQuery.value.trim();
   if (!q) return sidebarCommitsSource.value;
   if (commitScope.value === 'repo' && commitSearchResults.value !== null) {
     return commitSearchResults.value;
   }
-  return sidebarCommitsSource.value.filter(
-    (c) =>
-      c.shortHash.toLowerCase().includes(q) ||
-      c.hash.toLowerCase().includes(q) ||
-      c.subject.toLowerCase().includes(q) ||
-      c.author.toLowerCase().includes(q),
-  );
+  return filterGitCommits(sidebarCommitsSource.value, q);
 });
 
 // Active Diff Loading & Working-Tree Editing
@@ -1893,48 +1649,17 @@ function closeRevisionViewer() {
   revisionViewer.value = null;
 }
 
-interface RevisionLineSegment {
-  text: string;
-  match: boolean;
-}
-
 const revisionRawLines = computed<string[]>(() => {
   const doc = revisionViewer.value?.doc;
   if (!doc || doc.isBinary || !doc.content) return [];
   return doc.content.split('\n');
 });
 
-const revisionLines = computed<Array<{ lineNo: number; segments: RevisionLineSegment[] }>>(() => {
-  const rawLines = revisionRawLines.value;
-  if (rawLines.length === 0) return [];
-  const q = debouncedRevisionSearch.value;
-  if (!q) {
-    return rawLines.map((line, i) => ({
-      lineNo: i + 1,
-      segments: [{ text: line, match: false }],
-    }));
-  }
-  const qLower = q.toLowerCase();
-  const qLen = q.length;
-  return rawLines.map((line, i) => {
-    const lower = line.toLowerCase();
-    const segments: RevisionLineSegment[] = [];
-    let cursor = 0;
-    let idx = lower.indexOf(qLower, cursor);
-    while (idx !== -1) {
-      if (idx > cursor) {
-        segments.push({ text: line.slice(cursor, idx), match: false });
-      }
-      segments.push({ text: line.slice(idx, idx + qLen), match: true });
-      cursor = idx + qLen;
-      idx = lower.indexOf(qLower, cursor);
-    }
-    if (cursor < line.length || segments.length === 0) {
-      segments.push({ text: line.slice(cursor), match: false });
-    }
-    return { lineNo: i + 1, segments };
-  });
-});
+const revisionHighlighted = computed(() =>
+  highlightRevisionLines(revisionRawLines.value, debouncedRevisionSearch.value),
+);
+
+const revisionLines = computed(() => revisionHighlighted.value.lines);
 
 const REV_VIRTUAL_THRESHOLD = 300;
 const REV_LINE_H = 19;
@@ -1985,16 +1710,7 @@ watch(revisionViewer, () => {
   if (revBodyRef.value) revBodyRef.value.scrollTop = 0;
 });
 
-const revisionMatchCount = computed<number>(() => {
-  if (!debouncedRevisionSearch.value) return 0;
-  let count = 0;
-  for (const row of revisionLines.value) {
-    for (const seg of row.segments) {
-      if (seg.match) count++;
-    }
-  }
-  return count;
-});
+const revisionMatchCount = computed<number>(() => revisionHighlighted.value.matchCount);
 
 async function copyRevisionContent() {
   const text = revisionViewer.value?.doc?.content;
@@ -2099,12 +1815,7 @@ const isComparingWorkingOrIndex = computed<boolean>(() => {
   );
 });
 
-function hasUnsafeRelPath(relPath: string): boolean {
-  const norm = relPath.replace(/\\/g, '/').trim();
-  if (!norm || norm.startsWith('/') || /^[a-zA-Z]:/.test(norm)) return true;
-  const segs = norm.split('/');
-  return segs.some((s) => s === '..' || s.toLowerCase() === '.git');
-}
+const hasUnsafeRelPath = hasUnsafeGitRelPath;
 
 function requestStageAction(file: GitChangedFile, action: 'stage' | 'unstage') {
   ctxMenu.value = null;
@@ -2288,12 +1999,6 @@ function defaultStandaloneKind(file: GitChangedFile): 'textCompare' | 'hexCompar
 }
 
 // External Tab Openers & File Operations
-function joinRepoPath(repoRoot: string, relPath: string): string {
-  const sep = repoRoot.includes('\\') ? '\\' : '/';
-  const cleanRoot = repoRoot.replace(/[\\/]+$/, '');
-  return `${cleanRoot}${sep}${relPath.replace(/\//g, sep)}`;
-}
-
 function buildSideComparePath(
   repoRoot: string,
   gitRef: string,
@@ -2424,9 +2129,7 @@ function setCommitAsRef(commit: GitCommitInfo, side: 'left' | 'right') {
 }
 
 // Export & Difftool Actions
-function sanitizeFileSlug(refName: string): string {
-  return refName.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 32) || 'ref';
-}
+const sanitizeFileSlug = sanitizeRefSlug;
 
 async function handleExportPatch() {
   if (!result.value) return;
@@ -2444,12 +2147,15 @@ async function handleExportPatch() {
       );
       return;
     }
+    const parsedFiles = parseGitUnifiedDiff(patch);
     const leftSlug = sanitizeFileSlug(result.value.requestedLeftRef || result.value.leftRef);
     const rightSlug = sanitizeFileSlug(result.value.rightRef);
     const name = `git-diff-${leftSlug}-to-${rightSlug}.patch`;
     const saved = await saveExportReport(name, patch, 'Git Patch', ['patch', 'diff']);
     if (saved) {
-      emit('notify', tr(`Git Patch 已导出: ${saved}`, `Exported Git Patch: ${saved}`), 'success');
+      const hunkTotal = parsedFiles.reduce((sum, f) => sum + f.hunks.length, 0);
+      const hunkSuffix = hunkTotal > 0 ? ` (${parsedFiles.length} / ${hunkTotal} hunks)` : '';
+      emit('notify', tr(`Git Patch 已导出: ${saved}${hunkSuffix}`, `Exported Git Patch: ${saved}${hunkSuffix}`), 'success');
     }
   } catch (err) {
     emit('notify', String(err), 'error');

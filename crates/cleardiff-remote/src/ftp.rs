@@ -74,7 +74,23 @@ impl AnyFtp {
     }
 
     fn retr_bytes(&mut self, path: &str) -> Result<Vec<u8>, String> {
+        self.retr_bytes_from(path, 0)
+    }
+
+    fn retr_bytes_from(&mut self, path: &str, offset: u64) -> Result<Vec<u8>, String> {
         let remote = format!("/{path}");
+        if offset > 0 {
+            let off_usize = usize::try_from(offset)
+                .map_err(|_| "FTP 断点续传偏移量超出范围 / FTP resume offset overflow".to_string())?;
+            match self {
+                Self::Plain(s) => s
+                    .resume_transfer(off_usize)
+                    .map_err(|e| format!("FTP REST 断点续传失败 ({remote}, offset={offset}): {e}"))?,
+                Self::Tls(s) => s
+                    .resume_transfer(off_usize)
+                    .map_err(|e| format!("FTPS REST 断点续传失败 ({remote}, offset={offset}): {e}"))?,
+            }
+        }
         let res = match self {
             Self::Plain(s) => s.retr(&remote, |reader| {
                 let mut buf = Vec::new();
@@ -113,6 +129,47 @@ impl AnyFtp {
                 .map(|_| ())
                 .map_err(|e| format!("FTPS 上传失败 ({remote}): {e}")),
         }
+    }
+
+    fn put_bytes_at(&mut self, path: &str, offset: u64, data: &[u8]) -> Result<bool, String> {
+        if offset == 0 {
+            self.put_bytes(path, data)?;
+            return Ok(true);
+        }
+        let Ok(off_usize) = usize::try_from(offset) else {
+            return Ok(false);
+        };
+        let remote = format!("/{path}");
+        // Prefer standard FTP REST + STOR; fall back to APPE when remote size matches offset.
+        let rest_ok = match self {
+            Self::Plain(s) => s.resume_transfer(off_usize).is_ok(),
+            Self::Tls(s) => s.resume_transfer(off_usize).is_ok(),
+        };
+        if rest_ok {
+            let mut cursor = Cursor::new(data);
+            let put_res = match self {
+                Self::Plain(s) => s.put_file(&remote, &mut cursor).map(|_| ()),
+                Self::Tls(s) => s.put_file(&remote, &mut cursor).map(|_| ()),
+            };
+            if put_res.is_ok() {
+                return Ok(true);
+            }
+        }
+        let existing_size = match self {
+            Self::Plain(s) => s.size(&remote).ok(),
+            Self::Tls(s) => s.size(&remote).ok(),
+        };
+        if existing_size == Some(off_usize) {
+            let mut cursor = Cursor::new(data);
+            let app_res = match self {
+                Self::Plain(s) => s.append_file(&remote, &mut cursor).map(|_| ()),
+                Self::Tls(s) => s.append_file(&remote, &mut cursor).map(|_| ()),
+            };
+            if app_res.is_ok() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn mkdir(&mut self, path: &str) -> Result<(), String> {
@@ -357,6 +414,46 @@ impl RemoteBackend for FtpClient {
         let res = conn.remove(&path, is_dir);
         conn.quit();
         res
+    }
+
+    fn read_bytes_from(&self, full_rel_path: &str, offset: u64) -> Result<Vec<u8>, String> {
+        reject_control_chars(full_rel_path, "FTP path")?;
+        let mut conn = self.connect()?;
+        let path = join_remote_paths(&self.base_path, full_rel_path);
+        let bytes = conn.retr_bytes_from(&path, offset);
+        conn.quit();
+        bytes
+    }
+
+    fn write_bytes_at(
+        &self,
+        full_rel_path: &str,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<bool, String> {
+        reject_control_chars(full_rel_path, "FTP path")?;
+        let mut conn = self.connect()?;
+        let path = join_remote_paths(&self.base_path, full_rel_path);
+        if offset == 0 {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                let mut acc = String::new();
+                for seg in parent.split('/') {
+                    acc = if acc.is_empty() {
+                        seg.to_string()
+                    } else {
+                        format!("{acc}/{seg}")
+                    };
+                    let _ = conn.mkdir(&acc);
+                }
+            }
+        }
+        let res = conn.put_bytes_at(&path, offset, data);
+        conn.quit();
+        res
+    }
+
+    fn supports_byte_resume(&self) -> bool {
+        true
     }
 }
 

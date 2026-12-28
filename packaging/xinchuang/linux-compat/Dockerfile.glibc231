@@ -1,0 +1,85 @@
+# Debian 11 (Bullseye / glibc 2.31) Low-glibc Linux & Legacy Xinchuang Build Container
+# Ensures produced Linux binaries stay compatible with glibc 2.31+ distributions
+# (UnionTech UOS V20, KylinOS Desktop V10 SP1, Ubuntu 20.04 LTS, Debian 11+).
+#
+# Build image:
+#   docker build -f packaging/xinchuang/linux-compat/Dockerfile.glibc231 -t cleardiff-glibc231 .
+# Run build & UOS/Kylin packaging:
+#   docker run --rm -v "$PWD:/workspace" cleardiff-glibc231
+
+FROM debian:11-slim
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG NODE_MAJOR=20
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    binutils \
+    build-essential \
+    ca-certificates \
+    curl \
+    dpkg-dev \
+    file \
+    git \
+    gnupg \
+    libayatana-appindicator3-dev \
+    libgtk-3-dev \
+    librsvg2-dev \
+    libssl-dev \
+    patchelf \
+    pkg-config \
+    python3 \
+    rpm \
+    xz-utils \
+    && if apt-cache show libwebkit2gtk-4.1-dev >/dev/null 2>&1; then \
+         apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev; \
+       else \
+         apt-get install -y --no-install-recommends libwebkit2gtk-4.0-dev; \
+       fi \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Node.js LTS compatible with Debian 11 glibc 2.31
+RUN mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+       | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_${NODE_MAJOR}.x nodistro main" \
+       > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Rust toolchain
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH="/usr/local/cargo/bin:${PATH}"
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --default-toolchain stable --profile minimal
+
+# Helper script inside the image to verify maximum required GLIBC symbol version <= 2.31
+RUN cat > /usr/local/bin/check-glibc-ceiling <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+BIN="${1:?Usage: check-glibc-ceiling <binary> [max_minor]}"
+MAX_MINOR="${2:-31}"
+echo "Checking GLIBC symbol requirements for: ${BIN}"
+MAX_FOUND="$(objdump -T "$BIN" 2>/dev/null \
+  | grep -oE 'GLIBC_2\.[0-9]+' \
+  | awk -F. '{print $2}' \
+  | sort -n \
+  | tail -n 1 || true)"
+if [ -z "$MAX_FOUND" ]; then
+  echo "No GLIBC_2.x symbols detected."
+  exit 0
+fi
+echo "Highest required symbol: GLIBC_2.${MAX_FOUND} (ceiling: GLIBC_2.${MAX_MINOR})"
+if [ "$MAX_FOUND" -gt "$MAX_MINOR" ]; then
+  echo "ERROR: Binary requires GLIBC_2.${MAX_FOUND}, exceeding glibc 2.${MAX_MINOR} ceiling!" >&2
+  exit 1
+fi
+EOF
+RUN chmod 0755 /usr/local/bin/check-glibc-ceiling
+
+WORKDIR /workspace
+
+CMD ["/bin/bash", "-c", "set -euo pipefail; echo \"Container glibc: $(ldd --version | head -n 1)\"; cd ui && npm ci && npm run build && cd ..; cargo build --manifest-path src-tauri/Cargo.toml --release; check-glibc-ceiling target/release/ClearDiff 31; bash packaging/xinchuang/uos/build-uos-deb.sh --binary target/release/ClearDiff; bash packaging/xinchuang/kylin/build-kylin-deb.sh --binary target/release/ClearDiff"]

@@ -4,9 +4,11 @@ pub mod commands;
 pub mod credential_store;
 pub mod demo;
 pub mod diagnostics;
+pub mod ide_vcs_integration;
 pub mod macos_bookmarks;
 pub mod remote_store;
 pub mod shell_integration;
+pub mod storekit_macos;
 pub mod updater;
 pub mod watcher;
 
@@ -994,6 +996,28 @@ pub fn run() {
             commands::export_hex_diff_html_cmd,
             commands::merge_three_way_ex_cmd,
             commands::export_three_way_merge_html_cmd,
+            commands::detect_ocr_engine_cmd,
+            commands::run_ocr_on_file_cmd,
+            commands::inspect_pdf_document_cmd,
+            commands::compare_pdf_visual_page_cmd,
+            commands::write_archive_entry_cmd,
+            commands::copy_file_into_archive_cmd,
+            commands::delete_archive_entry_cmd,
+            commands::list_portable_devices_cmd,
+            commands::list_remote_dir_cmd,
+            commands::sync_remote_to_remote_cmd,
+            commands::compare_semantic_code_cmd,
+            commands::checkout_floating_seat_cmd,
+            commands::heartbeat_floating_seat_cmd,
+            commands::release_floating_seat_cmd,
+            commands::get_seat_lease_status_cmd,
+            commands::sync_signed_crl_cmd,
+            commands::storekit_query_products_cmd,
+            commands::storekit_purchase_product_cmd,
+            commands::storekit_restore_purchases_cmd,
+            commands::storekit_entitlement_status_cmd,
+            commands::detect_ide_vcs_integrations_cmd,
+            commands::configure_ide_vcs_tool_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ClearDiff application");

@@ -4,9 +4,13 @@ import Icon from './Icon.vue';
 import { localizeDisplayText, localeNativeName, SUPPORTED_LOCALES, t, tr } from '../i18n';
 import {
   activateLicense,
+  checkoutFloatingSeat,
+  configureIdeVcsTool,
   deletePath,
+  detectIdeVcsIntegrations,
   findDuplicateFiles,
   getIdeIntegrationSnippets,
+  getSeatLeaseStatus,
   importExternalConfig,
   isAppStoreBuild,
   isHarmonyRuntime,
@@ -15,10 +19,16 @@ import {
   pickFile,
   pickFolder,
   readTextFile,
+  releaseFloatingSeat,
   removeLicense,
   revealInExplorer,
   revokeHarmonyPrivacyConsent,
   saveExportReport,
+  storekitEntitlementStatus,
+  storekitPurchaseProduct,
+  storekitQueryProducts,
+  storekitRestorePurchases,
+  syncSignedCrl,
   verifyAuditLog,
   verifyLicenseOnline,
   writeClipboardText,
@@ -29,12 +39,18 @@ import type {
   DuplicateGroup,
   EffectivePolicyDto,
   IdeIntegrationSnippetDto,
+  IdeVcsIntegrationReport,
+  IdeVcsToolStatus,
   LicenseStatusDto,
   RecentComparison,
   SavedSession,
+  SeatLeaseState,
   SessionKind,
   SessionStoreData,
   ShellMenuStatus,
+  SignedCrlPayload,
+  StoreKitEntitlementStatus,
+  StoreKitProduct,
 } from '../api/types';
 import { basename, formatBytes } from '../utils/format';
 import { formatUserError } from '../utils/errors';
@@ -95,6 +111,25 @@ const prefTab = ref<'general' | 'updates' | 'legal'>('general');
 const prefLegalTab = ref<'summary' | 'privacy' | 'terms' | 'notices'>('privacy');
 const aboutLegalTab = ref<'summary' | 'license' | 'privacy' | 'terms' | 'notices'>('summary');
 const ideSnippets = ref<IdeIntegrationSnippetDto[]>([]);
+const ideVcsReport = shallowRef<IdeVcsIntegrationReport | null>(null);
+const ideVcsLoading = ref(false);
+const ideVcsBusyId = ref<string | null>(null);
+const ideVcsTools = computed<IdeVcsToolStatus[]>(() => ideVcsReport.value?.tools ?? []);
+
+const seatServerUrl = ref('');
+const seatLease = shallowRef<SeatLeaseState | null>(null);
+const seatBusy = ref(false);
+const crlBusy = ref(false);
+const lastCrl = shallowRef<SignedCrlPayload | null>(null);
+const isEnterpriseOfflineBlocked = computed(() => Boolean(props.enterprisePolicy?.disableUpdateChecks));
+
+const masProducts = shallowRef<StoreKitProduct[]>([]);
+const masEntitlement = shallowRef<StoreKitEntitlementStatus | null>(null);
+const masBusy = ref(false);
+const masVisibleProducts = computed<StoreKitProduct[]>(() =>
+  masProducts.value.length > 0 ? masProducts.value : masEntitlement.value?.products ?? [],
+);
+
 const licenseBusy = ref(false);
 const importBusy = ref(false);
 const auditBusy = ref(false);
@@ -299,6 +334,144 @@ async function handleCopyIdeCommand(toolName: string, cmd: string) {
     emit('notify', t('prefIdeCopied', { tool: toolName }), 'success');
   } catch (err) {
     emit('notify', formatUserError(err), 'error');
+  }
+}
+
+async function refreshIdeVcsIntegrations() {
+  if (isHarmony.value || isMacAppStore.value) return;
+  ideVcsLoading.value = true;
+  try {
+    const report = await detectIdeVcsIntegrations();
+    ideVcsReport.value =
+      report && Array.isArray(report.tools)
+        ? report
+        : { platform: props.appInfo?.platform || 'web', executablePath: null, tools: [] };
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  } finally {
+    ideVcsLoading.value = false;
+  }
+}
+
+async function handleConfigureIdeVcsTool(tool: IdeVcsToolStatus, enable: boolean) {
+  if (ideVcsBusyId.value || isHarmony.value || isMacAppStore.value) return;
+  ideVcsBusyId.value = tool.id;
+  try {
+    const updated = await configureIdeVcsTool(tool.id, enable);
+    if (ideVcsReport.value) {
+      ideVcsReport.value = {
+        ...ideVcsReport.value,
+        tools: ideVcsReport.value.tools.map((item) => (item.id === updated.id ? updated : item)),
+      };
+    }
+    emit(
+      'notify',
+      `${updated.name}: ${
+        updated.registered ? t('prefs.integrations.registered') : t('prefs.integrations.available')
+      }`,
+      'success',
+    );
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  } finally {
+    ideVcsBusyId.value = null;
+  }
+}
+
+async function handleCheckoutSeat() {
+  if (seatBusy.value || isEnterpriseOfflineBlocked.value || isHarmony.value || isMacAppStore.value) return;
+  seatBusy.value = true;
+  try {
+    const res = await checkoutFloatingSeat(seatServerUrl.value.trim() || null, 'floating');
+    seatLease.value = res;
+    emit(
+      'notify',
+      t('license.enterprise.seatStatus', { used: res.seatsUsed, total: res.seatsTotal }),
+      'success',
+    );
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  } finally {
+    seatBusy.value = false;
+  }
+}
+
+async function handleReleaseSeat() {
+  if (seatBusy.value || isEnterpriseOfflineBlocked.value || isHarmony.value || isMacAppStore.value) return;
+  seatBusy.value = true;
+  try {
+    await releaseFloatingSeat(seatServerUrl.value.trim() || null);
+    seatLease.value = null;
+    emit('notify', t('license.enterprise.releaseSeat'), 'info');
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  } finally {
+    seatBusy.value = false;
+  }
+}
+
+async function handleSyncSignedCrl() {
+  if (crlBusy.value || isEnterpriseOfflineBlocked.value || isHarmony.value || isMacAppStore.value) return;
+  crlBusy.value = true;
+  try {
+    const res = await syncSignedCrl(seatServerUrl.value.trim() || null);
+    lastCrl.value = res;
+    emit('notify', `${t('license.enterprise.syncCrl')} (v${res.version})`, 'success');
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  } finally {
+    crlBusy.value = false;
+  }
+}
+
+async function hydrateMasStoreState() {
+  if (!isMacAppStore.value || isHarmony.value) return;
+  masBusy.value = true;
+  try {
+    const [ent, prods] = await Promise.all([
+      storekitEntitlementStatus().catch(() => null),
+      storekitQueryProducts().catch(() => []),
+    ]);
+    masEntitlement.value = ent;
+    masProducts.value = Array.isArray(prods) ? prods : [];
+  } finally {
+    masBusy.value = false;
+  }
+}
+
+async function handleMasPurchase(productId: string) {
+  if (masBusy.value || !isMacAppStore.value || isHarmony.value) return;
+  masBusy.value = true;
+  try {
+    const res = await storekitPurchaseProduct(productId);
+    if (res.ok) {
+      masEntitlement.value = await storekitEntitlementStatus().catch(() => masEntitlement.value);
+      emit('notify', t('licenseActiveTag'), 'success');
+    } else if (res.error) {
+      emit('notify', localizeDisplayText(res.error), 'error');
+    }
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  } finally {
+    masBusy.value = false;
+  }
+}
+
+async function handleMasRestore() {
+  if (masBusy.value || !isMacAppStore.value || isHarmony.value) return;
+  masBusy.value = true;
+  try {
+    const ent = await storekitRestorePurchases();
+    masEntitlement.value = ent;
+    emit(
+      'notify',
+      ent.entitled ? t('licenseActiveTag') : t('license.enterprise.masRestore'),
+      ent.entitled ? 'success' : 'info',
+    );
+  } catch (err) {
+    emit('notify', formatUserError(err), 'error');
+  } finally {
+    masBusy.value = false;
   }
 }
 
@@ -653,9 +826,30 @@ watch(
       }
     } else if (next === 'about') {
       aboutLegalTab.value = 'summary';
+      if (isMacAppStore.value && !isHarmony.value) {
+        void hydrateMasStoreState();
+      } else if (!isMacAppStore.value && !isHarmony.value) {
+        seatServerUrl.value = props.enterprisePolicy?.floatingLicenseUrl || '';
+        void getSeatLeaseStatus()
+          .then((st) => {
+            seatLease.value = st ?? null;
+          })
+          .catch(() => {
+            seatLease.value = null;
+          });
+      }
     }
   },
   { immediate: true },
+);
+
+watch(
+  [() => props.modal, prefTab],
+  ([modalVal, tabVal]) => {
+    if (modalVal === 'preferences' && tabVal === 'updates' && !isHarmony.value && !isMacAppStore.value) {
+      void refreshIdeVcsIntegrations();
+    }
+  },
 );
 
 const commands = computed(() => {
@@ -1413,6 +1607,61 @@ function applyPreferences() {
             </button>
           </div>
 
+          <div
+            v-if="!isHarmony && !isMacAppStore"
+            class="pref-shell-card pref-wizard-card"
+            data-testid="ide-vcs-wizard"
+          >
+            <div class="pref-wizard-head">
+              <div class="pref-shell-info">
+                <div class="pref-shell-title"><span>{{ t('prefs.integrations.title') }}</span></div>
+                <div class="pref-shell-desc">{{ t('prefs.integrations.subtitle') }}</div>
+              </div>
+              <button
+                type="button"
+                class="btn sm"
+                data-testid="btn-ide-vcs-refresh"
+                :disabled="ideVcsLoading"
+                @click="refreshIdeVcsIntegrations"
+              >
+                <Icon name="refresh" :size="12" />
+                {{ t('prefs.integrations.refresh') }}
+              </button>
+            </div>
+            <div v-if="ideVcsTools.length > 0" class="pref-wizard-list">
+              <div v-for="tool in ideVcsTools" :key="tool.id" class="pref-wizard-row">
+                <div class="pref-wizard-tool">
+                  <div class="pref-wizard-tool-top">
+                    <strong>{{ tool.name }}</strong>
+                    <span
+                      class="stat-pill"
+                      :class="tool.registered ? 'green' : tool.installed && tool.supported ? 'blue' : ''"
+                    >
+                      {{
+                        tool.registered
+                          ? t('prefs.integrations.registered')
+                          : tool.installed && tool.supported
+                            ? t('prefs.integrations.available')
+                            : t('prefs.integrations.notInstalled')
+                      }}
+                    </span>
+                  </div>
+                  <div v-if="tool.detail" class="pref-wizard-detail">{{ localizeDisplayText(tool.detail) }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="btn sm"
+                  :class="tool.registered ? '' : 'primary'"
+                  :data-testid="`btn-ide-vcs-${tool.id}`"
+                  :disabled="ideVcsBusyId !== null || (!tool.registered && (!tool.supported || !tool.installed))"
+                  @click="handleConfigureIdeVcsTool(tool, !tool.registered)"
+                >
+                  {{ tool.registered ? t('prefs.integrations.unregister') : t('prefs.integrations.register') }}
+                </button>
+              </div>
+            </div>
+          </div>
+
           <div v-if="!isHarmony && !isMacAppStore && ideSnippets.length > 0" class="pref-shell-card" style="flex-direction: column; align-items: stretch">
             <div class="pref-shell-info">
               <div class="pref-shell-title"><span>{{ t('prefIdeTitle') }}</span></div>
@@ -1787,6 +2036,114 @@ function applyPreferences() {
               @click="handleRemoveLicense"
             >
               {{ t('licenseRemoveBtn') }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Enterprise Floating Seats & Signed CRL Panel (Desktop Non-MAS & Non-Harmony only) -->
+        <div
+          v-if="!isMacAppStore && !isHarmony"
+          class="pref-shell-card pref-wizard-card"
+          data-testid="enterprise-seat-panel"
+          style="margin-bottom: 10px"
+        >
+          <div class="pref-shell-title" style="justify-content: space-between; flex-wrap: wrap">
+            <span>{{ t('license.enterprise.seatsTitle') }}</span>
+            <span v-if="seatLease" class="stat-pill green" data-testid="enterprise-seat-status">
+              {{ t('license.enterprise.seatStatus', { used: seatLease.seatsUsed, total: seatLease.seatsTotal }) }}
+            </span>
+          </div>
+          <div
+            v-if="isEnterpriseOfflineBlocked"
+            class="pref-shell-desc"
+            data-testid="enterprise-offline-blocked"
+          >
+            {{ t('license.enterprise.offlineBlocked') }}
+          </div>
+          <label class="form-row">
+            <span>{{ t('license.enterprise.serverUrl') }}</span>
+            <input
+              v-model="seatServerUrl"
+              data-testid="input-seat-server-url"
+              class="input mono"
+              placeholder="https://license.example.com"
+              :disabled="isEnterpriseOfflineBlocked || Boolean(enterprisePolicy?.floatingLicenseUrl)"
+            />
+          </label>
+          <div class="about-links-row" style="margin-top: 2px">
+            <button
+              type="button"
+              class="btn sm primary"
+              data-testid="btn-seat-checkout"
+              :disabled="seatBusy || isEnterpriseOfflineBlocked"
+              @click="handleCheckoutSeat"
+            >
+              {{ t('license.enterprise.checkoutSeat') }}
+            </button>
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="btn-seat-release"
+              :disabled="seatBusy || !seatLease || isEnterpriseOfflineBlocked"
+              @click="handleReleaseSeat"
+            >
+              {{ t('license.enterprise.releaseSeat') }}
+            </button>
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="btn-sync-crl"
+              :disabled="crlBusy || isEnterpriseOfflineBlocked"
+              @click="handleSyncSignedCrl"
+            >
+              {{ t('license.enterprise.syncCrl') }}
+            </button>
+            <span v-if="lastCrl" class="stat-pill mono">v{{ lastCrl.version }}</span>
+          </div>
+        </div>
+
+        <!-- Mac App Store In-App Upgrade Panel (STRICTLY MAS & Non-Harmony; zero external purchase/key UI) -->
+        <div
+          v-if="isMacAppStore && !isHarmony"
+          class="pref-shell-card pref-wizard-card"
+          data-testid="mas-upgrade-panel"
+          style="margin-bottom: 10px"
+        >
+          <div class="pref-shell-title" style="justify-content: space-between; flex-wrap: wrap">
+            <span>{{ t('license.enterprise.masUpgradeTitle') }}</span>
+            <span v-if="masEntitlement?.entitled" class="stat-pill green">
+              {{ t('licenseActiveTag') }}
+            </span>
+          </div>
+          <div v-if="masVisibleProducts.length > 0" class="pref-wizard-list">
+            <div v-for="prod in masVisibleProducts" :key="prod.productId" class="pref-wizard-row">
+              <div class="pref-wizard-tool">
+                <div class="pref-wizard-tool-top">
+                  <strong>{{ prod.displayName }}</strong>
+                  <span class="stat-pill blue">{{ prod.displayPrice }}</span>
+                </div>
+                <div v-if="prod.description" class="pref-wizard-detail">{{ prod.description }}</div>
+              </div>
+              <button
+                type="button"
+                class="btn sm primary"
+                :data-testid="`btn-mas-purchase-${prod.productId}`"
+                :disabled="masBusy || !prod.isAvailable"
+                @click="handleMasPurchase(prod.productId)"
+              >
+                {{ t('license.enterprise.masPurchase') }}
+              </button>
+            </div>
+          </div>
+          <div class="about-links-row" style="margin-top: 2px">
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="btn-mas-restore"
+              :disabled="masBusy"
+              @click="handleMasRestore"
+            >
+              {{ t('license.enterprise.masRestore') }}
             </button>
           </div>
         </div>
@@ -2265,5 +2622,53 @@ kbd {
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--text-secondary);
+}
+.pref-wizard-card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.pref-wizard-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.pref-wizard-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 2px;
+}
+.pref-wizard-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+.pref-wizard-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.pref-wizard-tool {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.pref-wizard-tool-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pref-wizard-detail {
+  font-size: 11px;
+  color: var(--text-secondary);
+  word-break: break-word;
 }
 </style>

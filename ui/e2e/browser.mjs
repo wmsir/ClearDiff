@@ -1,0 +1,515 @@
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { chromium } from 'playwright-core';
+import { createServer } from 'vite';
+
+/**
+ * Reserves an available OS-assigned ephemeral TCP port on 127.0.0.1.
+ */
+function pickEphemeralPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((closeErr) => {
+        if (closeErr) reject(closeErr);
+        else if (!port) reject(new Error('Failed to allocate an ephemeral localhost port'));
+        else resolve(port);
+      });
+    });
+  });
+}
+
+/**
+ * Resolves a command name on PATH (POSIX `which` / Windows `where`).
+ */
+function findInPath(binName) {
+  try {
+    const cmd = process.platform === 'win32' ? 'where' : 'which';
+    const out = execFileSync(cmd, [binName], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    const first = out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line && fs.existsSync(line));
+    return first ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Auto-detects an installed system Chrome, Edge, or Chromium executable across
+ * Windows, macOS, and Linux, respecting `PLAYWRIGHT_CHROME_PATH` if set.
+ */
+export function detectChromeExecutable() {
+  const override = process.env.PLAYWRIGHT_CHROME_PATH?.trim();
+  if (override) {
+    if (fs.existsSync(override)) return override;
+    throw new Error(`PLAYWRIGHT_CHROME_PATH does not exist: ${override}`);
+  }
+
+  const candidates = [];
+  const platform = process.platform;
+
+  if (platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    candidates.push(
+      path.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(programFiles, 'Chromium', 'Application', 'chrome.exe'),
+      path.join(programFiles, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+    );
+  } else if (platform === 'darwin') {
+    const homeApps = path.join(os.homedir(), 'Applications');
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      path.join(homeApps, 'Google Chrome.app/Contents/MacOS/Google Chrome'),
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    );
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/microsoft-edge',
+      '/usr/bin/microsoft-edge-stable',
+      '/snap/bin/chromium',
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  const pathBins =
+    platform === 'win32'
+      ? ['chrome.exe', 'msedge.exe', 'chromium.exe']
+      : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'];
+
+  for (const bin of pathBins) {
+    const found = findInPath(bin);
+    if (found) return found;
+  }
+
+  throw new Error(
+    'Unable to locate a local Chrome, Edge, or Chromium browser executable. ' +
+      'Install Chrome/Edge/Chromium or set PLAYWRIGHT_CHROME_PATH.',
+  );
+}
+
+/**
+ * Starts a clean local Vite dev server on `127.0.0.1` with an OS-assigned ephemeral port.
+ */
+export async function startLocalViteServer(uiDir) {
+  const ephemeralPort = await pickEphemeralPort();
+  const server = await createServer({
+    root: uiDir,
+    configFile: path.join(uiDir, 'vite.config.ts'),
+    logLevel: 'error',
+    clearScreen: false,
+    server: {
+      host: '127.0.0.1',
+      port: ephemeralPort,
+      strictPort: false,
+      hmr: false,
+      open: false,
+    },
+  });
+  await server.listen();
+  const address = server.httpServer?.address();
+  if (!address || typeof address === 'string') {
+    await server.close();
+    throw new Error('Failed to obtain ephemeral port from Vite HTTP server');
+  }
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  return {
+    server,
+    port: address.port,
+    baseUrl,
+    async close() {
+      await server.close();
+    },
+  };
+}
+
+/**
+ * Launches the Vite dev server and headless Chromium browser, returning a unified teardown handle.
+ */
+export async function launchE2eEnvironment(uiDir) {
+  const executablePath = detectChromeExecutable();
+  const vite = await startLocalViteServer(uiDir);
+  let browser = null;
+  try {
+    browser = await chromium.launch({
+      executablePath,
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--disable-extensions',
+        '--disable-background-networking',
+      ],
+    });
+  } catch (err) {
+    await vite.close().catch(() => {});
+    throw err;
+  }
+
+  let closed = false;
+  return {
+    browser,
+    baseUrl: vite.baseUrl,
+    executablePath,
+    async close() {
+      if (closed) return;
+      closed = true;
+      const errors = [];
+      try {
+        await browser.close();
+      } catch (err) {
+        errors.push(err);
+      }
+      try {
+        await vite.close();
+      } catch (err) {
+        errors.push(err);
+      }
+      if (errors.length > 0) {
+        throw errors[0];
+      }
+    },
+  };
+}
+
+/**
+ * Minimal desktop Tauri runtime shim injected ONLY for isolated tests of desktop-only modals
+ * (such as RemoteConnectModal) so they can be exercised interactively inside real Chrome.
+ */
+function installDesktopTauriShimScript() {
+  const callbacks = new Map();
+  let nextCbId = 1;
+  const storeState = {
+    sessions: [],
+    recents: [],
+    workspaces: [],
+    folderFilterPresets: [],
+    preferences: {
+      locale: 'zh-CN',
+      theme: 'light',
+      fontSize: 13,
+      tabSize: 4,
+      showLineNumbers: true,
+      showWhitespace: false,
+      wordWrap: false,
+      confirmBeforeDelete: true,
+      timestampToleranceSecs: 2,
+      editorFontFamily: '',
+      checkUpdates: false,
+      updateChannel: 'stable',
+      desktopPrivacyAck: true,
+      autoRefresh: true,
+      viewDefaults: {},
+      skippedUpdateVersion: '',
+      permanentDelete: false,
+      enableAuditLog: false,
+      maxTextFileMb: 64,
+      allowAnonymousTelemetry: false,
+      onlineLicenseRevocationCheck: false,
+      restoreLastTabs: false,
+      reduceMotion: false,
+    },
+  };
+
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener() {},
+  };
+
+  window.__TAURI_INTERNALS__ = {
+    metadata: {
+      currentWindow: { label: 'main' },
+      currentWebview: { label: 'main', windowLabel: 'main' },
+      windows: [{ label: 'main' }],
+      webviews: [{ label: 'main', windowLabel: 'main' }],
+    },
+    transformCallback(cb) {
+      const id = nextCbId++;
+      callbacks.set(id, cb);
+      return id;
+    },
+    unregisterCallback(id) {
+      callbacks.delete(id);
+    },
+    convertFileSrc(filePath) {
+      return filePath;
+    },
+    async invoke(cmd, args) {
+      switch (cmd) {
+        case 'get_app_info_cmd':
+          return {
+            version: '1.6.3',
+            platform: 'windows',
+            arch: 'x86_64',
+            workspaceDir: 'C:\\cleardiff-e2e',
+            portable: false,
+            distributionChannel: 'direct',
+          };
+        case 'load_session_store_cmd':
+          return storeState;
+        case 'save_preferences_cmd':
+          storeState.preferences = { ...storeState.preferences, ...(args?.preferences ?? {}) };
+          return storeState.preferences;
+        case 'get_license_status_cmd':
+          return {
+            state: 'noncommercial',
+            edition: 'noncommercial',
+            commercial: false,
+            verifiedBySignature: false,
+            licenseId: null,
+            licensee: null,
+            email: null,
+            seats: 0,
+            issuedAt: 0,
+            expiresAt: 0,
+            maintenanceUntil: 0,
+            features: [],
+            orderId: null,
+            notes: null,
+            source: 'none',
+            sourcePath: null,
+            error: null,
+          };
+        case 'get_enterprise_policy_cmd':
+          return {
+            active: false,
+            sourcePath: null,
+            organizationName: null,
+            disableUpdateChecks: true,
+            disablePermanentDelete: false,
+            requireCommercialLicense: false,
+            enableAuditLog: false,
+            auditLogPath: null,
+            maxTextFileMb: null,
+            updateEndpointUrl: null,
+            disableCloudDrives: false,
+            disableLocalOcr: false,
+            floatingLicenseUrl: null,
+            lockedFields: [],
+          };
+        case 'get_initial_locale_cmd':
+          return 'zh-CN';
+        case 'get_shell_integration_status_cmd':
+          return { supported: false, registered: false, platform: 'windows', detail: '' };
+        case 'get_cli_launch_args_cmd':
+          return null;
+        case 'drain_pending_open_compares_cmd':
+          return [];
+        case 'list_remote_profiles_cmd':
+          return [
+            {
+              id: 'e2e-onedrive',
+              name: 'Team OneDrive',
+              protocol: 'oneDrive',
+              host: 'graph.microsoft.com',
+              port: 443,
+              username: 'team@fwpt.cn',
+              basePath: '/releases',
+              bucket: '',
+              region: '',
+              useTls: true,
+              pathStyle: true,
+              privateKeyPath: '',
+              apiEndpoint: 'https://graph.microsoft.com/v1.0',
+              driveId: 'b!team-drive-01',
+              hasSecret: true,
+            },
+            {
+              id: 'e2e-s3',
+              name: 'Aliyun OSS Releases',
+              protocol: 's3',
+              host: 'https://oss-cn-beijing.aliyuncs.com',
+              port: 443,
+              username: 'deploy',
+              basePath: 'cleardiff/',
+              bucket: 'fwpt-releases',
+              region: 'cn-beijing',
+              useTls: true,
+              pathStyle: true,
+              privateKeyPath: '',
+              hasSecret: true,
+            },
+          ];
+        case 'detect_ide_vcs_integrations_cmd':
+          return {
+            platform: 'windows',
+            executablePath: 'C:\\Program Files\\ClearDiff\\ClearDiff.exe',
+            tools: [
+              {
+                id: 'vscode',
+                name: 'Visual Studio Code',
+                supported: true,
+                installed: true,
+                registered: false,
+                configPaths: [],
+                backupPaths: [],
+                detail: 'Detected',
+              },
+              {
+                id: 'jetbrains',
+                name: 'JetBrains IDEs',
+                supported: true,
+                installed: true,
+                registered: false,
+                configPaths: [],
+                backupPaths: [],
+                detail: 'Detected',
+              },
+              {
+                id: 'tortoisegit',
+                name: 'TortoiseGit',
+                supported: true,
+                installed: false,
+                registered: false,
+                configPaths: [],
+                backupPaths: [],
+                detail: 'Not installed',
+              },
+            ],
+          };
+        case 'get_seat_lease_status_cmd':
+          return null;
+        case 'list_portable_devices_cmd':
+          return [];
+        case 'watch_active_paths_cmd':
+        case 'get_fwpt_account_cmd':
+          return cmd === 'get_fwpt_account_cmd' ? { loggedIn: false } : null;
+        case 'plugin:event|listen':
+          return nextCbId++;
+        case 'plugin:event|unlisten':
+        case 'plugin:window|show':
+        case 'plugin:window|set_focus':
+        case 'plugin:window|set_title':
+          return null;
+        default:
+          return null;
+      }
+    },
+  };
+}
+
+/**
+ * Asserts zero horizontal page overflow at the active viewport width.
+ */
+export async function assertNoHorizontalOverflow(page, label) {
+  const metrics = await page.evaluate(() => ({
+    innerWidth: window.innerWidth,
+    docScrollW: document.documentElement.scrollWidth,
+    bodyScrollW: document.body.scrollWidth,
+  }));
+  if (metrics.docScrollW > metrics.innerWidth + 1 || metrics.bodyScrollW > metrics.innerWidth + 1) {
+    throw new Error(
+      `Horizontal overflow detected at "${label}" (viewport=${metrics.innerWidth}px, ` +
+        `docScrollW=${metrics.docScrollW}px, bodyScrollW=${metrics.bodyScrollW}px)`,
+    );
+  }
+}
+
+/**
+ * Opens an isolated Playwright context & page with strict console/pageerror collection
+ * and deterministic stubbing of external update endpoints.
+ */
+export async function createCleanPage(browser, baseUrl, viewport, options = {}) {
+  const context = await browser.newContext({
+    viewport,
+    locale: options.locale ?? 'zh-CN',
+    deviceScaleFactor: 1,
+  });
+
+  // Prevent headless tests from hitting external production hosts or logging offline fetch errors.
+  await context.route('https://fwpt.cn/**', async (route) => {
+    const url = route.request().url();
+    if (url.includes('latest.json')) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'access-control-allow-origin': '*' },
+        body: JSON.stringify({
+          version: '1.6.3',
+          notes: '',
+          pub_date: '2026-12-01T00:00:00Z',
+          platforms: {},
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: { 'access-control-allow-origin': '*' },
+      body: JSON.stringify({ ok: true }),
+    });
+  });
+
+  const page = await context.newPage();
+  page.setDefaultTimeout(options.timeoutMs ?? 15000);
+
+  if (options.desktopTauriMock) {
+    await page.addInitScript(installDesktopTauriShimScript);
+  }
+
+  const consoleErrors = [];
+  const pageErrors = [];
+
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text());
+    }
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err instanceof Error ? `${err.name}: ${err.message}` : String(err));
+  });
+
+  await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+  await page.locator('.wb-shell').waitFor({ state: 'visible' });
+  await page.locator('.home-layout').waitFor({ state: 'visible' });
+
+  return {
+    context,
+    page,
+    consoleErrors,
+    pageErrors,
+    async assertHealthy(label) {
+      await assertNoHorizontalOverflow(page, label);
+      if (pageErrors.length > 0) {
+        throw new Error(`Uncaught pageerror(s) at "${label}":\n  - ${pageErrors.join('\n  - ')}`);
+      }
+      if (consoleErrors.length > 0) {
+        throw new Error(`console.error(s) at "${label}":\n  - ${consoleErrors.join('\n  - ')}`);
+      }
+    },
+    async dispose() {
+      await context.close();
+    },
+  };
+}
