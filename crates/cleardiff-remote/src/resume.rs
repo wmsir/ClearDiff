@@ -359,6 +359,7 @@ fn write_local_staging_and_commit(
         .create(true)
         .read(true)
         .write(true)
+        .truncate(false)
         .open(part)?;
     file.set_len(offset)?;
     file.seek(SeekFrom::Start(offset))?;
