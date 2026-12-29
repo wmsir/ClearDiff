@@ -78,6 +78,39 @@ export interface HarmonyFileChunkResult {
   eof: boolean;
 }
 
+export interface HarmonyOcrResultDto {
+  available: boolean;
+  engine: string;
+  text: string;
+  lines: string[];
+  error?: string;
+}
+
+export interface HarmonyWatcherResultDto {
+  ok: boolean;
+  watchedPaths: string[];
+  skippedPaths: string[];
+  error?: string;
+}
+
+export interface HarmonyHttpRequestDto {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  bodyBase64?: string;
+  bodyText?: string;
+  timeoutMs?: number;
+}
+
+export interface HarmonyHttpResponseDto {
+  ok: boolean;
+  status: number;
+  headers: Record<string, string>;
+  bodyBase64: string;
+  bodyText: string;
+  error?: string;
+}
+
 export interface HarmonyBridgeApi {
   getPlatform(): string;
   getAppVersion(): string;
@@ -132,11 +165,16 @@ export interface HarmonyBridgeApi {
   listHuaweiIapProducts?(): Promise<string>;
   purchaseHuaweiIapProduct?(productId: string, developerPayload?: string): Promise<string>;
   restoreHuaweiIapPurchases?(): Promise<string>;
+  runHarmonyOcr?(filePath: string, language?: string): Promise<string>;
+  watchLocalPaths?(pathsJson: string): string;
+  unwatchLocalPaths?(): void;
+  harmonyHttpRequest?(requestJson: string): Promise<string>;
 }
 
 declare global {
   interface Window {
     __CLEARDIFF_HARMONY__?: HarmonyBridgeApi;
+    __cleardiffHarmonyFileChanged?: (path: string) => void;
   }
 }
 

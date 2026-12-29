@@ -10,6 +10,9 @@ use image::{DynamicImage, GenericImageView, ImageDecoder, ImageFormat, RgbaImage
 use crate::{check_image_dimensions, image_limits, MAX_IMAGE_DIMENSION, MAX_IMAGE_FILE_BYTES};
 
 const PSD_MAX_CHANNELS: u16 = 56;
+const PSD_MAX_LAYERS: usize = 64;
+const PSD_LAYER_MAX_CANVAS_DIM: u32 = 8_192;
+const PSD_LAYER_MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const HEIF_CONVERTER_TIMEOUT: Duration = Duration::from_secs(15);
 static HEIF_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -37,9 +40,19 @@ fn read_u16_be(raw: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_be_bytes(b))
 }
 
+fn read_i16_be(raw: &[u8], off: usize) -> Option<i16> {
+    let b: [u8; 2] = raw.get(off..off + 2)?.try_into().ok()?;
+    Some(i16::from_be_bytes(b))
+}
+
 fn read_u32_be(raw: &[u8], off: usize) -> Option<u32> {
     let b: [u8; 4] = raw.get(off..off + 4)?.try_into().ok()?;
     Some(u32::from_be_bytes(b))
+}
+
+fn read_i32_be(raw: &[u8], off: usize) -> Option<i32> {
+    let b: [u8; 4] = raw.get(off..off + 4)?.try_into().ok()?;
+    Some(i32::from_be_bytes(b))
 }
 
 fn read_u64_be(raw: &[u8], off: usize) -> Option<u64> {
@@ -169,10 +182,14 @@ fn sample_to_u8(plane: &[u8], pixel_idx: usize, depth: u16) -> u8 {
     }
 }
 
-/// Decodes a Photoshop `.psd` / `.psb` (`8BPS` v1/v2) merged composite image section into an
-/// `RgbaImage`. Supports 8-bit and 16-bit Grayscale, Indexed, RGB, RGBA, CMYK, and CMYKA with
-/// Raw (0) or PackBits RLE (1) compression.
-pub fn decode_psd_bytes(raw: &[u8], display: &str) -> CoreResult<RgbaImage> {
+struct PsdSections<'a> {
+    hdr: PsdHeader,
+    color_mode_data: &'a [u8],
+    layer_section: &'a [u8],
+    composite_section: &'a [u8],
+}
+
+fn parse_psd_sections<'a>(raw: &'a [u8], display: &str) -> CoreResult<PsdSections<'a>> {
     let hdr = parse_psd_header(raw, display)?;
     if hdr.depth != 8 && hdr.depth != 16 {
         return Err(CoreError::ParseError(format!(
@@ -180,6 +197,71 @@ pub fn decode_psd_bytes(raw: &[u8], display: &str) -> CoreResult<RgbaImage> {
             hdr.depth
         )));
     }
+
+    // Section 2: Color Mode Data
+    let mut pos = 26usize;
+    let color_mode_len = read_u32_be(raw, pos)
+        .ok_or_else(|| CoreError::ParseError(format!("PSD 色彩数据段截断 ({display})")))?
+        as usize;
+    pos = pos
+        .checked_add(4)
+        .ok_or_else(|| CoreError::ParseError(format!("PSD 偏移溢出 ({display})")))?;
+    let color_mode_end = pos
+        .checked_add(color_mode_len)
+        .filter(|&e| e <= raw.len())
+        .ok_or_else(|| CoreError::ParseError(format!("PSD 色彩数据段越界 ({display})")))?;
+    let color_mode_data = &raw[pos..color_mode_end];
+    pos = color_mode_end;
+
+    // Section 3: Image Resources
+    let res_len = read_u32_be(raw, pos)
+        .ok_or_else(|| CoreError::ParseError(format!("PSD 图像资源段截断 ({display})")))?
+        as usize;
+    pos = pos
+        .checked_add(4)
+        .and_then(|p| p.checked_add(res_len))
+        .filter(|&e| e <= raw.len())
+        .ok_or_else(|| CoreError::ParseError(format!("PSD 图像资源段越界 ({display})")))?;
+
+    // Section 4: Layer and Mask Information (u32 for v1 PSD, u64 for v2 PSB)
+    let layer_len_u64 = if hdr.version == 2 {
+        let v = read_u64_be(raw, pos)
+            .ok_or_else(|| CoreError::ParseError(format!("PSB 图层段截断 ({display})")))?;
+        pos = pos
+            .checked_add(8)
+            .ok_or_else(|| CoreError::ParseError(format!("PSB 偏移溢出 ({display})")))?;
+        v
+    } else {
+        let v = read_u32_be(raw, pos)
+            .ok_or_else(|| CoreError::ParseError(format!("PSD 图层段截断 ({display})")))?;
+        pos = pos
+            .checked_add(4)
+            .ok_or_else(|| CoreError::ParseError(format!("PSD 偏移溢出 ({display})")))?;
+        u64::from(v)
+    };
+    let layer_len = usize::try_from(layer_len_u64)
+        .map_err(|_| CoreError::ParseError(format!("PSD 图层段长度越界 ({display})")))?;
+    let layer_end = pos
+        .checked_add(layer_len)
+        .filter(|&e| e <= raw.len())
+        .ok_or_else(|| CoreError::ParseError(format!("PSD 图层段越界 ({display})")))?;
+    let layer_section = &raw[pos..layer_end];
+    let composite_section = &raw[layer_end..];
+
+    Ok(PsdSections {
+        hdr,
+        color_mode_data,
+        layer_section,
+        composite_section,
+    })
+}
+
+fn decode_psd_composite_section(
+    hdr: &PsdHeader,
+    color_mode_data: &[u8],
+    composite: &[u8],
+    display: &str,
+) -> CoreResult<RgbaImage> {
     let needed_channels: usize = match hdr.color_mode {
         1 => {
             if hdr.channels >= 2 {
@@ -229,58 +311,10 @@ pub fn decode_psd_bytes(raw: &[u8], display: &str) -> CoreResult<RgbaImage> {
         }
     };
 
-    // Section 2: Color Mode Data
-    let mut pos = 26usize;
-    let color_mode_len = read_u32_be(raw, pos)
-        .ok_or_else(|| CoreError::ParseError(format!("PSD 色彩数据段截断 ({display})")))?
-        as usize;
-    pos = pos
-        .checked_add(4)
-        .ok_or_else(|| CoreError::ParseError(format!("PSD 偏移溢出 ({display})")))?;
-    let color_mode_end = pos
-        .checked_add(color_mode_len)
-        .filter(|&e| e <= raw.len())
-        .ok_or_else(|| CoreError::ParseError(format!("PSD 色彩数据段越界 ({display})")))?;
-    let color_mode_data = &raw[pos..color_mode_end];
-    pos = color_mode_end;
-
-    // Section 3: Image Resources
-    let res_len = read_u32_be(raw, pos)
-        .ok_or_else(|| CoreError::ParseError(format!("PSD 图像资源段截断 ({display})")))?
-        as usize;
-    pos = pos
-        .checked_add(4)
-        .and_then(|p| p.checked_add(res_len))
-        .filter(|&e| e <= raw.len())
-        .ok_or_else(|| CoreError::ParseError(format!("PSD 图像资源段越界 ({display})")))?;
-
-    // Section 4: Layer and Mask Information (u32 for v1 PSD, u64 for v2 PSB)
-    let layer_len_u64 = if hdr.version == 2 {
-        let v = read_u64_be(raw, pos)
-            .ok_or_else(|| CoreError::ParseError(format!("PSB 图层段截断 ({display})")))?;
-        pos = pos
-            .checked_add(8)
-            .ok_or_else(|| CoreError::ParseError(format!("PSB 偏移溢出 ({display})")))?;
-        v
-    } else {
-        let v = read_u32_be(raw, pos)
-            .ok_or_else(|| CoreError::ParseError(format!("PSD 图层段截断 ({display})")))?;
-        pos = pos
-            .checked_add(4)
-            .ok_or_else(|| CoreError::ParseError(format!("PSD 偏移溢出 ({display})")))?;
-        u64::from(v)
-    };
-    let layer_len = usize::try_from(layer_len_u64)
-        .map_err(|_| CoreError::ParseError(format!("PSD 图层段长度越界 ({display})")))?;
-    pos = pos
-        .checked_add(layer_len)
-        .filter(|&e| e <= raw.len())
-        .ok_or_else(|| CoreError::ParseError(format!("PSD 图层段越界 ({display})")))?;
-
     // Section 5: Merged Composite Image Data
-    let compression = read_u16_be(raw, pos)
+    let compression = read_u16_be(composite, 0)
         .ok_or_else(|| CoreError::ParseError(format!("PSD 合成图像数据缺失 ({display})")))?;
-    pos += 2;
+    let mut pos = 2usize;
 
     let width = hdr.width as usize;
     let height = hdr.height as usize;
@@ -300,11 +334,11 @@ pub fn decode_psd_bytes(raw: &[u8], display: &str) -> CoreResult<RgbaImage> {
             for _ in 0..needed_channels {
                 let end = pos
                     .checked_add(plane_bytes)
-                    .filter(|&e| e <= raw.len())
+                    .filter(|&e| e <= composite.len())
                     .ok_or_else(|| {
                         CoreError::ParseError(format!("PSD 原始像素数据截断 ({display})"))
                     })?;
-                planes.push(raw[pos..end].to_vec());
+                planes.push(composite[pos..end].to_vec());
                 pos = end;
             }
         }
@@ -319,21 +353,19 @@ pub fn decode_psd_bytes(raw: &[u8], display: &str) -> CoreResult<RgbaImage> {
                 .ok_or_else(|| CoreError::FileTooLarge(format!("PSD RLE 长度表溢出 ({display})")))?;
             let data_start = pos
                 .checked_add(table_bytes)
-                .filter(|&e| e <= raw.len())
+                .filter(|&e| e <= composite.len())
                 .ok_or_else(|| {
                     CoreError::ParseError(format!("PSD RLE 扫描线长度表截断 ({display})"))
                 })?;
 
-            let mut scanline_lens = Vec::with_capacity(
-                needed_channels.saturating_mul(height),
-            );
             let needed_lines = needed_channels.saturating_mul(height);
+            let mut scanline_lens = Vec::with_capacity(needed_lines);
             for line_idx in 0..needed_lines {
                 let off = pos + line_idx * count_entry_bytes;
                 let line_len = if hdr.version == 2 {
-                    read_u32_be(raw, off).unwrap_or(0) as usize
+                    read_u32_be(composite, off).unwrap_or(0) as usize
                 } else {
-                    usize::from(read_u16_be(raw, off).unwrap_or(0))
+                    usize::from(read_u16_be(composite, off).unwrap_or(0))
                 };
                 scanline_lens.push(line_len);
             }
@@ -345,11 +377,12 @@ pub fn decode_psd_bytes(raw: &[u8], display: &str) -> CoreResult<RgbaImage> {
                     let line_len = scanline_lens[ch * height + y];
                     let line_end = rle_pos
                         .checked_add(line_len)
-                        .filter(|&e| e <= raw.len())
+                        .filter(|&e| e <= composite.len())
                         .ok_or_else(|| {
                             CoreError::ParseError(format!("PSD RLE 扫描线数据截断 ({display})"))
                         })?;
-                    let decoded = decode_packbits_line(&raw[rle_pos..line_end], row_bytes, display)?;
+                    let decoded =
+                        decode_packbits_line(&composite[rle_pos..line_end], row_bytes, display)?;
                     plane.extend_from_slice(&decoded);
                     rle_pos = line_end;
                 }
@@ -445,6 +478,487 @@ pub fn decode_psd_bytes(raw: &[u8], display: &str) -> CoreResult<RgbaImage> {
 
     RgbaImage::from_raw(hdr.width, hdr.height, rgba_buf)
         .ok_or_else(|| CoreError::Internal(format!("构建 PSD 像素缓冲区失败 ({display})")))
+}
+
+#[derive(Debug, Clone)]
+struct PsdLayerChannelInfo {
+    channel_id: i16,
+    data_len: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PsdLayerRecord {
+    top: i32,
+    left: i32,
+    bottom: i32,
+    right: i32,
+    channels: Vec<PsdLayerChannelInfo>,
+    opacity: u8,
+    flags: u8,
+}
+
+impl PsdLayerRecord {
+    #[inline]
+    fn is_visible(&self) -> bool {
+        (self.flags & 0x02) == 0
+    }
+}
+
+fn decode_psd_layer_channel(
+    ch_data: &[u8],
+    version: u16,
+    layer_w: usize,
+    layer_h: usize,
+    depth: u16,
+    display: &str,
+) -> CoreResult<Vec<u8>> {
+    let compression = read_u16_be(ch_data, 0)
+        .ok_or_else(|| CoreError::ParseError(format!("PSD 图层通道数据截断 ({display})")))?;
+    let bytes_per_sample = usize::from(depth / 8);
+    let row_bytes = layer_w
+        .checked_mul(bytes_per_sample)
+        .ok_or_else(|| CoreError::FileTooLarge(format!("PSD 图层行宽溢出 ({display})")))?;
+    let plane_bytes = layer_h
+        .checked_mul(row_bytes)
+        .ok_or_else(|| CoreError::FileTooLarge(format!("PSD 图层通道缓冲区溢出 ({display})")))?;
+
+    match compression {
+        0 => {
+            let end = 2usize
+                .checked_add(plane_bytes)
+                .filter(|&e| e <= ch_data.len())
+                .ok_or_else(|| {
+                    CoreError::ParseError(format!("PSD 图层原始通道数据截断 ({display})"))
+                })?;
+            Ok(ch_data[2..end].to_vec())
+        }
+        1 => {
+            let count_entry_bytes = if version == 2 { 4usize } else { 2usize };
+            let table_bytes = layer_h
+                .checked_mul(count_entry_bytes)
+                .ok_or_else(|| {
+                    CoreError::FileTooLarge(format!("PSD 图层 RLE 长度表溢出 ({display})"))
+                })?;
+            let data_start = 2usize
+                .checked_add(table_bytes)
+                .filter(|&e| e <= ch_data.len())
+                .ok_or_else(|| {
+                    CoreError::ParseError(format!("PSD 图层 RLE 扫描线长度表截断 ({display})"))
+                })?;
+
+            let mut plane = Vec::with_capacity(plane_bytes);
+            let mut rle_pos = data_start;
+            for y in 0..layer_h {
+                let off = 2 + y * count_entry_bytes;
+                let line_len = if version == 2 {
+                    read_u32_be(ch_data, off).unwrap_or(0) as usize
+                } else {
+                    usize::from(read_u16_be(ch_data, off).unwrap_or(0))
+                };
+                let line_end = rle_pos
+                    .checked_add(line_len)
+                    .filter(|&e| e <= ch_data.len())
+                    .ok_or_else(|| {
+                        CoreError::ParseError(format!("PSD 图层 RLE 扫描线数据截断 ({display})"))
+                    })?;
+                let decoded =
+                    decode_packbits_line(&ch_data[rle_pos..line_end], row_bytes, display)?;
+                plane.extend_from_slice(&decoded);
+                rle_pos = line_end;
+            }
+            Ok(plane)
+        }
+        other => Err(CoreError::ParseError(format!(
+            "暂不支持该 PSD 图层通道压缩方式 ({other})，支持未压缩与 PackBits RLE ({display})"
+        ))),
+    }
+}
+
+fn layer_channel_needed(color_mode: u16, channel_id: i16) -> bool {
+    match color_mode {
+        1 => matches!(channel_id, -1 | 0),
+        3 => matches!(channel_id, -1..=2),
+        4 => matches!(channel_id, -1..=3),
+        _ => false,
+    }
+}
+
+fn decode_psd_layers_composite(
+    hdr: &PsdHeader,
+    layer_section: &[u8],
+    display: &str,
+) -> CoreResult<RgbaImage> {
+    if !matches!(hdr.color_mode, 1 | 3 | 4) {
+        return Err(CoreError::ParseError(format!(
+            "PSD 多图层合成暂不支持色彩模式 {}，支持灰度/RGB/CMYK ({display})",
+            hdr.color_mode
+        )));
+    }
+    if hdr.width > PSD_LAYER_MAX_CANVAS_DIM || hdr.height > PSD_LAYER_MAX_CANVAS_DIM {
+        return Err(CoreError::FileTooLarge(format!(
+            "PSD 图层合成画布尺寸 ({}×{}) 超出安全上限 {PSD_LAYER_MAX_CANVAS_DIM}×{PSD_LAYER_MAX_CANVAS_DIM} ({display})",
+            hdr.width, hdr.height
+        )));
+    }
+    if layer_section.is_empty() {
+        return Err(CoreError::ParseError(format!(
+            "PSD 不包含图层信息段 ({display})"
+        )));
+    }
+
+    let mut pos = 0usize;
+    let layer_info_len_u64 = if hdr.version == 2 {
+        let v = read_u64_be(layer_section, pos)
+            .ok_or_else(|| CoreError::ParseError(format!("PSB 图层信息长度截断 ({display})")))?;
+        pos += 8;
+        v
+    } else {
+        let v = read_u32_be(layer_section, pos)
+            .ok_or_else(|| CoreError::ParseError(format!("PSD 图层信息长度截断 ({display})")))?;
+        pos += 4;
+        u64::from(v)
+    };
+    let layer_info_len = usize::try_from(layer_info_len_u64)
+        .map_err(|_| CoreError::ParseError(format!("PSD 图层信息长度越界 ({display})")))?;
+    if layer_info_len < 2 {
+        return Err(CoreError::ParseError(format!(
+            "PSD 图层信息为空 ({display})"
+        )));
+    }
+    let layer_info_end = pos
+        .checked_add(layer_info_len)
+        .filter(|&e| e <= layer_section.len())
+        .ok_or_else(|| CoreError::ParseError(format!("PSD 图层信息段越界 ({display})")))?;
+
+    let raw_layer_count = read_i16_be(layer_section, pos)
+        .ok_or_else(|| CoreError::ParseError(format!("PSD 图层数量字段截断 ({display})")))?;
+    pos += 2;
+    let layer_count = usize::from(raw_layer_count.unsigned_abs());
+    if layer_count == 0 {
+        return Err(CoreError::ParseError(format!(
+            "PSD 图层数量为 0 ({display})"
+        )));
+    }
+    if layer_count > PSD_MAX_LAYERS {
+        return Err(CoreError::FileTooLarge(format!(
+            "PSD 图层数量 ({layer_count}) 超出安全上限 {PSD_MAX_LAYERS} ({display})"
+        )));
+    }
+
+    // Parse all Layer Records first
+    let mut records = Vec::with_capacity(layer_count);
+    for _ in 0..layer_count {
+        if pos.checked_add(18).is_none_or(|e| e > layer_info_end) {
+            return Err(CoreError::ParseError(format!(
+                "PSD 图层记录头截断 ({display})"
+            )));
+        }
+        let top = read_i32_be(layer_section, pos).unwrap_or(0);
+        let left = read_i32_be(layer_section, pos + 4).unwrap_or(0);
+        let bottom = read_i32_be(layer_section, pos + 8).unwrap_or(0);
+        let right = read_i32_be(layer_section, pos + 12).unwrap_or(0);
+        let num_channels = read_u16_be(layer_section, pos + 16).unwrap_or(0);
+        pos += 18;
+
+        if num_channels > PSD_MAX_CHANNELS {
+            return Err(CoreError::ParseError(format!(
+                "PSD 图层通道数无效 ({num_channels}, {display})"
+            )));
+        }
+        let mut channels = Vec::with_capacity(usize::from(num_channels));
+        let ch_entry_size = if hdr.version == 2 { 10usize } else { 6usize };
+        for _ in 0..num_channels {
+            if pos
+                .checked_add(ch_entry_size)
+                .is_none_or(|e| e > layer_info_end)
+            {
+                return Err(CoreError::ParseError(format!(
+                    "PSD 图层通道描述截断 ({display})"
+                )));
+            }
+            let channel_id = read_i16_be(layer_section, pos).unwrap_or(0);
+            let data_len_u64 = if hdr.version == 2 {
+                read_u64_be(layer_section, pos + 2).unwrap_or(0)
+            } else {
+                u64::from(read_u32_be(layer_section, pos + 2).unwrap_or(0))
+            };
+            let data_len = usize::try_from(data_len_u64).map_err(|_| {
+                CoreError::ParseError(format!("PSD 图层通道长度越界 ({display})"))
+            })?;
+            pos += ch_entry_size;
+            channels.push(PsdLayerChannelInfo {
+                channel_id,
+                data_len,
+            });
+        }
+
+        // Blend mode signature ("8BIM") + blend mode key (4) + opacity (1) + clipping (1)
+        // + flags (1) + filler (1) + extra data length (4) = 16 bytes
+        if pos.checked_add(16).is_none_or(|e| e > layer_info_end) {
+            return Err(CoreError::ParseError(format!(
+                "PSD 图层混合模式与标志段截断 ({display})"
+            )));
+        }
+        if &layer_section[pos..pos + 4] != b"8BIM" {
+            return Err(CoreError::ParseError(format!(
+                "PSD 图层混合模式签名无效 ({display})"
+            )));
+        }
+        let opacity = layer_section[pos + 8];
+        let flags = layer_section[pos + 10];
+        let extra_len = read_u32_be(layer_section, pos + 12).unwrap_or(0) as usize;
+        pos = pos
+            .checked_add(16)
+            .and_then(|p| p.checked_add(extra_len))
+            .filter(|&e| e <= layer_info_end)
+            .ok_or_else(|| {
+                CoreError::ParseError(format!("PSD 图层扩展数据越界 ({display})"))
+            })?;
+
+        records.push(PsdLayerRecord {
+            top,
+            left,
+            bottom,
+            right,
+            channels,
+            opacity,
+            flags,
+        });
+    }
+
+    let canvas_w = hdr.width as usize;
+    let canvas_h = hdr.height as usize;
+    let pixel_count = canvas_w
+        .checked_mul(canvas_h)
+        .ok_or_else(|| CoreError::FileTooLarge(format!("PSD 画布像素总数溢出 ({display})")))?;
+    let mut canvas = vec![0u8; pixel_count * 4];
+    let bytes_per_sample = usize::from(hdr.depth / 8);
+    let mut total_layer_bytes = 0usize;
+
+    // Decode & Porter-Duff Source-Over composite each layer bottom-to-top
+    for layer in &records {
+        let layer_w_i64 = i64::from(layer.right) - i64::from(layer.left);
+        let layer_h_i64 = i64::from(layer.bottom) - i64::from(layer.top);
+
+        let x_start = i64::from(layer.left).max(0);
+        let x_end = i64::from(layer.right).min(i64::from(hdr.width));
+        let y_start = i64::from(layer.top).max(0);
+        let y_end = i64::from(layer.bottom).min(i64::from(hdr.height));
+
+        let should_composite = layer.is_visible()
+            && layer.opacity > 0
+            && layer_w_i64 > 0
+            && layer_h_i64 > 0
+            && x_start < x_end
+            && y_start < y_end;
+
+        let mut ch_alpha: Option<Vec<u8>> = None;
+        let mut ch_0: Option<Vec<u8>> = None;
+        let mut ch_1: Option<Vec<u8>> = None;
+        let mut ch_2: Option<Vec<u8>> = None;
+        let mut ch_3: Option<Vec<u8>> = None;
+
+        for ch in &layer.channels {
+            let ch_end = pos
+                .checked_add(ch.data_len)
+                .filter(|&e| e <= layer_info_end)
+                .ok_or_else(|| {
+                    CoreError::ParseError(format!("PSD 图层像素通道数据越界 ({display})"))
+                })?;
+            let ch_slice = &layer_section[pos..ch_end];
+            pos = ch_end;
+
+            if !should_composite || !layer_channel_needed(hdr.color_mode, ch.channel_id) {
+                continue;
+            }
+
+            let layer_w = usize::try_from(layer_w_i64).map_err(|_| {
+                CoreError::FileTooLarge(format!("PSD 图层宽度越界 ({display})"))
+            })?;
+            let layer_h = usize::try_from(layer_h_i64).map_err(|_| {
+                CoreError::FileTooLarge(format!("PSD 图层高度越界 ({display})"))
+            })?;
+            let plane_bytes = layer_w
+                .checked_mul(layer_h)
+                .and_then(|px| px.checked_mul(bytes_per_sample))
+                .ok_or_else(|| {
+                    CoreError::FileTooLarge(format!("PSD 图层通道内存溢出 ({display})"))
+                })?;
+            total_layer_bytes = total_layer_bytes
+                .checked_add(plane_bytes)
+                .filter(|&tot| tot <= PSD_LAYER_MAX_TOTAL_BYTES)
+                .ok_or_else(|| {
+                    CoreError::FileTooLarge(format!(
+                        "PSD 图层解码总内存超出安全上限 256 MiB ({display})"
+                    ))
+                })?;
+
+            let decoded =
+                decode_psd_layer_channel(ch_slice, hdr.version, layer_w, layer_h, hdr.depth, display)?;
+            match ch.channel_id {
+                -1 => ch_alpha = Some(decoded),
+                0 => ch_0 = Some(decoded),
+                1 => ch_1 = Some(decoded),
+                2 => ch_2 = Some(decoded),
+                3 => ch_3 = Some(decoded),
+                _ => {}
+            }
+        }
+
+        if !should_composite {
+            continue;
+        }
+        let has_color = match hdr.color_mode {
+            1 => ch_0.is_some(),
+            3 => ch_0.is_some() && ch_1.is_some() && ch_2.is_some(),
+            4 => ch_0.is_some() && ch_1.is_some() && ch_2.is_some() && ch_3.is_some(),
+            _ => false,
+        };
+        if !has_color {
+            continue;
+        }
+
+        let layer_w = layer_w_i64 as usize;
+        let opacity_norm = f64::from(layer.opacity) / 255.0;
+
+        for cy in y_start..y_end {
+            let ly = (cy - i64::from(layer.top)) as usize;
+            let cy_u = cy as usize;
+            for cx in x_start..x_end {
+                let lx = (cx - i64::from(layer.left)) as usize;
+                let l_idx = ly * layer_w + lx;
+
+                let ch_a = ch_alpha
+                    .as_deref()
+                    .map_or(1.0, |p| f64::from(sample_to_u8(p, l_idx, hdr.depth)) / 255.0);
+                let sa = ch_a * opacity_norm;
+                if sa <= 0.0 {
+                    continue;
+                }
+
+                let (sr, sg, sb) = match hdr.color_mode {
+                    1 => {
+                        let g = f64::from(sample_to_u8(
+                            ch_0.as_deref().unwrap_or(&[]),
+                            l_idx,
+                            hdr.depth,
+                        ));
+                        (g, g, g)
+                    }
+                    3 => (
+                        f64::from(sample_to_u8(
+                            ch_0.as_deref().unwrap_or(&[]),
+                            l_idx,
+                            hdr.depth,
+                        )),
+                        f64::from(sample_to_u8(
+                            ch_1.as_deref().unwrap_or(&[]),
+                            l_idx,
+                            hdr.depth,
+                        )),
+                        f64::from(sample_to_u8(
+                            ch_2.as_deref().unwrap_or(&[]),
+                            l_idx,
+                            hdr.depth,
+                        )),
+                    ),
+                    4 => {
+                        let c = u16::from(sample_to_u8(
+                            ch_0.as_deref().unwrap_or(&[]),
+                            l_idx,
+                            hdr.depth,
+                        ));
+                        let m = u16::from(sample_to_u8(
+                            ch_1.as_deref().unwrap_or(&[]),
+                            l_idx,
+                            hdr.depth,
+                        ));
+                        let y = u16::from(sample_to_u8(
+                            ch_2.as_deref().unwrap_or(&[]),
+                            l_idx,
+                            hdr.depth,
+                        ));
+                        let k = u16::from(sample_to_u8(
+                            ch_3.as_deref().unwrap_or(&[]),
+                            l_idx,
+                            hdr.depth,
+                        ));
+                        (
+                            f64::from((c * k + 127) / 255),
+                            f64::from((m * k + 127) / 255),
+                            f64::from((y * k + 127) / 255),
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+
+                let dst_off = (cy_u * canvas_w + cx as usize) * 4;
+                let da = f64::from(canvas[dst_off + 3]) / 255.0;
+                let one_minus_sa = 1.0 - sa;
+                let out_a = sa + da * one_minus_sa;
+                if out_a <= 0.0 {
+                    canvas[dst_off..dst_off + 4].fill(0);
+                    continue;
+                }
+                let dr = f64::from(canvas[dst_off]);
+                let dg = f64::from(canvas[dst_off + 1]);
+                let db = f64::from(canvas[dst_off + 2]);
+                let da_rem = da * one_minus_sa;
+
+                canvas[dst_off] = ((sr * sa + dr * da_rem) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                canvas[dst_off + 1] = ((sg * sa + dg * da_rem) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                canvas[dst_off + 2] = ((sb * sa + db * da_rem) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                canvas[dst_off + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    RgbaImage::from_raw(hdr.width, hdr.height, canvas)
+        .ok_or_else(|| CoreError::Internal(format!("构建 PSD 图层合成像素缓冲区失败 ({display})")))
+}
+
+/// Decodes and alpha-composites visible Photoshop `.psd` / `.psb` layers directly from Section 4
+/// (Layer and Mask Information) in bottom-to-top Porter-Duff Source-Over order, ignoring Section 5
+/// composite image data. Enforces strict bounds (max 64 layers, max 8192×8192 canvas, max 256 MiB
+/// total layer buffer).
+pub fn decode_psd_layers_only(raw: &[u8], display: &str) -> CoreResult<RgbaImage> {
+    let sections = parse_psd_sections(raw, display)?;
+    decode_psd_layers_composite(&sections.hdr, sections.layer_section, display)
+}
+
+/// Decodes a Photoshop `.psd` / `.psb` (`8BPS` v1/v2) merged composite image section into an
+/// `RgbaImage`, automatically falling back to bottom-to-top multi-layer alpha compositing from
+/// Section 4 when Section 5 composite image data is missing, empty, or truncated (e.g., files
+/// saved without "Maximize Compatibility"). Supports 8-bit and 16-bit Grayscale, Indexed, RGB,
+/// RGBA, CMYK, and CMYKA with Raw (0) or PackBits RLE (1) compression.
+pub fn decode_psd_bytes(raw: &[u8], display: &str) -> CoreResult<RgbaImage> {
+    let sections = parse_psd_sections(raw, display)?;
+    match decode_psd_composite_section(
+        &sections.hdr,
+        sections.color_mode_data,
+        sections.composite_section,
+        display,
+    ) {
+        Ok(img) => Ok(img),
+        Err(composite_err) => {
+            if !sections.layer_section.is_empty() {
+                match decode_psd_layers_composite(&sections.hdr, sections.layer_section, display) {
+                    Ok(img) => return Ok(img),
+                    Err(layer_err) if sections.composite_section.is_empty() => {
+                        return Err(layer_err);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(composite_err)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

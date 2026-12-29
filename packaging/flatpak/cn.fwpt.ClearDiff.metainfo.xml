@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>cn.fwpt.ClearDiff</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>PolyForm-Noncommercial-1.0.0</project_license>
+  <name>ClearDiff</name>
+  <name xml:lang="zh-CN">明镜比对 ClearDiff</name>
+  <summary>Offline file, folder, table, hex, picture, registry, and Git compare &amp; merge workbench</summary>
+  <summary xml:lang="zh-CN">跨平台纯本地离线文件、目录、表格、十六进制、图片、注册表与 Git 对比合并工作台</summary>
+  <developer id="cn.fwpt">
+    <name>fwpt.cn</name>
+  </developer>
+  <description>
+    <p>
+      ClearDiff is a local-first, offline-capable professional comparison, synchronization,
+      and merge workbench developed by fwpt.cn. Zero file contents are uploaded to external servers.
+    </p>
+    <p xml:lang="zh-CN">
+      明镜比对 ClearDiff 是由 fwpt.cn 独立研发的纯本地离线专业文件与目录对比合并工作台，所有比对与合并操作均在本机完成，零文件上传。
+    </p>
+    <ul>
+      <li>Folder Compare, Folder Sync, and 3-Way Folder Merge with alignment overrides, linked HTML report packages, directory snapshots, and xattr comparison.</li>
+      <li>Text Compare, 2-Way/3-Way Merge, Line Details character and UTF-8 hex inspector, and tree-aware 3-way semantic merge for JSON, YAML, XML, and TOML.</li>
+      <li>Spreadsheet and table comparison for CSV, TSV, JSON, Excel, OpenDocument, and HTML tables with in-place formula editing and automatic merged-cell coordinate shifting.</li>
+      <li>Streaming Hex Binary Compare with find/replace and structure templates, plus Picture Compare supporting PSD multi-layer compositing, HEIC/AVIF, Loupe, and Blink modes.</li>
+      <li>Office and PDF document text and visual page comparison with local offline OCR, built-in Git workbench with packfile reading, Windows Registry (.reg) compare, and 12-protocol remote/archive comparison.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">cn.fwpt.ClearDiff.desktop</launchable>
+  <url type="homepage">https://fwpt.cn/cleardiff.html</url>
+  <url type="help">https://fwpt.cn/cleardiff-docs.html</url>
+  <url type="bugtracker">https://fwpt.cn/cleardiff.html#support</url>
+  <url type="contact">https://fwpt.cn/cleardiff.html#support</url>
+  <provides>
+    <binary>ClearDiff</binary>
+    <binary>cleardiff</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword>diff</keyword>
+    <keyword>merge</keyword>
+    <keyword>compare</keyword>
+    <keyword>sync</keyword>
+    <keyword>git</keyword>
+    <keyword>hex</keyword>
+    <keyword xml:lang="zh-CN">文件对比</keyword>
+    <keyword xml:lang="zh-CN">目录同步</keyword>
+    <keyword xml:lang="zh-CN">三路合并</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="1.10.0" date="2026-12-29">
+      <url type="details">https://fwpt.cn/cleardiff-changelog.html</url>
+      <description>
+        <p>Major v1.10.0 release adding SFTP multi-hop ProxyJump &amp; ssh-agent support, streaming remote range reads, dependency-free Git packfile delta reconstruction &amp; branch/sync/merge workflows, offline PDF page rasterizer fallback, PSD multi-layer alpha compositing, JSON/YAML/XML/TOML 3-way semantic merge, Excel formula write-back with merged-cell coordinate shifting, xattr/ADS comparison, encrypted ZIP &amp; .tar/.tar.gz/.7z batch editing, expanded headless CLI parity, and visual enterprise offline policy configuration.</p>
+      </description>
+    </release>
+    <release version="1.9.0" date="2026-12-28">
+      <url type="details">https://fwpt.cn/cleardiff-changelog.html</url>
+      <description>
+        <p>Added folder alignment overrides, linked drill-down HTML report packages, Line Details character/hex inspector, standalone patch viewer, Windows Registry comparison, HTML/ODS/JSON table editing, Hex find/replace, PSD/HEIC image support, SMB/SVN &amp; cloud OAuth 2.0 remote protocols, and customizable keybindings and diff color palettes.</p>
+      </description>
+    </release>
+  </releases>
+</component>

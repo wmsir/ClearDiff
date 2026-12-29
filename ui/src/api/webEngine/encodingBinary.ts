@@ -33,7 +33,8 @@ import {
   statFileWeb,
   triggerBrowserBlobDownload,
 } from './bridgeDemo';
-import { DEMO_GIT_WORKING_TREE, readGitFileContentWeb } from './gitDemo';
+import { DEMO_GIT_WORKING_TREE } from './gitDemo';
+import { readGitFileContentWeb } from './gitEngineWeb';
 
 export interface ByteSourceWeb {
   size: number;
@@ -150,7 +151,7 @@ export async function readRawBytesWeb(path: string): Promise<Uint8Array> {
       const repoRoot = rest.slice(0, first);
       const gitRef = rest.slice(first + 2, second);
       const relPath = rest.slice(second + 2);
-      const doc = readGitFileContentWeb(repoRoot, gitRef, relPath);
+      const doc = await readGitFileContentWeb(repoRoot, gitRef, relPath);
       return encUtf8(doc.content);
     }
   }
@@ -504,7 +505,7 @@ export async function readTextFileWeb(
   const demoGitPrefix = 'demo://git/cleardiff-demo/';
   if (path.startsWith(demoGitPrefix)) {
     const relPath = path.slice(demoGitPrefix.length);
-    const doc = readGitFileContentWeb('demo://git/cleardiff-demo', 'WORKING_TREE', relPath);
+    const doc = await readGitFileContentWeb('demo://git/cleardiff-demo', 'WORKING_TREE', relPath);
     return { ...doc, path, readOnly: false };
   }
   const st = await assertFullReadableWeb(path);

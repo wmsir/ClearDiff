@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
+import EnterprisePolicyPanel from './modals/EnterprisePolicyPanel.vue';
+import ConvertersKeybindingsPanel, { cloneConverterRules } from './modals/ConvertersKeybindingsPanel.vue';
 import {
-  formatLocaleDateTime,
   localizeDisplayText,
   localeNativeName,
   selectBilingualLegalText,
@@ -12,15 +13,11 @@ import {
 } from '../i18n';
 import {
   activateLicense,
-  checkoutFloatingSeat,
   configureIdeVcsTool,
   deletePath,
   detectIdeVcsIntegrations,
   findDuplicateFiles,
-  getAuditLog,
   getIdeIntegrationSnippets,
-  getSeatLeaseStatus,
-  heartbeatFloatingSeat,
   importExternalConfig,
   isAppStoreBuild,
   isHarmonyRuntime,
@@ -28,9 +25,7 @@ import {
   openExternalUrl,
   pickFile,
   pickFolder,
-  previewExternalConversion,
   readTextFile,
-  releaseFloatingSeat,
   removeLicense,
   revealInExplorer,
   revokeHarmonyPrivacyConsent,
@@ -39,7 +34,6 @@ import {
   storekitPurchaseProduct,
   storekitQueryProducts,
   storekitRestorePurchases,
-  syncSignedCrl,
   verifyAuditLog,
   verifyLicenseOnline,
   writeClipboardText,
@@ -47,8 +41,6 @@ import {
 import type {
   AppInfoDto,
   AppPreferences,
-  AuditLogEntry,
-  ConvertedFileResult,
   DiffColorPalette,
   DuplicateGroup,
   EffectivePolicyDto,
@@ -63,7 +55,6 @@ import type {
   SessionKind,
   SessionStoreData,
   ShellMenuStatus,
-  SignedCrlPayload,
   StoreKitEntitlementStatus,
   StoreKitProduct,
 } from '../api/types';
@@ -133,12 +124,10 @@ const ideVcsLoading = ref(false);
 const ideVcsBusyId = ref<string | null>(null);
 const ideVcsTools = computed<IdeVcsToolStatus[]>(() => ideVcsReport.value?.tools ?? []);
 
-const seatServerUrl = ref('');
-const seatLease = shallowRef<SeatLeaseState | null>(null);
-const seatBusy = ref(false);
-const crlBusy = ref(false);
-const lastCrl = shallowRef<SignedCrlPayload | null>(null);
-const isEnterpriseOfflineBlocked = computed(() => Boolean(props.enterprisePolicy?.disableUpdateChecks));
+const localOfflinePolicyOverride = ref<boolean | null>(null);
+const isOfflinePolicyEnforced = computed(
+  () => localOfflinePolicyOverride.value ?? Boolean(props.enterprisePolicy?.disableUpdateChecks),
+);
 
 const masProducts = shallowRef<StoreKitProduct[]>([]);
 const masEntitlement = shallowRef<StoreKitEntitlementStatus | null>(null);
@@ -150,374 +139,7 @@ const masVisibleProducts = computed<StoreKitProduct[]>(() =>
 const licenseBusy = ref(false);
 const importBusy = ref(false);
 const auditBusy = ref(false);
-const auditEntries = shallowRef<AuditLogEntry[]>([]);
-const auditLoading = ref(false);
-const auditLimit = ref<number>(100);
-const auditSearch = ref('');
 const webCertInputRef = ref<HTMLInputElement | null>(null);
-
-// Floating seat heartbeat badge state
-const seatHeartbeatBadge = computed<{ label: string; cls: string }>(() => {
-  const lease = seatLease.value;
-  if (!lease) {
-    return { label: tr('未签出浮动席位', 'No Active Lease'), cls: '' };
-  }
-  const remainingMs = lease.expiresAt - Date.now();
-  if (remainingMs <= 0) {
-    return { label: tr('租约已过期', 'Lease Expired'), cls: 'amber' };
-  }
-  if (remainingMs < 5 * 60 * 1000) {
-    return { label: tr('租约即将过期', 'Expiring Soon'), cls: 'amber' };
-  }
-  return { label: tr('心跳正常', 'Heartbeat Active'), cls: 'green' };
-});
-
-watch(
-  () => props.floatingSeatLease,
-  (next) => {
-    if (next !== undefined) {
-      seatLease.value = next;
-    }
-  },
-  { immediate: true },
-);
-
-const filteredAuditEntries = computed<AuditLogEntry[]>(() => {
-  const q = auditSearch.value.trim().toLowerCase();
-  if (!q) return auditEntries.value;
-  return auditEntries.value.filter((entry) => {
-    const hay = [
-      entry.timestamp,
-      entry.action,
-      entry.outcome,
-      entry.detail,
-      ...(entry.targets ?? []),
-      entry.entryHash,
-    ]
-      .join('\n')
-      .toLowerCase();
-    return hay.includes(q);
-  });
-});
-
-async function refreshAuditLog() {
-  if (!isTauriRuntime() || isHarmony.value) return;
-  auditLoading.value = true;
-  try {
-    const rows = await getAuditLog(auditLimit.value);
-    auditEntries.value = Array.isArray(rows) ? rows : [];
-  } catch (err) {
-    emit('notify', formatUserError(err), 'error');
-  } finally {
-    auditLoading.value = false;
-  }
-}
-
-watch(auditLimit, () => {
-  if (props.modal === 'preferences' && prefTab.value === 'updates') {
-    void refreshAuditLog();
-  }
-});
-
-function auditOutcomeClass(outcome: string): string {
-  const o = (outcome || '').toLowerCase();
-  if (o.includes('ok') || o.includes('success') || o.includes('allow')) return 'green';
-  if (o.includes('err') || o.includes('fail') || o.includes('deny') || o.includes('block')) return 'red';
-  return 'amber';
-}
-
-// B10: Default File Format Converters presets (aligned with core converter defaults)
-const DEFAULT_CONVERTER_PRESETS: FileFormatConversionRule[] = [
-  {
-    id: 'builtin-ipynb',
-    name: 'Jupyter Notebook (.ipynb)',
-    extensions: ['ipynb'],
-    builtin: 'ipynb_code',
-    command: '',
-    args: [],
-    timeoutSecs: 10,
-    enabled: true,
-  },
-  {
-    id: 'preset-plist',
-    name: 'Property List (.plist -> XML)',
-    extensions: ['plist'],
-    builtin: null,
-    command: 'plutil',
-    args: ['-convert', 'xml1', '-o', '-', '{input}'],
-    timeoutSecs: 10,
-    enabled: false,
-  },
-  {
-    id: 'preset-java-class',
-    name: 'Java Class Disassembly (.class)',
-    extensions: ['class'],
-    builtin: null,
-    command: 'javap',
-    args: ['-c', '-p', '{input}'],
-    timeoutSecs: 15,
-    enabled: false,
-  },
-  {
-    id: 'preset-sqlite',
-    name: 'SQLite Schema & Dump (.sqlite/.db)',
-    extensions: ['sqlite', 'db'],
-    builtin: null,
-    command: 'sqlite3',
-    args: ['-readonly', '{input}', '.dump'],
-    timeoutSecs: 20,
-    enabled: false,
-  },
-  {
-    id: 'preset-protobuf',
-    name: 'Protobuf Wire Decode (.pb)',
-    extensions: ['pb'],
-    builtin: null,
-    command: 'protoc',
-    args: ['--decode_raw'],
-    timeoutSecs: 10,
-    enabled: false,
-  },
-];
-
-function cloneConverterRules(rules?: FileFormatConversionRule[] | null): FileFormatConversionRule[] {
-  const source = Array.isArray(rules) && rules.length > 0 ? rules : DEFAULT_CONVERTER_PRESETS;
-  return source.map((r) => ({
-    id: r.id,
-    name: r.name,
-    extensions: [...(r.extensions ?? [])],
-    builtin: r.builtin ?? null,
-    command: r.command ?? '',
-    args: [...(r.args ?? [])],
-    timeoutSecs: Number(r.timeoutSecs) || 10,
-    enabled: Boolean(r.enabled),
-  }));
-}
-
-const converterEditorOpen = ref(false);
-const converterEditingId = ref<string | null>(null);
-const convFormName = ref('');
-const convFormExtensions = ref('');
-const convFormCommand = ref('');
-const convFormArgs = ref('');
-const convFormTimeout = ref(10);
-const convFormEnabled = ref(true);
-
-const convPreviewBusy = ref(false);
-const convPreviewResult = shallowRef<ConvertedFileResult | null>(null);
-const convPreviewFile = ref('');
-
-function openNewConverterForm() {
-  converterEditingId.value = null;
-  convFormName.value = '';
-  convFormExtensions.value = '';
-  convFormCommand.value = '';
-  convFormArgs.value = '{input}';
-  convFormTimeout.value = 10;
-  convFormEnabled.value = true;
-  converterEditorOpen.value = true;
-}
-
-function openEditConverterForm(rule: FileFormatConversionRule) {
-  converterEditingId.value = rule.id;
-  convFormName.value = rule.name;
-  convFormExtensions.value = rule.extensions.join(', ');
-  convFormCommand.value = rule.command;
-  convFormArgs.value = rule.args.join(' ');
-  convFormTimeout.value = rule.timeoutSecs || 10;
-  convFormEnabled.value = rule.enabled;
-  converterEditorOpen.value = true;
-}
-
-function saveConverterForm() {
-  const name = convFormName.value.trim();
-  const extensions = convFormExtensions.value
-    .split(/[,\s;]+/)
-    .map((s) => s.trim().replace(/^\./, '').toLowerCase())
-    .filter(Boolean);
-  if (!name || extensions.length === 0) {
-    emit(
-      'notify',
-      tr('请填写转换器名称和至少一个文件扩展名', 'Please enter a converter name and at least one extension'),
-      'error',
-    );
-    return;
-  }
-  const existing = (localPrefs.value.fileFormatConverters ?? []).find(
-    (r) => r.id === converterEditingId.value,
-  );
-  const isBuiltin = Boolean(existing?.builtin);
-  const command = isBuiltin ? '' : convFormCommand.value.trim();
-  if (!isBuiltin && !command) {
-    emit('notify', tr('请填写外部转换命令路径或名称', 'Please enter an external converter command'), 'error');
-    return;
-  }
-  const args = isBuiltin
-    ? []
-    : convFormArgs.value
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean);
-  const rule: FileFormatConversionRule = {
-    id: existing?.id || `custom-${Date.now().toString(36)}`,
-    name,
-    extensions,
-    builtin: existing?.builtin ?? null,
-    command,
-    args,
-    timeoutSecs: Math.min(120, Math.max(2, Number(convFormTimeout.value) || 10)),
-    enabled: convFormEnabled.value,
-  };
-  const list = [...(localPrefs.value.fileFormatConverters ?? [])];
-  const idx = list.findIndex((r) => r.id === rule.id);
-  if (idx >= 0) list[idx] = rule;
-  else list.push(rule);
-  localPrefs.value.fileFormatConverters = list;
-  converterEditorOpen.value = false;
-}
-
-function deleteConverterRule(id: string) {
-  localPrefs.value.fileFormatConverters = (localPrefs.value.fileFormatConverters ?? []).filter(
-    (r) => r.id !== id || Boolean(r.builtin),
-  );
-}
-
-function resetConverterPresets() {
-  localPrefs.value.fileFormatConverters = cloneConverterRules(DEFAULT_CONVERTER_PRESETS);
-  convPreviewResult.value = null;
-}
-
-async function handleTestConversion(rule?: FileFormatConversionRule) {
-  if (convPreviewBusy.value) return;
-  const exts = rule?.extensions?.length ? rule.extensions : undefined;
-  const picked = await pickFile(
-    tr('选择要测试转换的文件', 'Select File to Test Conversion'),
-    rule?.name || tr('全部文件', 'All Files'),
-    exts,
-  );
-  if (!picked) return;
-  convPreviewBusy.value = true;
-  convPreviewFile.value = picked;
-  convPreviewResult.value = null;
-  try {
-    const res = await previewExternalConversion(picked, rule ?? null);
-    if (!res) {
-      emit('notify', tr('未匹配到可用的转换规则', 'No matching file format conversion rule found'), 'info');
-      return;
-    }
-    convPreviewResult.value = res;
-    emit(
-      'notify',
-      `${tr('转换预览成功', 'Conversion preview succeeded')}: ${res.ruleName} (${res.elapsedMs}ms)`,
-      'success',
-    );
-  } catch (err) {
-    emit('notify', localizeDisplayText(formatUserError(err)), 'error');
-  } finally {
-    convPreviewBusy.value = false;
-  }
-}
-
-// B18: Custom Keybindings Remapper
-interface KeybindingActionDef {
-  id: string;
-  defaultCombo: string;
-  label: string;
-}
-
-const KEYBINDING_ACTIONS = computed<KeybindingActionDef[]>(() => [
-  { id: 'nextDiff', defaultCombo: 'F7', label: tr('跳转到下一个差异', 'Next Difference') },
-  { id: 'prevDiff', defaultCombo: 'Shift+F7', label: tr('跳转到上一个差异', 'Previous Difference') },
-  { id: 'save', defaultCombo: 'Ctrl+S', label: tr('保存当前文件', 'Save Current File') },
-  { id: 'find', defaultCombo: 'Ctrl+F', label: tr('查找内容', 'Find') },
-  { id: 'swapSides', defaultCombo: 'Ctrl+Shift+S', label: tr('交换左右两侧', 'Swap Left & Right Sides') },
-  { id: 'newTab', defaultCombo: 'Ctrl+T', label: tr('新建标签页 / 返回主页', 'New Tab / Home') },
-  { id: 'closeTab', defaultCombo: 'Ctrl+W', label: tr('关闭当前标签页', 'Close Active Tab') },
-  { id: 'commandPalette', defaultCombo: 'Ctrl+K', label: tr('打开命令面板', 'Open Command Palette') },
-  { id: 'lineDetails', defaultCombo: 'Alt+D', label: tr('切换行详情标尺', 'Toggle Line Details Ruler') },
-  { id: 'preferences', defaultCombo: 'Ctrl+,', label: tr('打开偏好设置', 'Open Preferences') },
-]);
-
-const recordingActionId = ref<string | null>(null);
-const keybindingConflictMsg = ref('');
-
-function effectiveKeybinding(actionId: string): string {
-  const custom = localPrefs.value.customKeybindings?.[actionId];
-  if (custom && custom.trim()) return custom.trim();
-  return KEYBINDING_ACTIONS.value.find((a) => a.id === actionId)?.defaultCombo ?? '';
-}
-
-function normalizeKeyComboFromEvent(ev: KeyboardEvent): string | null {
-  const rawKey = ev.key;
-  if (
-    rawKey === 'Control' ||
-    rawKey === 'Shift' ||
-    rawKey === 'Alt' ||
-    rawKey === 'Meta' ||
-    rawKey === 'Dead'
-  ) {
-    return null;
-  }
-  const parts: string[] = [];
-  if (ev.ctrlKey || ev.metaKey) parts.push('Ctrl');
-  if (ev.altKey) parts.push('Alt');
-  if (ev.shiftKey) parts.push('Shift');
-
-  let keyName = rawKey;
-  if (keyName === ' ') keyName = 'Space';
-  else if (keyName.length === 1) keyName = keyName.toUpperCase();
-  parts.push(keyName);
-  return parts.join('+');
-}
-
-function startRecordingKeybinding(actionId: string) {
-  keybindingConflictMsg.value = '';
-  recordingActionId.value = recordingActionId.value === actionId ? null : actionId;
-}
-
-function handleRecordKeydown(ev: KeyboardEvent, actionId: string) {
-  if (recordingActionId.value !== actionId) return;
-  ev.preventDefault();
-  ev.stopPropagation();
-  if (ev.key === 'Escape') {
-    recordingActionId.value = null;
-    keybindingConflictMsg.value = '';
-    return;
-  }
-  const combo = normalizeKeyComboFromEvent(ev);
-  if (!combo) return;
-
-  const conflict = KEYBINDING_ACTIONS.value.find(
-    (a) => a.id !== actionId && effectiveKeybinding(a.id).toLowerCase() === combo.toLowerCase(),
-  );
-  if (conflict) {
-    keybindingConflictMsg.value = `${tr('快捷键冲突', 'Shortcut conflict')}: ${combo} (${conflict.label})`;
-    return;
-  }
-  keybindingConflictMsg.value = '';
-  const map = { ...(localPrefs.value.customKeybindings ?? {}) };
-  const def = KEYBINDING_ACTIONS.value.find((a) => a.id === actionId)?.defaultCombo;
-  if (def && combo.toLowerCase() === def.toLowerCase()) {
-    delete map[actionId];
-  } else {
-    map[actionId] = combo;
-  }
-  localPrefs.value.customKeybindings = map;
-  recordingActionId.value = null;
-}
-
-function clearSingleKeybinding(actionId: string) {
-  const map = { ...(localPrefs.value.customKeybindings ?? {}) };
-  delete map[actionId];
-  localPrefs.value.customKeybindings = map;
-  keybindingConflictMsg.value = '';
-}
-
-function resetAllKeybindings() {
-  localPrefs.value.customKeybindings = {};
-  recordingActionId.value = null;
-  keybindingConflictMsg.value = '';
-}
 
 // B18: Custom Diff Highlight Color Palette
 type PaletteFieldKey = keyof DiffColorPalette;
@@ -811,73 +433,6 @@ async function handleConfigureIdeVcsTool(tool: IdeVcsToolStatus, enable: boolean
     emit('notify', formatUserError(err), 'error');
   } finally {
     ideVcsBusyId.value = null;
-  }
-}
-
-async function handleCheckoutSeat() {
-  if (seatBusy.value || isEnterpriseOfflineBlocked.value || isHarmony.value || isMacAppStore.value) return;
-  seatBusy.value = true;
-  try {
-    const res = await checkoutFloatingSeat(seatServerUrl.value.trim() || null, 'floating');
-    seatLease.value = res;
-    emit('seat-lease-updated', res);
-    emit(
-      'notify',
-      t('license.enterprise.seatStatus', { used: res.seatsUsed, total: res.seatsTotal }),
-      'success',
-    );
-  } catch (err) {
-    emit('notify', formatUserError(err), 'error');
-  } finally {
-    seatBusy.value = false;
-  }
-}
-
-async function handleRenewSeat() {
-  if (seatBusy.value || isEnterpriseOfflineBlocked.value || isHarmony.value || isMacAppStore.value) return;
-  seatBusy.value = true;
-  try {
-    const res = await heartbeatFloatingSeat(seatServerUrl.value.trim() || null);
-    seatLease.value = res;
-    emit('seat-lease-updated', res);
-    emit(
-      'notify',
-      `${tr('浮动席位租约续租成功', 'Floating seat lease renewed')} (${res.seatsUsed}/${res.seatsTotal})`,
-      'success',
-    );
-  } catch (err) {
-    emit('notify', formatUserError(err), 'error');
-  } finally {
-    seatBusy.value = false;
-  }
-}
-
-async function handleReleaseSeat() {
-  if (seatBusy.value || isEnterpriseOfflineBlocked.value || isHarmony.value || isMacAppStore.value) return;
-  seatBusy.value = true;
-  try {
-    await releaseFloatingSeat(seatServerUrl.value.trim() || null);
-    seatLease.value = null;
-    emit('seat-lease-updated', null);
-    emit('notify', t('license.enterprise.releaseSeat'), 'info');
-  } catch (err) {
-    emit('notify', formatUserError(err), 'error');
-  } finally {
-    seatBusy.value = false;
-  }
-}
-
-async function handleSyncSignedCrl() {
-  if (crlBusy.value || isEnterpriseOfflineBlocked.value || isHarmony.value || isMacAppStore.value) return;
-  crlBusy.value = true;
-  try {
-    const res = await syncSignedCrl(seatServerUrl.value.trim() || null);
-    lastCrl.value = res;
-    emit('notify', `${t('license.enterprise.syncCrl')} (v${res.version})`, 'success');
-  } catch (err) {
-    emit('notify', formatUserError(err), 'error');
-  } finally {
-    crlBusy.value = false;
   }
 }
 
@@ -1217,6 +772,7 @@ function buildLocalPrefs(src: AppPreferences): AppPreferences {
     diffPalette: { ...(src.diffPalette ?? {}) },
     fileFormatConverters: cloneConverterRules(src.fileFormatConverters),
     alignmentOverrides: Array.isArray(src.alignmentOverrides) ? [...src.alignmentOverrides] : [],
+    pdfRendererPath: src.pdfRendererPath ?? '',
   };
 }
 
@@ -1282,10 +838,6 @@ watch(
     } else if (next === 'preferences') {
       prefTab.value = 'general';
       prefLegalTab.value = 'privacy';
-      recordingActionId.value = null;
-      keybindingConflictMsg.value = '';
-      converterEditorOpen.value = false;
-      convPreviewResult.value = null;
       localPrefs.value = buildLocalPrefs(props.preferences);
       if (isTauriRuntime() && !isMacAppStore.value && ideSnippets.value.length === 0) {
         ideSnippets.value = await getIdeIntegrationSnippets().catch(() => []);
@@ -1294,16 +846,6 @@ watch(
       aboutLegalTab.value = 'summary';
       if (isMacAppStore.value && !isHarmony.value) {
         void hydrateMasStoreState();
-      } else if (!isMacAppStore.value && !isHarmony.value) {
-        seatServerUrl.value = props.enterprisePolicy?.floatingLicenseUrl || '';
-        void getSeatLeaseStatus()
-          .then((st) => {
-            seatLease.value = st ?? null;
-            emit('seat-lease-updated', st ?? null);
-          })
-          .catch(() => {
-            seatLease.value = null;
-          });
       }
     }
   },
@@ -1316,9 +858,6 @@ watch(
     if (modalVal === 'preferences' && tabVal === 'updates') {
       if (!isHarmony.value && !isMacAppStore.value) {
         void refreshIdeVcsIntegrations();
-      }
-      if (!isHarmony.value && isTauriRuntime()) {
-        void refreshAuditLog();
       }
     }
   },
@@ -1622,6 +1161,9 @@ function applyImportedPreferencesJson(rawText: string) {
   if (Array.isArray(src.fileFormatConverters)) {
     next.fileFormatConverters = cloneConverterRules(src.fileFormatConverters as FileFormatConversionRule[]);
   }
+  if (typeof src.pdfRendererPath === 'string') {
+    next.pdfRendererPath = src.pdfRendererPath.trim().slice(0, 500);
+  }
   if (!isPolicyLocked('permanentDelete') && typeof src.permanentDelete === 'boolean') {
     next.permanentDelete = src.permanentDelete;
   }
@@ -1776,6 +1318,7 @@ function applyPreferences() {
     timestampToleranceSecs: Math.min(3600, Math.max(0, Number(localPrefs.value.timestampToleranceSecs) || 0)),
     editorFontFamily: (localPrefs.value.editorFontFamily ?? '').trim(),
     maxTextFileMb: Math.min(512, Math.max(16, Number(localPrefs.value.maxTextFileMb) || 64)),
+    pdfRendererPath: (localPrefs.value.pdfRendererPath ?? '').trim() || null,
   };
   emit('save-preferences', sanitized);
   emit('close');
@@ -2093,236 +1636,18 @@ function applyPreferences() {
           </div>
         </template>
 
-        <!-- Tab 2: Custom Keybindings & External File Format Converters (B10 & B18) -->
+        <!-- Tab 2: Custom Keybindings, PDF Renderer & External File Format Converters -->
         <template v-else-if="prefTab === 'advanced'">
-          <!-- B18: Custom Keybindings Remapper -->
-          <div class="pref-shell-card pref-wizard-card" data-testid="keybindings-remapper">
-            <div class="pref-wizard-head">
-              <div class="pref-shell-info">
-                <div class="pref-shell-title">
-                  <span>{{ tr('自定义快捷键映射', 'Custom Keybindings') }}</span>
-                </div>
-                <div class="pref-shell-desc">
-                  {{
-                    tr(
-                      '点击任意快捷键按钮后直接按下新组合键即可录制，自动检测按键冲突（按 Esc 取消）。',
-                      'Click any shortcut badge and press a new key combination to record it with automatic conflict detection (Esc to cancel).',
-                    )
-                  }}
-                </div>
-              </div>
-              <button
-                type="button"
-                class="btn sm"
-                data-testid="btn-keybindings-reset"
-                @click="resetAllKeybindings"
-              >
-                <Icon name="refresh" :size="12" /> {{ tr('恢复默认快捷键', 'Reset Defaults') }}
-              </button>
-            </div>
-
-            <div v-if="keybindingConflictMsg" class="dup-err" role="alert">
-              {{ keybindingConflictMsg }}
-            </div>
-
-            <div class="pref-kb-table-wrap">
-              <table class="pref-data-table">
-                <thead>
-                  <tr>
-                    <th>{{ tr('功能操作', 'Action') }}</th>
-                    <th style="width: 190px">{{ tr('当前快捷键', 'Shortcut') }}</th>
-                    <th style="width: 72px; text-align: right">{{ tr('重置', 'Reset') }}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="act in KEYBINDING_ACTIONS" :key="act.id">
-                    <td>{{ act.label }}</td>
-                    <td>
-                      <button
-                        type="button"
-                        class="btn sm mono pref-kb-btn"
-                        :class="{ active: recordingActionId === act.id }"
-                        :data-testid="`kb-record-${act.id}`"
-                        @click="startRecordingKeybinding(act.id)"
-                        @keydown="handleRecordKeydown($event, act.id)"
-                      >
-                        {{
-                          recordingActionId === act.id
-                            ? tr('请按下组合键...', 'Press keys...')
-                            : effectiveKeybinding(act.id)
-                        }}
-                      </button>
-                    </td>
-                    <td style="text-align: right">
-                      <button
-                        v-if="localPrefs.customKeybindings?.[act.id]"
-                        type="button"
-                        class="btn ghost sm"
-                        :title="tr('恢复默认', 'Reset')"
-                        @click="clearSingleKeybinding(act.id)"
-                      >
-                        <Icon name="refresh" :size="11" />
-                      </button>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <!-- B10: File Format Converters Pipeline -->
-          <div class="pref-shell-card pref-wizard-card" data-testid="file-converters-panel">
-            <div class="pref-wizard-head">
-              <div class="pref-shell-info">
-                <div class="pref-shell-title">
-                  <span>{{ tr('文件格式转换器', 'File Format Converters') }}</span>
-                </div>
-                <div class="pref-shell-desc">
-                  {{
-                    tr(
-                      '对比前自动将特定格式转换为可读文本（内置 .ipynb 解析器；桌面端可按需启用外部命令行工具，安全超时保护）。',
-                      'Automatically convert structured or binary formats to readable text before comparing (built-in .ipynb parser; optional external CLI rules on desktop).',
-                    )
-                  }}
-                </div>
-              </div>
-              <div style="display: flex; gap: 6px; flex-wrap: wrap">
-                <button
-                  type="button"
-                  class="btn sm primary"
-                  data-testid="btn-converter-add"
-                  @click="openNewConverterForm"
-                >
-                  <Icon name="plus" :size="12" /> {{ tr('新增规则', 'Add Rule') }}
-                </button>
-                <button
-                  type="button"
-                  class="btn sm"
-                  :disabled="convPreviewBusy"
-                  data-testid="btn-converter-test-any"
-                  @click="handleTestConversion()"
-                >
-                  {{ convPreviewBusy ? tr('转换中...', 'Converting...') : tr('测试转换预览', 'Test Conversion') }}
-                </button>
-                <button type="button" class="btn sm ghost" @click="resetConverterPresets">
-                  {{ tr('恢复预设', 'Restore Presets') }}
-                </button>
-              </div>
-            </div>
-
-            <div class="pref-wizard-list">
-              <div
-                v-for="rule in localPrefs.fileFormatConverters ?? []"
-                :key="rule.id"
-                class="pref-wizard-row"
-              >
-                <label class="form-check" style="margin-right: 4px">
-                  <input v-model="rule.enabled" type="checkbox" />
-                </label>
-                <div class="pref-wizard-tool">
-                  <div class="pref-wizard-tool-top">
-                    <strong>{{ rule.name }}</strong>
-                    <span class="stat-pill blue mono">.{{ rule.extensions.join(', .') }}</span>
-                    <span v-if="rule.builtin" class="stat-pill green">{{ tr('内置', 'Built-in') }}</span>
-                    <span v-else class="stat-pill mono">{{ rule.timeoutSecs }}s</span>
-                  </div>
-                  <div v-if="!rule.builtin" class="pref-wizard-detail mono">
-                    {{ rule.command }} {{ rule.args.join(' ') }}
-                  </div>
-                </div>
-                <div style="display: flex; gap: 4px; flex-shrink: 0">
-                  <button
-                    type="button"
-                    class="btn sm"
-                    :disabled="convPreviewBusy"
-                    @click="handleTestConversion(rule)"
-                  >
-                    {{ tr('测试转换预览', 'Test Conversion') }}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn sm ghost"
-                    :title="tr('编辑规则', 'Edit Rule')"
-                    @click="openEditConverterForm(rule)"
-                  >
-                    <Icon name="edit" :size="12" />
-                  </button>
-                  <button
-                    v-if="!rule.builtin"
-                    type="button"
-                    class="btn sm ghost danger"
-                    :title="tr('删除规则', 'Delete Rule')"
-                    @click="deleteConverterRule(rule.id)"
-                  >
-                    <Icon name="trash" :size="12" />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <!-- Inline Add/Edit Converter Rule Form -->
-            <div v-if="converterEditorOpen" class="pref-conv-editor" data-testid="converter-rule-editor">
-              <div class="pref-grid-2">
-                <label class="form-row">
-                  <span>{{ tr('规则名称', 'Rule Name') }}</span>
-                  <input v-model="convFormName" class="input" placeholder="Custom Decoder (.dat)" />
-                </label>
-                <label class="form-row">
-                  <span>{{ tr('扩展名（逗号分隔）', 'Extensions (comma-separated)') }}</span>
-                  <input v-model="convFormExtensions" class="input mono" placeholder="plist, pb, sqlite" />
-                </label>
-              </div>
-              <div class="pref-grid-3">
-                <label class="form-row">
-                  <span>{{ tr('命令', 'Command') }}</span>
-                  <input v-model="convFormCommand" class="input mono" placeholder="sqlite3" />
-                </label>
-                <label class="form-row">
-                  <span>{{ tr('参数（可用 {input}）', 'Arguments ({input} placeholder)') }}</span>
-                  <input v-model="convFormArgs" class="input mono" placeholder="-readonly {input} .dump" />
-                </label>
-                <label class="form-row">
-                  <span>{{ tr('超时 (秒)', 'Timeout (s)') }}</span>
-                  <input v-model.number="convFormTimeout" type="number" min="2" max="120" class="input" />
-                </label>
-              </div>
-              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
-                <label class="form-check">
-                  <input v-model="convFormEnabled" type="checkbox" />
-                  {{ tr('启用此转换规则', 'Enable this converter rule') }}
-                </label>
-                <div style="display: flex; gap: 6px">
-                  <button type="button" class="btn sm" @click="converterEditorOpen = false">
-                    {{ t('cancel') }}
-                  </button>
-                  <button type="button" class="btn sm primary" @click="saveConverterForm">
-                    {{ t('save') }}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <!-- Test Conversion Preview Result -->
-            <div v-if="convPreviewResult" class="pref-conv-preview" data-testid="converter-preview-result">
-              <div class="pref-conv-preview-head">
-                <span>
-                  <strong>{{ convPreviewResult.ruleName }}</strong>
-                  · <span class="mono">{{ basename(convPreviewFile) }}</span>
-                </span>
-                <div style="display: flex; gap: 6px; align-items: center">
-                  <span class="stat-pill blue mono">{{ convPreviewResult.suggestedLanguage }}</span>
-                  <span class="stat-pill mono">{{ convPreviewResult.elapsedMs }} ms</span>
-                  <span v-if="convPreviewResult.truncated" class="stat-pill amber">
-                    {{ tr('已截断预览', 'Truncated') }}
-                  </span>
-                  <button type="button" class="btn ghost sm" @click="convPreviewResult = null">
-                    <Icon name="close" :size="11" />
-                  </button>
-                </div>
-              </div>
-              <pre class="pref-conv-preview-pre mono">{{ convPreviewResult.content.slice(0, 4000) }}</pre>
-            </div>
-          </div>
+          <ConvertersKeybindingsPanel
+            :custom-keybindings="localPrefs.customKeybindings ?? {}"
+            :file-format-converters="localPrefs.fileFormatConverters ?? []"
+            :pdf-renderer-path="localPrefs.pdfRendererPath ?? ''"
+            :is-harmony="isHarmony"
+            @update:custom-keybindings="(val) => (localPrefs.customKeybindings = val)"
+            @update:file-format-converters="(val) => (localPrefs.fileFormatConverters = val)"
+            @update:pdf-renderer-path="(val) => (localPrefs.pdfRendererPath = val)"
+            @notify="(msg, lvl) => emit('notify', msg, lvl)"
+          />
         </template>
 
         <!-- Tab 2: Updates, Security & Integration -->
@@ -2377,112 +1702,17 @@ function applyPreferences() {
             </div>
           </div>
 
-          <!-- A6: Audit Log Viewer Table (Desktop only) -->
-          <div
-            v-if="!isHarmony && isTauriRuntime()"
-            class="pref-shell-card pref-wizard-card"
-            data-testid="audit-log-viewer"
-          >
-            <div class="pref-wizard-head">
-              <div class="pref-shell-info">
-                <div class="pref-shell-title">
-                  <span>{{ tr('审计日志记录', 'Audit Log Records') }}</span>
-                  <span class="stat-pill">{{ filteredAuditEntries.length }}</span>
-                </div>
-                <div class="pref-shell-desc">
-                  {{
-                    tr(
-                      '按倒序查看本机防篡改操作审计记录，包含时间戳、操作类型、目标路径、结果与哈希链前缀。',
-                      'Inspect tamper-evident local operation audit records with timestamp, action, target paths, outcome, and hash prefix.',
-                    )
-                  }}
-                </div>
-              </div>
-              <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap">
-                <input
-                  v-model="auditSearch"
-                  class="input"
-                  style="width: 165px"
-                  data-testid="audit-log-search"
-                  :placeholder="tr('搜索操作、路径或结果...', 'Filter action, path, outcome...')"
-                />
-                <select
-                  v-model.number="auditLimit"
-                  class="select"
-                  style="width: 76px"
-                  data-testid="audit-log-limit"
-                  :aria-label="tr('显示条数', 'Row Limit')"
-                >
-                  <option :value="50">50</option>
-                  <option :value="100">100</option>
-                  <option :value="200">200</option>
-                </select>
-                <button
-                  type="button"
-                  class="btn sm"
-                  data-testid="btn-audit-refresh"
-                  :disabled="auditLoading"
-                  @click="refreshAuditLog"
-                >
-                  <Icon name="refresh" :size="12" />
-                  {{ auditLoading ? tr('加载中...', 'Loading...') : tr('刷新', 'Refresh') }}
-                </button>
-                <button
-                  type="button"
-                  class="btn sm"
-                  :disabled="auditBusy"
-                  @click="handleVerifyAuditLog"
-                >
-                  {{ t('prefAuditVerifyBtn') }}
-                </button>
-              </div>
-            </div>
-
-            <div class="pref-audit-scroll">
-              <table class="pref-data-table" data-testid="audit-log-table">
-                <thead>
-                  <tr>
-                    <th style="width: 145px">{{ tr('时间', 'Timestamp') }}</th>
-                    <th style="width: 120px">{{ tr('操作', 'Action') }}</th>
-                    <th>{{ tr('目标路径', 'Target Path') }}</th>
-                    <th style="width: 78px">{{ tr('结果', 'Outcome') }}</th>
-                    <th style="width: 96px">{{ tr('哈希前缀', 'Hash') }}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-if="filteredAuditEntries.length === 0">
-                    <td colspan="5" style="text-align: center; padding: 16px; color: var(--text-muted)">
-                      {{
-                        auditLoading
-                          ? tr('正在读取审计日志...', 'Loading audit log...')
-                          : tr('暂无匹配的审计日志记录', 'No matching audit log entries')
-                      }}
-                    </td>
-                  </tr>
-                  <tr v-for="entry in filteredAuditEntries" :key="`${entry.seq}-${entry.entryHash}`">
-                    <td class="mono pref-audit-ts" :title="entry.timestamp">
-                      {{ formatLocaleDateTime(entry.timestamp) }}
-                    </td>
-                    <td class="mono">{{ entry.action }}</td>
-                    <td
-                      class="mono pref-audit-target"
-                      :title="(entry.targets ?? []).join(' → ') || entry.detail || ''"
-                    >
-                      {{ (entry.targets ?? []).join(' → ') || entry.detail || '—' }}
-                    </td>
-                    <td>
-                      <span class="stat-pill" :class="auditOutcomeClass(entry.outcome)">
-                        {{ entry.outcome }}
-                      </span>
-                    </td>
-                    <td class="mono pref-audit-hash" :title="entry.entryHash">
-                      {{ (entry.entryHash || '').slice(0, 12) }}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
+          <!-- Audit Log Viewer & Offline Enterprise Policy Editor -->
+          <EnterprisePolicyPanel
+            mode="policy"
+            :active="modal === 'preferences' && prefTab === 'updates'"
+            :is-harmony="isHarmony"
+            :is-mac-app-store="isMacAppStore"
+            :enterprise-policy="enterprisePolicy"
+            :floating-seat-lease="floatingSeatLease"
+            @offline-policy-changed="(val) => (localOfflinePolicyOverride = val)"
+            @notify="(msg, lvl) => emit('notify', msg, lvl)"
+          />
 
           <div v-if="shellMenuStatus?.supported" class="pref-shell-card">
             <div class="pref-shell-info">
@@ -2910,13 +2140,13 @@ function applyPreferences() {
               v-if="!isHarmony && isTauriRuntime() && licenseStatus?.verifiedBySignature"
               type="button"
               class="btn sm"
-              :disabled="licenseBusy || Boolean(enterprisePolicy?.disableUpdateChecks)"
+              :disabled="licenseBusy || isOfflinePolicyEnforced"
               @click="handleVerifyLicenseOnline"
             >
               {{ t('licenseVerifyOnlineBtn') }}
             </button>
             <button
-              v-if="!isHarmony && !isMacAppStore && !enterprisePolicy?.disableUpdateChecks"
+              v-if="!isHarmony && !isMacAppStore && !isOfflinePolicyEnforced"
               type="button"
               class="btn sm primary"
               @click="emit('open-checkout')"
@@ -2924,7 +2154,7 @@ function applyPreferences() {
               <Icon name="sparkle" :size="12" /> {{ t('licenseBuyOnlineBtn') }}
             </button>
             <button
-              v-if="!isHarmony && !isMacAppStore && !enterprisePolicy?.disableUpdateChecks"
+              v-if="!isHarmony && !isMacAppStore && !isOfflinePolicyEnforced"
               type="button"
               class="btn sm"
               @click="handleOpenLink('https://fwpt.cn/cleardiff.html#pricing')"
@@ -2944,90 +2174,18 @@ function applyPreferences() {
         </div>
 
         <!-- Enterprise Floating Seats & Signed CRL Panel (Desktop Non-MAS & Non-Harmony only) -->
-        <div
+        <EnterprisePolicyPanel
           v-if="!isMacAppStore && !isHarmony"
-          class="pref-shell-card pref-wizard-card"
-          data-testid="enterprise-seat-panel"
-          style="margin-bottom: 10px"
-        >
-          <div class="pref-shell-title" style="justify-content: space-between; flex-wrap: wrap">
-            <span>{{ t('license.enterprise.seatsTitle') }}</span>
-            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-              <span
-                class="stat-pill"
-                :class="seatHeartbeatBadge.cls"
-                data-testid="enterprise-heartbeat-badge"
-              >
-                {{ seatHeartbeatBadge.label }}
-              </span>
-              <span v-if="seatLease" class="stat-pill green" data-testid="enterprise-seat-status">
-                {{ t('license.enterprise.seatStatus', { used: seatLease.seatsUsed, total: seatLease.seatsTotal }) }}
-              </span>
-            </div>
-          </div>
-          <div v-if="seatLease" class="form-meta mono" style="margin-top: 2px">
-            <div>
-              {{ tr('上次心跳', 'Last Heartbeat') }}: {{ formatLocaleDateTime(seatLease.lastHeartbeatAt) }} ·
-              {{ tr('租约到期', 'Lease Expires') }}: {{ formatLocaleDateTime(seatLease.expiresAt) }}
-            </div>
-          </div>
-          <div
-            v-if="isEnterpriseOfflineBlocked"
-            class="pref-shell-desc"
-            data-testid="enterprise-offline-blocked"
-          >
-            {{ t('license.enterprise.offlineBlocked') }}
-          </div>
-          <label class="form-row">
-            <span>{{ t('license.enterprise.serverUrl') }}</span>
-            <input
-              v-model="seatServerUrl"
-              data-testid="input-seat-server-url"
-              class="input mono"
-              placeholder="https://license.example.com"
-              :disabled="isEnterpriseOfflineBlocked || Boolean(enterprisePolicy?.floatingLicenseUrl)"
-            />
-          </label>
-          <div class="about-links-row" style="margin-top: 2px">
-            <button
-              type="button"
-              class="btn sm primary"
-              data-testid="btn-seat-checkout"
-              :disabled="seatBusy || isEnterpriseOfflineBlocked"
-              @click="handleCheckoutSeat"
-            >
-              {{ t('license.enterprise.checkoutSeat') }}
-            </button>
-            <button
-              type="button"
-              class="btn sm"
-              data-testid="btn-seat-renew"
-              :disabled="seatBusy || !seatLease || isEnterpriseOfflineBlocked"
-              @click="handleRenewSeat"
-            >
-              {{ tr('立即续租心跳', 'Renew Lease') }}
-            </button>
-            <button
-              type="button"
-              class="btn sm"
-              data-testid="btn-seat-release"
-              :disabled="seatBusy || !seatLease || isEnterpriseOfflineBlocked"
-              @click="handleReleaseSeat"
-            >
-              {{ t('license.enterprise.releaseSeat') }}
-            </button>
-            <button
-              type="button"
-              class="btn sm"
-              data-testid="btn-sync-crl"
-              :disabled="crlBusy || isEnterpriseOfflineBlocked"
-              @click="handleSyncSignedCrl"
-            >
-              {{ t('license.enterprise.syncCrl') }}
-            </button>
-            <span v-if="lastCrl" class="stat-pill mono">v{{ lastCrl.version }}</span>
-          </div>
-        </div>
+          mode="seats"
+          :active="modal === 'about'"
+          :is-harmony="isHarmony"
+          :is-mac-app-store="isMacAppStore"
+          :enterprise-policy="enterprisePolicy"
+          :floating-seat-lease="floatingSeatLease"
+          @seat-lease-updated="(st) => emit('seat-lease-updated', st)"
+          @offline-policy-changed="(val) => (localOfflinePolicyOverride = val)"
+          @notify="(msg, lvl) => emit('notify', msg, lvl)"
+        />
 
         <!-- Mac App Store In-App Upgrade Panel (STRICTLY MAS & Non-Harmony; zero external purchase/key UI) -->
         <div
@@ -3635,93 +2793,5 @@ kbd {
   font-size: 11px;
   color: var(--text-secondary);
   min-width: 58px;
-}
-.pref-kb-table-wrap,
-.pref-audit-scroll {
-  max-height: 240px;
-  overflow: auto;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel);
-}
-.pref-data-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 11.8px;
-}
-.pref-data-table thead th {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border);
-  padding: 6px 8px;
-  text-align: left;
-  font-size: 11.2px;
-  font-weight: 700;
-  color: var(--text-secondary);
-}
-.pref-data-table tbody td {
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--border-subtle);
-  vertical-align: middle;
-}
-.pref-data-table tbody tr:last-child td {
-  border-bottom: none;
-}
-.pref-kb-btn {
-  min-width: 128px;
-  justify-content: center;
-}
-.pref-conv-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg-panel);
-}
-.pref-conv-preview {
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg-panel);
-  overflow: hidden;
-}
-.pref-conv-preview-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  font-size: 11.5px;
-  flex-wrap: wrap;
-}
-.pref-conv-preview-pre {
-  margin: 0;
-  padding: 8px 10px;
-  max-height: 180px;
-  overflow: auto;
-  font-size: 11.2px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-.pref-audit-ts {
-  font-size: 11px;
-  white-space: nowrap;
-  color: var(--text-secondary);
-}
-.pref-audit-target {
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.pref-audit-hash {
-  font-size: 11px;
-  color: var(--text-muted);
 }
 </style>

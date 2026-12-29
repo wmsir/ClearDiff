@@ -11,13 +11,15 @@ pub use diff::{
     get_git_file_history, parse_git_lfs_pointer, read_git_conflict_stages, read_git_file_content,
 };
 pub use ops::{
-    compare_git_refs_merge_base, find_git_merge_base, get_git_status_entries, git_commit_staged,
+    compare_git_refs_merge_base, find_git_merge_base, get_git_status_entries, git_abort_merge,
+    git_cherry_pick, git_commit_staged, git_create_branch, git_delete_branch, git_fetch_remote,
+    git_mark_conflict_resolved, git_merge_branch, git_pull_remote, git_push_remote,
     git_stage_hunk, git_stash_apply, git_stash_drop, git_stash_pop, git_stash_push,
-    search_git_commits, stage_git_file, unstage_git_file,
+    git_switch_branch, search_git_commits, stage_git_file, unstage_git_file,
 };
 pub use pure_git_fallback::{
-    inspect_repo_fallback, parse_git_index, read_blob_fallback, read_loose_object, resolve_git_dir,
-    GitIndexEntry,
+    apply_git_delta, inspect_repo_fallback, parse_git_index, read_blob_fallback, read_git_object,
+    read_loose_object, resolve_git_dir, GitIndexEntry,
 };
 pub use repo::{
     build_git_external_tool_entries, configure_git_external_tool, git_list_submodules,
@@ -108,6 +110,16 @@ pub struct GitCommitResult {
     pub branch: String,
     pub summary: String,
     pub amended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitActionResult {
+    pub ok: bool,
+    pub summary: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub has_conflicts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1180,5 +1192,298 @@ size 123456
 
         // Repo without submodules returns empty list cleanly
         assert!(git_list_submodules(repo.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn creates_switches_and_deletes_branches_safely() {
+        let repo = TempGitRepo::new();
+        repo.write("README.md", "# Main\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Initial commit"]);
+
+        // 1. Create branch without checkout
+        let created = git_create_branch(repo.path(), "feature/alpha", None, false)
+            .expect("create feature/alpha");
+        assert!(created.ok);
+        assert!(!created.has_conflicts);
+        let json = serde_json::to_string(&created).expect("serialize GitActionResult");
+        assert!(json.contains("\"ok\":true"));
+        assert!(json.contains("\"hasConflicts\":false"));
+        assert_eq!(inspect_git_repo(repo.path()).unwrap().current_branch, "main");
+
+        // 2. Create branch from explicit start_point with checkout
+        let switched_new = git_create_branch(repo.path(), "feature/beta", Some("HEAD"), true)
+            .expect("create and checkout feature/beta");
+        assert!(switched_new.ok);
+        assert_eq!(
+            inspect_git_repo(repo.path()).unwrap().current_branch,
+            "feature/beta"
+        );
+
+        // Add an unmerged commit on feature/beta
+        repo.write("beta.txt", "beta work\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Beta unmerged commit"]);
+
+        // 3. Switch back to main
+        let back = git_switch_branch(repo.path(), "main").expect("switch to main");
+        assert!(back.ok);
+        assert_eq!(inspect_git_repo(repo.path()).unwrap().current_branch, "main");
+
+        // 4. Safe delete (-d) refuses unmerged branch; force delete (-D) succeeds
+        let safe_del = git_delete_branch(repo.path(), "feature/beta", false)
+            .expect("safe delete unmerged returns structured result");
+        assert!(!safe_del.ok);
+        assert!(!safe_del.has_conflicts);
+        assert!(inspect_git_repo(repo.path())
+            .unwrap()
+            .local_branches
+            .contains(&"feature/beta".to_string()));
+
+        let force_del =
+            git_delete_branch(repo.path(), "feature/beta", true).expect("force delete beta");
+        assert!(force_del.ok);
+        assert!(!inspect_git_repo(repo.path())
+            .unwrap()
+            .local_branches
+            .contains(&"feature/beta".to_string()));
+
+        // Safe delete succeeds on merged feature/alpha
+        let alpha_del =
+            git_delete_branch(repo.path(), "feature/alpha", false).expect("safe delete alpha");
+        assert!(alpha_del.ok);
+
+        // 5. Reject unsafe / flag-injection branch names & start points
+        for bad in ["-b", "--detach", "HEAD", REF_WORKING_TREE, "a..b", "bad name"] {
+            assert!(git_create_branch(repo.path(), bad, None, false).is_err());
+            assert!(git_switch_branch(repo.path(), bad).is_err());
+            assert!(git_delete_branch(repo.path(), bad, false).is_err());
+        }
+        assert!(git_create_branch(repo.path(), "ok-name", Some("--orphan"), true).is_err());
+        assert!(git_create_branch(repo.path(), "ok-name", Some(REF_WORKING_TREE), false).is_err());
+    }
+
+    #[test]
+    fn merges_detects_conflicts_marks_resolved_aborts_and_cherry_picks() {
+        let repo = TempGitRepo::new();
+        repo.write("shared.txt", "line 1\nbase\nline 3\n");
+        repo.write("second.txt", "second base\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Base commit"]);
+
+        // Clean branch for --no-ff merge
+        git_create_branch(repo.path(), "feat/clean", None, true).expect("create feat/clean");
+        repo.write("clean.txt", "clean feature\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Add clean.txt"]);
+
+        // Conflicting branch (modifies both shared.txt and second.txt)
+        git_create_branch(repo.path(), "feat/conflict", Some("main"), true)
+            .expect("create feat/conflict");
+        repo.write("shared.txt", "line 1\ntheirs\nline 3\n");
+        repo.write("second.txt", "second theirs\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Theirs conflicting edit"]);
+
+        // Branch with one clean cherry-pickable commit and one conflicting commit
+        git_create_branch(repo.path(), "feat/pick", Some("main"), true).expect("create feat/pick");
+        repo.write("picked.txt", "cherry picked file\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Clean cherry-pick commit"]);
+        let clean_pick_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        repo.write("shared.txt", "line 1\npick conflict\nline 3\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Conflicting cherry-pick commit"]);
+        let conflict_pick_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        // Advance main so shared.txt and second.txt diverge
+        git_switch_branch(repo.path(), "main").expect("switch main");
+        repo.write("shared.txt", "line 1\nours\nline 3\n");
+        repo.write("second.txt", "second ours\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "Main divergent edit"]);
+
+        // 1. Clean --no-ff merge creates a true 2-parent merge commit
+        let clean_merge =
+            git_merge_branch(repo.path(), "feat/clean", true).expect("merge feat/clean --no-ff");
+        assert!(clean_merge.ok);
+        assert!(!clean_merge.has_conflicts);
+        assert!(repo.path().join("clean.txt").is_file());
+        let parents = repo.git(&["rev-list", "--parents", "-n", "1", "HEAD"]);
+        assert_eq!(parents.split_whitespace().count(), 3);
+
+        // 2. Conflicting merge sets has_conflicts = true cleanly
+        let bad_merge =
+            git_merge_branch(repo.path(), "feat/conflict", false).expect("merge with conflicts");
+        assert!(!bad_merge.ok);
+        assert!(bad_merge.has_conflicts);
+
+        // Reject path traversal / .git paths on git_mark_conflict_resolved
+        assert!(git_mark_conflict_resolved(repo.path(), "../escape.txt").is_err());
+        assert!(git_mark_conflict_resolved(repo.path(), ".git/config").is_err());
+
+        // Resolve first file only -> ok=true, but has_conflicts remains true for second.txt
+        repo.write("shared.txt", "line 1\nresolved both\nline 3\n");
+        let resolved_one = git_mark_conflict_resolved(repo.path(), "shared.txt")
+            .expect("mark shared.txt resolved");
+        assert!(resolved_one.ok);
+        assert!(resolved_one.has_conflicts);
+
+        // Abort merge restores clean pre-merge working tree
+        let aborted = git_abort_merge(repo.path()).expect("abort merge");
+        assert!(aborted.ok);
+        assert!(!aborted.has_conflicts);
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("shared.txt")).unwrap(),
+            "line 1\nours\nline 3\n"
+        );
+
+        // Re-merge and resolve BOTH files -> has_conflicts becomes false
+        let bad_merge2 =
+            git_merge_branch(repo.path(), "feat/conflict", false).expect("second conflict merge");
+        assert!(bad_merge2.has_conflicts);
+        repo.write("shared.txt", "line 1\nmerged final\nline 3\n");
+        repo.write("second.txt", "second final\n");
+        assert!(git_mark_conflict_resolved(repo.path(), "shared.txt").unwrap().has_conflicts);
+        let resolved_all = git_mark_conflict_resolved(repo.path(), "second.txt")
+            .expect("mark second.txt resolved");
+        assert!(resolved_all.ok);
+        assert!(!resolved_all.has_conflicts);
+        git_commit_staged(repo.path(), "Merge feat/conflict resolved", false)
+            .expect("commit resolved merge");
+
+        // 3. Cherry-pick clean commit succeeds
+        let picked_ok =
+            git_cherry_pick(repo.path(), &clean_pick_sha).expect("cherry-pick clean commit");
+        assert!(picked_ok.ok);
+        assert!(!picked_ok.has_conflicts);
+        assert!(repo.path().join("picked.txt").is_file());
+
+        // 4. Cherry-pick conflicting commit sets has_conflicts = true cleanly
+        let picked_conflict = git_cherry_pick(repo.path(), &conflict_pick_sha)
+            .expect("cherry-pick conflicting commit");
+        assert!(!picked_conflict.ok);
+        assert!(picked_conflict.has_conflicts);
+
+        // Resolve cherry-pick conflict via git_mark_conflict_resolved
+        repo.write("shared.txt", "line 1\ncherry resolved\nline 3\n");
+        let cp_resolved = git_mark_conflict_resolved(repo.path(), "shared.txt")
+            .expect("resolve cherry-pick conflict");
+        assert!(cp_resolved.ok);
+        assert!(!cp_resolved.has_conflicts);
+
+        // Reject invalid commit refs / merge refs
+        assert!(git_cherry_pick(repo.path(), "deadbeefdeadbeef").is_err());
+        assert!(git_cherry_pick(repo.path(), REF_WORKING_TREE).is_err());
+        assert!(git_merge_branch(repo.path(), "--abort", false).is_err());
+    }
+
+    #[test]
+    fn syncs_with_local_bare_remote_push_fetch_and_pull_round_trip() {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let bare_dir = std::env::temp_dir().join(format!(
+            "cleardiff_git_bare_remote_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&bare_dir);
+        std::fs::create_dir_all(&bare_dir).expect("create bare remote dir");
+
+        let bare_init = Command::new("git")
+            .current_dir(&bare_dir)
+            .args(["init", "--bare"])
+            .output()
+            .expect("init bare remote");
+        assert!(bare_init.status.success());
+
+        let work_a = TempGitRepo::new();
+        let work_b = TempGitRepo::new();
+        let bare_str = bare_dir.to_string_lossy().to_string();
+
+        work_a.git(&["remote", "add", "origin", &bare_str]);
+        work_b.git(&["remote", "add", "origin", &bare_str]);
+
+        // 1. work_a commits & pushes main with --set-upstream
+        work_a.write("hello.txt", "from repo A\n");
+        work_a.git(&["add", "."]);
+        work_a.git(&["commit", "-m", "Initial from A"]);
+
+        let push_a = git_push_remote(work_a.path(), Some("origin"), Some("main"), true)
+            .expect("push initial main from A");
+        assert!(push_a.ok, "push_a failed: {}", push_a.stderr);
+        assert!(!push_a.has_conflicts);
+
+        // Also push a temporary branch to test `git fetch --prune`
+        git_create_branch(work_a.path(), "temp-branch", None, false).expect("create temp-branch");
+        let push_tmp = git_push_remote(work_a.path(), Some("origin"), Some("temp-branch"), false)
+            .expect("push temp-branch");
+        assert!(push_tmp.ok);
+
+        // 2. work_b fetches & pulls main from bare remote
+        let fetch_b = git_fetch_remote(work_b.path(), Some("origin"), true).expect("fetch in B");
+        assert!(fetch_b.ok);
+        assert!(inspect_git_repo(work_b.path())
+            .unwrap()
+            .remote_branches
+            .contains(&"origin/temp-branch".to_string()));
+
+        let pull_b = git_pull_remote(work_b.path(), Some("origin"), Some("main"), false)
+            .expect("pull main in B");
+        assert!(pull_b.ok, "pull_b failed: {}", pull_b.stderr);
+        assert!(!pull_b.has_conflicts);
+        assert_eq!(
+            std::fs::read_to_string(work_b.path().join("hello.txt")).unwrap(),
+            "from repo A\n"
+        );
+
+        // 3. work_b commits & pushes back to bare remote
+        work_b.write("from_b.txt", "added in B\n");
+        work_b.git(&["add", "."]);
+        work_b.git(&["commit", "-m", "Commit from B"]);
+        let push_b = git_push_remote(work_b.path(), Some("origin"), Some("main"), true)
+            .expect("push from B");
+        assert!(push_b.ok, "push_b failed: {}", push_b.stderr);
+
+        // Delete temp-branch on bare remote via work_a, then verify prune on work_b
+        work_a.git(&["push", "origin", "--delete", "temp-branch"]);
+        let fetch_prune_b =
+            git_fetch_remote(work_b.path(), Some("origin"), true).expect("fetch --prune in B");
+        assert!(fetch_prune_b.ok);
+        assert!(!inspect_git_repo(work_b.path())
+            .unwrap()
+            .remote_branches
+            .contains(&"origin/temp-branch".to_string()));
+
+        // 4. work_a adds a local commit on a separate file and pulls with rebase = true
+        work_a.write("from_a.txt", "added in A\n");
+        work_a.git(&["add", "."]);
+        work_a.git(&["commit", "-m", "Divergent commit from A"]);
+
+        let fetch_a = git_fetch_remote(work_a.path(), None, true).expect("fetch default remote");
+        assert!(fetch_a.ok);
+
+        let pull_rebase_a = git_pull_remote(work_a.path(), Some("origin"), Some("main"), true)
+            .expect("pull --rebase in A");
+        assert!(
+            pull_rebase_a.ok,
+            "pull --rebase failed: {}",
+            pull_rebase_a.stderr
+        );
+        assert!(!pull_rebase_a.has_conflicts);
+        assert!(work_a.path().join("from_a.txt").is_file());
+        assert!(work_a.path().join("from_b.txt").is_file());
+
+        // 5. Reject unsafe remote/branch inputs (URLs with credentials or flag injection)
+        assert!(git_fetch_remote(
+            work_a.path(),
+            Some("https://user:pass@example.com/repo.git"),
+            false
+        )
+        .is_err());
+        assert!(git_push_remote(work_a.path(), Some("--delete"), Some("main"), false).is_err());
+        assert!(git_pull_remote(work_a.path(), Some("origin"), Some("--rebase"), false).is_err());
+
+        let _ = std::fs::remove_dir_all(&bare_dir);
     }
 }

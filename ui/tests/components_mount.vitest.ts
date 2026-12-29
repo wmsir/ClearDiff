@@ -15,6 +15,7 @@ import type {
   FolderCompareResult,
   FolderMergeExecutionResult,
   FolderMergePlan,
+  GitActionResult,
   GitCommitResult,
   GitCompareResult,
   GitRepoInfo,
@@ -35,15 +36,19 @@ import type {
   LineDetailAlignment,
   PatchApplyResult,
   PatchVisualPreview,
+  PdfDocumentInfo,
+  PdfPageVisualDiff,
   RegCompareResult,
   RemoteEntry,
   RemoteProfile,
+  RemoteTestResult,
   SeatLeaseState,
   SessionStoreData,
   SheetDiffSummary,
   SshConfigHint,
   StoreKitEntitlementStatus,
   StoreKitProduct,
+  StructuredMergeResult,
   SyncExecutionReport,
   SyncPlan,
   TableCompareResult,
@@ -150,6 +155,23 @@ const ipcMocks = vi.hoisted(() => ({
   getSeatLeaseStatus: vi.fn(),
   heartbeatFloatingSeat: vi.fn(),
   releaseFloatingSeat: vi.fn(),
+  // v1.10.0 IPC mocks
+  mergeThreeWayStructured: vi.fn(),
+  inspectPdfDocument: vi.fn(),
+  comparePdfVisualPage: vi.fn(),
+  gitSwitchBranch: vi.fn(),
+  gitCreateBranch: vi.fn(),
+  gitDeleteBranch: vi.fn(),
+  gitFetchRemote: vi.fn(),
+  gitPullRemote: vi.fn(),
+  gitPushRemote: vi.fn(),
+  gitMergeBranch: vi.fn(),
+  gitAbortMerge: vi.fn(),
+  gitCherryPick: vi.fn(),
+  gitMarkConflictResolved: vi.fn(),
+  setEnterpriseOfflinePolicy: vi.fn(),
+  saveRemoteProfile: vi.fn(),
+  testRemoteProfile: vi.fn(),
 }));
 
 vi.mock('/favicon.png', () => ({ default: '' }));
@@ -180,8 +202,28 @@ vi.mock('../src/api/updater', async (importOriginal) => {
   };
 });
 
+vi.mock('../src/utils/pdfVisual', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/utils/pdfVisual')>();
+  return {
+    ...actual,
+    computeCanvasVisualDiff: vi.fn().mockResolvedValue({
+      width: 100,
+      height: 140,
+      totalPixels: 14000,
+      changedPixels: 140,
+      changedRatio: 0.01,
+      changedPercent: 1.0,
+      regions: [],
+      rgba: new Uint8ClampedArray(100 * 140 * 4),
+      diffDataUrl:
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    }),
+  };
+});
+
 import App from '../src/App.vue';
 import PictureCompareView from '../src/components/PictureCompareView.vue';
+import PdfVisualComparePane from '../src/components/PdfVisualComparePane.vue';
 import HexCompareView from '../src/components/HexCompareView.vue';
 import TableCompareView from '../src/components/TableCompareView.vue';
 import TextCompareView from '../src/components/TextCompareView.vue';
@@ -195,6 +237,7 @@ import RegistryCompareView from '../src/components/RegistryCompareView.vue';
 import RemoteConnectModal from '../src/components/RemoteConnectModal.vue';
 import LicenseCheckoutModal from '../src/components/LicenseCheckoutModal.vue';
 import Modals from '../src/components/Modals.vue';
+import { activeAppDialog, resolveActiveAppDialog } from '../src/composables/useAppDialog';
 import { activeLocale, ensureLocaleLoaded } from '../src/i18n';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -235,6 +278,10 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.clearAllMocks();
   resetRuntimeGlobals();
+  localStorage.removeItem('cleardiff.enterpriseOfflinePolicyDraft.v1');
+  while (activeAppDialog.value) {
+    resolveActiveAppDialog(false);
+  }
   activeLocale.value = 'en';
   ipcMocks.isAppStoreBuild.mockReturnValue(false);
   ipcMocks.getEnterprisePolicy.mockResolvedValue({
@@ -295,9 +342,13 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  while (activeAppDialog.value) {
+    resolveActiveAppDialog(false);
+  }
   while (mountedWrappers.length > 0) {
     mountedWrappers.pop()?.unmount();
   }
+  localStorage.removeItem('cleardiff.enterpriseOfflinePolicyDraft.v1');
   resetRuntimeGlobals();
 });
 
@@ -2724,5 +2775,913 @@ describe('App.vue Floating Seat Heartbeat (v1.9.0)', () => {
     expect(ipcMocks.heartbeatFloatingSeat).toHaveBeenCalledTimes(2);
 
     wrapper.unmount();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 17. TextMergeView.vue (v1.10.0: Structured 3-Way Semantic Merge Popover)
+// ---------------------------------------------------------------------------
+describe('TextMergeView.vue Structured 3-Way Semantic Merge (v1.10.0)', () => {
+  it('opens structured merge popover, selects format, runs mergeThreeWayStructured, renders conflicts, and applies merged output', async () => {
+    const leftJson = '{\n  "service": "order-engine-cn",\n  "maxConnections": 250\n}\n';
+    const baseJson = '{\n  "service": "order-engine",\n  "maxConnections": 100\n}\n';
+    const rightJson = '{\n  "service": "order-engine",\n  "maxConnections": 500,\n  "logLevel": "warn"\n}\n';
+    const lineMergeRes: ThreeWayMergeResult = {
+      hunks: [
+        {
+          id: 0,
+          kind: 'conflict',
+          resolution: 'unresolved',
+          baseStart: 1,
+          leftStart: 1,
+          rightStart: 1,
+          baseLines: baseJson.trimEnd().split('\n'),
+          leftLines: leftJson.trimEnd().split('\n'),
+          rightLines: rightJson.trimEnd().split('\n'),
+          mergedLines: baseJson.trimEnd().split('\n'),
+        },
+      ],
+      mergedText: baseJson,
+      conflictCount: 1,
+      autoMergedCount: 0,
+    };
+    const structuredRes: StructuredMergeResult = {
+      format: 'json',
+      mergedText: '{\n  "service": "order-engine-cn",\n  "maxConnections": 250,\n  "logLevel": "warn"\n}',
+      autoMergedPaths: 2,
+      conflictCount: 1,
+      conflicts: [
+        {
+          path: '$.maxConnections',
+          baseValue: '100',
+          leftValue: '250',
+          rightValue: '500',
+          reason: 'Concurrent modification on scalar value',
+        },
+      ],
+      usedStructuredEngine: true,
+    };
+
+    ipcMocks.mergeThreeWayEx.mockResolvedValue(lineMergeRes);
+    ipcMocks.mergeThreeWayStructured.mockResolvedValue(structuredRes);
+
+    const wrapper = trackMount(
+      mount(TextMergeView, {
+        props: {
+          leftPath: '',
+          basePath: '',
+          rightPath: '',
+          outputPath: '/workspace/config.json',
+          initialLeftText: leftJson,
+          initialBaseText: baseJson,
+          initialRightText: rightJson,
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Open Structured Merge popover and select JSON format
+    const toggleBtn = wrapper.find('[data-testid="btn-structured-merge"]');
+    expect(toggleBtn.exists()).toBe(true);
+    await toggleBtn.trigger('click');
+    await flushPromises();
+
+    const popover = wrapper.find('[data-testid="structured-merge-popover"]');
+    expect(popover.exists()).toBe(true);
+    const fmtSelect = popover.find('[data-testid="select-structured-format"]');
+    expect(fmtSelect.exists()).toBe(true);
+    await fmtSelect.setValue('json');
+
+    await popover.find('[data-testid="btn-run-structured-merge"]').trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.mergeThreeWayStructured).toHaveBeenCalledWith(
+      leftJson,
+      baseJson,
+      rightJson,
+      'json',
+      '/workspace/config.json',
+    );
+
+    // Banner and conflict list render structured path details
+    const banner = wrapper.find('[data-testid="structured-merge-banner"]');
+    expect(banner.exists()).toBe(true);
+    expect(banner.find('[data-testid="structured-merge-format"]').text()).toBe('JSON');
+    expect(banner.find('[data-testid="structured-merge-automerged"]').text()).toContain('2');
+    expect(banner.find('[data-testid="structured-merge-conflicts-count"]').text()).toContain('1');
+
+    const conflictItems = banner.findAll('[data-testid="structured-conflict-item"]');
+    expect(conflictItems.length).toBe(1);
+    expect(conflictItems[0].text()).toContain('$.maxConnections');
+    expect(conflictItems[0].text()).toContain('Concurrent modification on scalar value');
+    expect(conflictItems[0].text()).toContain('100');
+    expect(conflictItems[0].text()).toContain('250');
+    expect(conflictItems[0].text()).toContain('500');
+
+    // Apply structured merge output into the merged output editor
+    const applyBtn = banner.find('[data-testid="btn-apply-structured-merge"]');
+    expect(applyBtn.exists()).toBe(true);
+    await applyBtn.trigger('click');
+    await flushPromises();
+
+    const outputTextarea = wrapper.find('textarea.mo-editor');
+    expect(outputTextarea.exists()).toBe(true);
+    expect((outputTextarea.element as HTMLTextAreaElement).value).toBe(structuredRes.mergedText);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 18. PdfVisualComparePane.vue (v1.10.0: Built-in Vector Rasterizer Badge)
+// ---------------------------------------------------------------------------
+describe('PdfVisualComparePane.vue Renderer Badge (v1.10.0)', () => {
+  it('renders localized Built-in Vector Rasterizer badge for builtin-vector-fallback renderer', async () => {
+    const tinyPng =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const docInfo: PdfDocumentInfo = {
+      path: '/docs/spec_v1.pdf',
+      pageCount: 2,
+      isEncrypted: false,
+      pdfVersion: '1.7',
+      pages: [
+        {
+          pageIndex: 0,
+          pageNumber: 1,
+          widthPt: 612,
+          heightPt: 792,
+          rotation: 0,
+          hasTextLayer: true,
+          textCharCount: 120,
+          imageCount: 0,
+        },
+      ],
+    };
+    const visualDiff: PdfPageVisualDiff = {
+      pageIndex: 0,
+      leftPageCount: 2,
+      rightPageCount: 2,
+      renderer: 'builtin-vector-fallback',
+      left: {
+        pageIndex: 0,
+        pageNumber: 1,
+        widthPx: 612,
+        heightPx: 792,
+        widthPt: 612,
+        heightPt: 792,
+        dpi: 144,
+        mimeType: 'image/png',
+        dataUrl: tinyPng,
+        backend: 'builtinVectorFallback',
+        renderer: 'builtin-vector-fallback',
+        hasTextLayer: true,
+        imageCount: 0,
+        textPreview: 'Spec v1',
+        contentSha256: 'aaa',
+      },
+      right: {
+        pageIndex: 0,
+        pageNumber: 1,
+        widthPx: 612,
+        heightPx: 792,
+        widthPt: 612,
+        heightPt: 792,
+        dpi: 144,
+        mimeType: 'image/png',
+        dataUrl: tinyPng,
+        backend: 'builtinVectorFallback',
+        renderer: 'builtin-vector-fallback',
+        hasTextLayer: true,
+        imageCount: 0,
+        textPreview: 'Spec v2',
+        contentSha256: 'bbb',
+      },
+      dimensionsMatch: true,
+      visualIdentical: false,
+      textIdentical: false,
+      textChangeRatio: 0.15,
+      leftTextSummary: 'Spec v1',
+      rightTextSummary: 'Spec v2',
+      summary: 'Page 1 differs',
+    };
+
+    ipcMocks.inspectPdfDocument.mockResolvedValue(docInfo);
+    ipcMocks.comparePdfVisualPage.mockResolvedValue(visualDiff);
+
+    const wrapper = trackMount(
+      mount(PdfVisualComparePane, {
+        props: {
+          leftPath: '/docs/spec_v1.pdf',
+          rightPath: '/docs/spec_v2.pdf',
+        },
+      }),
+    );
+    await flushPromises();
+
+    const badge = wrapper.find('[data-testid="pdf-renderer-badge"]');
+    expect(badge.exists()).toBe(true);
+    expect(badge.classes()).toContain('is-fallback');
+    expect(badge.text()).toContain('Built-in Vector Rasterizer');
+
+    // Verify localized Chinese label as well
+    await ensureLocaleLoaded('zh-CN');
+    activeLocale.value = 'zh-CN';
+    await flushPromises();
+    expect(badge.text()).toContain('内置矢量光栅引擎');
+    activeLocale.value = 'en';
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 19. FolderCompareView.vue (v1.10.0: xattr/ADS Rules & Badge, .tar / .7z Write-Back)
+// ---------------------------------------------------------------------------
+describe('FolderCompareView.vue xattr/ADS & .tar/.7z Archive Write-Back (v1.10.0)', () => {
+  const baseStore: SessionStoreData = {
+    sessions: [],
+    recents: [],
+    folderFilterPresets: [],
+    preferences: {
+      locale: 'en',
+      theme: 'light',
+      fontSize: 13,
+      tabSize: 4,
+      showLineNumbers: true,
+      showWhitespace: false,
+      wordWrap: false,
+      confirmBeforeDelete: false,
+      timestampToleranceSecs: 2,
+      permanentDelete: false,
+    },
+  };
+
+  it('forwards compareExtendedAttrs via FolderRulesPopover chk-fc-compare-xattr and renders folder-xattr-diff-badge on xattr diff rows', async () => {
+    const cmpRes: FolderCompareResult = {
+      leftRoot: '/workspace/left-xattr',
+      rightRoot: '/workspace/right-xattr',
+      leftIsArchive: false,
+      rightIsArchive: false,
+      entries: [
+        {
+          relPath: 'signed.bin',
+          name: 'signed.bin',
+          parentRel: '',
+          depth: 0,
+          isDir: false,
+          isArchive: false,
+          status: 'diff',
+          extendedAttrDiff: true,
+          leftExtendedAttrs: ['com.apple.quarantine', 'user.owner=alice'],
+          rightExtendedAttrs: ['user.owner=bob'],
+          left: {
+            fullPath: '/workspace/left-xattr/signed.bin',
+            size: 1024,
+            modifiedMs: 1700000000000,
+            isDir: false,
+            isArchiveEntry: false,
+          },
+          right: {
+            fullPath: '/workspace/right-xattr/signed.bin',
+            size: 1024,
+            modifiedMs: 1700000000000,
+            isDir: false,
+            isArchiveEntry: false,
+          },
+        },
+        {
+          relPath: 'plain.txt',
+          name: 'plain.txt',
+          parentRel: '',
+          depth: 0,
+          isDir: false,
+          isArchive: false,
+          status: 'same',
+          extendedAttrDiff: false,
+          left: {
+            fullPath: '/workspace/left-xattr/plain.txt',
+            size: 64,
+            modifiedMs: 1700000000000,
+            isDir: false,
+            isArchiveEntry: false,
+          },
+          right: {
+            fullPath: '/workspace/right-xattr/plain.txt',
+            size: 64,
+            modifiedMs: 1700000000000,
+            isDir: false,
+            isArchiveEntry: false,
+          },
+        },
+      ],
+      stats: {
+        totalItems: 2,
+        sameFiles: 1,
+        diffFiles: 1,
+        leftNewerFiles: 0,
+        rightNewerFiles: 0,
+        leftOrphanFiles: 0,
+        rightOrphanFiles: 0,
+        totalLeftBytes: 1088,
+        totalRightBytes: 1088,
+        elapsedMs: 2,
+      },
+    };
+
+    ipcMocks.loadSessionStore.mockResolvedValue(baseStore);
+    ipcMocks.compareFolders.mockResolvedValue(cmpRes);
+
+    const wrapper = trackMount(
+      mount(FolderCompareView, {
+        props: {
+          leftPath: '/workspace/left-xattr',
+          rightPath: '/workspace/right-xattr',
+        },
+      }),
+    );
+    await flushPromises();
+
+    // xattr/ADS badge renders ONLY on the row with extendedAttrDiff: true
+    const xattrRow = wrapper.find('tr.fc-row[data-rel="signed.bin"]');
+    const plainRow = wrapper.find('tr.fc-row[data-rel="plain.txt"]');
+    expect(xattrRow.find('[data-testid="folder-xattr-diff-badge"]').exists()).toBe(true);
+    expect(xattrRow.find('[data-testid="folder-xattr-diff-badge"]').text()).toContain('xattr/ADS');
+    expect(plainRow.find('[data-testid="folder-xattr-diff-badge"]').exists()).toBe(false);
+
+    // Open FolderRulesPopover and toggle chk-fc-compare-xattr -> forwards compareExtendedAttrs: true
+    await wrapper.find('[data-testid="btn-fc-rules-panel"]').trigger('click');
+    await flushPromises();
+    const xattrChk = wrapper.find('[data-testid="chk-fc-compare-xattr"]');
+    expect(xattrChk.exists()).toBe(true);
+    await xattrChk.setValue(true);
+    await flushPromises();
+
+    expect(ipcMocks.compareFolders).toHaveBeenLastCalledWith(
+      '/workspace/left-xattr',
+      '/workspace/right-xattr',
+      expect.objectContaining({ compareExtendedAttrs: true }),
+      expect.objectContaining({ jobId: expect.any(String) }),
+    );
+  });
+
+  it.each([
+    { ext: 'tar', leftRoot: '/archives/src.tar', rightRoot: '/archives/dst.tar' },
+    { ext: '7z', leftRoot: '/archives/src.7z', rightRoot: '/archives/dst.7z' },
+  ])('executes .$ext archive batch write-back via applyArchiveBatchOps', async ({ leftRoot, rightRoot }) => {
+    const win = window as AugmentedWindow;
+    win.__TAURI_INTERNALS__ = {};
+
+    const archiveCmp: FolderCompareResult = {
+      leftRoot,
+      rightRoot,
+      leftIsArchive: true,
+      rightIsArchive: true,
+      entries: [
+        {
+          relPath: 'pkg/manifest.json',
+          name: 'manifest.json',
+          parentRel: 'pkg',
+          depth: 0,
+          isDir: false,
+          isArchive: false,
+          status: 'leftOrphan',
+          left: {
+            fullPath: `${leftRoot}!/pkg/manifest.json`,
+            size: 180,
+            modifiedMs: 1700000000000,
+            isDir: false,
+            isArchiveEntry: true,
+          },
+          right: null,
+        },
+      ],
+      stats: {
+        totalItems: 1,
+        sameFiles: 0,
+        diffFiles: 0,
+        leftNewerFiles: 0,
+        rightNewerFiles: 0,
+        leftOrphanFiles: 1,
+        rightOrphanFiles: 0,
+        totalLeftBytes: 180,
+        totalRightBytes: 0,
+        elapsedMs: 2,
+      },
+    };
+    const report: ZipMutationReport = {
+      archivePath: rightRoot,
+      entriesWritten: 1,
+      entriesUpdated: 0,
+      entriesAdded: 1,
+      entriesDeleted: 0,
+      entriesRenamed: 0,
+      entriesPreserved: 2,
+      totalEntries: 3,
+      archiveSizeBytes: 1024,
+    };
+
+    ipcMocks.loadSessionStore.mockResolvedValue(baseStore);
+    ipcMocks.compareFolders.mockResolvedValue(archiveCmp);
+    ipcMocks.applyArchiveBatchOps.mockResolvedValue(report);
+
+    const wrapper = trackMount(
+      mount(FolderCompareView, {
+        props: {
+          leftPath: leftRoot,
+          rightPath: rightRoot,
+        },
+      }),
+    );
+    await flushPromises();
+
+    await wrapper.find('tr.fc-row[data-rel="pkg/manifest.json"]').trigger('click');
+    await flushPromises();
+
+    const writeBtn = wrapper.find('[data-testid="btn-archive-write-lr"]');
+    expect(writeBtn.exists()).toBe(true);
+    expect(writeBtn.attributes('disabled')).toBeUndefined();
+    await writeBtn.trigger('click');
+    await flushPromises();
+
+    expect(ipcMocks.applyArchiveBatchOps).toHaveBeenCalledWith(rightRoot, [
+      {
+        kind: 'copyFromArchive',
+        srcArchivePath: leftRoot,
+        srcEntryRel: 'pkg/manifest.json',
+        srcPassword: null,
+        dstEntryRel: 'pkg/manifest.json',
+      },
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 20. GitCompareView.vue + GitBranchSyncBar.vue (v1.10.0 Full Git Workbench Ops)
+// ---------------------------------------------------------------------------
+describe('GitCompareView.vue + GitBranchSyncBar.vue (v1.10.0)', () => {
+  it('wires all 10 branch, remote sync, merge, abort, cherry-pick, and conflict resolve IPC operations', async () => {
+    const win = window as AugmentedWindow;
+    win.__TAURI_INTERNALS__ = {};
+
+    const actionOk: GitActionResult = {
+      ok: true,
+      summary: 'Operation completed',
+      stdout: '',
+      stderr: '',
+      hasConflicts: false,
+    };
+    const repoInfo: GitRepoInfo = {
+      repoRoot: '/repo/cleardiff',
+      currentBranch: 'main',
+      headShortSha: 'abc1234',
+      isDirty: true,
+      localBranches: ['main', 'feature/v110', 'obsolete-branch'],
+      remoteBranches: ['origin/main', 'upstream/main'],
+      tags: ['v1.10.0'],
+      commits: [
+        {
+          hash: 'abc1234567890',
+          shortHash: 'abc1234',
+          author: 'Dev',
+          date: '2026-12-29',
+          subject: 'feat: v1.10.0 git sync bar',
+        },
+      ],
+      stashes: [],
+      conflictFiles: ['config/release.json'],
+    };
+    const cmpRes: GitCompareResult = {
+      repoRoot: '/repo/cleardiff',
+      leftRef: 'HEAD',
+      rightRef: '__WORKING_TREE__',
+      files: [
+        {
+          path: 'config/release.json',
+          status: 'modified',
+          additions: 1,
+          deletions: 1,
+          isBinary: false,
+        },
+      ],
+      commits: repoInfo.commits,
+      stats: {
+        totalFiles: 1,
+        added: 0,
+        modified: 1,
+        deleted: 0,
+        renamed: 0,
+        typeChanged: 0,
+        totalAdditions: 1,
+        totalDeletions: 1,
+      },
+    };
+    const statusEntries: GitStatusEntry[] = [
+      {
+        path: 'config/release.json',
+        indexStatus: 'U',
+        worktreeStatus: 'U',
+        isStaged: false,
+        hasUnstaged: true,
+        isUntracked: false,
+        isConflicted: true,
+      },
+    ];
+    const cleanDoc: TextFileDocument = {
+      path: 'config/release.json',
+      fileName: 'release.json',
+      content: '{"version":"1.10.0"}\n',
+      encoding: 'UTF-8',
+      hasBom: false,
+      lineEnding: 'LF',
+      byteSize: 21,
+      lineCount: 1,
+      language: 'json',
+      isBinary: false,
+      readOnly: false,
+    };
+    const diffRes: TextDiffResult = {
+      rows: [],
+      hunks: [],
+      stats: {
+        totalRows: 0,
+        sameLines: 0,
+        unimportantLines: 0,
+        changedLines: 0,
+        leftOnlyLines: 0,
+        rightOnlyLines: 0,
+        totalHunks: 0,
+      },
+    };
+
+    ipcMocks.inspectGitRepo.mockResolvedValue(repoInfo);
+    ipcMocks.compareGitRefs.mockResolvedValue(cmpRes);
+    ipcMocks.compareGitRefsMergeBase.mockResolvedValue(cmpRes);
+    ipcMocks.getGitStatusEntries.mockResolvedValue(statusEntries);
+    ipcMocks.gitListSubmodules.mockResolvedValue([]);
+    ipcMocks.readGitFileContent.mockResolvedValue(cleanDoc);
+    ipcMocks.diffTexts.mockResolvedValue(diffRes);
+    ipcMocks.gitSwitchBranch.mockResolvedValue(actionOk);
+    ipcMocks.gitCreateBranch.mockResolvedValue(actionOk);
+    ipcMocks.gitDeleteBranch.mockResolvedValue(actionOk);
+    ipcMocks.gitFetchRemote.mockResolvedValue(actionOk);
+    ipcMocks.gitPullRemote.mockResolvedValue(actionOk);
+    ipcMocks.gitPushRemote.mockResolvedValue(actionOk);
+    ipcMocks.gitMergeBranch.mockResolvedValue(actionOk);
+    ipcMocks.gitAbortMerge.mockResolvedValue(actionOk);
+    ipcMocks.gitCherryPick.mockResolvedValue(actionOk);
+    ipcMocks.gitMarkConflictResolved.mockResolvedValue(actionOk);
+
+    const wrapper = trackMount(
+      mount(GitCompareView, {
+        props: {
+          leftPath: '/repo/cleardiff',
+          rightPath: 'HEAD..__WORKING_TREE__',
+        },
+      }),
+    );
+    await flushPromises();
+
+    const bar = wrapper.find('[data-testid="git-branch-sync-bar"]');
+    expect(bar.exists()).toBe(true);
+
+    // 1. gitSwitchBranch
+    await bar.find('[data-testid="select-git-branch"]').setValue('feature/v110');
+    await flushPromises();
+    expect(ipcMocks.gitSwitchBranch).toHaveBeenCalledWith('/repo/cleardiff', 'feature/v110');
+
+    // 2. gitCreateBranch
+    await bar.find('[data-testid="btn-git-create-branch-toggle"]').trigger('click');
+    await flushPromises();
+    await bar.find('[data-testid="input-git-new-branch"]').setValue('feature/release-110');
+    await bar.find('[data-testid="input-git-start-point"]').setValue('main');
+    await bar.find('[data-testid="btn-git-create-branch-submit"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitCreateBranch).toHaveBeenCalledWith(
+      '/repo/cleardiff',
+      'feature/release-110',
+      'main',
+      true,
+    );
+
+    // 3. gitDeleteBranch (with appConfirm approval)
+    await bar.find('[data-testid="btn-git-delete-branch-toggle"]').trigger('click');
+    await flushPromises();
+    await bar.find('[data-testid="select-git-delete-branch"]').setValue('obsolete-branch');
+    await bar.find('[data-testid="chk-git-delete-force"]').setValue(true);
+    await bar.find('[data-testid="btn-git-delete-branch-submit"]').trigger('click');
+    await flushPromises();
+    expect(activeAppDialog.value?.kind).toBe('confirm');
+    resolveActiveAppDialog(true);
+    await flushPromises();
+    expect(ipcMocks.gitDeleteBranch).toHaveBeenCalledWith('/repo/cleardiff', 'obsolete-branch', true);
+
+    // 4-6. gitFetchRemote, gitPullRemote, gitPushRemote with sync options
+    await bar.find('[data-testid="btn-git-sync-opts-toggle"]').trigger('click');
+    await flushPromises();
+    await bar.find('[data-testid="input-git-remote-name"]').setValue('upstream');
+    await bar.find('[data-testid="chk-git-fetch-prune"]').setValue(true);
+    await bar.find('[data-testid="chk-git-pull-rebase"]').setValue(true);
+    await bar.find('[data-testid="chk-git-push-upstream"]').setValue(true);
+
+    await bar.find('[data-testid="btn-git-fetch"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitFetchRemote).toHaveBeenCalledWith('/repo/cleardiff', 'upstream', true);
+
+    await bar.find('[data-testid="btn-git-pull"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitPullRemote).toHaveBeenCalledWith('/repo/cleardiff', 'upstream', null, true);
+
+    await bar.find('[data-testid="btn-git-push"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitPushRemote).toHaveBeenCalledWith('/repo/cleardiff', 'upstream', null, true);
+
+    // 7. gitMergeBranch
+    await bar.find('[data-testid="btn-git-merge-toggle"]').trigger('click');
+    await flushPromises();
+    await bar.find('[data-testid="select-git-merge-target"]').setValue('feature/v110');
+    await bar.find('[data-testid="chk-git-merge-noff"]').setValue(true);
+    await bar.find('[data-testid="btn-git-merge-submit"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitMergeBranch).toHaveBeenCalledWith('/repo/cleardiff', 'feature/v110', true);
+
+    // 8. gitAbortMerge (with appConfirm approval)
+    const abortBtn = bar.find('[data-testid="btn-git-abort-merge"]');
+    expect(abortBtn.exists()).toBe(true);
+    await abortBtn.trigger('click');
+    await flushPromises();
+    expect(activeAppDialog.value?.kind).toBe('confirm');
+    resolveActiveAppDialog(true);
+    await flushPromises();
+    expect(ipcMocks.gitAbortMerge).toHaveBeenCalledWith('/repo/cleardiff');
+
+    // 9. gitMarkConflictResolved
+    const markBtn = wrapper.find('[data-testid="btn-git-mark-resolved"]');
+    expect(markBtn.exists()).toBe(true);
+    await markBtn.trigger('click');
+    await flushPromises();
+    expect(ipcMocks.gitMarkConflictResolved).toHaveBeenCalledWith(
+      '/repo/cleardiff',
+      'config/release.json',
+    );
+
+    // 10. gitCherryPick from Commits tab (with appConfirm approval)
+    await wrapper.findAll('.git-stab')[1].trigger('click');
+    await flushPromises();
+    const cherryBtn = wrapper.find('[data-testid="btn-git-cherry-pick"]');
+    expect(cherryBtn.exists()).toBe(true);
+    await cherryBtn.trigger('click');
+    await flushPromises();
+    expect(activeAppDialog.value?.kind).toBe('confirm');
+    resolveActiveAppDialog(true);
+    await flushPromises();
+    expect(ipcMocks.gitCherryPick).toHaveBeenCalledWith('/repo/cleardiff', 'abc1234567890');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 21. Modals.vue + EnterprisePolicyPanel + ConvertersKeybindingsPanel (v1.10.0)
+// ---------------------------------------------------------------------------
+describe('Modals.vue EnterprisePolicyPanel & Custom PDF Renderer Path (v1.10.0)', () => {
+  it('saves Offline Enterprise Policy via setEnterpriseOfflinePolicy and persists Custom PDF Visual Renderer Path', async () => {
+    const win = window as AugmentedWindow;
+    win.__TAURI_INTERNALS__ = {};
+
+    const basePrefs: AppPreferences = {
+      locale: 'en',
+      theme: 'light',
+      fontSize: 13,
+      tabSize: 4,
+      showLineNumbers: true,
+      showWhitespace: false,
+      wordWrap: false,
+      confirmBeforeDelete: true,
+      timestampToleranceSecs: 2,
+      pdfRendererPath: '',
+    };
+    const appInfo: AppInfoDto = {
+      version: '1.10.0',
+      platform: 'windows',
+      arch: 'x86_64',
+      workspaceDir: 'C:\\workspace',
+      distributionChannel: 'direct',
+    };
+
+    ipcMocks.pickFile.mockResolvedValue('/usr/local/bin/mutool');
+
+    const wrapper = trackMount(
+      mount(Modals, {
+        props: {
+          modal: 'preferences',
+          preferences: basePrefs,
+          appInfo,
+          saveDraft: { kind: 'textCompare', leftPath: '', rightPath: '' },
+        },
+      }),
+    );
+    await flushPromises();
+
+    // Tab 2 (Advanced): ConvertersKeybindingsPanel Custom PDF Visual Renderer Path
+    await wrapper.find('[data-testid="pref-tab-advanced"]').trigger('click');
+    await flushPromises();
+
+    const pdfPathInput = wrapper.find('[data-testid="input-pdf-renderer-path"]');
+    expect(pdfPathInput.exists()).toBe(true);
+    await pdfPathInput.setValue('/usr/bin/pdftoppm');
+    expect((pdfPathInput.element as HTMLInputElement).value).toBe('/usr/bin/pdftoppm');
+
+    // Browse button delegates to pickFile and updates input-pdf-renderer-path
+    await wrapper.find('[data-testid="btn-pick-pdf-renderer"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.pickFile).toHaveBeenCalledTimes(1);
+    expect((pdfPathInput.element as HTMLInputElement).value).toBe('/usr/local/bin/mutool');
+
+    // Tab 3 (Updates & Security): EnterprisePolicyPanel Offline Enterprise Policy Configurator
+    await wrapper.find('[data-testid="pref-tab-updates"]').trigger('click');
+    await flushPromises();
+
+    const policyEditor = wrapper.find('[data-testid="enterprise-policy-editor"]');
+    expect(policyEditor.exists()).toBe(true);
+    await policyEditor.find('[data-testid="policy-org-name"]').setValue('ClearDiff SecOps');
+    await policyEditor.find('[data-testid="policy-max-file-size-mb"]').setValue('128');
+    await policyEditor
+      .find('[data-testid="policy-floating-license-url"]')
+      .setValue('https://license.corp.internal');
+    await policyEditor.find('[data-testid="policy-disable-auto-update"]').setValue(true);
+    await policyEditor.find('[data-testid="policy-lock-checkUpdates"]').setValue(true);
+
+    await policyEditor.find('[data-testid="btn-save-enterprise-policy"]').trigger('click');
+    await flushPromises();
+    expect(ipcMocks.setEnterpriseOfflinePolicy).toHaveBeenCalledWith(true);
+
+    const savedDraftRaw = localStorage.getItem('cleardiff.enterpriseOfflinePolicyDraft.v1');
+    expect(savedDraftRaw).toBeTruthy();
+    const savedDraft = JSON.parse(savedDraftRaw!) as {
+      organizationName: string;
+      maxFileSizeMb: number;
+      disableAutoUpdate: boolean;
+      lockedFields: string[];
+    };
+    expect(savedDraft.organizationName).toBe('ClearDiff SecOps');
+    expect(savedDraft.maxFileSizeMb).toBe(128);
+    expect(savedDraft.disableAutoUpdate).toBe(true);
+    expect(savedDraft.lockedFields).toContain('checkUpdates');
+
+    // Save preferences emits pdfRendererPath
+    await wrapper.find('.modal-prefs .modal-footer button.btn.primary').trigger('click');
+    await flushPromises();
+    const emitted = wrapper.emitted('save-preferences');
+    expect(emitted).toBeTruthy();
+    expect((emitted![0][0] as AppPreferences).pdfRendererPath).toBe('/usr/local/bin/mutool');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 22. RemoteConnectModal.vue (v1.10.0: SFTP ProxyJump/ssh-agent & HarmonyOS Unlock)
+// ---------------------------------------------------------------------------
+describe('RemoteConnectModal.vue ProxyJump, ssh-agent & HarmonyOS Unlock (v1.10.0)', () => {
+  it('auto-fills ProxyJump from SSH config and persists sshProxyJump & sshUseAgent across save and selection', async () => {
+    const existingSftp: RemoteProfile = {
+      id: 'prof-bastion',
+      name: 'Bastion SFTP',
+      protocol: 'sftp',
+      host: '10.1.0.8',
+      port: 22,
+      username: 'ops',
+      basePath: '/var/app',
+      bucket: '',
+      region: '',
+      useTls: true,
+      pathStyle: true,
+      privateKeyPath: '~/.ssh/id_ed25519',
+      hostFingerprint: '',
+      hasSecret: true,
+      sshProxyJump: 'admin@jump.internal:2200',
+      sshUseAgent: true,
+    };
+    const sshHint: SshConfigHint = {
+      hostAlias: 'edge-node',
+      hostname: '10.2.0.9',
+      user: 'deploy',
+      port: 2222,
+      identityFile: '~/.ssh/id_edge',
+      proxyJump: 'bastion@gw.corp:22',
+    };
+
+    ipcMocks.listRemoteProfiles.mockResolvedValue([existingSftp]);
+    ipcMocks.parseSshConfig.mockResolvedValue(sshHint);
+    ipcMocks.saveRemoteProfile.mockImplementation(async (profile: RemoteProfile) => ({
+      ...profile,
+      id: profile.id || 'prof-saved-110',
+      hasSecret: true,
+    }));
+
+    const wrapper = trackMount(
+      mount(RemoteConnectModal, {
+        props: { open: true },
+      }),
+    );
+    await flushPromises();
+
+    // Auto-fill ProxyJump via SSH config import
+    const sshBar = wrapper.find('[data-testid="sftp-import-bar"]');
+    await sshBar.find('input').setValue('edge-node');
+    await sshBar.find('[data-testid="btn-import-ssh-config"]').trigger('click');
+    await flushPromises();
+
+    const proxyJumpInput = wrapper.find('[data-testid="input-sftp-proxy-jump"]');
+    const sshAgentChk = wrapper.find('[data-testid="chk-sftp-use-agent"]');
+    expect((proxyJumpInput.element as HTMLInputElement).value).toBe('bastion@gw.corp:22');
+    expect((sshAgentChk.element as HTMLInputElement).checked).toBe(false);
+
+    // Update ProxyJump (multi-hop) + enable ssh-agent and submit save
+    await proxyJumpInput.setValue('jump1@b1.corp:22, jump2@b2.corp:2222');
+    await sshAgentChk.setValue(true);
+    await wrapper.find('form.cd-rem-form').trigger('submit.prevent');
+    await flushPromises();
+
+    expect(ipcMocks.saveRemoteProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        protocol: 'sftp',
+        host: '10.2.0.9',
+        port: 2222,
+        sshProxyJump: 'jump1@b1.corp:22, jump2@b2.corp:2222',
+        sshUseAgent: true,
+      }),
+      expect.any(Object),
+    );
+
+    // Clicking saved Bastion SFTP profile restores persisted sshProxyJump & sshUseAgent
+    await wrapper.find('.cd-rem-item').trigger('click');
+    await flushPromises();
+    expect((proxyJumpInput.element as HTMLInputElement).value).toBe('admin@jump.internal:2200');
+    expect((sshAgentChk.element as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('unlocks WebDAV & Cloud Drive profiles in HarmonyOS runtime while marking socket protocols desktop-only', async () => {
+    const win = window as AugmentedWindow;
+    delete win.__TAURI_INTERNALS__;
+    win.__CLEARDIFF_HARMONY__ = {
+      getPlatform: () => 'harmonyos-pc',
+      getAppVersion: () => '1.10.0',
+    };
+
+    const testOk: RemoteTestResult = {
+      ok: true,
+      protocol: 'webdav',
+      summary: 'WebDAV reachable',
+      sampleEntries: 3,
+    };
+    ipcMocks.listRemoteProfiles.mockResolvedValue([]);
+    ipcMocks.testRemoteProfile.mockResolvedValue(testOk);
+    ipcMocks.saveRemoteProfile.mockImplementation(async (profile: RemoteProfile) => ({
+      ...profile,
+      id: 'harm-webdav-1',
+      hasSecret: true,
+    }));
+
+    const wrapper = trackMount(
+      mount(RemoteConnectModal, {
+        props: { open: true },
+      }),
+    );
+    await flushPromises();
+
+    const protoSelect = wrapper.find('[data-testid="remote-protocol-select"]');
+    const footerBtns = wrapper.findAll('.cd-rem-footer button');
+    const testBtn = footerBtns[0];
+    const saveBtn = footerBtns[1];
+
+    // HarmonyOS defaults to WebDAV with Test & Save unlocked
+    expect((protoSelect.element as HTMLSelectElement).value).toBe('webdav');
+    expect(wrapper.find('[data-testid="harmony-desktop-only-hint"]').exists()).toBe(false);
+    expect(testBtn.attributes('disabled')).toBeUndefined();
+    expect(saveBtn.attributes('disabled')).toBeUndefined();
+
+    // Test & Save work on WebDAV in HarmonyOS
+    await wrapper.find('.cd-rem-form input[placeholder="Prod SFTP / Aliyun OSS"]').setValue('Harmony WebDAV');
+    await wrapper.find('.cd-rem-form input[placeholder="https://dav.example.com"]').setValue('https://dav.corp.example');
+    await testBtn.trigger('click');
+    await flushPromises();
+    expect(ipcMocks.testRemoteProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ protocol: 'webdav', host: 'https://dav.corp.example' }),
+      expect.any(Object),
+    );
+    await wrapper.find('form.cd-rem-form').trigger('submit.prevent');
+    await flushPromises();
+    expect(ipcMocks.saveRemoteProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ protocol: 'webdav', name: 'Harmony WebDAV' }),
+      expect.any(Object),
+    );
+
+    // Switching to Cloud Drive (OneDrive) stays unlocked and shows Harmony token guidance
+    await protoSelect.setValue('oneDrive');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="harmony-cloud-token-hint"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="harmony-desktop-only-hint"]').exists()).toBe(false);
+    expect(testBtn.attributes('disabled')).toBeUndefined();
+    expect(saveBtn.attributes('disabled')).toBeUndefined();
+
+    // Switching to SFTP (desktop-only socket) shows desktop-only notice and disables Test & Save
+    await protoSelect.setValue('sftp');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="harmony-desktop-only-hint"]').exists()).toBe(true);
+    expect(testBtn.attributes('disabled')).toBeDefined();
+    expect(saveBtn.attributes('disabled')).toBeDefined();
   });
 });

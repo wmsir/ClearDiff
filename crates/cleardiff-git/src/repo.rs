@@ -2,6 +2,9 @@ use std::fmt::Write;
 use std::io::{Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cleardiff_core::{clean_display_path, validate_path, CoreError, CoreResult};
 
@@ -80,6 +83,245 @@ pub(crate) fn run_git_env(
         cmd.env(key, value);
     }
     cmd.args(args).output().map_err(map_spawn_err)
+}
+
+/// Hardened `git` command for explicit user-initiated remote sync operations (`fetch` / `pull` /
+/// `push`). Keeps non-interactive prompt suppression, hook/fsmonitor/ext-protocol hardening,
+/// neutralizes any untrusted repo-local `core.sshCommand` or `credential.helper`, and uses
+/// non-interactive SSH batch mode.
+pub(crate) fn git_remote_command(repo_root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo_root);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("LC_MESSAGES", "C");
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.fsmonitorHookVersion=0",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "diff.external=",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "credential.interactive=never",
+        "-c",
+        "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=15",
+    ]);
+    // Neutralize any repo-local `.git/config` credential.helper to prevent untrusted repo RCE
+    // while still permitting the user's own global/system OS credential manager.
+    let has_local_helper = run_git_raw(
+        Some(repo_root),
+        &["config", "--local", "--get-all", "credential.helper"],
+    )
+    .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
+    if has_local_helper {
+        cmd.args(["-c", "credential.helper="]);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Runs a prepared `git` command with both a strict wall-clock timeout and strict stdout/stderr
+/// memory caps, draining both pipes concurrently to prevent deadlocks and killing the child if
+/// either limit is exceeded.
+pub(crate) fn run_git_cmd_with_timeout(
+    mut cmd: Command,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    max_stdout_bytes: u64,
+    timeout: Duration,
+    label: &str,
+) -> CoreResult<Output> {
+    const MAX_STDERR_BYTES: u64 = 1024 * 1024;
+
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let mut child = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(map_spawn_err)?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::Internal("无法捕获 git 标准输出".to_string()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| CoreError::Internal("无法捕获 git 标准错误".to_string()))?;
+
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let overflowed_reader = Arc::clone(&overflowed);
+    let limit = max_stdout_bytes.saturating_add(1);
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.take(limit).read_to_end(&mut buf);
+        if buf.len() as u64 > max_stdout_bytes {
+            overflowed_reader.store(true, Ordering::Release);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut err_buf = Vec::new();
+        let _ = stderr_pipe.take(MAX_STDERR_BYTES).read_to_end(&mut err_buf);
+        err_buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut sleep_ms = 2u64;
+    let status = loop {
+        if overflowed.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(CoreError::FileTooLarge(format!(
+                "{label} 超过大小上限 ({} MB) / Exceeds output size limit",
+                max_stdout_bytes / (1024 * 1024)
+            )));
+        }
+        if let Some(exit_status) = child.try_wait().map_err(CoreError::Io)? {
+            break exit_status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(CoreError::Internal(format!(
+                "{label} 执行超时（超过 {} 秒）/ {label} timed out after {}s",
+                timeout.as_secs(),
+                timeout.as_secs()
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+        sleep_ms = (sleep_ms * 2).min(25);
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    if stdout.len() as u64 > max_stdout_bytes {
+        return Err(CoreError::FileTooLarge(format!(
+            "{label} 超过大小上限 ({} MB) / Exceeds output size limit",
+            max_stdout_bytes / (1024 * 1024)
+        )));
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) fn run_git_local_timeout(
+    repo_root: &Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    max_stdout_bytes: u64,
+    timeout: Duration,
+    label: &str,
+) -> CoreResult<Output> {
+    let cmd = git_command(Some(repo_root));
+    run_git_cmd_with_timeout(cmd, envs, args, max_stdout_bytes, timeout, label)
+}
+
+pub(crate) fn run_git_remote_timeout(
+    repo_root: &Path,
+    envs: &[(&str, &str)],
+    args: &[&str],
+    max_stdout_bytes: u64,
+    timeout: Duration,
+    label: &str,
+) -> CoreResult<Output> {
+    let cmd = git_remote_command(repo_root);
+    run_git_cmd_with_timeout(cmd, envs, args, max_stdout_bytes, timeout, label)
+}
+
+/// Scrubs embedded URL credentials (`https://user:pass@host`, `https://token@host`,
+/// `ssh://user:pass@host`, etc.) and `Authorization:` headers so secrets never leak in Git output.
+pub(crate) fn scrub_git_credentials(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let prefix = &rest[..scheme_pos];
+        let scheme_start = prefix
+            .bytes()
+            .rposition(|b| !b.is_ascii_alphanumeric() && !matches!(b, b'+' | b'-' | b'.'))
+            .map_or(0, |i| i + 1);
+        let scheme = &prefix[scheme_start..];
+        let after_scheme = &rest[scheme_pos + 3..];
+        let auth_end = after_scheme
+            .char_indices()
+            .find(|&(_, c)| {
+                matches!(
+                    c,
+                    '/' | '?' | '#' | '\'' | '"' | ')' | '>' | ']' | '\r' | '\n'
+                ) || c.is_whitespace()
+            })
+            .map_or(after_scheme.len(), |(i, _)| i);
+        let authority = &after_scheme[..auth_end];
+
+        out.push_str(&rest[..scheme_pos + 3]);
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let redact_any_userinfo = matches!(scheme_lower.as_str(), "http" | "https");
+        let redact_colon_userinfo =
+            matches!(scheme_lower.as_str(), "ssh" | "git" | "ftp" | "ftps");
+
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            let host = &authority[at_pos + 1..];
+            if !userinfo.is_empty()
+                && (redact_any_userinfo || (redact_colon_userinfo && userinfo.contains(':')))
+            {
+                out.push_str("***@");
+                out.push_str(host);
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after_scheme[auth_end..];
+    }
+    out.push_str(rest);
+
+    // Also redact inline HTTP Authorization headers if present in verbose trace output.
+    if out.to_ascii_lowercase().contains("authorization:") {
+        let mut scrubbed_lines = Vec::new();
+        for line in out.split('\n') {
+            let trimmed_start = line.trim_start();
+            let lower = trimmed_start.to_ascii_lowercase();
+            if lower.starts_with("authorization:") {
+                let indent_len = line.len() - trimmed_start.len();
+                let cr = if line.ends_with('\r') { "\r" } else { "" };
+                scrubbed_lines.push(format!("{}Authorization: ***{cr}", &line[..indent_len]));
+            } else {
+                scrubbed_lines.push(line.to_string());
+            }
+        }
+        return scrubbed_lines.join("\n");
+    }
+    out
 }
 
 /// Runs `git` while strictly bounding stdout bytes to prevent unbounded RAM growth / OOM.

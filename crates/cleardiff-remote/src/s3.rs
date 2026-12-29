@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::types::{
-    join_remote_paths, normalize_remote_rel_path, RemoteBackend, RemoteEntry, RemoteProfile,
-    RemoteProtocol, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES,
+    join_remote_paths, normalize_remote_rel_path, parse_content_range, read_http_range_response,
+    RemoteBackend, RemoteEntry, RemoteProfile, RemoteProtocol, RemoteRangeChunk, RemoteSecret,
+    RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES, MAX_REMOTE_RANGE_BYTES,
 };
 use crate::webdav::percent_encode_segment;
 
@@ -518,6 +519,48 @@ impl RemoteBackend for S3Client {
         req.call()
             .map_err(|e| format!("S3 DeleteObject 失败 ({key}): {e}"))?;
         Ok(())
+    }
+
+    fn read_range(
+        &self,
+        rel_path: &str,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<RemoteRangeChunk, String> {
+        let capped_len = max_len.min(MAX_REMOTE_RANGE_BYTES);
+        if capped_len == 0 {
+            return Ok(RemoteRangeChunk {
+                bytes: Vec::new(),
+                total_size: None,
+                eof: false,
+            });
+        }
+        let key = join_remote_paths(&self.base_prefix, rel_path);
+        let end_inclusive = offset.saturating_add((capped_len as u64).saturating_sub(1));
+        let range_val = format!("bytes={offset}-{end_inclusive}");
+        let req = self.signed_request_with_headers(
+            "GET",
+            Some(&key),
+            &[],
+            &[("Range", &range_val)],
+            b"",
+        )?;
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, r)) => {
+                let total_size = r
+                    .header("Content-Range")
+                    .and_then(parse_content_range)
+                    .and_then(|p| p.total_size);
+                return Ok(RemoteRangeChunk {
+                    bytes: Vec::new(),
+                    total_size,
+                    eof: true,
+                });
+            }
+            Err(e) => return Err(format!("S3 Range GetObject 失败 ({key}): {e}")),
+        };
+        read_http_range_response(resp, offset, capped_len, "S3")
     }
 
     fn read_bytes_from(&self, full_rel_path: &str, offset: u64) -> Result<Vec<u8>, String> {
@@ -1112,5 +1155,165 @@ mod tests {
         assert_eq!(def.region.as_deref(), Some("us-east-1"));
 
         assert!(parse_aws_credentials_profile(Some(creds_ini), Some(config_ini), "missing").is_none());
+    }
+
+    #[test]
+    fn s3_read_range_sends_signed_range_and_handles_206_large_file_416_and_200_fallback() {
+        let saw_signed_range = Arc::new(Mutex::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_srv = Arc::clone(&saw_signed_range);
+
+        std::thread::spawn(move || {
+            let small = b"HelloS3Range";
+            let huge_total: u64 = 200 * 1024 * 1024;
+            for stream in listener.incoming().take(6).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let parts: Vec<&str> = first.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let target = parts[1];
+                let mut range_hdr = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Range") {
+                            range_hdr = v.trim().to_string();
+                        } else if k.eq_ignore_ascii_case("Authorization")
+                            && v.contains("SignedHeaders=")
+                            && v.contains("range")
+                        {
+                            *saw_srv.lock().unwrap() = true;
+                        }
+                    }
+                }
+                let mut sock = stream;
+                let path_only = target.split('?').next().unwrap_or(target);
+                let key = path_only.strip_prefix("/range-bucket/").unwrap_or("");
+
+                if key == "fallback200.bin" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        small.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(small);
+                    continue;
+                }
+
+                let (start, end) = range_hdr
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.split_once('-'))
+                    .and_then(|(s, e)| Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?)))
+                    .unwrap_or((0, 0));
+
+                if key == "huge200mb.bin" {
+                    if start >= huge_total {
+                        let resp = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{huge_total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    } else {
+                        let clamped_end = end.min(huge_total - 1);
+                        let len = (clamped_end - start + 1) as usize;
+                        let payload: Vec<u8> = (0..len)
+                            .map(|i| ((start + i as u64) % 251) as u8)
+                            .collect();
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{huge_total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.write_all(&payload);
+                    }
+                } else if key == "small.bin" {
+                    let total = small.len() as u64;
+                    if start >= total {
+                        let resp = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    } else {
+                        let clamped_end = end.min(total - 1);
+                        let slice = &small[start as usize..=clamped_end as usize];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.write_all(slice);
+                    }
+                }
+            }
+        });
+
+        let profile = RemoteProfile {
+            id: "s3range".into(),
+            name: "Mock S3 Range".into(),
+            protocol: RemoteProtocol::S3,
+            host: format!("http://{addr}"),
+            port: addr.port(),
+            username: "AKIDRANGE".into(),
+            bucket: "range-bucket".into(),
+            region: "us-east-1".into(),
+            use_tls: false,
+            path_style: true,
+            ..Default::default()
+        };
+        let secret = RemoteSecret {
+            password: "SECRETKEYRANGE".into(),
+            ..Default::default()
+        };
+        let client = S3Client::new(&profile, &secret).unwrap();
+
+        // 1. First chunk of small file
+        let c1 = client.read_range("small.bin", 0, 5).unwrap();
+        assert_eq!(c1.bytes, b"Hello");
+        assert_eq!(c1.total_size, Some(12));
+        assert!(!c1.eof);
+        assert!(
+            *saw_signed_range.lock().unwrap(),
+            "Range header must be signed in AWS SigV4 Authorization"
+        );
+
+        // 2. Remaining bytes reach EOF
+        let c2 = client.read_range("small.bin", 5, 32).unwrap();
+        assert_eq!(c2.bytes, b"S3Range");
+        assert_eq!(c2.total_size, Some(12));
+        assert!(c2.eof);
+
+        // 3. Past-EOF triggers 416 and preserves total_size
+        let c3 = client.read_range("small.bin", 99, 16).unwrap();
+        assert!(c3.bytes.is_empty());
+        assert_eq!(c3.total_size, Some(12));
+        assert!(c3.eof);
+
+        // 4. Streaming slice inside a 200 MiB object (>64 MB!) succeeds without loading whole file
+        let huge_off: u64 = 150 * 1024 * 1024;
+        let c4 = client.read_range("huge200mb.bin", huge_off, 16).unwrap();
+        assert_eq!(c4.bytes.len(), 16);
+        assert_eq!(c4.total_size, Some(200 * 1024 * 1024));
+        assert!(!c4.eof);
+        let expected: Vec<u8> = (0..16).map(|i| ((huge_off + i) % 251) as u8).collect();
+        assert_eq!(c4.bytes, expected);
+
+        // 5. Fallback when server ignores Range and replies 200 OK
+        let c5 = client.read_range("fallback200.bin", 5, 2).unwrap();
+        assert_eq!(c5.bytes, b"S3");
+        assert_eq!(c5.total_size, Some(12));
+        assert!(!c5.eof);
+
+        // 6. Zero-length request returns empty chunk without error
+        let c6 = client.read_range("small.bin", 0, 0).unwrap();
+        assert!(c6.bytes.is_empty());
+        assert!(!c6.eof);
     }
 }

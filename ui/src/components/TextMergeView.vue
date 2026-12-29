@@ -3,7 +3,16 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, trigge
 import Icon from './Icon.vue';
 import SessionContextMenu, { type SessionCtxMenuState } from './SessionContextMenu.vue';
 import { t, tr } from '../i18n';
-import { exportThreeWayMergeHtml, mergeThreeWayEx, pickFile, readTextFile, saveExportReport, saveFileDialog, saveTextFile } from '../api/ipc';
+import {
+  exportThreeWayMergeHtml,
+  mergeThreeWayEx,
+  mergeThreeWayStructured,
+  pickFile,
+  readTextFile,
+  saveExportReport,
+  saveFileDialog,
+  saveTextFile,
+} from '../api/ipc';
 import { isDocumentPath, plainExportName } from '../utils/documentKinds';
 import type {
   InlineSpan,
@@ -11,6 +20,8 @@ import type {
   MergeOptions,
   MergeResolution,
   SessionKind,
+  StructuredFormat,
+  StructuredMergeResult,
   ThreeWayAlignmentAnchor,
   ThreeWayMergeResult,
 } from '../api/types';
@@ -108,6 +119,83 @@ const localWordWrap = ref(Boolean(props.wordWrap));
 const mergeIgnoreCase = ref(false);
 const mergeIgnoreWhitespace = ref(false);
 const showLineNums = computed(() => props.showLineNumbers !== false);
+
+// ---------- Tree-Aware Structured 3-Way Semantic Merge (v1.10) ----------
+const showStructuredPopover = ref(false);
+const structuredPopoverRef = ref<HTMLElement | null>(null);
+const structuredFormat = ref<StructuredFormat>('auto');
+const structuredRunning = ref(false);
+const structuredResult = shallowRef<StructuredMergeResult | null>(null);
+const structuredConflictsExpanded = ref(true);
+
+const structuredFileHint = computed<string | null>(() => {
+  const candidate =
+    leftPathIn.value.trim() ||
+    basePathIn.value.trim() ||
+    rightPathIn.value.trim() ||
+    outputPathIn.value.trim();
+  return candidate || null;
+});
+
+async function runStructuredMerge() {
+  if (structuredRunning.value) return;
+  structuredRunning.value = true;
+  try {
+    const res = await mergeThreeWayStructured(
+      leftText.value,
+      baseText.value,
+      rightText.value,
+      structuredFormat.value,
+      structuredFileHint.value,
+    );
+    structuredResult.value = res;
+    structuredConflictsExpanded.value = res.conflicts.length > 0;
+    showStructuredPopover.value = false;
+    if (!res.usedStructuredEngine) {
+      emit(
+        'notify',
+        tr(
+          '未能按结构化格式解析当前内容，已回退至行级三路合并结果',
+          'Could not parse as structured format; fell back to line-based 3-way merge',
+        ),
+        'info',
+      );
+    } else if (res.conflictCount === 0) {
+      emit(
+        'notify',
+        `${tr('结构化语义合并完成，无冲突', 'Structured semantic merge completed with no conflicts')} (${res.format.toUpperCase()})`,
+        'success',
+      );
+    } else {
+      emit(
+        'notify',
+        `${tr('结构化语义合并完成', 'Structured semantic merge finished')}: ${res.autoMergedPaths} ${tr('处自动合并', 'auto-merged')}, ${res.conflictCount} ${tr('处路径冲突', 'path conflicts')}`,
+        'info',
+      );
+    }
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    structuredRunning.value = false;
+  }
+}
+
+async function applyStructuredMergeResult() {
+  const res = structuredResult.value;
+  if (!res) return;
+  if (!(await confirmOverwriteFreeEdit())) return;
+  pushMergeUndo();
+  customOutputText.value = res.mergedText;
+  customOutputMode.value = true;
+  customOutputDirty.value = true;
+  hasManualResolutions.value = true;
+  updateStatus();
+  emit(
+    'notify',
+    `${tr('已将结构化合并结果写入合并输出编辑器', 'Applied structured merge result to merged output editor')} (${res.format.toUpperCase()})`,
+    'success',
+  );
+}
 
 // ---------- 3-Way Manual Block Alignment Anchors (B9) ----------
 const manualAnchors = ref<ThreeWayAlignmentAnchor[]>([]);
@@ -818,6 +906,7 @@ async function recomputeMerge(existingSeq?: number) {
     const merged = await mergeThreeWayEx(leftText.value, baseText.value, rightText.value, mergeOpts);
     if (seq !== mergeSeq) return;
     result.value = merged;
+    structuredResult.value = null;
     customOutputText.value = merged.mergedText;
     customOutputDirty.value = false;
     hasManualResolutions.value = false;
@@ -1479,6 +1568,9 @@ function handleKeydown(ev: KeyboardEvent) {
   } else if ((ev.ctrlKey || ev.metaKey) && !inInput && ev.key.toLowerCase() === 'y') {
     ev.preventDefault();
     redoMerge();
+  } else if (ev.key === 'Escape' && showStructuredPopover.value) {
+    ev.preventDefault();
+    showStructuredPopover.value = false;
   } else if (ev.key === 'Escape' && mergeSearchOpen.value) {
     ev.preventDefault();
     closeMergeSearch(true);
@@ -1488,8 +1580,17 @@ function handleKeydown(ev: KeyboardEvent) {
   }
 }
 
+function handleDocumentClick(ev: MouseEvent) {
+  if (!showStructuredPopover.value) return;
+  const target = ev.target as Node | null;
+  if (structuredPopoverRef.value && target && !structuredPopoverRef.value.contains(target)) {
+    showStructuredPopover.value = false;
+  }
+}
+
 onMounted(() => {
   window.addEventListener('keydown', handleKeydown);
+  window.addEventListener('click', handleDocumentClick);
   if (leftPathIn.value || basePathIn.value || rightPathIn.value) {
     void loadAllAndMerge(false);
   } else if (
@@ -1525,6 +1626,7 @@ onBeforeUnmount(() => {
   topScrollResizeObs?.disconnect();
   topScrollResizeObs = null;
   window.removeEventListener('keydown', handleKeydown);
+  window.removeEventListener('click', handleDocumentClick);
 });
 </script>
 
@@ -1641,6 +1743,69 @@ onBeforeUnmount(() => {
         📌 {{ tr('手动对齐锚点', 'Align Anchor') }}
         <span v-if="manualAnchors.length > 0" class="anchor-count-pill">{{ manualAnchors.length }}</span>
       </button>
+
+      <!-- Tree-Aware Structured 3-Way Semantic Merge Popover -->
+      <div ref="structuredPopoverRef" class="tm-struct-dropdown">
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ active: showStructuredPopover || Boolean(structuredResult) }"
+          :aria-expanded="showStructuredPopover"
+          data-testid="btn-structured-merge"
+          :title="tr('按 JSON / YAML / XML / TOML 语法树自动合并不同路径改动并精准列出路径级冲突', 'Merge JSON / YAML / XML / TOML by syntax tree and isolate path-level conflicts')"
+          @click.stop="showStructuredPopover = !showStructuredPopover"
+        >
+          {{ tr('结构化语义合并', 'Structured Merge') }}
+        </button>
+        <div
+          v-if="showStructuredPopover"
+          class="tm-struct-popover"
+          data-testid="structured-merge-popover"
+          role="region"
+          :aria-label="tr('结构化语义合并', 'Structured Merge')"
+          @click.stop
+        >
+          <div class="tm-struct-pop-head">
+            <span class="tm-struct-pop-title">{{ tr('结构化语义合并', 'Structured Merge') }}</span>
+            <button
+              type="button"
+              class="btn ghost xs"
+              :aria-label="t('close')"
+              @click="showStructuredPopover = false"
+            >
+              <Icon name="close" :size="12" />
+            </button>
+          </div>
+          <label class="tm-struct-field">
+            <span>{{ tr('结构格式', 'Format') }}</span>
+            <select
+              v-model="structuredFormat"
+              class="select"
+              data-testid="select-structured-format"
+              :aria-label="tr('结构格式', 'Format')"
+            >
+              <option value="auto">{{ tr('自动识别 (Auto)', 'Auto Detect') }}</option>
+              <option value="json">JSON</option>
+              <option value="yaml">YAML</option>
+              <option value="xml">XML</option>
+              <option value="toml">TOML</option>
+            </select>
+          </label>
+          <div v-if="structuredFileHint" class="tm-struct-hint mono" :title="structuredFileHint">
+            {{ tr('参考文件', 'Hint') }}: {{ basename(structuredFileHint) }}
+          </div>
+          <button
+            type="button"
+            class="btn sm primary tm-struct-run-btn"
+            data-testid="btn-run-structured-merge"
+            :disabled="structuredRunning || (!leftText && !baseText && !rightText)"
+            @click="runStructuredMerge"
+          >
+            {{ structuredRunning ? tr('正在分析树结构...', 'Analyzing tree...') : tr('执行结构化合并', 'Run Structured Merge') }}
+          </button>
+        </div>
+      </div>
+
       <button class="btn sm" :class="{ active: customOutputMode }" @click="customOutputMode = !customOutputMode">
         <Icon name="edit" :size="13" />
         {{ customOutputMode ? tr('返回块视图', 'Block Preview') : tr('自由编辑输出', 'Free Edit Output') }}
@@ -1786,6 +1951,109 @@ onBeforeUnmount(() => {
         >
           {{ tr('清除全部', 'Clear All') }}
         </button>
+      </div>
+    </div>
+
+    <!-- Tree-Aware Structured Semantic Merge Summary & Conflicts Banner -->
+    <div
+      v-if="structuredResult"
+      class="tm-struct-banner"
+      data-testid="structured-merge-banner"
+      role="region"
+      :aria-label="tr('结构化语义合并结果', 'Structured Merge Result')"
+    >
+      <div class="tm-struct-banner-head">
+        <div class="tm-struct-banner-stats">
+          <span class="tm-struct-banner-title">{{ tr('结构化语义合并', 'Structured Merge') }}</span>
+          <span class="stat-pill blue mono" data-testid="structured-merge-format">
+            {{ structuredResult.format.toUpperCase() }}
+          </span>
+          <span
+            class="stat-pill"
+            :class="structuredResult.usedStructuredEngine ? 'green' : 'amber'"
+            data-testid="structured-merge-engine"
+          >
+            {{
+              structuredResult.usedStructuredEngine
+                ? tr('树级语义引擎', 'Tree-Aware Engine')
+                : tr('行级回退', 'Line Fallback')
+            }}
+          </span>
+          <span class="stat-pill blue" data-testid="structured-merge-automerged">
+            {{ structuredResult.autoMergedPaths }} {{ tr('处路径自动合并', 'paths auto-merged') }}
+          </span>
+          <span
+            class="stat-pill"
+            :class="structuredResult.conflictCount > 0 ? 'red' : 'green'"
+            data-testid="structured-merge-conflicts-count"
+          >
+            {{ structuredResult.conflictCount }} {{ tr('处路径冲突', 'conflicts') }}
+          </span>
+        </div>
+        <div class="tm-struct-banner-actions">
+          <button
+            v-if="structuredResult.conflicts.length > 0"
+            type="button"
+            class="btn xs"
+            data-testid="btn-toggle-structured-conflicts"
+            @click="structuredConflictsExpanded = !structuredConflictsExpanded"
+          >
+            {{
+              structuredConflictsExpanded
+                ? tr('收起冲突列表', 'Hide Conflicts')
+                : tr('展开冲突列表', 'Show Conflicts')
+            }}
+            ({{ structuredResult.conflicts.length }})
+          </button>
+          <button
+            type="button"
+            class="btn sm primary"
+            data-testid="btn-apply-structured-merge"
+            @click="applyStructuredMergeResult"
+          >
+            {{ tr('应用结构化合并结果', 'Apply Structured Result') }}
+          </button>
+          <button
+            type="button"
+            class="btn xs ghost"
+            :aria-label="t('close')"
+            @click="structuredResult = null"
+          >
+            <Icon name="close" :size="12" />
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="structuredResult.conflicts.length > 0 && structuredConflictsExpanded"
+        class="tm-struct-conflicts"
+        data-testid="structured-conflicts-list"
+      >
+        <div
+          v-for="(conflict, cIdx) in structuredResult.conflicts"
+          :key="`${conflict.path}-${cIdx}`"
+          class="tm-struct-conflict-item"
+          data-testid="structured-conflict-item"
+        >
+          <div class="tm-sc-head">
+            <span class="tm-sc-path mono">{{ conflict.path }}</span>
+            <span class="tm-sc-reason">{{ conflict.reason }}</span>
+          </div>
+          <div class="tm-sc-vals">
+            <div class="tm-sc-val base">
+              <span class="tm-sc-lbl">BASE</span>
+              <code class="mono">{{ conflict.baseValue ?? '∅' }}</code>
+            </div>
+            <div class="tm-sc-val left">
+              <span class="tm-sc-lbl">LEFT</span>
+              <code class="mono">{{ conflict.leftValue ?? '∅' }}</code>
+            </div>
+            <div class="tm-sc-val right">
+              <span class="tm-sc-lbl">RIGHT</span>
+              <code class="mono">{{ conflict.rightValue ?? '∅' }}</code>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -2641,5 +2909,170 @@ onBeforeUnmount(() => {
 .mh-ln.pickable:hover {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* Tree-Aware Structured 3-Way Semantic Merge */
+.tm-struct-dropdown {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.tm-struct-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  inset-inline-start: 0;
+  z-index: 80;
+  width: min(260px, calc(100vw - 24px));
+  background: var(--bg-toolbar);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  box-shadow: var(--shadow-modal);
+  padding: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--text-primary);
+}
+:global(:root[data-theme='dark']) .tm-struct-popover {
+  background: var(--bg-elevated);
+}
+.tm-struct-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tm-struct-pop-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.tm-struct-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.8px;
+  color: var(--text-secondary);
+}
+.tm-struct-field .select {
+  min-width: 136px;
+}
+.tm-struct-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tm-struct-run-btn {
+  width: 100%;
+  justify-content: center;
+}
+.tm-struct-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.tm-struct-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tm-struct-banner-stats,
+.tm-struct-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tm-struct-banner-title {
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.tm-struct-conflicts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 190px;
+  overflow-y: auto;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border-subtle);
+}
+.tm-struct-conflict-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+}
+.tm-sc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tm-sc-path {
+  font-size: 11.8px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.tm-sc-reason {
+  font-size: 11px;
+  color: var(--diff-red);
+  background: var(--diff-red-bg);
+  padding: 1px 6px;
+  border-radius: 8px;
+}
+.tm-sc-vals {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+@media (max-width: 780px) {
+  .tm-sc-vals {
+    grid-template-columns: 1fr;
+  }
+}
+.tm-sc-val {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+.tm-sc-val.base {
+  background: var(--bg-surface);
+}
+.tm-sc-val.left {
+  background: var(--diff-purple-bg);
+}
+.tm-sc-val.right {
+  background: var(--diff-blue-bg);
+}
+.tm-sc-lbl {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+.tm-sc-val code {
+  font-size: 11.2px;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 54px;
+  overflow-y: auto;
 }
 </style>

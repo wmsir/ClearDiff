@@ -245,17 +245,26 @@ struct Index {
           .catch(() => {});
       }
     });
+    HarmonyRuntimeHolder.setFileChangedCallback((changedPath: string) => {
+      if (this.privacyAccepted && this.pageReady && !this.renderCrashed) {
+        const encoded = JSON.stringify(changedPath);
+        const js = `if (typeof window.__cleardiffHarmonyFileChanged === 'function') { window.__cleardiffHarmonyFileChanged(${encoded}); }`;
+        this.controller.runJavaScript(js).catch(() => {});
+      }
+    });
     if (this.privacyAccepted) {
       this.armReadyTimer();
     }
   }
 
   aboutToDisappear(): void {
+    this.bridge.unwatchLocalPaths();
     HarmonyRuntimeHolder.setPrivacyChangedCallback(null);
     HarmonyRuntimeHolder.setOpenFileCallback(null);
     HarmonyRuntimeHolder.setColorModeChangedCallback(null);
     HarmonyRuntimeHolder.setLocaleChangedCallback(null);
     HarmonyRuntimeHolder.setWindowCloseRequestCallback(null);
+    HarmonyRuntimeHolder.setFileChangedCallback(null);
     HarmonyRuntimeHolder.setHasUnsavedChanges(false);
     HarmonyRuntimeHolder.setWebCloseHandlerLive(false);
     this.clearReadyTimer();
@@ -1169,7 +1178,11 @@ struct Index {
               'getHuaweiIapStatus',
               'listHuaweiIapProducts',
               'purchaseHuaweiIapProduct',
-              'restoreHuaweiIapPurchases'
+              'restoreHuaweiIapPurchases',
+              'runHarmonyOcr',
+              'watchLocalPaths',
+              'unwatchLocalPaths',
+              'harmonyHttpRequest'
             ],
             asyncMethodList: [
               'setHasUnsavedChanges',

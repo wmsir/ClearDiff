@@ -5,17 +5,19 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::Output;
+use std::time::Duration;
 
 use cleardiff_core::{CoreError, CoreResult};
 
 use crate::diff::compare_git_refs;
 use crate::repo::{
-    collect_git_log, ensure_git_repo_root, run_git_env, run_git_optional, run_git_raw,
-    run_git_with_stdin_owned, validate_git_ref, validate_rel_path,
+    collect_git_log, ensure_git_repo_root, resolve_confined_worktree_path, run_git_env,
+    run_git_local_timeout, run_git_optional, run_git_raw, run_git_remote_timeout,
+    run_git_with_stdin_owned, scrub_git_credentials, validate_git_ref, validate_rel_path,
 };
 use crate::{
-    GitCommitInfo, GitCommitResult, GitCompareResult, GitStatusEntry, GIT_EMPTY_TREE_SHA,
-    REF_INDEX, REF_WORKING_TREE,
+    GitActionResult, GitCommitInfo, GitCommitResult, GitCompareResult, GitStatusEntry,
+    GIT_EMPTY_TREE_SHA, REF_INDEX, REF_WORKING_TREE,
 };
 
 /// Treat every user-supplied path literally (no `:(glob)` magic, no `*` expansion).
@@ -24,6 +26,14 @@ const LITERAL_PATHSPECS: &[(&str, &str)] = &[("GIT_LITERAL_PATHSPECS", "1")];
 const NO_OPTIONAL_LOCKS: &[(&str, &str)] = &[("GIT_OPTIONAL_LOCKS", "0")];
 /// Longest accepted commit search query (characters).
 const MAX_SEARCH_QUERY_CHARS: usize = 256;
+/// Maximum allowed length for Git branch/ref/remote identifiers.
+const MAX_REF_NAME_BYTES: usize = 255;
+/// Bounded wall-clock timeout for local Git workbench actions (`<= 60s`).
+const GIT_LOCAL_OP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded wall-clock timeout for remote Git sync actions (`<= 60s`).
+const GIT_REMOTE_OP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bounded stdout cap for Git workbench actions.
+const MAX_ACTION_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 
 fn is_virtual_ref(git_ref: &str) -> bool {
     git_ref == REF_WORKING_TREE || git_ref == REF_INDEX
@@ -673,6 +683,712 @@ pub fn git_stash_drop(repo_root: &Path, stash_ref: &str) -> CoreResult<()> {
     Ok(())
 }
 
+fn validate_non_virtual_ref(git_ref: &str) -> CoreResult<&str> {
+    let valid = validate_git_ref(git_ref)?;
+    if valid.len() > MAX_REF_NAME_BYTES {
+        return Err(CoreError::InvalidInput(format!(
+            "Git 引用名称过长（最多 {MAX_REF_NAME_BYTES} 字节）/ Git ref name too long"
+        )));
+    }
+    if is_virtual_ref(valid) {
+        return Err(CoreError::InvalidInput(format!(
+            "该操作不支持虚拟引用 / Virtual ref not allowed for this operation: {valid}"
+        )));
+    }
+    Ok(valid)
+}
+
+fn validate_branch_name(branch_name: &str) -> CoreResult<&str> {
+    let valid = validate_non_virtual_ref(branch_name)?;
+    if valid == "HEAD" || valid == "@" {
+        return Err(CoreError::InvalidInput(format!(
+            "非法的分支名称 / Invalid branch name: {valid}"
+        )));
+    }
+    if valid.starts_with('/')
+        || valid.ends_with('/')
+        || valid.starts_with('.')
+        || valid.ends_with('.')
+        || valid.contains("//")
+        || valid.contains("@{")
+        || valid
+            .chars()
+            .any(|c| matches!(c, '\\' | '~' | '^' | ':' | '?' | '*' | '['))
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "非法的分支名称 / Invalid branch name: {valid}"
+        )));
+    }
+    for segment in valid.split('/') {
+        if segment.is_empty() || segment.starts_with('.') || segment.ends_with(".lock") {
+            return Err(CoreError::InvalidInput(format!(
+                "非法的分支名称 / Invalid branch name: {valid}"
+            )));
+        }
+    }
+    Ok(valid)
+}
+
+fn validate_remote_name(remote: &str) -> CoreResult<&str> {
+    let valid = validate_non_virtual_ref(remote)?;
+    if valid.starts_with('/')
+        || valid.ends_with('/')
+        || valid.starts_with('.')
+        || valid.ends_with('.')
+        || valid.contains("//")
+        || valid.contains("://")
+        || valid
+            .chars()
+            .any(|c| matches!(c, '@' | ':' | '\\' | '?' | '*' | '[' | '~' | '^'))
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "非法的远程仓库名称 / Invalid Git remote name: {valid}"
+        )));
+    }
+    Ok(valid)
+}
+
+fn validate_optional_ref(raw: Option<&str>) -> CoreResult<Option<&str>> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            if s.chars().any(char::is_control) {
+                return Err(CoreError::InvalidInput(
+                    "Git 引用包含非法控制字符 / Git ref contains control characters".to_string(),
+                ));
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(validate_non_virtual_ref(trimmed)?))
+            }
+        }
+    }
+}
+
+fn validate_optional_branch(raw: Option<&str>) -> CoreResult<Option<&str>> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            if s.chars().any(char::is_control) {
+                return Err(CoreError::InvalidInput(
+                    "分支名称包含非法控制字符 / Branch name contains control characters"
+                        .to_string(),
+                ));
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(validate_branch_name(trimmed)?))
+            }
+        }
+    }
+}
+
+fn validate_optional_remote(raw: Option<&str>) -> CoreResult<Option<&str>> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            if s.chars().any(char::is_control) {
+                return Err(CoreError::InvalidInput(
+                    "远程仓库名包含非法控制字符 / Remote name contains control characters"
+                        .to_string(),
+                ));
+            }
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(validate_remote_name(trimmed)?))
+            }
+        }
+    }
+}
+
+fn list_conflict_files(root: &Path) -> Vec<String> {
+    let Ok(output) = run_git_local_timeout(
+        root,
+        NO_OPTIONAL_LOCKS,
+        &["status", "--porcelain=v1", "-z"],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git status",
+    ) else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_status_porcelain_z(&output.stdout)
+        .into_iter()
+        .filter(|e| e.is_conflicted)
+        .map(|e| e.path)
+        .collect()
+}
+
+fn output_mentions_conflict(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}");
+    combined.contains("CONFLICT (")
+        || combined.contains("Automatic merge failed")
+        || combined.contains("could not apply ")
+        || combined.contains("Merge conflict in ")
+}
+
+fn first_meaningful_line(primary: &str, secondary: &str, fallback: &str) -> String {
+    primary
+        .lines()
+        .chain(secondary.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn build_action_result(
+    output: &Output,
+    ok_summary: String,
+    fail_prefix: &str,
+    has_conflicts: bool,
+    conflict_summary: Option<String>,
+) -> GitActionResult {
+    let stdout = scrub_git_credentials(String::from_utf8_lossy(&output.stdout).trim());
+    let stderr = scrub_git_credentials(String::from_utf8_lossy(&output.stderr).trim());
+    let ok = output.status.success();
+    let summary = if ok {
+        scrub_git_credentials(&ok_summary)
+    } else if has_conflicts {
+        if let Some(cs) = conflict_summary {
+            scrub_git_credentials(&cs)
+        } else {
+            scrub_git_credentials(&first_meaningful_line(&stderr, &stdout, fail_prefix))
+        }
+    } else {
+        let detail = first_meaningful_line(&stderr, &stdout, fail_prefix);
+        scrub_git_credentials(&format!("{fail_prefix}: {detail}"))
+    };
+    GitActionResult {
+        ok,
+        summary,
+        stdout,
+        stderr,
+        has_conflicts,
+    }
+}
+
+fn resolve_default_remote(root: &Path) -> String {
+    if let Some(cur_branch) = run_git_optional(root, &["symbolic-ref", "--short", "HEAD"]) {
+        if !cur_branch.is_empty() {
+            let key = format!("branch.{cur_branch}.remote");
+            if let Some(configured) = run_git_optional(root, &["config", "--get", key.as_str()]) {
+                let trimmed = configured.trim();
+                if !trimmed.is_empty() && validate_remote_name(trimmed).is_ok() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    "origin".to_string()
+}
+
+fn is_switch_unsupported(output: &Output) -> bool {
+    let lower = stderr_text(output).to_ascii_lowercase();
+    lower.contains("not a git command") || lower.contains("unknown option")
+}
+
+/// Creates a new local Git branch (optionally starting at `start_point`), and checks it out
+/// immediately when `checkout == true`.
+pub fn git_create_branch(
+    repo_root: &Path,
+    branch_name: &str,
+    start_point: Option<&str>,
+    checkout: bool,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let branch = validate_branch_name(branch_name)?;
+    let start = validate_optional_ref(start_point)?;
+
+    let output = if checkout {
+        let mut switch_args = vec!["switch", "-c", branch];
+        if let Some(sp) = start {
+            switch_args.push(sp);
+        }
+        let first = run_git_local_timeout(
+            &root,
+            &[],
+            &switch_args,
+            MAX_ACTION_OUTPUT_BYTES,
+            GIT_LOCAL_OP_TIMEOUT,
+            "git switch -c",
+        )?;
+        if first.status.success() || !is_switch_unsupported(&first) {
+            first
+        } else {
+            let mut checkout_args = vec!["checkout", "-b", branch];
+            if let Some(sp) = start {
+                checkout_args.push(sp);
+            }
+            run_git_local_timeout(
+                &root,
+                &[],
+                &checkout_args,
+                MAX_ACTION_OUTPUT_BYTES,
+                GIT_LOCAL_OP_TIMEOUT,
+                "git checkout -b",
+            )?
+        }
+    } else {
+        let mut args = vec!["branch", "--", branch];
+        if let Some(sp) = start {
+            args.push(sp);
+        }
+        run_git_local_timeout(
+            &root,
+            &[],
+            &args,
+            MAX_ACTION_OUTPUT_BYTES,
+            GIT_LOCAL_OP_TIMEOUT,
+            "git branch",
+        )?
+    };
+
+    let ok_summary = if checkout {
+        format!("已创建并切换到分支 {branch} / Created and switched to branch {branch}")
+    } else {
+        format!("已创建分支 {branch} / Created branch {branch}")
+    };
+    Ok(build_action_result(
+        &output,
+        ok_summary,
+        "创建分支失败 / Failed to create branch",
+        false,
+        None,
+    ))
+}
+
+/// Switches `HEAD` to an existing local branch (`git switch -- <branch_name>`, falling back to
+/// `git checkout <branch_name> --` on older Git installations).
+pub fn git_switch_branch(repo_root: &Path, branch_name: &str) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let branch = validate_branch_name(branch_name)?;
+
+    let first = run_git_local_timeout(
+        &root,
+        &[],
+        &["switch", "--", branch],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git switch",
+    )?;
+    let output = if first.status.success() || !is_switch_unsupported(&first) {
+        first
+    } else {
+        run_git_local_timeout(
+            &root,
+            &[],
+            &["checkout", branch, "--"],
+            MAX_ACTION_OUTPUT_BYTES,
+            GIT_LOCAL_OP_TIMEOUT,
+            "git checkout",
+        )?
+    };
+
+    Ok(build_action_result(
+        &output,
+        format!("已切换到分支 {branch} / Switched to branch {branch}"),
+        "切换分支失败 / Failed to switch branch",
+        false,
+        None,
+    ))
+}
+
+/// Deletes a local Git branch using `-d` (safe merged check) or `-D` when `force == true`.
+pub fn git_delete_branch(
+    repo_root: &Path,
+    branch_name: &str,
+    force: bool,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let branch = validate_branch_name(branch_name)?;
+    let flag = if force { "-D" } else { "-d" };
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["branch", flag, "--", branch],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git branch delete",
+    )?;
+
+    Ok(build_action_result(
+        &output,
+        format!("已删除分支 {branch} / Deleted branch {branch}"),
+        "删除分支失败 / Failed to delete branch",
+        false,
+        None,
+    ))
+}
+
+/// Fetches updates from the specified (or default) remote with bounded timeout (`<= 60s`),
+/// optionally pruning stale remote-tracking branches (`--prune`).
+pub fn git_fetch_remote(
+    repo_root: &Path,
+    remote: Option<&str>,
+    prune: bool,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let valid_remote = validate_optional_remote(remote)?;
+
+    let mut args = vec!["fetch"];
+    if prune {
+        args.push("--prune");
+    }
+    if let Some(r) = valid_remote {
+        args.push("--");
+        args.push(r);
+    }
+
+    let output = run_git_remote_timeout(
+        &root,
+        &[],
+        &args,
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_REMOTE_OP_TIMEOUT,
+        "git fetch",
+    )?;
+
+    let label = valid_remote.unwrap_or("default remote");
+    Ok(build_action_result(
+        &output,
+        format!("已拉取远程更新 ({label}) / Fetched remote updates ({label})"),
+        "获取远程更新失败 / git fetch failed",
+        false,
+        None,
+    ))
+}
+
+/// Pulls changes from a remote (`--rebase` or `--no-rebase`) with bounded timeout (`<= 60s`),
+/// reporting `has_conflicts: true` if merging or rebasing encounters conflicts.
+pub fn git_pull_remote(
+    repo_root: &Path,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    rebase: bool,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let valid_remote = validate_optional_remote(remote)?;
+    let valid_branch = validate_optional_branch(branch)?;
+
+    let fallback_remote;
+    let resolved_remote = match (valid_remote, valid_branch) {
+        (Some(r), _) => Some(r),
+        (None, Some(_)) => {
+            fallback_remote = resolve_default_remote(&root);
+            Some(fallback_remote.as_str())
+        }
+        (None, None) => None,
+    };
+
+    let mut args = vec!["pull", if rebase { "--rebase" } else { "--no-rebase" }];
+    if let Some(r) = resolved_remote {
+        args.push("--");
+        args.push(r);
+        if let Some(b) = valid_branch {
+            args.push(b);
+        }
+    }
+
+    let output = run_git_remote_timeout(
+        &root,
+        &[],
+        &args,
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_REMOTE_OP_TIMEOUT,
+        "git pull",
+    )?;
+
+    let conflicts = if output.status.success() {
+        Vec::new()
+    } else {
+        list_conflict_files(&root)
+    };
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let stderr_raw = String::from_utf8_lossy(&output.stderr);
+    let has_conflicts = !output.status.success()
+        && (!conflicts.is_empty() || output_mentions_conflict(&stdout_raw, &stderr_raw));
+    let conflict_summary = if has_conflicts {
+        Some(format!(
+            "拉取产生冲突（{} 个文件）/ Pull resulted in conflicts ({} files)",
+            conflicts.len().max(1),
+            conflicts.len().max(1)
+        ))
+    } else {
+        None
+    };
+
+    Ok(build_action_result(
+        &output,
+        "已完成远程拉取 / Pulled remote changes".to_string(),
+        "拉取远程更改失败 / git pull failed",
+        has_conflicts,
+        conflict_summary,
+    ))
+}
+
+/// Pushes local commits to a remote with bounded timeout (`<= 60s`), optionally setting upstream
+/// tracking (`--set-upstream`).
+pub fn git_push_remote(
+    repo_root: &Path,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    set_upstream: bool,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let valid_remote = validate_optional_remote(remote)?;
+    let valid_branch = validate_optional_branch(branch)?;
+
+    let fallback_remote;
+    let current_branch_owned;
+    let resolved_branch = match valid_branch {
+        Some(b) => Some(b),
+        None if set_upstream => {
+            current_branch_owned = run_git_optional(&root, &["symbolic-ref", "--short", "HEAD"])
+                .filter(|b| !b.is_empty() && validate_branch_name(b).is_ok());
+            current_branch_owned.as_deref()
+        }
+        None => None,
+    };
+    let resolved_remote = match (valid_remote, resolved_branch) {
+        (Some(r), _) => Some(r),
+        (None, Some(_)) => {
+            fallback_remote = resolve_default_remote(&root);
+            Some(fallback_remote.as_str())
+        }
+        (None, None) => None,
+    };
+
+    let mut args = vec!["push"];
+    if set_upstream {
+        args.push("--set-upstream");
+    }
+    if let Some(r) = resolved_remote {
+        args.push("--");
+        args.push(r);
+        if let Some(b) = resolved_branch {
+            args.push(b);
+        }
+    }
+
+    let output = run_git_remote_timeout(
+        &root,
+        &[],
+        &args,
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_REMOTE_OP_TIMEOUT,
+        "git push",
+    )?;
+
+    Ok(build_action_result(
+        &output,
+        "已推送到远程仓库 / Pushed changes to remote".to_string(),
+        "推送失败 / git push failed",
+        false,
+        None,
+    ))
+}
+
+/// Merges `target_ref` into the current branch (`--no-edit`, and `--no-ff` when requested).
+/// When merge conflicts occur, cleanly returns `Ok(GitActionResult { ok: false, has_conflicts: true, ... })`
+/// instead of discarding conflict state.
+pub fn git_merge_branch(
+    repo_root: &Path,
+    target_ref: &str,
+    no_ff: bool,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let target = validate_non_virtual_ref(target_ref)?;
+    if target == GIT_EMPTY_TREE_SHA {
+        return Err(CoreError::InvalidInput(
+            "不能合并空树对象 / Cannot merge the empty tree".to_string(),
+        ));
+    }
+
+    let mut args = vec!["merge"];
+    if no_ff {
+        args.push("--no-ff");
+    }
+    args.push("--no-edit");
+    args.push("--");
+    args.push(target);
+
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &args,
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git merge",
+    )?;
+
+    let conflicts = if output.status.success() {
+        Vec::new()
+    } else {
+        list_conflict_files(&root)
+    };
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let stderr_raw = String::from_utf8_lossy(&output.stderr);
+    let has_conflicts = !output.status.success()
+        && (!conflicts.is_empty() || output_mentions_conflict(&stdout_raw, &stderr_raw));
+    let conflict_summary = if has_conflicts {
+        Some(format!(
+            "合并 {target} 存在冲突（{} 个文件）/ Merge of {target} has conflicts ({} files)",
+            conflicts.len().max(1),
+            conflicts.len().max(1)
+        ))
+    } else {
+        None
+    };
+
+    Ok(build_action_result(
+        &output,
+        format!("已合并 {target} / Merged {target}"),
+        "合并分支失败 / git merge failed",
+        has_conflicts,
+        conflict_summary,
+    ))
+}
+
+/// Aborts an in-progress merge (`git merge --abort`) and restores the pre-merge state.
+pub fn git_abort_merge(repo_root: &Path) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["merge", "--abort"],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git merge --abort",
+    )?;
+    let remaining_conflicts = list_conflict_files(&root);
+    Ok(build_action_result(
+        &output,
+        "已中止合并并恢复工作区 / Aborted merge and restored working tree".to_string(),
+        "中止合并失败 / git merge --abort failed",
+        !remaining_conflicts.is_empty(),
+        None,
+    ))
+}
+
+/// Cherry-picks a verified commit onto the current branch (`git cherry-pick <sha>`),
+/// cleanly setting `has_conflicts: true` if conflicts arise.
+pub fn git_cherry_pick(repo_root: &Path, commit_hash: &str) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let commit_ref = validate_non_virtual_ref(commit_hash)?;
+    if commit_ref == GIT_EMPTY_TREE_SHA {
+        return Err(CoreError::InvalidInput(
+            "不能拣选空树对象 / Cannot cherry-pick the empty tree".to_string(),
+        ));
+    }
+
+    let verify_spec = format!("{commit_ref}^{{commit}}");
+    let verify = run_git_local_timeout(
+        &root,
+        &[],
+        &["rev-parse", "--verify", "--quiet", verify_spec.as_str()],
+        1024 * 64,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git rev-parse",
+    )?;
+    if !verify.status.success() {
+        return Err(CoreError::NotFound(format!(
+            "无效的 Git 提交 / Invalid Git commit: {commit_ref}"
+        )));
+    }
+    let resolved_sha = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+    if resolved_sha.len() != 40 || !resolved_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::NotFound(format!(
+            "无效的 Git 提交 / Invalid Git commit: {commit_ref}"
+        )));
+    }
+
+    let output = run_git_local_timeout(
+        &root,
+        &[],
+        &["cherry-pick", resolved_sha.as_str()],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git cherry-pick",
+    )?;
+
+    let conflicts = if output.status.success() {
+        Vec::new()
+    } else {
+        list_conflict_files(&root)
+    };
+    let stdout_raw = String::from_utf8_lossy(&output.stdout);
+    let stderr_raw = String::from_utf8_lossy(&output.stderr);
+    let has_conflicts = !output.status.success()
+        && (!conflicts.is_empty() || output_mentions_conflict(&stdout_raw, &stderr_raw));
+    let short_sha = &resolved_sha[..7];
+    let conflict_summary = if has_conflicts {
+        Some(format!(
+            "拣选提交 {short_sha} 存在冲突（{} 个文件）/ Cherry-pick of {short_sha} has conflicts ({} files)",
+            conflicts.len().max(1),
+            conflicts.len().max(1)
+        ))
+    } else {
+        None
+    };
+
+    Ok(build_action_result(
+        &output,
+        format!("已拣选提交 {short_sha} / Cherry-picked commit {short_sha}"),
+        "拣选提交失败 / git cherry-pick failed",
+        has_conflicts,
+        conflict_summary,
+    ))
+}
+
+/// Marks a conflicted file as resolved by strictly validating `rel_path` (confining it within the
+/// repository worktree) and staging it via `git add -- <rel_path>`.
+pub fn git_mark_conflict_resolved(
+    repo_root: &Path,
+    rel_path: &str,
+) -> CoreResult<GitActionResult> {
+    let root = ensure_git_repo_root(repo_root)?;
+    let norm = validate_single_file_target(&root, rel_path)?;
+    let _ = resolve_confined_worktree_path(&root, &norm)?;
+
+    let output = run_git_local_timeout(
+        &root,
+        LITERAL_PATHSPECS,
+        &["add", "--", norm.as_str()],
+        MAX_ACTION_OUTPUT_BYTES,
+        GIT_LOCAL_OP_TIMEOUT,
+        "git add",
+    )?;
+
+    let remaining = list_conflict_files(&root);
+    let has_conflicts = !remaining.is_empty();
+    let ok_summary = if has_conflicts {
+        format!(
+            "已标记 {norm} 为已解决（剩余 {} 个冲突文件）/ Marked {norm} as resolved ({} conflicts remaining)",
+            remaining.len(),
+            remaining.len()
+        )
+    } else {
+        format!("已标记 {norm} 为已解决，所有冲突已清除 / Marked {norm} as resolved; all conflicts cleared")
+    };
+    Ok(build_action_result(
+        &output,
+        ok_summary,
+        "标记冲突解决失败 / Failed to mark conflict resolved",
+        has_conflicts,
+        None,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,5 +1446,90 @@ mod tests {
         );
         let order: Vec<&str> = merged.iter().map(|c| c.hash.as_str()).collect();
         assert_eq!(order, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn scrubs_embedded_url_credentials_and_auth_headers() {
+        assert_eq!(
+            scrub_git_credentials("fatal: Authentication failed for 'https://alice:s3cr3t@example.com/org/repo.git/'"),
+            "fatal: Authentication failed for 'https://***@example.com/org/repo.git/'"
+        );
+        assert_eq!(
+            scrub_git_credentials("From https://ghp_secretToken123@example.com/org/repo.git"),
+            "From https://***@example.com/org/repo.git"
+        );
+        assert_eq!(
+            scrub_git_credentials("pushing http://user:p@ss@host:8080/a/b done"),
+            "pushing http://***@host:8080/a/b done"
+        );
+        assert_eq!(
+            scrub_git_credentials("ssh://bob:hunter2@git.example.com/team/app.git"),
+            "ssh://***@git.example.com/team/app.git"
+        );
+        // Preserves public URLs, standard ssh user without password, and email addresses.
+        assert_eq!(
+            scrub_git_credentials("From https://example.com/repo.git\nAuthor: tester@cleardiff.local"),
+            "From https://example.com/repo.git\nAuthor: tester@cleardiff.local"
+        );
+        assert_eq!(
+            scrub_git_credentials("ssh://git@git.example.com/team/app.git"),
+            "ssh://git@git.example.com/team/app.git"
+        );
+        assert_eq!(
+            scrub_git_credentials("  Authorization: Bearer secret-jwt-token\nOK"),
+            "  Authorization: ***\nOK"
+        );
+    }
+
+    #[test]
+    fn validates_branch_remote_and_ref_names_strictly() {
+        for ok_branch in ["main", "feature/v1.10", "release/2026-12", "hotfix_1"] {
+            assert!(validate_branch_name(ok_branch).is_ok(), "{ok_branch}");
+        }
+        for bad_branch in [
+            "",
+            "-b",
+            "--force",
+            "HEAD",
+            "@",
+            REF_WORKING_TREE,
+            REF_INDEX,
+            "a..b",
+            "feat//bar",
+            "/leading",
+            "trailing/",
+            ".hidden",
+            "feat/.hidden",
+            "feat.lock",
+            "bad branch",
+            "bad\nbranch",
+            "feat:ref",
+            "feat~1",
+        ] {
+            assert!(
+                validate_branch_name(bad_branch).is_err(),
+                "expected branch rejection for {bad_branch:?}"
+            );
+        }
+
+        for ok_remote in ["origin", "upstream", "backup-1", "team/origin"] {
+            assert!(validate_remote_name(ok_remote).is_ok(), "{ok_remote}");
+        }
+        for bad_remote in [
+            "",
+            "-u",
+            "--upload-pack=evil",
+            REF_WORKING_TREE,
+            REF_INDEX,
+            "https://user:pass@example.com/repo.git",
+            "git@example.com:org/repo.git",
+            "remote..evil",
+            "bad remote",
+        ] {
+            assert!(
+                validate_remote_name(bad_remote).is_err(),
+                "expected remote rejection for {bad_remote:?}"
+            );
+        }
     }
 }

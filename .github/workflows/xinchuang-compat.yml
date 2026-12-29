@@ -5,7 +5,7 @@ on:
     branches: [main]
     paths:
       - 'integrations/**'
-      - 'packaging/xinchuang/**'
+      - 'packaging/**'
       - 'src-tauri/src/ide_vcs_integration.rs'
       - '.github/workflows/xinchuang-compat.yml'
   workflow_dispatch:
@@ -23,16 +23,46 @@ on:
         options:
           - debian11-glibc231
           - ubuntu2204
+      build_ide_plugins:
+        description: 'Build & verify VS Code .vsix and JetBrains IDE plugin packages'
+        required: false
+        type: boolean
+        default: true
+      build_loongarch64:
+        description: 'Run on-demand LoongArch64 cross-compile & packaging job'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   validate-ecosystem-and-xinchuang:
-    name: Validate VS Code Extension, JetBrains Metadata & Xinchuang Packaging Kit
+    name: Validate IDE Extensions, Package Manifests & Xinchuang Kit
     runs-on: ubuntu-22.04
+    outputs:
+      jetbrains_changed: ${{ steps.changes.outputs.jetbrains_changed }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect JetBrains plugin changes on PR
+        id: changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch origin "${{ github.base_ref }}" --depth=1 || true
+            if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -q '^integrations/jetbrains-cleardiff/'; then
+              echo "jetbrains_changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "jetbrains_changed=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "jetbrains_changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/setup-node@v4
         with:
@@ -53,14 +83,26 @@ jobs:
             bash -n "$script"
           done
 
-      - name: Validate JSON, XML, and Linglong YAML manifests
+      - name: Validate Homebrew Cask Ruby syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruby -c packaging/homebrew/cleardiff.rb
+
+      - name: Validate JSON, XML, Linglong, Winget, Homebrew, Flatpak & LoongArch64 manifests
         run: |
           python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
           python3 - <<'PY'
           import json
           import pathlib
+          import re
           import xml.etree.ElementTree as ET
           import yaml
+
+          def assert_no_github_urls(text: str, label: str) -> None:
+              assert not re.search(r"github\.com|githubusercontent\.com|github\.io", text, re.I), (
+                  f"{label} must not reference GitHub URLs"
+              )
 
           json_files = [
               "integrations/vscode-cleardiff/package.json",
@@ -83,9 +125,76 @@ jobs:
           assert ll_data["package"]["kind"] == "app"
           assert isinstance(ll_data["command"], list) and len(ll_data["command"]) >= 1
           print(f"[OK] YAML: {ll_path}")
+
+          # Validate Winget 1.6 manifests
+          winget_files = {
+              "packaging/winget/fwpt.ClearDiff.yaml": "version",
+              "packaging/winget/fwpt.ClearDiff.installer.yaml": "installer",
+              "packaging/winget/fwpt.ClearDiff.locale.en-US.yaml": "defaultLocale",
+              "packaging/winget/fwpt.ClearDiff.locale.zh-CN.yaml": "locale",
+          }
+          for wf, expected_type in winget_files.items():
+              raw = pathlib.Path(wf).read_text(encoding="utf-8")
+              assert_no_github_urls(raw, wf)
+              doc = yaml.safe_load(raw)
+              assert doc["PackageIdentifier"] == "fwpt.ClearDiff", f"{wf}: bad PackageIdentifier"
+              assert doc["ManifestVersion"] == "1.6.0", f"{wf}: bad ManifestVersion"
+              assert doc["ManifestType"] == expected_type, f"{wf}: bad ManifestType"
+              if expected_type == "installer":
+                  installers = doc.get("Installers", [])
+                  arches = {it["Architecture"] for it in installers}
+                  assert {"x64", "arm64"}.issubset(arches), f"{wf}: missing x64/arm64 installers"
+                  for it in installers:
+                      url = it["InstallerUrl"]
+                      assert url.startswith("https://fwpt.cn/downloads/cleardiff/"), f"{wf}: unexpected URL {url}"
+                      assert re.fullmatch(r"[0-9A-Fa-f]{64}", str(it["InstallerSha256"])), f"{wf}: bad SHA256"
+              print(f"[OK] Winget: {wf}")
+
+          # Validate Homebrew Cask manifest
+          brew_path = pathlib.Path("packaging/homebrew/cleardiff.rb")
+          brew_raw = brew_path.read_text(encoding="utf-8")
+          assert_no_github_urls(brew_raw, str(brew_path))
+          assert 'cask "cleardiff"' in brew_raw
+          assert 'arch arm: "arm64", intel: "x64"' in brew_raw
+          assert 'https://fwpt.cn/downloads/cleardiff/ClearDiff-#{version}-macos-#{arch}.dmg' in brew_raw
+          assert 'https://fwpt.cn/downloads/cleardiff/latest.json' in brew_raw
+          print(f"[OK] Homebrew: {brew_path}")
+
+          # Validate Flatpak manifest & AppStream metainfo XML
+          fp_yml = pathlib.Path("packaging/flatpak/cn.fwpt.ClearDiff.yml")
+          fp_raw = fp_yml.read_text(encoding="utf-8")
+          assert_no_github_urls(fp_raw, str(fp_yml))
+          fp_doc = yaml.safe_load(fp_raw)
+          assert fp_doc.get("id") == "cn.fwpt.ClearDiff"
+          assert fp_doc.get("command") == "ClearDiff"
+          urls = [
+              src["url"]
+              for mod in fp_doc.get("modules", [])
+              for src in mod.get("sources", [])
+              if isinstance(src, dict) and "url" in src
+          ]
+          assert len(urls) == 2 and all(u.startswith("https://fwpt.cn/downloads/cleardiff/") for u in urls)
+          print(f"[OK] Flatpak YAML: {fp_yml}")
+
+          fp_xml = pathlib.Path("packaging/flatpak/cn.fwpt.ClearDiff.metainfo.xml")
+          fp_xml_raw = fp_xml.read_text(encoding="utf-8")
+          assert_no_github_urls(fp_xml_raw, str(fp_xml))
+          fp_root = ET.fromstring(fp_xml_raw)
+          assert fp_root.tag == "component" and fp_root.attrib.get("type") == "desktop-application"
+          assert fp_root.findtext("id") == "cn.fwpt.ClearDiff"
+          assert fp_root.find("releases/release") is not None
+          print(f"[OK] Flatpak XML:  {fp_xml}")
+
+          # Validate LoongArch64 Dockerfile cross-toolchain configuration
+          la_df = pathlib.Path("packaging/xinchuang/loongarch64/Dockerfile.loongarch64")
+          la_raw = la_df.read_text(encoding="utf-8")
+          assert_no_github_urls(la_raw, str(la_df))
+          assert "loongarch64-unknown-linux-gnu" in la_raw
+          assert "loongarch64-linux-gnu-gcc" in la_raw
+          print(f"[OK] LoongArch64 Dockerfile: {la_df}")
           PY
 
-      - name: Smoke-test UOS and Kylin .deb packaging scripts with stub binary
+      - name: Smoke-test UOS, Kylin & LoongArch64 packaging scripts with stub binary
         shell: bash
         run: |
           set -euo pipefail
@@ -104,11 +213,221 @@ jobs:
             --arch amd64 \
             --out-dir "${SMOKE_DIR}/out-kylin"
 
-          for deb in "${SMOKE_DIR}"/out-uos/*.deb "${SMOKE_DIR}"/out-kylin/*.deb; do
+          bash packaging/xinchuang/loongarch64/build-loongarch64.sh \
+            --binary "${SMOKE_DIR}/ClearDiff" \
+            --out-dir "${SMOKE_DIR}/out-loongarch64"
+
+          for deb in "${SMOKE_DIR}"/out-uos/*.deb "${SMOKE_DIR}"/out-kylin/*.deb "${SMOKE_DIR}"/out-loongarch64/*.deb; do
             echo "=== Inspecting $deb ==="
             dpkg-deb --info "$deb"
             dpkg-deb --contents "$deb"
           done
+
+  package-vscode-vsix:
+    name: Package & Verify VS Code Extension (.vsix)
+    needs: validate-ecosystem-and-xinchuang
+    if: ${{ github.event_name == 'pull_request' || inputs.build_ide_plugins != false }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & verify OPC .vsix package from integrations/vscode-cleardiff
+        run: |
+          python3 - <<'PY'
+          import fnmatch
+          import hashlib
+          import json
+          import pathlib
+          import textwrap
+          import xml.etree.ElementTree as ET
+          from xml.sax.saxutils import escape
+          import zipfile
+
+          src_dir = pathlib.Path("integrations/vscode-cleardiff")
+          out_dir = pathlib.Path("dist-plugins/vscode")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          pkg = json.loads((src_dir / "package.json").read_text(encoding="utf-8"))
+          ext_name = pkg["name"]
+          ext_ver = pkg["version"]
+          publisher = pkg["publisher"]
+          display_name = pkg.get("displayName", ext_name)
+          description = pkg.get("description", "")
+          vscode_engine = pkg.get("engines", {}).get("vscode", "^1.85.0")
+          categories = ",".join(pkg.get("categories", ["Other"]))
+          tags = ",".join(pkg.get("keywords", []))
+          homepage = pkg.get("homepage", "https://fwpt.cn/cleardiff.html")
+
+          ignore_patterns = []
+          ignore_file = src_dir / ".vscodeignore"
+          if ignore_file.is_file():
+              for line in ignore_file.read_text(encoding="utf-8").splitlines():
+                  s = line.strip()
+                  if s and not s.startswith("#"):
+                      ignore_patterns.append(s)
+
+          def is_ignored(rel_posix: str) -> bool:
+              if rel_posix == ".vscodeignore":
+                  return True
+              parts = rel_posix.split("/")
+              for pat in ignore_patterns:
+                  norm = pat.rstrip("/")
+                  if pat.endswith("/**"):
+                      prefix = pat[:-3]
+                      if rel_posix == prefix or rel_posix.startswith(prefix + "/"):
+                          return True
+                  if fnmatch.fnmatch(rel_posix, norm) or any(fnmatch.fnmatch(p, norm) for p in parts):
+                      return True
+              return False
+
+          content_types_xml = textwrap.dedent("""\
+          <?xml version="1.0" encoding="utf-8"?>
+          <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Default Extension=".json" ContentType="application/json"/>
+            <Default Extension=".js" ContentType="application/javascript"/>
+            <Default Extension=".mjs" ContentType="application/javascript"/>
+            <Default Extension=".md" ContentType="text/markdown"/>
+            <Default Extension=".txt" ContentType="text/plain"/>
+            <Default Extension=".png" ContentType="image/png"/>
+            <Default Extension=".svg" ContentType="image/svg+xml"/>
+            <Default Extension=".vsixmanifest" ContentType="text/xml"/>
+          </Types>
+          """)
+
+          assets_xml = [
+              '    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />'
+          ]
+          if (src_dir / "README.md").is_file():
+              assets_xml.append(
+                  '    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />'
+              )
+
+          vsix_manifest = textwrap.dedent(f"""\
+          <?xml version="1.0" encoding="utf-8"?>
+          <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
+            <Metadata>
+              <Identity Language="en-US" Id="{escape(ext_name)}" Version="{escape(ext_ver)}" Publisher="{escape(publisher)}" />
+              <DisplayName>{escape(display_name)}</DisplayName>
+              <Description xml:space="preserve">{escape(description)}</Description>
+              <Tags>{escape(tags)}</Tags>
+              <Categories>{escape(categories)}</Categories>
+              <Properties>
+                <Property Id="Microsoft.VisualStudio.Code.Engine" Value="{escape(vscode_engine)}" />
+                <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />
+                <Property Id="Microsoft.VisualStudio.Code.ExtensionPack" Value="" />
+                <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="ui,workspace" />
+                <Property Id="Microsoft.VisualStudio.Services.Links.Home" Value="{escape(homepage)}" />
+              </Properties>
+            </Metadata>
+            <Installation>
+              <InstallationTarget Id="Microsoft.VisualStudio.Code" />
+            </Installation>
+            <Dependencies />
+            <Assets>
+          """) + "\n".join(assets_xml) + "\n  </Assets>\n</PackageManifest>\n"
+
+          vsix_path = out_dir / f"{ext_name}-{ext_ver}.vsix"
+          with zipfile.ZipFile(vsix_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr("[Content_Types].xml", content_types_xml.encode("utf-8"))
+              zf.writestr("extension.vsixmanifest", vsix_manifest.encode("utf-8"))
+              for fpath in sorted(src_dir.rglob("*")):
+                  if not fpath.is_file():
+                      continue
+                  rel = fpath.relative_to(src_dir).as_posix()
+                  if is_ignored(rel):
+                      continue
+                  zf.write(fpath, f"extension/{rel}")
+
+          # Verify generated .vsix archive structure & XML integrity
+          with zipfile.ZipFile(vsix_path, "r") as zf:
+              bad = zf.testzip()
+              assert bad is None, f"Corrupt entry in VSIX: {bad}"
+              names = set(zf.namelist())
+              for required in (
+                  "[Content_Types].xml",
+                  "extension.vsixmanifest",
+                  "extension/package.json",
+                  "extension/src/extension.js",
+                  "extension/src/launcher.js",
+              ):
+                  assert required in names, f"Missing required VSIX entry: {required}"
+              assert not any(n.startswith("extension/test/") for n in names), "Test files must be excluded from VSIX"
+              ET.fromstring(zf.read("[Content_Types].xml"))
+              ET.fromstring(zf.read("extension.vsixmanifest"))
+              print(f"[OK] Verified VSIX ({vsix_path.stat().st_size} bytes): {sorted(names)}")
+
+          digest = hashlib.sha256(vsix_path.read_bytes()).hexdigest()
+          (out_dir / "SHA256SUMS.txt").write_text(f"{digest}  {vsix_path.name}\n", encoding="utf-8")
+          PY
+
+      - name: Upload VS Code .vsix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleardiff-vscode-vsix
+          path: dist-plugins/vscode/**
+          if-no-files-found: error
+
+  build-jetbrains-plugin:
+    name: Build & Verify JetBrains IDE Plugin (JDK 17 / Gradle)
+    needs: validate-ecosystem-and-xinchuang
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.build_ide_plugins != false) || (github.event_name == 'pull_request' && needs.validate-ecosystem-and-xinchuang.outputs.jetbrains_changed == 'true') }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Verify JetBrains plugin configuration & build distributable .zip
+        working-directory: integrations/jetbrains-cleardiff
+        run: gradle verifyPluginConfiguration buildPlugin --no-daemon --stacktrace
+
+      - name: Verify JetBrains plugin archive contents & checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-plugins/jetbrains
+          shopt -s nullglob
+          ZIPS=(integrations/jetbrains-cleardiff/build/distributions/*.zip)
+          if [ ${#ZIPS[@]} -eq 0 ]; then
+            echo "::error::No JetBrains plugin .zip distribution was produced"
+            exit 1
+          fi
+          cp "${ZIPS[@]}" dist-plugins/jetbrains/
+          python3 - <<'PY'
+          import pathlib
+          import zipfile
+
+          for zp in sorted(pathlib.Path("dist-plugins/jetbrains").glob("*.zip")):
+              with zipfile.ZipFile(zp, "r") as zf:
+                  assert zf.testzip() is None, f"Corrupt JetBrains ZIP: {zp}"
+                  jar_names = [n for n in zf.namelist() if n.endswith(".jar")]
+                  assert jar_names, f"No plugin .jar found inside {zp}"
+                  found_plugin_xml = False
+                  for jn in jar_names:
+                      with zf.open(jn) as jf:
+                          with zipfile.ZipFile(jf) as inner:
+                              if "META-INF/plugin.xml" in inner.namelist():
+                                  found_plugin_xml = True
+                                  break
+                  assert found_plugin_xml, f"META-INF/plugin.xml not found in any jar inside {zp}"
+                  print(f"[OK] Verified JetBrains plugin archive: {zp.name} ({zp.stat().st_size} bytes)")
+          PY
+          (cd dist-plugins/jetbrains && sha256sum -- *.zip > SHA256SUMS.txt)
+          ls -lh dist-plugins/jetbrains
+
+      - name: Upload JetBrains plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleardiff-jetbrains-plugin
+          path: dist-plugins/jetbrains/**
+          if-no-files-found: error
 
   build-xinchuang-deb-ondemand:
     name: On-Demand Low-glibc Linux Build & UOS/Kylin .deb Packaging (${{ inputs.target_base || 'debian11-glibc231' }})
@@ -172,4 +491,44 @@ jobs:
         with:
           name: cleardiff-xinchuang-packages
           path: dist-xinchuang/**
+          if-no-files-found: ignore
+
+  build-loongarch64-ondemand:
+    name: On-Demand LoongArch64 Cross-Compile & Packaging Verification
+    needs: validate-ecosystem-and-xinchuang
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_loongarch64 == true }}
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build LoongArch64 cross-compile container & verify toolchain / packaging
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build \
+            -f packaging/xinchuang/loongarch64/Dockerfile.loongarch64 \
+            -t cleardiff-loongarch64 .
+          docker run --rm \
+            -v "${PWD}:/workspace" \
+            --entrypoint /bin/bash \
+            cleardiff-loongarch64 -lc '
+              set -euo pipefail
+              rustup target list --installed | grep -q "^loongarch64-unknown-linux-gnu$"
+              echo "Rust target loongarch64-unknown-linux-gnu is installed."
+              cat /usr/local/cargo/config.toml
+              cargo check --target loongarch64-unknown-linux-gnu -p cleardiff-core -p cleardiff-diff -p cleardiff-fs
+              if command -v loongarch64-linux-gnu-gcc >/dev/null 2>&1 && [ -d "${SYSROOT_DIR}" ]; then
+                bash packaging/xinchuang/loongarch64/build-loongarch64.sh --out-dir dist-xinchuang/loongarch64
+              else
+                echo "Note: Vendor LoongArch64 GTK3/WebKit2GTK sysroot not mounted; pure-core target check passed."
+                echo "Supply --sysroot /opt/loongarch64-sysroot and loongarch64-linux-gnu-gcc for full GUI binary link."
+              fi
+            '
+
+      - name: Upload LoongArch64 artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleardiff-loongarch64-packages
+          path: dist-xinchuang/loongarch64/**
           if-no-files-found: ignore

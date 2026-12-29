@@ -49,7 +49,7 @@ pub struct NestedArchiveEntry {
     pub crc32: Option<u32>,
 }
 
-fn encrypted_archive_err(label: &str, wrong_password: bool) -> CoreError {
+pub(crate) fn encrypted_archive_err(label: &str, wrong_password: bool) -> CoreError {
     let msg = if wrong_password {
         format!(
             "{ARCHIVE_ENCRYPTED_ERROR_TAG} 压缩包密码错误或解密失败 / Incorrect archive password: {label}"
@@ -63,13 +63,13 @@ fn encrypted_archive_err(label: &str, wrong_password: bool) -> CoreError {
 }
 
 /// A `Read` wrapper enforcing a strict cumulative decompressed byte budget across an archive.
-struct BoundedArchiveReader<R> {
+pub(crate) struct BoundedArchiveReader<R> {
     inner: R,
     remaining: u64,
 }
 
 impl<R> BoundedArchiveReader<R> {
-    fn new(inner: R, limit: u64) -> Self {
+    pub(crate) fn new(inner: R, limit: u64) -> Self {
         Self {
             inner,
             remaining: limit,
@@ -318,7 +318,7 @@ fn ensure_parent_dirs(
     }
 }
 
-fn map_zip_open_error(
+pub(crate) fn map_zip_open_error(
     err: zip::result::ZipError,
     label: &str,
     had_password: bool,
@@ -338,7 +338,7 @@ fn map_zip_open_error(
     }
 }
 
-fn map_sevenz_error(err: sevenz_rust::Error, label: &str, had_password: bool) -> CoreError {
+pub(crate) fn map_sevenz_error(err: sevenz_rust::Error, label: &str, had_password: bool) -> CoreError {
     match err {
         sevenz_rust::Error::PasswordRequired => encrypted_archive_err(label, had_password),
         sevenz_rust::Error::MaybeBadPassword(_) => encrypted_archive_err(label, true),

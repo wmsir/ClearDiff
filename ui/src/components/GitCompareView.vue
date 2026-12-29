@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import IdeaDiffPane from './IdeaDiffPane.vue';
+import GitBranchSyncBar from './git/GitBranchSyncBar.vue';
 import { t, tr } from '../i18n';
 import {
   checkoutGitFile,
@@ -15,14 +16,17 @@ import {
   getGitFileBlame,
   getGitFileHistory,
   getGitStatusEntries,
+  gitCherryPick,
   gitCommitStaged,
   gitListSubmodules,
+  gitMarkConflictResolved,
   gitStageHunk,
   gitStashApply,
   gitStashDrop,
   gitStashPop,
   gitStashPush,
   inspectGitRepo,
+  isHarmonyRuntime,
   isTauriRuntime,
   pickFolder,
   readGitConflictStages,
@@ -68,6 +72,7 @@ import {
   type ParsedGitHunk,
 } from '../composables/useGitDiffHelpers';
 import type {
+  GitActionResult,
   GitBlameLine,
   GitChangedFile,
   GitCommitInfo,
@@ -299,6 +304,7 @@ const stageConfirm = ref<{
 const ctxMenu = ref<{ x: number; y: number; file: GitChangedFile } | null>(null);
 const conflictsExpanded = ref(true);
 const stagingConflictPath = ref<string | null>(null);
+const cherryPickBusyHash = ref<string | null>(null);
 const showDifftoolModal = ref(false);
 const difftoolExeInput = ref('');
 const difftoolBusy = ref(false);
@@ -350,11 +356,44 @@ function toggleSearchAllBranches() {
 
 // ---------- Unified IPC Wrappers (routed strictly via ../api/ipc) ----------
 
+function isHarmonyLocalRepo(repoRoot?: string | null): boolean {
+  return (
+    isHarmonyRuntime() &&
+    !isTauriRuntime() &&
+    Boolean(repoRoot && !repoRoot.trim().startsWith('demo://'))
+  );
+}
+
+function formatGitActionToast(res: GitActionResult, fallback: string): string {
+  const parts: string[] = [];
+  if (res.summary && res.summary.trim()) {
+    parts.push(res.summary.trim());
+  }
+  const appendOut = (raw: string | undefined) => {
+    const text = (raw || '').trim();
+    if (!text) return;
+    const compact = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 2)
+      .join(' | ');
+    if (!compact || parts.some((p) => p.includes(compact))) return;
+    parts.push(compact.length > 160 ? `${compact.slice(0, 157)}...` : compact);
+  };
+  appendOut(res.stdout);
+  appendOut(res.stderr);
+  return parts.join(' — ') || fallback;
+}
+
 async function compareGitRefsMergeBaseLocal(
   repoRoot: string,
   left: string,
   right: string,
 ): Promise<GitCompareResultV2> {
+  if (isHarmonyLocalRepo(repoRoot)) {
+    return compareGitRefs(repoRoot, left, right);
+  }
   return compareGitRefsMergeBase(repoRoot, left, right);
 }
 
@@ -364,11 +403,21 @@ async function searchGitCommitsLocal(
   allRefs: boolean,
   maxCount = 80,
 ): Promise<{ commits: GitCommitInfo[]; fromBackend: boolean }> {
+  if (isHarmonyLocalRepo(repoRoot)) {
+    const localCommits = repoInfo.value?.commits ?? [];
+    return {
+      commits: filterGitCommits(localCommits, query).slice(0, maxCount),
+      fromBackend: false,
+    };
+  }
   const commits = await searchGitCommits(repoRoot, query, allRefs, maxCount);
   return { commits, fromBackend: isTauriRuntime() };
 }
 
 async function getGitStatusEntriesLocal(repoRoot: string): Promise<GitStatusEntry[]> {
+  if (isHarmonyLocalRepo(repoRoot)) {
+    return [];
+  }
   try {
     const entries = await getGitStatusEntries(repoRoot);
     if (isTauriRuntime()) return entries;
@@ -717,7 +766,7 @@ async function loadRepo(autoCompare = true) {
   if (!target) return;
   if (!(await confirmDiscardUnsaved())) return;
 
-  if (!isTauriRuntime() && !target.startsWith('demo://')) {
+  if (!isTauriRuntime() && !isHarmonyRuntime() && !target.startsWith('demo://')) {
     // Never show sample history under the user's real folder path — be explicit instead
     const useSample = await appConfirm(
       tr(
@@ -920,7 +969,16 @@ async function inspectSingleCommit(commit: GitCommitInfo) {
     t('msg.git.loadingCommit', { sha: commit.shortHash }),
   );
   try {
-    const res = await compareGitCommit(root, commit.hash);
+    let res: GitCompareResult;
+    if (isHarmonyLocalRepo(root)) {
+      try {
+        res = await compareGitRefs(root, `${commit.hash}^`, commit.hash);
+      } catch {
+        res = await compareGitRefs(root, GIT_EMPTY_TREE_SHA, commit.hash);
+      }
+    } else {
+      res = await compareGitCommit(root, commit.hash);
+    }
     if (seq !== compareSeq) return;
     activeCommit.value = commit;
     threeDotActive.value = false;
@@ -2044,20 +2102,87 @@ async function markConflictResolvedAndStage(relPath: string) {
       // If working-tree text check cannot read the file (e.g. deleted/binary conflict), proceed to stage.
     }
 
-    const mode = await stageGitFileLocal(root, relPath);
-    if (mode === 'demo' && repoInfo.value) {
-      repoInfo.value = {
-        ...repoInfo.value,
-        conflictFiles: (repoInfo.value.conflictFiles ?? []).filter((p) => p !== relPath),
-      };
+    if (isTauriRuntime()) {
+      const actionRes = await gitMarkConflictResolved(root, relPath);
+      const toast = formatGitActionToast(
+        actionRes,
+        t('gitMarkedResolvedToast').replace('{path}', relPath),
+      );
+      emit('notify', toast, actionRes.ok ? 'success' : 'error');
+    } else {
+      const mode = await stageGitFileLocal(root, relPath);
+      if (mode === 'demo' && repoInfo.value) {
+        repoInfo.value = {
+          ...repoInfo.value,
+          conflictFiles: (repoInfo.value.conflictFiles ?? []).filter((p) => p !== relPath),
+        };
+      }
+      const toast = t('gitMarkedResolvedToast').replace('{path}', relPath);
+      emit('notify', mode === 'backend' ? toast : `[Demo] ${toast}`, 'success');
     }
-    const toast = t('gitMarkedResolvedToast').replace('{path}', relPath);
-    emit('notify', mode === 'backend' ? toast : `[Demo] ${toast}`, 'success');
     await softRefreshAfterFileMutation(!rightDirty.value || activeFile.value?.path !== relPath);
   } catch (err) {
     emit('notify', String(err), 'error');
   } finally {
     stagingConflictPath.value = null;
+  }
+}
+
+async function handleCherryPick(commit: GitCommitInfo) {
+  const root = (result.value?.repoRoot || repoInfo.value?.repoRoot || repoInput.value).trim();
+  if (!root || cherryPickBusyHash.value) return;
+  if (!(await confirmDiscardUnsaved())) return;
+  const ok = await appConfirm(
+    tr('确定将以下提交拣选 (Cherry-Pick) 到当前分支？', 'Cherry-pick this commit onto the current branch?')
+      + `\n${commit.shortHash} — ${commit.subject}`,
+    {
+      title: tr('拣选提交 (Cherry-Pick)', 'Cherry-Pick Commit'),
+      confirmText: tr('拣选', 'Cherry-Pick'),
+      cancelText: t('cancel'),
+    },
+  );
+  if (!ok) return;
+  cherryPickBusyHash.value = commit.hash;
+  emit('status', tr('正在拣选提交：', 'Cherry-picking commit: ') + commit.shortHash);
+  try {
+    const actionRes = await gitCherryPick(root, commit.hash);
+    const toast = formatGitActionToast(
+      actionRes,
+      tr('已完成提交拣选：', 'Cherry-picked commit: ') + commit.shortHash,
+    );
+    if (actionRes.hasConflicts) {
+      emit(
+        'notify',
+        tr('拣选产生冲突，请解决冲突或中止合并：', 'Cherry-pick caused conflicts; resolve conflicts or abort: ')
+          + toast,
+        'error',
+      );
+    } else {
+      emit('notify', toast, actionRes.ok ? 'success' : 'error');
+    }
+    rightDirty.value = false;
+    await softRefreshAfterFileMutation(true);
+  } catch (err) {
+    emit('notify', String(err), 'error');
+  } finally {
+    cherryPickBusyHash.value = null;
+  }
+}
+
+async function handleBranchBarRepoMutated(opts?: { clearDirty?: boolean }) {
+  if (opts?.clearDirty) {
+    rightDirty.value = false;
+  }
+  const root = (repoInfo.value?.repoRoot || result.value?.repoRoot || repoInput.value).trim();
+  if (!root) return;
+  try {
+    const info = await inspectGitRepo(root);
+    repoInfo.value = info;
+    await refreshGitStatusEntries(info.repoRoot);
+    void refreshSubmodules(info.repoRoot);
+    await runCompare({ skipDirtyCheck: true, keepActivePath: true });
+  } catch (err) {
+    emit('notify', String(err), 'error');
   }
 }
 
@@ -2159,7 +2284,21 @@ async function checkoutSide(file: GitChangedFile, side: 'left' | 'right') {
 
 function openContextMenu(file: GitChangedFile, ev: MouseEvent) {
   ev.preventDefault();
-  ctxMenu.value = { x: ev.clientX, y: ev.clientY, file };
+  const menuW = 240;
+  const estH = Math.min(420, window.innerHeight - 16);
+  const x = Math.max(8, Math.min(ev.clientX, window.innerWidth - menuW - 8));
+  const y = Math.max(8, Math.min(ev.clientY, window.innerHeight - estH - 8));
+  ctxMenu.value = { x, y, file };
+  void nextTick(() => {
+    const el = document.querySelector<HTMLElement>('.git-ctx-menu');
+    if (!el || !ctxMenu.value) return;
+    const rect = el.getBoundingClientRect();
+    const clampedX = Math.max(8, Math.min(ctxMenu.value.x, window.innerWidth - rect.width - 8));
+    const clampedY = Math.max(8, Math.min(ctxMenu.value.y, window.innerHeight - rect.height - 8));
+    if (clampedX !== ctxMenu.value.x || clampedY !== ctxMenu.value.y) {
+      ctxMenu.value = { ...ctxMenu.value, x: clampedX, y: clampedY };
+    }
+  });
 }
 
 async function copyFilePath(relPath: string) {
@@ -2517,6 +2656,18 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <!-- Branch, Remote Sync & Merge Workbench Bar -->
+    <GitBranchSyncBar
+      v-if="repoInfo"
+      :repo-root="repoInfo.repoRoot"
+      :repo-info="repoInfo"
+      :conflict-files="conflictFiles"
+      :has-unsaved-edits="rightDirty"
+      @notify="(msg, level) => emit('notify', msg, level)"
+      @status="(text) => emit('status', text)"
+      @repo-mutated="handleBranchBarRepoMutated"
+    />
+
     <!-- Row 2: Ref Comparison Bar (6-Group IDEA Selectors + Three-Dot Merge-Base Toggle + Swap) -->
     <div class="git-ref-bar">
       <div class="git-ref-box">
@@ -2824,6 +2975,7 @@ onBeforeUnmount(() => {
           </button>
           <button
             class="btn sm git-stage-btn"
+            data-testid="btn-git-mark-resolved"
             :disabled="stagingConflictPath === cPath"
             :title="t('gitMarkResolvedStage')"
             @click="markConflictResolvedAndStage(cPath)"
@@ -3512,6 +3664,16 @@ onBeforeUnmount(() => {
                   <div class="git-cc-actions" @click.stop>
                     <button class="git-cc-btn" @click="setCommitAsRef(c, 'left')">{{ gt('gitSetLeft') }}</button>
                     <button class="git-cc-btn" @click="setCommitAsRef(c, 'right')">{{ gt('gitSetRight') }}</button>
+                    <button
+                      type="button"
+                      class="git-cc-btn git-cc-cherry"
+                      data-testid="btn-git-cherry-pick"
+                      :disabled="cherryPickBusyHash !== null"
+                      :title="tr('将此提交拣选 (Cherry-Pick) 应用到当前分支', 'Cherry-pick this commit onto current branch')"
+                      @click="handleCherryPick(c)"
+                    >
+                      {{ cherryPickBusyHash === c.hash ? gt('gitLoading') : tr('拣选', 'Cherry-Pick') }}
+                    </button>
                   </div>
                 </div>
               </div>
@@ -3572,6 +3734,7 @@ onBeforeUnmount(() => {
             </button>
             <button
               class="btn sm git-stage-btn"
+              data-testid="btn-git-mark-resolved-inline"
               :disabled="stagingConflictPath === activeFile.path"
               @click="markConflictResolvedAndStage(activeFile.path)"
             >
@@ -3901,6 +4064,15 @@ onBeforeUnmount(() => {
                 </button>
                 <button class="btn ghost sm" @click="inspectSingleCommit(c)">
                   {{ gt('gitInspectFullCommit') }}
+                </button>
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  data-testid="btn-git-history-cherry-pick"
+                  :disabled="cherryPickBusyHash !== null"
+                  @click="handleCherryPick(c)"
+                >
+                  {{ tr('拣选', 'Cherry-Pick') }}
                 </button>
               </div>
             </div>
@@ -5184,6 +5356,12 @@ onBeforeUnmount(() => {
   border-color: var(--accent);
   color: var(--text-primary);
 }
+.git-cc-cherry {
+  color: var(--accent);
+}
+.git-cc-cherry:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
 
 /* Draggable Splitter */
 .git-splitter {
@@ -5491,6 +5669,8 @@ onBeforeUnmount(() => {
   border-radius: 7px;
   padding: 4px;
   min-width: 220px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   box-shadow: var(--shadow-modal);
   display: flex;
   flex-direction: column;

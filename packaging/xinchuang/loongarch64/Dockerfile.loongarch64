@@ -37,11 +37,15 @@ RUN mkdir -p /etc/apt/keyrings \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# Optional LoongArch64 cross-compiler toolchain (install distro gcc if available or supply custom toolchain tarball)
+# LoongArch64 cross-compiler toolchain (install distro loongarch64-linux-gnu gcc if available,
+# or supply an official Loongson/distro toolchain tarball via build args)
 ARG LOONGARCH_TOOLCHAIN_URL=""
 ARG LOONGARCH_TOOLCHAIN_SHA256=""
 RUN if apt-cache show gcc-loongarch64-linux-gnu >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends gcc-loongarch64-linux-gnu g++-loongarch64-linux-gnu \
+      apt-get update && apt-get install -y --no-install-recommends \
+        gcc-loongarch64-linux-gnu \
+        g++-loongarch64-linux-gnu \
+        binutils-loongarch64-linux-gnu \
       && rm -rf /var/lib/apt/lists/*; \
     elif [ -n "${LOONGARCH_TOOLCHAIN_URL}" ]; then \
       curl -fsSL "${LOONGARCH_TOOLCHAIN_URL}" -o /tmp/loongarch64-toolchain.tar.xz \
@@ -53,20 +57,27 @@ RUN if apt-cache show gcc-loongarch64-linux-gnu >/dev/null 2>&1; then \
       && rm -f /tmp/loongarch64-toolchain.tar.xz; \
     fi
 
-# Install stable Rust toolchain with LoongArch64 target
+# Install stable Rust toolchain with LoongArch64 target and pre-configure Cargo cross-linker
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH="/opt/loongarch64-toolchain/bin:/usr/local/cargo/bin:${PATH}"
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
       | sh -s -- -y --default-toolchain stable --profile minimal \
-    && rustup target add loongarch64-unknown-linux-gnu
+    && rustup target add loongarch64-unknown-linux-gnu \
+    && mkdir -p "${CARGO_HOME}" \
+    && printf '[target.loongarch64-unknown-linux-gnu]\nlinker = "loongarch64-linux-gnu-gcc"\nar = "loongarch64-linux-gnu-ar"\n' \
+       > "${CARGO_HOME}/config.toml"
 
 ENV SYSROOT_DIR=/opt/loongarch64-sysroot \
     PKG_CONFIG_ALLOW_CROSS=1 \
     PKG_CONFIG_SYSROOT_DIR=/opt/loongarch64-sysroot \
-    PKG_CONFIG_PATH=/opt/loongarch64-sysroot/usr/lib/loongarch64-linux-gnu/pkgconfig:/opt/loongarch64-sysroot/usr/share/pkgconfig \
-    CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER=loongarch64-linux-gnu-gcc
+    PKG_CONFIG_PATH=/opt/loongarch64-sysroot/usr/lib/loongarch64-linux-gnu/pkgconfig:/opt/loongarch64-sysroot/usr/lib64/pkgconfig:/opt/loongarch64-sysroot/usr/share/pkgconfig \
+    CC_loongarch64_unknown_linux_gnu=loongarch64-linux-gnu-gcc \
+    CXX_loongarch64_unknown_linux_gnu=loongarch64-linux-gnu-g++ \
+    AR_loongarch64_unknown_linux_gnu=loongarch64-linux-gnu-ar \
+    CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_LINKER=loongarch64-linux-gnu-gcc \
+    CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_AR=loongarch64-linux-gnu-ar
 
 WORKDIR /workspace
 ENTRYPOINT ["/bin/bash", "packaging/xinchuang/loongarch64/build-loongarch64.sh"]

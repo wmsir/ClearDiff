@@ -68,6 +68,7 @@ import {
   isTauriRuntime,
   loadSessionStore,
   loadWebWorkspaces,
+  onHarmonyFileChanged,
   openExternalUrl,
   pickFile,
   readClipboardText,
@@ -406,6 +407,7 @@ const dragPaths = ref<string[]>([]);
 const dragItemCount = ref(0);
 let unlistenDragDrop: (() => void) | null = null;
 let unlistenExternalChange: (() => void) | null = null;
+let unlistenHarmonyFileChanged: (() => void) | null = null;
 let unlistenOpenCompare: (() => void) | null = null;
 let unlistenImportLicense: (() => void) | null = null;
 let unlistenShellNotice: (() => void) | null = null;
@@ -2781,6 +2783,15 @@ function handleSystemReducedMotionChange(ev: MediaQueryListEvent) {
   applyPreferencesToDom(store.value.preferences);
 }
 
+function applyExternalFileChange(payload?: { tabId?: string; paths?: string[] } | null) {
+  if (store.value.preferences.autoRefresh === false) return;
+  if (!payload || !payload.tabId || payload.tabId !== activeTabId.value) return;
+  const tab = tabs.value.find((x) => x.id === payload.tabId);
+  if (!tab || tab.kind === 'home') return;
+  tab.refreshPaths = Array.isArray(payload.paths) ? payload.paths : [];
+  tab.refreshNonce = (tab.refreshNonce ?? 0) + 1;
+}
+
 onMounted(async () => {
   isUnmounted = false;
   if (typeof window.matchMedia === 'function') {
@@ -2805,6 +2816,9 @@ onMounted(async () => {
   window.addEventListener('cleardiff-harmony-locale-change', handleHarmonyLocaleChangeEvent);
   window.addEventListener('cleardiff-harmony-window-close-request', handleHarmonyWindowCloseRequest);
   window.addEventListener('beforeunload', handleBeforeUnload);
+  unlistenHarmonyFileChanged = onHarmonyFileChanged((payload) => {
+    applyExternalFileChange(payload);
+  });
 
   if (isTauriRuntime()) {
     try {
@@ -2843,13 +2857,7 @@ onMounted(async () => {
       const unlistenExt = await listen<{ tabId: string; paths: string[] }>(
         'cleardiff://external-change',
         (event) => {
-          if (store.value.preferences.autoRefresh === false) return;
-          const payload = event.payload;
-          if (!payload || payload.tabId !== activeTabId.value) return;
-          const tab = tabs.value.find((x) => x.id === payload.tabId);
-          if (!tab || tab.kind === 'home') return;
-          tab.refreshPaths = Array.isArray(payload.paths) ? payload.paths : [];
-          tab.refreshNonce = (tab.refreshNonce ?? 0) + 1;
+          applyExternalFileChange(event.payload);
         },
       );
       if (isUnmounted) {
@@ -3275,6 +3283,10 @@ onBeforeUnmount(() => {
   if (unlistenExternalChange) {
     unlistenExternalChange();
     unlistenExternalChange = null;
+  }
+  if (unlistenHarmonyFileChanged) {
+    unlistenHarmonyFileChanged();
+    unlistenHarmonyFileChanged = null;
   }
   if (unlistenOpenCompare) {
     unlistenOpenCompare();

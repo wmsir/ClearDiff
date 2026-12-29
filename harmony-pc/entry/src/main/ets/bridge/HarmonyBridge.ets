@@ -1,6 +1,9 @@
 import { common, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs, fileShare, fileUri, picker } from '@kit.CoreFileKit';
+import { textRecognition } from '@kit.CoreVisionKit';
+import { image } from '@kit.ImageKit';
+import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { util } from '@kit.ArkTS';
 import { window } from '@kit.ArkUI';
@@ -29,6 +32,26 @@ const MAX_PERSISTED_GRANTS = 64;
 const MAX_WALK_DEPTH = 32;
 const MAX_WALK_ENTRIES = 50000;
 const WALK_YIELD_BATCH = 200;
+const MAX_WATCHED_PATHS = 8;
+const WATCH_DEBOUNCE_MS = 300;
+// @ohos.file.fs createWatcher event mask: MODIFY | CLOSE_WRITE | MOVED_FROM | MOVED_TO | CREATE | DELETE | DELETE_SELF
+const WATCH_EVENTS_MASK = 0x0002 | 0x0008 | 0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x0400;
+const MAX_OCR_IMAGE_BYTES = 32 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024;
+const MAX_HTTP_TEXT_DECODE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_HTTP_TIMEOUT_MS = 15000;
+const MAX_HTTP_TIMEOUT_MS = 30000;
+const MAX_HTTP_URL_LEN = 4096;
+const ALLOWED_HTTP_METHODS: ReadonlyArray<string> = [
+  'GET',
+  'POST',
+  'PUT',
+  'DELETE',
+  'HEAD',
+  'PROPFIND',
+  'MKCOL',
+  'MOVE'
+];
 
 const MSG_CANNOT_READ = '无法读取文件，可能已被移动或访问授权已失效，请重新选择该文件 / Cannot read the file — it may have been moved or access has expired; please re-select it';
 const MSG_CANNOT_WRITE = '无法写入文件，可能已被移动、只读或访问授权已失效 / Cannot write the file — it may have been moved, be read-only, or access has expired';
@@ -131,6 +154,39 @@ export interface HuaweiIapStatusDto {
   message: string;
 }
 
+export interface HarmonyOcrResultDto {
+  available: boolean;
+  engine: string;
+  text: string;
+  lines: string[];
+  error?: string;
+}
+
+export interface HarmonyWatcherResultDto {
+  ok: boolean;
+  watchedPaths: string[];
+  skippedPaths: string[];
+  error?: string;
+}
+
+export interface HarmonyHttpRequestDto {
+  url?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  bodyBase64?: string;
+  bodyText?: string;
+  timeoutMs?: number;
+}
+
+export interface HarmonyHttpResponseDto {
+  ok: boolean;
+  status: number;
+  headers: Record<string, string>;
+  bodyBase64: string;
+  bodyText: string;
+  error?: string;
+}
+
 export class HarmonyRuntimeHolder {
   private static abilityContext: common.UIAbilityContext | null = null;
   private static mainWindow: window.Window | null = null;
@@ -142,6 +198,7 @@ export class HarmonyRuntimeHolder {
   private static colorModeChangedCallback: ((isDark: boolean) => void) | null = null;
   private static localeChangedCallback: ((locale: string) => void) | null = null;
   private static windowCloseRequestCallback: (() => void) | null = null;
+  private static fileChangedCallback: ((path: string) => void) | null = null;
   private static hasUnsavedChanges: boolean = false;
   private static webCloseHandlerLive: boolean = false;
 
@@ -338,6 +395,16 @@ export class HarmonyRuntimeHolder {
     }
   }
 
+  static setFileChangedCallback(cb: ((path: string) => void) | null): void {
+    HarmonyRuntimeHolder.fileChangedCallback = cb;
+  }
+
+  static notifyFileChanged(path: string): void {
+    if (HarmonyRuntimeHolder.fileChangedCallback) {
+      HarmonyRuntimeHolder.fileChangedCallback(path);
+    }
+  }
+
   static readWindowState(): WindowStateDto | null {
     const ctx = HarmonyRuntimeHolder.abilityContext;
     if (!ctx) return null;
@@ -400,6 +467,7 @@ export class HarmonyRuntimeHolder {
     HarmonyRuntimeHolder.colorModeChangedCallback = null;
     HarmonyRuntimeHolder.localeChangedCallback = null;
     HarmonyRuntimeHolder.windowCloseRequestCallback = null;
+    HarmonyRuntimeHolder.fileChangedCallback = null;
     HarmonyRuntimeHolder.hasUnsavedChanges = false;
     HarmonyRuntimeHolder.webCloseHandlerLive = false;
   }
@@ -410,7 +478,7 @@ export class HarmonyRuntimeHolder {
  */
 export class HarmonyBridge {
   readonly platform: string = 'harmonyos-pc';
-  readonly appVersion: string = '1.9.0';
+  readonly appVersion: string = '1.10.0';
   private authorizedRoots: Set<string> = new Set<string>();
   private authorizedFiles: Set<string> = new Set<string>();
   private authorizedUris: Set<string> = new Set<string>();
@@ -420,6 +488,8 @@ export class HarmonyBridge {
   private activationPromise: Promise<void> | null = null;
   private pendingRevokePromise: Promise<void> | null = null;
   private scanCancelled: boolean = false;
+  private activeWatchers: Map<string, fs.Watcher> = new Map<string, fs.Watcher>();
+  private watchDebounceTimers: Map<string, number> = new Map<string, number>();
   private readonly iapBridge: HuaweiIapBridge = new HuaweiIapBridge();
 
   getPlatform(): string {
@@ -778,6 +848,7 @@ export class HarmonyBridge {
 
   /** 撤回隐私同意：撤销已持久化文件授权、清除本地会话与窗口状态并切回首次启动隐私确认页 */
   revokePrivacyConsent(): boolean {
+    this.unwatchLocalPaths();
     HarmonyRuntimeHolder.setPendingFileUri(null);
     HarmonyRuntimeHolder.setHasUnsavedChanges(false);
     this.activationPromise = null;
@@ -2302,6 +2373,470 @@ export class HarmonyBridge {
     const ctx = HarmonyRuntimeHolder.getContext();
     const res: HuaweiIapRestoreResult = await this.iapBridge.restorePurchases(ctx);
     return JSON.stringify(res);
+  }
+
+  private hasCoreVisionOcrCap(): boolean {
+    try {
+      return canIUse('SystemCapability.AI.OCR.TextRecognition');
+    } catch {
+      return false;
+    }
+  }
+
+  private scheduleWatchedPathNotify(watchedPath: string): void {
+    const existing = this.watchDebounceTimers.get(watchedPath);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+    }
+    const timerId: number = setTimeout(() => {
+      this.watchDebounceTimers.delete(watchedPath);
+      HarmonyRuntimeHolder.notifyFileChanged(watchedPath);
+    }, WATCH_DEBOUNCE_MS);
+    this.watchDebounceTimers.set(watchedPath, timerId);
+  }
+
+  private isAllowedHttpUrl(rawUrl: string): boolean {
+    const trimmed = rawUrl.trim();
+    if (
+      !trimmed ||
+      trimmed.length > MAX_HTTP_URL_LEN ||
+      /[\u0000-\u001f\u007f\s]/.test(trimmed)
+    ) {
+      return false;
+    }
+    return /^https?:\/\/[^/\s?#]+(?:[/?#].*)?$/i.test(trimmed);
+  }
+
+  private isAllowedHttpMethod(method: string): boolean {
+    for (let i = 0; i < ALLOWED_HTTP_METHODS.length; i++) {
+      if (ALLOWED_HTTP_METHODS[i] === method) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private sanitizeRequestHeaders(rawHeaders: Record<string, string> | undefined): Record<string, string> {
+    const clean: Record<string, string> = {};
+    if (!rawHeaders || typeof rawHeaders !== 'object') {
+      return clean;
+    }
+    const keys = Object.keys(rawHeaders);
+    for (let i = 0; i < keys.length && i < 64; i++) {
+      const k = keys[i].trim();
+      const v = rawHeaders[keys[i]];
+      if (!k || typeof v !== 'string') continue;
+      if (/[\r\n\u0000-\u001f\u007f]/.test(k) || /[\r\n\u0000]/.test(v)) {
+        throw new Error('请求头包含非法控制字符 / Request header contains disallowed control characters');
+      }
+      clean[k] = v;
+    }
+    return clean;
+  }
+
+  private normalizeResponseHeaders(rawHeader: Object | undefined): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!rawHeader || typeof rawHeader !== 'object') {
+      return out;
+    }
+    const headerRec = rawHeader as Record<string, Object>;
+    const keys = Object.keys(headerRec);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const val = headerRec[k];
+      if (typeof val === 'string') {
+        out[k.toLowerCase()] = val;
+      } else if (typeof val === 'number' || typeof val === 'boolean') {
+        out[k.toLowerCase()] = String(val);
+      } else if (Array.isArray(val)) {
+        const parts: string[] = [];
+        for (let j = 0; j < val.length; j++) {
+          parts.push(String(val[j]));
+        }
+        out[k.toLowerCase()] = parts.join(', ');
+      }
+    }
+    return out;
+  }
+
+  private decodeUtf8BytesSafe(bytes: Uint8Array): string {
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_HTTP_TEXT_DECODE_BYTES) {
+      return '';
+    }
+    try {
+      const decoder = util.TextDecoder.create('utf-8', { ignoreBOM: true });
+      return decoder.decodeToString(bytes);
+    } catch {
+      return '';
+    }
+  }
+
+  /** 调用鸿蒙系统原生文字识别能力对已授权图片执行离线 OCR，不可用时安全降级返回 JSON */
+  async runHarmonyOcr(filePath: string, language: string = ''): Promise<string> {
+    const engineName = 'harmony-core-vision-ocr';
+    const _langHint = typeof language === 'string' ? language.trim().slice(0, 32) : '';
+    if (!this.hasCoreVisionOcrCap() || typeof textRecognition?.recognizeText !== 'function') {
+      const unavailable: HarmonyOcrResultDto = {
+        available: false,
+        engine: engineName,
+        text: '',
+        lines: [],
+        error: '当前设备未启用系统文字识别能力 / Native OCR capability is unavailable on this device'
+      };
+      return JSON.stringify(unavailable);
+    }
+
+    await this.ensurePersistedGrantsActivated();
+    let file: fs.File | null = null;
+    let imgSource: image.ImageSource | null = null;
+    let pixelMap: image.PixelMap | null = null;
+    try {
+      file = this.openAuthorized(filePath, fs.OpenMode.READ_ONLY, MSG_CANNOT_READ);
+      const stat = await fs.stat(file.fd);
+      if (stat.size <= 0 || stat.size > MAX_OCR_IMAGE_BYTES) {
+        const badSize: HarmonyOcrResultDto = {
+          available: true,
+          engine: engineName,
+          text: '',
+          lines: [],
+          error: '图片大小无效或超过 32 MB 识别上限 / Image size is empty or exceeds the 32 MB OCR limit'
+        };
+        return JSON.stringify(badSize);
+      }
+      imgSource = image.createImageSource(file.fd);
+      pixelMap = await imgSource.createPixelMap();
+      const visionInfo: textRecognition.VisionInfo = {
+        pixelMap
+      };
+      const ocrConfig: textRecognition.TextRecognitionConfiguration = {
+        isDirectionDetectionSupported: true
+      };
+      const recognitionResult = await textRecognition.recognizeText(visionInfo, ocrConfig);
+      const fullText = recognitionResult && typeof recognitionResult.value === 'string'
+        ? recognitionResult.value
+        : '';
+      const lines: string[] = [];
+      if (recognitionResult && Array.isArray(recognitionResult.blocks)) {
+        for (let bi = 0; bi < recognitionResult.blocks.length; bi++) {
+          const block = recognitionResult.blocks[bi];
+          if (block && Array.isArray(block.lines)) {
+            for (let li = 0; li < block.lines.length; li++) {
+              const lineItem = block.lines[li];
+              if (lineItem && typeof lineItem.value === 'string' && lineItem.value.length > 0) {
+                lines.push(lineItem.value);
+              }
+            }
+          }
+        }
+      }
+      if (lines.length === 0 && fullText.length > 0) {
+        const splitLines = fullText.replace(/\r\n/g, '\n').split('\n');
+        for (let i = 0; i < splitLines.length; i++) {
+          if (splitLines[i].length > 0) {
+            lines.push(splitLines[i]);
+          }
+        }
+      }
+      const okDto: HarmonyOcrResultDto = {
+        available: true,
+        engine: _langHint ? `${engineName}:${_langHint}` : engineName,
+        text: fullText,
+        lines
+      };
+      return JSON.stringify(okDto);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      hilog.warn(DOMAIN, TAG, 'runHarmonyOcr failed: %{private}s', raw);
+      const failDto: HarmonyOcrResultDto = {
+        available: false,
+        engine: engineName,
+        text: '',
+        lines: [],
+        error: this.cleanErrorMessage(raw, '文字识别失败 / Native OCR failed')
+      };
+      return JSON.stringify(failDto);
+    } finally {
+      if (pixelMap) {
+        try {
+          await pixelMap.release();
+        } catch {
+          // ignore pixelMap release failure
+        }
+      }
+      if (imgSource) {
+        try {
+          await imgSource.release();
+        } catch {
+          // ignore imageSource release failure
+        }
+      }
+      if (file) {
+        this.safeClose(file);
+      }
+    }
+  }
+
+  /** 启动最多 8 个已授权本地路径的文件变更监听（300ms 防抖），回调前端 window.__cleardiffHarmonyFileChanged */
+  watchLocalPaths(pathsJson: string): string {
+    this.unwatchLocalPaths();
+    if (!this.persistedRestored) {
+      this.restorePersistedGrants();
+    }
+    let parsed: string[] = [];
+    try {
+      const raw = JSON.parse(pathsJson) as string[];
+      if (Array.isArray(raw)) {
+        parsed = raw;
+      }
+    } catch {
+      const badJson: HarmonyWatcherResultDto = {
+        ok: false,
+        watchedPaths: [],
+        skippedPaths: [],
+        error: '监听路径列表 JSON 无效 / Invalid watch paths JSON'
+      };
+      return JSON.stringify(badJson);
+    }
+
+    const watchedPaths: string[] = [];
+    const skippedPaths: string[] = [];
+    const seenPosix = new Set<string>();
+
+    for (let i = 0; i < parsed.length; i++) {
+      const rawPath = typeof parsed[i] === 'string' ? parsed[i].trim() : '';
+      if (!rawPath) continue;
+      if (watchedPaths.length >= MAX_WATCHED_PATHS) {
+        skippedPaths.push(rawPath);
+        continue;
+      }
+      try {
+        const posix = this.resolveAuthorizedPath(rawPath);
+        if (!posix || seenPosix.has(posix)) {
+          skippedPaths.push(rawPath);
+          continue;
+        }
+        const st = fs.lstatSync(posix);
+        if (st.isSymbolicLink()) {
+          skippedPaths.push(rawPath);
+          continue;
+        }
+        const capturedPath = rawPath;
+        const watcher = fs.createWatcher(posix, WATCH_EVENTS_MASK, (_event: fs.WatchEvent) => {
+          this.scheduleWatchedPathNotify(capturedPath);
+        });
+        watcher.start();
+        this.activeWatchers.set(posix, watcher);
+        seenPosix.add(posix);
+        watchedPaths.push(rawPath);
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'watchLocalPaths skipped path: %{private}s', String(err));
+        skippedPaths.push(rawPath);
+      }
+    }
+
+    const dto: HarmonyWatcherResultDto = {
+      ok: true,
+      watchedPaths,
+      skippedPaths
+    };
+    return JSON.stringify(dto);
+  }
+
+  /** 停止并释放全部已注册的本地文件/目录监听器及防抖定时器 */
+  unwatchLocalPaths(): void {
+    this.watchDebounceTimers.forEach((timerId: number) => {
+      try {
+        clearTimeout(timerId);
+      } catch {
+        // ignore clearTimeout failure
+      }
+    });
+    this.watchDebounceTimers.clear();
+
+    this.activeWatchers.forEach((watcher: fs.Watcher) => {
+      try {
+        watcher.stop();
+      } catch {
+        // ignore watcher stop failure
+      }
+    });
+    this.activeWatchers.clear();
+  }
+
+  /** 通过系统 HTTP 能力执行受限远程请求（白名单方法、32 MiB 上限、<= 30s 超时、严格 URL 校验） */
+  async harmonyHttpRequest(requestJson: string): Promise<string> {
+    const emptyHeaders: Record<string, string> = {};
+    let reqDto: HarmonyHttpRequestDto;
+    try {
+      const parsed = JSON.parse(requestJson) as HarmonyHttpRequestDto;
+      if (!parsed || typeof parsed !== 'object') {
+        throw new Error('请求参数无效 / Invalid HTTP request payload');
+      }
+      reqDto = parsed;
+    } catch {
+      const badReq: HarmonyHttpResponseDto = {
+        ok: false,
+        status: 0,
+        headers: emptyHeaders,
+        bodyBase64: '',
+        bodyText: '',
+        error: 'HTTP 请求 JSON 解析失败 / Failed to parse HTTP request JSON'
+      };
+      return JSON.stringify(badReq);
+    }
+
+    const url = typeof reqDto.url === 'string' ? reqDto.url.trim() : '';
+    if (!this.isAllowedHttpUrl(url)) {
+      const badUrl: HarmonyHttpResponseDto = {
+        ok: false,
+        status: 0,
+        headers: emptyHeaders,
+        bodyBase64: '',
+        bodyText: '',
+        error: '仅允许合法的 http:// 或 https:// 地址 / Only valid http:// or https:// URLs are allowed'
+      };
+      return JSON.stringify(badUrl);
+    }
+
+    const method = (typeof reqDto.method === 'string' ? reqDto.method.trim().toUpperCase() : 'GET') || 'GET';
+    if (!this.isAllowedHttpMethod(method)) {
+      const badMethod: HarmonyHttpResponseDto = {
+        ok: false,
+        status: 0,
+        headers: emptyHeaders,
+        bodyBase64: '',
+        bodyText: '',
+        error: `不支持的 HTTP 方法: ${method} / Unsupported HTTP method: ${method}`
+      };
+      return JSON.stringify(badMethod);
+    }
+
+    let safeHeaders: Record<string, string>;
+    try {
+      safeHeaders = this.sanitizeRequestHeaders(reqDto.headers);
+    } catch (hdrErr) {
+      const badHdr: HarmonyHttpResponseDto = {
+        ok: false,
+        status: 0,
+        headers: emptyHeaders,
+        bodyBase64: '',
+        bodyText: '',
+        error: hdrErr instanceof Error ? hdrErr.message : String(hdrErr)
+      };
+      return JSON.stringify(badHdr);
+    }
+
+    const rawTimeout = typeof reqDto.timeoutMs === 'number' && Number.isFinite(reqDto.timeoutMs)
+      ? Math.floor(reqDto.timeoutMs)
+      : DEFAULT_HTTP_TIMEOUT_MS;
+    const timeoutMs = Math.max(1000, Math.min(MAX_HTTP_TIMEOUT_MS, rawTimeout));
+
+    let extraData: ArrayBuffer | string | undefined = undefined;
+    if (typeof reqDto.bodyBase64 === 'string' && reqDto.bodyBase64.length > 0) {
+      if (reqDto.bodyBase64.length > Math.ceil(MAX_HTTP_RESPONSE_BYTES * 4 / 3) + 16) {
+        const tooBigReq: HarmonyHttpResponseDto = {
+          ok: false,
+          status: 0,
+          headers: emptyHeaders,
+          bodyBase64: '',
+          bodyText: '',
+          error: '请求体超过 32 MiB 上限 / Request body exceeds 32 MiB limit'
+        };
+        return JSON.stringify(tooBigReq);
+      }
+      try {
+        const helper = new util.Base64Helper();
+        const decoded = helper.decodeSync(reqDto.bodyBase64);
+        if (decoded.byteLength > MAX_HTTP_RESPONSE_BYTES) {
+          throw new Error('请求体超过 32 MiB 上限 / Request body exceeds 32 MiB limit');
+        }
+        extraData = this.toArrayBufferView(decoded);
+      } catch (decErr) {
+        const badBody: HarmonyHttpResponseDto = {
+          ok: false,
+          status: 0,
+          headers: emptyHeaders,
+          bodyBase64: '',
+          bodyText: '',
+          error: decErr instanceof Error ? decErr.message : '无效的请求体编码 / Invalid request bodyBase64'
+        };
+        return JSON.stringify(badBody);
+      }
+    } else if (typeof reqDto.bodyText === 'string' && reqDto.bodyText.length > 0) {
+      const encoder = new util.TextEncoder();
+      const encoded = encoder.encodeInto(reqDto.bodyText);
+      if (encoded.byteLength > MAX_HTTP_RESPONSE_BYTES) {
+        const tooBigTxt: HarmonyHttpResponseDto = {
+          ok: false,
+          status: 0,
+          headers: emptyHeaders,
+          bodyBase64: '',
+          bodyText: '',
+          error: '请求体超过 32 MiB 上限 / Request body exceeds 32 MiB limit'
+        };
+        return JSON.stringify(tooBigTxt);
+      }
+      extraData = reqDto.bodyText;
+    }
+
+    const client = http.createHttp();
+    try {
+      const opts: http.HttpRequestOptions = {
+        method: method as http.RequestMethod,
+        header: safeHeaders,
+        extraData,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: timeoutMs,
+        readTimeout: timeoutMs,
+        maxLimit: MAX_HTTP_RESPONSE_BYTES
+      };
+      const resp = await client.request(url, opts);
+      const status = typeof resp.responseCode === 'number' ? resp.responseCode : 0;
+      const respHeaders = this.normalizeResponseHeaders(resp.header);
+      let respBytes = new Uint8Array(0);
+      if (resp.result instanceof ArrayBuffer) {
+        if (resp.result.byteLength > MAX_HTTP_RESPONSE_BYTES) {
+          throw new Error('响应体超过 32 MiB 安全上限 / Response body exceeds 32 MiB limit');
+        }
+        respBytes = new Uint8Array(resp.result);
+      } else if (typeof resp.result === 'string' && resp.result.length > 0) {
+        const encoder = new util.TextEncoder();
+        const enc = encoder.encodeInto(resp.result);
+        if (enc.byteLength > MAX_HTTP_RESPONSE_BYTES) {
+          throw new Error('响应体超过 32 MiB 安全上限 / Response body exceeds 32 MiB limit');
+        }
+        respBytes = enc;
+      }
+      const b64Helper = new util.Base64Helper();
+      const bodyBase64 = respBytes.byteLength > 0 ? b64Helper.encodeToStringSync(respBytes) : '';
+      const bodyText = this.decodeUtf8BytesSafe(respBytes);
+      const out: HarmonyHttpResponseDto = {
+        ok: status >= 200 && status < 300,
+        status,
+        headers: respHeaders,
+        bodyBase64,
+        bodyText
+      };
+      return JSON.stringify(out);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      hilog.warn(DOMAIN, TAG, 'harmonyHttpRequest failed: %{private}s', raw);
+      const failDto: HarmonyHttpResponseDto = {
+        ok: false,
+        status: 0,
+        headers: emptyHeaders,
+        bodyBase64: '',
+        bodyText: '',
+        error: this.cleanErrorMessage(raw, '网络请求失败 / HTTP request failed')
+      };
+      return JSON.stringify(failDto);
+    } finally {
+      try {
+        client.destroy();
+      } catch {
+        // ignore destroy failure
+      }
+    }
   }
 
   setWindowTitle(title: string): void {

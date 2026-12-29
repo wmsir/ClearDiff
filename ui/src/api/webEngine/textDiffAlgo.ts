@@ -1988,6 +1988,1353 @@ export function mergeThreeWayWithAnchorsWeb(
   return mergeThreeWayWeb(left, base, right, { ...options, manualAnchors });
 }
 
+// ---------- Tree-Aware Structured 3-Way Semantic Merge (JSON / YAML / XML / TOML) ----------
+
+export type StructuredFormatWeb = 'auto' | 'json' | 'yaml' | 'xml' | 'toml';
+
+export interface StructuredMergeConflictWeb {
+  path: string;
+  baseValue: string | null;
+  leftValue: string | null;
+  rightValue: string | null;
+  reason: string;
+}
+
+export interface StructuredMergeResultWeb {
+  format: string;
+  mergedText: string;
+  autoMergedPaths: number;
+  conflictCount: number;
+  conflicts: StructuredMergeConflictWeb[];
+  usedStructuredEngine: boolean;
+}
+
+type StructValue =
+  | null
+  | boolean
+  | number
+  | string
+  | StructValue[]
+  | StructObject
+  | StructConflictNode;
+
+interface StructObject {
+  [key: string]: StructValue;
+}
+
+interface StructConflictNode {
+  readonly __cleardiffStructConflict: true;
+  readonly path: string;
+  readonly left: StructValue | undefined;
+  readonly right: StructValue | undefined;
+}
+
+const ABSENT = Symbol('ABSENT');
+type MaybeStructValue = StructValue | typeof ABSENT;
+
+function isStructConflict(val: unknown): val is StructConflictNode {
+  return (
+    typeof val === 'object' &&
+    val !== null &&
+    '__cleardiffStructConflict' in val &&
+    (val as StructConflictNode).__cleardiffStructConflict === true
+  );
+}
+
+function isPlainStructObject(val: unknown): val is StructObject {
+  return typeof val === 'object' && val !== null && !Array.isArray(val) && !isStructConflict(val);
+}
+
+function deepStructEqual(a: MaybeStructValue, b: MaybeStructValue): boolean {
+  if (a === b) return true;
+  if (a === ABSENT || b === ABSENT) return false;
+  if (a === null || b === null) return false;
+  if (typeof a !== typeof b) return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepStructEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (isPlainStructObject(a) && isPlainStructObject(b)) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (const k of ka) {
+      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!deepStructEqual(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function formatConflictScalar(v: MaybeStructValue): string | null {
+  if (v === ABSENT) return null;
+  if (typeof v === 'string') return v;
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return String(v);
+  }
+}
+
+interface StructMergeCtx {
+  autoMergedPaths: number;
+  conflicts: StructuredMergeConflictWeb[];
+}
+
+function mergeStructValues(
+  left: MaybeStructValue,
+  base: MaybeStructValue,
+  right: MaybeStructValue,
+  nodePath: string,
+  ctx: StructMergeCtx,
+): MaybeStructValue {
+  const leftEqBase = deepStructEqual(left, base);
+  const rightEqBase = deepStructEqual(right, base);
+
+  if (leftEqBase && rightEqBase) return base;
+  if (!leftEqBase && rightEqBase) {
+    ctx.autoMergedPaths++;
+    return left;
+  }
+  if (leftEqBase && !rightEqBase) {
+    ctx.autoMergedPaths++;
+    return right;
+  }
+  if (deepStructEqual(left, right)) {
+    ctx.autoMergedPaths++;
+    return left;
+  }
+
+  // Both sides changed differently — recurse into plain objects (key-order-independent!)
+  if (isPlainStructObject(left) && isPlainStructObject(right)) {
+    const baseObj: StructObject = isPlainStructObject(base) ? base : {};
+    const orderedKeys: string[] = [];
+    const seen = new Set<string>();
+    for (const src of [baseObj, left, right]) {
+      for (const k of Object.keys(src)) {
+        if (!seen.has(k)) {
+          seen.add(k);
+          orderedKeys.push(k);
+        }
+      }
+    }
+    const mergedObj: StructObject = {};
+    for (const k of orderedKeys) {
+      const bVal: MaybeStructValue = Object.prototype.hasOwnProperty.call(baseObj, k) ? baseObj[k] : ABSENT;
+      const lVal: MaybeStructValue = Object.prototype.hasOwnProperty.call(left, k) ? left[k] : ABSENT;
+      const rVal: MaybeStructValue = Object.prototype.hasOwnProperty.call(right, k) ? right[k] : ABSENT;
+      const childPath = nodePath === '$' ? `$.${k}` : `${nodePath}.${k}`;
+      const res = mergeStructValues(lVal, bVal, rVal, childPath, ctx);
+      if (res !== ABSENT) {
+        Object.defineProperty(mergedObj, k, {
+          value: res,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+    return mergedObj;
+  }
+
+  // Both sides changed arrays — handle clean append-only or element-wise same-length merges
+  if (Array.isArray(left) && Array.isArray(right) && Array.isArray(base)) {
+    if (left.length === base.length && right.length === base.length) {
+      const out: StructValue[] = [];
+      for (let i = 0; i < base.length; i++) {
+        const res = mergeStructValues(left[i], base[i], right[i], `${nodePath}[${i}]`, ctx);
+        if (res !== ABSENT) out.push(res);
+      }
+      return out;
+    }
+    const leftPrefixMatches =
+      left.length >= base.length && base.every((item, idx) => deepStructEqual(left[idx], item));
+    const rightPrefixMatches =
+      right.length >= base.length && base.every((item, idx) => deepStructEqual(right[idx], item));
+    if (leftPrefixMatches && rightPrefixMatches) {
+      ctx.autoMergedPaths++;
+      const out = [...base, ...left.slice(base.length)];
+      for (const rItem of right.slice(base.length)) {
+        if (!out.some((existing) => deepStructEqual(existing, rItem))) {
+          out.push(rItem);
+        }
+      }
+      return out;
+    }
+  }
+
+  // True conflict
+  const reason =
+    left === ABSENT
+      ? '左侧删除而右侧修改 / Deleted on left, modified on right'
+      : right === ABSENT
+        ? '右侧删除而左侧修改 / Deleted on right, modified on left'
+        : '两侧对同一字段进行了不同修改 / Divergent concurrent edits on same path';
+  ctx.conflicts.push({
+    path: nodePath,
+    baseValue: formatConflictScalar(base),
+    leftValue: formatConflictScalar(left),
+    rightValue: formatConflictScalar(right),
+    reason,
+  });
+  return {
+    __cleardiffStructConflict: true,
+    path: nodePath,
+    left: left === ABSENT ? undefined : left,
+    right: right === ABSENT ? undefined : right,
+  };
+}
+
+// --- JSON Serializer (supporting inline conflict blocks) ---
+
+function serializeJsonStruct(val: StructValue, indentLevel = 0): string {
+  const pad = '  '.repeat(indentLevel);
+  const childPad = '  '.repeat(indentLevel + 1);
+  if (isStructConflict(val)) {
+    const lStr = val.left === undefined ? '<deleted>' : serializeJsonStruct(val.left, indentLevel);
+    const rStr = val.right === undefined ? '<deleted>' : serializeJsonStruct(val.right, indentLevel);
+    return `<<<<<<< LEFT\n${pad}${lStr}\n=======\n${pad}${rStr}\n>>>>>>> RIGHT`;
+  }
+  if (val === null || typeof val !== 'object') {
+    return JSON.stringify(val);
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) return '[]';
+    const items = val.map((item) => `${childPad}${serializeJsonStruct(item, indentLevel + 1)}`);
+    return `[\n${items.join(',\n')}\n${pad}]`;
+  }
+  const keys = Object.keys(val);
+  if (keys.length === 0) return '{}';
+  const lines: string[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = val[k];
+    const comma = i + 1 < keys.length ? ',' : '';
+    if (isStructConflict(v)) {
+      const lPart = v.left === undefined ? '' : `${childPad}${JSON.stringify(k)}: ${serializeJsonStruct(v.left, indentLevel + 1)}${comma}`;
+      const rPart = v.right === undefined ? '' : `${childPad}${JSON.stringify(k)}: ${serializeJsonStruct(v.right, indentLevel + 1)}${comma}`;
+      const block = [
+        '<<<<<<< LEFT',
+        ...(lPart ? [lPart] : []),
+        '=======',
+        ...(rPart ? [rPart] : []),
+        '>>>>>>> RIGHT',
+      ].join('\n');
+      lines.push(block);
+    } else {
+      lines.push(`${childPad}${JSON.stringify(k)}: ${serializeJsonStruct(v, indentLevel + 1)}${comma}`);
+    }
+  }
+  return `{\n${lines.join('\n')}\n${pad}}`;
+}
+
+// --- Pure-TS YAML Parser & Serializer ---
+
+function stripInlineComment(raw: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '\\' && inDouble) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(raw[i - 1]))) {
+      return raw.slice(0, i).trimEnd();
+    }
+  }
+  return raw.trimEnd();
+}
+
+function splitTopLevelDelim(raw: string, delim: string): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  let depthSquare = 0;
+  let depthCurly = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '\\' && inDouble) {
+      cur += ch + (raw[i + 1] ?? '');
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (!inSingle && !inDouble) {
+      if (ch === '[') depthSquare++;
+      else if (ch === ']') depthSquare--;
+      else if (ch === '{') depthCurly++;
+      else if (ch === '}') depthCurly--;
+      else if (ch === delim && depthSquare === 0 && depthCurly === 0) {
+        parts.push(cur);
+        cur = '';
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (inSingle || inDouble || depthSquare !== 0 || depthCurly !== 0) {
+    throw new Error('Unbalanced quotes or brackets');
+  }
+  parts.push(cur);
+  return parts;
+}
+
+function findYamlColonIndex(line: string): number {
+  let inSingle = false;
+  let inDouble = false;
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '\\' && inDouble) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (!inSingle && !inDouble) {
+      if (ch === '[' || ch === '{') depth++;
+      else if (ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+      else if (ch === ':' && depth === 0 && (i + 1 === line.length || /\s/.test(line[i + 1]))) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function parseYamlScalar(raw: string): StructValue {
+  const s = stripInlineComment(raw).trim();
+  if (!s || s === 'null' || s === '~') return null;
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (s.startsWith('"')) {
+    if (!s.endsWith('"') || s.length < 2) throw new Error('Unclosed YAML double quote');
+    return JSON.parse(s) as string;
+  }
+  if (s.startsWith("'")) {
+    if (!s.endsWith("'") || s.length < 2) throw new Error('Unclosed YAML single quote');
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  if (s.startsWith('[')) {
+    if (!s.endsWith(']')) throw new Error('Unclosed YAML flow sequence');
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    return splitTopLevelDelim(inner, ',').map((p) => parseYamlScalar(p));
+  }
+  if (s.startsWith('{')) {
+    if (!s.endsWith('}')) throw new Error('Unclosed YAML flow mapping');
+    const inner = s.slice(1, -1).trim();
+    const obj: StructObject = {};
+    if (!inner) return obj;
+    for (const part of splitTopLevelDelim(inner, ',')) {
+      const ci = findYamlColonIndex(part);
+      if (ci < 0) throw new Error('Invalid YAML flow mapping entry');
+      const k = String(parseYamlKey(part.slice(0, ci)));
+      Object.defineProperty(obj, k, {
+        value: parseYamlScalar(part.slice(ci + 1)),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return obj;
+  }
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) return n;
+  }
+  return s;
+}
+
+function parseYamlKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error('Empty YAML key');
+  if (trimmed.startsWith('"')) {
+    if (!trimmed.endsWith('"') || trimmed.length < 2) throw new Error('Unclosed YAML key quote');
+    return JSON.parse(trimmed) as string;
+  }
+  if (trimmed.startsWith("'")) {
+    if (!trimmed.endsWith("'") || trimmed.length < 2) throw new Error('Unclosed YAML key quote');
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+interface YamlLine {
+  indent: number;
+  text: string;
+}
+
+function parseYamlWeb(input: string): StructValue {
+  const rawLines = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const lines: YamlLine[] = [];
+  for (const raw of rawLines) {
+    if (!raw.trim() || raw.trim().startsWith('#')) continue;
+    if (raw.trim() === '---' || raw.trim() === '...') continue;
+    if (/^\t/.test(raw)) throw new Error('YAML indentation must not use tabs');
+    let indent = 0;
+    while (indent < raw.length && raw[indent] === ' ') indent++;
+    const content = stripInlineComment(raw.slice(indent)).trim();
+    if (!content) continue;
+    lines.push({ indent, text: content });
+  }
+  if (lines.length === 0) return {};
+
+  const parseBlock = (idxObj: { idx: number }, minIndent: number): StructValue => {
+    if (idxObj.idx >= lines.length) return null;
+    const first = lines[idxObj.idx];
+    if (first.indent < minIndent) return null;
+    const blockIndent = first.indent;
+
+    // Sequence block
+    if (first.text === '-' || first.text.startsWith('- ')) {
+      const arr: StructValue[] = [];
+      while (idxObj.idx < lines.length && lines[idxObj.idx].indent === blockIndent) {
+        const cur = lines[idxObj.idx];
+        if (cur.text !== '-' && !cur.text.startsWith('- ')) break;
+        const rest = cur.text === '-' ? '' : cur.text.slice(2).trim();
+        idxObj.idx++;
+        if (!rest) {
+          if (idxObj.idx < lines.length && lines[idxObj.idx].indent > blockIndent) {
+            arr.push(parseBlock(idxObj, blockIndent + 1));
+          } else {
+            arr.push(null);
+          }
+        } else {
+          const ci = findYamlColonIndex(rest);
+          if (ci >= 0) {
+            // Inline mapping item inside sequence (e.g. `- name: foo`)
+            const itemObj: StructObject = {};
+            const k = parseYamlKey(rest.slice(0, ci));
+            const valPart = rest.slice(ci + 1).trim();
+            if (valPart) {
+              Object.defineProperty(itemObj, k, {
+                value: parseYamlScalar(valPart),
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            } else if (idxObj.idx < lines.length && lines[idxObj.idx].indent > blockIndent + 2) {
+              Object.defineProperty(itemObj, k, {
+                value: parseBlock(idxObj, blockIndent + 3),
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            } else {
+              Object.defineProperty(itemObj, k, {
+                value: null,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              });
+            }
+            // Subsequent keys indented at >= blockIndent + 2 belong to this same sequence object
+            if (idxObj.idx < lines.length && lines[idxObj.idx].indent > blockIndent) {
+              const subIndent = lines[idxObj.idx].indent;
+              while (idxObj.idx < lines.length && lines[idxObj.idx].indent === subIndent) {
+                const subLine = lines[idxObj.idx];
+                const subColon = findYamlColonIndex(subLine.text);
+                if (subColon < 0) break;
+                const sk = parseYamlKey(subLine.text.slice(0, subColon));
+                const sv = subLine.text.slice(subColon + 1).trim();
+                idxObj.idx++;
+                const parsedSubVal = sv
+                  ? parseYamlScalar(sv)
+                  : idxObj.idx < lines.length && lines[idxObj.idx].indent > subIndent
+                    ? parseBlock(idxObj, subIndent + 1)
+                    : null;
+                Object.defineProperty(itemObj, sk, {
+                  value: parsedSubVal,
+                  enumerable: true,
+                  writable: true,
+                  configurable: true,
+                });
+              }
+            }
+            arr.push(itemObj);
+          } else {
+            arr.push(parseYamlScalar(rest));
+          }
+        }
+      }
+      return arr;
+    }
+
+    // Mapping block
+    const obj: StructObject = {};
+    while (idxObj.idx < lines.length && lines[idxObj.idx].indent === blockIndent) {
+      const cur = lines[idxObj.idx];
+      const ci = findYamlColonIndex(cur.text);
+      if (ci < 0) {
+        throw new Error(`Invalid YAML mapping line: ${cur.text}`);
+      }
+      const k = parseYamlKey(cur.text.slice(0, ci));
+      const valStr = cur.text.slice(ci + 1).trim();
+      idxObj.idx++;
+      let parsedVal: StructValue;
+      if (valStr) {
+        parsedVal = parseYamlScalar(valStr);
+      } else if (idxObj.idx < lines.length && lines[idxObj.idx].indent > blockIndent) {
+        parsedVal = parseBlock(idxObj, blockIndent + 1);
+      } else {
+        parsedVal = null;
+      }
+      Object.defineProperty(obj, k, {
+        value: parsedVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return obj;
+  };
+
+  const cursor = { idx: 0 };
+  const result = parseBlock(cursor, 0);
+  if (cursor.idx < lines.length) {
+    throw new Error('Unexpected trailing YAML lines');
+  }
+  return result;
+}
+
+function formatYamlKey(k: string): string {
+  return /^[A-Za-z0-9_.-]+$/.test(k) ? k : JSON.stringify(k);
+}
+
+function formatYamlScalar(v: null | boolean | number | string): string {
+  if (v === null) return 'null';
+  if (typeof v === 'boolean' || typeof v === 'number') return String(v);
+  if (
+    v === '' ||
+    /^(?:true|false|null|~|-?\d+(?:\.\d+)?)$/i.test(v) ||
+    /[:#[\]{},&*?|>!%@`'"\n\r\t]/.test(v) ||
+    /^\s|\s$/.test(v)
+  ) {
+    return JSON.stringify(v);
+  }
+  return v;
+}
+
+function serializeYamlEntry(key: string, val: StructValue, indent: number): string {
+  const pad = '  '.repeat(indent);
+  const fk = formatYamlKey(key);
+  if (isStructConflict(val)) {
+    const lBlock = val.left === undefined ? '' : serializeYamlEntry(key, val.left, indent);
+    const rBlock = val.right === undefined ? '' : serializeYamlEntry(key, val.right, indent);
+    return [
+      '<<<<<<< LEFT',
+      ...(lBlock ? [lBlock] : []),
+      '=======',
+      ...(rBlock ? [rBlock] : []),
+      '>>>>>>> RIGHT',
+    ].join('\n');
+  }
+  if (val === null || typeof val !== 'object') {
+    return `${pad}${fk}: ${formatYamlScalar(val)}`;
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) return `${pad}${fk}: []`;
+    return `${pad}${fk}:\n${serializeYamlStruct(val, indent + 1)}`;
+  }
+  const childKeys = Object.keys(val);
+  if (childKeys.length === 0) return `${pad}${fk}: {}`;
+  return `${pad}${fk}:\n${serializeYamlStruct(val, indent + 1)}`;
+}
+
+function serializeYamlStruct(val: StructValue, indent = 0): string {
+  const pad = '  '.repeat(indent);
+  if (isStructConflict(val)) {
+    const lStr = val.left === undefined ? '' : serializeYamlStruct(val.left, indent);
+    const rStr = val.right === undefined ? '' : serializeYamlStruct(val.right, indent);
+    return ['<<<<<<< LEFT', ...(lStr ? [lStr] : []), '=======', ...(rStr ? [rStr] : []), '>>>>>>> RIGHT'].join('\n');
+  }
+  if (val === null || typeof val !== 'object') {
+    return `${pad}${formatYamlScalar(val)}`;
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) return `${pad}[]`;
+    return val
+      .map((item) => {
+        if (isStructConflict(item)) {
+          return serializeYamlStruct(item, indent);
+        }
+        if (item === null || typeof item !== 'object') {
+          return `${pad}- ${formatYamlScalar(item)}`;
+        }
+        const sub = serializeYamlStruct(item, indent + 1);
+        return `${pad}-\n${sub}`;
+      })
+      .join('\n');
+  }
+  return Object.keys(val)
+    .map((k) => serializeYamlEntry(k, val[k], indent))
+    .join('\n');
+}
+
+// --- Pure-TS TOML Parser & Serializer ---
+
+function parseTomlValue(raw: string): StructValue {
+  const s = stripInlineComment(raw).trim();
+  if (!s) throw new Error('Empty TOML value');
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (s.startsWith('"')) {
+    if (!s.endsWith('"') || s.length < 2) throw new Error('Unclosed TOML string');
+    return JSON.parse(s) as string;
+  }
+  if (s.startsWith("'")) {
+    if (!s.endsWith("'") || s.length < 2) throw new Error('Unclosed TOML literal string');
+    return s.slice(1, -1);
+  }
+  if (s.startsWith('[')) {
+    if (!s.endsWith(']')) throw new Error('Unclosed TOML array');
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    const parts = splitTopLevelDelim(inner, ',').filter((p) => p.trim().length > 0);
+    return parts.map((p) => parseTomlValue(p));
+  }
+  if (s.startsWith('{')) {
+    if (!s.endsWith('}')) throw new Error('Unclosed TOML inline table');
+    const inner = s.slice(1, -1).trim();
+    const obj: StructObject = {};
+    if (!inner) return obj;
+    for (const part of splitTopLevelDelim(inner, ',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq < 0) throw new Error('Invalid TOML inline table entry');
+      const k = parseTomlKeySegments(trimmed.slice(0, eq));
+      setNestedObjectPath(obj, k, parseTomlValue(trimmed.slice(eq + 1)));
+    }
+    return obj;
+  }
+  const cleanedNum = s.replace(/_/g, '');
+  if (/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(cleanedNum)) {
+    const n = Number(cleanedNum);
+    if (Number.isFinite(n)) return n;
+  }
+  throw new Error(`Invalid TOML value: ${s}`);
+}
+
+function parseTomlKeySegments(raw: string): string[] {
+  const parts = splitTopLevelDelim(raw.trim(), '.');
+  const out: string[] = [];
+  for (const p of parts) {
+    const t = p.trim();
+    if (!t) throw new Error('Empty TOML key segment');
+    if (t.startsWith('"')) {
+      if (!t.endsWith('"') || t.length < 2) throw new Error('Unclosed quoted TOML key');
+      out.push(JSON.parse(t) as string);
+    } else if (t.startsWith("'")) {
+      if (!t.endsWith("'") || t.length < 2) throw new Error('Unclosed literal TOML key');
+      out.push(t.slice(1, -1));
+    } else if (/^[A-Za-z0-9_-]+$/.test(t)) {
+      out.push(t);
+    } else {
+      throw new Error(`Invalid bare TOML key: ${t}`);
+    }
+  }
+  return out;
+}
+
+function setNestedObjectPath(target: StructObject, segs: string[], value: StructValue): void {
+  let cur: StructObject = target;
+  for (let i = 0; i < segs.length - 1; i++) {
+    const k = segs[i];
+    const existing = cur[k];
+    if (isPlainStructObject(existing)) {
+      cur = existing;
+    } else if (Array.isArray(existing) && existing.length > 0 && isPlainStructObject(existing[existing.length - 1])) {
+      cur = existing[existing.length - 1] as StructObject;
+    } else {
+      const next: StructObject = {};
+      Object.defineProperty(cur, k, {
+        value: next,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      cur = next;
+    }
+  }
+  const leaf = segs[segs.length - 1];
+  Object.defineProperty(cur, leaf, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function parseTomlWeb(input: string): StructObject {
+  const root: StructObject = {};
+  let current: StructObject = root;
+  const rawLines = input.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+
+  let i = 0;
+  while (i < rawLines.length) {
+    const line = stripInlineComment(rawLines[i]).trim();
+    i++;
+    if (!line) continue;
+
+    // [[array_of_tables]]
+    if (line.startsWith('[[')) {
+      if (!line.endsWith(']]')) throw new Error(`Invalid TOML array table header: ${line}`);
+      const segs = parseTomlKeySegments(line.slice(2, -2));
+      let parent: StructObject = root;
+      for (let s = 0; s < segs.length - 1; s++) {
+        const seg = segs[s];
+        const existing = parent[seg];
+        if (isPlainStructObject(existing)) {
+          parent = existing;
+        } else if (Array.isArray(existing) && existing.length > 0 && isPlainStructObject(existing[existing.length - 1])) {
+          parent = existing[existing.length - 1] as StructObject;
+        } else {
+          const next: StructObject = {};
+          Object.defineProperty(parent, seg, { value: next, enumerable: true, writable: true, configurable: true });
+          parent = next;
+        }
+      }
+      const leaf = segs[segs.length - 1];
+      let arr = parent[leaf];
+      if (!Array.isArray(arr)) {
+        arr = [];
+        Object.defineProperty(parent, leaf, { value: arr, enumerable: true, writable: true, configurable: true });
+      }
+      const item: StructObject = {};
+      arr.push(item);
+      current = item;
+      continue;
+    }
+
+    // [section]
+    if (line.startsWith('[')) {
+      if (!line.endsWith(']')) throw new Error(`Invalid TOML table header: ${line}`);
+      const segs = parseTomlKeySegments(line.slice(1, -1));
+      let cur: StructObject = root;
+      for (const seg of segs) {
+        const existing = cur[seg];
+        if (isPlainStructObject(existing)) {
+          cur = existing;
+        } else if (Array.isArray(existing) && existing.length > 0 && isPlainStructObject(existing[existing.length - 1])) {
+          cur = existing[existing.length - 1] as StructObject;
+        } else {
+          const next: StructObject = {};
+          Object.defineProperty(cur, seg, { value: next, enumerable: true, writable: true, configurable: true });
+          cur = next;
+        }
+      }
+      current = cur;
+      continue;
+    }
+
+    // key = value (with multiline array continuation support)
+    const eqIdx = line.indexOf('=');
+    if (eqIdx < 0) {
+      throw new Error(`Invalid TOML statement (missing '='): ${line}`);
+    }
+    const keySegs = parseTomlKeySegments(line.slice(0, eqIdx));
+    let valPart = line.slice(eqIdx + 1).trim();
+    while (valPart.startsWith('[') && !valPart.endsWith(']') && i < rawLines.length) {
+      const cont = stripInlineComment(rawLines[i]).trim();
+      i++;
+      if (cont) valPart += ` ${cont}`;
+    }
+    setNestedObjectPath(current, keySegs, parseTomlValue(valPart));
+  }
+  return root;
+}
+
+function formatTomlKey(k: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k);
+}
+
+function formatTomlValue(val: StructValue): string {
+  if (val === null) return '""';
+  if (typeof val === 'boolean' || typeof val === 'number') return String(val);
+  if (typeof val === 'string') return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return `[${val.map((v) => formatTomlValue(v)).join(', ')}]`;
+  }
+  if (isPlainStructObject(val)) {
+    const entries = Object.keys(val).map((k) => `${formatTomlKey(k)} = ${formatTomlValue(val[k])}`);
+    return `{ ${entries.join(', ')} }`;
+  }
+  return '""';
+}
+
+function serializeTomlTable(obj: StructObject, prefix: string[]): string[] {
+  const scalarLines: string[] = [];
+  const subSectionBlocks: string[][] = [];
+
+  for (const k of Object.keys(obj)) {
+    const v = obj[k];
+    const fk = formatTomlKey(k);
+    if (isStructConflict(v)) {
+      const lLine = v.left === undefined ? '' : `${fk} = ${formatTomlValue(v.left)}`;
+      const rLine = v.right === undefined ? '' : `${fk} = ${formatTomlValue(v.right)}`;
+      scalarLines.push(
+        ['<<<<<<< LEFT', ...(lLine ? [lLine] : []), '=======', ...(rLine ? [rLine] : []), '>>>>>>> RIGHT'].join('\n'),
+      );
+    } else if (isPlainStructObject(v)) {
+      const nextPrefix = [...prefix, fk];
+      const header = `[${nextPrefix.join('.')}]`;
+      const body = serializeTomlTable(v, nextPrefix);
+      subSectionBlocks.push([header, ...body]);
+    } else if (Array.isArray(v) && v.length > 0 && v.every((el) => isPlainStructObject(el))) {
+      const nextPrefix = [...prefix, fk];
+      const header = `[[${nextPrefix.join('.')}]]`;
+      for (const el of v) {
+        subSectionBlocks.push([header, ...serializeTomlTable(el as StructObject, nextPrefix)]);
+      }
+    } else {
+      scalarLines.push(`${fk} = ${formatTomlValue(v)}`);
+    }
+  }
+
+  const out: string[] = [...scalarLines];
+  for (const blk of subSectionBlocks) {
+    if (out.length > 0) out.push('');
+    out.push(...blk);
+  }
+  return out;
+}
+
+// --- Pure-TS XML Tree Parser, 3-Way Structural Merger & Serializer ---
+
+interface XmlElementNode {
+  tag: string;
+  attrs: Record<string, string>;
+  text: string;
+  children: Array<XmlElementNode | XmlConflictNode>;
+}
+
+interface XmlConflictNode {
+  readonly __cleardiffXmlConflict: true;
+  readonly left: XmlElementNode | null;
+  readonly right: XmlElementNode | null;
+}
+
+function isXmlConflict(n: XmlElementNode | XmlConflictNode): n is XmlConflictNode {
+  return '__cleardiffXmlConflict' in n && n.__cleardiffXmlConflict === true;
+}
+
+function unescapeXmlText(s: string): string {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function escapeXmlText(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeXmlAttr(s: string): string {
+  return escapeXmlText(s).replace(/"/g, '&quot;');
+}
+
+function parseXmlWeb(input: string): { prolog: string; root: XmlElementNode } {
+  const src = input.trim();
+  if (!src.startsWith('<')) throw new Error('XML must start with <');
+  let pos = 0;
+  let prolog = '';
+
+  const skipWsAndComments = () => {
+    while (pos < src.length) {
+      while (pos < src.length && /\s/.test(src[pos])) pos++;
+      if (src.startsWith('<!--', pos)) {
+        const end = src.indexOf('-->', pos + 4);
+        if (end < 0) throw new Error('Unclosed XML comment');
+        pos = end + 3;
+      } else if (src.startsWith('<?', pos)) {
+        const end = src.indexOf('?>', pos + 2);
+        if (end < 0) throw new Error('Unclosed XML processing instruction');
+        if (!prolog && src.slice(pos, end + 2).toLowerCase().startsWith('<?xml')) {
+          prolog = src.slice(pos, end + 2);
+        }
+        pos = end + 2;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const parseElement = (): XmlElementNode => {
+    skipWsAndComments();
+    if (src[pos] !== '<' || src[pos + 1] === '/') {
+      throw new Error('Expected XML opening tag');
+    }
+    pos++;
+    const tagStart = pos;
+    while (pos < src.length && !/[\s/>]/.test(src[pos])) pos++;
+    const tag = src.slice(tagStart, pos);
+    if (!tag || !/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(tag)) {
+      throw new Error(`Invalid XML tag name: ${tag}`);
+    }
+
+    const attrs: Record<string, string> = {};
+    while (pos < src.length) {
+      while (pos < src.length && /\s/.test(src[pos])) pos++;
+      if (src.startsWith('/>', pos)) {
+        pos += 2;
+        return { tag, attrs, text: '', children: [] };
+      }
+      if (src[pos] === '>') {
+        pos++;
+        break;
+      }
+      const attrStart = pos;
+      while (pos < src.length && !/[\s=/>]/.test(src[pos])) pos++;
+      const attrName = src.slice(attrStart, pos);
+      if (!attrName) throw new Error(`Invalid XML attribute in <${tag}>`);
+      while (pos < src.length && /\s/.test(src[pos])) pos++;
+      if (src[pos] !== '=') throw new Error(`Missing '=' for XML attribute ${attrName}`);
+      pos++;
+      while (pos < src.length && /\s/.test(src[pos])) pos++;
+      const quote = src[pos];
+      if (quote !== '"' && quote !== "'") throw new Error(`Unquoted XML attribute ${attrName}`);
+      pos++;
+      const valStart = pos;
+      const valEnd = src.indexOf(quote, pos);
+      if (valEnd < 0) throw new Error(`Unclosed XML attribute ${attrName}`);
+      const attrVal = unescapeXmlText(src.slice(valStart, valEnd));
+      pos = valEnd + 1;
+      Object.defineProperty(attrs, attrName, {
+        value: attrVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+
+    const children: XmlElementNode[] = [];
+    let textAcc = '';
+    while (pos < src.length) {
+      if (src.startsWith('</', pos)) {
+        pos += 2;
+        const closeStart = pos;
+        while (pos < src.length && src[pos] !== '>') pos++;
+        if (pos >= src.length) throw new Error(`Unclosed closing tag for <${tag}>`);
+        const closeTag = src.slice(closeStart, pos).trim();
+        pos++;
+        if (closeTag !== tag) {
+          throw new Error(`Mismatched XML closing tag </${closeTag}> for <${tag}>`);
+        }
+        return { tag, attrs, text: textAcc.trim(), children };
+      }
+      if (src.startsWith('<!--', pos)) {
+        const end = src.indexOf('-->', pos + 4);
+        if (end < 0) throw new Error('Unclosed XML comment');
+        pos = end + 3;
+      } else if (src.startsWith('<![CDATA[', pos)) {
+        const end = src.indexOf(']]>', pos + 9);
+        if (end < 0) throw new Error('Unclosed XML CDATA');
+        textAcc += src.slice(pos + 9, end);
+        pos = end + 3;
+      } else if (src[pos] === '<') {
+        children.push(parseElement());
+      } else {
+        const nextLt = src.indexOf('<', pos);
+        if (nextLt < 0) throw new Error(`Unclosed XML element <${tag}>`);
+        textAcc += unescapeXmlText(src.slice(pos, nextLt));
+        pos = nextLt;
+      }
+    }
+    throw new Error(`Unclosed XML element <${tag}>`);
+  };
+
+  const root = parseElement();
+  skipWsAndComments();
+  if (pos < src.length) throw new Error('Unexpected trailing XML content');
+  return { prolog, root };
+}
+
+function xmlNodesEqual(a: XmlElementNode | null, b: XmlElementNode | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.tag !== b.tag || a.text !== b.text) return false;
+  const ka = Object.keys(a.attrs);
+  const kb = Object.keys(b.attrs);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (a.attrs[k] !== b.attrs[k]) return false;
+  }
+  if (a.children.length !== b.children.length) return false;
+  for (let i = 0; i < a.children.length; i++) {
+    const ca = a.children[i];
+    const cb = b.children[i];
+    if (isXmlConflict(ca) || isXmlConflict(cb)) return false;
+    if (!xmlNodesEqual(ca, cb)) return false;
+  }
+  return true;
+}
+
+function keyXmlChildren(children: Array<XmlElementNode | XmlConflictNode>): {
+  keys: string[];
+  map: Map<string, XmlElementNode>;
+} {
+  const elems = children.filter((c): c is XmlElementNode => !isXmlConflict(c));
+  const tagCounts = new Map<string, number>();
+  for (const el of elems) {
+    tagCounts.set(el.tag, (tagCounts.get(el.tag) ?? 0) + 1);
+  }
+  const tagSeq = new Map<string, number>();
+  const keys: string[] = [];
+  const map = new Map<string, XmlElementNode>();
+  for (const el of elems) {
+    const idVal = el.attrs.id ?? el.attrs.name ?? el.attrs.key;
+    let key: string;
+    if (idVal !== undefined && idVal !== '') {
+      key = `${el.tag}[@${el.attrs.id !== undefined ? 'id' : el.attrs.name !== undefined ? 'name' : 'key'}=${JSON.stringify(idVal)}]`;
+    } else if ((tagCounts.get(el.tag) ?? 0) === 1) {
+      key = el.tag;
+    } else {
+      const idx = tagSeq.get(el.tag) ?? 0;
+      tagSeq.set(el.tag, idx + 1);
+      key = `${el.tag}[${idx}]`;
+    }
+    if (!map.has(key)) {
+      keys.push(key);
+      map.set(key, el);
+    } else {
+      const uniq = `${key}#${keys.length}`;
+      keys.push(uniq);
+      map.set(uniq, el);
+    }
+  }
+  return { keys, map };
+}
+
+function serializeXmlNode(node: XmlElementNode | XmlConflictNode, indent = 0): string {
+  const pad = '  '.repeat(indent);
+  if (isXmlConflict(node)) {
+    const lXml = node.left ? serializeXmlNode(node.left, indent) : '';
+    const rXml = node.right ? serializeXmlNode(node.right, indent) : '';
+    return ['<<<<<<< LEFT', ...(lXml ? [lXml] : []), '=======', ...(rXml ? [rXml] : []), '>>>>>>> RIGHT'].join('\n');
+  }
+  const attrStr = Object.keys(node.attrs)
+    .map((k) => ` ${k}="${escapeXmlAttr(node.attrs[k])}"`)
+    .join('');
+  if (node.children.length === 0 && !node.text) {
+    return `${pad}<${node.tag}${attrStr}/>`;
+  }
+  if (node.children.length === 0) {
+    return `${pad}<${node.tag}${attrStr}>${escapeXmlText(node.text)}</${node.tag}>`;
+  }
+  const inner = node.children.map((ch) => serializeXmlNode(ch, indent + 1)).join('\n');
+  const textLine = node.text ? `\n${'  '.repeat(indent + 1)}${escapeXmlText(node.text)}` : '';
+  return `${pad}<${node.tag}${attrStr}>${textLine}\n${inner}\n${pad}</${node.tag}>`;
+}
+
+function mergeXmlElements(
+  left: XmlElementNode | null,
+  base: XmlElementNode | null,
+  right: XmlElementNode | null,
+  nodePath: string,
+  ctx: StructMergeCtx,
+): XmlElementNode | XmlConflictNode | null {
+  const lEqB = xmlNodesEqual(left, base);
+  const rEqB = xmlNodesEqual(right, base);
+  if (lEqB && rEqB) return base;
+  if (!lEqB && rEqB) {
+    ctx.autoMergedPaths++;
+    return left;
+  }
+  if (lEqB && !rEqB) {
+    ctx.autoMergedPaths++;
+    return right;
+  }
+  if (xmlNodesEqual(left, right)) {
+    ctx.autoMergedPaths++;
+    return left;
+  }
+
+  if (left && right && left.tag === right.tag) {
+    const baseAttrs = base?.attrs ?? {};
+    const attrKeys: string[] = [];
+    const seenAttr = new Set<string>();
+    for (const src of [baseAttrs, left.attrs, right.attrs]) {
+      for (const k of Object.keys(src)) {
+        if (!seenAttr.has(k)) {
+          seenAttr.add(k);
+          attrKeys.push(k);
+        }
+      }
+    }
+    const mergedAttrs: Record<string, string> = {};
+    let hasAttrConflict = false;
+    for (const k of attrKeys) {
+      const bv = Object.prototype.hasOwnProperty.call(baseAttrs, k) ? baseAttrs[k] : undefined;
+      const lv = Object.prototype.hasOwnProperty.call(left.attrs, k) ? left.attrs[k] : undefined;
+      const rv = Object.prototype.hasOwnProperty.call(right.attrs, k) ? right.attrs[k] : undefined;
+      if (lv === bv && rv === bv) {
+        if (bv !== undefined) mergedAttrs[k] = bv;
+      } else if (lv !== bv && rv === bv) {
+        ctx.autoMergedPaths++;
+        if (lv !== undefined) mergedAttrs[k] = lv;
+      } else if (lv === bv && rv !== bv) {
+        ctx.autoMergedPaths++;
+        if (rv !== undefined) mergedAttrs[k] = rv;
+      } else if (lv === rv) {
+        ctx.autoMergedPaths++;
+        if (lv !== undefined) mergedAttrs[k] = lv;
+      } else {
+        hasAttrConflict = true;
+        ctx.conflicts.push({
+          path: `${nodePath}/@${k}`,
+          baseValue: bv ?? null,
+          leftValue: lv ?? null,
+          rightValue: rv ?? null,
+          reason: '两侧对同一 XML 属性进行了不同修改 / Divergent edits on same XML attribute',
+        });
+      }
+    }
+    if (hasAttrConflict) {
+      return { __cleardiffXmlConflict: true, left, right };
+    }
+
+    // Merge text content
+    const bt = base?.text ?? '';
+    let mergedText = bt;
+    if (left.text === bt && right.text === bt) {
+      mergedText = bt;
+    } else if (left.text !== bt && right.text === bt) {
+      ctx.autoMergedPaths++;
+      mergedText = left.text;
+    } else if (left.text === bt && right.text !== bt) {
+      ctx.autoMergedPaths++;
+      mergedText = right.text;
+    } else if (left.text === right.text) {
+      ctx.autoMergedPaths++;
+      mergedText = left.text;
+    } else {
+      ctx.conflicts.push({
+        path: `${nodePath}/text()`,
+        baseValue: bt,
+        leftValue: left.text,
+        rightValue: right.text,
+        reason: '两侧对同一 XML 节点文本进行了不同修改 / Divergent edits on XML element text',
+      });
+      return { __cleardiffXmlConflict: true, left, right };
+    }
+
+    // Merge child elements key-order-independently
+    const bk = keyXmlChildren(base?.children ?? []);
+    const lk = keyXmlChildren(left.children);
+    const rk = keyXmlChildren(right.children);
+    const orderedChildKeys: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const list of [bk.keys, lk.keys, rk.keys]) {
+      for (const k of list) {
+        if (!seenKeys.has(k)) {
+          seenKeys.add(k);
+          orderedChildKeys.push(k);
+        }
+      }
+    }
+    const mergedChildren: Array<XmlElementNode | XmlConflictNode> = [];
+    for (const ck of orderedChildKeys) {
+      const res = mergeXmlElements(
+        lk.map.get(ck) ?? null,
+        bk.map.get(ck) ?? null,
+        rk.map.get(ck) ?? null,
+        `${nodePath}/${ck}`,
+        ctx,
+      );
+      if (res) mergedChildren.push(res);
+    }
+
+    return { tag: left.tag, attrs: mergedAttrs, text: mergedText, children: mergedChildren };
+  }
+
+  ctx.conflicts.push({
+    path: nodePath,
+    baseValue: base ? serializeXmlNode(base) : null,
+    leftValue: left ? serializeXmlNode(left) : null,
+    rightValue: right ? serializeXmlNode(right) : null,
+    reason: '两侧对同一 XML 节点进行了不兼容修改 / Incompatible concurrent edits on XML element',
+  });
+  return { __cleardiffXmlConflict: true, left, right };
+}
+
+function detectStructuredFormatWeb(
+  format: StructuredFormatWeb,
+  fileHint: string | null | undefined,
+  base: string,
+  left: string,
+  right: string,
+): 'json' | 'yaml' | 'xml' | 'toml' | null {
+  if (format !== 'auto') return format;
+  const hint = (fileHint || '').trim().toLowerCase();
+  if (hint.endsWith('.json') || hint.endsWith('.jsonc')) return 'json';
+  if (hint.endsWith('.yaml') || hint.endsWith('.yml')) return 'yaml';
+  if (
+    hint.endsWith('.xml') ||
+    hint.endsWith('.svg') ||
+    hint.endsWith('.plist') ||
+    hint.endsWith('.csproj') ||
+    hint.endsWith('.pom') ||
+    hint.endsWith('.xhtml')
+  ) {
+    return 'xml';
+  }
+  if (hint.endsWith('.toml')) return 'toml';
+
+  const sample = (base.trim() || left.trim() || right.trim());
+  if (!sample) return null;
+  if (sample.startsWith('{') || sample.startsWith('[')) {
+    try {
+      JSON.parse(sample);
+      return 'json';
+    } catch {
+      // fall through
+    }
+  }
+  if (sample.startsWith('<')) return 'xml';
+  const lines = sample.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  if (lines.some((l) => /^\[{1,2}[A-Za-z0-9_."'-]+\]{1,2}$/.test(l)) || lines.some((l) => /^[A-Za-z0-9_."'-]+\s*=/.test(l))) {
+    return 'toml';
+  }
+  if (lines.some((l) => /^[A-Za-z0-9_."'-]+\s*:(?:\s|$)/.test(l) || l.startsWith('- '))) {
+    return 'yaml';
+  }
+  return null;
+}
+
+function fallbackLineMergeStructured(
+  left: string,
+  base: string,
+  right: string,
+  formatLabel: string,
+): StructuredMergeResultWeb {
+  const lineRes = mergeThreeWayWeb(left, base, right);
+  const conflicts: StructuredMergeConflictWeb[] = lineRes.hunks
+    .filter((h) => h.kind === 'conflict')
+    .map((h) => ({
+      path: `line:${h.baseStart}`,
+      baseValue: h.baseLines.join('\n'),
+      leftValue: h.leftLines.join('\n'),
+      rightValue: h.rightLines.join('\n'),
+      reason: '行级三路合并冲突 / Line-based 3-way merge conflict',
+    }));
+  return {
+    format: formatLabel,
+    mergedText: lineRes.mergedText,
+    autoMergedPaths: lineRes.autoMergedCount,
+    conflictCount: lineRes.conflictCount,
+    conflicts,
+    usedStructuredEngine: false,
+  };
+}
+
+/**
+ * Performs tree-aware, key-order-independent 3-way semantic merge for JSON, YAML, XML,
+ * and TOML documents, matching `cleardiff_diff::StructuredMergeResult` DTO.
+ * Falls back gracefully to line-based 3-way merge on malformed or unsupported inputs.
+ */
+export function mergeThreeWayStructuredWeb(
+  left: string,
+  base: string,
+  right: string,
+  format: StructuredFormatWeb = 'auto',
+  fileHint?: string | null,
+): StructuredMergeResultWeb {
+  const detected = detectStructuredFormatWeb(format, fileHint, base, left, right);
+  if (!detected) {
+    return fallbackLineMergeStructured(left, base, right, 'text');
+  }
+
+  const ctx: StructMergeCtx = { autoMergedPaths: 0, conflicts: [] };
+
+  try {
+    if (detected === 'json') {
+      const bVal = JSON.parse(base) as StructValue;
+      const lVal = JSON.parse(left) as StructValue;
+      const rVal = JSON.parse(right) as StructValue;
+      const merged = mergeStructValues(lVal, bVal, rVal, '$', ctx);
+      const mergedText = merged === ABSENT ? '' : `${serializeJsonStruct(merged, 0)}\n`;
+      return {
+        format: 'json',
+        mergedText,
+        autoMergedPaths: ctx.autoMergedPaths,
+        conflictCount: ctx.conflicts.length,
+        conflicts: ctx.conflicts,
+        usedStructuredEngine: true,
+      };
+    }
+
+    if (detected === 'yaml') {
+      const bVal = parseYamlWeb(base);
+      const lVal = parseYamlWeb(left);
+      const rVal = parseYamlWeb(right);
+      const merged = mergeStructValues(lVal, bVal, rVal, '$', ctx);
+      const mergedText = merged === ABSENT ? '' : `${serializeYamlStruct(merged, 0)}\n`;
+      return {
+        format: 'yaml',
+        mergedText,
+        autoMergedPaths: ctx.autoMergedPaths,
+        conflictCount: ctx.conflicts.length,
+        conflicts: ctx.conflicts,
+        usedStructuredEngine: true,
+      };
+    }
+
+    if (detected === 'toml') {
+      const bVal = parseTomlWeb(base);
+      const lVal = parseTomlWeb(left);
+      const rVal = parseTomlWeb(right);
+      const merged = mergeStructValues(lVal, bVal, rVal, '$', ctx);
+      const mergedText =
+        merged !== ABSENT && isPlainStructObject(merged)
+          ? `${serializeTomlTable(merged, []).join('\n')}\n`
+          : '';
+      return {
+        format: 'toml',
+        mergedText,
+        autoMergedPaths: ctx.autoMergedPaths,
+        conflictCount: ctx.conflicts.length,
+        conflicts: ctx.conflicts,
+        usedStructuredEngine: true,
+      };
+    }
+
+    if (detected === 'xml') {
+      const bDoc = parseXmlWeb(base);
+      const lDoc = parseXmlWeb(left);
+      const rDoc = parseXmlWeb(right);
+      const merged = mergeXmlElements(lDoc.root, bDoc.root, rDoc.root, `/${bDoc.root.tag}`, ctx);
+      const prolog = lDoc.prolog || rDoc.prolog || bDoc.prolog;
+      const body = merged ? serializeXmlNode(merged, 0) : '';
+      const mergedText = prolog ? `${prolog}\n${body}\n` : `${body}\n`;
+      return {
+        format: 'xml',
+        mergedText,
+        autoMergedPaths: ctx.autoMergedPaths,
+        conflictCount: ctx.conflicts.length,
+        conflicts: ctx.conflicts,
+        usedStructuredEngine: true,
+      };
+    }
+  } catch {
+    return fallbackLineMergeStructured(left, base, right, detected);
+  }
+
+  return fallbackLineMergeStructured(left, base, right, detected);
+}
+
 // ---------- Standalone Side-by-Side Patch Visual Preview (B11) ----------
 
 export type PatchVisualFileStatus = 'added' | 'deleted' | 'modified' | 'renamed';

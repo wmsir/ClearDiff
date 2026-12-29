@@ -244,6 +244,7 @@ function installDesktopTauriShimScript() {
       diffPalette: {},
       fileFormatConverters: [],
       alignmentOverrides: [],
+      pdfRendererPath: '',
     },
   };
 
@@ -273,7 +274,7 @@ function installDesktopTauriShimScript() {
       switch (cmd) {
         case 'get_app_info_cmd':
           return {
-            version: '1.9.0',
+            version: '1.10.0',
             platform: 'windows',
             arch: 'x86_64',
             workspaceDir: 'C:\\cleardiff-e2e',
@@ -465,6 +466,108 @@ function installDesktopTauriShimScript() {
           };
         case 'cancel_scan_job_cmd':
           return true;
+        case 'merge_three_way_structured_cmd':
+          return {
+            format: args?.format && args.format !== 'auto' ? args.format : 'json',
+            mergedText: typeof args?.leftText === 'string' ? args.leftText : '{}',
+            autoMergedPaths: 2,
+            conflictCount: 1,
+            conflicts: [
+              {
+                path: '$.maxConnections',
+                baseValue: '100',
+                leftValue: '250',
+                rightValue: '500',
+                reason: 'Concurrent modification on scalar value',
+              },
+            ],
+            usedStructuredEngine: true,
+          };
+        case 'git_create_branch_cmd':
+          return {
+            ok: true,
+            summary: `Created branch ${args?.branchName ?? 'feature/new'}`,
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_switch_branch_cmd':
+          return {
+            ok: true,
+            summary: `Switched to branch ${args?.branchName ?? 'main'}`,
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_delete_branch_cmd':
+          return {
+            ok: true,
+            summary: `Deleted branch ${args?.branchName ?? 'feature/old'}`,
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_fetch_remote_cmd':
+          return {
+            ok: true,
+            summary: `Fetched ${args?.remote ?? 'origin'}`,
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_pull_remote_cmd':
+          return {
+            ok: true,
+            summary: `Pulled ${args?.remote ?? 'origin'}`,
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_push_remote_cmd':
+          return {
+            ok: true,
+            summary: `Pushed ${args?.remote ?? 'origin'}`,
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_merge_branch_cmd':
+          return {
+            ok: true,
+            summary: `Merged ${args?.targetRef ?? 'main'}`,
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_abort_merge_cmd':
+          return {
+            ok: true,
+            summary: 'Aborted in-progress merge',
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_cherry_pick_cmd':
+          return {
+            ok: true,
+            summary: `Cherry-picked ${args?.commitHash ?? 'HEAD'}`,
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'git_mark_conflict_resolved_cmd':
+          return {
+            ok: true,
+            summary: `Marked ${args?.relPath ?? ''} resolved`,
+            stdout: '',
+            stderr: '',
+            hasConflicts: false,
+          };
+        case 'set_enterprise_offline_policy_cmd':
+          return {
+            ok: true,
+            disabled: Boolean(args?.disabled),
+          };
         case 'list_portable_devices_cmd':
           return [];
         case 'watch_active_paths_cmd':
@@ -561,9 +664,9 @@ export async function createCleanPage(browser, baseUrl, viewport, options = {}) 
         contentType: 'application/json',
         headers: { 'access-control-allow-origin': '*' },
         body: JSON.stringify({
-          version: '1.9.0',
+          version: '1.10.0',
           notes: '',
-          pub_date: '2026-12-28T00:00:00Z',
+          pub_date: '2026-12-29T00:00:00Z',
           platforms: {},
         }),
       });

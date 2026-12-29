@@ -1,0 +1,63 @@
+id: cn.fwpt.ClearDiff
+runtime: org.gnome.Platform
+runtime-version: '46'
+sdk: org.gnome.Sdk
+command: ClearDiff
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --share=network
+  - --filesystem=host
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.kde.StatusNotifierWatcher
+modules:
+  - name: cleardiff
+    buildsystem: simple
+    build-commands:
+      - mkdir -p unpack
+      - |
+        DEB_FILE="$(ls ClearDiff_*.deb | head -n 1)"
+        ar x "$DEB_FILE" --output=unpack
+        tar -xf unpack/data.tar.* -C unpack
+      - install -Dm755 unpack/usr/bin/ClearDiff /app/bin/ClearDiff
+      - ln -s /app/bin/ClearDiff /app/bin/cleardiff
+      - |
+        for sz in 32x32 128x128 256x256; do
+          ICON_SRC="$(find unpack/usr/share/icons -path "*/${sz}/apps/*.png" | head -n 1 || true)"
+          if [ -n "$ICON_SRC" ]; then
+            install -Dm644 "$ICON_SRC" "/app/share/icons/hicolor/${sz}/apps/cn.fwpt.ClearDiff.png"
+          fi
+        done
+      - |
+        mkdir -p /app/share/applications
+        cat > /app/share/applications/cn.fwpt.ClearDiff.desktop <<'DESKTOP'
+        [Desktop Entry]
+        Type=Application
+        Name=ClearDiff
+        Name[zh_CN]=明镜比对 ClearDiff
+        Comment=Offline file, folder, table, hex, picture, registry, and Git compare & merge suite
+        Comment[zh_CN]=跨平台纯本地离线文件、目录、表格、十六进制、图片、注册表与 Git 对比合并工作台
+        Exec=ClearDiff %F
+        Icon=cn.fwpt.ClearDiff
+        Terminal=false
+        Categories=Development;Utility;
+        MimeType=text/x-diff;text/x-patch;application/x-cleardiff-snapshot;application/x-cleardiff-license;text/x-registry;
+        DESKTOP
+      - install -Dm644 cn.fwpt.ClearDiff.metainfo.xml /app/share/metainfo/cn.fwpt.ClearDiff.metainfo.xml
+    sources:
+      # Replace sha256 values with the published digests from:
+      # https://fwpt.cn/downloads/cleardiff/SHA256SUMS.txt
+      - type: file
+        only-arches:
+          - x86_64
+        url: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.10.0_amd64.deb
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      - type: file
+        only-arches:
+          - aarch64
+        url: https://fwpt.cn/downloads/cleardiff/ClearDiff_1.10.0_arm64.deb
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      - type: file
+        path: cn.fwpt.ClearDiff.metainfo.xml

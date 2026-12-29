@@ -1,0 +1,53 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: fwpt.ClearDiff
+PackageVersion: 1.10.0
+PackageLocale: en-US
+Publisher: fwpt.cn
+PublisherUrl: https://fwpt.cn/cleardiff.html
+PublisherSupportUrl: https://fwpt.cn/cleardiff.html#support
+PrivacyUrl: https://fwpt.cn/cleardiff-privacy.html
+Author: fwpt.cn
+PackageName: ClearDiff
+PackageUrl: https://fwpt.cn/cleardiff.html
+License: PolyForm Noncommercial License 1.0.0 / Commercial
+LicenseUrl: https://fwpt.cn/cleardiff-terms.html
+Copyright: Copyright (c) 2026 fwpt.cn. All rights reserved.
+ShortDescription: Cross-platform offline file, folder, table, hex, picture, registry, and Git compare & merge workbench.
+Description: >-
+  ClearDiff is a local-first, offline-capable comparison, synchronization, and
+  merge suite developed by fwpt.cn. It covers 12 professional workbenches
+  including Folder Compare, Folder Sync, 3-Way Folder Merge, Text Compare &
+  2-Way/3-Way Merge, Structured JSON/YAML/XML/TOML Semantic Merge, Standalone
+  Patch Review & Directory Apply, Spreadsheet/Excel/ODS/HTML Table Compare,
+  Hex Binary Compare & Find/Replace, Picture/PSD/HEIC Pixel Compare, Office &
+  PDF Visual Compare with local OCR, Windows Registry Compare, Git Workbench,
+  and 12-protocol Remote & Archive Compare, plus full headless CLI automation
+  and enterprise policy governance.
+Moniker: cleardiff
+Tags:
+  - diff
+  - compare
+  - merge
+  - folder-sync
+  - git
+  - hex
+  - spreadsheet
+  - pdf
+  - registry
+  - sftp
+  - offline
+ReleaseNotes: |-
+  ClearDiff v1.10.0 Highlights:
+  - SFTP multi-hop ProxyJump bastion tunneling, system ssh-agent authentication, and streaming remote range reads for large files.
+  - Built-in dependency-free Git packfile (.idx/.pack) delta reconstruction and full branch, fetch/pull/push, merge, cherry-pick, and conflict resolution workflows.
+  - Built-in offline PDF vector & text page rasterizer fallback and Photoshop PSD multi-layer alpha compositing.
+  - Tree-aware 3-way semantic merge for JSON, YAML, XML, and TOML with zero key-reordering conflicts.
+  - Excel formula cell in-place write-back and automatic merged-cell coordinate shifting on row/column insert or delete.
+  - Extended attributes (xattr) and Windows NTFS Alternate Data Streams (ADS) comparison, encrypted ZIP write-back, and in-place batch editing for .tar, .tar.gz, and .7z archives.
+  - Expanded headless CLI coverage (registry diff, ignored columns, alignment overrides, linked HTML folder reports, semantic merge, xattr) and visual enterprise offline policy configurator.
+ReleaseNotesUrl: https://fwpt.cn/cleardiff-changelog.html
+Documentations:
+  - DocumentLabel: Official Documentation
+    DocumentUrl: https://fwpt.cn/cleardiff-docs.html
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

@@ -107,6 +107,9 @@ pub struct FolderCompareOptions {
     /// Compare POSIX permission / executable bits on Unix platforms.
     #[serde(default)]
     pub compare_permissions: bool,
+    /// Compare file extended attributes (`xattr` on Unix/macOS) and NTFS Alternate Data Streams (`ADS` on Windows).
+    #[serde(default)]
+    pub compare_extended_attrs: bool,
     /// Compare symbolic links by their raw link targets without dereferencing unsafe loops.
     #[serde(default)]
     pub compare_symlinks: bool,
@@ -167,6 +170,7 @@ impl Default for FolderCompareOptions {
             modified_after_ms: None,
             modified_before_ms: None,
             compare_permissions: false,
+            compare_extended_attrs: false,
             compare_symlinks: false,
             archive_password: None,
             alignment_overrides: Vec::new(),
@@ -254,6 +258,15 @@ pub struct FolderEntryNode {
     /// records the shared normalized basename group while `name` carries the `[parent_dir]` suffix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duplicate_name_group: Option<String>,
+    /// True when `compare_extended_attrs` is enabled and local file extended attributes / ADS differ.
+    #[serde(default)]
+    pub extended_attr_diff: bool,
+    /// Sorted list of extended attribute / NTFS ADS names detected on the left local file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_extended_attrs: Vec<String>,
+    /// Sorted list of extended attribute / NTFS ADS names detected on the right local file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub right_extended_attrs: Vec<String>,
 }
 
 /// Convenient alias for callers referencing `FolderEntry`.
@@ -2110,6 +2123,10 @@ where
                 )
             });
 
+            let mut extended_attr_diff = false;
+            let mut left_extended_attrs: Vec<String> = Vec::new();
+            let mut right_extended_attrs: Vec<String> = Vec::new();
+
             let (mut status, mut detail, mut content_diff, metadata_diff_note) = match (l_opt, r_opt)
             {
                 (Some(l), Some(r)) => {
@@ -2175,7 +2192,7 @@ where
                             }
                             _ => !matches!(st, FolderDiffStatus::Same | FolderDiffStatus::Error),
                         };
-                        let meta_note = if opts.compare_permissions {
+                        let mut meta_note = if opts.compare_permissions {
                             compare_posix_permissions(&l.meta, &r.meta)
                         } else {
                             None
@@ -2189,17 +2206,68 @@ where
                                 None => Some(note.clone()),
                             };
                         }
+                        if opts.compare_extended_attrs
+                            && !l.meta.is_archive_entry
+                            && !r.meta.is_archive_entry
+                        {
+                            let l_xattr =
+                                crate::xattr::read_extended_attr_digest(Path::new(&l.meta.full_path))
+                                    .unwrap_or_default();
+                            let r_xattr =
+                                crate::xattr::read_extended_attr_digest(Path::new(&r.meta.full_path))
+                                    .unwrap_or_default();
+                            left_extended_attrs = l_xattr.names.clone();
+                            right_extended_attrs = r_xattr.names.clone();
+                            if l_xattr != r_xattr {
+                                extended_attr_diff = true;
+                                if st == FolderDiffStatus::Same {
+                                    st = FolderDiffStatus::Diff;
+                                }
+                                let xattr_note = format!(
+                                    "扩展属性不同 (左: {} 项, 右: {} 项) / Extended attributes differ (left: {}, right: {})",
+                                    l_xattr.names.len(),
+                                    r_xattr.names.len(),
+                                    l_xattr.names.len(),
+                                    r_xattr.names.len()
+                                );
+                                meta_note = match meta_note {
+                                    Some(existing) => Some(format!("{existing} · {xattr_note}")),
+                                    None => Some(xattr_note.clone()),
+                                };
+                                det = match det {
+                                    Some(existing) => Some(format!("{existing} · {xattr_note}")),
+                                    None => Some(xattr_note),
+                                };
+                            }
+                        }
                         (st, det, is_content_diff, meta_note)
                     }
                 }
-                (Some(_), None) => (FolderDiffStatus::LeftOrphan, None, false, None),
-                (None, Some(_)) => (FolderDiffStatus::RightOrphan, None, false, None),
+                (Some(l), None) => {
+                    if opts.compare_extended_attrs && !l.meta.is_dir && !l.meta.is_archive_entry {
+                        left_extended_attrs =
+                            crate::xattr::read_extended_attr_digest(Path::new(&l.meta.full_path))
+                                .map(|d| d.names)
+                                .unwrap_or_default();
+                    }
+                    (FolderDiffStatus::LeftOrphan, None, false, None)
+                }
+                (None, Some(r)) => {
+                    if opts.compare_extended_attrs && !r.meta.is_dir && !r.meta.is_archive_entry {
+                        right_extended_attrs =
+                            crate::xattr::read_extended_attr_digest(Path::new(&r.meta.full_path))
+                                .map(|d| d.names)
+                                .unwrap_or_default();
+                    }
+                    (FolderDiffStatus::RightOrphan, None, false, None)
+                }
                 (None, None) => unreachable!(),
             };
 
             if manually_ignored {
                 status = FolderDiffStatus::Same;
                 content_diff = false;
+                extended_attr_diff = false;
                 detail = Some("已手动忽略 / Manually ignored".into());
             }
 
@@ -2247,6 +2315,9 @@ where
                 manually_aligned: pair.manually_aligned,
                 manually_ignored,
                 duplicate_name_group: pair.duplicate_name_group.clone(),
+                extended_attr_diff,
+                left_extended_attrs,
+                right_extended_attrs,
             })
         })
         .collect::<CoreResult<Vec<FolderEntryNode>>>()?;

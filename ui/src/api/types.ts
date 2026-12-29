@@ -118,6 +118,7 @@ export interface AppPreferences {
   diffPalette?: DiffColorPalette;
   fileFormatConverters?: FileFormatConversionRule[];
   alignmentOverrides?: AlignmentOverridePref[];
+  pdfRendererPath?: string | null;
 }
 
 export type LicenseEdition = 'noncommercial' | 'proYearly' | 'proLifetime' | 'team' | 'enterprise';
@@ -229,6 +230,14 @@ export interface RemoteProfile {
   driveId?: string;
   apiEndpoint?: string;
   oauthClientId?: string;
+  sshProxyJump?: string;
+  sshUseAgent?: boolean;
+}
+
+export interface RemoteRangeChunk {
+  bytes: number[];
+  totalSize: number | null;
+  eof: boolean;
 }
 
 export interface RemoteSecret {
@@ -809,6 +818,25 @@ export interface ThreeWayMergeResult {
   autoMergedCount: number;
 }
 
+export type StructuredFormat = 'auto' | 'json' | 'yaml' | 'xml' | 'toml';
+
+export interface StructuredMergeConflict {
+  path: string;
+  baseValue: string | null;
+  leftValue: string | null;
+  rightValue: string | null;
+  reason: string;
+}
+
+export interface StructuredMergeResult {
+  format: string;
+  mergedText: string;
+  autoMergedPaths: number;
+  conflictCount: number;
+  conflicts: StructuredMergeConflict[];
+  usedStructuredEngine: boolean;
+}
+
 export type TwoWayMergeHunkKind = 'equal' | 'leftOnly' | 'rightOnly' | 'modified';
 export type TwoWayMergeChoice =
   | 'autoEqual'
@@ -914,6 +942,7 @@ export interface FolderCompareOptions {
   modifiedAfterMs?: number | null;
   modifiedBeforeMs?: number | null;
   comparePermissions?: boolean;
+  compareExtendedAttrs?: boolean;
   compareSymlinks?: boolean;
   archivePassword?: string | null;
   alignmentOverrides?: AlignmentOverrideRule[];
@@ -1005,6 +1034,9 @@ export interface FolderEntryNode {
   manuallyAligned?: boolean;
   manuallyIgnored?: boolean;
   duplicateNameGroup?: string | null;
+  extendedAttrDiff?: boolean;
+  leftExtendedAttrs?: string[];
+  rightExtendedAttrs?: string[];
 }
 
 export interface LinkedHtmlReportResult {
@@ -1720,6 +1752,14 @@ export interface GitCommitResult {
   amended: boolean;
 }
 
+export interface GitActionResult {
+  ok: boolean;
+  summary: string;
+  stdout: string;
+  stderr: string;
+  hasConflicts: boolean;
+}
+
 export interface GitSubmoduleStatus {
   path: string;
   commitHash: string;
@@ -1840,7 +1880,9 @@ export interface PdfDocumentInfo {
 export type PdfRenderBackend =
   | 'pdftoppm'
   | 'mutool'
+  | 'ghostscript'
   | 'macOsQuickLook'
+  | 'custom'
   | 'builtinVectorFallback';
 
 export interface RenderedPdfPage {
@@ -1854,6 +1896,7 @@ export interface RenderedPdfPage {
   mimeType: string;
   dataUrl: string;
   backend: PdfRenderBackend;
+  renderer?: string;
   hasTextLayer: boolean;
   imageCount: number;
   textPreview: string;
@@ -1866,6 +1909,7 @@ export interface PdfPageVisualDiff {
   rightPageCount: number;
   left: RenderedPdfPage | null;
   right: RenderedPdfPage | null;
+  renderer?: string;
   dimensionsMatch: boolean;
   visualIdentical: boolean;
   textIdentical: boolean;

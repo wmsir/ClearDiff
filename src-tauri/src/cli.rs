@@ -18,24 +18,25 @@ use std::path::{Component, Path, PathBuf};
 use cleardiff_core::encoding::MAX_TEXT_FILE_BYTES;
 use cleardiff_core::{
     apply_document_extraction_with_options, atomic_write_bytes, clean_display_path,
-    decode_bytes_raw, detect_language_from_path, detect_session_kind, document_format_of_path,
-    install_license, load_enterprise_policy, load_license_status, read_text_file,
-    read_text_file_with_options, resolve_user_path, run_local_ocr_on_image, run_local_ocr_on_pdf,
-    validate_path, DocumentExtractOptions, EffectivePolicyDto, LineEnding, OcrOptions, SessionKind,
-    SessionStoreData, TextFileDocument, TextReadOptions,
+    compare_registry_sources, decode_bytes_raw, detect_language_from_path, detect_session_kind,
+    document_format_of_path, install_license, is_live_registry_path, load_enterprise_policy,
+    load_license_status, read_text_file, read_text_file_with_options, resolve_user_path,
+    run_local_ocr_on_image, run_local_ocr_on_pdf, validate_path, DocumentExtractOptions,
+    EffectivePolicyDto, LineEnding, OcrOptions, RegDiffStatus, SessionKind, SessionStoreData,
+    TextFileDocument, TextReadOptions,
 };
 use cleardiff_diff::{
     apply_patch_text, apply_patch_to_directory, compare_semantic, diff_texts,
-    export_text_diff_html, export_unified_patch, merge_three_way, DiffAlgorithmKind, DiffRowKind,
-    DirectoryPatchAction, MergeHunkKind, PatchApplyOptions, SemanticChangeKind, TextDiffOptions,
-    WhitespaceRule,
+    export_text_diff_html, export_unified_patch, merge_three_way, merge_three_way_structured,
+    DiffAlgorithmKind, DiffRowKind, DirectoryPatchAction, MergeHunkKind, PatchApplyOptions,
+    SemanticChangeKind, StructuredFormat, TextDiffOptions, WhitespaceRule,
 };
 use cleardiff_fs::{
     compare_folders, compare_folders_three_way, execute_folder_merge_with_options,
     execute_folder_sync_with_options, export_folder_diff_csv, export_folder_diff_html,
-    list_portable_devices, plan_folder_sync, save_folder_snapshot, CompareCriteria,
-    FolderCompareOptions, FolderCompareResult, FolderDiffStatus, FolderMergeAction, SyncActionKind,
-    SyncPreset,
+    export_linked_folder_html_report, list_portable_devices, plan_folder_sync,
+    save_folder_snapshot, AlignmentOverrideRule, CompareCriteria, FolderCompareOptions,
+    FolderCompareResult, FolderDiffStatus, FolderMergeAction, SyncActionKind, SyncPreset,
 };
 use cleardiff_git::{
     compare_git_refs, compare_git_refs_merge_base, export_git_diff_html, export_git_diff_patch,
@@ -67,6 +68,7 @@ pub enum CliKind {
     Hex,
     Picture,
     Git,
+    Registry,
     Info,
 }
 
@@ -81,9 +83,10 @@ impl CliKind {
             "hex" | "binary" | "bin" => Ok(Self::Hex),
             "picture" | "image" | "img" => Ok(Self::Picture),
             "git" => Ok(Self::Git),
+            "registry" | "reg" => Ok(Self::Registry),
             "version" | "audio" | "mp3" | "info" | "metadata" => Ok(Self::Info),
             other => Err(format!(
-                "unknown --kind '{other}' (expected text|document|semantic|folder|table|hex|picture|git|version|audio)"
+                "unknown --kind '{other}' (expected text|document|semantic|folder|table|hex|picture|git|registry|version|audio)"
             )),
         }
     }
@@ -96,8 +99,8 @@ impl CliKind {
             SessionKind::TextCompare
             | SessionKind::TextMerge
             | SessionKind::PatchApply
-            | SessionKind::RegistryCompare
             | SessionKind::TextEdit => Self::Text,
+            SessionKind::RegistryCompare => Self::Registry,
             SessionKind::TableCompare => Self::Table,
             SessionKind::HexCompare => Self::Hex,
             SessionKind::PictureCompare => Self::Picture,
@@ -115,6 +118,7 @@ impl CliKind {
             Self::Hex => "hex",
             Self::Picture => "picture",
             Self::Git => "git",
+            Self::Registry => "registry",
             Self::Info => "info",
         }
     }
@@ -434,8 +438,22 @@ pub struct CliOptions {
     pub sync_preset: Option<String>,
     /// Headless 3-way merge (`<left> <base> <right>` -> `--output <path>`).
     pub merge: bool,
+    /// Use tree-aware structured 3-way semantic merge (JSON/YAML/XML/TOML) with `--merge`.
+    pub semantic_merge: bool,
     /// Conflict resolution strategy for headless `--merge` (`markers|ours|theirs|fail`).
     pub conflict_policy: Option<String>,
+    /// 1-based inclusive text column ranges to ignore (`--ignore-columns 1-23,80-100`).
+    pub ignore_columns: Vec<(usize, usize)>,
+    /// Folder alignment rewrite rules (`--alignment-override <left=>right>`, repeatable).
+    pub alignment_overrides: Vec<AlignmentOverrideRule>,
+    /// Flatten directory hierarchy during folder compare (`--ignore-folder-structure`).
+    pub ignore_folder_structure: bool,
+    /// Compare file extended attributes / NTFS ADS during folder compare (`--compare-xattr`).
+    pub compare_xattr: bool,
+    /// Sort table rows deterministically before diffing (`--sort-before-compare`).
+    pub sort_before_compare: bool,
+    /// Export linked drill-down HTML report bundle for folder compare (`--linked-html <out.html>`).
+    pub linked_html: Option<String>,
     /// Headless patch apply (`--apply-patch` `<patchFile>` `<targetFile>`).
     pub apply_patch: bool,
     pub output: Option<String>,
@@ -470,8 +488,10 @@ const HEADLESS_FLAGS: &[&str] = &[
     "--report",
     "-o",
     "--format",
+    "--linked-html",
     "--sync",
     "--merge",
+    "--semantic-merge",
     "--apply-patch",
     "--script",
     "--session",
@@ -517,6 +537,63 @@ fn split_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_ignore_columns(raw: &str) -> Result<Vec<(usize, usize)>, String> {
+    let mut out = Vec::new();
+    for part in split_list(raw) {
+        if let Some((a_raw, b_raw)) = part.split_once('-') {
+            let start = a_raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --ignore-columns range '{part}'"))?;
+            let end = b_raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --ignore-columns range '{part}'"))?;
+            if start == 0 || end < start {
+                return Err(format!(
+                    "invalid --ignore-columns range '{part}' (expected 1-based start-end with start <= end)"
+                ));
+            }
+            out.push((start, end));
+        } else {
+            let col = part
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --ignore-columns value '{part}'"))?;
+            if col == 0 {
+                return Err(format!(
+                    "invalid --ignore-columns value '{part}' (columns are 1-based)"
+                ));
+            }
+            out.push((col, col));
+        }
+    }
+    if out.is_empty() {
+        return Err("--ignore-columns requires at least one range (e.g. 1-23,80-100)".into());
+    }
+    Ok(out)
+}
+
+fn parse_alignment_override(raw: &str) -> Result<AlignmentOverrideRule, String> {
+    let Some((left_raw, right_raw)) = raw.split_once("=>") else {
+        return Err(format!(
+            "invalid --alignment-override '{raw}' (expected <leftPattern>=><rightPattern>)"
+        ));
+    };
+    let left_pattern = left_raw.trim().to_string();
+    let right_pattern = right_raw.trim().to_string();
+    if left_pattern.is_empty() || right_pattern.is_empty() {
+        return Err(format!(
+            "invalid --alignment-override '{raw}' (both left and right patterns are required)"
+        ));
+    }
+    Ok(AlignmentOverrideRule {
+        left_pattern,
+        right_pattern,
+        enabled: true,
+    })
+}
+
 /// Parses headless arguments (excluding argv[0]).
 pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
@@ -557,7 +634,21 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             "--pdf-password" => opts.pdf_password = Some(take_value("--pdf-password")?),
             "--sync" => opts.sync_preset = Some(take_value("--sync")?),
             "--merge" => opts.merge = true,
+            "--semantic-merge" => opts.semantic_merge = true,
             "--conflict-policy" => opts.conflict_policy = Some(take_value("--conflict-policy")?),
+            "--ignore-columns" => {
+                let raw_cols = take_value("--ignore-columns")?;
+                opts.ignore_columns.extend(parse_ignore_columns(&raw_cols)?);
+            }
+            "--alignment-override" => {
+                let raw_ovr = take_value("--alignment-override")?;
+                opts.alignment_overrides
+                    .push(parse_alignment_override(&raw_ovr)?);
+            }
+            "--ignore-folder-structure" => opts.ignore_folder_structure = true,
+            "--compare-xattr" => opts.compare_xattr = true,
+            "--sort-before-compare" => opts.sort_before_compare = true,
+            "--linked-html" => opts.linked_html = Some(take_value("--linked-html")?),
             "--apply-patch" => opts.apply_patch = true,
             "--output" => opts.output = Some(take_value("--output")?),
             "--fuzz" => {
@@ -1188,21 +1279,23 @@ fn format_folder_compare_outcome(
 
 fn build_folder_compare_options(
     rules: &Rules,
-    include: &[String],
-    exclude: &[String],
+    opts_cli: &CliOptions,
 ) -> FolderCompareOptions {
     let mut opts = FolderCompareOptions {
         text_rules: rules.text.clone(),
+        alignment_overrides: opts_cli.alignment_overrides.clone(),
+        ignore_folder_structure: opts_cli.ignore_folder_structure,
+        compare_extended_attrs: opts_cli.compare_xattr,
         ..Default::default()
     };
     if let Some(c) = rules.criteria {
         opts.criteria = c;
     }
-    if !include.is_empty() {
-        opts.include_masks = include.to_vec();
+    if !opts_cli.include.is_empty() {
+        opts.include_masks = opts_cli.include.clone();
     }
-    if !exclude.is_empty() {
-        opts.exclude_masks.extend(exclude.iter().cloned());
+    if !opts_cli.exclude.is_empty() {
+        opts.exclude_masks.extend(opts_cli.exclude.iter().cloned());
     }
     opts
 }
@@ -1211,18 +1304,13 @@ fn run_folder(
     left: &Path,
     right: &Path,
     rules: &Rules,
-    include: &[String],
-    exclude: &[String],
+    cli_opts: &CliOptions,
     format: Option<ReportFormat>,
-) -> Result<CompareRunOutput, String> {
-    let opts = build_folder_compare_options(rules, include, exclude);
+) -> Result<(CompareRunOutput, FolderCompareResult), String> {
+    let opts = build_folder_compare_options(rules, cli_opts);
     let result = compare_folders(left, right, &opts).map_err(|e| e.to_string())?;
-    Ok(format_folder_compare_outcome(
-        &display(left),
-        &display(right),
-        &result,
-        format,
-    ))
+    let outcome = format_folder_compare_outcome(&display(left), &display(right), &result, format);
+    Ok((outcome, result))
 }
 
 fn is_binary_spreadsheet(path: &Path) -> bool {
@@ -1238,6 +1326,7 @@ fn run_table(
     left_label: &str,
     right_label: &str,
     rules: &Rules,
+    sort_before_compare: bool,
     format: Option<ReportFormat>,
 ) -> Result<CompareRunOutput, String> {
     let opts = TableCompareOptions {
@@ -1245,6 +1334,7 @@ fn run_table(
         ignore_whitespace: rules.text.whitespace != WhitespaceRule::Exact,
         numeric_tolerance: rules.tolerance,
         key_columns: rules.key_columns.clone(),
+        sort_before_compare,
         ..Default::default()
     };
     let result = compare_table_files(left, right, &opts).map_err(|e| e.to_string())?;
@@ -1599,6 +1689,168 @@ fn run_git(
     })
 }
 
+fn reg_diff_status_label(status: RegDiffStatus) -> &'static str {
+    match status {
+        RegDiffStatus::Equal => "equal",
+        RegDiffStatus::Modified => "modified",
+        RegDiffStatus::LeftOnly => "leftOnly",
+        RegDiffStatus::RightOnly => "rightOnly",
+    }
+}
+
+fn run_registry(
+    left_source: &str,
+    right_source: &str,
+    left_label: &str,
+    right_label: &str,
+    format: Option<ReportFormat>,
+) -> Result<CompareRunOutput, String> {
+    let res = compare_registry_sources(left_source, right_source, 4).map_err(|e| e.to_string())?;
+    let identical = res.modified_values + res.left_only_values + res.right_only_values == 0;
+    let summary = format!(
+        "{} key(s) ({} differing): {} equal, {} modified, {} left-only, {} right-only value(s)",
+        res.total_keys,
+        res.diff_keys,
+        res.equal_values,
+        res.modified_values,
+        res.left_only_values,
+        res.right_only_values
+    );
+    let mut findings = Vec::new();
+    if format.is_some_and(ReportFormat::is_structured) {
+        for row in res
+            .rows
+            .iter()
+            .filter(|r| r.status != RegDiffStatus::Equal)
+            .take(MAX_STRUCTURED_FINDINGS)
+        {
+            let st = reg_diff_status_label(row.status);
+            let l_disp = row
+                .left
+                .as_ref()
+                .map(|v| format!("{}:{}", v.value_type.reg_type_name(), v.data_display))
+                .unwrap_or_else(|| "-".into());
+            let r_disp = row
+                .right
+                .as_ref()
+                .map(|v| format!("{}:{}", v.value_type.reg_type_name(), v.data_display))
+                .unwrap_or_else(|| "-".into());
+            findings.push(CliFinding {
+                rule_id: format!("cleardiff.registry.{st}"),
+                level: "warning".into(),
+                path: row.key_path.clone(),
+                line: None,
+                message: format!("\"{}\" ({st}): {l_disp} -> {r_disp}", row.value_name),
+            });
+        }
+    }
+    let diff_rows: Vec<Vec<String>> = res
+        .rows
+        .iter()
+        .filter(|r| r.status != RegDiffStatus::Equal)
+        .map(|row| {
+            let l_type = row
+                .left
+                .as_ref()
+                .map(|v| v.value_type.reg_type_name().to_string())
+                .unwrap_or_default();
+            let l_data = row
+                .left
+                .as_ref()
+                .map(|v| v.data_display.clone())
+                .unwrap_or_default();
+            let r_type = row
+                .right
+                .as_ref()
+                .map(|v| v.value_type.reg_type_name().to_string())
+                .unwrap_or_default();
+            let r_data = row
+                .right
+                .as_ref()
+                .map(|v| v.data_display.clone())
+                .unwrap_or_default();
+            vec![
+                reg_diff_status_label(row.status).into(),
+                row.key_path.clone(),
+                row.value_name.clone(),
+                if l_type.is_empty() {
+                    String::new()
+                } else {
+                    format!("{l_type}: {l_data}")
+                },
+                if r_type.is_empty() {
+                    String::new()
+                } else {
+                    format!("{r_type}: {r_data}")
+                },
+            ]
+        })
+        .collect();
+    let report = match format {
+        None | Some(ReportFormat::Json | ReportFormat::Junit | ReportFormat::Sarif) => None,
+        Some(ReportFormat::Html) => Some(simple_html(
+            &format!("ClearDiff Registry Report: {left_label} ⇄ {right_label}"),
+            &summary,
+            &["Status", "Key Path", "Value Name", "Left", "Right"],
+            &diff_rows,
+        )),
+        Some(ReportFormat::Csv) => {
+            let mut out = csv_row(&[
+                "status".into(),
+                "key_path".into(),
+                "value_name".into(),
+                "left_type".into(),
+                "left_data".into(),
+                "right_type".into(),
+                "right_data".into(),
+            ]);
+            for row in res.rows.iter().filter(|r| r.status != RegDiffStatus::Equal) {
+                out.push_str(&csv_row(&[
+                    reg_diff_status_label(row.status).into(),
+                    row.key_path.clone(),
+                    row.value_name.clone(),
+                    row.left
+                        .as_ref()
+                        .map(|v| v.value_type.reg_type_name().into())
+                        .unwrap_or_default(),
+                    row.left
+                        .as_ref()
+                        .map(|v| v.data_display.clone())
+                        .unwrap_or_default(),
+                    row.right
+                        .as_ref()
+                        .map(|v| v.value_type.reg_type_name().into())
+                        .unwrap_or_default(),
+                    row.right
+                        .as_ref()
+                        .map(|v| v.data_display.clone())
+                        .unwrap_or_default(),
+                ]));
+            }
+            Some(out)
+        }
+        Some(ReportFormat::Patch) => {
+            let mut out = format!(
+                "# ClearDiff Registry Diff\n# Left:  {left_label}\n# Right: {right_label}\n# Summary: {summary}\n"
+            );
+            for row in &diff_rows {
+                let _ = writeln!(
+                    out,
+                    "[{}] [{}] \"{}\" | {} -> {}",
+                    row[0], row[1], row[2], row[3], row[4]
+                );
+            }
+            Some(out)
+        }
+    };
+    Ok(CompareRunOutput {
+        identical,
+        summary,
+        report,
+        findings,
+    })
+}
+
 fn parse_sync_preset(raw: &str) -> Result<SyncPreset, String> {
     match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
         "update-lr" | "update-left-to-right" | "lr" => Ok(SyncPreset::UpdateLeftToRight),
@@ -1620,8 +1872,11 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     }
     let preset_raw = opts.sync_preset.as_deref().unwrap_or("update-lr");
     let preset = parse_sync_preset(preset_raw)?;
-    let rules = parse_rules(&opts.rules)?;
-    let cmp_opts = build_folder_compare_options(&rules, &opts.include, &opts.exclude);
+    let mut rules = parse_rules(&opts.rules)?;
+    if !opts.ignore_columns.is_empty() {
+        rules.text.ignore_columns.extend(opts.ignore_columns.iter().copied());
+    }
+    let cmp_opts = build_folder_compare_options(&rules, opts);
     let left_raw = &opts.positional[0];
     let right_raw = &opts.positional[1];
     let policy = load_enterprise_policy();
@@ -1753,8 +2008,46 @@ pub fn run_headless_sync(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     })
 }
 
+fn resolve_conflict_markers(text: &str, take_left: bool) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Normal,
+        InLeft,
+        InRight,
+    }
+    let mut state = State::Normal;
+    let mut out: Vec<&str> = Vec::new();
+    for line in text.split('\n') {
+        let trimmed = line.trim_end_matches('\r');
+        match state {
+            State::Normal => {
+                if trimmed.starts_with("<<<<<<< ") {
+                    state = State::InLeft;
+                } else {
+                    out.push(line);
+                }
+            }
+            State::InLeft => {
+                if trimmed == "=======" {
+                    state = State::InRight;
+                } else if take_left {
+                    out.push(line);
+                }
+            }
+            State::InRight => {
+                if trimmed.starts_with(">>>>>>> ") {
+                    state = State::Normal;
+                } else if !take_left {
+                    out.push(line);
+                }
+            }
+        }
+    }
+    out.join("\n")
+}
+
 /// Executes headless 3-way merge for either text files or directories
-/// (`--merge <left> <base> <right> --output <out> [--conflict-policy markers|ours|theirs|fail]`).
+/// (`--merge [--semantic-merge] <left> <base> <right> --output <out> [--conflict-policy markers|ours|theirs|fail]`).
 pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     if opts.positional.len() < 3 {
         return Err("--merge expects <left> <base> <right> (plus --output <path>)".into());
@@ -1781,20 +2074,11 @@ pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
     }
 
     if left.is_dir() && base.is_dir() && right.is_dir() {
-        let rules = parse_rules(&opts.rules)?;
-        let mut cmp_opts = FolderCompareOptions {
-            text_rules: rules.text.clone(),
-            ..Default::default()
-        };
-        if let Some(c) = rules.criteria {
-            cmp_opts.criteria = c;
+        let mut rules = parse_rules(&opts.rules)?;
+        if !opts.ignore_columns.is_empty() {
+            rules.text.ignore_columns.extend(opts.ignore_columns.iter().copied());
         }
-        if !opts.include.is_empty() {
-            cmp_opts.include_masks = opts.include.clone();
-        }
-        if !opts.exclude.is_empty() {
-            cmp_opts.exclude_masks.extend(opts.exclude.iter().cloned());
-        }
+        let cmp_opts = build_folder_compare_options(&rules, opts);
         let mut plan = compare_folders_three_way(&left, &base, &right, &cmp_opts)
             .map_err(|e| e.to_string())?;
         for entry in &mut plan.entries {
@@ -1847,10 +2131,60 @@ pub fn run_headless_merge(opts: &CliOptions) -> Result<HeadlessOutcome, String> 
         });
     }
 
-    // 3-way text file merge
+    // 3-way text file merge (structured semantic AST merge when --semantic-merge is enabled)
     let l_txt = read_text(&left)?;
     let b_txt = read_text(&base)?;
     let r_txt = read_text(&right)?;
+    if opts.semantic_merge {
+        let hint = display(&left);
+        let res = merge_three_way_structured(
+            &l_txt,
+            &b_txt,
+            &r_txt,
+            StructuredFormat::Auto,
+            Some(&hint),
+        )
+        .map_err(|e| e.to_string())?;
+        if policy_mode == "fail" && res.conflict_count > 0 {
+            return Err(format!(
+                "semantic merge aborted: {} conflict(s) found",
+                res.conflict_count
+            ));
+        }
+        let final_text = if res.conflict_count > 0 && policy_mode == "ours" {
+            resolve_conflict_markers(&res.merged_text, true)
+        } else if res.conflict_count > 0 && policy_mode == "theirs" {
+            resolve_conflict_markers(&res.merged_text, false)
+        } else {
+            res.merged_text
+        };
+        if !opts.dry_run {
+            if out_raw == "-" {
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(final_text.as_bytes());
+                let _ = stdout.flush();
+            } else {
+                atomic_write_bytes(&out, final_text.as_bytes())
+                    .map_err(|e| format!("{out_raw}: {e}"))?;
+            }
+        }
+        let clean = res.conflict_count == 0 || matches!(policy_mode.as_str(), "ours" | "theirs");
+        return Ok(HeadlessOutcome {
+            identical: clean,
+            summary: format!(
+                "[merge-semantic] format={}, structured={}, auto-merged={}, conflicts={} (policy={policy_mode})",
+                res.format,
+                res.used_structured_engine,
+                res.auto_merged_paths,
+                res.conflict_count
+            ),
+            report: Some(if out_raw == "-" {
+                "-".into()
+            } else {
+                display(&out)
+            }),
+        });
+    }
     let merged = merge_three_way(&l_txt, &b_txt, &r_txt);
     let mut conflicts = 0usize;
     let mut out_lines: Vec<String> = Vec::new();
@@ -2881,7 +3215,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     if opts.sync_preset.is_some() {
         return run_headless_sync(opts);
     }
-    if opts.merge {
+    if opts.merge || opts.semantic_merge {
         return run_headless_merge(opts);
     }
     if opts.apply_patch {
@@ -2892,9 +3226,16 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     }
     let left_raw = &opts.positional[0];
     let right_raw = &opts.positional[1];
-    let rules = parse_rules(&opts.rules)?;
+    let mut rules = parse_rules(&opts.rules)?;
+    if !opts.ignore_columns.is_empty() {
+        rules
+            .text
+            .ignore_columns
+            .extend(opts.ignore_columns.iter().copied());
+    }
     let format = resolve_report_format(opts)?;
     let has_remote = is_remote_uri(left_raw) || is_remote_uri(right_raw);
+    let mut linked_written: Option<String> = None;
 
     let (kind, left_label, right_label, run_out) = if has_remote {
         let (ws, portable) = default_cli_workspace_info();
@@ -2910,12 +3251,21 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         if kind == CliKind::Git {
             return Err("--kind git does not accept remote:// URIs".into());
         }
+        if opts.linked_html.is_some() && kind != CliKind::Folder {
+            return Err("--linked-html is only supported for folder comparisons".into());
+        }
         let out = if kind == CliKind::Folder {
             let left_src = resolve_cli_side_source(left_raw, &ws, portable, &policy)?;
             let right_src = resolve_cli_side_source(right_raw, &ws, portable, &policy)?;
-            let folder_opts = build_folder_compare_options(&rules, &opts.include, &opts.exclude);
+            let folder_opts = build_folder_compare_options(&rules, opts);
             let cmp =
                 compare_sides_with_remote_cancellable(left_src, right_src, &folder_opts, None, None)?;
+            if let Some(ref linked_raw) = opts.linked_html {
+                let linked_out = resolve_cli_path(linked_raw)?;
+                let linked_res = export_linked_folder_html_report(&cmp, &linked_out, "en", 200)
+                    .map_err(|e| e.to_string())?;
+                linked_written = Some(linked_res.index_html_path);
+            }
             format_folder_compare_outcome(left_raw, right_raw, &cmp, format)
         } else {
             let l_mat = materialize_cli_side(left_raw, &ws, portable, &policy)?;
@@ -2954,6 +3304,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                     left_raw,
                     right_raw,
                     &rules,
+                    opts.sort_before_compare,
                     format,
                 )?,
                 CliKind::Hex => {
@@ -2967,6 +3318,11 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
                     &rules,
                     format,
                 )?,
+                CliKind::Registry => {
+                    let l_s = display(l_mat.as_path());
+                    let r_s = display(r_mat.as_path());
+                    run_registry(&l_s, &r_s, left_raw, right_raw, format)?
+                }
                 CliKind::Info => {
                     run_file_info(l_mat.as_path(), r_mat.as_path(), left_raw, right_raw, format)?
                 }
@@ -2975,86 +3331,129 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
         };
         (kind, left_raw.to_string(), right_raw.to_string(), out)
     } else {
-        let left: PathBuf = resolve_cli_path(left_raw)?;
+        let is_reg_hint = |raw: &str| {
+            crate::shell_integration::is_reg_file_path(raw) || is_live_registry_path(raw)
+        };
         let kind = if opts.semantic {
             CliKind::Semantic
         } else {
             match &opts.kind {
                 Some(k) => CliKind::parse(k)?,
                 None => {
-                    let r = resolve_cli_path(right_raw)?;
-                    if opts.rich_doc
-                        || document_format_of_path(&left).is_some()
-                        || document_format_of_path(&r).is_some()
-                    {
-                        CliKind::Document
-                    } else if is_version_or_audio_path(&left) && is_version_or_audio_path(&r) {
-                        CliKind::Info
+                    if is_reg_hint(left_raw) && is_reg_hint(right_raw) {
+                        CliKind::Registry
                     } else {
-                        CliKind::from_session(detect_session_kind(&left, &r, None))
+                        let l = resolve_cli_path(left_raw)?;
+                        let r = resolve_cli_path(right_raw)?;
+                        if opts.rich_doc
+                            || document_format_of_path(&l).is_some()
+                            || document_format_of_path(&r).is_some()
+                        {
+                            CliKind::Document
+                        } else if is_version_or_audio_path(&l) && is_version_or_audio_path(&r) {
+                            CliKind::Info
+                        } else {
+                            CliKind::from_session(detect_session_kind(&l, &r, None))
+                        }
                     }
                 }
             }
         };
 
-        if !left.exists() {
-            return Err(format!("left path not found: {left_raw}"));
+        if opts.linked_html.is_some() && kind != CliKind::Folder {
+            return Err("--linked-html is only supported for folder comparisons".into());
         }
-        let left_disp = display(&left);
-        if kind == CliKind::Git {
-            let extra_ref = opts.positional.get(2).map(String::as_str);
-            let out = run_git(&left, right_raw, extra_ref, format)?;
-            (kind, left_disp, right_raw.to_string(), out)
-        } else {
-            let right: PathBuf = resolve_cli_path(right_raw)?;
-            if !right.exists() {
-                return Err(format!("right path not found: {right_raw}"));
-            }
-            let right_disp = display(&right);
-            let out = match kind {
-                CliKind::Text => run_text_or_document(
-                    &left,
-                    &right,
-                    &left_disp,
-                    &right_disp,
-                    &rules,
-                    format,
-                    opts.pdf_password.as_deref(),
-                    false,
-                    opts.rich_doc,
-                    opts.ocr,
-                )?,
-                CliKind::Document => run_text_or_document(
-                    &left,
-                    &right,
-                    &left_disp,
-                    &right_disp,
-                    &rules,
-                    format,
-                    opts.pdf_password.as_deref(),
-                    true,
-                    opts.rich_doc,
-                    opts.ocr,
-                )?,
-                CliKind::Semantic => {
-                    run_semantic(&left, &right, &left_disp, &right_disp, format)?
+
+        if kind == CliKind::Registry {
+            let resolve_reg_side = |raw: &str, side_name: &str| -> Result<String, String> {
+                if is_live_registry_path(raw) {
+                    return Ok(raw.trim().to_string());
                 }
-                CliKind::Folder => {
-                    run_folder(&left, &right, &rules, &opts.include, &opts.exclude, format)?
+                let p = resolve_cli_path(raw)?;
+                if !p.exists() {
+                    return Err(format!("{side_name} path not found: {raw}"));
                 }
-                CliKind::Table => {
-                    run_table(&left, &right, &left_disp, &right_disp, &rules, format)?
-                }
-                CliKind::Hex => run_hex(&left, &right, &left_disp, &right_disp, format)?,
-                CliKind::Picture => {
-                    run_picture(&left, &right, &left_disp, &right_disp, &rules, format)?
-                }
-                CliKind::Info => {
-                    run_file_info(&left, &right, &left_disp, &right_disp, format)?
-                }
-                CliKind::Git => unreachable!(),
+                Ok(display(&p))
             };
-            (kind, left_disp, right_disp, out)
+            let left_src = resolve_reg_side(left_raw, "left")?;
+            let right_src = resolve_reg_side(right_raw, "right")?;
+            let out = run_registry(&left_src, &right_src, &left_src, &right_src, format)?;
+            (kind, left_src, right_src, out)
+        } else {
+            let left: PathBuf = resolve_cli_path(left_raw)?;
+            if !left.exists() {
+                return Err(format!("left path not found: {left_raw}"));
+            }
+            let left_disp = display(&left);
+            if kind == CliKind::Git {
+                let extra_ref = opts.positional.get(2).map(String::as_str);
+                let out = run_git(&left, right_raw, extra_ref, format)?;
+                (kind, left_disp, right_raw.to_string(), out)
+            } else {
+                let right: PathBuf = resolve_cli_path(right_raw)?;
+                if !right.exists() {
+                    return Err(format!("right path not found: {right_raw}"));
+                }
+                let right_disp = display(&right);
+                let out = match kind {
+                    CliKind::Text => run_text_or_document(
+                        &left,
+                        &right,
+                        &left_disp,
+                        &right_disp,
+                        &rules,
+                        format,
+                        opts.pdf_password.as_deref(),
+                        false,
+                        opts.rich_doc,
+                        opts.ocr,
+                    )?,
+                    CliKind::Document => run_text_or_document(
+                        &left,
+                        &right,
+                        &left_disp,
+                        &right_disp,
+                        &rules,
+                        format,
+                        opts.pdf_password.as_deref(),
+                        true,
+                        opts.rich_doc,
+                        opts.ocr,
+                    )?,
+                    CliKind::Semantic => {
+                        run_semantic(&left, &right, &left_disp, &right_disp, format)?
+                    }
+                    CliKind::Folder => {
+                        let (outcome, cmp) = run_folder(&left, &right, &rules, opts, format)?;
+                        if let Some(ref linked_raw) = opts.linked_html {
+                            let linked_out = resolve_cli_path(linked_raw)?;
+                            let linked_res =
+                                export_linked_folder_html_report(&cmp, &linked_out, "en", 200)
+                                    .map_err(|e| e.to_string())?;
+                            linked_written = Some(linked_res.index_html_path);
+                        }
+                        outcome
+                    }
+                    CliKind::Table => run_table(
+                        &left,
+                        &right,
+                        &left_disp,
+                        &right_disp,
+                        &rules,
+                        opts.sort_before_compare,
+                        format,
+                    )?,
+                    CliKind::Hex => run_hex(&left, &right, &left_disp, &right_disp, format)?,
+                    CliKind::Picture => {
+                        run_picture(&left, &right, &left_disp, &right_disp, &rules, format)?
+                    }
+                    CliKind::Info => {
+                        run_file_info(&left, &right, &left_disp, &right_disp, format)?
+                    }
+                    CliKind::Git | CliKind::Registry => unreachable!(),
+                };
+                (kind, left_disp, right_disp, out)
+            }
         }
     };
 
@@ -3079,7 +3478,7 @@ pub fn run_compare(opts: &CliOptions) -> Result<HeadlessOutcome, String> {
     let written = if let Some(content) = final_report_content {
         write_cli_report_output(opts, &content)?
     } else {
-        None
+        linked_written
     };
 
     Ok(HeadlessOutcome {
@@ -3115,8 +3514,15 @@ License Management (Offline Ed25519):
   ClearDiff --activate-license <certificate.cdlic|CLEARDIFF1...>
 
 Options:
-  --kind <text|document|semantic|folder|table|hex|picture|git|version|audio>   force compare type (default: auto-detect)
+  --kind <text|document|semantic|folder|table|hex|picture|git|registry|version|audio>   force compare type (default: auto-detect)
   --semantic              compare source files structurally by symbols (ignores cosmetic-only edits)
+  --semantic-merge        use tree-aware structured 3-way merge (JSON/YAML/XML/TOML) with --merge
+  --ignore-columns <r>    ignore 1-based text column ranges (e.g. 1-23,80-100)
+  --alignment-override <L=>R>  folder alignment rewrite pattern (repeatable, e.g. \"*.old=>*.new\")
+  --ignore-folder-structure    flatten folder hierarchy and match files by basename
+  --compare-xattr         compare file extended attributes / NTFS alternate data streams
+  --sort-before-compare   deterministically sort table rows before diffing
+  --linked-html <out.html>     export linked drill-down folder HTML report bundle
   --rich-doc              include Office headings, styles, merged table spans & embedded media manifest
   --ocr                   enable local offline OCR fallback for scanned PDFs/images (or OCR a single file)
   --list-mtp              list attached portable / MTP / USB storage devices as JSON and exit
@@ -3138,12 +3544,14 @@ Options:
 
 Examples:
   ClearDiff --kind document --report diff.html old.docx new.docx
+  ClearDiff --kind registry --format sarif --report reg.sarif --exit-code a.reg b.reg
+  ClearDiff --linked-html folder-report.html --compare-xattr old/ new/
   ClearDiff --format sarif --report diff.sarif --exit-code old/ new/
   ClearDiff --format junit --report ci.xml left.txt right.txt
   ClearDiff --apply-patch release.patch ./project --dry-run --format json
   ClearDiff --kind git --report out.patch <repo> <leftRef>..<rightRef>
   ClearDiff --sync update-lr --exclude \"node_modules,target\" src/ dst/
-  ClearDiff --merge ours.rs base.rs theirs.rs --output merged.rs --conflict-policy fail
+  ClearDiff --merge --semantic-merge ours.json base.json theirs.json --output merged.json --conflict-policy fail
 ";
 
 #[cfg(windows)]
@@ -3879,6 +4287,258 @@ mod tests {
         assert!(rev_res.identical, "{}", rev_res.summary);
         assert_eq!(std::fs::read_to_string(proj.join("a.txt")).unwrap(), "hello\nworld\n");
         assert!(!proj.join("added.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_v110_flags_and_runs_registry_semantic_merge_and_linked_html() {
+        assert!(wants_headless(&s(&[
+            "--linked-html",
+            "report.html",
+            "left/",
+            "right/"
+        ])));
+        assert!(wants_headless(&s(&[
+            "--merge",
+            "--semantic-merge",
+            "l.json",
+            "b.json",
+            "r.json",
+            "--output",
+            "out.json"
+        ])));
+
+        let parsed = parse_args(&s(&[
+            "--kind",
+            "registry",
+            "--ignore-columns",
+            "1-23,80-100",
+            "--alignment-override",
+            "*.old=>*.new",
+            "--alignment-override=v1_*=>v2_*",
+            "--ignore-folder-structure",
+            "--compare-xattr",
+            "--sort-before-compare",
+            "--linked-html",
+            "linked.html",
+            "--semantic-merge",
+            "a.reg",
+            "b.reg",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.kind.as_deref(), Some("registry"));
+        assert_eq!(parsed.ignore_columns, vec![(1, 23), (80, 100)]);
+        assert_eq!(parsed.alignment_overrides.len(), 2);
+        assert_eq!(parsed.alignment_overrides[0].left_pattern, "*.old");
+        assert_eq!(parsed.alignment_overrides[0].right_pattern, "*.new");
+        assert_eq!(parsed.alignment_overrides[1].left_pattern, "v1_*");
+        assert_eq!(parsed.alignment_overrides[1].right_pattern, "v2_*");
+        assert!(parsed.ignore_folder_structure);
+        assert!(parsed.compare_xattr);
+        assert!(parsed.sort_before_compare);
+        assert_eq!(parsed.linked_html.as_deref(), Some("linked.html"));
+        assert!(parsed.semantic_merge);
+        assert!(parse_args(&s(&["--ignore-columns", "0-5"])).is_err());
+        assert!(parse_args(&s(&["--ignore-columns", "10-5"])).is_err());
+        assert!(parse_args(&s(&["--alignment-override", "missing_arrow"])).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("cleardiff_cli_v110_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. --kind registry with json/junit/sarif/html reports + identical vs differing
+        let reg_l = dir.join("left.reg");
+        let reg_r = dir.join("right.reg");
+        let reg_same = dir.join("same.reg");
+        let reg_base_txt = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\ClearDiffTest]\r\n\"Host\"=\"prod\"\r\n\"Port\"=dword:00001f90\r\n";
+        let reg_diff_txt = "Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Software\\ClearDiffTest]\r\n\"Host\"=\"stage\"\r\n\"Port\"=dword:00001f90\r\n\"Extra\"=\"yes\"\r\n";
+        std::fs::write(&reg_l, reg_base_txt).unwrap();
+        std::fs::write(&reg_same, reg_base_txt).unwrap();
+        std::fs::write(&reg_r, reg_diff_txt).unwrap();
+
+        let reg_eq = run_compare(&CliOptions {
+            kind: Some("registry".into()),
+            positional: vec![
+                reg_l.to_string_lossy().into_owned(),
+                reg_same.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(reg_eq.identical, "{}", reg_eq.summary);
+
+        let reg_json = dir.join("reg.json");
+        let reg_diff = run_compare(&CliOptions {
+            kind: Some("registry".into()),
+            format: Some("json".into()),
+            report: Some(reg_json.to_string_lossy().into_owned()),
+            positional: vec![
+                reg_l.to_string_lossy().into_owned(),
+                reg_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!reg_diff.identical, "{}", reg_diff.summary);
+        let reg_json_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&reg_json).unwrap()).unwrap();
+        assert_eq!(reg_json_val["kind"], "registry");
+        assert_eq!(reg_json_val["identical"], false);
+        assert!(reg_json_val["findingCount"].as_u64().unwrap() >= 2);
+
+        let reg_sarif = dir.join("reg.sarif");
+        let reg_sarif_res = run_compare(&CliOptions {
+            kind: Some("registry".into()),
+            format: Some("sarif".into()),
+            report: Some(reg_sarif.to_string_lossy().into_owned()),
+            positional: vec![
+                reg_l.to_string_lossy().into_owned(),
+                reg_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!reg_sarif_res.identical);
+        let sarif_body = std::fs::read_to_string(&reg_sarif).unwrap();
+        assert!(sarif_body.contains("cleardiff.registry.modified"), "{sarif_body}");
+
+        let reg_html = dir.join("reg.html");
+        let reg_html_res = run_compare(&CliOptions {
+            kind: Some("registry".into()),
+            report: Some(reg_html.to_string_lossy().into_owned()),
+            positional: vec![
+                reg_l.to_string_lossy().into_owned(),
+                reg_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!reg_html_res.identical);
+        assert!(std::fs::read_to_string(&reg_html).unwrap().contains("ClearDiffTest"));
+
+        // 2. --ignore-columns ignores timestamp prefix columns 1-20
+        let log_l = dir.join("log_l.txt");
+        let log_r = dir.join("log_r.txt");
+        std::fs::write(&log_l, "2026-01-01 10:00:01 INFO boot ok\n").unwrap();
+        std::fs::write(&log_r, "2026-12-29 23:59:59 INFO boot ok\n").unwrap();
+        let log_res = run_compare(&CliOptions {
+            ignore_columns: vec![(1, 20)],
+            positional: vec![
+                log_l.to_string_lossy().into_owned(),
+                log_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(log_res.identical, "{}", log_res.summary);
+
+        // 3. --sort-before-compare aligns reordered CSV rows
+        let csv_l = dir.join("t_l.csv");
+        let csv_r = dir.join("t_r.csv");
+        std::fs::write(&csv_l, "id,name\n2,Beta\n1,Alpha\n").unwrap();
+        std::fs::write(&csv_r, "id,name\n1,Alpha\n2,Beta\n").unwrap();
+        let tbl_res = run_compare(&CliOptions {
+            kind: Some("table".into()),
+            sort_before_compare: true,
+            positional: vec![
+                csv_l.to_string_lossy().into_owned(),
+                csv_r.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(tbl_res.identical, "{}", tbl_res.summary);
+
+        // 4. --alignment-override + --ignore-folder-structure + --compare-xattr + --linked-html
+        let fl = dir.join("fl");
+        let fr = dir.join("fr");
+        std::fs::create_dir_all(fl.join("sub_a")).unwrap();
+        std::fs::create_dir_all(fr.join("sub_b")).unwrap();
+        std::fs::write(fl.join("sub_a").join("app.old"), "same\n").unwrap();
+        std::fs::write(fr.join("sub_b").join("app.new"), "same\n").unwrap();
+        let flat_res = run_compare(&CliOptions {
+            kind: Some("folder".into()),
+            rules: vec!["binary".into()],
+            ignore_folder_structure: true,
+            compare_xattr: true,
+            alignment_overrides: vec![AlignmentOverrideRule {
+                left_pattern: "*.old".into(),
+                right_pattern: "*.new".into(),
+                enabled: true,
+            }],
+            positional: vec![
+                fl.to_string_lossy().into_owned(),
+                fr.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(flat_res.identical, "{}", flat_res.summary);
+
+        let dl = dir.join("dl");
+        let dr = dir.join("dr");
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::create_dir_all(&dr).unwrap();
+        std::fs::write(dl.join("cfg.txt"), "v=1\n").unwrap();
+        std::fs::write(dr.join("cfg.txt"), "v=2\n").unwrap();
+        let linked_out = dir.join("bundle.html");
+        let linked_res = run_compare(&CliOptions {
+            kind: Some("folder".into()),
+            linked_html: Some(linked_out.to_string_lossy().into_owned()),
+            positional: vec![
+                dl.to_string_lossy().into_owned(),
+                dr.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!linked_res.identical);
+        assert!(linked_out.is_file());
+        assert!(dir.join("bundle_files").is_dir());
+
+        // 5. --merge --semantic-merge cleanly merges reordered JSON keys
+        let jl = dir.join("left.json");
+        let jb = dir.join("base.json");
+        let jr = dir.join("right.json");
+        let jo = dir.join("merged.json");
+        std::fs::write(&jb, "{\"a\": 1, \"b\": 2}\n").unwrap();
+        std::fs::write(&jl, "{\"b\": 2, \"a\": 10}\n").unwrap();
+        std::fs::write(&jr, "{\"a\": 1, \"b\": 20}\n").unwrap();
+        let sem_merge_res = run_compare(&CliOptions {
+            merge: true,
+            semantic_merge: true,
+            output: Some(jo.to_string_lossy().into_owned()),
+            positional: vec![
+                jl.to_string_lossy().into_owned(),
+                jb.to_string_lossy().into_owned(),
+                jr.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(sem_merge_res.identical, "{}", sem_merge_res.summary);
+        let merged_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&jo).unwrap()).unwrap();
+        assert_eq!(merged_json["a"], 10);
+        assert_eq!(merged_json["b"], 20);
+
+        // Divergent edit triggers --conflict-policy fail
+        let jr_conflict = dir.join("right_conflict.json");
+        std::fs::write(&jr_conflict, "{\"a\": 99, \"b\": 2}\n").unwrap();
+        let conflict_err = run_compare(&CliOptions {
+            merge: true,
+            semantic_merge: true,
+            conflict_policy: Some("fail".into()),
+            output: Some(jo.to_string_lossy().into_owned()),
+            positional: vec![
+                jl.to_string_lossy().into_owned(),
+                jb.to_string_lossy().into_owned(),
+                jr_conflict.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        });
+        assert!(conflict_err.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

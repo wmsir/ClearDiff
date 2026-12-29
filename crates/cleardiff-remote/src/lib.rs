@@ -68,7 +68,9 @@ pub use resume::{
 pub use s3::{load_aws_credentials_profile, parse_aws_credentials_profile, AwsProfileCredentials};
 pub use sftp::{
     detect_ssh_agent_socket, import_system_known_hosts, parse_known_hosts_str,
-    parse_ssh_config_for_host, parse_ssh_config_str_for_host, KnownHostEntry, SshConfigHint,
+    parse_proxy_jump_chain, parse_ssh_config_for_host, parse_ssh_config_str_for_host,
+    KnownHostEntry, ProxyJumpHop, SshConfigHint, MAX_PROXY_JUMP_HOPS, MAX_SSH_AGENT_KEYS,
+    WINDOWS_OPENSSH_AGENT_PIPE,
 };
 pub use smb::{
     build_windows_unc_path, is_mounted_smb_path, parse_smb_uri, parse_smbclient_dir_output,
@@ -81,8 +83,8 @@ pub use svn::{
 pub use types::{
     build_remote_uri, is_remote_uri, join_remote_paths, normalize_remote_rel_path,
     parse_remote_uri, CloudSecret, RemoteBackend, RemoteConnectionConfig, RemoteEntry,
-    RemoteProfile, RemoteProtocol, RemoteReader, RemoteSecret, RemoteTestResult,
-    MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES, REMOTE_URI_SCHEME,
+    RemoteProfile, RemoteProtocol, RemoteRangeChunk, RemoteReader, RemoteSecret, RemoteTestResult,
+    MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES, MAX_REMOTE_RANGE_BYTES, REMOTE_URI_SCHEME,
 };
 
 const CANCELLED_ERR: &str = "[CLEARDIFF_CANCELLED] 远程操作已取消 / Remote operation cancelled";
@@ -144,6 +146,20 @@ pub fn read_remote_file(
 ) -> Result<Vec<u8>, String> {
     let backend = connect_remote(profile, secret)?;
     backend.read_bytes(sub_path)
+}
+
+/// Reads a bounded byte range `[offset, offset + max_len)` from a remote/cloud file
+/// (capped at [`MAX_REMOTE_RANGE_BYTES`] = 16 MiB per call) without loading large files
+/// into memory.
+pub fn read_remote_file_range(
+    profile: &RemoteProfile,
+    secret: &RemoteSecret,
+    rel_path: &str,
+    offset: u64,
+    max_len: usize,
+) -> Result<RemoteRangeChunk, String> {
+    let backend = connect_remote(profile, secret)?;
+    backend.read_range(rel_path, offset, max_len)
 }
 
 /// Writes raw bytes to a remote/cloud file, creating intermediate directories when needed.
@@ -2487,5 +2503,72 @@ mod tests {
             .write_bytes("file.txt", b"x")
             .unwrap_err()
             .contains("read-only"));
+    }
+
+    #[test]
+    fn read_remote_file_range_helper_streams_chunks_end_to_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let data = b"0123456789ABCDEF";
+            for stream in listener.incoming().take(2).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut range_hdr = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Range") {
+                            range_hdr = v.trim().to_string();
+                        }
+                    }
+                }
+                let (start, end) = range_hdr
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.split_once('-'))
+                    .and_then(|(s, e)| Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?)))
+                    .unwrap_or((0, 0));
+                let clamped_end = end.min(data.len() - 1);
+                let slice = &data[start..=clamped_end];
+                let mut sock = stream;
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len(),
+                    slice.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes());
+                let _ = sock.write_all(slice);
+                let _ = sock.flush();
+                let _ = sock.shutdown(Shutdown::Write);
+            }
+        });
+
+        let profile = RemoteProfile {
+            id: "range-root".into(),
+            name: "Mock Range Root".into(),
+            protocol: RemoteProtocol::Webdav,
+            host: format!("http://{addr}"),
+            port: addr.port(),
+            base_path: "files".into(),
+            use_tls: false,
+            ..Default::default()
+        };
+        let secret = RemoteSecret::default();
+
+        let first_chunk = read_remote_file_range(&profile, &secret, "data.bin", 0, 10).unwrap();
+        assert_eq!(first_chunk.bytes, b"0123456789");
+        assert_eq!(first_chunk.total_size, Some(16));
+        assert!(!first_chunk.eof);
+
+        let second_chunk = read_remote_file_range(&profile, &secret, "data.bin", 10, 10).unwrap();
+        assert_eq!(second_chunk.bytes, b"ABCDEF");
+        assert_eq!(second_chunk.total_size, Some(16));
+        assert!(second_chunk.eof);
     }
 }

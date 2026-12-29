@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
 import Icon from './Icon.vue';
-import { localizeDisplayText, t } from '../i18n';
+import { localizeDisplayText, t, tr } from '../i18n';
 import {
   comparePdfVisualPage,
   detectOcrEngine,
@@ -53,6 +53,66 @@ const rightIsPdf = computed(() => documentKindFromPath(props.rightPath.trim()) =
 const formattedRatio = computed(() => {
   if (changedPercent.value === null || !Number.isFinite(changedPercent.value)) return '0.00';
   return changedPercent.value.toFixed(2);
+});
+
+const rendererInfo = computed<{ label: string; isFallback: boolean; raw: string } | null>(() => {
+  const cur = pageDiff.value;
+  if (!cur) return null;
+  const raw = (
+    cur.renderer ||
+    cur.left?.renderer ||
+    cur.right?.renderer ||
+    cur.left?.backend ||
+    cur.right?.backend ||
+    ''
+  ).trim();
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower === 'builtin-vector-fallback' || lower === 'builtinvectorfallback') {
+    return {
+      label: tr('内置矢量光栅引擎', 'Built-in Vector Rasterizer'),
+      isFallback: true,
+      raw,
+    };
+  }
+  if (lower === 'macos-quicklook' || lower === 'macosquicklook') {
+    return {
+      label: tr('系统快速预览引擎', 'System QuickLook Renderer'),
+      isFallback: false,
+      raw,
+    };
+  }
+  if (lower === 'custom') {
+    return {
+      label: tr('自定义高清渲染器', 'Custom High-DPI Renderer'),
+      isFallback: false,
+      raw,
+    };
+  }
+  if (lower === 'gs' || lower === 'ghostscript') {
+    return {
+      label: 'Ghostscript',
+      isFallback: false,
+      raw,
+    };
+  }
+  return {
+    label: raw,
+    isFallback: false,
+    raw,
+  };
+});
+
+const rendererBadgeTitle = computed<string>(() => {
+  const info = rendererInfo.value;
+  if (!info) return '';
+  if (info.isFallback) {
+    return tr(
+      '当前页面由内置矢量光栅引擎渲染；可在偏好设置中指定系统高清渲染器以提升复杂版式还原度',
+      'Rendered with Built-in Vector Rasterizer; configure an external high-DPI renderer in Preferences for complex layouts',
+    );
+  }
+  return `${tr('当前页面渲染引擎', 'Active page renderer')}: ${info.label}`;
 });
 
 const pageImgStyle = computed<Record<string, string>>(() => ({
@@ -345,6 +405,16 @@ onMounted(() => {
         >
           {{ t('text.docAdv.pdfChangedRatio', { ratio: formattedRatio }) }}
         </span>
+        <span
+          v-if="rendererInfo"
+          class="pdfv-renderer-badge"
+          :class="rendererInfo.isFallback ? 'is-fallback' : 'is-native'"
+          data-testid="pdf-renderer-badge"
+          :title="rendererBadgeTitle"
+        >
+          <span class="pdfv-renderer-dot" aria-hidden="true" />
+          {{ rendererInfo.label }}
+        </span>
       </div>
 
       <div class="pdfv-group pdfv-right-actions">
@@ -620,6 +690,45 @@ onMounted(() => {
   font-variant-numeric: tabular-nums;
   min-width: 44px;
   justify-content: center;
+}
+
+.pdfv-renderer-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pdfv-renderer-badge.is-native {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--accent-text);
+}
+
+.pdfv-renderer-badge.is-fallback {
+  background: var(--diff-amber-bg);
+  border-color: color-mix(in srgb, var(--diff-amber) 45%, var(--border));
+  color: var(--text-primary);
+}
+
+.pdfv-renderer-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--accent);
+}
+
+.pdfv-renderer-badge.is-fallback .pdfv-renderer-dot {
+  background: var(--diff-amber);
 }
 
 .pdfv-notice {

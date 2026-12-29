@@ -8,6 +8,7 @@ import {
   deleteRemoteProfile,
   getEnterprisePolicy,
   importSshKnownHosts,
+  isHarmonyRuntime,
   listRemoteDir,
   listRemoteProfiles,
   loadAwsProfile,
@@ -51,9 +52,20 @@ const CLOUD_PROTOCOLS: readonly RemoteProtocol[] = [
   'baiduNetdisk',
 ];
 
+const HARMONY_SUPPORTED_PROTOCOLS: readonly RemoteProtocol[] = [
+  'webdav',
+  ...CLOUD_PROTOCOLS,
+];
+
 function isCloudProtocol(proto: RemoteProtocol): boolean {
   return CLOUD_PROTOCOLS.includes(proto);
 }
+
+function isHarmonySupportedProtocol(proto: RemoteProtocol): boolean {
+  return HARMONY_SUPPORTED_PROTOCOLS.includes(proto);
+}
+
+const isHarmony = computed(() => isHarmonyRuntime());
 
 function protocolDisplayLabel(proto: RemoteProtocol): string {
   switch (proto) {
@@ -96,12 +108,13 @@ const r2rBusy = ref(false);
 const r2rResult = shallowRef<RemoteToRemoteSyncResult | null>(null);
 
 function makeBlankProfile(): RemoteProfile {
+  const defaultHarmony = isHarmonyRuntime();
   return {
     id: '',
     name: '',
-    protocol: 'sftp',
+    protocol: defaultHarmony ? 'webdav' : 'sftp',
     host: '',
-    port: 22,
+    port: defaultHarmony ? 443 : 22,
     username: '',
     basePath: '',
     bucket: '',
@@ -114,6 +127,8 @@ function makeBlankProfile(): RemoteProfile {
     driveId: '',
     apiEndpoint: '',
     oauthClientId: '',
+    sshProxyJump: '',
+    sshUseAgent: false,
   };
 }
 
@@ -134,6 +149,9 @@ function makeBlankSecret(): RemoteSecret {
 const form = ref<RemoteProfile>(makeBlankProfile());
 const secretForm = ref<RemoteSecret>(makeBlankSecret());
 const isCloud = computed(() => isCloudProtocol(form.value.protocol));
+const isCurrentProtocolDesktopOnly = computed(
+  () => isHarmony.value && !isHarmonySupportedProtocol(form.value.protocol),
+);
 const r2rEligibleProfiles = computed(() =>
   cloudDrivesDisabled.value
     ? profiles.value.filter((p) => !isCloudProtocol(p.protocol))
@@ -276,6 +294,7 @@ async function handleImportSshConfig() {
     if (hint.port && hint.port > 0) form.value.port = hint.port;
     if (hint.user) form.value.username = hint.user;
     if (hint.identityFile) form.value.privateKeyPath = hint.identityFile;
+    if (hint.proxyJump) form.value.sshProxyJump = hint.proxyJump;
     if (!form.value.name.trim()) form.value.name = hint.hostAlias || hostQuery;
     sshProxyJumpHint.value = hint.proxyJump || '';
     const extra = hint.proxyJump ? ` (ProxyJump: ${hint.proxyJump})` : '';
@@ -471,7 +490,9 @@ watch(
       fetchedPolicy.value = await getEnterprisePolicy().catch(() => null);
     }
     if (cloudDrivesDisabled.value && isCloudProtocol(form.value.protocol)) {
-      onProtocolChange('sftp');
+      onProtocolChange(isHarmony.value ? 'webdav' : 'sftp');
+    } else if (isHarmony.value && !form.value.id && !isHarmonySupportedProtocol(form.value.protocol)) {
+      onProtocolChange('webdav');
     }
     void refreshProfiles();
   },
@@ -480,7 +501,7 @@ watch(
 
 watch(cloudDrivesDisabled, (blocked) => {
   if (blocked && isCloudProtocol(form.value.protocol)) {
-    onProtocolChange('sftp');
+    onProtocolChange(isHarmony.value ? 'webdav' : 'sftp');
   }
 });
 
@@ -491,6 +512,8 @@ function selectProfile(p: RemoteProfile) {
     driveId: p.driveId ?? '',
     apiEndpoint: p.apiEndpoint ?? '',
     oauthClientId: p.oauthClientId ?? '',
+    sshProxyJump: p.sshProxyJump ?? '',
+    sshUseAgent: Boolean(p.sshUseAgent),
   };
   secretForm.value = {
     ...makeBlankSecret(),
@@ -511,8 +534,9 @@ function resetNew() {
 
 function onProtocolChange(proto: RemoteProtocol) {
   if (cloudDrivesDisabled.value && isCloudProtocol(proto)) {
-    form.value.protocol = 'sftp';
-    form.value.port = 22;
+    const fallback: RemoteProtocol = isHarmony.value ? 'webdav' : 'sftp';
+    form.value.protocol = fallback;
+    form.value.port = fallback === 'webdav' ? 443 : 22;
     form.value.useTls = true;
     return;
   }
@@ -542,15 +566,33 @@ async function browseSshKey() {
 }
 
 async function handleSave() {
+  if (isCurrentProtocolDesktopOnly.value) {
+    emit(
+      'notify',
+      tr(
+        '当前协议仅支持桌面客户端；鸿蒙 PC 请选用 WebDAV 或 5 大云盘协议。',
+        'This protocol requires the desktop client; on HarmonyOS PC please use WebDAV or one of the 5 Cloud Drives.',
+      ),
+      'info',
+    );
+    return;
+  }
   saving.value = true;
   try {
-    const saved = await saveRemoteProfile(form.value, secretForm.value);
+    const payload: RemoteProfile = {
+      ...form.value,
+      sshProxyJump: (form.value.sshProxyJump ?? '').trim(),
+      sshUseAgent: Boolean(form.value.sshUseAgent),
+    };
+    const saved = await saveRemoteProfile(payload, secretForm.value);
     form.value = {
       ...makeBlankProfile(),
       ...saved,
       driveId: saved.driveId ?? '',
       apiEndpoint: saved.apiEndpoint ?? '',
       oauthClientId: saved.oauthClientId ?? '',
+      sshProxyJump: saved.sshProxyJump ?? '',
+      sshUseAgent: Boolean(saved.sshUseAgent),
     };
     secretForm.value = makeBlankSecret();
     await refreshProfiles();
@@ -591,9 +633,25 @@ async function handleRunR2rSync() {
 }
 
 async function handleTest() {
+  if (isCurrentProtocolDesktopOnly.value) {
+    emit(
+      'notify',
+      tr(
+        '当前协议仅支持桌面客户端；鸿蒙 PC 请选用 WebDAV 或 5 大云盘协议。',
+        'This protocol requires the desktop client; on HarmonyOS PC please use WebDAV or one of the 5 Cloud Drives.',
+      ),
+      'info',
+    );
+    return;
+  }
   testing.value = true;
   try {
-    const res = await testRemoteProfile(form.value, secretForm.value);
+    const payload: RemoteProfile = {
+      ...form.value,
+      sshProxyJump: (form.value.sshProxyJump ?? '').trim(),
+      sshUseAgent: Boolean(form.value.sshUseAgent),
+    };
+    const res = await testRemoteProfile(payload, secretForm.value);
     emit('notify', res.summary, res.ok ? 'success' : 'error');
   } catch (err) {
     const raw = String(err);
@@ -613,7 +671,15 @@ async function handleTest() {
         if (form.value.name.trim()) {
           try {
             const saved = await saveRemoteProfile(form.value, secretForm.value);
-            form.value = { ...saved };
+            form.value = {
+              ...makeBlankProfile(),
+              ...saved,
+              driveId: saved.driveId ?? '',
+              apiEndpoint: saved.apiEndpoint ?? '',
+              oauthClientId: saved.oauthClientId ?? '',
+              sshProxyJump: saved.sshProxyJump ?? '',
+              sshUseAgent: Boolean(saved.sshUseAgent),
+            };
             await refreshProfiles();
           } catch {
             // Still re-test with pinned fingerprint in memory even if profile wasn't saved yet
@@ -760,7 +826,7 @@ async function handleCopyUri(profile: RemoteProfile) {
               <button
                 type="button"
                 class="btn sm primary"
-                :disabled="cloudDrivesDisabled && isCloudProtocol(p.protocol)"
+                :disabled="(cloudDrivesDisabled && isCloudProtocol(p.protocol)) || (isHarmony && !isHarmonySupportedProtocol(p.protocol))"
                 @click="handleCompareWithLocal(p, true)"
               >
                 {{ t('remoteCompareLocalLeft') }}
@@ -768,7 +834,7 @@ async function handleCopyUri(profile: RemoteProfile) {
               <button
                 type="button"
                 class="btn sm"
-                :disabled="cloudDrivesDisabled && isCloudProtocol(p.protocol)"
+                :disabled="(cloudDrivesDisabled && isCloudProtocol(p.protocol)) || (isHarmony && !isHarmonySupportedProtocol(p.protocol))"
                 @click="handleCompareWithLocal(p, false)"
               >
                 {{ t('remoteCompareLocalRight') }}
@@ -777,7 +843,7 @@ async function handleCopyUri(profile: RemoteProfile) {
                 type="button"
                 class="btn sm"
                 :data-testid="`btn-browse-remote-${p.id}`"
-                :disabled="cloudDrivesDisabled && isCloudProtocol(p.protocol)"
+                :disabled="(cloudDrivesDisabled && isCloudProtocol(p.protocol)) || (isHarmony && !isHarmonySupportedProtocol(p.protocol))"
                 @click="openRemoteDirBrowser(p.id, p.name)"
               >
                 {{ tr('浏览远程目录', 'Browse Remote Dir') }}
@@ -824,6 +890,21 @@ async function handleCopyUri(profile: RemoteProfile) {
             </label>
           </div>
 
+          <!-- HarmonyOS Desktop-Only Socket Protocol Notice -->
+          <div
+            v-if="isCurrentProtocolDesktopOnly"
+            class="cd-rem-harmony-notice"
+            data-testid="harmony-desktop-only-hint"
+            role="status"
+          >
+            {{
+              tr(
+                '当前所选协议（SFTP / FTP / S3 / SMB / SVN）需要桌面客户端原生套接字支持；鸿蒙 PC 版已完整支持 WebDAV 与 5 大云盘（OneDrive、Dropbox、Google Drive、阿里云盘、百度网盘）的测试、保存与远程目录浏览。',
+                'This protocol (SFTP / FTP / S3 / SMB / SVN) requires native desktop sockets. HarmonyOS PC supports WebDAV and all 5 Cloud Drives (OneDrive, Dropbox, Google Drive, Aliyun Drive, Baidu Netdisk) for testing, saving, and remote browsing.',
+              )
+            }}
+          </div>
+
           <template v-if="isCloud">
             <!-- Cloud OAuth 2.0 PKCE Sign-In & Refresh Box -->
             <div class="cd-rem-helper-card" data-testid="cloud-oauth-panel">
@@ -832,6 +913,14 @@ async function handleCopyUri(profile: RemoteProfile) {
                 <span v-if="secretForm.tokenExpiresAtMs" class="stat-pill green">
                   {{ tr('有效期至', 'Expires') }}: {{ formatLocaleDateTime(secretForm.tokenExpiresAtMs) }}
                 </span>
+              </div>
+              <div v-if="isHarmony" class="cd-rem-hint" data-testid="harmony-cloud-token-hint">
+                {{
+                  tr(
+                    '鸿蒙 PC 版可直接在下方填入访问令牌（Access Token），通过原生 HTTP 通道完成云盘测试、保存与目录浏览。',
+                    'On HarmonyOS PC, enter your Access Token below to test, save, and browse cloud drives directly via native HTTP.',
+                  )
+                }}
               </div>
               <div class="cd-rem-grid-2">
                 <label class="cd-rem-field">
@@ -1081,7 +1170,7 @@ async function handleCopyUri(profile: RemoteProfile) {
                 type="button"
                 class="btn sm"
                 data-testid="btn-browse-remote-dir"
-                :disabled="!form.id"
+                :disabled="!form.id || isCurrentProtocolDesktopOnly"
                 :title="form.id ? tr('浏览远程目录树', 'Browse Remote Directory Tree') : tr('请先保存连接后再浏览远程目录', 'Save profile first to browse remote directories')"
                 @click="openRemoteDirBrowser(form.id, form.name)"
               >
@@ -1176,6 +1265,36 @@ async function handleCopyUri(profile: RemoteProfile) {
           </div>
 
           <label v-if="form.protocol === 'sftp'" class="cd-rem-field">
+            <span>{{ tr('SSH 跳板机 (ProxyJump)', 'SSH Bastion (ProxyJump)') }}</span>
+            <input
+              v-model="form.sshProxyJump"
+              data-testid="input-sftp-proxy-jump"
+              class="input mono"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="user@bastion:22"
+            />
+            <span class="cd-rem-hint">
+              {{
+                tr(
+                  '可选，支持多级跳板机（以逗号分隔，如 jump1@bastion1:22, jump2@bastion2:2222）',
+                  'Optional; supports multi-hop comma-separated jumps (e.g. jump1@bastion1:22, jump2@bastion2:2222)',
+                )
+              }}
+            </span>
+          </label>
+
+          <label v-if="form.protocol === 'sftp'" class="form-check">
+            <input
+              v-model="form.sshUseAgent"
+              data-testid="chk-sftp-use-agent"
+              type="checkbox"
+            />
+            {{ tr('使用系统 ssh-agent 认证', 'Authenticate via ssh-agent') }}
+          </label>
+
+          <label v-if="form.protocol === 'sftp'" class="cd-rem-field">
             <span>{{ t('trPinnedSshFingerprint') }}</span>
             <div style="display: flex; gap: 6px">
               <input
@@ -1207,10 +1326,10 @@ async function handleCopyUri(profile: RemoteProfile) {
           </div>
 
           <div class="cd-rem-footer">
-            <button type="button" class="btn" :disabled="testing" @click="handleTest">
+            <button type="button" class="btn" :disabled="testing || isCurrentProtocolDesktopOnly" @click="handleTest">
               {{ testing ? t('fbBusy') : t('remoteTestBtn') }}
             </button>
-            <button type="submit" class="btn primary" :disabled="saving">
+            <button type="submit" class="btn primary" :disabled="saving || isCurrentProtocolDesktopOnly">
               {{ saving ? t('fbBusy') : t('remoteSaveBtn') }}
             </button>
           </div>
@@ -1218,6 +1337,14 @@ async function handleCopyUri(profile: RemoteProfile) {
       </div>
 
       <div v-else class="cd-rem-r2r" data-testid="r2r-sync-panel">
+        <div v-if="isHarmony" class="cd-rem-harmony-notice" role="status">
+          {{
+            tr(
+              '跨协议远程直连同步（R2R）仅在桌面客户端提供；鸿蒙 PC 版可在上方「已保存配置」中浏览并与本地对比 WebDAV 及 5 大云盘。',
+              'Remote-to-remote sync is available on desktop clients only. On HarmonyOS PC, use Saved Profiles to browse and compare WebDAV and all 5 Cloud Drives.',
+            )
+          }}
+        </div>
         <div v-if="r2rEligibleProfiles.length === 0" class="cd-rem-empty">
           {{ t('remoteNoProfiles') }}
         </div>
@@ -1273,7 +1400,7 @@ async function handleCopyUri(profile: RemoteProfile) {
               type="button"
               class="btn primary"
               data-testid="btn-r2r-start"
-              :disabled="r2rBusy || !r2rSourceId || !r2rTargetId"
+              :disabled="r2rBusy || isHarmony || !r2rSourceId || !r2rTargetId"
               @click="handleRunR2rSync"
             >
               {{ r2rBusy ? t('fbBusy') : t('remote.cloud.r2rStart') }}
@@ -1562,6 +1689,15 @@ async function handleCopyUri(profile: RemoteProfile) {
   font-size: 11.5px;
   color: var(--text-secondary);
   line-height: 1.45;
+}
+.cd-rem-harmony-notice {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
 }
 .cd-rem-browser {
   border: 1px solid var(--border);

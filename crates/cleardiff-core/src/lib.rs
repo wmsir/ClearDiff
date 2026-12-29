@@ -92,8 +92,10 @@ pub use ocr::{
     OcrPageText, OcrResult,
 };
 pub use pdf_render::{
-    compare_pdf_pages_visual, inspect_pdf_pages, render_pdf_page_png, PdfDocumentInfo, PdfPageInfo,
-    PdfPageVisualDiff, PdfRenderBackend, RenderedPdfPage,
+    compare_pdf_pages_visual, compare_pdf_pages_visual_with_renderer, inspect_pdf_pages,
+    render_pdf_page_fallback_png, render_pdf_page_png, render_pdf_page_png_with_renderer,
+    validate_custom_pdf_renderer, PdfDocumentInfo, PdfPageInfo, PdfPageVisualDiff,
+    PdfRenderBackend, RenderedPdfPage,
 };
 pub use policy::{
     effective_text_limit_bytes, enforce_policy_on_preferences, load_enterprise_policy,

@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import Icon from './Icon.vue';
 import SemanticOutlineDrawer from './SemanticOutlineDrawer.vue';
 import PdfVisualComparePane from './PdfVisualComparePane.vue';
+import LineDetailsRuler from './text/LineDetailsRuler.vue';
+import TwoWayMergeDrawer from './text/TwoWayMergeDrawer.vue';
+import TextRulesPopover from './text/TextRulesPopover.vue';
 import { localizeDisplayText, t, tr } from '../i18n';
 import { documentKindFromPath, isDocumentPath, plainExportName } from '../utils/documentKinds';
 import {
   applyLargeTextWindowEdits,
   compareSemanticCode,
-  computeLineDetailAlignment,
   detectOcrEngine,
   diffTexts,
   exportLargeTextPatch,
@@ -20,7 +22,6 @@ import {
   getHarmonyFileSize,
   isHarmonyRuntime,
   isTauriRuntime,
-  mergeTwoWayLines,
   pickFile,
   readClipboardText,
   readLargeTextWindow,
@@ -49,14 +50,10 @@ import type {
   InlineSpan,
   LargeTextLineEdit,
   LargeTextSearchMatch,
-  LineDetailAlignment,
-  LineDetailChar,
   ReplacementRule,
   SemanticDiffEntry,
   SemanticDiffResult,
-  TwoWayMergeChoice,
   TwoWayMergeHunk,
-  TwoWayMergeResult,
 } from '../api/types';
 import { basename, countLines, detectLanguage, escapeHtml, highlightCodeLine } from '../utils/format';
 import { isPotentiallyUnsafeRegex } from '../utils/safeRegex';
@@ -76,11 +73,7 @@ import {
   type FoldLineLink,
   type FoldRegion,
 } from '../composables/useCodeFoldSync';
-import {
-  applyBuiltinTextMacroStep,
-  useEditorMacros,
-  type EditorMacroStep,
-} from '../composables/useEditorMacros';
+import { useTextMacros } from '../composables/useTextMacros';
 import { useMultiCursor } from '../composables/useMultiCursor';
 import {
   computeAnchoredDiff,
@@ -469,12 +462,6 @@ const chunkSaving = ref(false);
 
 // Bottom Line Details Dual-Row Char Alignment + Hex Byte Inspector Ruler (B6)
 const showLineDetails = ref(true);
-const lineDetailMode = ref<'char' | 'hex'>('char');
-const lineDetailAlign = shallowRef<LineDetailAlignment | null>(null);
-const lineDetailShowFull = ref(false);
-const LINE_DETAIL_RENDER_CAP = 512;
-let lineDetailTimer: number | null = null;
-let lineDetailSeq = 0;
 
 // Session Manual Line Ignore (B7)
 const ignoredLeftLines = ref<number[]>([]);
@@ -486,10 +473,6 @@ const manualIgnoreCount = computed(() => ignoredLeftLines.value.length + ignored
 // Ignore Column Ranges & Ignore Delimited Blocks (B8)
 const ignoreColumnsInput = ref('');
 const ignoreDelimitedRules = ref<DelimitedIgnoreRule[]>([]);
-const newDelimStart = ref('');
-const newDelimEnd = ref('');
-const newDelimCaseInsensitive = ref(false);
-const newDelimMultiline = ref(true);
 
 function parseIgnoreColumnsInput(raw: string): [number, number][] {
   const out: [number, number][] = [];
@@ -509,43 +492,9 @@ function parseIgnoreColumnsInput(raw: string): [number, number][] {
 
 const parsedIgnoreColumns = computed<[number, number][]>(() => parseIgnoreColumnsInput(ignoreColumnsInput.value));
 
-function addDelimitedIgnoreRule() {
-  const start = newDelimStart.value;
-  const end = newDelimEnd.value;
-  if (!start || !end) {
-    emit('notify', tr('请输入定界块的起始与结束标记', 'Enter both start and end delimiters'), 'info');
-    return;
-  }
-  ignoreDelimitedRules.value = [
-    ...ignoreDelimitedRules.value,
-    {
-      start,
-      end,
-      caseInsensitive: newDelimCaseInsensitive.value,
-      multiline: newDelimMultiline.value,
-    },
-  ];
-  newDelimStart.value = '';
-  newDelimEnd.value = '';
-  onRuleChange();
-}
-
-function removeDelimitedIgnoreRule(idx: number) {
-  ignoreDelimitedRules.value = ignoreDelimitedRules.value.filter((_, i) => i !== idx);
-  onRuleChange();
-}
-
 // 2-Way Merge with Bottom Output Panel (B9)
 const showTwoWayMerge = ref(false);
-const twoWayMergeResult = shallowRef<TwoWayMergeResult | null>(null);
-const twoWayMergedText = ref('');
-const twoWayCustomEdited = ref(false);
-const twoWayLoading = ref(false);
-let twoWaySeq = 0;
-
-const twoWayDiffHunks = computed<TwoWayMergeHunk[]>(() =>
-  (twoWayMergeResult.value?.hunks ?? []).filter((h) => h.kind !== 'equal'),
-);
+const twoWayRefreshNonce = ref(0);
 
 const showLargeSearch = ref(false);
 const largeSearchSide = ref<'left' | 'right'>('left');
@@ -557,9 +506,6 @@ const largeSearchTruncated = ref(false);
 const largePatchExporting = ref(false);
 
 const replacementRules = ref<ReplacementRule[]>([]);
-const newReplLeft = ref('');
-const newReplRight = ref('');
-const newReplRegex = ref(false);
 
 const findInputRef = ref<HTMLInputElement | null>(null);
 const replaceInputRef = ref<HTMLInputElement | null>(null);
@@ -590,6 +536,8 @@ const ocrDisabledByPolicy = computed<boolean>(() =>
 const includeRichDocFormat = ref(false);
 const leftPdfPassword = ref('');
 const rightPdfPassword = ref('');
+const leftArchivePassword = ref('');
+const rightArchivePassword = ref('');
 const showPdfVisual = ref(false);
 const ocrRunning = ref(false);
 
@@ -856,104 +804,29 @@ function handleUnfoldAll() {
   activePopover.value = null;
 }
 
-const editorMacros = useEditorMacros();
-let isPlayingMacro = false;
-
-function recordMacroStepIfActive(step: EditorMacroStep) {
-  if (!isPlayingMacro && editorMacros.isRecording.value) {
-    editorMacros.recordStep(step);
-  }
-}
-
-function startMacroRecording() {
-  editorMacros.startRecording();
-  activePopover.value = null;
-}
-
-async function stopAndSaveMacro() {
-  if (!editorMacros.isRecording.value) return;
-  if (editorMacros.currentSteps.value.length === 0) {
-    editorMacros.cancelRecording();
-    return;
-  }
-  const entered = await appPrompt(t('text.proEditor.macroNamePrompt'), {
-    title: t('text.proEditor.macros'),
-    confirmText: t('confirm'),
-  });
-  if (entered && entered.trim()) {
-    editorMacros.stopRecording(entered.trim());
-  } else {
-    editorMacros.cancelRecording();
-  }
-}
-
-async function playSavedMacro(name: string) {
-  if (isPlayingMacro || computing.value) return;
-  activePopover.value = null;
-  isPlayingMacro = true;
-  try {
-    const result = await editorMacros.playMacro(name, async (step) => {
-      switch (step.type) {
-        case 'nextDiff':
-          jumpHunk(1);
-          return true;
-        case 'prevDiff':
-          jumpHunk(-1);
-          return true;
-        case 'copyLeftToRight': {
-          const row = activeRow.value;
-          if (!row) return true;
-          const hunk = row.hunkId != null ? hunkById.value.get(row.hunkId) : null;
-          if (hunk) copyHunk(hunk, 'lr');
-          else copySingleLine(row, 'lr');
-          return true;
-        }
-        case 'copyRightToLeft': {
-          const row = activeRow.value;
-          if (!row) return true;
-          const hunk = row.hunkId != null ? hunkById.value.get(row.hunkId) : null;
-          if (hunk) copyHunk(hunk, 'rl');
-          else copySingleLine(row, 'rl');
-          return true;
-        }
-        case 'toggleBookmark':
-          if (step.side && typeof step.line === 'number') {
-            textBookmarks.toggleBookmark(step.side, step.line);
-          } else {
-            toggleBookmarkAtActiveRow();
-          }
-          return true;
-        case 'trimTrailing':
-        case 'sortLines':
-        case 'replaceRegex':
-        case 'transformLine': {
-          const applyLeft = (!step.side || step.side === 'left') && !leftLocked.value;
-          const applyRight = (!step.side || step.side === 'right') && !rightLocked.value;
-          const nextLeft = applyLeft ? applyBuiltinTextMacroStep(leftText.value, step) : leftText.value;
-          const nextRight = applyRight ? applyBuiltinTextMacroStep(rightText.value, step) : rightText.value;
-          if (nextLeft !== leftText.value || nextRight !== rightText.value) {
-            pushUndo();
-            if (nextLeft !== leftText.value) {
-              leftText.value = nextLeft;
-              leftDirty.value = true;
-            }
-            if (nextRight !== rightText.value) {
-              rightText.value = nextRight;
-              rightDirty.value = true;
-            }
-            await computeDiff();
-          }
-          return true;
-        }
-      }
-    });
-    if (result.error) {
-      emit('notify', localizeDisplayText(result.error), 'error');
-    }
-  } finally {
-    isPlayingMacro = false;
-  }
-}
+const textMacros = useTextMacros({
+  leftText,
+  rightText,
+  leftDirty,
+  rightDirty,
+  leftLocked,
+  rightLocked,
+  computing,
+  getActiveRow: () => activeRow.value,
+  getHunkById: () => hunkById.value,
+  jumpHunk,
+  copyHunk,
+  copySingleLine,
+  toggleBookmark: (side, line) => textBookmarks.toggleBookmark(side, line),
+  toggleBookmarkAtActiveRow,
+  pushUndo,
+  computeDiff,
+  notify: (msg, level) => emit('notify', msg, level),
+  closePopover: () => {
+    activePopover.value = null;
+  },
+});
+const recordMacroStepIfActive = textMacros.recordStepIfActive;
 
 const multiCursor = useMultiCursor();
 const multiCursorSide = ref<'left' | 'right'>('right');
@@ -1147,36 +1020,6 @@ function emitDefaultOptions() {
     ignoreColumns: parsedIgnoreColumns.value.map(([a, b]) => [a, b]),
     ignoreDelimited: ignoreDelimitedRules.value.map((d) => ({ ...d })),
   });
-}
-
-function addReplacementRule() {
-  const leftPattern = newReplLeft.value;
-  const rightPattern = newReplRight.value;
-  if (!leftPattern) return;
-  if (newReplRegex.value) {
-    if (isPotentiallyUnsafeRegex(leftPattern)) {
-      emit('notify', t('findInvalidRegex'), 'error');
-      return;
-    }
-    try {
-      new RegExp(leftPattern);
-    } catch {
-      emit('notify', t('findInvalidRegex'), 'error');
-      return;
-    }
-  }
-  replacementRules.value = [
-    ...replacementRules.value,
-    { leftPattern, rightPattern, isRegex: newReplRegex.value },
-  ];
-  newReplLeft.value = '';
-  newReplRight.value = '';
-  onRuleChange();
-}
-
-function removeReplacementRule(idx: number) {
-  replacementRules.value = replacementRules.value.filter((_, i) => i !== idx);
-  onRuleChange();
 }
 
 const diffResult = shallowRef<ExtendedTextDiffResult | null>(null);
@@ -1885,42 +1728,6 @@ async function runTransformPreferred(text: string, kind: TransformKind): Promise
   return runTransformOnText(text, kind);
 }
 
-interface GrammarPreset {
-  id: string;
-  labelKey: string;
-  regex: string;
-}
-
-const GRAMMAR_PRESETS: GrammarPreset[] = [
-  { id: 'isoTs', labelKey: 'grammarIsoTimestamp', regex: '\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})?' },
-  { id: 'uuid', labelKey: 'grammarUuid', regex: '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' },
-  { id: 'hexHash', labelKey: 'grammarHexHash', regex: '\\b[0-9a-fA-F]{7,40}\\b' },
-  { id: 'ipv4', labelKey: 'grammarIpv4', regex: '\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b' },
-  { id: 'semver', labelKey: 'grammarSemver', regex: '\\bv?\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?\\b' },
-];
-
-function isGrammarPresetActive(regex: string): boolean {
-  return unimportantRegexInput.value
-    .split(/\n|;/)
-    .map((s) => s.trim())
-    .includes(regex);
-}
-
-function toggleGrammarPreset(regex: string) {
-  const parts = unimportantRegexInput.value
-    .split(/\n|;/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const idx = parts.indexOf(regex);
-  if (idx >= 0) {
-    parts.splice(idx, 1);
-  } else {
-    parts.push(regex);
-  }
-  unimportantRegexInput.value = parts.join('; ');
-  onRuleChange();
-}
-
 function printDiffView() {
   window.print();
 }
@@ -2122,8 +1929,8 @@ async function computeDiff() {
     if (showSemanticOutline.value) {
       void refreshSemanticOutline();
     }
-    if (showTwoWayMerge.value && !twoWayCustomEdited.value) {
-      void refreshTwoWayMerge(false);
+    if (showTwoWayMerge.value) {
+      twoWayRefreshNonce.value++;
     }
 
     if (activeRowIndex.value >= res.rows.length && res.rows.length > 0) {
@@ -2486,13 +2293,24 @@ async function loadSide(
     }
     let doc;
     let pdfPwd: string | null = null;
+    let archivePwd: string | null =
+      path.includes('!/')
+        ? ((side === 'left' ? leftArchivePassword.value : rightArchivePassword.value) || null)
+        : null;
     const useRichExtract = includeRichDocFormat.value && isOfficeDocSide(path, '');
     const extractOpts = useRichExtract
       ? { includeFormatting: true, includeMediaManifest: true }
       : null;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        doc = await readTextFile(path, encodingOverride, pdfPwd, extractOpts);
+        doc = archivePwd
+          ? await readTextFile(path, {
+              encodingOverride: encodingOverride ?? null,
+              pdfPassword: pdfPwd,
+              archivePassword: archivePwd,
+              ...(extractOpts ?? {}),
+            })
+          : await readTextFile(path, encodingOverride, pdfPwd, extractOpts);
         break;
       } catch (readErr) {
         const msg = String(readErr);
@@ -2520,6 +2338,21 @@ async function loadSide(
           pdfPwd = entered;
           continue;
         }
+        if (path.includes('!/') && /password|encrypted|加密|密码/i.test(msg)) {
+          const entered = await appPrompt(
+            attempt === 0
+              ? tr('该压缩包受密码保护，请输入解压密码：', 'This archive is password-protected. Enter archive password:')
+              : tr('密码不正确，请重新输入压缩包密码：', 'Incorrect password. Please re-enter archive password:'),
+            {
+              title: tr('输入压缩包解密密码', 'Encrypted Archive Password'),
+              placeholder: tr('请输入压缩包密码', 'Enter archive password'),
+              confirmText: tr('解密并打开', 'Unlock & Open'),
+            },
+          );
+          if (entered === null) return;
+          archivePwd = entered;
+          continue;
+        }
         throw readErr;
       }
     }
@@ -2539,6 +2372,7 @@ async function loadSide(
       leftConvertedByRule.value = doc.convertedByRule || '';
       leftReadOnlyDoc.value = Boolean(doc.readOnly);
       leftPdfPassword.value = isPdfSide(path, leftSourceFormat.value) ? (pdfPwd ?? '') : '';
+      leftArchivePassword.value = path.includes('!/') ? (archivePwd ?? '') : '';
       leftLocked.value = Boolean(doc.readOnly || doc.sourceFormat);
       leftEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
       lastLoadedLeftEncoding.value = leftEncoding.value;
@@ -2554,6 +2388,7 @@ async function loadSide(
       rightConvertedByRule.value = doc.convertedByRule || '';
       rightReadOnlyDoc.value = Boolean(doc.readOnly);
       rightPdfPassword.value = isPdfSide(path, rightSourceFormat.value) ? (pdfPwd ?? '') : '';
+      rightArchivePassword.value = path.includes('!/') ? (archivePwd ?? '') : '';
       rightLocked.value = Boolean(doc.readOnly || doc.sourceFormat);
       rightEncoding.value = doc.hasBom && doc.encoding === 'UTF-8' ? 'UTF-8 BOM' : doc.encoding;
       lastLoadedRightEncoding.value = rightEncoding.value;
@@ -2866,6 +2701,8 @@ function clearBoth() {
   selectedRowRange.value = null;
   leftPdfPassword.value = '';
   rightPdfPassword.value = '';
+  leftArchivePassword.value = '';
+  rightArchivePassword.value = '';
   showPdfVisual.value = false;
   leftDirty.value = false;
   rightDirty.value = false;
@@ -2994,6 +2831,10 @@ function swapSides() {
   [leftReadOnlyDoc.value, rightReadOnlyDoc.value] = [rightReadOnlyDoc.value, leftReadOnlyDoc.value];
   [ignoredLeftLines.value, ignoredRightLines.value] = [ignoredRightLines.value, ignoredLeftLines.value];
   [leftPdfPassword.value, rightPdfPassword.value] = [rightPdfPassword.value, leftPdfPassword.value];
+  [leftArchivePassword.value, rightArchivePassword.value] = [
+    rightArchivePassword.value,
+    leftArchivePassword.value,
+  ];
   [leftDirty.value, rightDirty.value] = [rightDirty.value, leftDirty.value];
   const curLeftBms = [...textBookmarks.leftBookmarks.value];
   const curRightBms = [...textBookmarks.rightBookmarks.value];
@@ -3198,18 +3039,19 @@ function commitInlineEdit() {
   void computeDiff();
 }
 
-// ---------- Save Side (with A3 Large Window Write-Back & A4 Direct ZIP Write-Back) ----------
+// ---------- Save Side (with A3 Large Window Write-Back & Direct Archive Write-Back) ----------
 
-const WRITABLE_ZIP_EXT_RE = /\.(zip|jar|war|ear|apk|xpi|nupkg|whl|vsix|crx|cbz)$/i;
+const WRITABLE_ARCHIVE_EXT_RE =
+  /(?:\.tar\.gz|\.(?:zip|jar|war|ear|apk|aar|xpi|nupkg|whl|vsix|crx|cbz|tar|tgz|7z))$/i;
 
-function splitWritableZipPath(raw: string): { archivePath: string; innerPath: string } | null {
+function splitWritableArchivePath(raw: string): { archivePath: string; innerPath: string } | null {
   const trimmed = raw.trim();
   const idx = trimmed.indexOf('!/');
   if (idx <= 0) return null;
   const archivePath = trimmed.slice(0, idx);
   const innerPath = trimmed.slice(idx + 2);
   if (!innerPath || innerPath.includes('!/')) return null;
-  if (!WRITABLE_ZIP_EXT_RE.test(archivePath)) return null;
+  if (!WRITABLE_ARCHIVE_EXT_RE.test(archivePath)) return null;
   return { archivePath, innerPath };
 }
 
@@ -3238,9 +3080,9 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
   if (extracted) forceSaveAs = true;
   let path = forceSaveAs ? '' : (side === 'left' ? leftPathInput.value : rightPathInput.value).trim();
   const docReadOnly = side === 'left' ? leftReadOnlyDoc.value : rightReadOnlyDoc.value;
-  const zipTarget = !forceSaveAs ? splitWritableZipPath(path) : null;
-  const isDirectZipWrite = Boolean(zipTarget && !docReadOnly && !extracted);
-  const isVirtual = !forceSaveAs && isVirtualReadOnlyPath(path) && !isDirectZipWrite;
+  const archiveTarget = !forceSaveAs ? splitWritableArchivePath(path) : null;
+  const isDirectArchiveWrite = Boolean(archiveTarget && !docReadOnly && !extracted);
+  const isVirtual = !forceSaveAs && isVirtualReadOnlyPath(path) && !isDirectArchiveWrite;
   const needDialog = !path || isVirtual || forceSaveAs || isDocumentPath(path);
   if (needDialog) {
     const labelHint = side === 'left' ? leftLabel.value : rightLabel.value;
@@ -3290,7 +3132,10 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
     const enc = side === 'left' ? leftEncoding.value : rightEncoding.value;
     const eol = side === 'left' ? leftEol.value : rightEol.value;
     const bom = enc === 'UTF-8 BOM' || (side === 'left' ? leftBom.value : rightBom.value);
-    const saved = await saveTextFile(path, content, enc, eol, bom);
+    const archivePassword = isDirectArchiveWrite
+      ? ((side === 'left' ? leftArchivePassword.value : rightArchivePassword.value) || null)
+      : null;
+    const saved = await saveTextFile(path, content, enc, eol, bom, archivePassword);
     const finalPath = saved.path || path;
     if (needDialog && finalPath) {
       if (side === 'left') {
@@ -3328,10 +3173,10 @@ async function saveSide(side: 'left' | 'right', forceSaveAs = false) {
     } else {
       flushDraftNow();
     }
-    if (isDirectZipWrite && zipTarget) {
+    if (isDirectArchiveWrite && archiveTarget) {
       emit(
         'notify',
-        `${tr('已原子更新压缩包内文件', 'Updated archive entry')}: ${basename(zipTarget.archivePath)}!/${zipTarget.innerPath}`,
+        `${tr('已原子更新压缩包内文件', 'Updated archive entry')}: ${basename(archiveTarget.archivePath)}!/${archiveTarget.innerPath}`,
         'success',
       );
     } else {
@@ -4080,104 +3925,6 @@ const activeRow = computed<ExtendedDiffRow | null>(() => {
   return diffResult.value.rows[activeRowIndex.value] ?? null;
 });
 
-// ---------- B6: Debounced Line Details Char Alignment & Hex Byte Inspector ----------
-function scheduleLineDetailAlignment() {
-  if (lineDetailTimer != null) {
-    window.clearTimeout(lineDetailTimer);
-    lineDetailTimer = null;
-  }
-  if (!showLineDetails.value || isSingleFileMode.value || !activeRow.value) {
-    lineDetailAlign.value = null;
-    return;
-  }
-  const leftStr = activeRow.value.leftText ?? '';
-  const rightStr = activeRow.value.rightText ?? '';
-  const seq = ++lineDetailSeq;
-  lineDetailTimer = window.setTimeout(() => {
-    lineDetailTimer = null;
-    void computeLineDetailAlignment(leftStr, rightStr)
-      .then((res) => {
-        if (seq !== lineDetailSeq) return;
-        lineDetailAlign.value = res;
-      })
-      .catch(() => {
-        if (seq !== lineDetailSeq) return;
-        lineDetailAlign.value = null;
-      });
-  }, 40);
-}
-
-watch(
-  [activeRow, showLineDetails, isSingleFileMode],
-  () => {
-    lineDetailShowFull.value = false;
-    scheduleLineDetailAlignment();
-  },
-  { immediate: true },
-);
-
-const lineDetailCharTotal = computed(() => {
-  const al = lineDetailAlign.value;
-  if (!al) return 0;
-  return Math.max(al.leftChars.length, al.rightChars.length);
-});
-
-const lineDetailCharPairs = computed(() => {
-  const al = lineDetailAlign.value;
-  if (!al) return [];
-  const total = Math.max(al.leftChars.length, al.rightChars.length);
-  const limit = lineDetailShowFull.value ? total : Math.min(total, LINE_DETAIL_RENDER_CAP);
-  const out: Array<{ idx: number; left: LineDetailChar | null; right: LineDetailChar | null }> = [];
-  for (let i = 0; i < limit; i++) {
-    out.push({
-      idx: i,
-      left: al.leftChars[i] ?? null,
-      right: al.rightChars[i] ?? null,
-    });
-  }
-  return out;
-});
-
-const lineDetailByteTotal = computed(() => {
-  const al = lineDetailAlign.value;
-  if (!al) return 0;
-  return Math.max(al.leftHexBytes.length, al.rightHexBytes.length);
-});
-
-const lineDetailBytePairs = computed(() => {
-  const al = lineDetailAlign.value;
-  if (!al) return [];
-  const total = Math.max(al.leftHexBytes.length, al.rightHexBytes.length);
-  const limit = lineDetailShowFull.value ? total : Math.min(total, LINE_DETAIL_RENDER_CAP);
-  const out: Array<{
-    idx: number;
-    left: LineDetailAlignment['leftHexBytes'][number] | null;
-    right: LineDetailAlignment['rightHexBytes'][number] | null;
-  }> = [];
-  for (let i = 0; i < limit; i++) {
-    out.push({
-      idx: i,
-      left: al.leftHexBytes[i] ?? null,
-      right: al.rightHexBytes[i] ?? null,
-    });
-  }
-  return out;
-});
-
-function formatDetailCharTitle(cell: LineDetailChar | null): string {
-  if (!cell || cell.ch === null) return tr('对齐占位空位', 'Aligned gap');
-  const cp = cell.codepoint != null ? `U+${cell.codepoint.toString(16).toUpperCase().padStart(4, '0')}` : '';
-  const tag = cell.invisibleTag ? ` [${cell.invisibleTag}]` : '';
-  return `${cp}${tag} · ${cell.utf8Hex}`.trim();
-}
-
-function displayDetailChar(cell: LineDetailChar | null): string {
-  if (!cell || cell.ch === null) return '';
-  if (cell.invisibleTag) return cell.invisibleTag;
-  if (cell.ch === ' ') return showWhitespaceLocal.value ? '·' : ' ';
-  return cell.ch;
-}
-
 // ---------- B7: Row Range Selection & Session Manual Line Ignore ----------
 function onDiffRowClick(rowIndex: number, ev: MouseEvent) {
   if (ev.shiftKey && selectedRowAnchor.value !== null) {
@@ -4264,68 +4011,9 @@ function clearManualIgnores() {
   emit('notify', tr('已清除全部手动忽略行', 'Cleared all manual line ignores'), 'info');
 }
 
-// ---------- B9: 2-Way Merge with Bottom Output Panel ----------
-async function refreshTwoWayMerge(force = false) {
-  if (!force && twoWayCustomEdited.value) return;
-  const seq = ++twoWaySeq;
-  twoWayLoading.value = true;
-  try {
-    const res = await mergeTwoWayLines(leftText.value, rightText.value, buildEffectiveDiffOptions());
-    if (seq !== twoWaySeq) return;
-    twoWayMergeResult.value = res;
-    twoWayMergedText.value = res.mergedText;
-    twoWayCustomEdited.value = false;
-  } catch (err) {
-    if (seq !== twoWaySeq) return;
-    emit('notify', String(err), 'error');
-  } finally {
-    if (seq === twoWaySeq) twoWayLoading.value = false;
-  }
-}
-
+// ---------- B9: 2-Way Merge Toggle & Hunk Jump ----------
 function toggleTwoWayMerge() {
   showTwoWayMerge.value = !showTwoWayMerge.value;
-  if (showTwoWayMerge.value) {
-    void refreshTwoWayMerge(true);
-  }
-}
-
-function rebuildTwoWayMergedOutput() {
-  const res = twoWayMergeResult.value;
-  if (!res) return;
-  let unresolved = 0;
-  for (const h of res.hunks) {
-    if (h.kind !== 'equal' && h.choice === 'unresolved') unresolved++;
-  }
-  res.unresolvedCount = unresolved;
-  res.mergedText = res.hunks.flatMap((h) => h.mergedLines).join('\n');
-  twoWayMergedText.value = res.mergedText;
-  twoWayCustomEdited.value = false;
-  triggerRef(twoWayMergeResult);
-}
-
-function applyTwoWayHunkChoice(hunk: TwoWayMergeHunk, choice: TwoWayMergeChoice) {
-  hunk.choice = choice;
-  if (choice === 'left') hunk.mergedLines = [...hunk.leftLines];
-  else if (choice === 'right') hunk.mergedLines = [...hunk.rightLines];
-  else if (choice === 'bothLeftFirst') hunk.mergedLines = [...hunk.leftLines, ...hunk.rightLines];
-  else if (choice === 'bothRightFirst') hunk.mergedLines = [...hunk.rightLines, ...hunk.leftLines];
-  else if (choice === 'neither') hunk.mergedLines = [];
-  rebuildTwoWayMergedOutput();
-}
-
-function applyAllTwoWayChoices(choice: 'left' | 'right' | 'bothLeftFirst' | 'neither') {
-  const res = twoWayMergeResult.value;
-  if (!res) return;
-  for (const h of res.hunks) {
-    if (h.kind === 'equal') continue;
-    h.choice = choice;
-    if (choice === 'left') h.mergedLines = [...h.leftLines];
-    else if (choice === 'right') h.mergedLines = [...h.rightLines];
-    else if (choice === 'bothLeftFirst') h.mergedLines = [...h.leftLines, ...h.rightLines];
-    else if (choice === 'neither') h.mergedLines = [];
-  }
-  rebuildTwoWayMergedOutput();
 }
 
 function jumpToTwoWayHunk(hunk: TwoWayMergeHunk) {
@@ -4336,31 +4024,6 @@ function jumpToTwoWayHunk(hunk: TwoWayMergeHunk) {
       (hunk.rightLines.length > 0 && r.rightLineNo === hunk.rightStart),
   );
   if (target) jumpToRow(target.rowIndex);
-}
-
-async function saveTwoWayMergedOutput() {
-  const candidate = leftPathInput.value.trim() || rightPathInput.value.trim();
-  const baseName = candidate ? basename(candidate) : 'merged.txt';
-  const suggested = isDocumentPath(candidate) ? plainExportName(candidate) : `merged-${baseName}`;
-  const picked = await saveFileDialog(tr('保存合并输出', 'Save Merged Output'), suggested);
-  if (!picked) return;
-  if (isDocumentPath(picked)) {
-    emit('notify', t('docOverwriteBlocked'), 'error');
-    return;
-  }
-  try {
-    const enc = leftEncoding.value || 'UTF-8';
-    const eol = leftEol.value || 'LF';
-    const bom = enc === 'UTF-8 BOM' || leftBom.value;
-    const saved = await saveTextFile(picked, twoWayMergedText.value, enc, eol, bom);
-    emit(
-      'notify',
-      `${tr('已保存双路合并输出', 'Saved 2-way merged output')}: ${basename(saved.path || picked)}`,
-      'success',
-    );
-  } catch (err) {
-    emit('notify', String(err), 'error');
-  }
 }
 
 // ---------- B11: Single-File Editor Line Array ----------
@@ -5360,7 +5023,6 @@ onBeforeUnmount(() => {
   if (recomputeTimer != null) window.clearTimeout(recomputeTimer);
   if (flashMovedTimer != null) window.clearTimeout(flashMovedTimer);
   if (findDebounceTimer != null) window.clearTimeout(findDebounceTimer);
-  if (lineDetailTimer != null) window.clearTimeout(lineDetailTimer);
   resizeObserver?.disconnect();
 });
 </script>
@@ -5747,13 +5409,13 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="btn sm"
-          :class="{ active: activePopover === 'macros' || editorMacros.isRecording.value }"
+          :class="{ active: activePopover === 'macros' || textMacros.isRecording.value }"
           :aria-expanded="activePopover === 'macros'"
           data-testid="btn-macros-menu"
           :title="t('text.proEditor.macros')"
           @click.stop="togglePopover('macros')"
         >
-          <span v-if="editorMacros.isRecording.value" class="macro-rec-dot" aria-hidden="true" />
+          <span v-if="textMacros.isRecording.value" class="macro-rec-dot" aria-hidden="true" />
           <span>{{ t('text.proEditor.macros') }}</span>
         </button>
         <div
@@ -5777,11 +5439,11 @@ onBeforeUnmount(() => {
           </div>
           <div class="pro-popover-actions">
             <button
-              v-if="!editorMacros.isRecording.value"
+              v-if="!textMacros.isRecording.value"
               type="button"
               class="btn sm primary"
               data-testid="btn-macro-record"
-              @click="startMacroRecording"
+              @click="textMacros.startRecording"
             >
               {{ t('text.proEditor.macroRecord') }}
             </button>
@@ -5790,24 +5452,24 @@ onBeforeUnmount(() => {
                 type="button"
                 class="btn sm primary"
                 data-testid="btn-macro-stop"
-                @click="stopAndSaveMacro"
+                @click="textMacros.stopAndSave"
               >
-                {{ t('text.proEditor.macroStop') }} ({{ editorMacros.currentSteps.value.length }})
+                {{ t('text.proEditor.macroStop') }} ({{ textMacros.currentSteps.value.length }})
               </button>
               <button
                 type="button"
                 class="btn sm"
-                @click="editorMacros.cancelRecording()"
+                @click="textMacros.cancelRecording()"
               >
                 {{ t('cancel') }}
               </button>
             </div>
           </div>
-          <div v-if="editorMacros.macros.value.length === 0" class="pro-popover-empty">
+          <div v-if="textMacros.macros.value.length === 0" class="pro-popover-empty">
             {{ t('text.proEditor.macroEmpty') }}
           </div>
           <ul v-else class="pro-popover-list" role="list">
-            <li v-for="macro in editorMacros.macros.value" :key="macro.id" class="pro-popover-list-row">
+            <li v-for="macro in textMacros.macros.value" :key="macro.id" class="pro-popover-list-row">
               <span class="pro-macro-name" :title="macro.name">
                 {{ macro.name }}
                 <span class="pro-macro-steps">({{ macro.steps.length }})</span>
@@ -5816,7 +5478,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="btn sm"
                 :data-testid="`btn-macro-play-${macro.id}`"
-                @click="playSavedMacro(macro.name)"
+                @click="textMacros.playMacro(macro.name)"
               >
                 {{ t('text.proEditor.macroPlay') }}
               </button>
@@ -5824,7 +5486,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="btn sm ghost danger"
                 :data-testid="`btn-macro-delete-${macro.id}`"
-                @click="editorMacros.deleteMacro(macro.name)"
+                @click="textMacros.deleteMacro(macro.name)"
               >
                 {{ t('text.proEditor.macroDelete') }}
               </button>
@@ -5930,85 +5592,14 @@ onBeforeUnmount(() => {
             <span>{{ t('text.adv.replacements') }}</span>
             <span v-if="replacementRules.length > 0" class="fold-count-pill">{{ replacementRules.length }}</span>
           </button>
-          <div
+          <TextRulesPopover
             v-if="activePopover === 'replacements'"
-            class="pro-popover align-right"
-            data-testid="replacements-popover"
-            role="region"
-            :aria-label="t('text.adv.replacements')"
-            @click.stop
-          >
-            <div class="pro-popover-head">
-              <span class="pro-popover-title">{{ t('text.adv.replacements') }}</span>
-              <button
-                type="button"
-                class="btn ghost sm pro-icon-close"
-                :aria-label="t('close')"
-                @click="activePopover = null"
-              >
-                <Icon name="close" :size="12" />
-              </button>
-            </div>
-            <div class="pro-popover-form">
-              <input
-                v-model="newReplLeft"
-                class="input mono"
-                data-testid="replacement-left-input"
-                :placeholder="t('text.adv.leftPattern')"
-                :aria-label="t('text.adv.leftPattern')"
-                @keydown.enter.prevent="addReplacementRule"
-              />
-              <input
-                v-model="newReplRight"
-                class="input mono"
-                data-testid="replacement-right-input"
-                :placeholder="t('text.adv.rightPattern')"
-                :aria-label="t('text.adv.rightPattern')"
-                @keydown.enter.prevent="addReplacementRule"
-              />
-              <div class="pro-mc-footer">
-                <label class="rule-check">
-                  <input
-                    v-model="newReplRegex"
-                    type="checkbox"
-                    data-testid="replacement-regex-checkbox"
-                  />
-                  {{ t('text.adv.isRegex') }}
-                </label>
-                <button
-                  type="button"
-                  class="btn sm primary"
-                  data-testid="btn-add-replacement"
-                  :disabled="!newReplLeft"
-                  @click="addReplacementRule"
-                >
-                  {{ t('text.adv.addReplacement') }}
-                </button>
-              </div>
-            </div>
-            <ul v-if="replacementRules.length > 0" class="pro-popover-list" role="list">
-              <li
-                v-for="(rule, idx) in replacementRules"
-                :key="`${idx}:${rule.leftPattern}:${rule.rightPattern}`"
-                class="pro-popover-list-row"
-              >
-                <span class="pro-item-preview mono" :title="`${rule.leftPattern} → ${rule.rightPattern}`">
-                  {{ rule.leftPattern }} → {{ rule.rightPattern }}
-                </span>
-                <span v-if="rule.isRegex" class="stat-pill blue mono">.*</span>
-                <button
-                  type="button"
-                  class="btn ghost sm pro-item-remove"
-                  :data-testid="`btn-remove-replacement-${idx}`"
-                  :title="t('trRemove')"
-                  :aria-label="t('trRemove')"
-                  @click="removeReplacementRule(idx)"
-                >
-                  <Icon name="close" :size="11" />
-                </button>
-              </li>
-            </ul>
-          </div>
+            v-model:replacement-rules="replacementRules"
+            mode="replacements"
+            @rule-change="onRuleChange"
+            @close="activePopover = null"
+            @notify="(m, lv) => emit('notify', m, lv)"
+          />
         </div>
 
         <!-- B6 Line Details Ruler Toggle (Alt+D) -->
@@ -6192,151 +5783,17 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Rules Drawer -->
-    <div v-if="showRules && !isSingleFileMode" class="rules-bar">
-      <label class="rule-check"><input v-model="diffOptions.ignoreCase" type="checkbox" @change="onRuleChange" /> {{ t('ignoreCase') }}</label>
-      <label class="rule-check"><input v-model="diffOptions.ignoreBlankLines" type="checkbox" @change="onRuleChange" /> {{ t('ignoreBlankLines') }}</label>
-      <label class="rule-check"><input v-model="diffOptions.ignoreComments" type="checkbox" @change="onRuleChange" /> {{ t('ignoreComments') }}</label>
-      <label class="rule-check"><input v-model="diffOptions.ignoreLineEndings" type="checkbox" @change="onRuleChange" /> {{ t('ignoreLineEndings') }}</label>
-      <label class="rule-check" :title="tr('按完整单词而非单字符高亮行内差异', 'Highlight intra-line diffs by word instead of character')">
-        <input v-model="diffOptions.wordLevelInline" type="checkbox" @change="onRuleChange" />
-        {{ tr('词级内联差异', 'Word Inline') }}
-      </label>
-      <label class="rule-check" :title="tr('比较行时忽略纯数字差异', 'Ignore numeric differences while comparing lines')">
-        <input v-model="diffOptions.ignoreNumbers" type="checkbox" @change="onRuleChange" />
-        {{ tr('忽略数字', 'Ignore Numbers') }}
-      </label>
-      <label class="rule-check" :title="tr('检测从一处移除并在另一处插入的相同代码块', 'Detect blocks removed in one place and inserted elsewhere')">
-        <input v-model="diffOptions.detectMoved" type="checkbox" @change="onRuleChange" />
-        {{ tr('检测移动块', 'Detect Moved') }}
-      </label>
-      <label v-if="diffOptions.detectMoved" class="rule-select">
-        {{ tr('最少行', 'Min lines') }}:
-        <select v-model.number="diffOptions.movedMinLines" class="select" @change="onRuleChange">
-          <option :value="2">2</option>
-          <option :value="3">3</option>
-          <option :value="4">4</option>
-          <option :value="5">5</option>
-        </select>
-      </label>
-      <label class="rule-select">
-        {{ t('whitespace') }}:
-        <select v-model="diffOptions.whitespace" class="select" @change="onRuleChange">
-          <option value="exact">{{ t('wsExact') }}</option>
-          <option value="ignoreLeading">{{ t('wsLeading') }}</option>
-          <option value="ignoreTrailing">{{ t('wsTrailing') }}</option>
-          <option value="ignoreChanges">{{ t('wsChanges') }}</option>
-          <option value="ignoreAll">{{ t('wsAll') }}</option>
-        </select>
-      </label>
-      <label class="rule-select">
-        {{ tr('算法', 'Algorithm') }}:
-        <select v-model="diffOptions.algorithm" class="select" data-testid="select-diff-algorithm" @change="onRuleChange">
-          <option value="myers">{{ tr('Myers (默认)', 'Myers (Default)') }}</option>
-          <option value="patience">{{ tr('Patience (结构对齐)', 'Patience (Structural)') }}</option>
-          <option value="histogram">{{ t('text.adv.algoHistogram') }}</option>
-        </select>
-      </label>
-      <input
-        v-model="unimportantRegexInput"
-        class="input mono"
-        style="width: 210px"
-        :placeholder="tr('忽略正则如 timestamp=\\d+', 'Ignore regex e.g. timestamp=\\d+')"
-        @change="onRuleChange"
-      />
-      <!-- B8: Ignore Column Ranges -->
-      <label
-        class="rule-select"
-        :title="tr('输入逗号分隔的 1 起始列区间（如 1-23, 80-100）', 'Comma-separated 1-based column ranges (e.g. 1-23, 80-100)')"
-      >
-        {{ tr('按列号忽略', 'Ignore Columns') }}:
-        <input
-          v-model="ignoreColumnsInput"
-          class="input mono"
-          style="width: 146px"
-          data-testid="input-ignore-columns"
-          placeholder="1-23, 80-100"
-          @change="onRuleChange"
-          @keydown.enter.prevent="onRuleChange"
-        />
-        <span v-if="parsedIgnoreColumns.length > 0" class="fold-count-pill">
-          {{ parsedIgnoreColumns.length }}
-        </span>
-      </label>
-
-      <div class="grammar-presets-row">
-        <span class="grammar-presets-label">{{ t('grammarPresetsLabel') }}:</span>
-        <button
-          v-for="gp in GRAMMAR_PRESETS"
-          :key="gp.id"
-          type="button"
-          class="btn xs"
-          :class="{ active: isGrammarPresetActive(gp.regex) }"
-          :title="gp.regex"
-          @click="toggleGrammarPreset(gp.regex)"
-        >
-          {{ t(gp.labelKey) }}
-        </button>
-      </div>
-
-      <!-- B8: Ignore Delimited Blocks / Headers -->
-      <div class="rules-delim-row" data-testid="delimited-ignore-controls">
-        <span class="grammar-presets-label">{{ tr('忽略定界块/页眉', 'Ignore Delimited Blocks') }}:</span>
-        <input
-          v-model="newDelimStart"
-          class="input mono"
-          style="width: 108px"
-          data-testid="input-delim-start"
-          :placeholder="tr('起始如 Page ', 'Start e.g. Page ')"
-          @keydown.enter.prevent="addDelimitedIgnoreRule"
-        />
-        <span class="delim-arrow">..</span>
-        <input
-          v-model="newDelimEnd"
-          class="input mono"
-          style="width: 108px"
-          data-testid="input-delim-end"
-          :placeholder="tr('结束如 ---', 'End e.g. ---')"
-          @keydown.enter.prevent="addDelimitedIgnoreRule"
-        />
-        <label class="rule-check">
-          <input v-model="newDelimCaseInsensitive" type="checkbox" />
-          {{ tr('忽略大小写', 'Ignore Case') }}
-        </label>
-        <label class="rule-check">
-          <input v-model="newDelimMultiline" type="checkbox" />
-          {{ tr('跨行', 'Multiline') }}
-        </label>
-        <button
-          type="button"
-          class="btn xs primary"
-          data-testid="btn-add-delim-rule"
-          :disabled="!newDelimStart || !newDelimEnd"
-          @click="addDelimitedIgnoreRule"
-        >
-          {{ tr('添加规则', 'Add') }}
-        </button>
-        <div v-if="ignoreDelimitedRules.length > 0" class="delim-chips">
-          <span
-            v-for="(dr, dIdx) in ignoreDelimitedRules"
-            :key="`${dIdx}:${dr.start}:${dr.end}`"
-            class="delim-chip mono"
-          >
-            {{ dr.start }} .. {{ dr.end }}
-            <span v-if="dr.multiline" class="delim-flag">M</span>
-            <span v-if="dr.caseInsensitive" class="delim-flag">i</span>
-            <button
-              type="button"
-              class="delim-chip-rm"
-              :data-testid="`btn-remove-delim-rule-${dIdx}`"
-              :aria-label="t('trRemove')"
-              @click="removeDelimitedIgnoreRule(dIdx)"
-            >
-              ×
-            </button>
-          </span>
-        </div>
-      </div>
-    </div>
+    <TextRulesPopover
+      v-if="showRules && !isSingleFileMode"
+      v-model:diff-options="diffOptions"
+      v-model:unimportant-regex-input="unimportantRegexInput"
+      v-model:ignore-columns-input="ignoreColumnsInput"
+      v-model:ignore-delimited-rules="ignoreDelimitedRules"
+      mode="rules"
+      :parsed-ignore-columns-count="parsedIgnoreColumns.length"
+      @rule-change="onRuleChange"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
 
     <!-- Find & Replace Bar -->
     <div v-if="showFind" class="rules-bar">
@@ -7597,301 +7054,33 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Bottom Line Details Dual-Row Char Alignment + Hex Byte Inspector Ruler (B6) -->
-    <div
+    <LineDetailsRuler
       v-if="showLineDetails && activeRow && !isSingleFileMode && !(showPdfVisual && hasPdfDoc)"
-      class="line-detail-panel"
-      data-testid="line-detail-panel"
-    >
-      <div class="ld-header">
-        <div class="ld-header-left">
-          <span>{{ tr('行详情标尺', 'Line Details') }}</span>
-          <div class="view-segmented ld-mode-seg" role="group">
-            <button
-              type="button"
-              class="seg-btn"
-              data-testid="btn-ld-mode-char"
-              :class="{ active: lineDetailMode === 'char' }"
-              @click="lineDetailMode = 'char'"
-            >
-              {{ tr('字符对齐', 'Char') }}
-            </button>
-            <button
-              type="button"
-              class="seg-btn"
-              data-testid="btn-ld-mode-hex"
-              :class="{ active: lineDetailMode === 'hex' }"
-              @click="lineDetailMode = 'hex'"
-            >
-              {{ tr('十六进制字节', 'Hex') }}
-            </button>
-          </div>
-          <span class="ld-hint">{{ tr('（双击正文行可实时编辑）', '(Double-click any code line to edit)') }}</span>
-          <button
-            v-if="activeRow.leftMovedId != null || activeRow.rightMovedId != null"
-            class="btn sm moved-btn"
-            @click="jumpActiveRowMovedPartner"
-          >
-            ⇄ {{ tr('跳转到移动位置', 'Go to moved block') }}
-          </button>
-        </div>
-        <div class="ld-header-actions">
-          <button
-            class="btn sm"
-            :disabled="activeRow.kind === 'equal' || computing"
-            :title="tr('仅将当前选中行从左侧复制到右侧', 'Copy only active line Left → Right')"
-            @click="copySingleLine(activeRow, 'lr')"
-          >
-            {{ tr('复制当前行 L→R', 'Copy Line L→R') }}
-          </button>
-          <button
-            class="btn sm"
-            :disabled="activeRow.kind === 'equal' || computing"
-            :title="tr('仅将当前选中行从右侧复制到左侧', 'Copy only active line Right → Left')"
-            @click="copySingleLine(activeRow, 'rl')"
-          >
-            {{ tr('复制当前行 R→L', 'Copy Line R→L') }}
-          </button>
-          <span style="color: var(--text-muted)">
-            {{ tr('左行', 'L') }} {{ activeRow.leftLineNo ?? '-' }} · {{ tr('右行', 'R') }} {{ activeRow.rightLineNo ?? '-' }}
-          </span>
-          <button
-            type="button"
-            class="btn xs ghost"
-            :title="`${tr('收起行详情标尺', 'Hide Line Details')} (Alt+D)`"
-            :aria-label="tr('收起行详情标尺', 'Hide Line Details')"
-            @click="showLineDetails = false"
-          >
-            <Icon name="close" :size="12" />
-          </button>
-        </div>
-      </div>
-
-      <!-- Invisible / Homoglyph / Full-width Warning Strip -->
-      <div
-        v-if="lineDetailAlign && lineDetailAlign.invisibleWarnings.length > 0"
-        class="ld-warn-strip"
-        data-testid="ld-invisible-warnings"
-      >
-        <span
-          v-for="(w, wi) in lineDetailAlign.invisibleWarnings"
-          :key="wi"
-          class="ld-warn-pill"
-        >
-          ⚠ {{ w }}
-        </span>
-      </div>
-
-      <!-- Char Alignment Ruler Mode -->
-      <div v-if="lineDetailMode === 'char'" class="ld-ruler-wrap" data-testid="ld-char-ruler">
-        <div class="ld-gutter-stack">
-          <span class="ld-tag left">L</span>
-          <span class="ld-tag right">R</span>
-        </div>
-        <div class="ld-ruler-scroll selectable">
-          <div
-            v-for="pair in lineDetailCharPairs"
-            :key="pair.idx"
-            class="ld-col-pair"
-          >
-            <span
-              class="ld-cell left"
-              :class="{
-                changed: pair.left?.changed,
-                gap: !pair.left || pair.left.ch === null,
-                inv: Boolean(pair.left?.invisibleTag),
-              }"
-              :title="formatDetailCharTitle(pair.left)"
-            >
-              <span v-if="pair.left?.invisibleTag" class="ld-inv-tag">{{ pair.left.invisibleTag }}</span>
-              <template v-else>{{ displayDetailChar(pair.left) || '\u00A0' }}</template>
-            </span>
-            <span
-              class="ld-cell right"
-              :class="{
-                changed: pair.right?.changed,
-                gap: !pair.right || pair.right.ch === null,
-                inv: Boolean(pair.right?.invisibleTag),
-              }"
-              :title="formatDetailCharTitle(pair.right)"
-            >
-              <span v-if="pair.right?.invisibleTag" class="ld-inv-tag">{{ pair.right.invisibleTag }}</span>
-              <template v-else>{{ displayDetailChar(pair.right) || '\u00A0' }}</template>
-            </span>
-          </div>
-          <button
-            v-if="!lineDetailShowFull && lineDetailCharTotal > LINE_DETAIL_RENDER_CAP"
-            type="button"
-            class="btn xs ld-more-btn"
-            @click="lineDetailShowFull = true"
-          >
-            +{{ lineDetailCharTotal - LINE_DETAIL_RENDER_CAP }} {{ tr('展开全部', 'Show all') }}
-          </button>
-        </div>
-      </div>
-
-      <!-- Hex Byte Inspector Ruler Mode -->
-      <div v-else class="ld-ruler-wrap" data-testid="ld-hex-ruler">
-        <div class="ld-gutter-stack hex">
-          <span class="ld-tag left">L</span>
-          <span class="ld-tag right">R</span>
-        </div>
-        <div class="ld-ruler-scroll selectable">
-          <div
-            v-for="bp in lineDetailBytePairs"
-            :key="bp.idx"
-            class="ld-hex-pair"
-            :class="{ 'hex-group-sep': bp.idx > 0 && bp.idx % 8 === 0 }"
-          >
-            <span
-              class="ld-hex-cell left"
-              :class="{ changed: bp.left?.changed, gap: !bp.left || bp.left.byte === null }"
-              :title="bp.left && bp.left.byte !== null ? `0x${bp.left.hex} (${bp.left.ascii})` : ''"
-            >
-              <span class="ld-hex-byte">{{ bp.left?.hex || '--' }}</span>
-              <span class="ld-hex-asc">{{ bp.left?.ascii || ' ' }}</span>
-            </span>
-            <span
-              class="ld-hex-cell right"
-              :class="{ changed: bp.right?.changed, gap: !bp.right || bp.right.byte === null }"
-              :title="bp.right && bp.right.byte !== null ? `0x${bp.right.hex} (${bp.right.ascii})` : ''"
-            >
-              <span class="ld-hex-byte">{{ bp.right?.hex || '--' }}</span>
-              <span class="ld-hex-asc">{{ bp.right?.ascii || ' ' }}</span>
-            </span>
-          </div>
-          <button
-            v-if="!lineDetailShowFull && lineDetailByteTotal > LINE_DETAIL_RENDER_CAP"
-            type="button"
-            class="btn xs ld-more-btn"
-            @click="lineDetailShowFull = true"
-          >
-            +{{ lineDetailByteTotal - LINE_DETAIL_RENDER_CAP }} {{ tr('展开全部', 'Show all') }}
-          </button>
-        </div>
-      </div>
-    </div>
+      :active-row="activeRow"
+      :show-whitespace="showWhitespaceLocal"
+      :computing="computing"
+      @close="showLineDetails = false"
+      @copy-line="(row, dir) => copySingleLine(row, dir)"
+      @jump-moved="jumpActiveRowMovedPartner"
+    />
 
     <!-- Bottom 2-Way Merge Output Drawer (B9) -->
-    <div
+    <TwoWayMergeDrawer
       v-if="showTwoWayMerge && !isSingleFileMode && !(showPdfVisual && hasPdfDoc)"
-      class="twm-drawer"
-      data-testid="two-way-merge-drawer"
-    >
-      <div class="twm-header">
-        <div class="twm-hdr-left">
-          <Icon name="textMerge" :size="13" />
-          <span class="twm-title">{{ tr('双路合并输出', '2-Way Merge Output') }}</span>
-          <span v-if="twoWayMergeResult" class="stat-pill blue">
-            {{ twoWayDiffHunks.length }} {{ tr('差异块', 'hunks') }}
-          </span>
-          <span
-            v-if="twoWayMergeResult && twoWayMergeResult.unresolvedCount > 0"
-            class="stat-pill amber"
-          >
-            {{ twoWayMergeResult.unresolvedCount }} {{ tr('待决', 'unresolved') }}
-          </span>
-          <span v-if="twoWayCustomEdited" class="stat-pill amber">
-            {{ tr('已手动编辑', 'Edited') }}
-          </span>
-        </div>
-        <div class="twm-hdr-actions">
-          <button type="button" class="btn xs" :disabled="twoWayDiffHunks.length === 0" @click="applyAllTwoWayChoices('left')">
-            {{ tr('全部左侧', 'All Left') }}
-          </button>
-          <button type="button" class="btn xs" :disabled="twoWayDiffHunks.length === 0" @click="applyAllTwoWayChoices('right')">
-            {{ tr('全部右侧', 'All Right') }}
-          </button>
-          <button type="button" class="btn xs" :disabled="twoWayLoading" @click="refreshTwoWayMerge(true)">
-            <Icon name="refresh" :size="11" /> {{ tr('重置', 'Reset') }}
-          </button>
-          <button
-            type="button"
-            class="btn sm primary"
-            data-testid="btn-save-two-way-merge"
-            @click="saveTwoWayMergedOutput"
-          >
-            <Icon name="save" :size="12" /> {{ tr('保存合并输出', 'Save Merged Output') }}
-          </button>
-          <button
-            type="button"
-            class="btn xs ghost"
-            :aria-label="t('close')"
-            @click="showTwoWayMerge = false"
-          >
-            <Icon name="close" :size="12" />
-          </button>
-        </div>
-      </div>
-
-      <div class="twm-body">
-        <div class="twm-hunks-col">
-          <div v-if="twoWayDiffHunks.length === 0" class="twm-empty">
-            {{ tr('当前两侧无差异块，合并输出与原文完全一致。', 'No differing hunks — merged output matches both sides.') }}
-          </div>
-          <div
-            v-for="hunk in twoWayDiffHunks"
-            :key="hunk.id"
-            class="twm-hunk-card"
-            :class="`choice-${hunk.choice}`"
-            @click="jumpToTwoWayHunk(hunk)"
-          >
-            <div class="twm-hc-top">
-              <span class="mono twm-hc-id">#{{ hunk.id + 1 }}</span>
-              <span class="mono twm-hc-range">L{{ hunk.leftStart }} ({{ hunk.leftLines.length }}) · R{{ hunk.rightStart }} ({{ hunk.rightLines.length }})</span>
-            </div>
-            <div class="twm-pills" @click.stop>
-              <button
-                type="button"
-                class="twm-pill"
-                :class="{ active: hunk.choice === 'left' }"
-                :data-testid="`twm-hunk-${hunk.id}-left`"
-                @click="applyTwoWayHunkChoice(hunk, 'left')"
-              >
-                {{ tr('左侧', 'Left') }}
-              </button>
-              <button
-                type="button"
-                class="twm-pill"
-                :class="{ active: hunk.choice === 'right' }"
-                :data-testid="`twm-hunk-${hunk.id}-right`"
-                @click="applyTwoWayHunkChoice(hunk, 'right')"
-              >
-                {{ tr('右侧', 'Right') }}
-              </button>
-              <button
-                type="button"
-                class="twm-pill"
-                :class="{ active: hunk.choice === 'bothLeftFirst' }"
-                :data-testid="`twm-hunk-${hunk.id}-both`"
-                @click="applyTwoWayHunkChoice(hunk, 'bothLeftFirst')"
-              >
-                {{ tr('双方', 'Both') }}
-              </button>
-              <button
-                type="button"
-                class="twm-pill"
-                :class="{ active: hunk.choice === 'neither' }"
-                :data-testid="`twm-hunk-${hunk.id}-neither`"
-                @click="applyTwoWayHunkChoice(hunk, 'neither')"
-              >
-                {{ tr('丢弃', 'Neither') }}
-              </button>
-            </div>
-          </div>
-        </div>
-        <div class="twm-output-col">
-          <textarea
-            v-model="twoWayMergedText"
-            class="twm-textarea"
-            :style="scrollPaneStyle"
-            spellcheck="false"
-            data-testid="two-way-merge-textarea"
-            :placeholder="tr('在此审阅或微调最终双路合并输出...', 'Review or edit the final 2-way merged output here...')"
-            @input="twoWayCustomEdited = true"
-          />
-        </div>
-      </div>
-    </div>
+      :left-text="leftText"
+      :right-text="rightText"
+      :left-path="leftPathInput"
+      :right-path="rightPathInput"
+      :left-encoding="leftEncoding"
+      :left-eol="leftEol"
+      :left-bom="leftBom"
+      :diff-options="buildEffectiveDiffOptions()"
+      :refresh-nonce="twoWayRefreshNonce"
+      :editor-style="scrollPaneStyle"
+      @close="showTwoWayMerge = false"
+      @jump-hunk="jumpToTwoWayHunk"
+      @notify="(m, lv) => emit('notify', m, lv)"
+    />
 
     <!-- Diff Row Right-Click Context Menu -->
     <div
@@ -8030,21 +7219,10 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--border);
   font-size: 12px;
 }
-.grammar-presets-row {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-.grammar-presets-label {
-  font-size: 11px;
-  color: var(--text-muted);
-}
 @media print {
   .session-toolbar,
   .rules-bar,
   .path-bar-grid,
-  .line-detail-panel,
   .td-minimap,
   .td-ctx-menu {
     display: none !important;
@@ -8738,68 +7916,6 @@ mark.find-hl {
   color: var(--diff-purple);
 }
 
-.line-detail-panel {
-  border-top: 1px solid var(--border);
-  background: var(--bg-surface);
-  flex-shrink: 0;
-}
-.ld-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 3px 10px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  background: var(--bg-toolbar);
-  border-bottom: 1px solid var(--border-subtle);
-}
-.ld-header-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.ld-hint {
-  font-weight: 400;
-  color: var(--text-muted);
-}
-.ld-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.ld-line {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 10px;
-  font-family: var(--font-mono);
-  font-size: 12.2px;
-  white-space: pre;
-  overflow-x: auto;
-}
-.ld-line.left {
-  border-bottom: 1px solid var(--border-subtle);
-}
-.ld-tag {
-  font-size: 11px;
-  font-weight: 700;
-  padding: 0 5px;
-  border-radius: 3px;
-  flex-shrink: 0;
-}
-.ld-tag.left {
-  background: var(--diff-purple-bg);
-  color: var(--diff-purple);
-}
-.ld-tag.right {
-  background: var(--diff-blue-bg);
-  color: var(--diff-blue);
-}
-.ld-code {
-  flex: 1;
-}
 .td-ctx-menu {
   position: fixed;
   z-index: 1100;
@@ -9297,320 +8413,5 @@ mark.find-hl {
 .td-urow.manually-ignored .td-ucode {
   opacity: 0.68;
   font-style: italic;
-}
-
-/* B8: Delimited Block Ignore Rules */
-.rules-delim-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  flex-basis: 100%;
-  padding-top: 4px;
-  border-top: 1px dashed var(--border-subtle);
-}
-.delim-arrow {
-  color: var(--text-muted);
-  font-weight: 700;
-}
-.delim-chips {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-.delim-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 6px;
-  border-radius: 9px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent);
-  color: var(--accent);
-  font-size: 11px;
-}
-.delim-flag {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 0 3px;
-  border-radius: 3px;
-  background: var(--bg-panel);
-}
-.delim-chip-rm {
-  border: none;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  padding: 0 2px;
-  font-size: 12px;
-  line-height: 1;
-}
-.delim-chip-rm:hover {
-  color: var(--diff-red);
-}
-
-/* B6: Line Details Dual-Row Char Alignment + Hex Byte Inspector Ruler */
-.ld-mode-seg {
-  margin-left: 4px;
-}
-.ld-warn-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  padding: 3px 10px;
-  background: var(--diff-amber-bg);
-  border-bottom: 1px solid var(--border-subtle);
-}
-.ld-warn-pill {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--diff-amber);
-  padding: 0 6px;
-  border-radius: 8px;
-  background: var(--bg-panel);
-  border: 1px solid color-mix(in srgb, var(--diff-amber) 50%, var(--border));
-}
-.ld-ruler-wrap {
-  display: flex;
-  align-items: stretch;
-  min-height: 44px;
-  background: var(--bg-panel);
-}
-.ld-gutter-stack {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-around;
-  align-items: center;
-  width: 28px;
-  padding: 2px 4px;
-  background: var(--bg-gutter);
-  border-right: 1px solid var(--border);
-  flex-shrink: 0;
-}
-.ld-ruler-scroll {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: stretch;
-  overflow-x: auto;
-  overflow-y: hidden;
-  padding: 2px 6px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.4;
-}
-.ld-col-pair {
-  display: inline-flex;
-  flex-direction: column;
-  flex-shrink: 0;
-}
-.ld-cell {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 1ch;
-  min-height: 19px;
-  padding: 0 1px;
-  white-space: pre;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.ld-cell.right {
-  border-bottom: none;
-}
-.ld-cell.left.changed {
-  background: var(--diff-red-inline);
-  color: var(--text-primary);
-  font-weight: 600;
-}
-.ld-cell.right.changed {
-  background: var(--diff-green-inline);
-  color: var(--text-primary);
-  font-weight: 600;
-}
-.ld-cell.gap {
-  background: var(--hatch-bg);
-  opacity: 0.55;
-}
-.ld-inv-tag {
-  display: inline-block;
-  padding: 0 4px;
-  margin: 0 1px;
-  border-radius: 3px;
-  font-size: 9.5px;
-  font-weight: 700;
-  line-height: 15px;
-  background: var(--diff-amber-bg);
-  color: var(--diff-amber);
-  border: 1px solid color-mix(in srgb, var(--diff-amber) 55%, var(--border));
-}
-.ld-hex-pair {
-  display: inline-flex;
-  flex-direction: column;
-  flex-shrink: 0;
-  margin-right: 3px;
-}
-.ld-hex-pair.hex-group-sep {
-  padding-left: 6px;
-  border-left: 1px dashed var(--border);
-}
-.ld-hex-cell {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 2px;
-  padding: 1px 3px;
-  border-radius: 2px;
-  font-size: 11px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.ld-hex-cell.right {
-  border-bottom: none;
-}
-.ld-hex-cell.left.changed {
-  background: var(--diff-red-inline);
-  font-weight: 700;
-}
-.ld-hex-cell.right.changed {
-  background: var(--diff-green-inline);
-  font-weight: 700;
-}
-.ld-hex-cell.gap {
-  opacity: 0.45;
-}
-.ld-hex-asc {
-  font-size: 10px;
-  color: var(--text-muted);
-}
-.ld-more-btn {
-  align-self: center;
-  margin-left: 8px;
-  flex-shrink: 0;
-}
-
-/* B9: Bottom 2-Way Merge Output Drawer */
-.twm-drawer {
-  display: flex;
-  flex-direction: column;
-  height: 220px;
-  min-height: 150px;
-  border-top: 2px solid var(--accent);
-  background: var(--bg-panel);
-  flex-shrink: 0;
-}
-.twm-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 10px;
-  background: var(--bg-toolbar);
-  border-bottom: 1px solid var(--border);
-  flex-wrap: wrap;
-}
-.twm-hdr-left,
-.twm-hdr-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.twm-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-.twm-body {
-  flex: 1;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: minmax(250px, 42%) minmax(0, 58%);
-  gap: 1px;
-  background: var(--border);
-}
-.twm-hunks-col {
-  overflow-y: auto;
-  padding: 6px;
-  background: var(--bg-surface);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-.twm-empty {
-  font-size: 12px;
-  color: var(--text-secondary);
-  padding: 12px 8px;
-  text-align: center;
-}
-.twm-hunk-card {
-  padding: 5px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg-panel);
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.twm-hunk-card:hover {
-  border-color: var(--accent);
-}
-.twm-hc-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-}
-.twm-hc-id {
-  font-weight: 700;
-  color: var(--text-primary);
-}
-.twm-hc-range {
-  color: var(--text-muted);
-}
-.twm-pills {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-}
-.twm-pill {
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: 11px;
-  cursor: pointer;
-}
-.twm-pill:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-.twm-pill.active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
-  font-weight: 600;
-}
-.twm-output-col {
-  display: flex;
-  min-height: 0;
-  background: var(--bg-panel);
-}
-.twm-textarea {
-  flex: 1;
-  width: 100%;
-  height: 100%;
-  border: none;
-  outline: none;
-  resize: none;
-  padding: 8px 10px;
-  background: var(--bg-panel);
-  color: var(--text-primary);
-  font-family: var(--font-mono);
-  line-height: 1.5;
-  white-space: pre;
 }
 </style>

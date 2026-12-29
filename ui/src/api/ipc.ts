@@ -34,6 +34,7 @@ import type {
   FolderFilterPreset,
   FolderMergePlan,
   FolderMergeReport,
+  GitActionResult,
   GitBlameLine,
   GitCommitInfo,
   GitCommitResult,
@@ -95,6 +96,7 @@ import type {
   PatchVisualRow,
   PdfDocumentInfo,
   PdfPageVisualDiff,
+  PdfRenderBackend,
   PortableDeviceInfo,
   RegCompareResult,
   RegDiffStatus,
@@ -107,10 +109,12 @@ import type {
   RemoteEntry,
   RemoteProfile,
   RemoteProtocol,
+  RemoteRangeChunk,
   RemoteSecret,
   RemoteSyncDirection,
   RemoteTestResult,
   RemoteToRemoteSyncResult,
+  RenderedPdfPage,
   SavedSession,
   SavedWorkspace,
   SeatLeaseMode,
@@ -125,6 +129,9 @@ import type {
   StoreKitEntitlementStatus,
   StoreKitProduct,
   StoreKitPurchaseResult,
+  StructuredFormat,
+  StructuredMergeConflict,
+  StructuredMergeResult,
   SyncActionItem,
   SyncExecutionReport,
   SyncOptions,
@@ -167,6 +174,7 @@ export type {
   FileFormatConversionRule,
   FolderCompareOptions,
   FolderEntryNode,
+  GitActionResult,
   HexDiffOnlyPage,
   HexDiffOnlyRow,
   HexReplaceReport,
@@ -189,6 +197,8 @@ export type {
   PatchVisualHunk,
   PatchVisualPreview,
   PatchVisualRow,
+  PdfPageVisualDiff,
+  PdfRenderBackend,
   RegCompareResult,
   RegDiffStatus,
   RegDocument,
@@ -197,9 +207,15 @@ export type {
   RegValueDiffRow,
   RegValueEntry,
   RegValueType,
+  RemoteProfile,
   RemoteProtocol,
+  RemoteRangeChunk,
   RemoteSecret,
+  RenderedPdfPage,
   SessionKind,
+  StructuredFormat,
+  StructuredMergeConflict,
+  StructuredMergeResult,
   TableCompareOptions,
   TextDiffOptions,
   TextFileDocument,
@@ -218,7 +234,7 @@ import {
   noncommercialLicenseStatus,
   verifyOfflineLicenseTokenWeb,
 } from '../utils/licenseVerify';
-import type { HarmonyBridgeApi } from './webEngine';
+import type { HarmonyBridgeApi, HarmonyOcrResultDto } from './webEngine';
 
 type WebEngineModule = typeof import('./webEngine');
 let webEnginePromise: Promise<WebEngineModule> | null = null;
@@ -680,12 +696,94 @@ export async function openExternalUrl(url: string): Promise<void> {
   window.open(safeUrl, '_blank', 'noopener,noreferrer');
 }
 
-export async function watchActivePaths(tabId: string, paths: string[]): Promise<void> {
-  if (!isTauriRuntime()) return;
+export type WatchChangeCallback = (tabId: string, paths: string[]) => void;
+
+let harmonyWatchedTabId = '';
+let harmonyWatchDirectCallback: WatchChangeCallback | null = null;
+const harmonyFileChangeListeners = new Set<(payload: { tabId: string; paths: string[] }) => void>();
+
+export function onHarmonyFileChanged(
+  listener: (payload: { tabId: string; paths: string[] }) => void,
+): () => void {
+  harmonyFileChangeListeners.add(listener);
+  return () => {
+    harmonyFileChangeListeners.delete(listener);
+  };
+}
+
+export async function watchActivePaths(
+  tabId: string,
+  paths: string[],
+  onChanged?: WatchChangeCallback | null,
+): Promise<void> {
+  if (isTauriRuntime()) {
+    try {
+      await invoke('watch_active_paths_cmd', { tabId, paths });
+    } catch {
+      // Non-fatal if OS watcher quota is reached
+    }
+    return;
+  }
+  const harmony = getHarmonyBridge();
+  if (!harmony) return;
+  const cleanPaths = paths
+    .map((p) => p.trim())
+    .filter(
+      (p) =>
+        Boolean(p) &&
+        !p.startsWith('demo://') &&
+        !p.startsWith('remote://') &&
+        !p.startsWith('git::') &&
+        !p.startsWith('reg://'),
+    );
+  if (!tabId || cleanPaths.length === 0) {
+    harmonyWatchedTabId = '';
+    harmonyWatchDirectCallback = null;
+    if (typeof window !== 'undefined') {
+      window.__cleardiffHarmonyFileChanged = undefined;
+    }
+    try {
+      harmony.unwatchLocalPaths?.();
+    } catch {
+      // Non-fatal on teardown
+    }
+    return;
+  }
+  harmonyWatchedTabId = tabId;
+  if (onChanged !== undefined) {
+    harmonyWatchDirectCallback = onChanged;
+  }
+  if (typeof window !== 'undefined') {
+    window.__cleardiffHarmonyFileChanged = (changedPath: string) => {
+      const normalized = typeof changedPath === 'string' ? changedPath.trim() : '';
+      if (!normalized || !harmonyWatchedTabId) return;
+      const activeId = harmonyWatchedTabId;
+      const changedList = [normalized];
+      try {
+        harmonyWatchDirectCallback?.(activeId, changedList);
+      } catch {
+        // Isolate callback errors
+      }
+      for (const listener of harmonyFileChangeListeners) {
+        try {
+          listener({ tabId: activeId, paths: changedList });
+        } catch {
+          // Isolate subscriber errors
+        }
+      }
+      if (typeof CustomEvent === 'function') {
+        window.dispatchEvent(
+          new CustomEvent('cleardiff:external-change', {
+            detail: { tabId: activeId, paths: changedList },
+          }),
+        );
+      }
+    };
+  }
   try {
-    await invoke('watch_active_paths_cmd', { tabId, paths });
+    harmony.watchLocalPaths?.(JSON.stringify(cleanPaths));
   } catch {
-    // Non-fatal if OS watcher quota is reached
+    // Non-fatal if Harmony watcher quota or capability is unavailable
   }
 }
 
@@ -989,6 +1087,7 @@ export async function saveTextFile(
   encoding: string,
   lineEnding: string,
   withBom: boolean,
+  archivePassword?: string | null,
 ): Promise<TextFileStats> {
   if (isTauriRuntime()) {
     return invoke<TextFileStats>('save_text_file_cmd', {
@@ -997,6 +1096,7 @@ export async function saveTextFile(
       encoding,
       lineEnding,
       withBom,
+      archivePassword: archivePassword ?? null,
     });
   }
   const web = await loadWebEngine();
@@ -1015,6 +1115,7 @@ export async function diffTexts(
   return web.diffTextsWeb(left, right, options);
 }
 
+/** @deprecated Use {@link mergeThreeWayEx} or {@link mergeThreeWayStructured} instead. */
 export async function mergeThreeWay(
   left: string,
   base: string,
@@ -1031,6 +1132,32 @@ export async function mergeThreeWay(
   }
   const web = await loadWebEngine();
   return web.mergeThreeWayWeb(left, base, right, options ?? undefined);
+}
+
+export async function mergeThreeWayStructured(
+  leftText: string,
+  baseText: string,
+  rightText: string,
+  format?: StructuredFormat | null,
+  fileHint?: string | null,
+): Promise<StructuredMergeResult> {
+  if (isTauriRuntime()) {
+    return invoke<StructuredMergeResult>('merge_three_way_structured_cmd', {
+      leftText,
+      baseText,
+      rightText,
+      format: format ?? null,
+      fileHint: fileHint ?? null,
+    });
+  }
+  const web = await loadWebEngine();
+  return web.mergeThreeWayStructuredWeb(
+    leftText,
+    baseText,
+    rightText,
+    format ?? 'auto',
+    fileHint ?? null,
+  );
 }
 
 export async function computeLineDetailAlignment(
@@ -1635,6 +1762,7 @@ export async function compareWorkbookSheets(
   return out;
 }
 
+/** @deprecated Use {@link compareTableFiles} instead. */
 export async function compareTableTexts(
   leftText: string,
   rightText: string,
@@ -1880,6 +2008,7 @@ export async function readHexDualSlice(
   };
 }
 
+/** @deprecated Use {@link compareImagesEx} instead. */
 export async function compareImages(
   leftPath: string,
   rightPath: string,
@@ -2068,7 +2197,7 @@ export async function inspectGitRepo(path: string): Promise<GitRepoInfo> {
     return invoke<GitRepoInfo>('inspect_git_repo_cmd', { path });
   }
   const web = await loadWebEngine();
-  return web.inspectGitRepoWeb(path);
+  return await web.inspectGitRepoWeb(path);
 }
 
 export async function compareGitRefs(
@@ -2080,7 +2209,7 @@ export async function compareGitRefs(
     return invoke<GitCompareResult>('compare_git_refs_cmd', { repoRoot, leftRef, rightRef });
   }
   const web = await loadWebEngine();
-  return web.compareGitRefsWeb(repoRoot, leftRef, rightRef);
+  return await web.compareGitRefsWeb(repoRoot, leftRef, rightRef);
 }
 
 export async function compareGitCommit(
@@ -2103,7 +2232,7 @@ export async function readGitFileContent(
     return invoke<TextFileDocument>('read_git_file_content_cmd', { repoRoot, gitRef, relPath });
   }
   const web = await loadWebEngine();
-  return web.readGitFileContentWeb(repoRoot, gitRef, relPath);
+  return await web.readGitFileContentWeb(repoRoot, gitRef, relPath);
 }
 
 export async function getGitFileHistory(
@@ -2211,6 +2340,7 @@ export async function configureGitExternalTool(exePath?: string | null): Promise
   return web.configureGitExternalToolWeb(exePath);
 }
 
+/** @deprecated Use {@link compareGitRefsMergeBase} instead. */
 export async function findGitMergeBase(
   repoRoot: string,
   leftRef: string,
@@ -2295,6 +2425,181 @@ export async function gitCommitStaged(
     trIpc(
       '提交暂存变更需要桌面客户端运行环境',
       'Committing staged Git changes requires the desktop client',
+    ),
+  );
+}
+
+export async function gitCreateBranch(
+  repoRoot: string,
+  branchName: string,
+  startPoint?: string | null,
+  checkout = false,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_create_branch_cmd', {
+      repoRoot,
+      branchName,
+      startPoint: startPoint ?? null,
+      checkout,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '创建 Git 分支需要桌面客户端运行环境',
+      'Creating a Git branch requires the desktop client',
+    ),
+  );
+}
+
+export async function gitSwitchBranch(
+  repoRoot: string,
+  branchName: string,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_switch_branch_cmd', { repoRoot, branchName });
+  }
+  throw new Error(
+    trIpc(
+      '切换 Git 分支需要桌面客户端运行环境',
+      'Switching Git branches requires the desktop client',
+    ),
+  );
+}
+
+export async function gitDeleteBranch(
+  repoRoot: string,
+  branchName: string,
+  force = false,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_delete_branch_cmd', { repoRoot, branchName, force });
+  }
+  throw new Error(
+    trIpc(
+      '删除 Git 分支需要桌面客户端运行环境',
+      'Deleting a Git branch requires the desktop client',
+    ),
+  );
+}
+
+export async function gitFetchRemote(
+  repoRoot: string,
+  remote?: string | null,
+  prune = false,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_fetch_remote_cmd', {
+      repoRoot,
+      remote: remote ?? null,
+      prune,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '拉取远程 Git 更新需要桌面客户端运行环境',
+      'Fetching from a Git remote requires the desktop client',
+    ),
+  );
+}
+
+export async function gitPullRemote(
+  repoRoot: string,
+  remote?: string | null,
+  branch?: string | null,
+  rebase = false,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_pull_remote_cmd', {
+      repoRoot,
+      remote: remote ?? null,
+      branch: branch ?? null,
+      rebase,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '从远程拉取合并需要桌面客户端运行环境',
+      'Pulling from a Git remote requires the desktop client',
+    ),
+  );
+}
+
+export async function gitPushRemote(
+  repoRoot: string,
+  remote?: string | null,
+  branch?: string | null,
+  setUpstream = false,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_push_remote_cmd', {
+      repoRoot,
+      remote: remote ?? null,
+      branch: branch ?? null,
+      setUpstream,
+    });
+  }
+  throw new Error(
+    trIpc(
+      '推送分支到远程需要桌面客户端运行环境',
+      'Pushing to a Git remote requires the desktop client',
+    ),
+  );
+}
+
+export async function gitMergeBranch(
+  repoRoot: string,
+  targetRef: string,
+  noFf = false,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_merge_branch_cmd', { repoRoot, targetRef, noFf });
+  }
+  throw new Error(
+    trIpc(
+      '合并 Git 分支需要桌面客户端运行环境',
+      'Merging Git branches requires the desktop client',
+    ),
+  );
+}
+
+export async function gitAbortMerge(repoRoot: string): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_abort_merge_cmd', { repoRoot });
+  }
+  throw new Error(
+    trIpc(
+      '中止 Git 合并需要桌面客户端运行环境',
+      'Aborting a Git merge requires the desktop client',
+    ),
+  );
+}
+
+export async function gitCherryPick(
+  repoRoot: string,
+  commitHash: string,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_cherry_pick_cmd', { repoRoot, commitHash });
+  }
+  throw new Error(
+    trIpc(
+      '拣选 Git 提交需要桌面客户端运行环境',
+      'Cherry-picking a Git commit requires the desktop client',
+    ),
+  );
+}
+
+export async function gitMarkConflictResolved(
+  repoRoot: string,
+  relPath: string,
+): Promise<GitActionResult> {
+  if (isTauriRuntime()) {
+    return invoke<GitActionResult>('git_mark_conflict_resolved_cmd', { repoRoot, relPath });
+  }
+  throw new Error(
+    trIpc(
+      '标记 Git 冲突已解决需要桌面客户端运行环境',
+      'Marking a Git conflict resolved requires the desktop client',
     ),
   );
 }
@@ -2610,7 +2915,7 @@ export async function verifyAuditLog(): Promise<AuditVerifyReport | null> {
 
 export async function importExternalConfig(filePath: string): Promise<ExternalImportSummaryDto> {
   if (!isTauriRuntime()) {
-    throw new Error('Beyond Compare / WinMerge import requires the Desktop client');
+    throw new Error('External session import requires the Desktop client');
   }
   return invoke<ExternalImportSummaryDto>('import_external_config_cmd', { filePath });
 }
@@ -2761,40 +3066,185 @@ export async function exportLargeTextPatch(
   );
 }
 
+const HARMONY_REMOTE_PROFILES_KEY = 'cleardiff.harmony.remoteProfiles.v1';
+const harmonyRemoteSecrets = new Map<string, RemoteSecret>();
+const HARMONY_HTTP_REMOTE_PROTOCOLS: ReadonlySet<RemoteProtocol> = new Set([
+  'webdav',
+  'oneDrive',
+  'dropbox',
+  'googleDrive',
+  'aliyunDrive',
+  'baiduNetdisk',
+]);
+
+function isHarmonyHttpRemoteProtocol(protocol: RemoteProtocol): boolean {
+  return HARMONY_HTTP_REMOTE_PROTOCOLS.has(protocol);
+}
+
+function emptyRemoteSecret(): RemoteSecret {
+  return {
+    password: '',
+    privateKeyPassphrase: '',
+    sessionToken: '',
+  };
+}
+
+function loadHarmonyRemoteProfiles(): RemoteProfile[] {
+  try {
+    const raw = localStorage.getItem(HARMONY_REMOTE_PROFILES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as RemoteProfile[]).map((p) => ({
+      ...p,
+      hasSecret: harmonyRemoteSecrets.has(p.id),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function saveHarmonyRemoteProfiles(profiles: RemoteProfile[]): void {
+  try {
+    localStorage.setItem(HARMONY_REMOTE_PROFILES_KEY, JSON.stringify(profiles));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export async function listRemoteProfiles(): Promise<RemoteProfile[]> {
-  if (isHarmonyRuntime() || !isTauriRuntime()) return [];
-  return invoke<RemoteProfile[]>('list_remote_profiles_cmd');
+  if (isTauriRuntime()) {
+    return invoke<RemoteProfile[]>('list_remote_profiles_cmd');
+  }
+  if (isHarmonyRuntime()) {
+    const web = await loadWebEngine();
+    if (web.isHarmonyHttpAvailable()) {
+      return loadHarmonyRemoteProfiles();
+    }
+  }
+  return [];
 }
 
 export async function saveRemoteProfile(
   profile: RemoteProfile,
   secret?: RemoteSecret | null,
 ): Promise<RemoteProfile> {
-  if (isHarmonyRuntime() || !isTauriRuntime()) {
-    throw new Error('远程对比仅在桌面端提供 / Remote compare is available on Desktop only');
+  if (isTauriRuntime()) {
+    return invoke<RemoteProfile>('save_remote_profile_cmd', {
+      profile,
+      secret: secret || null,
+    });
   }
-  return invoke<RemoteProfile>('save_remote_profile_cmd', {
-    profile,
-    secret: secret || null,
-  });
+  if (isHarmonyRuntime()) {
+    const web = await loadWebEngine();
+    if (web.isHarmonyHttpAvailable() && isHarmonyHttpRemoteProtocol(profile.protocol)) {
+      const cleanName = profile.name.trim();
+      if (!cleanName) {
+        throw new Error(trIpc('连接名称不能为空', 'Profile name is required'));
+      }
+      const id = profile.id?.trim() || `rem-${makeUuid().replace(/-/g, '').slice(0, 10)}`;
+      if (secret) {
+        harmonyRemoteSecrets.set(id, { ...secret });
+      }
+      const saved: RemoteProfile = {
+        ...profile,
+        id,
+        name: cleanName,
+        hasSecret: harmonyRemoteSecrets.has(id),
+      };
+      const existing = loadHarmonyRemoteProfiles();
+      const idx = existing.findIndex((p) => p.id === id);
+      if (idx >= 0) existing[idx] = saved;
+      else existing.push(saved);
+      saveHarmonyRemoteProfiles(existing);
+      return saved;
+    }
+  }
+  throw new Error('远程对比仅在桌面端提供 / Remote compare is available on Desktop only');
 }
 
 export async function deleteRemoteProfile(id: string): Promise<boolean> {
-  if (isHarmonyRuntime() || !isTauriRuntime()) return false;
-  return invoke<boolean>('delete_remote_profile_cmd', { id });
+  if (isTauriRuntime()) {
+    return invoke<boolean>('delete_remote_profile_cmd', { id });
+  }
+  if (isHarmonyRuntime()) {
+    const web = await loadWebEngine();
+    if (web.isHarmonyHttpAvailable()) {
+      harmonyRemoteSecrets.delete(id);
+      const existing = loadHarmonyRemoteProfiles();
+      const next = existing.filter((p) => p.id !== id);
+      if (next.length !== existing.length) {
+        saveHarmonyRemoteProfiles(next);
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export async function testRemoteProfile(
   profile: RemoteProfile,
   secret?: RemoteSecret | null,
 ): Promise<RemoteTestResult> {
-  if (isHarmonyRuntime() || !isTauriRuntime()) {
-    throw new Error('远程对比仅在桌面端提供 / Remote compare is available on Desktop only');
+  if (isTauriRuntime()) {
+    return invoke<RemoteTestResult>('test_remote_profile_cmd', {
+      profile,
+      secret: secret || null,
+    });
   }
-  return invoke<RemoteTestResult>('test_remote_profile_cmd', {
-    profile,
-    secret: secret || null,
-  });
+  if (isHarmonyRuntime()) {
+    const web = await loadWebEngine();
+    if (web.isHarmonyHttpAvailable() && isHarmonyHttpRemoteProtocol(profile.protocol)) {
+      const effSecret = secret ?? harmonyRemoteSecrets.get(profile.id) ?? emptyRemoteSecret();
+      return web.testHarmonyRemoteWeb(profile, effSecret);
+    }
+  }
+  throw new Error('远程对比仅在桌面端提供 / Remote compare is available on Desktop only');
+}
+
+export async function readRemoteFileRange(
+  remoteUri: string,
+  offset: number,
+  maxLen: number,
+): Promise<RemoteRangeChunk> {
+  if (isTauriRuntime()) {
+    return invoke<RemoteRangeChunk>('read_remote_file_range_cmd', {
+      remoteUri,
+      offset,
+      maxLen,
+    });
+  }
+  if (isHarmonyRuntime()) {
+    const web = await loadWebEngine();
+    if (web.isHarmonyHttpAvailable()) {
+      const match = /^remote:\/\/([^/]+)\/?(.*)$/i.exec(remoteUri.trim());
+      if (match) {
+        const [, profileId, subPath] = match;
+        const profile = loadHarmonyRemoteProfiles().find((p) => p.id === profileId);
+        if (profile && isHarmonyHttpRemoteProtocol(profile.protocol)) {
+          const secret = harmonyRemoteSecrets.get(profile.id) ?? emptyRemoteSecret();
+          const allBytes = await web.readHarmonyRemoteBytesWeb(profile, secret, subPath);
+          const safeOffset = Math.max(0, Math.floor(offset));
+          const safeLen = Math.max(0, Math.floor(maxLen));
+          const slice =
+            safeOffset >= allBytes.byteLength
+              ? new Uint8Array(0)
+              : allBytes.subarray(safeOffset, Math.min(allBytes.byteLength, safeOffset + safeLen));
+          return {
+            bytes: Array.from(slice),
+            totalSize: allBytes.byteLength,
+            eof: safeOffset + slice.byteLength >= allBytes.byteLength,
+          };
+        }
+      }
+    }
+  }
+  throw new Error(
+    trIpc(
+      '远程文件分段读取仅在桌面客户端中提供',
+      'Streaming remote file range reads require the desktop client',
+    ),
+  );
 }
 
 const WEB_WORKSPACES_KEY = 'cleardiff.workspaces.v1';
@@ -3053,6 +3503,20 @@ export async function detectOcrEngine(customPath?: string | null): Promise<OcrEn
       customPath: customPath ?? null,
     });
   }
+  const harmony = getHarmonyBridge();
+  if (harmony && typeof harmony.runHarmonyOcr === 'function') {
+    return {
+      available: true,
+      kind: 'custom',
+      engineName: 'HarmonyOS Core Vision OCR',
+      binaryPath: null,
+      version: null,
+      detail: trIpc(
+        '系统原生离线文字识别引擎可用',
+        'System native offline OCR engine is available',
+      ),
+    };
+  }
   return {
     available: false,
     kind: 'unavailable',
@@ -3082,12 +3546,64 @@ export async function runOcrOnFile(
       pdfPassword: pdfPassword ?? null,
     });
   }
+  const harmony = getHarmonyBridge();
+  if (harmony && typeof harmony.runHarmonyOcr === 'function') {
+    const started = Date.now();
+    const raw = await harmony.runHarmonyOcr(path, language ?? undefined);
+    let parsed: Partial<HarmonyOcrResultDto> = {};
+    try {
+      parsed = JSON.parse(raw || '{}') as Partial<HarmonyOcrResultDto>;
+    } catch {
+      throw new Error(trIpc('系统 OCR 返回结果解析失败', 'Failed to parse native OCR response'));
+    }
+    if (!parsed.available) {
+      throw new Error(
+        parsed.error ||
+          trIpc(
+            '当前设备未启用系统文字识别能力',
+            'Native OCR capability is unavailable on this device',
+          ),
+      );
+    }
+    const elapsedMs = Math.max(0, Date.now() - started);
+    const text =
+      typeof parsed.text === 'string' && parsed.text.length > 0
+        ? parsed.text
+        : Array.isArray(parsed.lines)
+          ? parsed.lines.join('\n')
+          : '';
+    return {
+      engine: {
+        available: true,
+        kind: 'custom',
+        engineName: parsed.engine || 'harmony-core-vision-ocr',
+        binaryPath: null,
+        version: null,
+        detail: trIpc('系统原生离线 OCR 识别', 'System native offline OCR recognition'),
+      },
+      text,
+      pages: [{ pageIndex: 0, text, elapsedMs }],
+      totalPages: 1,
+      truncatedByPageLimit: false,
+      elapsedMs,
+    };
+  }
   throw new Error(
     trIpc(
       '本地离线 OCR 文本识别需要桌面客户端运行环境',
       'Local offline OCR requires the desktop client runtime',
     ),
   );
+}
+
+export async function runLocalOcr(
+  path: string,
+  language?: string | null,
+  customPath?: string | null,
+  maxPages?: number | null,
+  pdfPassword?: string | null,
+): Promise<OcrResult> {
+  return runOcrOnFile(path, language, customPath, maxPages, pdfPassword);
 }
 
 export async function inspectPdfDocument(
@@ -3121,6 +3637,45 @@ export async function inspectPdfDocument(
   };
 }
 
+export async function renderPdfPage(
+  path: string,
+  pageIndex: number,
+  dpi?: number | null,
+  password?: string | null,
+  rendererPathOverride?: string | null,
+): Promise<RenderedPdfPage> {
+  if (isTauriRuntime()) {
+    return invoke<RenderedPdfPage>('render_pdf_page_cmd', {
+      path,
+      pageIndex,
+      dpi: dpi ?? null,
+      password: password ?? null,
+      rendererPathOverride: rendererPathOverride ?? null,
+    });
+  }
+  const [web, pdfVis] = await Promise.all([loadWebEngine(), loadPdfVisual()]);
+  const bytes = await web.readRawBytesWeb(path);
+  const effDpi = dpi && dpi > 0 ? dpi : 144;
+  const p = await pdfVis.renderPdfPageFallbackSvg(bytes, pageIndex, effDpi);
+  return {
+    pageIndex: p.pageIndex,
+    pageNumber: p.pageNumber,
+    widthPx: p.widthPx,
+    heightPx: p.heightPx,
+    widthPt: p.widthPt,
+    heightPt: p.heightPt,
+    dpi: effDpi,
+    mimeType: 'image/svg+xml',
+    dataUrl: p.dataUrl,
+    backend: 'builtinVectorFallback',
+    renderer: 'builtin-vector-fallback',
+    hasTextLayer: p.hasTextLayer,
+    imageCount: 0,
+    textPreview: p.textPreview,
+    contentSha256: p.contentSha256,
+  };
+}
+
 export async function comparePdfVisualPage(
   leftPath: string,
   rightPath: string,
@@ -3128,6 +3683,7 @@ export async function comparePdfVisualPage(
   dpi?: number | null,
   leftPassword?: string | null,
   rightPassword?: string | null,
+  rendererPathOverride?: string | null,
 ): Promise<PdfPageVisualDiff> {
   if (isTauriRuntime()) {
     return invoke<PdfPageVisualDiff>('compare_pdf_visual_page_cmd', {
@@ -3137,6 +3693,7 @@ export async function comparePdfVisualPage(
       dpi: dpi ?? null,
       leftPassword: leftPassword ?? null,
       rightPassword: rightPassword ?? null,
+      rendererPathOverride: rendererPathOverride ?? null,
     });
   }
   const [web, pdfVis] = await Promise.all([loadWebEngine(), loadPdfVisual()]);
@@ -3166,6 +3723,7 @@ export async function comparePdfVisualPage(
           mimeType: 'image/svg+xml',
           dataUrl: p.dataUrl,
           backend: 'builtinVectorFallback',
+          renderer: 'builtin-vector-fallback',
           hasTextLayer: p.hasTextLayer,
           imageCount: 0,
           textPreview: p.textPreview,
@@ -3179,6 +3737,7 @@ export async function comparePdfVisualPage(
     rightPageCount: fallback.rightPageCount,
     left: mapPreview(fallback.left),
     right: mapPreview(fallback.right),
+    renderer: 'builtin-vector-fallback',
     dimensionsMatch: fallback.dimensionsMatch,
     visualIdentical: fallback.visualIdentical,
     textIdentical: fallback.textIdentical,
@@ -3193,6 +3752,7 @@ export async function comparePdfVisualPage(
 // Archive In-Place Write-Back & Portable / MTP Devices
 // ============================================================================
 
+/** @deprecated Use {@link applyArchiveBatchOps} instead. */
 export async function writeArchiveEntry(
   archivePath: string,
   innerPath: string,
@@ -3214,6 +3774,7 @@ export async function writeArchiveEntry(
   );
 }
 
+/** @deprecated Use {@link applyArchiveBatchOps} instead. */
 export async function writeArchiveTextEntry(
   archivePath: string,
   innerPath: string,
@@ -3235,6 +3796,7 @@ export async function writeArchiveTextEntry(
   );
 }
 
+/** @deprecated Use {@link applyArchiveBatchOps} instead. */
 export async function copyFileIntoArchive(
   srcPath: string,
   archivePath: string,
@@ -3255,6 +3817,7 @@ export async function copyFileIntoArchive(
   );
 }
 
+/** @deprecated Use {@link applyArchiveBatchOps} instead. */
 export async function deleteArchiveEntry(
   archivePath: string,
   innerPath: string,
@@ -3330,20 +3893,34 @@ export async function listRemoteDir(
   profileId: string,
   subPath = '',
   maxDepth?: number | null,
+  profileOverride?: { profile: RemoteProfile; secret?: RemoteSecret | null } | null,
 ): Promise<RemoteEntry[]> {
-  if (isHarmonyRuntime() || !isTauriRuntime()) {
-    throw new Error(
-      trIpc(
-        '远程与云盘目录浏览仅在桌面端提供',
-        'Remote and cloud directory browsing is available on desktop only',
-      ),
-    );
+  if (isTauriRuntime()) {
+    return invoke<RemoteEntry[]>('list_remote_dir_cmd', {
+      profileId,
+      subPath,
+      maxDepth: maxDepth ?? null,
+    });
   }
-  return invoke<RemoteEntry[]>('list_remote_dir_cmd', {
-    profileId,
-    subPath,
-    maxDepth: maxDepth ?? null,
-  });
+  if (isHarmonyRuntime()) {
+    const web = await loadWebEngine();
+    if (web.isHarmonyHttpAvailable()) {
+      const profile =
+        profileOverride?.profile ??
+        loadHarmonyRemoteProfiles().find((p) => p.id === profileId);
+      if (profile && isHarmonyHttpRemoteProtocol(profile.protocol)) {
+        const secret =
+          profileOverride?.secret ?? harmonyRemoteSecrets.get(profile.id) ?? emptyRemoteSecret();
+        return web.listHarmonyRemoteDirWeb(profile, secret, subPath, maxDepth);
+      }
+    }
+  }
+  throw new Error(
+    trIpc(
+      '远程与云盘目录浏览仅在桌面端提供',
+      'Remote and cloud directory browsing is available on desktop only',
+    ),
+  );
 }
 
 export async function renameRemoteEntry(
@@ -3583,11 +4160,13 @@ export async function configureIdeVcsTool(
 export async function applyArchiveBatchOps(
   targetArchive: string,
   ops: ZipBatchOp[],
+  password?: string | null,
 ): Promise<ZipMutationReport> {
   if (isTauriRuntime()) {
     return invoke<ZipMutationReport>('apply_archive_batch_ops_cmd', {
       targetArchive,
       ops,
+      password: password ?? null,
     });
   }
   throw new Error(

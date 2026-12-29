@@ -1,13 +1,13 @@
-# 明镜比对 ClearDiff (v1.9.0) — 跨平台商业级文件与目录对比合并工作台
+# 明镜比对 ClearDiff (v1.10.0) — 跨平台商业级文件与目录对比合并工作台
 
-**ClearDiff（明镜比对）** 是一款由 **fwpt.cn** 独立研发的跨平台纯本地离线专业文件与目录对比合并工作台，全面覆盖 **Windows (x64 & ARM64)**、**macOS (Apple Silicon & Intel，含 Mac App Store 沙盒版)**、**Linux (x64 & ARM64，含统信 UOS / 银河麒麟 / 龙芯信创适配)** 与 **鸿蒙 PC 及平板 (HarmonyOS 5 / API 15+)** 四大平台，内置 **12 大核心比对与合并模块**、**17 种全球语言（含阿拉伯语 RTL）**、完整无头命令行自动化、企业 IT 策略锁、浮动许可池、防篡改审计日志与离线 Ed25519 商业证书体系。
+**ClearDiff（明镜比对）** 是一款由 **fwpt.cn** 独立研发的跨平台纯本地离线专业文件与目录对比合并工作台，全面覆盖 **Windows (x64 & ARM64)**、**macOS (Apple Silicon & Intel，含 Mac App Store 沙盒版)**、**Linux (x64 & ARM64，含统信 UOS / 银河麒麟 / 龙芯信创适配)** 与 **鸿蒙 PC 及平板 (HarmonyOS 5 / API 15+)** 四大平台，内置 **12 大核心比对与合并模块**、**17 种全球语言（含阿拉伯语 RTL）**、完整无头命令行自动化、企业可视化离线策略配置器、浮动许可池、防篡改审计日志与离线 Ed25519 商业证书体系。
 
 > 产品官网与国内镜像下载：https://fwpt.cn/cleardiff.html ｜ 自建帮助文档站：https://fwpt.cn/cleardiff-docs.html ｜ 更新日志：[CHANGELOG.md](./CHANGELOG.md) ｜ 企业部署指南：[docs/ENTERPRISE_DEPLOYMENT.md](./docs/ENTERPRISE_DEPLOYMENT.md) ｜ 信创打包指南：[docs/XINCHUANG_PACKAGING.md](./docs/XINCHUANG_PACKAGING.md) ｜ IDE 集成：[docs/IDE_INTEGRATION.md](./docs/IDE_INTEGRATION.md) ｜ 最终用户许可协议：[EULA.md](./EULA.md) ｜ 第三方开源声明：[THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md)
 
 ## 12 大核心比对与合并模块一览
 
 1. **文件夹比较 (Folder Compare)**
-   - 多核并行递归扫描与对比，支持 **时间戳+大小 / 二进制逐字节 / CRC32 / SHA-256 / 文本与文档规则** 5 种对比标准，支持 **POSIX 可执行权限位** 与 **符号链接目标** 差异识别。
+   - 多核并行递归扫描与对比，支持 **时间戳+大小 / 二进制逐字节 / CRC32 / SHA-256 / 文本与文档规则** 5 种对比标准，支持 **POSIX 可执行权限位**、**符号链接目标** 以及 **文件扩展属性（xattr）与 Windows NTFS 备用数据流（ADS）** 差异识别。
    - **高级文件名与结构对齐**：支持 **文件名对齐覆写规则（Alignment Overrides）**（如 `*.gif` → `*.png`、`v1_*` → `v2_*`）、右键 **手动配对对齐（Align With...）**、默认开启 **Unicode NFC/NFD 文件名规范化**（无缝对齐跨系统重音与中日韩文件名）、**忽略目录结构（Ignore Folder Structure）** 扁平化按文件名比对并自动分组标注同名项，以及 **会话内手动忽略路径**（差异跳转自动跳过）。
    - **全维度筛选与批量文件治理**：支持 **文件内容关键词包含/排除过滤**、文件大小区间与修改日期范围筛选、通配符过滤掩码与已保存过滤预设、重命名/移动文件检测、**跨目录文件移动**、按相对路径复制所选至指定目录、**批量重命名**（字面量/正则替换、前后缀、大小写与 `{n}`/`{n:02}` 递增编号及冲突预览）、安全回收站删除与时间戳同步。
    - **目录快照（`.cdsnap`）与联动下钻 HTML 报告包**：支持生成便携 `.cdsnap` 目录快照进行离线漂移比对；支持导出 **联动可下钻 HTML 报告包**（主目录汇总页自带跳转链接，点击任意差异文件即可打开同包内独立并排差异详情页），同步支持 CSV 与整目录多文件 `.patch` 导出。
@@ -16,12 +16,12 @@
    - **文件夹同步**：内置 5 种同步预设（更新右侧、更新左侧、镜像到右侧、镜像到左侧、双向智能更新），提供安全预演清单（Dry-Run）、覆盖或删除前 **自动时间戳备份目录**、POSIX 权限同步与回收站保护，支持本地、远程与 **双端远程断点续传直连同步**。
    - **三方文件夹合并**：左 (Left) / 基准 (Base) / 右 (Right) 三方并行扫描与合并计划，自动合入无冲突修改，高亮冲突项并支持逐项覆写动作或双击直连三路文本合并；内置 **便携设备 / MTP** 一键发现与快速挂载。
 
-3. **文本比较、编辑、双路/三路合并与行详情检视器 (Text Compare, 2-Way & 3-Way Merge, Line Details)**
+3. **文本比较、编辑、双路/三路合并、结构化语义合并与行详情检视器 (Text Compare, 2-Way & 3-Way Merge, Semantic Merge, Line Details)**
    - **高性能大文本引擎**：支持 **Myers / Patience / Histogram** 三大差异算法、100k+ 行虚拟滚动，以及 **GB 级超大文本稀疏锚点流式分段对比**（前部增删不引发错位，支持跨窗口流式搜索、流式窗口直接编辑与 `Ctrl+S` 原地落盘写回，以及全量差异补丁导出）。
    - **精细忽略与手动对齐规则**：支持 **忽略固定字符列范围**（一键过滤定宽日志时间戳/行号）、**忽略单行/多行定界块**（Start–End 定界符区域）、**等价替换规则**、**单行会话手动忽略**、**右键手动行对齐（Align With...）**、快捷噪声忽略预设（ISO 时间戳/UUID/哈希/IPv4/版本号）与自定义忽略正则表达式。
    - **底部「行详情（Line Details）」字符+十六进制检视器**：针对当前焦点行提供双排逐字符对齐与 **UTF-8 十六进制字节对齐视图**，自动检测并标示零宽字符（ZWSP/ZWNJ/ZWJ/BOM）、不间断空格（NBSP）、制表符/换行符差异及形近异形字（Homoglyphs）。
    - **专业编辑与多编码无损读写**：移动块检测、SVG 曲线差异连接带、并排/统一视图切换、双侧联动同步代码折叠、持久化行书签（`Ctrl+F2` / `F2`）、操作宏录制与回放、`Ctrl+D` 多光标批量匹配替换、**保存前自动生成 `.bak` 备份**、结构化语义规范化排序（JSON/YAML/TOML/INI/XML）、剪贴板快速对比（`Ctrl+Shift+V`）、打印差异视图，自动识别与无损转换 UTF-8/BOM/GB18030/UTF-16/Shift_JIS/Big5/Windows-1252 及 LF/CRLF/CR。
-   - **双路与三路文本合并**：支持 **双路文本合并（带底部实时合并输出面板）** 与增强版 **三路文本合并（Ours/Base/Theirs）**，支持 **三路手动块对齐锚点**、语法着色、代码折叠、冲突缩略图、行内差异高亮、忽略大小写/空白规则、自由编辑保护及 HTML 报告导出。
+   - **双路、三路与结构化语义合并**：支持 **双路文本合并（带底部实时合并输出面板）**、增强版 **三路文本合并（Ours/Base/Theirs）**（含手动块对齐锚点、语法着色、代码折叠、冲突缩略图、行内差异高亮、忽略大小写/空白规则与 HTML 报告导出），以及 **JSON / YAML / XML / TOML 树结构三路语义自动合并**（键乱序零冲突，精准定位分歧字段路径）。
 
 4. **代码语义结构大纲对比 (Code Semantic Structure Outline)**
    - 跨位置解析函数、类、方法与规则块级语义大纲，精准区分代码块移动、重命名、逻辑修改与纯注释/格式变更；支持一键隐藏纯格式噪声并点击大纲直达对应代码行。
@@ -33,7 +33,7 @@
 6. **表格、电子表格、HTML 表格与 JSON 比对及原地编辑 (Table / Excel / ODS / HTML / JSON Compare & Edit)**
    - 原生支持 **CSV / TSV / 分号分隔 / JSON / Excel（`.xlsx`/`.xlsm`/`.xls`/`.xlsb`）/ OpenDocument（`.ods`）/ HTML 网页多表格（`.html`/`.htm`/`.xhtml`）**，行列双虚拟化流畅处理 500,000 行大表。
    - **多工作表/多表格总览与按列规则**：提供多工作表与多 HTML `<table>` 差异总览角标、**对比前确定性排序（Sort Before Compare）**、按表头对齐、多主键乱序对齐、无主键序列对齐、按列指定文本/数值/日期类型与独立数值容差、列排序与显隐、Excel 底层公式比对模式。
-   - **多格式原地编辑与另存**：支持 **CSV / TSV / Excel（`.xlsx`/`.xlsm` 保留样式与图表）/ `.ods` / JSON 数组** 单元格原地编辑与整行整列增删写回，支持 `.xls`/`.xlsb` 编辑后另存为 `.xlsx`，支持公式安全 CSV 与 HTML 报告导出。
+   - **多格式原地编辑、公式写回与合并单元格坐标平移**：支持 **CSV / TSV / Excel（`.xlsx`/`.xlsm` 保留样式与图表，支持 `=...` 公式单元格原地写回，插删行列时自动平移/缩放合并单元格区域与工作表边界）/ `.ods` / JSON 数组** 单元格原地编辑与整行整列增删写回，支持 `.xls`/`.xlsb` 编辑后另存为 `.xlsx`，支持公式安全 CSV 与 HTML 报告导出。
 
 7. **十六进制二进制比对、查找替换与结构模板 (Hex Binary Compare, Find/Replace & Structure Templates)**
    - 256 KB 分块流式扫描无硬性体积上限，支持 8/16/32 字节每行、插入/删除滑动窗口重同步对齐、**「仅显示差异行」折叠视图**（可配上下文行数与折叠一致区标识）及单遍流式 `CRC32 / SHA-256` 校验和对比条。
@@ -41,34 +41,34 @@
    - 内置 **二进制结构模板树**（PE / ELF / Mach-O / PNG / ZIP / PDF / Protobuf），并配备专用 **可执行文件版本资源（PE/ELF/Mach-O）** 与 **音频标签元数据（MP3/FLAC/OGG/WAV/M4A）** 并排对比器。
 
 8. **图片像素、专业设计格式与元数据比对 (Picture Compare)**
-   - 原生支持 **PNG / JPEG / WebP / GIF / BMP / ICO / TIFF / SVG / Photoshop `.psd`（8/16 位灰度、RGB/RGBA、CMYK）/ HEIC / HEIF / AVIF**，支持 EXIF 方向自动转正与动态 GIF/WebP、多页 TIFF 逐帧切换。
+   - 原生支持 **PNG / JPEG / WebP / GIF / BMP / ICO / TIFF / SVG / Photoshop `.psd`（8/16 位灰度、RGB/RGBA、CMYK 及无合并预览图时的多图层透明混合合成）/ HEIC / HEIF / AVIF**，支持 EXIF 方向自动转正与动态 GIF/WebP、多页 TIFF 逐帧切换。
    - 提供容差像素差异图（热力图 / 灰度底+红标 / 高亮标记 / 人眼感知色差）、并排同步缩放（2%–1600%）、**放大镜细节检视（Loupe）**、卷帘对比、透明叠加、**闪烁对比（Blink）**、X/Y 偏移自动对齐、色彩通道分离（RGB/R/G/B/Alpha/亮度）、非破坏性旋转翻转、双侧 RGB 直方图、600%+ 像素网格与 **忽略替换色对（Ignore Replaced Color Pairs）**。
    - 内置双侧 RGBA / `#HEX` 像素取色器、差异像素包围框一键定位及完整 EXIF / 元数据比对抽屉。
 
 9. **办公文档富格式、PDF 逐页视觉对比、离线 OCR 与外部格式转换器 (Office, PDF Visual, Local OCR & Converters)**
    - 直接打开 `.docx` / `.docm` / `.doc` / `.odt` / `.rtf` / `.pptx` / `.ppt` / `.odp` / `.pdf` 提取正文（同步提取 DOCX 页眉/页脚/批注与 PPTX 演讲者备注，支持加密 PDF 口令解密与超时防卡死保护）；开启「样式与媒体」后可比对标题层级、字体样式、合并单元格结构与内嵌图片 SHA-256 指纹。
-   - 内置 **PDF 逐页视觉像素对比**（并排、差异高亮、叠图与逐页变化占比统计）与 **纯本地离线 OCR**（零云端上传，将扫描件 PDF 与图片文字一键提取送入差异比对）。
+   - 内置 **PDF 逐页视觉像素对比**（并排、差异高亮、叠图与逐页变化占比统计），配备 **离线自研 PDF 矢量与正文页面光栅化渲染兜底**（零外部依赖开箱即用，并支持自定义外部渲染器路径）与 **纯本地离线 OCR**（桌面端与鸿蒙 PC 原生系统识别双覆盖，零云端上传）。
    - **外部文件格式转换管线**：内置 Jupyter 笔记本（`.ipynb`）代码与 Markdown 单元格提取转换器，并提供 `.plist`、`.class`、`.db` 与 `.pb` 等安全命令行转换预设（无 Shell 拼接、带超时与字节上限保护），支持按扩展名自定义扩展。
 
 10. **内置专业 Git 代码审查工作台 (Built-in Git Workbench)**
-    - 原生对比本地/远程分支、标签、储藏（Stash）、单次提交（含根提交）、三点合并基（`A...B`）、暂存区与工作区；内置只读仓库解析后备。
-    - 支持 **单文件与单块 Hunk 部分暂存/取消暂存**、**直接提交与修订提交（Amend）**、Stash 创建/应用/弹出/删除管理、**Git LFS 指针识别**、**子模块差异面板**、Git Blame 逐行提交色带、历史版本快照、合并冲突一键三路解决与全局 `git difftool / mergetool` 一键配置。
+    - 原生对比本地/远程分支、标签、储藏（Stash）、单次提交（含根提交）、三点合并基（`A...B`）、暂存区与工作区；内置 **无外部依赖 Git 仓库包解析引擎（完整支持 Packfile `.idx`/`.pack` 与 `OFS_DELTA`/`REF_DELTA` 增量还原）**，桌面端与鸿蒙 PC 端均可直接读取经 `git gc` 打包的真实本地仓库。
+    - 支持 **完整分支管理（新建/切换/删除）、远端 Fetch / Pull / Push、分支合并与中止、提交拣选（Cherry-Pick）与冲突文件一键标记已解决**，同时支持单文件与单块 Hunk 部分暂存、直接提交与修订提交（Amend）、Stash 全周期管理、Git LFS 指针识别、子模块差异面板、Git Blame 逐行提交色带、历史版本快照与全局 `git difftool / mergetool` 一键配置。
 
 11. **Windows 注册表 `.reg` 与实时注册表对比 (Windows Registry Compare)**
     - 跨平台原生解析与序列化 `.reg` 文件（UTF-16LE BOM、UTF-8、REGEDIT4、折行续行、键/值删除标记及 `REG_SZ` / `REG_EXPAND_SZ` / `REG_DWORD` / `REG_QWORD` / `REG_MULTI_SZ` / `REG_BINARY` 全部类型），支持在四大平台上直接对比、编辑与保存 `.reg` 文件（可选 `.bak` 备份）。
     - Windows 端额外支持对比 **实时注册表配置单元（`reg://HKCU\...` / `HKLM\...` 等）**，内置深度与条目数安全上限，支持对 `HKCU` 用户分支执行受控写回（自动拦截系统高危根路径删除）。
 
 12. **12 协议远程对比与全格式压缩包原地批量编辑 (12-Protocol Remote & Archive Compare)**
-    - **12 种远程协议全覆盖**：原生支持 **SFTP（TOFU 主机指纹 + SSH 配置与 `known_hosts` 导入）/ FTP / FTPS / WebDAV / S3（AWS 配置导入）/ 5 大主流云盘（OneDrive、Dropbox、Google Drive、阿里云盘、百度网盘，全面支持本地回环 OAuth 2.0 PKCE 登录与 `refresh_token` 静默续期）/ 局域网 SMB（`smb://`）/ SVN（`svn://`/`https://`）**；凭据由系统凭据库加密托管。
-    - 远程路径全面打通目录同步、三方合并、`.cdsnap` 快照、远程目录树交互浏览、扫描中途即时取消、双击直开文本/表格/图片/十六进制对比、远程新建目录/重命名/时间戳同步/递归复制与双端断点续传。
-    - **全格式压缩包虚拟目录与原子批量编辑**：原生展开 `.zip` / `.jar` / `.war` / `.ear` / `.apk` / `.tar` / `.tar.gz` / `.tgz` / `.tar.xz` / `.tar.bz2` / `.tar.zst` / `.gz` / `.7z` / **`.rar`（只读展开与提取）** 与 **多层嵌套压缩包**，支持加密 ZIP/7z 口令解锁、压缩包比对模式切换（展开目录 / 单体二进制 / 办公正文），以及 **单遍原子批量 ZIP 写入与左右压缩包直拷**（未改动条目零重压缩、支持写/删/重命名与 `.bak` 备份）。
+    - **12 种远程协议全覆盖**：原生支持 **SFTP（多跳 ProxyJump 跳板机隧道、系统 `ssh-agent` 免密签名认证、TOFU 主机指纹与 SSH 配置/`known_hosts` 导入）/ FTP / FTPS / WebDAV / S3（AWS 配置导入）/ 5 大主流云盘（OneDrive、Dropbox、Google Drive、阿里云盘、百度网盘，全面支持本地回环 OAuth 2.0 PKCE 登录与 `refresh_token` 静默续期）/ 局域网 SMB（`smb://`）/ SVN（`svn://`/`https://`）**；凭据由系统凭据库加密托管。
+    - 远程路径全面打通 **大文件分块流式范围读取（Range Read）**、目录同步、三方合并、`.cdsnap` 快照、远程目录树交互浏览、扫描中途即时取消、双击直开文本/表格/图片/十六进制对比、远程新建目录/重命名/时间戳同步/递归复制与双端断点续传；鸿蒙 PC 端同步提供 WebDAV 与主流云盘原生网络桥接。
+    - **全格式压缩包虚拟目录与原子批量编辑**：原生展开 `.zip` / `.jar` / `.war` / `.ear` / `.apk` / `.tar` / `.tar.gz` / `.tgz` / `.tar.xz` / `.tar.bz2` / `.tar.zst` / `.gz` / `.7z` / **`.rar`（只读展开与提取）** 与 **多层嵌套压缩包**，支持加密 ZIP/7z 口令解锁、压缩包比对模式切换（展开目录 / 单体二进制 / 办公正文），以及 **加密 ZIP 原地写回、单遍原子批量 ZIP 写入（含左右压缩包直拷）与 `.tar`/`.tar.gz`/`.7z` 批量原地编辑**（支持写/删/重命名/新建目录与 `.bak` 备份）。
 
 ## 工作台个性化、开发生态与企业级治理
 
-- **个性化定制与 17 国语言**：支持 **自定义快捷键绑定**、**自定义差异配色板**、**保存自动 `.bak` 备份**、命名多标签工作区、浅色/深色/护眼绿/跟随系统主题、**17 种全球界面语言（含阿拉伯语 RTL 自适应）**、全键盘命令面板（`Ctrl+K`）与外部文件修改自动刷新。
-- **IDE / 版本控制集成与外部配置迁移**：仓库内置完整的 **VS Code 独立扩展** 与 **JetBrains IDE 插件工程**；偏好设置内置 TortoiseGit、TortoiseSVN、SVN、VS Code、JetBrains 与 Git 一键检测配置向导（修改前自动创建 `.cleardiff.bak` 备份并支持一键恢复）；支持外部对比工具会话与过滤规则一键导入迁移。
-- **企业级离线授权、浮动许可池与合规审计**：支持 **Ed25519 离线商业证书（`.cdlic` / `CLEARDIFF1.`）**、**企业内网浮动许可池**（全局后台心跳自动续租、退出应用自动优雅释放席位）、签名吊销列表（CRL）、机器级 `policy.json` 安全策略锁、防篡改 SHA-256 哈希链本地操作审计日志（`audit.jsonl`，支持在偏好设置中直接浏览审计明细表与一键校验），以及国内镜像签名一键更新（离线策略下可彻底静默零外联）。
-- **跨平台覆盖与全球商业闭环**：支持 Windows x64/ARM64（NSIS / MSI / 便携版）、macOS Apple Silicon/Intel（DMG + Mac App Store 沙盒版）、Linux amd64/arm64（`.deb` / `.rpm` / `.AppImage` + 统信 UOS / 银河麒麟 / 龙芯 LoongArch64 信创套件）、鸿蒙 PC 与平板（HarmonyOS 5 / API 15+，含官方应用内购买桥接与 `.cdsnap`/`.cdlic`/`.reg` 文件关联）。
+- **个性化定制、模块化架构与 17 国语言**：支持 **自定义快捷键绑定**、**自定义差异配色板**、**保存自动 `.bak` 备份**、命名多标签工作区、浅色/深色/护眼绿/跟随系统主题、**17 种全球界面语言（含阿拉伯语 RTL 自适应）**、全键盘命令面板（`Ctrl+K`）与桌面/鸿蒙双端外部文件修改自动监听刷新；前端核心对比视图完成模块化重构，长文档与大目录切换更稳健流畅。
+- **IDE / 版本控制集成、包管理器分发与外部配置迁移**：仓库内置完整的 **VS Code 独立扩展（`.vsix` 自动打包校验）** 与 **JetBrains IDE 插件工程（自动构建校验）**，并提供就绪的 **Winget / Homebrew Cask / Flatpak** 官方分发清单；偏好设置内置 TortoiseGit、TortoiseSVN、SVN、VS Code、JetBrains 与 Git 一键检测配置向导（修改前自动创建 `.cleardiff.bak` 备份并支持一键恢复）；支持外部对比工具会话与过滤规则一键导入迁移。
+- **企业级离线授权、可视化策略配置、浮动许可池与合规审计**：支持 **Ed25519 离线商业证书（`.cdlic` / `CLEARDIFF1.`）**、**企业内网浮动许可池**（全局后台心跳自动续租、退出应用自动优雅释放席位）、签名吊销列表（CRL）、**企业离线策略（`policy.json`）可视化配置器**、防篡改 SHA-256 哈希链本地操作审计日志（`audit.jsonl`，支持在偏好设置中直接浏览审计明细表与一键校验），以及国内镜像签名一键更新（离线策略下可彻底静默零外联）。
+- **跨平台覆盖与全球商业闭环**：支持 Windows x64/ARM64（NSIS / MSI / 便携版 / Winget）、macOS Apple Silicon/Intel（DMG + Mac App Store 沙盒版 / Homebrew Cask）、Linux amd64/arm64（`.deb` / `.rpm` / `.AppImage` / Flatpak + 统信 UOS / 银河麒麟 / 龙芯 LoongArch64 信创套件）、鸿蒙 PC 与平板（HarmonyOS 5 / API 15+，含原生系统 OCR、本地文件监听、WebDAV/云盘网络桥接、真实本地 Git 仓库读取、官方应用内购买桥接与 `.cdsnap`/`.cdlic`/`.reg` 文件关联）。
 
 ## 命令行与 CI 无头自动化 (CLI & Scripting)
 
@@ -90,38 +90,45 @@ ClearDiff --report folder.html --kind folder --rules sha256 --include "*.ts" --e
 ClearDiff --report table.csv   --kind table  --rules key=0,tolerance=0.01 q3.csv q4.csv
 ClearDiff --report hex.html    --kind hex    firmware_v1.bin firmware_v2.bin
 ClearDiff --report pic.html    --kind picture --rules tolerance=4,ignore-alpha before.png after.png
-ClearDiff --report pr.patch    --kind git    /path/to/repo main..feature/v1.9
+ClearDiff --report pr.patch    --kind git    /path/to/repo main..feature/v1.10
+ClearDiff --report reg.html    --kind registry old.reg new.reg
 
-# 2. 办公文档富格式、加密 PDF、离线 OCR、代码语义与程序/音频元数据对比
+# 2. 联动可下钻文件夹 HTML 报告、扩展属性（xattr/ADS）、列忽略与对齐覆写规则
+ClearDiff --report report-dir/index.html --kind folder --linked-html --rules sha256,xattr dirA dirB
+ClearDiff --report log.html --rules ignore-cols=1-24 app_a.log app_b.log
+ClearDiff --report aligned.html --kind folder --align "*.gif=*.png" dirA dirB
+
+# 3. 办公文档富格式、加密 PDF、离线 OCR、代码语义与程序/音频元数据对比
 ClearDiff --report contract.html --kind document --rich-doc contract_v1.docx contract_v2.docx
 ClearDiff --report pdf.html      --kind document --pdf-password "secret" --ocr spec_v1.pdf spec_v2.pdf
 ClearDiff --semantic old.ts new.ts
 ClearDiff --report ver.html   --kind version app_old.exe app_new.exe
 ClearDiff --report audio.csv  --kind audio   track_a.flac track_b.flac
 
-# 3. CI 结构化输出（JSON / JUnit / SARIF）、远程路径、批处理脚本、会话与快照
+# 4. CI 结构化输出（JSON / JUnit / SARIF）、远程路径、批处理脚本、会话与快照
 ClearDiff --format sarif --report diff.sarif expected/ actual/
 ClearDiff --format junit --report diff.xml   --kind folder dirA/ dirB/
 ClearDiff --script nightly.cdscript ./release_v1 ./release_v2
 ClearDiff --session "生产配置巡检" --report report.html
-ClearDiff --snapshot ./dist --output release_1.9.cdsnap
+ClearDiff --snapshot ./dist --output release_1.10.cdsnap
 ClearDiff --list-mtp
 
-# 4. 无头文件夹同步（支持 remote://）、三路合并与单文件/目录批量打补丁
+# 5. 无头文件夹同步（支持 remote://）、三路合并（含 JSON/YAML/XML/TOML 语义合并）与批量打补丁
 ClearDiff --sync update-lr --dry-run --rules sha256 src/ dst/
 ClearDiff --merge ours.ts base.ts theirs.ts --output merged.ts --conflict-policy fail
+ClearDiff --merge ours.json base.json theirs.json --semantic-merge --output merged.json
 ClearDiff --apply-patch fix.patch target.txt --output target.patched.txt
 ClearDiff --apply-patch feature.patch ./project-root --format json
 
-# 5. CI 门禁与商业授权离线巡检（退出码：0=一致，1=存在差异，2=参数或执行错误）
+# 6. CI 门禁与商业授权离线巡检（退出码：0=一致，1=存在差异，2=参数或执行错误）
 ClearDiff --quiet --exit-code expected.json actual.json
 ClearDiff --license-status
 ClearDiff --activate-license /path/to/license.cdlic
 ```
 
 常用 `--rules` 规则项（逗号分隔）：
-- 文本：`ignore-case`、`ignore-ws`、`ignore-ws-change`、`ignore-leading-ws`、`ignore-trailing-ws`、`ignore-blank-lines`、`ignore-comments`、`ignore-numbers`、`strict-eol`、`patience`、`histogram`、`unimportant=<regex>`
-- 目录：`timestamp`、`binary`、`crc32`、`sha256`、`rules`
+- 文本：`ignore-case`、`ignore-ws`、`ignore-ws-change`、`ignore-leading-ws`、`ignore-trailing-ws`、`ignore-blank-lines`、`ignore-comments`、`ignore-numbers`、`strict-eol`、`patience`、`histogram`、`ignore-cols=<start>-<end>`、`unimportant=<regex>`
+- 目录：`timestamp`、`binary`、`crc32`、`sha256`、`rules`、`xattr`
 - 表格 / 图片：`key=<col>[+<col>]`、`tolerance=<num>`、`ignore-alpha`
 
 ## 文件大小与性能边界 (File Size & Performance Limits)
@@ -139,22 +146,22 @@ ClearDiff --activate-license /path/to/license.cdlic
 
 ## 便携模式与数据目录 (Portable Mode & Data Directory)
 
-- **Windows 绿色便携版**：运行文件名包含 `portable` 的可执行文件（如 `ClearDiff-1.9.0-windows-x64-portable.exe`），或在 `ClearDiff.exe` 同目录放置空的 `.cleardiff-portable` 标记文件，所有会话、设置与日志将自动存储在同目录 `cleardiff-workspace/` 中，不写入 `%APPDATA%`。
+- **Windows 绿色便携版**：运行文件名包含 `portable` 的可执行文件（如 `ClearDiff-1.10.0-windows-x64-portable.exe`），或在 `ClearDiff.exe` 同目录放置空的 `.cleardiff-portable` 标记文件，所有会话、设置与日志将自动存储在同目录 `cleardiff-workspace/` 中，不写入 `%APPDATA%`。
 - **macOS 标准数据目录**：默认固定存放在 `~/Library/Application Support/cn.fwpt.cleardiff`，移动 `.app` 位置不会丢失任何设置或会话；如需强制便携，可在 `.app` 同级目录放置 `.cleardiff-portable` 标记文件。
 - **Linux 标准数据目录**：遵循 XDG 规范（`$XDG_DATA_HOME/cn.fwpt.cleardiff` 或 `~/.local/share/cn.fwpt.cleardiff`），同样支持同目录 `.cleardiff-portable` 标记文件。
 
 ## 更新日志与版本管理
 
-- 完整历史版本更新记录（`v1.0.0` – `v1.9.0`）统一维护在 [**CHANGELOG.md**](./CHANGELOG.md) 中，国内官网实时同步页见 [https://fwpt.cn/cleardiff-changelog.html](https://fwpt.cn/cleardiff-changelog.html)。
+- 完整历史版本更新记录（`v1.0.0` – `v1.10.0`）统一维护在 [**CHANGELOG.md**](./CHANGELOG.md) 中，国内官网实时同步页见 [https://fwpt.cn/cleardiff-changelog.html](https://fwpt.cn/cleardiff-changelog.html)。
 - 版本号一致性校验与同步脚本：
   ```bash
   python scripts/bump_version.py --check    # 校验全端清单版本号完全一致
-  python scripts/bump_version.py 1.9.0      # 一键同步版本号与构建编号
+  python scripts/bump_version.py 1.10.0     # 一键同步版本号与构建编号
   ```
 - **官方全平台发行产物**（托管于 `https://fwpt.cn/downloads/cleardiff/`，附 `SHA256SUMS.txt` 与签名更新清单 `latest.json`）：
-  - **Windows x64 & ARM64**：17 国语言 NSIS 安装包 (`.exe`)、企业静默 MSI 包 (`.msi`)、免安装单文件绿色便携版 (`.exe`)
-  - **macOS**：Apple Silicon (`arm64.dmg`)、Intel (`x64.dmg`) 及 Mac App Store 通用沙盒包
-  - **Linux**：x86_64 & ARM64 (`.deb` / `.rpm` / `.AppImage`)，国产信创（统信 UOS 20 / 银河麒麟 V10 / 龙芯 LoongArch64）构建说明见 [docs/XINCHUANG_PACKAGING.md](./docs/XINCHUANG_PACKAGING.md)
+  - **Windows x64 & ARM64**：17 国语言 NSIS 安装包 (`.exe`)、企业静默 MSI 包 (`.msi`)、免安装单文件绿色便携版 (`.exe`) 及 Winget 1.6 清单（`packaging/winget/`）
+  - **macOS**：Apple Silicon (`arm64.dmg`)、Intel (`x64.dmg`)、Mac App Store 通用沙盒包及 Homebrew Cask 清单（`packaging/homebrew/cleardiff.rb`）
+  - **Linux**：x86_64 & ARM64 (`.deb` / `.rpm` / `.AppImage`)、Flatpak 清单（`packaging/flatpak/`），国产信创（统信 UOS 20 / 银河麒麟 V10 / 龙芯 LoongArch64）构建说明见 [docs/XINCHUANG_PACKAGING.md](./docs/XINCHUANG_PACKAGING.md)
   - **鸿蒙 PC 与平板 (HarmonyOS 5 / API 15+)**：预构建工程包 (`harmonyos-pc-project.zip`)，配合仓库内置 `scripts/build_cleardiff_harmony_app.py` 一键签名构建
 
 ---

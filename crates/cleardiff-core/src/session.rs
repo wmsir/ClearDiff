@@ -185,6 +185,9 @@ pub struct AppPreferences {
     /// Default folder alignment override patterns (`leftPattern` -> `rightPattern`).
     #[serde(default)]
     pub alignment_overrides: Vec<AlignmentOverridePref>,
+    /// Optional custom external PDF rasterizer binary path (`pdftoppm` / `mutool` / `gs`).
+    #[serde(default)]
+    pub pdf_renderer_path: Option<String>,
 }
 
 /// Alias for [`AppPreferences`] kept for ergonomic session-store callers.
@@ -221,6 +224,7 @@ impl Default for AppPreferences {
             diff_palette: DiffColorPalette::default(),
             file_format_converters: default_file_format_conversion_rules(),
             alignment_overrides: Vec::new(),
+            pdf_renderer_path: None,
         }
     }
 }
@@ -504,6 +508,7 @@ mod tests {
         assert_eq!(data.preferences.diff_palette, DiffColorPalette::default());
         assert_eq!(data.preferences.file_format_converters.len(), 5);
         assert!(data.preferences.alignment_overrides.is_empty());
+        assert_eq!(data.preferences.pdf_renderer_path, None);
         assert!(data.preferences.view_defaults.is_object());
         assert!(data.folder_filter_presets.is_empty());
 
@@ -521,7 +526,8 @@ mod tests {
                 "customKeybindings": { "nextDiff": "Alt+Down" },
                 "diffPalette": { "addedBg": "#16a34a33", "conflictBg": "#dc262633" },
                 "fileFormatConverters": [],
-                "alignmentOverrides": [{ "leftPattern": "*.gif", "rightPattern": "*.png", "enabled": true }]
+                "alignmentOverrides": [{ "leftPattern": "*.gif", "rightPattern": "*.png", "enabled": true }],
+                "pdfRendererPath": "/usr/local/bin/pdftoppm"
             }
         }"##;
         let v19: SessionStoreData = serde_json::from_str(v19_json).unwrap();
@@ -540,6 +546,10 @@ mod tests {
         assert_eq!(v19.preferences.alignment_overrides[0].left_pattern, "*.gif");
         assert_eq!(v19.preferences.alignment_overrides[0].right_pattern, "*.png");
         assert!(v19.preferences.alignment_overrides[0].enabled);
+        assert_eq!(
+            v19.preferences.pdf_renderer_path.as_deref(),
+            Some("/usr/local/bin/pdftoppm")
+        );
 
         let kind: SessionKind = serde_json::from_str("\"folderMerge\"").unwrap();
         assert_eq!(kind, SessionKind::FolderMerge);

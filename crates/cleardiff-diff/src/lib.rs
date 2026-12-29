@@ -2,6 +2,7 @@ pub mod merge;
 pub mod patch;
 pub mod report;
 pub mod semantic;
+pub mod semantic_merge;
 pub mod text;
 pub mod transform;
 
@@ -27,6 +28,10 @@ pub use semantic::{
     compare_semantic, extract_semantic_symbols, normalize_semantic_language, SemanticChangeKind,
     SemanticDiffEntry, SemanticDiffResult, SemanticDiffSummary, SemanticLineRange, SemanticSymbol,
     SemanticSymbolKind,
+};
+pub use semantic_merge::{
+    detect_structured_format, merge_three_way_structured, StructuredFormat,
+    StructuredMergeConflict, StructuredMergeResult,
 };
 pub use text::{
     compute_inline_spans, compute_line_detail_alignment, compute_word_inline_spans, diff_texts,

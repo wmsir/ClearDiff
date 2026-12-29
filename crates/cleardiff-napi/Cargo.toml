@@ -1,0 +1,30 @@
+# Standalone HarmonyOS native bridge crate (intentionally NOT in root Cargo.toml workspace members).
+[workspace]
+
+[package]
+name = "cleardiff-napi"
+version = "1.10.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+authors = ["fwpt.cn <admin@fwpt.cn>"]
+description = "HarmonyOS native C-ABI / ohos-rs JSON bridge for ClearDiff core comparison engines"
+
+[lib]
+name = "cleardiff_napi"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+ohos-napi = ["dep:napi-ohos", "dep:napi-derive-ohos"]
+
+[dependencies]
+cleardiff-core = { path = "../cleardiff-core" }
+cleardiff-diff = { path = "../cleardiff-diff" }
+cleardiff-fs = { path = "../cleardiff-fs" }
+cleardiff-table = { path = "../cleardiff-table" }
+cleardiff-hex = { path = "../cleardiff-hex" }
+cleardiff-media = { path = "../cleardiff-media" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+napi-ohos = { version = "1", optional = true }
+napi-derive-ohos = { version = "1", optional = true }

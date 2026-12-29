@@ -5,7 +5,9 @@ pub use file_info::{
     build_file_info_compare, compare_file_info, inspect_file_info, inspect_file_info_bytes,
     is_version_or_audio_path, FileInfoCompare, FileInfoSummary,
 };
-pub use psd_heif::{decode_psd_bytes, detect_heif_avif_format, is_psd_bytes};
+pub use psd_heif::{
+    decode_psd_bytes, decode_psd_layers_only, detect_heif_avif_format, is_psd_bytes,
+};
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{Cursor, Read as _};
@@ -3097,6 +3099,300 @@ mod tests {
 
         // Truncated PSD is cleanly rejected
         assert!(decode_psd_bytes(&rgb_raw[..20], "short.psd").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct TestPsdLayerSpec<'a> {
+        top: i32,
+        left: i32,
+        bottom: i32,
+        right: i32,
+        opacity: u8,
+        flags: u8,
+        use_rle: bool,
+        /// `(channel_id, raw_plane_bytes)` where `-1 = Alpha, 0 = R, 1 = G, 2 = B`.
+        channels: Vec<(i16, Vec<u8>)>,
+        name: &'a str,
+    }
+
+    fn encode_packbits_plane(plane: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let mut rle_lines = Vec::with_capacity(height);
+        for y in 0..height {
+            let row = &plane[y * width..(y + 1) * width];
+            let mut enc = Vec::new();
+            if row.len() >= 2 && row.iter().all(|&b| b == row[0]) && row.len() <= 128 {
+                let ctrl = (1i32 - row.len() as i32) as i8 as u8;
+                enc.push(ctrl);
+                enc.push(row[0]);
+            } else {
+                assert!(row.len() <= 128);
+                enc.push((row.len() - 1) as u8);
+                enc.extend_from_slice(row);
+            }
+            rle_lines.push(enc);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&1u16.to_be_bytes());
+        for line in &rle_lines {
+            out.extend_from_slice(&(line.len() as u16).to_be_bytes());
+        }
+        for line in &rle_lines {
+            out.extend_from_slice(line);
+        }
+        out
+    }
+
+    fn build_layered_psd_v1(
+        width: u32,
+        height: u32,
+        layers: &[TestPsdLayerSpec<'_>],
+        negative_layer_count: bool,
+        section5_bytes: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"8BPS");
+        out.extend_from_slice(&1u16.to_be_bytes()); // v1 PSD
+        out.extend_from_slice(&[0u8; 6]);
+        out.extend_from_slice(&4u16.to_be_bytes()); // RGBA header channels
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&8u16.to_be_bytes()); // 8-bit
+        out.extend_from_slice(&3u16.to_be_bytes()); // RGB color mode
+        out.extend_from_slice(&0u32.to_be_bytes()); // Section 2: empty
+        out.extend_from_slice(&0u32.to_be_bytes()); // Section 3: empty
+
+        // Encode each channel payload first so layer records know exact data lengths
+        let mut encoded_layers: Vec<Vec<(i16, Vec<u8>)>> = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let lw = (layer.right - layer.left).max(0) as usize;
+            let lh = (layer.bottom - layer.top).max(0) as usize;
+            let mut ch_encoded = Vec::with_capacity(layer.channels.len());
+            for (cid, plane) in &layer.channels {
+                let data = if lw == 0 || lh == 0 {
+                    0u16.to_be_bytes().to_vec()
+                } else if layer.use_rle {
+                    encode_packbits_plane(plane, lw, lh)
+                } else {
+                    let mut raw = Vec::with_capacity(2 + plane.len());
+                    raw.extend_from_slice(&0u16.to_be_bytes());
+                    raw.extend_from_slice(plane);
+                    raw
+                };
+                ch_encoded.push((*cid, data));
+            }
+            encoded_layers.push(ch_encoded);
+        }
+
+        // Build Layer Info body
+        let mut layer_info = Vec::new();
+        let count_i16 = if negative_layer_count {
+            -(layers.len() as i16)
+        } else {
+            layers.len() as i16
+        };
+        layer_info.extend_from_slice(&count_i16.to_be_bytes());
+
+        for (layer, chs) in layers.iter().zip(&encoded_layers) {
+            layer_info.extend_from_slice(&layer.top.to_be_bytes());
+            layer_info.extend_from_slice(&layer.left.to_be_bytes());
+            layer_info.extend_from_slice(&layer.bottom.to_be_bytes());
+            layer_info.extend_from_slice(&layer.right.to_be_bytes());
+            layer_info.extend_from_slice(&(chs.len() as u16).to_be_bytes());
+            for (cid, data) in chs {
+                layer_info.extend_from_slice(&cid.to_be_bytes());
+                layer_info.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            }
+            layer_info.extend_from_slice(b"8BIM");
+            layer_info.extend_from_slice(b"norm");
+            layer_info.push(layer.opacity);
+            layer_info.push(0); // clipping
+            layer_info.push(layer.flags);
+            layer_info.push(0); // filler
+
+            // Extra data: empty mask (4), empty blending ranges (4), Pascal layer name padded to 4
+            let mut extra = Vec::new();
+            extra.extend_from_slice(&0u32.to_be_bytes());
+            extra.extend_from_slice(&0u32.to_be_bytes());
+            let name_bytes = layer.name.as_bytes();
+            let name_len = name_bytes.len().min(255);
+            extra.push(name_len as u8);
+            extra.extend_from_slice(&name_bytes[..name_len]);
+            while !(extra.len() - 8).is_multiple_of(4) {
+                extra.push(0);
+            }
+            layer_info.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+            layer_info.extend_from_slice(&extra);
+        }
+
+        // Channel image data for every layer in order
+        for chs in &encoded_layers {
+            for (_, data) in chs {
+                layer_info.extend_from_slice(data);
+            }
+        }
+        // Pad Layer Info length to a multiple of 2 per PSD specification
+        if !layer_info.len().is_multiple_of(2) {
+            layer_info.push(0);
+        }
+
+        // Section 4: Layer and Mask Information = layer_info_len(4) + layer_info + global_mask_len(4)
+        let mut sec4 = Vec::new();
+        sec4.extend_from_slice(&(layer_info.len() as u32).to_be_bytes());
+        sec4.extend_from_slice(&layer_info);
+        sec4.extend_from_slice(&0u32.to_be_bytes()); // empty global layer mask info
+
+        out.extend_from_slice(&(sec4.len() as u32).to_be_bytes());
+        out.extend_from_slice(&sec4);
+        out.extend_from_slice(section5_bytes);
+        out
+    }
+
+    #[test]
+    fn psd_multilayer_alpha_compositor_fallback_and_direct_decode() {
+        let tmp = tmp_dir("psd_layers");
+
+        // 4x2 canvas, negative layer count (-3), NO Section 5 composite bytes:
+        // - Layer 0 (bottom, visible, Raw): red [255,0,0] on x=0..3, channel alpha=204 (0.8), opacity=255
+        // - Layer 1 (middle, visible, PackBits RLE): blue [0,0,255] on x=1..4, channel alpha=255, opacity=128
+        // - Layer 2 (top, HIDDEN flags=0x02, Raw): opaque green [0,255,0] across full 4x2 (must be ignored!)
+        let layers = vec![
+            TestPsdLayerSpec {
+                top: 0,
+                left: 0,
+                bottom: 2,
+                right: 3,
+                opacity: 255,
+                flags: 0x00,
+                use_rle: false,
+                channels: vec![
+                    (-1, vec![204; 6]),
+                    (0, vec![255; 6]),
+                    (1, vec![0; 6]),
+                    (2, vec![0; 6]),
+                ],
+                name: "RedBase",
+            },
+            TestPsdLayerSpec {
+                top: 0,
+                left: 1,
+                bottom: 2,
+                right: 4,
+                opacity: 128,
+                flags: 0x00,
+                use_rle: true,
+                channels: vec![
+                    (0, vec![0; 6]),
+                    (1, vec![0; 6]),
+                    (2, vec![255; 6]),
+                    (-1, vec![255; 6]),
+                ],
+                name: "BlueOverlay",
+            },
+            TestPsdLayerSpec {
+                top: 0,
+                left: 0,
+                bottom: 2,
+                right: 4,
+                opacity: 255,
+                flags: 0x02, // hidden!
+                use_rle: false,
+                channels: vec![(0, vec![0; 8]), (1, vec![255; 8]), (2, vec![0; 8])],
+                name: "HiddenGreen",
+            },
+        ];
+
+        let psd_no_s5 = build_layered_psd_v1(4, 2, &layers, true, &[]);
+
+        // Expected Porter-Duff Source-Over RGBA values:
+        // x=0: only red (a=204) -> [255, 0, 0, 204]
+        // x=1,2: blue (sa=128/255) over red (da=204/255):
+        //   out_a = 128/255 + (204/255)*(127/255) = 229.6/255 -> 230
+        //   out_r = (255 * 101.6) / 229.6 = 112.84 -> 113
+        //   out_g = 0
+        //   out_b = (255 * 128.0) / 229.6 = 142.16 -> 142
+        // x=3: only blue (a=128) -> [0, 0, 255, 128]
+        let assert_expected = |img: &RgbaImage| {
+            assert_eq!(img.dimensions(), (4, 2));
+            for y in 0..2 {
+                assert_eq!(img.get_pixel(0, y).0, [255, 0, 0, 204]);
+                assert_eq!(img.get_pixel(1, y).0, [113, 0, 142, 230]);
+                assert_eq!(img.get_pixel(2, y).0, [113, 0, 142, 230]);
+                assert_eq!(img.get_pixel(3, y).0, [0, 0, 255, 128]);
+            }
+        };
+
+        // 1. Automatic fallback inside decode_psd_bytes when Section 5 is absent
+        let img_fallback = decode_psd_bytes(&psd_no_s5, "no_compat.psd").unwrap();
+        assert_expected(&img_fallback);
+
+        // 2. Direct layer-only decoding via decode_psd_layers_only
+        let img_direct = decode_psd_layers_only(&psd_no_s5, "no_compat.psd").unwrap();
+        assert_expected(&img_direct);
+
+        // 3. Truncated Section 5 (just compression header, missing pixel bytes) also falls back cleanly
+        let psd_trunc_s5 = build_layered_psd_v1(4, 2, &layers, false, &[0x00, 0x00, 0x11]);
+        let img_trunc = decode_psd_bytes(&psd_trunc_s5, "trunc_s5.psd").unwrap();
+        assert_expected(&img_trunc);
+
+        // 4. Negative/off-canvas layer coordinates clip cleanly without panicking
+        let clipped_layers = vec![TestPsdLayerSpec {
+            top: -1,
+            left: -1,
+            bottom: 1,
+            right: 2,
+            opacity: 255,
+            flags: 0x00,
+            use_rle: false,
+            // 3x2 layer: only bottom row (ly=1) at lx=1,2 maps to canvas (0,0) and (1,0)
+            channels: vec![
+                (0, vec![10, 20, 30, 40, 200, 210]),
+                (1, vec![0, 0, 0, 0, 50, 60]),
+                (2, vec![0, 0, 0, 0, 70, 80]),
+            ],
+            name: "Clipped",
+        }];
+        let psd_clipped = build_layered_psd_v1(3, 2, &clipped_layers, false, &[]);
+        let img_clipped = decode_psd_layers_only(&psd_clipped, "clipped.psd").unwrap();
+        assert_eq!(img_clipped.get_pixel(0, 0).0, [200, 50, 70, 255]);
+        assert_eq!(img_clipped.get_pixel(1, 0).0, [210, 60, 80, 255]);
+        assert_eq!(img_clipped.get_pixel(2, 0).0, [0, 0, 0, 0]);
+        assert_eq!(img_clipped.get_pixel(0, 1).0, [0, 0, 0, 0]);
+
+        // 5. Safety caps: >64 layers and >8192 canvas dimension rejected cleanly
+        let too_many_layers: Vec<TestPsdLayerSpec<'_>> = (0..65)
+            .map(|_| TestPsdLayerSpec {
+                top: 0,
+                left: 0,
+                bottom: 0,
+                right: 0,
+                opacity: 255,
+                flags: 0,
+                use_rle: false,
+                channels: vec![],
+                name: "L",
+            })
+            .collect();
+        let psd_65 = build_layered_psd_v1(2, 2, &too_many_layers, false, &[]);
+        assert!(matches!(
+            decode_psd_layers_only(&psd_65, "too_many.psd"),
+            Err(cleardiff_core::CoreError::FileTooLarge(_))
+        ));
+
+        let psd_oversize = build_layered_psd_v1(8_193, 2, &clipped_layers, false, &[]);
+        assert!(matches!(
+            decode_psd_layers_only(&psd_oversize, "oversize.psd"),
+            Err(cleardiff_core::CoreError::FileTooLarge(_))
+        ));
+
+        // 6. End-to-end compare_images works seamlessly on layered PSD without Section 5
+        let p_a = tmp.join("layer_a.psd");
+        let p_b = tmp.join("layer_b.psd");
+        std::fs::write(&p_a, &psd_no_s5).unwrap();
+        std::fs::write(&p_b, &psd_no_s5).unwrap();
+        let cmp = compare_images(&p_a, &p_b, 0, false).unwrap();
+        assert_eq!(cmp.left.format, "PSD");
+        assert!(cmp.stats.identical);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -2346,6 +2346,17 @@ pub(crate) fn render_updated_xlsx_cell(
     if value.is_empty() {
         return format!("<{c_tag} r=\"{cell_ref}\"{style_part}/>");
     }
+    if let Some(formula) = value.strip_prefix('=').filter(|f| !f.is_empty()) {
+        let f_tag = if tag_prefix.is_empty() {
+            "f".to_string()
+        } else {
+            format!("{tag_prefix}:f")
+        };
+        return format!(
+            "<{c_tag} r=\"{cell_ref}\"{style_part}><{f_tag}>{}</{f_tag}></{c_tag}>",
+            xml_escape(formula)
+        );
+    }
     if is_xlsx_plain_number(value) {
         let v_tag = if tag_prefix.is_empty() {
             "v".to_string()
@@ -2387,12 +2398,238 @@ pub(crate) fn find_matching_close_tag(xml: &str, from: usize, full_tag_name: &st
     Some((start, start + close_pat.len()))
 }
 
+/// 1-based inclusive rectangular coordinate range in an OOXML worksheet (e.g. `A1:C3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct XlsxCellRange {
+    start_col: usize,
+    start_row: usize,
+    end_col: usize,
+    end_row: usize,
+}
+
+fn shift_1based_span_on_delete(
+    start: usize,
+    end: usize,
+    del_1based: usize,
+) -> Option<(usize, usize)> {
+    if end < del_1based {
+        Some((start, end))
+    } else if start > del_1based {
+        Some((start - 1, end - 1))
+    } else if start == end {
+        None
+    } else {
+        Some((start, end - 1))
+    }
+}
+
+impl XlsxCellRange {
+    fn parse_a1(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parse_pt = |pt: &str| -> Option<(usize, usize)> {
+            let cleaned = pt.trim();
+            if cleaned.contains('$') {
+                let stripped: String = cleaned.chars().filter(|&ch| ch != '$').collect();
+                parse_a1_cell_ref(&stripped)
+            } else {
+                parse_a1_cell_ref(cleaned)
+            }
+        };
+        if let Some((a, b)) = trimmed.split_once(':') {
+            let (c1, r1) = parse_pt(a)?;
+            let (c2, r2) = parse_pt(b)?;
+            Some(Self {
+                start_col: c1.min(c2),
+                start_row: r1.min(r2),
+                end_col: c1.max(c2),
+                end_row: r1.max(r2),
+            })
+        } else {
+            let (c, r) = parse_pt(trimmed)?;
+            Some(Self {
+                start_col: c,
+                start_row: r,
+                end_col: c,
+                end_row: r,
+            })
+        }
+    }
+
+    fn to_a1_ref(self) -> String {
+        format!(
+            "{}{}:{}{}",
+            col_index_to_a1(self.start_col.saturating_sub(1)),
+            self.start_row,
+            col_index_to_a1(self.end_col.saturating_sub(1)),
+            self.end_row
+        )
+    }
+
+    fn is_multi_cell(self) -> bool {
+        self.start_row <= self.end_row
+            && self.start_col <= self.end_col
+            && (self.start_row < self.end_row || self.start_col < self.end_col)
+    }
+
+    fn shift_insert_row(&mut self, insert_1based: usize) {
+        if self.start_row >= insert_1based {
+            self.start_row += 1;
+        }
+        if self.end_row >= insert_1based {
+            self.end_row += 1;
+        }
+    }
+
+    fn shift_delete_row(self, del_1based: usize) -> Option<Self> {
+        let (start_row, end_row) =
+            shift_1based_span_on_delete(self.start_row, self.end_row, del_1based)?;
+        Some(Self {
+            start_row,
+            end_row,
+            ..self
+        })
+    }
+
+    fn shift_insert_col(&mut self, insert_col_1based: usize) {
+        if self.start_col >= insert_col_1based {
+            self.start_col += 1;
+        }
+        if self.end_col >= insert_col_1based {
+            self.end_col += 1;
+        }
+    }
+
+    fn shift_delete_col(self, del_col_1based: usize) -> Option<Self> {
+        let (start_col, end_col) =
+            shift_1based_span_on_delete(self.start_col, self.end_col, del_col_1based)?;
+        Some(Self {
+            start_col,
+            end_col,
+            ..self
+        })
+    }
+}
+
 struct ParsedSheetXml {
     prefix: String,
-    suffix: String,
+    suffix_before_merges: String,
+    suffix_after_merges: String,
     tag_prefix: String,
     sheet_data_attrs: String,
+    dimension: Option<XlsxCellRange>,
+    merge_cells: Vec<XlsxCellRange>,
     rows: BTreeMap<usize, XlsxRowXml>,
+}
+
+fn parse_dimension_from_prefix(prefix: &str) -> Option<XlsxCellRange> {
+    let mut pos = 0usize;
+    while let Some(rel) = prefix[pos..].find('<') {
+        let tag_start = pos + rel;
+        if prefix[tag_start..].starts_with("<!--") {
+            let Some(end_c) = prefix[tag_start + 4..].find("-->") else {
+                break;
+            };
+            pos = tag_start + 4 + end_c + 3;
+            continue;
+        }
+        let Some(tag_end) = find_xml_tag_end(prefix, tag_start) else {
+            break;
+        };
+        let tag = &prefix[tag_start..=tag_end];
+        let full_name = tag
+            .trim_start_matches('<')
+            .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        let bare = full_name.rsplit(':').next().unwrap_or(full_name);
+        if bare == "dimension" {
+            return extract_xml_attr(tag, "ref")
+                .map(xml_unescape_attr)
+                .and_then(|v| XlsxCellRange::parse_a1(&v));
+        }
+        pos = tag_end + 1;
+    }
+    None
+}
+
+fn extract_merge_cells_from_suffix(suffix: &str) -> (String, Vec<XlsxCellRange>, String) {
+    let mut pos = 0usize;
+    while let Some(rel) = suffix[pos..].find('<') {
+        let tag_start = pos + rel;
+        if suffix[tag_start..].starts_with("<!--") {
+            let Some(end_c) = suffix[tag_start + 4..].find("-->") else {
+                break;
+            };
+            pos = tag_start + 4 + end_c + 3;
+            continue;
+        }
+        let Some(tag_end) = find_xml_tag_end(suffix, tag_start) else {
+            break;
+        };
+        let tag = &suffix[tag_start..=tag_end];
+        let full_name = tag
+            .trim_start_matches('<')
+            .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .next()
+            .unwrap_or("");
+        let bare = full_name.rsplit(':').next().unwrap_or(full_name);
+        if bare == "mergeCells" {
+            if tag.ends_with("/>") {
+                return (
+                    suffix[..tag_start].to_string(),
+                    Vec::new(),
+                    suffix[tag_end + 1..].to_string(),
+                );
+            }
+            if let Some((close_start, close_end)) =
+                find_matching_close_tag(suffix, tag_end + 1, full_name)
+            {
+                let inner = &suffix[tag_end + 1..close_start];
+                let mut merges = Vec::new();
+                let mut mpos = 0usize;
+                while let Some(mrel) = inner[mpos..].find('<') {
+                    let m_start = mpos + mrel;
+                    if inner[m_start..].starts_with("<!--") {
+                        let Some(end_c) = inner[m_start + 4..].find("-->") else {
+                            break;
+                        };
+                        mpos = m_start + 4 + end_c + 3;
+                        continue;
+                    }
+                    let Some(m_end) = find_xml_tag_end(inner, m_start) else {
+                        break;
+                    };
+                    let m_tag = &inner[m_start..=m_end];
+                    let m_name = m_tag
+                        .trim_start_matches('<')
+                        .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                        .next()
+                        .unwrap_or("");
+                    let m_bare = m_name.rsplit(':').next().unwrap_or(m_name);
+                    if m_bare == "mergeCell" {
+                        if let Some(parsed) = extract_xml_attr(m_tag, "ref")
+                            .map(xml_unescape_attr)
+                            .and_then(|v| XlsxCellRange::parse_a1(&v))
+                        {
+                            merges.push(parsed);
+                        }
+                    }
+                    mpos = m_end + 1;
+                }
+                return (
+                    suffix[..tag_start].to_string(),
+                    merges,
+                    suffix[close_end..].to_string(),
+                );
+            }
+            break;
+        }
+        pos = tag_end + 1;
+    }
+    (suffix.to_string(), Vec::new(), String::new())
 }
 
 fn parse_xlsx_sheet_xml(xml: &str) -> CoreResult<ParsedSheetXml> {
@@ -2451,12 +2688,20 @@ fn parse_xlsx_sheet_xml(xml: &str) -> CoreResult<ParsedSheetXml> {
         format!("{tag_prefix}:c")
     };
 
+    let prefix = xml[..sd_start].to_string();
+    let dimension = parse_dimension_from_prefix(&prefix);
+
     if self_closing {
+        let (suffix_before_merges, merge_cells, suffix_after_merges) =
+            extract_merge_cells_from_suffix(&xml[sd_open_end + 1..]);
         return Ok(ParsedSheetXml {
-            prefix: xml[..sd_start].to_string(),
-            suffix: xml[sd_open_end + 1..].to_string(),
+            prefix,
+            suffix_before_merges,
+            suffix_after_merges,
             tag_prefix,
             sheet_data_attrs,
+            dimension,
+            merge_cells,
             rows: BTreeMap::new(),
         });
     }
@@ -2560,19 +2805,33 @@ fn parse_xlsx_sheet_xml(xml: &str) -> CoreResult<ParsedSheetXml> {
         rpos = next_pos;
     }
 
+    let (suffix_before_merges, merge_cells, suffix_after_merges) =
+        extract_merge_cells_from_suffix(&xml[sd_close_end..]);
+
     Ok(ParsedSheetXml {
-        prefix: xml[..sd_start].to_string(),
-        suffix: xml[sd_close_end..].to_string(),
+        prefix,
+        suffix_before_merges,
+        suffix_after_merges,
         tag_prefix,
         sheet_data_attrs,
+        dimension,
+        merge_cells,
         rows,
     })
 }
 
-fn update_dimension_ref_in_prefix(prefix: &str, new_dim: &str) -> String {
+fn update_dimension_ref_in_prefix(prefix: &str, tag_prefix: &str, new_dim: &str) -> String {
     let mut pos = 0usize;
+    let mut insert_after: Option<usize> = None;
     while let Some(rel) = prefix[pos..].find('<') {
         let tag_start = pos + rel;
+        if prefix[tag_start..].starts_with("<!--") {
+            let Some(end_c) = prefix[tag_start + 4..].find("-->") else {
+                break;
+            };
+            pos = tag_start + 4 + end_c + 3;
+            continue;
+        }
         let Some(tag_end) = find_xml_tag_end(prefix, tag_start) else {
             break;
         };
@@ -2583,7 +2842,19 @@ fn update_dimension_ref_in_prefix(prefix: &str, new_dim: &str) -> String {
             .next()
             .unwrap_or("");
         let bare = full_name.rsplit(':').next().unwrap_or(full_name);
-        if bare == "dimension" {
+        if bare == "worksheet" {
+            insert_after = Some(tag_end + 1);
+        } else if bare == "sheetPr" {
+            if tag.ends_with("/>") {
+                insert_after = Some(tag_end + 1);
+            } else if let Some((_, close_end)) =
+                find_matching_close_tag(prefix, tag_end + 1, full_name)
+            {
+                insert_after = Some(close_end);
+                pos = close_end;
+                continue;
+            }
+        } else if bare == "dimension" {
             if let Some(ref_pos) = tag.find("ref=") {
                 let quote_pos = tag_start + ref_pos + 4;
                 let bytes = prefix.as_bytes();
@@ -2606,6 +2877,23 @@ fn update_dimension_ref_in_prefix(prefix: &str, new_dim: &str) -> String {
         }
         pos = tag_end + 1;
     }
+    // No existing `<dimension>` tag found: inject one in ECMA-376 position (after `<sheetPr>` or `<worksheet>`).
+    if let Some(ins_pos) = insert_after {
+        let dim_tag = if tag_prefix.is_empty() {
+            "dimension".to_string()
+        } else {
+            format!("{tag_prefix}:dimension")
+        };
+        let mut out = String::with_capacity(prefix.len() + dim_tag.len() + new_dim.len() + 16);
+        out.push_str(&prefix[..ins_pos]);
+        out.push('<');
+        out.push_str(&dim_tag);
+        out.push_str(" ref=\"");
+        out.push_str(new_dim);
+        out.push_str("\"/>");
+        out.push_str(&prefix[ins_pos..]);
+        return out;
+    }
     prefix.to_string()
 }
 
@@ -2626,17 +2914,42 @@ fn serialize_xlsx_sheet_xml(sheet: &ParsedSheetXml) -> (String, usize, usize) {
         }
     }
 
-    let updated_prefix = if max_r >= min_r && max_c >= min_c {
-        let dim = format!(
-            "{}{}:{}{}",
-            col_index_to_a1(min_c),
-            min_r,
-            col_index_to_a1(max_c),
-            max_r
-        );
-        update_dimension_ref_in_prefix(&sheet.prefix, &dim)
+    // Compute accurate `<dimension>` bounding box combining populated cells, shifted dimension,
+    // and all active merged ranges (all in 1-based coordinates).
+    let mut dim_min_r = usize::MAX;
+    let mut dim_max_r = 0usize;
+    let mut dim_min_c = usize::MAX;
+    let mut dim_max_c = 0usize;
+    if max_r >= min_r && max_c >= min_c {
+        dim_min_r = dim_min_r.min(min_r);
+        dim_max_r = dim_max_r.max(max_r);
+        dim_min_c = dim_min_c.min(min_c + 1);
+        dim_max_c = dim_max_c.max(max_c + 1);
+    }
+    if let Some(d) = sheet.dimension {
+        dim_min_r = dim_min_r.min(d.start_row);
+        dim_max_r = dim_max_r.max(d.end_row);
+        dim_min_c = dim_min_c.min(d.start_col);
+        dim_max_c = dim_max_c.max(d.end_col);
+    }
+    for m in &sheet.merge_cells {
+        dim_min_r = dim_min_r.min(m.start_row);
+        dim_max_r = dim_max_r.max(m.end_row);
+        dim_min_c = dim_min_c.min(m.start_col);
+        dim_max_c = dim_max_c.max(m.end_col);
+    }
+
+    let updated_prefix = if dim_max_r >= dim_min_r && dim_max_c >= dim_min_c {
+        let dim = XlsxCellRange {
+            start_col: dim_min_c,
+            start_row: dim_min_r,
+            end_col: dim_max_c,
+            end_row: dim_max_r,
+        }
+        .to_a1_ref();
+        update_dimension_ref_in_prefix(&sheet.prefix, &sheet.tag_prefix, &dim)
     } else {
-        update_dimension_ref_in_prefix(&sheet.prefix, "A1")
+        update_dimension_ref_in_prefix(&sheet.prefix, &sheet.tag_prefix, "A1")
     };
 
     let sd_full = if sheet.tag_prefix.is_empty() {
@@ -2651,7 +2964,12 @@ fn serialize_xlsx_sheet_xml(sheet: &ParsedSheetXml) -> (String, usize, usize) {
     };
 
     let mut out = String::with_capacity(
-        updated_prefix.len() + sheet.suffix.len() + sheet.rows.len() * 128 + 64,
+        updated_prefix.len()
+            + sheet.suffix_before_merges.len()
+            + sheet.suffix_after_merges.len()
+            + sheet.rows.len() * 128
+            + sheet.merge_cells.len() * 32
+            + 64,
     );
     out.push_str(&updated_prefix);
     out.push('<');
@@ -2688,7 +3006,27 @@ fn serialize_xlsx_sheet_xml(sheet: &ParsedSheetXml) -> (String, usize, usize) {
     out.push_str("</");
     out.push_str(&sd_full);
     out.push('>');
-    out.push_str(&sheet.suffix);
+    out.push_str(&sheet.suffix_before_merges);
+
+    if !sheet.merge_cells.is_empty() {
+        let mc_tag = if sheet.tag_prefix.is_empty() {
+            "mergeCells".to_string()
+        } else {
+            format!("{}:mergeCells", sheet.tag_prefix)
+        };
+        let m_tag = if sheet.tag_prefix.is_empty() {
+            "mergeCell".to_string()
+        } else {
+            format!("{}:mergeCell", sheet.tag_prefix)
+        };
+        let _ = write!(out, "<{mc_tag} count=\"{}\">", sheet.merge_cells.len());
+        for m in &sheet.merge_cells {
+            let _ = write!(out, "<{m_tag} ref=\"{}\"/>", m.to_a1_ref());
+        }
+        let _ = write!(out, "</{mc_tag}>");
+    }
+
+    out.push_str(&sheet.suffix_after_merges);
 
     let row_count = max_r;
     let col_count = if max_r >= min_r && max_c >= min_c {
@@ -2829,6 +3167,12 @@ fn apply_structural_edits_to_xlsx(
                     },
                 );
                 sheet.rows = shifted;
+                for m in &mut sheet.merge_cells {
+                    m.shift_insert_row(insert_1based);
+                }
+                if let Some(dim) = &mut sheet.dimension {
+                    dim.shift_insert_row(insert_1based);
+                }
                 applied += 1;
             }
             TableStructuralEdit::DeleteRow { row } => {
@@ -2848,6 +3192,15 @@ fn apply_structural_edits_to_xlsx(
                     }
                 }
                 sheet.rows = shifted;
+                sheet.merge_cells = sheet
+                    .merge_cells
+                    .into_iter()
+                    .filter_map(|m| m.shift_delete_row(target_1based))
+                    .filter(|m| m.is_multi_cell())
+                    .collect();
+                sheet.dimension = sheet
+                    .dimension
+                    .and_then(|d| d.shift_delete_row(target_1based));
                 applied += 1;
             }
             TableStructuralEdit::InsertCol {
@@ -2915,6 +3268,13 @@ fn apply_structural_edits_to_xlsx(
                         );
                     }
                 }
+                let insert_col_1based = *at_col + 1;
+                for m in &mut sheet.merge_cells {
+                    m.shift_insert_col(insert_col_1based);
+                }
+                if let Some(dim) = &mut sheet.dimension {
+                    dim.shift_insert_col(insert_col_1based);
+                }
                 applied += 1;
             }
             TableStructuralEdit::DeleteCol { col } => {
@@ -2940,6 +3300,16 @@ fn apply_structural_edits_to_xlsx(
                     }
                     row_xml.cells = shifted_cells;
                 }
+                let del_col_1based = *col + 1;
+                sheet.merge_cells = sheet
+                    .merge_cells
+                    .into_iter()
+                    .filter_map(|m| m.shift_delete_col(del_col_1based))
+                    .filter(|m| m.is_multi_cell())
+                    .collect();
+                sheet.dimension = sheet
+                    .dimension
+                    .and_then(|d| d.shift_delete_col(del_col_1based));
                 applied += 1;
             }
         }
@@ -4511,6 +4881,292 @@ mod tests {
         let from_xlsx = load_table_file(&xlsx_from_json, Some("Items"), None, true).unwrap();
         assert_eq!(from_xlsx.headers, vec!["id", "name", "score"]);
         assert_eq!(from_xlsx.rows[1], vec!["15", "Cherry", "7.2"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn xlsx_formula_writeback_serializes_genuine_ooxml_formula_cells() {
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_xlsx_fml_wb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("formulas.xlsx");
+
+        let sheet_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<dimension ref="A1:C4"/>"#,
+            r#"<sheetData>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Val</t></is></c><c r="B1" t="inlineStr"><is><t>Calc</t></is></c><c r="C1" t="inlineStr"><is><t>Note</t></is></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>10</v></c><c r="B2" s="3"><v>0</v></c><c r="C2" t="inlineStr"><is><t>ok</t></is></c></row>"#,
+            r#"<row r="3"><c r="A3"><v>20</v></c><c r="B3" s="5"><v>0</v></c><c r="C3" t="inlineStr"><is><t>keep</t></is></c></row>"#,
+            r#"<row r="4"><c r="A4"><v>30</v></c><c r="B4" s="9"><v>0</v></c><c r="C4" t="inlineStr"><is><t>old</t></is></c></row>"#,
+            r#"</sheetData></worksheet>"#,
+        );
+        write_test_xlsx(&path, &[("Calc", sheet_xml)], &[]);
+
+        // 1. Write formulas, lone "=", plain number, and empty cell via save_table_cell_edits
+        let changed = save_table_cell_edits(
+            &path,
+            None,
+            true,
+            &[
+                TableCellEdit {
+                    row_no: 1,
+                    column: 1,
+                    value: "=IF(A2>0, A2*2, 0)".into(),
+                },
+                TableCellEdit {
+                    row_no: 2,
+                    column: 1,
+                    value: "=".into(),
+                },
+                TableCellEdit {
+                    row_no: 3,
+                    column: 1,
+                    value: "=SUM(A2:A4)".into(),
+                },
+                TableCellEdit {
+                    row_no: 3,
+                    column: 2,
+                    value: String::new(),
+                },
+                TableCellEdit {
+                    row_no: 1,
+                    column: 2,
+                    value: "123.5".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(changed, 5);
+
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let patched = read_zip_entry_utf8(&mut z, "xl/worksheets/sheet1.xml").unwrap();
+        drop(z);
+
+        // Genuine OOXML <f> formula cells with style preserved & XML-escaped operators
+        assert!(
+            patched.contains(r#"<c r="B2" s="3"><f>IF(A2&gt;0, A2*2, 0)</f></c>"#),
+            "expected escaped formula cell in B2, got: {patched}"
+        );
+        assert!(
+            patched.contains(r#"<c r="B4" s="9"><f>SUM(A2:A4)</f></c>"#),
+            "expected SUM formula cell in B4, got: {patched}"
+        );
+        // Single "=" (length 1) stays inlineStr rather than empty <f/>
+        assert!(
+            patched.contains(r#"<c r="B3" s="5" t="inlineStr"><is><t>=</t></is></c>"#),
+            "expected lone '=' to remain inlineStr, got: {patched}"
+        );
+        // Plain number stays numeric <v>, empty cell stays self-closing <c .../>
+        assert!(patched.contains(r#"<c r="C2"><v>123.5</v></c>"#));
+        assert!(patched.contains(r#"<c r="C4"/>"#));
+
+        // Structural InsertRow with a formula also writes genuine <f>
+        apply_table_structural_edits(
+            &path,
+            Some("Calc"),
+            &[TableStructuralEdit::InsertRow {
+                at_row: 4,
+                values: vec!["Total".into(), "=SUM(A1:A3)".into(), "done".into()],
+            }],
+        )
+        .unwrap();
+
+        let mut z2 = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let patched2 = read_zip_entry_utf8(&mut z2, "xl/worksheets/sheet1.xml").unwrap();
+        drop(z2);
+        assert!(
+            patched2.contains(r#"<c r="B5"><f>SUM(A1:A3)</f></c>"#),
+            "expected inserted row formula cell in B5, got: {patched2}"
+        );
+
+        // Reload with compare_formulas = true through calamine and verify formula round-trip
+        let reloaded = load_table_file_with_options(&path, Some("Calc"), None, true, true).unwrap();
+        assert_eq!(reloaded.rows[0][1], "=IF(A2>0, A2*2, 0)");
+        assert_eq!(reloaded.rows[1][1], "=");
+        assert_eq!(reloaded.rows[2][1], "=SUM(A2:A4)");
+        assert_eq!(reloaded.rows[3][1], "=SUM(A1:A3)");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn xlsx_structural_edits_shift_merge_cells_and_dimension_accurately() {
+        let tmp =
+            std::env::temp_dir().join(format!("cleardiff_xlsx_merges_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("merged.xlsx");
+
+        let sheet_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<dimension ref="A1:D6"/>"#,
+            r#"<sheetData>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>H1</t></is></c><c r="B1" t="inlineStr"><is><t>H2</t></is></c><c r="C1" t="inlineStr"><is><t>H3</t></is></c><c r="D1" t="inlineStr"><is><t>H4</t></is></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c><c r="C2"><v>3</v></c><c r="D2"><v>4</v></c></row>"#,
+            r#"<row r="3"><c r="A3"><v>5</v></c><c r="B3"><v>6</v></c><c r="C3"><v>7</v></c><c r="D3"><v>8</v></c></row>"#,
+            r#"<row r="4"><c r="A4"><v>9</v></c><c r="B4"><v>10</v></c><c r="C4"><v>11</v></c><c r="D4"><v>12</v></c></row>"#,
+            r#"<row r="5"><c r="A5"><v>13</v></c><c r="B5"><v>14</v></c><c r="C5"><v>15</v></c><c r="D5"><v>16</v></c></row>"#,
+            r#"<row r="6"><c r="A6"><v>17</v></c><c r="B6"><v>18</v></c><c r="C6"><v>19</v></c><c r="D6"><v>20</v></c></row>"#,
+            r#"</sheetData>"#,
+            r#"<mergeCells count="4"><mergeCell ref="A1:C1"/><mergeCell ref="A2:B4"/><mergeCell ref="C3:D3"/><mergeCell ref="D5:D6"/></mergeCells>"#,
+            r#"<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>"#,
+            r#"</worksheet>"#,
+        );
+        write_test_xlsx(&path, &[("Sheet1", sheet_xml)], &[]);
+
+        let read_sheet_xml = |p: &Path| -> String {
+            let mut z = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+            read_zip_entry_utf8(&mut z, "xl/worksheets/sheet1.xml").unwrap()
+        };
+
+        // 1. InsertRow at 0-based index 2 (1-based row 3):
+        //    A1:C1 unchanged; A2:B4 expands -> A2:B5; C3:D3 shifts -> C4:D4; D5:D6 shifts -> D6:D7;
+        //    dimension A1:D6 -> A1:D7.
+        apply_table_structural_edits(
+            &path,
+            Some("Sheet1"),
+            &[TableStructuralEdit::InsertRow {
+                at_row: 2,
+                values: vec!["99".into(), "98".into(), "97".into(), "96".into()],
+            }],
+        )
+        .unwrap();
+        let xml1 = read_sheet_xml(&path);
+        assert!(xml1.contains(r#"<dimension ref="A1:D7"/>"#), "xml1={xml1}");
+        assert!(
+            xml1.contains(
+                r#"<mergeCells count="4"><mergeCell ref="A1:C1"/><mergeCell ref="A2:B5"/><mergeCell ref="C4:D4"/><mergeCell ref="D6:D7"/></mergeCells>"#
+            ),
+            "xml1={xml1}"
+        );
+        assert!(xml1.contains(r#"<pageMargins left="0.7""#));
+
+        // 2. DeleteRow at 0-based index 3 (1-based row 4):
+        //    A1:C1 unchanged; A2:B5 shrinks -> A2:B4; C4:D4 (zero rows!) dropped; D6:D7 shifts -> D5:D6;
+        //    dimension A1:D7 -> A1:D6.
+        apply_table_structural_edits(
+            &path,
+            Some("Sheet1"),
+            &[TableStructuralEdit::DeleteRow { row: 3 }],
+        )
+        .unwrap();
+        let xml2 = read_sheet_xml(&path);
+        assert!(xml2.contains(r#"<dimension ref="A1:D6"/>"#), "xml2={xml2}");
+        assert!(
+            xml2.contains(
+                r#"<mergeCells count="3"><mergeCell ref="A1:C1"/><mergeCell ref="A2:B4"/><mergeCell ref="D5:D6"/></mergeCells>"#
+            ),
+            "xml2={xml2}"
+        );
+
+        // 3. DeleteRow at 0-based index 5 (1-based row 6):
+        //    D5:D6 collapses to single cell D5:D5 -> dropped! dimension A1:D6 -> A1:D5.
+        apply_table_structural_edits(
+            &path,
+            Some("Sheet1"),
+            &[TableStructuralEdit::DeleteRow { row: 5 }],
+        )
+        .unwrap();
+        let xml3 = read_sheet_xml(&path);
+        assert!(xml3.contains(r#"<dimension ref="A1:D5"/>"#), "xml3={xml3}");
+        assert!(
+            xml3.contains(
+                r#"<mergeCells count="2"><mergeCell ref="A1:C1"/><mergeCell ref="A2:B4"/></mergeCells>"#
+            ),
+            "xml3={xml3}"
+        );
+
+        // 4. InsertCol at 0-based index 1 (1-based col 2 = B):
+        //    A1:C1 spans B -> expands to A1:D1; A2:B4 spans B -> expands to A2:C4; dimension -> A1:E5.
+        apply_table_structural_edits(
+            &path,
+            Some("Sheet1"),
+            &[TableStructuralEdit::InsertCol {
+                at_col: 1,
+                header: "Ins".into(),
+                values: vec!["x".into()],
+            }],
+        )
+        .unwrap();
+        let xml4 = read_sheet_xml(&path);
+        assert!(xml4.contains(r#"<dimension ref="A1:E5"/>"#), "xml4={xml4}");
+        assert!(
+            xml4.contains(
+                r#"<mergeCells count="2"><mergeCell ref="A1:D1"/><mergeCell ref="A2:C4"/></mergeCells>"#
+            ),
+            "xml4={xml4}"
+        );
+
+        // 5. InsertCol at 0-based index 0 (before A): both shift right -> B1:E1, B2:D4; dimension -> A1:F5.
+        apply_table_structural_edits(
+            &path,
+            Some("Sheet1"),
+            &[TableStructuralEdit::InsertCol {
+                at_col: 0,
+                header: "Lead".into(),
+                values: vec![],
+            }],
+        )
+        .unwrap();
+        let xml5 = read_sheet_xml(&path);
+        assert!(xml5.contains(r#"<dimension ref="A1:F5"/>"#), "xml5={xml5}");
+        assert!(
+            xml5.contains(
+                r#"<mergeCells count="2"><mergeCell ref="B1:E1"/><mergeCell ref="B2:D4"/></mergeCells>"#
+            ),
+            "xml5={xml5}"
+        );
+
+        // 6. DeleteCol at 0-based index 1 (col B): B1:E1 shrinks -> B1:D1; B2:D4 shrinks -> B2:C4; dimension -> A1:E5.
+        apply_table_structural_edits(
+            &path,
+            Some("Sheet1"),
+            &[TableStructuralEdit::DeleteCol { col: 1 }],
+        )
+        .unwrap();
+        let xml6 = read_sheet_xml(&path);
+        assert!(xml6.contains(r#"<dimension ref="A1:E5"/>"#), "xml6={xml6}");
+        assert!(
+            xml6.contains(
+                r#"<mergeCells count="2"><mergeCell ref="B1:D1"/><mergeCell ref="B2:C4"/></mergeCells>"#
+            ),
+            "xml6={xml6}"
+        );
+
+        // 7. When all merges collapse to single cell / zero cols, `<mergeCells>` is omitted entirely.
+        let collapse_path = tmp.join("collapse.xlsx");
+        let collapse_xml = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<dimension ref="A1:C2"/>"#,
+            r#"<sheetData>"#,
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><v>3</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>4</v></c><c r="B2"><v>5</v></c><c r="C2"><v>6</v></c></row>"#,
+            r#"</sheetData>"#,
+            r#"<mergeCells count="1"><mergeCell ref="B1:C1"/></mergeCells>"#,
+            r#"</worksheet>"#,
+        );
+        write_test_xlsx(&collapse_path, &[("Sheet1", collapse_xml)], &[]);
+        apply_table_structural_edits(
+            &collapse_path,
+            Some("Sheet1"),
+            &[TableStructuralEdit::DeleteCol { col: 1 }],
+        )
+        .unwrap();
+        let collapsed_xml = read_sheet_xml(&collapse_path);
+        assert!(
+            collapsed_xml.contains(r#"<dimension ref="A1:B2"/>"#),
+            "collapsed_xml={collapsed_xml}"
+        );
+        assert!(
+            !collapsed_xml.contains("mergeCells"),
+            "empty <mergeCells> must be omitted, got: {collapsed_xml}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

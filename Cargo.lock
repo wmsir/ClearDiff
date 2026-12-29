@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-app"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -759,7 +759,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-core"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "base64 0.22.1",
  "chardetng",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-diff"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "cleardiff-core",
  "regex",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-fs"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "bzip2-rs",
  "chrono",
@@ -799,6 +799,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "globset",
+ "libc",
  "lzma-rs",
  "rayon",
  "regex",
@@ -811,12 +812,13 @@ dependencies = [
  "trash",
  "unicode-normalization",
  "walkdir",
+ "windows-sys 0.59.0",
  "zip 2.2.3",
 ]
 
 [[package]]
 name = "cleardiff-git"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "chrono",
  "cleardiff-core",
@@ -827,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-hex"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "cleardiff-core",
  "serde",
@@ -835,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-media"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "base64 0.22.1",
  "cleardiff-core",
@@ -849,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-remote"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -876,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "cleardiff-table"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "calamine",
  "cleardiff-core",

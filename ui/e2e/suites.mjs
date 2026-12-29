@@ -217,6 +217,21 @@ async function scenarioFolderCompare({ browser, baseUrl, viewport }) {
     await page.keyboard.press('Escape');
     await presetsPopover.waitFor({ state: 'hidden' });
 
+    // v1.10.0: Open FolderRulesPopover & toggle xattr/ADS comparison
+    const fcRulesBtn = page.locator('.session-view:visible [data-testid="btn-fc-rules-panel"]');
+    await fcRulesBtn.waitFor({ state: 'visible' });
+    await fcRulesBtn.click();
+    const fcRulesPopover = page.locator('.session-view:visible [data-testid="fc-rules-popover"]');
+    await fcRulesPopover.waitFor({ state: 'visible' });
+    const xattrChk = fcRulesPopover.locator('[data-testid="chk-fc-compare-xattr"]');
+    await xattrChk.waitFor({ state: 'visible' });
+    await xattrChk.check();
+    assert(await xattrChk.isChecked(), 'FolderRulesPopover xattr/ADS checkbox should check');
+    await session.assertHealthy('Folder Compare Rules & xattr/ADS popover');
+    await xattrChk.uncheck();
+    await fcRulesBtn.click();
+    await fcRulesPopover.waitFor({ state: 'hidden' });
+
     // v1.7.0: Open & close MTP Portable Devices popover
     const mtpBtn = page.locator('.session-view:visible [data-testid="btn-mtp-devices"]');
     await mtpBtn.waitFor({ state: 'visible' });
@@ -563,6 +578,31 @@ async function scenarioTextMerge({ browser, baseUrl, viewport }) {
     await page.waitForTimeout(60);
     await foldToggleBtn.click();
 
+    // v1.10.0: Tree-Aware Structured 3-Way Semantic Merge popover & banner
+    const structBtn = page.locator('.session-view:visible [data-testid="btn-structured-merge"]');
+    await structBtn.waitFor({ state: 'visible' });
+    await structBtn.click();
+    const structPopover = page.locator('.session-view:visible [data-testid="structured-merge-popover"]');
+    await structPopover.waitFor({ state: 'visible' });
+    const structFmtSelect = structPopover.locator('[data-testid="select-structured-format"]');
+    await structFmtSelect.waitFor({ state: 'visible' });
+    const fmtOpts = await structFmtSelect.locator('option').evaluateAll((els) => els.map((o) => o.value));
+    for (const expectedFmt of ['auto', 'json', 'yaml', 'xml', 'toml']) {
+      assert(fmtOpts.includes(expectedFmt), `Structured merge format selector missing "${expectedFmt}"`);
+    }
+    await structFmtSelect.selectOption('json');
+    await session.assertHealthy('3-Way Text Merge Structured Merge popover');
+    await structPopover.locator('[data-testid="btn-run-structured-merge"]').click();
+    const structBanner = page.locator('.session-view:visible [data-testid="structured-merge-banner"]');
+    await structBanner.waitFor({ state: 'visible' });
+    assert(
+      (await structBanner.locator('[data-testid="structured-merge-format"]').innerText()).includes('JSON'),
+      'Structured merge banner should show JSON format badge',
+    );
+    await structBanner.locator('[data-testid="structured-conflicts-list"]').waitFor({ state: 'visible' });
+    await structBanner.locator('[data-testid="btn-apply-structured-merge"]').waitFor({ state: 'visible' });
+    await session.assertHealthy('3-Way Text Merge Structured Merge banner & conflicts');
+
     await session.assertHealthy('3-Way Text Merge');
   } finally {
     await session.dispose();
@@ -693,11 +733,81 @@ async function scenarioGitAndRemote({ browser, baseUrl, viewport }) {
     assert(fileCount >= 2, `Expected >= 2 changed files in Git demo, got ${fileCount}`);
     await gitRoot.locator('.git-summary-pills').waitFor({ state: 'visible' });
 
-    // Switch sidebar tab to Commits and back to Files
+    // v1.10.0: GitBranchSyncBar render, toolbar wrap safety & popover checks
+    const branchSyncBar = gitRoot.locator('[data-testid="git-branch-sync-bar"]');
+    await branchSyncBar.waitFor({ state: 'visible' });
+    await branchSyncBar.locator('[data-testid="select-git-branch"]').waitFor({ state: 'visible' });
+    await branchSyncBar.locator('[data-testid="btn-git-create-branch-toggle"]').waitFor({ state: 'visible' });
+    await branchSyncBar.locator('[data-testid="btn-git-delete-branch-toggle"]').waitFor({ state: 'visible' });
+    await branchSyncBar.locator('[data-testid="btn-git-fetch"]').waitFor({ state: 'visible' });
+    await branchSyncBar.locator('[data-testid="btn-git-pull"]').waitFor({ state: 'visible' });
+    await branchSyncBar.locator('[data-testid="btn-git-push"]').waitFor({ state: 'visible' });
+    await branchSyncBar.locator('[data-testid="btn-git-merge-toggle"]').waitFor({ state: 'visible' });
+    await branchSyncBar.locator('[data-testid="btn-git-abort-merge"]').waitFor({ state: 'visible' });
+
+    // Verify zero horizontal clipping / overflow on GitBranchSyncBar controls at both 1280x800 & 900x700
+    const gitBarMetrics = await branchSyncBar.evaluate((bar) => {
+      const vw = window.innerWidth;
+      const br = bar.getBoundingClientRect();
+      const clippedControls = [];
+      for (const ctrl of bar.querySelectorAll('button, select')) {
+        if (ctrl.closest('.git-bs-popover')) continue;
+        const st = window.getComputedStyle(ctrl);
+        if (st.display === 'none' || st.visibility === 'hidden') continue;
+        const r = ctrl.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        if (r.left < -1 || r.right > vw + 1 || r.right > br.right + 2) {
+          clippedControls.push({
+            testid: ctrl.getAttribute('data-testid') || ctrl.textContent?.trim().slice(0, 24),
+            left: Math.round(r.left),
+            right: Math.round(r.right),
+            vw,
+          });
+        }
+      }
+      return {
+        scrollWidth: bar.scrollWidth,
+        clientWidth: bar.clientWidth,
+        barRight: Math.round(br.right),
+        vw,
+        clippedControls,
+      };
+    });
+    assert(
+      gitBarMetrics.scrollWidth <= gitBarMetrics.clientWidth + 2 &&
+        gitBarMetrics.barRight <= gitBarMetrics.vw + 1 &&
+        gitBarMetrics.clippedControls.length === 0,
+      `GitBranchSyncBar wrap/clip issue: ${JSON.stringify(gitBarMetrics)}`,
+    );
+
+    // Open & close Create Branch, Sync Options, and Merge popovers cleanly
+    await branchSyncBar.locator('[data-testid="btn-git-create-branch-toggle"]').click();
+    const createPop = branchSyncBar.locator('[data-testid="git-create-branch-popover"]');
+    await createPop.waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('GitBranchSyncBar Create Branch popover');
+    await page.keyboard.press('Escape');
+    await createPop.waitFor({ state: 'hidden' });
+
+    await branchSyncBar.locator('[data-testid="btn-git-sync-opts-toggle"]').click();
+    const syncOptsPop = branchSyncBar.locator('[data-testid="git-sync-opts-popover"]');
+    await syncOptsPop.waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('GitBranchSyncBar Sync Options popover');
+    await page.keyboard.press('Escape');
+    await syncOptsPop.waitFor({ state: 'hidden' });
+
+    await branchSyncBar.locator('[data-testid="btn-git-merge-toggle"]').click();
+    const mergePop = branchSyncBar.locator('[data-testid="git-merge-popover"]');
+    await mergePop.waitFor({ state: 'visible' });
+    await gitSession.assertHealthy('GitBranchSyncBar Merge Branch popover');
+    await page.keyboard.press('Escape');
+    await mergePop.waitFor({ state: 'hidden' });
+
+    // Switch sidebar tab to Commits and verify Cherry-Pick button + back to Files
     const commitsTab = gitRoot.locator('.git-stab').nth(1);
     await commitsTab.click();
     await page.waitForTimeout(100);
     assert(await gitRoot.locator('.git-search-input').isVisible(), 'Git Commits search box should be visible');
+    await gitRoot.locator('[data-testid="btn-git-cherry-pick"]').first().waitFor({ state: 'visible' });
     await gitRoot.locator('.git-stab').nth(0).click();
     await fileRows.first().waitFor({ state: 'visible' });
 
@@ -794,6 +904,20 @@ async function scenarioGitAndRemote({ browser, baseUrl, viewport }) {
 
     await protoSelect.selectOption('sftp');
     assert((await portInput.inputValue()) === '22', 'SFTP port should switch back to 22');
+
+    // v1.10.0: SFTP ProxyJump & ssh-agent fields
+    const proxyJumpInput = modal.locator('[data-testid="input-sftp-proxy-jump"]');
+    await proxyJumpInput.waitFor({ state: 'visible' });
+    await proxyJumpInput.fill('ops@bastion.internal:22');
+    assert(
+      (await proxyJumpInput.inputValue()) === 'ops@bastion.internal:22',
+      'SFTP ProxyJump input should retain entered bastion host',
+    );
+    const sshAgentChk = modal.locator('[data-testid="chk-sftp-use-agent"]');
+    await sshAgentChk.waitFor({ state: 'visible' });
+    await sshAgentChk.check();
+    assert(await sshAgentChk.isChecked(), 'SFTP ssh-agent checkbox should toggle on');
+    await sshAgentChk.uncheck();
 
     await remoteSession.assertHealthy('Remote Compare modal');
 
@@ -907,16 +1031,25 @@ async function scenarioThemeI18nPreferences({ browser, baseUrl, viewport }) {
     await prefsModal.locator('[data-testid="palette-color-addedBg"]').waitFor({ state: 'visible' });
     await session.assertHealthy('Preferences Tab 1 (General + .bak + Diff Palette)');
 
-    // Tab 2: Keybindings & File Format Converters (v1.9.0)
+    // Tab 2: Keybindings, Custom PDF Renderer Path & File Format Converters (v1.9.0 + v1.10.0)
     await prefsModal.locator('[data-testid="pref-tab-advanced"]').click();
     await page.waitForTimeout(80);
     await prefsModal.locator('[data-testid="keybindings-remapper"]').waitFor({ state: 'visible' });
     await prefsModal.locator('[data-testid="kb-record-nextDiff"]').waitFor({ state: 'visible' });
+    const pdfRendererInput = prefsModal.locator('[data-testid="input-pdf-renderer-path"]');
+    await pdfRendererInput.waitFor({ state: 'visible' });
+    await pdfRendererInput.fill('/usr/local/bin/pdftoppm');
+    assert(
+      (await pdfRendererInput.inputValue()) === '/usr/local/bin/pdftoppm',
+      'Custom PDF Renderer Path input should retain entered path',
+    );
+    await prefsModal.locator('[data-testid="btn-clear-pdf-renderer"]').click();
+    assert((await pdfRendererInput.inputValue()) === '', 'Clear PDF Renderer Path button should reset input');
     await prefsModal.locator('[data-testid="file-converters-panel"]').waitFor({ state: 'visible' });
     await prefsModal.locator('[data-testid="btn-converter-add"]').waitFor({ state: 'visible' });
-    await session.assertHealthy('Preferences Tab 2 (Keybindings & File Format Converters)');
+    await session.assertHealthy('Preferences Tab 2 (Keybindings, PDF Renderer Path & Converters)');
 
-    // Tab 3: Updates & Security (including v1.7.0 One-Click IDE & VCS Integration Wizard)
+    // Tab 3: Updates & Security (IDE/VCS Wizard + v1.10.0 Offline Enterprise Policy Editor)
     await prefsModal.locator('[data-testid="pref-tab-updates"]').click();
     await page.waitForTimeout(80);
     assert(
@@ -924,7 +1057,13 @@ async function scenarioThemeI18nPreferences({ browser, baseUrl, viewport }) {
       'Updates & Integration tab should become active',
     );
     await prefsModal.locator('[data-testid="ide-vcs-wizard"]').waitFor({ state: 'visible' });
-    await session.assertHealthy('Preferences Tab 3 (Updates & Integration + IDE/VCS Wizard)');
+    const policyEditor = prefsModal.locator('[data-testid="enterprise-policy-editor"]');
+    await policyEditor.waitFor({ state: 'visible' });
+    await policyEditor.locator('[data-testid="policy-org-name"]').fill('Acme IT Security');
+    await policyEditor.locator('[data-testid="policy-disable-telemetry"]').check();
+    await policyEditor.locator('[data-testid="btn-save-enterprise-policy"]').click();
+    await page.waitForTimeout(80);
+    await session.assertHealthy('Preferences Tab 3 (Updates, Enterprise Policy Editor & IDE/VCS Wizard)');
 
     // Tab 4: Privacy & Terms (Legal) + sub-tabs
     await prefTabs.nth(3).click();

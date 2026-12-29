@@ -8,8 +8,9 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 
 use crate::types::{
-    join_remote_paths, normalize_remote_rel_path, RemoteBackend, RemoteEntry, RemoteProfile,
-    RemoteProtocol, RemoteSecret, RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES,
+    join_remote_paths, normalize_remote_rel_path, parse_content_range, read_http_range_response,
+    RemoteBackend, RemoteEntry, RemoteProfile, RemoteProtocol, RemoteRangeChunk, RemoteSecret,
+    RemoteTestResult, MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES, MAX_REMOTE_RANGE_BYTES,
 };
 
 const MAX_WEBDAV_XML_BYTES: u64 = 8 * 1024 * 1024;
@@ -245,6 +246,45 @@ impl RemoteBackend for WebDavClient {
             .call()
             .map_err(|e| format!("WebDAV 删除失败 ({url}): {e}"))?;
         Ok(())
+    }
+
+    fn read_range(
+        &self,
+        rel_path: &str,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<RemoteRangeChunk, String> {
+        let capped_len = max_len.min(MAX_REMOTE_RANGE_BYTES);
+        if capped_len == 0 {
+            return Ok(RemoteRangeChunk {
+                bytes: Vec::new(),
+                total_size: None,
+                eof: false,
+            });
+        }
+        let url = self.build_url(rel_path, false);
+        let end_inclusive = offset.saturating_add((capped_len as u64).saturating_sub(1));
+        let range_val = format!("bytes={offset}-{end_inclusive}");
+        let resp = match self
+            .apply_auth(self.agent.get(&url))
+            .set("Range", &range_val)
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(416, r)) => {
+                let total_size = r
+                    .header("Content-Range")
+                    .and_then(parse_content_range)
+                    .and_then(|p| p.total_size);
+                return Ok(RemoteRangeChunk {
+                    bytes: Vec::new(),
+                    total_size,
+                    eof: true,
+                });
+            }
+            Err(e) => return Err(format!("WebDAV 分段下载失败 ({url}): {e}")),
+        };
+        read_http_range_response(resp, offset, capped_len, "WebDAV")
     }
 
     fn read_bytes_from(&self, full_rel_path: &str, offset: u64) -> Result<Vec<u8>, String> {
@@ -617,5 +657,125 @@ mod tests {
 
         client.delete_path("renamed.txt", false).unwrap();
         assert!(client.read_bytes("renamed.txt").is_err());
+    }
+
+    #[test]
+    fn webdav_read_range_handles_206_large_file_416_and_200_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        std::thread::spawn(move || {
+            let small = b"WebDavChunkTest";
+            let huge_total: u64 = 180 * 1024 * 1024;
+            for stream in listener.incoming().take(5).flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let parts: Vec<&str> = first.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let target = parts[1];
+                let mut range_hdr = String::new();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("Range") {
+                            range_hdr = v.trim().to_string();
+                        }
+                    }
+                }
+                let mut sock = stream;
+                if target == "/dav/plain200.bin" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        small.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(small);
+                    continue;
+                }
+                let (start, end) = range_hdr
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.split_once('-'))
+                    .and_then(|(s, e)| Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?)))
+                    .unwrap_or((0, 0));
+
+                if target == "/dav/huge.bin" {
+                    let clamped_end = end.min(huge_total - 1);
+                    let len = (clamped_end - start + 1) as usize;
+                    let payload: Vec<u8> = (0..len)
+                        .map(|i| ((start + i as u64) % 199) as u8)
+                        .collect();
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{huge_total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes());
+                    let _ = sock.write_all(&payload);
+                } else {
+                    let total = small.len() as u64;
+                    if start >= total {
+                        let resp = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    } else {
+                        let clamped_end = end.min(total - 1);
+                        let slice = &small[start as usize..=clamped_end as usize];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.write_all(slice);
+                    }
+                }
+            }
+        });
+
+        let profile = RemoteProfile {
+            id: "wd-range".into(),
+            name: "Mock WebDAV Range".into(),
+            protocol: RemoteProtocol::Webdav,
+            host: format!("http://{addr}"),
+            port: addr.port(),
+            base_path: "dav".into(),
+            use_tls: false,
+            ..Default::default()
+        };
+        let client = WebDavClient::new(&profile, &RemoteSecret::default()).unwrap();
+
+        let c1 = client.read_range("doc.bin", 0, 6).unwrap();
+        assert_eq!(c1.bytes, b"WebDav");
+        assert_eq!(c1.total_size, Some(15));
+        assert!(!c1.eof);
+
+        let c2 = client.read_range("doc.bin", 6, 100).unwrap();
+        assert_eq!(c2.bytes, b"ChunkTest");
+        assert_eq!(c2.total_size, Some(15));
+        assert!(c2.eof);
+
+        let c3 = client.read_range("doc.bin", 40, 8).unwrap();
+        assert!(c3.bytes.is_empty());
+        assert_eq!(c3.total_size, Some(15));
+        assert!(c3.eof);
+
+        let huge_off = 120 * 1024 * 1024;
+        let c4 = client.read_range("huge.bin", huge_off, 24).unwrap();
+        assert_eq!(c4.total_size, Some(180 * 1024 * 1024));
+        assert!(!c4.eof);
+        let expected: Vec<u8> = (0..24).map(|i| ((huge_off + i) % 199) as u8).collect();
+        assert_eq!(c4.bytes, expected);
+
+        let c5 = client.read_range("plain200.bin", 6, 5).unwrap();
+        assert_eq!(c5.bytes, b"Chunk");
+        assert_eq!(c5.total_size, Some(15));
+        assert!(!c5.eof);
     }
 }

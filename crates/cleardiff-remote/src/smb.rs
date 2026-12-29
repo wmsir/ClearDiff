@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{
     is_safe_remote_child_name, reject_control_chars, RemoteBackend, RemoteEntry, RemoteProfile,
-    RemoteProtocol, RemoteSecret, RemoteTestResult, DEFAULT_MAX_REMOTE_DEPTH, MAX_REMOTE_ENTRIES,
-    MAX_REMOTE_FILE_BYTES,
+    RemoteProtocol, RemoteRangeChunk, RemoteSecret, RemoteTestResult, DEFAULT_MAX_REMOTE_DEPTH,
+    MAX_REMOTE_ENTRIES, MAX_REMOTE_FILE_BYTES, MAX_REMOTE_RANGE_BYTES,
 };
 
 #[cfg(not(windows))]
@@ -526,6 +526,51 @@ fn fs_list_recursive(
         }
     }
     Ok(results)
+}
+
+fn fs_read_range(
+    root: &Path,
+    rel_path: &str,
+    offset: u64,
+    max_len: usize,
+) -> Result<RemoteRangeChunk, String> {
+    let segs = validate_smb_rel_path(rel_path)?;
+    if segs.is_empty() {
+        return Err("SMB 读取文件路径不能为空 / SMB file path cannot be empty".into());
+    }
+    let path = join_fs_child(root, rel_path)?;
+    let mut file = fs::File::open(&path)
+        .map_err(|e| format!("读取 SMB 文件失败 ({}): {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取 SMB 文件元数据失败 ({}): {e}", path.display()))?;
+    if meta.is_dir() {
+        return Err(format!("SMB 目标是目录而非文件: {rel_path}"));
+    }
+    let total = meta.len();
+    let capped_len = max_len.min(MAX_REMOTE_RANGE_BYTES);
+    if offset >= total || capped_len == 0 {
+        return Ok(RemoteRangeChunk {
+            bytes: Vec::new(),
+            total_size: Some(total),
+            eof: offset >= total,
+        });
+    }
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("SMB 文件定位失败 ({}): {e}", path.display()))?;
+    }
+    let want = (capped_len as u64).min(total.saturating_sub(offset));
+    let mut buf = Vec::with_capacity((want as usize).min(64 * 1024));
+    file.take(capped_len as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取 SMB 分段内容失败 ({}): {e}", path.display()))?;
+    let eof = offset.saturating_add(buf.len() as u64) >= total || buf.len() < capped_len;
+    Ok(RemoteRangeChunk {
+        bytes: buf,
+        total_size: Some(total),
+        eof,
+    })
 }
 
 fn fs_read_bytes_from(root: &Path, full_rel_path: &str, offset: u64) -> Result<Vec<u8>, String> {
@@ -1179,6 +1224,44 @@ impl RemoteBackend for SmbBackend {
         self.read_bytes_from(full_rel_path, 0)
     }
 
+    fn read_range(
+        &self,
+        rel_path: &str,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<RemoteRangeChunk, String> {
+        match &self.driver {
+            SmbDriver::NativeFs { root, .. } => fs_read_range(root, rel_path, offset, max_len),
+            #[cfg(not(windows))]
+            SmbDriver::SmbClient(runner) => {
+                let capped_len = max_len.min(MAX_REMOTE_RANGE_BYTES);
+                if capped_len == 0 {
+                    return Ok(RemoteRangeChunk {
+                        bytes: Vec::new(),
+                        total_size: None,
+                        eof: false,
+                    });
+                }
+                let all = runner.read_bytes(rel_path)?;
+                let total = all.len() as u64;
+                if offset >= total {
+                    return Ok(RemoteRangeChunk {
+                        bytes: Vec::new(),
+                        total_size: Some(total),
+                        eof: true,
+                    });
+                }
+                let start = usize::try_from(offset).unwrap_or(all.len());
+                let end = start.saturating_add(capped_len).min(all.len());
+                Ok(RemoteRangeChunk {
+                    bytes: all[start..end].to_vec(),
+                    total_size: Some(total),
+                    eof: (end as u64) >= total,
+                })
+            }
+        }
+    }
+
     fn read_bytes_from(&self, full_rel_path: &str, offset: u64) -> Result<Vec<u8>, String> {
         match &self.driver {
             SmbDriver::NativeFs { root, .. } => fs_read_bytes_from(root, full_rel_path, offset),
@@ -1403,6 +1486,44 @@ mod tests {
         assert!(backend.read_bytes("nested/sub/moved.txt").is_err());
         backend.delete_path("nested", true).unwrap();
         assert!(backend.list_dir("").unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_smb_read_range_streams_chunks_and_validates_bounds() {
+        let tmp = std::env::temp_dir().join(format!("cleardiff-smb-range-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let backend = SmbBackend::from_local_root_for_test(tmp.clone());
+
+        let payload: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        backend.write_bytes("stream/big.bin", &payload).unwrap();
+
+        let mut reassembled = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let chunk = backend.read_range("stream/big.bin", offset, 300).unwrap();
+            assert_eq!(chunk.total_size, Some(1024));
+            reassembled.extend_from_slice(&chunk.bytes);
+            offset += chunk.bytes.len() as u64;
+            if chunk.eof {
+                break;
+            }
+        }
+        assert_eq!(reassembled, payload);
+
+        let past = backend.read_range("stream/big.bin", 2000, 64).unwrap();
+        assert!(past.bytes.is_empty());
+        assert_eq!(past.total_size, Some(1024));
+        assert!(past.eof);
+
+        let zero = backend.read_range("stream/big.bin", 10, 0).unwrap();
+        assert!(zero.bytes.is_empty());
+        assert_eq!(zero.total_size, Some(1024));
+        assert!(!zero.eof);
+
+        assert!(backend.read_range("stream", 0, 16).is_err());
+        assert!(backend.read_range("../escape.bin", 0, 16).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

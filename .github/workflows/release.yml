@@ -727,6 +727,15 @@ jobs:
               for iap_fn in req_iap_methods:
                   if iap_fn not in ml:
                       errors.append(f"Index.ets javaScriptProxy.methodList missing required Huawei IAP method '{iap_fn}'")
+              req_v110_methods = (
+                  "runHarmonyOcr",
+                  "watchLocalPaths",
+                  "unwatchLocalPaths",
+                  "harmonyHttpRequest",
+              )
+              for v110_fn in req_v110_methods:
+                  if v110_fn not in ml:
+                      errors.append(f"Index.ets javaScriptProxy.methodList missing required v1.10.0 native method '{v110_fn}'")
               overlap = set(ml) & set(aml)
               if overlap:
                   errors.append(f"Index.ets duplicate methods in methodList & asyncMethodList: {sorted(overlap)}")
@@ -742,11 +751,16 @@ jobs:
                       re.findall(r"(?m)^\s{2}private\s+(?:async\s+)?([a-zA-Z_][A-Za-z0-9_]*)\s*\(", cls_body)
                   )
                   pub_methods -= {"constructor", "if", "for", "while", "switch", "catch"}
+                  for v110_fn in req_v110_methods:
+                      if v110_fn in priv_methods or v110_fn not in pub_methods:
+                          errors.append(f"HarmonyBridge.ets missing public v1.10.0 native method '{v110_fn}'")
                   exposed = ml + aml
+                  if len(exposed) != 47:
+                      errors.append(f"Expected 47 total JSProxy methods (43 methodList + 4 asyncMethodList), found {len(exposed)}")
                   for fn in exposed:
                       if fn in priv_methods or fn not in pub_methods:
                           errors.append(f"Index.ets JSProxy exposes '{fn}', but no matching public method exists on HarmonyBridge")
-                  print(f"[Harmony CI] Verified {len(exposed)} JSProxy methods ({len(ml)} sync/promise + {len(aml)} one-way, incl. 4 Huawei IAP methods) against HarmonyBridge.ets")
+                  print(f"[Harmony CI] Verified {len(exposed)} JSProxy methods ({len(ml)} sync/promise + {len(aml)} one-way, incl. 4 Huawei IAP + 4 v1.10.0 OCR/Watch/HTTP methods) against HarmonyBridge.ets")
 
           if errors:
               print("HarmonyOS CI verification FAILED:", file=sys.stderr)

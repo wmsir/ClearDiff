@@ -1,0 +1,47 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+PackageIdentifier: fwpt.ClearDiff
+PackageVersion: 1.10.0
+PackageLocale: zh-CN
+Publisher: fwpt.cn
+PublisherUrl: https://fwpt.cn/cleardiff.html
+PublisherSupportUrl: https://fwpt.cn/cleardiff.html#support
+PrivacyUrl: https://fwpt.cn/cleardiff-privacy.html
+Author: fwpt.cn
+PackageName: 明镜比对 ClearDiff
+PackageUrl: https://fwpt.cn/cleardiff.html
+License: PolyForm 非商业许可 1.0.0 / 商业授权
+LicenseUrl: https://fwpt.cn/cleardiff-terms.html
+Copyright: Copyright (c) 2026 fwpt.cn. 保留所有权利。
+ShortDescription: 跨平台纯本地离线文件、目录、表格、十六进制、图片、注册表与 Git 对比合并工作台。
+Description: >-
+  明镜比对 ClearDiff 是由 fwpt.cn 独立研发的跨平台纯本地离线专业文件与目录对比合并工作台，
+  内置 12 大核心比对与合并模块，覆盖文件夹对比/同步/三方合并、文本双路与三路合并、
+  JSON/YAML/XML/TOML 树结构三路语义合并、独立补丁审阅与批量应用、Excel/ODS/HTML/JSON 表格对比编辑、
+  十六进制流式比对与查找替换、图片/PSD/HEIC 像素比对、办公文档与 PDF 逐页视觉对比及本地离线 OCR、
+  Windows 注册表对比、内置 Git 代码审查工作台、12 协议远程对比与全格式压缩包原地批量编辑，
+  同时提供无头命令行自动化、企业可视化离线策略配置与防篡改审计日志。
+Tags:
+  - 文件对比
+  - 目录对比
+  - 三路合并
+  - 文件夹同步
+  - 表格对比
+  - 十六进制
+  - 图片对比
+  - 注册表对比
+  - 离线工具
+ReleaseNotes: |-
+  明镜比对 ClearDiff v1.10.0 核心更新：
+  - 新增 SFTP 多跳跳板机隧道（ProxyJump）、系统 ssh-agent 免密签名认证与大文件远程分块流式读取；
+  - 内置无外部依赖 Git 仓库包解析（完整支持 .idx/.pack 增量还原）与完整分支、拉取推送、合并、拣选与冲突标记工作流；
+  - 新增离线自研 PDF 矢量与正文页面光栅化渲染兜底，以及 PSD 多图层透明混合合成；
+  - 新增 JSON / YAML / XML / TOML 树结构三路语义自动合并（键乱序零冲突）；
+  - 新增 Excel 公式单元格原地写回与插删行列时合并单元格自动坐标平移；
+  - 新增文件扩展属性（xattr）与 Windows NTFS 备用数据流（ADS）比对，支持加密 ZIP 原地写回与 .tar/.tar.gz/.7z 批量原地编辑；
+  - 无头命令行全面对齐注册表比对、列忽略、对齐规则、联动 HTML 报告、结构化语义合并与扩展属性比对，新增企业离线策略可视化配置器。
+ReleaseNotesUrl: https://fwpt.cn/cleardiff-changelog.html
+Documentations:
+  - DocumentLabel: 中文帮助文档与企业部署手册
+    DocumentUrl: https://fwpt.cn/cleardiff-docs.html
+ManifestType: locale
+ManifestVersion: 1.6.0

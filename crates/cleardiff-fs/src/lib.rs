@@ -7,6 +7,7 @@ pub mod ops;
 pub mod report;
 pub mod snapshot;
 pub mod sync;
+pub mod xattr;
 
 pub use archive::{
     list_nested_archive_entries, read_archive_entry_bytes_with_password,
@@ -14,7 +15,8 @@ pub use archive::{
     MAX_ARCHIVE_ENTRY_BYTES, MAX_NESTED_ARCHIVE_DEPTH, MAX_NESTED_ARCHIVE_TOTAL_BYTES,
 };
 pub use archive_write::{
-    apply_zip_batch_ops, apply_zip_mutations, copy_file_into_zip, delete_zip_entry,
+    apply_archive_batch_ops_any, apply_sevenz_batch_ops, apply_tar_batch_ops, apply_zip_batch_ops,
+    apply_zip_batch_ops_with_password, apply_zip_mutations, copy_file_into_zip, delete_zip_entry,
     rename_zip_entry, validate_zip_inner_path, write_zip_entry, ArchiveMutation,
     ArchiveWriteSummary, ZipBatchOp, ZipMutationReport,
 };
@@ -46,4 +48,7 @@ pub use sync::{
     execute_folder_sync, execute_folder_sync_with_config, execute_folder_sync_with_options,
     plan_folder_sync, SyncActionItem, SyncActionKind, SyncExecutionReport, SyncExecutionResult,
     SyncOptions, SyncPlan, SyncPreset,
+};
+pub use xattr::{
+    read_extended_attr_digest, ExtendedAttrDigest, MAX_EXTENDED_ATTRS, MAX_EXTENDED_ATTR_BYTES,
 };
