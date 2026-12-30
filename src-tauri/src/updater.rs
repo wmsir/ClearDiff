@@ -445,6 +445,61 @@ fn parse_domestic_manifest(
     })
 }
 
+/// Exchanges a direct `https://fwpt.cn/downloads/cleardiff/...` installer URL for a short-lived,
+/// IP-bound client self-update download URL using only local software identity (no user login needed).
+pub fn resolve_client_update_download_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let path = if let Some(rest) = trimmed.strip_prefix("https://fwpt.cn") {
+        rest.split(['?', '#']).next().unwrap_or("")
+    } else if let Some(rest) = trimmed.strip_prefix("https://www.fwpt.cn") {
+        rest.split(['?', '#']).next().unwrap_or("")
+    } else {
+        return trimmed.to_string();
+    };
+    if !path.starts_with("/downloads/cleardiff/")
+        || path.ends_with("/latest.json")
+        || path.ends_with("/SHA256SUMS.txt")
+    {
+        return trimmed.to_string();
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(6))
+        .build();
+    let body = serde_json::json!({
+        "app": "cleardiff",
+        "version": current,
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "path": path,
+    })
+    .to_string();
+    let resp = agent
+        .post("https://fwpt.cn/api/v1/downloads/client-update-ticket")
+        .set("User-Agent", &format!("ClearDiff/{current}"))
+        .set("Accept", "application/json")
+        .set("Content-Type", "application/json")
+        .set("X-FWPT-Client-App", "cleardiff")
+        .set("X-FWPT-Client-Version", current)
+        .set("X-FWPT-Client-Platform", std::env::consts::OS)
+        .set("X-FWPT-Client-Arch", std::env::consts::ARCH)
+        .set("X-FWPT-Client-Intent", "self-update")
+        .send_string(&body);
+    if let Ok(r) = resp {
+        if let Ok(txt) = r.into_string() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                if let Some(dl) = v.pointer("/data/download_url").and_then(|x| x.as_str()) {
+                    if dl.starts_with("https://fwpt.cn/") {
+                        return dl.to_string();
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 fn fetch_json_text(
     agent: &ureq::Agent,
     url: &str,
@@ -457,6 +512,11 @@ fn fetch_json_text(
         .set("Accept", accept)
         .set("Cache-Control", "no-cache")
         .set("Pragma", "no-cache")
+        .set("X-FWPT-Client-App", "cleardiff")
+        .set("X-FWPT-Client-Version", current)
+        .set("X-FWPT-Client-Platform", std::env::consts::OS)
+        .set("X-FWPT-Client-Arch", std::env::consts::ARCH)
+        .set("X-FWPT-Client-Intent", "self-update")
         .call();
 
     match resp {

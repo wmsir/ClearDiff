@@ -595,7 +595,10 @@ fn open_url_in_system_browser(validated: &str) -> Result<(), String> {
 #[tauri::command]
 pub async fn open_external_url_cmd(url: String) -> Result<(), String> {
     let validated = validate_https_url(&url)?;
-    tokio::task::spawn_blocking(move || open_url_in_system_browser(&validated))
+    tokio::task::spawn_blocking(move || {
+        let resolved = crate::updater::resolve_client_update_download_url(&validated);
+        open_url_in_system_browser(&resolved)
+    })
         .await
         .map_err(map_err)?
 }
